@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=Antigravity
+GenericName=AI Coding Agent
+Comment=AI-powered code editor with autonomous agent capabilities
+Exec=/home/om/Desktop/antigravity/start-antigravity.sh
+Icon=/home/om/Desktop/antigravity/src-tauri/icons/icon.png
+Terminal=false
+Type=Application
+Categories=Development;IDE;TextEditor;
+Keywords=code;editor;AI;agent;coding;
+StartupNotify=true
+StartupWMClass=Antigravity
