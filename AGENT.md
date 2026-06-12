@@ -1,7 +1,3 @@
-# ⚠️ DEPRECATED — This spec describes the original Electron/Codexa architecture.
-# The actual project uses Tauri 2 + React. See src/lib/index.ts for the real architecture.
-# This file is kept for historical reference only.
-
 # AGENT BUILD SPEC — AI Coding Agent IDE (MVP)
 # Version: 1.0 | Target: Claude Code / Devin / any autonomous agent
 # Read this entire file before writing a single line of code.

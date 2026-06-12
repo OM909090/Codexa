@@ -1,0 +1,20 @@
+// src/agent/index.ts
+// Single export point for the entire agent system
+
+export { Orchestrator } from './core/Orchestrator'
+export { SubAgentManager } from './core/SubAgentManager'
+export { MessageBus } from './core/MessageBus'
+export { ToolRegistry } from './tools/ToolRegistry'
+export type { ToolExecutorFn } from './tools/ToolRegistry'
+export { ToolSandbox } from './tools/ToolSandbox'
+export { registerBuiltinTools } from './tools/BuiltinTools'
+export { MCPClient } from './mcp/MCPClient'
+export { MCPRegistry } from './mcp/MCPRegistry'
+export { MCPMarketplace } from './mcp/MCPMarketplace'
+export { LongTermMemory, longTermMemory } from './memory/LongTermMemory'
+export { EditorBridge } from './editor/EditorBridge'
+export { Planner, planner } from './planning/Planner'
+export { PlanRunner, planRunner } from './planning/PlanRunner'
+export { TodoManager, todoManager } from './planning/TodoManager'
+export { browserStream, desktopStream } from './streaming/StreamServer'
+export * from './types'
