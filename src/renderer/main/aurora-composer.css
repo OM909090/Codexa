@@ -1,0 +1,144 @@
+/* ═══════════════════════════════════════════════════════════════════════════════
+   CODEXA · AURORA COMPOSER — Stage 2
+   ─────────────────────────────────────────────────────────────────────────────
+   Premium redesign of the message composer: glass container with aurora focus
+   ring, refined textarea, toolbar toggles (web/think/mic), animated send button
+   with aurora gradient, and the slash-command popup.
+   ═══════════════════════════════════════════════════════════════════════════════ */
+
+.chat-input-area {
+  padding: 0 var(--cdx-space-6) var(--cdx-space-4);
+  background: linear-gradient(to top, var(--cdx-bg-void) 55%, transparent);
+  z-index: 2;
+}
+
+/* ── Composer container ──────────────────────────────────────────────────── */
+.composer-v3 {
+  background: var(--cdx-glass-l2-bg);
+  backdrop-filter: var(--cdx-glass-l2-blur) var(--cdx-glass-l2-saturate);
+  -webkit-backdrop-filter: var(--cdx-glass-l2-blur) var(--cdx-glass-l2-saturate);
+  border: 1px solid var(--cdx-border-default);
+  border-radius: var(--cdx-radius-xl);
+  padding: var(--cdx-space-3) var(--cdx-space-3\.5) var(--cdx-space-2);
+  box-shadow: var(--cdx-shadow-lg), var(--cdx-inset-highlight-strong);
+  position: relative;
+  transition: border-color var(--cdx-duration-moderate) var(--cdx-ease-default),
+              box-shadow var(--cdx-duration-moderate) var(--cdx-ease-default);
+}
+/* Aurora focus ring — a soft multi-stop glow when typing */
+.composer-v3:focus-within {
+  border-color: var(--cdx-border-accent);
+  box-shadow:
+    0 0 0 1px var(--cdx-border-accent),
+    0 0 0 4px var(--cdx-interactive-focus-ring),
+    0 0 28px rgba(43, 180, 194, 0.18),
+    var(--cdx-shadow-lg),
+    var(--cdx-inset-highlight-strong);
+}
+/* Subtle aurora sheen along the top edge when focused */
+.composer-v3::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 15%;
+  right: 15%;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--cdx-accent-500), var(--cdx-violet-500), transparent);
+  opacity: 0;
+  transition: opacity var(--cdx-duration-moderate) var(--cdx-ease-default);
+}
+.composer-v3:focus-within::before { opacity: 0.6; }
+
+/* ── Textarea ────────────────────────────────────────────────────────────── */
+.composer-ta-v3 {
+  font-size: var(--cdx-text-body-lg);
+  line-height: 1.55;
+  color: var(--cdx-text-primary);
+}
+.composer-ta-v3::placeholder { color: var(--cdx-text-muted); }
+
+/* ── Toolbar ─────────────────────────────────────────────────────────────── */
+.composer-toolbar {
+  margin-top: var(--cdx-space-2\.5);
+  padding-top: var(--cdx-space-2);
+  border-top: 1px solid var(--cdx-border-subtle);
+}
+.toolbar-left { gap: var(--cdx-space-1); }
+.toolbar-right { gap: var(--cdx-space-2); }
+.char-count {
+  font-size: var(--cdx-text-caption);
+  color: var(--cdx-text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── Send button — aurora gradient orb ───────────────────────────────────── */
+.send-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--cdx-radius-md);
+  background: var(--cdx-aurora);
+  background-size: 160% 160%;
+  color: #fff;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: var(--cdx-btn-aurora-shadow);
+  position: relative;
+  overflow: hidden;
+  transition: transform var(--cdx-duration-fast) var(--cdx-ease-spring),
+              box-shadow var(--cdx-duration-moderate) var(--cdx-ease-default),
+              filter var(--cdx-duration-fast) var(--cdx-ease-default);
+}
+.send-btn::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: var(--cdx-aurora-sheen);
+  pointer-events: none;
+}
+.send-btn:hover:not(:disabled) {
+  animation: cdx-aurora-sweep 2.4s var(--cdx-ease-smooth) infinite;
+  box-shadow: var(--cdx-glow-aurora);
+  transform: scale(1.06);
+}
+.send-btn:active:not(:disabled) { transform: scale(0.96); }
+.send-btn svg { position: relative; z-index: 1; }
+.send-btn:disabled {
+  opacity: 0.3;
+  cursor: not-allowed;
+  background: var(--cdx-interactive-hover);
+  box-shadow: none;
+  border-color: var(--cdx-border-subtle);
+}
+.send-btn:disabled::before { display: none; }
+.send-btn-idle {
+  background: var(--cdx-interactive-hover);
+  color: var(--cdx-text-faint);
+  border: 1px solid var(--cdx-border-subtle);
+  box-shadow: none;
+}
+
+/* ── Slash-command popup ─────────────────────────────────────────────────── */
+.command-popup {
+  background: var(--cdx-glass-l3-bg);
+  backdrop-filter: var(--cdx-glass-l3-blur) var(--cdx-glass-l3-saturate);
+  -webkit-backdrop-filter: var(--cdx-glass-l3-blur) var(--cdx-glass-l3-saturate);
+  border: var(--cdx-glass-l3-border);
+  border-radius: var(--cdx-radius-md);
+  box-shadow: var(--cdx-shadow-xl), var(--cdx-inset-highlight);
+  padding: 5px;
+}
+.command-item {
+  border-radius: calc(var(--cdx-radius-md) - 3px);
+  padding: 8px 11px;
+  transition: background var(--cdx-duration-fast) var(--cdx-ease-default),
+              color var(--cdx-duration-fast) var(--cdx-ease-default);
+}
+.command-item:hover {
+  background: var(--cdx-interactive-selected);
+  color: var(--cdx-text-primary);
+}
+.command-cmd {
+  font-family: var(--cdx-font-mono);
+  color: var(--cdx-text-accent);
+  font-weight: 600;
+}
+.command-label { color: var(--cdx-text-tertiary); }

@@ -1,0 +1,215 @@
+/* ═══════════════════════════════════════════════════════════════════════════════
+   CODEXA · AURORA ISLAND — Stage 3
+   ─────────────────────────────────────────────────────────────────────────────
+   Premium refinement of the floating voice pill. Layers on top of island.css
+   using the Aurora token system: deeper glass, richer state-driven aurora
+   glows, a refined mic button, and a more cinematic idle breathe.
+   ═══════════════════════════════════════════════════════════════════════════════ */
+
+/* ── Refine the base pill surface to L3 glass ────────────────────────────── */
+.pill {
+  background: var(--cdx-glass-l3-bg);
+  backdrop-filter: var(--cdx-glass-l3-blur) var(--cdx-glass-l3-saturate);
+  -webkit-backdrop-filter: var(--cdx-glass-l3-blur) var(--cdx-glass-l3-saturate);
+  border: 1px solid var(--cdx-border-default);
+  box-shadow:
+    var(--cdx-shadow-xl),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.02);
+}
+
+/* Idle — subtle aurora breathe instead of plain opacity */
+.island-idle {
+  border-color: var(--cdx-border-subtle);
+  animation: island-aurora-breathe 5s var(--cdx-ease-smooth) infinite;
+}
+
+/* Listening — aurora-cyan ring glow */
+.island-listening {
+  border-color: var(--color-listening);
+  border-width: 1.5px;
+  box-shadow:
+    var(--cdx-shadow-xl),
+    0 0 28px var(--color-listening-soft),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+/* Thinking — aurora-violet glow */
+.island-thinking {
+  border-color: var(--color-thinking);
+  box-shadow:
+    var(--cdx-shadow-lg),
+    0 0 24px var(--color-thinking-soft),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+/* Speaking — emerald pulse */
+.island-speaking {
+  border-color: var(--color-speaking);
+  box-shadow:
+    var(--cdx-shadow-lg),
+    0 0 28px var(--color-speaking-soft),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  animation: speaking-glow-aurora 2.2s var(--cdx-ease-in-out) infinite;
+}
+
+/* Acting — amber glow */
+.island-acting {
+  border-color: var(--color-acting);
+  box-shadow:
+    var(--cdx-shadow-lg),
+    0 0 20px var(--color-acting-soft),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+/* Error — rose glow + shake */
+.island-error {
+  border-color: var(--color-error);
+  box-shadow:
+    var(--cdx-shadow-lg),
+    0 0 24px var(--color-error-soft),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  animation: error-shake 0.5s var(--cdx-ease-smooth);
+}
+
+/* Hover — pick up the active state color softly */
+.pill:hover {
+  box-shadow:
+    var(--cdx-shadow-xl),
+    0 0 24px var(--state-soft, var(--color-idle-soft)),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  border-color: var(--state-color, var(--cdx-border-default));
+}
+
+/* ── Mic button — refined glass with active glow ─────────────────────────── */
+.mic-btn {
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: var(--cdx-text-tertiary);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+.mic-btn:hover {
+  background: rgba(255, 255, 255, 0.09);
+  color: var(--cdx-text-primary);
+  transform: scale(1.06);
+}
+.mic-btn.listening {
+  background: var(--state-color, var(--color-listening));
+  color: #06222a;
+  border-color: transparent;
+  box-shadow: 0 0 16px var(--state-soft, var(--color-listening-soft)),
+    inset 0 1px 0 rgba(255, 255, 255, 0.3);
+}
+
+/* ── State dot — add a soft glow halo ────────────────────────────────────── */
+.state-dot {
+  box-shadow: 0 0 6px var(--state-color, var(--color-idle));
+}
+
+/* ── Caption typography refinement ───────────────────────────────────────── */
+.pill-caption { letter-spacing: -0.01em; }
+.pill-response { color: var(--cdx-text-secondary); }
+
+/* ── Text input fallback — refined ───────────────────────────────────────── */
+.island-text-input {
+  background: rgba(4, 7, 12, 0.6);
+  border: 1px solid var(--state-color, var(--color-listening));
+  color: var(--cdx-text-primary);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+.island-text-input::placeholder { color: var(--cdx-text-faint); }
+
+/* ── Action buttons — refined glass ──────────────────────────────────────── */
+.pill-action-btn {
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: var(--cdx-text-tertiary);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+.pill-action-btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--cdx-text-primary);
+  border-color: var(--state-color, var(--cdx-border-default));
+}
+
+/* ── Expanded response panel — L3 glass + aurora edge ────────────────────── */
+.response-panel {
+  background: var(--cdx-glass-l3-bg);
+  backdrop-filter: var(--cdx-glass-l3-blur) var(--cdx-glass-l3-saturate);
+  -webkit-backdrop-filter: var(--cdx-glass-l3-blur) var(--cdx-glass-l3-saturate);
+  border: 1px solid var(--state-color, var(--color-speaking));
+  border-radius: var(--cdx-radius-xl);
+  box-shadow:
+    var(--cdx-shadow-2xl),
+    0 0 0 1px var(--state-color, var(--color-speaking)),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+.response-panel::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 15%;
+  right: 15%;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--state-color, var(--cdx-accent-500)), transparent);
+  opacity: 0.6;
+}
+.response-panel-state-label { color: var(--state-color, var(--cdx-accent-400)); }
+.response-panel-body { color: var(--cdx-text-secondary); }
+.response-action-btn {
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: var(--cdx-text-tertiary);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+.response-action-btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--cdx-text-primary);
+  border-color: var(--state-color, var(--cdx-accent-500));
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════════
+   AURORA ISLAND KEYFRAMES
+   ═══════════════════════════════════════════════════════════════════════════════ */
+
+/* Idle — slow aurora edge shimmer + soft breathe */
+@keyframes island-aurora-breathe {
+  0%, 100% {
+    box-shadow:
+      var(--cdx-shadow-xl),
+      0 0 0 0 rgba(43, 180, 194, 0),
+      inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  }
+  50% {
+    box-shadow:
+      var(--cdx-shadow-xl),
+      0 0 18px rgba(43, 180, 194, 0.12),
+      inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  }
+}
+
+/* Speaking — emerald pulse with richer falloff */
+@keyframes speaking-glow-aurora {
+  0%, 100% {
+    box-shadow:
+      var(--cdx-shadow-lg),
+      0 0 20px var(--color-speaking-soft),
+      inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  }
+  50% {
+    box-shadow:
+      var(--cdx-shadow-xl),
+      0 0 38px var(--color-speaking-soft),
+      inset 0 1px 0 rgba(255, 255, 255, 0.1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .island-idle,
+  .island-speaking { animation: none !important; }
+}

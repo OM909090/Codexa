@@ -1,201 +1,353 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import { AGENT_IPC } from '../agent/types'
+import {
+  IPC,
+  type CodexaApi,
+  type ToolApprovalRequest,
+  type DepCheckResult,
+  ChatSendSchema,
+  TaskIdSchema,
+  SessionIdSchema,
+  WorkspaceArgSchema,
+  FilePathSchema,
+  TerminalIdSchema,
+  TerminalColsSchema,
+  TerminalRowsSchema,
+  TerminalDataSchema,
+  MCPIdSchema,
+  MCPQuerySchema,
+  MCPServerInputSchema,
+  DiscoveredServerSchema,
+  PipelineIdSchema,
+  PipelineBriefSchema,
+  RunIdSchema,
+  VoiceTextSchema,
+  ToolApprovedSchema,
+  SessionsLimitSchema,
+  AppsQuerySchema,
+  WindowActionSchema,
+  IslandModeSchema,
+  IslandSnapCornerSchema,
+  VoiceControlActionSchema,
+  FileCreateTypeSchema
+} from '@shared/ipc'
+import type { AgentEvent, IslandState, WindowAction, IslandMode } from '@shared/types'
+import type { Settings } from '@shared/settings'
+import { safeOn } from './safeOn'
 
-const invoke = <T = any>(channel: string, ...args: unknown[]): Promise<T> =>
-  ipcRenderer.invoke(channel, ...args) as Promise<T>
-
-const onStream = (cb: (event: any) => void) => {
-  const handler = (_e: any, data: any) => cb(data)
-  ipcRenderer.on('chat:stream:event', handler)
-  return () => ipcRenderer.off('chat:stream:event', handler)
+function safeValidate<T>(schema: { parse: (v: unknown) => T }, value: unknown, label: string): T {
+  try {
+    return schema.parse(value)
+  } catch (e) {
+    throw new TypeError(`[codexa] Invalid ${label}: ${(e as Error).message}`)
+  }
 }
 
-contextBridge.exposeInMainWorld('agentAPI', {
-  invoke,
+const api: CodexaApi = {
+  ping: () => ipcRenderer.invoke(IPC.appPing),
 
-  runTask: (
-    task: string,
-    editorContext: unknown,
-    projectRoot: string,
-    modelOverride?: unknown,
-    sessionId?: string,
-    workingMode?: 'chat' | 'plan' | 'agent' | 'autopilot',
-  ) =>
-    invoke(AGENT_IPC.RUN_TASK, { task, editorContext, projectRoot, modelOverride, sessionId, workingMode }),
+  getSettings: () => ipcRenderer.invoke(IPC.settingsGet),
 
-  cancelTask: (taskId: string) =>
-    invoke(AGENT_IPC.CANCEL_TASK, { taskId }),
-
-  getStatus: () =>
-    invoke(AGENT_IPC.GET_STATUS),
-
-  windowControl: (action: 'minimize' | 'maximize' | 'close' | 'isMaximized') =>
-    invoke('window:control', { action }),
-
-  isMaximized: () => invoke('window:control', { action: 'isMaximized' }),
-
-  setApiKey: (apiKey: string) =>
-    invoke('set-api-key', apiKey),
-
-  streamChat: (
-    payload: {
-      sessionId: string
-      model: unknown
-      thinkingLevel: string
-      text: string
-      userMessageId?: string
-      systemPrompt?: string
-      workingMode?: 'chat' | 'plan' | 'agent' | 'autopilot'
-    },
-    onEvent: (event: any) => void,
-  ) => {
-    const unsub = onStream(onEvent)
-    return invoke('chat:stream', payload).finally(() => {
-      setTimeout(() => unsub(), 1000)
-    })
+  saveSettings: (patch) => {
+    if (patch && typeof patch !== 'object') throw new TypeError('[codexa] settings patch must be an object')
+    return ipcRenderer.invoke(IPC.settingsSave, patch)
   },
 
-  addProvider: (config: {
-    type: string
-    apiKey?: string
-    baseUrl?: string
-    authMethod?: string
-    oauthAccessToken?: string
-  }) => invoke('provider:add', config),
-
-  removeProvider: (type: string) => invoke('provider:remove', type),
-
-  listProviders: () => invoke('provider:list'),
-
-  validateProvider: (type: string, baseUrl?: string) =>
-    invoke('provider:validate', type, baseUrl),
-
-  listModels: (type: string, baseUrl?: string) =>
-    invoke('provider:listModels', type, baseUrl),
-
-  allModels: () => invoke('provider:allModels'),
-
-  createSession: (opts?: Record<string, unknown>) =>
-    invoke('session:create', opts),
-
-  listSessions: () => invoke('session:list'),
-
-  deleteSession: (sessionId: string) =>
-    invoke('session:delete', { sessionId }),
-
-  renameSession: (sessionId: string, title: string) =>
-    invoke('session:rename', { sessionId, title }),
-
-  switchModel: (sessionId: string, model: Record<string, unknown>, thinkingLevel?: string) =>
-    invoke('session:switchModel', sessionId, model, thinkingLevel),
-
-  switchThinkingLevel: (sessionId: string, level: string) =>
-    invoke('session:switchThinkingLevel', sessionId, level),
-
-  getContextState: (sessionId: string) =>
-    invoke('session:contextState', sessionId),
-
-  getAuthProviders: () => invoke('provider:authInfo'),
-
-  startOAuth: (type: string) => invoke('provider:startOAuth', type),
-
-  cancelOAuth: () => invoke('provider:cancelOAuth'),
-
-  mcpList: () => invoke(AGENT_IPC.MCP_LIST),
-  mcpDiscover: (query?: string) => invoke(AGENT_IPC.MCP_DISCOVER, { query }),
-  mcpInstall: (serverId: string, envVars?: Record<string, string>) =>
-    invoke(AGENT_IPC.MCP_INSTALL, { serverId, envVars }),
-  mcpUninstall: (serverId: string) =>
-    invoke(AGENT_IPC.MCP_UNINSTALL, { serverId }),
-  mcpReconnect: (serverId: string) =>
-    invoke(AGENT_IPC.MCP_RECONNECT, { serverId }),
-
-  planCreate: (task: string, model: unknown, thinkingLevel: string, sessionId?: string) =>
-    invoke('agent:plan_create', { task, model, thinkingLevel, sessionId }),
-  planGet: (planId: string) => invoke('agent:plan_get', { planId }),
-  planList: () => invoke('agent:plan_list'),
-  planExecuteStep: (planId: string, stepId: string, editorContext: unknown, projectContext?: string) =>
-    invoke('agent:plan_execute_step', { planId, stepId, editorContext, projectContext }),
-
-  todoListGet: (conversationId: string) => invoke('agent:todo_list_get', { conversationId }),
-  todoListClear: (conversationId: string) => invoke('agent:todo_list_clear', { conversationId }),
-
-  readFile: (filePath: string) => invoke('file:read', filePath),
-  writeFile: (filePath: string, content: string) =>
-    invoke('file:write', { path: filePath, content }),
-  listFiles: (rootPath: string) => invoke('file:list', rootPath),
-  openProject: () => invoke('project:open'),
-  startFileWatch: (rootPath: string) => invoke('file:watch:start', rootPath),
-  stopFileWatch: (rootPath: string) => invoke('file:watch:stop', rootPath),
-
-  runTerminalCommand: (command: string, cwd: string, timeoutMs?: number) =>
-    invoke('terminal:run', { command, cwd, timeoutMs }),
-
-  onUIEvent: (callback: (event: unknown) => void) => {
-    const handler = (_e: any, data: any) => callback(data)
-    ipcRenderer.on(AGENT_IPC.UI_EVENT, handler)
-    return () => ipcRenderer.off(AGENT_IPC.UI_EVENT, handler)
+  windowControl: (action: WindowAction) => {
+    safeValidate(WindowActionSchema, action, 'window action')
+    return ipcRenderer.invoke(IPC.windowControl, action)
   },
 
-  onFileChanged: (callback: (data: unknown) => void) => {
-    const handler = (_e: any, data: any) => callback(data)
-    ipcRenderer.on(AGENT_IPC.FILE_CHANGED, handler)
-    return () => ipcRenderer.off(AGENT_IPC.FILE_CHANGED, handler)
+  setIslandMode: (mode: IslandMode) => {
+    safeValidate(IslandModeSchema, mode, 'island mode')
+    return ipcRenderer.invoke(IPC.islandSetMode, mode)
   },
 
-  onFileWatchEvent: (callback: (data: unknown) => void) => {
-    const handler = (_e: any, data: any) => callback(data)
-    ipcRenderer.on('file:watch:event', handler)
-    return () => ipcRenderer.off('file:watch:event', handler)
+  setIslandClickthrough: (ignore) => {
+    if (typeof ignore !== 'boolean') throw new TypeError('[codexa] clickthrough arg must be boolean')
+    return ipcRenderer.invoke(IPC.islandSetClickthrough, ignore)
   },
 
-  onShortcut: (channel: string, callback: () => void) => {
-    const handler = () => callback()
-    ipcRenderer.on(channel, handler)
-    return () => ipcRenderer.off(channel, handler)
+  snapIsland: (corner) => {
+    safeValidate(IslandSnapCornerSchema, corner, 'island snap corner')
+    return ipcRenderer.invoke(IPC.islandSnap, corner)
   },
 
-  onMCPConnected: (callback: (data: unknown) => void) => {
-    const handler = (_e: any, data: any) => callback(data)
-    ipcRenderer.on('agent:mcp_connected', handler)
-    return () => ipcRenderer.off('agent:mcp_connected', handler)
+  sendTask: (text) => {
+    safeValidate(ChatSendSchema, text, 'chat text')
+    return ipcRenderer.invoke(IPC.chatSend, text)
   },
 
-  onMCPDisconnected: (callback: (data: unknown) => void) => {
-    const handler = (_e: any, data: any) => callback(data)
-    ipcRenderer.on('agent:mcp_disconnected', handler)
-    return () => ipcRenderer.off('agent:mcp_disconnected', handler)
+  cancelTask: (taskId) => {
+    safeValidate(TaskIdSchema, taskId, 'task id')
+    return ipcRenderer.invoke(IPC.chatCancel, taskId)
   },
 
-  onMCPInstallProgress: (callback: (data: unknown) => void) => {
-    const handler = (_e: any, data: any) => callback(data)
-    ipcRenderer.on('agent:mcp_install_progress', handler)
-    return () => ipcRenderer.off('agent:mcp_install_progress', handler)
+  sendTaskToWorkspace: (workspace, text) => {
+    safeValidate(WorkspaceArgSchema, workspace, 'workspace')
+    safeValidate(ChatSendSchema, text, 'chat text')
+    return ipcRenderer.invoke(IPC.chatSendWorkspace, workspace, text)
   },
 
-  onStreamFrame: (callback: (data: unknown) => void) => {
-    const handler = (_e: any, data: any) => callback(data)
-    ipcRenderer.on('stream:frame', handler)
-    return () => ipcRenderer.off('stream:frame', handler)
+  cancelWorkspace: (workspace) => {
+    safeValidate(WorkspaceArgSchema, workspace, 'workspace')
+    return ipcRenderer.invoke(IPC.chatCancelWorkspace, workspace)
   },
 
-  askQuestion: (question: string, options?: string[]) =>
-    ipcRenderer.invoke('agent:ask_question', question, options),
+  listSessionState: () => ipcRenderer.invoke(IPC.sessionState),
 
-  answerQuestion: (requestId: string, answer: string) =>
-    ipcRenderer.send('agent:question_answered', { requestId: requestId || undefined, answer }),
-
-  onQuestionAsked: (callback: (data: { requestId: string; question: string; options: string[] }) => void) => {
-    const handler = (_e: any, data: any) => callback(data)
-    ipcRenderer.on('agent:question_asked', handler)
-    return () => ipcRenderer.off('agent:question_asked', handler)
+  getSessionMessages: (sessionId) => {
+    safeValidate(SessionIdSchema, sessionId, 'session id')
+    return ipcRenderer.invoke(IPC.sessionMessages, sessionId)
   },
 
-  getDesktopSources: () => invoke('desktop:get-sources'),
+  restoreSession: (sessionId) => {
+    safeValidate(SessionIdSchema, sessionId, 'session id')
+    return ipcRenderer.invoke(IPC.sessionRestore, sessionId)
+  },
 
-  notifyWebviewReady: () => invoke('webview:dom-ready'),
+  listApps: (query?: string) => {
+    if (query !== undefined) safeValidate(AppsQuerySchema, query, 'apps query')
+    return ipcRenderer.invoke(IPC.appsList, query)
+  },
 
-  /** Forward renderer-side errors to the main process for centralized logging. */
-  logRendererError: (payload: { message: string; stack?: string; componentStack?: string }) =>
-    invoke('app:log_error', payload).catch(() => { /* best effort */ }),
-})
+  listSessions: (limit?: number, platform?: string) => {
+    if (limit !== undefined) safeValidate(SessionsLimitSchema, limit, 'sessions limit')
+    return ipcRenderer.invoke(IPC.sessionsList, limit, platform)
+  },
+
+  getUsageTotal: () => ipcRenderer.invoke(IPC.usageTotal),
+
+  switchWorkspace: (ws) => {
+    safeValidate(WorkspaceArgSchema, ws, 'workspace')
+    return ipcRenderer.invoke(IPC.workspaceSwitch, ws)
+  },
+
+  getActiveWorkspace: () => ipcRenderer.invoke(IPC.workspaceGetActive),
+
+  listMCPServers: () => ipcRenderer.invoke(IPC.mcpList),
+
+  addMCPServer: (config) => {
+    const validConfig = safeValidate(MCPServerInputSchema, config, 'MCP config')
+    return ipcRenderer.invoke(IPC.mcpAdd, validConfig)
+  },
+
+  removeMCPServer: (id) => {
+    safeValidate(MCPIdSchema, id, 'MCP server id')
+    return ipcRenderer.invoke(IPC.mcpRemove, id)
+  },
+
+  toggleMCPServer: (id, enabled) => {
+    safeValidate(MCPIdSchema, id, 'MCP server id')
+    if (typeof enabled !== 'boolean') throw new TypeError('[codexa] enabled must be boolean')
+    return ipcRenderer.invoke(IPC.mcpToggle, id, enabled)
+  },
+
+  connectMCPServer: (id) => {
+    safeValidate(MCPIdSchema, id, 'MCP server id')
+    return ipcRenderer.invoke(IPC.mcpConnect, id)
+  },
+
+  disconnectMCPServer: (id) => {
+    safeValidate(MCPIdSchema, id, 'MCP server id')
+    return ipcRenderer.invoke(IPC.mcpDisconnect, id)
+  },
+
+  searchMCPServers: (query) => {
+    safeValidate(MCPQuerySchema, query, 'MCP search query')
+    return ipcRenderer.invoke(IPC.mcpSearch, query)
+  },
+
+  autoSetupMCPServer: (server) => {
+    const validServer = safeValidate(DiscoveredServerSchema, server, 'discovered MCP server')
+    return ipcRenderer.invoke(IPC.mcpAutoSetup, validServer)
+  },
+
+  approveMCPServerInstall: (server) => {
+    const validServer = safeValidate(DiscoveredServerSchema, server, 'discovered MCP server')
+    return ipcRenderer.invoke(IPC.mcpInstallApprove, validServer)
+  },
+
+  confirmMCPSetup: (id, approved) => {
+    safeValidate(MCPIdSchema, id, 'MCP server id')
+    if (typeof approved !== 'boolean') throw new TypeError('[codexa] approved must be boolean')
+    return ipcRenderer.invoke(IPC.mcpConfirmSetup, id, approved)
+  },
+
+  listModels: () => ipcRenderer.invoke(IPC.modelsList),
+
+  listPipelines: () => ipcRenderer.invoke(IPC.pipelineList),
+
+  startPipeline: (pipelineId: string, brief: string) => {
+    safeValidate(PipelineIdSchema, pipelineId, 'pipeline id')
+    safeValidate(PipelineBriefSchema, brief, 'pipeline brief')
+    return ipcRenderer.invoke(IPC.pipelineStart, pipelineId, brief)
+  },
+
+  cancelPipeline: (runId: string) => {
+    safeValidate(RunIdSchema, runId, 'run id')
+    return ipcRenderer.invoke(IPC.pipelineCancel, runId)
+  },
+
+  voiceControl: (action, text?) => {
+    safeValidate(VoiceControlActionSchema, action, 'voice action')
+    if (text !== undefined) safeValidate(VoiceTextSchema, text, 'voice text')
+    return ipcRenderer.invoke(IPC.voiceControl, action, text)
+  },
+
+  getVoiceStatus: () => ipcRenderer.invoke(IPC.voiceStatus),
+  getVoiceProfiles: () => ipcRenderer.invoke(IPC.voiceProfiles),
+  getVoiceToken: () => ipcRenderer.invoke(IPC.voiceToken),
+
+  readFile: (path) => {
+    safeValidate(FilePathSchema, path, 'file path')
+    return ipcRenderer.invoke(IPC.fileRead, path)
+  },
+
+  writeFile: (path, content) => {
+    safeValidate(FilePathSchema, path, 'file path')
+    if (typeof content !== 'string') throw new TypeError('[codexa] content must be a string')
+    return ipcRenderer.invoke(IPC.fileWrite, path, content)
+  },
+
+  listFiles: (path) => {
+    safeValidate(FilePathSchema, path, 'file path')
+    return ipcRenderer.invoke(IPC.fileList, path)
+  },
+
+  createFile: (path, type) => {
+    safeValidate(FilePathSchema, path, 'file path')
+    safeValidate(FileCreateTypeSchema, type, 'file type')
+    return ipcRenderer.invoke(IPC.fileCreate, path, type)
+  },
+
+  deleteFile: (path) => {
+    safeValidate(FilePathSchema, path, 'file path')
+    return ipcRenderer.invoke(IPC.fileDelete, path)
+  },
+
+  renameFile: (oldPath, newPath) => {
+    safeValidate(FilePathSchema, oldPath, 'old file path')
+    safeValidate(FilePathSchema, newPath, 'new file path')
+    return ipcRenderer.invoke(IPC.fileRename, oldPath, newPath)
+  },
+
+  openProject: () => ipcRenderer.invoke(IPC.projectOpen),
+
+  closeProject: () => ipcRenderer.invoke(IPC.projectClose),
+
+  createTerminal: (id, cwd?) => {
+    safeValidate(TerminalIdSchema, id, 'terminal id')
+    if (cwd !== undefined) safeValidate(FilePathSchema, cwd, 'terminal cwd')
+    return ipcRenderer.invoke(IPC.terminalCreate, id, cwd)
+  },
+
+  terminalInput: (id, data) => {
+    safeValidate(TerminalIdSchema, id, 'terminal id')
+    safeValidate(TerminalDataSchema, data, 'terminal data')
+    return ipcRenderer.invoke(IPC.terminalInput, id, data)
+  },
+
+  terminalResize: (id, cols, rows) => {
+    safeValidate(TerminalIdSchema, id, 'terminal id')
+    safeValidate(TerminalColsSchema, cols, 'terminal cols')
+    safeValidate(TerminalRowsSchema, rows, 'terminal rows')
+    return ipcRenderer.invoke(IPC.terminalResize, id, cols, rows)
+  },
+
+  killTerminal: (id) => {
+    safeValidate(TerminalIdSchema, id, 'terminal id')
+    return ipcRenderer.invoke(IPC.terminalKill, id)
+  },
+
+  getTerminalStatus: () => ipcRenderer.invoke(IPC.terminalStatus),
+
+  respondToolApproval: (taskId, toolId, approved) => {
+    safeValidate(TaskIdSchema, taskId, 'task id')
+    if (typeof toolId !== 'string' || !toolId) throw new TypeError('[codexa] toolId must be a non-empty string')
+    safeValidate(ToolApprovedSchema, approved, 'approved flag')
+    return ipcRenderer.invoke(IPC.toolApproval, taskId, toolId, approved)
+  },
+
+  onTerminalOutput: (cb) => {
+    const handler = (...args: unknown[]) => cb(args[1] as { id: string; data: string })
+    safeOn(IPC.terminalOutput, handler)
+    return () => ipcRenderer.off(IPC.terminalOutput, handler)
+  },
+
+  onFileWatchEvent: (cb) => {
+    const handler = (...args: unknown[]) => cb(args[1] as { event: string; path: string })
+    safeOn(IPC.fileWatchEvent, handler)
+    return () => ipcRenderer.off(IPC.fileWatchEvent, handler)
+  },
+
+  onWorkspaceActiveChanged: (cb) => {
+    const handler = (...args: unknown[]) => cb(args[1] as string)
+    safeOn(IPC.workspaceActiveChanged, handler)
+    return () => ipcRenderer.off(IPC.workspaceActiveChanged, handler)
+  },
+
+  onWorkspaceAccentChanged: (cb) => {
+    const handler = (...args: unknown[]) => cb(args[1] as string)
+    safeOn(IPC.workspaceAccentChanged, handler)
+    return () => ipcRenderer.off(IPC.workspaceAccentChanged, handler)
+  },
+
+  onVoiceState: (cb) => {
+    const handler = (...args: unknown[]) => cb(args[1] as { status: string; caption: string })
+    safeOn(IPC.voiceState, handler)
+    return () => ipcRenderer.off(IPC.voiceState, handler)
+  },
+
+  onToolApprovalRequest: (cb: (req: ToolApprovalRequest) => void) => {
+    const handler = (...args: unknown[]) => cb(args[1] as ToolApprovalRequest)
+    safeOn(IPC.toolApprovalRequest, handler)
+    return () => ipcRenderer.off(IPC.toolApprovalRequest, handler)
+  },
+
+  onDepCheckResult: (cb: (result: DepCheckResult) => void) => {
+    const handler = (...args: unknown[]) => cb(args[1] as DepCheckResult)
+    safeOn(IPC.depCheckResult, handler)
+    return () => ipcRenderer.off(IPC.depCheckResult, handler)
+  },
+
+  onAgentEvent: (cb: (e: AgentEvent) => void) => {
+    const handler = (...args: unknown[]) => cb(args[1] as AgentEvent)
+    safeOn(IPC.agentEvent, handler)
+    return () => ipcRenderer.off(IPC.agentEvent, handler)
+  },
+
+  onSessionHistory: (cb: (sessionId: string, messages: Array<{ role: 'user' | 'assistant'; content: string; createdAt: number }>) => void) => {
+    const handler = (...args: unknown[]) => {
+      const [sessionId, messages] = args.slice(1) as [string, Array<{ role: string; content: string; createdAt: number }>]
+      cb(sessionId, messages.map((m) => ({ ...m, role: m.role as 'user' | 'assistant' })))
+    }
+    safeOn(IPC.sessionHistory, handler)
+    return () => ipcRenderer.off(IPC.sessionHistory, handler)
+  },
+
+  onSessionCreated: (cb: (sessionId: string) => void) => {
+    const handler = (...args: unknown[]) => cb(args[1] as string)
+    safeOn(IPC.sessionCreated, handler)
+    return () => ipcRenderer.off(IPC.sessionCreated, handler)
+  },
+
+  onIslandState: (cb: (s: IslandState) => void) => {
+    const handler = (...args: unknown[]) => cb(args[1] as IslandState)
+    safeOn(IPC.islandState, handler)
+    return () => ipcRenderer.off(IPC.islandState, handler)
+  },
+
+  onSettingsChanged: (cb: (s: Settings) => void) => {
+    const handler = (...args: unknown[]) => cb(args[1] as Settings)
+    safeOn(IPC.settingsChanged, handler)
+    return () => ipcRenderer.off(IPC.settingsChanged, handler)
+  },
+
+  onMcpStateChanged: (cb: (u: { id: string; status: string; toolCount?: number; error?: string }) => void) => {
+    const handler = (...args: unknown[]) => cb(args[1] as { id: string; status: string; toolCount?: number; error?: string })
+    safeOn(IPC.mcpStateChanged, handler)
+    return () => ipcRenderer.off(IPC.mcpStateChanged, handler)
+  }
+}
+
+contextBridge.exposeInMainWorld('codexa', api)

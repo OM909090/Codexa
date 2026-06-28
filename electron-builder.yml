@@ -1,0 +1,17 @@
+appId: com.codexa.assistant
+productName: Codexa
+directories:
+  output: release
+  buildResources: resources
+files:
+  - out/**/*
+  - package.json
+linux:
+  target:
+    - AppImage
+    - deb
+  category: Utility
+  icon: resources/icon.png
+  synopsis: Personal AI desktop assistant
+  description: Codexa is a personal AI desktop assistant powered by large language models. It can control your browser, desktop, files, and terminal — all from a single interface.
+npmRebuild: true
