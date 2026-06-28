@@ -29,7 +29,7 @@ export class PipelineHandler extends BaseHandler {
       if (!pipeline) throw new Error(`Pipeline ${pid.data} not found`)
       const taskId = randomUUID()
       return this.deps.chat.runPipeline(pipeline, b.data, taskId)
-    })
+    }, { windowMs: 5000, maxCalls: 5 })
 
     this.handle(IPC.pipelineCancel, (_e, runId: string) => {
       const parsed = RunIdSchema.safeParse(runId)

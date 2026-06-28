@@ -72,7 +72,7 @@ export class McpHandler extends BaseHandler {
         transport: validConfig.transport,
         enabled: validConfig.enabled
       })
-    })
+    }, { windowMs: 10000, maxCalls: 5 })
 
     this.handle(IPC.mcpRemove, async (_e, id: string) => {
       const parsed = MCPIdSchema.safeParse(id)
@@ -165,7 +165,7 @@ export class McpHandler extends BaseHandler {
       if (!disco) return { serverId: validServer.id, status: 'error', error: 'MCP not available' }
       const parentTaskId = randomUUID()
       return disco.autoSetup(validServer, this.deps.broadcast.bind(null, IPC.agentEvent), parentTaskId)
-    })
+    }, { windowMs: 10000, maxCalls: 5 })
 
     this.handle(IPC.mcpInstallApprove, async (_e, server: DiscoveredServer): Promise<MCPSetupResult> => {
       if (!server || typeof server !== 'object') throw new TypeError('server must be an object')
@@ -184,7 +184,7 @@ export class McpHandler extends BaseHandler {
       if (!disco) return { serverId: validServer.id, status: 'error', error: 'MCP not available' }
       const parentTaskId = randomUUID()
       return disco.confirmInstall(validServer, this.deps.broadcast.bind(null, IPC.agentEvent), parentTaskId)
-    })
+    }, { windowMs: 10000, maxCalls: 5 })
 
     this.handle(IPC.mcpConfirmSetup, async (_e, id: string, approved: boolean) => {
       const parsed = MCPIdSchema.safeParse(id)

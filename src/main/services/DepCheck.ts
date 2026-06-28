@@ -3,7 +3,7 @@ import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
 
-export interface DepResult {
+interface DepResult {
   name: string
   present: boolean
   required: boolean
@@ -56,23 +56,3 @@ export async function runDepCheck(): Promise<DepResult[]> {
   return results
 }
 
-export function formatDepReport(results: DepResult[]): string {
-  const missing   = results.filter((r) => !r.present)
-  const present   = results.filter((r) => r.present)
-  const required  = missing.filter((r) => r.required)
-
-  const lines: string[] = ['=== Dependency Check ===']
-  if (required.length > 0) {
-    lines.push('\n⛔ Required (missing):')
-    required.forEach((r) => lines.push(`  - ${r.name}: ${r.purpose}`))
-  }
-  if (missing.length > 0) {
-    lines.push('\n⚠️  Optional (missing — some tools will be unavailable):')
-    missing.filter((r) => !r.required).forEach((r) => lines.push(`  - ${r.name}: ${r.purpose}`))
-  }
-  if (present.length > 0) {
-    lines.push('\n✅ Present:')
-    present.forEach((r) => lines.push(`  + ${r.name}`))
-  }
-  return lines.join('\n')
-}

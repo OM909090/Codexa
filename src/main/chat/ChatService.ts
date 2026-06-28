@@ -19,6 +19,7 @@ import type { PipelineService } from './PipelineService'
 import { ProviderService } from '../provider/ProviderService'
 import { ToolService } from '../agent/tools/ToolService'
 import { SessionService } from './SessionService'
+import { MemoryService } from '../memory/MemoryService'
 
 type BrowserWindow = ElectronBrowserWindow
 
@@ -47,7 +48,7 @@ export class ChatService {
 
     this._providerService = providerService ?? new ProviderService()
     this._toolService = toolService ?? new ToolService(this.tools)
-    this._sessionService = sessionService ?? new SessionService(db)
+    this._sessionService = sessionService ?? new SessionService(db ?? null, new MemoryService(db ?? null))
   }
 
   listState() {

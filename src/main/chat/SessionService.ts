@@ -2,8 +2,9 @@ import type { BrowserWindow } from 'electron'
 import { SessionRegistry } from '../agent/core/SessionRegistry'
 import type { Session } from '../agent/core/Session'
 import { SkillStore } from '../agent/core/SkillStore'
-import { LongTermMemory } from '../agent/memory/LongTermMemory'
+import type { LongTermMemory } from '../agent/memory/LongTermMemory'
 import type { DatabaseService } from '../core/DatabaseService'
+import type { MemoryService } from '../memory/MemoryService'
 import type { EventBus } from '../core/EventBus'
 import type { WorkspaceId, PlatformId } from '@shared/types'
 import { IPC } from '@shared/ipc'
@@ -13,12 +14,15 @@ export class SessionService {
   private readonly skillStore: SkillStore
   private readonly ltm: LongTermMemory | null
 
+  // Memory service is held in case future methods need LTM access. The
+  // `db` handle covers the short-term session/usage tables.
   constructor(
-    private readonly db?: DatabaseService,
+    private readonly db: DatabaseService | null,
+    memory: MemoryService,
     private readonly bus?: EventBus,
   ) {
     this.skillStore = new SkillStore()
-    this.ltm = db ? new LongTermMemory(db) : null
+    this.ltm = memory.ltm
   }
 
   get controller() { return this.registry.controller() }

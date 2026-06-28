@@ -20,6 +20,7 @@ import type { TelegramBotService } from '../services/TelegramBotService'
 import type { FileService } from '../services/FileService'
 import type { FileWorkspaceService } from '../services/FileWorkspaceService'
 import type { AppIndexer } from '../system/AppIndexer'
+import type { MemoryService } from '../memory/MemoryService'
 import type { PathValidator } from '../security/PathValidator'
 import type { RateLimiter } from '../security/RateLimiter'
 import type { SecurityGateway } from '../security/SecurityGateway'
@@ -52,6 +53,7 @@ export interface ServiceKeys {
   'services.file': FileService
   'services.fileWorkspace': FileWorkspaceService
   'system.appIndexer': AppIndexer
+  'memory.service': MemoryService
   'security.gateway': SecurityGateway
   'security.pathValidator': PathValidator
   'security.rateLimiter': RateLimiter

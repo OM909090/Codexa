@@ -31,6 +31,7 @@ import { TerminalService } from './services/TerminalService'
 import { TelegramBotService } from './services/TelegramBotService'
 import { FileService } from './services/FileService'
 import { FileWorkspaceService } from './services/FileWorkspaceService'
+import { MemoryService } from './memory/MemoryService'
 import { PathValidator } from './security/PathValidator'
 import { SecurityGateway } from './security/SecurityGateway'
 import { EventBus } from './core/EventBus'
@@ -125,6 +126,10 @@ export async function createBackend(): Promise<BackendContext> {
   }
   container.register('core.database', db)
 
+  // ── Memory (single owner of LongTermMemory) ──────────────────────────────
+  const memory = new MemoryService(db)
+  container.register('memory.service', memory)
+
   // ── App Indexer ───────────────────────────────────────────────────────────
   const appIndexer = new AppIndexer(db)
   container.register('system.appIndexer', appIndexer)
@@ -218,10 +223,10 @@ export async function createBackend(): Promise<BackendContext> {
   const approvalService = new ApprovalService(emit, getAllWindows, config)
   container.register('chat.approval', approvalService)
 
-  const pipelineService = new PipelineService(config, registry, emit, db ?? undefined, workspaceManager, approvalService)
+  const pipelineService = new PipelineService(config, registry, emit, memory, workspaceManager, approvalService)
   container.register('chat.pipeline', pipelineService)
 
-  const sessionService = new SessionService(db ?? undefined, eventBus)
+  const sessionService = new SessionService(db, memory, eventBus)
   container.register('chat.session', sessionService)
 
   const chat = new ChatService(

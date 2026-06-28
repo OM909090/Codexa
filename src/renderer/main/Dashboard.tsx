@@ -12,8 +12,13 @@ import { useApps, useSessionsGrouped, useUsage, useFleet, type LiveTask, type Fl
 import { fadeUp, listItem, SPRING } from './motion'
 // Capabilities removed in redesign — see EmptyState
 // SubagentOrchestration removed in redesign
+import { EmptyState, type ModelOption, type LocationOption } from './EmptyState'
 import { AgentMarkdown } from './AgentMarkdownView'
 import type { WorkspaceId } from '@shared/types'
+
+/** Default no-op for optional callbacks. */
+const noop = (): void => { void 0 }
+
 
 const FLEET_ACCENTS: Record<string, string> = {
   code: '#a855f7'
@@ -30,9 +35,27 @@ interface Props {
   liveTasks: LiveTask[]
   onSend: (text: string) => void
   onCancel: (taskId: string) => void
+  /** Optional model data — when provided, the empty state surfaces a model selector. */
+  models?: ModelOption[]
+  activeModelId?: string
+  onSelectModel?: (id: string) => void
+  /** Optional location data (Local, Remote, etc). */
+  locations?: LocationOption[]
+  activeLocationId?: string
+  onSelectLocation?: (id: string) => void
+  /** Agent / workspace name shown in the welcome surface. */
+  agentName?: string
+  /** Voice toggle handler — passed through to the empty-state mic button. */
+  onToggleVoice?: () => void
+  voiceActive?: boolean
 }
 
-export function Dashboard({ liveTasks, onSend, onCancel }: Props) {
+export function Dashboard({
+  liveTasks, onSend, onCancel,
+  models, activeModelId, onSelectModel,
+  locations, activeLocationId, onSelectLocation,
+  agentName, onToggleVoice, voiceActive,
+}: Props) {
   const [draft, setDraft] = useState('')
   const [micActive, setMicActive] = useState(false)
   const [webSearch, setWebSearch] = useState(false)
@@ -121,7 +144,20 @@ export function Dashboard({ liveTasks, onSend, onCancel }: Props) {
     <Tooltip.Provider delayDuration={300}>
       <motion.div className="chat-shell" variants={fadeUp} initial="hidden" animate="show">
         <div className="chat-scroll" ref={scrollRef} onScroll={onScroll}>
-          {/* Capabilities removed — see EmptyState for the new welcome surface */}
+          {isEmptyState && models && onSelectModel ? (
+            <EmptyState
+              agentName={agentName ?? 'Codexa'}
+              models={models}
+              activeModelId={activeModelId ?? ''}
+              locations={locations ?? []}
+              activeLocationId={activeLocationId ?? ''}
+              onSubmit={onSend}
+              onSelectModel={onSelectModel}
+              onSelectLocation={onSelectLocation ?? noop}
+              onToggleVoice={onToggleVoice ?? noop}
+              voiceActive={voiceActive}
+            />
+          ) : null}
 
           {fleet.length > 0 && (
             <>
@@ -251,6 +287,7 @@ export function Dashboard({ liveTasks, onSend, onCancel }: Props) {
           )}
         </AnimatePresence>
 
+        {!isEmptyState && (
         <div className="chat-input-area">
           <motion.div
             className="composer-v3"
@@ -374,6 +411,7 @@ export function Dashboard({ liveTasks, onSend, onCancel }: Props) {
             </div>
           </motion.div>
         </div>
+        )}
       </motion.div>
     </Tooltip.Provider>
   )

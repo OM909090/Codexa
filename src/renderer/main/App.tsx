@@ -2,8 +2,9 @@ import { useEffect, useState, useCallback, useMemo } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import type { ToolApprovalRequest } from '@shared/ipc'
 import { Chevron } from './icons'
-import { Sidebar } from './Sidebar'
+import { Sidebar, type ProjectGroup } from './Sidebar'
 import { Dashboard } from './Dashboard'
+import type { ModelOption, LocationOption } from './EmptyState'
 import { Settings } from './Settings'
 import { CodeWorkspace } from './workspaces/code/CodeWorkspace'
 import { useLiveTasks, useIslandState } from './useLiveTasks'
@@ -22,7 +23,22 @@ export function App() {
   const [aboutOpen, setAboutOpen] = useState(false)
   const [approvalReq, setApprovalReq] = useState<ToolApprovalRequest | null>(null)
   const [activeSessionId, setActiveSessionId] = useState<string | undefined>()
-  const sidebarProjects: import('./Sidebar').ProjectGroup[] = [] // TODO: derive from ChatService.listState()
+  const sidebarProjects: ProjectGroup[] = [] // TODO: derive from ChatService.listState()
+
+  // Model / location state — TODO: replace with real ProviderService.list() / config
+  const [activeModelId, setActiveModelId] = useState('gemini-3.5-flash-high')
+  const [activeLocationId, setActiveLocationId] = useState('local')
+  const [voiceActive, setVoiceActive] = useState(false)
+  const MODELS: ModelOption[] = [
+    { id: 'gemini-3.5-flash-high', label: 'Gemini 3.5 Flash (High)', description: 'Fastest, balanced quality' },
+    { id: 'gemini-3.5-pro', label: 'Gemini 3.5 Pro', description: 'Slower, highest quality' },
+    { id: 'claude-sonnet-4.5', label: 'Claude Sonnet 4.5', description: 'Strong reasoning' },
+    { id: 'qwen3-coder-30b-local', label: 'Qwen3 Coder 30B (Local)', description: 'Local, no data leaves machine' },
+  ]
+  const LOCATIONS: LocationOption[] = [
+    { id: 'local', label: 'Local' },
+    { id: 'remote', label: 'Remote' },
+  ]
   const islandState = useIslandState()
   const { tasks, cancel, send } = useLiveTasks('assistant')
   const { toasts, remove: removeToast } = useToasts()
@@ -113,11 +129,24 @@ export function App() {
 
   const viewContent = useMemo(() => {
     switch (view) {
-      case 'dashboard': return <Dashboard liveTasks={tasks} onSend={handleSend} onCancel={cancel} />
+      case 'dashboard': return <Dashboard
+            liveTasks={tasks}
+            onSend={handleSend}
+            onCancel={cancel}
+            models={MODELS}
+            activeModelId={activeModelId}
+            onSelectModel={setActiveModelId}
+            locations={LOCATIONS}
+            activeLocationId={activeLocationId}
+            onSelectLocation={setActiveLocationId}
+            agentName="Codexa"
+            onToggleVoice={() => setVoiceActive(v => !v)}
+            voiceActive={voiceActive}
+          />
       case 'settings': return <Settings />
       case 'code': return <CodeWorkspace />
     }
-  }, [view, tasks, cancel, handleSend])
+  }, [view, tasks, cancel, handleSend]) // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <div className="window">

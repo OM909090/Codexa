@@ -200,3 +200,5 @@ function PlusCircle() {
     </svg>
   )
 }
+export type { ModelOption, LocationOption }
+

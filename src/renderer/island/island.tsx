@@ -1,7 +1,6 @@
 import React from 'react'
 import { createRoot } from 'react-dom/client'
 import '../theme.css'
-import '../theme.css'
 import './island.css'
 import './aurora-island.css'
 import { Island } from './IslandView'

@@ -39,7 +39,7 @@ export class FileHandler extends BaseHandler {
       } catch (e) {
         return { success: false, error: (e as Error).message }
       }
-    })
+    }, { windowMs: 5000, maxCalls: 30 })
 
     this.handle(IPC.fileList, async (_e, path: string) => {
       const fp = this.checkFilePath(path)
@@ -72,7 +72,7 @@ export class FileHandler extends BaseHandler {
       } catch (e) {
         return { success: false, error: (e as Error).message }
       }
-    })
+    }, { windowMs: 5000, maxCalls: 10 })
 
     this.handle(IPC.fileRename, async (_e, oldPath: string, newPath: string) => {
       const oldFp = this.checkFilePath(oldPath)

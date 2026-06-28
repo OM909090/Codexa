@@ -4,9 +4,9 @@ import type { ToolRegistry } from '../agent/tools/ToolRegistry'
 import { ToolService } from '../agent/tools/ToolService'
 import { SubAgentManager } from '../agent/core/SubAgentManager'
 import { PipelineRunner, type Pipeline } from '../agent/core/PipelineRunner'
-import { LongTermMemory } from '../agent/memory/LongTermMemory'
+import type { LongTermMemory } from '../agent/memory/LongTermMemory'
 import type { ConfigService } from '../core/ConfigService'
-import type { DatabaseService } from '../core/DatabaseService'
+import type { MemoryService } from '../memory/MemoryService'
 import type { WorkspaceManager } from '../workspace/WorkspaceManager'
 import type { AgentEvent, EventScope } from '@shared/types'
 import type { ApprovalService } from './ApprovalService'
@@ -19,11 +19,11 @@ export class PipelineService {
     private readonly settings: ConfigService,
     private readonly tools: ToolRegistry,
     private readonly emit: (event: AgentEvent) => void,
-    db?: DatabaseService,
+    memory: MemoryService,
     _workspaceManager?: WorkspaceManager,
     private readonly approvalService?: ApprovalService,
   ) {
-    this.ltm = db ? new LongTermMemory(db) : null
+    this.ltm = memory.ltm
   }
 
   async runPipeline(

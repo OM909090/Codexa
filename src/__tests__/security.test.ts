@@ -303,3 +303,32 @@ describe('BaseHandler assertWorkspaceOwnership', () => {
     )
   })
 })
+// ─── IPC rate limiting (BaseHandler) ───────────────────────────────────────
+
+describe('BaseHandler rate limiting', () => {
+  // We can't easily exercise the ipcMain.handle path without electron, so we
+  // verify the underlying counting/reset logic via a thin test subclass.
+  class RateLimitTester extends BaseHandler {
+    public testRateLimit(channel: string, config: { windowMs: number; maxCalls: number }, times: number): void {
+      for (let i = 0; i < times; i++) {
+        // @ts-expect-error: invoking the private method for testing
+        this.checkRateLimit(channel, config)
+      }
+    }
+  }
+
+  it('allows calls up to the limit, then throws on the (limit+1)th', () => {
+    const h = new RateLimitTester()
+    expect(() => h.testRateLimit('test', { windowMs: 1000, maxCalls: 3 }, 3)).not.toThrow()
+    expect(() => h.testRateLimit('test', { windowMs: 1000, maxCalls: 3 }, 4)).toThrow(/rate limit/i)
+  })
+
+  it('different channels have independent counters', () => {
+    const h = new RateLimitTester()
+    expect(() => h.testRateLimit('a', { windowMs: 1000, maxCalls: 2 }, 2)).not.toThrow()
+    expect(() => h.testRateLimit('b', { windowMs: 1000, maxCalls: 2 }, 2)).not.toThrow()
+    // channel 'a' is at limit, 'b' is at limit
+    expect(() => h.testRateLimit('a', { windowMs: 1000, maxCalls: 2 }, 1)).toThrow(/rate limit/i)
+    expect(() => h.testRateLimit('b', { windowMs: 1000, maxCalls: 2 }, 1)).toThrow(/rate limit/i)
+  })
+})
