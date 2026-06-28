@@ -22,6 +22,7 @@ export function App() {
   const [aboutOpen, setAboutOpen] = useState(false)
   const [approvalReq, setApprovalReq] = useState<ToolApprovalRequest | null>(null)
   const [activeSessionId, setActiveSessionId] = useState<string | undefined>()
+  const sidebarProjects: import('./Sidebar').ProjectGroup[] = [] // TODO: derive from ChatService.listState()
   const islandState = useIslandState()
   const { tasks, cancel, send } = useLiveTasks('assistant')
   const { toasts, remove: removeToast } = useToasts()
@@ -148,7 +149,16 @@ export function App() {
       </header>
 
       <div className="body">
-        <Sidebar activeView={view} onNavigate={setView} onAbout={() => setAboutOpen(true)} activeSessionId={activeSessionId} />
+        <Sidebar
+          projects={sidebarProjects}
+          activeConversationId={activeSessionId}
+          onNewConversation={() => setActiveSessionId(undefined)}
+          onOpenConversation={setActiveSessionId}
+          onOpenHistory={() => setView('settings')}
+          onOpenScheduledTasks={() => setView('settings')}
+          onOpenProject={() => {/* TODO: wire to FileWorkspaceService.openProject() */}}
+          onOpenSettings={() => setView('settings')}
+        />
         <main className={`main-pane${view !== 'dashboard' ? ' main-pane-compact' : ''}`}>
           <AnimatePresence mode="wait">
             <motion.div
@@ -169,7 +179,15 @@ export function App() {
 
       {/* Global overlays */}
       {approvalReq && (
-        <ToolApprovalModal request={approvalReq} onRespond={handleApproval} />
+        <ToolApprovalModal
+          toolName={approvalReq.toolName}
+          toolId={approvalReq.toolId}
+          workspace={approvalReq.workspace}
+          destructive={approvalReq.destructive}
+          reason={approvalReq.reason}
+          inputPreview={JSON.stringify(approvalReq.toolInput ?? {}, null, 2)}
+          onRespond={(approved, _remember) => handleApproval(approved)}
+        />
       )}
       <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} onSend={handleSend} />
       <AboutCodexa open={aboutOpen} onClose={() => setAboutOpen(false)} />

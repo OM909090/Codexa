@@ -1,1005 +1,343 @@
 /* ═══════════════════════════════════════════════════════════════════════════════
-   CODEXA · AURORA DESIGN SYSTEM
+   CODEXA · DESIGN TOKENS (v3 — flat dark, single accent)
    ─────────────────────────────────────────────────────────────────────────────
-   Single source of truth for all design values. Every component reads from the
-   --cdx-* custom properties defined here. "Refined Aurora" direction: a dark
-   glass identity refined to feel premium — deeper layered backgrounds, a more
-   luminous teal primary, a violet aurora secondary, an aurora gradient system
-   for hero moments, richer depth, and a choreographed motion library.
-
-   Layout of this file:
-     1. Color scales (slate neutral, teal primary, violet aurora, amber, signal)
-     2. Semantic mappings (bg / glass / border / text / interactive)
-     3. Aurora accent system (live-accent + aurora gradients)
-     4. Typography scale
-     5. Spacing, radius, elevation, glow systems
-     6. Motion system (durations, easings, keyframes)
-     7. Component tokens (button / input / card / badge / tooltip)
-     8. Base resets + utility classes
-     9. Legacy aliases (keeps dashboard.css code in sync with this system)
-    10. Light theme overrides
+   Replaces the "Refined Aurora" tokens (gradients, glass, multi-accent).
+   New direction: flat surfaces, single blue accent, generous whitespace.
+   Reference: Antigravity / Cursor / Windsurf dark-mode language.
    ═══════════════════════════════════════════════════════════════════════════════ */
 
-/* ═══════════════════════════════════════════════════════════════════════════════
-   1 · COLOR SCALES
-   ═══════════════════════════════════════════════════════════════════════════════ */
 :root {
-  color-scheme: dark;
+  /* ── Surfaces ───────────────────────────────────────────────────────────── */
+  --bg: #1E1E1E;
+  --surface: #2A2A2A;
+  --surface-hover: #262626;
+  --surface-active: #2F2F2F;
 
-  /* ── Slate (neutral) — refined with cooler undertone for depth ──────────── */
-  --cdx-slate-0: #07080c;
-  --cdx-slate-50: #0b0e15;
-  --cdx-slate-100: #11151f;
-  --cdx-slate-150: #161b27;
-  --cdx-slate-200: #1c2230;
-  --cdx-slate-300: #2a3142;
-  --cdx-slate-400: #3f4757;
-  --cdx-slate-500: #5b6477;
-  --cdx-slate-600: #7c8699;
-  --cdx-slate-700: #a3adbf;
-  --cdx-slate-800: #cdd4e0;
-  --cdx-slate-900: #e8ecf3;
-  --cdx-slate-950: #f5f8fc;
+  /* ── Borders ───────────────────────────────────────────────────────────── */
+  --border: #2E2E2E;
+  --border-active: #3D3D3D;
 
-  /* ── Teal (primary) — more luminous, refined glow curve ─────────────────── */
-  --cdx-accent-50: #e6fbfc;
-  --cdx-accent-100: #c2f3f6;
-  --cdx-accent-200: #93e9ee;
-  --cdx-accent-300: #5fdce5;
-  --cdx-accent-400: #34c9d6;
-  --cdx-accent-500: #2bb4c2;   /* signature teal — slightly richer than before */
-  --cdx-accent-550: #29a4b3;
-  --cdx-accent-600: #2a8fa0;
-  --cdx-accent-700: #2a7484;
-  --cdx-accent-800: #285f6d;
-  --cdx-accent-900: #244e5a;
+  /* ── Text ──────────────────────────────────────────────────────────────── */
+  --text: #E8E8E8;
+  --text-2: #9A9A9A;
+  --text-3: #6B6B6B;
+  --text-4: #4D4D4D;
 
-  /* ── Violet (aurora secondary) ──────────────────────────────────────────── */
-  --cdx-violet-50: #f4f1ff;
-  --cdx-violet-100: #ebe5ff;
-  --cdx-violet-200: #d9ccff;
-  --cdx-violet-300: #b8a3ff;
-  --cdx-violet-400: #9b78fa;
-  --cdx-violet-500: #8b5cf6;
-  --cdx-violet-600: #7c3aed;
-  --cdx-violet-700: #6d28d9;
-  --cdx-violet-800: #5b21b6;
-  --cdx-violet-900: #4c1d95;
+  /* ── Accent (single blue — used sparingly) ─────────────────────────────── */
+  --accent: #3B82F6;
+  --accent-hover: #2563EB;
+  --accent-soft: rgba(59, 130, 246, 0.12);
+  --accent-glow: rgba(59, 130, 246, 0.25);
 
-  /* ── Amber (tertiary / warning) ─────────────────────────────────────────── */
-  --cdx-amber-50: #fffbeb;
-  --cdx-amber-100: #fef3c7;
-  --cdx-amber-300: #fcd34d;
-  --cdx-amber-400: #fbbf24;
-  --cdx-amber-500: #f59e0b;
-  --cdx-amber-600: #d97706;
-  --cdx-amber-700: #b45309;
+  /* ── Semantic (used only for status, not decoration) ───────────────────── */
+  --error: #EF4444;
+  --error-soft: rgba(239, 68, 68, 0.12);
+  --warning: #F59E0B;
+  --warning-soft: rgba(245, 158, 11, 0.12);
+  --success: #10B981;
+  --success-soft: rgba(16, 185, 129, 0.12);
 
-  /* ── Magenta (aurora accent — for gradient endpoints) ───────────────────── */
-  --cdx-magenta-300: #fbcfe8;
-  --cdx-magenta-400: #f5a8d2;
-  --cdx-magenta-500: #e879b9;
-  --cdx-magenta-600: #d44a8f;
+  /* ── Spacing scale (4px base) ──────────────────────────────────────────── */
+  --s-1: 4px;
+  --s-2: 8px;
+  --s-3: 12px;
+  --s-4: 16px;
+  --s-5: 20px;
+  --s-6: 24px;
+  --s-8: 32px;
+  --s-10: 40px;
+  --s-12: 48px;
 
-  /* ═══════════════════════════════════════════════════════════════════════════
-     2 · SEMANTIC MAPPINGS
-     ═══════════════════════════════════════════════════════════════════════════ */
+  /* ── Radii ────────────────────────────────────────────────────────────── */
+  --r-sm: 4px;
+  --r-md: 6px;
+  --r-lg: 8px;
+  --r-xl: 12px;
+  --r-full: 999px;
 
-  /* ── Background ─────────────────────────────────────────────────────────── */
-  --cdx-bg-void: var(--cdx-slate-0);
-  --cdx-bg-base: var(--cdx-slate-50);
-  --cdx-bg-surface: var(--cdx-slate-100);
-  --cdx-bg-raised: var(--cdx-slate-150);
-  --cdx-bg-elevated: var(--cdx-slate-200);
-  --cdx-bg-overlay: rgba(7, 8, 12, 0.78);
-  --cdx-bg-scrim: rgba(7, 8, 12, 0.62);
+  /* ── Typography ───────────────────────────────────────────────────────── */
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
 
-  /* ── Glass — 4-layer depth system, tuned for richness ───────────────────── */
-  --cdx-glass-bg: rgba(17, 21, 31, 0.6);
-  --cdx-glass-bg-subtle: rgba(17, 21, 31, 0.32);
-  --cdx-glass-bg-strong: rgba(17, 21, 31, 0.84);
-  --cdx-glass-border: rgba(43, 180, 194, 0.1);
-  --cdx-glass-border-hover: rgba(43, 180, 194, 0.2);
-  --cdx-glass-blur: blur(22px);
-  --cdx-glass-blur-heavy: blur(44px);
-  --cdx-glass-blur-light: blur(14px);
-  --cdx-glass-saturate: saturate(140%);
+  /* ── Layout ────────────────────────────────────────────────────────────── */
+  --sidebar-w: 260px;
+  --topbar-h: 36px;
+  --titlebar-h: 28px;
 
-  /* L0 — most transparent (ambient surfaces, separators) */
-  --cdx-glass-l0-bg: rgba(17, 21, 31, 0.34);
-  --cdx-glass-l0-blur: blur(14px);
-  --cdx-glass-l0-saturate: saturate(125%);
-  --cdx-glass-l0-border: 1px solid rgba(43, 180, 194, 0.07);
+  /* ── Motion (minimal — only opacity transitions on chrome) ─────────────── */
+  --duration-fast: 120ms;
+  --duration-normal: 180ms;
+  --ease-default: cubic-bezier(0.4, 0, 0.2, 1);
 
-  /* L1 — default cards, panels */
-  --cdx-glass-l1-bg: rgba(17, 21, 31, 0.58);
-  --cdx-glass-l1-blur: blur(22px);
-  --cdx-glass-l1-saturate: saturate(135%);
-  --cdx-glass-l1-border: 1px solid rgba(43, 180, 194, 0.09);
-
-  /* L2 — elevated cards, popovers */
-  --cdx-glass-l2-bg: rgba(22, 27, 39, 0.76);
-  --cdx-glass-l2-blur: blur(32px);
-  --cdx-glass-l2-saturate: saturate(145%);
-  --cdx-glass-l2-border: 1px solid rgba(43, 180, 194, 0.12);
-
-  /* L3 — modals, top-most floating surfaces */
-  --cdx-glass-l3-bg: rgba(22, 27, 39, 0.88);
-  --cdx-glass-l3-blur: blur(44px);
-  --cdx-glass-l3-saturate: saturate(155%);
-  --cdx-glass-l3-border: 1px solid rgba(43, 180, 194, 0.14);
-
-  /* Sheen — the top highlight line that gives glass its "lit" edge */
-  --cdx-glass-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.06);
-
-  /* ── Border ─────────────────────────────────────────────────────────────── */
-  --cdx-border-subtle: rgba(43, 180, 194, 0.07);
-  --cdx-border-default: rgba(43, 180, 194, 0.11);
-  --cdx-border-strong: rgba(43, 180, 194, 0.22);
-  --cdx-border-accent: rgba(43, 180, 194, 0.45);
-  --cdx-border-interactive: var(--cdx-accent-500);
-
-  /* ── Text ───────────────────────────────────────────────────────────────── */
-  --cdx-text-primary: var(--cdx-slate-900);
-  --cdx-text-secondary: var(--cdx-slate-700);
-  --cdx-text-tertiary: var(--cdx-slate-600);
-  --cdx-text-muted: var(--cdx-slate-500);
-  --cdx-text-faint: var(--cdx-slate-400);
-  --cdx-text-accent: var(--cdx-accent-400);
-  --cdx-text-on-accent: #06222a;
-  --cdx-text-inverse: var(--cdx-slate-0);
-
-  /* ── Interactive ────────────────────────────────────────────────────────── */
-  --cdx-interactive-hover: rgba(43, 180, 194, 0.07);
-  --cdx-interactive-active: rgba(43, 180, 194, 0.12);
-  --cdx-interactive-selected: rgba(43, 180, 194, 0.13);
-  --cdx-interactive-disabled: 0.4;
-  --cdx-interactive-focus-ring: rgba(43, 180, 194, 0.42);
-
-  /* ── State / signal ─────────────────────────────────────────────────────── */
-  --cdx-state-success: #22c55e;
-  --cdx-state-success-muted: rgba(34, 197, 94, 0.13);
-  --cdx-state-success-text: #4ade80;
-  --cdx-state-warning: var(--cdx-amber-500);
-  --cdx-state-warning-muted: rgba(245, 158, 11, 0.13);
-  --cdx-state-warning-text: #fbbf24;
-  --cdx-state-error: #ef4444;
-  --cdx-state-error-muted: rgba(239, 68, 68, 0.13);
-  --cdx-state-error-text: #f87171;
-  --cdx-state-info: #3b82f6;
-  --cdx-state-info-muted: rgba(59, 130, 246, 0.13);
-  --cdx-state-info-text: #60a5fa;
-
-  /* ═══════════════════════════════════════════════════════════════════════════
-     3 · AURORA ACCENT SYSTEM
-     A living accent + multi-stop aurora gradients for premium moments.
-     The renderer sets --cdx-live-accent dynamically (from settings); defaults
-     to the signature teal. Aurora gradients layer teal→violet→magenta.
-     ═══════════════════════════════════════════════════════════════════════════ */
-  --cdx-live-accent: var(--cdx-accent-500);
-  --cdx-live-accent-soft: rgba(43, 180, 194, 0.14);
-  --cdx-live-accent-glow: rgba(43, 180, 194, 0.35);
-
-  /* Aurora — the hero gradient. Teal → violet → magenta, on a 135° sweep. */
-  --cdx-aurora: linear-gradient(
-    135deg,
-    var(--cdx-accent-400) 0%,
-    var(--cdx-violet-500) 52%,
-    var(--cdx-magenta-500) 100%
-  );
-  /* Aurora soft — for subtle washes behind hero areas (low alpha) */
-  --cdx-aurora-soft: linear-gradient(
-    135deg,
-    rgba(52, 201, 214, 0.16) 0%,
-    rgba(139, 92, 246, 0.16) 52%,
-    rgba(236, 72, 153, 0.14) 100%
-  );
-  /* Aurora sheen — thin top-of-button gradient highlight */
-  --cdx-aurora-sheen: linear-gradient(
-    180deg,
-    rgba(255, 255, 255, 0.16) 0%,
-    rgba(255, 255, 255, 0) 60%
-  );
-  /* Ambient aurora field — large diffuse background washes */
-  --cdx-aurora-field: radial-gradient(
-    ellipse 70% 55% at 50% -10%,
-    rgba(43, 180, 194, 0.14),
-    transparent 65%
-  ),
-  radial-gradient(
-    ellipse 50% 45% at 92% 8%,
-    rgba(139, 92, 246, 0.1),
-    transparent 60%
-  ),
-  radial-gradient(
-    ellipse 45% 40% at 6% 96%,
-    rgba(236, 72, 153, 0.06),
-    transparent 60%
-  );
-
-  /* ═══════════════════════════════════════════════════════════════════════════
-     4 · TYPOGRAPHY
-     ═══════════════════════════════════════════════════════════════════════════ */
-
-  /* ── Font stacks ────────────────────────────────────────────────────────── */
-  --cdx-font-sans: 'Geist', 'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
-  --cdx-font-mono: 'Geist Mono', 'JetBrains Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  --cdx-font-display: 'Geist', var(--cdx-font-sans);
-
-  /* ── Type scale ─────────────────────────────────────────────────────────── */
-  --cdx-text-display: 36px;
-  --cdx-text-display-weight: 700;
-  --cdx-text-display-leading: 1.1;
-  --cdx-text-display-tracking: -0.02em;
-
-  --cdx-text-h1: 28px;
-  --cdx-text-h1-weight: 700;
-  --cdx-text-h1-leading: 1.2;
-  --cdx-text-h1-tracking: -0.015em;
-
-  --cdx-text-h2: 22px;
-  --cdx-text-h2-weight: 600;
-  --cdx-text-h2-leading: 1.25;
-  --cdx-text-h2-tracking: -0.01em;
-
-  --cdx-text-h3: 18px;
-  --cdx-text-h3-weight: 600;
-  --cdx-text-h3-leading: 1.3;
-  --cdx-text-h3-tracking: -0.005em;
-
-  --cdx-text-h4: 15px;
-  --cdx-text-h4-weight: 600;
-  --cdx-text-h4-leading: 1.35;
-  --cdx-text-h4-tracking: 0;
-
-  --cdx-text-h5: 13.5px;
-  --cdx-text-h5-weight: 600;
-  --cdx-text-h5-leading: 1.4;
-  --cdx-text-h5-tracking: 0;
-
-  --cdx-text-body-lg: 15px;
-  --cdx-text-body-lg-weight: 400;
-  --cdx-text-body-lg-leading: 1.6;
-
-  --cdx-text-body: 13.5px;
-  --cdx-text-body-weight: 400;
-  --cdx-text-body-leading: 1.55;
-
-  --cdx-text-body-sm: 12.5px;
-  --cdx-text-body-sm-weight: 400;
-  --cdx-text-body-sm-leading: 1.5;
-
-  --cdx-text-caption: 11.5px;
-  --cdx-text-caption-weight: 400;
-  --cdx-text-caption-leading: 1.4;
-  --cdx-text-caption-tracking: 0.01em;
-
-  --cdx-text-overline: 11px;
-  --cdx-text-overline-weight: 600;
-  --cdx-text-overline-leading: 1;
-  --cdx-text-overline-tracking: 0.06em;
-
-  --cdx-text-micro: 10px;
-  --cdx-text-micro-weight: 500;
-  --cdx-text-micro-leading: 1;
-  --cdx-text-micro-tracking: 0.03em;
-
-  --cdx-text-code: 12.5px;
-
-  /* ── Code ───────────────────────────────────────────────────────────────── */
-  --cdx-font-code-block: var(--cdx-font-mono);
-  --cdx-text-code-block-size: 12px;
-  --cdx-text-code-block-line-height: 1.5;
-
-  /* ═══════════════════════════════════════════════════════════════════════════
-     5 · SPACING · RADIUS · ELEVATION · GLOW
-     ═══════════════════════════════════════════════════════════════════════════ */
-
-  /* ── Spacing (4px base) ─────────────────────────────────────────────────── */
-  --cdx-space-0: 0;
-  --cdx-space-px: 1px;
-  --cdx-space-0\.5: 2px;
-  --cdx-space-1: 4px;
-  --cdx-space-1\.5: 6px;
-  --cdx-space-2: 8px;
-  --cdx-space-2\.5: 10px;
-  --cdx-space-3: 12px;
-  --cdx-space-3\.5: 14px;
-  --cdx-space-4: 16px;
-  --cdx-space-5: 20px;
-  --cdx-space-6: 24px;
-  --cdx-space-7: 28px;
-  --cdx-space-8: 32px;
-  --cdx-space-10: 40px;
-  --cdx-space-12: 48px;
-  --cdx-space-16: 64px;
-
-  /* ── Semantic spacing ───────────────────────────────────────────────────── */
-  --cdx-gap-tight: var(--cdx-space-1);
-  --cdx-gap-default: var(--cdx-space-2);
-  --cdx-gap-relaxed: var(--cdx-space-3);
-  --cdx-gap-spacious: var(--cdx-space-4);
-  --cdx-padding-input: var(--cdx-space-2\.5) var(--cdx-space-3);
-  --cdx-padding-card: var(--cdx-space-3\.5) var(--cdx-space-4);
-  --cdx-padding-section: var(--cdx-space-6);
-  --cdx-padding-page: var(--cdx-space-6) var(--cdx-space-7);
-
-  /* ── Border radius ──────────────────────────────────────────────────────── */
-  --cdx-radius-none: 0;
-  --cdx-radius-xs: 4px;
-  --cdx-radius-sm: 6px;
-  --cdx-radius-md: 8px;
-  --cdx-radius-lg: 12px;
-  --cdx-radius-xl: 16px;
-  --cdx-radius-2xl: 20px;
-  --cdx-radius-full: 9999px;
-
-  /* ── Component radius ───────────────────────────────────────────────────── */
-  --cdx-radius-window: var(--cdx-radius-xl);
-  --cdx-radius-panel: var(--cdx-radius-lg);
-  --cdx-radius-card: var(--cdx-radius-md);
-  --cdx-radius-button: var(--cdx-radius-sm);
-  --cdx-radius-input: var(--cdx-radius-sm);
-  --cdx-radius-badge: var(--cdx-radius-full);
-  --cdx-radius-avatar: 50%;
-  --cdx-radius-tooltip: var(--cdx-radius-xs);
-
-  /* ── Elevation shadows (deeper, more cinematic) ─────────────────────────── */
-  --cdx-shadow-none: none;
-  --cdx-shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.4);
-  --cdx-shadow-sm: 0 2px 5px rgba(0, 0, 0, 0.38), 0 1px 2px rgba(0, 0, 0, 0.28);
-  --cdx-shadow-md: 0 6px 14px rgba(0, 0, 0, 0.4), 0 2px 5px rgba(0, 0, 0, 0.26);
-  --cdx-shadow-lg: 0 12px 28px rgba(0, 0, 0, 0.44), 0 6px 12px rgba(0, 0, 0, 0.28);
-  --cdx-shadow-xl: 0 22px 48px rgba(0, 0, 0, 0.5), 0 12px 22px rgba(0, 0, 0, 0.32);
-  --cdx-shadow-2xl: 0 34px 70px rgba(0, 0, 0, 0.56), 0 18px 34px rgba(0, 0, 0, 0.38);
-  --cdx-shadow-float: 0 10px 34px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.05);
-  --cdx-shadow-float-hover: 0 18px 44px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.07);
-
-  /* ── Glow ───────────────────────────────────────────────────────────────── */
-  --cdx-glow-accent: 0 0 0 1px var(--cdx-accent-500), 0 0 26px rgba(43, 180, 194, 0.3);
-  --cdx-glow-accent-sm: 0 0 0 1px var(--cdx-accent-500), 0 0 14px rgba(43, 180, 194, 0.24);
-  --cdx-glow-accent-lg: 0 0 0 1px var(--cdx-accent-500), 0 0 38px rgba(43, 180, 194, 0.36);
-  --cdx-glow-aurora: 0 0 0 1px rgba(43, 180, 194, 0.4), 0 0 30px rgba(43, 180, 194, 0.28), 0 0 48px rgba(139, 92, 246, 0.22);
-  --cdx-glow-success: 0 0 14px rgba(34, 197, 94, 0.28);
-  --cdx-glow-error: 0 0 14px rgba(239, 68, 68, 0.28);
-  --cdx-glow-warning: 0 0 14px rgba(245, 158, 11, 0.28);
-
-  /* ── Inset ──────────────────────────────────────────────────────────────── */
-  --cdx-inset-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.05);
-  --cdx-inset-highlight-strong: inset 0 1px 0 rgba(255, 255, 255, 0.08);
-  --cdx-inset-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.2);
-
-  /* ── Scrollbar ──────────────────────────────────────────────────────────── */
-  --cdx-scrollbar-width: 9px;
-  --cdx-scrollbar-track: transparent;
-  --cdx-scrollbar-thumb: rgba(43, 180, 194, 0.1);
-  --cdx-scrollbar-thumb-hover: rgba(43, 180, 194, 0.2);
-  --cdx-scrollbar-radius: var(--cdx-radius-full);
-
-  /* ── Focus ring ─────────────────────────────────────────────────────────── */
-  --cdx-focus-ring-width: 2px;
-  --cdx-focus-ring-offset: 2px;
-  --cdx-focus-ring-color: var(--cdx-interactive-focus-ring);
-  --cdx-focus-ring-style: solid;
-
-  /* ── Z-index ────────────────────────────────────────────────────────────── */
-  --cdx-z-base: 0;
-  --cdx-z-raised: 10;
-  --cdx-z-dropdown: 100;
-  --cdx-z-sticky: 200;
-  --cdx-z-overlay: 500;
-  --cdx-z-modal: 1000;
-  --cdx-z-popover: 1500;
-  --cdx-z-toast: 2000;
-  --cdx-z-tooltip: 2500;
-  --cdx-z-max: 9999;
-
-  /* ═══════════════════════════════════════════════════════════════════════════
-     6 · MOTION SYSTEM
-     Durations, easing curves, and a choreographed keyframe library.
-     ═══════════════════════════════════════════════════════════════════════════ */
-
-  /* ── Duration scale ─────────────────────────────────────────────────────── */
-  --cdx-duration-instant: 50ms;
-  --cdx-duration-fast: 100ms;
-  --cdx-duration-normal: 150ms;
-  --cdx-duration-moderate: 250ms;
-  --cdx-duration-slow: 350ms;
-  --cdx-duration-slower: 500ms;
-  --cdx-duration-slowest: 700ms;
-
-  /* ── Easing curves ──────────────────────────────────────────────────────── */
-  --cdx-ease-default: cubic-bezier(0.22, 1, 0.36, 1);   /* expo-out — primary */
-  --cdx-ease-in: cubic-bezier(0.4, 0, 1, 1);
-  --cdx-ease-out: cubic-bezier(0, 0, 0.22, 1);
-  --cdx-ease-in-out: cubic-bezier(0.4, 0, 0.22, 1);
-  --cdx-ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1); /* gentle overshoot */
-  --cdx-ease-smooth: cubic-bezier(0.45, 0, 0.55, 1);
-
-  /* ═══════════════════════════════════════════════════════════════════════════
-     7 · COMPONENT TOKENS
-     ═══════════════════════════════════════════════════════════════════════════ */
-
-  /* ── Button · Ghost ─────────────────────────────────────────────────────── */
-  --cdx-btn-ghost-bg: transparent;
-  --cdx-btn-ghost-bg-hover: var(--cdx-interactive-hover);
-  --cdx-btn-ghost-bg-active: var(--cdx-interactive-active);
-  --cdx-btn-ghost-color: var(--cdx-text-secondary);
-  --cdx-btn-ghost-color-hover: var(--cdx-text-primary);
-  --cdx-btn-ghost-border: 1px solid transparent;
-  --cdx-btn-ghost-radius: var(--cdx-radius-sm);
-
-  /* ── Button · Outline ───────────────────────────────────────────────────── */
-  --cdx-btn-outline-bg: transparent;
-  --cdx-btn-outline-bg-hover: var(--cdx-interactive-hover);
-  --cdx-btn-outline-color: var(--cdx-text-secondary);
-  --cdx-btn-outline-border: 1px solid var(--cdx-border-default);
-  --cdx-btn-outline-border-hover: 1px solid var(--cdx-border-strong);
-  --cdx-btn-outline-radius: var(--cdx-radius-sm);
-
-  /* ── Button · Solid (accent) ────────────────────────────────────────────── */
-  --cdx-btn-solid-bg: var(--cdx-accent-500);
-  --cdx-btn-solid-bg-hover: var(--cdx-accent-400);
-  --cdx-btn-solid-bg-active: var(--cdx-accent-600);
-  --cdx-btn-solid-color: var(--cdx-text-on-accent);
-  --cdx-btn-solid-border: 1px solid transparent;
-  --cdx-btn-solid-radius: var(--cdx-radius-sm);
-  --cdx-btn-solid-shadow: var(--cdx-glow-accent-sm);
-  --cdx-btn-solid-shadow-hover: var(--cdx-glow-accent);
-
-  /* ── Button · Aurora (premium gradient CTA) ─────────────────────────────── */
-  --cdx-btn-aurora-bg: var(--cdx-aurora);
-  --cdx-btn-aurora-color: #ffffff;
-  --cdx-btn-aurora-border: 1px solid rgba(255, 255, 255, 0.14);
-  --cdx-btn-aurora-radius: var(--cdx-radius-sm);
-  --cdx-btn-aurora-shadow: 0 0 0 1px rgba(43, 180, 194, 0.3), 0 6px 20px rgba(43, 180, 194, 0.28), 0 6px 28px rgba(139, 92, 246, 0.2);
-
-  /* ── Button · Danger ────────────────────────────────────────────────────── */
-  --cdx-btn-danger-bg: rgba(239, 68, 68, 0.13);
-  --cdx-btn-danger-bg-hover: rgba(239, 68, 68, 0.22);
-  --cdx-btn-danger-color: var(--cdx-state-error-text);
-  --cdx-btn-danger-border: 1px solid rgba(239, 68, 68, 0.27);
-  --cdx-btn-danger-radius: var(--cdx-radius-sm);
-
-  /* ── Button sizes ───────────────────────────────────────────────────────── */
-  --cdx-btn-height-xs: 24px;
-  --cdx-btn-height-sm: 28px;
-  --cdx-btn-height-md: 32px;
-  --cdx-btn-height-lg: 36px;
-  --cdx-btn-height-xl: 40px;
-  --cdx-btn-padding-xs: 0 var(--cdx-space-2);
-  --cdx-btn-padding-sm: 0 var(--cdx-space-2\.5);
-  --cdx-btn-padding-md: 0 var(--cdx-space-3);
-  --cdx-btn-padding-lg: 0 var(--cdx-space-4);
-  --cdx-btn-padding-xl: 0 var(--cdx-space-5);
-  --cdx-btn-font-size-xs: var(--cdx-text-micro);
-  --cdx-btn-font-size-sm: var(--cdx-text-caption);
-  --cdx-btn-font-size-md: var(--cdx-text-body-sm);
-  --cdx-btn-font-size-lg: var(--cdx-text-body);
-  --cdx-btn-font-size-xl: var(--cdx-text-body-lg);
-
-  /* ── Input ──────────────────────────────────────────────────────────────── */
-  --cdx-input-bg: rgba(4, 7, 12, 0.55);
-  --cdx-input-bg-hover: rgba(4, 7, 12, 0.65);
-  --cdx-input-bg-focus: rgba(4, 7, 12, 0.7);
-  --cdx-input-bg-disabled: rgba(4, 7, 12, 0.32);
-  --cdx-input-color: var(--cdx-text-primary);
-  --cdx-input-placeholder: var(--cdx-text-muted);
-  --cdx-input-border: 1px solid var(--cdx-border-default);
-  --cdx-input-border-hover: 1px solid var(--cdx-border-strong);
-  --cdx-input-border-focus: 1px solid var(--cdx-border-accent);
-  --cdx-input-border-error: 1px solid var(--cdx-state-error);
-  --cdx-input-border-disabled: 1px solid var(--cdx-border-subtle);
-  --cdx-input-radius: var(--cdx-radius-sm);
-  --cdx-input-padding: var(--cdx-space-2\.5) var(--cdx-space-3);
-  --cdx-input-font-size: var(--cdx-text-body-sm);
-  --cdx-input-height-sm: 28px;
-  --cdx-input-height-md: 32px;
-  --cdx-input-height-lg: 36px;
-  --cdx-input-focus-ring: 0 0 0 3px var(--cdx-interactive-focus-ring);
-  --cdx-input-disabled-opacity: var(--cdx-interactive-disabled);
-
-  /* ── Card ───────────────────────────────────────────────────────────────── */
-  --cdx-card-bg: var(--cdx-glass-l1-bg);
-  --cdx-card-bg-hover: var(--cdx-glass-l2-bg);
-  --cdx-card-blur: var(--cdx-glass-l1-blur);
-  --cdx-card-border: 1px solid var(--cdx-border-default);
-  --cdx-card-border-hover: 1px solid var(--cdx-border-strong);
-  --cdx-card-radius: var(--cdx-radius-card);
-  --cdx-card-padding: var(--cdx-padding-card);
-  --cdx-card-shadow: var(--cdx-shadow-float);
-  --cdx-card-shadow-hover: var(--cdx-shadow-float-hover);
-  --cdx-card-highlight: var(--cdx-inset-highlight);
-
-  /* ── Badge ──────────────────────────────────────────────────────────────── */
-  --cdx-badge-bg: rgba(43, 180, 194, 0.11);
-  --cdx-badge-color: var(--cdx-accent-400);
-  --cdx-badge-border: 1px solid rgba(43, 180, 194, 0.22);
-  --cdx-badge-radius: var(--cdx-radius-full);
-  --cdx-badge-padding: 0 var(--cdx-space-2);
-  --cdx-badge-height: 20px;
-  --cdx-badge-font-size: var(--cdx-text-micro);
-  --cdx-badge-font-weight: 500;
-
-  --cdx-badge-success-bg: var(--cdx-state-success-muted);
-  --cdx-badge-success-color: var(--cdx-state-success-text);
-  --cdx-badge-success-border: 1px solid rgba(34, 197, 94, 0.22);
-  --cdx-badge-warning-bg: var(--cdx-state-warning-muted);
-  --cdx-badge-warning-color: var(--cdx-state-warning-text);
-  --cdx-badge-warning-border: 1px solid rgba(245, 158, 11, 0.22);
-  --cdx-badge-error-bg: var(--cdx-state-error-muted);
-  --cdx-badge-error-color: var(--cdx-state-error-text);
-  --cdx-badge-error-border: 1px solid rgba(239, 68, 68, 0.22);
-  --cdx-badge-info-bg: var(--cdx-state-info-muted);
-  --cdx-badge-info-color: var(--cdx-state-info-text);
-  --cdx-badge-info-border: 1px solid rgba(59, 130, 246, 0.22);
-
-  /* ── Tooltip ────────────────────────────────────────────────────────────── */
-  --cdx-tooltip-bg: var(--cdx-slate-150);
-  --cdx-tooltip-color: var(--cdx-text-primary);
-  --cdx-tooltip-border: 1px solid var(--cdx-border-subtle);
-  --cdx-tooltip-radius: var(--cdx-radius-tooltip);
-  --cdx-tooltip-padding: var(--cdx-space-1\.5) var(--cdx-space-2);
-  --cdx-tooltip-shadow: var(--cdx-shadow-md);
-  --cdx-tooltip-font-size: var(--cdx-text-caption);
+  /* ── Z-index scale ────────────────────────────────────────────────────── */
+  --z-base: 1;
+  --z-dropdown: 100;
+  --z-sticky: 200;
+  --z-modal: 1000;
+  --z-toast: 2000;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════════
-   8 · BASE RESETS + UTILITY CLASSES
+   RESET — minimal, just what we need
    ═══════════════════════════════════════════════════════════════════════════════ */
 
-*,
-*::before,
-*::after {
+*, *::before, *::after {
   box-sizing: border-box;
+}
+
+html, body {
   margin: 0;
   padding: 0;
-}
-
-html,
-body,
-#root {
   height: 100%;
-  margin: 0;
-}
-
-body {
-  font-family: var(--cdx-font-sans);
-  font-size: var(--cdx-text-body);
-  line-height: var(--cdx-text-body-leading);
-  color: var(--cdx-text-primary);
-  background: var(--cdx-bg-void);
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.5;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  font-synthesis: none;
   text-rendering: optimizeLegibility;
 }
 
-/* ── Scrollbar ─────────────────────────────────────────────────────────────── */
-::-webkit-scrollbar {
-  width: var(--cdx-scrollbar-width);
-  height: var(--cdx-scrollbar-width);
-}
-::-webkit-scrollbar-track {
-  background: var(--cdx-scrollbar-track);
-}
-::-webkit-scrollbar-thumb {
-  background: var(--cdx-scrollbar-thumb);
-  border-radius: var(--cdx-scrollbar-radius);
-  border: 2px solid transparent;
-  background-clip: padding-box;
-}
-::-webkit-scrollbar-thumb:hover {
-  background: var(--cdx-scrollbar-thumb-hover);
-  background-clip: padding-box;
-}
-::-webkit-scrollbar-corner {
-  background: transparent;
-}
-* {
-  scrollbar-width: thin;
-  scrollbar-color: var(--cdx-scrollbar-thumb) var(--cdx-scrollbar-track);
+button {
+  font-family: inherit;
+  font-size: inherit;
+  background: none;
+  border: none;
+  color: inherit;
+  cursor: pointer;
+  padding: 0;
+  margin: 0;
 }
 
-/* ── Focus management ──────────────────────────────────────────────────────── */
-:focus-visible {
-  outline: var(--cdx-focus-ring-width) var(--cdx-focus-ring-style) var(--cdx-focus-ring-color);
-  outline-offset: var(--cdx-focus-ring-offset);
-}
-:focus:not(:focus-visible) {
+input, textarea {
+  font-family: inherit;
+  font-size: inherit;
+  color: inherit;
+  background: none;
+  border: none;
   outline: none;
 }
 
-/* ── Glass utilities ───────────────────────────────────────────────────────── */
-.glass {
-  background: var(--cdx-glass-l1-bg);
-  backdrop-filter: var(--cdx-glass-l1-blur) var(--cdx-glass-l1-saturate);
-  -webkit-backdrop-filter: var(--cdx-glass-l1-blur) var(--cdx-glass-l1-saturate);
-  border: var(--cdx-glass-l1-border);
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: var(--r-full);
+  border: 2px solid var(--bg);
 }
-.glass-subtle {
-  background: var(--cdx-glass-l0-bg);
-  backdrop-filter: var(--cdx-glass-l0-blur) var(--cdx-glass-l0-saturate);
-  -webkit-backdrop-filter: var(--cdx-glass-l0-blur) var(--cdx-glass-l0-saturate);
-  border: var(--cdx-glass-l0-border);
-}
-.glass-strong {
-  background: var(--cdx-glass-l2-bg);
-  backdrop-filter: var(--cdx-glass-l2-blur) var(--cdx-glass-l2-saturate);
-  -webkit-backdrop-filter: var(--cdx-glass-l2-blur) var(--cdx-glass-l2-saturate);
-  border: var(--cdx-glass-l2-border);
-}
-.glass-heavy {
-  background: var(--cdx-glass-l3-bg);
-  backdrop-filter: var(--cdx-glass-l3-blur) var(--cdx-glass-l3-saturate);
-  -webkit-backdrop-filter: var(--cdx-glass-l3-blur) var(--cdx-glass-l3-saturate);
-  border: var(--cdx-glass-l3-border);
-}
+::-webkit-scrollbar-thumb:hover { background: var(--border-active); }
 
-/* ── Glow utilities ────────────────────────────────────────────────────────── */
-.glow { box-shadow: var(--cdx-glow-accent); }
-.glow-sm { box-shadow: var(--cdx-glow-accent-sm); }
-.glow-lg { box-shadow: var(--cdx-glow-accent-lg); }
-.glow-aurora { box-shadow: var(--cdx-glow-aurora); }
+/* Focus rings — single accent, only on keyboard focus */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+:focus:not(:focus-visible) { outline: none; }
 
-/* ── Aurora text/gradient utilities ────────────────────────────────────────── */
-.aurora-text {
-  background: var(--cdx-aurora);
-  -webkit-background-clip: text;
-  background-clip: text;
-  -webkit-text-fill-color: transparent;
-  color: transparent;
+/* Selection */
+::selection {
+  background: var(--accent-soft);
+  color: var(--text);
 }
-.aurora-bg {
-  background: var(--cdx-aurora);
-}
-.aurora-field {
-  background-image: var(--cdx-aurora-field);
-}
-
 /* ═══════════════════════════════════════════════════════════════════════════════
-   MOTION · KEYFRAME LIBRARY
-   ═══════════════════════════════════════════════════════════════════════════════ */
-
-/* ── Entrance ──────────────────────────────────────────────────────────────── */
-@keyframes cdx-fade-in { from { opacity: 0; } to { opacity: 1; } }
-@keyframes cdx-fade-up { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
-@keyframes cdx-fade-down { from { opacity: 0; transform: translateY(-10px); } to { opacity: 1; transform: none; } }
-@keyframes cdx-scale-in { from { opacity: 0; transform: scale(0.95); } to { opacity: 1; transform: none; } }
-@keyframes cdx-slide-in-right { from { opacity: 0; transform: translateX(14px); } to { opacity: 1; transform: none; } }
-@keyframes cdx-slide-in-left { from { opacity: 0; transform: translateX(-14px); } to { opacity: 1; transform: none; } }
-@keyframes cdx-pop-in {
-  0% { opacity: 0; transform: scale(0.9); }
-  60% { opacity: 1; transform: scale(1.02); }
-  100% { transform: scale(1); }
-}
-
-/* ── Exit ──────────────────────────────────────────────────────────────────── */
-@keyframes cdx-fade-out { from { opacity: 1; } to { opacity: 0; } }
-@keyframes cdx-fade-down-out { from { opacity: 1; transform: none; } to { opacity: 0; transform: translateY(10px); } }
-@keyframes cdx-scale-out { from { opacity: 1; transform: none; } to { opacity: 0; transform: scale(0.95); } }
-
-/* ── Looping ───────────────────────────────────────────────────────────────── */
-@keyframes cdx-spin { to { transform: rotate(360deg); } }
-@keyframes cdx-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
-@keyframes cdx-glow-pulse {
-  0%, 100% { box-shadow: 0 0 0 0 rgba(43, 180, 194, 0); }
-  50% { box-shadow: 0 0 0 7px rgba(43, 180, 194, 0.2); }
-}
-@keyframes cdx-dot-pulse {
-  0%, 100% { opacity: 0.2; transform: scale(0.85); }
-  50% { opacity: 0.85; transform: scale(1.15); }
-}
-@keyframes cdx-bar { 0%, 100% { height: 5px; } 50% { height: 16px; } }
-@keyframes cdx-shimmer { 0% { background-position: -200% 0; } 100% { background-position: 200% 0; } }
-@keyframes cdx-cursor-blink { 0%, 100% { opacity: 1; } 50% { opacity: 0; } }
-
-/* ── Aurora sweep — gradient drift for premium surfaces ────────────────────── */
-@keyframes cdx-aurora-sweep {
-  0% { background-position: 0% 50%; }
-  50% { background-position: 100% 50%; }
-  100% { background-position: 0% 50%; }
-}
-
-/* ── Skeleton shimmer ──────────────────────────────────────────────────────── */
-@keyframes cdx-skeleton {
-  0% { background-position: -150% 0; }
-  100% { background-position: 150% 0; }
-}
-
-/* ═══════════════════════════════════════════════════════════════════════════════
-   ACCESSIBILITY
-   ═══════════════════════════════════════════════════════════════════════════════ */
-
-.sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  white-space: nowrap;
-  border-width: 0;
-}
-.sr-only-focusable:focus {
-  position: static;
-  width: auto;
-  height: auto;
-  padding: inherit;
-  margin: inherit;
-  overflow: visible;
-  clip: auto;
-  white-space: normal;
-}
-.skip-link {
-  position: absolute;
-  top: -100%;
-  left: var(--cdx-space-4);
-  z-index: var(--cdx-z-max);
-  padding: var(--cdx-space-2) var(--cdx-space-4);
-  background: var(--cdx-accent-500);
-  color: var(--cdx-text-on-accent);
-  border-radius: var(--cdx-radius-sm);
-  font-weight: 600;
-  font-family: var(--cdx-font-sans);
-  text-decoration: none;
-  transition: top var(--cdx-duration-fast) var(--cdx-ease-default);
-}
-.skip-link:focus { top: var(--cdx-space-4); }
-
-/* ── Reduced motion ────────────────────────────────────────────────────────── */
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-    scroll-behavior: auto !important;
-  }
-}
-
-/* ═══════════════════════════════════════════════════════════════════════════════
-   9 · LEGACY ALIASES
-   dashboard.css (and island.css) use older token names (--ink, --graphite,
-   --accent, --cyan-glow, --hair, --panel, etc.). These aliases map them onto
-   the Aurora system so legacy code inherits the upgrade automatically. As each
-   component is redesigned in later stages, these references dwindle.
+   COMPAT SHIM — maps legacy `cdx-` tokens to the new flat-dark system.
+   This lets the remaining aurora-*.css files keep rendering without
+   modification. Can be removed once those files are migrated to new tokens.
    ═══════════════════════════════════════════════════════════════════════════════ */
 :root {
-  --void: var(--cdx-bg-void);
-  --ink: var(--cdx-slate-50);
-  --graphite: var(--cdx-slate-150);
-  --slate: var(--cdx-slate-300);
-  --teal-grey: var(--cdx-accent-800);
-  --cyan-glow: var(--cdx-accent-500);
-  --muted-text: var(--cdx-slate-500);
-  --amber: var(--cdx-amber-500);
+  /* surfaces */
+  --cdx-bg-void: var(--bg);
+  --cdx-bg-scrim: rgba(0, 0, 0, 0.6);
+  --cdx-glass-l0-bg: var(--bg);
+  --cdx-glass-l1-bg: var(--surface);
+  --cdx-glass-l2-bg: var(--surface);
+  --cdx-glass-l3-bg: var(--surface);
 
-  --panel: var(--cdx-glass-l1-bg);
-  --panel-solid: var(--cdx-slate-100);
-  --spatial-glow: rgba(43, 180, 194, 0.14);
-  --float-shadow: var(--cdx-shadow-float);
-  --win: rgba(11, 14, 21, 0.8);
-  --win-solid: var(--cdx-slate-0);
+  /* text */
+  --cdx-text-primary: var(--text);
+  --cdx-text-secondary: var(--text-2);
+  --cdx-text-tertiary: var(--text-2);
+  --cdx-text-faint: var(--text-3);
+  --cdx-text-on-accent: white;
 
-  --sidebar: rgba(8, 11, 16, 0.5);
-  --sidebar-bg: rgba(8, 11, 16, 0.55);
-  --sidebar-text: var(--cdx-slate-600);
-  --sidebar-text-dim: var(--cdx-slate-500);
-  --sidebar-hair: rgba(43, 180, 194, 0.07);
-  --sidebar-hover: rgba(43, 180, 194, 0.06);
-  --sidebar-active: rgba(43, 180, 194, 0.1);
+  /* borders */
+  --cdx-border-subtle: var(--border);
+  --cdx-border-default: var(--border);
+  --cdx-border-accent: var(--accent);
 
-  --text: var(--cdx-slate-800);
-  --text-dim: var(--cdx-slate-600);
-  --text-faint: var(--cdx-slate-400);
-  --hair: rgba(43, 180, 194, 0.09);
-  --hover: rgba(43, 180, 194, 0.06);
-  --sel: rgba(43, 180, 194, 0.11);
-  --card: rgba(17, 21, 31, 0.55);
-  --card-hi: rgba(28, 34, 48, 0.6);
-  --card-border: rgba(43, 180, 194, 0.08);
-  --composer: rgba(8, 11, 16, 0.62);
-  --accent: var(--cdx-accent-500);
-  --accent-soft: rgba(43, 180, 194, 0.15);
-  --rwin: var(--cdx-radius-window);
-  --rcard: var(--cdx-radius-lg);
-  --rsm: var(--cdx-radius-sm);
-  --surface: rgba(17, 21, 31, 0.55);
-  --border: rgba(43, 180, 194, 0.09);
-  --elevated: rgba(28, 34, 48, 0.6);
-  --user-bubble: rgba(43, 180, 194, 0.13);
-  --user-bubble-border: rgba(43, 180, 194, 0.24);
-  --tool-card-bg: rgba(4, 7, 12, 0.44);
-  --tool-card-border: rgba(43, 180, 194, 0.09);
-  --tool-card-hover: rgba(43, 180, 194, 0.05);
-  --composer-glass: rgba(12, 16, 24, 0.74);
-  --composer-border: rgba(43, 180, 194, 0.11);
-  --skeleton: rgba(43, 180, 194, 0.05);
-  --skeleton-shine: rgba(43, 180, 194, 0.09);
-}
+  /* accent */
+  --cdx-accent-300: #93C5FD;
+  --cdx-accent-400: var(--accent);
+  --cdx-accent-500: var(--accent);
+  --cdx-accent-600: var(--accent-hover);
+  --cdx-accent-soft: var(--accent-soft);
 
-/* ═══════════════════════════════════════════════════════════════════════════════
-   10 · LIGHT THEME OVERRIDES
-   Explicit via data-theme="light"/class .light, or follows system preference
-   when no data-theme is set. The Aurora gradient stays; accents shift brighter.
-   ═══════════════════════════════════════════════════════════════════════════════ */
+  /* misc radius/shadow fallbacks */
+  --cdx-radius-sm: var(--r-sm);
+  --cdx-radius-md: var(--r-md);
+  --cdx-radius-lg: var(--r-lg);
+  --cdx-radius-xl: var(--r-xl);
+  --cdx-radius-full: var(--r-full);
+  --cdx-radius-2xl: var(--r-xl);
 
-:root[data-theme="light"],
-:root.light {
-  color-scheme: light;
+  /* spacing fallbacks */
+  --cdx-space-1: var(--s-1);
+  --cdx-space-2: var(--s-2);
+  --cdx-space-3: var(--s-3);
+  --cdx-space-4: var(--s-4);
+  --cdx-space-5: var(--s-5);
+  --cdx-space-6: var(--s-6);
+  --cdx-space-8: var(--s-8);
+  --cdx-space-10: var(--s-10);
+  --cdx-space-12: var(--s-12);
 
-  /* ── Backgrounds ───────────────────────────────────────────────────────── */
-  --cdx-bg-void: #ffffff;
-  --cdx-bg-base: #f8fafc;
-  --cdx-bg-surface: #f1f5f9;
-  --cdx-bg-raised: #e2e8f0;
-  --cdx-bg-elevated: #cbd5e1;
-  --cdx-bg-overlay: rgba(255, 255, 255, 0.82);
-  --cdx-bg-scrim: rgba(0, 0, 0, 0.42);
+  /* typography fallbacks */
+  --cdx-text-caption: 12px;
+  --cdx-text-body: 13px;
+  --cdx-text-body-lg: 14px;
+  --cdx-text-h4: 14px;
+  --cdx-text-overline: 11px;
+  --cdx-font-mono: var(--font-mono);
 
-  /* ── Glass ─────────────────────────────────────────────────────────────── */
-  --cdx-glass-bg: rgba(255, 255, 255, 0.72);
-  --cdx-glass-bg-subtle: rgba(255, 255, 255, 0.5);
-  --cdx-glass-bg-strong: rgba(255, 255, 255, 0.88);
-  --cdx-glass-border: rgba(15, 23, 42, 0.07);
-  --cdx-glass-border-hover: rgba(15, 23, 42, 0.11);
+  /* semantic state */
+  --cdx-state-success-text: var(--success);
+  --cdx-state-success-muted: var(--success-soft);
+  --cdx-state-warning-text: var(--warning);
+  --cdx-state-warning-muted: var(--warning-soft);
+  --cdx-state-error-text: var(--error);
+  --cdx-state-error-muted: var(--error-soft);
 
-  --cdx-glass-l0-bg: rgba(255, 255, 255, 0.5);
-  --cdx-glass-l0-border: 1px solid rgba(15, 23, 42, 0.06);
-  --cdx-glass-l1-bg: rgba(255, 255, 255, 0.62);
-  --cdx-glass-l1-border: 1px solid rgba(15, 23, 42, 0.07);
-  --cdx-glass-l2-bg: rgba(255, 255, 255, 0.82);
-  --cdx-glass-l2-border: 1px solid rgba(15, 23, 42, 0.09);
-  --cdx-glass-l3-bg: rgba(255, 255, 255, 0.92);
-  --cdx-glass-l3-border: 1px solid rgba(15, 23, 42, 0.11);
-  --cdx-glass-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.5);
+  /* shadow fallbacks */
+  --cdx-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --cdx-shadow-md: 0 4px 12px rgba(0, 0, 0, 0.35);
+  --cdx-shadow-lg: 0 8px 24px rgba(0, 0, 0, 0.4);
+  --cdx-shadow-2xl: 0 24px 64px rgba(0, 0, 0, 0.5);
+  --cdx-inset-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  --cdx-inset-highlight-strong: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --cdx-glass-sheen: linear-gradient(180deg, rgba(255,255,255,0.04), transparent);
+  --cdx-glow-accent-sm: 0 0 0 1px var(--accent-soft);
+  --cdx-glow-accent: 0 0 24px var(--accent-glow);
+  --cdx-glow-aurora: 0 0 24px rgba(43, 180, 194, 0.4);
+  --cdx-live-accent-glow: var(--accent-glow);
 
-  /* ── Borders ───────────────────────────────────────────────────────────── */
-  --cdx-border-subtle: rgba(15, 23, 42, 0.06);
-  --cdx-border-default: rgba(15, 23, 42, 0.11);
-  --cdx-border-strong: rgba(15, 23, 42, 0.16);
-  --cdx-border-accent: rgba(14, 165, 233, 0.42);
+  /* badge fallbacks */
+  --cdx-badge-bg: var(--surface);
+  --cdx-badge-border: var(--border);
+  --cdx-badge-color: var(--text);
+  --cdx-badge-font-size: 11px;
+  --cdx-badge-font-weight: 500;
+  --cdx-badge-height: 22px;
+  --cdx-badge-padding: 0 8px;
+  --cdx-badge-radius: var(--r-full);
+  --cdx-badge-info-bg: var(--surface);
+  --cdx-badge-info-border: var(--border);
+  --cdx-badge-info-color: var(--text-2);
+  --cdx-badge-success-bg: var(--success-soft);
+  --cdx-badge-success-border: rgba(16, 185, 129, 0.25);
+  --cdx-badge-success-color: var(--success);
+  --cdx-badge-warning-bg: var(--warning-soft);
+  --cdx-badge-warning-border: rgba(245, 158, 11, 0.25);
+  --cdx-badge-warning-color: var(--warning);
+  --cdx-badge-error-bg: var(--error-soft);
+  --cdx-badge-error-border: rgba(239, 68, 68, 0.25);
+  --cdx-badge-error-color: var(--error);
 
-  /* ── Text ──────────────────────────────────────────────────────────────── */
-  --cdx-text-primary: #0f172a;
-  --cdx-text-secondary: #334155;
-  --cdx-text-tertiary: #475569;
-  --cdx-text-muted: #94a3b8;
-  --cdx-text-faint: #cbd5e1;
-  --cdx-text-accent: #0ea5e9;
-  --cdx-text-on-accent: #ffffff;
+  /* button fallbacks */
+  --cdx-btn-aurora-bg: var(--accent);
+  --cdx-btn-aurora-border: var(--accent);
+  --cdx-btn-aurora-color: white;
+  --cdx-btn-aurora-shadow: 0 0 0 1px var(--accent);
+  --cdx-btn-danger-bg: var(--error-soft);
+  --cdx-btn-danger-bg-hover: var(--error-soft);
+  --cdx-btn-danger-border: rgba(239, 68, 68, 0.25);
+  --cdx-btn-danger-color: var(--error);
+  --cdx-btn-font-size-lg: 14px;
+  --cdx-btn-font-size-md: 13px;
+  --cdx-btn-font-size-sm: 12px;
+  --cdx-btn-font-size-xl: 16px;
+  --cdx-btn-font-size-xs: 11px;
 
-  /* ── Interactive ───────────────────────────────────────────────────────── */
-  --cdx-interactive-hover: rgba(15, 23, 42, 0.04);
-  --cdx-interactive-active: rgba(15, 23, 42, 0.08);
-  --cdx-interactive-selected: rgba(14, 165, 233, 0.09);
-  --cdx-interactive-focus-ring: rgba(14, 165, 233, 0.42);
+  /* glass blur fallbacks */
+  --cdx-glass-l0-blur: blur(20px);
+  --cdx-glass-l0-saturate: saturate(140%);
+  --cdx-glass-l1-blur: blur(20px);
+  --cdx-glass-l1-saturate: saturate(140%);
+  --cdx-glass-l2-blur: blur(20px);
+  --cdx-glass-l2-saturate: saturate(140%);
+  --cdx-glass-l3-blur: blur(24px);
+  --cdx-glass-l3-saturate: saturate(140%);
+  --cdx-glass-l3-border: 1px solid var(--border);
+  --cdx-glass-blur-heavy: blur(14px);
 
-  /* ── Accent shift (brighter sky for light) ─────────────────────────────── */
-  --cdx-accent-500: #0ea5e9;
-  --cdx-accent-400: #38bdf8;
-  --cdx-accent-600: #0284c7;
+  /* interactive */
+  --cdx-interactive-hover: var(--surface-hover);
+  --cdx-interactive-active: var(--surface-active);
+  --cdx-interactive-focus-ring: var(--accent-soft);
 
-  /* ── State ─────────────────────────────────────────────────────────────── */
-  --cdx-state-success-text: #16a34a;
-  --cdx-state-warning-text: #d97706;
-  --cdx-state-error-text: #dc2626;
-  --cdx-state-info-text: #2563eb;
+  /* motion */
+  --cdx-duration-fast: var(--duration-fast);
+  --cdx-duration-normal: var(--duration-normal);
+  --cdx-duration-moderate: var(--duration-normal);
+  --cdx-ease-default: var(--ease-default);
+  --cdx-ease-spring: var(--ease-default);
+  --cdx-ease-smooth: cubic-bezier(0.4, 0, 0.2, 1);
 
-  /* ── Shadows (softer in light) ─────────────────────────────────────────── */
-  --cdx-shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.06);
-  --cdx-shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.06);
-  --cdx-shadow-md: 0 4px 6px rgba(0, 0, 0, 0.07), 0 2px 4px rgba(0, 0, 0, 0.06);
-  --cdx-shadow-lg: 0 10px 15px rgba(0, 0, 0, 0.1), 0 4px 6px rgba(0, 0, 0, 0.05);
-  --cdx-shadow-xl: 0 20px 25px rgba(0, 0, 0, 0.1), 0 8px 10px rgba(0, 0, 0, 0.04);
-  --cdx-shadow-2xl: 0 25px 50px rgba(0, 0, 0, 0.15);
-  --cdx-shadow-float: 0 8px 16px rgba(0, 0, 0, 0.08);
-  --cdx-shadow-float-hover: 0 12px 24px rgba(0, 0, 0, 0.12);
+  /* z-index */
+  --cdx-z-modal: var(--z-modal);
 
-  /* ── Glow (lighter) ────────────────────────────────────────────────────── */
-  --cdx-glow-accent: 0 0 0 1px var(--cdx-accent-500), 0 0 22px rgba(14, 165, 233, 0.16);
-  --cdx-glow-accent-sm: 0 0 0 1px var(--cdx-accent-500), 0 0 12px rgba(14, 165, 233, 0.13);
-  --cdx-glow-accent-lg: 0 0 0 1px var(--cdx-accent-500), 0 0 30px rgba(14, 165, 233, 0.21);
-
-  /* ── Inset ─────────────────────────────────────────────────────────────── */
-  --cdx-inset-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.5);
-  --cdx-inset-highlight-strong: inset 0 1px 0 rgba(255, 255, 255, 0.7);
-
-  /* ── Scrollbar ─────────────────────────────────────────────────────────── */
-  --cdx-scrollbar-thumb: rgba(15, 23, 42, 0.11);
-  --cdx-scrollbar-thumb-hover: rgba(15, 23, 42, 0.21);
-
-  /* ── Input ─────────────────────────────────────────────────────────────── */
-  --cdx-input-bg: rgba(255, 255, 255, 0.62);
-  --cdx-input-bg-hover: rgba(255, 255, 255, 0.72);
-  --cdx-input-bg-focus: rgba(255, 255, 255, 0.82);
-  --cdx-input-bg-disabled: rgba(241, 245, 249, 0.5);
-
-  /* ── Aurora + glow tinted for light ────────────────────────────────────── */
-  --cdx-aurora-field: radial-gradient(ellipse 70% 55% at 50% -10%, rgba(14, 165, 233, 0.08), transparent 65%),
-    radial-gradient(ellipse 50% 45% at 92% 8%, rgba(139, 92, 246, 0.06), transparent 60%),
-    radial-gradient(ellipse 45% 40% at 6% 96%, rgba(236, 72, 153, 0.04), transparent 60%);
-}
-
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme="dark"]) {
-    color-scheme: light;
-
-    --cdx-bg-void: #ffffff;
-    --cdx-bg-base: #f8fafc;
-    --cdx-bg-surface: #f1f5f9;
-    --cdx-bg-raised: #e2e8f0;
-    --cdx-bg-elevated: #cbd5e1;
-    --cdx-bg-overlay: rgba(255, 255, 255, 0.82);
-    --cdx-bg-scrim: rgba(0, 0, 0, 0.42);
-
-    --cdx-glass-bg: rgba(255, 255, 255, 0.72);
-    --cdx-glass-bg-subtle: rgba(255, 255, 255, 0.5);
-    --cdx-glass-bg-strong: rgba(255, 255, 255, 0.88);
-    --cdx-glass-border: rgba(15, 23, 42, 0.07);
-    --cdx-glass-border-hover: rgba(15, 23, 42, 0.11);
-
-    --cdx-glass-l0-bg: rgba(255, 255, 255, 0.5);
-    --cdx-glass-l0-border: 1px solid rgba(15, 23, 42, 0.06);
-    --cdx-glass-l1-bg: rgba(255, 255, 255, 0.62);
-    --cdx-glass-l1-border: 1px solid rgba(15, 23, 42, 0.07);
-    --cdx-glass-l2-bg: rgba(255, 255, 255, 0.82);
-    --cdx-glass-l2-border: 1px solid rgba(15, 23, 42, 0.09);
-    --cdx-glass-l3-bg: rgba(255, 255, 255, 0.92);
-    --cdx-glass-l3-border: 1px solid rgba(15, 23, 42, 0.11);
-
-    --cdx-border-subtle: rgba(15, 23, 42, 0.06);
-    --cdx-border-default: rgba(15, 23, 42, 0.11);
-    --cdx-border-strong: rgba(15, 23, 42, 0.16);
-    --cdx-border-accent: rgba(14, 165, 233, 0.42);
-
-    --cdx-text-primary: #0f172a;
-    --cdx-text-secondary: #334155;
-    --cdx-text-tertiary: #475569;
-    --cdx-text-muted: #94a3b8;
-    --cdx-text-faint: #cbd5e1;
-    --cdx-text-accent: #0ea5e9;
-    --cdx-text-on-accent: #ffffff;
-
-    --cdx-interactive-hover: rgba(15, 23, 42, 0.04);
-    --cdx-interactive-active: rgba(15, 23, 42, 0.08);
-    --cdx-interactive-selected: rgba(14, 165, 233, 0.09);
-    --cdx-interactive-focus-ring: rgba(14, 165, 233, 0.42);
-
-    --cdx-accent-500: #0ea5e9;
-    --cdx-accent-400: #38bdf8;
-    --cdx-accent-600: #0284c7;
-
-    --cdx-state-success-text: #16a34a;
-    --cdx-state-warning-text: #d97706;
-    --cdx-state-error-text: #dc2626;
-    --cdx-state-info-text: #2563eb;
-
-    --cdx-shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.06);
-    --cdx-shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.06);
-    --cdx-shadow-md: 0 4px 6px rgba(0, 0, 0, 0.07), 0 2px 4px rgba(0, 0, 0, 0.06);
-    --cdx-shadow-lg: 0 10px 15px rgba(0, 0, 0, 0.1), 0 4px 6px rgba(0, 0, 0, 0.05);
-    --cdx-shadow-xl: 0 20px 25px rgba(0, 0, 0, 0.1), 0 8px 10px rgba(0, 0, 0, 0.04);
-    --cdx-shadow-2xl: 0 25px 50px rgba(0, 0, 0, 0.15);
-    --cdx-shadow-float: 0 8px 16px rgba(0, 0, 0, 0.08);
-    --cdx-shadow-float-hover: 0 12px 24px rgba(0, 0, 0, 0.12);
-
-    --cdx-glow-accent: 0 0 0 1px var(--cdx-accent-500), 0 0 22px rgba(14, 165, 233, 0.16);
-    --cdx-glow-accent-sm: 0 0 0 1px var(--cdx-accent-500), 0 0 12px rgba(14, 165, 233, 0.13);
-    --cdx-glow-accent-lg: 0 0 0 1px var(--cdx-accent-500), 0 0 30px rgba(14, 165, 233, 0.21);
-
-    --cdx-inset-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.5);
-    --cdx-inset-highlight-strong: inset 0 1px 0 rgba(255, 255, 255, 0.7);
-
-    --cdx-scrollbar-thumb: rgba(15, 23, 42, 0.11);
-    --cdx-scrollbar-thumb-hover: rgba(15, 23, 42, 0.21);
-
-    --cdx-input-bg: rgba(255, 255, 255, 0.62);
-    --cdx-input-bg-hover: rgba(255, 255, 255, 0.72);
-    --cdx-input-bg-focus: rgba(255, 255, 255, 0.82);
-    --cdx-input-bg-disabled: rgba(241, 245, 249, 0.5);
-  }
+  /* legacy token names still in some files */
+  --accent: var(--accent);
+  --accent-soft: var(--accent-soft);
+  --text: var(--text);
+  --text-dim: var(--text-2);
+  --text-faint: var(--text-3);
+  --hair: var(--border);
+  --border: var(--border);
+  --sidebar-text: var(--text);
+  --sidebar-text-dim: var(--text-2);
+  --sidebar-hover: var(--surface-hover);
+  --sidebar-active: var(--surface);
+  --sidebar-hair: var(--border);
+  --sidebar-bg: var(--bg);
+  --panel: var(--surface);
+  --panel-solid: var(--surface);
+  --card: var(--surface);
+  --card-hi: var(--surface);
+  --card-border: var(--border);
+  --composer: var(--surface);
+  --composer-glass: var(--surface);
+  --composer-border: var(--border);
+  --tool-card-bg: var(--surface);
+  --tool-card-border: var(--border);
+  --tool-card-hover: var(--surface-hover);
+  --user-bubble: var(--surface);
+  --user-bubble-border: var(--border);
+  --skeleton: rgba(255, 255, 255, 0.04);
+  --skeleton-shine: rgba(255, 255, 255, 0.08);
+  --amber: var(--warning);
+  --void: var(--bg);
+  --ink: var(--bg);
+  --graphite: var(--surface);
+  --slate: var(--surface);
+  --teal-grey: var(--text-2);
+  --cyan-glow: var(--accent);
+  --muted-text: var(--text-2);
+  --float-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+  --win: var(--bg);
+  --win-solid: var(--bg);
+  --spatial-glow: var(--accent-soft);
+  --hover: var(--surface-hover);
+  --sel: var(--accent-soft);
+  --rwin: var(--r-lg);
+  --rcard: var(--r-lg);
+  --rsm: var(--r-md);
+  --surface: var(--surface);
+  --elevated: var(--surface);
+  --amber-400: var(--warning);
+  --violet-400: #A78BFA;
+  --violet-500: #8B5CF6;
+  --magenta-400: #F472B6;
+  --magenta-500: #EC4899;
 }

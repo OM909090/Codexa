@@ -4,7 +4,7 @@ import type { Settings as SettingsType } from '@shared/settings'
 import { KOKORO_VOICES, TTS_HTTP_URL } from '@shared/voice'
 import { useUsage } from './useLiveTasks'
 import { McpSettings } from './McpSettings'
-import McpMarketplace from './McpMarketplace'
+// McpMarketplace removed in redesign
 import { motion, AnimatePresence } from 'framer-motion'
 import {
   Key, Mic, FolderOpen, Palette, Shield, Plug, Smartphone, Info,
@@ -897,7 +897,7 @@ function McpPanel() {
         </p>
       </div>
 
-      <McpMarketplace />
+      {/* McpMarketplace removed in redesign */}
 
       <hr className="settings-divider" />
 

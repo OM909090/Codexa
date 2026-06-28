@@ -1,0 +1,136 @@
+/* ═══════════════════════════════════════════════════════════════════════════════
+   CODEXA · TOP BAR — flat dark with custom tab strip
+   ─────────────────────────────────────────────────────────────────────────────
+   36px tall. Background `--bg`, single-pixel bottom border.
+   No glass, no gradients. Active tab = blue underline.
+   ═══════════════════════════════════════════════════════════════════════════════ */
+
+.topbar {
+  height: var(--topbar-h);
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 var(--s-3);
+  -webkit-app-region: drag;       /* allow dragging window from empty space */
+  user-select: none;
+}
+
+.topbar__left,
+.topbar__right {
+  display: flex;
+  align-items: center;
+  gap: var(--s-3);
+  -webkit-app-region: no-drag;
+}
+
+/* ── Navigation arrows ──────────────────────────────────────────────────── */
+.topbar__nav {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.topbar__nav-btn {
+  width: 24px;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--r-md);
+  color: var(--text-3);
+  transition: background var(--duration-fast) var(--ease-default),
+              color var(--duration-fast) var(--ease-default);
+}
+.topbar__nav-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.topbar__nav-btn:active { background: var(--surface-active); }
+
+/* ── Custom tab strip ───────────────────────────────────────────────────── */
+.topbar__tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  background: var(--surface);
+  border-radius: var(--r-md);
+}
+.topbar__tab {
+  min-width: 24px;
+  height: 20px;
+  padding: 0 6px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-3);
+  border-radius: var(--r-sm);
+  transition: background var(--duration-fast) var(--ease-default),
+              color var(--duration-fast) var(--ease-default);
+}
+.topbar__tab:hover { color: var(--text); }
+.topbar__tab--active {
+  background: var(--bg);
+  color: var(--text);
+  box-shadow: 0 1px 0 0 var(--accent);
+}
+
+/* ── Quick action icons ─────────────────────────────────────────────────── */
+.topbar__actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: var(--s-2);
+}
+.topbar__action {
+  width: 26px;
+  height: 26px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--r-md);
+  color: var(--text-2);
+  transition: background var(--duration-fast) var(--ease-default),
+              color var(--duration-fast) var(--ease-default);
+}
+.topbar__action:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.topbar__action:active { background: var(--surface-active); }
+
+/* ── Right side: workspace name + tray ──────────────────────────────────── */
+.topbar__workspace {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-2);
+  margin-right: var(--s-2);
+}
+.topbar__tray {
+  width: 26px;
+  height: 26px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--r-md);
+  color: var(--text-2);
+  transition: background var(--duration-fast) var(--ease-default),
+              color var(--duration-fast) var(--ease-default);
+}
+.topbar__tray:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.topbar__tray-static {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-2);
+  padding: 0 var(--s-1);
+}
+.topbar__clock {
+  font-size: 12px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+  padding-left: var(--s-2);
+}

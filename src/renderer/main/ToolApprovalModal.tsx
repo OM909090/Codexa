@@ -1,146 +1,156 @@
-import { useEffect, useRef, useState, useCallback } from 'react'
-import { motion } from 'framer-motion'
-import { AlertTriangle, ShieldCheck, Zap } from 'lucide-react'
-import type { ToolApprovalRequest } from '@shared/ipc'
-import './tool-approval.css'
+import { useEffect, useRef, useState } from 'react'
+import { X } from 'lucide-react'
+import './ToolApprovalModal.css'
 
 interface Props {
-  request: ToolApprovalRequest
-  onRespond: (approved: boolean) => void
+  /** Title of the tool requesting approval. */
+  toolName: string
+  /** ID for matching in the approval pipeline. */
+  toolId: string
+  /** Workspace / agent context. */
+  workspace: string
+  /** Whether the action is destructive (changes the modal styling). */
+  destructive: boolean
+  /** Human-readable reason. */
+  reason: string
+  /** Input payload preview (JSON.stringify'd by parent). */
+  inputPreview: string
+  /** User response. */
+  onRespond: (approved: boolean, remember: boolean) => void
 }
 
-export function ToolApprovalModal({ request, onRespond }: Props) {
+/**
+ * ToolApprovalModal — clean flat modal for confirming destructive tool use.
+ *
+ * Layout:
+ *   ┌──────────────────────────────────────────┐
+ *   │ [icon] Tool Approval Required         [×]│
+ *   │        {reason}                          │
+ *   │                                          │
+ *   │ Tool:  {toolName}                        │
+ *   │        [destructive] [workspace] [id]    │
+ *   │                                          │
+ *   │ Input                                    │
+ *   │ ┌──────────────────────────────────────┐ │
+ *   │ │ {preview}                            │ │
+ *   │ └──────────────────────────────────────┘ │
+ *   │                                          │
+ *   │ [ ] Always allow this tool               │
+ *   │                                          │
+ *   │           [Deny]    [Allow]              │
+ *   └──────────────────────────────────────────┘
+ */
+export function ToolApprovalModal({
+  toolName,
+  toolId,
+  workspace,
+  destructive,
+  reason,
+  inputPreview,
+  onRespond,
+}: Props) {
+  const [remember, setRemember] = useState(false)
   const allowRef = useRef<HTMLButtonElement>(null)
-  const [alwaysAllow, setAlwaysAllow] = useState(false)
-  const panelRef = useRef<HTMLDivElement>(null)
 
+  // Focus the primary action on mount so Enter works immediately.
   useEffect(() => {
     allowRef.current?.focus()
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onRespond(false)
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [onRespond])
-
-  useEffect(() => {
-    if (!panelRef.current) return
-    const container = panelRef.current
-    const focusable = container.querySelectorAll<HTMLElement>(
-      'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
-    )
-    const first = focusable[0]
-    const last = focusable[focusable.length - 1]
-
-    function handleTab(e: KeyboardEvent) {
-      if (e.key !== 'Tab') return
-      if (e.shiftKey && document.activeElement === first) {
-        e.preventDefault()
-        last?.focus()
-      } else if (!e.shiftKey && document.activeElement === last) {
-        e.preventDefault()
-        first?.focus()
-      }
-    }
-    container.addEventListener('keydown', handleTab)
-    return () => container.removeEventListener('keydown', handleTab)
   }, [])
 
-  const handleApprove = useCallback(() => {
-    onRespond(true)
-  }, [onRespond])
-
-  const handleDeny = useCallback(() => {
-    onRespond(false)
-  }, [onRespond])
-
-  const inputStr = JSON.stringify(request.toolInput, null, 2)
+  // Esc cancels (deny).
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onRespond(false, remember)
+    }
+    window.addEventListener('keydown', handler)
+    return () => window.removeEventListener('keydown', handler)
+  }, [onRespond, remember])
 
   return (
-    <motion.div
-      className="ta-backdrop"
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1 }}
-      exit={{ opacity: 0 }}
-      transition={{ duration: 0.18 }}
-      onClick={handleDeny}
+    <div
+      className="approval"
       role="dialog"
       aria-modal="true"
-      aria-label="Tool approval required"
+      aria-labelledby="approval-title"
+      onClick={(e) => {
+        // click on backdrop = deny
+        if (e.target === e.currentTarget) onRespond(false, remember)
+      }}
     >
-      <motion.div
-        className="ta-panel"
-        ref={panelRef}
-        variants={{
-          hidden: { opacity: 0, y: 24, scale: 0.97 },
-          show: { opacity: 1, y: 0, scale: 1, transition: { type: 'spring', stiffness: 260, damping: 28 } },
-          exit: { opacity: 0, y: 12, scale: 0.98, transition: { duration: 0.18 } },
-        }}
-        initial="hidden"
-        animate="show"
-        exit="exit"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="ta-icon-wrap">
-          {request.destructive ? (
-            <AlertTriangle width={28} height={28} className="ta-icon-warn" />
-          ) : (
-            <Zap width={28} height={28} className="ta-icon-safe" />
-          )}
+      <div className="approval__panel">
+        {/* Header */}
+        <div className="approval__header">
+          <div className={`approval__icon ${destructive ? 'is-destructive' : ''}`}>
+            ⚠
+          </div>
+          <div className="approval__header-text">
+            <h2 id="approval-title" className="approval__title">
+              Tool Approval Required
+            </h2>
+            <p className="approval__reason">{reason}</p>
+          </div>
+          <button
+            className="approval__close"
+            onClick={() => onRespond(false, remember)}
+            aria-label="Cancel"
+            type="button"
+          >
+            <X size={16} />
+          </button>
         </div>
 
-        <h2 className="ta-title">Tool Approval Required</h2>
-        <p className="ta-reason">{request.reason}</p>
-
-        <div className="ta-section">
-          <div className="ta-section-label">Tool</div>
-          <div className="ta-tool-info">
-            <span className="ta-tool-name">{request.toolName}</span>
-            <div className="ta-tool-meta">
-              <span className={`ta-badge ${request.destructive ? 'ta-badge-danger' : 'ta-badge-safe'}`}>
-                {request.destructive ? 'Destructive' : 'Non-destructive'}
-              </span>
-              <span className="ta-badge">{request.workspace}</span>
-              <span className="ta-badge">{request.toolId}</span>
+        {/* Body */}
+        <div className="approval__body">
+          <div className="approval__field">
+            <div className="approval__label">Tool</div>
+            <div className="approval__tool-row">
+              <code className="approval__tool-name">{toolName}</code>
+              {destructive && (
+                <span className="approval__badge approval__badge--destructive">
+                  destructive
+                </span>
+              )}
+              <span className="approval__badge">{workspace}</span>
+              <span className="approval__badge">{toolId}</span>
             </div>
+          </div>
+
+          <div className="approval__field">
+            <div className="approval__label">Input</div>
+            <pre className="approval__code">{inputPreview}</pre>
           </div>
         </div>
 
-        {Object.keys(request.toolInput).length > 0 && (
-          <div className="ta-section">
-            <div className="ta-section-label">Input</div>
-            <div className="ta-code-wrap">
-              <pre className="ta-code">
-                {inputStr.length > 600 ? inputStr.slice(0, 600) + '\n…' : inputStr}
-              </pre>
-            </div>
+        {/* Footer */}
+        <div className="approval__footer">
+          <label className="approval__remember">
+            <input
+              type="checkbox"
+              checked={remember}
+              onChange={(e) => setRemember(e.target.checked)}
+            />
+            <span>Always allow this tool</span>
+          </label>
+
+          <div className="approval__actions">
+            <button
+              className="approval__btn approval__btn--deny"
+              onClick={() => onRespond(false, remember)}
+              type="button"
+            >
+              Deny
+            </button>
+            <button
+              ref={allowRef}
+              className="approval__btn approval__btn--allow"
+              onClick={() => onRespond(true, remember)}
+              type="button"
+            >
+              Allow
+            </button>
           </div>
-        )}
-
-        <div className={`ta-banner ${request.destructive ? 'ta-banner-danger' : 'ta-banner-safe'}`}>
-          {request.destructive ? (
-            <><AlertTriangle width={14} height={14} /> This action is marked as DESTRUCTIVE</>
-          ) : (
-            <><ShieldCheck width={14} height={14} /> This action is safe to run</>
-          )}
         </div>
-
-        <label className="ta-always" onClick={(e) => e.stopPropagation()}>
-          <div
-            className={`ta-toggle ${alwaysAllow ? 'on' : ''}`}
-            onClick={(e) => { e.stopPropagation(); setAlwaysAllow(!alwaysAllow) }}
-            role="switch"
-            aria-checked={alwaysAllow}
-            tabIndex={0}
-          />
-          <span>Always allow this tool in this workspace</span>
-        </label>
-
-        <div className="ta-actions">
-          <button className="ta-btn-deny" onClick={handleDeny}>Deny</button>
-          <button className="ta-btn-allow" ref={allowRef} onClick={handleApprove}>Allow</button>
-        </div>
-      </motion.div>
-    </motion.div>
+      </div>
+    </div>
   )
 }

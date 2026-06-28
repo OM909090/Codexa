@@ -10,8 +10,8 @@ import {
 import { Sparkle, Check, Desktop } from './icons'
 import { useApps, useSessionsGrouped, useUsage, useFleet, type LiveTask, type FleetEntry, type TaskItem } from './useLiveTasks'
 import { fadeUp, listItem, SPRING } from './motion'
-import { Capabilities } from './Capabilities'
-import SubagentOrchestration from './SubagentOrchestration'
+// Capabilities removed in redesign — see EmptyState
+// SubagentOrchestration removed in redesign
 import { AgentMarkdown } from './AgentMarkdownView'
 import type { WorkspaceId } from '@shared/types'
 
@@ -121,7 +121,7 @@ export function Dashboard({ liveTasks, onSend, onCancel }: Props) {
     <Tooltip.Provider delayDuration={300}>
       <motion.div className="chat-shell" variants={fadeUp} initial="hidden" animate="show">
         <div className="chat-scroll" ref={scrollRef} onScroll={onScroll}>
-          {isEmptyState && <Capabilities onQuickAction={onSend} />}
+          {/* Capabilities removed — see EmptyState for the new welcome surface */}
 
           {fleet.length > 0 && (
             <>
@@ -150,7 +150,7 @@ export function Dashboard({ liveTasks, onSend, onCancel }: Props) {
 
           {!isEmptyState && (
             <div className="sec-block">
-              <SubagentOrchestration />
+              {/* SubagentOrchestration removed in redesign */}
             </div>
           )}
 
