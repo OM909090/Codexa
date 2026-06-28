@@ -5,43 +5,51 @@ import {
   Monitor,
   FolderCode,
   Search,
-  Inspect,
   Mic,
   Blocks,
   Bot,
   Code2,
+  Inspect,
+  GitBranch,
+  Bug,
+  Rocket,
+  MessageSquare,
   type LucideIcon
 } from 'lucide-react'
 import { onboardingStagger, onboardingItem } from './motion'
 
 interface QuickStart {
-  icon: string
-  text: string
+  icon: LucideIcon
+  label: string
   prompt: string
+  accent: string
 }
 
 const QUICK_STARTS: QuickStart[] = [
-  { icon: '📁', text: '"Explain the structure of my project"', prompt: 'Explain the structure of my project' },
-  { icon: '🔍', text: '"Find all TODO comments in my codebase"', prompt: 'Find all TODO comments in my codebase' },
-  { icon: '🌐', text: '"What\'s new in React 19?"', prompt: "What's new in React 19?" },
-  { icon: '🖥️', text: '"Take a screenshot of my desktop"', prompt: 'Take a screenshot of my desktop' },
+  { icon: GitBranch,     label: 'Explain the structure of my project', prompt: 'Explain the structure of my project', accent: 'teal' },
+  { icon: Search,        label: 'Find every TODO in this codebase',    prompt: 'Find every TODO in this codebase',          accent: 'violet' },
+  { icon: Rocket,        label: "What's new in React 19?",             prompt: "What's new in React 19?",                  accent: 'amber' },
+  { icon: Monitor,       label: 'Take a screenshot of my desktop',     prompt: 'Take a screenshot of my desktop',          accent: 'magenta' },
+  { icon: Bug,           label: 'Run the tests and summarise failures',prompt: 'Run the tests and summarise failures',     accent: 'teal' },
+  { icon: MessageSquare, label: 'Draft a release note from recent commits', prompt: 'Draft a release note from recent commits', accent: 'violet' },
 ]
 
 interface Capability {
   icon: LucideIcon
   label: string
+  group: 'see' | 'act' | 'extend'
 }
 
 const CAPABILITIES: Capability[] = [
-  { icon: Globe, label: 'Browse' },
-  { icon: Monitor, label: 'Screen' },
-  { icon: FolderCode, label: 'Files' },
-  { icon: Search, label: 'Search' },
-  { icon: Mic, label: 'Voice' },
-  { icon: Blocks, label: 'MCP' },
-  { icon: Bot, label: 'Agents' },
-  { icon: Code2, label: 'Code' },
-  { icon: Inspect, label: 'Inspect' },
+  { icon: Globe,        label: 'Browse',  group: 'see' },
+  { icon: Monitor,      label: 'Screen',  group: 'see' },
+  { icon: FolderCode,   label: 'Files',   group: 'see' },
+  { icon: Search,       label: 'Search',  group: 'see' },
+  { icon: Mic,          label: 'Voice',   group: 'act' },
+  { icon: Code2,        label: 'Code',    group: 'act' },
+  { icon: Inspect,      label: 'Inspect', group: 'act' },
+  { icon: Bot,          label: 'Agents',  group: 'extend' },
+  { icon: Blocks,       label: 'MCP',     group: 'extend' },
 ]
 
 interface Props {
@@ -56,50 +64,60 @@ export function Capabilities({ onQuickAction }: Props) {
       initial="hidden"
       animate="show"
     >
-      {/* Icon */}
-      <motion.div className="onboarding__icon" variants={onboardingItem}>
-        <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-          <path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z" />
+      {/* Brand mark — a soft aurora glyph, not an emoji */}
+      <motion.div className="onboarding__mark" variants={onboardingItem}>
+        <svg width="44" height="44" viewBox="0 0 44 44" fill="none" aria-hidden>
+          <defs>
+            <linearGradient id="cdx-onb-grad" x1="0" y1="0" x2="44" y2="44" gradientUnits="userSpaceOnUse">
+              <stop offset="0" stopColor="var(--cdx-accent-400)" />
+              <stop offset="0.55" stopColor="var(--cdx-violet-500)" />
+              <stop offset="1" stopColor="var(--cdx-magenta-500)" />
+            </linearGradient>
+          </defs>
+          <path
+            d="M22 6l3.6 9.6L36 19l-10.4 3.4L22 32l-3.6-9.6L8 19l10.4-3.4z"
+            fill="url(#cdx-onb-grad)"
+            opacity="0.95"
+          />
         </svg>
       </motion.div>
 
       {/* Title */}
       <motion.h1 className="onboarding__title" variants={onboardingItem}>
-        Welcome to Codexa
+        What can I help you build?
       </motion.h1>
 
       {/* Subtitle */}
       <motion.p className="onboarding__subtitle" variants={onboardingItem}>
-        Your AI assistant that can see, think, and build for you.
-        Type a message below or try one of these quick starts.
+        Your AI partner that sees your code, controls your desktop, and runs
+        agents in parallel. Pick a quick start or type your own below.
       </motion.p>
 
-      {/* Quick start actions */}
+      {/* Quick start grid — 2x3, roomy cards instead of cramped rows */}
       <motion.div className="onboarding__quickstart" variants={onboardingItem}>
-        <div className="onboarding__quickstart-label">Try it now</div>
-        {QUICK_STARTS.map((qs) => (
-          <motion.div
-            key={qs.text}
-            className="onboarding__quickstart-item"
-            variants={onboardingItem}
-            onClick={() => onQuickAction?.(qs.prompt)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault()
-                onQuickAction?.(qs.prompt)
-              }
-            }}
-            role="button"
-            tabIndex={0}
-            aria-label={`Try: ${qs.text}`}
-          >
-            <span className="onboarding__quickstart-icon" aria-hidden="true">{qs.icon}</span>
-            <span className="onboarding__quickstart-text">{qs.text}</span>
-            <span className="onboarding__quickstart-arrow">
-              <ArrowRight size={14} />
-            </span>
-          </motion.div>
-        ))}
+        {QUICK_STARTS.map((qs) => {
+          const Icon = qs.icon
+          return (
+            <motion.button
+              key={qs.label}
+              type="button"
+              className={`onboarding__quickstart-item onboarding__quickstart-item--${qs.accent}`}
+              variants={onboardingItem}
+              onClick={() => onQuickAction?.(qs.prompt)}
+              whileHover={{ y: -2 }}
+              whileTap={{ scale: 0.98 }}
+              transition={{ type: 'spring', stiffness: 360, damping: 26 }}
+            >
+              <span className="onboarding__quickstart-icon" aria-hidden>
+                <Icon size={16} strokeWidth={1.8} />
+              </span>
+              <span className="onboarding__quickstart-text">{qs.label}</span>
+              <span className="onboarding__quickstart-arrow" aria-hidden>
+                <ArrowRight size={14} />
+              </span>
+            </motion.button>
+          )
+        })}
       </motion.div>
 
       {/* Capability pills */}
@@ -107,8 +125,8 @@ export function Capabilities({ onQuickAction }: Props) {
         {CAPABILITIES.map((cap) => {
           const Icon = cap.icon
           return (
-            <motion.span className="onboarding__capability" key={cap.label} variants={onboardingItem}>
-              <Icon size={14} strokeWidth={1.8} />
+            <motion.span className={`onboarding__capability onboarding__capability--${cap.group}`} key={cap.label} variants={onboardingItem}>
+              <Icon size={13} strokeWidth={1.8} />
               {cap.label}
             </motion.span>
           )

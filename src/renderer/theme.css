@@ -76,8 +76,10 @@
   --cdx-amber-700: #b45309;
 
   /* ── Magenta (aurora accent — for gradient endpoints) ───────────────────── */
-  --cdx-magenta-400: #f472d6;
-  --cdx-magenta-500: #ec4899;
+  --cdx-magenta-300: #fbcfe8;
+  --cdx-magenta-400: #f5a8d2;
+  --cdx-magenta-500: #e879b9;
+  --cdx-magenta-600: #d44a8f;
 
   /* ═══════════════════════════════════════════════════════════════════════════
      2 · SEMANTIC MAPPINGS

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, useCallback } from 'react'
 import { motion } from 'framer-motion'
 import { AlertTriangle, ShieldCheck, Zap } from 'lucide-react'
 import type { ToolApprovalRequest } from '@shared/ipc'
+import './tool-approval.css'
 
 interface Props {
   request: ToolApprovalRequest

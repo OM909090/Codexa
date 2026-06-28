@@ -244,9 +244,21 @@ export default function SubagentOrchestration() {
 
       {agents.length === 0 ? (
         <div className="orch-empty">
-          <Bot size={22} />
-          <p>No sub-agents running.</p>
-          <span>
+          <div className="orch-empty__visual" aria-hidden>
+            <svg width="80" height="56" viewBox="0 0 80 56" fill="none">
+              {/* Three dormant agent nodes, softly connected */}
+              <line x1="40" y1="28" x2="16" y2="14" stroke="var(--cdx-border-subtle)" strokeWidth="1" strokeDasharray="3 3" />
+              <line x1="40" y1="28" x2="64" y2="14" stroke="var(--cdx-border-subtle)" strokeWidth="1" strokeDasharray="3 3" />
+              <line x1="40" y1="28" x2="40" y2="50" stroke="var(--cdx-border-subtle)" strokeWidth="1" strokeDasharray="3 3" />
+              <rect x="32" y="20" width="16" height="16" rx="4" fill="var(--cdx-glass-l2-bg)" stroke="var(--cdx-border-default)" />
+              <circle cx="40" cy="28" r="2.5" fill="var(--cdx-accent-400)" />
+              <rect x="8"  y="6"  width="16" height="16" rx="4" fill="var(--cdx-glass-l1-bg)" stroke="var(--cdx-border-subtle)" />
+              <rect x="56" y="6"  width="16" height="16" rx="4" fill="var(--cdx-glass-l1-bg)" stroke="var(--cdx-border-subtle)" />
+              <rect x="32" y="42" width="16" height="16" rx="4" fill="var(--cdx-glass-l1-bg)" stroke="var(--cdx-border-subtle)" />
+            </svg>
+          </div>
+          <p className="orch-empty__title">No agents running</p>
+          <span className="orch-empty__body">
             When Codexa delegates work, you’ll see each specialist here with its
             own context window.
           </span>
