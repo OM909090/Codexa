@@ -696,6 +696,15 @@ export class Orchestrator implements IOrchestrator {
       }
     }
 
+    // Re-check abort AFTER approval resolves: a task cancelled during the
+    // tool_call emit / approval wait must not still execute a (possibly
+    // destructive) tool in the gap. (SubAgentService already does this.)
+    if (signal.aborted) {
+      const text = `Tool ${call.name} aborted.`
+      this.emit({ type: 'tool_result', taskId, workspace, toolId: call.id, result: text, isError: true })
+      return { text, isError: true }
+    }
+
     const result = await this.tools.execute(call.name, input, signal)
     // Redact secret-shaped substrings before the UI-facing event too — the
     // renderer/log display of a tool's raw output is a separate surface from

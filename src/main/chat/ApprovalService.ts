@@ -27,7 +27,9 @@ export class ApprovalService implements IApprovalService {
     const policy = this.config.get().approvalPolicy
     switch (policy) {
       case 'auto':
-        return Promise.resolve(true)
+        // Honor a cancel that landed before this resolved: an aborted task must
+        // not still auto-approve (and then execute) a tool.
+        return Promise.resolve(!signal?.aborted)
       case 'confirm-destructive':
         return req.destructive ? this.prompt(req, signal) : Promise.resolve(true)
       case 'confirm-all':

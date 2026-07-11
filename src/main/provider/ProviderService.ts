@@ -289,7 +289,14 @@ export class ProviderService implements IProviderService {
 
       // Transient (rate limit / server) error → back off and retry while
       // within both the attempt cap and the cumulative-wait budget.
-      const delay = retryDelayMs(attempt)
+      // Honor the provider's Retry-After on 429 (seconds), capped so a hostile
+      // header can't stall the turn for minutes; otherwise use the backoff
+      // ladder. Retrying too early on 429 just burns the attempt budget.
+      const retryAfter = Number(res.headers.get('retry-after'))
+      const delay =
+        res.status === 429 && Number.isFinite(retryAfter) && retryAfter > 0
+          ? Math.min(retryAfter * 1000, 60_000)
+          : retryDelayMs(attempt)
       if (isTransient(res.status) && attempt < maxRetries && retryWaitMs + delay <= retryBudgetMs) {
         retryWaitMs += delay
         log.warn(`provider ${res.status}, retry ${attempt + 1}/${maxRetries} in ${delay / 1000}s`)
@@ -780,6 +787,7 @@ async function* parseAnthropicStream(
   signal?: AbortSignal
 ): AsyncIterable<ProviderStreamEvent> {
   let inputTokens = 0
+  let outputTokens = 0
   try {
     for await (const parsed of parseSSE(body)) {
       const ev = parsed as AnthropicStreamEvent
@@ -800,18 +808,26 @@ async function* parseAnthropicStream(
           break
         }
         case 'message_delta':
-          if (ev.usage) yield { type: 'usage', usage: { inputTokens: ev.usage.input_tokens ?? inputTokens, outputTokens: ev.usage.output_tokens ?? 0 } }
+          // Accumulate the LATEST usage (Anthropic sends cumulative totals and
+          // may emit message_delta more than once) and emit ONE usage event at
+          // stop, so downstream cost accrual can't double-count.
+          if (ev.usage) {
+            if (typeof ev.usage.input_tokens === 'number') inputTokens = ev.usage.input_tokens
+            if (typeof ev.usage.output_tokens === 'number') outputTokens = ev.usage.output_tokens
+          }
           break
         case 'error':
           yield { type: 'error', message: ev.error?.message ?? 'provider stream error' }
           return
         case 'message_stop':
+          if (inputTokens || outputTokens) yield { type: 'usage', usage: { inputTokens, outputTokens } }
           yield { type: 'stop' }
           return
         default:
           break
       }
     }
+    if (inputTokens || outputTokens) yield { type: 'usage', usage: { inputTokens, outputTokens } }
     yield { type: 'stop' }
   } catch (err) {
     // A caller abort (user cancel) surfaces here as an AbortError on the body
@@ -836,7 +852,12 @@ async function* parseOpenAIStream(
   // before the id/name arrives — buffering prevents that fragment being lost.
   interface ToolAcc { id?: string; name?: string; emitted: boolean; argBuf: string }
   const tools = new Map<number, ToolAcc>()
-  let lastInput = 0
+  // Buffer the latest usage and emit ONE usage event at stop: some OpenAI-
+  // compatible providers send usage on multiple chunks (or cumulatively),
+  // which the incremental-add consumer would otherwise double-count.
+  let usageInput = 0
+  let usageOutput = 0
+  let sawUsage = false
 
   function* flush(idx: number, acc: ToolAcc): Generator<ProviderStreamEvent> {
     if (acc.emitted || !acc.name) return
@@ -878,8 +899,9 @@ async function* parseOpenAIStream(
         }
       }
       if (chunk.usage) {
-        lastInput = chunk.usage.prompt_tokens ?? lastInput
-        yield { type: 'usage', usage: { inputTokens: chunk.usage.prompt_tokens ?? lastInput, outputTokens: chunk.usage.completion_tokens ?? 0 } }
+        sawUsage = true
+        usageInput = chunk.usage.prompt_tokens ?? usageInput
+        usageOutput = chunk.usage.completion_tokens ?? usageOutput
       }
     }
     // Emit any tool that never received a name (fallback) so its args aren't
@@ -891,6 +913,7 @@ async function* parseOpenAIStream(
         if (acc.argBuf) yield { type: 'tool_input', inputJson: acc.argBuf }
       }
     }
+    if (sawUsage) yield { type: 'usage', usage: { inputTokens: usageInput, outputTokens: usageOutput } }
     yield { type: 'stop' }
   } catch (err) {
     if (signal?.aborted || (err as Error)?.name === 'AbortError') { yield { type: 'stop' }; return }
