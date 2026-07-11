@@ -79,6 +79,13 @@ export function registerIpc(c: Container): void {
 
   const ws = (v: unknown): WorkspaceId => (isWorkspaceId(v) ? v : 'assistant')
   const str = (v: unknown): string => (typeof v === 'string' ? security.clamp(v, 100_000) : '')
+  /** Coerce an untrusted list/paging limit to a sane bounded integer so a
+   *  renderer bug (or a huge/negative/NaN value) can't request an unbounded
+   *  scan. Falls back to `fallback` when absent/invalid. */
+  const clampLimit = (v: unknown, fallback: number, max = 1_000): number => {
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < 1) return fallback
+    return Math.min(Math.floor(v), max)
+  }
 
   // Attachment firewall: bound count, validate shape, whitelist image mime
   // types, and hard-cap sizes so a compromised/renderer bug can't push huge or
@@ -151,9 +158,11 @@ export function registerIpc(c: Container): void {
     const islandWin = c.resolveOptional<BrowserWindow>(KEYS.windowIsland)
     const alive = (w: BrowserWindow | null): w is BrowserWindow => !!w && !w.isDestroyed()
     switch (action) {
-      case 'close': sender?.close(); break
-      case 'minimize': sender?.minimize(); break
-      case 'maximize': sender && (sender.isMaximized() ? sender.unmaximize() : sender.maximize()); break
+      // Guard the sender window too: calling close/minimize/maximize on an
+      // already-destroyed BrowserWindow throws ("Object has been destroyed").
+      case 'close': if (alive(sender)) sender.close(); break
+      case 'minimize': if (alive(sender)) sender.minimize(); break
+      case 'maximize': if (alive(sender)) (sender.isMaximized() ? sender.unmaximize() : sender.maximize()); break
       case 'to-island':
         // Ensure the island is visible even if the user set it to "hidden",
         // otherwise minimizing to a blank island leaves no way back.
@@ -199,7 +208,7 @@ export function registerIpc(c: Container): void {
   handle(IPC.workspaceSwitch, (_e, w: unknown) => workspace.switch(ws(w)))
 
   // ── sessions ──────────────────────────────────────────────────────────────
-  handle(IPC.sessionList, (_e, limit: number) => session.list(typeof limit === 'number' ? limit : 20))
+  handle(IPC.sessionList, (_e, limit: number) => session.list(clampLimit(limit, 20)))
   handle(IPC.sessionListState, () => session.listState())
   handle(IPC.sessionMessages, (_e, id: string) => session.messages(str(id)))
   handle(IPC.sessionNew, (_e, w: unknown) => session.create(ws(w)))
@@ -211,7 +220,7 @@ export function registerIpc(c: Container): void {
   // ── episodic memory ─────────────────────────────────────────────────────────
   const episodes = c.resolve<IEpisodeService>(KEYS.episodes)
   handle(IPC.episodesList, (_e, w: unknown, limit: unknown) =>
-    episodes.recent(isWorkspaceId(w) ? w : undefined, typeof limit === 'number' ? limit : 20)
+    episodes.recent(isWorkspaceId(w) ? w : undefined, clampLimit(limit, 20))
   )
 
   // ── subagents ────────────────────────────────────────────────────────────
@@ -381,7 +390,7 @@ export function registerIpc(c: Container): void {
     if (typeof s.until === 'number') filter.until = s.until
     if (typeof s.includePrivate === 'boolean') filter.includePrivate = s.includePrivate
     if (typeof s.query === 'string') filter.query = security.clamp(s.query, 200)
-    if (typeof s.limit === 'number') filter.limit = s.limit
+    if (typeof s.limit === 'number') filter.limit = clampLimit(s.limit, 100, 2_000)
     return filter
   }
   handle(IPC.knowledgeGraph, (_e, filter: unknown) => knowledge.graph(kfilter(filter)))

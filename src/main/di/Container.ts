@@ -16,6 +16,12 @@ export class Container {
   private disposed = false
 
   register<T>(key: string, value: T): T {
+    // A duplicate key silently replaces the earlier singleton — almost always a
+    // wiring bug (two composition steps claiming the same key). Surface it; the
+    // last writer still wins so boot isn't blocked.
+    if (this.services.has(key)) {
+      log.warn(`Container: service '${key}' is being re-registered (overwriting the previous instance)`)
+    }
     this.services.set(key, value)
     return value
   }
