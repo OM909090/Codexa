@@ -345,7 +345,7 @@ export class OrchestrationService implements IOrchestrationService {
 
     // Phase 1 — mapping wave (isolated subagents summarise their slice).
     this.setPhase('mapping', 'Delegating slice mapping to subagents…')
-    const targets = this.topSlices(DEEP_SLICE_CAP)
+    const targets = await this.selectDeepSlices(run.root, DEEP_SLICE_CAP, signal)
     for (const s of targets) this.setSliceStatus(s.id, 'mapping')
     const mapAgg = await this.safeBatch(run, this.mapperSpecs(run, targets), signal)
     if (signal.aborted) return
@@ -360,9 +360,12 @@ export class OrchestrationService implements IOrchestrationService {
     let fixNarrative = ''
     if (fix) {
       // Phase 3 + 4 — fix/verify loop (bounded). Fixers edit code under file
-      // locks scheduled contract-first; verifiers run tests and file
-      // regressions that feed a targeted next round.
+      // locks scheduled contract-first; verification runs the real suite once.
       fixNarrative = await this.fixVerifyLoop(run, commit, signal)
+      if (signal.aborted) return
+      // Phase 4.5 — Reviewer: a read-only second-opinion pass over the diff that
+      // catches contract breaks / scope creep / logic regressions tests miss.
+      fixNarrative += await this.reviewWave(run, signal)
       if (signal.aborted) return
     }
 
@@ -591,6 +594,38 @@ export class OrchestrationService implements IOrchestrationService {
       const e = err as { stdout?: string; stderr?: string; message?: string }
       const out = `${e.stderr ?? ''}\n${e.stdout ?? ''}`.trim() || e.message || 'command failed'
       return { ok: false, output: out.slice(-800) }
+    }
+  }
+
+  /**
+   * Read-only Reviewer pass: one subagent inspects the uncommitted diff of the
+   * fixed slices and flags contract breaks, scope creep, or logic/security
+   * regressions the test suite wouldn't catch. Advisory — its report is folded
+   * into the run report for the user rather than auto-filing findings (avoids
+   * fragile text parsing). Returns a markdown section (or '').
+   */
+  private async reviewWave(run: OrchRun, signal: AbortSignal): Promise<string> {
+    const changed = this.slices.filter((s) => this.findings.some((f) => f.sliceId === s.id && (f.status === 'fixed' || f.status === 'verified')))
+    if (changed.length === 0) return ''
+    this.log('info', 'Reviewing the changes (second-opinion pass)…')
+    const report = await this.safeBatch(run, [this.reviewerSpec(run, changed)], signal)
+    if (signal.aborted) return ''
+    this.log(report ? 'success' : 'info', report ? 'Review complete.' : 'Review produced no notes.')
+    return report ? `\n## Review (second opinion)\n${report}` : ''
+  }
+
+  private reviewerSpec(run: OrchRun, changed: OrchSlice[]): SubAgentSpec {
+    const paths = changed.map((s) => s.path).slice(0, 12).join(', ')
+    return {
+      role: 'Change Reviewer',
+      task:
+        `Review the UNCOMMITTED code changes just made for the goal "${run.goal}". Run \`git diff\` (or read the ` +
+        `changed files under: ${paths}) and check ONLY for: (1) a broken PUBLIC signature other modules import, ` +
+        `(2) scope creep beyond the intended fixes, (3) an obvious logic or security regression a test suite might ` +
+        `miss. Report a short bullet list of concrete concerns as \`- file:line — concern\`, or exactly ` +
+        `"No concerns." when the diff looks safe. Do NOT modify any files.`,
+      goal: run.goal,
+      constraints: ['Read-only — no edits', 'Prefer `git diff` to see exactly what changed', 'Be concrete: file:line']
     }
   }
 
@@ -989,6 +1024,41 @@ export class OrchestrationService implements IOrchestrationService {
   // ── state helpers ──────────────────────────────────────────────────────────
   private topSlices(n: number): OrchSlice[] {
     return [...this.slices].sort((a, b) => b.fanIn - a.fanIn || b.loc - a.loc).slice(0, n)
+  }
+
+  /**
+   * Choose which slices the deep (mapping/analysis) waves focus on by GOAL
+   * RELEVANCE, not just size. Blends deterministic-finding density (esp.
+   * goal-term matches), recently-changed files (git working tree), and fan-in
+   * (structural importance). Falls back to fan-in/LOC when nothing is relevant
+   * (e.g. a generic "health audit" with no goal terms), so behaviour degrades
+   * to the old size-based selection instead of picking arbitrarily.
+   */
+  private async selectDeepSlices(root: string, n: number, signal: AbortSignal): Promise<OrchSlice[]> {
+    const changedFiles = await this.gitChangedFiles(root, signal)
+    const changedSlices = new Set<string>()
+    for (const rel of changedFiles) changedSlices.add(slugify(sliceKey(rel)))
+
+    const sevWeight: Record<FindingSeverity, number> = { regression: 3, high: 3, medium: 2, low: 1, info: 0.5 }
+    const findingScore = new Map<string, number>()
+    for (const f of this.findings) {
+      const w = sevWeight[f.severity] ?? 1
+      const bonus = f.category === 'goal-match' ? 1.5 : 1 // goal matches count extra
+      findingScore.set(f.sliceId, (findingScore.get(f.sliceId) ?? 0) + w * bonus)
+    }
+
+    let anyRelevance = false
+    const scored = this.slices.map((s) => {
+      const fs = findingScore.get(s.id) ?? 0
+      const changed = changedSlices.has(s.id) ? 5 : 0
+      const fanIn = Math.log1p(s.fanIn)
+      const score = fs * 2 + changed + fanIn + s.loc * 0.0001
+      if (fs > 0 || changed > 0) anyRelevance = true
+      return { s, score }
+    })
+
+    if (!anyRelevance) return this.topSlices(n) // nothing goal-relevant → size-based
+    return scored.sort((a, b) => b.score - a.score).slice(0, n).map((x) => x.s)
   }
 
   private setSliceStatus(id: string, status: SliceStatus, summary?: string): void {
