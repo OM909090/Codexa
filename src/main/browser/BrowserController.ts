@@ -81,6 +81,15 @@ export class BrowserController implements IBrowserController {
         log.warn('blocked in-page navigation to disallowed scheme', url)
       }
     })
+    // Re-validate SERVER redirects too (a public URL that 30x-redirects to
+    // file://, an internal service, or a literal private IP). will-navigate
+    // alone doesn't cover network-layer redirects during a load.
+    wc.on('will-redirect', (event, url) => {
+      if (!safeTarget(url)) {
+        event.preventDefault()
+        log.warn('blocked redirect to disallowed target', url)
+      }
+    })
     log.info('embedded browser attached')
   }
 
@@ -112,7 +121,28 @@ export class BrowserController implements IBrowserController {
       throw new Error(`Blocked navigation to "${url}": ${err instanceof Error ? err.message : String(err)}`)
     }
     const wc = this.requireView().webContents
-    await wc.loadURL(target).catch((err) => log.warn('navigate failed', target, err))
+    // Bound the load and PROPAGATE real failures so the tool reports an error
+    // instead of silently claiming success on a blank/stale page. A stalled
+    // load would otherwise leave the tool call hanging forever.
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        wc.loadURL(target),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            try { wc.stop() } catch { /* ignore */ }
+            reject(new Error('navigation timed out'))
+          }, 20_000)
+        })
+      ])
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      // ERR_ABORTED is benign — a redirect or a newer navigation superseded it.
+      if (/ERR_ABORTED/i.test(msg)) return
+      throw new Error(`Failed to load ${target}: ${msg}`)
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
   }
 
   setBounds(rect: Rect): void {

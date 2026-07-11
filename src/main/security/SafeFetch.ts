@@ -131,19 +131,28 @@ export async function safeFetch(rawUrl: string, opts: SafeFetchOptions = {}): Pr
       }
       throw new SafeFetchError(err instanceof Error ? err.message : String(err), 'network')
     }
-    clearTimeout(timer)
-    opts.signal?.removeEventListener('abort', onAbort)
-
-    // Redirect: validate the next hop before following it.
+    // Redirect: only headers were read — release the deadline and follow.
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get('location')
-      if (!loc) return await readCapped(res, maxBytes)
-      if (hop === maxRedirects) throw new SafeFetchError('too many redirects', 'redirect')
-      current = new URL(loc, url).toString()
-      continue
+      if (loc) {
+        clearTimeout(timer)
+        opts.signal?.removeEventListener('abort', onAbort)
+        if (hop === maxRedirects) throw new SafeFetchError('too many redirects', 'redirect')
+        current = new URL(loc, url).toString()
+        continue
+      }
+      // no Location → fall through and read the (error) body
     }
 
-    return await readCapped(res, maxBytes)
+    // Keep the timeout + abort listener ALIVE across the streamed body read so a
+    // slow "dribble" response can't hang the tool forever; clear only once the
+    // read finishes.
+    try {
+      return await readCapped(res, maxBytes, ctl.signal)
+    } finally {
+      clearTimeout(timer)
+      opts.signal?.removeEventListener('abort', onAbort)
+    }
   }
   throw new SafeFetchError('too many redirects', 'redirect')
 }
@@ -325,8 +334,10 @@ function isPrivateV6(ip: string): boolean {
   return false
 }
 
-/** Stream the body with a hard byte cap so a huge/hostile response can't OOM. */
-async function readCapped(res: Response, maxBytes: number): Promise<SafeFetchResult> {
+/** Stream the body with a hard byte cap so a huge/hostile response can't OOM.
+ *  `signal` (the request deadline) aborts a slow body read; a genuine mid-stream
+ *  failure THROWS instead of returning a silently-partial body. */
+async function readCapped(res: Response, maxBytes: number, signal?: AbortSignal): Promise<SafeFetchResult> {
   const contentType = res.headers.get('content-type') ?? ''
   const finalUrl = res.url || ''
   const reader = res.body?.getReader()
@@ -339,6 +350,7 @@ async function readCapped(res: Response, maxBytes: number): Promise<SafeFetchRes
   let truncated = false
   try {
     for (;;) {
+      if (signal?.aborted) throw new SafeFetchError('request timed out during body read', 'timeout')
       const { done, value } = await reader.read()
       if (done) break
       if (!value) continue
@@ -351,7 +363,13 @@ async function readCapped(res: Response, maxBytes: number): Promise<SafeFetchRes
       chunks.push(value)
     }
   } catch (err) {
-    log.debug('body read aborted', err)
+    if (err instanceof SafeFetchError) throw err
+    // A mid-stream network error/abort is NOT a complete body — surface it
+    // rather than returning what happened to buffer as if it were the answer.
+    throw new SafeFetchError(
+      signal?.aborted ? 'request timed out during body read' : err instanceof Error ? err.message : String(err),
+      signal?.aborted ? 'timeout' : 'network'
+    )
   } finally {
     try {
       await reader.cancel()
@@ -425,24 +443,29 @@ export async function safeFetchBinary(rawUrl: string, opts: SafeFetchOptions = {
       }
       throw new SafeFetchError(err instanceof Error ? err.message : String(err), 'network')
     }
-    clearTimeout(timer)
-    opts.signal?.removeEventListener('abort', onAbort)
-
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get('location')
-      if (!loc) return await readCappedBinary(res, maxBytes)
-      if (hop === maxRedirects) throw new SafeFetchError('too many redirects', 'redirect')
-      current = new URL(loc, url).toString()
-      continue
+      if (loc) {
+        clearTimeout(timer)
+        opts.signal?.removeEventListener('abort', onAbort)
+        if (hop === maxRedirects) throw new SafeFetchError('too many redirects', 'redirect')
+        current = new URL(loc, url).toString()
+        continue
+      }
     }
 
-    return await readCappedBinary(res, maxBytes)
+    try {
+      return await readCappedBinary(res, maxBytes, ctl.signal)
+    } finally {
+      clearTimeout(timer)
+      opts.signal?.removeEventListener('abort', onAbort)
+    }
   }
   throw new SafeFetchError('too many redirects', 'redirect')
 }
 
 /** Like `readCapped` but preserves the raw bytes instead of utf8-decoding them. */
-async function readCappedBinary(res: Response, maxBytes: number): Promise<SafeFetchBinaryResult> {
+async function readCappedBinary(res: Response, maxBytes: number, signal?: AbortSignal): Promise<SafeFetchBinaryResult> {
   const contentType = res.headers.get('content-type') ?? ''
   const finalUrl = res.url || ''
   const reader = res.body?.getReader()
@@ -456,6 +479,7 @@ async function readCappedBinary(res: Response, maxBytes: number): Promise<SafeFe
   let truncated = false
   try {
     for (;;) {
+      if (signal?.aborted) throw new SafeFetchError('request timed out during body read', 'timeout')
       const { done, value } = await reader.read()
       if (done) break
       if (!value) continue
@@ -468,7 +492,11 @@ async function readCappedBinary(res: Response, maxBytes: number): Promise<SafeFe
       chunks.push(value)
     }
   } catch (err) {
-    log.debug('binary body read aborted', err)
+    if (err instanceof SafeFetchError) throw err
+    throw new SafeFetchError(
+      signal?.aborted ? 'request timed out during body read' : err instanceof Error ? err.message : String(err),
+      signal?.aborted ? 'timeout' : 'network'
+    )
   } finally {
     try {
       await reader.cancel()
