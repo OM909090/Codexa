@@ -414,6 +414,21 @@ export class Orchestrator implements IOrchestrator {
           return doneWith('end_turn')
         }
 
+        // This turn's usage has now landed. If it blew the cap, stop BEFORE
+        // executing the turn's tools (which may be expensive/destructive) —
+        // the loop-top check alone would still run this turn's whole tool batch.
+        if (tokenBudget.exceeded) {
+          this.emit({
+            type: 'notice',
+            taskId,
+            workspace,
+            text: `Token budget exceeded (${tokenBudget.summary}). Stopping before tool execution.`,
+            level: 'warn'
+          })
+          errors.push({ tool: '', message: `token budget exceeded: ${tokenBudget.summary}` })
+          return doneWith('max_steps')
+        }
+
         // Execute each requested tool, gating destructive ones via approval,
         // then pair every result back to its call by tool_use id.
         const toolResults: ToolResultPayload[] = []

@@ -245,7 +245,7 @@ export interface IOrchestrationService {
    * orchestrator, delegating the whole codebase job to the swarm and getting
    * a single summary back. Streams the same `orchestration:event`s as `start`.
    */
-  orchestrate(goal: string, opts: OrchStartOptions | undefined, signal: AbortSignal): Promise<string>
+  orchestrate(goal: string, opts: OrchStartOptions | undefined, signal: AbortSignal, parentTaskId?: string): Promise<string>
   /** Abort the in-flight run (if any). */
   cancel(): void
   /** Full snapshot of the active or most-recent run (rehydrated from SQL). */

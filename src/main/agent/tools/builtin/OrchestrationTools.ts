@@ -60,8 +60,12 @@ export function createOrchestrationTools(orchestration: IOrchestrationService): 
         fix: input.fix === true,
         commit: input.commit === true
       }
+      // Thread the parent task id so the swarm's subagent waves count against
+      // the SAME per-task spawn budget as the parent's other subagents —
+      // otherwise repeated run_swarm calls each get a fresh budget (fan-out).
+      const parentTaskId = typeof input.__taskId === 'string' ? input.__taskId : undefined
       try {
-        const summary = await orchestration.orchestrate(goal, opts, signal)
+        const summary = await orchestration.orchestrate(goal, opts, signal, parentTaskId)
         return { text: summary }
       } catch (err) {
         return { text: `Swarm failed: ${err instanceof Error ? err.message : String(err)}`, isError: true }

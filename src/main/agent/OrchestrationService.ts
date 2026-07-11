@@ -91,6 +91,12 @@ export class OrchestrationService implements IOrchestrationService {
   /** Whether the current run's root is a git work tree (probed at start). */
   private isGitRepo = false
 
+  /** Parent ReAct task that launched this run via `run_swarm` (if any). Subagent
+   *  waves are budgeted against THIS id so repeated run_swarm calls from one
+   *  parent share a single per-task spawn budget instead of each getting a fresh
+   *  one keyed by the throwaway run id. */
+  private swarmParentTaskId: string | null = null
+
   constructor(
     private readonly bus: IEventBus,
     private readonly getCwd: () => string,
@@ -113,9 +119,12 @@ export class OrchestrationService implements IOrchestrationService {
   /** Agent entry point: run the whole pipeline to completion under the parent
    *  agent's abort signal and return the compiled report for its tool_result.
    *  The Code workspace agent is the orchestrator; the swarm is its tool. */
-  async orchestrate(goal: string, opts: OrchStartOptions | undefined, parentSignal: AbortSignal): Promise<string> {
+  async orchestrate(goal: string, opts: OrchStartOptions | undefined, parentSignal: AbortSignal, parentTaskId?: string): Promise<string> {
     if (parentSignal.aborted) return 'Swarm not started — task was cancelled.'
     const { run, flags } = this.begin(goal, opts)
+    // Budget this run's subagent waves against the parent ReAct task (set after
+    // begin(), which reset it to null).
+    this.swarmParentTaskId = parentTaskId && parentTaskId.trim() ? parentTaskId : null
     const ctl = this.controller!
     const onAbort = (): void => ctl.abort()
     parentSignal.addEventListener('abort', onAbort, { once: true })
@@ -156,6 +165,9 @@ export class OrchestrationService implements IOrchestrationService {
     this.logLines = []
     this.commands = {}
     this.isGitRepo = false
+    // Default: UI-initiated runs have no parent task, so waves budget against
+    // the run id. The agent path (orchestrate) overrides this right after.
+    this.swarmParentTaskId = null
     this.hydrated = true
     this.controller = new AbortController()
 
@@ -819,8 +831,11 @@ export class OrchestrationService implements IOrchestrationService {
   /** Run a subagent wave, swallowing errors into the log (never throws). */
   private async safeBatch(run: OrchRun, specs: SubAgentSpec[], signal: AbortSignal): Promise<string> {
     if (specs.length === 0) return ''
+    // Budget against the parent ReAct task when launched via run_swarm, so the
+    // parent can't get unbounded fan-out by calling run_swarm repeatedly.
+    const budgetKey = this.swarmParentTaskId ?? run.id
     try {
-      return await this.subagents.spawnBatch(run.id, run.workspace as WorkspaceId, specs, signal)
+      return await this.subagents.spawnBatch(budgetKey, run.workspace as WorkspaceId, specs, signal)
     } catch (err) {
       this.log('error', `Subagent wave failed: ${errorMessage(err)}`)
       return ''
