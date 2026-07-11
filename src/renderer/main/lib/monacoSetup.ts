@@ -19,8 +19,13 @@ import cssWorker from 'monaco-editor/esm/vs/language/css/css.worker?worker'
 import htmlWorker from 'monaco-editor/esm/vs/language/html/html.worker?worker'
 import tsWorker from 'monaco-editor/esm/vs/language/typescript/ts.worker?worker'
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-;(self as any).MonacoEnvironment = {
+// Typed shim instead of `as any`: Monaco reads a global `MonacoEnvironment`
+// conforming to `monaco.Environment`. Cast `self` to just that shape so the
+// assignment is type-checked (getWorker signature verified) with no `any`.
+interface MonacoGlobal {
+  MonacoEnvironment?: monaco.Environment
+}
+;(self as unknown as MonacoGlobal).MonacoEnvironment = {
   getWorker(_workerId: string, label: string): Worker {
     switch (label) {
       case 'json':

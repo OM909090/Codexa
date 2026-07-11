@@ -39,6 +39,10 @@ export function BrowserView({ workspace = 'assistant' }: { workspace?: Workspace
   const [sel, setSel] = useState<SelRect | null>(null)
   const dragStart = useRef<{ x: number; y: number } | null>(null)
   const clipping = clipShot !== null
+  // Always-fresh reference to cancelClip so the Esc key listener (registered
+  // once per clip session) never invokes a stale closure that captured an old
+  // `closed`/state snapshot.
+  const cancelClipRef = useRef<() => void>(() => undefined)
 
   // Keep the native view aligned with the viewport region (paused during clip).
   useLayoutEffect(() => {
@@ -82,13 +86,14 @@ export function BrowserView({ workspace = 'assistant' }: { workspace?: Workspace
     return () => { alive = false; unsub() }
   }, [])
 
-  // Esc cancels an in-progress clip.
+  // Esc cancels an in-progress clip. Calls through the ref so it always runs the
+  // latest cancelClip (no stale closure), while the listener stays registered
+  // for the whole clip session.
   useEffect(() => {
     if (!clipping) return
-    const onKey = (e: KeyboardEvent): void => { if (e.key === 'Escape') cancelClip() }
+    const onKey = (e: KeyboardEvent): void => { if (e.key === 'Escape') cancelClipRef.current() }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [clipping])
 
   const go = (): void => {
@@ -128,6 +133,9 @@ export function BrowserView({ workspace = 'assistant' }: { workspace?: Workspace
     dragStart.current = null
     if (!closed) void codexa.browserShow(true)
   }
+  // Keep the Esc-listener's ref pointing at the current cancelClip (fresh
+  // `closed` + setters) every render.
+  cancelClipRef.current = cancelClip
 
   const onOverlayDown = (e: ReactMouseEvent): void => {
     const rect = e.currentTarget.getBoundingClientRect()

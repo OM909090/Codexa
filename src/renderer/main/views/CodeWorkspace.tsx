@@ -120,8 +120,8 @@ export function CodeWorkspace() {
   // confirm-on-close guard so background edits aren't silently lost.
   const [dirtyPaths, setDirtyPaths] = useState<Set<string>>(new Set())
   const [showTerminal, setShowTerminal] = useState(true)
-  const fileLang = useLanguage(activePath)
-  const diffLang = useLanguage(diff?.path ?? null)
+  const fileLang = languageForPath(activePath)
+  const diffLang = languageForPath(diff?.path ?? null)
   const codeTasks = tasks.filter((t) => t.workspace === 'code')
   const agentStreamRef = useStickToBottom(codeTasks)
   // The task currently in flight — surfaced as a "Working on…" banner at the top
@@ -689,7 +689,10 @@ function clampW(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v))
 }
 
-function useLanguage(path: string | null): string {
+/** Map a file path's extension to a Monaco language id. NOT a React hook — the
+ *  previous `useLanguage` name tripped the rules-of-hooks linter and misled
+ *  readers into thinking it had hook semantics. */
+function languageForPath(path: string | null): string {
   if (!path) return 'plaintext'
   const ext = path.split('.').pop()?.toLowerCase() ?? ''
   const map: Record<string, string> = {
