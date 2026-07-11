@@ -229,12 +229,23 @@ export class KnowledgeRepository {
   }
 
   reinforceNode(id: string, opts?: { confidence?: number; summary?: string; props?: Record<string, unknown> }): void {
+    // MERGE new props into the existing blob rather than REPLACING it — the old
+    // `props = COALESCE(@props, props)` overwrote the whole object on every
+    // reinforce, dropping fields set at other call sites (e.g. an interest's
+    // accumulated mentions). Read-merge-write in JS avoids depending on the
+    // SQLite json_patch extension.
+    let mergedProps: string | null = null
+    if (opts?.props) {
+      const existing = this.getNodeStmt.get(id) as NodeRow | undefined
+      const prev = parseProps(existing?.props ?? null) ?? {}
+      mergedProps = JSON.stringify({ ...prev, ...opts.props })
+    }
     this.reinforceNodeStmt.run({
       id,
       updatedAt: Date.now(),
       confidence: opts?.confidence ?? 0,
       summary: opts?.summary ?? null,
-      props: opts?.props ? JSON.stringify(opts.props) : null
+      props: mergedProps
     })
     if (opts?.summary && this.ftsAvailable) {
       // Keep the FTS row roughly in sync (best-effort; skip on missing name).
@@ -455,19 +466,25 @@ export class KnowledgeRepository {
     return { nodes: total, edges: edgeRow?.n ?? 0, byType }
   }
 
-  /** Scope- + privacy-filtered live nodes for the agent context block. */
-  retrieve(scopes: string[], allowPrivate: boolean, limit: number): KgNode[] {
+  /** Scope- + privacy-filtered live nodes for the agent context block. When
+   *  `types` is given, filter to those node types IN SQL — otherwise high-churn
+   *  structural nodes (file/tool/session, reinforced on every tool call) crowd
+   *  out the facts/preferences/people the context block actually wants, so the
+   *  limited window returns mostly rows the caller then discards. */
+  retrieve(scopes: string[], allowPrivate: boolean, limit: number, types?: string[]): KgNode[] {
     if (scopes.length === 0) return []
     const placeholders = scopes.map(() => '?').join(',')
     const priv = allowPrivate ? '' : ' AND owner_private = 0'
+    const typeList = types && types.length > 0 ? types : null
+    const typeClause = typeList ? ` AND type IN (${typeList.map(() => '?').join(',')})` : ''
     const rows = this.db
       .prepare(
         `SELECT * FROM kg_nodes
-         WHERE invalidated_at IS NULL AND scope IN (${placeholders})${priv}
+         WHERE invalidated_at IS NULL AND scope IN (${placeholders})${priv}${typeClause}
          ORDER BY mention_count DESC, confidence DESC, updated_at DESC
          LIMIT ?`
       )
-      .all(...scopes, clampLimit(limit, 60)) as NodeRow[]
+      .all(...scopes, ...(typeList ?? []), clampLimit(limit, 60)) as NodeRow[]
     return rows.map(toNode)
   }
 

@@ -184,7 +184,11 @@ export class KnowledgeService implements IKnowledgeService {
     // contact threads (whatsapp/telegram) must never — enforced in SQL (§8).
     const allowPrivate = workspace === 'assistant' || workspace === 'code'
     const scopes = uniq(['global', workspace, scope])
-    const candidates = this.store.retrieve(scopes, allowPrivate, 48)
+    // Filter to context-worthy types IN SQL so the limited window isn't
+    // dominated by high-churn structural nodes (file/tool/session) that render()
+    // would only discard — the reason the block used to come back near-empty on
+    // an active install.
+    const candidates = this.store.retrieve(scopes, allowPrivate, 48, [...CONTEXT_TYPES])
     if (candidates.length === 0) return ''
 
     // Rank: query relevance (lexical) dominates, then salience + recency.

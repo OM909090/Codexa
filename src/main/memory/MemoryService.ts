@@ -77,7 +77,10 @@ export class MemoryService implements IMemoryService {
   }
 
   private get windowSize(): number {
-    return this.getWindowSize?.() ?? WINDOW_SIZE
+    // Clamp: a 0 / negative / NaN setting would break the trim math
+    // (keep = windowSize - 1 could go negative and drop the whole window).
+    const v = this.getWindowSize?.()
+    return typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : WINDOW_SIZE
   }
 
   remember(key: string, message: ChatMessage): void {

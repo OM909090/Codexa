@@ -412,7 +412,7 @@ function buildKnowledgeStore(db: DatabaseService | null): KnowledgePersistence |
     neighborhood: (id, hops, allowPrivate) => repo.neighborhood(id, hops, allowPrivate),
     search: (query, filter) => repo.search(query, filter),
     stats: () => repo.stats(),
-    retrieve: (scopes, allowPrivate, limit) => repo.retrieve(scopes, allowPrivate, limit),
+    retrieve: (scopes, allowPrivate, limit, types) => repo.retrieve(scopes, allowPrivate, limit, types),
     personNodes: () => repo.personNodes(),
     recentTaskNodes: (scopes, limit) => repo.recentTaskNodes(scopes, limit),
     getExtractState: (scope) => repo.getExtractState(scope),

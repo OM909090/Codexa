@@ -664,7 +664,7 @@ export interface KnowledgePersistence {
   search(query: string, filter: KgFilter): KgNode[]
   stats(): KgStats
   // retrieval for the agent context block
-  retrieve(scopes: string[], allowPrivate: boolean, limit: number): KgNode[]
+  retrieve(scopes: string[], allowPrivate: boolean, limit: number, types?: string[]): KgNode[]
   // person names already known (seeds the message-corpus linker)
   personNodes(): KgNode[]
   // recent `task` nodes for the given scopes (episode enrichment / RESOLVED_BY)
