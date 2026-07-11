@@ -2,6 +2,7 @@ import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { randomUUID } from 'node:crypto'
 import type { WorkspaceId } from '@shared/types'
 import type {
   OrchRun,
@@ -592,7 +593,7 @@ export class OrchestrationService implements IOrchestrationService {
 
   private addRegression(run: OrchRun, s: OrchSlice): void {
     const finding: OrchFinding = {
-      id: `reg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      id: `reg_${randomUUID()}`,
       sliceId: s.id,
       severity: 'regression',
       category: 'regression',
@@ -736,7 +737,7 @@ export class OrchestrationService implements IOrchestrationService {
     let added = 0
     const push = (f: Omit<OrchFinding, 'id' | 'status'>): void => {
       if (added >= MAX_FINDINGS) return
-      const finding: OrchFinding = { id: `f_${(added + 1).toString(36)}_${Date.now().toString(36)}`, status: 'open', ...f }
+      const finding: OrchFinding = { id: `f_${randomUUID()}`, status: 'open', ...f }
       this.findings.push(finding)
       this.emit({ type: 'finding', finding, runId: run.id })
       added++
@@ -909,7 +910,9 @@ export class OrchestrationService implements IOrchestrationService {
     if (!this.run) return
     const entry: OrchLogEntry = { at: Date.now(), phase: this.run.phase, level, message }
     this.logLines.push(entry)
-    if (this.logLines.length > 500) this.logLines.shift()
+    // Bulk-trim to the last 500 only after a slack overshoot, so we don't pay an
+    // O(n) `shift()` on every single log line (amortized ring-buffer behavior).
+    if (this.logLines.length > 600) this.logLines.splice(0, this.logLines.length - 500)
     this.emit({ type: 'log', runId: this.run.id, entry })
   }
 
@@ -978,7 +981,11 @@ function normalizeRel(rel: string): string {
 /** Extract module specifiers from `import`/`export from`/`require(...)`. */
 function extractImports(content: string): string[] {
   const specs: string[] = []
-  const re = /(?:import\s[^'"]*from\s*|import\s*|export\s[^'"]*from\s*|require\(\s*)['"]([^'"]+)['"]/g
+  // Static `import … from`, side-effect `import '…'`, `export … from`,
+  // CommonJS `require('…')`, AND dynamic `import('…')` (lazy chunks / code
+  // splitting) — the last one was previously missed, so dependency edges from
+  // lazily-imported modules were invisible to the scheduler.
+  const re = /(?:import\s[^'"]*from\s*|import\s*|import\(\s*|export\s[^'"]*from\s*|require\(\s*)['"]([^'"]+)['"]/g
   let m: RegExpExecArray | null
   let guard = 0
   while ((m = re.exec(content)) && guard++ < 4000) {

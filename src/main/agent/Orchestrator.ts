@@ -38,6 +38,10 @@ const MAX_TOOL_INPUT_BYTES = 524_288 // 512 KiB
  */
 const LOOP_REPEAT_THRESHOLD = 3
 
+/** Tool-input keys that name a filesystem path, harvested into the episode's
+ *  `filesTouched` trail. Covers the built-in file/search/shell tools' schemas. */
+const PATH_ARG_KEYS = ['path', 'file', 'filePath', 'filename', 'source', 'src', 'destination', 'dest', 'dir', 'directory', 'paths', 'files']
+
 type DoneReason = Extract<AgentEvent, { type: 'done' }>['reason']
 
 interface PendingToolCall {
@@ -51,29 +55,35 @@ interface PendingToolCall {
  * stuck calling the same tool with the same arguments in a tight cycle.
  */
 class LoopDetector {
-  private readonly history: string[] = []
+  // Fixed-capacity ring buffer: avoids the O(n) array shift on every record and
+  // never grows unbounded. `count` tracks how many slots are populated (≤ cap).
   private readonly maxHistory = 20
+  private readonly ring: (string | undefined)[] = new Array(this.maxHistory)
+  private head = 0
+  private count = 0
 
   /** Record a tool call and return true if a loop is detected. */
   record(name: string, inputJson: string): boolean {
-    // Fingerprint: tool name + hash of args (truncated for memory).
-    const fp = `${name}:${simpleHash(inputJson.slice(0, 2048))}`
-    this.history.push(fp)
-    if (this.history.length > this.maxHistory) {
-      this.history.shift()
-    }
+    // Fingerprint over the FULL args, not a 2048-byte prefix: two distinct large
+    // tool inputs that happen to share a long common prefix (e.g. big file
+    // writes to the same path with different tails) would otherwise collide and
+    // trip a false "loop detected", killing a legitimate multi-step edit.
+    const fp = `${name}:${simpleHash(inputJson)}`
+    this.ring[this.head] = fp
+    this.head = (this.head + 1) % this.maxHistory
+    if (this.count < this.maxHistory) this.count++
 
-    // Check if the last N entries are identical.
-    if (this.history.length >= LOOP_REPEAT_THRESHOLD) {
-      const last = this.history[this.history.length - 1]
-      let consecutive = 0
-      for (let i = this.history.length - 1; i >= 0; i--) {
-        if (this.history[i] === last) consecutive++
-        else break
-      }
-      return consecutive >= LOOP_REPEAT_THRESHOLD
+    if (this.count < LOOP_REPEAT_THRESHOLD) return false
+    // Walk backwards from the most-recent slot counting identical fingerprints.
+    const mostRecent = (this.head - 1 + this.maxHistory) % this.maxHistory
+    const last = this.ring[mostRecent]
+    let consecutive = 0
+    for (let i = 0; i < this.count; i++) {
+      const idx = (mostRecent - i + this.maxHistory) % this.maxHistory
+      if (this.ring[idx] === last) consecutive++
+      else break
     }
-    return false
+    return consecutive >= LOOP_REPEAT_THRESHOLD
   }
 }
 
@@ -318,7 +328,14 @@ export class Orchestrator implements IOrchestrator {
     const loopDetector = new LoopDetector()
     const tokenBudget = new TokenBudget(DEFAULT_MAX_TOKENS)
 
+    // Idempotency guard: the ReAct loop always finishes via a single
+    // `return doneWith(...)`, but guard against a future refactor (or an error
+    // path layered on top of a normal finish) double-recording the episode /
+    // double-emitting `done`.
+    let finished = false
     const doneWith = (reason: DoneReason): void => {
+      if (finished) return
+      finished = true
       const draft: EpisodeDraft = {
         taskId,
         workspace,
@@ -462,9 +479,16 @@ export class Orchestrator implements IOrchestrator {
             continue
           }
 
-          const targetPath = call.input.path
-          if (typeof targetPath === 'string' && targetPath.trim()) {
-            pushUnique(filesTouched, targetPath.trim())
+          // Collect touched files from any of the common path-bearing arg keys
+          // (not just `path`), so the recorded episode reflects reality — a
+          // rename/copy uses source/dest, a search uses dir, etc. Values may be
+          // a single string or a string[].
+          for (const key of PATH_ARG_KEYS) {
+            const v = call.input[key]
+            if (typeof v === 'string' && v.trim()) pushUnique(filesTouched, v.trim())
+            else if (Array.isArray(v)) {
+              for (const item of v) if (typeof item === 'string' && item.trim()) pushUnique(filesTouched, item.trim())
+            }
           }
           let result: ToolResult
           try {
