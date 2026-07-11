@@ -66,6 +66,9 @@ export function useKnowledge(filter: KgFilter) {
     try {
       await codexa.reindexKnowledge()
       load()
+    } catch {
+      // Swallow: a failed reindex shouldn't surface as an unhandled rejection.
+      // The `finally` clears the spinner; the graph simply stays as-is.
     } finally {
       setState((s) => ({ ...s, reindexing: false }))
     }

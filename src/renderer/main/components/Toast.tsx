@@ -18,6 +18,9 @@ type Listener = (toasts: ToastItem[]) => void
 let toasts: ToastItem[] = []
 let nextId = 1
 const listeners = new Set<Listener>()
+/** Pending auto-dismiss timers, keyed by toast id, so a manual dismiss can
+ *  cancel the scheduled one instead of leaving it to fire (and re-emit) later. */
+const timers = new Map<number, number>()
 
 function emit() {
   for (const l of listeners) l([...toasts])
@@ -29,12 +32,18 @@ export function pushToast(message: string, type: ToastType = 'info', duration = 
   toasts = [...toasts, item]
   emit()
   if (duration > 0) {
-    window.setTimeout(() => dismissToast(item.id), duration)
+    const timer = window.setTimeout(() => dismissToast(item.id), duration)
+    timers.set(item.id, timer)
   }
   return item.id
 }
 
 export function dismissToast(id: number) {
+  const timer = timers.get(id)
+  if (timer !== undefined) {
+    window.clearTimeout(timer)
+    timers.delete(id)
+  }
   toasts = toasts.filter((t) => t.id !== id)
   emit()
 }

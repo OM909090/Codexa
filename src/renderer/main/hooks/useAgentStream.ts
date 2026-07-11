@@ -126,6 +126,14 @@ export function useAgentStream(scope?: WorkspaceId) {
 
       setTasks((prev) => {
         const idx = prev.findIndex((t) => t.taskId === e.taskId)
+        // Don't materialize a phantom task from a late/stray event that arrives
+        // with no existing task — e.g. a `usage`, `done`, `tool_result`, or
+        // `diff` landing after the task was cleared. Only genuine task-opening
+        // events may create one; otherwise the timeline gets a blank "Task" row.
+        const CREATOR = new Set<AgentEvent['type']>([
+          'started', 'text_delta', 'thought', 'tool_call', 'subagent', 'notice', 'error', 'todos'
+        ])
+        if (idx < 0 && !CREATOR.has(e.type)) return prev
         const draft = [...prev]
 
         const ensure = (): TimelineTask => {
@@ -256,6 +264,10 @@ export function useAgentStream(scope?: WorkspaceId) {
             break
           case 'done':
             task.status = e.reason === 'error' ? 'error' : 'done'
+            // Prune the per-task append cursors — they'd otherwise accumulate
+            // one dead entry per finished task for the lifetime of the view.
+            delete lastTextId.current[e.taskId]
+            delete lastThinkId.current[e.taskId]
             break
         }
 
