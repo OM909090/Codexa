@@ -34,6 +34,8 @@ interface Live {
   status: McpServerStatus['status']
   error?: string
   toolCount: number
+  /** Provider-facing names of the tools this server registered (for `list()`). */
+  toolNames: string[]
   name: string
   /** Timestamp of last tool call (for rate tracking). */
   lastCallAt: number
@@ -128,7 +130,7 @@ export class McpService implements IMcpService {
       name: s.name,
       status: s.status,
       ...(s.error ? { error: s.error } : {}),
-      tools: []
+      tools: [...s.toolNames]
     }))
   }
 
@@ -145,7 +147,7 @@ export class McpService implements IMcpService {
 
     // Replace any prior connection for this id.
     await this.disconnect(id)
-    const record: Live = { client: null, status: 'connecting', toolCount: 0, name, lastCallAt: 0, callCount: 0 }
+    const record: Live = { client: null, status: 'connecting', toolCount: 0, toolNames: [], name, lastCallAt: 0, callCount: 0 }
     this.servers.set(id, record)
     this.emitChanged()
     // Identity check for this specific connect() attempt: `disconnect()` (e.g.
@@ -230,6 +232,7 @@ export class McpService implements IMcpService {
       const cappedDefs = defs.slice(0, MAX_TOOLS_PER_SERVER)
 
       const prefix = nsPrefix(id)
+      const registeredNames: string[] = []
       for (const def of cappedDefs) {
         if (!def?.name) continue
         // Provider function-call names must match ^[a-zA-Z0-9_-]{1,64}$ — dots
@@ -243,12 +246,14 @@ export class McpService implements IMcpService {
           continue
         }
         this.tools.register(this.makeTool(id, prefix, name, client, def, safeName))
+        registeredNames.push(`${prefix}${safeName}`.slice(0, 64))
       }
 
       record.client = client
       record.status = 'connected'
       record.error = undefined
       record.toolCount = cappedDefs.length
+      record.toolNames = registeredNames
 
       // Handle a server that dies AFTER connecting (process crash, transport
       // close): flip status to error and DROP its tools from the registry, so
@@ -263,6 +268,7 @@ export class McpService implements IMcpService {
         s.status = 'error'
         s.error = reason
         s.toolCount = 0
+        s.toolNames = []
         log.warn(`MCP "${name}" (${id}) ${reason}`)
         this.bus.emit('mcp:tools-changed')
         this.emitChanged()
@@ -293,6 +299,7 @@ export class McpService implements IMcpService {
         record.status = 'error'
         record.error = message
         record.toolCount = 0
+        record.toolNames = []
         this.bus.emit('mcp:tools-changed')
         this.emitChanged()
       }

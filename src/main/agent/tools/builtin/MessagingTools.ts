@@ -96,7 +96,11 @@ export function createMessagingTools(
       required: ['query']
     },
     async run(input): Promise<ToolResult> {
-      const hits = wa.findContacts(String(input.query ?? ''))
+      const query = String(input.query ?? '').trim()
+      // An empty query would match-all (or nothing) and just waste a turn —
+      // ask for a real search term instead.
+      if (!query) return { text: 'Provide a name or phone fragment to search for.', isError: true }
+      const hits = wa.findContacts(query)
       if (hits.length === 0) return { text: 'No matching contacts.' }
       return { text: hits.map((h) => `${h.name} — ${h.jid}`).join('\n') }
     }

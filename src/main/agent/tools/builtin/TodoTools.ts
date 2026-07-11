@@ -44,13 +44,19 @@ export function createTodoTools(bus: IEventBus): Tool[] {
     async run(input): Promise<ToolResult> {
       const workspace: WorkspaceId = isWorkspaceId(input.__workspace) ? input.__workspace : 'assistant'
       const taskId = typeof input.__taskId === 'string' ? input.__taskId : ''
-      const items = normalizeTodos(input.todos)
+      const { items, truncated, coerced } = normalizeTodos(input.todos)
       if (items.length === 0) return { text: 'Provide `todos` as a non-empty array of { text, status }.', isError: true }
       bus.emit('agent:event', { type: 'todos', taskId, workspace, items })
       const done = items.filter((t) => t.status === 'completed').length
       const current = items.find((t) => t.status === 'in_progress')
+      // Surface silent normalization so the model can correct itself instead of
+      // assuming the list it sent was stored verbatim.
+      const notes: string[] = []
+      if (truncated > 0) notes.push(`${truncated} item(s) beyond the ${MAX_TODOS}-item cap were dropped`)
+      if (coerced > 0) notes.push(`${coerced} item(s) had an invalid status set to "pending"`)
+      const noteText = notes.length ? ` (note: ${notes.join('; ')})` : ''
       return {
-        text: `Plan updated (${done}/${items.length} done)${current ? `. Now: ${current.text}` : ''}.`
+        text: `Plan updated (${done}/${items.length} done)${current ? `. Now: ${current.text}` : ''}${noteText}.`
       }
     }
   }
@@ -58,16 +64,20 @@ export function createTodoTools(bus: IEventBus): Tool[] {
   return [writeTodos]
 }
 
-function normalizeTodos(raw: unknown): TodoItem[] {
-  if (!Array.isArray(raw)) return []
+function normalizeTodos(raw: unknown): { items: TodoItem[]; truncated: number; coerced: number } {
+  if (!Array.isArray(raw)) return { items: [], truncated: 0, coerced: 0 }
+  const truncated = Math.max(0, raw.length - MAX_TODOS)
   const out: TodoItem[] = []
+  let coerced = 0
   for (const item of raw.slice(0, MAX_TODOS)) {
     if (!item || typeof item !== 'object') continue
     const o = item as Record<string, unknown>
     const text = typeof o.text === 'string' ? o.text.trim() : ''
     if (!text) continue
+    const validStatus = o.status === 'in_progress' || o.status === 'completed' || o.status === 'pending'
+    if (!validStatus && o.status !== undefined) coerced++
     const status = o.status === 'in_progress' || o.status === 'completed' ? o.status : 'pending'
     out.push({ text, status })
   }
-  return out
+  return { items: out, truncated, coerced }
 }

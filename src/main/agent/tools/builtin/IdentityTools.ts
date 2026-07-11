@@ -35,12 +35,18 @@ export function createIdentityTools(identity: IIdentityService): Tool[] {
       if (!scope || !scope.includes('#')) {
         return { text: 'No conversation scope — this tool only works inside a WhatsApp/Telegram thread.', isError: true }
       }
-      const p = identity.updateProfile(scope, {
+      const fields = {
         name: opt(input.name),
         callThem: opt(input.callThem),
         relation: opt(input.relation),
         notes: opt(input.notes)
-      })
+      }
+      // Reject a no-op call (every field empty/missing) so the model gets a
+      // clear error instead of a misleading "Saved" that persisted nothing.
+      if (!fields.name && !fields.callThem && !fields.relation && !fields.notes) {
+        return { text: 'Nothing to save — provide at least one of name, callThem, relation, or notes.', isError: true }
+      }
+      const p = identity.updateProfile(scope, fields)
       const known = [p.name && `name ${p.name}`, p.relation && `relation ${p.relation}`, p.callThem && `call them ${p.callThem}`]
         .filter(Boolean)
         .join(', ')
@@ -68,7 +74,11 @@ export function createIdentityTools(identity: IIdentityService): Tool[] {
       }
     },
     async run(input): Promise<ToolResult> {
-      identity.setOwner({ name: opt(input.name), callMe: opt(input.callMe), about: opt(input.about) })
+      const owner = { name: opt(input.name), callMe: opt(input.callMe), about: opt(input.about) }
+      if (!owner.name && !owner.callMe && !owner.about) {
+        return { text: 'Nothing to save — provide at least one of name, callMe, or about.', isError: true }
+      }
+      identity.setOwner(owner)
       return { text: 'Saved — I will remember that about you.' }
     }
   }
