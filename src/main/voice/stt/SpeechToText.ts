@@ -201,6 +201,12 @@ class WhisperWorker {
           this.stdoutBuf = this.stdoutBuf.slice(nl + 1)
           if (line) this.onLine(line, done)
         }
+        // Transcription replies are short one-line JSON. Cap the buffer so a
+        // newline-less flood can't grow it without bound.
+        if (this.stdoutBuf.length > 1024 * 1024) {
+          log.warn('whisper worker stdout line exceeded 1 MiB without a newline — discarding')
+          this.stdoutBuf = ''
+        }
       })
       proc.stderr.setEncoding('utf8')
       proc.stderr.on('data', (chunk: string) => {

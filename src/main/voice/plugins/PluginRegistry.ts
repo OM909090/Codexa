@@ -69,7 +69,13 @@ export class PluginRegistry {
   /** The always-installable last-resort engine. */
   readonly fallbackId = 'kitten'
 
-  /** Get (or lazily create) the plugin for an engine id; null if unknown. */
+  /**
+   * Get (or lazily create) the plugin for an engine id. An UNKNOWN id resolves
+   * to the always-installable fallback engine ({@link fallbackId}) rather than
+   * null — a mistyped/removed engine still yields a working voice instead of
+   * silence. Returns null only in the impossible case that even the fallback
+   * factory is missing.
+   */
   get(engineId: string): TTSPlugin | null {
     const id = this.factories[engineId] ? engineId : this.fallbackId
     let plugin = this.plugins.get(id)

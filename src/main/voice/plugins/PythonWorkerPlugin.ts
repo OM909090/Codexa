@@ -200,6 +200,12 @@ export abstract class PythonWorkerPlugin implements TTSPlugin {
           this.stdoutBuf = this.stdoutBuf.slice(nl + 1)
           if (line) this.onLine(line, done)
         }
+        // Worker replies are short one-line JSON. A newline-less flood would
+        // otherwise grow this buffer without bound — discard it.
+        if (this.stdoutBuf.length > 1024 * 1024) {
+          this.log.warn('worker stdout line exceeded 1 MiB without a newline — discarding')
+          this.stdoutBuf = ''
+        }
       })
       proc.stderr.setEncoding('utf8')
       proc.stderr.on('data', (chunk: string) => {
