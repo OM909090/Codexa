@@ -332,9 +332,12 @@ export class KnowledgeExtractor {
       // topic the user keeps returning to becomes a salient INTEREST edge.
       const interestCounts = new Map<string, number>()
       const sessions = this.store.listSessions(MAX_SESSIONS_PER_PASS)
-      const persons = this.store.personNodes()
+      // Precompile bounded, word-boundary person matchers ONCE per pass (not per
+      // message): substring matching flagged "Ana" inside "banana", and the
+      // person set (every WhatsApp contact) is unbounded → O(messages×persons).
+      const personMatchers = buildPersonMatchers(this.store.personNodes())
       for (const session of sessions) {
-        changed = this.mirrorSession(session, persons, interestCounts) || changed
+        changed = this.mirrorSession(session, personMatchers, interestCounts) || changed
       }
       changed = this.flushInterests(interestCounts) || changed
     } catch (err) {
@@ -434,12 +437,14 @@ export class KnowledgeExtractor {
 
   private mirrorSession(
     session: KgSourceSession,
-    persons: readonly { id: string; name: string; ownerPrivate: boolean }[],
+    personMatchers: readonly PersonMatcher[],
     interestCounts?: Map<string, number>
   ): boolean {
     const sessionNodeId = this.ensureSessionNode(session)
     if (!sessionNodeId) return false
-    const changed = true
+    // Only report a real change (new topic or new messages processed) so we
+    // don't fire `knowledge:changed` on every idle pass that touches nothing.
+    let changed = false
 
     // Session title → topic (assistant/code only, so contact chatter never
     // seeds a shared/global topic — keeps per-contact separation, §8).
@@ -459,12 +464,14 @@ export class KnowledgeExtractor {
         { sourceId: sessionNodeId, targetId: topicId, rel: 'MENTIONS', scope: session.workspace, ownerPrivate: false, confidence: 0.6 },
         { sourceKind: 'session', sourceRef: session.id, sessionId: session.id, workspace: session.workspace }
       )
+      changed = true
     }
 
     // Incremental message-corpus linker: only new messages since the cursor.
     const cursor = this.store.getExtractState(session.id)
     const messages = this.store.messagesForSessionAfter(session.id, cursor.lastMessageId, MAX_MESSAGES_PER_SESSION)
     if (messages.length === 0) return changed
+    changed = true
 
     let maxId = cursor.lastMessageId
     // Owner messages in owner-facing workspaces are the material we learn the
@@ -473,18 +480,18 @@ export class KnowledgeExtractor {
     for (const m of messages) {
       if (m.id > maxId) maxId = m.id
       const raw = m.content || ''
-      const content = raw.toLowerCase()
-      if (!content) continue
-      for (const p of persons) {
-        if (p.name.length < MIN_NAME_LEN) continue
-        if (!content.includes(p.name.toLowerCase())) continue
+      if (!raw) continue
+      for (const pm of personMatchers) {
+        // Word-boundary, case-insensitive match on the ORIGINAL text (no
+        // substring false-positives like "Ana" ⊂ "banana").
+        if (!pm.re.test(raw)) continue
         this.resolveEdge(
           {
             sourceId: sessionNodeId,
-            targetId: p.id,
+            targetId: pm.id,
             rel: 'MENTIONS',
             scope: session.workspace,
-            ownerPrivate: p.ownerPrivate,
+            ownerPrivate: pm.ownerPrivate,
             confidence: 0.6
           },
           { sourceKind: 'message', sourceRef: String(m.id), sessionId: session.id, workspace: session.workspace }
@@ -582,8 +589,11 @@ export class KnowledgeExtractor {
           scope: 'global',
           ownerPrivate: false,
           confidence: Math.min(0.9, 0.5 + count * 0.05),
-          props: { interest: true, mentions: count },
-          naturalKey: { field: 'interest', value: term }
+          props: { interest: true, interestTerm: term, mentions: count },
+          // Dedup on the term itself: the previous key used field 'interest'
+          // whose stored value is the boolean `true`, so it never matched and
+          // dedup silently relied on the name fallback.
+          naturalKey: { field: 'interestTerm', value: term }
         },
         { sourceKind: 'message', sourceRef: `interest:${term}` }
       )
@@ -723,6 +733,33 @@ function looksSecret(text: string): boolean {
 /** Scopes to search for prior tasks: the exact scope plus the workspace. */
 function uniqueScopes(scope: string, workspace: WorkspaceId): string[] {
   return [...new Set([scope, workspace].filter(Boolean))]
+}
+
+/** A precompiled word-boundary matcher for a known person node. */
+interface PersonMatcher {
+  id: string
+  ownerPrivate: boolean
+  re: RegExp
+}
+
+/** Cap the number of person matchers so the linker stays bounded even with a
+ *  huge contact list. */
+const MAX_PERSON_MATCHERS = 300
+
+function buildPersonMatchers(
+  persons: readonly { id: string; name: string; ownerPrivate: boolean }[]
+): PersonMatcher[] {
+  const out: PersonMatcher[] = []
+  for (const p of persons) {
+    if (p.name.length < MIN_NAME_LEN) continue
+    out.push({ id: p.id, ownerPrivate: p.ownerPrivate, re: new RegExp(`\\b${escapeRegExp(p.name)}\\b`, 'i') })
+    if (out.length >= MAX_PERSON_MATCHERS) break
+  }
+  return out
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
 /** Compact display for a URL node (host + short path). */
