@@ -624,6 +624,18 @@ export class Orchestrator implements IOrchestrator {
     let errored = false
     const tokenUsage = { input: 0, output: 0 }
 
+    // Coalesce streamed text: instead of one IPC broadcast (× every window) +
+    // one immutable renderer state rebuild PER token chunk (which is ~quadratic
+    // on long replies), buffer chunks and flush at most every ~50ms. Order is
+    // preserved by flushing before any non-text event (thought/notice/error).
+    let textBuf = ''
+    let lastFlush = 0
+    const flushText = (): void => {
+      if (!textBuf) return
+      this.emit({ type: 'text_delta', taskId, workspace, text: textBuf })
+      textBuf = ''
+    }
+
     for await (const event of this.provider.stream(messages, toolDefs, signal)) {
       if (signal.aborted) break
 
@@ -631,12 +643,15 @@ export class Orchestrator implements IOrchestrator {
         case 'text': {
           if (event.text) {
             text += event.text
-            this.emit({ type: 'text_delta', taskId, workspace, text: event.text })
+            textBuf += event.text
+            const now = Date.now()
+            if (now - lastFlush >= 50) { flushText(); lastFlush = now }
           }
           break
         }
         case 'reasoning': {
           if (event.text) {
+            flushText() // keep text before this thought in order
             this.emit({ type: 'thought', taskId, workspace, text: event.text })
           }
           break
@@ -673,12 +688,14 @@ export class Orchestrator implements IOrchestrator {
           // Surface transient provider status (retries/backoff) to the UI so the
           // user sees WHY the agent paused, instead of it happening silently.
           if (event.message) {
+            flushText()
             this.emit({ type: 'notice', taskId, workspace, text: event.message, level: 'warn' })
           }
           break
         }
         case 'error': {
           errored = true
+          flushText()
           this.emit({
             type: 'error',
             taskId,
@@ -692,6 +709,9 @@ export class Orchestrator implements IOrchestrator {
           break
       }
     }
+    // Flush any buffered tail so all narration is emitted before the dispatch
+    // loop starts emitting tool_call events (preserves text→tool ordering).
+    flushText()
 
     return { text, toolCalls: pending, errored, tokenUsage }
   }

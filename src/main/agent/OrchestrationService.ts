@@ -123,6 +123,9 @@ export class OrchestrationService implements IOrchestrationService {
   /** In-memory deterministic-scan cache (skip re-reading an unchanged repo). */
   private scanCache: ScanCache | null = null
 
+  /** Wall-clock when the current phase began (for phase-duration observability). */
+  private phaseStartedAt = 0
+
   /** Parent ReAct task that launched this run via `run_swarm` (if any). Subagent
    *  waves are budgeted against THIS id so repeated run_swarm calls from one
    *  parent share a single per-task spawn budget instead of each getting a fresh
@@ -200,6 +203,7 @@ export class OrchestrationService implements IOrchestrationService {
     // Default: UI-initiated runs have no parent task, so waves budget against
     // the run id. The agent path (orchestrate) overrides this right after.
     this.swarmParentTaskId = null
+    this.phaseStartedAt = 0
     this.hydrated = true
     this.controller = new AbortController()
 
@@ -1071,8 +1075,16 @@ export class OrchestrationService implements IOrchestrationService {
 
   private setPhase(phase: OrchPhase, message?: string, level: OrchLogLevel = 'info'): void {
     if (!this.run) return
+    // Observability: log how long the phase we're leaving actually took, so a
+    // slow run can be diagnosed (which phase dominated) from the log stream.
+    const now = Date.now()
+    if (this.phaseStartedAt > 0 && this.run.phase !== phase) {
+      const secs = ((now - this.phaseStartedAt) / 1000).toFixed(1)
+      this.log('info', `⏱ ${this.run.phase} phase took ${secs}s`)
+    }
+    this.phaseStartedAt = now
     this.run.phase = phase
-    this.run.updatedAt = Date.now()
+    this.run.updatedAt = now
     this.emit({ type: 'phase', runId: this.run.id, phase, message })
     if (message) this.log(level, message)
     this.store?.saveRun(this.run)

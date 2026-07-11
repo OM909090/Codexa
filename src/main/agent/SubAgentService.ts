@@ -395,11 +395,15 @@ export class SubAgentService implements ISubAgentService {
     const toolsUsed = new Set<string>()
     const errors: { tool: string; message: string }[] = []
     let steps = 0
+    let subTokens = 0
 
     const filesTouched: string[] = []
     // Closure that stamps the DAG node id onto every result, records the episode
     // once at the single terminal point, and resolves.
     const fin = (status: 'completed' | 'failed', error?: string, summary?: string): SubAgentResult => {
+      // Observability: per-subagent cost/timing (surfaced to the log so an
+      // expensive swarm run can be diagnosed agent-by-agent).
+      log.info(`subagent "${title}" ${status}: ${steps} steps, ~${subTokens} tokens, ${((Date.now() - startedAt) / 1000).toFixed(1)}s`)
       this.recordEpisode(parentTaskId, workspace, node, status, startedAt, steps, [...toolsUsed], filesTouched, errors, error)
       return this.finish(parentTaskId, workspace, node.id, subAgentId, role, title, status, filesTouched, error, summary)
     }
@@ -443,7 +447,9 @@ export class SubAgentService implements ISubAgentService {
           messages.push({ role: 'user', content: `[user guidance after a failure] ${guidance}` })
           continue
         }
-        this.addTokens(parentTaskId, turn.usage.input + turn.usage.output)
+        const turnTokens = turn.usage.input + turn.usage.output
+        subTokens += turnTokens
+        this.addTokens(parentTaskId, turnTokens)
 
         const calls = turn.toolCalls.map((c) => ({ id: c.id, name: c.name, input: parseInput(c.inputJson) }))
         messages.push({ role: 'assistant', content: turn.text, toolUses: calls.length ? calls : undefined })
