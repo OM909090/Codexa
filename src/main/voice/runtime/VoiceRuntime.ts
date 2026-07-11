@@ -102,6 +102,10 @@ export class VoiceRuntime {
   async dispose(): Promise<void> {
     this.interrupt()
     this.cache.clear()
+    // Reset the one-shot "synth unavailable" latch so a later engine swap /
+    // re-init can surface the notice again instead of staying permanently
+    // suppressed from a previous session's failure.
+    this.noticeSent = false
     await this.registry.disposeAll()
   }
 

@@ -81,8 +81,6 @@ export interface SpeakOptions {
   noise: number
   /** Explicit emotion; when omitted the EmotionAnalyzer infers one from text. */
   emotion?: Emotion
-  /** Higher priority items are spoken before lower ones already queued. */
-  priority?: number
 }
 
 /** Lifecycle status of one queued utterance (event-driven, for observers). */
