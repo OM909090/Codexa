@@ -1,4 +1,4 @@
-import { BrowserWindow } from 'electron'
+import { BrowserWindow, session as electronSession } from 'electron'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { mkdirSync } from 'node:fs'
@@ -79,6 +79,7 @@ import { WhatsAppBridge } from '../services/WhatsAppBridge'
 
 import { createMainWindow } from '../windows/mainWindow'
 import { createIslandWindow } from '../windows/islandWindow'
+import { applyCspHeaders } from '../windows/lockdown'
 import { registerIpc } from './ipc'
 
 const log = createLogger('backend')
@@ -321,6 +322,15 @@ export async function createBackend(container = new Container()): Promise<Backen
   registerCleanup(container, fanout, bus, db)
 
   // ── windows + IPC ─────────────────────────────────────────────────────────
+  // Content-Security-Policy on the app's own (default) session — PROD ONLY. In
+  // dev the renderer is served by Vite over http with HMR (needs ws: + eval),
+  // which a strict CSP would break; the security boundary is the packaged
+  // build. The embedded agent browser runs on its own partition, so this CSP
+  // never touches arbitrary browsed pages.
+  if (!process.env.ELECTRON_RENDERER_URL) {
+    applyCspHeaders(electronSession.defaultSession)
+  }
+
   const mainWindow = createMainWindow()
   const islandWindow = createIslandWindow()
   container.register(KEYS.windowMain, mainWindow)

@@ -1,4 +1,4 @@
-import { WebContentsView, type BrowserWindow } from 'electron'
+import { WebContentsView, session as electronSession, type BrowserWindow } from 'electron'
 import { createLogger } from '@shared/logger'
 import type { Rect, BrowserState } from '@shared/types'
 import type { ClipInspect } from '@shared/ipc'
@@ -6,6 +6,14 @@ import type { IBrowserController, IEventBus } from '../contracts'
 import { assertPublicHost } from '../security/SafeFetch'
 
 const log = createLogger('browser')
+
+/**
+ * Dedicated session partition for the embedded agent browser. Isolating it from
+ * the app's DEFAULT session means (a) the app-window CSP never applies to
+ * arbitrary browsed pages, and (b) cookies/storage from browsed sites are kept
+ * out of the privileged app session.
+ */
+const BROWSER_PARTITION = 'persist:codexa-agent-browser'
 
 /**
  * An embedded, agent-controlled browser. A `WebContentsView` is layered over a
@@ -23,8 +31,24 @@ export class BrowserController implements IBrowserController {
   /** Attach the view to the main window. Called once by the composition root. */
   attach(win: BrowserWindow): void {
     if (this.view) return
+    // Deny ALL device permissions (mic/camera/geo/…) to browsed sites — the
+    // embedded browser shows arbitrary, agent/attacker-influenced pages and has
+    // no legitimate need for them.
+    try {
+      const ses = electronSession.fromPartition(BROWSER_PARTITION)
+      ses.setPermissionRequestHandler((_wc, _perm, cb) => cb(false))
+      ses.setPermissionCheckHandler(() => false)
+    } catch (err) {
+      log.warn('could not lock down browser partition permissions', err)
+    }
     const view = new WebContentsView({
-      webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true }
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        // Isolate browsed content from the app's default (CSP'd) session.
+        partition: BROWSER_PARTITION
+      }
     })
     this.view = view
     win.contentView.addChildView(view)

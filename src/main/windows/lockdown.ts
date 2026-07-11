@@ -1,4 +1,4 @@
-import { shell, session, type BrowserWindow } from 'electron'
+import { shell, session, type BrowserWindow, type Session } from 'electron'
 import { createLogger } from '@shared/logger'
 
 const log = createLogger('windows:lockdown')
@@ -25,7 +25,11 @@ const APP_ENTRY_SUFFIXES: readonly string[] = ['/renderer/index.html', '/rendere
  */
 const CSP_POLICY = [
   "default-src 'self'",
-  "script-src 'self'",
+  // 'unsafe-eval' is required by Monaco (the code editor) and some bundled deps
+  // at runtime. Crucially we still OMIT 'unsafe-inline' here, so injected inline
+  // <script> — the primary stored-XSS vector via agent/markdown output — is
+  // still blocked; only eval-family execution is permitted.
+  "script-src 'self' 'unsafe-eval'",
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob: https:",
   "font-src 'self' data:",
@@ -142,6 +146,34 @@ export function applyWindowLockdown(win: BrowserWindow): void {
       log.warn('blocked devtools in production build')
     })
   }
+}
+
+/**
+ * Inject the Content-Security-Policy (+ hardening headers) on a session's
+ * responses. This is the STANDALONE CSP application — separate from the
+ * permission/file-protocol handling in {@link applySessionLockdown} — so the
+ * composition root can apply ONLY the CSP to the app windows' default session
+ * without disturbing the app's own (stricter, app-window-scoped) media
+ * permission handler.
+ *
+ * MUST be applied only to the session that serves the app's OWN renderer
+ * (default session, prod file:// load) — never a session that also serves the
+ * embedded agent browser, or CSP would break arbitrary browsed sites. The
+ * embedded browser is isolated onto its own partition for exactly this reason.
+ */
+export function applyCspHeaders(ses: Session): void {
+  ses.webRequest.onHeadersReceived((details, callback) => {
+    callback({
+      responseHeaders: {
+        ...details.responseHeaders,
+        'Content-Security-Policy': [CSP_POLICY],
+        'X-Content-Type-Options': ['nosniff'],
+        'X-Frame-Options': ['DENY'],
+        'Referrer-Policy': ['strict-origin-when-cross-origin']
+      }
+    })
+  })
+  log.info('CSP headers applied to app session')
 }
 
 /**
