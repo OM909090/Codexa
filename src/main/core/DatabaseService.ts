@@ -95,9 +95,13 @@ export class DatabaseService implements IDatabaseService {
         DROP TABLE IF EXISTS usage;
       `)
     }
+    // Additive DDL only needs to run while actually upgrading. Once the
+    // database is stamped at the current version, re-running dozens of
+    // `CREATE ... IF NOT EXISTS` / `PRAGMA table_info` statements on every
+    // launch is pure overhead — skip it. (Statements remain idempotent, so
+    // this is a startup-cost optimization, not a correctness change.)
     if (current < SCHEMA_VERSION) {
       log.info(`migrating db schema ${current} → ${SCHEMA_VERSION} (additive)`)
-    }
 
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS sessions (
@@ -384,6 +388,7 @@ export class DatabaseService implements IDatabaseService {
     `)
 
       this.db.pragma(`user_version = ${SCHEMA_VERSION}`)
+    }
     })
     migrateTxn()
   }

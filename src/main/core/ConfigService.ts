@@ -117,8 +117,16 @@ export class ConfigService implements IConfigService {
     // window where the settings file — which can hold provider.apiKey and
     // telegram.botToken — sits at broader-than-intended permissions before
     // the follow-up chmod would have landed.
-    fs.writeFileSync(tmp, JSON.stringify(settings, null, 2), { encoding: 'utf8', mode: 0o600 })
-    fs.renameSync(tmp, this.file)
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(settings, null, 2), { encoding: 'utf8', mode: 0o600 })
+      fs.renameSync(tmp, this.file)
+    } catch (err) {
+      // A failed write/rename (disk full, EACCES) would otherwise leave the
+      // half-written temp file behind. Remove it so it doesn't accumulate or
+      // leak a partial secrets copy, then surface the original failure.
+      try { fs.unlinkSync(tmp) } catch { /* tmp may not exist; ignore */ }
+      throw err
+    }
     try { fs.chmodSync(this.file, 0o600) } catch { /* rename should already preserve mode; belt-and-braces */ }
   }
 
