@@ -12,10 +12,33 @@ import type {
   IProviderService,
   IToolRegistry,
   ISubAgentService,
+  ProviderCallOptions,
   SubAgentSpec,
   ToolResult
 } from '../contracts'
 import type { ToolDefinition } from './types'
+
+/** Hooks the scheduler passes into a running subagent so a BLOCKED subagent
+ *  (awaiting human guidance) frees its concurrency slot for peers instead of
+ *  freezing the whole wave for up to the intervention timeout. */
+interface RunHooks {
+  onBlock?: () => void
+  onUnblock?: () => void
+}
+
+/** Fingerprint-based loop guard for one subagent: trips when the same tool+args
+ *  repeat consecutively, so a stuck subagent breaks out instead of burning all
+ *  its steps. Mirrors the parent orchestrator's detector. */
+class SubLoopDetector {
+  private last = ''
+  private streak = 0
+  record(name: string, inputJson: string): boolean {
+    const fp = `${name}:${inputJson}`
+    if (fp === this.last) this.streak++
+    else { this.last = fp; this.streak = 1 }
+    return this.streak >= 3
+  }
+}
 
 const log = createLogger('subagent')
 
@@ -96,6 +119,8 @@ export class SubAgentService implements ISubAgentService {
   private readonly guidance = new Map<string, string[]>()
   /** parentTaskId → total subagents spawned so far (across every batch call). */
   private readonly spawnCounts = new Map<string, number>()
+  /** parentTaskId → cumulative subagent tokens (input+output) spent so far. */
+  private readonly tokenCounts = new Map<string, number>()
   private idSeq = 0
 
   constructor(
@@ -113,12 +138,17 @@ export class SubAgentService implements ISubAgentService {
       subAgentMaxParallel: number
       subAgentMaxSteps: number
       subAgentInterventionMs: number
-    }
+      subAgentTokenBudget: number
+    },
+    /** Per-call provider overrides for subagents (cheaper model / lower effort).
+     *  Optional — omitted means subagents use the configured main model. */
+    private readonly getModelOpts?: () => ProviderCallOptions
   ) {}
 
   private get maxParallel(): number { return this.getLimits?.().subAgentMaxParallel ?? MAX_PARALLEL }
   private get maxSubSteps(): number { return this.getLimits?.().subAgentMaxSteps ?? MAX_SUB_STEPS }
   private get interventionMs(): number { return this.getLimits?.().subAgentInterventionMs ?? INTERVENTION_TIMEOUT_MS }
+  private get tokenBudget(): number { return this.getLimits?.().subAgentTokenBudget ?? 0 }
 
   async spawnBatch(
     parentTaskId: string,
@@ -192,7 +222,7 @@ export class SubAgentService implements ISubAgentService {
    * shared artifacts as context. A dependency cycle (or a dep that never
    * resolves) is broken by force-running the remainder rather than deadlocking.
    */
-  private async schedule(
+  private schedule(
     parentTaskId: string,
     workspace: WorkspaceId,
     nodes: SubAgentNode[],
@@ -201,40 +231,76 @@ export class SubAgentService implements ISubAgentService {
     const byId = new Map(nodes.map((n) => [n.id, n]))
     const done = new Map<string, SubAgentResult>()
     const remaining = new Set(nodes.map((n) => n.id))
+    const inFlight = new Set<string>()
+    // Subagents currently parked in a `blocked` (awaiting-guidance) wait — they
+    // don't count against the running-concurrency cap, so a blocked agent can't
+    // starve the rest of the wave.
+    let blocked = 0
 
-    while (remaining.size > 0 && !signal.aborted) {
-      let ready = [...remaining].filter((id) => {
-        const deps = (byId.get(id)!.dependsOn ?? []).filter((d) => byId.has(d) && d !== id)
-        return deps.every((d) => done.has(d))
-      })
-      // No node is ready → a cycle or a dangling dep. Break the deadlock by
-      // running everything left (deps treated as best-effort).
-      if (ready.length === 0) ready = [...remaining]
+    const depsMet = (id: string): boolean =>
+      (byId.get(id)!.dependsOn ?? [])
+        .filter((d) => byId.has(d) && d !== id)
+        .every((d) => done.has(d))
 
-      const wave = ready.map((id) => byId.get(id)!)
-      const waveResults = await mapLimit(wave, this.maxParallel, (n) =>
-        this.runOne(parentTaskId, workspace, n, signal, this.upstreamContext(n, byId, done, workspace))
-      )
-      for (let i = 0; i < wave.length; i++) {
-        done.set(wave[i]!.id, waveResults[i]!)
-        remaining.delete(wave[i]!.id)
-      }
-    }
+    return new Promise<SubAgentResult[]>((resolveAll) => {
+      const finalize = (): SubAgentResult[] =>
+        nodes.map(
+          (n) =>
+            done.get(n.id) ?? {
+              id: n.id,
+              subAgentId: n.id,
+              role: n.role || 'Assistant',
+              title: deriveTitle(n.task),
+              status: 'failed' as const,
+              summary: 'Not run (parent task cancelled).',
+              filesTouched: [],
+              error: 'cancelled'
+            }
+        )
 
-    // Preserve input order; synthesize a cancelled result for anything skipped.
-    return nodes.map(
-      (n) =>
-        done.get(n.id) ?? {
-          id: n.id,
-          subAgentId: n.id,
-          role: n.role || 'Assistant',
-          title: deriveTitle(n.task),
-          status: 'failed' as const,
-          summary: 'Not run (parent task cancelled).',
-          filesTouched: [],
-          error: 'cancelled'
+      // Rolling dispatcher: keep up to `maxParallel` RUNNING (non-blocked)
+      // subagents in flight; the instant any node settles (or a peer blocks and
+      // frees its slot), dispatch the next node whose dependencies are met —
+      // so a dependent starts as soon as its upstream finishes instead of
+      // waiting for a whole wave barrier.
+      const pump = (): void => {
+        if (remaining.size === 0 && inFlight.size === 0) { resolveAll(finalize()); return }
+        const max = this.maxParallel
+        while (inFlight.size - blocked < max) {
+          let ready = [...remaining].filter((id) => !inFlight.has(id) && depsMet(id))
+          // Nothing ready but nothing running → a cycle or dangling dep. Break
+          // the deadlock by force-running the remainder (deps best-effort).
+          if (ready.length === 0 && inFlight.size === 0 && remaining.size > 0) {
+            ready = [...remaining].filter((id) => !inFlight.has(id))
+          }
+          const id = ready[0]
+          if (id === undefined) break
+          inFlight.add(id)
+          const node = byId.get(id)!
+          const hooks: RunHooks = {
+            onBlock: () => { blocked++; pump() },
+            onUnblock: () => { blocked = Math.max(0, blocked - 1) }
+          }
+          void this.runOne(parentTaskId, workspace, node, signal, this.upstreamContext(node, byId, done, workspace), hooks)
+            .then((res) => {
+              done.set(id, res)
+              inFlight.delete(id)
+              remaining.delete(id)
+              pump()
+            })
+            .catch((err) => {
+              done.set(id, {
+                id, subAgentId: id, role: node.role || 'Assistant', title: deriveTitle(node.task),
+                status: 'failed', summary: 'Subagent crashed.', filesTouched: [], error: errorMessage(err)
+              })
+              inFlight.delete(id)
+              remaining.delete(id)
+              pump()
+            })
         }
-    )
+      }
+      pump()
+    })
   }
 
   /** Assemble the context a dependent inherits: upstream summaries + artifacts. */
@@ -289,9 +355,11 @@ export class SubAgentService implements ISubAgentService {
     workspace: WorkspaceId,
     node: SubAgentNode,
     parentSignal: AbortSignal,
-    upstreamContext = ''
+    upstreamContext = '',
+    hooks: RunHooks = {}
   ): Promise<SubAgentResult> {
     const subAgentId = `sa_${(++this.idSeq).toString(36)}_${Date.now().toString(36)}`
+    const loop = new SubLoopDetector()
     const role = (node.role || 'Assistant').trim()
     const title = deriveTitle(node.task)
     this.guidance.set(subAgentId, [])
@@ -329,22 +397,29 @@ export class SubAgentService implements ISubAgentService {
       const maxSubSteps = this.maxSubSteps
       for (let step = 0; step < maxSubSteps; step++) {
         if (parentSignal.aborted) return fin('failed', 'Parent task cancelled.')
+        // Enforce the parent task's cumulative subagent token budget: stop this
+        // subagent cleanly before another expensive turn if the shared budget
+        // is exhausted (a fan-out of many subagents can't burn tokens forever).
+        if (this.tokenBudgetExceeded(parentTaskId)) {
+          return fin('completed', undefined, 'Stopped: the task\u2019s subagent token budget was exhausted.')
+        }
         steps++
         // Drain any user guidance queued while working (steer mid-flight).
         this.drainGuidance(subAgentId, messages)
 
-        let turn: { text: string; toolCalls: PendingCall[] }
+        let turn: { text: string; toolCalls: PendingCall[]; usage: { input: number; output: number } }
         try {
           turn = await this.streamTurn(messages, toolDefs, parentSignal, (msg) =>
             this.emit(parentTaskId, workspace, subAgentId, role, title, 'working', { detail: msg })
           )
         } catch (err) {
           errors.push({ tool: '', message: errorMessage(err) })
-          const guidance = await this.recover(parentTaskId, workspace, subAgentId, role, title, errorMessage(err), parentSignal)
+          const guidance = await this.recover(parentTaskId, workspace, subAgentId, role, title, errorMessage(err), parentSignal, hooks)
           if (guidance === null) return fin('failed', errorMessage(err))
           messages.push({ role: 'user', content: `[user guidance after a failure] ${guidance}` })
           continue
         }
+        this.addTokens(parentTaskId, turn.usage.input + turn.usage.output)
 
         const calls = turn.toolCalls.map((c) => ({ id: c.id, name: c.name, input: parseInput(c.inputJson) }))
         messages.push({ role: 'assistant', content: turn.text, toolUses: calls.length ? calls : undefined })
@@ -359,6 +434,15 @@ export class SubAgentService implements ISubAgentService {
         for (const call of calls) {
           if (parentSignal.aborted) return fin('failed', 'Parent task cancelled.')
           toolsUsed.add(call.name)
+          // Loop guard: if the subagent repeats the same tool+args 3× in a row
+          // it's stuck — return an error instead of executing, so it adapts
+          // rather than burning its whole step budget on the same dead call.
+          if (loop.record(call.name, JSON.stringify(call.input))) {
+            const text = `Tool ${call.name}: repeated with identical arguments 3× — breaking the loop. Try a different approach.`
+            errors.push({ tool: call.name, message: 'loop detected' })
+            toolResults.push({ toolUseId: call.id, content: text, isError: true })
+            continue
+          }
           // Only record a file as "touched" for DESTRUCTIVE (write/edit) tools.
           // Counting read-only tools that merely take a `path` produced bogus
           // supervisor conflict warnings between subagents that only READ the
@@ -390,29 +474,45 @@ export class SubAgentService implements ISubAgentService {
     }
   }
 
-  /** Stream one assistant turn (text + tool calls) from the provider. */
+  /** Stream one assistant turn (text + tool calls) from the provider. Runs on
+   *  the subagent model/effort tier (getModelOpts) and returns token usage so
+   *  the caller can enforce the per-task subagent token budget. */
   private async streamTurn(
     messages: ChatMessage[],
     toolDefs: ToolDefinition[],
     signal: AbortSignal,
     onNotice?: (msg: string) => void
-  ): Promise<{ text: string; toolCalls: PendingCall[] }> {
+  ): Promise<{ text: string; toolCalls: PendingCall[]; usage: { input: number; output: number } }> {
     const pending: PendingCall[] = []
     let text = ''
-    for await (const ev of this.provider.stream(messages, toolDefs, signal)) {
+    const usage = { input: 0, output: 0 }
+    const opts = this.getModelOpts?.()
+    for await (const ev of this.provider.stream(messages, toolDefs, signal, opts)) {
       if (signal.aborted) break
       if (ev.type === 'text' && ev.text) text += ev.text
       else if (ev.type === 'tool_use') pending.push({ id: ev.toolId ?? `t${pending.length}`, name: ev.toolName ?? '', inputJson: '' })
       else if (ev.type === 'tool_input') {
         const cur = pending[pending.length - 1]
         if (cur && ev.inputJson) cur.inputJson += ev.inputJson
+      } else if (ev.type === 'usage' && ev.usage) {
+        usage.input += ev.usage.inputTokens ?? 0
+        usage.output += ev.usage.outputTokens ?? 0
       } else if (ev.type === 'notice') {
         if (ev.message && onNotice) onNotice(ev.message)
       } else if (ev.type === 'error') {
         throw new Error(ev.message ?? 'provider stream error')
       }
     }
-    return { text, toolCalls: pending }
+    return { text, toolCalls: pending, usage }
+  }
+
+  private addTokens(parentTaskId: string, n: number): void {
+    if (n > 0) this.tokenCounts.set(parentTaskId, (this.tokenCounts.get(parentTaskId) ?? 0) + n)
+  }
+
+  private tokenBudgetExceeded(parentTaskId: string): boolean {
+    const budget = this.tokenBudget
+    return budget > 0 && (this.tokenCounts.get(parentTaskId) ?? 0) >= budget
   }
 
   /** Execute a tool with transient-failure retry + destructive-tool approval. */
@@ -483,7 +583,8 @@ export class SubAgentService implements ISubAgentService {
     role: string,
     title: string,
     error: string,
-    parentSignal: AbortSignal
+    parentSignal: AbortSignal,
+    hooks?: RunHooks
   ): Promise<string | null> {
     // If the user already queued guidance while it was working, use it now.
     const queued = this.guidance.get(subAgentId)
@@ -493,10 +594,16 @@ export class SubAgentService implements ISubAgentService {
       error,
       detail: 'Hit an error — waiting for your guidance (or it will stop).'
     })
+    // Free the scheduler slot while blocked so peers/independent branches keep
+    // running instead of the whole wave freezing for up to the intervention
+    // timeout. The slot is re-taken when guidance arrives or it times out.
+    hooks?.onBlock?.()
     return new Promise<string | null>((resolve) => {
+      let unblocked = false
       const done = (g: string | null): void => {
         clearTimeout(timer)
         parentSignal.removeEventListener('abort', onAbort)
+        if (!unblocked) { unblocked = true; hooks?.onUnblock?.() }
         resolve(g)
       }
       const timer = setTimeout(() => { this.blocked.delete(subAgentId); done(null) }, this.interventionMs)
@@ -726,20 +833,6 @@ function renderAggregate(results: SubAgentResult[], warnings: string[], artifact
     out.push(`SUPERVISOR — review before continuing:\n${warnings.map((w) => `- ⚠ ${w}`).join('\n')}`)
   }
   return out.join('\n')
-}
-
-async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
-  const results = new Array<R>(items.length)
-  let next = 0
-  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (true) {
-      const i = next++
-      if (i >= items.length) break
-      results[i] = await fn(items[i]!)
-    }
-  })
-  await Promise.all(workers)
-  return results
 }
 
 function isTransient(text: string): boolean {

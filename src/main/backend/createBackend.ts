@@ -183,7 +183,15 @@ export async function createBackend(container = new Container()): Promise<Backen
       knowledge: () => container.resolveOptional<import('../contracts').IKnowledgeService>(KEYS.knowledge),
       episodes: () => container.resolveOptional<import('../contracts').IEpisodeService>(KEYS.episodes),
       marketplace: () => container.resolveOptional<IMarketplaceService>(KEYS.marketplace)
-    }, () => config.get().limits)
+    }, () => config.get().limits, () => {
+      // Subagent model tier: cheaper/faster model + lower reasoning effort for
+      // focused, tool-driven subagents (empty subAgentModel → use main model).
+      const prov = config.get().provider
+      return {
+        ...(prov.subAgentModel && prov.subAgentModel.trim() ? { model: prov.subAgentModel } : {}),
+        reasoningEffort: prov.subAgentReasoningEffort
+      }
+    })
   )
   tools.registerAll(createSubAgentTools(subAgents))
   // Multi-agent codebase orchestrator (Swarm): runs the deterministic Phase-0

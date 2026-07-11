@@ -2,7 +2,63 @@ import type { ChatMessage } from '@shared/types'
 import type { ModelInfo } from '@shared/ipc'
 import type { ProviderSettings, WireFormat, ReasoningEffort } from '@shared/settings'
 import { createLogger } from '@shared/logger'
-import type { IConfigService, IProviderService, ProviderStreamEvent } from '../contracts'
+import type { IConfigService, IProviderService, ProviderStreamEvent, ProviderCallOptions } from '../contracts'
+
+/**
+ * Fair counting semaphore that bounds how many provider streams are in flight
+ * at once (orchestrator + all parallel subagents share ONE ProviderService, so
+ * this caps global concurrency). Prevents a fan-out of subagents hammering the
+ * endpoint into a 429 thundering herd. `maxFn` is read live so a settings
+ * change takes effect on the next acquire; `max <= 0` disables the limit.
+ */
+class ProviderSemaphore {
+  private active = 0
+  private readonly waiters: Array<() => void> = []
+  constructor(private readonly maxFn: () => number) {}
+
+  async acquire(signal: AbortSignal): Promise<() => void> {
+    const max = this.maxFn()
+    if (max <= 0) return () => undefined
+    if (this.active < max) {
+      this.active++
+      return this.makeRelease()
+    }
+    let granted = false
+    await new Promise<void>((resolve) => {
+      const onWake = (): void => { granted = true; cleanup(); resolve() }
+      const onAbort = (): void => {
+        const i = this.waiters.indexOf(onWake)
+        if (i >= 0) this.waiters.splice(i, 1)
+        cleanup()
+        resolve()
+      }
+      const cleanup = (): void => signal.removeEventListener('abort', onAbort)
+      this.waiters.push(onWake)
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
+    // Aborted while still queued → we never held a slot.
+    if (!granted) return () => undefined
+    // Granted the slot but then aborted → hand it straight to the next waiter.
+    if (signal.aborted) { this.handoff(); return () => undefined }
+    return this.makeRelease()
+  }
+
+  private makeRelease(): () => void {
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      this.handoff()
+    }
+  }
+
+  /** Pass the held slot to the next waiter, or return it to the pool. */
+  private handoff(): void {
+    const next = this.waiters.shift()
+    if (next) next() // slot transferred — active count unchanged
+    else this.active--
+  }
+}
 import { parseSSE } from './stream'
 import {
   type OpenAIModel,
@@ -58,6 +114,8 @@ export class ProviderService implements IProviderService {
   private readonly pricingByModel = new Map<string, { prompt: number; completion: number }>()
   /** In-flight lazy pricing fetch so we only probe /models once at a time. */
   private pricingFetch: Promise<void> | null = null
+  /** Global cap on concurrent in-flight streams (see ProviderSemaphore). */
+  private readonly sem = new ProviderSemaphore(() => this.config.get().limits.providerMaxConcurrent)
 
   constructor(private readonly config: IConfigService) {}
 
@@ -150,9 +208,17 @@ export class ProviderService implements IProviderService {
   async *stream(
     messages: ChatMessage[],
     tools: unknown[],
-    signal: AbortSignal
+    signal: AbortSignal,
+    opts?: ProviderCallOptions
   ): AsyncIterable<ProviderStreamEvent> {
-    const p = this.provider()
+    const base = this.provider()
+    // Per-call overrides (subagents run a cheaper model / lower effort). Anything
+    // omitted falls back to the configured provider settings.
+    const p: ProviderSettings = {
+      ...base,
+      model: opts?.model && opts.model.trim() ? opts.model.trim() : base.model,
+      reasoningEffort: opts?.reasoningEffort ?? base.reasoningEffort
+    }
     const { baseURL, apiKey, model } = p
 
     // First-run UX (bugfix.md §2.9): with no API key, an empty Bearer just
@@ -163,6 +229,12 @@ export class ProviderService implements IProviderService {
       return
     }
 
+    // Bound global stream concurrency (orchestrator + parallel subagents) so a
+    // large fan-out can't stampede the provider into rate limits. Released in
+    // the finally below when the generator completes, returns, or is aborted.
+    const releaseSlot = await this.sem.acquire(signal)
+    if (signal.aborted) { releaseSlot(); yield { type: 'stop' }; return }
+    try {
     const limits = this.config.get().limits
     const maxRetries = limits.providerMaxRetries
     const retryBudgetMs = limits.providerRetryBudgetMs
@@ -343,6 +415,12 @@ export class ProviderService implements IProviderService {
       }
       yield ev
     }
+    } finally {
+      // Release the concurrency slot on ANY exit path — normal completion,
+      // early return (abort/error), or the consumer stopping iteration (which
+      // runs the generator's finally via .return()).
+      releaseSlot()
+    }
   }
 
   /** Populate the pricing/context/vision caches from /models, once at a time. */
@@ -398,8 +476,25 @@ export class ProviderService implements IProviderService {
       stream: true,
       messages: convo
     }
-    if (system) body.system = system
-    if (tools.length > 0) body.tools = tools.map(toAnthropicTool)
+    // Prompt caching: mark the stable prefix (the big system prompt + the tool
+    // schemas) with `cache_control` so the provider caches it and re-bills it at
+    // ~10% instead of full price on every subsequent step of a long run. The
+    // system block and the LAST tool carry the cache breakpoints (a breakpoint
+    // caches everything up to and including it). Gated by the promptCache setting.
+    const useCache = p.promptCache !== false
+    if (system) {
+      body.system = useCache
+        ? [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }]
+        : system
+    }
+    if (tools.length > 0) {
+      const anthTools = tools.map(toAnthropicTool) as unknown as Record<string, unknown>[]
+      if (useCache && anthTools.length > 0) {
+        const last = anthTools.length - 1
+        anthTools[last] = { ...anthTools[last], cache_control: { type: 'ephemeral' } }
+      }
+      body.tools = anthTools
+    }
     // Apply reasoning the way THIS endpoint actually understands it:
     //  • native Anthropic (api.anthropic.com) → `thinking` with a token budget;
     //  • OpenRouter (and other unified gateways) → top-level `reasoning.effort`.

@@ -28,7 +28,24 @@ export const ProviderSettings = z.object({
   // Anthropic, which requires a cap, uses a generous default).
   maxTokens: z.number().int().min(0).default(0),
   temperature: z.number().min(0).max(2).default(0.7),
-  reasoningEffort: ReasoningEffort.default('off')
+  reasoningEffort: ReasoningEffort.default('off'),
+  /**
+   * Optional cheaper/faster model for SUBAGENTS (mapper/analyzer/fixer/verifier
+   * waves + spawn_subagents). Empty = use the main `model`. Tiering lets the
+   * orchestrator keep a strong model for planning/synthesis while focused,
+   * tool-driven subagents run on something faster/cheaper.
+   */
+  subAgentModel: z.string().default(''),
+  /** Reasoning effort for subagents (mechanical work rarely needs deep thinking).
+   *  Applied only when a subagent model turn runs. */
+  subAgentReasoningEffort: ReasoningEffort.default('low'),
+  /**
+   * Send provider prompt-caching hints (Anthropic `cache_control` on the stable
+   * system + tools prefix; OpenAI caches automatically). Cuts input-token cost
+   * dramatically on long multi-step runs since the large system prompt + tool
+   * schemas are otherwise re-billed every step.
+   */
+  promptCache: z.boolean().default(true)
 })
 export type ProviderSettings = z.infer<typeof ProviderSettings>
 
@@ -254,6 +271,14 @@ export const OperationalLimits = z.object({
   subAgentMaxSteps: z.number().int().min(1).default(60),
   /** How long a blocked subagent waits for human guidance. */
   subAgentInterventionMs: z.number().int().min(1_000).default(600_000),
+  /** Cumulative token budget for one parent task's subagent waves (input+output
+   *  across every subagent it spawns). 0 = unbounded. Stops a fan-out of many
+   *  subagents burning tokens without a ceiling. */
+  subAgentTokenBudget: z.number().int().min(0).default(4_000_000),
+  /** Max concurrent in-flight provider streams across the whole app (orchestrator
+   *  + all parallel subagents). Prevents a thundering herd of 429s when many
+   *  subagents stream at once. 0 = unbounded. */
+  providerMaxConcurrent: z.number().int().min(0).max(64).default(6),
   /** Live memory window size (turns) before older turns roll into the digest. */
   memoryWindowSize: z.number().int().min(10).default(400),
   /** Max decoded mic audio bytes accepted over IPC for one utterance. */

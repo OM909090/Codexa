@@ -19,7 +19,7 @@ import type {
   Rect,
   BrowserState
 } from '@shared/types'
-import type { Settings, DeepPartialSettings } from '@shared/settings'
+import type { Settings, DeepPartialSettings, ReasoningEffort } from '@shared/settings'
 import type {
   AppEntry,
   SessionEntry,
@@ -127,6 +127,19 @@ export interface ProviderStreamEvent {
   message?: string
 }
 
+/**
+ * Per-call overrides for a provider stream. All optional; anything omitted
+ * falls back to the persisted ProviderSettings. Lets subagents run on a
+ * cheaper model / lower reasoning effort than the orchestrator without a
+ * second provider instance.
+ */
+export interface ProviderCallOptions {
+  /** Override the model id for this call (empty/undefined = configured model). */
+  model?: string
+  /** Override reasoning effort for this call. */
+  reasoningEffort?: ReasoningEffort
+}
+
 export interface IProviderService {
   listModels(): Promise<ModelInfo[]>
   /** Vision capability of the currently-selected model: known yes/no, or unknown. */
@@ -134,7 +147,8 @@ export interface IProviderService {
   stream(
     messages: ChatMessage[],
     tools: unknown[],
-    signal: AbortSignal
+    signal: AbortSignal,
+    opts?: ProviderCallOptions
   ): AsyncIterable<ProviderStreamEvent>
 }
 
