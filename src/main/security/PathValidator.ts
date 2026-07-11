@@ -159,9 +159,14 @@ export class PathValidator {
       this.deny(p, `path exceeds maximum length (${MAX_PATH_LENGTH} chars)`)
     }
 
-    // Detect percent-encoding tricks (%2e%2e = .., %2f = /)
-    if (/%(?:2[eEfF]|0[0])/i.test(p)) {
-      this.deny(p, 'percent-encoded path components detected')
+    // Detect percent-encoding traversal tricks, but only the sequences that are
+    // actually dangerous if some downstream layer decodes them: encoded null
+    // (%00), encoded path separators (%2f "/", %5c "\"), and encoded ".."
+    // (%2e%2e, or an encoded dot adjacent to a literal dot). A LONE encoded dot
+    // (%2e → ".") is harmless and no longer rejected, so ordinary filenames that
+    // happen to contain "%2e" aren't false-flagged.
+    if (/%00|%2f|%5c|%2e%2e|%2e\.|\.%2e/i.test(p)) {
+      this.deny(p, 'percent-encoded path traversal detected')
     }
 
     // Normalize to collapse redundant separators and resolve . / ..

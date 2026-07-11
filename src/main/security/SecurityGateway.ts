@@ -151,8 +151,21 @@ export class SecurityGateway {
    * and post-incident review.
    */
   getAuditLog(limit = 100): SecurityAuditEntry[] {
-    const entries = this.auditRing.filter(Boolean)
-    return entries.slice(-limit).reverse()
+    return this.orderedAudit().slice(-limit).reverse()
+  }
+
+  /**
+   * The audit ring in true chronological order (oldest → newest). Once the ring
+   * has wrapped, entries are overwritten IN PLACE at `auditIndex % MAX`, so the
+   * backing array is no longer in insertion order — the next write slot marks
+   * the OLDEST entry. Rotate around that slot to recover chronological order
+   * (a plain `slice(-limit)` on the raw array returned entries out of order
+   * after the first wraparound).
+   */
+  private orderedAudit(): SecurityAuditEntry[] {
+    if (this.auditRing.length < MAX_AUDIT_ENTRIES) return this.auditRing.slice()
+    const start = this.auditIndex % MAX_AUDIT_ENTRIES
+    return [...this.auditRing.slice(start), ...this.auditRing.slice(0, start)]
   }
 
   /** Get count of denials within a time window (for alerting). */

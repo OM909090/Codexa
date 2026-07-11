@@ -76,11 +76,13 @@ export class InputSanitizer {
         if (s.length > MAX_STRING_LENGTH) {
           s = s.slice(0, MAX_STRING_LENGTH)
         }
-        // Strip null bytes unconditionally (common injection vector).
-        if (s.includes('\0')) {
-          s = s.replaceAll('\0', '')
-        }
-        return s
+        // Strip ALL C0/C7 control characters (not just NUL) — terminal escape
+        // sequences, backspace, form-feed, DEL, etc. are all injection vectors
+        // (log spoofing, ANSI escape abuse, TTY control). \t, \n, \r are
+        // preserved by stripControlChars so legitimate whitespace survives.
+        // (Called unconditionally: `.test()` on a global regex is stateful, so
+        // guarding with it would intermittently miss leading control chars.)
+        return this.stripControlChars(s)
       }
       return value
     }
