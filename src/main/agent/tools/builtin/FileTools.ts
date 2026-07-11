@@ -5,6 +5,7 @@ import type { PathValidator } from '../../../security/PathValidator'
 import type { Tool } from '../../types'
 
 const MAX_READ_BYTES = 10 * 1024 * 1024 // 10 MiB cap on file reads
+const MAX_WRITE_BYTES = 10 * 1024 * 1024 // 10 MiB cap on file writes (OOM guard)
 const MAX_LIST_ENTRIES = 500
 
 /**
@@ -86,6 +87,14 @@ export function createFileTools(getRoot: () => string, paths?: PathValidator): T
       try {
         const target = resolveJailed(input.path)
         const content = typeof input.content === 'string' ? input.content : String(input.content ?? '')
+        // Guard against OOM (huge writes) and accidental binary/corrupt writes
+        // (a NUL byte means the model handed us non-text content).
+        if (content.includes('\0')) {
+          return { text: 'content contains a NUL byte — binary writes are not supported.', isError: true }
+        }
+        if (Buffer.byteLength(content, 'utf8') > MAX_WRITE_BYTES) {
+          return { text: `content too large (max ${MAX_WRITE_BYTES} bytes).`, isError: true }
+        }
         await fs.mkdir(path.dirname(target), { recursive: true })
         await fs.writeFile(target, content, 'utf8')
         return { text: `Wrote ${Buffer.byteLength(content, 'utf8')} bytes to ${input.path}` }
@@ -121,6 +130,11 @@ export function createFileTools(getRoot: () => string, paths?: PathValidator): T
         if (!oldText) return { text: 'oldText must be a non-empty snippet to replace.', isError: true }
         const stat = await fs.stat(target).catch(() => null)
         if (!stat || !stat.isFile()) return { text: `Not a file: ${input.path}`, isError: true }
+        // Guard against reading a huge file entirely into memory (OOM) — mirrors
+        // the read_file cap, which edit_file previously lacked.
+        if (stat.size > MAX_READ_BYTES) {
+          return { text: `File too large to edit (${stat.size} bytes, max ${MAX_READ_BYTES}).`, isError: true }
+        }
         const content = await fs.readFile(target, 'utf8')
         const occurrences = content.split(oldText).length - 1
         if (occurrences === 0) {

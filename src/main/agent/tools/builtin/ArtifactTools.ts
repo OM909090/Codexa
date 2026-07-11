@@ -35,8 +35,14 @@ export function createArtifactTools(store: ArtifactPersistence): Tool[] {
     async run(input): Promise<ToolResult> {
       const scope = scopeOf(input)
       const name = str(input.name)
-      const content = typeof input.content === 'string' ? input.content : ''
       if (!name) return { text: 'Provide an artifact `name`.', isError: true }
+      // Reject non-string / empty content instead of silently coercing to '' —
+      // that produced a blank artifact reported as success, which downstream
+      // agents then read as empty.
+      if (typeof input.content !== 'string' || input.content.length === 0) {
+        return { text: 'Provide non-empty string `content`.', isError: true }
+      }
+      const content = input.content
       if (content.length > MAX_ARTIFACT_CHARS) {
         return { text: `Artifact too large (${content.length} chars; max ${MAX_ARTIFACT_CHARS}). Split it or store a summary.`, isError: true }
       }

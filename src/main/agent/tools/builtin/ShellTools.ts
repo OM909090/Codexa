@@ -12,6 +12,25 @@ const MAXBUFFER_CODE = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
 const KILL_GRACE_MS = 2_000
 
 /**
+ * Defense-in-depth deny-scan: `run_command` runs an arbitrary model-chosen
+ * shell string, which bypasses the PathValidator firewall that the file tools
+ * enforce. Env secrets are already scrubbed, but the FILESYSTEM isn't — so a
+ * prompt-injected model could `cat ~/.ssh/id_rsa` or read the app's own
+ * credential stores. Block command strings that reference those protected
+ * paths. Narrow by design (real credential stores only) so normal
+ * builds/installs/tests are unaffected; bypassable in theory, but it raises the
+ * bar and matches the file tools' protected-path posture.
+ */
+const CREDENTIAL_PATTERNS: readonly RegExp[] = [
+  /\.ssh\b/i,
+  /\bid_(?:rsa|ed25519|ecdsa|dsa)\b/i,
+  /\.aws\/(?:credentials|config)\b/i,
+  /\.gnupg\b/i,
+  /\.config\/codexa\b/i,
+  /whatsapp-auth\b/i
+]
+
+/**
  * Shell execution tool jailed to `root` as its working directory. Uses
  * `execFile` with a shell so common command strings work. Runtime and captured
  * output are bounded by CONFIGURABLE limits (bugfix.md §2.3/§2.4): the timeout
@@ -41,6 +60,12 @@ export function createShellTools(getRoot: () => string, getLimits: () => Operati
       const command = typeof input.command === 'string' ? input.command.trim() : ''
       if (!command) {
         return Promise.resolve({ text: 'command must be a non-empty string', isError: true })
+      }
+      if (CREDENTIAL_PATTERNS.some((re) => re.test(command))) {
+        return Promise.resolve({
+          text: 'Refused: this command references a protected credential path (ssh keys, cloud credentials, or Codexa config/auth). Handle secrets directly rather than through the agent shell.',
+          isError: true
+        })
       }
 
       const limits = getLimits()
@@ -149,6 +174,9 @@ export function createShellTools(getRoot: () => string, getLimits: () => Operati
           settled = true
           clearTimeout(timer)
           if (killTimer) { clearTimeout(killTimer); killTimer = null }
+          // 'exit' won't fire on a spawn failure (ENOENT), so remove the abort
+          // listener here too — otherwise it leaks on the task's AbortSignal.
+          signal?.removeEventListener('abort', onAbort)
           resolve({ text: `failed to spawn command: ${err.message}`, isError: true })
         })
       })

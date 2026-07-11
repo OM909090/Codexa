@@ -71,6 +71,10 @@ interface TermMeta {
   inputCount: number
   inputWindowStart: number
   outputBytes: number
+  /** Start of the current 1s output-rate window. */
+  outputWindowStart: number
+  /** True while output is being dropped this window (flood protection). */
+  throttled: boolean
 }
 
 /**
@@ -112,16 +116,27 @@ export class TerminalService implements ITerminalService {
     const dir = safeCwd(cwd)
     const env = { ...process.env, TERM: 'xterm-256color' }
     const emit = (data: string): void => {
-      // Track output size.
       const meta = this.procs.get(id)
       if (meta) {
-        meta.outputBytes += data.length
-        meta.lastActivityAt = Date.now()
-        // If output buffer is exceeded, log a warning (data still flows but we track it).
-        if (meta.outputBytes > MAX_OUTPUT_BUFFER) {
-          // Reset counter to avoid repeated logging.
+        const now = Date.now()
+        meta.lastActivityAt = now
+        // Rolling 1s output-rate budget: a runaway process that floods output
+        // (e.g. `yes`, a tight log loop) is THROTTLED — the prior code only
+        // reset a counter and kept forwarding everything, so the advertised
+        // cap did nothing. Over the per-second cap we drop the rest of the
+        // window's data and emit a single notice.
+        if (now - meta.outputWindowStart > 1_000) {
+          meta.outputWindowStart = now
           meta.outputBytes = 0
-          log.debug('terminal output buffer exceeded, resetting counter', id)
+          meta.throttled = false
+        }
+        meta.outputBytes += data.length
+        if (meta.outputBytes > MAX_OUTPUT_BUFFER) {
+          if (!meta.throttled) {
+            meta.throttled = true
+            this.bus.emit(IPC.terminalData, { id, data: '\r\n[output throttled: too much data too fast]\r\n' })
+          }
+          return
         }
       }
       this.bus.emit(IPC.terminalData, { id, data })
@@ -133,7 +148,9 @@ export class TerminalService implements ITerminalService {
       lastActivityAt: now,
       inputCount: 0,
       inputWindowStart: now,
-      outputBytes: 0
+      outputBytes: 0,
+      outputWindowStart: now,
+      throttled: false
     }
 
     if (nodePty) {
@@ -163,10 +180,12 @@ export class TerminalService implements ITerminalService {
       }
     }
 
+    // `detached` makes the shell a process-group leader so kill() can signal
+    // the WHOLE tree (grandchildren like a running build), not just the leader.
     const proc = (
       HAS_SCRIPT
-        ? spawn('script', ['-qfc', shell, '/dev/null'], { cwd: dir, env })
-        : spawn(shell, ['-i'], { cwd: dir, env, stdio: ['pipe', 'pipe', 'pipe'] })
+        ? spawn('script', ['-qfc', shell, '/dev/null'], { cwd: dir, env, detached: true })
+        : spawn(shell, ['-i'], { cwd: dir, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true })
     ) as ChildProcessWithoutNullStreams
 
     proc.stdout.setEncoding('utf8')
@@ -187,7 +206,16 @@ export class TerminalService implements ITerminalService {
       write: (d) => proc.stdin.write(d),
       // A piped `script` PTY has no controllable window size (needs node-pty).
       resize: () => undefined,
-      kill: () => proc.kill()
+      // Kill the whole process group (grandchildren included), escalating to
+      // SIGKILL after a grace period; fall back to a direct kill if the group
+      // signal fails (e.g. process already gone / no group).
+      kill: () => {
+        const pid = proc.pid
+        if (pid === undefined) { try { proc.kill() } catch { /* gone */ } return }
+        try { process.kill(-pid, 'SIGTERM') } catch { try { proc.kill('SIGTERM') } catch { /* gone */ } }
+        const t = setTimeout(() => { try { process.kill(-pid, 'SIGKILL') } catch { /* gone */ } }, 2_000)
+        if (t.unref) t.unref()
+      }
     }
     this.procs.set(id, { ...baseMeta, term })
     log.info('created terminal', id, HAS_SCRIPT ? 'pty(script)' : 'piped', shell)
