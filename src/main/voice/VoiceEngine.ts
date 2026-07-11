@@ -364,7 +364,11 @@ export class VoiceEngine implements IVoiceEngine {
    */
   private armAggregateTimer(): void {
     if (this.aggregateTimer) clearTimeout(this.aggregateTimer)
-    const ms = Math.max(0, this.config.get().voice.aggregateMs)
+    // Floor the window: a 0/negative value would flush on a zero-delay timer,
+    // firing a fresh agent turn between the natural micro-pauses of a single
+    // spoken sentence (defeating turn aggregation and spamming the agent). A
+    // small floor keeps aggregation meaningful while still feeling immediate.
+    const ms = Math.max(250, this.config.get().voice.aggregateMs)
     this.aggregateTimer = setTimeout(() => {
       this.aggregateTimer = null
       const combined = this.aggregateBuf.join(' ').replace(/\s+/g, ' ').trim()

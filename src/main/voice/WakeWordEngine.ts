@@ -254,6 +254,13 @@ export class WakeWordEngine {
         this.stdoutBuf = this.stdoutBuf.slice(nl + 1)
         if (line) this.onLine(line)
       }
+      // The worker only ever emits short one-line JSON events. If a malformed
+      // (or hostile) stream sends a huge blob with no newline, drop it so the
+      // buffer can't grow without bound.
+      if (this.stdoutBuf.length > 64 * 1024) {
+        log.warn('wake worker stdout line exceeded 64 KiB without a newline — discarding')
+        this.stdoutBuf = ''
+      }
     })
     proc.stderr.setEncoding('utf8')
     proc.stderr.on('data', (chunk: string) => {
@@ -274,9 +281,20 @@ export class WakeWordEngine {
         } else {
           log.warn(`wake worker exited (code ${code}). Details:\n${this.stderrTail.trim() || '(no output)'}`)
         }
-        // Non-zero exit before any successful run = unavailable (missing pkg /
-        // no mic). Don't auto-respawn on those or we'd spin.
-        if (this.proc === proc) this.markUnavailable(`worker exit ${code}`, code === 5 || code === 6)
+        if (this.proc === proc) {
+          // Code 5 = PortAudio couldn't OPEN the mic. That's often transient
+          // (device busy, another app holding it, hot-plug races), so DON'T
+          // permanently disable — just clear the proc and let a later start()
+          // (e.g. next island entry) retry. Code 6 (no capture device at all)
+          // and other errors (missing package, model load) are treated as
+          // permanently unavailable so we don't spin respawning.
+          if (code === 5) {
+            log.info('wake word: mic open failed — will retry on next start')
+            this.proc = null
+          } else {
+            this.markUnavailable(`worker exit ${code}`, code === 6)
+          }
+        }
       }
       if (this.proc === proc) this.proc = null
     })
