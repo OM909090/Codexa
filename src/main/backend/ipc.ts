@@ -41,15 +41,40 @@ export function registerIpc(c: Container): void {
   const file = c.resolve<IFileService>(KEYS.file)
   const terminal = c.resolve<ITerminalService>(KEYS.terminal)
 
-  // Trusted-sender gate applied to EVERY channel: each invoke must originate
-  // from the main frame of one of our own renderer entry points (never a
-  // subframe, never an arbitrary page). All registrations below go through
-  // this wrapper instead of ipcMain.handle directly.
+  // One guard instance for every channel: the per-channel rate checks (`rl`
+  // below) feed denials into it, and the wrapper enforces the resulting
+  // lockout + channel allow-list — controls that were previously DEAD (only
+  // checkRate was ever called, so a flooding/abusive renderer was never
+  // actually locked out).
+  const guardRateLimiter = new RateLimiter()
+  const guard = new IpcGuard(guardRateLimiter)
+
+  // Trusted-sender gate + guard + error boundary applied to EVERY channel: each
+  // invoke must originate from the main frame of one of our own renderer entry
+  // points (never a subframe, never an arbitrary page), pass the lockout/
+  // allow-list checks, and any thrown error is logged in full but returned to
+  // the renderer as a message only (no stack/internal paths leak).
   const handle: typeof ipcMain.handle = (channel, listener) => {
-    ipcMain.handle(channel, (e, ...args) => {
+    guard.registerChannel(channel)
+    ipcMain.handle(channel, async (e, ...args) => {
       assertTrustedIpcSender(e, channel)
-      return listener(e, ...args)
+      guard.checkLockout(e.sender.id)
+      guard.checkChannel(e.sender.id, channel)
+      try {
+        return await listener(e, ...args)
+      } catch (err) {
+        log.error(`ipc "${channel}" failed:`, err)
+        throw new Error(err instanceof Error ? err.message : String(err))
+      }
     })
+  }
+
+  /** Coerce an untrusted Rect to finite, non-negative numbers so a malformed
+   *  payload can't push NaN into the view layer (which can throw). */
+  const sanitizeRect = (v: unknown): import('@shared/types').Rect => {
+    const r = (typeof v === 'object' && v !== null ? v : {}) as Record<string, unknown>
+    const n = (x: unknown): number => (typeof x === 'number' && Number.isFinite(x) && x >= 0 ? Math.min(x, 100_000) : 0)
+    return { x: n(r.x), y: n(r.y), width: n(r.width), height: n(r.height) }
   }
 
   const ws = (v: unknown): WorkspaceId => (isWorkspaceId(v) ? v : 'assistant')
@@ -92,8 +117,8 @@ export function registerIpc(c: Container): void {
   // Per-window rate limiting on abuse-prone channels (a runaway or compromised
   // renderer frame can't flood the agent, filesystem, or connectors). Throws →
   // the invoke rejects and the renderer surfaces it. Limits are generous so
-  // normal interactive use is never affected.
-  const guard = new IpcGuard(new RateLimiter())
+  // normal interactive use is never affected. Denials accumulate in `guard`
+  // and trip the lockout enforced by the wrapper above.
   const rl = (e: Electron.IpcMainInvokeEvent, channel: string, limit: number, windowMs = 10_000): void =>
     guard.checkRate(e.sender.id, channel, limit, windowMs)
 
@@ -322,7 +347,7 @@ export function registerIpc(c: Container): void {
   // ── embedded browser ────────────────────────────────────────────────────────
   const browser = c.resolve<import('../contracts').IBrowserController>(KEYS.browser)
   handle(IPC.browserNavigate, (e, url: string) => { rl(e, 'browser:navigate', 60); return browser.navigate(str(url)) })
-  handle(IPC.browserSetBounds, (_e, rect: import('@shared/types').Rect) => browser.setBounds(rect))
+  handle(IPC.browserSetBounds, (_e, rect: unknown) => browser.setBounds(sanitizeRect(rect)))
   handle(IPC.browserShow, (_e, visible: boolean) => browser.show(Boolean(visible)))
   handle(IPC.browserBack, () => browser.goBack())
   handle(IPC.browserForward, () => browser.goForward())
@@ -384,6 +409,16 @@ export function registerIpc(c: Container): void {
   handle(IPC.orchestrationCancel, () => orchestration.cancel())
   handle(IPC.orchestrationState, () => orchestration.state())
   handle(IPC.orchestrationClear, () => orchestration.clear())
+
+  // Remove every handler + dispose the guard's rate limiter on shutdown so a
+  // re-init (tests / hot restart) can't hit "second handler for X" and the
+  // guard's GC interval doesn't linger.
+  c.registerDisposable('ipc-handlers', () => {
+    for (const ch of Object.values(IPC)) {
+      try { ipcMain.removeHandler(ch as string) } catch { /* not a handle channel */ }
+    }
+    guardRateLimiter.dispose()
+  })
 
   log.info('ipc handlers registered')
 }
