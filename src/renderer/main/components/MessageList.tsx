@@ -192,7 +192,21 @@ function Item({ item, onOpenFile }: { item: TimelineItem; onOpenFile?: (path: st
   if (item.kind === 'notice') return <NoticeRow item={item} />
   return (
     <div className="cdx-msg__text">
-      <ReactMarkdown remarkPlugins={[remarkGfm]}>{item.text}</ReactMarkdown>
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        components={{
+          // Agent-produced links: render with rel hardening. Top-level
+          // navigation is already diverted to the OS browser by the window
+          // navigation lockdown, so a click can't take the renderer off-app.
+          a: ({ href, children }) => (
+            <a href={href} title={typeof href === 'string' ? href : undefined} rel="noreferrer noopener">
+              {children}
+            </a>
+          )
+        }}
+      >
+        {item.text}
+      </ReactMarkdown>
     </div>
   )
 }

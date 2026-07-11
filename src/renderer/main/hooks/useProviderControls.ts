@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import type { ModelInfo } from '@shared/ipc'
 import type { ReasoningEffort } from '@shared/settings'
 import { codexa, hasBridge } from '../lib/api'
@@ -52,14 +52,16 @@ export function useProviderControls(): ProviderControls {
     return () => { alive = false; unsub() }
   }, [])
 
-  const setModel = (id: string) => {
+  // Memoized + bridge-guarded so the identities are stable (no needless
+  // re-renders in consumers) and calling them without a preload can't throw.
+  const setModel = useCallback((id: string) => {
     setActiveModel(id)
-    void codexa.saveSettings({ provider: { model: id } })
-  }
-  const setEffort = (e: ReasoningEffort) => {
+    if (hasBridge) void codexa.saveSettings({ provider: { model: id } })
+  }, [])
+  const setEffort = useCallback((e: ReasoningEffort) => {
     setEffortState(e)
-    void codexa.saveSettings({ provider: { reasoningEffort: e } })
-  }
+    if (hasBridge) void codexa.saveSettings({ provider: { reasoningEffort: e } })
+  }, [])
 
 
   // Reasoning support is per-model. When the provider reports capability

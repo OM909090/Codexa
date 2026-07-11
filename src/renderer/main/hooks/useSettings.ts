@@ -35,10 +35,13 @@ export function useSettings() {
   }, [])
 
   const save = useCallback(async (patch: DeepPartial<Settings>) => {
+    // Guard the bridge like the load path does, so calling save() in a bare
+    // browser (no preload) doesn't throw on an undefined bridge.
+    if (!hasBridge) return settings as Settings
     const next = await codexa.saveSettings(patch)
     setSettings(next)
     return next
-  }, [])
+  }, [settings])
 
   return { settings, loading, save }
 }
