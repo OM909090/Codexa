@@ -28,6 +28,7 @@ export class SessionRepository {
   private readonly insertStmt: Statement
   private readonly listRecentStmt: Statement
   private readonly getStmt: Statement
+  private readonly latestForWorkspaceStmt: Statement
 
   constructor(db: DatabaseService) {
     this.insertStmt = db.raw.prepare(
@@ -50,6 +51,16 @@ export class SessionRepository {
     this.getStmt = db.raw.prepare(
       `SELECT id, title, workspace, platform, created_at FROM sessions WHERE id = ?`
     )
+    // Targeted "most recent session in this workspace" — pushes the filter +
+    // ordering into SQLite (indexed on created_at) instead of pulling hundreds
+    // of rows into JS just to scan for the first workspace match.
+    this.latestForWorkspaceStmt = db.raw.prepare(
+      `SELECT id, title, workspace, platform, created_at
+       FROM sessions
+       WHERE workspace = ?
+       ORDER BY created_at DESC
+       LIMIT 1`
+    )
   }
 
   insert(session: NewSession): void {
@@ -70,6 +81,12 @@ export class SessionRepository {
   get(id: string): SessionEntry | undefined {
     const row = this.getStmt.get(id) as SessionRow | undefined
     return row ? toEntry(row) : undefined
+  }
+
+  /** Most recent session id for a workspace (or undefined if none). */
+  latestForWorkspace(workspace: WorkspaceId): string | undefined {
+    const row = this.latestForWorkspaceStmt.get(workspace) as SessionRow | undefined
+    return row?.id
   }
 }
 

@@ -455,6 +455,8 @@ export interface ISessionService {
 export interface SessionPersistence {
   insertSession(s: { id: string; title: string; workspace: WorkspaceId; createdAt: number }): void
   listRecent(limit: number): SessionEntry[]
+  /** Most recent session id for a workspace (targeted query, or undefined). */
+  latestForWorkspace(workspace: WorkspaceId): string | undefined
   getSession(id: string): SessionEntry | undefined
   insertMessage(m: { sessionId: string; role: 'user' | 'assistant' | 'system'; content: string; meta?: string }): void
   listMessages(sessionId: string): SessionMessage[]

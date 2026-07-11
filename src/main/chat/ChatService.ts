@@ -170,6 +170,13 @@ export class ChatService implements IChatService {
     controller.abort()
     this.tasks.delete(taskId)
     for (const set of this.workspaceTasks.values()) set.delete(taskId)
+    // Clear the single-flight mapping synchronously too. The run's `.finally`
+    // clears it eventually, but a `start()` that supersedes this task races
+    // against that async cleanup — dropping it here ensures the conversation is
+    // immediately free for the next prompt.
+    for (const [key, id] of this.activeTaskByKey) {
+      if (id === taskId) this.activeTaskByKey.delete(key)
+    }
   }
 
   cancelWorkspace(workspace: WorkspaceId): void {
@@ -183,7 +190,15 @@ export class ChatService implements IChatService {
   }
 
   clearSessionMemory(workspace: WorkspaceId): void {
+    // Clear the bare-workspace live window AND any isolated conversation keys
+    // under it (`workspace#<conversationId>`) — a WhatsApp/Telegram workspace
+    // holds one memory window per contact/chat, and clearing only the bare key
+    // would silently leave those per-conversation windows intact.
     this.memory.clear(workspace)
+    const prefix = `${workspace}#`
+    for (const key of this.sessionByKey.keys()) {
+      if (key.startsWith(prefix)) this.memory.clear(key)
+    }
   }
 
   /**

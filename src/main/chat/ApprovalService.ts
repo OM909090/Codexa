@@ -73,9 +73,21 @@ export class ApprovalService implements IApprovalService {
     if (signal?.aborted) return Promise.resolve(false)
 
     return new Promise<boolean>((resolve) => {
+      // Guard every settle path (respond, abort, supersede) so the promise is
+      // resolved at most once and `tool:approval-resolved` is emitted at most
+      // once. Promise.resolve is already idempotent, but the extra bus emit
+      // from a late abort firing after a normal respond would otherwise reach
+      // the renderer twice.
+      let settled = false
       let onAbort: (() => void) | undefined
       const cleanup = (): void => {
         if (onAbort && signal) signal.removeEventListener('abort', onAbort)
+      }
+      const settle = (approved: boolean): void => {
+        if (settled) return
+        settled = true
+        cleanup()
+        resolve(approved)
       }
       // If the task is cancelled while waiting, resolve(false) so the
       // orchestrator's tool call unblocks instead of hanging forever — and
@@ -83,14 +95,14 @@ export class ApprovalService implements IApprovalService {
       // so no answer it submits can ever reach a live tool call).
       if (signal) {
         onAbort = (): void => {
+          if (settled) return
           if (this.pending.get(key)?.resolve === resolve) this.pending.delete(key)
-          cleanup()
-          resolve(false)
+          settle(false)
           this.bus.emit('tool:approval-resolved', req.taskId, req.toolId)
         }
         signal.addEventListener('abort', onAbort, { once: true })
       }
-      this.pending.set(key, { resolve, cleanup })
+      this.pending.set(key, { resolve: settle, cleanup })
       this.bus.emit('tool:approval-request', req)
     })
   }

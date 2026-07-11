@@ -53,7 +53,13 @@ export class SessionService implements ISessionService {
    *  Telegram session is still found after many assistant/code/whatsapp
    *  sessions have accumulated on top of it. */
   latestForWorkspace(workspace: WorkspaceId): string | undefined {
-    return this.list(500).find((s) => s.workspace === workspace)?.id
+    // Targeted, indexed query when a store is wired — no more pulling 500 rows
+    // into JS to scan for the first workspace match. Falls back to the
+    // in-memory records when running store-less.
+    if (this.store) return this.store.latestForWorkspace(workspace)
+    return Array.from(this.records.values(), (r) => r.entry)
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .find((s) => s.workspace === workspace)?.id
   }
 
   listState(): SessionStateEntry[] {

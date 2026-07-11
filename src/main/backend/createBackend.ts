@@ -376,6 +376,7 @@ function buildSessionStore(db: DatabaseService | null): SessionPersistence | nul
   return {
     insertSession: (s) => sessions.insert(s),
     listRecent: (limit) => sessions.listRecent(limit),
+    latestForWorkspace: (workspace) => sessions.latestForWorkspace(workspace),
     getSession: (id) => sessions.get(id),
     insertMessage: (m) => messages.insert(m),
     listMessages: (id) => messages.listBySession(id),
