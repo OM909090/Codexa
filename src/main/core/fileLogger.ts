@@ -15,6 +15,8 @@ import { setLogSink, type LogLevel } from '@shared/logger'
 const MAX_BYTES = 5 * 1024 * 1024
 
 let stream: WriteStream | null = null
+/** Bytes written to the CURRENT log file since it was opened (drives rotation). */
+let written = 0
 
 export function initFileLogging(): string | null {
   try {
@@ -35,13 +37,39 @@ export function initFileLogging(): string | null {
     stream.on('error', () => {
       stream = null
     })
-    stream.write(`\n${new Date().toISOString()} INFO  [codexa:log] ── session start ──\n`)
+    try { written = statSync(file).size } catch { written = 0 }
+
+    // Mid-session rotation: a long-running app would otherwise let a single
+    // startup-rotated file grow without bound for days. When the live file
+    // crosses MAX_BYTES, roll it to `.1` and reopen a fresh one. The old stream
+    // is closed AFTER the rename so any buffered trailing lines flush into `.1`.
+    const rotate = (): void => {
+      const old = stream
+      stream = null
+      try { renameSync(file, `${file}.1`) } catch { /* ignore */ }
+      try {
+        const next = createWriteStream(file, { flags: 'a', mode: 0o600 })
+        next.on('error', () => { stream = null })
+        stream = next
+        written = 0
+        if (old) { try { old.end() } catch { /* ignore */ } }
+      } catch {
+        // Reopen failed — keep writing to the old stream rather than losing logs.
+        stream = old
+      }
+    }
+
+    const startLine = `\n${new Date().toISOString()} INFO  [codexa:log] ── session start ──\n`
+    stream.write(startLine)
+    written += Buffer.byteLength(startLine)
 
     setLogSink((level: LogLevel, scope: string, args: unknown[]) => {
       const s = stream
       if (!s) return
       const line = `${new Date().toISOString()} ${level.toUpperCase().padEnd(5)} [codexa:${scope}] ${args.map(fmtArg).join(' ')}\n`
       s.write(line)
+      written += Buffer.byteLength(line)
+      if (written > MAX_BYTES) rotate()
     })
     return file
   } catch {

@@ -334,7 +334,10 @@ describe('VoiceTools (say tool)', () => {
     const tools = createVoiceTools(bus)
     const say = tools[0]!
     const result = await say.run({ text: 'Hello there' }, new AbortController().signal)
-    expect(result.text).toBe('Spoken.')
+    // The tool is fire-and-forget: it acknowledges the line was queued for
+    // best-effort async playback rather than asserting it was definitely heard.
+    expect(result.isError).toBeFalsy()
+    expect(result.text.toLowerCase()).toContain('best-effort')
     expect(bus.emit).toHaveBeenCalledWith('voice:say', 'Hello there')
   })
 

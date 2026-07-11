@@ -48,7 +48,11 @@ export function createVoiceTools(bus: IEventBus): Tool[] {
       if (!raw) return { text: 'Provide `text` — the line to speak.', isError: true }
       const text = raw.length > MAX_SAY_CHARS ? `${raw.slice(0, MAX_SAY_CHARS - 1)}…` : raw
       bus.emit('voice:say', text)
-      return { text: 'Spoken.' }
+      // Best-effort + fire-and-forget: we only emit the event and return at
+      // once (the engine synthesizes/plays asynchronously). Say so rather than
+      // asserting "Spoken." — if voice is disabled or the synth is unavailable
+      // the line may never actually be heard, and the agent shouldn't assume it.
+      return { text: 'Queued for speech (best-effort — plays asynchronously if voice output is available).' }
     }
   }
 
