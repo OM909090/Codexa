@@ -276,11 +276,11 @@ export async function createBackend(container = new Container()): Promise<Backen
   container.register(KEYS.appIndexer, new AppIndexer())
   container.register(KEYS.file, new FileService(pathValidator, () => config.get().limits))
   container.register(KEYS.terminal, new TerminalService(bus))
-  const telegram = container.register(KEYS.telegram, new TelegramBotService(config, chat, bus))
+  const telegram = container.register(KEYS.telegram, new TelegramBotService(config, chat, bus, pathValidator))
   // Restart the bot when telegram settings change (no-op if unchanged).
   bus.on('settings:changed', () => { void telegram.reconfigure() })
 
-  const whatsapp = container.register(KEYS.whatsapp, new WhatsAppBridge(config, chat, bus, buildWhatsAppStore(db)))
+  const whatsapp = container.register(KEYS.whatsapp, new WhatsAppBridge(config, chat, bus, buildWhatsAppStore(db), pathValidator))
   // Connect/disconnect WhatsApp when its enabled flag changes.
   bus.on('settings:changed', () => { void whatsapp.reconfigure() })
 

@@ -3,6 +3,7 @@ import { run, type RunnerHandle } from '@grammyjs/runner'
 import { createLogger } from '@shared/logger'
 import type { AgentEvent } from '@shared/types'
 import type { IChatService, IConfigService, IEventBus, ITelegramService } from '../contracts'
+import type { PathValidator } from '../security/PathValidator'
 
 const log = createLogger('telegram')
 
@@ -30,11 +31,17 @@ export class TelegramBotService implements ITelegramService {
   private activeEnabled = false
   /** Pending polling-restart timer (after a transient runner failure). */
   private restartTimer: ReturnType<typeof setTimeout> | null = null
+  /** Per-task watchdog timers: if a task never emits done/error (crash, dropped
+   *  event), taskChat/taskBuf would leak forever and the user would get no
+   *  reply. The watchdog force-cleans up + sends a fallback. */
+  private readonly taskWatchdogs = new Map<string, ReturnType<typeof setTimeout>>()
+  private static readonly TASK_WATCHDOG_MS = 5 * 60_000
 
   constructor(
     private readonly config: IConfigService,
     private readonly chat: IChatService,
-    private readonly bus: IEventBus
+    private readonly bus: IEventBus,
+    private readonly paths?: PathValidator
   ) {}
 
   async start(): Promise<void> {
@@ -84,6 +91,7 @@ export class TelegramBotService implements ITelegramService {
         const { taskId } = await this.chat.start('telegram', text)
         this.taskChat.set(taskId, chatId)
         this.taskBuf.set(taskId, '')
+        this.armWatchdog(taskId, chatId)
       } catch (err) {
         log.error('failed to start telegram task:', err)
         await ctx.reply('Sorry — I could not start that task.')
@@ -172,6 +180,8 @@ export class TelegramBotService implements ITelegramService {
     this.activeEnabled = false
     this.taskChat.clear()
     this.taskBuf.clear()
+    for (const t of this.taskWatchdogs.values()) clearTimeout(t)
+    this.taskWatchdogs.clear()
     this.lastChatId = null
     log.info('telegram bot stopped')
   }
@@ -224,7 +234,7 @@ export class TelegramBotService implements ITelegramService {
     opts: { type: 'image' | 'video' | 'document' | 'audio' | 'sticker'; source: string; caption?: string }
   ): Promise<void> {
     if (!this.bot) throw new Error('Telegram bot is not running')
-    const file = toInput(opts.source)
+    const file = this.resolveMediaInput(opts.source)
     const caption = opts.caption?.trim() || undefined
     switch (opts.type) {
       case 'image': await this.bot.api.sendPhoto(chatId, file, { caption }); break
@@ -234,6 +244,20 @@ export class TelegramBotService implements ITelegramService {
       case 'document':
       default: await this.bot.api.sendDocument(chatId, file, { caption }); break
     }
+  }
+
+  /**
+   * Resolve a media source to what grammy expects. Remote (http[s]) and
+   * Telegram file_ids (numeric) pass through as strings; a LOCAL path is read
+   * off-device and therefore MUST clear the PathValidator firewall first, so a
+   * model-chosen source can't exfiltrate a protected credential store.
+   */
+  private resolveMediaInput(source: string): InputFile | string {
+    const s = source.trim()
+    if (/^(https?:)/i.test(s) || /^-?\d+$/.test(s)) return s
+    const p = s.startsWith('file://') ? new URL(s).pathname : s
+    const safe = this.paths ? this.paths.validate(p) : p
+    return new InputFile(safe)
   }
 
   private onAgentEvent(ev: AgentEvent): void {
@@ -246,13 +270,32 @@ export class TelegramBotService implements ITelegramService {
     } else if (ev.type === 'done') {
       const text = (this.taskBuf.get(ev.taskId) ?? '').trim() || '(no response)'
       void this.send(chatId, text)
-      this.taskChat.delete(ev.taskId)
-      this.taskBuf.delete(ev.taskId)
+      this.cleanupTask(ev.taskId)
     } else if (ev.type === 'error') {
       void this.send(chatId, `⚠ ${ev.message}`)
-      this.taskChat.delete(ev.taskId)
-      this.taskBuf.delete(ev.taskId)
+      this.cleanupTask(ev.taskId)
     }
+  }
+
+  /** Arm a per-task watchdog so a task that never completes can't leak its
+   *  bookkeeping (and the user still gets a reply). */
+  private armWatchdog(taskId: string, chatId: number): void {
+    const timer = setTimeout(() => {
+      if (!this.taskChat.has(taskId)) return
+      log.warn('telegram task watchdog fired; cancelling + replying', taskId)
+      try { this.chat.cancel(taskId) } catch { /* best-effort */ }
+      const buf = (this.taskBuf.get(taskId) ?? '').trim()
+      void this.send(chatId, buf || 'Sorry — that took too long and was cancelled.')
+      this.cleanupTask(taskId)
+    }, TelegramBotService.TASK_WATCHDOG_MS)
+    this.taskWatchdogs.set(taskId, timer)
+  }
+
+  private cleanupTask(taskId: string): void {
+    this.taskChat.delete(taskId)
+    this.taskBuf.delete(taskId)
+    const timer = this.taskWatchdogs.get(taskId)
+    if (timer) { clearTimeout(timer); this.taskWatchdogs.delete(taskId) }
   }
 
   private async send(chatId: number, text: string): Promise<void> {
@@ -267,11 +310,4 @@ export class TelegramBotService implements ITelegramService {
   }
 }
 
-/** Remote URLs/file_ids are passed through as strings; local paths are wrapped
- *  in an InputFile so grammy uploads them. */
-function toInput(source: string): InputFile | string {
-  const s = source.trim()
-  if (/^(https?:)/i.test(s)) return s
-  const path = s.startsWith('file://') ? new URL(s).pathname : s
-  return new InputFile(path)
-}
+

@@ -20,6 +20,7 @@ import type {
 } from '../contracts'
 import { jidMeta } from './phoneCountry'
 import { installSignalLogFilter } from './signalLogFilter'
+import type { PathValidator } from '../security/PathValidator'
 
 const log = createLogger('whatsapp')
 
@@ -123,7 +124,8 @@ export class WhatsAppBridge implements IWhatsAppService {
     private readonly config: IConfigService,
     private readonly chat: IChatService,
     private readonly bus: IEventBus,
-    private readonly store: WhatsAppPersistence | null = null
+    private readonly store: WhatsAppPersistence | null = null,
+    private readonly paths?: PathValidator
   ) {}
 
   // ── lifecycle ──────────────────────────────────────────────────────────────
@@ -709,7 +711,7 @@ export class WhatsAppBridge implements IWhatsAppService {
     opts: { type: 'image' | 'video' | 'document' | 'audio' | 'sticker'; source: string; caption?: string; fileName?: string; mimetype?: string }
   ): Promise<void> {
     if (!this.sock) throw new Error('WhatsApp is not connected')
-    const media = await loadMedia(opts.source)
+    const media = await loadMedia(opts.source, this.paths)
     const caption = opts.caption?.trim() || undefined
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let content: any
@@ -831,7 +833,7 @@ function extractText(message: any): string {
  * URL ourselves through `safeFetchBinary` (DNS/IP firewall, redirect
  * revalidation, byte cap) and pass Baileys the resulting bytes.
  */
-async function loadMedia(source: string): Promise<Buffer> {
+async function loadMedia(source: string, paths?: PathValidator): Promise<Buffer> {
   const s = source.trim()
   if (/^https?:/i.test(s)) {
     const { safeFetchBinary, SafeFetchError } = await import('../security/SafeFetch')
@@ -850,5 +852,9 @@ async function loadMedia(source: string): Promise<Buffer> {
     return isBase64 ? Buffer.from(payload ?? '', 'base64') : Buffer.from(decodeURIComponent(payload ?? ''), 'utf8')
   }
   const path = s.startsWith('file://') ? new URL(s).pathname : s
-  return readFile(path)
+  // A local file is read off-device → it MUST clear the PathValidator firewall
+  // (realpath + granted-root + protected-store blocklist) so a model-chosen
+  // path can't exfiltrate ~/.ssh, the WhatsApp auth store, etc.
+  const safe = paths ? paths.validate(path) : path
+  return readFile(safe)
 }
