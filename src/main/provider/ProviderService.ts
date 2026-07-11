@@ -277,15 +277,28 @@ export class ProviderService implements IProviderService {
       // rejection (400/422) when images are present and we haven't stripped
       // yet. Stripping + retrying once is cheap and safe: if the real problem
       // was something else, the retry surfaces that error instead of masking it.
+      const definiteImageError = isImageInputError(res.status, detail)
       if (
         !stripImages &&
         hasImages(messages) &&
-        (isImageInputError(res.status, detail) || res.status === 400 || res.status === 422)
+        (definiteImageError || res.status === 400 || res.status === 422)
       ) {
-        log.warn(`model ${model} rejected image input (${res.status}); stripping images and continuing text-only`)
-        this.noImageModels.add(model)
+        // Only PERMANENTLY brand the model as no-vision on a DEFINITIVE image
+        // rejection. A generic 400/422 can be transient or unrelated (a bad
+        // param, a fluke), so branding the model blind there would make a
+        // vision-capable model be told "you have NO vision" in its system
+        // prompt forever — the exact bug where switching to a vision model
+        // still reported no vision. In that case just strip-and-retry ONCE
+        // without persisting; a real image problem still gets caught by the
+        // explicit `isImageInputError` check.
+        if (definiteImageError) {
+          this.noImageModels.add(model)
+          log.warn(`model ${model} rejected image input (${res.status}); marking no-vision and continuing text-only`)
+        } else {
+          log.warn(`model ${model} returned ${res.status} with images present; retrying once text-only (not marking no-vision)`)
+        }
         stripImages = true
-        yield { type: 'notice', message: 'This model can\u2019t see images — continuing without them (text only).' }
+        yield { type: 'notice', message: 'Retrying without images for this request.' }
         continue
       }
 

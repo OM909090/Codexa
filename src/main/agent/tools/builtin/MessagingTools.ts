@@ -69,8 +69,48 @@ export interface TelegramMediaSender {
 }
 
 const SOURCE_DESC =
-  'Local file path (e.g. /home/me/pic.png), an http(s) URL, or a data: URL. ' +
-  'Use this to send screenshots, photos, videos, documents, audio or stickers.'
+  'What to send. One of: a LOCAL file path (e.g. /home/me/pic.png); an http(s) URL; a data: URL; ' +
+  'the word "screen" (or "screenshot") to capture the desktop screen right now; or "browser" (or ' +
+  '"page") to capture the embedded browser page. Use this to send screenshots, photos, videos, ' +
+  'documents, audio or stickers.'
+
+/** Optional server-side capture providers so a media source of "screen"/"browser"
+ *  is captured here (returning a data: URL) instead of forcing a huge base64
+ *  blob through the model. */
+export interface MediaCaptures {
+  /** Capture the desktop screen → PNG data URL (or null on failure). */
+  screen?: () => Promise<string | null>
+  /** Capture the embedded browser page → PNG data URL (or null on failure). */
+  browser?: () => Promise<string | null>
+}
+
+/** Virtual source keywords that trigger a live server-side capture. */
+const VIRTUAL_SOURCE_RE = /^(screen|screenshot|desktop|browser|page)$/i
+
+/**
+ * Resolve a virtual `screen`/`browser` source to a concrete data: URL via the
+ * capture providers. Returns `{ source }` unchanged for a normal path/URL,
+ * `{ source }` with the captured data URL for a virtual keyword, or `{ error }`
+ * when capture isn't available/failed.
+ */
+async function resolveMediaSource(
+  raw: string,
+  captures?: MediaCaptures
+): Promise<{ source?: string; error?: ToolResult }> {
+  const s = raw.trim()
+  if (!VIRTUAL_SOURCE_RE.test(s)) return { source: raw }
+  const wantBrowser = /^(browser|page)$/i.test(s)
+  const cap = wantBrowser ? captures?.browser : captures?.screen
+  const what = wantBrowser ? 'the browser page' : 'the desktop screen'
+  if (!cap) return { error: { text: `Cannot capture ${what} from here.`, isError: true } }
+  try {
+    const dataUrl = await cap()
+    if (!dataUrl) return { error: { text: `Could not capture ${what} (nothing to capture).`, isError: true } }
+    return { source: dataUrl }
+  } catch (err) {
+    return { error: { text: `Capture of ${what} failed: ${msg(err)}`, isError: true } }
+  }
+}
 
 /**
  * Tools for sending rich media on the messaging workspaces. Available inside a
@@ -81,7 +121,8 @@ const SOURCE_DESC =
 export function createMessagingTools(
   wa: WhatsAppMediaSender,
   tg: TelegramMediaSender,
-  paths: PathValidator
+  paths: PathValidator,
+  captures?: MediaCaptures
 ): Tool[] {
   const whatsappFindContact: Tool = {
     name: 'whatsapp_find_contact',
@@ -128,7 +169,12 @@ export function createMessagingTools(
     },
     approvalReason(input): string | undefined {
       const jid = pick(input.to, input.__conversationId) || 'the current chat'
-      const cls = classifyMediaSource(String(input.source ?? ''), 'wa')
+      const rawSrc = String(input.source ?? '')
+      if (VIRTUAL_SOURCE_RE.test(rawSrc.trim())) {
+        const what = /^(browser|page)$/i.test(rawSrc.trim()) ? 'a browser-page capture' : 'a desktop screenshot'
+        return `Captures ${what} and sends it to ${jid} on WhatsApp.`
+      }
+      const cls = classifyMediaSource(rawSrc, 'wa')
       if (cls.kind === 'local' && cls.path) {
         // Show the firewall-RESOLVED path, not the raw one — `run()` re-validates
         // independently either way, but the approval prompt should reflect what
@@ -145,8 +191,12 @@ export function createMessagingTools(
       if (!jid) return { text: 'No recipient — pass `to` (a JID) or call this from inside a WhatsApp chat.', isError: true }
       const type = mediaType(input.type)
       if (!type) return { text: `Invalid media type. Use one of: ${MEDIA_TYPES.join(', ')}.`, isError: true }
+      // Resolve a "screen"/"browser" virtual source to a captured data URL first.
+      const resolved = await resolveMediaSource(String(input.source ?? ''), captures)
+      if (resolved.error) return resolved.error
+      const rawSource = resolved.source ?? String(input.source ?? '')
       // Firewall local file sources before the bridge reads them (§2.1).
-      const guard = guardMediaSource(String(input.source ?? ''), paths, 'wa')
+      const guard = guardMediaSource(rawSource, paths, 'wa')
       if (guard.error) return guard.error
       try {
         await wa.sendMedia(jid, {
@@ -154,8 +204,9 @@ export function createMessagingTools(
           // Hand the bridge the firewall-RESOLVED path (for local files) so it
           // reads EXACTLY what was validated — never a raw string that could
           // diverge from the approved/validated one (TOCTOU / classification
-          // mismatch). Remote sources pass through unchanged.
-          source: guard.resolvedPath ?? String(input.source ?? ''),
+          // mismatch). Remote/data sources (incl. captured screenshots) pass
+          // through unchanged.
+          source: guard.resolvedPath ?? rawSource,
           caption: opt(input.caption),
           fileName: opt(input.fileName)
         })
@@ -186,7 +237,12 @@ export function createMessagingTools(
     },
     approvalReason(input): string | undefined {
       const to = pick(input.to, input.__conversationId) || 'the current chat'
-      const cls = classifyMediaSource(String(input.source ?? ''), 'tg')
+      const rawSrc = String(input.source ?? '')
+      if (VIRTUAL_SOURCE_RE.test(rawSrc.trim())) {
+        const what = /^(browser|page)$/i.test(rawSrc.trim()) ? 'a browser-page capture' : 'a desktop screenshot'
+        return `Captures ${what} and sends it to ${to} on Telegram.`
+      }
+      const cls = classifyMediaSource(rawSrc, 'tg')
       if (cls.kind === 'local' && cls.path) {
         const guard = guardMediaSource(String(input.source ?? ''), paths, 'tg')
         const shownPath = guard.resolvedPath ?? cls.path
@@ -206,11 +262,15 @@ export function createMessagingTools(
       const chatId = Number(raw)
       const type = mediaType(input.type)
       if (!type) return { text: `Invalid media type. Use one of: ${MEDIA_TYPES.join(', ')}.`, isError: true }
+      // Resolve a "screen"/"browser" virtual source to a captured data URL first.
+      const resolved = await resolveMediaSource(String(input.source ?? ''), captures)
+      if (resolved.error) return resolved.error
+      const rawSource = resolved.source ?? String(input.source ?? '')
       // Firewall local file sources before the bridge reads them (§2.1).
-      const guard = guardMediaSource(String(input.source ?? ''), paths, 'tg')
+      const guard = guardMediaSource(rawSource, paths, 'tg')
       if (guard.error) return guard.error
       try {
-        await tg.sendMedia(chatId, { type, source: guard.resolvedPath ?? String(input.source ?? ''), caption: opt(input.caption) })
+        await tg.sendMedia(chatId, { type, source: guard.resolvedPath ?? rawSource, caption: opt(input.caption) })
         return { text: `Sent ${type} to chat ${chatId} on Telegram.` }
       } catch (err) {
         return { text: `Telegram media send failed: ${msg(err)}`, isError: true }

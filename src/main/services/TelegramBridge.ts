@@ -263,6 +263,17 @@ export class TelegramBotService implements ITelegramService {
   private resolveMediaInput(source: string): InputFile | string {
     const s = source.trim()
     if (/^(https?:)/i.test(s) || /^-?\d+$/.test(s)) return s
+    // data: URL (e.g. a captured screenshot) → decode straight to a buffer so
+    // it never has to masquerade as a filesystem path (which the firewall would
+    // reject). No PathValidator needed — nothing is read off the device.
+    if (/^data:/i.test(s)) {
+      const m = /^data:([^;,]*)(?:;charset=[^;,]+)?(;base64)?,(.*)$/is.exec(s)
+      if (!m) throw new Error('invalid data: URL for media source')
+      const [, mime, isB64, payload] = m
+      const buf = isB64 ? Buffer.from(payload ?? '', 'base64') : Buffer.from(decodeURIComponent(payload ?? ''), 'utf8')
+      const ext = (mime || 'image/png').split('/')[1]?.split('+')[0] || 'png'
+      return new InputFile(buf, `capture.${ext}`)
+    }
     const p = s.startsWith('file://') ? new URL(s).pathname : s
     const safe = this.paths ? this.paths.validate(p) : p
     return new InputFile(safe)

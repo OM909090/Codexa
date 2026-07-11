@@ -218,16 +218,25 @@ export class Orchestrator implements IOrchestrator {
     // on text tools (browser_snapshot/extract_text, desktop window tools) and
     // are told NOT to call screenshot tools that would just get rejected.
     const vision = this.provider.modelVision()
-    const visionNote =
-      vision === 'no'
-        ? '\n\nIMPORTANT — this model has NO vision: it cannot see images or screenshots. ' +
-          'Do NOT call *_screenshot tools. Read the web with browser_snapshot + browser_extract_text ' +
-          'and act with browser_click_ref / browser_fill; operate the desktop with desktop_list_windows, ' +
-          'desktop_active_window, desktop_focus_window and keyboard shortcuts (desktop_key).'
+    // Tell the agent, every turn, which workspace it is in and whether the
+    // CURRENTLY-selected model can see — recomputed each turn so switching models
+    // mid-conversation immediately updates its self-knowledge (a vision model is
+    // never stuck believing it's blind from a stale earlier turn).
+    const capabilityNote =
+      `\n\nCURRENT CONTEXT: you are operating in the "${workspace}" workspace. ` +
+      (vision === 'no'
+        ? 'The currently-selected model has NO vision — it cannot see images or screenshots. ' +
+          'Do NOT rely on *_screenshot tools to READ content; use browser_snapshot + browser_extract_text ' +
+          'and act with browser_click_ref / browser_fill, and operate the desktop with desktop_list_windows, ' +
+          'desktop_active_window, desktop_focus_window and keyboard shortcuts (desktop_key). ' +
+          '(You may still CAPTURE a screenshot to SEND to someone — you just cannot interpret it yourself.)'
         : vision === 'yes'
-          ? '\n\nThis model can SEE images: use desktop_screenshot / browser_screenshot to perceive the ' +
-            'screen, then act precisely on what you observe.'
-          : ''
+          ? 'The currently-selected model CAN see images: use desktop_screenshot / browser_screenshot to ' +
+            'perceive the screen, then act precisely on what you observe. Do not claim you cannot see images.'
+          : 'The currently-selected model may support vision; if a screenshot returns usable visual detail, ' +
+            'use it — otherwise fall back to text tools. Do not assert you are blind unless a tool actually ' +
+            'rejects image input.')
+    const visionNote = capabilityNote
     // Pin a rolling digest of older turns so long tasks don't lose context when
     // earlier messages scroll out of the live window. The identity block (owner
     // profile, who-you're-talking-to, and durable recall) is pinned ahead of it
@@ -913,11 +922,27 @@ const ASSISTANT_ROLE =
   'help — answering questions, research, controlling the browser/desktop, and light file work. Be ' +
   'concise and act directly; reserve heavy multi-file engineering for the code workspace.\n\n'
 
-const messagingRole = (channel: string): string =>
-  `ROLE — ${channel.toUpperCase()} WORKSPACE: You are Codexa answering as the owner\u2019s assistant over ` +
-  `${channel}. Reply like a helpful person in a chat: short, plain, friendly messages — no markdown ` +
-  'headings or code dumps unless asked. Use tools when a request actually needs them; otherwise just ' +
-  'reply. Respect the owner\u2019s privacy and never leak their private memories to a contact.\n\n'
+const messagingRole = (channel: string): string => {
+  const sendTool = channel.toLowerCase() === 'telegram' ? 'telegram_send_media' : 'whatsapp_send_media'
+  return (
+    `ROLE — ${channel.toUpperCase()} WORKSPACE: You are Codexa answering as the owner\u2019s assistant over ` +
+    `${channel}. Reply like a helpful person in a chat: short, plain, friendly messages — no markdown ` +
+    'headings or code dumps unless asked. Use tools when a request actually needs them; otherwise just ' +
+    'reply. Respect the owner\u2019s privacy and never leak their private memories to a contact.\n\n' +
+    `SENDING FILES, IMAGES & SCREENSHOTS (you CAN do this): use \`${sendTool}\` to send an attachment ` +
+    `directly into the ${channel} chat. It accepts, as \`source\`:\n` +
+    '• a LOCAL file path (e.g. /home/user/report.pdf or an image on the machine) — read off the device ' +
+    'and delivered;\n' +
+    '• an http(s) URL — fetched safely and delivered;\n' +
+    '• the literal word "screen" (or "screenshot") to capture the DESKTOP screen right now and send it;\n' +
+    '• the literal word "browser" (or "page") to capture the embedded browser page and send it.\n' +
+    `Pick the right \`type\` (image / video / document / audio / sticker). So when the user says things ` +
+    'like "send me a screenshot", "send me that file", "share this image", or "send me the photo at ' +
+    `<path/url>", actually DO it with \`${sendTool}\` — do not just describe it or claim you cannot. ` +
+    'Sending is gated by an approval prompt for the owner\u2019s safety; that is expected. You can send ' +
+    'a screenshot even if you personally cannot see images.\n\n'
+  )
+}
 
 const WORKSPACE_PROMPTS: Record<WorkspaceId, string> = {
   assistant: ASSISTANT_ROLE + SYSTEM_PROMPT,

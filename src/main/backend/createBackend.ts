@@ -286,7 +286,19 @@ export async function createBackend(container = new Container()): Promise<Backen
 
   // Rich-media messaging tools need both bridges, so they're registered here
   // (the tool registry is mutable; listFor reads the live set at call time).
-  tools.registerAll(createMessagingTools(whatsapp, telegram, pathValidator))
+  // Capture providers let a "screen"/"browser" media source be captured
+  // server-side (data URL) so the agent can send a screenshot to a chat without
+  // piping a huge base64 blob through the model.
+  tools.registerAll(
+    createMessagingTools(whatsapp, telegram, pathValidator, {
+      screen: async () => {
+        try { return (await desktop.screenshot()).dataUrl } catch { return null }
+      },
+      browser: async () => {
+        try { return await browser.screenshot() } catch { return null }
+      }
+    })
+  )
 
   // ── renderer fanout (bus → all windows) ──────────────────────────────────
   const fanout = new RendererFanout(bus, () => BrowserWindow.getAllWindows())
