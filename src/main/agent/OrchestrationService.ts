@@ -68,6 +68,29 @@ interface ScanFile {
   slice: string
   loc: number
   size: number
+  /** Import specifiers found in this file (folded into the single read pass so
+   *  buildEdges never re-reads the file). Empty for non-importable extensions. */
+  imports: string[]
+}
+
+/** A deterministic finding discovered during the single scan pass (so
+ *  deriveFindings never re-reads files). */
+interface FindingSeed {
+  sliceId: string
+  severity: FindingSeverity
+  category: string
+  title: string
+  file: string
+  line?: number
+}
+
+/** Cached deterministic scan for one (repo-fingerprint + goal-terms) key, so a
+ *  re-run over an unchanged repo with the same goal skips the whole file read
+ *  pass. In-memory (per session); cheap slice/edge rebuild still runs. */
+interface ScanCache {
+  key: string
+  files: ScanFile[]
+  seeds: FindingSeed[]
 }
 
 /**
@@ -92,6 +115,13 @@ export class OrchestrationService implements IOrchestrationService {
 
   /** Whether the current run's root is a git work tree (probed at start). */
   private isGitRepo = false
+
+  /** Short repo fingerprint for THIS run — namespaces contract artifacts so a
+   *  fixer never reads a stale contract written for a different repo state. */
+  private runFingerprint = 'nofp'
+
+  /** In-memory deterministic-scan cache (skip re-reading an unchanged repo). */
+  private scanCache: ScanCache | null = null
 
   /** Parent ReAct task that launched this run via `run_swarm` (if any). Subagent
    *  waves are budgeted against THIS id so repeated run_swarm calls from one
@@ -246,6 +276,7 @@ export class OrchestrationService implements IOrchestrationService {
     this.findings = []
     this.locks = []
     this.logLines = []
+    this.scanCache = null
     this.store?.clearAll()
   }
 
@@ -256,12 +287,30 @@ export class OrchestrationService implements IOrchestrationService {
     signal: AbortSignal
   ): Promise<void> {
     const { deep, fix, commit } = opts
-    // Phase 0 — deterministic bootstrap.
-    this.log('info', `Scanning ${run.root} …`)
-    const files = await this.scan(run.root, signal)
-    if (signal.aborted) return
+    // Phase 0 — deterministic bootstrap. Fingerprint the repo so contracts are
+    // namespaced to this state and an unchanged re-run can reuse the scan.
+    const fp = await getFingerprint(run.root, signal)
+    this.runFingerprint = fp ?? 'nofp'
+    const terms = goalTerms(run.goal)
+    const aliases = await loadTsconfigAliases(run.root)
+    const cacheKey = fp ? `${fp}::${terms.join(',')}` : ''
+
+    let files: ScanFile[]
+    let seeds: FindingSeed[]
+    if (cacheKey && this.scanCache && this.scanCache.key === cacheKey) {
+      this.log('info', 'Repo unchanged since last scan — reusing cached file map + findings.')
+      files = this.scanCache.files
+      seeds = this.scanCache.seeds
+    } else {
+      this.log('info', `Scanning ${run.root} …`)
+      const scanned = await this.scan(run.root, terms, signal)
+      if (signal.aborted) return
+      files = scanned.files
+      seeds = scanned.seeds
+      if (cacheKey) this.scanCache = { key: cacheKey, files, seeds }
+    }
     this.buildSlices(files)
-    await this.buildEdges(run.root, files, signal)
+    this.buildEdges(files, aliases)
     if (signal.aborted) return
     this.log('success', `Mapped ${run.totalFiles} files → ${this.slices.length} slices, ${this.edges.length} dependency edges.`)
 
@@ -278,9 +327,9 @@ export class OrchestrationService implements IOrchestrationService {
       if (!this.isGitRepo) this.log('warn', 'Commit requested but the project root is not a git work tree — skipping commits.')
     }
 
-    // Phase 2 (deterministic) — heuristic findings from the scan.
+    // Phase 2 (deterministic) — heuristic findings from the scan seeds.
     this.setPhase('analysis', 'Deriving heuristic findings…')
-    await this.deriveFindings(run, files, signal)
+    this.deriveFindings(run, seeds)
     if (signal.aborted) return
     // Deterministic analysis is complete for every slice — reflect that in the
     // UI so shallow runs don't leave slices stuck on "pending".
@@ -618,7 +667,7 @@ export class OrchestrationService implements IOrchestrationService {
     for (const dst of deps) {
       if (seen.has(dst) || parts.length >= 5) continue
       seen.add(dst)
-      const art = this.artifacts.get(run.workspace, contractName(dst))
+      const art = this.artifacts.get(run.workspace, contractName(this.runFingerprint, dst))
       if (art?.content?.trim()) {
         const name = this.slices.find((s) => s.id === dst)?.path ?? dst
         parts.push(`### Contract — ${name}\n${art.content.trim()}`)
@@ -676,10 +725,11 @@ export class OrchestrationService implements IOrchestrationService {
   }
 
   // ── Phase 0: filesystem scan ───────────────────────────────────────────────
-  private async scan(root: string, signal: AbortSignal): Promise<ScanFile[]> {
-    const out: ScanFile[] = []
+  private async scan(root: string, terms: string[], signal: AbortSignal): Promise<{ files: ScanFile[]; seeds: FindingSeed[] }> {
+    // Phase 1: cheap directory walk collecting candidate file paths (no reads).
+    const rels: string[] = []
     const walk = async (dir: string): Promise<void> => {
-      if (signal.aborted || out.length >= MAX_FILES) return
+      if (signal.aborted || rels.length >= MAX_FILES) return
       let entries: import('node:fs').Dirent[]
       try {
         entries = await fs.readdir(dir, { withFileTypes: true })
@@ -687,39 +737,67 @@ export class OrchestrationService implements IOrchestrationService {
         return
       }
       for (const e of entries) {
-        if (signal.aborted || out.length >= MAX_FILES) return
-        if (e.name.startsWith('.') && e.name !== '.') {
-          // Skip dotfiles/dotdirs except common config we don't need anyway.
-          if (e.isDirectory()) continue
-        }
+        if (signal.aborted || rels.length >= MAX_FILES) return
+        if (e.name.startsWith('.') && e.name !== '.' && e.isDirectory()) continue
         const abs = path.join(dir, e.name)
         if (e.isDirectory()) {
           if (IGNORE_DIRS.has(e.name)) continue
           await walk(abs)
         } else if (e.isFile()) {
-          const ext = path.extname(e.name).toLowerCase()
-          if (!SOURCE_EXT.has(ext)) continue
-          const rel = path.relative(root, abs)
-          let loc = 0
-          let size = 0
-          try {
-            const stat = await fs.stat(abs)
-            size = stat.size
-            if (size <= MAX_READ_BYTES) {
-              const content = await fs.readFile(abs, 'utf8')
-              loc = countLines(content)
-            } else {
-              loc = Math.round(size / 40) // estimate for very large files
-            }
-          } catch {
-            continue
-          }
-          out.push({ rel, slice: sliceKey(rel), loc, size })
+          if (SOURCE_EXT.has(path.extname(e.name).toLowerCase())) rels.push(path.relative(root, abs))
         }
       }
     }
     await walk(root)
-    return out
+
+    // Phase 2: read each file ONCE with bounded concurrency, computing LOC,
+    // imports, and finding seeds together — instead of the old three separate
+    // full-tree read passes (scan→LOC, buildEdges→imports, deriveFindings→grep).
+    const files: ScanFile[] = []
+    const seeds: FindingSeed[] = []
+    const CONCURRENCY = 12
+    const SEED_CAP = MAX_FINDINGS * 3
+    let cursor = 0
+    const worker = async (): Promise<void> => {
+      while (cursor < rels.length && !signal.aborted) {
+        const rel = rels[cursor++]!
+        const abs = path.join(root, rel)
+        const ext = path.extname(rel).toLowerCase()
+        const slice = sliceKey(rel)
+        const sliceId = slugify(slice)
+        let size = 0
+        let loc = 0
+        let imports: string[] = []
+        try {
+          const stat = await fs.stat(abs)
+          size = stat.size
+          if (size <= MAX_READ_BYTES) {
+            const content = await fs.readFile(abs, 'utf8')
+            loc = countLines(content)
+            if (IMPORTABLE.has(ext)) {
+              imports = extractImports(content)
+              if (seeds.length < SEED_CAP) collectSeeds(rel, sliceId, content, terms, seeds, SEED_CAP)
+            }
+          } else {
+            loc = Math.round(size / 40) // estimate for very large files
+          }
+        } catch {
+          continue
+        }
+        files.push({ rel, slice, loc, size, imports })
+        if (loc > LARGE_FILE_LOC && seeds.length < SEED_CAP) {
+          seeds.push({
+            sliceId,
+            severity: loc > 2000 ? 'high' : 'medium',
+            category: 'complexity',
+            title: `Large file — ${loc} LOC (consider splitting)`,
+            file: rel
+          })
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, rels.length) }, worker))
+    return { files, seeds }
   }
 
   private buildSlices(files: ScanFile[]): void {
@@ -754,27 +832,19 @@ export class OrchestrationService implements IOrchestrationService {
     if (this.run) this.emit({ type: 'run', run: this.run })
   }
 
-  private async buildEdges(root: string, files: ScanFile[], signal: AbortSignal): Promise<void> {
+  private buildEdges(files: ScanFile[], aliases: Record<string, string>): void {
     // Map every resolvable file path → its slice id, so an import edge between
-    // files becomes a slice-level dependency edge (the scheduling DAG).
+    // files becomes a slice-level dependency edge (the scheduling DAG). Uses the
+    // imports already captured in the single scan pass (no re-read).
     const fileToSlice = new Map<string, string>()
     for (const f of files) fileToSlice.set(normalizeRel(f.rel), slugify(f.slice))
 
     const weights = new Map<string, number>() // "src\u0000dst" → weight
     for (const f of files) {
-      if (signal.aborted) return
-      const ext = path.extname(f.rel).toLowerCase()
-      if (!IMPORTABLE.has(ext)) continue
+      if (f.imports.length === 0) continue
       const srcSlice = slugify(f.slice)
-      const abs = path.join(root, f.rel)
-      let content: string
-      try {
-        content = await fs.readFile(abs, 'utf8')
-      } catch {
-        continue
-      }
-      for (const spec of extractImports(content)) {
-        const targetRel = resolveImport(f.rel, spec)
+      for (const spec of f.imports) {
+        const targetRel = resolveImport(f.rel, spec, aliases)
         if (!targetRel) continue
         const dstSlice = matchSlice(targetRel, fileToSlice)
         if (!dstSlice || dstSlice === srcSlice) continue
@@ -803,69 +873,22 @@ export class OrchestrationService implements IOrchestrationService {
   }
 
   // ── Phase 2 (deterministic): heuristic findings ────────────────────────────
-  private async deriveFindings(run: OrchRun, files: ScanFile[], signal: AbortSignal): Promise<void> {
-    const terms = goalTerms(run.goal)
+  private deriveFindings(run: OrchRun, seeds: FindingSeed[]): void {
+    // Seeds were collected during the single scan pass (no re-read). Emit them
+    // highest-severity first up to the cap so the most useful land within budget.
+    const rank: Record<FindingSeverity, number> = { regression: 0, high: 1, medium: 2, low: 3, info: 4 }
+    const ordered = [...seeds].sort((a, b) => rank[a.severity] - rank[b.severity])
     let added = 0
-    const push = (f: Omit<OrchFinding, 'id' | 'status'>): void => {
-      if (added >= MAX_FINDINGS) return
-      const finding: OrchFinding = { id: `f_${randomUUID()}`, status: 'open', ...f }
+    for (const s of ordered) {
+      if (added >= MAX_FINDINGS) break
+      const finding: OrchFinding = { id: `f_${randomUUID()}`, status: 'open', ...s }
       this.findings.push(finding)
       this.emit({ type: 'finding', finding, runId: run.id })
       added++
     }
-
-    for (const f of files) {
-      if (signal.aborted || added >= MAX_FINDINGS) return
-      const sliceId = slugify(f.slice)
-      if (f.loc > LARGE_FILE_LOC) {
-        push({
-          sliceId,
-          severity: f.loc > 2000 ? 'high' : 'medium',
-          category: 'complexity',
-          title: `Large file — ${f.loc} LOC (consider splitting)`,
-          file: f.rel
-        })
-      }
-      // Content passes only for reasonably-sized source files.
-      const ext = path.extname(f.rel).toLowerCase()
-      if (f.size > MAX_READ_BYTES || !IMPORTABLE.has(ext)) continue
-      let content: string
-      try {
-        content = await fs.readFile(path.join(run.root, f.rel), 'utf8')
-      } catch {
-        continue
-      }
-      const lines = content.split('\n')
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i]!
-        if (added >= MAX_FINDINGS) break
-        if (/\b(TODO|FIXME|HACK|XXX)\b/.test(line)) {
-          push({ sliceId, severity: 'low', category: 'debt', title: trimLine(line), file: f.rel, line: i + 1 })
-        } else {
-          for (const t of terms) {
-            if (line.toLowerCase().includes(t)) {
-              push({
-                sliceId,
-                severity: 'medium',
-                category: 'goal-match',
-                title: `Matches “${t}”: ${trimLine(line)}`,
-                file: f.rel,
-                line: i + 1
-              })
-              break
-            }
-          }
-        }
-      }
-      // Yield periodically so events stream and cancellation is responsive.
-      if (added % 40 === 0) await tick()
-    }
-
-    if (run) {
-      run.findingCount = this.findings.length
-      run.updatedAt = Date.now()
-      this.emit({ type: 'run', run })
-    }
+    run.findingCount = this.findings.length
+    run.updatedAt = Date.now()
+    this.emit({ type: 'run', run })
     this.log(added ? 'success' : 'info', `${added} findings from the deterministic pass.`)
   }
 
@@ -875,14 +898,14 @@ export class OrchestrationService implements IOrchestrationService {
       role: 'Code Mapper',
       task:
         `Read the source files under \`${s.path}\` in this project (${s.fileCount} files, ~${s.loc} LOC). ` +
-        `Then call \`write_artifact\` with the EXACT name "${contractName(s.id)}" and a body that states, in ≤120 words: ` +
+        `Then call \`write_artifact\` with the EXACT name "${contractName(this.runFingerprint, s.id)}" and a body that states, in ≤120 words: ` +
         `(1) the module's purpose, (2) its key exports / public surface, and (3) the invariants callers rely on ` +
         `(e.g. "getUser() must remain synchronous"). This contract is what dependent modules will read instead of ` +
         `your files. Do NOT modify any source files.`,
       goal: `Map the codebase for: ${run.goal}`,
       constraints: [
         `Only read files under ${s.path}`,
-        `Write exactly one artifact named "${contractName(s.id)}"`,
+        `Write exactly one artifact named "${contractName(this.runFingerprint, s.id)}"`,
         'Read-only — no source edits'
       ]
     }))
@@ -1083,16 +1106,97 @@ function extractImports(content: string): string[] {
 }
 
 /** Resolve an import specifier to a workspace-relative file path (best-effort).
- *  Handles relative paths and the `@shared/*` alias; skips bare npm packages. */
-function resolveImport(fromRel: string, spec: string): string | null {
+ *  Handles relative paths and path ALIASES from tsconfig (`aliases` maps a
+ *  prefix like `@shared/` → `src/shared/`); skips bare npm packages. */
+function resolveImport(fromRel: string, spec: string, aliases: Record<string, string>): string | null {
   if (spec.startsWith('.')) {
     const dir = path.dirname(normalizeRel(fromRel))
     return normalizeRel(path.join(dir, spec))
   }
-  if (spec.startsWith('@shared/')) return `src/shared/${spec.slice('@shared/'.length)}`
-  if (spec.startsWith('@renderer/')) return `src/renderer/${spec.slice('@renderer/'.length)}`
-  if (spec.startsWith('@main/')) return `src/main/${spec.slice('@main/'.length)}`
+  for (const [prefix, repl] of Object.entries(aliases)) {
+    if (spec.startsWith(prefix)) return normalizeRel(repl + spec.slice(prefix.length))
+  }
   return null
+}
+
+/** Collect deterministic finding seeds from one file's content during the scan
+ *  pass (TODO/FIXME debt + goal-term matches), bounded by `cap`. */
+function collectSeeds(
+  rel: string,
+  sliceId: string,
+  content: string,
+  terms: string[],
+  seeds: FindingSeed[],
+  cap: number
+): void {
+  const lines = content.split('\n')
+  for (let i = 0; i < lines.length && seeds.length < cap; i++) {
+    const line = lines[i]!
+    if (/\b(TODO|FIXME|HACK|XXX)\b/.test(line)) {
+      seeds.push({ sliceId, severity: 'low', category: 'debt', title: trimLine(line), file: rel, line: i + 1 })
+    } else {
+      for (const t of terms) {
+        if (line.toLowerCase().includes(t)) {
+          seeds.push({ sliceId, severity: 'medium', category: 'goal-match', title: `Matches “${t}”: ${trimLine(line)}`, file: rel, line: i + 1 })
+          break
+        }
+      }
+    }
+  }
+}
+
+/** Cheap non-crypto string hash (base36) for fingerprints. */
+function shortHash(s: string): string {
+  let h = 0
+  for (let i = 0; i < s.length; i++) h = ((h << 5) - h + s.charCodeAt(i)) | 0
+  return (h >>> 0).toString(36)
+}
+
+/** A fingerprint of the repo's current content (git HEAD + working-tree status),
+ *  or null when not a git repo (→ scan caching + contract namespacing disabled). */
+async function getFingerprint(root: string, signal: AbortSignal): Promise<string | null> {
+  try {
+    const { stdout: head } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: root, timeout: 10_000, signal })
+    const { stdout: status } = await execFileAsync('git', ['status', '--porcelain'], { cwd: root, timeout: 15_000, signal })
+    return shortHash(`${head.trim()}\n${status}`)
+  } catch {
+    return null
+  }
+}
+
+/** Strip // and /* *\/ comments so a JSONC tsconfig parses. */
+function stripJsonComments(s: string): string {
+  return s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')
+}
+
+/** Load path aliases from the project's tsconfig (baseUrl + compilerOptions.paths),
+ *  merged over sensible defaults so a project without tsconfig still resolves the
+ *  common `@shared`/`@renderer`/`@main` aliases. Prefix → repo-relative target. */
+async function loadTsconfigAliases(root: string): Promise<Record<string, string>> {
+  const out: Record<string, string> = {
+    '@shared/': 'src/shared/',
+    '@renderer/': 'src/renderer/',
+    '@main/': 'src/main/'
+  }
+  try {
+    const raw = await fs.readFile(path.join(root, 'tsconfig.json'), 'utf8')
+    const json = JSON.parse(stripJsonComments(raw)) as { compilerOptions?: { baseUrl?: string; paths?: Record<string, unknown> } }
+    const co = json.compilerOptions ?? {}
+    const baseUrl = typeof co.baseUrl === 'string' ? co.baseUrl : '.'
+    const paths = co.paths && typeof co.paths === 'object' ? co.paths : {}
+    for (const [k, v] of Object.entries(paths)) {
+      if (!Array.isArray(v) || typeof v[0] !== 'string') continue
+      if (!k.endsWith('/*') || !v[0].endsWith('/*')) continue
+      const prefix = k.slice(0, -1) // '@x/*' → '@x/'
+      const targetTail = (v[0] as string).slice(0, -1) // 'src/x/*' → 'src/x/'
+      let repl = normalizeRel(path.join(baseUrl === '.' ? '' : baseUrl, targetTail))
+      if (!repl.endsWith('/')) repl += '/'
+      out[prefix] = repl
+    }
+  } catch {
+    /* no tsconfig / parse error — keep defaults */
+  }
+  return out
 }
 
 /** Find the slice for a resolved import path, trying common extensions/index. */
@@ -1179,9 +1283,12 @@ async function detectProjectCommands(root: string): Promise<ProjectCommands> {
   return cmds
 }
 
-/** Stable artifact name for a slice's published contract. */
-function contractName(sliceId: string): string {
-  return `contract:${sliceId}`
+/** Stable artifact name for a slice's published contract, NAMESPACED by the
+ *  run's repo fingerprint so a fixer only ever reads a contract written for the
+ *  current repo state — a stale contract from an older run has a different
+ *  fingerprint and is simply never matched. */
+function contractName(fingerprint: string, sliceId: string): string {
+  return `contract:${fingerprint}:${sliceId}`
 }
 
 /** True when `root` is inside a git work tree (so commits are possible). */
@@ -1203,9 +1310,6 @@ function describeCommands(c: ProjectCommands): string {
   return parts.join(', ')
 }
 
-function tick(): Promise<void> {
-  return new Promise((r) => setImmediate(r))
-}
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
