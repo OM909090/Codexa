@@ -144,6 +144,22 @@ export class ToolRegistry implements IToolRegistry {
   }
 
   private static visibleIn(tool: Tool, workspace: WorkspaceId): boolean {
+    // The messaging workspaces (Telegram/WhatsApp) are granted FULL tool access
+    // — the same capability set as the assistant/code workspaces — per the
+    // owner's explicit configuration. Every builtin (file, shell, search,
+    // browser incl. interactive actions, desktop control, todos, artifacts,
+    // subagents/swarm, memory, web, media) is therefore available when driving
+    // the agent over Telegram/WhatsApp.
+    //
+    // SECURITY NOTE: this removes the previous per-workspace isolation for the
+    // chat bridges. It is safe ONLY because both bridges are authorization-
+    // gated at the entry point — Telegram obeys just the allow-listed owner
+    // chat id(s), and WhatsApp honors per-contact pause + the auto-reply switch
+    // — so unpaired third parties still cannot trigger tool execution. Tools
+    // that are also runtime-guarded (e.g. voice `say` is hidden on non-voice
+    // turns, screenshots on non-vision models) remain gated by the orchestrator
+    // regardless of this visibility grant.
+    if (workspace === 'telegram' || workspace === 'whatsapp') return true
     return tool.workspaces === 'all' || tool.workspaces.includes(workspace)
   }
 }

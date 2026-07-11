@@ -33,17 +33,18 @@ export const WORKSPACE_TOOL_POLICIES: Record<WorkspaceId, { allowed: ReadonlySet
     allowed: new Set(['*']), // Engineer: all tools available
     denied: new Set([])
   },
+  // Messaging workspaces are granted FULL tool access (owner configuration) —
+  // same as assistant/code. The chat bridges are authorization-gated at their
+  // entry points (Telegram allow-listed chat ids; WhatsApp per-contact pause +
+  // auto-reply switch), which is where access control lives. Kept in sync with
+  // the authoritative gate in ToolRegistry.visibleIn.
   telegram: {
-    allowed: new Set([
-      'file', 'search', 'browser', 'remember', 'identity', 'todo', 'artifact', 'web', 'say'
-    ]),
-    denied: new Set(['shell', 'terminal', 'desktop', 'spawn_subagents', 'run_swarm'])
+    allowed: new Set(['*']),
+    denied: new Set([])
   },
   whatsapp: {
-    allowed: new Set([
-      'file', 'search', 'browser', 'remember', 'identity', 'todo', 'artifact', 'web', 'say'
-    ]),
-    denied: new Set(['shell', 'terminal', 'desktop', 'spawn_subagents', 'run_swarm'])
+    allowed: new Set(['*']),
+    denied: new Set([])
   }
 }
 
