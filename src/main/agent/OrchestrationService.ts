@@ -26,6 +26,7 @@ import type {
   IOrchestrationService,
   ISubAgentService,
   SubAgentSpec,
+  SubAgentRunResult,
   ArtifactPersistence
 } from '../contracts'
 import type { OrchestrationPersistence } from '../db/repositories/OrchestrationRepository'
@@ -373,16 +374,29 @@ export class OrchestrationService implements IOrchestrationService {
         this.setSliceStatus(f.sliceId, 'fixing')
         if (f.file) this.acquireLock(f.file, f.id, f.sliceId)
       }
-      const agg = await this.safeBatch(run, wave.map((f) => this.fixerSpec(run, f)), signal)
+      const { text: agg, results } = await this.safeBatchDetailed(run, wave.map((f) => this.fixerSpec(run, f)), signal)
+      const byId = new Map(results.map((r) => [r.id, r]))
+      // Compute the set of files actually changed on disk ONCE (before the
+      // per-finding commits below alter git state), so we can tell a real fix
+      // from a fixer that completed without editing anything.
+      const changed = this.isGitRepo ? await this.gitChangedFiles(run.root, signal) : null
       for (const f of wave) {
         if (f.file) this.releaseLock(f.file)
-        this.setFindingStatus(f.id, signal.aborted ? 'blocked' : 'fixed')
-        if (!signal.aborted) {
+        if (signal.aborted) { this.setFindingStatus(f.id, 'blocked'); continue }
+        // Only mark `fixed` when there is EVIDENCE of an edit — either the
+        // subagent recorded a write, or git shows the finding's file changed.
+        // A fixer that returned without touching code is NOT a fix; mark it
+        // blocked so it isn't re-attempted forever and isn't falsely closed.
+        const didChange = this.fixerMadeChange(f, byId.get(f.id), changed)
+        if (didChange) {
+          this.setFindingStatus(f.id, 'fixed')
           fixed++
           this.log('success', `Fixed: ${trimLine(f.title)}${f.file ? ` (${f.file})` : ''}`)
-          // Atomic per-finding commit so any single fix is revertable. Skip once
-          // aborted so a cancel doesn't keep spawning serial git calls.
-          if (commit && this.isGitRepo && !signal.aborted) await this.commitFinding(run, f, signal)
+          // Atomic per-finding commit so any single fix is revertable.
+          if (commit && this.isGitRepo) await this.commitFinding(run, f, signal)
+        } else {
+          this.setFindingStatus(f.id, 'blocked')
+          this.log('warn', `No change made for: ${trimLine(f.title)} — left unresolved (fixer made no edit).`)
         }
       }
       // Mark slices whose findings are all resolved as done.
@@ -391,6 +405,39 @@ export class OrchestrationService implements IOrchestrationService {
     }
     this.persistAll()
     return fixed
+  }
+
+  /** Whether a fixer subagent actually edited code for this finding. Prefers
+   *  the git working-tree diff (authoritative); falls back to the subagent's
+   *  own recorded writes when the root isn't a git repo. */
+  private fixerMadeChange(
+    f: OrchFinding,
+    result: { status: 'completed' | 'failed'; filesTouched: string[] } | undefined,
+    changed: Set<string> | null
+  ): boolean {
+    if (!result || result.status !== 'completed') return false
+    if (changed) {
+      if (!f.file) return changed.size > 0
+      const target = normalizeRel(f.file)
+      return changed.has(target) || [...changed].some((c) => c === target || c.endsWith(`/${target}`) || target.endsWith(`/${c}`))
+    }
+    return result.filesTouched.length > 0
+  }
+
+  /** Repo-relative paths with uncommitted changes (added/modified/untracked). */
+  private async gitChangedFiles(root: string, signal: AbortSignal): Promise<Set<string>> {
+    const set = new Set<string>()
+    try {
+      const { stdout } = await execFileAsync('git', ['status', '--porcelain'], { cwd: root, timeout: 15_000, signal })
+      for (const line of stdout.split('\n')) {
+        // Porcelain lines are "XY <path>" (rename shows "old -> new").
+        const raw = line.slice(3).trim()
+        if (!raw) continue
+        const p = raw.includes(' -> ') ? raw.split(' -> ').pop()!.trim() : raw
+        set.add(normalizeRel(p.replace(/^"|"$/g, '')))
+      }
+    } catch { /* not a repo / git error — treat as no info */ }
+    return set
   }
 
   /**
@@ -436,27 +483,66 @@ export class OrchestrationService implements IOrchestrationService {
     const changed = this.slices.filter((s) => this.findings.some((f) => f.sliceId === s.id && f.status === 'fixed'))
     if (changed.length === 0) return 0
     for (const s of changed) this.setSliceStatus(s.id, 'verifying')
-    const agg = await this.safeBatch(run, changed.map((s) => this.verifierSpec(run, s)), signal)
+
+    // Verify ONCE, deterministically: run the detected project command at the
+    // repo root and read its exit code — instead of spawning N verifier
+    // subagents that each re-run the whole suite and whose PASS/FAIL had to be
+    // scraped out of free text. Collapses N full-suite runs → 1 and removes the
+    // heuristic text parsing entirely.
+    const cmd = this.commands.typecheck || this.commands.test || this.commands.build
+    let ok = true
+    let failOutput = ''
+    if (cmd) {
+      this.log('info', `Verifying with \`${cmd}\`…`)
+      const check = await this.runCheck(run.root, cmd, signal)
+      ok = check.ok
+      failOutput = check.output
+    } else {
+      this.log('info', 'No project test/build/typecheck command detected — skipping deterministic verification.')
+    }
     if (signal.aborted) return 0
 
-    // Promote fixed → verified for the chains we checked, unless the verifier
-    // reported a failure signal for that slice.
-    let regressions = 0
-    const failing = detectFailingSlices(agg, changed)
+    // A single global command can't isolate WHICH fix regressed, so a failure
+    // is attributed to the whole changed set: reopen their fixed findings and
+    // file ONE regression carrying the failing command output for the next
+    // round's fixer. On success, promote every fixed finding to verified.
     for (const s of changed) {
-      const bad = failing.has(s.id)
       this.setSliceStatus(s.id, 'done')
       for (const f of this.findings.filter((x) => x.sliceId === s.id && x.status === 'fixed')) {
-        this.setFindingStatus(f.id, bad ? 'open' : 'verified')
-      }
-      if (bad) {
-        regressions++
-        this.addRegression(run, s)
+        this.setFindingStatus(f.id, ok ? 'verified' : 'open')
       }
     }
-    this.log(regressions ? 'warn' : 'success', regressions ? `${regressions} regression(s) detected.` : 'All changed chains verified.')
+    let regressions = 0
+    if (!ok) {
+      regressions = 1
+      this.addRegression(run, changed[0]!, `\`${cmd}\` failed after the fixes.\n${trimLine(failOutput)}`)
+      this.log('warn', `Verification failed (\`${cmd}\`) — filed a regression.`)
+    } else {
+      this.log('success', cmd ? 'Verification green.' : 'No command to verify; treating fixes as applied.')
+    }
     this.persistAll()
     return regressions
+  }
+
+  /** Run a project command once at the repo root; PASS = exit 0. Returns the
+   *  captured output tail on failure so the regression finding is actionable. */
+  private async runCheck(root: string, cmd: string, signal: AbortSignal): Promise<{ ok: boolean; output: string }> {
+    const parts = cmd.split(/\s+/).filter(Boolean)
+    const bin = parts[0]
+    if (!bin) return { ok: true, output: '' }
+    try {
+      await execFileAsync(bin, parts.slice(1), {
+        cwd: root,
+        timeout: 600_000,
+        signal,
+        maxBuffer: 8 * 1024 * 1024
+      })
+      return { ok: true, output: '' }
+    } catch (err) {
+      const e = err as { stdout?: string; stderr?: string; message?: string }
+      const out = `${e.stderr ?? ''}\n${e.stdout ?? ''}`.trim() || e.message || 'command failed'
+      return { ok: false, output: out.slice(-800) }
+    }
   }
 
   // ── fix scheduling ──────────────────────────────────────────────────────────
@@ -499,6 +585,7 @@ export class OrchestrationService implements IOrchestrationService {
     const check = this.commands.typecheck || this.commands.test || this.commands.build
     const contracts = this.upstreamContracts(run, f.sliceId)
     return {
+      id: f.id, // correlate the structured result back to this finding
       role: 'Code Fixer',
       task:
         `Fix this finding for the goal "${run.goal}": [${f.severity}] ${f.title}` +
@@ -540,24 +627,6 @@ export class OrchestrationService implements IOrchestrationService {
     return parts.length ? `UPSTREAM CONTRACTS (modules you depend on — do not break these):\n\n${parts.join('\n\n')}` : ''
   }
 
-  private verifierSpec(run: OrchRun, s: OrchSlice): SubAgentSpec {
-    const cmd = this.commands.test || this.commands.build || this.commands.typecheck
-    return {
-      role: 'Integration Verifier',
-      task:
-        `Verify the changes under \`${s.path}\`. ` +
-        (cmd ? `Run \`${cmd}\` for this project. ` : `Run the project's tests and/or type-check/build. `) +
-        `Report exactly "PASS: ${s.path}" if everything is green, or "FAIL: ${s.path} — <reason>" if a test, ` +
-        `type check, or build broke. Do NOT modify files.`,
-      goal: run.goal,
-      constraints: [
-        'Read-only — no edits',
-        cmd ? `Use the command: ${cmd}` : 'Prefer the project test/build command',
-        'Be explicit: PASS or FAIL'
-      ]
-    }
-  }
-
   // ── lock table ────────────────────────────────────────────────────────────
   private acquireLock(file: string, holder: string, sliceId: string): void {
     if (this.locks.some((l) => l.file === file)) return
@@ -591,13 +660,15 @@ export class OrchestrationService implements IOrchestrationService {
     }
   }
 
-  private addRegression(run: OrchRun, s: OrchSlice): void {
+  private addRegression(run: OrchRun, s: OrchSlice, reason?: string): void {
     const finding: OrchFinding = {
       id: `reg_${randomUUID()}`,
       sliceId: s.id,
       severity: 'regression',
       category: 'regression',
-      title: `Regression after fix in ${s.name} — re-fix required`,
+      title: reason
+        ? `Regression: ${trimLine(reason)}`
+        : `Regression after fix in ${s.name} — re-fix required`,
       status: 'open'
     }
     this.findings.push(finding)
@@ -843,6 +914,23 @@ export class OrchestrationService implements IOrchestrationService {
     }
   }
 
+  /** Like {@link safeBatch} but returns the structured per-subagent results too
+   *  (so the fix wave can verify a fixer actually edited code). Never throws. */
+  private async safeBatchDetailed(
+    run: OrchRun,
+    specs: SubAgentSpec[],
+    signal: AbortSignal
+  ): Promise<{ text: string; results: SubAgentRunResult[] }> {
+    if (specs.length === 0) return { text: '', results: [] }
+    const budgetKey = this.swarmParentTaskId ?? run.id
+    try {
+      return await this.subagents.spawnBatchDetailed(budgetKey, run.workspace as WorkspaceId, specs, signal)
+    } catch (err) {
+      this.log('error', `Subagent wave failed: ${errorMessage(err)}`)
+      return { text: '', results: [] }
+    }
+  }
+
   // ── report ──────────────────────────────────────────────────────────────
   private compileReport(run: OrchRun): string {
     const bySeverity = new Map<FindingSeverity, number>()
@@ -1037,34 +1125,6 @@ function goalTerms(goal: string): string[] {
 function trimLine(s: string): string {
   const t = s.trim().replace(/\s+/g, ' ')
   return t.length > 120 ? `${t.slice(0, 117)}…` : t
-}
-
-/**
- * Parse a verifier wave's aggregate text for `FAIL: <path>` signals and map
- * them back to the slices that were verified. A slice is only flagged failing
- * on an explicit FAIL naming its path (or a bare FAIL when a single slice was
- * checked) — so a passing run never spuriously loops.
- */
-function detectFailingSlices(aggregate: string, changed: OrchSlice[]): Set<string> {
-  const failing = new Set<string>()
-  if (!aggregate) return failing
-  const lower = aggregate.toLowerCase()
-  for (const s of changed) {
-    const p = s.path.toLowerCase()
-    // Explicit "FAIL … <path>" within a short window, or the path next to a
-    // failure keyword.
-    const failNearPath = new RegExp(`fail[^\\n]{0,80}${escapeRegex(p)}|${escapeRegex(p)}[^\\n]{0,80}\\bfail`, 'i')
-    if (failNearPath.test(aggregate)) failing.add(s.id)
-  }
-  // Single-slice run with a bare FAIL and no PASS → that slice failed.
-  if (changed.length === 1 && /\bfail(ed|ure|ing)?\b/.test(lower) && !/\bpass(ed|ing)?\b/.test(lower)) {
-    failing.add(changed[0]!.id)
-  }
-  return failing
-}
-
-function escapeRegex(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
 function isTerminal(phase: OrchPhase): boolean {

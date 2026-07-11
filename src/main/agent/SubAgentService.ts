@@ -14,6 +14,7 @@ import type {
   ISubAgentService,
   ProviderCallOptions,
   SubAgentSpec,
+  SubAgentRunResult,
   ToolResult
 } from '../contracts'
 import type { ToolDefinition } from './types'
@@ -198,7 +199,30 @@ export class SubAgentService implements ISubAgentService {
       out += `\n\nNOTE: ${truncatedCount} requested subagent(s) were NOT run — this task has ` +
         `reached its per-task subagent limit (${MAX_SUBAGENTS_PER_TASK}).`
     }
+    // Stash the structured results so spawnBatchDetailed (which re-runs this
+    // method) can surface them. Return the string for the plain spawnBatch path.
+    this.lastResults = results.map((r) => ({
+      id: r.id,
+      status: r.status,
+      summary: r.summary,
+      filesTouched: r.filesTouched,
+      ...(r.error ? { error: r.error } : {})
+    }))
     return out
+  }
+
+  /** Structured results from the most recent {@link spawnBatch} call, consumed
+   *  synchronously by {@link spawnBatchDetailed}. */
+  private lastResults: SubAgentRunResult[] = []
+
+  async spawnBatchDetailed(
+    parentTaskId: string,
+    workspace: WorkspaceId,
+    specs: SubAgentSpec[],
+    signal: AbortSignal
+  ): Promise<{ text: string; results: SubAgentRunResult[] }> {
+    const text = await this.spawnBatch(parentTaskId, workspace, specs, signal)
+    return { text, results: this.lastResults }
   }
 
   /** Bound the tracking map itself so a very long-running app session with many

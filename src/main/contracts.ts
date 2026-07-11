@@ -222,6 +222,17 @@ export interface SubAgentSpec {
   dependsOn?: string[]
 }
 
+/** Per-subagent outcome from a batch, correlated back by the spec's `id`. */
+export interface SubAgentRunResult {
+  /** The spec id (echoed) so callers can map results back to their request. */
+  id: string
+  status: 'completed' | 'failed'
+  summary: string
+  /** Files the subagent actually WROTE/edited (destructive tools only). */
+  filesTouched: string[]
+  error?: string
+}
+
 export interface ISubAgentService {
   /**
    * Spawn a batch of subagents for a parent task, each in an isolated context
@@ -235,6 +246,17 @@ export interface ISubAgentService {
     specs: SubAgentSpec[],
     signal: AbortSignal
   ): Promise<string>
+  /**
+   * Like {@link spawnBatch} but also returns the structured per-subagent
+   * outcomes (status + filesTouched), so an orchestrator can tell whether a
+   * fixer actually changed anything rather than trusting the narration.
+   */
+  spawnBatchDetailed(
+    parentTaskId: string,
+    workspace: WorkspaceId,
+    specs: SubAgentSpec[],
+    signal: AbortSignal
+  ): Promise<{ text: string; results: SubAgentRunResult[] }>
   /**
    * Inject user guidance into a subagent — to unblock it after a failure, or to
    * steer it while it works. Returns true if the subagent was found.
