@@ -178,7 +178,7 @@ app.on('before-quit', (e) => {
       }
       ctx = null
     }
-    disposeFileLogging()
+    await disposeFileLogging()
     app.exit(0)
   })()
 })

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { Statement } from 'better-sqlite3'
+import type { Statement, Transaction } from 'better-sqlite3'
 import type { Artifact } from '@shared/ipc'
 import { isWorkspaceId, type WorkspaceId } from '@shared/types'
 import type { DatabaseService } from '../../core/DatabaseService'
@@ -42,6 +42,7 @@ export class ArtifactRepository {
   private readonly listStmt: Statement
   private readonly insertStmt: Statement
   private readonly updateStmt: Statement
+  private readonly putTxn: Transaction
 
   constructor(db: DatabaseService) {
     this.getStmt = db.raw.prepare(`SELECT * FROM artifacts WHERE scope = ? AND name = ?`)
@@ -55,34 +56,40 @@ export class ArtifactRepository {
          version = version + 1, updated_at = @now
        WHERE scope = @scope AND name = @name`
     )
+    // get→branch→write as one atomic unit: without a transaction, a concurrent
+    // writer could insert the same (scope,name) between our SELECT and INSERT
+    // and trip the UNIQUE(scope,name) constraint, or interleave an update.
+    this.putTxn = db.raw.transaction((input: ArtifactInput, content: string, now: number) => {
+      const existing = this.getStmt.get(input.scope, input.name) as ArtifactRow | undefined
+      if (existing) {
+        this.updateStmt.run({
+          scope: input.scope,
+          name: input.name,
+          content,
+          kind: input.kind ?? null,
+          producer: input.producer ?? null,
+          now
+        })
+      } else {
+        this.insertStmt.run({
+          id: randomUUID(),
+          scope: input.scope,
+          workspace: input.workspace ?? null,
+          name: input.name,
+          kind: input.kind ?? null,
+          content,
+          producer: input.producer ?? null,
+          now
+        })
+      }
+    })
   }
 
   /** Create or overwrite an artifact; returns the resulting row. */
   put(input: ArtifactInput): Artifact {
     const now = Date.now()
     const content = clampArtifactContent(input.content)
-    const existing = this.getStmt.get(input.scope, input.name) as ArtifactRow | undefined
-    if (existing) {
-      this.updateStmt.run({
-        scope: input.scope,
-        name: input.name,
-        content,
-        kind: input.kind ?? null,
-        producer: input.producer ?? null,
-        now
-      })
-    } else {
-      this.insertStmt.run({
-        id: randomUUID(),
-        scope: input.scope,
-        workspace: input.workspace ?? null,
-        name: input.name,
-        kind: input.kind ?? null,
-        content,
-        producer: input.producer ?? null,
-        now
-      })
-    }
+    this.putTxn(input, content, now)
     return this.get(input.scope, input.name) as Artifact
   }
 

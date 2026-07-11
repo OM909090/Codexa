@@ -9,6 +9,11 @@ import type { DatabaseService } from '../../core/DatabaseService'
  *  previously had no cap at all). */
 const MAX_MESSAGE_CONTENT_BYTES = 512 * 1024 // 512 KiB
 
+/** Cap on the JSON tool-trail `meta` column. Tool results (file dumps, search
+ *  output) can be large, so without this the row is effectively unbounded even
+ *  though `content` is capped — the cap was just moved to another column. */
+const MAX_META_BYTES = 256 * 1024 // 256 KiB
+
 /** Row shape as stored in the `messages` table. */
 interface MessageRow {
   role: string | null
@@ -51,7 +56,7 @@ export class MessageRepository {
       sessionId: message.sessionId,
       role: message.role,
       content: clampContent(message.content),
-      meta: message.meta ?? null,
+      meta: clampMeta(message.meta),
       createdAt: message.createdAt ?? Date.now()
     })
   }
@@ -87,6 +92,14 @@ function parseMeta(raw: string | null): MessageMeta | undefined {
   } catch {
     return undefined
   }
+}
+
+/** Keep the tool-trail meta bounded. Oversized meta is dropped to NULL (the
+ *  turn then rehydrates as plain text — back-compat) rather than persisting an
+ *  unbounded blob or a truncated-invalid JSON string. */
+function clampMeta(meta: string | undefined): string | null {
+  if (meta == null) return null
+  return Buffer.byteLength(meta, 'utf8') <= MAX_META_BYTES ? meta : null
 }
 
 function normalizeRole(role: string | null): ChatRole {

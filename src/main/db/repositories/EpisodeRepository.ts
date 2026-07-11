@@ -1,4 +1,4 @@
-import type { Statement } from 'better-sqlite3'
+import type { Statement, Transaction } from 'better-sqlite3'
 import type { Episode, EpisodeOutcome } from '@shared/ipc'
 import { isWorkspaceId, type WorkspaceId } from '@shared/types'
 import type { DatabaseService } from '../../core/DatabaseService'
@@ -41,6 +41,7 @@ export class EpisodeRepository {
   private readonly relevantStmt: Statement
   private readonly failuresStmt: Statement
   private readonly pruneStmt: Statement
+  private readonly insertTxn: Transaction
 
   constructor(db: DatabaseService) {
     this.insertStmt = db.raw.prepare(
@@ -76,28 +77,31 @@ export class EpisodeRepository {
        WHERE workspace = ? AND outcome IN ('error', 'max_steps')
        ORDER BY ended_at DESC LIMIT ?`
     )
+    // Insert + ring-buffer prune as ONE atomic unit: a prune failure must not
+    // leave the row written while the caller sees an exception (partial effect).
+    this.insertTxn = db.raw.transaction((ep: Episode) => {
+      this.insertStmt.run({
+        id: ep.id,
+        sessionId: ep.sessionId ?? null,
+        workspace: ep.workspace,
+        scope: ep.scope,
+        goal: ep.goal,
+        startedAt: ep.startedAt,
+        endedAt: ep.endedAt,
+        outcome: ep.outcome,
+        stepCount: ep.stepCount,
+        toolsUsed: JSON.stringify(ep.toolsUsed ?? []),
+        filesTouched: JSON.stringify(ep.filesTouched ?? []),
+        errors: JSON.stringify(ep.errors ?? []),
+        summary: ep.summary,
+        createdAt: ep.createdAt
+      })
+      this.pruneStmt.run({ workspace: ep.workspace, keep: MAX_EPISODES_PER_WORKSPACE })
+    })
   }
 
   insert(ep: Episode): void {
-    this.insertStmt.run({
-      id: ep.id,
-      sessionId: ep.sessionId ?? null,
-      workspace: ep.workspace,
-      scope: ep.scope,
-      goal: ep.goal,
-      startedAt: ep.startedAt,
-      endedAt: ep.endedAt,
-      outcome: ep.outcome,
-      stepCount: ep.stepCount,
-      toolsUsed: JSON.stringify(ep.toolsUsed ?? []),
-      filesTouched: JSON.stringify(ep.filesTouched ?? []),
-      errors: JSON.stringify(ep.errors ?? []),
-      summary: ep.summary,
-      createdAt: ep.createdAt
-    })
-    // Ring-buffer trim so a long-running install can't grow this table
-    // unboundedly (mirrors the same pattern used for whatsapp_messages).
-    this.pruneStmt.run({ workspace: ep.workspace, keep: MAX_EPISODES_PER_WORKSPACE })
+    this.insertTxn(ep)
   }
 
   recentByWorkspace(workspace: WorkspaceId | undefined, limit: number): Episode[] {

@@ -1,4 +1,4 @@
-import type { Statement } from 'better-sqlite3'
+import type { Statement, Transaction } from 'better-sqlite3'
 import type { WhatsAppContact, WhatsAppContactStatus, WhatsAppMessage } from '@shared/types'
 import type { DatabaseService } from '../../core/DatabaseService'
 
@@ -38,6 +38,8 @@ export class WhatsAppRepository {
   private readonly pruneMessagesStmt: Statement
   private readonly clearContactsStmt: Statement
   private readonly clearMessagesStmt: Statement
+  private readonly insertMessageTxn: Transaction
+  private readonly clearAllTxn: Transaction
 
   constructor(db: DatabaseService) {
     this.upsertContactStmt = db.raw.prepare(
@@ -77,6 +79,18 @@ export class WhatsAppRepository {
     )
     this.clearContactsStmt = db.raw.prepare(`DELETE FROM whatsapp_contacts`)
     this.clearMessagesStmt = db.raw.prepare(`DELETE FROM whatsapp_messages`)
+    // Insert + ring-buffer prune atomically (a prune failure must not leave the
+    // row written under a thrown error).
+    this.insertMessageTxn = db.raw.transaction((m: WhatsAppMessage) => {
+      this.insertMessageStmt.run({ jid: m.jid, direction: m.direction, text: m.text, createdAt: m.createdAt })
+      this.pruneMessagesStmt.run({ jid: m.jid, keep: MAX_PER_JID })
+    })
+    // Wipe messages + contacts atomically so unlink can't leave contacts
+    // without messages (or vice-versa) if it's interrupted mid-way.
+    this.clearAllTxn = db.raw.transaction(() => {
+      this.clearMessagesStmt.run()
+      this.clearContactsStmt.run()
+    })
   }
 
   upsertContact(c: WhatsAppContact): void {
@@ -109,19 +123,11 @@ export class WhatsAppRepository {
 
   /** Wipe all persisted WhatsApp contacts + messages (used on unlink). */
   clearAll(): void {
-    this.clearMessagesStmt.run()
-    this.clearContactsStmt.run()
+    this.clearAllTxn()
   }
 
   insertMessage(m: WhatsAppMessage): void {
-    this.insertMessageStmt.run({
-      jid: m.jid,
-      direction: m.direction,
-      text: m.text,
-      createdAt: m.createdAt
-    })
-    // Cheap ring-buffer trim so a chatty thread can't grow unbounded.
-    this.pruneMessagesStmt.run({ jid: m.jid, keep: MAX_PER_JID })
+    this.insertMessageTxn(m)
   }
 
   listMessages(jid: string, limit = MAX_PER_JID): WhatsAppMessage[] {

@@ -22,9 +22,11 @@ export class EventBus implements IEventBus {
   private readonly emitter = new EventEmitter()
 
   constructor() {
-    // Many domains may legitimately listen on the same event; avoid the
-    // spurious MaxListenersExceededWarning.
-    this.emitter.setMaxListeners(0)
+    // Many domains legitimately listen on the same event, so lift the default
+    // cap — but keep a finite high ceiling so a genuine listener LEAK (e.g. a
+    // service re-subscribing on every reconfigure without unsubscribing) still
+    // trips the MaxListenersExceededWarning instead of being masked forever.
+    this.emitter.setMaxListeners(200)
   }
 
   emit<K extends string>(event: K, ...args: unknown[]): void {

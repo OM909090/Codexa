@@ -227,14 +227,20 @@ export class SessionService implements ISessionService {
         if (rec) rec.toolCount += 1
         break
       }
-      case 'usage':
+      case 'usage': {
         this.usage = {
           inputTokens: this.usage.inputTokens + ev.inputTokens,
           outputTokens: this.usage.outputTokens + ev.outputTokens,
           costUsd: (this.usage.costUsd ?? 0) + (ev.costUsd ?? 0)
         }
-        if (sid) {
-          const rec = this.records.get(sid)
+        // Attribute per-session/persistent usage ONLY to a REAL task→session
+        // binding — never the workspace-active fallback. A late `usage` event
+        // (e.g. arriving after `done` unbound the task) would otherwise be
+        // charged to whatever session is currently active for the workspace,
+        // corrupting per-session + monthly figures.
+        const boundSid = this.taskSession.get(ev.taskId)
+        if (boundSid) {
+          const rec = this.records.get(boundSid)
           if (rec) {
             rec.usage = {
               inputTokens: rec.usage.inputTokens + ev.inputTokens,
@@ -242,12 +248,12 @@ export class SessionService implements ISessionService {
               costUsd: (rec.usage.costUsd ?? 0) + (ev.costUsd ?? 0)
             }
           }
-          this.store?.upsertUsage({ sessionId: sid, inputTokens: ev.inputTokens, outputTokens: ev.outputTokens, costUsd: ev.costUsd })
+          this.store?.upsertUsage({ sessionId: boundSid, inputTokens: ev.inputTokens, outputTokens: ev.outputTokens, costUsd: ev.costUsd })
           // Also append to the month/workspace ledger so persistent monthly and
           // per-workspace stats can be aggregated later. Keyed by the event's
           // own workspace (not the session's), which is always correct here.
           this.store?.recordUsageEvent({
-            sessionId: sid,
+            sessionId: boundSid,
             workspace: ev.workspace,
             inputTokens: ev.inputTokens,
             outputTokens: ev.outputTokens,
@@ -255,6 +261,7 @@ export class SessionService implements ISessionService {
           })
         }
         break
+      }
       case 'done': {
         // The assistant turns (narration + tool trail) are persisted by the
         // orchestrator via appendForTask as they happen, so nothing to append

@@ -28,6 +28,10 @@ function deepMerge(
 ): Record<string, unknown> {
   const out: Record<string, unknown> = { ...base }
   for (const key of Object.keys(patch)) {
+    // Prototype-pollution guard: never merge these keys from an untrusted
+    // (renderer-supplied) patch, or a crafted settings payload could poison
+    // Object.prototype before Settings.parse runs.
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue
     const patchValue = patch[key]
     if (patchValue === undefined) continue
     const baseValue = out[key]

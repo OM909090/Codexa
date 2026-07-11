@@ -49,15 +49,21 @@ export function initFileLogging(): string | null {
   }
 }
 
-/** Detach the sink and close the stream (called on shutdown). */
-export function disposeFileLogging(): void {
+/** Detach the sink and close the stream (called on shutdown). Awaits the
+ *  stream flush so buffered lines (including shutdown/disposer logs) aren't
+ *  lost when the caller `app.exit()`s immediately afterward. */
+export function disposeFileLogging(): Promise<void> {
   setLogSink(null)
-  try {
-    stream?.end()
-  } catch {
-    /* ignore */
-  }
+  const s = stream
   stream = null
+  if (!s) return Promise.resolve()
+  return new Promise<void>((resolve) => {
+    try {
+      s.end(() => resolve())
+    } catch {
+      resolve()
+    }
+  })
 }
 
 /** Render a log argument to a compact, safe string (Errors → message + stack). */

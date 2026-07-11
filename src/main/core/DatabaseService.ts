@@ -81,6 +81,11 @@ export class DatabaseService implements IDatabaseService {
     const SCHEMA_VERSION = 9
     const current = this.db.pragma('user_version', { simple: true }) as number
 
+    // All schema mutations run in ONE transaction so a mid-migration failure
+    // rolls back cleanly instead of leaving a half-applied schema stamped at
+    // the OLD user_version. (The FTS create below keeps its own try/catch so a
+    // missing fts5 build is swallowed and never rolls back the rest.)
+    const migrateTxn = this.db.transaction(() => {
     // 0 → 1: legacy/incompatible chat tables are dropped exactly once.
     if (current < 1) {
       log.warn('migrating db schema to v1 (dropping legacy chat tables)')
@@ -378,7 +383,9 @@ export class DatabaseService implements IDatabaseService {
       CREATE INDEX IF NOT EXISTS idx_orch_findings_run ON orch_findings (run_id);
     `)
 
-    this.db.pragma(`user_version = ${SCHEMA_VERSION}`)
+      this.db.pragma(`user_version = ${SCHEMA_VERSION}`)
+    })
+    migrateTxn()
   }
 
   /**

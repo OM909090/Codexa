@@ -36,7 +36,10 @@ export class SessionRepository {
        ON CONFLICT(id) DO UPDATE SET
          title = excluded.title,
          workspace = excluded.workspace,
-         platform = excluded.platform`
+         -- Don't clobber a stored platform with NULL: callers that only update
+         -- the title (SessionService.append) pass platform=null, which would
+         -- otherwise wipe a previously-tagged session's platform.
+         platform = COALESCE(excluded.platform, sessions.platform)`
     )
     this.listRecentStmt = db.raw.prepare(
       `SELECT id, title, workspace, platform, created_at
