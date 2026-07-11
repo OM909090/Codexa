@@ -5,9 +5,36 @@
  * stopping cleanly on the `data: [DONE]` sentinel. Handles arbitrary chunk
  * boundaries by buffering partial lines across reads.
  */
+import { createLogger } from '@shared/logger'
 
-/** Cap on a single un-terminated SSE line before we treat the stream as broken. */
-const MAX_SSE_BUFFER_BYTES = 8 * 1024 * 1024
+const log = createLogger('provider:sse')
+
+/** Cap on a single un-terminated SSE line before we treat the stream as broken.
+ *  Measured in UTF-16 code units (`String.length`), not raw bytes — for a
+ *  multibyte body the true byte size is up to ~3× larger, so this is a
+ *  conservative over-approximation of the intended 8 MiB ceiling, which is
+ *  exactly what we want for a "runaway line" guard (it will still trip on any
+ *  genuinely unbounded stream). */
+const MAX_SSE_BUFFER_CHARS = 8 * 1024 * 1024
+
+/** Rate limit for malformed-JSON warnings so a persistently broken/hostile
+ *  stream can't flood the log — at most one line per this interval. */
+const MALFORMED_LOG_INTERVAL_MS = 2_000
+let lastMalformedLogAt = 0
+let malformedSinceLastLog = 0
+
+function noteMalformed(data: string): void {
+  malformedSinceLastLog++
+  const now = Date.now()
+  if (now - lastMalformedLogAt < MALFORMED_LOG_INTERVAL_MS) return
+  const suppressed = malformedSinceLastLog - 1
+  const preview = data.length > 120 ? `${data.slice(0, 120)}…` : data
+  log.warn(
+    `skipping malformed SSE JSON fragment${suppressed > 0 ? ` (+${suppressed} more suppressed)` : ''}: ${preview}`
+  )
+  lastMalformedLogAt = now
+  malformedSinceLastLog = 0
+}
 
 /** Pull successive Uint8Array chunks from either a web ReadableStream or a Node Readable. */
 async function* readChunks(
@@ -62,8 +89,8 @@ export async function* parseSSE(
     // Guard against a stream that never emits a newline (malformed/hostile
     // endpoint): the line buffer would otherwise grow without bound. If it
     // exceeds the cap with no line break, abandon the stream.
-    if (buffer.length > MAX_SSE_BUFFER_BYTES && buffer.indexOf('\n') === -1) {
-      throw new Error(`SSE line exceeded ${MAX_SSE_BUFFER_BYTES} bytes without a newline`)
+    if (buffer.length > MAX_SSE_BUFFER_CHARS && buffer.indexOf('\n') === -1) {
+      throw new Error(`SSE line exceeded ${MAX_SSE_BUFFER_CHARS} chars without a newline`)
     }
 
     // Process complete lines; keep the trailing partial line in the buffer.
@@ -82,7 +109,9 @@ export async function* parseSSE(
       try {
         yield JSON.parse(data)
       } catch {
-        // Ignore malformed JSON fragments — keep consuming the stream.
+        // Keep consuming the stream, but surface the fact that a fragment was
+        // dropped (rate-limited) — silent skips hide real provider/proxy bugs.
+        noteMalformed(data)
       }
     }
   }
@@ -97,7 +126,7 @@ export async function* parseSSE(
       try {
         yield JSON.parse(data)
       } catch {
-        // Ignore trailing malformed JSON.
+        noteMalformed(data)
       }
     }
   }

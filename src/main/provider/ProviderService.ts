@@ -205,7 +205,9 @@ export class ProviderService implements IProviderService {
     // could overflow a smaller-context model on a long conversation (a hard 400
     // that fails the turn). Warm the cache once, bounded, before the first call.
     if (!this.contextLengths.has(model)) {
-      await Promise.race([this.ensurePricing(), sleepPlain(4_000)])
+      // Signal-aware so a user cancel during the cold-start warmup bails the
+      // wait immediately instead of pinning the turn for up to 4s.
+      await Promise.race([this.ensurePricing(), sleep(4_000, signal)])
     }
 
     const request = (strip: boolean): Promise<Response> => {
@@ -517,13 +519,75 @@ export class ProviderService implements IProviderService {
       }
       break
     }
+
+    // Safety net: the newest turn is ALWAYS retained (the loop above never
+    // trims index length-1), so a single oversized final turn — a huge pasted
+    // file, a giant tool_result — would still overflow the window and earn a
+    // hard 400 that fails the task. If the retained tail alone exceeds the
+    // budget, truncate the text-bearing fields of its largest message so the
+    // request fits instead of failing outright. Clone before mutating so the
+    // persisted session history is never altered.
+    const tailTokens = tail.reduce((n, m) => n + estimateTokens(m), 0)
+    if (tailTokens > budget && tail.length > 0) {
+      tail = truncateTailToBudget(tail, budget)
+    }
     return tail
   }
 }
 
-/** Sleep for `ms` with no cancellation — used to bound a best-effort warmup. */
-function sleepPlain(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms))
+/** Marker appended to any field trimmed by the context-fitting safety net. */
+const TRUNCATION_MARKER = '\n\n…[truncated to fit the model context window]'
+
+/**
+ * Shrink the text-bearing fields of the retained tail so its estimated token
+ * cost fits within `budget`. Targets the single largest text field first
+ * (message `content` or a `toolResults[].content`), truncating by characters
+ * (≈4 chars/token). Operates on shallow clones so session history is untouched.
+ */
+function truncateTailToBudget(tail: ChatMessage[], budget: number): ChatMessage[] {
+  const budgetChars = Math.max(1_000, budget * 4)
+  // Sum current text length across all fields we can trim.
+  const clones = tail.map((m) => ({ ...m }))
+  const textLen = (m: ChatMessage): number =>
+    (m.content?.length ?? 0) + (m.toolResults?.reduce((n, r) => n + (r.content?.length ?? 0), 0) ?? 0)
+  let totalChars = clones.reduce((n, m) => n + textLen(m), 0)
+  if (totalChars <= budgetChars) return clones
+
+  // Scale every text field down by the same ratio so we keep context from each
+  // message rather than nuking one entirely.
+  const ratio = budgetChars / totalChars
+  for (const m of clones) {
+    if (m.content && m.content.length > 200) {
+      const keep = Math.max(200, Math.floor(m.content.length * ratio) - TRUNCATION_MARKER.length)
+      if (keep < m.content.length) m.content = m.content.slice(0, keep) + TRUNCATION_MARKER
+    }
+    if (m.toolResults?.length) {
+      m.toolResults = m.toolResults.map((r) => {
+        if (r.content && r.content.length > 200) {
+          const keep = Math.max(200, Math.floor(r.content.length * ratio) - TRUNCATION_MARKER.length)
+          if (keep < r.content.length) return { ...r, content: r.content.slice(0, keep) + TRUNCATION_MARKER }
+        }
+        return r
+      })
+    }
+  }
+  // Recompute; if still over (many small fields below the 200-char floor),
+  // hard-trim the largest remaining content field.
+  totalChars = clones.reduce((n, m) => n + textLen(m), 0)
+  if (totalChars > budgetChars) {
+    let largest: ChatMessage | undefined
+    let largestLen = 0
+    for (const m of clones) {
+      const len = m.content?.length ?? 0
+      if (len > largestLen) { largestLen = len; largest = m }
+    }
+    if (largest?.content) {
+      const overflow = totalChars - budgetChars
+      const keep = Math.max(200, largest.content.length - overflow - TRUNCATION_MARKER.length)
+      largest.content = largest.content.slice(0, keep) + TRUNCATION_MARKER
+    }
+  }
+  return clones
 }
 
 /** Estimate tokens consumed by the tool JSON schemas sent with the request. */
