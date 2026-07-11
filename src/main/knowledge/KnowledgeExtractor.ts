@@ -17,6 +17,8 @@ const log = createLogger('kg:extract')
 
 /** Max sessions scanned per backfill pass (bounded so boot stays snappy). */
 const MAX_SESSIONS_PER_PASS = 60
+/** Upper bound on the in-memory task-chaining LRU (one entry per scope). */
+const MAX_TASK_SCOPES = 500
 /** Max new messages processed per session per pass. */
 const MAX_MESSAGES_PER_SESSION = 300
 /** Sessions with fewer than this many messages still mirror (structural) but
@@ -280,7 +282,15 @@ export class KnowledgeExtractor {
           { sourceKind: 'session', sourceRef: ep.id, sessionId: ep.sessionId, workspace: ep.workspace }
         )
       }
+      // Re-insert (delete first) so the map behaves as an LRU and bound it — one
+      // entry per scope (workspace or workspace#contact) would otherwise grow
+      // without limit over a long-lived process with many contacts.
+      this.lastTaskByScope.delete(scope)
       this.lastTaskByScope.set(scope, taskId)
+      if (this.lastTaskByScope.size > MAX_TASK_SCOPES) {
+        const oldest = this.lastTaskByScope.keys().next().value
+        if (oldest !== undefined) this.lastTaskByScope.delete(oldest)
+      }
 
       // A success plausibly RESOLVED an earlier failed task on the same files.
       if (ep.outcome === 'end_turn' && fileBasenames.length > 0) {
@@ -532,6 +542,12 @@ export class KnowledgeExtractor {
         log.debug('skipping preference signal that looks like a secret')
         return
       }
+      // Stable natural key so restating the same preference reinforces ONE node
+      // instead of relying on a normalized-name collision (which the previous
+      // key-less draft did, letting slight wording changes create duplicates).
+      // Style facts key on the single-valued slot; other preferences on the
+      // normalized label. Stored in props so findByProp can match it later.
+      const prefKey = sig.style ? `style:${sig.style}` : `pref:${normName(sig.label)}`
       const factId = this.resolveNode(
         {
           type: 'fact',
@@ -540,7 +556,8 @@ export class KnowledgeExtractor {
           scope: 'global',
           ownerPrivate: true,
           confidence: 0.65,
-          props: { label: sig.kind, userPattern: true, ...(sig.style ? { style: sig.style } : {}) }
+          props: { label: sig.kind, userPattern: true, prefKey, ...(sig.style ? { style: sig.style } : {}) },
+          naturalKey: { field: 'prefKey', value: prefKey }
         },
         { sourceKind: 'message', sourceRef: String(messageId), sessionId, workspace, quote: truncate(sig.quote, 200) }
       )

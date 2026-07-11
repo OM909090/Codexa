@@ -25,7 +25,12 @@ const SIGNAL_NOISE = [
   'Failed to decrypt message with any known session',
   'Session error:',
   'Closing open session in favor of incoming prekey bundle',
-  'Closing session:'
+  'Closing session:',
+  // These two are the other expected, non-fatal libsignal lines during normal
+  // WhatsApp re-delivery of historical/duplicate envelopes (documented above);
+  // they were named in the rationale but missing from the filter list.
+  'Bad MAC',
+  'Key used already or never filled'
 ] as const
 
 type ConsoleMethod = 'error' | 'warn' | 'info' | 'log'
