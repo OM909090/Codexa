@@ -144,6 +144,10 @@ export class SubAgentService implements ISubAgentService {
     const allowed = Math.max(0, MAX_SUBAGENTS_PER_TASK - spawnedSoFar)
     const truncatedCount = valid.length - Math.min(valid.length, allowed)
     const capped = valid.slice(0, allowed)
+    // delete+set moves this task to the END of the Map's insertion order, so it
+    // is the MOST-recently-used — `pruneSpawnCounts` (which evicts oldest-first)
+    // then never evicts a live, actively-spawning parent's counter.
+    this.spawnCounts.delete(parentTaskId)
     this.spawnCounts.set(parentTaskId, spawnedSoFar + capped.length)
     this.pruneSpawnCounts()
 
@@ -355,8 +359,13 @@ export class SubAgentService implements ISubAgentService {
         for (const call of calls) {
           if (parentSignal.aborted) return fin('failed', 'Parent task cancelled.')
           toolsUsed.add(call.name)
+          // Only record a file as "touched" for DESTRUCTIVE (write/edit) tools.
+          // Counting read-only tools that merely take a `path` produced bogus
+          // supervisor conflict warnings between subagents that only READ the
+          // same file.
+          const isWrite = isDestructiveAware(this.tools) && this.tools.isDestructive(call.name)
           const path = typeof call.input.path === 'string' ? call.input.path.trim() : ''
-          if (path && !filesTouched.includes(path)) filesTouched.push(path)
+          if (isWrite && path && !filesTouched.includes(path)) filesTouched.push(path)
           this.emit(parentTaskId, workspace, subAgentId, role, title, 'working', {
             toolName: call.name,
             detail: describeCall(call.name, call.input)

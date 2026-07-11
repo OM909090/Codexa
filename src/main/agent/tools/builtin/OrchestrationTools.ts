@@ -60,8 +60,12 @@ export function createOrchestrationTools(orchestration: IOrchestrationService): 
         fix: input.fix === true,
         commit: input.commit === true
       }
-      const summary = await orchestration.orchestrate(goal, opts, signal)
-      return { text: summary }
+      try {
+        const summary = await orchestration.orchestrate(goal, opts, signal)
+        return { text: summary }
+      } catch (err) {
+        return { text: `Swarm failed: ${err instanceof Error ? err.message : String(err)}`, isError: true }
+      }
     }
   }
 

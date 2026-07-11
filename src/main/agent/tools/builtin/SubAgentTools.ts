@@ -53,6 +53,12 @@ export function createSubAgentTools(subagents: ISubAgentService): Tool[] {
     },
     async run(input, signal): Promise<ToolResult> {
       const parentTaskId = typeof input.__taskId === 'string' ? input.__taskId : ''
+      // Reject a missing parent id rather than defaulting to '' — an empty key
+      // collapses the per-task spawn budget AND telemetry attribution across
+      // every unrelated task that also lacked it.
+      if (!parentTaskId) {
+        return { text: 'Internal error: missing parent task id; cannot spawn subagents.', isError: true }
+      }
       const workspace: WorkspaceId = isWorkspaceId(input.__workspace) ? input.__workspace : 'assistant'
       if (workspace !== 'assistant' && workspace !== 'code') {
         return { text: 'Subagents are only available in the assistant and code workspaces.', isError: true }
@@ -61,8 +67,14 @@ export function createSubAgentTools(subagents: ISubAgentService): Tool[] {
       if (specs.length === 0) {
         return { text: 'Provide `agents` as a non-empty array of { role, task }.', isError: true }
       }
-      const summary = await subagents.spawnBatch(parentTaskId, workspace, specs, signal)
-      return { text: summary }
+      try {
+        const summary = await subagents.spawnBatch(parentTaskId, workspace, specs, signal)
+        return { text: summary }
+      } catch (err) {
+        // A batch that throws must surface as a graceful tool error, not reject
+        // the parent turn.
+        return { text: `Subagent batch failed: ${err instanceof Error ? err.message : String(err)}`, isError: true }
+      }
     }
   }
 

@@ -1,6 +1,9 @@
 import type { WorkspaceId } from '@shared/types'
+import { createLogger } from '@shared/logger'
 import type { IToolRegistry, ToolResult } from '../../contracts'
 import type { Tool, ToolDefinition } from '../types'
+
+const log = createLogger('tools:registry')
 
 const DEFAULT_TIMEOUT_MS = 30_000
 
@@ -19,6 +22,12 @@ export class ToolRegistry implements IToolRegistry {
   constructor(private readonly timeoutMs: number = DEFAULT_TIMEOUT_MS) {}
 
   register(tool: Tool): void {
+    const existing = this.tools.get(tool.name)
+    if (existing && existing !== tool) {
+      // Last-writer-wins would silently shadow a builtin with an MCP tool (or
+      // vice-versa); at least surface it so a collision is diagnosable.
+      log.warn(`tool name collision: "${tool.name}" is being overwritten`)
+    }
     this.tools.set(tool.name, tool)
   }
 

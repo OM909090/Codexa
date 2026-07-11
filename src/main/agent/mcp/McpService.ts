@@ -232,12 +232,17 @@ export class McpService implements IMcpService {
       const prefix = nsPrefix(id)
       for (const def of cappedDefs) {
         if (!def?.name) continue
-        // Validate tool names: must be alphanumeric + underscores only.
-        if (!/^[a-zA-Z0-9_.-]+$/.test(def.name)) {
-          log.warn(`MCP "${name}" (${id}) skipping tool with invalid name: ${def.name}`)
+        // Provider function-call names must match ^[a-zA-Z0-9_-]{1,64}$ — dots
+        // (allowed by the old regex) and long names make the whole tool-list
+        // request 400, taking down EVERY tool for the turn. Sanitize to a safe
+        // name (used only registry/provider-side; the real MCP call still uses
+        // def.name) and skip anything that can't be made valid.
+        const safeName = def.name.replace(/[^a-zA-Z0-9_-]/g, '_')
+        if (!/^[a-zA-Z0-9_-]+$/.test(safeName)) {
+          log.warn(`MCP "${name}" (${id}) skipping tool with unusable name: ${def.name}`)
           continue
         }
-        this.tools.register(this.makeTool(id, prefix, name, client, def))
+        this.tools.register(this.makeTool(id, prefix, name, client, def, safeName))
       }
 
       record.client = client
@@ -331,7 +336,8 @@ export class McpService implements IMcpService {
     serverName: string,
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     client: any,
-    def: { name: string; description?: string; inputSchema?: unknown; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } }
+    def: { name: string; description?: string; inputSchema?: unknown; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } },
+    safeName: string
   ): Tool {
     const schema = sanitizeInputSchema(def.inputSchema)
     // Fail closed: an MCP server's tools can do anything (file delete, shell,
@@ -341,7 +347,10 @@ export class McpService implements IMcpService {
     const ann = def.annotations ?? {}
     const destructive = ann.readOnlyHint === true ? false : ann.destructiveHint === false ? false : true
     return {
-      name: `${prefix}${def.name}`,
+      // Provider-facing name is prefix + sanitized name, hard-capped to 64
+      // chars. The `run` closure below still calls the server with the original
+      // `def.name`, so functionality is unaffected.
+      name: `${prefix}${safeName}`.slice(0, 64),
       description: `[MCP: ${serverName}] ${def.description ?? def.name}`,
       workspaces: ['assistant', 'code'],
       destructive,
