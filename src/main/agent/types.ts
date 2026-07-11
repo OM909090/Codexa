@@ -24,6 +24,19 @@ export interface Tool {
    */
   readonly longRunning?: boolean
   /**
+   * Optional per-tool timeout (ms) overriding the registry default. Fast local
+   * reads can fail quicker; genuinely slow tools (deep web search) get more
+   * headroom without opting out of the timeout entirely via `longRunning`.
+   */
+  readonly timeoutMs?: number
+  /**
+   * When true, the tool is a pure READ with no shared-state side effects and is
+   * safe to run concurrently with other parallel-safe tools in the same turn.
+   * Mutations, approval-gated tools, and shared-singleton tools (browser/
+   * desktop) MUST leave this false so the orchestrator runs them serially.
+   */
+  readonly parallelSafe?: boolean
+  /**
    * Optional: produce a human-readable reason string for the destructive-tool
    * approval prompt, derived from the concrete input. Lets a tool warn about a
    * consequence the generic prompt can't convey — e.g. that a media send will

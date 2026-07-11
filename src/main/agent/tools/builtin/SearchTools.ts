@@ -25,6 +25,8 @@ export function createSearchTools(getRoot: () => string, paths?: PathValidator):
       'Recursively search the workspace for a substring in file names and/or file contents. Returns bounded results.',
     workspaces: ['assistant', 'code', 'telegram'],
     destructive: false,
+    parallelSafe: true,
+    timeoutMs: 30_000,
     inputSchema: {
       type: 'object',
       properties: {

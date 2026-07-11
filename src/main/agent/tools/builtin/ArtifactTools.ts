@@ -58,6 +58,7 @@ export function createArtifactTools(store: ArtifactPersistence): Tool[] {
     description: 'Read a shared artifact by name (created via write_artifact). Returns its latest content.',
     workspaces: ['assistant', 'code'],
     destructive: false,
+    parallelSafe: true,
     inputSchema: {
       type: 'object',
       properties: { name: { type: 'string', description: 'The artifact name to read.' } },
@@ -78,6 +79,7 @@ export function createArtifactTools(store: ArtifactPersistence): Tool[] {
     description: 'List the shared artifacts available in this conversation (names, versions, producers).',
     workspaces: ['assistant', 'code'],
     destructive: false,
+    parallelSafe: true,
     inputSchema: { type: 'object', properties: {} },
     async run(input): Promise<ToolResult> {
       const scope = scopeOf(input)

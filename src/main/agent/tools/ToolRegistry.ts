@@ -110,6 +110,12 @@ export class ToolRegistry implements IToolRegistry {
     }
   }
 
+  /** Whether a registered tool is a pure read safe to run concurrently in a
+   *  turn (consulted structurally by the orchestrator's parallel dispatch). */
+  isParallelSafe(name: string): boolean {
+    return this.tools.get(name)?.parallelSafe === true
+  }
+
   private withTimeout(
     tool: Tool,
     input: Record<string, unknown>,
@@ -120,15 +126,16 @@ export class ToolRegistry implements IToolRegistry {
     parentSignal.addEventListener('abort', onAbort, { once: true })
 
     let timer: ReturnType<typeof setTimeout> | undefined
+    const timeoutMs = tool.timeoutMs && tool.timeoutMs > 0 ? tool.timeoutMs : this.timeoutMs
 
     const timeout = new Promise<ToolResult>((resolve) => {
       timer = setTimeout(() => {
         controller.abort()
         resolve({
-          text: `Tool ${tool.name} timed out after ${this.timeoutMs}ms`,
+          text: `Tool ${tool.name} timed out after ${timeoutMs}ms`,
           isError: true
         })
-      }, this.timeoutMs)
+      }, timeoutMs)
     })
 
     const execution = tool.run(input, controller.signal)

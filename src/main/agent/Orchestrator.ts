@@ -146,6 +146,31 @@ function isDestructiveAware(reg: unknown): reg is DestructiveAware {
   )
 }
 
+/** Registries may expose `isParallelSafe(name)` so the orchestrator can batch
+ *  pure reads concurrently. Probed structurally (not in IToolRegistry). */
+interface ParallelSafeAware {
+  isParallelSafe(name: string): boolean
+}
+function isParallelSafeAware(reg: unknown): reg is ParallelSafeAware {
+  return (
+    typeof reg === 'object' &&
+    reg !== null &&
+    typeof (reg as { isParallelSafe?: unknown }).isParallelSafe === 'function'
+  )
+}
+
+/** Max characters of a single tool result folded into the LIVE model context
+ *  (the compact persisted copy is capped separately). Bounds context growth
+ *  from one huge read/command output. */
+const MAX_LIVE_RESULT_CHARS = 100_000
+function capLiveResult(text: string): string {
+  if (!text || text.length <= MAX_LIVE_RESULT_CHARS) return text
+  return (
+    text.slice(0, MAX_LIVE_RESULT_CHARS) +
+    `\n… [truncated ${text.length - MAX_LIVE_RESULT_CHARS} chars to bound context — re-read a specific file/range for more]`
+  )
+}
+
 /**
  * Streaming ReAct loop orchestrator.
  *
@@ -455,43 +480,17 @@ export class Orchestrator implements IOrchestrator {
           return doneWith('max_steps')
         }
 
-        // Execute each requested tool, gating destructive ones via approval,
-        // then pair every result back to its call by tool_use id.
-        const toolResults: ToolResultPayload[] = []
-        for (const call of calls) {
-          if (signal.aborted) return doneWith('cancelled')
-          toolsUsed.add(call.name)
+        // Execute each requested tool, pairing every result back to its call by
+        // tool_use id. Consecutive PARALLEL-SAFE reads (read_file, grep, web,
+        // artifact reads) run CONCURRENTLY; mutations, approval-gated tools, and
+        // shared-singleton tools (browser/desktop) run serially in place. We
+        // never reorder across a non-parallel call, so a read after a write
+        // still observes the write.
+        const toolResults: ToolResultPayload[] = new Array<ToolResultPayload>(calls.length)
 
-          // --- Hardening: tool input size validation ---
-          const inputJson = JSON.stringify(call.input)
-          if (Buffer.byteLength(inputJson, 'utf8') > MAX_TOOL_INPUT_BYTES) {
-            const text = `Tool ${call.name}: input exceeds maximum size (${MAX_TOOL_INPUT_BYTES} bytes). Provide smaller arguments.`
-            this.emit({ type: 'tool_result', taskId, workspace, toolId: call.id, result: text, isError: true })
-            toolResults.push({ toolUseId: call.id, content: text, isError: true })
-            errors.push({ tool: call.name, message: 'input size exceeded' })
-            continue
-          }
-
-          // --- Hardening: loop detection ---
-          if (loopDetector.record(call.name, inputJson)) {
-            const text = `Tool ${call.name}: detected repetitive loop (same call repeated ${LOOP_REPEAT_THRESHOLD}+ times). Breaking loop — try a different approach.`
-            this.emit({
-              type: 'notice',
-              taskId,
-              workspace,
-              text: `Loop detected: ${call.name} called repeatedly with same args`,
-              level: 'warn'
-            })
-            this.emit({ type: 'tool_result', taskId, workspace, toolId: call.id, result: text, isError: true })
-            toolResults.push({ toolUseId: call.id, content: text, isError: true })
-            errors.push({ tool: call.name, message: 'loop detected' })
-            continue
-          }
-
-          // Collect touched files from any of the common path-bearing arg keys
-          // (not just `path`), so the recorded episode reflects reality — a
-          // rename/copy uses source/dest, a search uses dir, etc. Values may be
-          // a single string or a string[].
+        // Per-call executor — runs the tool, records episode telemetry, redacts
+        // + size-caps the result, emits frames, and writes its ordered slot.
+        const execCall = async (idx: number, call: (typeof calls)[number]): Promise<void> => {
           for (const key of PATH_ARG_KEYS) {
             const v = call.input[key]
             if (typeof v === 'string' && v.trim()) pushUnique(filesTouched, v.trim())
@@ -505,28 +504,62 @@ export class Orchestrator implements IOrchestrator {
           } catch (err) {
             result = { text: `Tool ${call.name} threw: ${errorMessage(err)}`, isError: true }
           }
-          if (result.isError) {
-            errors.push({ tool: call.name, message: truncateErr(result.text) })
-          }
-          // Defense-in-depth: redact secret-shaped substrings (API keys,
-          // tokens, JWTs, credential-URLs) before this text is folded into the
-          // conversation. A read_file/run_command result can surface a real
-          // secret from a .env or shell env var; without this, that secret
-          // would sit verbatim in the model's context and could be echoed back
-          // into a later message, file write, or messaging-tool call.
-          const safeText = redactSecretsInText(result.text)
-          toolResults.push({
-            toolUseId: call.id,
-            content: safeText,
-            isError: result.isError,
-            images: result.images
-          })
+          if (result.isError) errors.push({ tool: call.name, message: truncateErr(result.text) })
+          // Redact secret-shaped substrings, then cap the size that enters the
+          // LIVE context so one huge read can't bloat every subsequent turn.
+          const safeText = capLiveResult(redactSecretsInText(result.text))
+          toolResults[idx] = { toolUseId: call.id, content: safeText, isError: result.isError, images: result.images }
           if (result.images?.length) {
             const source = call.name.startsWith('browser_') ? 'browser' : 'desktop'
-            for (const image of result.images) {
-              this.emit({ type: 'frame', taskId, workspace, image, source })
-            }
+            for (const image of result.images) this.emit({ type: 'frame', taskId, workspace, image, source })
           }
+        }
+
+        // Pre-pass (order-preserving): size + loop checks. A call that fails a
+        // pre-check gets its error payload now and is NOT executed.
+        const pending: number[] = []
+        for (let i = 0; i < calls.length; i++) {
+          const call = calls[i]!
+          toolsUsed.add(call.name)
+          const inputJson = JSON.stringify(call.input)
+          if (Buffer.byteLength(inputJson, 'utf8') > MAX_TOOL_INPUT_BYTES) {
+            const text = `Tool ${call.name}: input exceeds maximum size (${MAX_TOOL_INPUT_BYTES} bytes). Provide smaller arguments.`
+            this.emit({ type: 'tool_result', taskId, workspace, toolId: call.id, result: text, isError: true })
+            toolResults[i] = { toolUseId: call.id, content: text, isError: true }
+            errors.push({ tool: call.name, message: 'input size exceeded' })
+            continue
+          }
+          if (loopDetector.record(call.name, inputJson)) {
+            const text = `Tool ${call.name}: detected repetitive loop (same call repeated ${LOOP_REPEAT_THRESHOLD}+ times). Breaking loop — try a different approach.`
+            this.emit({ type: 'notice', taskId, workspace, text: `Loop detected: ${call.name} called repeatedly with same args`, level: 'warn' })
+            this.emit({ type: 'tool_result', taskId, workspace, toolId: call.id, result: text, isError: true })
+            toolResults[i] = { toolUseId: call.id, content: text, isError: true }
+            errors.push({ tool: call.name, message: 'loop detected' })
+            continue
+          }
+          pending.push(i)
+        }
+
+        // Execute pending calls in order, batching consecutive parallel-safe reads.
+        const canParallel = (idx: number): boolean =>
+          isParallelSafeAware(this.tools) && this.tools.isParallelSafe(calls[idx]!.name)
+        let pi = 0
+        while (pi < pending.length) {
+          if (signal.aborted) return doneWith('cancelled')
+          const idx = pending[pi]!
+          if (canParallel(idx)) {
+            const batch: number[] = []
+            while (pi < pending.length && canParallel(pending[pi]!)) { batch.push(pending[pi]!); pi++ }
+            await Promise.all(batch.map((bi) => execCall(bi, calls[bi]!)))
+          } else {
+            await execCall(idx, calls[idx]!)
+            pi++
+          }
+        }
+        // Backfill any slot left unfilled (defensive) so the tool_result array
+        // stays 1:1 with the tool_use blocks the API requires.
+        for (let i = 0; i < calls.length; i++) {
+          if (!toolResults[i]) toolResults[i] = { toolUseId: calls[i]!.id, content: '(no result)', isError: true }
         }
 
         // Feed tool results back as a user turn with tool_result blocks for the

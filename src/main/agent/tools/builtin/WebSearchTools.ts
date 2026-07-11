@@ -247,6 +247,10 @@ export function createWebSearchTools(getSearch: () => SearchSettings): Tool[] {
       'matters. Pass `previous_interaction_id` to chain a follow-up, and reuse the returned interaction id.',
     workspaces: 'all',
     destructive: false,
+    parallelSafe: true,
+    // Deep multi-page/parallel search can legitimately take longer than the 30s
+    // default; give it headroom so a real search isn't killed mid-flight.
+    timeoutMs: 120_000,
     inputSchema: {
       type: 'object',
       properties: {
@@ -341,6 +345,8 @@ export function createWebSearchTools(getSearch: () => SearchSettings): Tool[] {
       'http/https URLs are allowed.',
     workspaces: 'all',
     destructive: false,
+    parallelSafe: true,
+    timeoutMs: 90_000,
     inputSchema: {
       type: 'object',
       properties: {
