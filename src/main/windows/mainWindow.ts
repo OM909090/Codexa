@@ -1,5 +1,6 @@
-import { BrowserWindow, shell } from 'electron'
+import { BrowserWindow } from 'electron'
 import { join } from 'node:path'
+import { applyWindowLockdown } from './lockdown'
 
 /**
  * Creates the main workspace window. Frameless (the renderer draws its own
@@ -19,33 +20,23 @@ export function createMainWindow(): BrowserWindow {
       preload: join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      // The preload uses ONLY contextBridge + ipcRenderer (no Node APIs), so it
+      // runs fine under the sandbox — which limits the renderer's blast radius
+      // if it's ever compromised.
+      sandbox: true,
       autoplayPolicy: 'no-user-gesture-required'
     }
   })
 
   win.once('ready-to-show', () => win.show())
 
-  // Lock down top-level navigation. The renderer hosts a privileged preload
-  // bridge (writeFile, createTerminal, …), so a link click / injected markdown
-  // anchor that top-level-navigates this window to an arbitrary page would run
-  // that page WITH the bridge = RCE. Keep the window pinned to the app origin
-  // and divert any external navigation / popup to the OS browser instead.
-  const appOrigin = process.env.ELECTRON_RENDERER_URL
-  const isAppUrl = (url: string): boolean => {
-    if (url.startsWith('file://')) return true // packaged renderer
-    if (appOrigin && url.startsWith(appOrigin)) return true // dev server
-    return false
-  }
-  win.webContents.on('will-navigate', (event, url) => {
-    if (isAppUrl(url)) return
-    event.preventDefault()
-    if (/^https?:\/\//i.test(url)) void shell.openExternal(url)
-  })
-  win.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:\/\//i.test(url)) void shell.openExternal(url)
-    return { action: 'deny' }
-  })
+  // Navigation/webview/cert lockdown: the renderer hosts a privileged preload
+  // bridge (writeFile, createTerminal, …), so a top-level navigation to an
+  // arbitrary page would run that page WITH the bridge = RCE. applyWindowLockdown
+  // pins navigation to the app's own entry files (not any file://), diverts
+  // external links to the OS browser, blocks <webview>, and rejects bad certs.
+  // Attached BEFORE loadURL so the very first navigation is already guarded.
+  applyWindowLockdown(win)
 
   const devUrl = process.env.ELECTRON_RENDERER_URL
   if (devUrl) {
