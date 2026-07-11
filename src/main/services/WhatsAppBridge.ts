@@ -607,8 +607,7 @@ export class WhatsAppBridge implements IWhatsAppService {
       return
     }
     try {
-      for (let i = 0; i < text.length; i += WA_MAX) {
-        const chunk = text.slice(i, i + WA_MAX)
+      for (const chunk of chunkByCodepoints(text, WA_MAX)) {
         const sent = await this.sock.sendMessage(jid, { text: chunk })
         this.trackSent(sent)
         await delay(400 + Math.random() * 500) // human-ish pacing
@@ -784,6 +783,27 @@ function redactJid(jid: string): string {
 
 function delay(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms))
+}
+
+/**
+ * Split `text` into chunks of at most `max` UTF-16 code units WITHOUT splitting
+ * a surrogate pair (emoji, astral chars) across a boundary — a naive
+ * `slice(i, i+max)` can cut a multi-unit code point in half, producing a broken
+ * character at the chunk edge. Iterating by code point keeps each intact.
+ */
+function chunkByCodepoints(text: string, max: number): string[] {
+  if (text.length <= max) return text ? [text] : []
+  const chunks: string[] = []
+  let current = ''
+  for (const ch of text) {
+    if (current.length + ch.length > max) {
+      chunks.push(current)
+      current = ''
+    }
+    current += ch
+  }
+  if (current) chunks.push(current)
+  return chunks
 }
 
 /** Extract plain text — or a descriptive label for media/stickers/emoji — from

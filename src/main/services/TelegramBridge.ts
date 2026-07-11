@@ -62,7 +62,15 @@ export class TelegramBotService implements ITelegramService {
       else log.error('telegram error:', e)
     })
 
-    bot.command('start', (ctx) => ctx.reply("Codexa is online. Send me a message and I'll get to work."))
+    bot.command('start', (ctx) => {
+      // Authorize BEFORE replying: an unauthorized chat should not even learn
+      // the bot is online/paired. Mirror the fail-closed check used for text.
+      if (!this.authorize(ctx.chat.id)) {
+        log.warn('ignoring /start from unauthorized chat', ctx.chat.id)
+        return ctx.reply('This assistant is private and not paired with this chat.').catch(() => undefined)
+      }
+      return ctx.reply("Codexa is online. Send me a message and I'll get to work.")
+    })
 
     bot.on('message:text', async (ctx) => {
       const raw = ctx.message.text
@@ -301,13 +309,36 @@ export class TelegramBotService implements ITelegramService {
   private async send(chatId: number, text: string): Promise<void> {
     if (!this.bot) return
     try {
-      for (let i = 0; i < text.length; i += TG_MAX) {
-        await this.bot.api.sendMessage(chatId, text.slice(i, i + TG_MAX))
+      for (const part of chunkByCodepoints(text, TG_MAX)) {
+        await this.bot.api.sendMessage(chatId, part)
       }
     } catch (err) {
       log.error('telegram send failed:', err)
     }
   }
+}
+
+/**
+ * Split `text` into chunks of at most `max` UTF-16 code units WITHOUT splitting
+ * a surrogate pair (emoji, astral chars) across a boundary — a naive
+ * `slice(i, i+max)` can cut a 👍 in half, producing a mojibake character at the
+ * chunk edge. Iterating by code point keeps each grapheme intact.
+ */
+function chunkByCodepoints(text: string, max: number): string[] {
+  if (text.length <= max) return text ? [text] : []
+  const chunks: string[] = []
+  let current = ''
+  for (const ch of text) {
+    // ch is a full code point (1 or 2 UTF-16 units). If adding it would exceed
+    // the cap, flush the current chunk first.
+    if (current.length + ch.length > max) {
+      chunks.push(current)
+      current = ''
+    }
+    current += ch
+  }
+  if (current) chunks.push(current)
+  return chunks
 }
 
 
