@@ -1,0 +1,85 @@
+.cdx-titlebar {
+  grid-area: header;
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-3);
+  height: 48px;
+  padding: 0 var(--cdx-space-2) 0 var(--cdx-space-4);
+  background: var(--cdx-glass-l0-bg);
+  backdrop-filter: var(--cdx-glass-l0-blur) var(--cdx-glass-l0-saturate);
+  -webkit-backdrop-filter: var(--cdx-glass-l0-blur) var(--cdx-glass-l0-saturate);
+  border-bottom: 1px solid var(--cdx-border-subtle);
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+.cdx-titlebar__brand {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  font-size: var(--cdx-text-body-sm);
+}
+.cdx-titlebar__logo { font-size: 15px; }
+.cdx-titlebar__name { font-weight: 700; color: var(--cdx-text-primary); }
+.cdx-titlebar__sep { color: var(--cdx-text-faint); }
+.cdx-titlebar__view { color: var(--cdx-text-tertiary); text-transform: capitalize; }
+
+.cdx-titlebar__center {
+  flex: 1;
+  display: flex;
+  justify-content: center;
+}
+.cdx-titlebar__palette {
+  -webkit-app-region: no-drag;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  min-width: 300px;
+  max-width: 460px;
+  height: 32px;
+  padding: 0 var(--cdx-space-4);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-full);
+  color: var(--cdx-text-muted);
+  font-size: var(--cdx-text-body-sm);
+  cursor: pointer;
+  transition: border-color var(--cdx-duration-normal) var(--cdx-ease-default),
+    background var(--cdx-duration-normal) var(--cdx-ease-default),
+    box-shadow var(--cdx-duration-normal) var(--cdx-ease-default);
+}
+.cdx-titlebar__palette:hover {
+  border-color: color-mix(in srgb, #8b5cf6 35%, transparent);
+  background: rgba(255, 255, 255, 0.06);
+  box-shadow: var(--cdx-glow-violet-sm);
+}
+.cdx-titlebar__palette span { flex: 1; text-align: left; }
+.cdx-titlebar__palette kbd {
+  font-family: var(--cdx-font-mono);
+  font-size: var(--cdx-text-micro);
+  background: var(--cdx-interactive-hover);
+  border-radius: var(--cdx-radius-xs);
+  padding: 2px 6px;
+}
+
+.cdx-titlebar__controls {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  -webkit-app-region: no-drag;
+}
+.cdx-titlebar__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  background: transparent;
+  border: none;
+  border-radius: var(--cdx-radius-sm);
+  color: var(--cdx-text-tertiary);
+  cursor: pointer;
+  transition: background var(--cdx-duration-normal) var(--cdx-ease-default);
+}
+.cdx-titlebar__btn:hover { background: var(--cdx-interactive-hover); color: var(--cdx-text-primary); }
+.cdx-titlebar__btn--close:hover { background: var(--cdx-state-error); color: #fff; }

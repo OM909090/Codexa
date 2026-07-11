@@ -1,142 +1,290 @@
 import { z } from 'zod'
 
-// Single source of truth for persisted settings. Validated in main, typed in
-// renderer. Persisted to {userData}/settings.json.
+/**
+ * Settings schema (zod) — the single source of truth for persisted config.
+ * Stored at ~/.config/codexa/settings.json. Secrets (apiKey, botToken) are
+ * redacted before being sent to the renderer (see ConfigService.redacted()).
+ */
 
-export const ProviderSettingsSchema = z.object({
-  baseURL: z.string().refine((value) => {
-    try {
-      const url = new URL(value)
-      if (['file:', 'data:', 'javascript:'].includes(url.protocol)) return false
-      if (url.protocol !== 'https:' && url.hostname !== 'localhost' && url.hostname !== '127.0.0.1') return false
-      const hostname = url.hostname
-      if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname.startsWith('127.') || hostname.startsWith('10.') || hostname.startsWith('192.168.') || hostname.startsWith('169.254.')) return false
-      if (hostname.startsWith('172.')) {
-        const secondOctet = parseInt(hostname.split('.')[1] ?? '', 10)
-        if (secondOctet >= 16 && secondOctet <= 31) return false
-      }
-      return true
-    } catch {
-      return false
-    }
-  }, { message: 'Invalid URL: must be https (except localhost), no file/data/javascript protocols, no private IPs' }).default('https://openrouter.ai/api/v1'),
+export const ReasoningEffort = z.enum(['off', 'low', 'medium', 'high', 'xhigh', 'max'])
+export type ReasoningEffort = z.infer<typeof ReasoningEffort>
+
+/**
+ * Wire format the provider speaks. The agent always reasons in the Anthropic
+ * tool-call style internally; this only controls how we talk to the endpoint:
+ *   - 'anthropic' → POST /messages (Anthropic Messages API; OpenRouter, Anthropic)
+ *   - 'openai'    → POST /chat/completions (OpenAI-compatible; Minimax, OpenAI, …)
+ *   - 'auto'      → pick based on the base URL.
+ */
+export const WireFormat = z.enum(['auto', 'anthropic', 'openai'])
+export type WireFormat = z.infer<typeof WireFormat>
+
+export const ProviderSettings = z.object({
+  baseURL: z.string().default('https://openrouter.ai/api/v1'),
   apiKey: z.string().default(''),
-  apiKeyHeader: z.enum(['Authorization', 'x-api-key']).default('Authorization'),
-  apiKeyPrefix: z.string().default('Bearer '),
-  model: z.string().default('anthropic/claude-sonnet-4'),
-  subagentModel: z.string().default('anthropic/claude-haiku-4.5'),
-  optimizerModel: z.string().default('anthropic/claude-haiku-4.5'),
-  maxTokens: z.number().int().positive().default(4096),
-  temperature: z.number().min(0).max(2).default(0)
+  model: z.string().default('anthropic/claude-3.5-sonnet'),
+  wireFormat: WireFormat.default('auto'),
+  // 0 = auto: let the model decide its output length (OpenAI omits the cap;
+  // Anthropic, which requires a cap, uses a generous default).
+  maxTokens: z.number().int().min(0).default(0),
+  temperature: z.number().min(0).max(2).default(0.7),
+  reasoningEffort: ReasoningEffort.default('off')
 })
+export type ProviderSettings = z.infer<typeof ProviderSettings>
 
-export const VoiceSettingsSchema = z.object({
+/** JARVIS-style assistant personas — tune verbosity/tone of spoken narration. */
+export const VoicePersonality = z.enum(['jarvis', 'friday', 'plain'])
+export type VoicePersonality = z.infer<typeof VoicePersonality>
+
+/** Per-workspace voice profile — voice is ISOLATED per workspace so the code
+ *  workspace and the assistant don't share a brain or speak when they shouldn't. */
+export const VoiceWorkspaceProfile = z.object({
+  /** Whether this workspace's replies are spoken aloud. */
+  speak: z.boolean().default(true)
+})
+export type VoiceWorkspaceProfile = z.infer<typeof VoiceWorkspaceProfile>
+
+export const VoiceSettings = z.object({
   enabled: z.boolean().default(false),
-  wakeWord: z.boolean().default(true),
+  /**
+   * Active TTS engine id (open string for extensibility — any engine reported
+   * by runtime discovery is valid). Defaults to Kokoro. The synth path
+   * dispatches on this; the Settings UI lists only engines actually installed.
+   */
+  engine: z.string().default('kokoro'),
+  /**
+   * Selected voice per engine (engineId → voiceId). Keeping a choice per engine
+   * means switching engines remembers each one's voice. Populated from the
+   * discovered voice catalog — nothing hardcoded.
+   */
+  voices: z.record(z.string(), z.string()).default({}),
+  /** Speaking rate multiplier for all engines (Kokoro speed / Piper 1÷speed). */
+  rate: z.number().min(0.5).max(2.0).default(1.0),
+  wakeWord: z.boolean().default(false),
+  /** Phrase that arms a voice turn when wake-word listening is on. */
+  wakeWordPhrase: z.string().default('jarvis'),
+  /**
+   * Name the assistant answers to. In continuous-listen mode it hears and
+   * remembers everything, but only REPLIES when addressed by this name (or in
+   * the hands-free follow-up window / explicit push-to-talk). Hearing is not
+   * responding — the agent decides.
+   */
+  addressName: z.string().default('jarvis'),
+  /**
+   * Listen continuously while active: transcribe + store everything to
+   * knowledge, but stay silent unless addressed. Off = classic push-to-talk /
+   * wake-word turns only.
+   */
+  continuousListen: z.boolean().default(false),
   sttModel: z.string().default('base.en'),
-  ttsVoice: z.string().default('af_heart'),
-  // How voice tasks handle tool calls:
-  //  • 'auto' — execution mode: every tool call is auto-approved (no prompts),
-  //    so a spoken request runs end-to-end hands-free.
-  //  • 'plan' — read-only: the agent inspects with read-only tools and describes
-  //    the steps it *would* take, but mutating/destructive tools are blocked
-  //    until the user switches to auto ("execute").
-  agentMode: z.enum(['auto', 'plan']).default('auto'),
+  /** Piper prosody variation (noise_scale): 0 = flat/robotic, 1 = expressive.
+   *  Piper-specific; ignored by other engines. */
+  piperNoise: z.number().min(0).max(1).default(0.667),
+  /** Per-workspace voice isolation (which workspaces speak). */
+  profiles: z
+    .object({
+      assistant: VoiceWorkspaceProfile.default(() => VoiceWorkspaceProfile.parse({})),
+      code: VoiceWorkspaceProfile.default(() => VoiceWorkspaceProfile.parse({}))
+    })
+    .default(() => ({ assistant: { speak: true }, code: { speak: true } })),
+  /** Persona used when narrating (affects lead-ins/verbosity). */
+  personality: VoicePersonality.default('jarvis'),
+  /** Speak a live play-by-play of the agent's work (spawning subagents, tool
+   *  progress, completions) during a voice turn — the movie-JARVIS feel. */
+  narrateAgents: z.boolean().default(true),
+  /** After a spoken voice reply, auto-re-arm listening for a short window so the
+   *  user can continue the conversation hands-free without the wake word. */
+  followUp: z.boolean().default(true),
+  /** WebAudio earcon blips in the island (listen / done / error chimes). */
+  earcons: z.boolean().default(true),
+  /** How long the hands-free follow-up window stays armed (ms). */
+  followUpMs: z.number().int().min(2000).max(20000).default(8000),
+  /**
+   * Barge-in: keep the mic hot WHILE the assistant is speaking so the user can
+   * cut it off just by talking (the reply is silenced and it returns to
+   * listening). DEFAULT OFF: without hardware/OS echo cancellation the mic hears
+   * the assistant's own TTS and self-triggers, so this needs a working AEC
+   * source (e.g. PipeWire `module-echo-cancel`) to behave. When off, the mic is
+   * idle during playback (no self-capture); the Stop button + a spoken "stop"
+   * still interrupt.
+   */
+  bargeIn: z.boolean().default(false),
+  /**
+   * Endpointing: how long a run of silence AFTER real speech ends ONE captured
+   * clip (a "phrase"). Kept SHORT and paired with `aggregateMs`: a phrase that
+   * ends on a mid-thought pause is finalized quickly, then stitched back onto
+   * the next phrase by the aggregation window — so short endpointing never cuts
+   * the user off, it just lets the aggregator do the "wait for more" job. The
+   * mic keeps listening indefinitely; only real speech followed by this much
+   * silence finalizes a clip. Range 0.5–5s; default 0.9s.
+   */
+  endpointMs: z.number().int().min(500).max(5000).default(900),
+  /**
+   * Cross-utterance AGGREGATION window (ms) — the owner's turn-taking model. In
+   * island mode a captured utterance is NOT sent to the agent immediately: it's
+   * HELD for this long, and any further speech that arrives within the window is
+   * COMBINED and RESETS the timer. Only once the user has paused for the full
+   * window is the entire combined message sent as ONE turn (answered via the
+   * `say` tool). This sits ON TOP of `endpointMs` (which ends one clip); this
+   * one stitches consecutive clips into a single message. 0 = send each
+   * utterance immediately (no aggregation). Default 2.5s.
+   */
+  aggregateMs: z.number().int().min(0).max(10_000).default(2500),
+  /** Hard cap for one renderer VAD utterance clip. Prevents runaway recordings. */
+  maxSegmentMs: z.number().int().min(5_000).max(60_000).default(15_000),
+  /** Max queued overheard utterances before the wake word in island mode. */
+  wakeQueueMax: z.number().int().min(1).max(200).default(40),
+  /** Per-utterance STT worker timeout. Larger Whisper models need more time. */
+  sttTimeoutMs: z.number().int().min(15_000).max(180_000).default(60_000),
+  /**
+   * Island wake-word queue mode: how long to keep listening with NO wake word
+   * before going idle, in ms. 0 = never auto-idle (listen until the app leaves
+   * the island / voice is stopped). This is the "keep listening" duration.
+   */
+  keepListeningMs: z.number().int().min(0).max(1_800_000).default(0),
+  /**
+   * When the app switches to the island, auto-trigger a spoken greeting from the
+   * agent and then enter continuous wake-word listening — no manual mic click.
+   */
+  islandWelcome: z.boolean().default(true),
+  /**
+   * Speak the assistant's reply aloud for TYPED (composer) turns too — not just
+   * voice/wake-word turns. The JARVIS design intends every response to be
+   * audible; without this the island shows "Speaking" but no clip is emitted
+   * for typed messages because `VoiceEngine.beginSpeaking` was only wired to
+   * voice/desktop-control paths. Default on so the loop matches the design out
+   * of the box; user can opt out for a quiet workflow.
+   */
+  speakAllReplies: z.boolean().default(true)
 })
+export type VoiceSettings = z.infer<typeof VoiceSettings>
 
-export const AppearanceSettingsSchema = z.object({
-  accent: z.string().default('#3b82f6'),
-  glass: z.boolean().default(true)
+export const AppearanceSettings = z.object({
+  accent: z.string().default('#EDEDF0'),
+  reducedMotion: z.boolean().default(false)
 })
+export type AppearanceSettings = z.infer<typeof AppearanceSettings>
 
-export const IslandSettingsSchema = z.object({
-  mode: z.enum(['docked', 'persistent']).default('docked'),
-  x: z.number().nullable().default(null),
-  y: z.number().nullable().default(null)
+export const IslandSettings = z.object({
+  mode: z.enum(['hidden', 'compact', 'persistent']).default('compact')
 })
+export type IslandSettings = z.infer<typeof IslandSettings>
 
-export const CodeWorkspaceSettingsSchema = z.object({
-  arrangement: z.enum(['sidekick', 'commander', 'focus', 'reverse-focus', 'editor-first', 'agent-sandwich']).default('sidekick'),
-  rememberLayout: z.boolean().default(true),
-  panelSizes: z.object({
-    fileTree: z.number().default(220),
-    agent: z.number().default(380),
-    terminal: z.number().default(180)
-  }).default({ fileTree: 220, agent: 380, terminal: 180 }),
-  editorOptions: z.object({
-    fontSize: z.number().default(14),
-    minimap: z.boolean().default(true),
-    wordWrap: z.boolean().default(false),
-    tabSize: z.number().default(2),
-    formatOnSave: z.boolean().default(true),
-    autoRefreshOnAgentWrite: z.boolean().default(true)
-  }).default({ fontSize: 14, minimap: true, wordWrap: false, tabSize: 2, formatOnSave: true, autoRefreshOnAgentWrite: true })
-})
-
-export const PermissionsSettingsSchema = z.object({
-  toolApprovalPolicy: z.enum(['auto', 'confirm-destructive', 'confirm-all']).default('confirm-destructive')
-})
-
-export const MCPSettingsSchema = z.object({
-  /** Allowlist of MCP command prefixes that `addMCPServer` accepts (H-8). */
-  allowedCommandPrefixes: z.array(z.string()).default(['npx', 'uvx', '/usr/bin/env'])
-}).default({ allowedCommandPrefixes: ['npx', 'uvx', '/usr/bin/env'] })
-
-export const TelegramSettingsSchema = z.object({
-  /** Bot token from @BotFather. Empty = disabled. */
+export const TelegramSettings = z.object({
+  enabled: z.boolean().default(false),
   botToken: z.string().default(''),
-  /** Telegram user IDs allowed to control the agent. Empty = nobody. */
-  allowedChatIds: z.array(z.string()).default([]),
-  /** Connection mode: polling (local dev) or webhook (production). */
-  mode: z.enum(['polling', 'webhook']).default('polling'),
-  /** Webhook URL (only used when mode='webhook'). */
-  webhookUrl: z.string().default(''),
-  /** Webhook secret token for Telegram callback verification. */
-  webhookSecret: z.string().default(''),
-  /** Show tool call details in Telegram replies. */
-  verboseToolCalls: z.boolean().default(true),
-  /** Auto-approve all tool calls (no inline keyboard prompts). */
-  autoApprove: z.boolean().default(false),
-}).default({ botToken: '', allowedChatIds: [], mode: 'polling', webhookUrl: '', webhookSecret: '', verboseToolCalls: true, autoApprove: false })
-
-export const WorkspaceCustomSettingsSchema = z.record(z.string(), z.object({
-  accentOverride: z.string().optional(),
-  customSystemPrompt: z.string().optional()
-}).optional()).default({})
-
-export const SettingsSchema = z.object({
-  provider: ProviderSettingsSchema.default(ProviderSettingsSchema.parse({})),
-  voice: VoiceSettingsSchema.default(VoiceSettingsSchema.parse({})),
-  appearance: AppearanceSettingsSchema.default(AppearanceSettingsSchema.parse({})),
-  island: IslandSettingsSchema.default(IslandSettingsSchema.parse({})),
-  codeWorkspace: CodeWorkspaceSettingsSchema.default(CodeWorkspaceSettingsSchema.parse({})),
-  permissions: PermissionsSettingsSchema.default(PermissionsSettingsSchema.parse({})),
-  mcp: MCPSettingsSchema,
-  telegram: TelegramSettingsSchema,
-  workspaces: WorkspaceCustomSettingsSchema.default({})
+  /**
+   * Owner allowlist: numeric Telegram chat ids permitted to drive the agent.
+   * A Telegram bot is reachable by anyone who knows its @username, and the
+   * `telegram` workspace can run shell/desktop/browser tools — so senders NOT
+   * in this list are ignored. FAIL-CLOSED: an empty allowlist means the bot
+   * answers no one until an owner id is added (unless `allowAll` is set).
+   * The first sender's id is auto-captured here on first contact when the list
+   * is empty (a lightweight pairing flow), then enforced from then on.
+   */
+  allowedChatIds: z.array(z.number()).default([]),
+  /** Explicit, dangerous opt-out of the allowlist (serves every Telegram user). */
+  allowAll: z.boolean().default(false)
 })
+export type TelegramSettings = z.infer<typeof TelegramSettings>
 
-export type ProviderSettings = z.infer<typeof ProviderSettingsSchema>
-export type VoiceSettings = z.infer<typeof VoiceSettingsSchema>
-export type AppearanceSettings = z.infer<typeof AppearanceSettingsSchema>
-export type IslandSettings = z.infer<typeof IslandSettingsSchema>
-export type CodeWorkspaceSettings = z.infer<typeof CodeWorkspaceSettingsSchema>
-export type PermissionsSettings = z.infer<typeof PermissionsSettingsSchema>
-export type MCPSettings = z.infer<typeof MCPSettingsSchema>
-export type TelegramSettings = z.infer<typeof TelegramSettingsSchema>
-export type WorkspaceCustomSettings = z.infer<typeof WorkspaceCustomSettingsSchema>
-export type Settings = z.infer<typeof SettingsSchema>
+export const WhatsAppSettings = z.object({
+  enabled: z.boolean().default(false),
+  /** Master switch: when off, messages are logged but not auto-answered. */
+  autoReply: z.boolean().default(true),
+  /**
+   * Contact allowlist: bare WhatsApp JIDs (e.g. "1555…@s.whatsapp.net") whose
+   * messages may drive the agent. FAIL-CLOSED like Telegram: with an empty
+   * list and `allowAll` off, no inbound contact is auto-answered. This stops an
+   * arbitrary contact from steering the autonomous agent + its tools.
+   */
+  allowedJids: z.array(z.string()).default([]),
+  /** Explicit, dangerous opt-out of the allowlist (auto-answers every contact). */
+  allowAll: z.boolean().default(false)
+})
+export type WhatsAppSettings = z.infer<typeof WhatsAppSettings>
 
-export const defaultSettings = (): Settings => SettingsSchema.parse({})
+/**
+ * Free, unlimited web search via a self-hosted SearXNG instance
+ * (github.com/vksco/free-web-search — SearXNG wrapped in Docker). No API keys,
+ * no rate limits. `endpoint` is the local SearXNG JSON API; `engines` is an
+ * optional default comma-list (empty = all 70+ engines). The endpoint host is
+ * added to SafeFetch's allow-list so the SSRF firewall permits this one local
+ * target while still blocking every other private address.
+ */
+export const SearchSettings = z.object({
+  enabled: z.boolean().default(true),
+  endpoint: z.string().default('http://localhost:8888'),
+  engines: z.string().default(''),
+  /** Cap on results returned per query (the agent may request fewer). */
+  maxResults: z.number().int().min(1).max(50).default(10)
+})
+export type SearchSettings = z.infer<typeof SearchSettings>
 
-export type SettingsPatch = {
-  provider?: Partial<ProviderSettings>
-  voice?: Partial<VoiceSettings>
-  appearance?: Partial<AppearanceSettings>
-  island?: Partial<IslandSettings>
-  codeWorkspace?: Partial<CodeWorkspaceSettings>
-  permissions?: Partial<PermissionsSettings>
-  mcp?: Partial<MCPSettings>
-  telegram?: Partial<TelegramSettings>
-  workspaces?: WorkspaceCustomSettings
+export const ApprovalPolicy = z.enum(['auto', 'confirm-destructive', 'confirm-all'])
+export type ApprovalPolicy = z.infer<typeof ApprovalPolicy>
+
+/**
+ * Operational limits — the runtime knobs that used to be hardcoded module
+ * constants scattered across the brain (`bugfix.md` §1.14/§2.14). Every value
+ * is validated + bounded; the defaults equal the historical constants (except
+ * the deliberately-raised `commandTimeoutMs` and `treeMaxDepth`) so an untuned
+ * install behaves exactly as before. Consumers read via `config.get().limits.*`.
+ */
+export const OperationalLimits = z.object({
+  /** run_command hard timeout. Raised from the old 20s so real builds finish. */
+  commandTimeoutMs: z.number().int().min(1_000).default(600_000),
+  /** Captured stdout/stderr cap before truncation (was 128 KiB). */
+  commandOutputBytes: z.number().int().min(16 * 1024).default(1024 * 1024),
+  /** Largest file read_file will load into memory. */
+  fileReadMaxBytes: z.number().int().min(64 * 1024).default(10 * 1024 * 1024),
+  /** Directory tree walk depth cap (was 5). */
+  treeMaxDepth: z.number().int().min(1).default(8),
+  /** Directory tree total-node cap. */
+  treeMaxNodes: z.number().int().min(100).default(4_000),
+  /** Provider retry attempts on transient failures (was fixed 10). */
+  providerMaxRetries: z.number().int().min(0).default(6),
+  /** Cumulative retry-wait ceiling before fast-failing a stuck provider. */
+  providerRetryBudgetMs: z.number().int().min(0).default(90_000),
+  /** Orchestrator runaway-loop ceiling (was MAX_STEPS = 500). */
+  maxSteps: z.number().int().min(1).default(500),
+  /** Concurrent subagents. */
+  subAgentMaxParallel: z.number().int().min(1).max(16).default(4),
+  /** ReAct steps allowed per subagent. */
+  subAgentMaxSteps: z.number().int().min(1).default(60),
+  /** How long a blocked subagent waits for human guidance. */
+  subAgentInterventionMs: z.number().int().min(1_000).default(600_000),
+  /** Live memory window size (turns) before older turns roll into the digest. */
+  memoryWindowSize: z.number().int().min(10).default(400),
+  /** Max decoded mic audio bytes accepted over IPC for one utterance. */
+  voiceAudioMaxBytes: z.number().int().min(256 * 1024).max(64 * 1024 * 1024).default(9 * 1024 * 1024)
+})
+export type OperationalLimits = z.infer<typeof OperationalLimits>
+
+export const Settings = z.object({
+  provider: ProviderSettings.default(() => ProviderSettings.parse({})),
+  voice: VoiceSettings.default(() => VoiceSettings.parse({})),
+  appearance: AppearanceSettings.default(() => AppearanceSettings.parse({})),
+  island: IslandSettings.default(() => IslandSettings.parse({})),
+  telegram: TelegramSettings.default(() => TelegramSettings.parse({})),
+  whatsapp: WhatsAppSettings.default(() => WhatsAppSettings.parse({})),
+  search: SearchSettings.default(() => SearchSettings.parse({})),
+  limits: OperationalLimits.default(() => OperationalLimits.parse({})),
+  approvalPolicy: ApprovalPolicy.default('confirm-destructive'),
+  location: z.string().default('local')
+})
+export type Settings = z.infer<typeof Settings>
+
+export function defaultSettings(): Settings {
+  return Settings.parse({})
+}
+
+/** Keys whose values must never leave the main process unredacted. */
+export const SECRET_PATHS: readonly string[] = ['provider.apiKey', 'telegram.botToken']
+
+/** Recursive partial used for settings patches crossing the IPC boundary. */
+export type DeepPartialSettings = {
+  [K in keyof Settings]?: Settings[K] extends object
+    ? { [P in keyof Settings[K]]?: Settings[K][P] }
+    : Settings[K]
 }

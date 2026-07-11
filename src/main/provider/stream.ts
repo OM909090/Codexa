@@ -1,77 +1,104 @@
-import type { RawStreamEvent } from './types'
+/**
+ * SSE (Server-Sent Events) parsing for OpenAI-compatible streaming responses.
+ *
+ * Decodes a byte stream into parsed JSON objects, one per `data: {...}` line,
+ * stopping cleanly on the `data: [DONE]` sentinel. Handles arbitrary chunk
+ * boundaries by buffering partial lines across reads.
+ */
+
+/** Cap on a single un-terminated SSE line before we treat the stream as broken. */
+const MAX_SSE_BUFFER_BYTES = 8 * 1024 * 1024
+
+/** Pull successive Uint8Array chunks from either a web ReadableStream or a Node Readable. */
+async function* readChunks(
+  body: ReadableStream<Uint8Array> | NodeJS.ReadableStream
+): AsyncGenerator<Uint8Array> {
+  // Web ReadableStream (global fetch on Node 18+/Electron returns this).
+  if (typeof (body as ReadableStream<Uint8Array>).getReader === 'function') {
+    const reader = (body as ReadableStream<Uint8Array>).getReader()
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (value) yield value
+      }
+    } finally {
+      // Cancel (not just release) so an early break — the consumer stopping
+      // iteration, e.g. on abort — actually tears down the underlying socket
+      // instead of leaving it half-read and the connection lingering.
+      try {
+        await reader.cancel()
+      } catch {
+        /* already closed */
+      }
+      reader.releaseLock()
+    }
+    return
+  }
+
+  // Node.js Readable stream (async-iterable of Buffer/Uint8Array/string).
+  for await (const chunk of body as NodeJS.ReadableStream) {
+    if (typeof chunk === 'string') {
+      yield new TextEncoder().encode(chunk)
+    } else {
+      yield chunk as Uint8Array
+    }
+  }
+}
 
 /**
- * Consumes a fetch Response body (SSE / text/event-stream) and yields parsed
- * Anthropic stream events. Frames look like:
- *   event: content_block_delta
- *   data: {"type":"content_block_delta","index":0,"delta":{...}}
- *   (blank line terminates the frame)
+ * Decode an SSE byte stream into parsed JSON objects from each `data:` line.
+ * Stops on `data: [DONE]`. Non-JSON or non-data lines are skipped.
  */
-const MAX_SSE_BUFFER = 10 * 1024 * 1024 // 10MB
-
 export async function* parseSSE(
-  body: ReadableStream<Uint8Array>
-): AsyncGenerator<RawStreamEvent> {
-  const reader = body.getReader()
+  body: ReadableStream<Uint8Array> | NodeJS.ReadableStream
+): AsyncGenerator<unknown> {
   const decoder = new TextDecoder()
   let buffer = ''
 
-  try {
-    while (true) {
-      let done: boolean
-      let value: Uint8Array | undefined
-      try {
-        ({ done, value } = await reader.read())
-      } catch (err) {
-        // Stream read failure (connection drop, abort, etc.)
-        console.error('[provider] SSE stream read error:', err)
-        break
-      }
-      if (done) break
-      try {
-        buffer += decoder.decode(value, { stream: true })
-      } catch (err) {
-        console.error('[provider] SSE decode error:', err)
-        break
-      }
-      if (buffer.length > MAX_SSE_BUFFER) throw new Error('SSE buffer overflow')
+  for await (const chunk of readChunks(body)) {
+    buffer += decoder.decode(chunk, { stream: true })
 
-      let sep: number
-      while ((sep = indexOfSeparator(buffer)) !== -1) {
-        const frame = buffer.slice(0, sep.valueOf())
-        buffer = buffer.slice(sep + separatorLength(buffer, sep))
-        const event = parseFrame(frame)
-        if (event) yield event
+    // Guard against a stream that never emits a newline (malformed/hostile
+    // endpoint): the line buffer would otherwise grow without bound. If it
+    // exceeds the cap with no line break, abandon the stream.
+    if (buffer.length > MAX_SSE_BUFFER_BYTES && buffer.indexOf('\n') === -1) {
+      throw new Error(`SSE line exceeded ${MAX_SSE_BUFFER_BYTES} bytes without a newline`)
+    }
+
+    // Process complete lines; keep the trailing partial line in the buffer.
+    let newlineIndex: number
+    while ((newlineIndex = buffer.indexOf('\n')) !== -1) {
+      const rawLine = buffer.slice(0, newlineIndex)
+      buffer = buffer.slice(newlineIndex + 1)
+
+      const line = rawLine.replace(/\r$/, '').trim()
+      if (line === '' || !line.startsWith('data:')) continue
+
+      const data = line.slice('data:'.length).trim()
+      if (data === '[DONE]') return
+      if (data === '') continue
+
+      try {
+        yield JSON.parse(data)
+      } catch {
+        // Ignore malformed JSON fragments — keep consuming the stream.
       }
     }
-  } finally {
-    reader.releaseLock()
   }
-}
 
-function indexOfSeparator(buf: string): number {
-  const a = buf.indexOf('\n\n')
-  const b = buf.indexOf('\r\n\r\n')
-  if (a === -1) return b
-  if (b === -1) return a
-  return Math.min(a, b)
-}
-function separatorLength(buf: string, at: number): number {
-  return buf.startsWith('\r\n\r\n', at) ? 4 : 2
-}
-
-function parseFrame(frame: string): RawStreamEvent | null {
-  let data: string | null = null
-  for (const line of frame.split(/\r?\n/)) {
-    if (line.startsWith('data:')) {
-      const chunk = line.slice(5).trimStart()
-      data = data === null ? chunk : data + chunk
+  // Flush any bytes held back by the streaming decoder (a multi-byte char split
+  // across the final chunk boundary), then process any trailing buffered line.
+  buffer += decoder.decode()
+  const tail = buffer.replace(/\r$/, '').trim()
+  if (tail.startsWith('data:')) {
+    const data = tail.slice('data:'.length).trim()
+    if (data !== '' && data !== '[DONE]') {
+      try {
+        yield JSON.parse(data)
+      } catch {
+        // Ignore trailing malformed JSON.
+      }
     }
-  }
-  if (!data || data === '[DONE]') return null
-  try {
-    return JSON.parse(data) as RawStreamEvent
-  } catch {
-    return null
   }
 }

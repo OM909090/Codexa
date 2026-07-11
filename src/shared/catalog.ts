@@ -1,0 +1,106 @@
+import type { MarketplaceItem } from './ipc'
+
+/**
+ * Curated MCP-server seeds. MCP has no single public registry API (unlike
+ * ClawHub for skills), so we ship a starter set of well-known official servers
+ * users can one-click install, plus an "Add custom server" path for any other
+ * stdio or remote (HTTP/SSE) MCP server from anywhere. Skills are NOT bundled —
+ * they are browsed live from ClawHub (clawhub.ai).
+ *
+ * Launch specs use `npx -y <pkg>` / `uvx <pkg>` (allow-listed launchers), the
+ * standard dependency-light way to run official servers without a global install.
+ */
+export const MCP_CATALOG: MarketplaceItem[] = [
+  {
+    id: 'mcp.filesystem',
+    type: 'mcp',
+    name: 'Filesystem',
+    description: 'Read, write, and search files in a sandboxed directory.',
+    author: 'modelcontextprotocol',
+    category: 'Files',
+    capabilities: ['read', 'write', 'search'],
+    requires: ['node'],
+    mcp: { command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem', '.'] }
+  },
+  {
+    id: 'mcp.github',
+    type: 'mcp',
+    name: 'GitHub',
+    description: 'Search repos, read code, manage issues and pull requests.',
+    author: 'modelcontextprotocol',
+    category: 'Dev',
+    capabilities: ['repos', 'issues', 'pulls', 'search'],
+    requires: ['node', 'GITHUB_TOKEN'],
+    mcp: {
+      command: 'npx',
+      args: ['-y', '@modelcontextprotocol/server-github'],
+      env: { GITHUB_PERSONAL_ACCESS_TOKEN: '' }
+    }
+  },
+  {
+    id: 'mcp.memory',
+    type: 'mcp',
+    name: 'Memory (Knowledge Graph)',
+    description: 'A persistent knowledge-graph memory the agent can read/write.',
+    author: 'modelcontextprotocol',
+    category: 'Memory',
+    capabilities: ['store', 'recall', 'graph'],
+    requires: ['node'],
+    mcp: { command: 'npx', args: ['-y', '@modelcontextprotocol/server-memory'] }
+  },
+  {
+    id: 'mcp.fetch',
+    type: 'mcp',
+    name: 'Fetch',
+    description: 'Fetch a URL and return its content as clean markdown.',
+    author: 'modelcontextprotocol',
+    category: 'Web',
+    capabilities: ['http', 'markdown'],
+    requires: ['uvx'],
+    mcp: { command: 'uvx', args: ['mcp-server-fetch'] }
+  },
+  {
+    id: 'mcp.sqlite',
+    type: 'mcp',
+    name: 'SQLite',
+    description: 'Query and explore a local SQLite database.',
+    author: 'modelcontextprotocol',
+    category: 'Database',
+    capabilities: ['query', 'schema'],
+    requires: ['uvx'],
+    mcp: { command: 'uvx', args: ['mcp-server-sqlite', '--db-path', './data.db'] }
+  },
+  {
+    id: 'mcp.time',
+    type: 'mcp',
+    name: 'Time',
+    description: 'Current time and timezone conversions.',
+    author: 'modelcontextprotocol',
+    category: 'Utility',
+    capabilities: ['time', 'timezone'],
+    requires: ['uvx'],
+    mcp: { command: 'uvx', args: ['mcp-server-time'] }
+  },
+  {
+    id: 'mcp.puppeteer',
+    type: 'mcp',
+    name: 'Puppeteer',
+    description: 'Headless-browser automation: navigate, click, screenshot, scrape.',
+    author: 'modelcontextprotocol',
+    category: 'Web',
+    capabilities: ['browser', 'scrape', 'screenshot'],
+    requires: ['node'],
+    mcp: { command: 'npx', args: ['-y', '@modelcontextprotocol/server-puppeteer'] }
+  },
+  {
+    id: 'mcp.sequential-thinking',
+    type: 'mcp',
+    name: 'Sequential Thinking',
+    description: 'Structured step-by-step reasoning scratchpad for hard problems.',
+    author: 'modelcontextprotocol',
+    category: 'Reasoning',
+    capabilities: ['planning', 'reasoning'],
+    requires: ['node'],
+    mcp: { command: 'npx', args: ['-y', '@modelcontextprotocol/server-sequential-thinking'] }
+  }
+]

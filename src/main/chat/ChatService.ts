@@ -1,342 +1,272 @@
-import { randomUUID } from 'node:crypto'
-import { homedir } from 'node:os'
-import type { BrowserWindow as ElectronBrowserWindow } from 'electron'
-import type { ToolRegistry } from '../agent/tools/ToolRegistry'
-import type { Session, SessionRunResult } from '../agent/core/Session'
-import { createSubAgentTool } from '../agent/tools/builtin/SubAgentTool'
-import { createDelegationTools } from '../agent/tools/builtin/DelegateTool'
-import type { Pipeline } from '../agent/core/PipelineRunner'
-import { SkillStore } from '../agent/core/SkillStore'
-import { VOICE_PROMPT, VOICE_PLAN_PROMPT } from '@shared/voice'
-import { CONTROLLER_PROMPT, WORKSPACE_BASE_PROMPT } from '../agent/core/SystemPrompts'
-import type { ConfigService } from '../core/ConfigService'
-import type { DatabaseService } from '../core/DatabaseService'
-import type { WorkspaceManager } from '../workspace/WorkspaceManager'
-import type { AgentEvent, WorkspaceId, PlatformId } from '@shared/types'
-import { sanitizeUserInput } from '../security/InputSanitizer'
-import type { ApprovalService } from './ApprovalService'
-import type { PipelineService } from './PipelineService'
-import { ProviderService } from '../provider/ProviderService'
-import { ToolService } from '../agent/tools/ToolService'
-import { SessionService } from './SessionService'
-import { MemoryService } from '../memory/MemoryService'
+import crypto from 'node:crypto'
+import { createLogger } from '@shared/logger'
+import { makeSessionId, parseSessionWorkspace, type WorkspaceId } from '@shared/types'
+import type { SessionMessage, ChatAttachment } from '@shared/ipc'
+import type {
+  IChatService,
+  IConfigService,
+  IEventBus,
+  IMemoryService,
+  IOrchestrator,
+  ISessionService
+} from '../contracts'
 
-type BrowserWindow = ElectronBrowserWindow
+const log = createLogger('chat:service')
 
-export class ChatService {
-  private readonly skillStore: SkillStore
-  private readonly taskToSession = new Map<string, Session>()
-  private readonly _providerService: ProviderService
-  private readonly _toolService: ToolService
-  private readonly _sessionService: SessionService
+/**
+ * Entry point for user-initiated agent turns. Owns per-task AbortControllers
+ * and the active session per *conversation* (a workspace, or a
+ * `workspace#conversationId` for isolated Telegram chats), then hands the work
+ * to the orchestrator. Memory is scoped to the same conversation key so chats
+ * don't bleed context into each other.
+ *
+ * Runs are fire-and-forget: `start()` resolves with the `taskId` once the turn
+ * is dispatched. Restoring an old session (via `session:history`) adopts it as
+ * the active session for its workspace and rehydrates short-term memory.
+ */
+export class ChatService implements IChatService {
+  private readonly tasks = new Map<string, AbortController>()
+  private readonly workspaceTasks = new Map<WorkspaceId, Set<string>>()
+  /** conversation key → current sessionId. */
+  private readonly sessionByKey = new Map<string, string>()
+  /** conversation key → in-flight taskId (single-flight per conversation). */
+  private readonly activeTaskByKey = new Map<string, string>()
 
   constructor(
-    private readonly settings: ConfigService,
-    private readonly tools: ToolRegistry,
-    private readonly emit: (event: AgentEvent) => void,
-    db?: DatabaseService,
-    private readonly workspaceManager?: WorkspaceManager,
-    private readonly getAllWindows?: () => BrowserWindow[],
-    private readonly approvalService?: ApprovalService,
-    private readonly pipelineService?: PipelineService,
-    providerService?: ProviderService,
-    toolService?: ToolService,
-    sessionService?: SessionService,
+    private readonly config: IConfigService,
+    private readonly orchestrator: IOrchestrator,
+    private readonly memory: IMemoryService,
+    private readonly session: ISessionService,
+    private readonly bus: IEventBus
   ) {
-    this.skillStore = new SkillStore()
-    this.tools.setApprovalGate(null)
-
-    this._providerService = providerService ?? new ProviderService()
-    this._toolService = toolService ?? new ToolService(this.tools)
-    this._sessionService = sessionService ?? new SessionService(db ?? null, new MemoryService(db ?? null))
+    log.debug('chat service ready', { approvalPolicy: this.config.get().approvalPolicy })
+    // When a session is restored, adopt it as the active session for its
+    // workspace and reseed short-term memory from its transcript.
+    this.bus.on('session:history', (sessionId, messages) => {
+      this.adoptRestored(sessionId as string, messages as SessionMessage[])
+    })
+    // When a NEW session is created (e.g. the user clicks "New Task"), adopt it
+    // as the active session for its workspace and clear that workspace's live
+    // memory — otherwise the next message would keep appending to the PREVIOUS
+    // conversation (memory + transcript bleed) and the per-session usage meter
+    // would read 0 forever while tokens accrued to the old session.
+    this.bus.on('session:created', (sessionId) => {
+      this.onSessionCreated(sessionId as string)
+    })
   }
 
-  listState() {
-    return this._sessionService.listState()
-  }
+  async start(
+    workspace: WorkspaceId,
+    text: string,
+    opts?: { conversationId?: string; voice?: boolean; island?: boolean; attachments?: ChatAttachment[]; hidden?: boolean }
+  ): Promise<{ taskId: string }> {
+    const conversationId = opts?.conversationId
+    const key = conversationId ? `${workspace}#${conversationId}` : workspace
 
-  getActiveSessionId(workspace: WorkspaceId): string | undefined {
-    return this._sessionService.getActiveSessionId(workspace)
-  }
+    // Single-flight per conversation: a new prompt supersedes any in-flight
+    // task for the same conversation so two agent loops never run concurrently.
+    // Concurrent loops caused "double working" and let one task's completion
+    // hide the shared embedded browser out from under the other's tool calls.
+    const inFlight = this.activeTaskByKey.get(key)
+    if (inFlight) this.cancel(inFlight)
 
-  setActiveSessionId(workspace: WorkspaceId, sessionId: string): void {
-    this._sessionService.setActiveSessionId(workspace, sessionId)
-  }
-
-  clearSessionMemory(workspace: WorkspaceId): void {
-    this._sessionService.clearMemory(workspace)
-  }
-
-  private notifySessionCreated(sessionId: string): void {
-    const windows = this.getAllWindows?.() ?? []
-    this._sessionService.notifySessionCreated(sessionId, () => windows)
-  }
-
-  async runPipeline(
-    pipeline: Pipeline,
-    brief: string,
-    parentTaskId: string
-  ): Promise<{ runId: string }> {
-    return this.pipelineService!.runPipeline(pipeline, brief, parentTaskId)
-  }
-
-  cancelPipeline(runId: string): void {
-    this.pipelineService?.cancelPipeline(runId)
-  }
-
-  resolveApproval(taskId: string, toolId: string, approved: boolean, requestingWorkspace?: WorkspaceId): void {
-    this.approvalService?.resolveApproval(taskId, toolId, approved, requestingWorkspace)
-  }
-
-  getVoiceAgentMode(): 'auto' | 'plan' {
-    return this.approvalService?.getVoiceMode() ?? 'auto'
-  }
-
-  setVoiceAgentMode(mode: 'auto' | 'plan'): 'auto' | 'plan' {
-    return this.approvalService?.setVoiceMode(mode) ?? mode
-  }
-
-  /**
-   * Start a chat on the controller workspace. Input is sanitised at the IPC
-   * boundary by ChatHandler — services trust caller-provided strings, so we
-   * don't sanitise again here. If you call start() from a non-IPC path (test,
-   * script), sanitise first.
-   */
-  start(text: string): string {
-    return this.dispatchController(text, false, undefined, 'desktop')
-  }
-
-  startFromTelegram(text: string): string {
-    // Telegram entry point is not IPC, so sanitise here.
-    text = sanitizeUserInput(text)
-    if (!this.settings.get().provider.apiKey) {
-      const taskId = randomUUID()
-      this.emit({
-        workspace: 'assistant',
-        sessionId: 'ws:assistant',
-        type: 'started',
-        taskId,
-        title: 'No API key configured'
-      })
-      this.emit({
-        workspace: 'assistant',
-        sessionId: 'ws:assistant',
-        type: 'error',
-        taskId,
-        message: 'No OpenRouter API key set. Add it in Settings → Provider.'
-      })
-      this.emit({
-        workspace: 'assistant',
-        sessionId: 'ws:assistant',
-        type: 'done',
-        taskId,
-        reason: 'error'
-      })
-      return taskId
+    let sessionId = this.sessionByKey.get(key)
+    // Voice runs in ONE permanent, resumable conversation (assistant#voice) with
+    // a fixed session id — so the spoken assistant has a single continuous brain
+    // that never spawns throwaway sessions and never forgets across restarts.
+    if (!sessionId && workspace === 'assistant' && conversationId === 'voice') {
+      const voiceId = makeSessionId('assistant', 'voice')
+      this.session.ensure(voiceId, 'assistant')
+      this.sessionByKey.set(key, voiceId)
+      sessionId = voiceId
+      // Reseed the live memory window for the voice key from the permanent
+      // transcript so recall carries across restarts.
+      this.memory.reset(key)
+      for (const m of this.session.messages(voiceId)) {
+        this.memory.remember(key, {
+          role: m.role,
+          content: m.content,
+          ...(m.toolUses && m.toolUses.length > 0 ? { toolUses: m.toolUses } : {}),
+          ...(m.toolResults && m.toolResults.length > 0 ? { toolResults: m.toolResults } : {})
+        })
+      }
     }
-    return this.dispatchController(text, false, undefined, 'telegram')
-  }
+    if (!sessionId) {
+      // Telegram keeps ONE continuing session: on the first prompt after a
+      // restart, resume the most recent stored telegram session (rehydrating
+      // its memory) instead of spawning a fresh one. Assistant/code keep their
+      // multi-session behavior; whatsapp stays isolated per-contact.
+      if (workspace === 'telegram' && !conversationId) {
+        const latest = this.session.latestForWorkspace('telegram')
+        if (latest) {
+          await this.session.restore(latest)
+          sessionId = this.sessionByKey.get(key)
+        }
+      }
+      if (!sessionId) {
+        sessionId = this.session.create(workspace).sessionId
+        this.sessionByKey.set(key, sessionId)
+      }
+    }
 
-  startVoiceTask(text: string, voiceEmit: (event: AgentEvent) => void): string {
-    // Voice transcripts come from STT — not IPC, not sanitised. Apply here.
-    return this.dispatchController(sanitizeUserInput(text), true, voiceEmit, 'desktop')
-  }
+    // Fold user attachments into the turn: text-like files are inlined into the
+    // prompt (so the transcript records them) and images ride along as vision
+    // content blocks the provider translates per wire format.
+    const atts = opts?.attachments ?? []
+    const images = atts.filter((a) => a.kind === 'image' && a.dataUrl).map((a) => a.dataUrl as string)
+    const textFiles = atts.filter((a) => a.kind === 'text' && a.text)
+    let content = text
+    for (const f of textFiles) {
+      content += `\n\n[Attached file: ${f.name}]\n\`\`\`\n${f.text}\n\`\`\``
+    }
+    if (!content.trim() && (images.length > 0 || textFiles.length > 0)) {
+      content = '(see attached file/image)'
+    }
 
-  startInWorkspace(workspace: WorkspaceId, text: string): string {
-    // IPC path — ChatHandler already sanitised. Don't double-sanitise.
-    text = String(text ?? '')
-    const taskId = randomUUID()
-    const session = this._sessionService.getWorkspaceSession(workspace)
-    this.taskToSession.set(taskId, session)
-    void this.runWorkspaceSession(session, workspace, text, taskId, undefined)
-      .catch((err) => {
-        console.error(`[chat] Workspace session "${workspace}" failed:`, err)
+    const userMessage = images.length > 0 ? { role: 'user' as const, content, images } : { role: 'user' as const, content }
+    const hidden = opts?.hidden === true
+    if (!hidden) {
+      this.memory.remember(key, userMessage)
+      this.session.append(sessionId, { role: 'user', content })
+    }
+
+    const taskId = crypto.randomUUID()
+    this.session.bindTask(taskId, sessionId)
+    const controller = new AbortController()
+    this.tasks.set(taskId, controller)
+    this.activeTaskByKey.set(key, taskId)
+    this.trackWorkspaceTask(workspace, taskId)
+
+    void this.orchestrator
+      .run({
+        taskId,
+        workspace,
+        prompt: content,
+        signal: controller.signal,
+        memoryKey: key,
+        voice: opts?.voice ?? false,
+        island: opts?.island ?? false,
+        ephemeralPrompt: hidden
       })
-      .finally(() => this.taskToSession.delete(taskId))
-    return taskId
+      .catch((err: unknown) => {
+        log.error('orchestrator run failed', taskId, err)
+        if (!controller.signal.aborted) {
+          this.bus.emit('agent:event', { type: 'error', taskId, workspace, message: errMsg(err) })
+          this.bus.emit('agent:event', { type: 'done', taskId, workspace, reason: 'error' })
+        }
+      })
+      .finally(() => {
+        this.tasks.delete(taskId)
+        this.workspaceTasks.get(workspace)?.delete(taskId)
+        if (this.activeTaskByKey.get(key) === taskId) this.activeTaskByKey.delete(key)
+      })
+
+    return { taskId }
   }
 
   cancel(taskId: string): void {
-    this.taskToSession.get(taskId)?.cancel()
+    const controller = this.tasks.get(taskId)
+    if (!controller) return
+    controller.abort()
+    this.tasks.delete(taskId)
+    for (const set of this.workspaceTasks.values()) set.delete(taskId)
   }
 
   cancelWorkspace(workspace: WorkspaceId): void {
-    this._sessionService.cancelWorkspace(workspace)
+    const set = this.workspaceTasks.get(workspace)
+    if (!set || set.size === 0) return
+    for (const taskId of [...set]) {
+      this.tasks.get(taskId)?.abort()
+      this.tasks.delete(taskId)
+    }
+    set.clear()
   }
 
-  private dispatchController(
-    text: string,
-    isVoice: boolean,
-    voiceEmit?: (event: AgentEvent) => void,
-    platform: PlatformId = 'desktop'
-  ): string {
-    const taskId = randomUUID()
-    const controller = this._sessionService.controller
-    this.taskToSession.set(taskId, controller)
-    void this.runController(controller, text, taskId, isVoice, voiceEmit, platform)
-      .catch((err) => {
-        console.error(`[chat] Controller session failed:`, err)
+  clearSessionMemory(workspace: WorkspaceId): void {
+    this.memory.clear(workspace)
+  }
+
+  /**
+   * Ensure the single permanent voice session exists and OPEN it in the
+   * frontend so island voice reuses + displays ONE session. Without this, the
+   * backend ran voice turns against `assistant#voice` while the assistant page
+   * still showed a fresh/blank session — the conversation happened in the
+   * background, the nav never updated, and the user had to manually open the
+   * voice session first. Entering island voice mode now opens it automatically:
+   * `session.restore()` emits `session:history`, which the Dashboard adopts
+   * (active session + rebuilt timeline + nav refresh) and which reseeds this
+   * conversation's live memory from the persisted transcript.
+   */
+  openVoiceSession(): void {
+    const key = 'assistant#voice'
+    const voiceId = makeSessionId('assistant', 'voice')
+    this.session.ensure(voiceId, 'assistant')
+    this.sessionByKey.set(key, voiceId)
+    void this.session.restore(voiceId)
+  }
+
+  private adoptRestored(sessionId: string, messages: SessionMessage[]): void {
+    const workspace = parseSessionWorkspace(sessionId)
+    // assistant/code key by the bare workspace id; telegram is a single-owner
+    // bridge that also uses the bare 'telegram' key (one continuing session).
+    // WhatsApp keys by `workspace#<jid>` (per-contact) and can't be recovered
+    // from the session id — reseeding it under the bare key would mis-place the
+    // history, so leave it untouched.
+    if (workspace !== 'assistant' && workspace !== 'code' && workspace !== 'telegram') return
+    // The permanent voice session ('ws:assistant-voice') is keyed by its
+    // conversation ('assistant#voice') so a manual open and island voice turns
+    // share ONE session + memory mapping. Keying it under the bare 'assistant'
+    // key would drift from the voice turns' 'assistant#voice' key — the root of
+    // the "voice session isn't reused / doesn't update in the UI" bug.
+    const key = sessionId === makeSessionId('assistant', 'voice') ? 'assistant#voice' : workspace
+    this.sessionByKey.set(key, sessionId)
+    this.memory.clear(key)
+    for (const m of messages) {
+      // Rehydrate the FULL trail: assistant turns carry the tool_use blocks they
+      // requested, and tool_result turns carry the compact results (from the
+      // persisted `meta`). This restores the agent's ACTIONS + OUTCOMES — not
+      // just narration — so a short "continue" after a restart resumes exactly
+      // where it left off instead of behaving like a fresh session. Rows without
+      // meta load as plain text (back-compat).
+      this.memory.remember(key, {
+        role: m.role,
+        content: m.content,
+        ...(m.toolUses && m.toolUses.length > 0 ? { toolUses: m.toolUses } : {}),
+        ...(m.toolResults && m.toolResults.length > 0 ? { toolResults: m.toolResults } : {})
       })
-      .finally(() => this.taskToSession.delete(taskId))
-    return taskId
+    }
+    log.debug('adopted restored session', sessionId, `(${messages.length} msgs)`)
   }
 
-  private wrapEmit(
-    sessionId: string,
-    model?: string,
-    voiceEmit?: (event: AgentEvent) => void
-  ): (event: AgentEvent) => void {
-    return (event: AgentEvent) => {
-      this.emit(event)
-      voiceEmit?.(event)
-      if (event.type === 'done' && event.usage) {
-        this._sessionService.recordUsage(sessionId, event.usage.input, event.usage.output, model)
-      }
-    }
+  /**
+   * A brand-new session was created for a workspace. For the non-isolated
+   * workspaces (assistant/code) this rebinds the active session and clears the
+   * live window so the next turn starts a genuinely fresh conversation. The
+   * internal `create()` inside {@link start} sets the mapping itself afterward,
+   * so this is a no-op there (guarded by the identity check).
+   */
+  private onSessionCreated(sessionId: string): void {
+    const workspace = parseSessionWorkspace(sessionId)
+    if (workspace !== 'assistant' && workspace !== 'code' && workspace !== 'telegram') return
+    if (this.sessionByKey.get(workspace) === sessionId) return
+    this.sessionByKey.set(workspace, sessionId)
+    // A genuinely fresh session starts from a clean slate: drop the live window
+    // AND the rolling digest so the previous conversation's gist can't bleed
+    // into the new one (the digest is otherwise preserved across clears).
+    this.memory.reset(workspace)
+    log.debug('adopted new session', sessionId)
   }
 
-  private async runController(
-    controller: Session,
-    text: string,
-    taskId: string,
-    isVoice: boolean,
-    voiceEmit?: (event: AgentEvent) => void,
-    platform: PlatformId = 'desktop'
-  ): Promise<void> {
-    const s = this.settings.get()
-    if (!s.provider.apiKey) {
-      this.emitNoKey(controller, taskId, voiceEmit)
-      return
+  private trackWorkspaceTask(workspace: WorkspaceId, taskId: string): void {
+    let set = this.workspaceTasks.get(workspace)
+    if (!set) {
+      set = new Set<string>()
+      this.workspaceTasks.set(workspace, set)
     }
-
-    if (this.workspaceManager && this.getAllWindows) {
-      this.workspaceManager.maybeRoute(text, this.getAllWindows())
-    }
-
-    const projectRoot = homedir()
-    const provider = this._providerService.createClient(s)
-    const capabilities = this._providerService.detectCapabilities(s.provider.model)
-    const emit = this.wrapEmit(controller.id, s.provider.model, voiceEmit)
-
-    const assistantTools = this.workspaceManager?.getConfigFor('assistant').allowedTools
-    const controllerRegistry = this._toolService.filteredRegistry(
-      assistantTools,
-      this.approvalService,
-      isVoice ? undefined : s.permissions.toolApprovalPolicy
-    )
-    if (isVoice) {
-      const vm = this.approvalService?.getVoiceMode() ?? 'auto'
-      this.approvalService?.installVoiceGate(controllerRegistry, vm)
-    }
-    if (platform === 'telegram' && this.settings.get().telegram.autoApprove) {
-      controllerRegistry.setApprovalGate(null)
-    }
-    controllerRegistry.register(
-      createSubAgentTool(provider, controllerRegistry, emit, taskId, projectRoot, s.provider.subagentModel, controller.scope)
-    )
-    for (const t of createDelegationTools({
-      emit,
-      controllerScope: controller.scope,
-      run: (workspace, task, parentSignal) => this.delegate(workspace, task, parentSignal),
-      listState: () => this._sessionService.listState()
-    })) {
-      controllerRegistry.register(t)
-    }
-
-    this._sessionService.persistSession(controller.id, text.slice(0, 120), 'assistant', undefined, platform)
-    this._sessionService.ensureMemorySeeded(controller)
-    this._sessionService.persistMessage(controller.id, 'user', text)
-    this.notifySessionCreated(controller.id)
-
-    const ltmContext = this._sessionService.buildLtmContext(text, 'assistant')
-    const planPrompt = isVoice && this.getVoiceAgentMode() === 'plan' ? VOICE_PLAN_PROMPT : ''
-    const basePrompt = isVoice ? VOICE_PROMPT : CONTROLLER_PROMPT
-    const skillsPrompt = this.skillStore.promptForWorkspace('assistant')
-    const systemPrompt = [basePrompt, planPrompt, ltmContext, skillsPrompt].filter(Boolean).join('\n\n')
-
-    const result = await controller.run({
-      task: text,
-      taskId,
-      provider,
-      registry: controllerRegistry,
-      systemPrompt,
-      capabilities,
-      projectRoot,
-      emit
-    })
-    this._sessionService.persistMessage(controller.id, 'assistant', result.text || '(task complete)')
+    set.add(taskId)
   }
+}
 
-  private delegate(workspace: WorkspaceId, task: string, parentSignal: AbortSignal): Promise<SessionRunResult> {
-    const session = this._sessionService.getWorkspaceSession(workspace)
-    return this.runWorkspaceSession(session, workspace, task, randomUUID(), parentSignal)
-  }
-
-  private async runWorkspaceSession(
-    session: Session,
-    workspace: WorkspaceId,
-    text: string,
-    taskId: string,
-    parentSignal?: AbortSignal
-  ): Promise<SessionRunResult> {
-    const s = this.settings.get()
-    if (!s.provider.apiKey) {
-      this.emitNoKey(session, taskId)
-      return { taskId, text: 'No API key configured.', toolCount: 0, ok: false }
-    }
-
-    const projectRoot = homedir()
-    const wsModel = this._providerService.getSubagentModel(s)
-    const provider = this._providerService.createClient(s, wsModel)
-    const capabilities = this._providerService.detectCapabilities(wsModel)
-    const emit = this.wrapEmit(session.id, wsModel)
-
-    const cfg = this.workspaceManager?.getConfigFor(workspace)
-    const registry = this._toolService.filteredRegistry(
-      cfg?.allowedTools,
-      this.approvalService,
-      s.permissions.toolApprovalPolicy
-    )
-    if (!cfg?.allowedTools || cfg.allowedTools.includes('spawn_subagent')) {
-      registry.register(
-        createSubAgentTool(provider, registry, emit, taskId, projectRoot, s.provider.subagentModel, session.scope)
-      )
-    }
-
-    const ltmContext = this._sessionService.buildLtmContext(text, workspace)
-    const skillsPrompt = this.skillStore ? this.skillStore.promptForWorkspace(workspace) : ''
-    const addon = cfg?.systemPromptAddon ?? ''
-    const systemPrompt = [WORKSPACE_BASE_PROMPT, addon, ltmContext, skillsPrompt].filter(Boolean).join('\n\n')
-
-    const platform = workspace === 'code' ? 'code_editor' : 'desktop'
-    this._sessionService.persistSession(session.id, text.slice(0, 120), workspace, undefined, platform)
-    this._sessionService.ensureMemorySeeded(session)
-    this._sessionService.persistMessage(session.id, 'user', text)
-    this.notifySessionCreated(session.id)
-
-    const result = await session.run({
-      task: text,
-      taskId,
-      provider,
-      registry,
-      systemPrompt,
-      capabilities,
-      projectRoot,
-      emit,
-      parentSignal
-    })
-    this._sessionService.persistMessage(session.id, 'assistant', result.text || '(task complete)')
-    return result
-  }
-
-  private emitNoKey(session: Session, taskId: string, voiceEmit?: (event: AgentEvent) => void): string {
-    const message = 'No OpenRouter API key set. Add it in Settings → Provider.'
-    const scope = session.scope
-    this.emit({ ...scope, type: 'started', taskId, title: message })
-    this.emit({ ...scope, type: 'error', taskId, message })
-    this.emit({ ...scope, type: 'done', taskId, reason: 'error' })
-    voiceEmit?.({ ...scope, type: 'error', taskId, message })
-    voiceEmit?.({ ...scope, type: 'done', taskId, reason: 'error' })
-    return taskId
-  }
+function errMsg(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
 }

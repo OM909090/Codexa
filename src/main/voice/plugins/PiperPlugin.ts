@@ -1,0 +1,128 @@
+import { existsSync, readdirSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import type { VoiceOption } from '@shared/types'
+import type { SynthParams } from '../runtime/types'
+import { PythonWorkerPlugin } from './PythonWorkerPlugin'
+import { PARENT_WATCHDOG } from './workerPrelude'
+
+/** Where Piper voice models (.onnx + .onnx.json) live. */
+export const PIPER_VOICES_DIR = join(homedir(), '.config', 'codexa', 'piper-voices')
+export const DEFAULT_PIPER_VOICE = 'en_US-lessac-medium'
+
+/** Curated Piper voices shown in Settings (downloaded on demand by setup). */
+const PIPER_VOICES: VoiceOption[] = [
+  { id: 'en_US-lessac-medium', label: 'Lessac (US, clean)', gender: 'female' },
+  { id: 'en_US-libritts_r-medium', label: 'LibriTTS-R (US, narrator)', gender: 'female' },
+  { id: 'en_US-ryan-high', label: 'Ryan (US, professional)', gender: 'male' },
+  { id: 'en_US-amy-medium', label: 'Amy (US, friendly)', gender: 'female' },
+  { id: 'en_US-joe-medium', label: 'Joe (US, casual)', gender: 'male' },
+  { id: 'en_US-hfc_male-medium', label: 'HFC Male (US)', gender: 'male' },
+  { id: 'en_US-hfc_female-medium', label: 'HFC Female (US)', gender: 'female' },
+  { id: 'en_GB-alba-medium', label: 'Alba (UK, female)', gender: 'female' }
+]
+
+/** List installed Piper voices (curated names present as .onnx in the dir),
+ *  falling back to the curated catalog so Settings always shows choices. */
+export function listPiperVoices(): VoiceOption[] {
+  try {
+    const present = new Set(
+      existsSync(PIPER_VOICES_DIR)
+        ? readdirSync(PIPER_VOICES_DIR)
+            .filter((f) => f.endsWith('.onnx'))
+            .map((f) => f.replace(/\.onnx$/, ''))
+        : []
+    )
+    const installed = PIPER_VOICES.filter((v) => present.has(v.id))
+    return installed.length > 0 ? installed : PIPER_VOICES
+  } catch {
+    return PIPER_VOICES
+  }
+}
+
+/**
+ * Persistent Piper worker: loads voice models lazily (cached by path) and
+ * answers newline-delimited JSON synth requests. Robust across piper-tts API
+ * versions — tries the keyword-arg synthesize signature, then falls back.
+ */
+const PIPER_WORKER_SCRIPT = `
+import sys, json, os, wave
+${PARENT_WATCHDOG}
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n"); sys.stdout.flush()
+def main():
+    try:
+        from piper import PiperVoice
+    except Exception as e:
+        sys.stderr.write("import-failed: " + repr(e) + "\\n"); sys.stderr.flush(); sys.exit(3)
+    cache = {}
+    def load(model):
+        v = cache.get(model)
+        if v is not None:
+            return v
+        cfg = None
+        for cand in (model + ".json", model.replace(".onnx", ".onnx.json"), model + ".onnx.json"):
+            if os.path.exists(cand):
+                cfg = cand; break
+        v = PiperVoice.load(model, config_path=cfg) if cfg else PiperVoice.load(model)
+        cache[model] = v
+        return v
+    emit({"ready": True})
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except Exception:
+            continue
+        if req.get("cmd") == "quit":
+            break
+        rid = req.get("id")
+        try:
+            text = (req.get("text") or "").strip()
+            out = req["out"]; model = req["model"]
+            if not text or not any(ch.isalnum() for ch in text):
+                emit({"id": rid, "ok": False, "error": "no-speakable"}); continue
+            if not os.path.exists(model):
+                emit({"id": rid, "ok": False, "error": "model-missing: " + model}); continue
+            v = load(model)
+            ls = float(req.get("length_scale", 1.0))
+            ns = float(req.get("noise_scale", 0.667))
+            nw = float(req.get("noise_w", 0.8))
+            with wave.open(out, "wb") as wf:
+                try:
+                    v.synthesize(text, wf, length_scale=ls, noise_scale=ns, noise_w=nw)
+                except TypeError:
+                    v.synthesize(text, wf)
+            emit({"id": rid, "ok": True, "out": out})
+        except Exception as e:
+            emit({"id": rid, "ok": False, "error": repr(e)})
+if __name__ == "__main__":
+    main()
+`
+
+/** Piper — neural TTS with downloadable .onnx voice models. */
+export class PiperPlugin extends PythonWorkerPlugin {
+  readonly id = 'piper'
+  readonly label = 'Piper — neural'
+
+  protected workerScript(): string {
+    return PIPER_WORKER_SCRIPT
+  }
+
+  protected buildRequest(id: string, text: string, params: SynthParams, out: string): Record<string, unknown> {
+    const model = join(PIPER_VOICES_DIR, `${params.voice || DEFAULT_PIPER_VOICE}.onnx`)
+    // Piper length_scale is the inverse of speaking rate.
+    const lengthScale = params.speed > 0 ? 1 / params.speed : 1
+    return { id, text, out, model, length_scale: lengthScale, noise_scale: params.noise }
+  }
+
+  listVoices(): VoiceOption[] {
+    return listPiperVoices()
+  }
+
+  defaultVoice(): string {
+    return DEFAULT_PIPER_VOICE
+  }
+}

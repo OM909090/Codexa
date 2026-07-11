@@ -1,0 +1,71 @@
+.cdx-toasts {
+  position: fixed;
+  bottom: var(--cdx-space-5);
+  right: var(--cdx-space-5);
+  z-index: var(--cdx-z-toast);
+  display: flex;
+  flex-direction: column;
+  gap: var(--cdx-space-2-5);
+  width: 380px;
+  max-width: calc(100vw - 40px);
+  pointer-events: none;
+}
+
+.cdx-toast {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2-5);
+  padding: var(--cdx-space-3) var(--cdx-space-3-5);
+  background: var(--cdx-glass-l2-bg);
+  backdrop-filter: var(--cdx-glass-l2-blur) var(--cdx-glass-l2-saturate);
+  -webkit-backdrop-filter: var(--cdx-glass-l2-blur) var(--cdx-glass-l2-saturate);
+  border: 1px solid var(--cdx-border-default);
+  border-radius: var(--cdx-radius-lg);
+  box-shadow: var(--cdx-shadow-lg);
+  pointer-events: auto;
+  overflow: hidden;
+}
+
+.cdx-toast__icon { display: inline-flex; flex-shrink: 0; }
+.cdx-toast--success .cdx-toast__icon { color: var(--cdx-state-success-text); }
+.cdx-toast--error .cdx-toast__icon { color: var(--cdx-state-error-text); }
+.cdx-toast--warning .cdx-toast__icon { color: var(--cdx-state-warning-text); }
+.cdx-toast--info .cdx-toast__icon { color: var(--cdx-state-info-text); }
+
+.cdx-toast__msg {
+  flex: 1;
+  font-size: var(--cdx-text-body-sm);
+  color: var(--cdx-text-primary);
+  line-height: 1.4;
+}
+.cdx-toast__close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: none;
+  background: transparent;
+  border-radius: var(--cdx-radius-sm);
+  color: var(--cdx-text-tertiary);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.cdx-toast__close:hover {
+  background: var(--cdx-interactive-hover);
+  color: var(--cdx-text-primary);
+}
+.cdx-toast__progress {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 3px;
+  width: 100%;
+  transform-origin: left;
+  background: var(--cdx-accent-500);
+  opacity: 0.6;
+}
+.cdx-toast--success .cdx-toast__progress { background: var(--cdx-state-success); }
+.cdx-toast--error .cdx-toast__progress { background: var(--cdx-state-error); }
+.cdx-toast--warning .cdx-toast__progress { background: var(--cdx-state-warning); }

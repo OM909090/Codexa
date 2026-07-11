@@ -1,0 +1,89 @@
+import { isWorkspaceId, type WorkspaceId } from '@shared/types'
+import type { ISubAgentService, SubAgentSpec, ToolResult } from '../../../contracts'
+import type { Tool } from '../../types'
+
+/**
+ * `spawn_subagents` — the parent orchestrator's tool for delegating focused
+ * subtasks to parallel subagents (assistant + code workspaces ONLY). Each
+ * subagent runs in an isolated context with a restricted tool set and full
+ * error recovery; the aggregated result comes back as this tool's output.
+ *
+ * The parent's taskId + workspace are injected by the orchestrator as
+ * `__taskId` / `__workspace`, so the model never supplies them and every
+ * subagent's stream is correctly attributed to the parent task in the UI.
+ */
+export function createSubAgentTools(subagents: ISubAgentService): Tool[] {
+  const spawn: Tool = {
+    name: 'spawn_subagents',
+    description:
+      'Delegate one or more focused subtasks to parallel subagents and get their combined results. ' +
+      'Use this to break a large job into independent pieces (e.g. backend, frontend, tests) that can ' +
+      'run at the same time. Give each subagent only what it needs — a role, a concrete task, and any ' +
+      'constraints/context — NOT the whole conversation. Subagents run with isolated context and cannot ' +
+      'spawn further subagents. Prefer 2–5 well-scoped subagents over one broad one; keep truly ' +
+      'dependent work in the same subagent. You will receive a summary of what each accomplished.',
+    workspaces: ['assistant', 'code'],
+    destructive: false,
+    // Orchestrating subagents can take minutes — exempt from the 30s tool cap.
+    longRunning: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agents: {
+          type: 'array',
+          description: 'The subagents to spawn (run in parallel).',
+          items: {
+            type: 'object',
+            properties: {
+              role: { type: 'string', description: 'The subagent persona, e.g. "Backend Engineer".' },
+              task: { type: 'string', description: 'The concrete, self-contained task to accomplish.' },
+              goal: { type: 'string', description: 'Optional higher-level goal for context.' },
+              constraints: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Optional hard constraints (stack, conventions, files to avoid).'
+              },
+              context: { type: 'string', description: 'Optional extra context (a spec/API contract snippet).' }
+            },
+            required: ['task']
+          }
+        }
+      },
+      required: ['agents']
+    },
+    async run(input, signal): Promise<ToolResult> {
+      const parentTaskId = typeof input.__taskId === 'string' ? input.__taskId : ''
+      const workspace: WorkspaceId = isWorkspaceId(input.__workspace) ? input.__workspace : 'assistant'
+      if (workspace !== 'assistant' && workspace !== 'code') {
+        return { text: 'Subagents are only available in the assistant and code workspaces.', isError: true }
+      }
+      const specs = normalizeSpecs(input.agents)
+      if (specs.length === 0) {
+        return { text: 'Provide `agents` as a non-empty array of { role, task }.', isError: true }
+      }
+      const summary = await subagents.spawnBatch(parentTaskId, workspace, specs, signal)
+      return { text: summary }
+    }
+  }
+
+  return [spawn]
+}
+
+function normalizeSpecs(raw: unknown): SubAgentSpec[] {
+  if (!Array.isArray(raw)) return []
+  const out: SubAgentSpec[] = []
+  for (const item of raw.slice(0, 8)) {
+    if (!item || typeof item !== 'object') continue
+    const o = item as Record<string, unknown>
+    const task = typeof o.task === 'string' ? o.task.trim() : ''
+    if (!task) continue
+    out.push({
+      role: typeof o.role === 'string' && o.role.trim() ? o.role.trim() : 'Assistant',
+      task,
+      goal: typeof o.goal === 'string' ? o.goal.trim() : undefined,
+      constraints: Array.isArray(o.constraints) ? o.constraints.filter((c): c is string => typeof c === 'string').slice(0, 20) : undefined,
+      context: typeof o.context === 'string' ? o.context : undefined
+    })
+  }
+  return out
+}

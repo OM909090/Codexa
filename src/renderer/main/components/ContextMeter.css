@@ -1,0 +1,33 @@
+/* Self-contained context-window meter. Mirrors the Dashboard usage meter's
+   look via shared theme tokens, but with its own `cdx-ctxmeter` prefix so it
+   can drop into any workspace sidebar without depending on Dashboard styles. */
+.cdx-ctxmeter {
+  font-size: 11.5px;
+  color: var(--cdx-text-tertiary, #8b949e);
+  font-variant-numeric: tabular-nums;
+}
+.cdx-ctxmeter__head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: var(--cdx-space-2, 8px);
+  margin-bottom: 4px;
+}
+.cdx-ctxmeter__label {
+  color: var(--cdx-text-secondary, #b1bac4);
+}
+.cdx-ctxmeter__value {
+  color: var(--cdx-text-tertiary, #8b949e);
+}
+.cdx-ctxmeter__bar {
+  height: 4px;
+  border-radius: var(--cdx-radius-full, 999px);
+  background: var(--cdx-bg-base, rgba(255, 255, 255, 0.06));
+  overflow: hidden;
+}
+.cdx-ctxmeter__fill {
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--cdx-accent-500), var(--cdx-accent-400));
+  transition: width var(--cdx-duration-slow) var(--cdx-ease-out);
+}

@@ -1,15 +1,13 @@
-import React from 'react'
+import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import '../theme.css'
-import './island.css'
-import './aurora-island.css'
-import { Island } from './IslandView'
+import { IslandView } from './IslandView'
 
-const root = document.getElementById('root')
-if (!root) throw new Error('Root element not found')
+const container = document.getElementById('root')
+if (!container) throw new Error('Root container #root not found')
 
-createRoot(root).render(
-  <React.StrictMode>
-    <Island />
-  </React.StrictMode>
+createRoot(container).render(
+  <StrictMode>
+    <IslandView />
+  </StrictMode>
 )

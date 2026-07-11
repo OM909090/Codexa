@@ -1,182 +1,159 @@
-import { execa } from 'execa'
-import { access } from 'node:fs/promises'
-import type { ToolDefinition } from '../../types'
-import { safeCwd, isTmpInterpreter } from '@shared/path-secure'
-import { tokenizeSafeCommand } from '@shared/path-utils'
+import { execFile, type ExecFileOptionsWithStringEncoding } from 'node:child_process'
+import path from 'node:path'
+import type { OperationalLimits } from '@shared/settings'
+import type { ToolResult } from '../../../contracts'
+import type { Tool } from '../../types'
+import { scrubSecretEnv } from '../../../security/EnvScrubber'
 
-const BLOCKED_PATTERNS = [
-  /rm\s+-rf\s+\/(?!\w)/,
-  /rm\s+-rf\s+~/,
-  /rm\s+-rf\s+\*/,
-  /mkfs/,
-  /dd\s+if=.*of=\/dev/,
-  /:\s*\(\)\s*\{/,
-  /curl.*\|\s*(bash|sh|zsh)\s*$/,
-  /wget.*\|\s*(bash|sh|zsh)\s*$/,
-  /chmod\s+777\s+\//,
-  /shred\s+\/dev\//,
-  /userdel/,
-  /iptables\s+-F/,
-  /systemctl\s+stop/,
-  />\s*\/etc\/passwd/,
-  /cryptsetup/,
-  /chown\s+root:root/
-]
+/** Node's error code when captured output exceeds `maxBuffer`. */
+const MAXBUFFER_CODE = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
 
-function isSafe(cmd: string): boolean {
-  return !BLOCKED_PATTERNS.some((p) => p.test(cmd))
-}
+/** Grace period between SIGTERM and SIGKILL when tearing down a command tree. */
+const KILL_GRACE_MS = 2_000
 
-export function createShellTools(projectRoot: string): ToolDefinition[] {
-  const runCommand: ToolDefinition = {
+/**
+ * Shell execution tool jailed to `root` as its working directory. Uses
+ * `execFile` with a shell so common command strings work. Runtime and captured
+ * output are bounded by CONFIGURABLE limits (bugfix.md §2.3/§2.4): the timeout
+ * defaults to a generous 10 minutes so routine builds/installs/tests finish,
+ * and output over the cap is returned TRUNCATED (not discarded) rather than
+ * failing an otherwise-successful command. Destructive by nature.
+ *
+ * `run_command` is marked `longRunning` so `ToolRegistry` does not also wrap it
+ * in its short outer timeout — abort still propagates via the AbortSignal.
+ */
+export function createShellTools(getRoot: () => string, getLimits: () => OperationalLimits): Tool[] {
+  const runCommand: Tool = {
     name: 'run_command',
     description:
-      'Run a shell command and return stdout+stderr+exit code. Output format: "<stdout>\\n\\nSTDERR:\\n<stderr>\\n\\nExit code: <N>". Output is truncated to 8000 chars. Commands run in the project directory. Refuses shell metacharacters (use multiple calls to chain).',
+      'Run a shell command in the workspace directory and capture its stdout/stderr. Suited to long-running builds/installs/tests (generous timeout).',
+    workspaces: ['assistant', 'code', 'telegram'],
+    destructive: true,
+    longRunning: true,
     inputSchema: {
       type: 'object',
       properties: {
-        command: { type: 'string', description: 'Shell command to execute (no shell metacharacters)' },
-        cwd: { type: 'string', description: 'Working directory. Default: project root' },
-        timeoutMs: { type: 'number', description: 'Timeout in ms. Default 30000, max 120000' }
+        command: { type: 'string', description: 'The full shell command line to execute.' }
       },
       required: ['command']
     },
-    timeoutMs: 120_000,
-    destructive: true, // L-7
-    async execute(input) {
-      const command = String(input.command ?? '')
-      if (!command) return { text: 'Error: command is required', isError: true }
-
-      // C-2: refuse shell metacharacters outright. The agent can call
-      // run_command multiple times for pipelines.
-      const argv = tokenizeSafeCommand(command)
-      if (!argv) {
-        return {
-          text: `run_command refuses shell metacharacters in command. Use a single argv per call, or chain with explicit && segments. Offending input: ${command.slice(0, 200)}`,
-          isError: true
-        }
-      }
-      if (argv.some((t: string) => t.length > 1000)) {
-        return { text: 'Error: Token too long', isError: true }
-      }
-      if (!isSafe(command)) {
-        return { text: `Command blocked by safety filter: ${command}`, isError: true }
+    run(input, signal): Promise<ToolResult> {
+      const command = typeof input.command === 'string' ? input.command.trim() : ''
+      if (!command) {
+        return Promise.resolve({ text: 'command must be a non-empty string', isError: true })
       }
 
-      const cwdRaw = (input.cwd as string) || projectRoot
-      const cwd = safeCwd(projectRoot, cwdRaw)
-      if (!cwd) {
-        return { text: `Error: cwd '${cwdRaw}' resolves under a protected path or outside the project root`, isError: true }
-      }
-      const timeout = Math.min(Math.max(Number(input.timeoutMs) || 30_000, 1_000), 120_000)
+      const limits = getLimits()
+      // Resolved fresh each call so the command runs in the currently-open
+      // project directory (not the process's original home).
+      const cwd = path.resolve(getRoot())
+      const shell = process.platform === 'win32' ? 'cmd.exe' : '/bin/sh'
+      const args = process.platform === 'win32' ? ['/c', command] : ['-c', command]
 
-      try {
-        const [bin, ...args] = argv
-        if (!bin) return { text: 'Error: command is required', isError: true }
-        // C-4: refuse to execute interpreters with a target under /tmp. The
-        // agent can stage a script in /tmp via write_file and execute it via
-        // run_command; blocking this removes the arbitrary-code-execution
-        // vector while still allowing legitimate /tmp file operations.
-        const lastArg = args[args.length - 1] ?? ''
-        if (isTmpInterpreter(bin) && lastArg.startsWith('/tmp/')) {
-          return {
-            text: `run_command refuses to execute "${bin}" with a script under /tmp. ` +
-              'Move the script into the project directory or use a non-/tmp staging path.',
-            isError: true
+      return new Promise<ToolResult>((resolve) => {
+        // Spawn in its own process group (detached) so a timeout/abort can kill
+        // the ENTIRE tree (`sh -c` plus every child it spawned — e.g. a build
+        // that forks compilers). Node's built-in `timeout`/AbortSignal only
+        // signal the direct child, orphaning grandchildren that keep running.
+        const detached = process.platform !== 'win32'
+        let settled = false
+        let timedOut = false
+        let killTimer: NodeJS.Timeout | null = null
+
+        const child = execFile(
+          shell,
+          args,
+          // `detached` passes through to the underlying spawn (for the process
+          // group) but isn't in execFile's option typings — cast to include it.
+          {
+            cwd,
+            encoding: 'utf8',
+            maxBuffer: limits.commandOutputBytes,
+            windowsHide: true,
+            detached,
+            // Scrub secret-shaped vars (API keys, tokens, cloud creds) from the
+            // child's environment. `run_command` runs arbitrary model-chosen
+            // commands, so — like the MCP stdio, desktop, and voice children —
+            // it must not inherit the parent's exported secrets, or a
+            // prompt-injected model could exfiltrate them with a bare `env` /
+            // `printenv`. Non-secret vars (PATH, HOME, locale, toolchain
+            // config) pass through so builds/installs/tests keep working.
+            env: scrubSecretEnv(process.env)
+          } as ExecFileOptionsWithStringEncoding,
+          (err, stdout, stderr) => {
+            if (killTimer) { clearTimeout(killTimer); killTimer = null }
+            if (settled) return
+            settled = true
+            const out = String(stdout ?? '')
+            const errOut = String(stderr ?? '')
+            const parts: string[] = []
+            if (out) parts.push(out.trimEnd())
+            if (errOut) parts.push(`[stderr]\n${errOut.trimEnd()}`)
+
+            if (err) {
+              // Output overflow is NOT a command failure: return what we
+              // captured with a clear marker instead of discarding it.
+              const code = (err as NodeJS.ErrnoException).code
+              if (code === MAXBUFFER_CODE) {
+                parts.push('[output truncated]')
+                resolve({ text: parts.join('\n\n') || '[output truncated]' })
+                return
+              }
+
+              const rawCode = (err as NodeJS.ErrnoException).code
+              const exitCode = typeof rawCode === 'number' ? rawCode : undefined
+              const reason = timedOut
+                ? `command timed out after ${limits.commandTimeoutMs}ms (process tree killed)`
+                : signal?.aborted
+                  ? 'command aborted (process tree killed)'
+                  : `command exited${exitCode !== undefined ? ` with code ${exitCode}` : ''}: ${err.message}`
+              parts.push(`[error] ${reason}`)
+              resolve({ text: parts.join('\n\n') || reason, isError: true })
+              return
+            }
+
+            resolve({ text: parts.join('\n\n') || '(no output)' })
           }
+        )
+
+        // Kill the whole process group (negative pid) with a SIGTERM→SIGKILL
+        // grace window; on Windows fall back to killing the child directly.
+        const killTree = (): void => {
+          const pid = child.pid
+          if (pid === undefined) return
+          try {
+            if (detached) process.kill(-pid, 'SIGTERM')
+            else child.kill('SIGTERM')
+          } catch { /* already gone */ }
+          killTimer = setTimeout(() => {
+            try {
+              if (detached) process.kill(-pid, 'SIGKILL')
+              else child.kill('SIGKILL')
+            } catch { /* already gone */ }
+          }, KILL_GRACE_MS)
         }
-        // C-2: argv form, no shell:true. Safer than sh -c.
-        const { stdout, stderr, exitCode } = await execa(bin, args, {
-          cwd,
-          timeout,
-          reject: false,
-          maxBuffer: 1024 * 1024,
-          // Force a clear error if the binary isn't on PATH (instead of
-          // execFile falling back to ENOENT silently).
-          preferLocal: false
+
+        const timer = setTimeout(() => { timedOut = true; killTree() }, limits.commandTimeoutMs)
+        const onAbort = (): void => killTree()
+        if (signal) {
+          if (signal.aborted) killTree()
+          else signal.addEventListener('abort', onAbort, { once: true })
+        }
+        child.on('exit', () => {
+          clearTimeout(timer)
+          signal?.removeEventListener('abort', onAbort)
         })
-        const parts: string[] = []
-        if (stdout) parts.push(stdout)
-        if (stderr) parts.push(`STDERR:\n${stderr}`)
-        parts.push(`Exit code: ${exitCode}`)
-        const out = parts.join('\n\n')
-        if (out.length > 8000) return { text: out.slice(0, 8000) + '\n...(truncated)' }
-        return { text: out || '(command completed with no output)' }
-      } catch (e) {
-        const err = e as { message?: string; stderr?: string; stdout?: string }
-        const out = err.stderr || err.stdout || err.message || String(e)
-        return { text: `Command failed:\n${String(out).slice(0, 4000)}`, isError: true }
-      }
+
+        child.on('error', (err) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          if (killTimer) { clearTimeout(killTimer); killTimer = null }
+          resolve({ text: `failed to spawn command: ${err.message}`, isError: true })
+        })
+      })
     }
   }
 
-  const runTests: ToolDefinition = {
-    name: 'run_tests',
-    description:
-      'Run the project test suite (auto-detects vitest/jest/pytest/cargo/go). Output format: "Test command: <cmd>\\nExit code: <N>\\n\\nOUTPUT:\\n<stdout>\\nAll tests passed" or "Tests failed".',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        filter: { type: 'string', description: 'Optional test name filter' },
-        file: { type: 'string', description: 'Optional specific test file path' }
-      }
-    },
-    timeoutMs: 120_000,
-    async execute(input) {
-      const filter = input.filter as string | undefined
-      const file = input.file as string | undefined
-
-      let command = 'npm test'
-      try {
-        const { readFile } = await import('node:fs/promises')
-        try {
-          const pkg = JSON.parse(await readFile(`${projectRoot}/package.json`, 'utf-8'))
-          if (pkg.scripts?.test) command = 'npm test'
-          if (pkg.devDependencies?.vitest) command = 'npx vitest run'
-          if (pkg.devDependencies?.jest) command = 'npx jest'
-        } catch { /* not a node project */ }
-        try { await access(`${projectRoot}/pytest.ini`); command = 'python -m pytest' } catch {}
-        try { await access(`${projectRoot}/Cargo.toml`); command = 'cargo test' } catch {}
-        try { await access(`${projectRoot}/go.mod`); command = 'go test ./...' } catch {}
-      } catch { /* use default */ }
-
-      // Build the final argv by tokenizing the base command then appending
-      // any user-supplied filter/file tokens (also tokenized so we never
-      // interpolate a metacharacter).
-      const baseArgv = tokenizeSafeCommand(command) ?? [command]
-      if (filter) {
-        const t = tokenizeSafeCommand(filter)
-        if (!t) return { text: 'Error: filter contains shell metacharacters', isError: true }
-        baseArgv.push('--', ...t)
-      }
-      if (file) {
-        const t = tokenizeSafeCommand(file)
-        if (!t) return { text: 'Error: file contains shell metacharacters', isError: true }
-        baseArgv.push(...t)
-      }
-
-      const cwd = safeCwd(projectRoot)
-      if (!cwd) return { text: 'Error: projectRoot resolves under a protected path', isError: true }
-
-      try {
-        const [bin, ...args] = baseArgv
-        if (!bin) return { text: 'Error: test command is empty', isError: true }
-        const { stdout, stderr, exitCode } = await execa(bin, args, {
-          cwd,
-          timeout: 120_000,
-          reject: false,
-          maxBuffer: 1024 * 1024
-        })
-        const parts = [`Test command: ${baseArgv.join(' ')}`, `Exit code: ${exitCode}`]
-        if (stdout) parts.push(`OUTPUT:\n${stdout.slice(0, 4000)}`)
-        if (stderr) parts.push(`STDERR:\n${stderr.slice(0, 2000)}`)
-        parts.push(exitCode === 0 ? 'All tests passed' : 'Tests failed')
-        return { text: parts.join('\n\n') }
-      } catch (e) {
-        return { text: `Test execution failed: ${(e as Error).message}`, isError: true }
-      }
-    }
-  }
-
-  return [runCommand, runTests]
+  return [runCommand]
 }

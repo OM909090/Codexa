@@ -1,77 +1,184 @@
+// Side-effect import FIRST: installs the process.emitWarning override before any
+// dependency loads, so the unactionable punycode deprecation is filtered out.
+import './core/processWarnings'
 import { app, BrowserWindow, ipcMain, session } from 'electron'
 import { createLogger } from '@shared/logger'
-import { createBackend } from './bootstrap'
-import { cleanupBrowser } from './agent/tools/builtin/BrowserTools'
+import { initFileLogging, disposeFileLogging } from './core/fileLogger'
+import { createBackend, type BackendContext } from './backend/createBackend'
 
-const log = createLogger('codexa')
+// Persist all logs to ~/.config/codexa/logs/codexa.log before anything else, so
+// boot + voice + MCP lines are captured on disk (not just the console).
+const logFile = initFileLogging()
 
-process.on('uncaughtException', (err) => {
-  log.error('UNCAUGHT EXCEPTION (process):', err)
-})
-process.on('unhandledRejection', (reason) => {
-  log.error('UNHANDLED REJECTION (process):', reason)
-})
+const log = createLogger('main')
+if (logFile) log.info('file logging →', logFile)
 
-app.setName('codexa')
+process.on('uncaughtException', (err) => log.error('uncaughtException:', err))
+process.on('unhandledRejection', (reason) => log.error('unhandledRejection:', reason))
 
-let ctx: Awaited<ReturnType<typeof createBackend>> | null = null
-let bootstrapped = false
+app.setName('Codexa')
 
-async function bootstrap(): Promise<void> {
-  if (bootstrapped) return
-  bootstrapped = true
+// Spoken replies (KittenTTS clips) are played by an <audio> element in the
+// always-on-top island window, which is shown with showInactive() and never
+// receives a user gesture. Chromium's default autoplay policy therefore blocks
+// HTMLAudioElement.play() there, so replies were synthesized but SILENT (the
+// island still shows "speaking"). Allow autoplay without a gesture — the only
+// audio this app ever plays is our own local TTS. Must be set before app-ready.
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required')
 
-  ctx = await createBackend()
+// Enforce a single running instance. Two instances would share the WhatsApp
+// auth session (and the SQLite DB, and the mic), so they'd endlessly kick each
+// other off — showing up as WhatsApp flapping connecting↔connected with no
+// inbound messages. A second launch just focuses the existing window.
+const gotSingleInstanceLock = app.requestSingleInstanceLock()
+if (!gotSingleInstanceLock) {
+  log.warn('another Codexa instance is already running — exiting this one')
+  app.quit()
+}
 
-  const { mainWindow, islandWindow, config } = ctx
+let ctx: BackendContext | null = null
+let booting: Promise<void> | null = null
 
-  if (config.get().island.mode === 'persistent') {
-    islandWindow?.once('ready-to-show', () => islandWindow?.showInactive())
-  }
-
-  mainWindow?.on('closed', () => {
-    ctx = null
-  })
-  islandWindow?.on('closed', () => {
-    if (ctx) ctx.islandWindow = null
-  })
+async function boot(): Promise<void> {
+  if (ctx) return
+  if (booting) return booting
+  booting = (async () => {
+    try {
+      ctx = await createBackend()
+      // Closing the MAIN window quits the WHOLE app so the backend and every
+      // child process it spawned (voice/wake workers, MCP servers, PTYs,
+      // WhatsApp) are torn down via `before-quit`. The always-on-top island
+      // window is created at boot and would otherwise keep the process alive
+      // after the main window closes (so `window-all-closed` never fires),
+      // orphaning those workers — which then keep holding the microphone and
+      // break the NEXT launch ("No such device"). Minimizing to the island and
+      // desktop-control both use main.hide() (never close), so this fires ONLY
+      // on a genuine user close, not on minimize.
+      ctx.mainWindow.on('closed', () => {
+        if (!quitting) app.quit()
+      })
+    } catch (err) {
+      log.error('backend boot failed:', err)
+      throw err
+    } finally {
+      booting = null
+    }
+  })()
+  return booting
 }
 
 app.whenReady().then(() => {
-  session.defaultSession.setPermissionRequestHandler((wc, permission, callback) => {
-    if (permission === 'media') callback(wc?.getURL()?.includes('island.html') ?? false)
-    else callback(false)
-  })
-  session.defaultSession.setPermissionCheckHandler((wc, permission) => {
-    if (permission === 'media') return wc?.getURL()?.includes('island.html') ?? false
-    return false
+  if (!gotSingleInstanceLock) return
+  // Focus the existing window if a second instance tries to launch.
+  app.on('second-instance', () => {
+    const wins = BrowserWindow.getAllWindows()
+    const main = wins.find((w) => !w.isDestroyed()) ?? null
+    if (main) {
+      if (main.isMinimized()) main.restore()
+      main.show()
+      main.focus()
+    }
   })
 
-  bootstrap().catch((err) => { log.error('bootstrap failed:', err) })
+  // The mic is used by the island (voice mode) and the main window (composer
+  // push-to-talk). Allow media for our own app windows ONLY — never for
+  // arbitrary pages the embedded agent browser navigates to (bugfix.md §2.12).
+  // The old `startsWith('http://localhost')` matched any locally-served page,
+  // so a site loaded in the agent browser could grab the mic. In dev we match
+  // the EXACT renderer dev origin; in prod the app loads via loadFile, so we
+  // match the island.html / index.html entry points.
+  const rendererDevUrl = process.env.ELECTRON_RENDERER_URL
+  const devOrigin = (() => {
+    try {
+      return rendererDevUrl ? new URL(rendererDevUrl).origin : null
+    } catch {
+      return null
+    }
+  })()
+  const isAppWindow = (url?: string): boolean => {
+    if (!url) return false
+    // Production entry points (loaded from disk via loadFile).
+    if (url.includes('island.html') || url.includes('index.html')) return true
+    // Dev renderer served by electron-vite — match the exact origin, not any
+    // localhost page.
+    if (devOrigin) {
+      try {
+        return new URL(url).origin === devOrigin
+      } catch {
+        return false
+      }
+    }
+    return false
+  }
+  session.defaultSession.setPermissionRequestHandler((wc, permission, cb) => {
+    cb(permission === 'media' && isAppWindow(wc?.getURL()))
+  })
+  session.defaultSession.setPermissionCheckHandler((wc, permission) =>
+    permission === 'media' && isAppWindow(wc?.getURL())
+  )
+
+  // A boot failure must NOT leave an invisible process holding the
+  // single-instance lock (the user could never relaunch — every new launch
+  // would just silently focus a window that doesn't exist). Fail closed: log,
+  // then app.exit(1) which releases the lock so a retry can start clean.
+  void boot().catch((err) => {
+    log.error('fatal boot failure — exiting so the instance lock is released:', err)
+    app.exit(1)
+  })
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
-      bootstrap().catch((err) => { log.error('bootstrap (activate) failed:', err) })
+      void boot().catch((err) => {
+        log.error('fatal boot failure on activate:', err)
+        app.exit(1)
+      })
     }
   })
-})
+}).catch((err) => log.error('whenReady failed:', err))
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
-    ctx?.terminalService.killAll()
-    ctx?.db?.close()
-    app.quit()
-  }
+  if (process.platform !== 'darwin') app.quit()
 })
 
-app.on('before-quit', async () => {
+// POSIX signal teardown. Electron only runs `before-quit` for app.quit()/window
+// close — a SIGINT (dev Ctrl-C) or SIGTERM (electron-vite restart, `pkill`, OS
+// shutdown) would otherwise kill the parent WITHOUT teardown, orphaning the
+// spawned voice/MCP/PTY child processes (the "voice server still running after
+// close" bug). Route those signals through app.quit() so the bounded dispose
+// path runs and every child is reaped. Workers also self-exit on stdin EOF as a
+// backstop for SIGKILL (which cannot be trapped).
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
+  process.on(sig, () => {
+    log.info(`received ${sig} — shutting down cleanly`)
+    app.quit()
+  })
+}
+
+let quitting = false
+app.on('before-quit', (e) => {
+  // Electron does not await async before-quit handlers, so the process can
+  // exit before dispose() finishes — orphaning PTYs and leaving the DB in an
+  // unclean state. Defer the quit, run teardown to completion, then hard-exit.
+  if (quitting) return
+  quitting = true
+  e.preventDefault()
   ipcMain.removeAllListeners()
-  try {
-    ctx?.telegramBot.stop()
-    ctx?.voiceServerManager.stopAll()
-    ctx?.terminalService.killAll()
-  } catch (err) { log.error('cleanup failed:', err) }
-  try { await cleanupBrowser() } catch (err) { log.error('browser cleanup failed:', err) }
-  try { await ctx?.mcpClient.disconnectAll() } catch (err) { log.error('MCP disconnect failed:', err) }
-  try { ctx?.db?.close() } catch (err) { log.error('db close failed:', err) }
+  void (async () => {
+    if (ctx) {
+      // Bound teardown so a single stuck disposer (a hung PTY, a socket that
+      // won't close) can't wedge the app in a can't-quit state. Race dispose
+      // against a 5s deadline, then hard-exit regardless.
+      try {
+        await Promise.race([
+          ctx.container.dispose(),
+          new Promise<void>((resolve) => setTimeout(resolve, 5_000))
+        ])
+      } catch (err) {
+        log.error('dispose failed:', err)
+      }
+      ctx = null
+    }
+    disposeFileLogging()
+    app.exit(0)
+  })()
 })

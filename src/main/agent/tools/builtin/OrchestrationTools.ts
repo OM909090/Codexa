@@ -1,0 +1,69 @@
+import type { ToolResult, IOrchestrationService } from '../../../contracts'
+import type { Tool } from '../../types'
+
+/**
+ * `run_swarm` — the Code/Assistant workspace agent's gateway to the multi-agent
+ * Swarm orchestrator. The parent agent stays in control: it decides WHEN a job
+ * is big enough to delegate (a whole-codebase audit / upgrade / cross-cutting
+ * fix), calls this tool, and gets a single compiled report back to act on. The
+ * swarm handles the wave pipeline internally (bootstrap → mapping → analysis →
+ * fixing → verifying → report), spawning + managing its own subagents, file
+ * locks, contracts and commits — all streamed live to the Swarm view.
+ *
+ * It's `longRunning` (waves take minutes) and cancellation flows from the
+ * parent task's abort signal straight into the run.
+ */
+export function createOrchestrationTools(orchestration: IOrchestrationService): Tool[] {
+  const runSwarm: Tool = {
+    name: 'run_swarm',
+    description:
+      'Delegate a LARGE, cross-cutting codebase job to the multi-agent Swarm orchestrator on the currently open ' +
+      'project. Use this for whole-repo work that spans many files/modules — e.g. "audit the codebase for security ' +
+      'issues", "upgrade a framework and fix every deprecation", "map the architecture and flag high-complexity ' +
+      'modules". The swarm scans the repo, partitions it into slices with a dependency graph, then runs analysis ' +
+      '(and optionally fixes + verification) in parallel waves of isolated subagents, and returns a consolidated ' +
+      'report. Do NOT use it for a small, single-file, or purely local change — just do that yourself. ' +
+      'Modes: set `fix:true` to let subagents EDIT code (scheduled contract-first under file locks, then verified ' +
+      'with the project test/build command), and `commit:true` to commit each fix atomically. Read-only by default.',
+    workspaces: ['code', 'assistant'],
+    destructive: false,
+    // Waves run for minutes — exempt from the 30s tool cap. Abort still
+    // propagates through the parent task's signal.
+    longRunning: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        goal: {
+          type: 'string',
+          description: 'The concrete objective for the whole codebase, e.g. "find and fix unsafe input handling".'
+        },
+        deep: {
+          type: 'boolean',
+          description: 'Run LLM mapping + analysis waves via isolated subagents (slower, richer). Default false = fast deterministic scan only.'
+        },
+        fix: {
+          type: 'boolean',
+          description: 'Also run the fixing + verifying waves — subagents EDIT code under file locks, then run tests. Implies deep.'
+        },
+        commit: {
+          type: 'boolean',
+          description: 'Commit each fix atomically with the finding id (git only). Implies fix.'
+        }
+      },
+      required: ['goal']
+    },
+    async run(input, signal): Promise<ToolResult> {
+      const goal = typeof input.goal === 'string' ? input.goal.trim() : ''
+      if (!goal) return { text: 'Provide a `goal` describing what the swarm should do across the codebase.', isError: true }
+      const opts = {
+        deep: input.deep === true,
+        fix: input.fix === true,
+        commit: input.commit === true
+      }
+      const summary = await orchestration.orchestrate(goal, opts, signal)
+      return { text: summary }
+    }
+  }
+
+  return [runSwarm]
+}

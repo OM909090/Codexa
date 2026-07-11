@@ -1,27 +1,64 @@
 /**
- * Minimal structured logger for Codexa.
- * Routes through console.error (visible in Electron logs) — never console.log.
+ * Tiny structured logger shared by main, preload, and renderer. Namespaced so
+ * log lines are greppable: `[codexa:chat] ...`. Zero dependencies.
+ *
+ * Console is always written. In addition, the MAIN process may register a file
+ * sink (see `main/core/fileLogger.ts`) so every line is also persisted to
+ * `~/.config/codexa/logs/codexa.log` for later inspection — the renderer never
+ * touches the filesystem, it just no-ops the sink.
  */
-
-type LogLevel = 'debug' | 'info' | 'warn' | 'error'
-
-const LEVEL_PRIORITY: Record<LogLevel, number> = { debug: 0, info: 1, warn: 2, error: 3 }
-
-const minLevel: LogLevel = 'info'
-
-function log(level: LogLevel, tag: string, ...args: unknown[]): void {
-  if (LEVEL_PRIORITY[level] < LEVEL_PRIORITY[minLevel]) return
-  const prefix = `[${tag}]`
-  if (level === 'error') console.error(prefix, ...args)
-  else if (level === 'warn') console.warn(prefix, ...args)
-  else console.error(prefix, ...args)
+export interface Logger {
+  info: (...args: unknown[]) => void
+  warn: (...args: unknown[]) => void
+  error: (...args: unknown[]) => void
+  debug: (...args: unknown[]) => void
+  child: (sub: string) => Logger
 }
 
-export function createLogger(tag: string) {
+export type LogLevel = 'info' | 'warn' | 'error' | 'debug'
+export type LogSink = (level: LogLevel, scope: string, args: unknown[]) => void
+
+let sink: LogSink | null = null
+
+/** Register a persistent log sink (main process only). Pass null to detach. */
+export function setLogSink(fn: LogSink | null): void {
+  sink = fn
+}
+
+function emit(level: LogLevel, scope: string, args: unknown[]): void {
+  if (!sink) return
+  try {
+    sink(level, scope, args)
+  } catch {
+    /* never let logging throw */
+  }
+}
+
+function fmt(scope: string): string {
+  return `[codexa:${scope}]`
+}
+
+export function createLogger(scope: string): Logger {
+  const tag = fmt(scope)
   return {
-    debug: (...args: unknown[]) => log('debug', tag, ...args),
-    info: (...args: unknown[]) => log('info', tag, ...args),
-    warn: (...args: unknown[]) => log('warn', tag, ...args),
-    error: (...args: unknown[]) => log('error', tag, ...args),
+    info: (...a) => {
+      console.log(tag, ...a)
+      emit('info', scope, a)
+    },
+    warn: (...a) => {
+      console.warn(tag, ...a)
+      emit('warn', scope, a)
+    },
+    error: (...a) => {
+      console.error(tag, ...a)
+      emit('error', scope, a)
+    },
+    debug: (...a) => {
+      if (process.env.CODEXA_DEBUG) console.debug(tag, ...a)
+      // Debug always goes to the file sink (kept out of the console unless
+      // CODEXA_DEBUG) so the persisted log is complete for diagnosis.
+      emit('debug', scope, a)
+    },
+    child: (sub) => createLogger(`${scope}:${sub}`)
   }
 }

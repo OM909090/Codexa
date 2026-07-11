@@ -1,265 +1,209 @@
-import { lookup } from 'node:dns/promises'
-import { isIP } from 'node:net'
-import { getSharedPage, cleanupSharedBrowser, invalidateSharedPage } from '../browserShared'
-import type { ToolDefinition } from '../../types'
+import type { IBrowserController, ToolResult } from '../../../contracts'
+import type { Tool } from '../../types'
 
-function isPrivateIP(ip: string): boolean {
-  if (ip === '0.0.0.0') return true
-  if (ip.startsWith('127.')) return true
-  if (ip === '::1') return true
-  if (ip.startsWith('fc') || ip.startsWith('fd')) return true
-  if (/^fe[89ab]/.test(ip)) return true
-  if (ip.startsWith('10.')) return true
-  if (ip.startsWith('192.168.')) return true
-  if (ip.startsWith('169.254.')) return true
-  if (/^172\.(1[6-9]|2\d|3[01])\./.test(ip)) return true
-  if (ip.startsWith('100.')) {
-    const second = parseInt(ip.split('.')[1] ?? '0', 10)
-    if (second >= 64 && second <= 127) return true
-  }
-  return false
-}
+const norm = { type: 'number', description: 'Normalized coordinate in [0,1].' }
 
-export function createBrowserTools(): ToolDefinition[] {
-  const browserNavigate: ToolDefinition = {
+/**
+ * Tools for the embedded, agent-controlled browser. Navigation/reads are safe;
+ * clicks/typing are destructive (they can submit forms or trigger actions).
+ * Available in the assistant and code workspaces.
+ */
+export function createBrowserTools(browser: IBrowserController): Tool[] {
+  const navigate: Tool = {
     name: 'browser_navigate',
-    description:
-      'Navigate to a URL in headless Chromium. Output: "Navigated to <url>\\nTitle: <title>\\n\\nContent preview:\\n<first 2000 chars of page text>". The page stays open for subsequent browser_* tools.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        url: { type: 'string', description: 'URL to navigate to' }
-      },
-      required: ['url']
-    },
-    timeoutMs: 30_000,
-    async execute(input) {
-      const url = String(input.url ?? '')
-      if (!url) return { text: 'Error: url is required', isError: true }
-      try {
-        const parsed = new URL(url)
-        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-          return { text: 'Error: only http: and https: URLs are allowed', isError: true }
-        }
-        const h = parsed.hostname
-        if (isIP(h)) {
-          if (isPrivateIP(h)) {
-            return { text: 'Error: private/internal URLs are blocked', isError: true }
-          }
-        } else {
-          try {
-            const addresses = await lookup(h, { all: true })
-            for (const addr of addresses) {
-              if (isPrivateIP(addr.address)) {
-                return { text: `Error: URL resolves to private IP (${addr.address})`, isError: true }
-              }
-            }
-          } catch {
-            /* DNS resolution failed — let the browser try */
-          }
-        }
-        const p = await getSharedPage()
-        try {
-          await p.goto(url, { waitUntil: 'domcontentloaded', timeout: 20_000 })
-        } catch (e) {
-          // M-6: navigation error leaves the page in a bad state. Reset so
-          // subsequent browser_* tools get a fresh page.
-          invalidateSharedPage()
-          return { text: `Navigation failed: ${(e as Error).message}`, isError: true }
-        }
-        const title = await p.title()
-        const text = await p.textContent('body')
-        const snippet = (text ?? '').replace(/\s+/g, ' ').trim().slice(0, 2000)
-        return { text: `Navigated to ${url}\nTitle: ${title}\n\nContent preview:\n${snippet}` }
-      } catch (e) {
-        invalidateSharedPage()
-        return { text: `Navigation failed: ${(e as Error).message}`, isError: true }
-      }
+    description: 'Open a URL in the embedded browser (and reveal it).',
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    destructive: false,
+    inputSchema: { type: 'object', properties: { url: { type: 'string' } }, required: ['url'] },
+    async run(input): Promise<ToolResult> {
+      browser.show(true)
+      await browser.navigate(String(input.url ?? ''))
+      const s = browser.state()
+      return { text: `Navigated to ${s.url || input.url} — "${s.title}".` }
     }
   }
 
-  const browserClick: ToolDefinition = {
-    name: 'browser_click',
-    description: 'Click an element by CSS selector or visible text. Output: "Clicked <selector>" or "Clicked element with text \\"<text>\\"".',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        selector: { type: 'string', description: 'CSS selector to click' },
-        text: { type: 'string', description: 'Text content of element to click (alternative to selector)' }
-      }
-    },
-    timeoutMs: 15_000,
-    async execute(input) {
-      try {
-        const p = await getSharedPage()
-        const selector = input.selector as string | undefined
-        const text = input.text as string | undefined
-        if (text) {
-          await p.getByText(text).first().click({ timeout: 10_000 })
-          return { text: `Clicked element with text "${text}"` }
-        }
-        if (selector) {
-          await p.click(selector, { timeout: 10_000 })
-          return { text: `Clicked ${selector}` }
-        }
-        return { text: 'Error: provide either selector or text', isError: true }
-      } catch (e) {
-        return { text: `Click failed: ${(e as Error).message}`, isError: true }
-      }
-    }
-  }
-
-  const browserType: ToolDefinition = {
-    name: 'browser_type',
-    description: 'Type text into an input field by CSS selector. Output: "Typed \\"<text>\\" into <selector>".',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        selector: { type: 'string', description: 'CSS selector of the input field' },
-        text: { type: 'string', description: 'Text to type' }
-      },
-      required: ['selector', 'text']
-    },
-    timeoutMs: 15_000,
-    async execute(input) {
-      const selector = String(input.selector ?? '')
-      const text = String(input.text ?? '')
-      if (!selector || !text) return { text: 'Error: selector and text are required', isError: true }
-      try {
-        const p = await getSharedPage()
-        await p.fill(selector, text, { timeout: 10_000 })
-        return { text: `Typed "${text}" into ${selector}` }
-      } catch (e) {
-        return { text: `Type failed: ${(e as Error).message}`, isError: true }
-      }
-    }
-  }
-
-  const browserKey: ToolDefinition = {
-    name: 'browser_key',
-    description: 'Press a keyboard key or shortcut in the current browser page, e.g. Enter, Escape, Tab, Control+A. Output: "Pressed <key>".',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        key: { type: 'string', description: 'Playwright key or shortcut to press, e.g. Enter, Escape, Tab, Control+A' }
-      },
-      required: ['key']
-    },
-    timeoutMs: 10_000,
-    async execute(input) {
-      const key = String(input.key ?? '')
-      if (!key) return { text: 'Error: key is required', isError: true }
-      try {
-        const p = await getSharedPage()
-        await p.keyboard.press(key)
-        return { text: `Pressed ${key}` }
-      } catch (e) {
-        return { text: `Key press failed: ${(e as Error).message}`, isError: true }
-      }
-    }
-  }
-
-  const browserScroll: ToolDefinition = {
-    name: 'browser_scroll',
-    description: 'Scroll the current browser page or a scrollable element. Output: "Scrolled page by <x>,<y>" or "Scrolled <selector> by <x>,<y>".',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        deltaX: { type: 'number', description: 'Horizontal scroll delta in pixels. Default: 0' },
-        deltaY: { type: 'number', description: 'Vertical scroll delta in pixels. Default: 700' },
-        selector: { type: 'string', description: 'Optional CSS selector for a scrollable element' }
-      }
-    },
-    timeoutMs: 10_000,
-    async execute(input) {
-      const deltaX = Number(input.deltaX ?? 0)
-      const deltaY = Number(input.deltaY ?? 700)
-      const selector = typeof input.selector === 'string' && input.selector.trim() ? input.selector.trim() : ''
-      if (!Number.isFinite(deltaX) || !Number.isFinite(deltaY)) {
-        return { text: 'Error: deltaX and deltaY must be finite numbers', isError: true }
-      }
-      try {
-        const p = await getSharedPage()
-        if (selector) {
-          const locator = p.locator(selector).first()
-          await locator.scrollIntoViewIfNeeded({ timeout: 5_000 })
-          await locator.evaluate((el, args) => {
-            ;(el as HTMLElement).scrollBy(args.deltaX, args.deltaY)
-          }, { deltaX, deltaY })
-          return { text: `Scrolled ${selector} by ${deltaX},${deltaY}` }
-        }
-        await p.mouse.wheel(deltaX, deltaY)
-        return { text: `Scrolled page by ${deltaX},${deltaY}` }
-      } catch (e) {
-        return { text: `Scroll failed: ${(e as Error).message}`, isError: true }
-      }
-    }
-  }
-
-  const browserScreenshot: ToolDefinition = {
+  const screenshot: Tool = {
     name: 'browser_screenshot',
-    description: 'Take a screenshot of the current browser page. Output: "Screenshot captured (<width>x<height>)". The image is shown in the UI automatically. Use fullPage=true to capture the entire scrollable page.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        fullPage: { type: 'boolean', description: 'Capture full scrollable page. Default: false' }
-      }
-    },
-    timeoutMs: 15_000,
-    async execute(input) {
-      try {
-        const p = await getSharedPage()
-        const fullPage = (input.fullPage as boolean) ?? false
-        const buf = await p.screenshot({ fullPage, type: 'png' })
-        return { text: 'Screenshot captured', images: [buf.toString('base64')] }
-      } catch (e) {
-        return { text: `Screenshot failed: ${(e as Error).message}`, isError: true }
-      }
-    }
-  }
-
-  const browserExtractText: ToolDefinition = {
-    name: 'browser_extract_text',
     description:
-      'Extract text content from the current page. Output: plain text (max 5000 chars). Use selector to extract from a specific element only.',
+      'Capture the current page as an image (vision models only). Prefer ' +
+      'browser_extract_text to READ page content; use a screenshot only when ' +
+      'visual layout or pixel position matters.',
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    destructive: false,
+    inputSchema: { type: 'object', properties: {} },
+    async run(): Promise<ToolResult> {
+      const dataUrl = await browser.screenshot()
+      if (!dataUrl) {
+        return {
+          text: `Could not capture the page at ${browser.state().url || '(no page)'} — it may be blank or still loading. Use browser_extract_text or browser_snapshot to read it instead.`
+        }
+      }
+      return { text: `Page captured — ${browser.state().url}`, images: [dataUrl] }
+    }
+  }
+
+  const extract: Tool = {
+    name: 'browser_extract_text',
+    description: 'Return the visible text content of the current page.',
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    destructive: false,
+    inputSchema: { type: 'object', properties: {} },
+    async run(): Promise<ToolResult> {
+      return { text: (await browser.extractText()) || '(empty page)' }
+    }
+  }
+
+  const snapshot: Tool = {
+    name: 'browser_snapshot',
+    description:
+      'List the page\'s interactive elements as a numbered map (#ref <tag> label [href]). ' +
+      'Use this to find what to click or fill WITHOUT needing vision, then act with ' +
+      'browser_click_ref / browser_fill using the #ref number.',
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    destructive: false,
+    inputSchema: { type: 'object', properties: {} },
+    async run(): Promise<ToolResult> {
+      return { text: await browser.snapshot() }
+    }
+  }
+
+  const clickRef: Tool = {
+    name: 'browser_click_ref',
+    description: 'Click an interactive element by its #ref number from browser_snapshot (no pixels needed).',
+    // Destructive page interaction is owner-workspaces only: a remote messaging
+    // sender can't answer the resulting approval prompt (stranding the agent)
+    // and it's an action-injection/takeover vector. Remote research keeps the
+    // read-only navigate/extract/snapshot tools.
+    workspaces: ['assistant', 'code'],
+    destructive: true,
+    inputSchema: { type: 'object', properties: { ref: { type: 'number' } }, required: ['ref'] },
+    async run(input): Promise<ToolResult> {
+      const ok = await browser.clickRef(num(input.ref))
+      const s = browser.state()
+      return ok
+        ? { text: `Clicked element #${num(input.ref)}. Now at ${s.url} — "${s.title}".` }
+        : { text: `No element with ref #${num(input.ref)} — call browser_snapshot again.`, isError: true }
+    }
+  }
+
+  const fill: Tool = {
+    name: 'browser_fill',
+    description: 'Type text into an input/textarea by its #ref number from browser_snapshot.',
+    workspaces: ['assistant', 'code'],
+    destructive: true,
     inputSchema: {
       type: 'object',
-      properties: {
-        selector: { type: 'string', description: 'Optional CSS selector to extract text from a specific element' }
-      }
+      properties: { ref: { type: 'number' }, text: { type: 'string' } },
+      required: ['ref', 'text']
     },
-    timeoutMs: 10_000,
-    async execute(input) {
-      try {
-        const p = await getSharedPage()
-        const selector = input.selector as string | undefined
-        const text = selector
-          ? await p.textContent(selector)
-          : await p.textContent('body')
-        const cleaned = (text ?? '').replace(/\s+/g, ' ').trim()
-        return { text: cleaned.slice(0, 5000) + (cleaned.length > 5000 ? '\n...(truncated)' : '') }
-      } catch (e) {
-        return { text: `Extract failed: ${(e as Error).message}`, isError: true }
-      }
+    async run(input): Promise<ToolResult> {
+      const ok = await browser.fillRef(num(input.ref), String(input.text ?? ''))
+      return ok
+        ? { text: `Filled element #${num(input.ref)}.` }
+        : { text: `No fillable element with ref #${num(input.ref)}.`, isError: true }
     }
   }
 
-  const browserClose: ToolDefinition = {
-    name: 'browser_close',
-    description: 'Close the browser instance and release resources. Output: "Browser closed."',
+  const click: Tool = {
+    name: 'browser_click',
+    description: 'Click the page at normalized [0,1] viewport coordinates.',
+    workspaces: ['assistant', 'code'],
+    destructive: true,
+    inputSchema: { type: 'object', properties: { x: norm, y: norm }, required: ['x', 'y'] },
+    async run(input): Promise<ToolResult> {
+      await browser.click(num(input.x), num(input.y))
+      return { text: `Clicked page at (${num(input.x).toFixed(3)}, ${num(input.y).toFixed(3)}).` }
+    }
+  }
+
+  const type: Tool = {
+    name: 'browser_type',
+    description: 'Type text into the currently focused element on the page.',
+    workspaces: ['assistant', 'code'],
+    destructive: true,
+    inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
+    async run(input): Promise<ToolResult> {
+      await browser.type(String(input.text ?? ''))
+      return { text: 'Typed into page.' }
+    }
+  }
+
+  const key: Tool = {
+    name: 'browser_key',
+    description: 'Press a key/combo in the page (e.g. "Return", "ctrl+a").',
+    workspaces: ['assistant', 'code'],
+    destructive: true,
+    inputSchema: { type: 'object', properties: { key: { type: 'string' } }, required: ['key'] },
+    async run(input): Promise<ToolResult> {
+      await browser.key(String(input.key ?? ''))
+      return { text: `Pressed ${String(input.key)} in page.` }
+    }
+  }
+
+  const scroll: Tool = {
+    name: 'browser_scroll',
+    description: 'Scroll the page at normalized [0,1] coordinates. Positive dy scrolls down.',
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    destructive: false,
+    inputSchema: {
+      type: 'object',
+      properties: { x: norm, y: norm, dy: { type: 'number' } },
+      required: ['x', 'y', 'dy']
+    },
+    async run(input): Promise<ToolResult> {
+      await browser.scroll(num(input.x), num(input.y), num(input.dy))
+      return { text: 'Scrolled page.' }
+    }
+  }
+
+  const back: Tool = {
+    name: 'browser_back',
+    description: 'Navigate back in the embedded browser history.',
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    destructive: false,
     inputSchema: { type: 'object', properties: {} },
-    timeoutMs: 5_000,
-    async execute() {
-      try {
-        await cleanupSharedBrowser()
-        return { text: 'Browser closed.' }
-      } catch (e) {
-        return { text: `Close failed: ${(e as Error).message}`, isError: true }
-      }
+    async run(): Promise<ToolResult> {
+      browser.goBack()
+      return { text: 'Went back.' }
     }
   }
 
-  return [browserNavigate, browserClick, browserType, browserKey, browserScroll, browserScreenshot, browserExtractText, browserClose]
+  const reload: Tool = {
+    name: 'browser_reload',
+    description:
+      'Hard-reload the current page (bypassing cache) so you see the latest content on disk. ' +
+      'Use this after editing a file the page loads, instead of assuming the page changed.',
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    destructive: false,
+    inputSchema: { type: 'object', properties: {} },
+    async run(): Promise<ToolResult> {
+      browser.reload()
+      // Give the reload a moment to start, then report the fresh state.
+      await new Promise((r) => setTimeout(r, 600))
+      const s = browser.state()
+      return { text: `Reloaded (cache bypassed) — now at ${s.url || '(no page)'} "${s.title}". Use browser_snapshot or browser_extract_text to verify the current content.` }
+    }
+  }
+
+  const close: Tool = {
+    name: 'browser_close',
+    description:
+      'Close the embedded browser and return the UI to its normal layout. ' +
+      'Call this once you have finished the browsing part of the task — the ' +
+      'browser does NOT close on its own.',
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    destructive: false,
+    inputSchema: { type: 'object', properties: {} },
+    async run(): Promise<ToolResult> {
+      browser.show(false)
+      return { text: 'Closed the embedded browser.' }
+    }
+  }
+
+  return [navigate, screenshot, extract, snapshot, clickRef, fill, click, type, key, scroll, back, reload, close]
 }
 
-export { cleanupSharedBrowser as cleanupBrowser }
+function num(v: unknown): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : Number(v) || 0
+}

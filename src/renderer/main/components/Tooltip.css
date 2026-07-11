@@ -1,0 +1,26 @@
+.cdx-tooltip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  background: var(--cdx-slate-100);
+  color: var(--cdx-text-primary);
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-tooltip);
+  padding: var(--cdx-space-1-5) var(--cdx-space-2);
+  box-shadow: var(--cdx-shadow-md);
+  font-size: var(--cdx-text-caption);
+  z-index: var(--cdx-z-tooltip);
+  user-select: none;
+  animation: cdx-fade-up var(--cdx-duration-fast) var(--cdx-ease-default);
+}
+.cdx-tooltip__kbd {
+  font-family: var(--cdx-font-mono);
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-tertiary);
+  background: var(--cdx-interactive-hover);
+  border-radius: var(--cdx-radius-xs);
+  padding: 1px 5px;
+}
+.cdx-tooltip__arrow {
+  fill: var(--cdx-slate-100);
+}

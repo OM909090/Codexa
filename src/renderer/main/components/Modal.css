@@ -1,0 +1,83 @@
+.cdx-modal__backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--cdx-z-modal);
+  background: var(--cdx-bg-overlay);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+.cdx-modal {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: calc(var(--cdx-z-modal) + 1);
+  width: min(var(--cdx-modal-w, 520px), 94vw);
+  max-height: calc(100vh - 80px);
+  display: flex;
+  flex-direction: column;
+  background: var(--cdx-glass-l3-bg);
+  backdrop-filter: var(--cdx-glass-l3-blur) var(--cdx-glass-l3-saturate);
+  -webkit-backdrop-filter: var(--cdx-glass-l3-blur) var(--cdx-glass-l3-saturate);
+  border: var(--cdx-glass-l3-border);
+  border-radius: var(--cdx-radius-xl);
+  box-shadow: var(--cdx-shadow-2xl);
+  overflow: hidden;
+}
+.cdx-modal--sm { --cdx-modal-w: 400px; }
+.cdx-modal--md { --cdx-modal-w: 520px; }
+.cdx-modal--lg { --cdx-modal-w: 680px; }
+
+.cdx-modal__header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--cdx-space-3);
+  padding: var(--cdx-space-5) var(--cdx-space-6) var(--cdx-space-3);
+}
+.cdx-modal__titles {
+  display: flex;
+  flex-direction: column;
+  gap: var(--cdx-space-1);
+}
+.cdx-modal__title {
+  margin: 0;
+  font-size: var(--cdx-text-h3);
+  font-weight: 600;
+  color: var(--cdx-text-primary);
+}
+.cdx-modal__desc {
+  margin: 0;
+  font-size: var(--cdx-text-body-sm);
+  color: var(--cdx-text-tertiary);
+}
+.cdx-modal__close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: none;
+  background: transparent;
+  border-radius: var(--cdx-radius-sm);
+  color: var(--cdx-text-tertiary);
+  cursor: pointer;
+  transition: background var(--cdx-duration-normal) var(--cdx-ease-default);
+}
+.cdx-modal__close:hover {
+  background: var(--cdx-interactive-hover);
+  color: var(--cdx-text-primary);
+}
+.cdx-modal__body {
+  padding: var(--cdx-space-3) var(--cdx-space-6) var(--cdx-space-5);
+  overflow-y: auto;
+}
+.cdx-modal__footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--cdx-space-2);
+  padding: var(--cdx-space-4) var(--cdx-space-6);
+  border-top: 1px solid var(--cdx-border-subtle);
+}

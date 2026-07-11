@@ -1,69 +1,45 @@
-import type { ToolDefinitionWire } from '../provider/types'
-import type { EventScope } from '@shared/types'
-
-export interface ToolResult {
-  text: string
-  images?: string[]
-  isError?: boolean
-  meta?: Record<string, unknown>
-  /** Unified diff (when the tool mutated a file). Rendered as an inline diff in the UI. */
-  diff?: { path: string; diff: string; added: number; removed: number }
-}
-
-export interface ToolContext {
-  signal: AbortSignal
-  projectRoot: string
-  taskId?: string
-  toolId?: string
-  scope?: EventScope
-  /** V10: Sub-agent nesting depth (0 = top-level). Prevents infinite recursion. */
-  depth?: number
-}
-
-export interface ToolRetryPolicy {
-  /** Max attempts including the first try (1 = no retry, 3 = try twice on failure). */
-  attempts: number
-  /** Initial backoff delay; doubled per attempt. */
-  backoffMs: number
-}
+import type { WorkspaceId } from '@shared/types'
+import type { ToolResult } from '../contracts'
 
 /**
- * L-7: a function the ToolRegistry calls before executing a destructive
- * tool. It should resolve to `true` if the user allowed the call.
- * Wired by ChatService in main; not used by tests unless explicitly set.
+ * A single executable tool surfaced to the model. Shared by the registry and
+ * every builtin tool factory.
+ *
+ * `inputSchema` is a JSON Schema object describing the tool's parameters; the
+ * registry forwards it verbatim as the `parameters` of an OpenAI/Anthropic
+ * function definition. `workspaces` scopes which workspaces may see the tool
+ * (`'all'` = every workspace). `destructive` flags tools that mutate state and
+ * therefore may require approval before running.
  */
-export interface ToolApprovalContext {
-  toolName: string
-  toolId: string
-  taskId: string
-  input: Record<string, unknown>
-  destructive: boolean
-  scope?: EventScope
-}
-
-export type ToolApprovalMode = 'destructive' | 'all'
-
-export type ToolApprovalFn = (request: ToolApprovalContext) => Promise<boolean>
-
-export interface ToolDefinition {
-  name: string
-  description: string
-  inputSchema: { type: 'object'; properties: Record<string, unknown>; required?: string[] }
-  execute: (input: Record<string, unknown>, ctx: ToolContext) => Promise<ToolResult>
-  timeoutMs?: number
-  /** Optional auto-retry policy for transient failures. */
-  retry?: ToolRetryPolicy
+export interface Tool {
+  readonly name: string
+  readonly description: string
+  readonly inputSchema: Record<string, unknown>
+  readonly workspaces: WorkspaceId[] | 'all'
+  readonly destructive: boolean
   /**
-   * L-7: when true, the ToolRegistry pauses execution and asks the user
-   * to confirm via the approval modal before running this tool. The exact
-   * behavior is driven by `settings.permissions.toolApprovalPolicy`:
-   *  - 'auto': never asks
-   *  - 'confirm-destructive': asks when this flag is set
-   *  - 'confirm-all': asks for every tool (not just destructive)
+   * When true, the registry does NOT apply its per-tool timeout — for tools
+   * that legitimately run long (e.g. orchestrating subagents). Abort still
+   * propagates via the parent signal, so cancellation works. Defaults to false.
    */
-  destructive?: boolean
+  readonly longRunning?: boolean
+  /**
+   * Optional: produce a human-readable reason string for the destructive-tool
+   * approval prompt, derived from the concrete input. Lets a tool warn about a
+   * consequence the generic prompt can't convey — e.g. that a media send will
+   * transmit a LOCAL FILE off-device (bugfix.md §2.2). Returning undefined
+   * keeps the default prompt.
+   */
+  approvalReason?(input: Record<string, unknown>): string | undefined
+  run(input: Record<string, unknown>, signal: AbortSignal): Promise<ToolResult>
 }
 
-export function toWire(tools: ToolDefinition[]): ToolDefinitionWire[] {
-  return tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.inputSchema }))
+/** OpenAI/Anthropic-style function tool definition produced by `listFor`. */
+export interface ToolDefinition {
+  type: 'function'
+  function: {
+    name: string
+    description: string
+    parameters: Record<string, unknown>
+  }
 }

@@ -1,0 +1,73 @@
+import { isWorkspaceId, type TodoItem, type WorkspaceId } from '@shared/types'
+import type { IEventBus, ToolResult } from '../../../contracts'
+import type { Tool } from '../../types'
+
+/** Max checklist items kept — a plan longer than this is a smell. */
+const MAX_TODOS = 30
+
+/**
+ * `write_todos` — the agent's live plan/checklist for the current task
+ * (assistant + code). The model passes the FULL list each call (overwrite
+ * semantics), marking items pending → in_progress → completed as it works. The
+ * list is broadcast as a `todos` agent event so the UI renders a ticking
+ * checklist. The parent's taskId/workspace are injected by the orchestrator.
+ */
+export function createTodoTools(bus: IEventBus): Tool[] {
+  const writeTodos: Tool = {
+    name: 'write_todos',
+    description:
+      'Maintain a visible checklist of the steps for the CURRENT task. Call it at the start of any ' +
+      'multi-step job to lay out the plan, then call it again to update statuses as you go — mark the ' +
+      'step you are on as "in_progress" and finished steps as "completed". Always pass the COMPLETE ' +
+      'list (it replaces the previous one). Keep items short and action-oriented. Skip it for trivial ' +
+      'one-step requests.',
+    workspaces: ['assistant', 'code'],
+    destructive: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        todos: {
+          type: 'array',
+          description: 'The full, ordered checklist.',
+          items: {
+            type: 'object',
+            properties: {
+              text: { type: 'string', description: 'Short description of the step.' },
+              status: { type: 'string', enum: ['pending', 'in_progress', 'completed'], description: 'Current status.' }
+            },
+            required: ['text', 'status']
+          }
+        }
+      },
+      required: ['todos']
+    },
+    async run(input): Promise<ToolResult> {
+      const workspace: WorkspaceId = isWorkspaceId(input.__workspace) ? input.__workspace : 'assistant'
+      const taskId = typeof input.__taskId === 'string' ? input.__taskId : ''
+      const items = normalizeTodos(input.todos)
+      if (items.length === 0) return { text: 'Provide `todos` as a non-empty array of { text, status }.', isError: true }
+      bus.emit('agent:event', { type: 'todos', taskId, workspace, items })
+      const done = items.filter((t) => t.status === 'completed').length
+      const current = items.find((t) => t.status === 'in_progress')
+      return {
+        text: `Plan updated (${done}/${items.length} done)${current ? `. Now: ${current.text}` : ''}.`
+      }
+    }
+  }
+
+  return [writeTodos]
+}
+
+function normalizeTodos(raw: unknown): TodoItem[] {
+  if (!Array.isArray(raw)) return []
+  const out: TodoItem[] = []
+  for (const item of raw.slice(0, MAX_TODOS)) {
+    if (!item || typeof item !== 'object') continue
+    const o = item as Record<string, unknown>
+    const text = typeof o.text === 'string' ? o.text.trim() : ''
+    if (!text) continue
+    const status = o.status === 'in_progress' || o.status === 'completed' ? o.status : 'pending'
+    out.push({ text, status })
+  }
+  return out
+}

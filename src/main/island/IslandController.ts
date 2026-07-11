@@ -1,81 +1,31 @@
-import { BrowserWindow } from 'electron'
-import { IPC } from '@shared/ipc'
-import type { IslandMode, IslandState, IslandStatus, WorkspaceId } from '@shared/types'
+import type { IslandState, IslandMode } from '@shared/types'
+import type { IEventBus, IIslandController } from '../contracts'
 
 /**
- * Authoritative holder of the Dynamic Island state in the main process.
- * Any update is broadcast to every renderer (main window + island window) so
- * both stay perfectly in sync over IPC.
+ * Owns the dynamic-island state and broadcasts changes on the bus
+ * (`island:state`), which RendererFanout forwards to the island window.
  */
-export class IslandController {
-  private _state: IslandState
+export class IslandController implements IIslandController {
+  private current: IslandState
 
-  /** Read-only snapshot of the current island state. */
-  get state(): IslandState {
-    return this._state
-  }
-
-  constructor(mode: IslandMode, accent: string) {
-    this._state = {
-      status: 'idle',
-      mode,
-      caption: 'Ready',
-      accent,
-      workspace: 'assistant'
-    }
-  }
-
-  private broadcast(): void {
-    for (const w of BrowserWindow.getAllWindows()) {
-      if (!w.isDestroyed()) {
-        try {
-          w.webContents.send(IPC.islandState, this._state)
-        } catch (err) {
-          console.error('[island] broadcast failed:', err)
-        }
-      }
-    }
-  }
-
-  /** Push the current state to a single window (e.g. on its first load). */
-  pushTo(win: BrowserWindow): void {
-    try {
-      if (!win.isDestroyed()) win.webContents.send(IPC.islandState, this._state)
-    } catch (err) {
-      console.error('[island] pushTo failed:', err)
-    }
-  }
-
-  update(patch: Partial<IslandState>): void {
-    this._state = { ...this._state, ...patch }
-    this.broadcast()
-  }
-
-  setStatus(status: IslandStatus, caption?: string): void {
-    this.update({ status, ...(caption !== undefined ? { caption } : {}) })
+  constructor(
+    private readonly bus: IEventBus,
+    mode: IslandMode,
+    accent: string
+  ) {
+    this.current = { status: 'idle', mode, accent }
   }
 
   setMode(mode: IslandMode): void {
-    this.update({ mode })
+    this.setState({ mode })
   }
 
-  setAccent(accent: string): void {
-    this.update({ accent })
+  setState(patch: Partial<IslandState>): void {
+    this.current = { ...this.current, ...patch }
+    this.bus.emit('island:state', this.current)
   }
 
-  setWorkspace(workspace: WorkspaceId): void {
-    this.update({ workspace })
-  }
-
-  broadcastVoiceState(status: string, caption: string): void {
-    for (const w of BrowserWindow.getAllWindows()) {
-      if (!w.isDestroyed()) {
-        try {
-          w.webContents.send(IPC.voiceState, { status, caption })
-        } catch (err) {
-          console.error('[island] voiceState broadcast failed:', err)
-        }
-      }
-    }
+  state(): IslandState {
+    return { ...this.current }
   }
 }

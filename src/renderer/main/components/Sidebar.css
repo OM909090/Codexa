@@ -1,0 +1,257 @@
+.cdx-sidebar {
+  grid-area: sidebar;
+  --sb-w: 272px;
+  width: var(--sb-w);
+  display: flex;
+  flex-direction: column;
+  gap: var(--cdx-space-4);
+  padding: var(--cdx-space-4) var(--cdx-space-3);
+  /* Translucent charcoal panel — no hard VSCode divider. The ambient app glow
+     bleeds through so the rail feels like it's floating over depth. */
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.022), rgba(255, 255, 255, 0));
+  backdrop-filter: blur(14px) saturate(115%);
+  -webkit-backdrop-filter: blur(14px) saturate(115%);
+  border-right: 1px solid var(--cdx-border-subtle);
+  overflow: hidden;
+  transition: width var(--cdx-duration-moderate) var(--cdx-ease-default);
+}
+.cdx-sidebar.collapsed { --sb-w: 64px; }
+.cdx-sidebar.collapsed .cdx-sidebar__label,
+.cdx-sidebar.collapsed .cdx-sidebar__kbd,
+.cdx-sidebar.collapsed .cdx-sidebar__brand-text { display: none; }
+/* Stack the logo above the expand chevron so the expand control stays visible
+   inside the narrow rail (otherwise it overflows and gets clipped). */
+.cdx-sidebar.collapsed .cdx-sidebar__brand {
+  flex-direction: column;
+  gap: var(--cdx-space-1-5);
+  padding: var(--cdx-space-1) 0;
+}
+.cdx-sidebar.collapsed .cdx-sidebar__new,
+.cdx-sidebar.collapsed .cdx-sidebar__search,
+.cdx-sidebar.collapsed .cdx-ws-tab,
+.cdx-sidebar.collapsed .cdx-nav-row { justify-content: center; padding: 8px; }
+.cdx-sidebar.collapsed .cdx-sess { justify-content: center; }
+
+.cdx-sidebar__top { display: flex; flex-direction: column; gap: var(--cdx-space-1-5); }
+
+.cdx-sidebar__brand {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  padding: var(--cdx-space-1) var(--cdx-space-2);
+}
+.cdx-sidebar__logo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--cdx-radius-lg);
+  background: var(--cdx-gradient-brand);
+  color: #fff;
+  box-shadow: var(--cdx-glow-violet-sm), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  flex-shrink: 0;
+}
+.cdx-sidebar__brand-text { font-weight: 700; font-size: var(--cdx-text-h4); flex: 1; letter-spacing: -0.01em; }
+.cdx-sidebar__collapse {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  background: transparent;
+  border: none;
+  border-radius: var(--cdx-radius-sm);
+  color: var(--cdx-text-tertiary);
+  cursor: pointer;
+}
+.cdx-sidebar__collapse:hover { background: var(--cdx-interactive-hover); color: var(--cdx-text-primary); }
+
+.cdx-sidebar__new {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  width: 100%;
+  padding: 10px 12px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--cdx-border-default);
+  color: var(--cdx-text-primary);
+  border-radius: var(--cdx-radius-lg);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  font-weight: 600;
+  font-size: var(--cdx-text-body);
+  cursor: pointer;
+  transition: background var(--cdx-duration-normal) var(--cdx-ease-default),
+    border-color var(--cdx-duration-normal) var(--cdx-ease-default),
+    box-shadow var(--cdx-duration-normal) var(--cdx-ease-default);
+}
+.cdx-sidebar__new:hover {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: color-mix(in srgb, #8b5cf6 45%, transparent);
+  box-shadow: var(--cdx-glow-violet-sm), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+.cdx-sidebar__new .cdx-sidebar__label { flex: 1; text-align: left; }
+
+.cdx-sidebar__search {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  width: 100%;
+  padding: 9px 12px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-lg);
+  color: var(--cdx-text-tertiary);
+  font-size: var(--cdx-text-body-sm);
+  cursor: pointer;
+  transition: background var(--cdx-duration-normal) var(--cdx-ease-default),
+    border-color var(--cdx-duration-normal) var(--cdx-ease-default);
+}
+.cdx-sidebar__search:hover { background: rgba(255, 255, 255, 0.06); border-color: var(--cdx-border-default); }
+.cdx-sidebar__search .cdx-sidebar__label { flex: 1; text-align: left; }
+.cdx-sidebar__kbd {
+  font-family: var(--cdx-font-mono);
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-faint);
+}
+
+.cdx-sidebar__switcher {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 3px;
+  padding: 4px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-lg);
+  margin-top: var(--cdx-space-1);
+}
+.cdx-sidebar.collapsed .cdx-sidebar__switcher { grid-template-columns: 1fr; }
+.cdx-ws-tab {
+  position: relative;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--cdx-space-1-5);
+  height: 30px;
+  border: none;
+  background: transparent;
+  border-radius: var(--cdx-radius-sm);
+  color: var(--cdx-text-tertiary);
+  font-size: var(--cdx-text-body-sm);
+  font-weight: 500;
+  cursor: pointer;
+  transition: color var(--cdx-duration-normal), background var(--cdx-duration-normal);
+}
+.cdx-ws-tab .cdx-sidebar__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cdx-ws-tab:hover { color: var(--cdx-text-primary); background: var(--cdx-interactive-hover); }
+.cdx-ws-tab.active {
+  color: var(--cdx-text-primary);
+  background: color-mix(in srgb, #8b5cf6 18%, var(--cdx-interactive-selected));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, #8b5cf6 30%, transparent);
+}
+.cdx-ws-tab.active::after {
+  content: '';
+  position: absolute;
+  bottom: -2px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 60%;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--ws-color, var(--cdx-accent-500));
+}
+.cdx-ws-tab__icon { display: inline-flex; }
+
+.cdx-sidebar__scroll {
+  flex: 1;
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: var(--cdx-space-1);
+  min-height: 0;
+}
+.cdx-sidebar__empty {
+  padding: var(--cdx-space-4) var(--cdx-space-2);
+  font-size: var(--cdx-text-body-sm);
+  color: var(--cdx-text-muted);
+  text-align: center;
+}
+
+.cdx-sess-group { display: flex; flex-direction: column; gap: 1px; margin-bottom: var(--cdx-space-2); }
+.cdx-sess-group__label {
+  padding: var(--cdx-space-1-5) var(--cdx-space-2) var(--cdx-space-1);
+  font-size: var(--cdx-text-overline);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--cdx-text-faint);
+}
+.cdx-sess {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  width: 100%;
+  padding: 6px 8px;
+  min-height: 32px;
+  background: transparent;
+  border: none;
+  border-radius: var(--cdx-radius-sm);
+  color: var(--cdx-text-secondary);
+  cursor: pointer;
+  text-align: left;
+  transition: background var(--cdx-duration-fast) var(--cdx-ease-default);
+}
+.cdx-sess:hover { background: var(--cdx-interactive-hover); }
+.cdx-sess.selected { background: var(--cdx-interactive-selected); }
+.cdx-sess__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--ws-color, var(--cdx-accent-500));
+}
+.cdx-sess__title {
+  flex: 1;
+  font-size: var(--cdx-text-body-sm);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cdx-sess__time { font-size: var(--cdx-text-micro); color: var(--cdx-text-faint); flex-shrink: 0; }
+
+.cdx-sidebar__bottom {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-top: var(--cdx-space-2);
+  border-top: 1px solid var(--cdx-border-subtle);
+}
+.cdx-nav-row {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2-5);
+  width: 100%;
+  padding: 9px 11px;
+  background: transparent;
+  border: none;
+  border-radius: var(--cdx-radius-md);
+  color: var(--cdx-text-secondary);
+  font-size: var(--cdx-text-body-sm);
+  cursor: pointer;
+  text-align: left;
+  transition: background var(--cdx-duration-normal) var(--cdx-ease-default),
+    color var(--cdx-duration-normal) var(--cdx-ease-default);
+}
+.cdx-nav-row .cdx-sidebar__label { flex: 1; }
+.cdx-nav-row:hover { background: var(--cdx-interactive-hover); color: var(--cdx-text-primary); }
+.cdx-nav-row.selected {
+  background: color-mix(in srgb, #8b5cf6 16%, var(--cdx-interactive-selected));
+  color: var(--cdx-text-primary);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, #8b5cf6 26%, transparent);
+}

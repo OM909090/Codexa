@@ -1,223 +1,213 @@
-import { watch, type FSWatcher } from 'node:fs'
-import { readFile, writeFile, mkdir, readdir, stat, rm, rename } from 'node:fs/promises'
-import { dirname, extname } from 'node:path'
-import type { FileNode, FileContent } from '@shared/ipc'
+import { readFile, writeFile, readdir, mkdir, stat, open } from 'node:fs/promises'
+import type { Dirent } from 'node:fs'
+import { join, basename, dirname } from 'node:path'
+import type { FileNode } from '@shared/ipc'
+import type { OperationalLimits } from '@shared/settings'
+import { createLogger } from '@shared/logger'
+import type { IFileService } from '../contracts'
 import type { PathValidator } from '../security/PathValidator'
 
-const IGNORE = new Set([
-  'node_modules', '.git', 'dist', 'dist-electron', '__pycache__',
-  '.next', '.nuxt', 'target', 'build', '.cache', 'coverage', 'out',
-  '.venv', 'venv', '.idea', '.vscode', '.qodo', '.claude'
+const log = createLogger('services:file')
+
+/** Directory names never descended into when building a tree. */
+const SKIP_DIRS = new Set([
+  'node_modules', '.git', '.hg', '.svn',
+  '.venv', '.venv-kokoro', 'venv', '__pycache__',
+  'out', 'dist', 'build', 'target', '.next', '.turbo', '.cache', 'coverage'
 ])
 
-const LANG_MAP: Record<string, string> = {
-  '.ts': 'typescript', '.tsx': 'typescript', '.js': 'javascript', '.jsx': 'javascript', '.mjs': 'javascript',
-  '.py': 'python', '.rs': 'rust', '.go': 'go', '.java': 'java', '.c': 'c', '.cpp': 'cpp', '.h': 'c',
-  '.cs': 'csharp', '.rb': 'ruby', '.php': 'php', '.html': 'html', '.css': 'css', '.scss': 'scss',
-  '.json': 'json', '.yaml': 'yaml', '.yml': 'yaml', '.toml': 'ini', '.ini': 'ini',
-  '.md': 'markdown', '.mdx': 'markdown', '.sh': 'shell', '.bash': 'shell', '.zsh': 'shell',
-  '.sql': 'sql', '.xml': 'xml', '.svg': 'xml', '.vue': 'html', '.svelte': 'html'
+/** Per-directory entry cap (kept constant; depth/node caps are configurable). */
+const MAX_ENTRIES_PER_DIR = 1000
+/** Bytes sniffed from a file head when detecting binary content. */
+const BINARY_SNIFF_BYTES = 8 * 1024
+
+/** Maximum write content size (10 MiB). Prevents OOM from huge writes. */
+const MAX_WRITE_BYTES = 10_485_760
+
+/** Maximum concurrent file operations to prevent fd exhaustion. */
+const MAX_CONCURRENT_OPS = 50
+
+/**
+ * Filesystem access for the main process.
+ *
+ * `read`/`write` route the path through {@link PathValidator.validate} (which
+ * realpath-resolves and firewalls it). `tree` validates the ROOT once, then
+ * walks with plain `readdir` (no per-node realpath — that was O(nodes) sync
+ * syscalls and froze the app), skipping symlinked entries so traversal can't
+ * escape the root, and is bounded by configurable depth / total-node / per-dir
+ * caps that now SIGNAL truncation (bugfix.md §2.7) instead of failing silently.
+ *
+ * `read` is bounded (bugfix.md §2.6): huge or binary files are rejected with a
+ * clear error rather than loaded unbounded into memory. `write` creates missing
+ * parent directories within the validated root (bugfix.md §2.5).
+ *
+ * Hardening:
+ *   - Write content size limit (prevents OOM from massive writes).
+ *   - Concurrent operation semaphore (prevents fd exhaustion).
+ *   - Binary content validation on write (prevents accidental binary writes).
+ *   - Path validation on all operations via PathValidator.
+ */
+export class FileService implements IFileService {
+  private activeOps = 0
+
+  constructor(
+    private readonly paths: PathValidator,
+    private readonly getLimits: () => OperationalLimits
+  ) {}
+
+  async read(p: string): Promise<string> {
+    const safe = this.paths.validate(p)
+    const limits = this.getLimits()
+
+    this.acquireOp()
+    try {
+      // Bound the read: refuse files above the configured cap so a giant/binary
+      // file can't spike main-process memory or produce an oversized IPC payload.
+      const info = await stat(safe)
+      if (info.size > limits.fileReadMaxBytes) {
+        throw new Error(
+          `file too large to read (${info.size} bytes > ${limits.fileReadMaxBytes} cap); ` +
+            `use run_command (e.g. head/sed) for a ranged read`
+        )
+      }
+      if (info.size > 0 && (await isBinary(safe))) {
+        throw new Error('file appears to be binary; refusing to read as text')
+      }
+      return readFile(safe, 'utf8')
+    } finally {
+      this.releaseOp()
+    }
+  }
+
+  async write(p: string, content: string): Promise<void> {
+    const safe = this.paths.validate(p)
+
+    // --- Hardening: write content size limit ---
+    const byteSize = Buffer.byteLength(content, 'utf8')
+    if (byteSize > MAX_WRITE_BYTES) {
+      throw new Error(
+        `write content too large (${byteSize} bytes > ${MAX_WRITE_BYTES} cap); ` +
+          `split into smaller writes or use run_command`
+      )
+    }
+
+    // --- Hardening: reject null bytes in content (likely binary data) ---
+    if (content.includes('\0')) {
+      log.warn('write rejected: content contains null bytes (likely binary)', safe)
+      throw new Error('write content contains null bytes — use a binary-safe method or check the data')
+    }
+
+    this.acquireOp()
+    try {
+      // Create missing parent directories INSIDE the validated root so generating
+      // new nested files (src/new/module/file.ts) succeeds instead of ENOENT.
+      // `safe` is already firewalled, so mkdir cannot escape the granted root.
+      await mkdir(dirname(safe), { recursive: true })
+      await writeFile(safe, content, 'utf8')
+    } finally {
+      this.releaseOp()
+    }
+  }
+
+  async tree(root: string): Promise<FileNode[]> {
+    const safeRoot = this.paths.validate(root)
+    const limits = this.getLimits()
+    const budget = { remaining: limits.treeMaxNodes }
+    const { nodes } = await this.walk(safeRoot, 0, budget, limits.treeMaxDepth)
+    return nodes
+  }
+
+  /** Acquire a slot in the concurrent operations semaphore. */
+  private acquireOp(): void {
+    if (this.activeOps >= MAX_CONCURRENT_OPS) {
+      throw new Error(`FileService: too many concurrent operations (${MAX_CONCURRENT_OPS}) — try again shortly`)
+    }
+    this.activeOps++
+  }
+
+  private releaseOp(): void {
+    this.activeOps--
+  }
+
+  /** Returns the directory's nodes and whether its listing was cut short. */
+  private async walk(
+    dir: string,
+    depth: number,
+    budget: { remaining: number },
+    maxDepth: number
+  ): Promise<{ nodes: FileNode[]; truncated: boolean }> {
+    if (budget.remaining <= 0) return { nodes: [], truncated: true }
+
+    let entries: Dirent[]
+    try {
+      entries = await readdir(dir, { withFileTypes: true })
+    } catch (err) {
+      log.warn('readdir failed', dir, err)
+      return { nodes: [], truncated: false }
+    }
+
+    // At the depth cap we don't descend, but signal truncation only when the
+    // directory actually has descendible/listable entries (avoids marking an
+    // empty leaf dir as truncated).
+    if (depth >= maxDepth) {
+      const hasEntries = entries.some(
+        (e) => !e.isSymbolicLink() && (e.isFile() || (e.isDirectory() && !SKIP_DIRS.has(e.name)))
+      )
+      return { nodes: [], truncated: hasEntries }
+    }
+
+    const nodes: FileNode[] = []
+    let count = 0
+    let truncated = false
+    for (const entry of entries) {
+      if (budget.remaining <= 0 || count >= MAX_ENTRIES_PER_DIR) {
+        // More entries existed than we were allowed to emit.
+        truncated = true
+        break
+      }
+      // Skip symlinks entirely — without realpath checks they could otherwise
+      // point outside the workspace root.
+      if (entry.isSymbolicLink()) continue
+      const name = entry.name
+      const childPath = join(dir, name)
+
+      if (entry.isDirectory()) {
+        if (SKIP_DIRS.has(name)) continue
+        budget.remaining--
+        count++
+        const child = await this.walk(childPath, depth + 1, budget, maxDepth)
+        const node: FileNode = { name, path: childPath, type: 'dir', children: child.nodes }
+        if (child.truncated) node.truncated = true
+        nodes.push(node)
+      } else if (entry.isFile()) {
+        budget.remaining--
+        count++
+        nodes.push({ name, path: childPath, type: 'file' })
+      }
+    }
+
+    nodes.sort(compareNodes)
+    return { nodes, truncated }
+  }
 }
 
-export class FileService {
-  private watchers = new Map<string, FSWatcher>()
-  private watchedRoot: string | null = null
-  private watchListener: ((data: { event: string; path: string }) => void) | null = null
-  private rewatchTimer: ReturnType<typeof setTimeout> | null = null
-  private pollTimer: ReturnType<typeof setInterval> | null = null
-  private knownPaths = new Set<string>()
-
-  constructor(_pathValidator?: PathValidator) { /* injected via DI */ }
-
-  async readFile(path: string): Promise<FileContent> {
-    const content = await readFile(path, 'utf-8')
-    return { path, content, language: this.getLanguage(path) }
-  }
-
-  async writeFile(path: string, content: string): Promise<void> {
-    await mkdir(dirname(path), { recursive: true })
-    await writeFile(path, content, 'utf-8')
-  }
-
-  async createFile(path: string, type: 'file' | 'directory'): Promise<void> {
-    if (type === 'directory') {
-      await mkdir(path, { recursive: true })
-    } else {
-      await mkdir(dirname(path), { recursive: true })
-      await writeFile(path, '', 'utf-8')
+/** Detect binary content via a NUL-byte sniff of the file head. */
+async function isBinary(path: string): Promise<boolean> {
+  const fh = await open(path, 'r')
+  try {
+    const buf = Buffer.alloc(BINARY_SNIFF_BYTES)
+    const { bytesRead } = await fh.read(buf, 0, BINARY_SNIFF_BYTES, 0)
+    for (let i = 0; i < bytesRead; i++) {
+      if (buf[i] === 0) return true
     }
+    return false
+  } finally {
+    await fh.close().catch(() => undefined)
   }
+}
 
-  async deleteFile(path: string): Promise<void> {
-    await rm(path, { recursive: true })
-  }
-
-  async renameFile(oldPath: string, newPath: string): Promise<void> {
-    await rename(oldPath, newPath)
-  }
-
-  async listFiles(rootPath: string, depth = 4): Promise<FileNode[]> {
-    return this.buildTree(rootPath, rootPath, 0, depth)
-  }
-
-  private async buildTree(root: string, current: string, currentDepth: number, maxDepth: number): Promise<FileNode[]> {
-    if (currentDepth >= maxDepth) return []
-    let entries: string[]
-    try {
-      entries = await readdir(current)
-    } catch {
-      return []
-    }
-    const filtered = entries.filter((entry) => !IGNORE.has(entry) && !entry.startsWith('.'))
-    const stats = await Promise.allSettled(
-      filtered.map((entry) => stat(`${current}/${entry}`).then((s) => ({ entry, s })))
-    )
-    const nodes: FileNode[] = []
-    for (let i = 0; i < filtered.length; i++) {
-      const result = stats[i]
-      if (!result || result.status !== 'fulfilled') continue
-      const { entry, s } = result.value
-      const fullPath = `${current}/${entry}`
-      if (s.isDirectory()) {
-        const children = await this.buildTree(root, fullPath, currentDepth + 1, maxDepth)
-        nodes.push({ name: entry, path: fullPath, type: 'directory', children, modified: s.mtimeMs })
-      } else {
-        nodes.push({
-          name: entry, path: fullPath, type: 'file',
-          extension: extname(entry), size: s.size, modified: s.mtimeMs
-        })
-      }
-    }
-    return nodes.sort((a, b) => a.type !== b.type ? (a.type === 'directory' ? -1 : 1) : a.name.localeCompare(b.name))
-  }
-
-  getLanguage(path: string): string {
-    return LANG_MAP[extname(path).toLowerCase()] ?? 'plaintext'
-  }
-
-  async watchTree(rootPath: string, onEvent: (data: { event: string; path: string }) => void): Promise<void> {
-    if (this.watchedRoot && this.watchedRoot !== rootPath) {
-      this.disposeWatchers()
-    } else if (this.watchers.size > 0) {
-      this.disposeWatchers()
-    }
-    this.watchedRoot = rootPath
-    this.watchListener = onEvent
-    this.knownPaths = await this.snapshotPaths(rootPath)
-    await this.attachWatchers(rootPath)
-    this.startPollingFallback()
-  }
-
-  disposeWatchers(): void {
-    if (this.rewatchTimer) clearTimeout(this.rewatchTimer)
-    if (this.pollTimer) clearInterval(this.pollTimer)
-    this.rewatchTimer = null
-    this.pollTimer = null
-    for (const watcher of this.watchers.values()) watcher.close()
-    this.watchers.clear()
-    this.watchedRoot = null
-    this.watchListener = null
-    this.knownPaths.clear()
-  }
-
-  private async attachWatchers(current: string): Promise<void> {
-    if (this.watchers.has(current)) return
-    try {
-      const watcher = watch(current, (_eventType, filename) => {
-        const name = filename?.toString() ?? ''
-        if (name && (IGNORE.has(name) || name.startsWith('.'))) return
-        const fullPath = name ? `${current}/${name}` : current
-        this.watchListener?.({ event: 'change', path: fullPath })
-        this.scheduleRewatch()
-      })
-      watcher.on('error', () => {
-        this.watchers.delete(current)
-      })
-      this.watchers.set(current, watcher)
-    } catch {
-      return
-    }
-
-    let entries: string[]
-    try {
-      entries = await readdir(current)
-    } catch {
-      return
-    }
-
-    for (const entry of entries) {
-      if (IGNORE.has(entry) || entry.startsWith('.')) continue
-      const fullPath = `${current}/${entry}`
-      try {
-        const s = await stat(fullPath)
-        if (s.isDirectory()) await this.attachWatchers(fullPath)
-      } catch {
-        continue
-      }
-    }
-  }
-
-  private scheduleRewatch(): void {
-    if (!this.watchedRoot || !this.watchListener) return
-    if (this.rewatchTimer) clearTimeout(this.rewatchTimer)
-    this.rewatchTimer = setTimeout(() => {
-      const root = this.watchedRoot
-      if (!root || !this.watchListener) return
-      void this.reattachWatchers(root)
-    }, 200)
-  }
-
-  private async reattachWatchers(root: string): Promise<void> {
-    for (const watcher of this.watchers.values()) watcher.close()
-    this.watchers.clear()
-    await this.attachWatchers(root)
-  }
-
-  private startPollingFallback(): void {
-    if (this.pollTimer) clearInterval(this.pollTimer)
-    this.pollTimer = setInterval(() => {
-      void this.pollForChanges()
-    }, 500)
-  }
-
-  private async pollForChanges(): Promise<void> {
-    const root = this.watchedRoot
-    const listener = this.watchListener
-    if (!root || !listener) return
-    const next = await this.snapshotPaths(root)
-    for (const path of next) {
-      if (!this.knownPaths.has(path)) listener({ event: 'change', path })
-    }
-    for (const path of this.knownPaths) {
-      if (!next.has(path)) listener({ event: 'change', path })
-    }
-    this.knownPaths = next
-  }
-
-  private async snapshotPaths(root: string): Promise<Set<string>> {
-    const paths = new Set<string>()
-    await this.collectPaths(root, paths)
-    return paths
-  }
-
-  private async collectPaths(current: string, paths: Set<string>): Promise<void> {
-    let entries: string[]
-    try {
-      entries = await readdir(current)
-    } catch {
-      return
-    }
-
-    for (const entry of entries) {
-      if (IGNORE.has(entry) || entry.startsWith('.')) continue
-      const fullPath = `${current}/${entry}`
-      paths.add(fullPath)
-      try {
-        const s = await stat(fullPath)
-        if (s.isDirectory()) await this.collectPaths(fullPath, paths)
-      } catch {
-        continue
-      }
-    }
-  }
+/** Directories first, then files; alphabetical within each group. */
+function compareNodes(a: FileNode, b: FileNode): number {
+  if (a.type !== b.type) return a.type === 'dir' ? -1 : 1
+  return basename(a.name).localeCompare(basename(b.name))
 }

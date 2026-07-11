@@ -1,0 +1,43 @@
+.cdx-imgview {
+  position: fixed;
+  inset: 0;
+  z-index: var(--cdx-z-max, 9999);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--cdx-space-8, 32px);
+  background: rgba(6, 6, 10, 0.86);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  cursor: zoom-out;
+  animation: cdx-fade-in var(--cdx-duration-fast, 120ms) var(--cdx-ease-out, ease);
+}
+.cdx-imgview__img {
+  max-width: 92vw;
+  max-height: 88vh;
+  object-fit: contain;
+  border-radius: var(--cdx-radius-md, 8px);
+  box-shadow: var(--cdx-shadow-2xl);
+  cursor: default;
+  animation: cdx-scale-in var(--cdx-duration-normal, 150ms) var(--cdx-spring-snappy, ease);
+}
+.cdx-imgview__close {
+  position: absolute;
+  top: var(--cdx-space-5, 20px);
+  right: var(--cdx-space-5, 20px);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border: 1px solid var(--cdx-border-strong);
+  border-radius: var(--cdx-radius-full, 999px);
+  background: var(--cdx-glass-l2-bg);
+  color: var(--cdx-text-primary);
+  cursor: pointer;
+  transition: background var(--cdx-duration-fast) var(--cdx-ease-out);
+}
+.cdx-imgview__close:hover { background: var(--cdx-interactive-active); }
+@media (prefers-reduced-motion: reduce) {
+  .cdx-imgview, .cdx-imgview__img { animation: none; }
+}

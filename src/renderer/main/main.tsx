@@ -1,22 +1,16 @@
-import React from 'react'
+import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import '../theme.css'
-import './Sidebar.css'
-import './EmptyState.css'
-import './ToolApprovalModal.css'
-import './workspaces/code/code.css'
-import './workspaces/code/aurora-code.css'
-import './aurora-settings.css'
 import { App } from './App'
-import { ErrorBoundary } from './ErrorBoundary'
+import { ErrorBoundary } from './components/ErrorBoundary'
 
-const root = document.getElementById('root')
-if (!root) throw new Error('Root element not found')
+const container = document.getElementById('root')
+if (!container) throw new Error('Root container #root not found')
 
-createRoot(root).render(
-  <React.StrictMode>
+createRoot(container).render(
+  <StrictMode>
     <ErrorBoundary>
       <App />
     </ErrorBoundary>
-  </React.StrictMode>
+  </StrictMode>
 )

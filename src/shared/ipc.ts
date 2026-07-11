@@ -1,293 +1,179 @@
-import { z } from 'zod'
-import type { AgentEvent, AppPing, DiscoveredServer, EventScope, IslandMode, IslandState, MCPSetupResult, PlatformId, WindowAction } from './types'
-import type { Settings, SettingsPatch } from './settings'
+import type { AgentEvent, IslandState, VoiceState, VoiceOption, VoiceEngineInfo, WorkspaceId, PlatformId, Rect, BrowserState, AgentControl, WhatsAppState, WhatsAppContact, WhatsAppMessage, KgNodeType, KgEdgeType, ToolUseBlock, ToolResultPayload } from './types'
+import type { Settings, ReasoningEffort } from './settings'
+import type { OrchState, OrchRun, OrchEvent, OrchStartOptions } from './orchestration'
 
-// ─── Zod validation schemas for IPC payloads ──────────────────────────────
-// Used in preload (argument validation) and main handlers (input validation).
+/**
+ * The renderer ↔ main IPC contract. Three parts kept in lockstep:
+ *   1. `IPC` — channel-name constants (no magic strings anywhere else).
+ *   2. DTOs — payload shapes crossing the bridge.
+ *   3. `CodexaApi` — the typed `window.codexa` surface exposed by preload.
+ *
+ * This is the frozen contract: preload, every IPC handler, and the renderer
+ * all import from here. Add a feature => add a channel + a CodexaApi method.
+ */
 
-export const WorkspaceIdSchema = z.enum(['assistant', 'code'])
-
-export const PlatformIdSchema = z.enum(['desktop', 'code_editor', 'telegram'])
-
-export const WindowActionSchema = z.enum(['minimize', 'maximize', 'close', 'to-island', 'restore'])
-
-export const IslandModeSchema = z.enum(['docked', 'persistent'])
-
-export const IslandSnapCornerSchema = z.enum(['top-left', 'top-right', 'bottom-left', 'bottom-right'])
-
-export const VoiceControlActionSchema = z.enum(['start', 'stop', 'transcript', 'tts-done', 'tts-failed', 'barge_in'])
-
-export const FileCreateTypeSchema = z.enum(['file', 'directory'])
-
-export const ChatSendSchema = z.string().min(1).max(100_000)
-
-export const TaskIdSchema = z.string().min(1).max(128)
-
-export const SessionIdSchema = z.string().min(1).max(256)
-
-export const WorkspaceArgSchema = z.string().min(1).max(64)
-
-export const FilePathSchema = z.string().min(1).max(4096)
-
-export const TerminalIdSchema = z.string().min(1).max(128)
-
-export const TerminalColsSchema = z.number().int().min(1).max(10000)
-
-export const TerminalRowsSchema = z.number().int().min(1).max(10000)
-
-export const TerminalDataSchema = z.string().max(1_000_000)
-
-export const MCPIdSchema = z.string().min(1).max(256)
-
-export const MCPQuerySchema = z.string().min(1).max(1000)
-
-export const PipelineIdSchema = z.string().min(1).max(256)
-
-export const PipelineBriefSchema = z.string().min(1).max(50_000)
-
-export const RunIdSchema = z.string().min(1).max(256)
-
-export const VoiceTextSchema = z.string().min(1).max(50_000)
-
-export const ToolApprovedSchema = z.boolean()
-
-export const SessionsLimitSchema = z.number().int().min(1).max(500).default(20)
-
-export const AppsQuerySchema = z.string().max(500).optional()
-
-export const ToolIdSchema = z.string().min(1).max(256)
-
-export const SafeMCPIdSchema = z.string().min(1).max(256).regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/)
-
-const HeaderNameSchema = z.string().min(1).max(128).regex(/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/)
-
-export const MCPServerInputSchema = z.object({
-  id: SafeMCPIdSchema,
-  name: z.string().min(1).max(256),
-  command: z.string().min(1).max(4096).optional(),
-  args: z.array(z.string().max(4096)).max(100).optional(),
-  env: z.record(z.string().min(1).max(256), z.string().max(4096)).optional(),
-  url: z.string().url().max(2048).optional(),
-  headers: z.record(HeaderNameSchema, z.string().max(4096)).optional(),
-  transport: z.enum(['stdio', 'sse']),
-  enabled: z.boolean()
-}).strict()
-
-export const DiscoveredServerSchema = z.object({
-  id: SafeMCPIdSchema,
-  name: z.string().min(1).max(256),
-  description: z.string().max(4000),
-  command: z.string().min(1).max(4096),
-  args: z.array(z.string().max(4096)).max(100),
-  env: z.record(z.string().min(1).max(256), z.string().max(4096)).optional(),
-  transport: z.enum(['stdio', 'sse']),
-  source: z.enum(['catalog', 'web']),
-  setupHint: z.string().max(4000).optional(),
-  score: z.number().min(0).max(1).optional()
-}).strict()
-
-const EventScopeSchema = z.object({
-  workspace: WorkspaceIdSchema,
-  sessionId: SessionIdSchema
-})
-
-export const AgentEventSchema = EventScopeSchema.extend({
-  type: z.enum([
-    'started',
-    'text_delta',
-    'tool_call',
-    'tool_result',
-    'done',
-    'error',
-    'thought',
-    'session_status',
-    'delegation',
-    'subagent',
-    'plan',
-    'todo',
-    'diff',
-    'pipeline'
-  ])
-}).passthrough()
-
-export const IslandStateSchema = z.object({
-  status: z.enum(['idle', 'listening', 'thinking', 'speaking', 'acting', 'error']),
-  mode: IslandModeSchema,
-  caption: z.string().max(500),
-  accent: z.string().max(64),
-  workspace: WorkspaceIdSchema
-}).strict()
-
-export const TerminalOutputSchema = z.object({
-  id: TerminalIdSchema,
-  data: TerminalDataSchema
-}).strict()
-
-export const FileWatchEventSchema = z.object({
-  event: z.enum(['change', 'create', 'delete']),
-  path: FilePathSchema
-}).strict()
-
-export const VoiceStateSchema = z.object({
-  status: z.string().min(1).max(64),
-  caption: z.string().max(500)
-}).strict()
-
-export const ToolApprovalRequestSchema = EventScopeSchema.extend({
-  taskId: TaskIdSchema,
-  toolId: ToolIdSchema,
-  toolName: z.string().min(1).max(256),
-  toolInput: z.record(z.string(), z.unknown()),
-  destructive: z.boolean(),
-  reason: z.string().max(2000)
-}).strict()
-
-export const DepCheckResultSchema = z.object({
-  missing: z.array(z.string().min(1).max(512)).max(200),
-  present: z.array(z.string().min(1).max(512)).max(200)
-}).strict()
-
-export const SessionMessageSchema = z.object({
-  role: z.enum(['user', 'assistant']),
-  content: z.string().max(1_000_000),
-  createdAt: z.number().finite()
-}).strict()
-
-export const SessionHistorySchema = z.tuple([
-  SessionIdSchema,
-  z.array(SessionMessageSchema).max(500)
-])
-
-export const McpStateChangedSchema = z.object({
-  id: MCPIdSchema,
-  status: z.string().min(1).max(64),
-  toolCount: z.number().int().min(0).max(100_000).optional(),
-  error: z.string().max(4000).optional()
-}).strict()
-
-// ─── Channel names (single source of truth) ────────────────────────────────
-// invoke/handle (renderer → main, request/response)
+// ── Channel constants ───────────────────────────────────────────────────────
 export const IPC = {
+  // app
   appPing: 'app:ping',
+  // settings
   settingsGet: 'settings:get',
   settingsSave: 'settings:save',
+  settingsChanged: 'settings:changed',
+  // window / island
   windowControl: 'window:control',
   islandSetMode: 'island:set-mode',
-  islandSetClickthrough: 'island:set-clickthrough',
-  islandSnap: 'island:snap',
+  islandState: 'island:state',
+  // chat
   chatSend: 'chat:send',
+  chatSendToWorkspace: 'chat:send-to-workspace',
   chatCancel: 'chat:cancel',
-  chatSendWorkspace: 'chat:send-workspace',
   chatCancelWorkspace: 'chat:cancel-workspace',
-  sessionState: 'session:state',
-  sessionMessages: 'session:messages',
-  sessionRestore: 'session:restore',
-  appsList: 'apps:list',
-  sessionsList: 'sessions:list',
-  usageTotal: 'usage:total',
+  agentEvent: 'agent:event',
+  agentControl: 'agent:control',
+  // workspace
   workspaceSwitch: 'workspace:switch',
-  workspaceGetActive: 'workspace:get-active',
-  mcpList: 'mcp:list',
-  mcpAdd: 'mcp:add',
-  mcpRemove: 'mcp:remove',
-  mcpToggle: 'mcp:toggle',
-  mcpConnect: 'mcp:connect',
-  mcpDisconnect: 'mcp:disconnect',
-  mcpSearch: 'mcp:search',
-  mcpAutoSetup: 'mcp:auto-setup',
-  mcpInstallApprove: 'mcp:install-approve',
-  mcpConfirmSetup: 'mcp:confirm-setup',
+  workspaceActiveChanged: 'workspace:active-changed',
+  // sessions
+  sessionList: 'session:list',
+  sessionListState: 'session:list-state',
+  sessionMessages: 'session:messages',
+  sessionNew: 'session:new',
+  sessionRestore: 'session:restore',
+  sessionCreated: 'session:created',
+  sessionHistory: 'session:history',
+  usageTotal: 'usage:total',
+  usageSession: 'usage:session',
+  usageStats: 'usage:stats',
+  // episodic memory
+  episodesList: 'episodes:list',
+  // subagents (assistant/code) — user can steer/unblock a subagent
+  subagentPrompt: 'subagent:prompt',
+  // shared artifact store (assistant/code)
+  artifactsList: 'artifacts:list',
+  // marketplace (MCP servers + ClawHub skills)
+  marketplaceCatalog: 'marketplace:catalog',
+  marketplaceInstall: 'marketplace:install',
+  marketplaceUninstall: 'marketplace:uninstall',
+  marketplaceSetEnabled: 'marketplace:set-enabled',
+  marketplaceAddMcp: 'marketplace:add-mcp',
+  marketplaceBrowseSkills: 'marketplace:browse-skills',
+  marketplaceInstallSkill: 'marketplace:install-skill',
+  marketplaceChanged: 'marketplace:changed',
+  // models / provider
   modelsList: 'models:list',
-  pipelineList: 'pipeline:list',
-  pipelineStart: 'pipeline:start',
-  pipelineCancel: 'pipeline:cancel',
-  voiceControl: 'voice:control',
-  voiceStatus: 'voice:status',
-  voiceProfiles: 'voice:profiles',
-  voiceToken: 'voice:token',
+  // apps
+  appsList: 'apps:list',
+  // files / project
+  projectOpen: 'project:open',
   fileRead: 'file:read',
   fileWrite: 'file:write',
-  fileList: 'file:list',
-  fileCreate: 'file:create',
-  fileDelete: 'file:delete',
-  fileRename: 'file:rename',
-  fileWatchEvent: 'file:watch-event',
-  projectOpen: 'project:open',
-  projectClose: 'project:close',
+  fileTree: 'file:tree',
+  // terminal
   terminalCreate: 'terminal:create',
   terminalInput: 'terminal:input',
   terminalResize: 'terminal:resize',
   terminalKill: 'terminal:kill',
-  terminalOutput: 'terminal:output',
-  terminalStatus: 'terminal:status',
-  // Tool approval (main → renderer prompt, renderer → main answer)
-  toolApprovalRequest: 'tool:approval-request',
-  toolApproval: 'tool:approval',
-  // Dependency check results
-  depCheckResult: 'dep:check-result',
-  // send/on (main → renderer, push)
-  islandState: 'island:state',
-  settingsChanged: 'settings:changed',
-  agentEvent: 'agent:event',
-  workspaceActiveChanged: 'workspace:active_changed',
-  workspaceAccentChanged: 'workspace:accent_changed',
+  terminalData: 'terminal:data',
+  // voice
+  voiceControl: 'voice:control',
   voiceState: 'voice:state',
-  mcpStateChanged: 'mcp:state-changed',
-  sessionCreated: 'session:created',
-  sessionHistory: 'session:history'
+  voiceAudio: 'voice:audio',
+  voiceAudioInterim: 'voice:audio-interim',
+  voiceSpeak: 'voice:speak',
+  voiceTranscript: 'voice:transcript',
+  voiceListVoices: 'voice:list-voices',
+  voiceCatalog: 'voice:catalog',
+  voicePreview: 'voice:preview',
+  voicePlay: 'voice:play',
+  voiceFlush: 'voice:flush',
+  voiceNotice: 'voice:notice',
+  voicePlaybackIdle: 'voice:playback-idle',
+  // mcp
+  mcpList: 'mcp:list',
+  mcpToolsChanged: 'mcp:tools-changed',
+  // embedded browser (agent-controlled WebContentsView)
+  browserNavigate: 'browser:navigate',
+  browserSetBounds: 'browser:set-bounds',
+  browserShow: 'browser:show',
+  browserBack: 'browser:back',
+  browserForward: 'browser:forward',
+  browserReload: 'browser:reload',
+  browserState: 'browser:state',
+  browserGetState: 'browser:get-state',
+  browserScreenshot: 'browser:screenshot',
+  browserInspectAt: 'browser:inspect-at',
+  // tool approval
+  toolApprovalRequest: 'tool:approval-request',
+  toolApprovalRespond: 'tool:approval-respond',
+  toolApprovalResolved: 'tool:approval-resolved',
+  // whatsapp workspace
+  whatsappConnect: 'whatsapp:connect',
+  whatsappDisconnect: 'whatsapp:disconnect',
+  whatsappGetState: 'whatsapp:get-state',
+  whatsappListContacts: 'whatsapp:list-contacts',
+  whatsappListMessages: 'whatsapp:list-messages',
+  whatsappPauseContact: 'whatsapp:pause-contact',
+  whatsappSetAutoReply: 'whatsapp:set-auto-reply',
+  whatsappState: 'whatsapp:state',
+  whatsappContacts: 'whatsapp:contacts',
+  whatsappMessage: 'whatsapp:message',
+  // knowledge graph
+  knowledgeGraph: 'knowledge:graph',
+  knowledgeNode: 'knowledge:node',
+  knowledgeSearch: 'knowledge:search',
+  knowledgeReindex: 'knowledge:reindex',
+  knowledgeChanged: 'knowledge:changed',
+  // multi-agent orchestration (Swarm)
+  orchestrationStart: 'orchestration:start',
+  orchestrationCancel: 'orchestration:cancel',
+  orchestrationState: 'orchestration:state',
+  orchestrationClear: 'orchestration:clear',
+  orchestrationEvent: 'orchestration:event',
+  // dependency check
+  depCheckResult: 'dep:check-result'
 } as const
 
+export type IpcChannel = (typeof IPC)[keyof typeof IPC]
+
+// ── DTOs ──────────────────────────────────────────────────────────────────
 export interface AppEntry {
   id: string
   name: string
-  icon: string
-  categories: string
+  exec: string
+  icon?: string
+  categories: string[]
 }
 
 export interface SessionEntry {
   id: string
   title: string
-  workspace: string
-  platform: PlatformId
+  workspace: WorkspaceId
+  platform?: PlatformId
   createdAt: number
-  inputTokens?: number
-  outputTokens?: number
 }
 
-/** Live voice state — drives the island pill + Settings status indicator. */
-export interface VoiceStatus {
-  /** Voice servers (TTS + STT) are connected. */
-  available: boolean
-  /** The island is currently listening (mic active). */
-  listening: boolean
-  /** Cached number of available voice profiles (filled by getVoiceProfiles). */
-  profileCount: number
-  /** Cached voice profiles (filled by getVoiceProfiles). */
-  profiles: VoiceProfile[]
-}
-
-/** A voice profile (Kokoro TTS voice). */
-export interface VoiceProfile {
-  name: string
-  engine?: string
-  language?: string
-}
-
-/** Live state of one workspace session, for the Dashboard fleet view. */
 export interface SessionStateEntry {
-  workspace: string
   sessionId: string
+  workspace: WorkspaceId
   status: 'idle' | 'running' | 'error'
   title: string
   toolCount: number
-  usage: { input: number; output: number }
 }
 
-/** One persisted transcript message (text-only reconstruction). */
 export interface SessionMessage {
-  role: 'user' | 'assistant'
+  role: 'user' | 'assistant' | 'system'
   content: string
-  createdAt: number
+  createdAt?: number
+  /**
+   * Optional tool trail persisted alongside the turn (from the `messages.meta`
+   * JSON column). An assistant turn carries the `toolUses` it requested; the
+   * following user turn carries the COMPACT `toolResults` (text truncated,
+   * images dropped). Rows without meta load as plain text (back-compat), so the
+   * agent's actions/results survive a restart and "continue" works again.
+   */
+  toolUses?: ToolUseBlock[]
+  toolResults?: ToolResultPayload[]
 }
 
 export interface UsageSummary {
@@ -296,156 +182,512 @@ export interface UsageSummary {
   costUsd?: number
 }
 
-export interface ToolApprovalRequest extends EventScope {
-  taskId: string
-  toolId: string
-  toolName: string
-  toolInput: Record<string, unknown>
-  destructive: boolean
-  reason: string
-}
-
-export interface DepCheckResult {
-  missing: string[]
-  present: string[]
-}
-
-export interface MCPServerEntry {
+/**
+ * A shared artifact: a named, versioned piece of work (a spec, a result, a
+ * snippet) produced by a subagent or the parent and referenced by name across
+ * agents — the hand-off surface that avoids dumping large text between them.
+ */
+export interface Artifact {
   id: string
+  scope: string
+  workspace?: WorkspaceId
+  name: string
+  kind?: string
+  content: string
+  producer?: string
+  version: number
+  createdAt: number
+  updatedAt: number
+}
+
+// ── Marketplace (MCP servers + skills) ───────────────────────────────────────
+export type MarketplaceKind = 'mcp' | 'skill'
+
+/**
+ * Launch/connect spec for an MCP server. Either a local stdio process
+ * (`command`+`args`) OR a remote server (`url`, Streamable-HTTP/SSE). This is
+ * the same shape a user pastes from any MCP server's docs.
+ */
+export interface McpInstallSpec {
+  command?: string
+  args?: string[]
+  env?: Record<string, string>
+  /** Remote MCP endpoint (https). When set, connects over HTTP/SSE instead of stdio. */
+  url?: string
+}
+
+/** A skill listed on ClawHub (clawhub.ai), browsed live inside the app. */
+export interface ClawSkill {
+  slug: string
+  displayName: string
+  summary: string
+  author?: string
+  version?: string
+  updatedAt?: number
+  topics?: string[]
+  stars?: number
+  downloads?: number
+  /** Merged runtime state. */
+  installed?: boolean
+  enabled?: boolean
+}
+
+/** A page of ClawHub skill results (cursor-paginated). */
+export interface ClawSkillPage {
+  items: ClawSkill[]
+  nextCursor?: string
+  /** Set when the ClawHub request failed (offline / rate-limited); UI shows it. */
+  error?: string
+}
+
+/** User-supplied custom MCP server to add (stdio or remote). */
+export interface AddMcpInput {
   name: string
   command?: string
   args?: string[]
   env?: Record<string, string>
   url?: string
-  headers?: Record<string, string>
-  transport: 'stdio' | 'sse'
-  enabled: boolean
-  status: 'disconnected' | 'connecting' | 'connected' | 'error'
-  toolCount: number
-  error?: string
+}
+
+/** A skill = a reusable prompt playbook (optionally scoped to workspaces). */
+export interface SkillInstallSpec {
+  /** System-prompt addon injected when the skill is enabled. */
+  prompt: string
+  /** Workspaces the skill applies to (default: assistant + code). */
+  workspaces?: WorkspaceId[]
+}
+
+/**
+ * A catalog entry (installable) OR an installed item. `type` discriminates the
+ * install spec. Catalog entries are bundled; installed ones are persisted with
+ * `installed: true` + `enabled`.
+ */
+export interface MarketplaceItem {
+  id: string
+  type: MarketplaceKind
+  name: string
+  description: string
+  author?: string
+  category: string
+  /** MCP: capability keywords; skill: focus areas. Display only. */
+  capabilities?: string[]
+  /** External dependencies the item needs (e.g. 'node', 'docker'). Display only. */
+  requires?: string[]
+  mcp?: McpInstallSpec
+  skill?: SkillInstallSpec
+  installed?: boolean
+  enabled?: boolean
+  /** Live runtime status for installed MCP servers. */
+  status?: 'connected' | 'connecting' | 'error' | 'disconnected'
+  statusError?: string
+  /** Number of tools the connected MCP server exposes. */
+  toolCount?: number
+}
+
+/** How a task run terminated (mirrors the agent `done` reasons). */
+export type EpisodeOutcome = 'end_turn' | 'max_steps' | 'cancelled' | 'error'
+
+/**
+ * One completed agent task, recorded as an episode of experience. Assembled
+ * deterministically from the task's turns/tool calls/results (no LLM) so the
+ * agent can recall what it did, learn from failures, and avoid repeating
+ * mistakes across sessions and workspaces.
+ */
+export interface Episode {
+  id: string
+  sessionId?: string
+  workspace: WorkspaceId
+  /** Conversation scope (`workspace` or `workspace#conversationId`). */
+  scope: string
+  /** The task goal (first user prompt for the task, truncated). */
+  goal: string
+  startedAt: number
+  endedAt: number
+  outcome: EpisodeOutcome
+  stepCount: number
+  toolsUsed: string[]
+  filesTouched: string[]
+  errors: { tool: string; message: string }[]
+  /** Short deterministic summary built from the trail (no LLM). */
+  summary: string
+  createdAt: number
+}
+
+/** Persisted token/cost totals for one workspace within a bucket (e.g. a month). */
+export interface WorkspaceUsage {
+  workspace: WorkspaceId
+  inputTokens: number
+  outputTokens: number
+  costUsd: number
+}
+
+/**
+ * Usage aggregated into a single calendar month across all workspaces. `month`
+ * is a local `YYYY-MM` key. `byWorkspace` is only populated for the current
+ * month (the historical `months` list carries totals only, to stay light).
+ */
+export interface MonthlyUsage {
+  month: string
+  inputTokens: number
+  outputTokens: number
+  costUsd: number
+  byWorkspace: WorkspaceUsage[]
+}
+
+/**
+ * Cross-workspace, persistent usage statistics surfaced to the dashboard:
+ *   • `allTime`      — cumulative totals that survive restarts (never reset).
+ *   • `currentMonth` — this calendar month's totals + per-workspace breakdown.
+ *   • `months`       — recent months (most-recent-first) with totals only.
+ */
+export interface UsageStats {
+  allTime: UsageSummary
+  currentMonth: MonthlyUsage
+  months: MonthlyUsage[]
+}
+
+export interface ModelInfo {
+  id: string
+  name: string
+  description?: string
+  /** Maximum context window in tokens, when the provider reports it. */
+  contextLength?: number
+  /** Whether the model accepts image input (vision). */
+  vision?: boolean
+  /** Whether the model accepts audio input (when the provider reports it). */
+  audio?: boolean
+  /** Whether the model accepts video input (when the provider reports it). */
+  video?: boolean
+  /** Whether the model supports reasoning/thinking effort (when known). */
+  reasoning?: boolean
+  /** Effort levels offered for this model (derived from capability + provider
+   *  format). Empty/undefined → no reasoning control. */
+  efforts?: ReasoningEffort[]
 }
 
 export interface FileNode {
   name: string
   path: string
-  type: 'file' | 'directory'
+  type: 'file' | 'dir'
   children?: FileNode[]
-  extension?: string
-  size?: number
-  modified?: number
+  /** Set on a directory whose listing was cut short by a depth/node/entry cap
+   *  (bugfix.md §2.7) so the UI can show a "…more" affordance and callers know
+   *  the tree is incomplete rather than assuming the missing files don't exist. */
+  truncated?: boolean
 }
 
-export interface FileContent {
-  path: string
-  content: string
-  language: string
-}
-
-export interface ProjectInfo {
-  path: string
+/**
+ * A user-supplied attachment crossing the IPC boundary with a chat turn.
+ * Images become vision content blocks on the message; text-like files are
+ * inlined into the prompt. Kept small + validated in the main process.
+ */
+export interface ChatAttachment {
   name: string
-  tree: FileNode[]
+  mime: string
+  kind: 'image' | 'text'
+  /** Images only: a `data:image/...;base64,...` URL. */
+  dataUrl?: string
+  /** Text-like files only: decoded UTF-8 content. */
+  text?: string
 }
 
-// ─── Typed bridge exposed on window.codexa via contextBridge ────────────────
+/**
+ * DevTools-grade info about the element under a normalized [0,1] browser point,
+ * used by the visual clip tool to give the agent precise context.
+ */
+export interface ClipInspect {
+  selector: string
+  xpath: string
+  tag: string
+  classList: string[]
+  id: string | null
+  textPreview: string
+  computedStyles: Record<string, string>
+  html: string
+  matchCount: number
+  region: { pageX: number; pageY: number; viewportWidth: number; viewportHeight: number; scrollY: number }
+  url: string
+}
+
+export interface ToolApprovalRequest {
+  taskId: string
+  toolId: string
+  toolName: string
+  workspace: WorkspaceId
+  destructive: boolean
+  reason?: string
+  toolInput?: Record<string, unknown>
+}
+
+// ── Knowledge graph DTOs ────────────────────────────────────────────────────
+/** A typed entity in the cross-session knowledge graph. */
+export interface KgNode {
+  id: string
+  type: KgNodeType | string
+  name: string
+  summary?: string
+  scope: string
+  ownerPrivate: boolean
+  confidence: number
+  props?: Record<string, unknown>
+  mentionCount: number
+  validFrom?: number
+  validTo?: number
+  createdAt: number
+  updatedAt: number
+}
+
+/** A directed, typed relation between two nodes. */
+export interface KgEdge {
+  id: string
+  sourceId: string
+  targetId: string
+  rel: KgEdgeType | string
+  scope: string
+  ownerPrivate: boolean
+  confidence: number
+  weight: number
+}
+
+/** Provenance for a node/edge — where it was derived from. */
+export interface KgSource {
+  sourceKind: 'message' | 'summary' | 'memory' | 'contact' | 'tool_call' | 'session' | 'owner' | 'project' | 'manual'
+  sourceRef: string
+  sessionId?: string
+  workspace?: WorkspaceId
+  quote?: string
+  createdAt: number
+}
+
+/** A slice of the graph (nodes + the edges between them). */
+export interface KgGraph {
+  nodes: KgNode[]
+  edges: KgEdge[]
+}
+
+/** Filter for graph queries and search. */
+export interface KgFilter {
+  workspaces?: WorkspaceId[]
+  types?: string[]
+  since?: number
+  until?: number
+  includePrivate?: boolean
+  query?: string
+  limit?: number
+}
+
+/** A node plus its edges, provenance, and immediate neighbors (inspector). */
+export interface KgNodeDetail {
+  node: KgNode
+  edges: KgEdge[]
+  sources: KgSource[]
+  neighbors: KgNode[]
+}
+
+/** Aggregate counts for the Knowledge page header. */
+export interface KgStats {
+  nodes: number
+  edges: number
+  byType: Record<string, number>
+}
+
+export type WindowControl = 'close' | 'minimize' | 'maximize' | 'to-island' | 'restore'
+export type VoiceControl = 'start' | 'stop' | 'bargein'
+
+export interface PingResult {
+  pong: true
+  versions: { app: string; electron: string; chrome: string; node: string; platform: string }
+}
+
+// ── The window.codexa surface ───────────────────────────────────────────────
+type Unsub = () => void
+
 export interface CodexaApi {
-  ping(): Promise<AppPing>
+  // app
+  ping(): Promise<PingResult>
+  // settings (returns redacted settings to the renderer)
   getSettings(): Promise<Settings>
-  saveSettings(patch: SettingsPatch): Promise<Settings>
-  windowControl(action: WindowAction): Promise<void>
-  setIslandMode(mode: IslandMode): Promise<IslandState>
-  setIslandClickthrough(ignore: boolean): Promise<void>
-  snapIsland(corner: 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right'): Promise<void>
-  /** Start a streaming task on the controller. Returns its id; events arrive via onAgentEvent. */
-  sendTask(text: string): Promise<{ taskId: string }>
+  saveSettings(patch: DeepPartial<Settings>): Promise<Settings>
+  onSettingsChanged(cb: (s: Settings) => void): Unsub
+  // window / island
+  windowControl(action: WindowControl): Promise<void>
+  setIslandMode(mode: Settings['island']['mode']): Promise<void>
+  onIslandState(cb: (s: IslandState) => void): Unsub
+  // chat
+  sendTask(text: string, attachments?: ChatAttachment[]): Promise<{ taskId: string }>
+  sendTaskToWorkspace(workspace: WorkspaceId, text: string, attachments?: ChatAttachment[]): Promise<{ taskId: string }>
   cancelTask(taskId: string): Promise<void>
-  /** Start a task directly in a workspace's own session. */
-  sendTaskToWorkspace(workspace: string, text: string): Promise<{ taskId: string }>
-  /** Cancel whatever is running in a workspace's session. */
-  cancelWorkspace(workspace: string): Promise<void>
-  /** Snapshot of all session states (fleet view). */
+  cancelWorkspace(workspace: WorkspaceId): Promise<void>
+  onAgentEvent(cb: (e: AgentEvent) => void): Unsub
+  /** Agent-control layout signal (browser split / desktop minimize mode). */
+  onAgentControl(cb: (c: AgentControl) => void): Unsub
+  // workspace
+  switchWorkspace(workspace: WorkspaceId): Promise<void>
+  onWorkspaceActiveChanged(cb: (w: WorkspaceId) => void): Unsub
+  // sessions
+  listSessions(limit?: number): Promise<SessionEntry[]>
   listSessionState(): Promise<SessionStateEntry[]>
-  /** Persisted transcript for a session (stable id "ws:<workspace>"), newest last. */
   getSessionMessages(sessionId: string): Promise<SessionMessage[]>
-  /** Restore a session by loading its history and switching to its workspace. */
+  startNewSession(workspace: WorkspaceId): Promise<{ sessionId: string }>
   restoreSession(sessionId: string): Promise<void>
-  /** List installed applications (from AppIndexer). */
-  listApps(query?: string): Promise<AppEntry[]>
-  /** List recent sessions from the DB. */
-  listSessions(limit?: number, platform?: PlatformId): Promise<SessionEntry[]>
-  /** Get total token usage. */
   getUsageTotal(): Promise<UsageSummary>
-  /** Switch active workspace. */
-  switchWorkspace(ws: string): Promise<void>
-  getActiveWorkspace(): Promise<string>
-  /** MCP server management. */
-  listMCPServers(): Promise<MCPServerEntry[]>
-  addMCPServer(config: Omit<MCPServerEntry, 'status' | 'toolCount'>): Promise<void>
-  removeMCPServer(id: string): Promise<void>
-  toggleMCPServer(id: string, enabled: boolean): Promise<void>
-  connectMCPServer(id: string): Promise<MCPServerEntry>
-  disconnectMCPServer(id: string): Promise<void>
-  /** Discover MCP servers for a task (curated catalog + free web search). */
-  searchMCPServers(query: string): Promise<DiscoveredServer[]>
-  /** Background install/connect/verify; for web-discovered packages this stops at validation (C-3). */
-  autoSetupMCPServer(server: DiscoveredServer): Promise<MCPSetupResult>
-  /** C-3: second stage. Run the install (npx) only after the user has approved. */
-  approveMCPServerInstall(server: DiscoveredServer): Promise<MCPSetupResult>
-  /** Approve (enable) or reject (remove) a server that finished auto-setup. */
-  confirmMCPSetup(id: string, approved: boolean): Promise<void>
-  /** List available models from the provider. */
-  listModels(): Promise<Array<{ id: string; name: string }>>
-  /** List pipelines available to the Code workspace. */
-  listPipelines(): Promise<Array<{ id: string; name: string; description: string; stages: Array<{ id: string; name: string }> }>>
-  /** Start a pipeline run with a product brief. Returns the run id; events arrive via onAgentEvent. */
-  startPipeline(pipelineId: string, brief: string): Promise<{ runId: string }>
-  /** Cancel a running pipeline. */
-  cancelPipeline(runId: string): Promise<void>
-  /** Voice control: start/stop listening, process transcript, signal TTS done, or handle barge-in. */
-  voiceControl(action: 'start' | 'stop' | 'transcript' | 'tts-done' | 'tts-failed' | 'barge_in', text?: string): Promise<{ taskId?: string }>
-  /** Voice server status + listening state. */
-  getVoiceStatus(): Promise<VoiceStatus>
-  /** Voice profiles (engine, language, name). */
-  getVoiceProfiles(): Promise<VoiceProfile[]>
-  /** Get the auth token for voice WebSocket connections. */
-  getVoiceToken(): Promise<string | null>
-  /** File operations. */
-  readFile(path: string): Promise<{ success: boolean; data?: FileContent; error?: string }>
-  writeFile(path: string, content: string): Promise<{ success: boolean; error?: string }>
-  listFiles(path: string): Promise<{ success: boolean; data?: FileNode[]; error?: string }>
-  createFile(path: string, type: 'file' | 'directory'): Promise<{ success: boolean; error?: string }>
-  deleteFile(path: string): Promise<{ success: boolean; error?: string }>
-  renameFile(oldPath: string, newPath: string): Promise<{ success: boolean; error?: string }>
-  /** Project operations. */
-  openProject(): Promise<{ success: boolean; data?: ProjectInfo; error?: string }>
-  closeProject(): Promise<void>
-  /** Terminal operations. */
-  createTerminal(id: string, cwd?: string): Promise<{ success: boolean; error?: string }>
-  terminalInput(id: string, data: string): Promise<void>
-  terminalResize(id: string, cols: number, rows: number): Promise<void>
+  /** Cumulative token usage for one session. */
+  getSessionUsage(sessionId: string): Promise<UsageSummary>
+  /** Persistent, cross-workspace usage stats: all-time totals + monthly buckets. */
+  getUsageStats(): Promise<UsageStats>
+  /** Recently recorded task episodes (most-recent-first), optionally by workspace. */
+  listEpisodes(workspace?: WorkspaceId, limit?: number): Promise<Episode[]>
+  /** Send guidance to a subagent — to unblock it after a failure or steer it. */
+  promptSubAgent(subAgentId: string, text: string): Promise<boolean>
+  /** List shared artifacts for a scope (a workspace, or workspace#conversation). */
+  listArtifacts(scope: string): Promise<Artifact[]>
+  // marketplace — MCP servers (curated seeds + installed + custom) with live status
+  /** Curated MCP seeds + every installed MCP/skill, merged with status. */
+  getMarketplaceCatalog(): Promise<MarketplaceItem[]>
+  /** Install a curated MCP seed by id (connects lazily). */
+  installMarketplaceItem(id: string): Promise<MarketplaceItem[]>
+  /** Uninstall an installed item (MCP disconnect / skill drop). */
+  uninstallMarketplaceItem(id: string): Promise<MarketplaceItem[]>
+  /** Enable/disable an installed item (MCP connect/disconnect; skill on/off). */
+  setMarketplaceItemEnabled(id: string, enabled: boolean): Promise<MarketplaceItem[]>
+  /** Add ANY MCP server (stdio command or remote URL) from anywhere. */
+  addMcpServer(input: AddMcpInput): Promise<MarketplaceItem[]>
+  // marketplace — skills, browsed LIVE from ClawHub (clawhub.ai)
+  /** Browse/search ClawHub skills (empty query = trending/updated list). */
+  browseClawHubSkills(query: string, sort?: string, cursor?: string): Promise<ClawSkillPage>
+  /** Install a ClawHub skill by slug (downloads SKILL.md, injects into the agent). */
+  installClawHubSkill(slug: string): Promise<MarketplaceItem[]>
+  /** Live refresh signal — catalog/installed/status changed. */
+  onMarketplaceChanged(cb: () => void): Unsub
+  onSessionCreated(cb: (sessionId: string) => void): Unsub
+  onSessionHistory(cb: (sessionId: string, messages: SessionMessage[]) => void): Unsub
+  // models
+  listModels(): Promise<ModelInfo[]>
+  // apps
+  listApps(query?: string): Promise<AppEntry[]>
+  // files
+  openProject(): Promise<string | null>
+  readFile(path: string): Promise<string>
+  writeFile(path: string, content: string): Promise<void>
+  getFileTree(root: string): Promise<FileNode[]>
+  // terminal
+  createTerminal(cwd?: string): Promise<{ id: string }>
+  sendTerminalInput(id: string, data: string): Promise<void>
+  resizeTerminal(id: string, cols: number, rows: number): Promise<void>
   killTerminal(id: string): Promise<void>
-  getTerminalStatus(): Promise<{ mode: 'pty' | 'shell'; interactive: boolean }>
-  /** Respond to a tool approval request (true = allow, false = deny). */
+  onTerminalData(cb: (payload: { id: string; data: string }) => void): Unsub
+  // voice
+  voiceControl(action: VoiceControl): Promise<void>
+  onVoiceState(cb: (s: VoiceState) => void): Unsub
+  /** Send captured mic audio (base64 webm/wav) to the main process for STT. */
+  sendVoiceAudio(audioBase64: string): Promise<void>
+  /**
+   * Send a partial, mid-utterance clip (base64 webm/wav) for LIVE transcription
+   * only. The engine transcribes it best-effort (dropped if the STT worker is
+   * busy) and pushes the partial text as a caption — it is NEVER processed as a
+   * turn. Used to show the words appearing in the island as the user speaks.
+   */
+  sendVoiceInterim(audioBase64: string): Promise<void>
+  /** Main asks the renderer to speak text via the Web Speech API (fallback). */
+  onVoiceSpeak(cb: (text: string) => void): Unsub
+  /** Main pushes synthesized TTS audio (data-URL) for the renderer to play. */
+  onVoiceAudio(cb: (dataUrl: string) => void): Unsub
+  /** Barge-in signal — the renderer must hard-clear its audio queue + stop the current clip. */
+  onVoiceFlush(cb: () => void): Unsub
+  /**
+   * Tell main the TTS audio queue has fully drained (the bot stopped speaking
+   * aloud). The engine uses this to open the hands-free follow-up mic ONLY once
+   * playback is silent, so the mic never captures the bot's own voice tail.
+   */
+  notifyVoicePlaybackIdle(): Promise<void>
+  /** Live transcript / status text for captions. */
+  onVoiceTranscript(cb: (text: string) => void): Unsub
+  /** Voice-pipeline health notices (e.g. TTS unavailable → renderer surfaces a toast/chip). */
+  onVoiceNotice(cb: (notice: import('./types').VoiceNotice) => void): Unsub
+  /** Selectable TTS voices for the active engine. */
+  listVoices(): Promise<VoiceOption[]>
+  /** Runtime discovery of installed voice engines + their voices (for Settings). */
+  getVoiceCatalog(): Promise<VoiceEngineInfo[]>
+  /** Synthesize a demo line for `voice` → data-URL (or null if unavailable). */
+  previewVoice(voice: string): Promise<string | null>
+  // mcp
+  listMcpServers(): Promise<McpServerInfo[]>
+  onMcpToolsChanged(cb: () => void): Unsub
+  // embedded browser
+  browserNavigate(url: string): Promise<void>
+  browserSetBounds(rect: Rect): Promise<void>
+  browserShow(visible: boolean): Promise<void>
+  browserBack(): Promise<void>
+  browserForward(): Promise<void>
+  browserReload(): Promise<void>
+  /** Fetch the current browser state (to seed the UI on mount). */
+  getBrowserState(): Promise<BrowserState>
+  onBrowserState(cb: (s: BrowserState) => void): Unsub
+  /** Capture the current embedded page as a PNG data-URL (for the clip overlay). */
+  browserScreenshot(): Promise<string>
+  /** Inspect the element under a normalized [0,1] point (visual clip DOM data). */
+  browserInspectAt(nx: number, ny: number): Promise<ClipInspect | null>
+  // tool approval
+  onToolApprovalRequest(cb: (req: ToolApprovalRequest) => void): Unsub
   respondToolApproval(taskId: string, toolId: string, approved: boolean): Promise<void>
-  onTerminalOutput(cb: (data: { id: string; data: string }) => void): () => void
-  onFileWatchEvent(cb: (data: { event: string; path: string }) => void): () => void
-  onWorkspaceActiveChanged(cb: (ws: string) => void): () => void
-  onWorkspaceAccentChanged(cb: (accent: string) => void): () => void
-  onVoiceState(cb: (state: { status: string; caption: string }) => void): () => void
-  /** Tool approval requests pushed from main before a destructive tool runs. */
-  onToolApprovalRequest(cb: (req: ToolApprovalRequest) => void): () => void
-  /** Dependency check results pushed from main on startup. */
-  onDepCheckResult(cb: (result: DepCheckResult) => void): () => void
-  /** Subscribe to streaming agent events. Returns an unsubscribe fn. */
-  onAgentEvent(cb: (event: AgentEvent) => void): () => void
-  /** Subscribe to session history pushed from main when restoring a session. */
-  onSessionHistory(cb: (sessionId: string, messages: SessionMessage[]) => void): () => void
-  /** Subscribe to session creation events (sidebar refresh trigger). */
-  onSessionCreated(cb: (sessionId: string) => void): () => void
-  /** Subscribe to island state pushes. Returns an unsubscribe fn. */
-  onIslandState(cb: (state: IslandState) => void): () => void
-  /** Subscribe to settings changes pushed from main. Returns an unsubscribe fn. */
-  onSettingsChanged(cb: (settings: Settings) => void): () => void
-  /** Subscribe to MCP server state-change pushes (for live auto-reconnect feedback). */
-  onMcpStateChanged(cb: (update: { id: string; status: string; toolCount?: number; error?: string }) => void): () => void
+  /** A pending approval was resolved server-side without a user click (task
+   *  cancelled, or superseded by a duplicate request) — dismiss its modal. */
+  onToolApprovalResolved(cb: (taskId: string, toolId: string) => void): Unsub
+  // whatsapp workspace
+  /** Begin (or resume) WhatsApp pairing — surfaces a QR via onWhatsAppState. */
+  whatsappConnect(): Promise<void>
+  /** Unlink the WhatsApp account and clear stored credentials. */
+  whatsappDisconnect(): Promise<void>
+  whatsappGetState(): Promise<WhatsAppState>
+  whatsappListContacts(): Promise<WhatsAppContact[]>
+  /** Persisted message history for one thread (oldest → newest). */
+  whatsappListMessages(jid: string): Promise<WhatsAppMessage[]>
+  whatsappPauseContact(jid: string, paused: boolean): Promise<void>
+  whatsappSetAutoReply(on: boolean): Promise<void>
+  onWhatsAppState(cb: (s: WhatsAppState) => void): Unsub
+  onWhatsAppContacts(cb: (c: WhatsAppContact[]) => void): Unsub
+  onWhatsAppMessage(cb: (m: WhatsAppMessage) => void): Unsub
+  // knowledge graph
+  /** Fetch a filtered slice of the graph (nodes + edges + aggregate stats). */
+  getKnowledgeGraph(filter?: KgFilter): Promise<{ graph: KgGraph; stats: KgStats }>
+  /** Fetch one node with its edges, provenance and neighbors (inspector). */
+  getKnowledgeNode(id: string): Promise<KgNodeDetail | null>
+  /** Full-text (FTS, LIKE fallback) node search. */
+  searchKnowledge(query: string, filter?: KgFilter): Promise<KgNode[]>
+  /** Rebuild the graph from existing sessions/messages/contacts/memories. */
+  reindexKnowledge(): Promise<KgStats>
+  /** Live refresh signal — the graph changed (extraction/reindex ran). */
+  onKnowledgeChanged(cb: () => void): Unsub
+  // multi-agent orchestration (Swarm)
+  /** Kick off a wave-pipeline run over the open project; returns the run header. */
+  startOrchestration(goal: string, opts?: OrchStartOptions): Promise<OrchRun>
+  /** Abort the in-flight orchestration run. */
+  cancelOrchestration(): Promise<void>
+  /** Full snapshot of the active/last run (rehydrated from SQL). */
+  getOrchestrationState(): Promise<OrchState>
+  /** Forget the current run + its persisted knowledge base. */
+  clearOrchestration(): Promise<void>
+  /** Live streaming updates for the Swarm view. */
+  onOrchestrationEvent(cb: (e: OrchEvent) => void): Unsub
+  // dependency check
+  onDepCheckResult(cb: (r: { missing: string[]; present: string[] }) => void): Unsub
+}
+
+export interface McpServerInfo {
+  id: string
+  name: string
+  status: 'connected' | 'connecting' | 'error' | 'disconnected'
+  error?: string
+  tools: string[]
+}
+
+// Deep partial helper for settings patches.
+export type DeepPartial<T> = {
+  [K in keyof T]?: T[K] extends object ? DeepPartial<T[K]> : T[K]
+}
+
+declare global {
+  interface Window {
+    codexa: CodexaApi
+  }
 }

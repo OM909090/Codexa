@@ -1,226 +1,379 @@
-import { useEffect, useState, useCallback, useMemo } from 'react'
-import { motion, AnimatePresence } from 'framer-motion'
-import type { ToolApprovalRequest } from '@shared/ipc'
-import { Chevron } from './icons'
-import { Sidebar, type ProjectGroup } from './Sidebar'
-import { Dashboard } from './Dashboard'
-import type { ModelOption, LocationOption } from './EmptyState'
-import { Settings } from './Settings'
-import { CodeWorkspace } from './workspaces/code/CodeWorkspace'
-import { useLiveTasks, useIslandState } from './useLiveTasks'
-import { ToolApprovalModal } from './ToolApprovalModal'
-import { ToastContainer, useToasts, pushToast } from './Toast'
-import { CommandPalette } from './CommandPalette'
-import { AboutCodexa } from './AboutCodexa'
-import { ErrorBoundary } from './ErrorBoundary'
-import { viewSwitch } from './motion'
-
-type View = 'dashboard' | 'settings' | 'code'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { MotionConfig } from 'framer-motion'
+import {
+  LayoutDashboard,
+  Code2,
+  Send,
+  Settings as SettingsIcon,
+  Plus,
+  PanelTop,
+  Search as SearchIcon,
+  Camera,
+  Globe,
+  Network,
+  Blocks,
+  Boxes
+} from 'lucide-react'
+import type { ToolApprovalRequest, SessionEntry } from '@shared/ipc'
+import { codexa, hasBridge } from './lib/api'
+import { viewFromHash, VIEW_TITLE, VIEW_WORKSPACE, type ViewId } from './lib/routes'
+import { parseSessionWorkspace, type WorkspaceId } from '@shared/types'
+import { useSettings } from './hooks/useSettings'
+import { useVoicePlayback } from './hooks/useVoicePlayback'
+import { TooltipProvider } from './components/Tooltip'
+import { Titlebar } from './components/Titlebar'
+import { Sidebar } from './components/Sidebar'
+import { ToastContainer, pushToast } from './components/Toast'
+import { CommandPalette, type Command } from './components/CommandPalette'
+import { ToolApprovalModal } from './components/ToolApprovalModal'
+import { ImageViewer } from './components/ImageViewer'
+import { Dashboard } from './views/Dashboard'
+import { Settings } from './views/Settings'
+import { CodeWorkspace } from './views/CodeWorkspace'
+import { BrowserView } from './views/BrowserView'
+import { TelegramView } from './views/TelegramView'
+import { WhatsAppView } from './views/WhatsAppView'
+import { KnowledgeView } from './views/KnowledgeView'
+import { OrchestratorView } from './views/OrchestratorView'
+import { MarketplaceView } from './views/MarketplaceView'
+import './App.css'
 
 export function App() {
-  const [view, setView] = useState<View>('dashboard')
+  const [view, setView] = useState<ViewId>(viewFromHash)
+  const [collapsed, setCollapsed] = useState(() => localStorage.getItem('cdx.sidebar.collapsed') === '1')
   const [paletteOpen, setPaletteOpen] = useState(false)
-  const [aboutOpen, setAboutOpen] = useState(false)
-  const [approvalReq, setApprovalReq] = useState<ToolApprovalRequest | null>(null)
-  const [activeSessionId, setActiveSessionId] = useState<string | undefined>()
-  const sidebarProjects: ProjectGroup[] = [] // TODO: derive from ChatService.listState()
-
-  // Model / location state — TODO: replace with real ProviderService.list() / config
-  const [activeModelId, setActiveModelId] = useState('gemini-3.5-flash-high')
-  const [activeLocationId, setActiveLocationId] = useState('local')
-  const [voiceActive, setVoiceActive] = useState(false)
-  const MODELS: ModelOption[] = [
-    { id: 'gemini-3.5-flash-high', label: 'Gemini 3.5 Flash (High)', description: 'Fastest, balanced quality' },
-    { id: 'gemini-3.5-pro', label: 'Gemini 3.5 Pro', description: 'Slower, highest quality' },
-    { id: 'claude-sonnet-4.5', label: 'Claude Sonnet 4.5', description: 'Strong reasoning' },
-    { id: 'qwen3-coder-30b-local', label: 'Qwen3 Coder 30B (Local)', description: 'Local, no data leaves machine' },
-  ]
-  const LOCATIONS: LocationOption[] = [
-    { id: 'local', label: 'Local' },
-    { id: 'remote', label: 'Remote' },
-  ]
-  const islandState = useIslandState()
-  const { tasks, cancel, send } = useLiveTasks('assistant')
-  const { toasts, remove: removeToast } = useToasts()
-
-  // ── Tool approval subscriptions ──────────────────────────────────────────
+  const [sessions, setSessions] = useState<SessionEntry[]>([])
+  // FIFO queue of pending tool-approval requests. A scalar here dropped the
+  // previous prompt when a second arrived before the first was answered —
+  // stranding that agent forever (its request promise never resolves) and
+  // risking mis-approval (answering request B against request A's UI). We show
+  // the head of the queue and pop it as each is answered.
+  const [approvalQueue, setApprovalQueue] = useState<ToolApprovalRequest[]>([])
+  const approval = approvalQueue[0] ?? null
+  // Guards against a rapid double-click on Approve/Deny firing the response
+  // twice: the first click's setApprovalQueue update (and the IPC call it
+  // triggers) hasn't committed yet when the second click lands, so without
+  // this the second click would pop the QUEUE'S NEW head (a different,
+  // unrelated request) and answer it as a side effect of a click the user
+  // aimed at the first modal. Tracks the key of the request currently being
+  // answered so a second click on the same visible modal is a no-op.
+  const answeringRef = useRef<string | null>(null)
+  // Latch: once the Code workspace is opened, keep it mounted for the session so
+  // its state + running agent survive navigating away and back.
+  const [codeMounted, setCodeMounted] = useState(view === 'code')
+  const { settings } = useSettings()
+  // Which window owns TTS playback. Exactly ONE window plays a clip: the island
+  // plays when IT is the active surface (persistent pin, agent desktop-control,
+  // or island voice mode); the main window plays otherwise. Computed from the
+  // SAME signals the island uses so the two are strict complements — this is
+  // what stops the doubled/echoing audio when both windows were subscribed.
+  const [islandOwnsAudio, setIslandOwnsAudio] = useState(false)
   useEffect(() => {
-    return window.codexa.onToolApprovalRequest((req) => {
-      setApprovalReq(req)
-    })
+    if (!hasBridge) return
+    let mode = 'compact'
+    let agentActive = false
+    let continuous = false
+    let island = false
+    const recompute = (): void => setIslandOwnsAudio(mode === 'persistent' || agentActive || continuous || island)
+    const subs = [
+      codexa.onIslandState((s) => { mode = s.mode; recompute() }),
+      codexa.onAgentControl((c) => { if (c.surface === 'desktop') { agentActive = c.active; recompute() } }),
+      // The island owns audio for the ENTIRE hands-free session (welcome +
+      // thinking + speaking), not just continuous listening — so the minimized
+      // main window stays silent and never fights the island for the clip.
+      codexa.onVoiceState((v) => { continuous = v.continuous === true; island = v.island === true; recompute() })
+    ]
+    return () => { for (const u of subs) u() }
+  }, [])
+  // Main window plays the reply UNLESS the island currently owns audio.
+  useVoicePlayback(!islandOwnsAudio)
+  // Remembers the view we were on before the agent pulled us to the standalone
+  // Browser view, so we can return there when it finishes.
+  const prevViewRef = useRef<ViewId | null>(null)
+
+  const navigate = useCallback((v: ViewId) => {
+    setView(v)
+    window.location.hash = `/${v}`
   }, [])
 
-  // ── Track active session ID ─────────────────────────────────────────────
+  // Hash sync (back/forward).
   useEffect(() => {
-    return window.codexa.onSessionCreated?.((sessionId) => {
-      setActiveSessionId(sessionId)
-    })
+    const onHash = () => setView(viewFromHash())
+    window.addEventListener('hashchange', onHash)
+    return () => window.removeEventListener('hashchange', onHash)
   }, [])
 
+  // Persist collapse state.
   useEffect(() => {
-    return window.codexa.onSessionHistory?.((sessionId) => {
-      setActiveSessionId(sessionId)
-    })
-  }, [])
+    localStorage.setItem('cdx.sidebar.collapsed', collapsed ? '1' : '0')
+  }, [collapsed])
 
-  // ── Dependency check results ─────────────────────────────────────────────
+  // Latch the Code workspace as mounted the first time it's shown.
   useEffect(() => {
-    return window.codexa.onDepCheckResult((result) => {
-      if (result.missing.length > 0) {
-        pushToast({
-          type: 'warning',
-          message: `Optional tools missing: ${result.missing.slice(0, 3).join(', ')}${result.missing.length > 3 ? ` +${result.missing.length - 3} more` : ''}. Some features limited.`,
-          duration: 8000
-        })
-      }
-    })
-  }, [])
+    if (view === 'code') setCodeMounted(true)
+  }, [view])
 
-  // ── Island status → body class ───────────────────────────────────────────
+  // Apply accent + reduced motion from settings.
   useEffect(() => {
-    if (islandState?.status === 'thinking' || islandState?.status === 'acting') {
-      document.body.classList.add('agent-active')
-    } else {
-      document.body.classList.remove('agent-active')
+    if (!settings) return
+    const r = document.documentElement
+    r.style.setProperty('--cdx-accent', settings.appearance.accent)
+    r.classList.toggle('cdx-reduced-motion', settings.appearance.reducedMotion)
+  }, [settings])
+
+  // Load sessions for sidebar; refresh on creation.
+  useEffect(() => {
+    if (!hasBridge) return
+    let alive = true
+    const refresh = () => codexa.listSessions(50).then((s) => alive && setSessions(s))
+    void refresh()
+    const unsub = codexa.onSessionCreated(() => void refresh())
+    return () => {
+      alive = false
+      unsub()
     }
-  }, [islandState?.status])
+  }, [])
 
-  // ── Global keyboard shortcuts ─────────────────────────────────────────────
+  // Tool-approval subscription.
   useEffect(() => {
-    function onKeyDown(e: KeyboardEvent) {
-      // Ctrl+K or Cmd+K = Command Palette
-      if ((e.ctrlKey || e.metaKey) && e.key === 'k') {
-        e.preventDefault()
-        setPaletteOpen((o) => !o)
+    if (!hasBridge) return
+    return codexa.onToolApprovalRequest((req) =>
+      setApprovalQueue((q) => {
+        // Dedupe by (taskId,toolId): a superseded/re-emitted request for the
+        // same key replaces its queued entry rather than stacking duplicates.
+        const rest = q.filter((r) => !(r.taskId === req.taskId && r.toolId === req.toolId))
+        return [...rest, req]
+      })
+    )
+  }, [])
+
+  // A pending approval was resolved on the backend WITHOUT a user click — its
+  // task was cancelled (e.g. Stop was pressed while the modal was up) or it
+  // was superseded by a duplicate request. Drop it from the queue so its
+  // modal (if visible) disappears instead of staying stuck forever: without
+  // this, clicking Approve/Deny on an orphaned request would call
+  // respondToolApproval for a task that already finished, which is a silent
+  // no-op — the modal would just never go away.
+  useEffect(() => {
+    if (!hasBridge) return
+    return codexa.onToolApprovalResolved((taskId, toolId) =>
+      setApprovalQueue((q) => q.filter((r) => !(r.taskId === taskId && r.toolId === toolId)))
+    )
+  }, [])
+
+  // Warn once if optional native tools (ffmpeg/xdotool/wmctrl/imagemagick) that
+  // power voice + desktop control are missing.
+  useEffect(() => {
+    if (!hasBridge) return
+    return codexa.onDepCheckResult((r) => {
+      if (r.missing.length) {
+        pushToast(`Missing tools for voice/desktop: ${r.missing.join(', ')}`, 'error', 8000)
       }
-      // Ctrl+1..2 = view shortcuts
-      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
-        const views: View[] = ['dashboard', 'code']
-        const idx = parseInt(e.key) - 1
-        if (idx >= 0 && idx < views.length) {
-          e.preventDefault()
-          const v = views[idx]
-          if (v) setView(v)
+    })
+  }, [])
+
+  // Voice-pipeline health notices. Emitted (deduped) by the engine when a
+  // silent-failure path is taken — e.g. KittenTTS is unavailable so the reply
+  // would be silent on Linux Electron. Surfacing this is the difference between
+  // "the island lied to me about speaking" and "install KittenTTS to hear me".
+  useEffect(() => {
+    if (!hasBridge) return
+    return codexa.onVoiceNotice((n) => {
+      const body = n.hint ? `${n.message}\n${n.hint}` : n.message
+      pushToast(body, n.level === 'error' ? 'error' : 'info', 10_000)
+    })
+  }, [])
+
+  // When the agent opens the embedded browser, surface it. The Dashboard
+  // (assistant) and Code workspaces embed their OWN browser pane, so don't yank
+  // the user to the standalone Browser view for those — only navigate for other
+  // views, and navigate back where we came from when the agent is done.
+  useEffect(() => {
+    if (!hasBridge) return
+    return codexa.onAgentControl((c) => {
+      if (c.surface !== 'browser') return
+      const embedsBrowser = view === 'dashboard' || view === 'code'
+      if (c.active) {
+        if (!embedsBrowser && view !== 'browser') {
+          prevViewRef.current = view
+          navigate('browser')
         }
+      } else if (prevViewRef.current) {
+        navigate(prevViewRef.current)
+        prevViewRef.current = null
+      }
+    })
+  }, [navigate, view])
+
+  // Reset the "answering" guard whenever the visible request actually changes,
+  // so the NEXT request in the queue can be answered once it becomes head.
+  useEffect(() => {
+    answeringRef.current = null
+  }, [approval])
+
+  const respondApproval = useCallback((approved: boolean) => {
+    // Answer the head of the queue and pop exactly it, so the response can never
+    // be mis-attributed to a different request than the one on screen.
+    //
+    // A rapid double-click (or Enter held down) fires this callback twice
+    // before React re-renders with the queue's new head. Without a guard, the
+    // SECOND call would read the queue's post-pop state — whose head is now a
+    // DIFFERENT, unrelated request — and answer THAT one on the user's behalf,
+    // even though its modal was never shown. Track which request's key we've
+    // already dispatched a response for and ignore repeats until the visible
+    // request changes (see the effect above).
+    const key = approval ? `${approval.taskId}:${approval.toolId}` : null
+    if (!key || answeringRef.current === key) return
+    answeringRef.current = key
+    setApprovalQueue((q) => {
+      const head = q[0]
+      if (head) void codexa.respondToolApproval(head.taskId, head.toolId, approved)
+      return q.slice(1)
+    })
+  }, [approval])
+
+  // Global keyboard shortcuts.
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      const mod = e.metaKey || e.ctrlKey
+      if (mod && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setPaletteOpen((v) => !v)
+      } else if (mod && e.key === ',') {
+        e.preventDefault()
+        navigate('settings')
+      } else if (mod && e.key === '1') {
+        e.preventDefault()
+        navigate('dashboard')
+      } else if (mod && e.key === '2') {
+        e.preventDefault()
+        navigate('code')
+      } else if (mod && e.key === '3') {
+        e.preventDefault()
+        navigate('browser')
+      } else if (mod && e.key === '4') {
+        e.preventDefault()
+        navigate('telegram')
+      } else if (mod && e.key === '5') {
+        e.preventDefault()
+        navigate('whatsapp')
+      } else if (mod && e.key === '6') {
+        e.preventDefault()
+        navigate('knowledge')
+      } else if (mod && e.key === '7') {
+        e.preventDefault()
+        navigate('orchestrator')
+      } else if (mod && e.key.toLowerCase() === 'n') {
+        e.preventDefault()
+        void newTask()
       }
     }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [])
+    window.addEventListener('keydown', handler)
+    return () => window.removeEventListener('keydown', handler)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [navigate])
 
-  // ── Workspace switch from backend ─────────────────────────────────────────
-  useEffect(() => {
-    return window.codexa.onWorkspaceActiveChanged((ws) => {
-      const mapping: Record<string, View> = { assistant: 'dashboard', code: 'code', settings: 'settings' }
-      const v = mapping[ws]
-      if (v) setView((prev) => (prev !== v ? v : prev))
-    })
-  }, [])
+  const restoreSession = useCallback((id: string) => {
+    if (!hasBridge) return
+    // Route to the session's workspace view so its history renders there.
+    const ws = parseSessionWorkspace(id)
+    const target: Record<WorkspaceId, ViewId> = { assistant: 'dashboard', code: 'code', telegram: 'telegram', whatsapp: 'whatsapp' }
+    navigate(target[ws])
+    void codexa.restoreSession(id)
+  }, [navigate])
 
-  const handleSend = useCallback((text: string) => {
-    send(text)
-  }, [send])
-
-  const handleApproval = useCallback((approved: boolean) => {
-    if (!approvalReq) return
-    window.codexa.respondToolApproval(approvalReq.taskId, approvalReq.toolId, approved)
-    setApprovalReq(null)
-  }, [approvalReq])
-
-  const viewContent = useMemo(() => {
-    switch (view) {
-      case 'dashboard': return <Dashboard
-            liveTasks={tasks}
-            onSend={handleSend}
-            onCancel={cancel}
-            models={MODELS}
-            activeModelId={activeModelId}
-            onSelectModel={setActiveModelId}
-            locations={LOCATIONS}
-            activeLocationId={activeLocationId}
-            onSelectLocation={setActiveLocationId}
-            agentName="Codexa"
-            onToggleVoice={() => setVoiceActive(v => !v)}
-            voiceActive={voiceActive}
-          />
-      case 'settings': return <Settings />
-      case 'code': return <CodeWorkspace />
+  const newTask = useCallback(async () => {
+    navigate('dashboard')
+    if (!hasBridge) return
+    const ws = VIEW_WORKSPACE.dashboard ?? 'assistant'
+    try {
+      await codexa.startNewSession(ws)
+    } catch {
+      pushToast('Failed to start a new session', 'error')
     }
-  }, [view, tasks, cancel, handleSend]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [navigate])
+
+  const sendFreeText = useCallback(
+    (text: string) => {
+      if (!hasBridge) return
+      const ws = VIEW_WORKSPACE[view]
+      const p = ws ? codexa.sendTaskToWorkspace(ws, text) : codexa.sendTask(text)
+      void p.catch(() => pushToast('Failed to send', 'error'))
+    },
+    [view]
+  )
+
+  const commands = useMemo<Command[]>(
+    () => [
+      { id: 'go-dashboard', label: 'Go to Dashboard', category: 'navigation', icon: LayoutDashboard, shortcut: '⌘1', action: () => navigate('dashboard') },
+      { id: 'go-code', label: 'Go to Code', category: 'navigation', icon: Code2, shortcut: '⌘2', action: () => navigate('code') },
+      { id: 'go-browser', label: 'Go to Browser', category: 'navigation', icon: Globe, shortcut: '⌘3', action: () => navigate('browser') },
+      { id: 'go-telegram', label: 'Go to Telegram', category: 'navigation', icon: Send, shortcut: '⌘4', action: () => navigate('telegram') },
+      { id: 'go-knowledge', label: 'Go to Knowledge', category: 'navigation', icon: Network, shortcut: '⌘6', action: () => navigate('knowledge') },
+      { id: 'go-orchestrator', label: 'Go to Swarm', category: 'navigation', icon: Boxes, shortcut: '⌘7', action: () => navigate('orchestrator') },
+      { id: 'go-marketplace', label: 'Go to Marketplace', category: 'navigation', icon: Blocks, action: () => navigate('marketplace') },
+      { id: 'go-settings', label: 'Go to Settings', category: 'navigation', icon: SettingsIcon, shortcut: '⌘,', action: () => navigate('settings') },
+      { id: 'new-task', label: 'New Task', category: 'actions', icon: Plus, shortcut: '⌘N', action: () => void newTask() },
+      { id: 'island', label: 'Minimize to Island', category: 'actions', icon: PanelTop, action: () => void codexa.windowControl('to-island') },
+      { id: 'screenshot', label: 'Take a screenshot', category: 'tools', icon: Camera, keywords: ['capture', 'screen'], action: () => sendFreeText('Take a screenshot of my desktop') },
+      { id: 'websearch', label: 'Search the web', category: 'tools', icon: Globe, keywords: ['browse'], action: () => sendFreeText('Search the web for ') },
+      { id: 'find-sessions', label: 'Search sessions', category: 'navigation', icon: SearchIcon, action: () => navigate('dashboard') }
+    ],
+    [navigate, newTask, sendFreeText]
+  )
 
   return (
-    <div className="window">
-      <header className="titlebar">
-        <div className="lights">
-          <button className="light red" title="Close" onClick={() => window.codexa.windowControl('close')} aria-label="Close window" />
-          <button className="light yellow" title="Minimize to island" onClick={() => window.codexa.windowControl('to-island')} aria-label="Minimize to island" />
-          <button className="light green" title="Maximize" onClick={() => window.codexa.windowControl('maximize')} aria-label="Maximize window" />
-        </div>
-        <div className="titlebar-brand" aria-hidden="true">
-          <span className="titlebar-brand-mark">✦</span>
-          <span className="titlebar-brand-name">Codexa</span>
-          <span className="titlebar-brand-sep">·</span>
-          <span className="titlebar-brand-view">{view}</span>
-        </div>
-        <div className="spacer" />
-        <button
-          className="palette-trigger"
-          title="Command palette (Ctrl+K)"
-          onClick={() => setPaletteOpen(true)}
-          aria-label="Open command palette"
-        >
-          <span className="palette-trigger-text" aria-hidden="true">⌘K</span>
-        </button>
-        <button className="avatar" onClick={() => setView((v) => (v === 'settings' ? 'dashboard' : 'settings'))} aria-label={view === 'settings' ? 'Go to dashboard' : 'Go to settings'}>
-          <span className="face" aria-hidden="true" />
-          <Chevron width={14} height={14} />
-        </button>
-      </header>
-
-      <div className="body">
+    <TooltipProvider>
+      <MotionConfig reducedMotion="user">
+      <a className="cdx-skip-link" href="#main">
+        Skip to content
+      </a>
+      <div className="cdx-app">
+        <Titlebar title={VIEW_TITLE[view]} onOpenPalette={() => setPaletteOpen(true)} />
         <Sidebar
-          projects={sidebarProjects}
-          activeConversationId={activeSessionId}
-          onNewConversation={() => setActiveSessionId(undefined)}
-          onOpenConversation={setActiveSessionId}
-          onOpenHistory={() => setView('settings')}
-          onOpenScheduledTasks={() => setView('settings')}
-          onOpenProject={() => {/* TODO: wire to FileWorkspaceService.openProject() */}}
-          onOpenSettings={() => setView('settings')}
+          view={view}
+          collapsed={collapsed}
+          sessions={sessions}
+          onNavigate={navigate}
+          onToggleCollapse={() => setCollapsed((v) => !v)}
+          onNewTask={() => void newTask()}
+          onOpenSearch={() => setPaletteOpen(true)}
+          onRestoreSession={restoreSession}
+          onOpenIsland={() => void codexa.windowControl('to-island')}
         />
-        <main className={`main-pane${view !== 'dashboard' ? ' main-pane-compact' : ''}`}>
-          <AnimatePresence mode="wait">
-            <motion.div
-              key={view}
-              className="view-container"
-              variants={viewSwitch}
-              initial="hidden"
-              animate="show"
-              exit="exit"
-            >
-              <ErrorBoundary key={view} featureName={view}>
-                {viewContent}
-              </ErrorBoundary>
-            </motion.div>
-          </AnimatePresence>
+        <main id="main" className="cdx-app__view">
+          {view === 'dashboard' && <Dashboard />}
+          {/* The Code workspace holds heavy, stateful context (file tree, open
+              editors, terminal, the live agent stream). Unmounting it on every
+              workspace switch destroyed all of that and dropped the running
+              agent's UI. Once visited, keep it MOUNTED and just toggle
+              visibility so switching away and back preserves everything and the
+              agent keeps streaming in the background. */}
+          {codeMounted && (
+            <div className="cdx-view-holder" style={{ display: view === 'code' ? 'contents' : 'none' }} aria-hidden={view !== 'code'}>
+              <CodeWorkspace />
+            </div>
+          )}
+          {view === 'browser' && <BrowserView />}
+          {view === 'telegram' && <TelegramView />}
+          {view === 'whatsapp' && <WhatsAppView />}
+          {view === 'knowledge' && <KnowledgeView />}
+          {view === 'orchestrator' && <OrchestratorView />}
+          {view === 'marketplace' && <MarketplaceView />}
+          {view === 'settings' && <Settings />}
         </main>
       </div>
 
-      {/* Global overlays */}
-      {approvalReq && (
-        <ToolApprovalModal
-          toolName={approvalReq.toolName}
-          toolId={approvalReq.toolId}
-          workspace={approvalReq.workspace}
-          destructive={approvalReq.destructive}
-          reason={approvalReq.reason}
-          inputPreview={JSON.stringify(approvalReq.toolInput ?? {}, null, 2)}
-          onRespond={(approved, _remember) => handleApproval(approved)}
-        />
-      )}
-      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} onSend={handleSend} />
-      <AboutCodexa open={aboutOpen} onClose={() => setAboutOpen(false)} />
-      <ToastContainer toasts={toasts} onRemove={removeToast} />
-    </div>
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        commands={commands}
+        onFreeText={sendFreeText}
+      />
+      <ToolApprovalModal request={approval} onRespond={respondApproval} />
+      <ImageViewer />
+      <ToastContainer />
+      </MotionConfig>
+    </TooltipProvider>
   )
 }

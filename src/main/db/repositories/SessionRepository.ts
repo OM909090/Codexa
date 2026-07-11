@@ -1,63 +1,81 @@
-import type Database from 'better-sqlite3'
-import type { PlatformId } from '@shared/types'
+import type { Statement } from 'better-sqlite3'
+import type { SessionEntry } from '@shared/ipc'
+import type { WorkspaceId, PlatformId } from '@shared/types'
+import type { DatabaseService } from '../../core/DatabaseService'
 
-export interface SessionRow {
+/** Row shape as stored in the `sessions` table. */
+interface SessionRow {
+  id: string
+  title: string | null
+  workspace: string | null
+  platform: string | null
+  created_at: number | null
+}
+
+export interface NewSession {
   id: string
   title: string
-  workspace: string
-  platform: string
-  model: string | null
-  created_at: number
+  workspace: WorkspaceId
+  platform?: PlatformId
+  createdAt?: number
 }
 
-export interface SessionWithUsage extends SessionRow {
-  input_tokens: number
-  output_tokens: number
-}
-
+/**
+ * Thin prepared-statement wrapper over the `sessions` table. All statements are
+ * prepared once against the shared connection from {@link DatabaseService}.
+ */
 export class SessionRepository {
-  constructor(private readonly db: Database.Database) {}
+  private readonly insertStmt: Statement
+  private readonly listRecentStmt: Statement
+  private readonly getStmt: Statement
 
-  create(
-    id: string,
-    title: string,
-    workspace = 'assistant',
-    model?: string,
-    platform: PlatformId = 'desktop'
-  ): void {
-    try {
-      this.db.prepare(
-        `INSERT INTO sessions (id, title, workspace, platform, model, created_at) VALUES (?,?,?,?,?,?)
-         ON CONFLICT(id) DO UPDATE SET title = excluded.title, model = excluded.model, created_at = excluded.created_at`
-      ).run(id, title, workspace, platform, model ?? null, Date.now())
-    } catch (e) {
-      console.error('SessionRepository.create:', e)
-    }
+  constructor(db: DatabaseService) {
+    this.insertStmt = db.raw.prepare(
+      `INSERT INTO sessions (id, title, workspace, platform, created_at)
+       VALUES (@id, @title, @workspace, @platform, @createdAt)
+       ON CONFLICT(id) DO UPDATE SET
+         title = excluded.title,
+         workspace = excluded.workspace,
+         platform = excluded.platform`
+    )
+    this.listRecentStmt = db.raw.prepare(
+      `SELECT id, title, workspace, platform, created_at
+       FROM sessions
+       ORDER BY created_at DESC
+       LIMIT ?`
+    )
+    this.getStmt = db.raw.prepare(
+      `SELECT id, title, workspace, platform, created_at FROM sessions WHERE id = ?`
+    )
   }
 
-  exists(id: string): boolean {
-    try {
-      return this.db.prepare('SELECT 1 FROM sessions WHERE id = ?').get(id) !== undefined
-    } catch {
-      return false
-    }
+  insert(session: NewSession): void {
+    this.insertStmt.run({
+      id: session.id,
+      title: session.title,
+      workspace: session.workspace,
+      platform: session.platform ?? null,
+      createdAt: session.createdAt ?? Date.now()
+    })
   }
 
-  getRecent(limit = 20, platform?: string): SessionWithUsage[] {
-    try {
-      const where = platform ? 'WHERE s.platform = ?' : ''
-      const params = platform ? [platform, limit] : [limit]
-      return this.db.prepare(
-        `SELECT s.id, s.title, s.workspace, s.platform, s.model, s.created_at,
-                COALESCE(u.input_tokens, 0) as input_tokens,
-                COALESCE(u.output_tokens, 0) as output_tokens
-         FROM sessions s
-         LEFT JOIN usage u ON u.session_id = s.id
-         ${where}
-         ORDER BY s.created_at DESC LIMIT ?`
-      ).all(...params) as SessionWithUsage[]
-    } catch {
-      return []
-    }
+  listRecent(limit = 50): SessionEntry[] {
+    const rows = this.listRecentStmt.all(limit) as SessionRow[]
+    return rows.map(toEntry)
+  }
+
+  get(id: string): SessionEntry | undefined {
+    const row = this.getStmt.get(id) as SessionRow | undefined
+    return row ? toEntry(row) : undefined
+  }
+}
+
+function toEntry(row: SessionRow): SessionEntry {
+  return {
+    id: row.id,
+    title: row.title ?? '',
+    workspace: (row.workspace as WorkspaceId | null) ?? 'assistant',
+    platform: (row.platform as PlatformId | null) ?? undefined,
+    createdAt: row.created_at ?? 0
   }
 }

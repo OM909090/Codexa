@@ -1,109 +1,211 @@
-import type { Settings } from '@shared/settings'
-import type { WorkspaceId } from '@shared/types'
+/**
+ * Single security facade composed of the domain's primitives. Other domains
+ * depend on this one object instead of wiring each validator individually:
+ *
+ *   gateway.validatePath(p)            → safe resolved path or throw
+ *   gateway.sanitize(payload)          → prototype-pollution-safe clone
+ *   gateway.clamp(str, max)            → length-bounded string
+ *   gateway.rateOk(key, limit, win)    → boolean
+ *   gateway.validateMcpCommand(cmd, a) → { ok, reason? }
+ *   gateway.auditLog(event)            → record security event
+ *
+ * Hardening:
+ *   - Audit trail: all security decisions (allow/deny) are recorded for
+ *     post-incident analysis.
+ *   - Frozen instance: the gateway is sealed after construction so malicious
+ *     code cannot replace validators with no-op stubs.
+ *   - Centralized error classification for consistent handling downstream.
+ *   - Payload validation helper for IPC handlers.
+ *
+ * The PathValidator is injected (it holds granted-root state owned elsewhere);
+ * the remaining stateless/locally-stateful primitives are constructed here.
+ */
 import { PathValidator } from './PathValidator'
+import { InputSanitizer } from './InputSanitizer'
 import { RateLimiter } from './RateLimiter'
-import {
-  sanitizeUserInput,
-  hasForbiddenKeys,
-  containsShellMetachar,
-  redactSecret,
-  redactSettingsSecrets,
-} from './InputSanitizer'
-import { validateMcpCommand, validateMcpArgs, isAllowedCommand } from './McpCommandValidator'
+import { McpCommandValidator, type McpValidationResult } from './McpCommandValidator'
+import { createLogger } from '@shared/logger'
+
+const log = createLogger('security:gateway')
+
+/** Categorization of security denials for consistent handling. */
+export type SecurityDenialCategory =
+  | 'path_violation'
+  | 'rate_exceeded'
+  | 'payload_invalid'
+  | 'command_rejected'
+  | 'sender_untrusted'
+  | 'input_overflow'
+
+export interface SecurityAuditEntry {
+  timestamp: number
+  category: SecurityDenialCategory | 'allowed'
+  action: string
+  detail?: string
+  /** Whether the action was permitted. */
+  permitted: boolean
+}
+
+/** Maximum audit entries kept in-memory (ring buffer). */
+const MAX_AUDIT_ENTRIES = 1000
+
+/** Maximum payload size (bytes) that the gateway will accept for sanitization. */
+const MAX_PAYLOAD_BYTES = 10_485_760 // 10 MiB
 
 export class SecurityGateway {
-  readonly pathValidator: PathValidator
+  readonly paths: PathValidator
+  readonly sanitizer: InputSanitizer
   readonly rateLimiter: RateLimiter
+  readonly mcpCommands: McpCommandValidator
 
-  constructor(
-    pathValidator?: PathValidator,
-    rateLimiter?: RateLimiter,
-  ) {
-    this.pathValidator = pathValidator ?? new PathValidator()
-    this.rateLimiter = rateLimiter ?? new RateLimiter()
+  private readonly auditRing: SecurityAuditEntry[] = []
+  private auditIndex = 0
+  private sealed = false
+
+  constructor(pathValidator: PathValidator) {
+    this.paths = pathValidator
+    this.sanitizer = new InputSanitizer()
+    this.rateLimiter = new RateLimiter()
+    this.mcpCommands = new McpCommandValidator()
   }
 
-  sanitize(text: string, maxLength?: number): string {
-    return sanitizeUserInput(text, maxLength)
+  /**
+   * Seal the gateway against property replacement. Call once after construction
+   * and DI wiring is complete. After sealing, attempts to overwrite validators
+   * or methods will silently fail (strict mode throws).
+   */
+  seal(): this {
+    if (this.sealed) return this
+    // Set the flag BEFORE freezing: `Object.freeze(this)` makes `sealed` a
+    // read-only own property, so assigning to it afterwards throws in strict
+    // mode (ES modules) — which would leave the gateway UNfrozen (or crash the
+    // composition root), silently defeating the tamper-resistance guarantee.
+    this.sealed = true
+    Object.freeze(this)
+    return this
   }
 
-  hasForbiddenKeys(obj: unknown): boolean {
-    return hasForbiddenKeys(obj)
-  }
-
-  containsShellMetachar(text: string): boolean {
-    return containsShellMetachar(text)
-  }
-
-  redactSecret(value: string | undefined): string {
-    return redactSecret(value)
-  }
-
-  redactSettings(settings: Settings): Settings {
-    return redactSettingsSecrets(settings)
-  }
-
-  resolvePath(projectRoot: string, p: string): string | null {
-    return this.pathValidator.resolve(projectRoot, p)
-  }
-
-  grantRoot(p: string): void {
-    this.pathValidator.grantRoot(p)
-  }
-
-  revokeRoot(p: string): void {
-    this.pathValidator.revokeRoot(p)
-  }
-
-  isGranted(p: string): boolean {
-    return this.pathValidator.isGranted(p)
-  }
-
-  verifyRealPath(filePath: string): string | null {
-    return this.pathValidator.verifyRealPath(filePath)
-  }
-
-  rateLimit(channel: string, limitMs?: number): void {
-    this.rateLimiter.check(channel, limitMs)
-  }
-
-  validateMcpCommand(command: string | undefined, allowedPrefixes: string[], label: string): void {
-    validateMcpCommand(command, allowedPrefixes, label)
-  }
-
-  validateMcpArgs(args: string[] | undefined, label: string): void {
-    validateMcpArgs(args, label)
-  }
-
-  isAllowedCommand(command: string, allowedPrefixes: string[]): boolean {
-    return isAllowedCommand(command, allowedPrefixes)
-  }
-
-  isSafeProviderUrl(url: string): boolean {
+  /** Resolve + firewall a filesystem path. Throws when unsafe. */
+  validatePath(p: string): string {
     try {
-      const parsed = new URL(url)
-      if (['file:', 'data:', 'javascript:'].includes(parsed.protocol)) return false
-      if (parsed.protocol !== 'https:' && parsed.hostname !== 'localhost' && parsed.hostname !== '127.0.0.1') return false
-      const h = parsed.hostname
-      if (h.startsWith('10.') || h.startsWith('192.168.') || h.startsWith('169.254.')) return false
-      if (h.startsWith('172.')) {
-        const second = parseInt(h.split('.')[1] ?? '', 10)
-        if (second >= 16 && second <= 31) return false
-      }
-      return true
-    } catch {
-      return false
+      const result = this.paths.validate(p)
+      this.recordAudit('allowed', 'path_access', p, true)
+      return result
+    } catch (err) {
+      this.recordAudit('path_violation', 'path_access', p, false)
+      throw err
     }
   }
 
-  checkWorkspaceOwnership(
-    windowWorkspace: Map<number, WorkspaceId>,
-    senderId: number,
-    requiredWorkspace?: WorkspaceId
-  ): boolean {
-    if (!requiredWorkspace) return true
-    const windowWs = windowWorkspace.get(senderId)
-    if (!windowWs) return false
-    return windowWs === requiredWorkspace
+  /** Strip prototype-pollution keys from an untrusted payload. */
+  sanitize<T>(obj: T): T {
+    return this.sanitizer.sanitizeObject(obj)
+  }
+
+  /** Length-bound an untrusted string. */
+  clamp(s: string, max: number): string {
+    return this.sanitizer.clampString(s, max)
+  }
+
+  /** Record a call and report whether it stays within the rate limit. */
+  rateOk(key: string, limit: number, windowMs: number, burstLimit?: number): boolean {
+    const allowed = this.rateLimiter.check(key, limit, windowMs, burstLimit)
+    if (!allowed) {
+      this.recordAudit('rate_exceeded', 'rate_check', key, false)
+    }
+    return allowed
+  }
+
+  /** Validate an MCP launcher command + args (+ env) against the allow-list. */
+  validateMcpCommand(command: string, args: string[], env?: Record<string, string>): McpValidationResult {
+    const result = this.mcpCommands.validate(command, args, env)
+    this.recordAudit(
+      result.ok ? 'allowed' : 'command_rejected',
+      'mcp_command',
+      `${command} ${args.slice(0, 3).join(' ')}`,
+      result.ok
+    )
+    return result
+  }
+
+  /**
+   * Validate a raw IPC payload before deserialization/processing.
+   * Checks size limits and performs sanitization in one step.
+   */
+  validateIpcPayload<T>(raw: T, channel: string): T {
+    // Size check for string payloads (pre-parse JSON).
+    if (typeof raw === 'string') {
+      if (!this.sanitizer.isPayloadSizeAcceptable(raw, MAX_PAYLOAD_BYTES)) {
+        this.recordAudit('input_overflow', 'ipc_payload', channel, false)
+        throw new SecurityGatewayError(
+          `Payload too large for channel "${channel}"`,
+          'input_overflow'
+        )
+      }
+    }
+    return this.sanitizer.sanitizeObject(raw)
+  }
+
+  /**
+   * Get recent audit entries (most recent first). Useful for diagnostics
+   * and post-incident review.
+   */
+  getAuditLog(limit = 100): SecurityAuditEntry[] {
+    const entries = this.auditRing.filter(Boolean)
+    return entries.slice(-limit).reverse()
+  }
+
+  /** Get count of denials within a time window (for alerting). */
+  getDenialCount(windowMs: number = 60_000): number {
+    const cutoff = Date.now() - windowMs
+    return this.auditRing.filter(
+      (e) => e && !e.permitted && e.timestamp > cutoff
+    ).length
+  }
+
+  /** Clean up resources (call during app shutdown). */
+  dispose(): void {
+    this.rateLimiter.dispose()
+  }
+
+  private recordAudit(
+    category: SecurityDenialCategory | 'allowed',
+    action: string,
+    detail: string,
+    permitted: boolean
+  ): void {
+    const entry: SecurityAuditEntry = {
+      timestamp: Date.now(),
+      category,
+      action,
+      detail: detail.length > 200 ? detail.slice(0, 200) + '…' : detail,
+      permitted
+    }
+
+    // Ring buffer: overwrite oldest entry when full.
+    if (this.auditRing.length < MAX_AUDIT_ENTRIES) {
+      this.auditRing.push(entry)
+    } else {
+      this.auditRing[this.auditIndex % MAX_AUDIT_ENTRIES] = entry
+    }
+    this.auditIndex++
+
+    // Log denials at warn level for real-time alerting.
+    if (!permitted) {
+      log.warn('SECURITY_DENIAL', category, action, detail.slice(0, 100))
+    }
+  }
+}
+
+/**
+ * Typed security error for downstream discrimination (catch + handle by category).
+ */
+export class SecurityGatewayError extends Error {
+  constructor(
+    message: string,
+    readonly category: SecurityDenialCategory
+  ) {
+    super(message)
+    this.name = 'SecurityGatewayError'
   }
 }

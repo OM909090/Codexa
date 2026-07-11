@@ -1,0 +1,646 @@
+.cdx-dash {
+  /* ── Premium accent, scoped to the Assistant workspace only ──────────────
+     Overriding these design tokens on .cdx-dash re-tints every accented
+     element INSIDE the dashboard (usage bars, context fill, composer send,
+     focus glow) toward a violet→indigo→blue premium palette — without
+     touching the global theme, the sidebar, the titlebar, or any other
+     workspace. */
+  --cdx-accent-400: #818cf8;
+  --cdx-accent-500: #6366f1;
+  --cdx-accent-600: #4f46e5;
+  --cdx-accent-soft: rgba(99, 102, 241, 0.14);
+  --dash-accent-grad: linear-gradient(135deg, #a78bfa 0%, #6366f1 52%, #38bdf8 100%);
+  --dash-glow-violet: rgba(139, 92, 246, 0.45);
+  --dash-glow-blue: rgba(59, 130, 246, 0.28);
+
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(288px, 24vw, 360px);
+  gap: var(--cdx-space-5);
+  height: 100%;
+  padding: var(--cdx-space-6) var(--cdx-space-7);
+  overflow: hidden;
+}
+/* Soft aurora glow bleeding from the top-center, echoing the inspiration's
+   purple horizon. Purely decorative; never intercepts pointer events. */
+.cdx-dash::before {
+  content: '';
+  position: absolute;
+  top: -220px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(1100px, 120%);
+  height: 560px;
+  background: radial-gradient(
+    ellipse 50% 62% at 50% 0%,
+    var(--dash-glow-violet),
+    var(--dash-glow-blue) 42%,
+    transparent 72%
+  );
+  filter: blur(24px);
+  opacity: 0.4;
+  pointer-events: none;
+  z-index: 0;
+}
+/* Keep real content above the aurora. */
+.cdx-dash__primary,
+.cdx-dash__secondary,
+.cdx-dash__browser {
+  position: relative;
+  z-index: 1;
+}
+/* Roomy screens: let the side rail breathe a little wider. */
+@media (min-width: 1700px) {
+  .cdx-dash { grid-template-columns: minmax(0, 1fr) 380px; }
+}
+/* Medium windows: keep the rail but tighten it and the outer padding so the
+   conversation keeps the space it needs. */
+@media (max-width: 1120px) {
+  .cdx-dash {
+    grid-template-columns: minmax(0, 1fr) 260px;
+    padding: var(--cdx-space-4);
+    gap: var(--cdx-space-3);
+  }
+}
+/* Narrow windows: drop the rail entirely so the chat stays fully usable. */
+@media (max-width: 900px) {
+  .cdx-dash { grid-template-columns: 1fr; }
+  .cdx-dash__secondary { display: none; }
+}
+
+.cdx-dash__primary {
+  display: flex;
+  flex-direction: column;
+  gap: var(--cdx-space-5);
+  min-height: 0;
+  /* Floating, centered conversation column (Claude-desktop cadence) rather
+     than an edge-to-edge stretch — the chat is the visual focus. */
+  width: 100%;
+  max-width: 880px;
+  margin-inline: auto;
+}
+.cdx-dash__stream {
+  flex: 1;
+  overflow-y: auto;
+  padding-right: var(--cdx-space-2);
+  min-height: 0;
+}
+/* When the conversation is empty, vertically center the welcome hero so the
+   orb + heading + input feel composed and spacious (like the inspiration). */
+.cdx-dash__stream:has(.cdx-onboard) {
+  display: flex;
+  flex-direction: column;
+}
+.cdx-dash__composer { flex-shrink: 0; }
+
+.cdx-dash__secondary {
+  display: flex;
+  flex-direction: column;
+  gap: var(--cdx-space-5);
+  overflow-y: auto;
+  min-height: 0;
+  padding-right: var(--cdx-space-1);
+}
+.cdx-dash__muted {
+  margin: 0;
+  font-size: var(--cdx-text-body-sm);
+  color: var(--cdx-text-muted);
+}
+
+/* Panels */
+.cdx-panel {
+  background: var(--cdx-glass-l1-bg);
+  backdrop-filter: var(--cdx-glass-l1-blur) var(--cdx-glass-saturate);
+  -webkit-backdrop-filter: var(--cdx-glass-l1-blur) var(--cdx-glass-saturate);
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-lg);
+  padding: var(--cdx-space-4);
+}
+.cdx-panel__head {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  margin-bottom: var(--cdx-space-3);
+}
+.cdx-panel__icon { display: inline-flex; color: var(--cdx-text-accent); }
+.cdx-panel__title {
+  margin: 0;
+  font-size: var(--cdx-text-h5);
+  font-weight: 600;
+  color: var(--cdx-text-primary);
+}
+.cdx-panel__body { display: flex; flex-direction: column; gap: var(--cdx-space-3); }
+
+/* Fleet */
+.cdx-fleet { display: flex; flex-direction: column; gap: var(--cdx-space-2); }
+.cdx-fleet-card {
+  background: var(--cdx-bg-base);
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-md);
+  padding: var(--cdx-space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--cdx-space-2);
+}
+.cdx-fleet-card__bar { display: flex; align-items: center; gap: var(--cdx-space-2); }
+.cdx-fleet-card__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--cdx-text-muted);
+}
+.cdx-fleet-card__dot.running {
+  background: var(--cdx-state-success);
+  box-shadow: var(--cdx-glow-success);
+  animation: cdx-pulse 2s ease-in-out infinite;
+}
+.cdx-fleet-card__dot.error { background: var(--cdx-state-error); }
+.cdx-fleet-card__ws {
+  font-size: var(--cdx-text-body-sm);
+  font-weight: 600;
+  color: var(--cdx-text-primary);
+  text-transform: capitalize;
+}
+.cdx-fleet-card__badge {
+  margin-left: auto;
+  font-size: var(--cdx-text-micro);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--cdx-text-tertiary);
+  background: var(--cdx-bg-surface);
+  padding: 2px 8px;
+  border-radius: var(--cdx-radius-full);
+}
+.cdx-fleet-card__stop {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  background: transparent;
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-sm);
+  color: var(--cdx-text-tertiary);
+  cursor: pointer;
+  transition: background var(--cdx-duration-fast) var(--cdx-ease-out),
+    color var(--cdx-duration-fast) var(--cdx-ease-out);
+}
+.cdx-fleet-card__stop:hover {
+  background: var(--cdx-state-error-muted);
+  color: var(--cdx-state-error-text);
+}
+.cdx-fleet-card__title {
+  font-size: var(--cdx-text-body-sm);
+  color: var(--cdx-text-secondary);
+  line-height: 1.5;
+}
+.cdx-fleet-card__meta { font-size: var(--cdx-text-caption); color: var(--cdx-text-tertiary); }
+
+/* Usage */
+.cdx-usage { display: flex; flex-direction: column; gap: var(--cdx-space-2); }
+.cdx-usage__head { display: flex; align-items: baseline; justify-content: space-between; }
+.cdx-usage__total { font-size: var(--cdx-text-body); font-weight: 600; color: var(--cdx-text-primary); font-variant-numeric: tabular-nums; }
+.cdx-usage__cost { font-size: var(--cdx-text-body-sm); color: var(--cdx-text-accent); font-variant-numeric: tabular-nums; }
+.cdx-usage__bar { height: 6px; background: var(--cdx-bg-elevated); border-radius: 3px; overflow: hidden; display: flex; }
+.cdx-usage__bar-in { height: 100%; background: var(--cdx-accent-500); transition: width 600ms var(--cdx-ease-default); }
+.cdx-usage__bar-out { height: 100%; background: var(--cdx-violet-500); transition: width 600ms var(--cdx-ease-default); }
+.cdx-usage__legend { display: flex; flex-direction: column; gap: var(--cdx-space-1); }
+.cdx-usage__legend-row { display: flex; align-items: center; gap: var(--cdx-space-2); font-size: var(--cdx-text-caption); color: var(--cdx-text-secondary); }
+.cdx-usage__legend-dot { width: 8px; height: 8px; border-radius: 2px; }
+.cdx-usage__legend-dot.in { background: var(--cdx-accent-500); }
+.cdx-usage__legend-dot.out { background: var(--cdx-violet-500); }
+.cdx-usage__legend-val { margin-left: auto; font-variant-numeric: tabular-nums; color: var(--cdx-text-tertiary); }
+
+/* Search input shared */
+.cdx-search { position: relative; }
+.cdx-search__icon { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); color: var(--cdx-text-muted); pointer-events: none; }
+.cdx-search__input {
+  width: 100%;
+  padding: 8px 12px 8px 30px;
+  background: var(--cdx-bg-base);
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-sm);
+  color: var(--cdx-text-primary);
+  font-size: var(--cdx-text-body-sm);
+  outline: none;
+  transition: border-color var(--cdx-duration-normal);
+}
+.cdx-search__input:focus { border-color: var(--cdx-border-strong); box-shadow: var(--cdx-focus-ring); }
+.cdx-search__input::placeholder { color: var(--cdx-text-muted); }
+
+/* Session rows */
+.cdx-sess-list { display: flex; flex-direction: column; gap: 1px; }
+.cdx-sess-row {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2-5);
+  padding: var(--cdx-space-2);
+  background: transparent;
+  border: none;
+  border-radius: var(--cdx-radius-sm);
+  cursor: pointer;
+  text-align: left;
+}
+.cdx-sess-row:hover { background: var(--cdx-interactive-hover); }
+.cdx-sess-row__dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ws-color, var(--cdx-accent-500)); flex-shrink: 0; }
+.cdx-sess-row__body { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.cdx-sess-row__title { font-size: var(--cdx-text-body-sm); color: var(--cdx-text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cdx-sess-row__meta { font-size: var(--cdx-text-micro); color: var(--cdx-text-tertiary); text-transform: capitalize; }
+.cdx-sess-row__time { font-size: var(--cdx-text-micro); color: var(--cdx-text-faint); flex-shrink: 0; }
+
+/* App launcher */
+.cdx-applauncher { display: grid; grid-template-columns: repeat(auto-fill, minmax(72px, 1fr)); gap: var(--cdx-space-2); }
+.cdx-app-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--cdx-space-1-5);
+  padding: var(--cdx-space-2-5) var(--cdx-space-1);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--cdx-radius-md);
+  cursor: pointer;
+  transition: all var(--cdx-duration-normal) var(--cdx-ease-default);
+}
+.cdx-app-tile:hover { background: var(--cdx-interactive-hover); border-color: var(--cdx-border-subtle); }
+.cdx-app-tile:active { transform: scale(0.95); }
+.cdx-app-tile__icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  border-radius: var(--cdx-radius-md);
+  background: var(--cdx-bg-surface);
+  border: 1px solid var(--cdx-border-subtle);
+  color: var(--cdx-text-secondary);
+}
+.cdx-app-tile__icon img { width: 24px; height: 24px; object-fit: contain; }
+.cdx-app-tile__name {
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-tertiary);
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+/* Onboarding — premium centered hero */
+.cdx-onboard {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: var(--cdx-space-8) var(--cdx-space-6);
+  max-width: 620px;
+  /* `auto` on all sides centers vertically inside the flex-column stream AND
+     horizontally, while staying scrollable if the viewport is short. */
+  margin: auto;
+  text-align: center;
+}
+/* Glowing gradient orb — the app's "presence", echoing the inspiration. */
+.cdx-onboard__icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 96px;
+  height: 96px;
+  border-radius: var(--cdx-radius-full);
+  background: var(--dash-accent-grad);
+  border: none;
+  color: #fff;
+  margin-bottom: var(--cdx-space-7);
+  box-shadow:
+    0 0 60px var(--dash-glow-violet),
+    0 0 120px var(--dash-glow-blue),
+    inset 0 2px 14px rgba(255, 255, 255, 0.35),
+    inset 0 -8px 22px rgba(30, 20, 60, 0.4);
+  animation: cdx-orb-float 6s ease-in-out infinite;
+}
+.cdx-onboard__icon > svg {
+  filter: drop-shadow(0 1px 4px rgba(0, 0, 0, 0.35));
+  opacity: 0.95;
+}
+@keyframes cdx-orb-float {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-8px); }
+}
+.cdx-onboard__title {
+  margin: 0 0 var(--cdx-space-3);
+  font-size: var(--cdx-text-display);
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1.1;
+  background: linear-gradient(180deg, var(--cdx-text-primary), color-mix(in srgb, var(--cdx-text-primary) 62%, transparent));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.cdx-onboard__subtitle {
+  margin: 0 0 var(--cdx-space-8);
+  font-size: var(--cdx-text-body-lg);
+  line-height: 1.6;
+  color: var(--cdx-text-tertiary);
+  max-width: 44ch;
+}
+.cdx-onboard__quickstart {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--cdx-space-3);
+  text-align: left;
+}
+.cdx-onboard__qs-label {
+  grid-column: 1 / -1;
+  font-size: var(--cdx-text-overline);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--cdx-text-faint);
+  padding: 0 var(--cdx-space-1);
+  margin-bottom: calc(-1 * var(--cdx-space-1));
+}
+.cdx-onboard__qs-item {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-3);
+  padding: var(--cdx-space-3-5) var(--cdx-space-4);
+  background: var(--cdx-glass-l1-bg);
+  backdrop-filter: var(--cdx-glass-l1-blur);
+  -webkit-backdrop-filter: var(--cdx-glass-l1-blur);
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-lg);
+  color: var(--cdx-text-secondary);
+  font-size: var(--cdx-text-body);
+  cursor: pointer;
+  transition:
+    transform var(--cdx-duration-normal) var(--cdx-ease-default),
+    background var(--cdx-duration-normal) var(--cdx-ease-default),
+    border-color var(--cdx-duration-normal) var(--cdx-ease-default),
+    box-shadow var(--cdx-duration-normal) var(--cdx-ease-default);
+}
+.cdx-onboard__qs-item:hover {
+  background: var(--cdx-interactive-hover);
+  border-color: color-mix(in srgb, var(--cdx-accent-500) 45%, transparent);
+  color: var(--cdx-text-primary);
+  transform: translateY(-2px);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32), 0 0 20px rgba(99, 102, 241, 0.12);
+}
+.cdx-onboard__qs-item:active { transform: translateY(0); }
+.cdx-onboard__qs-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--cdx-radius-md);
+  background: color-mix(in srgb, var(--cdx-accent-500) 16%, transparent);
+  color: var(--cdx-accent-400);
+  flex-shrink: 0;
+}
+@media (max-width: 560px) {
+  .cdx-onboard__quickstart { grid-template-columns: 1fr; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cdx-onboard__icon { animation: none; }
+}
+
+.cdx-usage__context {
+  margin-top: 8px;
+  font-size: 11.5px;
+  color: var(--cdx-text-tertiary, #8b949e);
+  font-variant-numeric: tabular-nums;
+}
+.cdx-usage__context-head {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 4px;
+}
+.cdx-usage__ctx-bar {
+  height: 4px;
+  border-radius: var(--cdx-radius-full, 999px);
+  background: var(--cdx-bg-base, rgba(255, 255, 255, 0.06));
+  overflow: hidden;
+}
+.cdx-usage__ctx-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--cdx-accent-500), var(--cdx-accent-400));
+  transition: width var(--cdx-duration-slow) var(--cdx-ease-out);
+}
+
+/* ── Agent browser split ──────────────────────────────────────────────────── */
+.cdx-dash--browser {
+  grid-template-columns: minmax(360px, 1fr) minmax(440px, 1.25fr);
+}
+.cdx-dash--browser .cdx-dash__secondary {
+  display: none;
+}
+.cdx-dash__browser {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-left: 1px solid var(--cdx-border-default, rgba(255, 255, 255, 0.08));
+  background: var(--cdx-bg-base, #0f1117);
+}
+.cdx-dash__browser-banner {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--cdx-accent-500, #3b82f6);
+  background: var(--cdx-accent-soft, rgba(59, 130, 246, 0.12));
+  border-bottom: 1px solid var(--cdx-border-default, rgba(255, 255, 255, 0.08));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cdx-dash__browser-close {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px;
+  border: none;
+  border-radius: 6px;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s ease;
+}
+.cdx-dash__browser-close:hover {
+  background: var(--cdx-accent-soft, rgba(59, 130, 246, 0.2));
+}
+.cdx-dash__browser-pane {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+/* Live usage-by-workspace panel */
+.cdx-wsusage { display: flex; flex-direction: column; gap: 10px; }
+.cdx-wsusage__row { display: flex; flex-direction: column; gap: 4px; }
+.cdx-wsusage__head { display: flex; align-items: center; gap: 6px; font-size: 12.5px; }
+.cdx-wsusage__dot {
+  width: 7px; height: 7px; border-radius: 50%;
+  background: var(--ws-color, #3b82f6); opacity: 0.5;
+}
+.cdx-wsusage__dot.running {
+  opacity: 1;
+  box-shadow: 0 0 0 0 var(--ws-color, #3b82f6);
+  animation: cdx-wsusage-pulse 1.4s ease-in-out infinite;
+}
+@keyframes cdx-wsusage-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--ws-color, #3b82f6) 60%, transparent); }
+  50% { box-shadow: 0 0 0 4px transparent; }
+}
+.cdx-wsusage__name { flex: 1; text-transform: capitalize; color: var(--cdx-text-secondary, #b1bac4); }
+.cdx-wsusage__tok { color: var(--cdx-text-primary, #e6edf3); font-variant-numeric: tabular-nums; }
+.cdx-wsusage__bar {
+  height: 5px; border-radius: 999px; overflow: hidden;
+  background: var(--cdx-bg-inset, rgba(255, 255, 255, 0.06));
+}
+.cdx-wsusage__fill {
+  height: 100%; border-radius: 999px;
+  background: var(--ws-color, #3b82f6);
+  transition: width 300ms ease;
+}
+.cdx-wsusage__meta {
+  display: flex; justify-content: space-between;
+  font-size: 11px; color: var(--cdx-text-tertiary, #8b949e);
+  font-variant-numeric: tabular-nums;
+}
+.cdx-wsusage__total {
+  display: flex; justify-content: space-between;
+  padding-top: 8px; margin-top: 2px;
+  border-top: 1px solid var(--cdx-border-default, rgba(255, 255, 255, 0.08));
+  font-size: 12px; color: var(--cdx-text-secondary, #b1bac4);
+}
+
+/* Persistent "Usage this month" panel (cross-workspace, survives restarts). */
+.cdx-musage { display: flex; flex-direction: column; gap: 8px; font-variant-numeric: tabular-nums; }
+.cdx-musage__head { display: flex; align-items: baseline; justify-content: space-between; }
+.cdx-musage__month { font-size: var(--cdx-text-body-sm); color: var(--cdx-text-secondary, #b1bac4); text-transform: capitalize; }
+.cdx-musage__cost { font-size: var(--cdx-text-body-sm); color: var(--cdx-text-accent); }
+.cdx-musage__total { font-size: var(--cdx-text-body); font-weight: 600; color: var(--cdx-text-primary); }
+.cdx-musage__split { font-size: 11.5px; color: var(--cdx-text-tertiary, #8b949e); }
+.cdx-musage__ws { display: flex; flex-direction: column; gap: 10px; margin-top: 2px; }
+.cdx-musage__row { display: flex; flex-direction: column; gap: 4px; }
+.cdx-musage__row-head { display: flex; align-items: center; gap: 6px; font-size: 12.5px; }
+.cdx-musage__dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ws-color, #3b82f6); }
+.cdx-musage__name { flex: 1; text-transform: capitalize; color: var(--cdx-text-secondary, #b1bac4); }
+.cdx-musage__tok { color: var(--cdx-text-primary, #e6edf3); }
+.cdx-musage__bar {
+  height: 5px; border-radius: 999px; overflow: hidden;
+  background: var(--cdx-bg-inset, rgba(255, 255, 255, 0.06));
+}
+.cdx-musage__fill {
+  height: 100%; border-radius: 999px;
+  background: var(--ws-color, #3b82f6);
+  transition: width 300ms ease;
+}
+.cdx-musage__meta {
+  display: flex; justify-content: space-between;
+  font-size: 11px; color: var(--cdx-text-tertiary, #8b949e);
+}
+.cdx-musage__alltime {
+  display: flex; justify-content: space-between;
+  padding-top: 8px; margin-top: 2px;
+  border-top: 1px solid var(--cdx-border-default, rgba(255, 255, 255, 0.08));
+  font-size: 12px; color: var(--cdx-text-secondary, #b1bac4);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cdx-musage__fill { transition: none; }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * Assistant-workspace premium polish (scoped to .cdx-dash only)
+ * Presentation-only: no markup or behavior changes. These selectors are
+ * intentionally scoped so the shared Composer/panels keep their default look
+ * in every other workspace.
+ * ═════════════════════════════════════════════════════════════════════════ */
+
+/* When the agent browser split is active, let the conversation fill its column
+   instead of staying narrow-centered. */
+.cdx-dash--browser .cdx-dash__primary {
+  max-width: none;
+  margin-inline: 0;
+}
+
+/* ── Premium prompt input ──────────────────────────────────────────────────
+   A floating, softly-glowing composer with a larger radius and a violet focus
+   halo — the premium input the design calls for. */
+.cdx-dash__composer .cdx-composer {
+  border-radius: var(--cdx-radius-2xl);
+  background: linear-gradient(180deg, rgba(32, 33, 44, 0.72), rgba(22, 22, 30, 0.62));
+  border-color: var(--cdx-border-default);
+  /* Ambient violet glow at rest — the input is the centerpiece, so it emits a
+     little light even before focus. */
+  box-shadow:
+    0 18px 50px rgba(0, 0, 0, 0.5),
+    0 0 40px rgba(139, 92, 246, 0.10),
+    inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+.cdx-dash__composer .cdx-composer:focus-within {
+  border-color: transparent;
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--cdx-accent-500) 55%, transparent),
+    0 0 26px rgba(99, 102, 241, 0.26),
+    0 14px 44px rgba(0, 0, 0, 0.5);
+}
+/* Glowing gradient send button (matches the inspiration's accent orb). */
+.cdx-dash__composer .cdx-composer__send:not(.cdx-composer__send--stop) {
+  background: var(--dash-accent-grad);
+  box-shadow: 0 4px 18px rgba(99, 102, 241, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+}
+.cdx-dash__composer .cdx-composer__send:not(.cdx-composer__send--stop):hover:not(:disabled) {
+  filter: brightness(1.05);
+}
+/* Softer, rounder suggestion pills. */
+.cdx-dash__composer .cdx-composer__suggestion {
+  border-radius: var(--cdx-radius-full);
+  background: color-mix(in srgb, var(--cdx-accent-500) 8%, var(--cdx-bg-surface));
+}
+.cdx-dash__composer .cdx-composer__suggestion:hover {
+  border-color: color-mix(in srgb, var(--cdx-accent-500) 40%, transparent);
+}
+
+/* ── Premium side-rail panels ──────────────────────────────────────────────
+   Larger radius, soft gradient glass, and a gentle hover lift so the rail
+   reads as a set of floating cards rather than flat boxes. */
+.cdx-dash .cdx-panel {
+  border-radius: var(--cdx-radius-xl);
+  padding: var(--cdx-space-5);
+  background: linear-gradient(180deg, rgba(30, 31, 41, 0.6), rgba(22, 22, 29, 0.5));
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  transition:
+    border-color var(--cdx-duration-moderate) var(--cdx-ease-default),
+    box-shadow var(--cdx-duration-moderate) var(--cdx-ease-default),
+    transform var(--cdx-duration-moderate) var(--cdx-ease-default);
+}
+.cdx-dash .cdx-panel:hover {
+  border-color: var(--cdx-border-default);
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+.cdx-dash .cdx-panel__title { letter-spacing: -0.01em; }
+
+/* Gradient accent for the context-window fill, matching the send button. */
+.cdx-dash .cdx-usage__ctx-fill {
+  background: var(--dash-accent-grad);
+}
+
+/* Agent-browsing banner picks up the scoped indigo accent automatically via
+   --cdx-accent-soft; nudge its border to match. */
+.cdx-dash .cdx-dash__browser-banner {
+  color: var(--cdx-accent-400);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cdx-dash .cdx-panel,
+  .cdx-dash__composer .cdx-composer { transition: none; }
+}

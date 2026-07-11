@@ -1,90 +1,54 @@
 import { EventEmitter } from 'node:events'
-import type { AgentEvent, IslandState, WorkspaceId } from '@shared/types'
-import type { Settings } from '@shared/settings'
-import type {
-  ToolApprovalRequest,
-  DepCheckResult,
-  SessionMessage,
-} from '@shared/ipc'
+import { createLogger } from '@shared/logger'
+import type { IEventBus } from '../contracts'
 
-export interface McpStateUpdate {
-  id: string
-  status: string
-  toolCount?: number
-  error?: string
-}
+const log = createLogger('eventbus')
 
-export interface FileWatchUpdate {
-  event: 'change' | 'create' | 'delete'
-  path: string
-}
-
-export interface TerminalOutputUpdate {
-  id: string
-  data: string
-}
-
-export interface VoiceStateUpdate {
-  status: string
-  caption: string
-}
-
-export interface SessionHistoryPayload {
-  sessionId: string
-  messages: SessionMessage[]
-}
-
-export type BackendEventMap = {
-  'agent:event': AgentEvent
-  'settings:changed': Settings
-  'mcp:state-changed': McpStateUpdate
-  'file:watch-event': FileWatchUpdate
-  'terminal:output': TerminalOutputUpdate
-  'session:created': string
-  'session:history': SessionHistoryPayload
-  'workspace:active-changed': WorkspaceId
-  'workspace:accent-changed': string
-  'voice:state': VoiceStateUpdate
-  'island:state': IslandState
-  'tool:approval-request': ToolApprovalRequest
-  'dep:check-result': DepCheckResult
-}
-
-export type BackendEventName = keyof BackendEventMap
-
-type Handler<K extends BackendEventName> = (payload: BackendEventMap[K]) => void
-
-export class EventBus {
+/**
+ * Generic, string-keyed pub/sub spine backed by Node's EventEmitter.
+ *
+ * `on` returns an unsubscribe function so callers never have to hold onto the
+ * original listener reference to clean up. The default max-listeners cap is
+ * lifted because many domains subscribe to the same renderer-facing events.
+ *
+ * `emit` is ISOLATED (bugfix.md §2.8): a subscriber that throws is caught and
+ * logged per-listener so it never aborts delivery to the remaining
+ * subscribers. Node's raw `EventEmitter.emit` is synchronous and unguarded —
+ * one bad listener (e.g. `webContents.send` on a crashed frame in
+ * `RendererFanout.broadcast`, or a throwing `WhatsAppBridge.onAgentEvent`)
+ * would otherwise skip every listener after it and break agent-event fanout.
+ */
+export class EventBus implements IEventBus {
   private readonly emitter = new EventEmitter()
 
   constructor() {
-    this.emitter.setMaxListeners(200)
+    // Many domains may legitimately listen on the same event; avoid the
+    // spurious MaxListenersExceededWarning.
+    this.emitter.setMaxListeners(0)
   }
 
-  emit<K extends BackendEventName>(event: K, payload: BackendEventMap[K]): void {
-    this.emitter.emit(event, payload)
+  emit<K extends string>(event: K, ...args: unknown[]): void {
+    // Snapshot the listeners so an `off()` called from inside a handler can't
+    // mutate the set mid-iteration, and wrap each in try/catch so one throwing
+    // subscriber can't stop the rest from receiving the event.
+    const listeners = this.emitter.listeners(event) as Array<(...a: unknown[]) => void>
+    for (const listener of listeners) {
+      try {
+        listener(...args)
+      } catch (err) {
+        log.error(`listener for "${event}" threw (isolated):`, err)
+      }
+    }
   }
 
-  on<K extends BackendEventName>(event: K, handler: Handler<K>): () => void {
-    this.emitter.on(event, handler as (...args: unknown[]) => void)
-    return () => { this.emitter.off(event, handler as (...args: unknown[]) => void) }
+  on<K extends string>(event: K, fn: (...args: unknown[]) => void): () => void {
+    this.emitter.on(event, fn)
+    return () => {
+      this.emitter.off(event, fn)
+    }
   }
 
-  once<K extends BackendEventName>(event: K, handler: Handler<K>): () => void {
-    this.emitter.once(event, handler as (...args: unknown[]) => void)
-    return () => { this.emitter.off(event, handler as (...args: unknown[]) => void) }
-  }
-
-  off<K extends BackendEventName>(event: K, handler: Handler<K>): void {
-    this.emitter.off(event, handler as (...args: unknown[]) => void)
-  }
-
-  removeAllListeners(event?: BackendEventName): void {
-    if (event) this.emitter.removeAllListeners(event)
-    else this.emitter.removeAllListeners()
-  }
-
-  listenerCount(event: BackendEventName): number {
-    return this.emitter.listenerCount(event)
+  removeAllListeners(): void {
+    this.emitter.removeAllListeners()
   }
 }

@@ -1,0 +1,33 @@
+.cdx-app {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  grid-template-columns: auto 1fr;
+  grid-template-rows: 48px 1fr;
+  grid-template-areas:
+    'header header'
+    'sidebar view';
+  height: 100%;
+  width: 100%;
+  background-color: var(--cdx-bg-void);
+  background-image: var(--cdx-gradient-app);
+  background-repeat: no-repeat;
+  background-attachment: fixed;
+  overflow: hidden;
+}
+
+.cdx-app__view {
+  grid-area: view;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Honor an explicit reduced-motion preference from settings. */
+.cdx-reduced-motion *,
+.cdx-reduced-motion *::before,
+.cdx-reduced-motion *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+}

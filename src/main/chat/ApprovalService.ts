@@ -1,108 +1,99 @@
-import type { BrowserWindow as ElectronBrowserWindow } from 'electron'
-import type { ToolRegistry } from '../agent/tools/ToolRegistry'
-import type { ConfigService } from '../core/ConfigService'
-import type { AgentEvent, WorkspaceId } from '@shared/types'
-import { IPC, type ToolApprovalRequest } from '@shared/ipc'
-import { redactSettingsSecrets } from '../security/InputSanitizer'
+import { createLogger } from '@shared/logger'
+import type { ToolApprovalRequest } from '@shared/ipc'
+import type { IApprovalService, IConfigService, IEventBus } from '../contracts'
 
-type BrowserWindow = ElectronBrowserWindow
+const log = createLogger('chat:approval')
 
-export class ApprovalService {
-  private readonly approvalGates = new Map<string, (approved: boolean) => void>()
-  private readonly approvalTaskWorkspace = new Map<string, WorkspaceId>()
+/**
+ * Gatekeeper for tool execution. Consults the configured `approvalPolicy`:
+ *   - `auto`                => approve everything without prompting.
+ *   - `confirm-all`         => always prompt the user.
+ *   - `confirm-destructive` => auto-approve safe tools, prompt destructive ones.
+ *
+ * When a prompt is required we emit `tool:approval-request` on the bus (the
+ * RendererFanout forwards it to the UI) and park a Promise in `pending`, keyed
+ * by `${taskId}:${toolId}`. The renderer's answer arrives via `respond()`,
+ * which resolves the matching Promise.
+ */
+export class ApprovalService implements IApprovalService {
+  private readonly pending = new Map<string, { resolve: (approved: boolean) => void; cleanup: () => void }>()
 
   constructor(
-    _emit: (event: AgentEvent) => void,
-    private readonly getAllWindows: () => BrowserWindow[],
-    private readonly settings: ConfigService,
+    private readonly config: IConfigService,
+    private readonly bus: IEventBus
   ) {}
 
-  installGate(
-    registry: ToolRegistry,
-    policy: 'auto' | 'confirm-destructive' | 'confirm-all'
-  ): void {
-    if (policy === 'auto') {
-      registry.setApprovalGate(null)
+  request(req: ToolApprovalRequest, signal?: AbortSignal): Promise<boolean> {
+    const policy = this.config.get().approvalPolicy
+    switch (policy) {
+      case 'auto':
+        return Promise.resolve(true)
+      case 'confirm-destructive':
+        return req.destructive ? this.prompt(req, signal) : Promise.resolve(true)
+      case 'confirm-all':
+        return this.prompt(req, signal)
+      default:
+        // Unknown policy: fail safe by requiring explicit approval.
+        return this.prompt(req, signal)
+    }
+  }
+
+  respond(taskId: string, toolId: string, approved: boolean): void {
+    const key = this.key(taskId, toolId)
+    const entry = this.pending.get(key)
+    if (!entry) {
+      log.warn('no pending approval for', key)
       return
     }
-    registry.setApprovalGate(async (approval) => {
-      const scope = approval.scope ?? {
-        workspace: 'assistant' as WorkspaceId,
-        sessionId: '',
-      }
-      const req: ToolApprovalRequest = {
-        workspace: scope.workspace,
-        sessionId: scope.sessionId,
-        taskId: approval.taskId,
-        toolId: approval.toolId,
-        toolName: approval.toolName,
-        toolInput: approval.input,
-        destructive: approval.destructive,
-        reason: approval.destructive
-          ? `Tool "${approval.toolName}" is destructive. Policy is "${policy}".`
-          : `Policy is "${policy}", so Codexa asks before every tool call.`,
-      }
-      return this.requestApproval(req)
-    }, policy === 'confirm-all' ? 'all' : 'destructive')
+    this.pending.delete(key)
+    // Remove the abort listener registered in prompt() before resolving, so an
+    // answered approval doesn't leak a listener on the task's AbortSignal.
+    entry.cleanup()
+    entry.resolve(approved)
   }
 
-  installVoiceGate(registry: ToolRegistry, voiceMode: 'auto' | 'plan'): void {
-    if (voiceMode === 'auto') {
-      registry.setApprovalGate(async (approval) => {
-        if (approval.destructive) return false
-        return true
-      }, 'all')
-      return
+  private prompt(req: ToolApprovalRequest, signal?: AbortSignal): Promise<boolean> {
+    const key = this.key(req.taskId, req.toolId)
+    // A duplicate request for the same key should not orphan the previous
+    // promise — resolve the stale one as denied before replacing it. Also tell
+    // the renderer this specific request is dead, so if its modal happened to
+    // be on screen it doesn't sit there waiting for a click that resolves the
+    // WRONG (already-superseded) promise.
+    const stale = this.pending.get(key)
+    if (stale) {
+      log.warn('superseding pending approval for', key)
+      this.pending.delete(key)
+      stale.cleanup()
+      stale.resolve(false)
+      this.bus.emit('tool:approval-resolved', req.taskId, req.toolId)
     }
-    registry.setApprovalGate(async () => false, 'destructive')
-  }
+    // Already aborted before we even prompt → deny immediately, no modal shown.
+    if (signal?.aborted) return Promise.resolve(false)
 
-  resolveApproval(
-    taskId: string,
-    toolId: string,
-    approved: boolean,
-    requestingWorkspace?: WorkspaceId
-  ): void {
-    const key = `${taskId}:${toolId}`
-    const resolve = this.approvalGates.get(key)
-    if (resolve) {
-      const ownerWs = this.approvalTaskWorkspace.get(taskId)
-      if (requestingWorkspace && ownerWs && ownerWs !== requestingWorkspace) return
-      this.approvalGates.delete(key)
-      this.approvalTaskWorkspace.delete(taskId)
-      resolve(approved)
-    }
-  }
-
-  getVoiceMode(): 'auto' | 'plan' {
-    return this.settings.get().voice.agentMode
-  }
-
-  setVoiceMode(mode: 'auto' | 'plan'): 'auto' | 'plan' {
-    const next = this.settings.save({ voice: { agentMode: mode } })
-    for (const w of this.getAllWindows()) {
-      if (!w.isDestroyed()) w.webContents.send(IPC.settingsChanged, redactSettingsSecrets(next))
-    }
-    return next.voice.agentMode
-  }
-
-  private requestApproval(req: ToolApprovalRequest): Promise<boolean> {
     return new Promise<boolean>((resolve) => {
-      const key = `${req.taskId}:${req.toolId}`
-      this.approvalTaskWorkspace.set(req.taskId, req.workspace)
-      const timer = setTimeout(() => {
-        this.approvalGates.delete(key)
-        this.approvalTaskWorkspace.delete(req.taskId)
-        resolve(false)
-      }, 5 * 60_000)
-      this.approvalGates.set(key, (approved: boolean) => {
-        clearTimeout(timer)
-        resolve(approved)
-      })
-      const windows = this.getAllWindows()
-      for (const w of windows) {
-        if (!w.isDestroyed()) w.webContents.send(IPC.toolApprovalRequest, req)
+      let onAbort: (() => void) | undefined
+      const cleanup = (): void => {
+        if (onAbort && signal) signal.removeEventListener('abort', onAbort)
       }
+      // If the task is cancelled while waiting, resolve(false) so the
+      // orchestrator's tool call unblocks instead of hanging forever — and
+      // tell the renderer to dismiss the now-orphaned modal (its task is gone,
+      // so no answer it submits can ever reach a live tool call).
+      if (signal) {
+        onAbort = (): void => {
+          if (this.pending.get(key)?.resolve === resolve) this.pending.delete(key)
+          cleanup()
+          resolve(false)
+          this.bus.emit('tool:approval-resolved', req.taskId, req.toolId)
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
+      this.pending.set(key, { resolve, cleanup })
+      this.bus.emit('tool:approval-request', req)
     })
+  }
+
+  private key(taskId: string, toolId: string): string {
+    return `${taskId}:${toolId}`
   }
 }

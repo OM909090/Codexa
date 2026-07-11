@@ -1,0 +1,21 @@
+.cdx-ctxgauge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--cdx-text-tertiary);
+}
+.cdx-ctxgauge__ring { display: block; flex-shrink: 0; }
+.cdx-ctxgauge__track {
+  fill: none;
+  stroke: var(--cdx-border-strong, rgba(255, 255, 255, 0.18));
+  stroke-width: 2;
+}
+.cdx-ctxgauge__fill {
+  fill: none;
+  stroke: var(--cdx-text-primary, #ededf0);
+  stroke-width: 2;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 0.4s ease;
+}
+.cdx-ctxgauge__pct { color: var(--cdx-text-tertiary); }

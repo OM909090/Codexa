@@ -1,353 +1,136 @@
-import { contextBridge, ipcRenderer } from 'electron'
-import {
-  IPC,
-  type CodexaApi,
-  type ToolApprovalRequest,
-  type DepCheckResult,
-  ChatSendSchema,
-  TaskIdSchema,
-  SessionIdSchema,
-  WorkspaceArgSchema,
-  FilePathSchema,
-  TerminalIdSchema,
-  TerminalColsSchema,
-  TerminalRowsSchema,
-  TerminalDataSchema,
-  MCPIdSchema,
-  MCPQuerySchema,
-  MCPServerInputSchema,
-  DiscoveredServerSchema,
-  PipelineIdSchema,
-  PipelineBriefSchema,
-  RunIdSchema,
-  VoiceTextSchema,
-  ToolApprovedSchema,
-  SessionsLimitSchema,
-  AppsQuerySchema,
-  WindowActionSchema,
-  IslandModeSchema,
-  IslandSnapCornerSchema,
-  VoiceControlActionSchema,
-  FileCreateTypeSchema
-} from '@shared/ipc'
-import type { AgentEvent, IslandState, WindowAction, IslandMode } from '@shared/types'
-import type { Settings } from '@shared/settings'
-import { safeOn } from './safeOn'
+import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
+import { IPC, type CodexaApi } from '@shared/ipc'
 
-function safeValidate<T>(schema: { parse: (v: unknown) => T }, value: unknown, label: string): T {
-  try {
-    return schema.parse(value)
-  } catch (e) {
-    throw new TypeError(`[codexa] Invalid ${label}: ${(e as Error).message}`)
-  }
+/** Invoke a request channel. */
+function invoke<T>(channel: string, ...args: unknown[]): Promise<T> {
+  return ipcRenderer.invoke(channel, ...args) as Promise<T>
+}
+
+/** Subscribe to a push channel; returns an unsubscribe function. */
+function on(channel: string, cb: (...args: never[]) => void): () => void {
+  const listener = (_e: IpcRendererEvent, ...args: unknown[]): void =>
+    (cb as (...a: unknown[]) => void)(...args)
+  ipcRenderer.on(channel, listener)
+  return () => ipcRenderer.removeListener(channel, listener)
 }
 
 const api: CodexaApi = {
-  ping: () => ipcRenderer.invoke(IPC.appPing),
-
-  getSettings: () => ipcRenderer.invoke(IPC.settingsGet),
-
-  saveSettings: (patch) => {
-    if (patch && typeof patch !== 'object') throw new TypeError('[codexa] settings patch must be an object')
-    return ipcRenderer.invoke(IPC.settingsSave, patch)
-  },
-
-  windowControl: (action: WindowAction) => {
-    safeValidate(WindowActionSchema, action, 'window action')
-    return ipcRenderer.invoke(IPC.windowControl, action)
-  },
-
-  setIslandMode: (mode: IslandMode) => {
-    safeValidate(IslandModeSchema, mode, 'island mode')
-    return ipcRenderer.invoke(IPC.islandSetMode, mode)
-  },
-
-  setIslandClickthrough: (ignore) => {
-    if (typeof ignore !== 'boolean') throw new TypeError('[codexa] clickthrough arg must be boolean')
-    return ipcRenderer.invoke(IPC.islandSetClickthrough, ignore)
-  },
-
-  snapIsland: (corner) => {
-    safeValidate(IslandSnapCornerSchema, corner, 'island snap corner')
-    return ipcRenderer.invoke(IPC.islandSnap, corner)
-  },
-
-  sendTask: (text) => {
-    safeValidate(ChatSendSchema, text, 'chat text')
-    return ipcRenderer.invoke(IPC.chatSend, text)
-  },
-
-  cancelTask: (taskId) => {
-    safeValidate(TaskIdSchema, taskId, 'task id')
-    return ipcRenderer.invoke(IPC.chatCancel, taskId)
-  },
-
-  sendTaskToWorkspace: (workspace, text) => {
-    safeValidate(WorkspaceArgSchema, workspace, 'workspace')
-    safeValidate(ChatSendSchema, text, 'chat text')
-    return ipcRenderer.invoke(IPC.chatSendWorkspace, workspace, text)
-  },
-
-  cancelWorkspace: (workspace) => {
-    safeValidate(WorkspaceArgSchema, workspace, 'workspace')
-    return ipcRenderer.invoke(IPC.chatCancelWorkspace, workspace)
-  },
-
-  listSessionState: () => ipcRenderer.invoke(IPC.sessionState),
-
-  getSessionMessages: (sessionId) => {
-    safeValidate(SessionIdSchema, sessionId, 'session id')
-    return ipcRenderer.invoke(IPC.sessionMessages, sessionId)
-  },
-
-  restoreSession: (sessionId) => {
-    safeValidate(SessionIdSchema, sessionId, 'session id')
-    return ipcRenderer.invoke(IPC.sessionRestore, sessionId)
-  },
-
-  listApps: (query?: string) => {
-    if (query !== undefined) safeValidate(AppsQuerySchema, query, 'apps query')
-    return ipcRenderer.invoke(IPC.appsList, query)
-  },
-
-  listSessions: (limit?: number, platform?: string) => {
-    if (limit !== undefined) safeValidate(SessionsLimitSchema, limit, 'sessions limit')
-    return ipcRenderer.invoke(IPC.sessionsList, limit, platform)
-  },
-
-  getUsageTotal: () => ipcRenderer.invoke(IPC.usageTotal),
-
-  switchWorkspace: (ws) => {
-    safeValidate(WorkspaceArgSchema, ws, 'workspace')
-    return ipcRenderer.invoke(IPC.workspaceSwitch, ws)
-  },
-
-  getActiveWorkspace: () => ipcRenderer.invoke(IPC.workspaceGetActive),
-
-  listMCPServers: () => ipcRenderer.invoke(IPC.mcpList),
-
-  addMCPServer: (config) => {
-    const validConfig = safeValidate(MCPServerInputSchema, config, 'MCP config')
-    return ipcRenderer.invoke(IPC.mcpAdd, validConfig)
-  },
-
-  removeMCPServer: (id) => {
-    safeValidate(MCPIdSchema, id, 'MCP server id')
-    return ipcRenderer.invoke(IPC.mcpRemove, id)
-  },
-
-  toggleMCPServer: (id, enabled) => {
-    safeValidate(MCPIdSchema, id, 'MCP server id')
-    if (typeof enabled !== 'boolean') throw new TypeError('[codexa] enabled must be boolean')
-    return ipcRenderer.invoke(IPC.mcpToggle, id, enabled)
-  },
-
-  connectMCPServer: (id) => {
-    safeValidate(MCPIdSchema, id, 'MCP server id')
-    return ipcRenderer.invoke(IPC.mcpConnect, id)
-  },
-
-  disconnectMCPServer: (id) => {
-    safeValidate(MCPIdSchema, id, 'MCP server id')
-    return ipcRenderer.invoke(IPC.mcpDisconnect, id)
-  },
-
-  searchMCPServers: (query) => {
-    safeValidate(MCPQuerySchema, query, 'MCP search query')
-    return ipcRenderer.invoke(IPC.mcpSearch, query)
-  },
-
-  autoSetupMCPServer: (server) => {
-    const validServer = safeValidate(DiscoveredServerSchema, server, 'discovered MCP server')
-    return ipcRenderer.invoke(IPC.mcpAutoSetup, validServer)
-  },
-
-  approveMCPServerInstall: (server) => {
-    const validServer = safeValidate(DiscoveredServerSchema, server, 'discovered MCP server')
-    return ipcRenderer.invoke(IPC.mcpInstallApprove, validServer)
-  },
-
-  confirmMCPSetup: (id, approved) => {
-    safeValidate(MCPIdSchema, id, 'MCP server id')
-    if (typeof approved !== 'boolean') throw new TypeError('[codexa] approved must be boolean')
-    return ipcRenderer.invoke(IPC.mcpConfirmSetup, id, approved)
-  },
-
-  listModels: () => ipcRenderer.invoke(IPC.modelsList),
-
-  listPipelines: () => ipcRenderer.invoke(IPC.pipelineList),
-
-  startPipeline: (pipelineId: string, brief: string) => {
-    safeValidate(PipelineIdSchema, pipelineId, 'pipeline id')
-    safeValidate(PipelineBriefSchema, brief, 'pipeline brief')
-    return ipcRenderer.invoke(IPC.pipelineStart, pipelineId, brief)
-  },
-
-  cancelPipeline: (runId: string) => {
-    safeValidate(RunIdSchema, runId, 'run id')
-    return ipcRenderer.invoke(IPC.pipelineCancel, runId)
-  },
-
-  voiceControl: (action, text?) => {
-    safeValidate(VoiceControlActionSchema, action, 'voice action')
-    if (text !== undefined) safeValidate(VoiceTextSchema, text, 'voice text')
-    return ipcRenderer.invoke(IPC.voiceControl, action, text)
-  },
-
-  getVoiceStatus: () => ipcRenderer.invoke(IPC.voiceStatus),
-  getVoiceProfiles: () => ipcRenderer.invoke(IPC.voiceProfiles),
-  getVoiceToken: () => ipcRenderer.invoke(IPC.voiceToken),
-
-  readFile: (path) => {
-    safeValidate(FilePathSchema, path, 'file path')
-    return ipcRenderer.invoke(IPC.fileRead, path)
-  },
-
-  writeFile: (path, content) => {
-    safeValidate(FilePathSchema, path, 'file path')
-    if (typeof content !== 'string') throw new TypeError('[codexa] content must be a string')
-    return ipcRenderer.invoke(IPC.fileWrite, path, content)
-  },
-
-  listFiles: (path) => {
-    safeValidate(FilePathSchema, path, 'file path')
-    return ipcRenderer.invoke(IPC.fileList, path)
-  },
-
-  createFile: (path, type) => {
-    safeValidate(FilePathSchema, path, 'file path')
-    safeValidate(FileCreateTypeSchema, type, 'file type')
-    return ipcRenderer.invoke(IPC.fileCreate, path, type)
-  },
-
-  deleteFile: (path) => {
-    safeValidate(FilePathSchema, path, 'file path')
-    return ipcRenderer.invoke(IPC.fileDelete, path)
-  },
-
-  renameFile: (oldPath, newPath) => {
-    safeValidate(FilePathSchema, oldPath, 'old file path')
-    safeValidate(FilePathSchema, newPath, 'new file path')
-    return ipcRenderer.invoke(IPC.fileRename, oldPath, newPath)
-  },
-
-  openProject: () => ipcRenderer.invoke(IPC.projectOpen),
-
-  closeProject: () => ipcRenderer.invoke(IPC.projectClose),
-
-  createTerminal: (id, cwd?) => {
-    safeValidate(TerminalIdSchema, id, 'terminal id')
-    if (cwd !== undefined) safeValidate(FilePathSchema, cwd, 'terminal cwd')
-    return ipcRenderer.invoke(IPC.terminalCreate, id, cwd)
-  },
-
-  terminalInput: (id, data) => {
-    safeValidate(TerminalIdSchema, id, 'terminal id')
-    safeValidate(TerminalDataSchema, data, 'terminal data')
-    return ipcRenderer.invoke(IPC.terminalInput, id, data)
-  },
-
-  terminalResize: (id, cols, rows) => {
-    safeValidate(TerminalIdSchema, id, 'terminal id')
-    safeValidate(TerminalColsSchema, cols, 'terminal cols')
-    safeValidate(TerminalRowsSchema, rows, 'terminal rows')
-    return ipcRenderer.invoke(IPC.terminalResize, id, cols, rows)
-  },
-
-  killTerminal: (id) => {
-    safeValidate(TerminalIdSchema, id, 'terminal id')
-    return ipcRenderer.invoke(IPC.terminalKill, id)
-  },
-
-  getTerminalStatus: () => ipcRenderer.invoke(IPC.terminalStatus),
-
-  respondToolApproval: (taskId, toolId, approved) => {
-    safeValidate(TaskIdSchema, taskId, 'task id')
-    if (typeof toolId !== 'string' || !toolId) throw new TypeError('[codexa] toolId must be a non-empty string')
-    safeValidate(ToolApprovedSchema, approved, 'approved flag')
-    return ipcRenderer.invoke(IPC.toolApproval, taskId, toolId, approved)
-  },
-
-  onTerminalOutput: (cb) => {
-    const handler = (...args: unknown[]) => cb(args[1] as { id: string; data: string })
-    safeOn(IPC.terminalOutput, handler)
-    return () => ipcRenderer.off(IPC.terminalOutput, handler)
-  },
-
-  onFileWatchEvent: (cb) => {
-    const handler = (...args: unknown[]) => cb(args[1] as { event: string; path: string })
-    safeOn(IPC.fileWatchEvent, handler)
-    return () => ipcRenderer.off(IPC.fileWatchEvent, handler)
-  },
-
-  onWorkspaceActiveChanged: (cb) => {
-    const handler = (...args: unknown[]) => cb(args[1] as string)
-    safeOn(IPC.workspaceActiveChanged, handler)
-    return () => ipcRenderer.off(IPC.workspaceActiveChanged, handler)
-  },
-
-  onWorkspaceAccentChanged: (cb) => {
-    const handler = (...args: unknown[]) => cb(args[1] as string)
-    safeOn(IPC.workspaceAccentChanged, handler)
-    return () => ipcRenderer.off(IPC.workspaceAccentChanged, handler)
-  },
-
-  onVoiceState: (cb) => {
-    const handler = (...args: unknown[]) => cb(args[1] as { status: string; caption: string })
-    safeOn(IPC.voiceState, handler)
-    return () => ipcRenderer.off(IPC.voiceState, handler)
-  },
-
-  onToolApprovalRequest: (cb: (req: ToolApprovalRequest) => void) => {
-    const handler = (...args: unknown[]) => cb(args[1] as ToolApprovalRequest)
-    safeOn(IPC.toolApprovalRequest, handler)
-    return () => ipcRenderer.off(IPC.toolApprovalRequest, handler)
-  },
-
-  onDepCheckResult: (cb: (result: DepCheckResult) => void) => {
-    const handler = (...args: unknown[]) => cb(args[1] as DepCheckResult)
-    safeOn(IPC.depCheckResult, handler)
-    return () => ipcRenderer.off(IPC.depCheckResult, handler)
-  },
-
-  onAgentEvent: (cb: (e: AgentEvent) => void) => {
-    const handler = (...args: unknown[]) => cb(args[1] as AgentEvent)
-    safeOn(IPC.agentEvent, handler)
-    return () => ipcRenderer.off(IPC.agentEvent, handler)
-  },
-
-  onSessionHistory: (cb: (sessionId: string, messages: Array<{ role: 'user' | 'assistant'; content: string; createdAt: number }>) => void) => {
-    const handler = (...args: unknown[]) => {
-      const [sessionId, messages] = args.slice(1) as [string, Array<{ role: string; content: string; createdAt: number }>]
-      cb(sessionId, messages.map((m) => ({ ...m, role: m.role as 'user' | 'assistant' })))
-    }
-    safeOn(IPC.sessionHistory, handler)
-    return () => ipcRenderer.off(IPC.sessionHistory, handler)
-  },
-
-  onSessionCreated: (cb: (sessionId: string) => void) => {
-    const handler = (...args: unknown[]) => cb(args[1] as string)
-    safeOn(IPC.sessionCreated, handler)
-    return () => ipcRenderer.off(IPC.sessionCreated, handler)
-  },
-
-  onIslandState: (cb: (s: IslandState) => void) => {
-    const handler = (...args: unknown[]) => cb(args[1] as IslandState)
-    safeOn(IPC.islandState, handler)
-    return () => ipcRenderer.off(IPC.islandState, handler)
-  },
-
-  onSettingsChanged: (cb: (s: Settings) => void) => {
-    const handler = (...args: unknown[]) => cb(args[1] as Settings)
-    safeOn(IPC.settingsChanged, handler)
-    return () => ipcRenderer.off(IPC.settingsChanged, handler)
-  },
-
-  onMcpStateChanged: (cb: (u: { id: string; status: string; toolCount?: number; error?: string }) => void) => {
-    const handler = (...args: unknown[]) => cb(args[1] as { id: string; status: string; toolCount?: number; error?: string })
-    safeOn(IPC.mcpStateChanged, handler)
-    return () => ipcRenderer.off(IPC.mcpStateChanged, handler)
-  }
+  // app
+  ping: () => invoke(IPC.appPing),
+  // settings
+  getSettings: () => invoke(IPC.settingsGet),
+  saveSettings: (patch) => invoke(IPC.settingsSave, patch),
+  onSettingsChanged: (cb) => on(IPC.settingsChanged, cb as never),
+  // window / island
+  windowControl: (action) => invoke(IPC.windowControl, action),
+  setIslandMode: (mode) => invoke(IPC.islandSetMode, mode),
+  onIslandState: (cb) => on(IPC.islandState, cb as never),
+  // chat
+  sendTask: (text, attachments) => invoke(IPC.chatSend, text, attachments),
+  sendTaskToWorkspace: (workspace, text, attachments) => invoke(IPC.chatSendToWorkspace, workspace, text, attachments),
+  cancelTask: (taskId) => invoke(IPC.chatCancel, taskId),
+  cancelWorkspace: (workspace) => invoke(IPC.chatCancelWorkspace, workspace),
+  onAgentEvent: (cb) => on(IPC.agentEvent, cb as never),
+  onAgentControl: (cb) => on(IPC.agentControl, cb as never),
+  // workspace
+  switchWorkspace: (workspace) => invoke(IPC.workspaceSwitch, workspace),
+  onWorkspaceActiveChanged: (cb) => on(IPC.workspaceActiveChanged, cb as never),
+  // sessions
+  listSessions: (limit) => invoke(IPC.sessionList, limit),
+  listSessionState: () => invoke(IPC.sessionListState),
+  getSessionMessages: (sessionId) => invoke(IPC.sessionMessages, sessionId),
+  startNewSession: (workspace) => invoke(IPC.sessionNew, workspace),
+  restoreSession: (sessionId) => invoke(IPC.sessionRestore, sessionId),
+  getUsageTotal: () => invoke(IPC.usageTotal),
+  getSessionUsage: (sessionId) => invoke(IPC.usageSession, sessionId),
+  getUsageStats: () => invoke(IPC.usageStats),
+  listEpisodes: (workspace, limit) => invoke(IPC.episodesList, workspace, limit),
+  promptSubAgent: (subAgentId, text) => invoke(IPC.subagentPrompt, subAgentId, text),
+  listArtifacts: (scope) => invoke(IPC.artifactsList, scope),
+  // marketplace
+  getMarketplaceCatalog: () => invoke(IPC.marketplaceCatalog),
+  installMarketplaceItem: (id) => invoke(IPC.marketplaceInstall, id),
+  uninstallMarketplaceItem: (id) => invoke(IPC.marketplaceUninstall, id),
+  setMarketplaceItemEnabled: (id, enabled) => invoke(IPC.marketplaceSetEnabled, id, enabled),
+  addMcpServer: (input) => invoke(IPC.marketplaceAddMcp, input),
+  browseClawHubSkills: (query, sort, cursor) => invoke(IPC.marketplaceBrowseSkills, query, sort, cursor),
+  installClawHubSkill: (slug) => invoke(IPC.marketplaceInstallSkill, slug),
+  onMarketplaceChanged: (cb) => on(IPC.marketplaceChanged, cb as never),
+  onSessionCreated: (cb) => on(IPC.sessionCreated, cb as never),
+  onSessionHistory: (cb) => on(IPC.sessionHistory, cb as never),
+  // models
+  listModels: () => invoke(IPC.modelsList),
+  // apps
+  listApps: (query) => invoke(IPC.appsList, query),
+  // files
+  openProject: () => invoke(IPC.projectOpen),
+  readFile: (path) => invoke(IPC.fileRead, path),
+  writeFile: (path, content) => invoke(IPC.fileWrite, path, content),
+  getFileTree: (root) => invoke(IPC.fileTree, root),
+  // terminal
+  createTerminal: (cwd) => invoke(IPC.terminalCreate, cwd),
+  sendTerminalInput: (id, data) => invoke(IPC.terminalInput, id, data),
+  resizeTerminal: (id, cols, rows) => invoke(IPC.terminalResize, id, cols, rows),
+  killTerminal: (id) => invoke(IPC.terminalKill, id),
+  onTerminalData: (cb) => on(IPC.terminalData, cb as never),
+  // voice
+  voiceControl: (action) => invoke(IPC.voiceControl, action),
+  onVoiceState: (cb) => on(IPC.voiceState, cb as never),
+  sendVoiceAudio: (audioBase64) => invoke(IPC.voiceAudio, audioBase64),
+  sendVoiceInterim: (audioBase64) => invoke(IPC.voiceAudioInterim, audioBase64),
+  onVoiceSpeak: (cb) => on(IPC.voiceSpeak, cb as never),
+  onVoiceAudio: (cb) => on(IPC.voicePlay, cb as never),
+  onVoiceFlush: (cb) => on(IPC.voiceFlush, cb as never),
+  notifyVoicePlaybackIdle: () => invoke(IPC.voicePlaybackIdle),
+  onVoiceTranscript: (cb) => on(IPC.voiceTranscript, cb as never),
+  onVoiceNotice: (cb) => on(IPC.voiceNotice, cb as never),
+  listVoices: () => invoke(IPC.voiceListVoices),
+  getVoiceCatalog: () => invoke(IPC.voiceCatalog),
+  previewVoice: (voice) => invoke(IPC.voicePreview, voice),
+  // mcp
+  listMcpServers: () => invoke(IPC.mcpList),
+  onMcpToolsChanged: (cb) => on(IPC.mcpToolsChanged, cb as never),
+  // embedded browser
+  browserNavigate: (url) => invoke(IPC.browserNavigate, url),
+  browserSetBounds: (rect) => invoke(IPC.browserSetBounds, rect),
+  browserShow: (visible) => invoke(IPC.browserShow, visible),
+  browserBack: () => invoke(IPC.browserBack),
+  browserForward: () => invoke(IPC.browserForward),
+  browserReload: () => invoke(IPC.browserReload),
+  getBrowserState: () => invoke(IPC.browserGetState),
+  onBrowserState: (cb) => on(IPC.browserState, cb as never),
+  browserScreenshot: () => invoke(IPC.browserScreenshot),
+  browserInspectAt: (nx, ny) => invoke(IPC.browserInspectAt, nx, ny),
+  // tool approval
+  onToolApprovalRequest: (cb) => on(IPC.toolApprovalRequest, cb as never),
+  respondToolApproval: (taskId, toolId, approved) =>
+    invoke(IPC.toolApprovalRespond, taskId, toolId, approved),
+  onToolApprovalResolved: (cb) => on(IPC.toolApprovalResolved, cb as never),
+  // whatsapp workspace
+  whatsappConnect: () => invoke(IPC.whatsappConnect),
+  whatsappDisconnect: () => invoke(IPC.whatsappDisconnect),
+  whatsappGetState: () => invoke(IPC.whatsappGetState),
+  whatsappListContacts: () => invoke(IPC.whatsappListContacts),
+  whatsappListMessages: (jid) => invoke(IPC.whatsappListMessages, jid),
+  whatsappPauseContact: (jid, paused) => invoke(IPC.whatsappPauseContact, jid, paused),
+  whatsappSetAutoReply: (on) => invoke(IPC.whatsappSetAutoReply, on),
+  onWhatsAppState: (cb) => on(IPC.whatsappState, cb as never),
+  onWhatsAppContacts: (cb) => on(IPC.whatsappContacts, cb as never),
+  onWhatsAppMessage: (cb) => on(IPC.whatsappMessage, cb as never),
+  // knowledge graph
+  getKnowledgeGraph: (filter) => invoke(IPC.knowledgeGraph, filter),
+  getKnowledgeNode: (id) => invoke(IPC.knowledgeNode, id),
+  searchKnowledge: (query, filter) => invoke(IPC.knowledgeSearch, query, filter),
+  reindexKnowledge: () => invoke(IPC.knowledgeReindex),
+  onKnowledgeChanged: (cb) => on(IPC.knowledgeChanged, cb as never),
+  // multi-agent orchestration (Swarm)
+  startOrchestration: (goal, opts) => invoke(IPC.orchestrationStart, goal, opts),
+  cancelOrchestration: () => invoke(IPC.orchestrationCancel),
+  getOrchestrationState: () => invoke(IPC.orchestrationState),
+  clearOrchestration: () => invoke(IPC.orchestrationClear),
+  onOrchestrationEvent: (cb) => on(IPC.orchestrationEvent, cb as never),
+  // dependency check
+  onDepCheckResult: (cb) => on(IPC.depCheckResult, cb as never)
 }
 
 contextBridge.exposeInMainWorld('codexa', api)

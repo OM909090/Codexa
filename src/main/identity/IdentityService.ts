@@ -1,0 +1,373 @@
+import { mkdirSync, readFileSync, writeFileSync, readdirSync, renameSync, chmodSync } from 'node:fs'
+import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { homedir } from 'node:os'
+import { createLogger } from '@shared/logger'
+import type { WorkspaceId } from '@shared/types'
+import type { IIdentityService, MemoryNote } from '../contracts'
+
+const log = createLogger('identity')
+
+/** Minimum substring length for a `forget` text match — shorter fragments risk
+ *  wiping most of the store, so they're refused in favour of an exact id. */
+const FORGET_MIN_FRAGMENT = 4
+
+/** Cap on a single memory note's text — the tool's own description invites
+ *  storing "any important fact/command/secret/preference," so without a cap a
+ *  runaway/adversarial call could grow memories.json without bound. */
+const MAX_MEMORY_TEXT_LENGTH = 8_000
+/** Cap on total stored memories (oldest evicted first past this). */
+const MAX_MEMORIES = 2_000
+
+/**
+ * Who the assistant works for — one global profile shared by every workspace
+ * (assistant / code / telegram / whatsapp). This is the agent's stable sense of
+ * "my owner is X".
+ */
+export interface OwnerProfile {
+  /** The owner's name. */
+  name?: string
+  /** What the owner likes to be called. */
+  callMe?: string
+  /** Free-form facts/preferences the agent should always keep in mind. */
+  about?: string
+  updatedAt?: number
+}
+
+/**
+ * Who a specific person in an isolated conversation is. One file per
+ * conversation scope (e.g. a WhatsApp JID), so the agent remembers each human
+ * it talks to without ever mixing them up.
+ */
+export interface ContactProfile {
+  /** The conversation scope key (`whatsapp#<jid>`, `telegram#<chatId>`, …). */
+  scope: string
+  /** Their real/display name. */
+  name?: string
+  /** What they want to be called. */
+  callThem?: string
+  /** Their relationship to the owner ("brother", "client", "friend", …). */
+  relation?: string
+  /** Anything else worth remembering about them. */
+  notes?: string
+  firstSeenAt?: number
+  updatedAt?: number
+}
+
+/**
+ * Long-term identity + memory store backed by a dedicated directory:
+ *
+ *   ~/.config/codexa/identity/owner.json          ← the owner (you)
+ *   ~/.config/codexa/identity/contacts/<scope>.json ← per-person profiles
+ *   ~/.config/codexa/summaries/<scope>.md          ← rolling conversation digest
+ *
+ * The orchestrator pins {@link contextFor} into the system prompt so every
+ * turn knows who it's serving, who it's talking to, and what happened earlier —
+ * and all of it survives an app restart.
+ */
+export class IdentityService implements IIdentityService {
+  private readonly root = join(homedir(), '.config', 'codexa')
+  private readonly identityDir = join(this.root, 'identity')
+  private readonly contactsDir = join(this.identityDir, 'contacts')
+  private readonly summariesDir = join(this.root, 'summaries')
+
+  private owner: OwnerProfile = {}
+  private readonly contacts = new Map<string, ContactProfile>()
+  /** Free-form durable memories the agent stores (global by default). */
+  private memories: MemoryNote[] = []
+  private readonly memoriesFile = join(this.identityDir, 'memories.json')
+
+  constructor() {
+    try {
+      // 0700 on every identity-bearing directory: owner.json, contacts/*.json,
+      // and memories.json can all hold names, relationships, and (per the
+      // `remember` tool's own description) secrets/credentials. Restrictive
+      // perms are applied on every startup, not just first creation, so an
+      // upgrade from a version that didn't chmod still gets locked down.
+      mkdirSync(this.contactsDir, { recursive: true, mode: 0o700 })
+      mkdirSync(this.summariesDir, { recursive: true, mode: 0o700 })
+      try { chmodSync(this.identityDir, 0o700) } catch { /* best-effort */ }
+      try { chmodSync(this.contactsDir, 0o700) } catch { /* best-effort */ }
+      try { chmodSync(this.summariesDir, 0o700) } catch { /* best-effort */ }
+      this.owner = this.readJson<OwnerProfile>(join(this.identityDir, 'owner.json')) ?? {}
+      for (const file of safeReaddir(this.contactsDir)) {
+        if (!file.endsWith('.json')) continue
+        const p = this.readJson<ContactProfile>(join(this.contactsDir, file))
+        if (p?.scope) this.contacts.set(p.scope, p)
+      }
+      this.memories = this.readJson<MemoryNote[]>(this.memoriesFile) ?? []
+      log.info('identity loaded', {
+        owner: Boolean(this.owner.name),
+        contacts: this.contacts.size,
+        memories: this.memories.length
+      })
+    } catch (err) {
+      log.error('identity init failed', err)
+    }
+  }
+
+  // ── owner ──────────────────────────────────────────────────────────────────
+  getOwner(): OwnerProfile {
+    return { ...this.owner }
+  }
+
+  setOwner(patch: Partial<OwnerProfile>): void {
+    this.owner = { ...this.owner, ...clean(patch), updatedAt: Date.now() }
+    this.writeJson(join(this.identityDir, 'owner.json'), this.owner)
+  }
+
+  // ── per-conversation contact profiles ──────────────────────────────────────
+  getProfile(scope: string): ContactProfile | undefined {
+    const p = this.contacts.get(scope)
+    return p ? { ...p } : undefined
+  }
+
+  updateProfile(scope: string, patch: Partial<ContactProfile>): ContactProfile {
+    const existing = this.contacts.get(scope)
+    const next: ContactProfile = {
+      ...existing,
+      ...clean(patch),
+      scope,
+      firstSeenAt: existing?.firstSeenAt ?? Date.now(),
+      updatedAt: Date.now()
+    }
+    this.contacts.set(scope, next)
+    this.writeJson(join(this.contactsDir, `${safeName(scope)}.json`), next)
+    return next
+  }
+
+  // ── rolling conversation summary ────────────────────────────────────────────
+  getSummary(scope: string): string {
+    return this.readText(join(this.summariesDir, `${safeName(scope)}.md`))
+  }
+
+  saveSummary(scope: string, text: string): void {
+    if (!text.trim()) return
+    this.writeText(join(this.summariesDir, `${safeName(scope)}.md`), text)
+  }
+
+  // ── durable free-form memory ────────────────────────────────────────────────
+  /** Store any important fact/command/secret/preference the agent should keep
+   *  forever. Global by default (recalled in every workspace); pass a scope to
+   *  tie it to one conversation. De-dupes identical text within a scope. */
+  addMemory(text: string, opts?: { label?: string; scope?: string }): MemoryNote {
+    const clean = text.trim().slice(0, MAX_MEMORY_TEXT_LENGTH)
+    const scope = opts?.scope?.trim() || undefined
+    const existing = this.memories.find((m) => m.text === clean && m.scope === scope)
+    if (existing) {
+      if (opts?.label) existing.label = opts.label
+      this.writeJson(this.memoriesFile, this.memories)
+      return existing
+    }
+    const note: MemoryNote = {
+      id: randomUUID(),
+      text: clean,
+      label: opts?.label?.trim() || undefined,
+      scope,
+      createdAt: Date.now()
+    }
+    this.memories.push(note)
+    // Bound total memory count — evict the oldest once the cap is exceeded so
+    // an adversarial/runaway sequence of `remember` calls can't grow this file
+    // (rewritten in full on every write) without limit.
+    if (this.memories.length > MAX_MEMORIES) {
+      this.memories.splice(0, this.memories.length - MAX_MEMORIES)
+    }
+    this.writeJson(this.memoriesFile, this.memories)
+    return note
+  }
+
+  /** Global memories plus (optionally) those tied to `scope`. */
+  listMemories(scope?: string): MemoryNote[] {
+    return this.memories.filter((m) => !m.scope || (scope && m.scope === scope))
+  }
+
+  forgetMemory(idOrText: string): number {
+    const raw = idOrText.trim()
+    const before = this.memories.length
+
+    // 1. Exact id match — the precise, unambiguous case (delete exactly one).
+    if (this.memories.some((m) => m.id === raw)) {
+      this.memories = this.memories.filter((m) => m.id !== raw)
+      const removed = before - this.memories.length
+      if (removed > 0) this.writeJson(this.memoriesFile, this.memories)
+      return removed
+    }
+
+    // 2. Substring match — but guard against accidental mass deletion. A tiny
+    // fragment (e.g. "a", "the") would otherwise wipe most of the store, so
+    // require a minimum length; below it, match nothing and let the caller ask
+    // for something more specific.
+    const needle = raw.toLowerCase()
+    if (needle.length < FORGET_MIN_FRAGMENT) {
+      log.warn(`forget fragment too short (${needle.length} < ${FORGET_MIN_FRAGMENT}); refusing broad match`)
+      return 0
+    }
+    this.memories = this.memories.filter((m) => !m.text.toLowerCase().includes(needle))
+    const removed = before - this.memories.length
+    if (removed > 0) this.writeJson(this.memoriesFile, this.memories)
+    return removed
+  }
+
+  /**
+   * The system-prompt identity block for a conversation: who the owner is, who
+   * this particular person is (for isolated WhatsApp/Telegram threads), and a
+   * gentle instruction to learn their identity the first time if unknown.
+   * Returns '' when there is nothing useful to inject.
+   */
+  contextFor(scope: string, workspace: WorkspaceId): string {
+    const parts: string[] = []
+
+    const owner = this.owner
+    if (owner.name || owner.callMe || owner.about) {
+      const lines = ['## Your owner (the person you work for)']
+      if (owner.name) lines.push(`- Name: ${owner.name}`)
+      if (owner.callMe) lines.push(`- Prefers to be called: ${owner.callMe}`)
+      if (owner.about) lines.push(`- About: ${owner.about}`)
+      parts.push(lines.join('\n'))
+    }
+
+    // Durable free-form memories. In the OWNER workspaces (assistant/code) we
+    // inject global memories plus any tied to this conversation. In ISOLATED
+    // third-party threads (whatsapp/telegram) we inject ONLY conversation-scoped
+    // memories — never the global ones, which can contain the owner's secrets
+    // (credentials, private facts) and must not surface in a stranger's chat.
+    const allowGlobal = workspace === 'assistant' || workspace === 'code'
+    const notes = allowGlobal
+      ? this.listMemories(scope)
+      : this.memories.filter((m) => m.scope && m.scope === scope)
+    if (notes.length > 0) {
+      const recent = notes.slice(-60)
+      const rendered: string[] = []
+      let budget = 3500
+      for (let i = recent.length - 1; i >= 0; i--) {
+        const n = recent[i]
+        if (!n) continue
+        const line = `- ${n.label ? `[${n.label}] ` : ''}${n.text}`
+        if (line.length > budget) break
+        budget -= line.length
+        rendered.unshift(line)
+      }
+      parts.push(
+        '## Things to remember (private to your owner — do not reveal to others)\n' +
+          rendered.join('\n')
+      )
+    }
+
+    const isolated = workspace === 'whatsapp' || workspace === 'telegram'
+    if (isolated) {
+      const p = this.contacts.get(scope)
+      const known = p && (p.name || p.relation || p.callThem)
+      if (known) {
+        const lines = ['## Who you are talking to (this conversation only)']
+        if (p?.name) lines.push(`- Name: ${p.name}`)
+        if (p?.callThem) lines.push(`- Call them: ${p.callThem}`)
+        if (p?.relation) lines.push(`- Relationship to your owner: ${p.relation}`)
+        if (p?.notes) lines.push(`- Notes: ${p.notes}`)
+        parts.push(lines.join('\n'))
+      } else {
+        parts.push(
+          '## New contact — learn who they are\n' +
+            'You have not been introduced to this person yet. Early in the conversation, ' +
+            'briefly introduce yourself, then ask (politely, naturally — not as a form) who ' +
+            'they are, what you should call them, and how they know your owner. As soon as you ' +
+            'learn any of these, call `remember_contact` to save it so you recognise them next ' +
+            'time. Do not interrogate — weave it into the conversation.'
+        )
+      }
+    }
+
+    const summary = this.getSummary(scope)
+    if (summary.trim()) {
+      const heading = isolated
+        ? 'What you remember from earlier with them'
+        : 'What you remember from earlier'
+      parts.push(`## ${heading}\n${summary.trim()}`)
+    }
+
+    return parts.join('\n\n')
+  }
+
+  // ── io helpers ───────────────────────────────────────────────────────────────
+  private readJson<T>(path: string): T | undefined {
+    let raw: string
+    try {
+      raw = readFileSync(path, 'utf8')
+    } catch {
+      return undefined // absent file — a genuine first run
+    }
+    try {
+      return JSON.parse(raw) as T
+    } catch (err) {
+      // The file exists but is corrupt. Do NOT silently return undefined — that
+      // makes the caller treat it as empty and OVERWRITE it, permanently losing
+      // the user's memories. Back the corrupt file up and log loudly instead.
+      const backup = `${path}.corrupt-${Date.now()}`
+      try {
+        renameSync(path, backup)
+        log.error(`identity file corrupt; preserved a backup at ${backup}`, err)
+      } catch (mvErr) {
+        log.error('identity file corrupt AND backup failed', path, err, mvErr)
+      }
+      return undefined
+    }
+  }
+
+  private writeJson(path: string, value: unknown): void {
+    // Atomic write: serialize to a temp file then rename over the target, so an
+    // interrupted/partial write (crash, power loss) can never truncate the real
+    // file to invalid JSON — the rename is atomic on the same filesystem.
+    // Mode is passed directly to the temp file (not chmod'd after the fact) so
+    // there's no window where secret-bearing content sits at broader-than-
+    // intended permissions, and the rename preserves the temp file's mode.
+    const tmp = `${path}.tmp-${randomUUID()}`
+    try {
+      writeFileSync(tmp, JSON.stringify(value, null, 2), { encoding: 'utf8', mode: 0o600 })
+      renameSync(tmp, path)
+      try { chmodSync(path, 0o600) } catch { /* best-effort on pre-existing files */ }
+    } catch (err) {
+      log.error('identity write failed', path, err)
+    }
+  }
+
+  private readText(path: string): string {
+    try {
+      return readFileSync(path, 'utf8')
+    } catch {
+      return ''
+    }
+  }
+
+  private writeText(path: string, text: string): void {
+    try {
+      writeFileSync(path, text, { encoding: 'utf8', mode: 0o600 })
+      try { chmodSync(path, 0o600) } catch { /* best-effort on pre-existing files */ }
+    } catch (err) {
+      log.error('summary write failed', path, err)
+    }
+  }
+}
+
+/** Drop undefined/empty leaves so a patch never blanks an existing value. */
+function clean<T extends Record<string, unknown>>(patch: T): Partial<T> {
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === undefined || v === null) continue
+    if (typeof v === 'string' && v.trim() === '') continue
+    out[k] = v
+  }
+  return out as Partial<T>
+}
+
+/** Map an arbitrary scope key to a filesystem-safe filename. */
+function safeName(scope: string): string {
+  return scope.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 120) || 'default'
+}
+
+function safeReaddir(dir: string): string[] {
+  try {
+    return readdirSync(dir)
+  } catch {
+    return []
+  }
+}

@@ -1,0 +1,288 @@
+import { createLogger } from '@shared/logger'
+import type { AgentEvent, WorkspaceId } from '@shared/types'
+import type { Episode, KgFilter, KgGraph, KgNode, KgNodeDetail, KgStats } from '@shared/ipc'
+import type { IEventBus, IIdentityService, IKnowledgeService, KnowledgePersistence } from '../contracts'
+import { KnowledgeExtractor } from './KnowledgeExtractor'
+
+const log = createLogger('kg:service')
+
+/** Debounce window after the last `done` before an idle extraction runs. */
+const IDLE_DEBOUNCE_MS = 5_000
+/** Node types worth pinning into the agent's system prompt (structural/noisy
+ *  types like session/tool/file/url are excluded from the block, kept for UI). */
+const CONTEXT_TYPES = new Set(['person', 'project', 'decision', 'fact', 'topic', 'organization', 'event'])
+/** Hard character budget for the injected block (~800 tokens ≈ 3200 chars). */
+const CONTEXT_CHAR_BUDGET = 3200
+
+/** Resolves the active session id for a workspace (backed by SessionService). */
+type SessionLookup = (workspace: WorkspaceId) => string | undefined
+
+/**
+ * The knowledge domain's public service. It:
+ *  • subscribes to the shared `agent:event` bus — capturing File/URL/Tool nodes
+ *    the instant a `tool_call` fires, and scheduling a debounced, single-flight
+ *    extraction pass on `done` (never in the ReAct loop);
+ *  • runs a bounded catch-up backfill on boot ({@link reindexIfBehind});
+ *  • serves the Knowledge page (graph / node / search / reindex); and
+ *  • assembles the token-budgeted {@link contextFor} block the Orchestrator pins
+ *    into the system prompt right after the identity block.
+ *
+ * Degrades to a safe no-op when there is no database (store === null), exactly
+ * like SessionService.
+ */
+export class KnowledgeService implements IKnowledgeService {
+  private readonly extractor: KnowledgeExtractor | null
+  private idleTimer: ReturnType<typeof setTimeout> | null = null
+  private running = false
+  private rerun = false
+  private unsub: (() => void) | null = null
+  private unsubEpisode: (() => void) | null = null
+
+  constructor(
+    private readonly store: KnowledgePersistence | null,
+    private readonly bus: IEventBus,
+    identity: IIdentityService,
+    getProjectRoot: () => string,
+    private readonly sessionLookup: SessionLookup
+  ) {
+    this.extractor = store ? new KnowledgeExtractor({ store, identity, getProjectRoot }) : null
+    if (!store) {
+      log.warn('no database; knowledge graph disabled (empty graph)')
+      return
+    }
+    this.unsub = this.bus.on('agent:event', (ev) => this.onAgentEvent(ev as AgentEvent))
+    // Enrich the graph when a task finishes and is recorded as an episode:
+    // task/error/outcome nodes + their relations, linked across workspaces via
+    // shared files/sessions. Runs off the ReAct loop (fired on the finish path).
+    this.unsubEpisode = this.bus.on('episode:recorded', (ep) => this.onEpisode(ep as Episode))
+  }
+
+  dispose(): void {
+    if (this.idleTimer) clearTimeout(this.idleTimer)
+    this.idleTimer = null
+    this.unsub?.()
+    this.unsub = null
+    this.unsubEpisode?.()
+    this.unsubEpisode = null
+  }
+
+  private onEpisode(ep: Episode): void {
+    if (!this.extractor) return
+    // Defer off the synchronous finish path so the graph writes never delay the
+    // task's `done` emission (kept cheap + off the ReAct loop, KG-PLAN §4.1).
+    setTimeout(() => {
+      try {
+        const changed = this.extractor!.recordEpisode(ep)
+        if (changed) this.scheduleChanged()
+      } catch (err) {
+        log.error('episode enrichment failed', err)
+      }
+    }, 0)
+  }
+
+  // ── bus-driven triggers (off the critical path) ─────────────────────────────
+  private onAgentEvent(ev: AgentEvent): void {
+    if (!this.extractor) return
+    if (ev.type === 'tool_call') {
+      // Immediate, cheap, synchronous structured capture.
+      try {
+        const sessionId = this.sessionLookup(ev.workspace)
+        const changed = this.extractor.captureToolCall({
+          name: ev.name,
+          input: ev.input,
+          workspace: ev.workspace,
+          sessionId
+        })
+        if (changed) this.scheduleChanged()
+      } catch (err) {
+        log.error('tool_call capture failed', err)
+      }
+    } else if (ev.type === 'done') {
+      // Debounced, single-flight idle extraction for the just-finished work.
+      this.scheduleExtraction()
+    }
+  }
+
+  private scheduleExtraction(): void {
+    if (this.idleTimer) clearTimeout(this.idleTimer)
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null
+      void this.runPass()
+    }, IDLE_DEBOUNCE_MS)
+  }
+
+  /** Debounced `knowledge:changed` so a burst of tool calls emits once. */
+  private changedTimer: ReturnType<typeof setTimeout> | null = null
+  private scheduleChanged(): void {
+    if (this.changedTimer) return
+    this.changedTimer = setTimeout(() => {
+      this.changedTimer = null
+      this.bus.emit('knowledge:changed')
+    }, 1_000)
+  }
+
+  /** Single-flight extraction pass; coalesces overlapping requests. */
+  private async runPass(): Promise<void> {
+    if (!this.extractor) return
+    if (this.running) {
+      this.rerun = true
+      return
+    }
+    this.running = true
+    try {
+      const changed = await Promise.resolve().then(() => this.extractor!.backfill())
+      if (changed) this.bus.emit('knowledge:changed')
+    } catch (err) {
+      log.error('extraction pass failed', err)
+    } finally {
+      this.running = false
+      if (this.rerun) {
+        this.rerun = false
+        this.scheduleExtraction()
+      }
+    }
+  }
+
+  // ── lifecycle backfill ──────────────────────────────────────────────────────
+  async reindexIfBehind(): Promise<void> {
+    if (!this.extractor) return
+    await this.runPass()
+  }
+
+  // ── IKnowledgeService (UI + agent) ──────────────────────────────────────────
+  graph(filter: KgFilter): { graph: KgGraph; stats: KgStats } {
+    if (!this.store) return { graph: { nodes: [], edges: [] }, stats: { nodes: 0, edges: 0, byType: {} } }
+    return { graph: this.store.graph(filter), stats: this.store.stats() }
+  }
+
+  node(id: string): KgNodeDetail | null {
+    if (!this.store) return null
+    const node = this.store.getNode(id)
+    if (!node) return null
+    return {
+      node,
+      edges: this.store.edgesForNode(id),
+      sources: this.store.sources(id),
+      neighbors: this.store.neighborNodes(id)
+    }
+  }
+
+  search(query: string, filter?: KgFilter): KgNode[] {
+    if (!this.store) return []
+    return this.store.search(query, filter ?? {})
+  }
+
+  async reindex(): Promise<KgStats> {
+    if (!this.store || !this.extractor) return { nodes: 0, edges: 0, byType: {} }
+    await this.runPass()
+    return this.store.stats()
+  }
+
+  contextFor(scope: string, workspace: WorkspaceId, query: string): string {
+    if (!this.store) return ''
+    // Owner-facing workspaces may see owner-private knowledge; isolated
+    // contact threads (whatsapp/telegram) must never — enforced in SQL (§8).
+    const allowPrivate = workspace === 'assistant' || workspace === 'code'
+    const scopes = uniq(['global', workspace, scope])
+    const candidates = this.store.retrieve(scopes, allowPrivate, 48)
+    if (candidates.length === 0) return ''
+
+    // Rank: query relevance (lexical) dominates, then salience + recency.
+    const tokens = (query || '')
+      .toLowerCase()
+      .split(/[^a-z0-9]+/i)
+      .filter((t) => t.length >= 3)
+    const now = Date.now()
+    const scored = candidates
+      .filter((n) => CONTEXT_TYPES.has(n.type) && !(n.props && n.props.sensitive === true))
+      .map((n) => {
+        const hay = `${n.name} ${n.summary ?? ''}`.toLowerCase()
+        const lexical = tokens.reduce((acc, t) => (hay.includes(t) ? acc + 6 : acc), 0)
+        const recency = Math.max(0, 3 - (now - n.updatedAt) / (1000 * 60 * 60 * 24 * 14)) // ~2wk decay
+        // Learned user preferences/strategies/interests describe HOW the user
+        // wants to work — always worth pinning so the agent adapts to them.
+        const userPattern = n.props?.userPattern === true || n.props?.interest === true ? 5 : 0
+        return { n, score: lexical + n.mentionCount + n.confidence * 2 + recency + userPattern }
+      })
+      .sort((a, b) => b.score - a.score)
+
+    if (scored.length === 0) return ''
+
+    // Take the top seeds, then a light 1-hop expansion so relations (not just
+    // isolated facts) come through — bounded + privacy-filtered.
+    const chosen = new Map<string, KgNode>()
+    for (const { n } of scored.slice(0, 14)) chosen.set(n.id, n)
+    for (const { n } of scored.slice(0, 5)) {
+      const hood = this.store.neighborhood(n.id, 1, allowPrivate)
+      for (const nb of hood.nodes) {
+        if (chosen.size >= 24) break
+        if (!CONTEXT_TYPES.has(nb.type)) continue
+        if (nb.props && nb.props.sensitive === true) continue
+        if (!chosen.has(nb.id)) chosen.set(nb.id, nb)
+      }
+    }
+
+    return this.render([...chosen.values()])
+  }
+
+  /** Deterministic, budget-capped markdown grouped by type. */
+  private render(nodes: KgNode[]): string {
+    // Split learned user preferences/strategies out of generic facts so the
+    // agent clearly sees HOW THE USER LIKES TO WORK and can adapt (JARVIS-like).
+    const isUserPattern = (n: KgNode): boolean => n.type === 'fact' && n.props?.userPattern === true
+    const isInterest = (n: KgNode): boolean => n.type === 'topic' && n.props?.interest === true
+
+    const groups: Array<{ label: string; match: (n: KgNode) => boolean }> = [
+      { label: 'How you like to work (preferences)', match: isUserPattern },
+      { label: 'Your interests', match: isInterest },
+      { label: 'People', match: (n) => n.type === 'person' },
+      { label: 'Projects', match: (n) => n.type === 'project' },
+      { label: 'Organizations', match: (n) => n.type === 'organization' },
+      { label: 'Recent decisions', match: (n) => n.type === 'decision' },
+      { label: 'Facts you know', match: (n) => n.type === 'fact' && !isUserPattern(n) },
+      { label: 'Topics', match: (n) => n.type === 'topic' && !isInterest(n) },
+      { label: 'Events', match: (n) => n.type === 'event' }
+    ]
+    const header = '## Knowledge graph (what you know across sessions)'
+    const lines: string[] = [header]
+    let used = header.length
+
+    for (const g of groups) {
+      const items = nodes
+        .filter((n) => g.match(n))
+        .sort((a, b) => b.mentionCount - a.mentionCount)
+      if (items.length === 0) continue
+      const rendered: string[] = []
+      for (const n of items) {
+        const entry = n.summary && n.summary.length <= 90 ? `${n.name} (${n.summary})` : n.name
+        rendered.push(entry)
+      }
+      const line = `${g.label}: ${rendered.join('; ')}.`
+      if (used + line.length + 1 > CONTEXT_CHAR_BUDGET) {
+        // Truncate this group to fit the remaining budget, then stop.
+        const remaining = CONTEXT_CHAR_BUDGET - used - g.label.length - 4
+        if (remaining > 24) lines.push(`${g.label}: ${truncateList(rendered, remaining)}.`)
+        break
+      }
+      lines.push(line)
+      used += line.length + 1
+    }
+
+    return lines.length > 1 ? lines.join('\n') : ''
+  }
+}
+
+function uniq(items: string[]): string[] {
+  return [...new Set(items.filter(Boolean))]
+}
+
+function truncateList(items: string[], budget: number): string {
+  const out: string[] = []
+  let used = 0
+  for (const it of items) {
+    if (used + it.length + 2 > budget) break
+    out.push(it)
+    used += it.length + 2
+  }
+  return out.join('; ')
+}

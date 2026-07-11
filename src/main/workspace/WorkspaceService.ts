@@ -1,90 +1,150 @@
-import type { BrowserWindow } from 'electron'
-import type { IslandController } from '../island/IslandController'
 import type { WorkspaceId } from '@shared/types'
-import { WorkspaceManager, type WorkspaceConfig } from './WorkspaceManager'
+import type { IEventBus, IWorkspaceService } from '../contracts'
+import { createLogger } from '@shared/logger'
 
-export type { WorkspaceConfig }
+const log = createLogger('workspace')
 
-export class WorkspaceService {
-  private readonly windowWorkspaces = new Map<number, WorkspaceId>()
-  readonly manager: WorkspaceManager
+/** Valid workspace identifiers — reject anything outside this set. */
+const VALID_WORKSPACES: ReadonlySet<WorkspaceId> = new Set([
+  'assistant',
+  'code',
+  'telegram',
+  'whatsapp'
+])
 
-  constructor(island: IslandController) {
-    this.manager = new WorkspaceManager(island)
+/** Minimum interval between workspace switches (ms) to prevent thrashing. */
+const MIN_SWITCH_INTERVAL_MS = 500
+
+/** Maximum switches within a window before throttling. */
+const MAX_SWITCHES_PER_WINDOW = 10
+const SWITCH_WINDOW_MS = 60_000
+
+/**
+ * Tool families available per workspace. Tools not in a workspace's allow-set
+ * are filtered out by the tool registry when listing tools for that workspace.
+ * This is the AUTHORITATIVE workspace→capability boundary.
+ */
+export const WORKSPACE_TOOL_POLICIES: Record<WorkspaceId, { allowed: ReadonlySet<string>; denied: ReadonlySet<string> }> = {
+  assistant: {
+    allowed: new Set(['*']), // General copilot: all tools available
+    denied: new Set([])
+  },
+  code: {
+    allowed: new Set(['*']), // Engineer: all tools available
+    denied: new Set([])
+  },
+  telegram: {
+    allowed: new Set([
+      'file', 'search', 'browser', 'remember', 'identity', 'todo', 'artifact', 'web', 'say'
+    ]),
+    denied: new Set(['shell', 'terminal', 'desktop', 'spawn_subagents', 'run_swarm'])
+  },
+  whatsapp: {
+    allowed: new Set([
+      'file', 'search', 'browser', 'remember', 'identity', 'todo', 'artifact', 'web', 'say'
+    ]),
+    denied: new Set(['shell', 'terminal', 'desktop', 'spawn_subagents', 'run_swarm'])
+  }
+}
+
+/**
+ * Tracks the active workspace and announces switches on the bus
+ * (`workspace:active-changed`). `onBeforeSwitch` lets the chat layer flush the
+ * outgoing workspace's short-term memory before the switch lands.
+ *
+ * Hardening:
+ *   - Validates workspace IDs against the known set.
+ *   - Rate-limits switches to prevent UI thrashing and abuse.
+ *   - Tracks switch history for audit purposes.
+ *   - Enforces per-workspace tool policies.
+ *   - Prevents concurrent switch operations.
+ */
+export class WorkspaceService implements IWorkspaceService {
+  private current: WorkspaceId = 'assistant'
+  private lastSwitchAt = 0
+  private switchHistory: { from: WorkspaceId; to: WorkspaceId; at: number }[] = []
+  private switching = false
+  onBeforeSwitch?: (old: WorkspaceId) => void
+
+  constructor(private readonly bus: IEventBus) {}
+
+  active(): WorkspaceId {
+    return this.current
   }
 
-  get active(): WorkspaceId {
-    return this.manager.getActive()
-  }
-
-  getConfig(): WorkspaceConfig {
-    return this.manager.getConfig()
-  }
-
-  getConfigFor(ws: WorkspaceId): WorkspaceConfig {
-    return this.manager.getConfigFor(ws)
-  }
-
-  switch(ws: WorkspaceId, windows: BrowserWindow[]): void {
-    this.manager.switch(ws, windows)
-    for (const w of windows) {
-      if (!w.isDestroyed()) this.windowWorkspaces.set(w.id, ws)
+  switch(workspace: WorkspaceId): void {
+    // --- Validation ---
+    if (!VALID_WORKSPACES.has(workspace)) {
+      log.warn('rejected invalid workspace', workspace)
+      throw new Error(`WorkspaceService: invalid workspace "${workspace}"`)
     }
-  }
 
-  maybeRoute(text: string, windows: BrowserWindow[]): boolean {
-    return this.manager.maybeRoute(text, windows)
-  }
+    if (workspace === this.current) return
 
-  onBeforeSwitch(cb: (oldWorkspace: WorkspaceId) => void): void {
-    this.manager.onBeforeSwitch = cb
-  }
-
-  getAllConfigs(): WorkspaceConfig[] {
-    return this.manager.getAllConfigs()
-  }
-
-  getWindowWorkspace(windowId: number): WorkspaceId | undefined {
-    return this.windowWorkspaces.get(windowId)
-  }
-
-  /** Structural match for RendererFanout's tracker interface. */
-  getWorkspace(windowId: number): WorkspaceId | undefined {
-    return this.windowWorkspaces.get(windowId)
-  }
-
-  setWindowWorkspace(windowId: number, ws: WorkspaceId): void {
-    this.windowWorkspaces.set(windowId, ws)
-  }
-
-  /** Structural match for RendererFanout's tracker interface. */
-  setWorkspace(windowId: number, ws: WorkspaceId): void {
-    this.windowWorkspaces.set(windowId, ws)
-  }
-
-  removeWindow(windowId: number): void {
-    this.windowWorkspaces.delete(windowId)
-  }
-
-  initExistingWindows(windows: BrowserWindow[]): void {
-    const active = this.active
-    for (const w of windows) {
-      if (!w.isDestroyed()) this.windowWorkspaces.set(w.id, active)
+    // --- Concurrency guard ---
+    if (this.switching) {
+      log.warn('switch already in progress, ignoring', workspace)
+      return
     }
-  }
 
-  checkOwnership(senderId: number, requiredWorkspace?: WorkspaceId): boolean {
-    if (!requiredWorkspace) return true
-    const windowWs = this.windowWorkspaces.get(senderId)
-    if (!windowWs) return false
-    return windowWs === requiredWorkspace
+    // --- Rate limiting ---
+    const now = Date.now()
+    if (now - this.lastSwitchAt < MIN_SWITCH_INTERVAL_MS) {
+      log.warn('switch throttled (too rapid)', workspace)
+      return
+    }
+
+    // Check window-based rate limit.
+    const recentSwitches = this.switchHistory.filter(
+      (h) => now - h.at < SWITCH_WINDOW_MS
+    ).length
+    if (recentSwitches >= MAX_SWITCHES_PER_WINDOW) {
+      log.warn('switch rate limit exceeded', `${recentSwitches} switches in window`)
+      throw new Error('WorkspaceService: too many workspace switches — please wait')
+    }
+
+    // --- Execute switch ---
+    this.switching = true
+    try {
+      const old = this.current
+      this.onBeforeSwitch?.(old)
+      this.current = workspace
+      this.lastSwitchAt = now
+
+      // Record in audit trail (bounded ring).
+      this.switchHistory.push({ from: old, to: workspace, at: now })
+      if (this.switchHistory.length > 100) {
+        this.switchHistory = this.switchHistory.slice(-50)
+      }
+
+      log.info('switched', `${old} → ${workspace}`)
+      this.bus.emit('workspace:active-changed', workspace)
+    } finally {
+      this.switching = false
+    }
   }
 
   /**
-   * Convenience: map a window to its current workspace after a switch. Kept as
-   * a free helper so other handlers don't have to reach into private state.
+   * Check whether a tool family is allowed in a given workspace.
+   * Used by the tool registry to filter available tools per workspace.
    */
-  trackWindow(windowId: number, ws: WorkspaceId): void {
-    this.windowWorkspaces.set(windowId, ws)
+  isToolAllowed(workspace: WorkspaceId, toolFamily: string): boolean {
+    const policy = WORKSPACE_TOOL_POLICIES[workspace]
+    if (!policy) return false
+    if (policy.denied.has(toolFamily)) return false
+    if (policy.allowed.has('*')) return true
+    return policy.allowed.has(toolFamily)
+  }
+
+  /**
+   * Get the tool denial set for a workspace (tools that must be hidden).
+   */
+  getDeniedTools(workspace: WorkspaceId): ReadonlySet<string> {
+    return WORKSPACE_TOOL_POLICIES[workspace]?.denied ?? new Set()
+  }
+
+  /** Recent switch history for audit/diagnostics. */
+  getHistory(): readonly { from: WorkspaceId; to: WorkspaceId; at: number }[] {
+    return this.switchHistory
   }
 }

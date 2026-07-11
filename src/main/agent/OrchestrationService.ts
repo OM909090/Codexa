@@ -1,0 +1,1119 @@
+import { promises as fs } from 'node:fs'
+import path from 'node:path'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import type { WorkspaceId } from '@shared/types'
+import type {
+  OrchRun,
+  OrchSlice,
+  OrchEdge,
+  OrchFinding,
+  OrchState,
+  OrchPhase,
+  OrchEvent,
+  OrchLogEntry,
+  OrchLogLevel,
+  OrchStartOptions,
+  OrchLock,
+  FindingSeverity,
+  FindingStatus,
+  SliceStatus
+} from '@shared/orchestration'
+import { createLogger } from '@shared/logger'
+import type {
+  IEventBus,
+  IOrchestrationService,
+  ISubAgentService,
+  SubAgentSpec,
+  ArtifactPersistence
+} from '../contracts'
+import type { OrchestrationPersistence } from '../db/repositories/OrchestrationRepository'
+
+const log = createLogger('orchestration')
+const execFileAsync = promisify(execFile)
+
+/** Directories never worth scanning (build output, deps, vcs, caches). */
+const IGNORE_DIRS = new Set([
+  'node_modules', '.git', '.hg', '.svn', 'dist', 'out', 'build', 'coverage',
+  '.next', '.nuxt', '.cache', '.venv', 'venv', '__pycache__', '.turbo',
+  '.gradle', 'target', 'vendor', '.idea', '.vscode', 'bin', 'obj'
+])
+
+/** Source extensions we count + scan. Everything else contributes to file
+ *  counts only when it's a small text file, never to the LOC / grep passes. */
+const SOURCE_EXT = new Set([
+  '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.go', '.rs', '.java',
+  '.kt', '.rb', '.php', '.c', '.h', '.cc', '.cpp', '.hpp', '.cs', '.swift',
+  '.vue', '.svelte', '.scala', '.sql', '.sh', '.css', '.scss', '.json', '.md'
+])
+
+/** How many leading path segments define a slice (module boundary). */
+const SLICE_DEPTH = 3
+/** Guardrails so a giant tree can't hang the scan. */
+const MAX_FILES = 20_000
+const MAX_READ_BYTES = 512 * 1024
+const LARGE_FILE_LOC = 800
+const MAX_FINDINGS = 400
+/** How many slices the LLM waves fan out over (largest by fan-in / LOC). */
+const DEEP_SLICE_CAP = 8
+/** Max findings the fix wave will attempt (highest-severity first). */
+const FIX_FINDING_CAP = 16
+/** Max fix→verify iterations before freezing a chain and escalating. */
+const MAX_VERIFY_ROUNDS = 2
+
+interface ScanFile {
+  rel: string
+  slice: string
+  loc: number
+  size: number
+}
+
+/**
+ * Runs the multi-agent wave pipeline over a project without ever holding the
+ * whole tree in one context. Phase 0 is a deterministic filesystem scan
+ * (files → slices → dependency edges → heuristic findings); the optional deep
+ * waves delegate mapping/analysis to isolated subagents via SubAgentService.
+ * All progress streams as `orchestration:event`; the durable knowledge base
+ * lives in SQL so `state()` survives a restart.
+ */
+export class OrchestrationService implements IOrchestrationService {
+  private run: OrchRun | null = null
+  private slices: OrchSlice[] = []
+  private edges: OrchEdge[] = []
+  private findings: OrchFinding[] = []
+  private locks: OrchLock[] = []
+  private logLines: OrchLogEntry[] = []
+  private controller: AbortController | null = null
+  private hydrated = false
+  /** Detected project commands used verbatim by fixer/verifier subagents. */
+  private commands: ProjectCommands = {}
+
+  /** Whether the current run's root is a git work tree (probed at start). */
+  private isGitRepo = false
+
+  constructor(
+    private readonly bus: IEventBus,
+    private readonly getCwd: () => string,
+    private readonly subagents: ISubAgentService,
+    private readonly store?: OrchestrationPersistence | null,
+    /** Shared artifact store — mappers write `contract:<slice>` here and
+     *  dependent fixers read the upstream contract. Optional (no db → no-op). */
+    private readonly artifacts?: ArtifactPersistence | null
+  ) {}
+
+  // ── public API ──────────────────────────────────────────────────────────
+  /** UI entry point: kicks the pipeline off the caller's stack and returns the
+   *  run header immediately so the Swarm view can stream into it. */
+  async start(goal: string, opts?: OrchStartOptions): Promise<OrchRun> {
+    const { run, flags, signal } = this.begin(goal, opts)
+    void this.runGuarded(run, flags, signal)
+    return run
+  }
+
+  /** Agent entry point: run the whole pipeline to completion under the parent
+   *  agent's abort signal and return the compiled report for its tool_result.
+   *  The Code workspace agent is the orchestrator; the swarm is its tool. */
+  async orchestrate(goal: string, opts: OrchStartOptions | undefined, parentSignal: AbortSignal): Promise<string> {
+    if (parentSignal.aborted) return 'Swarm not started — task was cancelled.'
+    const { run, flags } = this.begin(goal, opts)
+    const ctl = this.controller!
+    const onAbort = (): void => ctl.abort()
+    parentSignal.addEventListener('abort', onAbort, { once: true })
+    try {
+      await this.runGuarded(run, flags, ctl.signal)
+    } finally {
+      parentSignal.removeEventListener('abort', onAbort)
+    }
+    return this.renderAgentSummary(run)
+  }
+
+  /** Shared setup: supersede any in-flight run, reset state, mint the run. */
+  private begin(
+    goal: string,
+    opts?: OrchStartOptions
+  ): { run: OrchRun; flags: { deep: boolean; fix: boolean; commit: boolean }; signal: AbortSignal } {
+    this.cancel() // supersede any in-flight run
+    const root = this.getCwd()
+    const now = Date.now()
+    const run: OrchRun = {
+      id: `orch_${now.toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+      workspace: 'code',
+      root,
+      goal: (goal || '').trim() || 'General health audit',
+      phase: 'bootstrap',
+      totalFiles: 0,
+      totalLoc: 0,
+      sliceCount: 0,
+      findingCount: 0,
+      createdAt: now,
+      updatedAt: now
+    }
+    this.run = run
+    this.slices = []
+    this.edges = []
+    this.findings = []
+    this.locks = []
+    this.logLines = []
+    this.commands = {}
+    this.isGitRepo = false
+    this.hydrated = true
+    this.controller = new AbortController()
+
+    this.emit({ type: 'run', run })
+    this.store?.saveRun(run)
+
+    // `commit` implies `fix` implies `deep`: mapping/analysis prime the
+    // subagents' context before they edit, and commits stamp each fix.
+    const commit = Boolean(opts?.commit)
+    const fix = commit || Boolean(opts?.fix)
+    const deep = fix || Boolean(opts?.deep)
+    return { run, flags: { deep, fix, commit }, signal: this.controller.signal }
+  }
+
+  /** Run the pipeline with uniform error handling (never rejects). */
+  private async runGuarded(
+    run: OrchRun,
+    flags: { deep: boolean; fix: boolean; commit: boolean },
+    signal: AbortSignal
+  ): Promise<void> {
+    try {
+      await this.pipeline(run, flags, signal)
+    } catch (err) {
+      // If this run was superseded (cancel() + begin() created a new run),
+      // don't mutate the new run's state with this old run's error.
+      if (this.run?.id !== run.id) return
+      log.error('pipeline failed', err)
+      this.setPhase('error', errorMessage(err), 'error')
+      this.emit({ type: 'done', runId: run.id, phase: 'error' })
+    }
+  }
+
+  /** Compact, agent-facing summary of a finished run for the tool_result. */
+  private renderAgentSummary(run: OrchRun): string {
+    if (run.phase === 'cancelled') return 'Swarm run was cancelled.'
+    const fixed = this.findings.filter((f) => f.status === 'fixed' || f.status === 'verified').length
+    const open = this.findings.filter((f) => f.status === 'open' || f.status === 'blocked').length
+    const head =
+      `Swarm ${run.phase === 'error' ? 'errored' : 'complete'} — scanned ${run.totalFiles} files ` +
+      `across ${run.sliceCount} slices (${this.edges.length} edges); ` +
+      `${this.findings.length} findings (${fixed} fixed/verified, ${open} open).`
+    return `${head}\n\n${run.report ?? ''}`.trim()
+  }
+
+  cancel(): void {
+    if (this.controller && !this.controller.signal.aborted) {
+      this.controller.abort()
+      if (this.run && !isTerminal(this.run.phase)) {
+        this.log('warn', 'Run cancelled by user.')
+        this.setPhase('cancelled')
+        this.emit({ type: 'done', runId: this.run.id, phase: 'cancelled' })
+      }
+    }
+    this.controller = null
+  }
+
+  state(): OrchState {
+    this.hydrate()
+    return {
+      run: this.run,
+      slices: this.slices,
+      findings: this.findings,
+      edges: this.edges,
+      locks: this.locks,
+      log: this.logLines.slice(-200)
+    }
+  }
+
+  clear(): void {
+    this.cancel()
+    this.run = null
+    this.slices = []
+    this.edges = []
+    this.findings = []
+    this.locks = []
+    this.logLines = []
+    this.store?.clearAll()
+  }
+
+  // ── pipeline ──────────────────────────────────────────────────────────────
+  private async pipeline(
+    run: OrchRun,
+    opts: { deep: boolean; fix: boolean; commit: boolean },
+    signal: AbortSignal
+  ): Promise<void> {
+    const { deep, fix, commit } = opts
+    // Phase 0 — deterministic bootstrap.
+    this.log('info', `Scanning ${run.root} …`)
+    const files = await this.scan(run.root, signal)
+    if (signal.aborted) return
+    this.buildSlices(files)
+    await this.buildEdges(run.root, files, signal)
+    if (signal.aborted) return
+    this.log('success', `Mapped ${run.totalFiles} files → ${this.slices.length} slices, ${this.edges.length} dependency edges.`)
+
+    // Detect the project's own test/build/lint commands so the fix/verify waves
+    // run the RIGHT thing instead of guessing (design doc: fixers run the
+    // slice's tests; verifiers gate on the real suite).
+    this.commands = await detectProjectCommands(run.root)
+    const cmdSummary = describeCommands(this.commands)
+    if (cmdSummary) this.log('info', `Detected project commands — ${cmdSummary}.`)
+
+    // Probe once whether commits are even possible for this root.
+    if (commit) {
+      this.isGitRepo = await isGitWorkTree(run.root)
+      if (!this.isGitRepo) this.log('warn', 'Commit requested but the project root is not a git work tree — skipping commits.')
+    }
+
+    // Phase 2 (deterministic) — heuristic findings from the scan.
+    this.setPhase('analysis', 'Deriving heuristic findings…')
+    await this.deriveFindings(run, files, signal)
+    if (signal.aborted) return
+    // Deterministic analysis is complete for every slice — reflect that in the
+    // UI so shallow runs don't leave slices stuck on "pending".
+    for (const s of this.slices) if (s.status === 'pending') this.setSliceStatus(s.id, 'done')
+    this.persistAll()
+
+    if (!deep) {
+      this.setPhase('report')
+      run.report = this.compileReport(run)
+      this.finishRun(run, 'done')
+      return
+    }
+
+    // Phase 1 — mapping wave (isolated subagents summarise their slice).
+    this.setPhase('mapping', 'Delegating slice mapping to subagents…')
+    const targets = this.topSlices(DEEP_SLICE_CAP)
+    for (const s of targets) this.setSliceStatus(s.id, 'mapping')
+    const mapAgg = await this.safeBatch(run, this.mapperSpecs(run, targets), signal)
+    if (signal.aborted) return
+    for (const s of targets) this.setSliceStatus(s.id, 'done', 'Mapped by subagent wave.')
+    if (mapAgg) this.log('success', `Mapping wave complete (${targets.length} slices).`)
+
+    // Phase 2 — analysis wave (find issues against the goal).
+    this.setPhase('analysis', 'Delegating analysis to subagents…')
+    const report = await this.safeBatch(run, this.analyzerSpecs(run, targets), signal)
+    if (signal.aborted) return
+
+    let fixNarrative = ''
+    if (fix) {
+      // Phase 3 + 4 — fix/verify loop (bounded). Fixers edit code under file
+      // locks scheduled contract-first; verifiers run tests and file
+      // regressions that feed a targeted next round.
+      fixNarrative = await this.fixVerifyLoop(run, commit, signal)
+      if (signal.aborted) return
+    }
+
+    // Phase 5 — report.
+    this.setPhase('report')
+    run.report = [
+      this.compileReport(run),
+      report ? `\n## Subagent analysis\n${report}` : '',
+      fixNarrative ? `\n## Fix / verify\n${fixNarrative}` : ''
+    ].join('')
+    this.finishRun(run, 'done')
+  }
+
+  // ── Phase 3 + 4: fix → verify loop ──────────────────────────────────────────
+  private async fixVerifyLoop(run: OrchRun, commit: boolean, signal: AbortSignal): Promise<string> {
+    const notes: string[] = []
+    for (let round = 0; round < MAX_VERIFY_ROUNDS && !signal.aborted; round++) {
+      const pending = this.actionableFindings()
+      if (pending.length === 0) {
+        if (round === 0) this.log('info', 'No actionable findings to fix.')
+        break
+      }
+      this.setPhase('fixing', `Fix round ${round + 1}: ${pending.length} findings scheduled…`)
+      const fixed = await this.fixWave(run, pending, commit, signal)
+      notes.push(`Round ${round + 1}: attempted ${pending.length}, fixed ${fixed}.`)
+      if (signal.aborted) break
+
+      // Phase 4 — verify the chains we just touched.
+      this.setPhase('verifying', 'Verifying changed dependency chains…')
+      const regressions = await this.verifyWave(run, signal)
+      if (regressions === 0) {
+        notes.push(`Round ${round + 1}: verification green.`)
+        break
+      }
+      notes.push(`Round ${round + 1}: ${regressions} regression(s) filed — looping.`)
+      if (round === MAX_VERIFY_ROUNDS - 1) {
+        this.log('warn', `Verification did not converge in ${MAX_VERIFY_ROUNDS} rounds — freezing remaining findings.`)
+        this.freezeBlocked()
+      }
+    }
+    return notes.join('\n')
+  }
+
+  /**
+   * Run the fixing wave: schedule findings contract-first (highest fan-in
+   * slices lead), in file-lock-disjoint batches so no two live fixers touch the
+   * same file, delegating each finding to an isolated fixer subagent that
+   * actually edits code and runs the slice's tests. Returns the count fixed.
+   */
+  private async fixWave(run: OrchRun, findings: OrchFinding[], commit: boolean, signal: AbortSignal): Promise<number> {
+    const waves = this.scheduleFixWaves(findings)
+    let fixed = 0
+    for (const wave of waves) {
+      if (signal.aborted) break
+      // Acquire a write-lock on every file this wave will touch (rule 4).
+      for (const f of wave) {
+        this.setFindingStatus(f.id, 'fixing')
+        this.setSliceStatus(f.sliceId, 'fixing')
+        if (f.file) this.acquireLock(f.file, f.id, f.sliceId)
+      }
+      const agg = await this.safeBatch(run, wave.map((f) => this.fixerSpec(run, f)), signal)
+      for (const f of wave) {
+        if (f.file) this.releaseLock(f.file)
+        this.setFindingStatus(f.id, signal.aborted ? 'blocked' : 'fixed')
+        if (!signal.aborted) {
+          fixed++
+          this.log('success', `Fixed: ${trimLine(f.title)}${f.file ? ` (${f.file})` : ''}`)
+          // Atomic per-finding commit so any single fix is revertable.
+          if (commit && this.isGitRepo) await this.commitFinding(run, f)
+        }
+      }
+      // Mark slices whose findings are all resolved as done.
+      for (const s of new Set(wave.map((f) => f.sliceId))) this.settleSlice(s)
+      if (agg) this.log('info', `Fixer wave (${wave.length}) reported back.`)
+    }
+    this.persistAll()
+    return fixed
+  }
+
+  /**
+   * Stage the finding's file (or all changes when unknown) and commit it with
+   * the finding id in the message, so the fix can be bisected/reverted in
+   * isolation. Best-effort — a failure (nothing staged, hooks, etc.) is logged,
+   * never fatal. `--no-verify` is deliberately NOT used, so repo hooks run.
+   */
+  private async commitFinding(run: OrchRun, f: OrchFinding): Promise<void> {
+    const root = run.root
+    try {
+      // Stage narrowly when we know the file, else stage all tracked changes.
+      await execFileAsync('git', f.file ? ['add', '--', f.file] : ['add', '-A'], { cwd: root, timeout: 15_000 })
+      // Nothing staged → the fixer made no on-disk change; skip cleanly.
+      const { stdout: staged } = await execFileAsync('git', ['diff', '--cached', '--name-only'], { cwd: root, timeout: 15_000 })
+      if (!staged.trim()) return
+      const msg = `fix(swarm): ${trimLine(f.title)} [${f.id}]`
+      await execFileAsync('git', ['commit', '-m', msg], { cwd: root, timeout: 20_000 })
+      const { stdout: sha } = await execFileAsync('git', ['rev-parse', '--short', 'HEAD'], { cwd: root, timeout: 10_000 })
+      this.log('success', `Committed ${sha.trim()} — ${trimLine(f.title)}`)
+    } catch (err) {
+      this.log('warn', `Commit skipped for "${trimLine(f.title)}": ${errorMessage(err)}`)
+    }
+  }
+
+  /**
+   * Verify the dependency chains we just changed: one verifier per changed
+   * slice runs the project's tests/build for its area and reports PASS/FAIL.
+   * Reported failures become `regression` findings that feed the next fix
+   * round. Returns the number of regressions filed.
+   */
+  private async verifyWave(run: OrchRun, signal: AbortSignal): Promise<number> {
+    const changed = this.slices.filter((s) => this.findings.some((f) => f.sliceId === s.id && f.status === 'fixed'))
+    if (changed.length === 0) return 0
+    for (const s of changed) this.setSliceStatus(s.id, 'verifying')
+    const agg = await this.safeBatch(run, changed.map((s) => this.verifierSpec(run, s)), signal)
+    if (signal.aborted) return 0
+
+    // Promote fixed → verified for the chains we checked, unless the verifier
+    // reported a failure signal for that slice.
+    let regressions = 0
+    const failing = detectFailingSlices(agg, changed)
+    for (const s of changed) {
+      const bad = failing.has(s.id)
+      this.setSliceStatus(s.id, 'done')
+      for (const f of this.findings.filter((x) => x.sliceId === s.id && x.status === 'fixed')) {
+        this.setFindingStatus(f.id, bad ? 'open' : 'verified')
+      }
+      if (bad) {
+        regressions++
+        this.addRegression(run, s)
+      }
+    }
+    this.log(regressions ? 'warn' : 'success', regressions ? `${regressions} regression(s) detected.` : 'All changed chains verified.')
+    this.persistAll()
+    return regressions
+  }
+
+  // ── fix scheduling ──────────────────────────────────────────────────────────
+  /** Highest-severity, still-open findings the fix wave will attempt. */
+  private actionableFindings(): OrchFinding[] {
+    const rank: Record<FindingSeverity, number> = { regression: 0, high: 1, medium: 2, low: 3, info: 4 }
+    const fanInOf = (id: string): number => this.slices.find((s) => s.id === id)?.fanIn ?? 0
+    return this.findings
+      .filter((f) => (f.status === 'open') && (f.severity === 'regression' || f.severity === 'high' || f.severity === 'medium'))
+      .sort((a, b) => rank[a.severity] - rank[b.severity] || fanInOf(b.sliceId) - fanInOf(a.sliceId))
+      .slice(0, FIX_FINDING_CAP)
+  }
+
+  /**
+   * Partition findings into ordered waves. Contract-first: findings in
+   * higher-fan-in slices lead (their fix republishes the surface consumers
+   * import). Within a wave, no two findings share a file (the lock invariant).
+   */
+  private scheduleFixWaves(findings: OrchFinding[]): OrchFinding[][] {
+    const fanInOf = (id: string): number => this.slices.find((s) => s.id === id)?.fanIn ?? 0
+    const ordered = [...findings].sort((a, b) => fanInOf(b.sliceId) - fanInOf(a.sliceId))
+    const waves: OrchFinding[][] = []
+    for (const f of ordered) {
+      const key = f.file ?? f.id
+      // Place into the first wave that doesn't already touch this file AND
+      // doesn't span a lower fan-in tier before a higher one is settled.
+      let placed = false
+      for (const wave of waves) {
+        if (wave.some((x) => (x.file ?? x.id) === key)) continue
+        wave.push(f)
+        placed = true
+        break
+      }
+      if (!placed) waves.push([f])
+    }
+    return waves
+  }
+
+  private fixerSpec(run: OrchRun, f: OrchFinding): SubAgentSpec {
+    const check = this.commands.typecheck || this.commands.test || this.commands.build
+    const contracts = this.upstreamContracts(run, f.sliceId)
+    return {
+      role: 'Code Fixer',
+      task:
+        `Fix this finding for the goal "${run.goal}": [${f.severity}] ${f.title}` +
+        (f.file ? ` (in \`${f.file}\`${f.line ? `:${f.line}` : ''})` : '') +
+        `. Make the minimal correct edit` +
+        (check ? `, then run \`${check}\` to confirm nothing broke` : ', then confirm nothing obvious broke') +
+        `. Do NOT change a public signature other slices import unless strictly necessary — if you must, note it explicitly.`,
+      goal: run.goal,
+      context: contracts || undefined,
+      constraints: [
+        f.file ? `You may only edit \`${f.file}\` and its direct tests.` : 'Keep the edit tightly scoped.',
+        check ? `Verify with: ${check}` : 'Verify the change compiles/runs',
+        contracts ? 'Honor the upstream contracts above — do not break what callers rely on.' : 'Keep public behavior stable.',
+        'Report file:line of every change'
+      ]
+    }
+  }
+
+  /**
+   * Assemble the contracts of the slices this one DEPENDS ON (edges src=slice),
+   * read from the artifacts the mapping wave wrote. This is the "contract
+   * compresses blast radius" idea (design doc §3.2): a fixer sees a few hundred
+   * tokens of guarantees instead of the files it can't touch.
+   */
+  private upstreamContracts(run: OrchRun, sliceId: string): string {
+    if (!this.artifacts) return ''
+    const deps = this.edges.filter((e) => e.src === sliceId).map((e) => e.dst)
+    const seen = new Set<string>()
+    const parts: string[] = []
+    for (const dst of deps) {
+      if (seen.has(dst) || parts.length >= 5) continue
+      seen.add(dst)
+      const art = this.artifacts.get(run.workspace, contractName(dst))
+      if (art?.content?.trim()) {
+        const name = this.slices.find((s) => s.id === dst)?.path ?? dst
+        parts.push(`### Contract — ${name}\n${art.content.trim()}`)
+      }
+    }
+    return parts.length ? `UPSTREAM CONTRACTS (modules you depend on — do not break these):\n\n${parts.join('\n\n')}` : ''
+  }
+
+  private verifierSpec(run: OrchRun, s: OrchSlice): SubAgentSpec {
+    const cmd = this.commands.test || this.commands.build || this.commands.typecheck
+    return {
+      role: 'Integration Verifier',
+      task:
+        `Verify the changes under \`${s.path}\`. ` +
+        (cmd ? `Run \`${cmd}\` for this project. ` : `Run the project's tests and/or type-check/build. `) +
+        `Report exactly "PASS: ${s.path}" if everything is green, or "FAIL: ${s.path} — <reason>" if a test, ` +
+        `type check, or build broke. Do NOT modify files.`,
+      goal: run.goal,
+      constraints: [
+        'Read-only — no edits',
+        cmd ? `Use the command: ${cmd}` : 'Prefer the project test/build command',
+        'Be explicit: PASS or FAIL'
+      ]
+    }
+  }
+
+  // ── lock table ────────────────────────────────────────────────────────────
+  private acquireLock(file: string, holder: string, sliceId: string): void {
+    if (this.locks.some((l) => l.file === file)) return
+    const lock: OrchLock = { file, holder, sliceId, at: Date.now() }
+    this.locks.push(lock)
+    this.emit({ type: 'lock', runId: this.run!.id, lock })
+  }
+
+  private releaseLock(file: string): void {
+    const before = this.locks.length
+    this.locks = this.locks.filter((l) => l.file !== file)
+    if (this.locks.length !== before) this.emit({ type: 'unlock', runId: this.run!.id, file })
+  }
+
+  private setFindingStatus(id: string, status: FindingStatus): void {
+    const f = this.findings.find((x) => x.id === id)
+    if (!f || f.status === status) return
+    f.status = status
+    this.emit({ type: 'finding', finding: f, runId: this.run!.id })
+  }
+
+  /** Mark a slice done once none of its findings are still being worked. */
+  private settleSlice(sliceId: string): void {
+    const busy = this.findings.some((f) => f.sliceId === sliceId && (f.status === 'fixing' || f.status === 'open'))
+    if (!busy) this.setSliceStatus(sliceId, 'done')
+  }
+
+  private freezeBlocked(): void {
+    for (const f of this.findings) {
+      if (f.status === 'open' || f.status === 'fixing') this.setFindingStatus(f.id, 'blocked')
+    }
+  }
+
+  private addRegression(run: OrchRun, s: OrchSlice): void {
+    const finding: OrchFinding = {
+      id: `reg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      sliceId: s.id,
+      severity: 'regression',
+      category: 'regression',
+      title: `Regression after fix in ${s.name} — re-fix required`,
+      status: 'open'
+    }
+    this.findings.push(finding)
+    this.emit({ type: 'finding', finding, runId: run.id })
+  }
+
+  // ── Phase 0: filesystem scan ───────────────────────────────────────────────
+  private async scan(root: string, signal: AbortSignal): Promise<ScanFile[]> {
+    const out: ScanFile[] = []
+    const walk = async (dir: string): Promise<void> => {
+      if (signal.aborted || out.length >= MAX_FILES) return
+      let entries: import('node:fs').Dirent[]
+      try {
+        entries = await fs.readdir(dir, { withFileTypes: true })
+      } catch {
+        return
+      }
+      for (const e of entries) {
+        if (signal.aborted || out.length >= MAX_FILES) return
+        if (e.name.startsWith('.') && e.name !== '.') {
+          // Skip dotfiles/dotdirs except common config we don't need anyway.
+          if (e.isDirectory()) continue
+        }
+        const abs = path.join(dir, e.name)
+        if (e.isDirectory()) {
+          if (IGNORE_DIRS.has(e.name)) continue
+          await walk(abs)
+        } else if (e.isFile()) {
+          const ext = path.extname(e.name).toLowerCase()
+          if (!SOURCE_EXT.has(ext)) continue
+          const rel = path.relative(root, abs)
+          let loc = 0
+          let size = 0
+          try {
+            const stat = await fs.stat(abs)
+            size = stat.size
+            if (size <= MAX_READ_BYTES) {
+              const content = await fs.readFile(abs, 'utf8')
+              loc = countLines(content)
+            } else {
+              loc = Math.round(size / 40) // estimate for very large files
+            }
+          } catch {
+            continue
+          }
+          out.push({ rel, slice: sliceKey(rel), loc, size })
+        }
+      }
+    }
+    await walk(root)
+    return out
+  }
+
+  private buildSlices(files: ScanFile[]): void {
+    const byKey = new Map<string, { fileCount: number; loc: number }>()
+    let totalLoc = 0
+    for (const f of files) {
+      const agg = byKey.get(f.slice) ?? { fileCount: 0, loc: 0 }
+      agg.fileCount++
+      agg.loc += f.loc
+      byKey.set(f.slice, agg)
+      totalLoc += f.loc
+    }
+    const slices: OrchSlice[] = [...byKey.entries()]
+      .map(([key, agg]) => ({
+        id: slugify(key),
+        name: sliceName(key),
+        path: key,
+        fileCount: agg.fileCount,
+        loc: agg.loc,
+        fanIn: 0,
+        status: 'pending' as SliceStatus
+      }))
+      .sort((a, b) => b.loc - a.loc)
+    this.slices = slices
+    if (this.run) {
+      this.run.totalFiles = files.length
+      this.run.totalLoc = totalLoc
+      this.run.sliceCount = slices.length
+      this.run.updatedAt = Date.now()
+    }
+    for (const s of slices) this.emit({ type: 'slice', slice: s, runId: this.run!.id })
+    if (this.run) this.emit({ type: 'run', run: this.run })
+  }
+
+  private async buildEdges(root: string, files: ScanFile[], signal: AbortSignal): Promise<void> {
+    // Map every resolvable file path → its slice id, so an import edge between
+    // files becomes a slice-level dependency edge (the scheduling DAG).
+    const fileToSlice = new Map<string, string>()
+    for (const f of files) fileToSlice.set(normalizeRel(f.rel), slugify(f.slice))
+
+    const weights = new Map<string, number>() // "src\u0000dst" → weight
+    for (const f of files) {
+      if (signal.aborted) return
+      const ext = path.extname(f.rel).toLowerCase()
+      if (!IMPORTABLE.has(ext)) continue
+      const srcSlice = slugify(f.slice)
+      const abs = path.join(root, f.rel)
+      let content: string
+      try {
+        content = await fs.readFile(abs, 'utf8')
+      } catch {
+        continue
+      }
+      for (const spec of extractImports(content)) {
+        const targetRel = resolveImport(f.rel, spec)
+        if (!targetRel) continue
+        const dstSlice = matchSlice(targetRel, fileToSlice)
+        if (!dstSlice || dstSlice === srcSlice) continue
+        const key = `${srcSlice}\u0000${dstSlice}`
+        weights.set(key, (weights.get(key) ?? 0) + 1)
+      }
+    }
+
+    const edges: OrchEdge[] = [...weights.entries()].map(([k, weight]) => {
+      const [src, dst] = k.split('\u0000')
+      return { src: src!, dst: dst!, weight }
+    })
+    // Fan-in per slice = number of distinct dependents.
+    const fanIn = new Map<string, number>()
+    for (const e of edges) fanIn.set(e.dst, (fanIn.get(e.dst) ?? 0) + 1)
+    for (const s of this.slices) {
+      const fi = fanIn.get(s.id) ?? 0
+      if (fi !== s.fanIn) {
+        s.fanIn = fi
+        this.emit({ type: 'slice', slice: s, runId: this.run!.id })
+      }
+    }
+    this.slices.sort((a, b) => b.fanIn - a.fanIn || b.loc - a.loc)
+    this.edges = edges
+    for (const e of edges) this.emit({ type: 'edge', edge: e, runId: this.run!.id })
+  }
+
+  // ── Phase 2 (deterministic): heuristic findings ────────────────────────────
+  private async deriveFindings(run: OrchRun, files: ScanFile[], signal: AbortSignal): Promise<void> {
+    const terms = goalTerms(run.goal)
+    let added = 0
+    const push = (f: Omit<OrchFinding, 'id' | 'status'>): void => {
+      if (added >= MAX_FINDINGS) return
+      const finding: OrchFinding = { id: `f_${(added + 1).toString(36)}_${Date.now().toString(36)}`, status: 'open', ...f }
+      this.findings.push(finding)
+      this.emit({ type: 'finding', finding, runId: run.id })
+      added++
+    }
+
+    for (const f of files) {
+      if (signal.aborted || added >= MAX_FINDINGS) return
+      const sliceId = slugify(f.slice)
+      if (f.loc > LARGE_FILE_LOC) {
+        push({
+          sliceId,
+          severity: f.loc > 2000 ? 'high' : 'medium',
+          category: 'complexity',
+          title: `Large file — ${f.loc} LOC (consider splitting)`,
+          file: f.rel
+        })
+      }
+      // Content passes only for reasonably-sized source files.
+      const ext = path.extname(f.rel).toLowerCase()
+      if (f.size > MAX_READ_BYTES || !IMPORTABLE.has(ext)) continue
+      let content: string
+      try {
+        content = await fs.readFile(path.join(run.root, f.rel), 'utf8')
+      } catch {
+        continue
+      }
+      const lines = content.split('\n')
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i]!
+        if (added >= MAX_FINDINGS) break
+        if (/\b(TODO|FIXME|HACK|XXX)\b/.test(line)) {
+          push({ sliceId, severity: 'low', category: 'debt', title: trimLine(line), file: f.rel, line: i + 1 })
+        } else {
+          for (const t of terms) {
+            if (line.toLowerCase().includes(t)) {
+              push({
+                sliceId,
+                severity: 'medium',
+                category: 'goal-match',
+                title: `Matches “${t}”: ${trimLine(line)}`,
+                file: f.rel,
+                line: i + 1
+              })
+              break
+            }
+          }
+        }
+      }
+      // Yield periodically so events stream and cancellation is responsive.
+      if (added % 40 === 0) await tick()
+    }
+
+    if (run) {
+      run.findingCount = this.findings.length
+      run.updatedAt = Date.now()
+      this.emit({ type: 'run', run })
+    }
+    this.log(added ? 'success' : 'info', `${added} findings from the deterministic pass.`)
+  }
+
+  // ── deep waves (delegated to subagents) ─────────────────────────────────────
+  private mapperSpecs(run: OrchRun, slices: OrchSlice[]): SubAgentSpec[] {
+    return slices.map((s) => ({
+      role: 'Code Mapper',
+      task:
+        `Read the source files under \`${s.path}\` in this project (${s.fileCount} files, ~${s.loc} LOC). ` +
+        `Then call \`write_artifact\` with the EXACT name "${contractName(s.id)}" and a body that states, in ≤120 words: ` +
+        `(1) the module's purpose, (2) its key exports / public surface, and (3) the invariants callers rely on ` +
+        `(e.g. "getUser() must remain synchronous"). This contract is what dependent modules will read instead of ` +
+        `your files. Do NOT modify any source files.`,
+      goal: `Map the codebase for: ${run.goal}`,
+      constraints: [
+        `Only read files under ${s.path}`,
+        `Write exactly one artifact named "${contractName(s.id)}"`,
+        'Read-only — no source edits'
+      ]
+    }))
+  }
+
+  private analyzerSpecs(run: OrchRun, slices: OrchSlice[]): SubAgentSpec[] {
+    return slices.map((s) => ({
+      role: 'Code Analyzer',
+      task:
+        `Analyze the files under \`${s.path}\` for the goal: "${run.goal}". ` +
+        `List up to 5 concrete findings as \`- [severity] file:line — issue\`. ` +
+        `Flag anything whose fix would change a public signature other slices import. Do NOT modify files.`,
+      goal: run.goal,
+      constraints: [`Focus on ${s.path}`, 'Read-only — no edits', 'Be specific with file:line references']
+    }))
+  }
+
+  /** Run a subagent wave, swallowing errors into the log (never throws). */
+  private async safeBatch(run: OrchRun, specs: SubAgentSpec[], signal: AbortSignal): Promise<string> {
+    if (specs.length === 0) return ''
+    try {
+      return await this.subagents.spawnBatch(run.id, run.workspace as WorkspaceId, specs, signal)
+    } catch (err) {
+      this.log('error', `Subagent wave failed: ${errorMessage(err)}`)
+      return ''
+    }
+  }
+
+  // ── report ──────────────────────────────────────────────────────────────
+  private compileReport(run: OrchRun): string {
+    const bySeverity = new Map<FindingSeverity, number>()
+    const byStatus = new Map<FindingStatus, number>()
+    for (const f of this.findings) {
+      bySeverity.set(f.severity, (bySeverity.get(f.severity) ?? 0) + 1)
+      byStatus.set(f.status, (byStatus.get(f.status) ?? 0) + 1)
+    }
+    const top = this.topSlices(6)
+    const sevLine = (['regression', 'high', 'medium', 'low', 'info'] as FindingSeverity[])
+      .filter((s) => bySeverity.get(s))
+      .map((s) => `${bySeverity.get(s)} ${s}`)
+      .join(', ')
+    const statusLine = (['verified', 'fixed', 'open', 'blocked', 'wontfix'] as FindingStatus[])
+      .filter((s) => byStatus.get(s))
+      .map((s) => `${byStatus.get(s)} ${s}`)
+      .join(', ')
+    return [
+      `# Swarm report — ${run.goal}`,
+      ``,
+      `Scanned **${run.totalFiles} files** (~${run.totalLoc.toLocaleString()} LOC) across **${run.sliceCount} slices** with **${this.edges.length} dependency edges**.`,
+      ``,
+      `## Findings (${this.findings.length})`,
+      `By severity: ${sevLine || 'none'}`,
+      `By status: ${statusLine || 'open'}`,
+      ``,
+      `## Highest-impact slices (by fan-in)`,
+      ...top.map((s) => `- \`${s.path}\` — fan-in ${s.fanIn}, ${s.fileCount} files, ${s.loc} LOC`),
+      ...(describeCommands(this.commands) ? [``, `## Project commands`, describeCommands(this.commands)] : [])
+    ].join('\n')
+  }
+
+  // ── state helpers ──────────────────────────────────────────────────────────
+  private topSlices(n: number): OrchSlice[] {
+    return [...this.slices].sort((a, b) => b.fanIn - a.fanIn || b.loc - a.loc).slice(0, n)
+  }
+
+  private setSliceStatus(id: string, status: SliceStatus, summary?: string): void {
+    const s = this.slices.find((x) => x.id === id)
+    if (!s) return
+    s.status = status
+    if (summary !== undefined) s.summary = summary
+    this.emit({ type: 'slice', slice: s, runId: this.run!.id })
+  }
+
+  private setPhase(phase: OrchPhase, message?: string, level: OrchLogLevel = 'info'): void {
+    if (!this.run) return
+    this.run.phase = phase
+    this.run.updatedAt = Date.now()
+    this.emit({ type: 'phase', runId: this.run.id, phase, message })
+    if (message) this.log(level, message)
+    this.store?.saveRun(this.run)
+  }
+
+  private finishRun(run: OrchRun, phase: 'done' | 'error' | 'cancelled'): void {
+    run.phase = phase
+    run.updatedAt = Date.now()
+    this.persistAll()
+    this.log('success', 'Run complete.')
+    this.emit({ type: 'run', run })
+    this.emit({ type: 'done', runId: run.id, phase, report: run.report })
+  }
+
+  private log(level: OrchLogLevel, message: string): void {
+    if (!this.run) return
+    const entry: OrchLogEntry = { at: Date.now(), phase: this.run.phase, level, message }
+    this.logLines.push(entry)
+    if (this.logLines.length > 500) this.logLines.shift()
+    this.emit({ type: 'log', runId: this.run.id, entry })
+  }
+
+  private persistAll(): void {
+    if (!this.run || !this.store) return
+    this.run.findingCount = this.findings.length
+    this.run.sliceCount = this.slices.length
+    this.store.saveRun(this.run)
+    this.store.saveSlices(this.run.id, this.slices)
+    this.store.saveEdges(this.run.id, this.edges)
+    this.store.saveFindings(this.run.id, this.findings)
+  }
+
+  private hydrate(): void {
+    if (this.hydrated || !this.store) return
+    this.hydrated = true
+    const run = this.store.latestRun()
+    if (!run) return
+    this.run = run
+    this.slices = this.store.slicesFor(run.id)
+    this.edges = this.store.edgesFor(run.id)
+    this.findings = this.store.findingsFor(run.id)
+  }
+
+  private emit(event: OrchEvent): void {
+    this.bus.emit('orchestration:event', event)
+  }
+}
+
+// ── pure helpers ────────────────────────────────────────────────────────────
+const IMPORTABLE = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'])
+const STOPWORDS = new Set([
+  'the', 'and', 'for', 'with', 'from', 'this', 'that', 'into', 'code', 'codebase',
+  'fix', 'fixing', 'upgrade', 'add', 'new', 'all', 'any', 'use', 'using', 'make'
+])
+
+function countLines(s: string): number {
+  if (!s) return 0
+  let n = 1
+  for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) === 10) n++
+  return n
+}
+
+/** The slice key for a file = its first SLICE_DEPTH directory segments. */
+function sliceKey(rel: string): string {
+  const dir = path.dirname(rel)
+  if (dir === '.' || dir === '') return '(root)'
+  const segs = dir.split(/[\\/]/).filter(Boolean)
+  return segs.slice(0, SLICE_DEPTH).join('/')
+}
+
+function sliceName(key: string): string {
+  if (key === '(root)') return '(root)'
+  const segs = key.split('/')
+  return segs[segs.length - 1] || key
+}
+
+function slugify(key: string): string {
+  return key.replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '').toLowerCase() || 'root'
+}
+
+function normalizeRel(rel: string): string {
+  return rel.replace(/\\/g, '/')
+}
+
+/** Extract module specifiers from `import`/`export from`/`require(...)`. */
+function extractImports(content: string): string[] {
+  const specs: string[] = []
+  const re = /(?:import\s[^'"]*from\s*|import\s*|export\s[^'"]*from\s*|require\(\s*)['"]([^'"]+)['"]/g
+  let m: RegExpExecArray | null
+  let guard = 0
+  while ((m = re.exec(content)) && guard++ < 4000) {
+    if (m[1]) specs.push(m[1])
+  }
+  return specs
+}
+
+/** Resolve an import specifier to a workspace-relative file path (best-effort).
+ *  Handles relative paths and the `@shared/*` alias; skips bare npm packages. */
+function resolveImport(fromRel: string, spec: string): string | null {
+  if (spec.startsWith('.')) {
+    const dir = path.dirname(normalizeRel(fromRel))
+    return normalizeRel(path.join(dir, spec))
+  }
+  if (spec.startsWith('@shared/')) return `src/shared/${spec.slice('@shared/'.length)}`
+  if (spec.startsWith('@renderer/')) return `src/renderer/${spec.slice('@renderer/'.length)}`
+  if (spec.startsWith('@main/')) return `src/main/${spec.slice('@main/'.length)}`
+  return null
+}
+
+/** Find the slice for a resolved import path, trying common extensions/index. */
+function matchSlice(targetRel: string, fileToSlice: Map<string, string>): string | null {
+  const candidates = [
+    targetRel,
+    `${targetRel}.ts`, `${targetRel}.tsx`, `${targetRel}.js`, `${targetRel}.jsx`,
+    `${targetRel}/index.ts`, `${targetRel}/index.tsx`, `${targetRel}/index.js`
+  ]
+  for (const c of candidates) {
+    const hit = fileToSlice.get(normalizeRel(c))
+    if (hit) return hit
+  }
+  return null
+}
+
+function goalTerms(goal: string): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of (goal || '').toLowerCase().split(/[^a-z0-9]+/i)) {
+    const t = raw.trim()
+    if (t.length < 4 || STOPWORDS.has(t) || seen.has(t)) continue
+    seen.add(t)
+    out.push(t)
+    if (out.length >= 5) break
+  }
+  return out
+}
+
+function trimLine(s: string): string {
+  const t = s.trim().replace(/\s+/g, ' ')
+  return t.length > 120 ? `${t.slice(0, 117)}…` : t
+}
+
+/**
+ * Parse a verifier wave's aggregate text for `FAIL: <path>` signals and map
+ * them back to the slices that were verified. A slice is only flagged failing
+ * on an explicit FAIL naming its path (or a bare FAIL when a single slice was
+ * checked) — so a passing run never spuriously loops.
+ */
+function detectFailingSlices(aggregate: string, changed: OrchSlice[]): Set<string> {
+  const failing = new Set<string>()
+  if (!aggregate) return failing
+  const lower = aggregate.toLowerCase()
+  for (const s of changed) {
+    const p = s.path.toLowerCase()
+    // Explicit "FAIL … <path>" within a short window, or the path next to a
+    // failure keyword.
+    const failNearPath = new RegExp(`fail[^\\n]{0,80}${escapeRegex(p)}|${escapeRegex(p)}[^\\n]{0,80}\\bfail`, 'i')
+    if (failNearPath.test(aggregate)) failing.add(s.id)
+  }
+  // Single-slice run with a bare FAIL and no PASS → that slice failed.
+  if (changed.length === 1 && /\bfail(ed|ure|ing)?\b/.test(lower) && !/\bpass(ed|ing)?\b/.test(lower)) {
+    failing.add(changed[0]!.id)
+  }
+  return failing
+}
+
+function escapeRegex(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function isTerminal(phase: OrchPhase): boolean {
+  return phase === 'done' || phase === 'error' || phase === 'cancelled'
+}
+
+interface ProjectCommands {
+  test?: string
+  build?: string
+  lint?: string
+  typecheck?: string
+}
+
+/**
+ * Detect the project's own commands so the fix/verify waves run the real
+ * suite instead of guessing. Reads package.json scripts first (npm ecosystem),
+ * then falls back to language-manifest conventions (cargo/go/python).
+ */
+async function detectProjectCommands(root: string): Promise<ProjectCommands> {
+  const cmds: ProjectCommands = {}
+  // Node / npm scripts.
+  try {
+    const raw = await fs.readFile(path.join(root, 'package.json'), 'utf8')
+    const pkg = JSON.parse(raw) as { scripts?: Record<string, string> }
+    const scripts = pkg.scripts ?? {}
+    const pm = 'npm run'
+    if (scripts.test) cmds.test = `${pm} test`
+    if (scripts.build) cmds.build = `${pm} build`
+    if (scripts.lint) cmds.lint = `${pm} lint`
+    if (scripts.typecheck) cmds.typecheck = `${pm} typecheck`
+    else if (scripts['type-check']) cmds.typecheck = `${pm} type-check`
+    if (cmds.test || cmds.build || cmds.typecheck) return cmds
+  } catch {
+    /* not a node project — fall through */
+  }
+  // Language manifests (first match wins).
+  const has = async (rel: string): Promise<boolean> => {
+    try {
+      await fs.access(path.join(root, rel))
+      return true
+    } catch {
+      return false
+    }
+  }
+  if (await has('Cargo.toml')) return { test: 'cargo test', build: 'cargo build', lint: 'cargo clippy' }
+  if (await has('go.mod')) return { test: 'go test ./...', build: 'go build ./...', lint: 'go vet ./...' }
+  if ((await has('pyproject.toml')) || (await has('setup.py')) || (await has('requirements.txt'))) {
+    return { test: 'pytest', typecheck: 'mypy .' }
+  }
+  if (await has('pom.xml')) return { test: 'mvn test', build: 'mvn -q compile' }
+  if ((await has('build.gradle')) || (await has('build.gradle.kts'))) return { test: './gradlew test', build: './gradlew build' }
+  return cmds
+}
+
+/** Stable artifact name for a slice's published contract. */
+function contractName(sliceId: string): string {
+  return `contract:${sliceId}`
+}
+
+/** True when `root` is inside a git work tree (so commits are possible). */
+async function isGitWorkTree(root: string): Promise<boolean> {
+  try {
+    const { stdout } = await execFileAsync('git', ['rev-parse', '--is-inside-work-tree'], { cwd: root, timeout: 10_000 })
+    return stdout.trim() === 'true'
+  } catch {
+    return false
+  }
+}
+
+function describeCommands(c: ProjectCommands): string {
+  const parts: string[] = []
+  if (c.test) parts.push(`test: \`${c.test}\``)
+  if (c.typecheck) parts.push(`typecheck: \`${c.typecheck}\``)
+  if (c.build) parts.push(`build: \`${c.build}\``)
+  if (c.lint) parts.push(`lint: \`${c.lint}\``)
+  return parts.join(', ')
+}
+
+function tick(): Promise<void> {
+  return new Promise((r) => setImmediate(r))
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}

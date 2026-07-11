@@ -1,0 +1,481 @@
+import dns from 'node:dns/promises'
+import net from 'node:net'
+import { createRequire } from 'node:module'
+import { createLogger } from '@shared/logger'
+
+const log = createLogger('security:safe-fetch')
+
+/**
+ * Lazily load undici's Agent so we can PIN each request to the exact IP we
+ * validated, closing the DNS-rebinding TOCTOU (validate resolves one IP, the
+ * bare `fetch` re-resolves and could get a different, private one). Loaded via
+ * require in a try/catch: if undici isn't resolvable at runtime we fall back to
+ * the un-pinned path (still IP-firewalled, just theoretically rebind-able).
+ */
+const nodeRequire = createRequire(__filename)
+let undiciAgent: (new (opts: unknown) => unknown) | null | undefined
+function getUndiciAgent(): (new (opts: unknown) => unknown) | null {
+  if (undiciAgent !== undefined) return undiciAgent
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const agent = (nodeRequire('undici') as any).Agent
+    undiciAgent = (typeof agent === 'function' ? agent : null) as (new (opts: unknown) => unknown) | null
+  } catch {
+    log.warn('undici unavailable — SafeFetch cannot pin connections (DNS-rebind window remains)')
+    undiciAgent = null
+  }
+  return undiciAgent
+}
+
+const DEFAULT_TIMEOUT_MS = 15_000
+const DEFAULT_MAX_BYTES = 4 * 1024 * 1024 // 4 MiB body cap
+const DEFAULT_MAX_REDIRECTS = 4
+
+export interface SafeFetchOptions {
+  method?: string
+  headers?: Record<string, string>
+  /** Caller cancellation (composed with the internal timeout). */
+  signal?: AbortSignal
+  timeoutMs?: number
+  maxBytes?: number
+  /**
+   * Hostnames that bypass the private/loopback IP firewall. Used to permit the
+   * user's self-hosted SearXNG endpoint (which is localhost by design) while
+   * still blocking every other private target — the core SSRF defense.
+   */
+  allowHosts?: string[]
+  maxRedirects?: number
+}
+
+export interface SafeFetchResult {
+  status: number
+  finalUrl: string
+  contentType: string
+  body: string
+  truncated: boolean
+}
+
+export class SafeFetchError extends Error {
+  constructor(
+    message: string,
+    readonly code: 'protocol' | 'ssrf' | 'dns' | 'redirect' | 'size' | 'timeout' | 'network' | 'input'
+  ) {
+    super(message)
+    this.name = 'SafeFetchError'
+  }
+}
+
+/**
+ * SSRF-hardened HTTP(S) fetch for agent web tooling.
+ *
+ * Defenses layered here (all applied on every redirect hop):
+ *   1. Scheme allow-list — only `http:`/`https:` (blocks `file:`, `gopher:`, …).
+ *   2. DNS resolution + IP firewall — the host must resolve exclusively to
+ *      public unicast addresses. Loopback, private, link-local, CGNAT, and
+ *      unspecified ranges are rejected unless the host is explicitly allowed
+ *      (the self-hosted search endpoint). This is what stops an attacker-
+ *      controlled page/redirect from pivoting to `169.254.169.254`, `127.*`,
+ *      `10.*`, etc.
+ *   3. Manual redirect following with a bounded hop count, re-validating each
+ *      Location so a public URL can't 302 into an internal one.
+ *   4. Hard body-size cap (streamed) + wall-clock timeout.
+ *
+ * Returns decoded text; callers strip/parse as needed. Never throws raw network
+ * errors to the model — the calling tool normalizes them into a ToolResult.
+ */
+export async function safeFetch(rawUrl: string, opts: SafeFetchOptions = {}): Promise<SafeFetchResult> {
+  const maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const maxRedirects = opts.maxRedirects ?? DEFAULT_MAX_REDIRECTS
+  const allow = new Set((opts.allowHosts ?? []).map((h) => h.toLowerCase()))
+
+  let current = rawUrl
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const url = parseHttpUrl(current)
+    // Resolve + validate ONCE, and pin the connection to the exact address we
+    // vetted. Without pinning, the browser/undici re-resolves the hostname for
+    // the actual connection — an attacker serving a low-TTL record can answer
+    // "public" for our validation lookup and "127.0.0.1 / 169.254.169.254" for
+    // the connection (DNS rebinding). Pinning closes that window while keeping
+    // the original hostname for SNI, cert validation, and the Host header.
+    const pinned = await assertPublicHost(url.hostname, allow)
+
+    const ctl = new AbortController()
+    const onAbort = (): void => ctl.abort()
+    if (opts.signal) {
+      if (opts.signal.aborted) ctl.abort()
+      else opts.signal.addEventListener('abort', onAbort, { once: true })
+    }
+    const timer = setTimeout(() => ctl.abort(), timeoutMs)
+
+    let res: Response
+    try {
+      res = await fetch(url.toString(), {
+        method: opts.method ?? 'GET',
+        headers: {
+          // A neutral desktop UA — some engines reject empty UAs.
+          'user-agent': 'Mozilla/5.0 (compatible; CodexaAgent/1.0)',
+          accept: 'text/html,application/json,application/xhtml+xml,*/*;q=0.8',
+          ...opts.headers
+        },
+        redirect: 'manual',
+        signal: ctl.signal,
+        // Pin to the validated IP (when undici + a concrete pin are available).
+        ...(pinned ? pinnedDispatcher(pinned) : {})
+      } as RequestInit)
+    } catch (err) {
+      clearTimeout(timer)
+      opts.signal?.removeEventListener('abort', onAbort)
+      if (ctl.signal.aborted && !opts.signal?.aborted) {
+        throw new SafeFetchError(`request timed out after ${timeoutMs}ms`, 'timeout')
+      }
+      throw new SafeFetchError(err instanceof Error ? err.message : String(err), 'network')
+    }
+    clearTimeout(timer)
+    opts.signal?.removeEventListener('abort', onAbort)
+
+    // Redirect: validate the next hop before following it.
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location')
+      if (!loc) return await readCapped(res, maxBytes)
+      if (hop === maxRedirects) throw new SafeFetchError('too many redirects', 'redirect')
+      current = new URL(loc, url).toString()
+      continue
+    }
+
+    return await readCapped(res, maxBytes)
+  }
+  throw new SafeFetchError('too many redirects', 'redirect')
+}
+
+/** Parse + enforce the http(s) scheme allow-list. */
+function parseHttpUrl(raw: string): URL {
+  let url: URL
+  try {
+    url = new URL(raw)
+  } catch {
+    throw new SafeFetchError(`invalid URL: ${raw}`, 'input')
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new SafeFetchError(`blocked scheme: ${url.protocol} (only http/https allowed)`, 'protocol')
+  }
+  // --- Hardening: block credentials embedded in URLs ---
+  // URLs like http://user:password@host/ are an exfiltration vector: a
+  // prompt-injected model could encode secrets as the userinfo component
+  // and have them transmitted in the Authorization header or logged by the
+  // target server.
+  if (url.username || url.password) {
+    throw new SafeFetchError('blocked: URL contains embedded credentials (userinfo)', 'input')
+  }
+  // --- Hardening: block URLs with excessively long hostnames (DNS bomb) ---
+  if (url.hostname.length > 253) {
+    throw new SafeFetchError('blocked: hostname exceeds maximum DNS length', 'input')
+  }
+  // --- Hardening: block non-standard ports known for internal services ---
+  const port = url.port ? parseInt(url.port, 10) : (url.protocol === 'https:' ? 443 : 80)
+  if (isInternalServicePort(port)) {
+    throw new SafeFetchError(`blocked: port ${port} is commonly used by internal services`, 'ssrf')
+  }
+  return url
+}
+
+/**
+ * Ports commonly used by internal services that the agent has no legitimate
+ * reason to access. Blocking these reduces the SSRF attack surface against
+ * cloud metadata endpoints and internal infrastructure.
+ */
+function isInternalServicePort(port: number): boolean {
+  const INTERNAL_PORTS = new Set([
+    6379,   // Redis
+    27017,  // MongoDB
+    5432,   // PostgreSQL
+    3306,   // MySQL
+    9200,   // Elasticsearch
+    9300,   // Elasticsearch transport
+    2379,   // etcd
+    2380,   // etcd peer
+    8500,   // Consul
+    8600,   // Consul DNS
+    11211,  // Memcached
+    6443,   // Kubernetes API
+    10250,  // Kubelet
+    10255,  // Kubelet read-only
+    4194,   // cAdvisor
+    25,     // SMTP
+    587,    // SMTP submission
+    465     // SMTPS
+  ])
+  return INTERNAL_PORTS.has(port)
+}
+
+/**
+ * Reject hosts that resolve to non-public addresses. Literal IPs are checked
+ * directly; hostnames are resolved and EVERY returned address must be public.
+ *
+ * Returns the concrete IP the caller should PIN the connection to (so the
+ * socket can't be rebound to a different address between validation and
+ * connect), or null when pinning is intentionally skipped — i.e. an
+ * allow-listed host (the self-hosted search endpoint), which is trusted by name.
+ *
+ * Exported so other network-facing modules (e.g. the MCP remote-server
+ * connector) can apply the SAME DNS-resolving SSRF firewall instead of a
+ * literal-string-only check that DNS rebinding would bypass.
+ */
+export async function assertPublicHost(hostname: string, allow: Set<string> = new Set()): Promise<string | null> {
+  const host = hostname.toLowerCase()
+  if (allow.has(host)) return null // trusted by name; don't pin
+
+  if (net.isIP(host)) {
+    if (isPrivateAddress(host)) throw new SafeFetchError(`blocked private address: ${host}`, 'ssrf')
+    return host // already an IP — pin to it
+  }
+
+  // Common internal names never resolve publicly — block fast.
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
+    throw new SafeFetchError(`blocked internal hostname: ${host}`, 'ssrf')
+  }
+
+  let addrs: { address: string }[]
+  try {
+    addrs = await dns.lookup(host, { all: true })
+  } catch {
+    throw new SafeFetchError(`DNS resolution failed for ${host}`, 'dns')
+  }
+  if (addrs.length === 0) throw new SafeFetchError(`no addresses for ${host}`, 'dns')
+  for (const a of addrs) {
+    if (isPrivateAddress(a.address)) {
+      throw new SafeFetchError(`${host} resolves to a private address (${a.address})`, 'ssrf')
+    }
+  }
+  // Pin to the first validated public address. Since ALL returned addresses
+  // passed the firewall, any is safe; the connection can't be rebound elsewhere.
+  return addrs[0]?.address ?? null
+}
+
+/**
+ * Build a per-request undici dispatcher that forces the TCP connection to the
+ * pre-validated IP via a custom `lookup`, while the URL keeps the original
+ * hostname (so TLS SNI, certificate hostname validation, and the Host header
+ * are all correct). This is what actually closes the DNS-rebinding window.
+ * Returns `{}` when undici is unavailable (graceful degradation).
+ */
+function pinnedDispatcher(ip: string): { dispatcher?: unknown } {
+  const Agent = getUndiciAgent()
+  if (!Agent) return {}
+  const family = net.isIP(ip)
+  try {
+    const dispatcher = new Agent({
+      connect: {
+        // undici's connector calls this lookup hook with `{ all: true }`, so the
+        // callback must return an ARRAY of { address, family } — the same shape
+        // as `dns.lookup(host, { all: true })`. The previous positional form
+        // `cb(null, ip, family)` handed undici `undefined` for the address, so
+        // EVERY pinned request failed with "Invalid IP address: undefined"
+        // (i.e. every public fetch — all web_extract calls). We keep a positional
+        // fallback for any undici build that doesn't pass `all`.
+        lookup(
+          _hostname: string,
+          opts: { all?: boolean } | undefined,
+          cb: (err: Error | null, address: string | Array<{ address: string; family: number }>, family?: number) => void
+        ): void {
+          const fam = family || 4
+          if (opts && opts.all) cb(null, [{ address: ip, family: fam }])
+          else cb(null, ip, fam)
+        }
+      }
+    })
+    return { dispatcher }
+  } catch (err) {
+    log.warn('could not build pinned dispatcher; proceeding un-pinned:', (err as Error).message)
+    return {}
+  }
+}
+
+/** True for loopback / private / link-local / CGNAT / unspecified ranges. */
+function isPrivateAddress(ip: string): boolean {
+  const v = net.isIP(ip)
+  if (v === 4) return isPrivateV4(ip)
+  if (v === 6) return isPrivateV6(ip)
+  return true // unknown → treat as unsafe
+}
+
+function isPrivateV4(ip: string): boolean {
+  const parts = ip.split('.').map((p) => Number(p))
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true
+  const [a, b] = parts as [number, number, number, number]
+  if (a === 0 || a === 127) return true // this-host / loopback
+  if (a === 10) return true // private
+  if (a === 172 && b >= 16 && b <= 31) return true // private
+  if (a === 192 && b === 168) return true // private
+  if (a === 169 && b === 254) return true // link-local (incl. cloud metadata 169.254.169.254)
+  if (a === 100 && b >= 64 && b <= 127) return true // CGNAT
+  if (a >= 224) return true // multicast / reserved
+  return false
+}
+
+function isPrivateV6(ip: string): boolean {
+  const addr = ip.toLowerCase().split('%')[0] ?? ''
+  if (addr === '::1' || addr === '::' ) return true // loopback / unspecified
+  if (addr.startsWith('fe80')) return true // link-local
+  if (addr.startsWith('fc') || addr.startsWith('fd')) return true // unique-local
+  if (addr.startsWith('ff')) return true // multicast
+  // IPv4-mapped (::ffff:a.b.c.d) — validate the embedded v4.
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(addr)
+  if (mapped?.[1]) return isPrivateV4(mapped[1])
+  return false
+}
+
+/** Stream the body with a hard byte cap so a huge/hostile response can't OOM. */
+async function readCapped(res: Response, maxBytes: number): Promise<SafeFetchResult> {
+  const contentType = res.headers.get('content-type') ?? ''
+  const finalUrl = res.url || ''
+  const reader = res.body?.getReader()
+  if (!reader) {
+    const text = await res.text().catch(() => '')
+    return { status: res.status, finalUrl, contentType, body: text.slice(0, maxBytes), truncated: text.length > maxBytes }
+  }
+  const chunks: Uint8Array[] = []
+  let total = 0
+  let truncated = false
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      total += value.byteLength
+      if (total > maxBytes) {
+        chunks.push(value.slice(0, Math.max(0, value.byteLength - (total - maxBytes))))
+        truncated = true
+        break
+      }
+      chunks.push(value)
+    }
+  } catch (err) {
+    log.debug('body read aborted', err)
+  } finally {
+    try {
+      await reader.cancel()
+    } catch {
+      /* ignore */
+    }
+  }
+  const buf = Buffer.concat(chunks.map((c) => Buffer.from(c)))
+  return { status: res.status, finalUrl, contentType, body: buf.toString('utf8'), truncated }
+}
+
+export interface SafeFetchBinaryResult {
+  status: number
+  finalUrl: string
+  contentType: string
+  buffer: Buffer
+  truncated: boolean
+}
+
+const DEFAULT_BINARY_MAX_BYTES = 16 * 1024 * 1024 // 16 MiB — generous for media attachments
+
+/**
+ * SSRF-hardened fetch that returns the raw response body as a Buffer instead
+ * of utf8-decoded text — required for binary payloads (images/video/audio)
+ * where `safeFetch`'s text decoding would corrupt the data. Shares every
+ * defense with `safeFetch` (scheme allow-list, DNS/IP firewall + pinning,
+ * validated redirect hops, byte cap) — this is the only difference.
+ *
+ * Use this whenever an agent tool or bridge needs to fetch a REMOTE URL and
+ * hand the bytes to a third-party API/library (e.g. WhatsApp media send) —
+ * never let that library `fetch()` the URL itself, or the SSRF firewall is
+ * bypassed entirely.
+ */
+export async function safeFetchBinary(rawUrl: string, opts: SafeFetchOptions = {}): Promise<SafeFetchBinaryResult> {
+  const maxBytes = opts.maxBytes ?? DEFAULT_BINARY_MAX_BYTES
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const maxRedirects = opts.maxRedirects ?? DEFAULT_MAX_REDIRECTS
+  const allow = new Set((opts.allowHosts ?? []).map((h) => h.toLowerCase()))
+
+  let current = rawUrl
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const url = parseHttpUrl(current)
+    const pinned = await assertPublicHost(url.hostname, allow)
+
+    const ctl = new AbortController()
+    const onAbort = (): void => ctl.abort()
+    if (opts.signal) {
+      if (opts.signal.aborted) ctl.abort()
+      else opts.signal.addEventListener('abort', onAbort, { once: true })
+    }
+    const timer = setTimeout(() => ctl.abort(), timeoutMs)
+
+    let res: Response
+    try {
+      res = await fetch(url.toString(), {
+        method: opts.method ?? 'GET',
+        headers: {
+          'user-agent': 'Mozilla/5.0 (compatible; CodexaAgent/1.0)',
+          accept: '*/*',
+          ...opts.headers
+        },
+        redirect: 'manual',
+        signal: ctl.signal,
+        ...(pinned ? pinnedDispatcher(pinned) : {})
+      } as RequestInit)
+    } catch (err) {
+      clearTimeout(timer)
+      opts.signal?.removeEventListener('abort', onAbort)
+      if (ctl.signal.aborted && !opts.signal?.aborted) {
+        throw new SafeFetchError(`request timed out after ${timeoutMs}ms`, 'timeout')
+      }
+      throw new SafeFetchError(err instanceof Error ? err.message : String(err), 'network')
+    }
+    clearTimeout(timer)
+    opts.signal?.removeEventListener('abort', onAbort)
+
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location')
+      if (!loc) return await readCappedBinary(res, maxBytes)
+      if (hop === maxRedirects) throw new SafeFetchError('too many redirects', 'redirect')
+      current = new URL(loc, url).toString()
+      continue
+    }
+
+    return await readCappedBinary(res, maxBytes)
+  }
+  throw new SafeFetchError('too many redirects', 'redirect')
+}
+
+/** Like `readCapped` but preserves the raw bytes instead of utf8-decoding them. */
+async function readCappedBinary(res: Response, maxBytes: number): Promise<SafeFetchBinaryResult> {
+  const contentType = res.headers.get('content-type') ?? ''
+  const finalUrl = res.url || ''
+  const reader = res.body?.getReader()
+  if (!reader) {
+    const buf = Buffer.from(await res.arrayBuffer().catch(() => new ArrayBuffer(0)))
+    const truncated = buf.byteLength > maxBytes
+    return { status: res.status, finalUrl, contentType, buffer: truncated ? buf.subarray(0, maxBytes) : buf, truncated }
+  }
+  const chunks: Uint8Array[] = []
+  let total = 0
+  let truncated = false
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      total += value.byteLength
+      if (total > maxBytes) {
+        chunks.push(value.slice(0, Math.max(0, value.byteLength - (total - maxBytes))))
+        truncated = true
+        break
+      }
+      chunks.push(value)
+    }
+  } catch (err) {
+    log.debug('binary body read aborted', err)
+  } finally {
+    try {
+      await reader.cancel()
+    } catch {
+      /* ignore */
+    }
+  }
+  const buffer = Buffer.concat(chunks.map((c) => Buffer.from(c)))
+  return { status: res.status, finalUrl, contentType, buffer, truncated }
+}

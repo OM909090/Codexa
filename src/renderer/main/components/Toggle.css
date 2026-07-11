@@ -1,0 +1,25 @@
+.cdx-toggle {
+  position: relative;
+  width: 38px;
+  height: 22px;
+  border-radius: var(--cdx-radius-full);
+  background: var(--cdx-bg-elevated);
+  border: 1px solid var(--cdx-border-subtle);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background var(--cdx-duration-normal) var(--cdx-ease-default);
+}
+.cdx-toggle.on { background: var(--cdx-accent-500); border-color: transparent; }
+.cdx-toggle:disabled { opacity: var(--cdx-interactive-disabled); cursor: not-allowed; }
+.cdx-toggle__thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--cdx-slate-950);
+  box-shadow: var(--cdx-shadow-xs);
+  transition: transform var(--cdx-duration-normal) var(--cdx-ease-spring);
+}
+.cdx-toggle.on .cdx-toggle__thumb { transform: translateX(16px); }

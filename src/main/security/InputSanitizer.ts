@@ -1,46 +1,137 @@
-import type { Settings } from '@shared/settings'
+/**
+ * Defensive scrubbing for untrusted structured input (IPC payloads, MCP tool
+ * inputs, etc). The primary job is prototype-pollution safety: recursively
+ * strip the dangerous keys `__proto__`, `constructor`, and `prototype` so a
+ * crafted payload can't poison Object.prototype downstream.
+ *
+ * Hardening:
+ *   - Recursion depth limit prevents stack overflow from deeply nested payloads.
+ *   - Total node count cap prevents CPU exhaustion from wide/deep object graphs.
+ *   - String length enforcement at sanitization time.
+ *   - Control character stripping from string values (null bytes, etc.).
+ */
 
-/** Strip control characters that could corrupt LLM tokenization or renderer display. */
-export function sanitizeUserInput(text: string, maxLength = 100_000): string {
-  let s = text.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\u200B-\u200F\uFEFF]/g, '')
-  if (s.length > maxLength) {
-    s = `${s.slice(0, maxLength)}\n[Message truncated from ${s.length} to ${maxLength} chars]`
+const FORBIDDEN_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype'])
+
+/** Maximum nesting depth before sanitization refuses to recurse deeper. */
+const MAX_DEPTH = 64
+
+/** Maximum total nodes (objects + arrays + primitives) processed per call. */
+const MAX_NODES = 50_000
+
+/** Maximum individual string length preserved during sanitization. */
+const MAX_STRING_LENGTH = 1_048_576 // 1 MiB per string
+
+/** Control characters that should never appear in sanitized text values. */
+const CONTROL_CHAR_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g
+
+export class InputSanitizer {
+  /**
+   * Returns a structurally-cloned copy of `obj` with prototype-pollution keys
+   * removed at every depth. Primitives pass through unchanged. The return type
+   * mirrors the input for ergonomics, though dangerous keys are gone.
+   *
+   * Throws if the payload exceeds depth or node-count safety limits.
+   */
+  sanitizeObject<T>(obj: T): T {
+    const state = { nodeCount: 0 }
+    return this.scrub(obj, new WeakMap(), 0, state) as T
   }
-  return s
-}
 
-/** Check for prototype pollution keys recursively. */
-export function hasForbiddenKeys(obj: unknown): boolean {
-  if (!obj || typeof obj !== 'object') return false
-  if ('__proto__' in obj || 'constructor' in obj || 'prototype' in obj) return true
-  for (const value of Object.values(obj as Record<string, unknown>)) {
-    if (hasForbiddenKeys(value)) return true
+  /** Truncate a string to at most `max` characters (non-negative). */
+  clampString(s: string, max: number): string {
+    if (max <= 0) return ''
+    return s.length > max ? s.slice(0, max) : s
   }
-  return false
-}
 
-/** Shell metacharacters that should never appear in MCP commands/args. */
-export const MCP_ARG_META = /[\\`$(){}|;&<>!?\n\r]/
+  /** Strip control characters from a string (preserves \t, \n, \r). */
+  stripControlChars(s: string): string {
+    return s.replace(CONTROL_CHAR_RE, '')
+  }
 
-export function containsShellMetachar(text: string): boolean {
-  return MCP_ARG_META.test(text)
-}
+  /**
+   * Validate payload size before deserialization. Returns true if the raw JSON
+   * string is within acceptable bounds for processing.
+   */
+  isPayloadSizeAcceptable(raw: string | Buffer, maxBytes: number = 10_485_760): boolean {
+    const size = typeof raw === 'string' ? Buffer.byteLength(raw, 'utf8') : raw.byteLength
+    return size <= maxBytes
+  }
 
-export function redactSecret(value: string | undefined): string {
-  return value ? `***${value.slice(-4)}` : ''
-}
-
-export function redactSettingsSecrets(s: Settings): Settings {
-  return {
-    ...s,
-    provider: {
-      ...s.provider,
-      apiKey: redactSecret(s.provider.apiKey)
-    },
-    telegram: {
-      ...s.telegram,
-      botToken: redactSecret(s.telegram.botToken),
-      webhookSecret: redactSecret(s.telegram.webhookSecret)
+  private scrub(
+    value: unknown,
+    seen: WeakMap<object, unknown>,
+    depth: number,
+    state: { nodeCount: number }
+  ): unknown {
+    state.nodeCount++
+    if (state.nodeCount > MAX_NODES) {
+      throw new Error('InputSanitizer: payload exceeds maximum node count — rejecting')
     }
+
+    if (value === null || typeof value !== 'object') {
+      // Sanitize strings: enforce length cap and strip dangerous control chars.
+      if (typeof value === 'string') {
+        let s = value
+        if (s.length > MAX_STRING_LENGTH) {
+          s = s.slice(0, MAX_STRING_LENGTH)
+        }
+        // Strip null bytes unconditionally (common injection vector).
+        if (s.includes('\0')) {
+          s = s.replaceAll('\0', '')
+        }
+        return s
+      }
+      return value
+    }
+
+    if (depth >= MAX_DEPTH) {
+      throw new Error(`InputSanitizer: payload exceeds maximum nesting depth (${MAX_DEPTH})`)
+    }
+
+    const existing = seen.get(value)
+    if (existing !== undefined) {
+      return existing
+    }
+
+    if (Array.isArray(value)) {
+      const out: unknown[] = []
+      seen.set(value, out)
+      for (const item of value) {
+        out.push(this.scrub(item, seen, depth + 1, state))
+      }
+      return out
+    }
+
+    // Well-known non-plain objects collapse to a safe primitive representation.
+    // (Handled before the generic rebuild so their internal slots aren't lost.)
+    if (value instanceof Date) {
+      return value.toISOString()
+    }
+    if (value instanceof RegExp) {
+      return value.source
+    }
+
+    // Rebuild EVERY remaining object — plain, prototype-polluted, or a class
+    // instance — from its own enumerable string keys into a null-prototype
+    // object. This is the core prototype-pollution defense: we never copy the
+    // (possibly poisoned) prototype, only legitimate own data, and we drop the
+    // forbidden keys (`__proto__`, `constructor`, `prototype`) at every depth.
+    //
+    // Note: an object literal written as `{ __proto__: {...} }` does NOT create
+    // an own `__proto__` key — it reassigns the prototype. Because we ignore the
+    // prototype entirely and rebuild from own keys, such pollution is discarded
+    // automatically while the surrounding data is preserved.
+    const out: Record<string, unknown> = Object.create(null)
+    seen.set(value, out)
+    // Object.keys returns only own enumerable string keys (never symbols).
+    for (const key of Object.keys(value as Record<string, unknown>)) {
+      if (FORBIDDEN_KEYS.has(key)) {
+        continue
+      }
+      const child = (value as Record<string, unknown>)[key]
+      out[key] = this.scrub(child, seen, depth + 1, state)
+    }
+    return out
   }
 }

@@ -1,0 +1,358 @@
+import { spawn, execFile, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { writeFile, mkdtemp, rm } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { tmpdir, homedir } from 'node:os'
+import { join } from 'node:path'
+import { createLogger } from '@shared/logger'
+import { scrubSecretEnv } from '../security/EnvScrubber'
+
+const log = createLogger('voice:wake')
+
+/**
+ * Fully-OFFLINE "Hey Jarvis" wake word + hands-free capture.
+ *
+ * A persistent Python worker (in the dedicated Codexa voice venv) does it all
+ * locally — no cloud, no API, no limits:
+ *   • openWakeWord (bundled `hey_jarvis` ONNX model) listens continuously to the
+ *     default mic via sounddevice/PortAudio;
+ *   • on detection it emits `wake`, then records until a short trailing silence
+ *     (energy VAD) or a max duration, writes a 16 kHz mono WAV, and emits
+ *     `utterance` with that path;
+ *   • the main process transcribes the WAV with the SAME local faster-whisper
+ *     used elsewhere and routes it to the agent.
+ *
+ * Degrades gracefully: if the venv/packages/mic are unavailable it logs once and
+ * stays disabled — the app never hard-depends on it (push-to-talk still works).
+ */
+export interface WakeWordHandlers {
+  /** Fired the instant the wake word is detected (arm the UI). */
+  onWake: () => void
+  /** Fired with a path to a captured 16 kHz mono WAV of the command utterance. */
+  onUtterance: (wavPath: string) => void
+}
+
+const WORKER_SCRIPT = String.raw`
+import sys, os, json, time, tempfile, queue, threading
+def emit(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+def err(msg):
+    sys.stderr.write(str(msg) + "\n"); sys.stderr.flush()
+
+# Die with the parent. Electron holds our stdin; when the app exits (even via
+# SIGKILL/crash, where no cleanup runs on the parent side), stdin hits EOF. This
+# daemon thread blocks on it and hard-exits the moment that happens, so the
+# always-listening mic worker can NEVER outlive the app as an orphan. The main
+# loop below never reads stdin, so there's no reader conflict.
+def _exit_with_parent():
+    try:
+        for _ in sys.stdin:
+            pass
+    except Exception:
+        pass
+    os._exit(0)
+threading.Thread(target=_exit_with_parent, daemon=True).start()
+
+try:
+    import numpy as np
+    import sounddevice as sd
+    import soundfile as sf
+    import openwakeword
+    from openwakeword.model import Model
+except Exception as e:
+    err("import-failed: " + repr(e)); sys.exit(3)
+
+SR = 16000
+CHUNK = 1280               # 80 ms @ 16 kHz — openWakeWord's expected frame
+THRESHOLD = float(os.environ.get("CODEXA_WAKE_THRESHOLD", "0.5"))
+SILENCE_MS = int(os.environ.get("CODEXA_WAKE_SILENCE_MS", "900"))
+MAX_UTTER_MS = int(os.environ.get("CODEXA_WAKE_MAX_MS", "12000"))
+# RMS energy threshold (int16) that counts a frame as speech.
+SPEECH_RMS = float(os.environ.get("CODEXA_WAKE_SPEECH_RMS", "500"))
+
+mdir = os.path.join(os.path.dirname(openwakeword.__file__), "resources", "models")
+jarvis = os.path.join(mdir, "hey_jarvis_v0.1.onnx")
+if not os.path.exists(jarvis):
+    err("model-missing: " + jarvis); sys.exit(4)
+
+try:
+    oww = Model(wakeword_model_paths=[jarvis])
+except Exception as e:
+    err("model-load-failed: " + repr(e)); sys.exit(4)
+
+q = queue.Queue()
+def cb(indata, frames, tinfo, status):
+    q.put(bytes(indata))
+
+def rms(frame_i16):
+    if frame_i16.size == 0: return 0.0
+    return float(np.sqrt(np.mean(frame_i16.astype(np.float64) ** 2)))
+
+# Silence libasound's noisy native stderr (the benign "Expression 'r' failed in
+# pa_linux_alsa.c" lines) so a missing/misconfigured capture device doesn't
+# flood the parent log and look like a crash.
+try:
+    from ctypes import CFUNCTYPE, c_char_p, c_int, cdll
+    _ALSA_ERR_H = CFUNCTYPE(None, c_char_p, c_int, c_char_p, c_int, c_char_p)
+    def _alsa_silent(*_a):
+        pass
+    cdll.LoadLibrary("libasound.so.2").snd_lib_error_set_handler(_ALSA_ERR_H(_alsa_silent))
+except Exception:
+    pass
+
+# Pre-flight: exit CLEANLY (distinct code 6, no ALSA spam) when the machine has
+# no capture device at all. This is the common "No such device" case; there's
+# nothing to open, so bail before PortAudio tries and errors loudly.
+try:
+    _has_input = any(d.get("max_input_channels", 0) > 0 for d in sd.query_devices())
+except Exception as e:
+    err("no-input-device: device query failed (" + repr(e) + ")"); sys.exit(6)
+if not _has_input:
+    err("no-input-device: no microphone/capture device available"); sys.exit(6)
+
+try:
+    stream = sd.RawInputStream(samplerate=SR, blocksize=CHUNK, dtype="int16", channels=1, callback=cb)
+    stream.start()
+except Exception as e:
+    err("mic-open-failed: " + repr(e)); sys.exit(5)
+
+emit({"event": "ready"})
+
+def read_frame():
+    data = q.get()
+    return np.frombuffer(data, dtype=np.int16)
+
+recording = False
+buf = []
+started_speech = False
+silence_ms = 0
+utter_ms = 0
+
+while True:
+    try:
+        frame = read_frame()
+    except Exception:
+        continue
+    if frame.size == 0:
+        continue
+
+    if not recording:
+        try:
+            scores = oww.predict(frame)
+        except Exception as e:
+            err("predict-error: " + repr(e)); continue
+        score = float(scores.get("hey_jarvis_v0.1", 0.0))
+        if score >= THRESHOLD:
+            emit({"event": "wake", "score": round(score, 3)})
+            recording = True
+            buf = [frame]
+            started_speech = False
+            silence_ms = 0
+            utter_ms = 0
+            # Reset the model so residual activation doesn't retrigger.
+            try: oww.reset()
+            except Exception: pass
+        continue
+
+    # Recording the command utterance until trailing silence / max length.
+    buf.append(frame)
+    utter_ms += 80
+    if rms(frame) >= SPEECH_RMS:
+        started_speech = True
+        silence_ms = 0
+    else:
+        if started_speech:
+            silence_ms += 80
+    done = (started_speech and silence_ms >= SILENCE_MS) or utter_ms >= MAX_UTTER_MS
+    if done:
+        recording = False
+        audio = np.concatenate(buf) if buf else np.zeros(0, dtype=np.int16)
+        buf = []
+        if not started_speech or audio.size < SR // 4:
+            # Nothing meaningful captured — go back to listening.
+            emit({"event": "cancelled"})
+            continue
+        try:
+            path = os.path.join(tempfile.gettempdir(), "codexa-wake-%d.wav" % int(time.time() * 1000))
+            sf.write(path, audio, SR)
+            emit({"event": "utterance", "wav": path})
+        except Exception as e:
+            err("write-failed: " + repr(e))
+`
+
+export class WakeWordEngine {
+  private proc: ChildProcessWithoutNullStreams | null = null
+  private stdoutBuf = ''
+  private stderrTail = ''
+  private starting = false
+  private unavailable = false
+  private workDir: string | null = null
+
+  constructor(private readonly handlers: WakeWordHandlers) {}
+
+  get running(): boolean {
+    return this.proc !== null
+  }
+
+  /** Start always-listening (idempotent). No-op if already running/unavailable. */
+  async start(): Promise<void> {
+    if (this.proc || this.starting || this.unavailable) return
+    this.starting = true
+    try {
+      const py = await this.python()
+      if (!py) {
+        this.markUnavailable('no Codexa voice venv (run scripts/setup-voice.sh)')
+        return
+      }
+      this.workDir = await mkdtemp(join(tmpdir(), 'codexa-wake-'))
+      const scriptPath = join(this.workDir, 'wake_worker.py')
+      await writeFile(scriptPath, WORKER_SCRIPT, 'utf8')
+      this.spawnWorker(py, scriptPath)
+    } catch (err) {
+      this.markUnavailable((err as Error).message)
+    } finally {
+      this.starting = false
+    }
+  }
+
+  /** Stop always-listening and release the mic. SIGTERM first, then SIGKILL if
+   *  the worker (or its PortAudio stream) doesn't exit promptly — so quitting
+   *  never leaves a live mic process behind. */
+  async stop(): Promise<void> {
+    const proc = this.proc
+    this.proc = null
+    if (proc && proc.exitCode === null && proc.signalCode === null) {
+      try { proc.kill('SIGTERM') } catch { /* ignore */ }
+      // Escalate if it's still alive shortly after (bounded so a wedged
+      // PortAudio close can't keep the mic held).
+      const pid = proc.pid
+      setTimeout(() => {
+        try {
+          if (pid && proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL')
+        } catch { /* already gone */ }
+      }, 1_500)
+    }
+    if (this.workDir) {
+      await rm(this.workDir, { recursive: true, force: true }).catch(() => undefined)
+      this.workDir = null
+    }
+  }
+
+  async dispose(): Promise<void> {
+    await this.stop()
+  }
+
+  private spawnWorker(py: string, scriptPath: string): void {
+    const proc = spawn(py, ['-u', scriptPath], { env: voiceEnv() })
+    this.proc = proc
+
+    proc.stdout.setEncoding('utf8')
+    proc.stdout.on('data', (chunk: string) => {
+      this.stdoutBuf += chunk
+      let nl: number
+      while ((nl = this.stdoutBuf.indexOf('\n')) >= 0) {
+        const line = this.stdoutBuf.slice(0, nl).trim()
+        this.stdoutBuf = this.stdoutBuf.slice(nl + 1)
+        if (line) this.onLine(line)
+      }
+    })
+    proc.stderr.setEncoding('utf8')
+    proc.stderr.on('data', (chunk: string) => {
+      this.stderrTail = (this.stderrTail + chunk).slice(-4_000)
+    })
+    proc.on('error', (err) => {
+      log.warn('wake worker spawn error:', err.message)
+      this.proc = null
+    })
+    proc.on('exit', (code) => {
+      if (code && code !== 0) {
+        // Codes 5/6 are the benign "no usable microphone" case (no capture
+        // device, or PortAudio couldn't open it). Log a single concise line
+        // instead of the ALSA/PortAudio stderr dump so it never looks like a
+        // crash. Other non-zero exits (missing pkg, model load) keep the detail.
+        if (code === 5 || code === 6) {
+          log.info('wake word off: no usable microphone/capture device (push-to-talk + island mic still work)')
+        } else {
+          log.warn(`wake worker exited (code ${code}). Details:\n${this.stderrTail.trim() || '(no output)'}`)
+        }
+        // Non-zero exit before any successful run = unavailable (missing pkg /
+        // no mic). Don't auto-respawn on those or we'd spin.
+        if (this.proc === proc) this.markUnavailable(`worker exit ${code}`, code === 5 || code === 6)
+      }
+      if (this.proc === proc) this.proc = null
+    })
+  }
+
+  private onLine(line: string): void {
+    let msg: { event?: string; wav?: string; score?: number }
+    try {
+      msg = JSON.parse(line)
+    } catch {
+      return
+    }
+    switch (msg.event) {
+      case 'ready':
+        log.info('wake word listening ("Hey Jarvis", offline)')
+        break
+      case 'wake':
+        log.info('wake word detected', msg.score ?? '')
+        try { this.handlers.onWake() } catch (err) { log.error('onWake handler failed', err) }
+        break
+      case 'utterance':
+        if (msg.wav) {
+          try { this.handlers.onUtterance(msg.wav) } catch (err) { log.error('onUtterance handler failed', err) }
+        }
+        break
+      default:
+        break
+    }
+  }
+
+  private markUnavailable(reason: string, quiet = false): void {
+    if (!this.unavailable && !quiet) log.warn('wake word unavailable:', reason)
+    this.unavailable = true
+    this.proc = null
+  }
+
+  private cachedPython: string | null | undefined
+  private async python(): Promise<string | null> {
+    if (this.cachedPython !== undefined) return this.cachedPython
+    const venvPy = join(homedir(), '.config', 'codexa', 'venv', 'bin', 'python')
+    const candidates = [venvPy, process.env.CODEXA_PYTHON].filter(Boolean) as string[]
+    for (const cmd of candidates) {
+      if (cmd === venvPy && !existsSync(venvPy)) continue
+      try {
+        await probe(cmd)
+        this.cachedPython = cmd
+        return cmd
+      } catch {
+        /* next */
+      }
+    }
+    this.cachedPython = null
+    return null
+  }
+}
+
+function probe(cmd: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, ['--version'], { timeout: 5_000, env: voiceEnv() }, (err) => (err ? reject(err) : resolve()))
+  })
+}
+
+/** Thin GUI-launch PATH augmentation + quiet HF telemetry (mirrors the voice
+ *  runtime's shared `voiceEnv`). Kept local so the wake worker has no coupling
+ *  to the TTS plugin layer. Scrubs secret-shaped env vars before handing them
+ *  to this always-listening, long-running Python process (openwakeword +
+ *  sounddevice + any of their transitive deps) — same rationale as
+ *  `pythonRuntime.ts`'s `voiceEnv`, duplicated here for that reason. */
+function voiceEnv(): NodeJS.ProcessEnv {
+  const extra = ['/usr/local/bin', '/opt/homebrew/bin', `${process.env.HOME ?? ''}/.local/bin`]
+  const merged = [process.env.PATH ?? '', ...extra].filter(Boolean).join(':')
+  return {
+    ...scrubSecretEnv(process.env),
+    PATH: merged,
+    HF_HUB_DISABLE_TELEMETRY: '1',
+    HF_HUB_DISABLE_PROGRESS_BARS: '1',
+    TOKENIZERS_PARALLELISM: 'false'
+  }
+}

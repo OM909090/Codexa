@@ -1,300 +1,341 @@
-# Codexa — System Design Architecture
-### A personal AI desktop assistant · Electron + React · Linux · OpenRouter (Anthropic wire format) · Local voice · Morphing workspaces
+# Hive: A 100-Agent Software Engineering System
 
-> This document is the single source of truth for the build. It supersedes the
-> terminal-UI spec in `~/Downloads/CODEXA_TUI_BUILD_SPEC.md`: we **keep that spec's
-> agent "brain"** (Orchestrator, ToolRegistry, SubAgents, Memory, MCP) and **replace
-> its terminal "face" with a polished Electron + React desktop GUI** driven by the
-> same `AgentEvent`s over IPC.
+**Full architecture for an orchestrated fleet of AI developer agents that can take a large, messy codebase and drive it to a clean, deployable state over hours or days — without conflicts, duplicated work, or lost context.**
 
 ---
 
-## 0. Locked decisions
+## 1. Design Goals & Core Problems Solved
 
-| Area | Decision |
+| Problem in your current setup | Hive's answer |
 |---|---|
-| Shell | **Electron** (main = Node "brain", renderer = React "face") + **electron-vite** |
-| Target OS | **Linux** — X11 primary (verified `XDG_SESSION_TYPE=x11`); Wayland caveats flagged |
-| Provider | **OpenRouter**, **Anthropic Messages wire format kept** → you see the assistant's text message *before* every tool call |
-| Voice | **Fully local**: wake word → whisper.cpp STT → agent → Piper TTS; + live **voice-optimizer** that cleans dictation |
-| Settings | Provider config + all settings live on the **Dashboard** |
-| Dynamic Island | Always-on-top frosted pill; **minimize app into the island** + toggle for **persistent island-only mode** |
-| Visual | Slate dark (`#0F172A`/`#1E293B`/`#334155`), text `#F5F5F7` (never pure white) / `#94A3B8`, electric-blue glow, frosted glass |
-| Workspaces | Morph by task: **Assistant** (default) → **Code** → **Media** → **Design** |
+| Subagents have no relation, can't share anything | **Shared State Layer** (blackboard architecture): all agents read/write common structured stores |
+| Parent manually manages everything | **Hierarchical orchestration**: Orchestrator → Squad Leads → Workers, so the parent manages ~8 leads, not 100 workers |
+| No progress tracking on long jobs | **Durable Task Ledger** + heartbeats + checkpoints; system survives restarts |
+| Duplicate work / concurrent writes to same files | **File leases (locks) + territory ownership + branch-per-task + serialized merge queue** |
+| No shared codebase understanding | **Code Atlas**: a continuously updated map/index of the repo all agents query |
+| Bugs found by one agent unknown to others | **Bug Registry + Learning Feed**: broadcast discoveries, root causes, and blast radius |
+
+**Golden rule of the whole system: agents never talk to each other directly. They communicate only through durable, structured, shared state.** Direct chat between 100 agents is O(n²) chaos; a blackboard is O(n) and auditable.
 
 ---
 
-## 1. The big picture (layered)
+## 2. Topology: The Org Chart
 
 ```
-┌──────────────────────────────────────────────────────────────────────────────┐
-│ ELECTRON                                                                       │
-│                                                                                │
-│  RENDERER ×2 (React, contextIsolation)            ┌──────────────────────────┐ │
-│   ├─ main-window app  → Dashboard + Workspaces    │ ISLAND window (frameless, │ │
-│   │     Assistant│Code│Media│Design + Sidebar     │ transparent, always-on-top│ │
-│   └─ island-window app → Dynamic Island           │ pill; own React entry)    │ │
-│                    ▲  preload contextBridge (typed IPC)  ▲                     │ │
-│ ───────────────────┼──────────────────────────────────┼──────────────────────│ │
-│  MAIN (Node "brain")                                                           │
-│   WorkspaceManager ─ IntentRouter ─ SkillStore                                 │
-│        │ selects role+tools+model+systemPrompt per turn                        │
-│   Orchestrator (streaming ReAct loop) ──► ProviderClient ──► OpenRouter        │
-│        │                                   (/v1/messages, Anthropic wire)      │
-│        ├─ SubAgentManager (coder/researcher/desktop/media/design/…)            │
-│        ├─ ToolRegistry ─┬ FileTools  ShellTools  SearchTools  GitTools         │
-│        │                ├ SystemTools (launch_app, xdg-open, volume, clipboard)│
-│        │                ├ DesktopTools (screenshot, click, type — X11)         │
-│        │                ├ BrowserTools (playwright-core)                       │
-│        │                └ MCP tools (mcp__server__tool, dynamic)               │
-│        ├─ MessageBus (eventemitter3) ──► IPC fan-out to BOTH windows           │
-│        ├─ Memory: ShortTermMemory (window) + LongTermMemory (better-sqlite3)   │
-│        ├─ VoiceEngine: wakeword → VAD → whisper.cpp → (optimizer) → … → Piper  │
-│        └─ AppIndexer (.desktop parser, SQLite cache)                           │
-│                                                                                │
-│   Persistence: ~/.config/codexa/  (codexa.db, settings.json, models/, skills/) │
-└──────────────────────────────────────────────────────────────────────────────┘
+                        ┌───────────────────────┐
+                        │   ORCHESTRATOR (1)    │  ← the "CTO". Plans, budgets,
+                        │  planning · budgeting │    arbitrates, reports to human
+                        └──────────┬────────────┘
+              ┌────────────────────┼────────────────────┐
+              ▼                    ▼                     ▼
+      ┌───────────────┐   ┌───────────────┐    ┌───────────────┐
+      │ SQUAD LEAD    │   │ SQUAD LEAD    │ …  │ SQUAD LEAD    │   (6–10 leads)
+      │ e.g. Backend  │   │ e.g. Frontend │    │ e.g. Infra    │
+      └──────┬────────┘   └──────┬────────┘    └──────┬────────┘
+             ▼                   ▼                     ▼
+      8–15 WORKERS        8–15 WORKERS          8–15 WORKERS       (≈100 total)
+      (stateless,         each owns a           spawned on demand,
+       task-scoped)       code territory        die after task
+                     ─────────────────────────
+                      SHARED STATE LAYER (blackboard)
+      Task Ledger · Code Atlas · Bug Registry · Lock Table ·
+      Learning Feed · Artifact Store · Merge Queue · Event Log
+                     ─────────────────────────
+                      STAFF FUNCTIONS (cross-cutting agents)
+      Merge Marshal · QA/Test Squad · Reviewer Pool · Librarian ·
+      Sheriff (health monitor) · Release Captain
 ```
 
+### 2.1 Why hierarchy, not flat 1→100
+
+A single parent supervising 100 workers fails because:
+- The parent's context window fills with 100 status streams.
+- Every worker question serializes through one bottleneck.
+- Failure detection latency grows linearly.
+
+With **span-of-control ≈ 10** (like human orgs), the Orchestrator handles ~8 Squad Lead summaries; each Lead handles ~10 workers. Information is **compressed at each level**: workers emit detailed logs → leads emit squad digests → orchestrator emits a project digest for the human.
+
+### 2.2 Role definitions
+
+**Orchestrator (1, long-lived, checkpointed)**
+- Ingests the project goal, runs the *Survey Phase* (Section 5.1), produces the master plan (task DAG).
+- Assigns *territories* (module ownership) to squads.
+- Owns global budgets: token/$ spend, concurrency caps, deadline tracking.
+- Arbitrates cross-squad conflicts (two squads need the same file — see §7.4).
+- Never edits code itself. Ever. Its context is too valuable.
+
+**Squad Leads (6–10, long-lived per phase, checkpointed)**
+- Decompose their epic into worker-sized tasks (30–90 min of agent work each).
+- Spawn/retire workers, re-queue failed tasks, escalate blockers.
+- Perform first-pass review of worker output before it reaches the Merge Queue.
+- Maintain their territory's section of the Code Atlas.
+
+**Workers (up to ~100 concurrent, stateless, disposable)**
+- Receive ONE task with a self-contained brief (see Task Contract, §4.2).
+- Read only what the task needs (Atlas tells them where to look → cheap context).
+- Produce: a branch/patch + test results + a structured report. Then they die.
+- Statelessness is a feature: any crashed worker is replaced by re-running its task.
+
+**Staff functions (specialist agents)**
+- **Merge Marshal**: the ONLY agent allowed to write to the main branch. Pops the merge queue serially. Zero write conflicts by construction.
+- **QA Squad**: runs test suites, fuzzing, linting on merged main; files bugs into the Registry.
+- **Reviewer Pool**: reviews diffs it didn't write (author ≠ reviewer, always).
+- **Librarian**: keeps the Code Atlas fresh after every merge; answers "where is X?" queries.
+- **Sheriff**: watches heartbeats, kills zombies, detects stuck/looping agents, re-queues their tasks.
+- **Release Captain**: owns the deploy checklist, staging environment, final gate.
+
 ---
 
-## 2. The chain — one voice request, end to end
+## 3. Shared State Layer (the Blackboard)
+
+All coordination happens through seven durable stores. Recommended backing: **SQLite/Postgres for the tables, git for code, filesystem for artifacts.** SQL gives you the one primitive that makes 100 concurrent agents safe: **atomic transactions**.
+
+### 3.1 Task Ledger (SQL)
+```sql
+tasks(
+  id, epic_id, squad, title, brief_path,        -- what to do
+  status,        -- QUEUED | CLAIMED | RUNNING | REVIEW | MERGE_PENDING |
+                 -- DONE | FAILED | BLOCKED | CANCELLED
+  priority, depends_on[],                        -- DAG edges
+  claimed_by, claimed_at, heartbeat_at,          -- liveness
+  attempt, max_attempts,                         -- retry policy
+  files_declared[],                              -- predicted touch-set (for locks)
+  branch, result_path, review_notes,
+  cost_tokens, wall_time
+)
+```
+**Claiming is atomic**: `UPDATE tasks SET status='CLAIMED', claimed_by=:me WHERE id=:id AND status='QUEUED'` — if 0 rows updated, someone else got it. This single pattern eliminates duplicate work.
+
+### 3.2 Lock Table — file leases (SQL)
+```sql
+locks(path_glob, holder_task, mode /*EXCLUSIVE|SHARED*/, acquired_at, ttl, expires_at)
+```
+- Before a worker starts, its Lead acquires **leases** on the task's declared file set.
+- Leases have a **TTL** (e.g., 2× estimated task time). Crashed agent → lease expires → files freed. No deadlocks from dead holders.
+- SHARED mode for read-heavy analysis tasks; EXCLUSIVE for edits.
+- Conflicting acquisition fails fast → task goes back to queue as BLOCKED with the conflicting task id → scheduler reorders instead of colliding.
+
+### 3.3 Code Atlas (files + SQL index)
+The shared mental model of the codebase. Built in the Survey Phase, updated by the Librarian after every merge.
+```
+atlas/
+├── MAP.md                 # top-level: modules, entry points, build & test commands
+├── modules/<name>.md      # per-module: purpose, key files, public interfaces,
+│                          # dependencies (in/out), owner squad, known landmines
+├── graph.json             # import/dependency graph (machine-readable)
+├── symbols.db             # ctags/tree-sitter symbol index: symbol → file:line
+├── hotspots.md            # churn × complexity ranking (where bugs live)
+└── conventions.md         # style, patterns, "how we do things here"
+```
+Workers **never scan the whole repo**. They query the Atlas ("who imports `auth/session.py`?") and load only relevant files. This is what makes 100 parallel agents affordable.
+
+### 3.4 Bug Registry (SQL)
+```sql
+bugs(
+  id, title, severity, status,     -- OPEN | TRIAGED | FIXING | FIXED | VERIFIED | WONT_FIX
+  found_by, found_in_task,
+  root_cause,                      -- filled after diagnosis
+  files_involved[], symptom, repro_steps,
+  pattern_tag,                     -- e.g. "unclosed-db-conn", "tz-naive-datetime"
+  blast_radius[],                  -- modules that may share the same defect
+  fix_task_id, verified_by
+)
+```
+The **pattern_tag + blast_radius** fields are what makes the fleet *learn* (see §8).
+
+### 3.5 Learning Feed (append-only log)
+`learnings.jsonl` — every agent appends discoveries: *"the ORM silently swallows IntegrityError"*, *"tests require `TZ=UTC`"*, *"module X is dead code"*. Squad Leads distill the feed into per-squad **briefing files** that get injected into every new worker's prompt. New workers start with the fleet's accumulated wisdom instead of rediscovering it.
+
+### 3.6 Event Log (append-only)
+Every state transition (task claimed, lock acquired, merge landed, bug filed) → one event row. This powers the progress dashboard, post-mortems, and lets the Orchestrator resume after a crash by replaying tail events.
+
+### 3.7 Artifact Store (filesystem)
+Task briefs, worker reports, test outputs, review notes — one folder per task: `artifacts/<task_id>/`. Reports are structured (see §4.3) so leads can machine-parse them.
+
+---
+
+## 4. Work Distribution
+
+### 4.1 Task DAG
+The master plan is a dependency graph, not a list. The scheduler releases a task only when: **(a)** all `depends_on` are DONE, **(b)** its file leases are grantable, **(c)** squad concurrency budget allows. Independent branches of the DAG run fully parallel — that's where 100 agents pay off.
+
+### 4.2 Task Contract (the brief)
+Every task handed to a worker is **self-contained** — a stateless worker must succeed with zero conversation history:
+
+```markdown
+# TASK-0417: Extract payment validation into payments/validators.py
+CONTEXT: read atlas/modules/payments.md + briefing/backend.md first
+GOAL: <one-paragraph outcome>
+FILES YOU OWN (leased): payments/api.py, payments/validators.py (new)
+FILES YOU MAY READ: anything (repo is read-open)
+DO NOT TOUCH: anything outside your lease — if needed, STOP and report BLOCKED
+INTERFACES YOU MUST NOT BREAK: validate_card(card: Card) -> Result   # frozen, see §7.3
+DEFINITION OF DONE:
+  - [ ] all logic moved, api.py imports from validators
+  - [ ] `pytest tests/payments -x` green
+  - [ ] no new lint errors (`ruff check payments/`)
+  - [ ] report.json written per schema
+KNOWN LANDMINES: card numbers are stored pre-tokenized in fixtures (see LRN-0032)
+BUDGET: ~45 min / 300k tokens. If exceeded → checkpoint & report PARTIAL.
+```
+
+### 4.3 Worker report (machine-readable)
+```json
+{ "task": "TASK-0417", "status": "DONE|PARTIAL|FAILED|BLOCKED",
+  "branch": "task/0417", "files_touched": [...],
+  "tests": {"ran": 42, "passed": 42},
+  "bugs_found": [{"symptom": "...", "file": "...", "suspected_pattern": "..."}],
+  "learnings": ["fixture cards are tokenized"],
+  "followups_suggested": ["api.py:88 has same duplication"],
+  "confidence": 0.9 }
+```
+`bugs_found`, `learnings`, `followups_suggested` are auto-ingested into the Bug Registry, Learning Feed, and Task Ledger. **Every worker is also a scout.**
+
+---
+
+## 5. Lifecycle of a Big Project (hours → days)
+
+### 5.1 Phase 0 — Survey (parallel reconnaissance, ~30–60 min)
+Orchestrator spawns 10–20 **mapper workers**, each assigned a directory slice:
+- inventory files, build the dependency graph, detect dead code, run the test suite baseline, measure lint/type-error counts, find TODO/FIXME/hack density.
+- Output → the **Code Atlas** + a **health baseline** (e.g., "1,214 lint errors, 61% tests passing, 14 modules, 3 circular deps").
+
+### 5.2 Phase 1 — Planning
+Orchestrator + Leads convert the survey into the epic DAG, e.g.:
+`stabilize tests → freeze interfaces → per-module cleanup (parallel ×10) → cross-cutting refactors → integration hardening → deploy readiness`.
+Territories are assigned: **each module gets exactly one owner squad** — the first and strongest line of defense against write conflicts.
+
+### 5.3 Phase 2 — Execution waves
+Scheduler releases DAG-ready tasks continuously. Typical steady state: 60–80 workers active, rest of capacity reserved for QA, review, and hotfix lanes. Leads review → Merge Marshal lands serially → QA runs on merged main → new bugs become new tasks. The loop runs unattended.
+
+### 5.4 Phase 3 — Convergence & deploy
+Exit criteria are **numeric, defined up front**: tests ≥ target %, lint = 0, type check = 0, security scan clean, staging deploy green, smoke suite green. Release Captain walks the checklist; Orchestrator sends the human a final report.
+
+### 5.5 Surviving hours/days: durability rules
+- **Everything important is in SQL/git/files — never only in an agent's context.**
+- Orchestrator & Leads checkpoint their plan state every N minutes (`state/orchestrator.md`). A restarted Orchestrator reads: ledger + event log tail + checkpoint → resumes exactly where it left off.
+- Workers are disposable by design — a lost worker costs one task retry, nothing more.
+- **Heartbeats**: every RUNNING task must touch `heartbeat_at` every ~2 min. Sheriff re-queues anything silent for 3× that, and expires its leases.
+- **Human digest cadence**: Orchestrator emails/messages a progress digest every few hours: % complete, burn-down chart, bugs open/fixed, blockers needing human input, spend.
+
+---
+
+## 6. Progress Tracking
+
+Three levels, all derived from the same Ledger + Event Log (single source of truth, no status meetings):
+
+1. **Real-time dashboard** (can be an Instant App): task states by squad, active workers, merge queue depth, test-pass % over time, burn-down, cost meter, lock-contention heat.
+2. **Squad digests** (hourly, written by Leads): compressed status the Orchestrator reads.
+3. **Health baseline delta**: the survey metrics recomputed after every QA cycle — *the* objective progress number ("lint errors 1,214 → 86; tests 61% → 94%").
+
+Stuck detection: task RUNNING > 2× estimate, or 3 failed attempts → auto-escalate to Lead → Lead either re-scopes (task was too big), re-briefs (context was wrong), or escalates to Orchestrator (dependency problem).
+
+---
+
+## 7. Conflict Prevention (no duplicate work, no clobbered files)
+
+Five stacked layers — each catches what the previous one misses:
+
+**L1 — Territory ownership (coarse):** every module has one owner squad. Cross-territory edits require a task in the *owner's* queue, not a foreign write.
+
+**L2 — File leases (medium):** declared touch-set locked before start (§3.2). Most conflicts stop here.
+
+**L3 — Branch-per-task + serialized Merge Marshal (fine):** workers never write to main. Every task = its own branch off latest main. The Marshal merges **one at a time**, rebasing and running the fast test gate. Two branches touching the same line → the *second* merge fails visibly and cheaply, and is bounced back as a rebase task. Concurrent write corruption is *structurally impossible*.
+
+**L4 — Interface freeze:** shared contracts (public function signatures, API schemas, DB schema) live in `contracts/` and are EXCLUSIVE-locked by the Orchestrator. Changing a contract is a special task type that: announces in the Learning Feed → waits one merge-queue drain → lands atomically with all call-site updates (done by one dedicated worker with a wide lease, run during a low-traffic window).
+
+**L5 — Duplicate-work detection:** atomic claim (§3.1) prevents two agents on one task; the Librarian additionally scans `followups_suggested` and new task titles for semantic near-duplicates before they're queued.
+
+---
+
+## 8. Bug Intelligence: how the fleet learns and adapts
+
+This is the "company knowledge" loop that makes 100 agents smarter than 100 isolated ones:
+
+1. **Detection** — any agent, any time (worker mid-task, QA post-merge, reviewer in diff) files a structured bug (§3.4). Filing is cheap: symptom + file + suspected pattern.
+2. **Triage** — a small triage agent dedupes, sets severity, and assigns a `pattern_tag`.
+3. **Root cause** — a diagnosis task produces `root_cause` + **blast radius**: *"tz-naive datetime comparison; grep shows the same pattern in billing/, reports/, cron/"*.
+4. **Fan-out** — Orchestrator auto-generates *sweep tasks*, one per blast-radius module, referencing the canonical fix. **One bug found → N bugs fixed.**
+5. **Immunization** — the pattern enters:
+   - the **Learning Feed** → every future worker's briefing ("never compare naive datetimes; use util.now_utc()"),
+   - the **Reviewer checklist** → reviewers actively look for it,
+   - ideally a **lint rule/test** → the machine catches recurrences forever.
+6. **Impact tracking** — every fix records `files_involved` + the merge id; if QA later sees a regression in those files, the Event Log links it straight back to the fix that caused it (know *what your fix affected*).
+
+So when a subagent asks "where are the bugs and what did fixes change?" the answer is a query, not a conversation: `SELECT * FROM bugs WHERE status!='VERIFIED' AND :myfile = ANY(files_involved)` — and every task brief auto-includes open bugs touching its leased files.
+
+---
+
+## 9. Quality Gates (nothing bad reaches main)
 
 ```
-🎙 "Hey Codexa, open Chrome and find me a flight"
-  │
-  1. island renderer: getUserMedia mic stream ──IPC voice:control──► main VoiceEngine
-  2. VoiceEngine: wake-word hit → VAD segments speech → whisper.cpp → transcript
-       (emits voice:state: listening→transcribing; island morphs)
-  3. (if dictation into a field) VoiceOptimizer cleans text; else transcript = task
-  4. transcript ──► WorkspaceManager.runTurn(sessionId, text)
-  5. IntentRouter: "open/find" + system verb → stay in Assistant workspace
-  6. WorkspaceManager picks {role:orchestrator, model:profile.orchestrator,
-       allowedTools: assistant set, systemPrompt} → Orchestrator.run(...)
-  7. Orchestrator ──► ProviderClient.streamMessage() ──► OpenRouter /v1/messages
-  8. assistant TEXT streams first (agent:text_delta) → shown in chat + island
-       "I'll open Chrome and search flights…"   ← visible BEFORE the tool call
-  9. stop_reason=tool_use → tool_use{launch_app, {name:"google-chrome"}}
-       (agent:tool_call event → chat + island "⚡ launch_app")
- 10. ToolRegistry.execute("launch_app") → SystemTools → execa('gtk-launch', …)
-       → tool_result → appended → loop continues
- 11. … browser tools navigate/screenshot (agent:frame streamed live) …
- 12. final assistant text (end_turn) → agent:done
- 13. main → Piper TTS synthesizes answer → audio → island shows speaking waveform
- 14. transcript + usage persisted to SQLite; ContextPanel updates tokens/cost
+worker self-check → lead review → merge gate → post-merge QA → nightly deep QA
+   (DoD list,        (diff review,   (rebase +      (full suite,     (fuzzing, perf,
+    task tests,       scope check:    fast tests +   integration,     security scan,
+    lint)             ONLY leased     lint on the    e2e on staging)  dep audit)
+                      files changed?) merged tree)
 ```
-
-**Single source of truth for the happy path** — every module/channel it traverses is named above.
-
----
-
-## 3. Repository structure (electron-vite)
-
-```
-codexa/
-├── package.json                 "type":"module"; scripts dev/build/package/test/typecheck
-├── electron.vite.config.ts      3 entries: main, preload, renderer (+ island html input)
-├── electron-builder.yml         Linux targets: AppImage + deb
-├── tsconfig.json                NodeNext ESM
-├── .codexarc.example.json       example provider config
-│
-├── resources/                   icons, Piper voices, whisper models (or first-run dl), logo
-│
-├── src/
-│   ├── main/                    ← the BRAIN (Node)
-│   │   ├── index.ts             app bootstrap: create windows, wire IPC, createAgentCore()
-│   │   ├── windows/
-│   │   │   ├── mainWindow.ts    workspace shell BrowserWindow
-│   │   │   └── islandWindow.ts  frameless transparent always-on-top pill
-│   │   ├── ipc/
-│   │   │   ├── channels.ts      ★ channel-name constants (see §6)
-│   │   │   ├── registerHandlers.ts   ipcMain.handle(...) for invoke channels
-│   │   │   └── busBridge.ts     MessageBus → ipcMain.send → BOTH windows
-│   │   ├── provider/            ★ OpenRouter + Anthropic wire (see §4)
-│   │   │   ├── types.ts  config.ts  stream.ts  ProviderClient.ts  translate.ts  models.ts
-│   │   │   ├── agent/               ← adopted brain (see §5)
-│   │   │   │   ├── types.ts constants.ts index.ts
-│   │   │   │   ├── core/ Orchestrator.ts SubAgentManager.ts MessageBus.ts
-│   │   │   │   ├── tools/ ToolRegistry.ts builtin/{File,Shell,Search,Git,System,Desktop,Browser}Tools.ts
-│   │   │   │   ├── memory/ ShortTermMemory.ts LongTermMemory.ts
-│   │   │   │   └── mcp/ MCPClient.ts MCPRegistry.ts MCPMarketplace.ts
-│   │   ├── workspace/           ★ morphing (see §8)
-│   │   │   ├── types.ts WorkspaceRegistry.ts IntentRouter.ts
-│   │   │   ├── WorkspaceStateMachine.ts SkillStore.ts WorkspaceManager.ts
-│   │   ├── voice/               ★ local voice (see §7)
-│   │   │   ├── VoiceEngine.ts WakeWord.ts Stt.ts Tts.ts Vad.ts VoiceOptimizer.ts
-│   │   ├── system/              ★ Linux system control (see §9)
-│   │   │   ├── AppIndexer.ts  desktopFileParser.ts
-│   │   ├── settings/ SettingsStore.ts (zod schema, ~/.config/codexa/settings.json)
-│   │   └── db/ AgentDB.ts (better-sqlite3, ~/.config/codexa/codexa.db)
-│   │
-│   ├── preload/
-│   │   ├── index.ts             contextBridge.exposeInMainWorld('codexa', api)
-│   │   └── island.ts            slimmer bridge for the island window
-│   │
-│   ├── renderer/                ← the FACE (React)
-│   │   ├── main/                main-window app
-│   │   │   ├── index.html main.tsx App.tsx
-│   │   │   ├── store/           IPC-backed state (zustand)
-│   │   │   ├── theme/           tokens.css, glass.css (see §10)
-│   │   │   ├── components/      shared: Button Input Card Panel Tabs CommandPalette Waveform DiffView Toast
-│   │   │   ├── dashboard/       Dashboard.tsx (omni-input, workspace cards, app grid, recent, usage)
-│   │   │   ├── settings/        Settings.tsx (Provider/Voice/Workspaces/Appearance/Permissions/MCP)
-│   │   │   ├── layout/          Shell.tsx WorkspaceRail.tsx Sidebar.tsx InputBar.tsx StatusBar.tsx
-│   │   │   └── workspaces/
-│   │   │       ├── assistant/   ChatView ContextPanel McpPanel TodoPanel AppLauncher   (M1)
-│   │   │       ├── code/        Editor(Monaco) Navigator Preview Terminal(xterm)        (M2)
-│   │   │       ├── media/       Canvas(Konva) Layers Timeline Monitor MediaBin          (M3)
-│   │   │       └── design/      DesignCanvas Layers Inspector ToolStrip ElementPicker   (M4)
-│   │   └── island/              island-window app
-│   │       ├── index.html island.tsx Island.tsx
-│   │       └── components/ Pill.tsx Waveform.tsx ExpandedPanel.tsx (Thought/Action/Command/Status)
-│   │
-│   └── shared/                  types shared main↔renderer (AgentEvent, WorkspaceId, IPC payloads)
-│
-└── __tests__/ provider.test.ts orchestrator.test.ts tool-registry.test.ts intent-router.test.ts
-```
-
-Persistence (XDG): `~/.config/codexa/codexa.db` · `settings.json` · `models/` (whisper/piper) · `skills/`.
+- **Author ≠ reviewer**, always; reviewers come from a different squad when the change is risky.
+- Merge gate is fast (<5 min) so the queue keeps flowing; deep QA runs async and files bugs rather than blocking merges.
+- A red main is a **stop-the-line event**: Marshal pauses the queue, a hotfix lane task gets top priority.
 
 ---
 
-## 4. Provider layer — OpenRouter, Anthropic wire format
+## 10. Resource Governance
 
-**Why Anthropic format:** the user wants to see the assistant's reasoning/message *before* each tool call. Anthropic's streaming surfaces `content_block`s in order (text first, then `tool_use`), which maps cleanly to `agent:text_delta` → `agent:tool_call`. The whole agent core speaks this shape.
-
-**Strategy:** `ProviderClient` targets OpenRouter. OpenRouter exposes a native Anthropic-style `/api/v1/messages` (best parity for `anthropic/*` models) **and** the OpenAI `/api/v1/chat/completions`. We:
-1. Default to `POST {baseURL}/messages` with Anthropic body + SSE.
-2. Keep a `translate.ts` shim (Anthropic ⇄ OpenAI: `messages`, `tools`, `tool_use`⇄`tool_calls`, image blocks, streaming deltas) so non-Anthropic models route through `/chat/completions` while the agent core stays unchanged.
-
-**Files**
-- `types.ts` — hand-rolled Anthropic Messages types (`MessageParam`, `ContentBlock`, `ToolUseBlock`, `ToolResultBlock`, `RawStreamEvent`, `Usage`).
-- `config.ts` — zod schema. Defaults: `baseURL: https://openrouter.ai/api/v1`, `apiKeyHeader: 'Authorization'`, `apiKeyPrefix: 'Bearer '`, `extraHeaders: { 'HTTP-Referer', 'X-Title' }` (OpenRouter attribution), `model`, `maxTokens`, `temperature`. Sourced from **Dashboard → Settings** → `~/.config/codexa/settings.json`.
-- `stream.ts` — SSE byte-stream → typed `RawStreamEvent` generator.
-- `ProviderClient.ts` — `createMessage()` (non-stream) + `streamMessage()` → yields `text_delta | tool_use_start | tool_input_delta | block_stop | message_stop | error`; assembles final `AssistantMessage`.
-- `models.ts` — `GET /api/v1/models` → powers the Settings model picker; supports **model profiles** (e.g. `orchestrator: anthropic/claude-opus-4`, `subagent: anthropic/claude-haiku-4.5`, `optimizer: a cheap fast model`).
-- **Usage/cost** — read `usage` from `message_delta`/response; map to `$` via model pricing → `agent:usage` → ContextPanel.
+- **Concurrency budget**: global cap + per-squad caps, tuned by the Orchestrator against rate limits and spend. Queue depth > capacity is fine — that's what the ledger is for.
+- **Model tiering**: mappers/sweepers/lint-fixers run on cheap fast models; architects, diagnosticians, and reviewers run on top models. ~70% of tasks don't need the expensive brain.
+- **Token diet per worker**: Atlas-guided file loading only; briefs cap context; PARTIAL checkpointing prevents runaway loops.
+- **Kill-switch policy**: task token/wall budgets enforced by the Sheriff; 3 strikes → escalate, don't retry forever.
 
 ---
 
-## 5. Agent core (adopted brain, rewired to IPC)
+## 11. Failure Modes & Answers
 
-- **Roles** (`AgentRole`): orchestrator, coder, researcher, tester, reviewer, browser-operator, desktop-operator, **system-operator**, **media-operator**, **design-operator**.
-- **`Orchestrator`** — single **streaming ReAct loop**: stream assistant message (surface text *before* tools) → if `stop_reason==='tool_use'`, execute every `tool_use` block → append `tool_result` (text **and/or images**) → loop until `end_turn` / `task_complete` / `maxSteps`. Emits every step as an `AgentEvent`. Honors `AbortSignal` for cancel.
-- **`SubAgentManager`** — `spawn(role, task)` with per-role `ROLE_ALLOWED_TOOLS`; exposed to the orchestrator as the `spawn_subagent` meta-tool (`allowedRoles:[orchestrator]`).
-- **`MessageBus`** (eventemitter3) — all `AgentEvent`s flow here; `busBridge.ts` fans them out over IPC to **both** windows.
-- **`ToolRegistry`** — `register/list/listFor/toWireFormat/execute(+timeout)`; tools expose Anthropic `input_schema`; `execute()` → `{ text, images?, isError?, meta? }`.
-- **Memory** — `ShortTermMemory` (sliding token window; never drop first task or last 2 turns); `LongTermMemory` (better-sqlite3).
-- **MCP** — `MCPClient`(@modelcontextprotocol/sdk over stdio/sse), `MCPRegistry` (drives the MCP sidebar panel: `name`, `status`, `error`, `tools[]`), `MCPMarketplace` (catalog). Tools registered namespaced `mcp__<server>__<tool>`.
-
-**SQLite schema** (`codexa.db`): `sessions(id,title,workspace,created_at,model)` · `messages(id,session_id,role,content_json,created_at)` · `todos(id,session_id,text,status,…)` · `usage(session_id,input_tokens,output_tokens,cost_usd,updated_at)` · `app_index(id,name,exec,icon,categories,source,updated_at)` · `voice_transcripts(id,session_id,text,created_at)` · `workspace_state(session_id,active_workspace,…)`.
-
----
-
-## 6. IPC contract (verified channel names)
-
-**Renderer → Main (invoke/handle):** `chat:send` · `chat:cancel` · `workspace:switch` · `workspace:get_active` · `workspace:list` · `settings:get` · `settings:save` · `models:list` · `apps:list` · `voice:control` · `island:set-mode` · `island:set_clickthrough` · `island:snap` · `island:resize` · `island:restore` · `window:control` · `tool:approval`.
-
-**Main → Renderer (send/on, streaming):** `agent:event` (the multiplexed `AgentEvent` stream: `agent:text_delta` · `agent:thought` · `agent:tool_call` · `agent:tool_result` · `agent:diff` · `agent:frame` · `agent:todo_update` · `agent:usage` · `agent:done`) · `voice:state` · `island:state` · `workspace:active_changed` · `workspace:accent_changed` · `workspace:confirm_request` · `mcp:tools_changed`.
-
-Typed IPC layer in `src/shared/ipc.ts` (channel→payload map) so preload, main handlers, and renderer all share one contract.
+| Failure | Mitigation |
+|---|---|
+| Worker crashes mid-task | Stateless + branch isolation: re-queue, re-run. Leases expire via TTL. |
+| Worker goes rogue outside its lease | Lead's scope check + merge gate rejects diffs touching un-leased files. |
+| Two tasks logically conflict (not same file) | Interface freeze + integration tests at merge gate + QA. |
+| Orchestrator dies on day 2 | All state durable; restart replays ledger + event log + checkpoint. |
+| Agent loops / burns tokens | Heartbeat content includes progress delta; Sheriff kills no-progress loops. |
+| Plan turns out wrong midway | Re-planning is a normal task: Orchestrator freezes new claims for one squad, revises that DAG region, resumes. Running tasks finish or are cancelled explicitly. |
+| Knowledge rot (Atlas stale) | Librarian updates Atlas per merge; nightly full re-index job. |
+| Merge queue becomes bottleneck | Shard the Marshal by territory (safe because territories don't share files), or batch compatible merges. |
 
 ---
 
-## 7. Voice engine (fully local, Linux)
+## 12. Build It on Tasklet (concrete mapping)
 
-Pipeline: **mic (renderer `getUserMedia`)** → stream PCM over IPC → **main**: `WakeWord` → `Vad` → `Stt` → text → agent; agent answer → `Tts` → audio → island playback.
+You can implement a real (scaled-down, then scaled-up) version of this right here:
 
-| Stage | Tech | Notes |
-|---|---|---|
-| Wake word | **openWakeWord** (Apache-2.0, ONNX) — default; Porcupine optional | "Hey Codexa" custom model; runs on CPU |
-| VAD | Silero VAD (onnxruntime-node) | segments speech, endpointing |
-| STT | **whisper.cpp** via `nodejs-whisper` / `whisper-cli` child process | `base.en`/`small` model; partial transcripts for live caption; optional Vulkan/CUDA |
-| TTS | **Piper** (`piper` binary via execa, `.onnx` voice) | streamed playback; low latency |
-| Optimizer | **VoiceOptimizer** | when dictating into a text field: debounced fast LLM pass via `ProviderClient` (cheap `optimizer` profile) fixing punctuation/casing/filler removal; falls back to local rule-based cleanup offline |
+| Architecture piece | Tasklet primitive |
+|---|---|
+| Orchestrator | Me (main agent), with checkpoint files in `/tasklet/agent/home/hive/state/` |
+| Squad Leads / Workers | Subagents (persistent instructions in `/tasklet/agent/subagents/` = role cards; each run gets a task brief) |
+| Task Ledger, Locks, Bugs, Events | **Agent SQL database** (shared by me and all subagents — atomic claims work) |
+| Code Atlas, briefs, reports, learnings | Shared filesystem `/tasklet/agent/home/hive/` (visible to all subagents) |
+| Codebase | git repo in the filesystem; branch-per-task; Merge Marshal subagent is the only merger |
+| Long-running cadence | Triggers (scheduled runs) wake the Orchestrator to run scheduling/health/digest cycles — this is how "days-long" projects survive |
+| Progress dashboard | Instant App reading the SQL ledger |
+| Human reports | Email/text digests via contacting-users |
 
-Audio on Linux: PipeWire/PulseAudio capture @16 kHz mono. Models live in `~/.config/codexa/models/` (first-run download w/ progress). `voice:state` drives the island state machine.
-
----
-
-## 8. Workspace manager + morphing
-
-- **`Workspace`** = `{ id, role, allowedTools, skills, layoutComponent, accent, systemPromptAddon }`. Registry holds the 4 workspaces.
-- **`IntentRouter`** — cheapest-first: (1) explicit command (`/code`, "switch to design"), (2) file-type heuristic (open `.mp4`→media, repo→code), (3) fast LLM classification pre-pass; switch only above a **confidence threshold**, else **confirm-on-ambiguity** (`workspace:confirm_request`). Avoids jarring switches.
-- **Seamless handoff** — **one continuous conversation** across switches: memory, todos, open files/media persist; only the layout + allowed tools + accent change. `WorkspaceStateMachine` drives both the main-window layout and the island accent.
-- **Skills** (OpenClaw-style playbooks) — `SkillStore` loads manifests from `~/.config/codexa/skills/` + built-ins; a skill = prompt + tool allow-list + optional steps, attached per workspace, invokable by name.
-- **`WorkspaceManager.runTurn(sessionId, text)`** is the integration seam between IPC and the Orchestrator: resolves active workspace → builds `AgentConfig` (role, model profile, tools, system prompt + skill addons) → runs the Orchestrator → streams events back.
-
-**Workspaces & their tools/skills**
-
-| WS | Role | Tools | UI (libs) | Milestone |
-|---|---|---|---|---|
-| 💬 Assistant | orchestrator | system, desktop, browser, file, search | Chat + Sidebar + AppLauncher (react-markdown + shiki) | **M1** |
-| `</>` Code | coder | file, shell, search, git, editor | Monaco + Navigator + Preview + xterm terminal | M2 |
-| 🎬 Media | media-operator | ffmpeg ops, image ops, file | Konva canvas + Layers + multi-track Timeline + Monitor (ffmpeg-static/fluent-ffmpeg) | M3 |
-| 🎨 Design | design-operator | element-interaction, browser, asset | Figma-like Layers│Canvas│Inspector + ElementPicker | M4 |
+**Pragmatic rollout:**
+1. **v0 (1 squad, ~8 workers):** ledger + atomic claims + branch-per-task + Merge Marshal + Atlas. This alone fixes 90% of your pain.
+2. **v1:** add Bug Registry + Learning Feed + QA subagent + heartbeats/Sheriff.
+3. **v2:** multiple squads + territories + interface freeze + dashboards + scheduled orchestration cycles → scale toward 100.
 
 ---
 
-## 9. System control + app indexer (Linux)
+## 13. The Ten Commandments of Hive
 
-**AppIndexer** — parse `.desktop` files from `/usr/share/applications`, `~/.local/share/applications`, `/var/lib/flatpak/exports/share/applications`, snap; extract `Name/Exec/Icon/Categories`, strip Exec field codes (`%U/%F`), resolve icon-theme paths; cache in `app_index`; drives the Dashboard launcher grid + `launch_app` tool.
-
-**System tools** (verified binaries present): `launch_app` (`gtk-launch`/exec), `open_path`/`open_url` (`xdg-open`), `list_apps`, `set_volume` (`pactl`/`wpctl`), `clipboard_read/write` (`xclip`), `notify` (`notify-send`), `window_list/focus` (`wmctrl`/`xdotool`), `system_info`.
-
-**Desktop control (computer use)** — `desktop_screenshot/click/move/type/key/scroll`, normalized `[0,1]` coords. **X11:** `xdotool` (input) + a screenshot tool. ⚠ **`scrot`/`maim`/`grim` are NOT installed** → M1 setup installs `scrot` (X11) or `grim` (Wayland). ⚠ **Wayland gotcha:** global input injection needs `ydotool` (uinput perms) or XDG desktop portal; **M1 requires/recommends an X11 session.**
-
-**Browser control** — `playwright-core` Chromium tools (navigate/click/type/key/scroll/screenshot/extract_text); screenshots streamed as `agent:frame`.
-
----
-
-## 10. Design system, Dashboard, Settings
-
-- **Styling:** Tailwind v4 (the no-Tailwind rule applied only to the abandoned TUI) + CSS vars for the glass/glow tokens. **Radix** primitives, **lucide-react** icons, **cmdk** command palette, **motion/react** (Framer Motion) for the island morph.
-- **Tokens:** colors above; radii `8/12/16`; glass = `background: rgba(30,41,59,.6); backdrop-filter: blur(20px)`; active glow = `box-shadow: 0 0 0 1px #3b82f6, 0 0 24px rgba(59,130,246,.35)`.
-- **Dashboard:** omni-input (text + 🎙), 4 workspace cards, recent sessions, auto-fetched pinned-apps grid, usage/activity, `⌘K` palette, settings gear.
-- **Settings** (zod-validated, `settings.json`): **Provider** (OpenRouter key, baseURL, live model picker, model profiles, maxTokens/temp) · **Voice** (wake-word on/off, STT/TTS model + Piper voice, optimizer toggle, mic device) · **Workspaces** · **Appearance** · **Permissions** (tool-approval policy: auto / confirm-destructive / confirm-all) · **MCP servers**.
-
----
-
-## 11. Dependencies (key)
-
-**Runtime:** `electron@42`, `react`, `react-dom`, `zustand`, `zod@4`, `eventemitter3@5`, `uuid@14` (ESM), `execa@9`, `better-sqlite3@12`, `@modelcontextprotocol/sdk@1.29`, `playwright-core`, `@nut-tree/nut-js` (X11 input fallback), `react-markdown`, `shiki`, `motion`, `@radix-ui/*`, `lucide-react`, `cmdk`, `@monaco-editor/react` (M2), `react-konva`/`konva` (M3), `xterm`+`node-pty` (M2), `fluent-ffmpeg`+`ffmpeg-static` (M3), `onnxruntime-node` (voice), `nodejs-whisper`.
-**Dev:** `electron-vite`, `electron-builder`, `typescript@5`, `@types/*`, `vitest`, `tsx`, `electron-rebuild` (native modules: better-sqlite3, node-pty, nut-js).
-**External binaries:** `whisper.cpp`, `piper`, `scrot`/`grim`, plus verified `xdotool wmctrl xclip xdg-open notify-send`.
-
----
-
-## 12. Milestones
-
-- **M0 — Skeleton (1–2 days):** electron-vite app, two windows (main + island), typed IPC, theme tokens, SQLite + settings store. *Accept:* both windows render, IPC round-trips, settings persist.
-- **M1 — Assistant + Voice + System control (the first product):** ProviderClient→OpenRouter (Anthropic wire), Orchestrator + ToolRegistry, System/Desktop/Browser tools, AppIndexer, Dashboard + Assistant chat + Sidebar, Dynamic Island (minimize-into + island-only), local voice in/out + optimizer. *Accept:* "Hey Codexa, open <app>" launches it and speaks back; assistant message shows before tool calls; app grid auto-populated.
-- **M2 — Code workspace:** Monaco + navigator + preview + xterm terminal + inline diffs; coder role + file/shell/git tools.
-- **M3 — Media workspace:** image (Konva) + video (timeline + ffmpeg); media-operator tools.
-- **M4 — Design workspace:** Figma-like canvas + element picker; design-operator.
-- **M5 — Polish:** MCP marketplace UI, skills authoring, multi-monitor island, packaging (AppImage + deb), Wayland support.
-
----
-
-## 13. Top risks & mitigations
-
-1. **Wayland desktop automation** — input injection blocked → *require/recommend X11 for M1; portal/ydotool path for M5.*
-2. **Native module rebuilds under Electron** (better-sqlite3, node-pty, nut-js) → *electron-rebuild in postinstall; pin Electron 42.*
-3. **Transparent always-on-top pill on Linux** compositor variance → *1-day island spike; fallback opaque pill if blur unsupported.*
-4. **Voice latency** (wake→STT→TTS) → *small whisper model + Piper streaming; partial transcripts; barge-in interrupt.*
-5. **OpenRouter tool/stream parity** for non-Anthropic models → *default `/messages` for `anthropic/*`; `translate.ts` shim to `/chat/completions` for others.*
-6. **Screenshot binary missing** (`scrot`/`grim` absent) → *first-run dependency check installs it; `ToolContext.binCheck`.*
-7. **Packaging size** (Chromium + whisper + piper + ffmpeg) → *first-run model download instead of bundling; AppImage.*
-8. **Billing/rate caps during dev** (already hit $10/5h) → *use cheap model profiles for sub-agents + the optimizer; cap maxSteps.*
-
----
-
-## 14. Verification (per milestone)
-
-- **Unit (vitest):** SSE parser, Anthropic⇄OpenAI translate, ToolRegistry timeout/error, IntentRouter classification, ShortTermMemory truncation, `.desktop` parser.
-- **Integration:** Orchestrator drives a mock provider through a full tool round-trip (text-before-tool ordering asserted).
-- **E2E (manual + agent-browser on the Electron app):** launch app → Dashboard renders + app grid populated → type "open <app>" → app launches, assistant text precedes tool call, island morphs → voice: wake word → spoken command → spoken answer → minimize-into-island and back → settings: set OpenRouter key + model, persists across restart.
-
----
-
-> **Status:** 4 of 10 subsystem specs (agent-core, electron-shell, dynamic-island, workspace-manager) were produced by a deep parallel design pass; the remaining 6 (provider, voice, system-control, design-system, workspaces-ui, build) are designed here from the same locked decisions (the design agents were interrupted by a billing rate-limit and can be deepened later). Build order starts at **M0 → M1**.
+1. Agents communicate through durable state, never direct chat.
+2. One writer to main: the Merge Marshal. Everyone else branches.
+3. Claim atomically or don't work at all.
+4. Every lock has a TTL; every task has a budget; every agent has a heartbeat.
+5. Workers are stateless and disposable; state lives in the ledger, git, and files.
+6. Compress upward: workers → digests → project summary. Never stream raw logs up.
+7. Never load the whole repo; ask the Atlas.
+8. Author ≠ reviewer. Always.
+9. Every bug found becomes a pattern, a sweep, and a lint rule.
+10. Progress is a metric delta, not a feeling: measure the baseline, report the delta.

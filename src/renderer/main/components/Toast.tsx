@@ -1,0 +1,97 @@
+import { useEffect, useState } from 'react'
+import { AnimatePresence, motion } from 'framer-motion'
+import { CheckCircle2, AlertTriangle, XCircle, Info, X } from 'lucide-react'
+import { SPRING_SNAPPY, TRANSITION_FAST } from '../lib/motion'
+import './Toast.css'
+
+export type ToastType = 'success' | 'error' | 'warning' | 'info'
+
+export interface ToastItem {
+  id: number
+  type: ToastType
+  message: string
+  duration: number
+}
+
+type Listener = (toasts: ToastItem[]) => void
+
+let toasts: ToastItem[] = []
+let nextId = 1
+const listeners = new Set<Listener>()
+
+function emit() {
+  for (const l of listeners) l([...toasts])
+}
+
+/** Push a toast from anywhere in the renderer. */
+export function pushToast(message: string, type: ToastType = 'info', duration = 4000) {
+  const item: ToastItem = { id: nextId++, type, message, duration }
+  toasts = [...toasts, item]
+  emit()
+  if (duration > 0) {
+    window.setTimeout(() => dismissToast(item.id), duration)
+  }
+  return item.id
+}
+
+export function dismissToast(id: number) {
+  toasts = toasts.filter((t) => t.id !== id)
+  emit()
+}
+
+const ICONS = {
+  success: CheckCircle2,
+  error: XCircle,
+  warning: AlertTriangle,
+  info: Info
+} as const
+
+export function ToastContainer() {
+  const [items, setItems] = useState<ToastItem[]>([])
+
+  useEffect(() => {
+    const l: Listener = setItems
+    listeners.add(l)
+    setItems([...toasts])
+    return () => {
+      listeners.delete(l)
+    }
+  }, [])
+
+  return (
+    <div className="cdx-toasts" role="region" aria-label="Notifications" aria-live="polite">
+      <AnimatePresence>
+        {items.map((t) => {
+          const Icon = ICONS[t.type]
+          return (
+            <motion.div
+              key={t.id}
+              className={`cdx-toast cdx-toast--${t.type}`}
+              initial={{ opacity: 0, x: 24, scale: 0.96 }}
+              animate={{ opacity: 1, x: 0, scale: 1 }}
+              exit={{ opacity: 0, x: 24, scale: 0.96, transition: TRANSITION_FAST }}
+              transition={SPRING_SNAPPY}
+              layout
+            >
+              <span className="cdx-toast__icon">
+                <Icon size={16} />
+              </span>
+              <span className="cdx-toast__msg">{t.message}</span>
+              <button className="cdx-toast__close" onClick={() => dismissToast(t.id)} aria-label="Dismiss">
+                <X size={13} />
+              </button>
+              {t.duration > 0 && (
+                <motion.div
+                  className="cdx-toast__progress"
+                  initial={{ scaleX: 1 }}
+                  animate={{ scaleX: 0 }}
+                  transition={{ duration: t.duration / 1000, ease: 'linear' }}
+                />
+              )}
+            </motion.div>
+          )
+        })}
+      </AnimatePresence>
+    </div>
+  )
+}

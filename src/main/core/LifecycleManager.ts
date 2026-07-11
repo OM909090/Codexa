@@ -1,81 +1,47 @@
 import { createLogger } from '@shared/logger'
+import type { ILifecycleManager, LifecyclePhase } from '../contracts'
 
 const log = createLogger('lifecycle')
 
-export type Phase = 'pre-init' | 'init' | 'post-init'
-
-interface LifecycleHook {
-  key: string
-  fn: () => Promise<void>
-  phase: Phase
-  critical: boolean
+interface Hook {
+  name: string
+  fn: () => void | Promise<void>
 }
 
-interface CleanupHook {
-  key: string
-  fn: () => Promise<void>
-  priority: number
-}
+/** Phases always run in this fixed order during boot. */
+const PHASE_ORDER: readonly LifecyclePhase[] = ['pre-init', 'init', 'post-init']
 
-export class LifecycleManager {
-  private hooks: LifecycleHook[] = []
-  private cleanupHooks: CleanupHook[] = []
-  private booted = false
-  private shuttingDown = false
-
-  on(phase: Phase, key: string, fn: () => Promise<void>, critical = true): void {
-    this.hooks.push({ key, fn, phase, critical })
+/**
+ * Ordered, phased startup runner. Domains register hooks under one of three
+ * phases; `boot()` runs each phase to completion (in registration order) before
+ * moving on. A failing hook is logged but never aborts the rest of the phase —
+ * boot is best-effort so one broken domain can't brick the whole app.
+ */
+export class LifecycleManager implements ILifecycleManager {
+  private readonly hooks: Record<LifecyclePhase, Hook[]> = {
+    'pre-init': [],
+    init: [],
+    'post-init': []
   }
 
-  registerPhase(phase: Phase, key: string, fn: () => Promise<void>, critical = true): void {
-    this.on(phase, key, fn, critical)
-  }
-
-  onCleanup(key: string, priority: number, fn: () => Promise<void>): void {
-    this.cleanupHooks.push({ key, fn, priority })
+  on(phase: LifecyclePhase, name: string, fn: () => void | Promise<void>): void {
+    this.hooks[phase].push({ name, fn })
   }
 
   async boot(): Promise<void> {
-    if (this.booted) return
-    this.booted = true
-    log.info('Starting lifecycle boot...')
-
-    for (const phase of ['pre-init', 'init', 'post-init'] as Phase[]) {
-      const phaseHooks = this.hooks.filter((h) => h.phase === phase)
-      log.info(`Running ${phase} (${phaseHooks.length} hooks)`)
-      for (const hook of phaseHooks) {
+    for (const phase of PHASE_ORDER) {
+      const hooks = this.hooks[phase]
+      log.info(`phase '${phase}' starting (${hooks.length} hooks)`)
+      for (const hook of hooks) {
+        log.info(`  → ${phase}:${hook.name} starting`)
         try {
           await hook.fn()
-          log.info(`  ✅ ${hook.key}`)
+          log.info(`  ✓ ${phase}:${hook.name} finished`)
         } catch (err) {
-          if (hook.critical) {
-            log.error(`  ❌ ${hook.key} failed (critical):`, err)
-            throw err
-          }
-          log.error(`  ⚠️ ${hook.key} failed (non-critical, continuing):`, err)
+          log.error(`  ✗ ${phase}:${hook.name} failed:`, err)
         }
       }
+      log.info(`phase '${phase}' finished`)
     }
-    log.info('Lifecycle boot complete')
   }
-
-  async shutdown(): Promise<void> {
-    if (this.shuttingDown) return
-    this.shuttingDown = true
-    log.info('Starting lifecycle shutdown...')
-
-    const sorted = [...this.cleanupHooks].sort((a, b) => a.priority - b.priority)
-    for (const hook of sorted) {
-      try {
-        await hook.fn()
-        log.info(`  ✅ ${hook.key} cleaned up`)
-      } catch (err) {
-        log.error(`  ❌ ${hook.key} cleanup failed:`, err)
-      }
-    }
-    log.info('Lifecycle shutdown complete')
-  }
-
-  isBooted(): boolean { return this.booted }
-  isShuttingDown(): boolean { return this.shuttingDown }
 }

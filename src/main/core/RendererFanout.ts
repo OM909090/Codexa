@@ -1,73 +1,82 @@
 import type { BrowserWindow } from 'electron'
 import { IPC } from '@shared/ipc'
-import type { AgentEvent, WorkspaceId } from '@shared/types'
-import type { EventBus } from './EventBus'
-import { createLogger } from '@shared/logger'
+import type { BusEventName } from '@shared/events'
+import type { IEventBus } from '../contracts'
 
-const log = createLogger('fanout')
+/**
+ * Each renderer-facing bus event paired with the IPC channel it forwards over.
+ * Kept exhaustive against `@shared/events` BusEvents — every event the renderer
+ * cares about is rebroadcast to all live windows.
+ */
+const FORWARDS: ReadonlyArray<readonly [BusEventName, string]> = [
+  ['agent:event', IPC.agentEvent],
+  ['agent:control', IPC.agentControl],
+  ['island:state', IPC.islandState],
+  ['voice:state', IPC.voiceState],
+  ['voice:speak', IPC.voiceSpeak],
+  ['voice:audio', IPC.voicePlay],
+  ['voice:flush', IPC.voiceFlush],
+  ['voice:transcript', IPC.voiceTranscript],
+  ['voice:notice', IPC.voiceNotice],
+  ['settings:changed', IPC.settingsChanged],
+  ['workspace:active-changed', IPC.workspaceActiveChanged],
+  ['mcp:tools-changed', IPC.mcpToolsChanged],
+  ['browser:state', IPC.browserState],
+  ['tool:approval-request', IPC.toolApprovalRequest],
+  ['tool:approval-resolved', IPC.toolApprovalResolved],
+  ['terminal:data', IPC.terminalData],
+  ['dep:check-result', IPC.depCheckResult],
+  ['session:created', IPC.sessionCreated],
+  ['session:history', IPC.sessionHistory],
+  ['whatsapp:state', IPC.whatsappState],
+  ['whatsapp:contacts', IPC.whatsappContacts],
+  ['whatsapp:message', IPC.whatsappMessage],
+  ['knowledge:changed', IPC.knowledgeChanged],
+  ['marketplace:changed', IPC.marketplaceChanged],
+  ['orchestration:event', IPC.orchestrationEvent]
+]
 
-type WindowGetter = () => BrowserWindow[]
-
-interface WindowWorkspaceTracker {
-  getWorkspace(windowId: number): WorkspaceId | undefined
-  setWorkspace(windowId: number, ws: WorkspaceId): void
-}
-
+/**
+ * Bridges the internal main-process event bus to the renderer over IPC. On
+ * `start()` it subscribes to every renderer-facing bus event and forwards each
+ * to all non-destroyed windows via `webContents.send`. `stop()` tears down all
+ * subscriptions.
+ */
 export class RendererFanout {
-  private unsubs: Array<() => void> = []
-  private telegramHandler: ((event: AgentEvent) => void) | null = null
+  private unsubscribers: Array<() => void> = []
 
   constructor(
-    private readonly bus: EventBus,
-    private readonly getWindows: WindowGetter,
-    private readonly tracker: WindowWorkspaceTracker,
+    private readonly bus: IEventBus,
+    private readonly getWindows: () => BrowserWindow[]
   ) {}
 
   start(): void {
-    this.unsubs.push(
-      this.bus.on('agent:event', (event) => this.fanoutAgentEvent(event)),
-      this.bus.on('settings:changed', (settings) => this.broadcast(IPC.settingsChanged, settings)),
-      this.bus.on('mcp:state-changed', (update) => this.broadcast(IPC.mcpStateChanged, update)),
-      this.bus.on('file:watch-event', (update) => this.broadcast(IPC.fileWatchEvent, update)),
-      this.bus.on('terminal:output', (update) => this.broadcast(IPC.terminalOutput, update)),
-      this.bus.on('session:created', (sessionId) => this.broadcast(IPC.sessionCreated, sessionId)),
-      this.bus.on('session:history', (payload) => this.broadcast(IPC.sessionHistory, payload.sessionId, payload.messages)),
-      this.bus.on('workspace:active-changed', (ws) => this.broadcast(IPC.workspaceActiveChanged, ws)),
-      this.bus.on('workspace:accent-changed', (accent) => this.broadcast(IPC.workspaceAccentChanged, accent)),
-      this.bus.on('voice:state', (update) => this.broadcast(IPC.voiceState, update)),
-      this.bus.on('island:state', (state) => this.broadcast(IPC.islandState, state)),
-      this.bus.on('tool:approval-request', (req) => this.broadcast(IPC.toolApprovalRequest, req)),
-      this.bus.on('dep:check-result', (result) => this.broadcast(IPC.depCheckResult, result)),
-    )
-    log.info('RendererFanout started')
-  }
-
-  setTelegramHandler(handler: ((event: AgentEvent) => void) | null): void {
-    this.telegramHandler = handler
-  }
-
-  private fanoutAgentEvent(event: AgentEvent): void {
-    const eventWs = 'workspace' in event ? (event as { workspace?: string }).workspace : undefined
-    for (const w of this.getWindows()) {
-      if (w.isDestroyed()) continue
-      const windowWs = this.tracker.getWorkspace(w.id)
-      if (eventWs === undefined || (windowWs !== undefined && windowWs === eventWs)) {
-        w.webContents.send(IPC.agentEvent, event)
-      }
-    }
-    this.telegramHandler?.(event)
-  }
-
-  private broadcast(channel: string, ...args: unknown[]): void {
-    for (const w of this.getWindows()) {
-      if (!w.isDestroyed()) w.webContents.send(channel, ...args)
+    if (this.unsubscribers.length > 0) return
+    for (const [event, channel] of FORWARDS) {
+      const unsub = this.bus.on(event, (...args: unknown[]) => {
+        this.broadcast(channel, args)
+      })
+      this.unsubscribers.push(unsub)
     }
   }
 
   stop(): void {
-    for (const unsub of this.unsubs) { try { unsub() } catch {} }
-    this.unsubs = []
-    this.telegramHandler = null
-    log.info('RendererFanout stopped')
+    for (const unsub of this.unsubscribers) unsub()
+    this.unsubscribers = []
+  }
+
+  private broadcast(channel: string, args: unknown[]): void {
+    for (const win of this.getWindows()) {
+      // Guard + isolate every send: a destroyed/crashed window (or a throwing
+      // webContents.send) must not abort delivery to the OTHER live windows.
+      if (win.isDestroyed()) continue
+      const wc = win.webContents
+      if (!wc || wc.isDestroyed() || wc.isCrashed()) continue
+      try {
+        wc.send(channel, ...args)
+      } catch {
+        /* one window failing must never stop fan-out to the rest */
+      }
+    }
   }
 }

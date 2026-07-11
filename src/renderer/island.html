@@ -1,15 +1,37 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ws://127.0.0.1:8881 http://127.0.0.1:8880 http://127.0.0.1:8881"
+      content="default-src 'self';
+        script-src 'self';
+        style-src 'self' 'unsafe-inline' https://fonts.googleapis.com;
+        font-src 'self' https://fonts.gstatic.com;
+        img-src 'self' data: blob:;
+        media-src 'self' data: blob:;
+        connect-src 'self' data: blob: https://openrouter.ai ws://127.0.0.1:8881 http://127.0.0.1:8880 http://127.0.0.1:8881;
+        object-src 'none';
+        base-uri 'self';"
     />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Codexa Island</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      html,
+      body,
+      #root {
+        background: transparent !important;
+        overflow: hidden;
+      }
+    </style>
   </head>
-  <body class="island-body">
+  <body>
     <div id="root"></div>
     <script type="module" src="/island/island.tsx"></script>
   </body>
