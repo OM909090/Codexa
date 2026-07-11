@@ -34,21 +34,39 @@ interface TaskControl {
 export class AgentControlCoordinator {
   private readonly tasks = new Map<string, TaskControl>()
   /** Island mode saved when the FIRST desktop-control task started, restored
-   *  only when the LAST one ends. */
+   *  only when the LAST one ends. Non-null iff we're currently in desktop mode. */
   private savedIslandMode: IslandMode | null = null
-  /** Set of task ids currently in desktop-control mode. Ref-counting prevents
-   *  concurrent tasks from clobbering `savedIslandMode` or one task's end from
-   *  prematurely restoring the window while another still controls the desktop. */
-  private readonly desktopTasks = new Set<string>()
+  /** Unsubscribe handle for the bus subscription (so this can be disposed). */
+  private readonly unsub: () => void
+  /** Hard cap on tracked tasks — a task whose terminal event is somehow lost
+   *  (crash/dropped stream) would otherwise leak an entry forever. */
+  private static readonly MAX_TASKS = 500
 
   constructor(private readonly deps: Deps) {
-    this.deps.bus.on('agent:event', (ev) => this.onEvent(ev as AgentEvent))
+    this.unsub = this.deps.bus.on('agent:event', (ev) => this.onEvent(ev as AgentEvent))
+  }
+
+  dispose(): void {
+    this.unsub()
+    this.tasks.clear()
+  }
+
+  /** True iff any live task currently holds desktop control (derived from the
+   *  task map itself, so it can never drift out of sync with a parallel set). */
+  private hasDesktopTask(): boolean {
+    for (const t of this.tasks.values()) if (t.desktop) return true
+    return false
   }
 
   private onEvent(ev: AgentEvent): void {
     if (!('taskId' in ev)) return
 
     if (ev.type === 'started') {
+      // Bound the map so a lost terminal event can't leak entries forever.
+      if (this.tasks.size >= AgentControlCoordinator.MAX_TASKS) {
+        const oldest = this.tasks.keys().next().value
+        if (oldest !== undefined) this.tasks.delete(oldest)
+      }
       this.tasks.set(ev.taskId, { workspace: ev.workspace, prompt: ev.title, browser: false, desktop: false })
       return
     }
@@ -68,9 +86,9 @@ export class AgentControlCoordinator {
         this.deps.browser.show(true)
         this.emit({ surface: 'browser', active: true, taskId: ev.taskId, workspace: t.workspace, prompt: t.prompt })
       } else if (ev.name.startsWith('desktop_') && !t.desktop) {
+        const alreadyActive = this.hasDesktopTask()
         t.desktop = true
-        this.desktopTasks.add(ev.taskId)
-        this.enterDesktopMode()
+        if (!alreadyActive) this.enterDesktopMode()
         this.emit({ surface: 'desktop', active: true, taskId: ev.taskId, workspace: t.workspace, prompt: t.prompt })
       }
       return
@@ -85,22 +103,20 @@ export class AgentControlCoordinator {
       // or the agent closes it itself with `browser_close`. Leaving it up lets
       // the user keep inspecting/clipping the rendered result after the run.
       if (t.desktop) {
-        // Desktop mode minimized the whole app, so it MUST be restored on end
-        // or the window becomes unrecoverable — but only once the LAST
-        // desktop-control task ends (ref-counted), so a concurrent task that
-        // still controls the desktop isn't yanked out from under.
-        this.desktopTasks.delete(ev.taskId)
-        this.exitDesktopMode()
+        // Desktop mode minimized the whole app, so it MUST be restored once no
+        // task still controls the desktop — recomputed from the live task map
+        // (AFTER the delete above), so a lost/duplicated event can't strand the
+        // window minimized via a drifting counter.
+        if (!this.hasDesktopTask()) this.exitDesktopMode()
         this.emit({ surface: 'desktop', active: false, taskId: ev.taskId, workspace: t.workspace })
       }
     }
   }
 
   private enterDesktopMode(): void {
-    // Only capture the saved mode + minimize on the 0→1 transition. A second
-    // concurrent desktop task must not overwrite savedIslandMode (which was
-    // already flipped to 'compact') with the current runtime mode.
-    if (this.desktopTasks.size > 1) return
+    // Guard against double-entry: if we already saved a mode we're in desktop
+    // mode, so don't re-capture savedIslandMode (which would clobber it).
+    if (this.savedIslandMode !== null) return
     const main = this.deps.getMainWindow()
     const island = this.deps.getIslandWindow()
     // Ensure the island is actually visible while it's the only surface — if
@@ -126,9 +142,8 @@ export class AgentControlCoordinator {
   }
 
   private exitDesktopMode(): void {
-    // Only restore once the LAST desktop-control task has ended. While other
-    // tasks still control the desktop, leave the app minimized to the island.
-    if (this.desktopTasks.size > 0) return
+    // Not in desktop mode (nothing saved) → nothing to restore.
+    if (this.savedIslandMode === null) return
     const main = this.deps.getMainWindow()
     const island = this.deps.getIslandWindow()
     // Restore the island to its configured mode. If the user runs a persistent

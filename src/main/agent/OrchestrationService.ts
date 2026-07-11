@@ -367,8 +367,9 @@ export class OrchestrationService implements IOrchestrationService {
         if (!signal.aborted) {
           fixed++
           this.log('success', `Fixed: ${trimLine(f.title)}${f.file ? ` (${f.file})` : ''}`)
-          // Atomic per-finding commit so any single fix is revertable.
-          if (commit && this.isGitRepo) await this.commitFinding(run, f)
+          // Atomic per-finding commit so any single fix is revertable. Skip once
+          // aborted so a cancel doesn't keep spawning serial git calls.
+          if (commit && this.isGitRepo && !signal.aborted) await this.commitFinding(run, f, signal)
         }
       }
       // Mark slices whose findings are all resolved as done.
@@ -385,17 +386,27 @@ export class OrchestrationService implements IOrchestrationService {
    * isolation. Best-effort — a failure (nothing staged, hooks, etc.) is logged,
    * never fatal. `--no-verify` is deliberately NOT used, so repo hooks run.
    */
-  private async commitFinding(run: OrchRun, f: OrchFinding): Promise<void> {
+  private async commitFinding(run: OrchRun, f: OrchFinding, signal: AbortSignal): Promise<void> {
     const root = run.root
+    // NEVER `git add -A`: staging the whole working tree would sweep other
+    // fixers' edits (and the user's uncommitted work) into one finding's
+    // supposedly-atomic commit, destroying per-fix isolation. If we don't know
+    // the file, skip the commit rather than staging everything.
+    if (!f.file) {
+      this.log('info', `Commit skipped for "${trimLine(f.title)}" — no specific file to stage.`)
+      return
+    }
+    // Pass the abort signal so a cancel kills in-flight git instead of running
+    // the full add→diff→commit→rev-parse chain to completion.
+    const opts = { cwd: root, timeout: 15_000, signal }
     try {
-      // Stage narrowly when we know the file, else stage all tracked changes.
-      await execFileAsync('git', f.file ? ['add', '--', f.file] : ['add', '-A'], { cwd: root, timeout: 15_000 })
+      await execFileAsync('git', ['add', '--', f.file], opts)
       // Nothing staged → the fixer made no on-disk change; skip cleanly.
-      const { stdout: staged } = await execFileAsync('git', ['diff', '--cached', '--name-only'], { cwd: root, timeout: 15_000 })
+      const { stdout: staged } = await execFileAsync('git', ['diff', '--cached', '--name-only', '--', f.file], opts)
       if (!staged.trim()) return
       const msg = `fix(swarm): ${trimLine(f.title)} [${f.id}]`
-      await execFileAsync('git', ['commit', '-m', msg], { cwd: root, timeout: 20_000 })
-      const { stdout: sha } = await execFileAsync('git', ['rev-parse', '--short', 'HEAD'], { cwd: root, timeout: 10_000 })
+      await execFileAsync('git', ['commit', '-m', msg, '--', f.file], { ...opts, timeout: 20_000 })
+      const { stdout: sha } = await execFileAsync('git', ['rev-parse', '--short', 'HEAD'], { ...opts, timeout: 10_000 })
       this.log('success', `Committed ${sha.trim()} — ${trimLine(f.title)}`)
     } catch (err) {
       this.log('warn', `Commit skipped for "${trimLine(f.title)}": ${errorMessage(err)}`)

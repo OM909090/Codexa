@@ -354,6 +354,7 @@ export async function createBackend(container = new Container()): Promise<Backen
     getIslandWindow: () => container.resolveOptional<BrowserWindow>(KEYS.windowIsland)
   })
   container.register('agent.control', agentControl)
+  container.registerDisposable('agent.control', () => agentControl.dispose())
 
   registerIpc(container)
 
