@@ -95,6 +95,12 @@ export class VoiceEngine implements IVoiceEngine {
    *  model loads and pegs the CPU. We serialize: at most ONE transcription at a
    *  time, dropping extra segments while busy (the mic keeps listening). */
   private sttBusy = false
+
+  /** Monotonic epoch bumped by stop()/bargeIn(). An STT transcription captures
+   *  it before awaiting and drops its result if it changed meanwhile — so a
+   *  transcription that resolves AFTER the user stopped/barged-in can never
+   *  spawn a stray agent turn. */
+  private sttEpoch = 0
   /** True while an INTERIM (live-caption) transcription is in flight. Kept
    *  separate from {@link sttBusy} so a best-effort partial never blocks (or is
    *  blocked by) the authoritative final-utterance transcription. */
@@ -248,6 +254,7 @@ export class VoiceEngine implements IVoiceEngine {
     // drop the wake-word queue, and cancel every timer so nothing keeps
     // "listening" or processing behind the closed session.
     this.islandMode = false
+    this.sttEpoch++ // neutralize any in-flight STT so it can't spawn a turn
     this.wakeQueue = []
     this.cancelAggregate()
     if (this.keepListenTimer) {
@@ -456,6 +463,10 @@ export class VoiceEngine implements IVoiceEngine {
 
   /** Release the persistent TTS + STT model processes on shutdown. */
   async dispose(): Promise<void> {
+    // stop() clears the island keep-listen + aggregate timers (which dispose()
+    // used to leave running) and bumps sttEpoch so a late STT result is dropped,
+    // preventing a timer/callback from firing against torn-down state.
+    await this.stop()
     this.cancelFollowUp()
     await Promise.all([this.runtime.dispose(), disposeStt()])
   }
@@ -493,7 +504,14 @@ export class VoiceEngine implements IVoiceEngine {
       return
     }
 
-    // --- Hardening: transcription rate limit (max 20/min) ---
+    // Serialize transcription FIRST (before the rate check). In continuous/
+    // island listening the renderer streams a segment per utterance; while one
+    // transcription is in flight, DROP new segments — the mic keeps listening.
+    // Checking busy BEFORE the rate limit means segments dropped for being busy
+    // don't burn the 20/min budget and wrongly lock out real audio.
+    if (this.sttBusy) return
+
+    // --- Hardening: transcription rate limit (max 20/min of ADMITTED work) ---
     const now = Date.now()
     if (!this._sttRateWindow) this._sttRateWindow = { start: now, count: 0 }
     if (now - this._sttRateWindow.start > 60_000) {
@@ -505,17 +523,12 @@ export class VoiceEngine implements IVoiceEngine {
       return
     }
 
-    // Serialize transcription. In continuous/island listening the renderer
-    // streams a segment per utterance; running STT concurrently spawns
-    // overlapping Whisper model loads and pegs the CPU to 100% (then everything
-    // times out). While one transcription is in flight, DROP new segments — the
-    // mic keeps listening, so we simply skip the overlap instead of piling up.
-    if (this.sttBusy) return
     // In island mode keep the UI on "listening" during STT so the renderer's
     // continuous mic never pauses between utterances. Only push-to-talk shows a
     // discrete "processing" state.
     if (!this.islandMode) this.set({ status: 'processing' })
     let transcript = ''
+    const epoch = this.sttEpoch
     this.sttBusy = true
     try {
       transcript = await sttTranscribe(audioBase64, this.config.get().voice.sttModel || 'base.en', this.sttTimeoutMs())
@@ -531,6 +544,14 @@ export class VoiceEngine implements IVoiceEngine {
       return
     } finally {
       this.sttBusy = false
+    }
+
+    // Superseded by a stop()/bargeIn() that happened WHILE we were transcribing
+    // → drop this result instead of spawning a stray turn after teardown.
+    if (epoch !== this.sttEpoch) {
+      if (this.islandMode) { if (this.current.status !== 'speaking') this.enterListening() }
+      else this.set({ status: 'idle' })
+      return
     }
 
     const clean = transcript.trim()
@@ -696,6 +717,7 @@ export class VoiceEngine implements IVoiceEngine {
   bargeIn(): void {
     if (!this.config.get().voice.enabled) return
     if (this.current.status !== 'speaking') return
+    this.sttEpoch++ // a transcription in flight when barge-in fires is stale
     this.flushSpeech()
     if (this.voiceTaskId) {
       this.chat.cancel(this.voiceTaskId)

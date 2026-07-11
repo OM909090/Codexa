@@ -180,16 +180,18 @@ class WhisperWorker {
     return new Promise<boolean>((resolve) => {
       let settled = false
       let readyTimer: NodeJS.Timeout | null = null
-      const done = (ready: boolean): void => {
+      const done = (ready: boolean, latch = true): void => {
         if (settled) return
         settled = true
         if (readyTimer) {
           clearTimeout(readyTimer)
           readyTimer = null
         }
-        if (!ready) this.unavailable = true
+        if (!ready && latch) this.unavailable = true
         resolve(ready)
       }
+      // Swallow async stdin errors (EPIPE) that the sync write() try/catch misses.
+      proc.stdin.on('error', (err) => log.warn('whisper worker stdin error:', err.message))
       proc.stdout.setEncoding('utf8')
       proc.stdout.on('data', (chunk: string) => {
         this.stdoutBuf += chunk
@@ -232,7 +234,10 @@ class WhisperWorker {
         } catch {
           /* ignore */
         }
-        done(false)
+        // Don't latch unavailable on a timeout (slow first-run model download);
+        // allow a later call to respawn and retry.
+        this.readyPromise = null
+        done(false, false)
       }, 90_000)
     })
   }

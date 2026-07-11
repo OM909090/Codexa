@@ -19,11 +19,18 @@ export function splitSentences(text: string): string[] {
   const clean = text.replace(/\s+/g, ' ').trim()
   if (!clean) return []
 
+  // Protect a period that sits between two digits (decimals, version numbers,
+  // IP addresses) from the terminator split, so "3.14" / "v2.0.1" / "192.168.0.1"
+  // aren't shattered (then mispronounced as "3. 14"). Masked, split, unmasked.
+  const DOT = '\u0000'
+  const masked = clean.replace(/(?<=\d)\.(?=\d)/g, DOT)
+  const unmask = (s: string): string => s.replace(/\u0000/g, '.')
+
   const rawUnits: string[] = []
   const re = /[^.!?…\n]*[.!?…\n]+|\S[^.!?…\n]*$/g
   let m: RegExpExecArray | null
-  while ((m = re.exec(clean)) !== null) {
-    const piece = m[0].trim()
+  while ((m = re.exec(masked)) !== null) {
+    const piece = unmask(m[0].trim())
     if (piece) rawUnits.push(piece)
   }
 
@@ -33,6 +40,13 @@ export function splitSentences(text: string): string[] {
     const prev = merged[merged.length - 1]
     if (prev && prev.length < MIN_UNIT_CHARS) merged[merged.length - 1] = `${prev} ${unit}`.trim()
     else merged.push(unit)
+  }
+  // Fold a stranded too-short FINAL fragment back into its predecessor (the
+  // forward-merge above can't reach a trailing fragment) so we never ship a
+  // lone "Ok." with an audible seam.
+  if (merged.length > 1 && merged[merged.length - 1]!.length < MIN_UNIT_CHARS) {
+    const tail = merged.pop()!
+    merged[merged.length - 1] = `${merged[merged.length - 1]} ${tail}`.trim()
   }
 
   const out: string[] = []

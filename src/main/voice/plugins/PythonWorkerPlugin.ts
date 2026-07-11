@@ -175,16 +175,21 @@ export abstract class PythonWorkerPlugin implements TTSPlugin {
     return new Promise<boolean>((resolve) => {
       let settled = false
       let readyTimer: NodeJS.Timeout | null = null
-      const done = (ready: boolean): void => {
+      const done = (ready: boolean, latch = true): void => {
         if (settled) return
         settled = true
         if (readyTimer) {
           clearTimeout(readyTimer)
           readyTimer = null
         }
-        if (!ready) this.unavailable = true
+        if (!ready && latch) this.unavailable = true
         resolve(ready)
       }
+
+      // An async stdin error (EPIPE after the worker dies) is not covered by the
+      // synchronous try/catch around write() and would otherwise crash the main
+      // process — swallow it here.
+      proc.stdin.on('error', (err) => this.log.warn('worker stdin error:', err.message))
 
       proc.stdout.setEncoding('utf8')
       proc.stdout.on('data', (chunk: string) => {
@@ -227,7 +232,11 @@ export abstract class PythonWorkerPlugin implements TTSPlugin {
         } catch {
           /* ignore */
         }
-        done(false)
+        // A ready-TIMEOUT isn't proof the engine is unusable (a slow first-run
+        // model download can exceed it) — don't latch `unavailable`; allow a
+        // later initialize() to respawn and retry.
+        this.readyPromise = null
+        done(false, false)
       }, this.readyTimeoutMs)
     })
   }

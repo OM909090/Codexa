@@ -1,7 +1,7 @@
 import { createLogger } from '@shared/logger'
 import type { IEventBus } from '../../contracts'
 import type { PluginRegistry } from '../plugins/PluginRegistry'
-import type { SpeakOptions, SynthParams, RuntimeHooks, Emotion } from './types'
+import type { SpeakOptions, SynthParams, RuntimeHooks } from './types'
 import { sanitizeForSpeech, isPronounceable } from './text'
 import { splitSentences } from './SentenceSplitter'
 import { inferEmotion, speedFor } from './EmotionAnalyzer'
@@ -90,8 +90,9 @@ export class VoiceRuntime {
   async synthOnce(text: string, opts: SpeakOptions): Promise<string | null> {
     const clean = sanitizeForSpeech(text)
     if (!clean || !isPronounceable(clean)) return null
-    const emotion: Emotion = opts.emotion ?? 'neutral'
-    const params: SynthParams = { voice: opts.voice, speed: opts.speed, noise: opts.noise, emotion }
+    // Same param derivation as live speech (emotion inference + speed clamp), so
+    // the Settings preview matches what the user will actually hear.
+    const params: SynthParams = buildSynthParams(clean, opts)
     const ac = new AbortController()
     const wav = await this.synthWith(opts.engine, clean, params, ac.signal)
     return wav ? this.toDataUrl(wav) : null
@@ -106,14 +107,7 @@ export class VoiceRuntime {
 
   // ── scheduler ─────────────────────────────────────────────────────────────
   private makeItem(text: string, opts: SpeakOptions): Item {
-    const emotion = opts.emotion ?? inferEmotion(text)
-    const params: SynthParams = {
-      voice: opts.voice,
-      speed: clampSpeed(opts.speed * speedFor(emotion)),
-      noise: opts.noise,
-      emotion
-    }
-    return { text, engine: opts.engine, params, epoch: this.epoch, synth: null }
+    return { text, engine: opts.engine, params: buildSynthParams(text, opts), epoch: this.epoch, synth: null }
   }
 
   /**
@@ -217,4 +211,11 @@ export class VoiceRuntime {
 /** Keep the combined user-rate × emotion multiplier within a sane band. */
 function clampSpeed(speed: number): number {
   return Math.min(2.0, Math.max(0.5, speed))
+}
+
+/** Single source of truth for synth params (emotion inference + clamped speed),
+ *  shared by live speech (makeItem) and the Settings preview (synthOnce). */
+function buildSynthParams(text: string, opts: SpeakOptions): SynthParams {
+  const emotion = opts.emotion ?? inferEmotion(text)
+  return { voice: opts.voice, speed: clampSpeed(opts.speed * speedFor(emotion)), noise: opts.noise, emotion }
 }
