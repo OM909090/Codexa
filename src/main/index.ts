@@ -3,7 +3,10 @@
 import './core/processWarnings'
 import { app, BrowserWindow, ipcMain, session } from 'electron'
 import { createLogger } from '@shared/logger'
+import { pathToFileURL } from 'node:url'
+import { join } from 'node:path'
 import { initFileLogging, disposeFileLogging } from './core/fileLogger'
+import { configureTrustedSenderEntries } from './security/IpcSenderGuard'
 import { createBackend, type BackendContext } from './backend/createBackend'
 
 // Persist all logs to ~/.config/codexa/logs/codexa.log before anything else, so
@@ -17,6 +20,16 @@ process.on('uncaughtException', (err) => log.error('uncaughtException:', err))
 process.on('unhandledRejection', (reason) => log.error('unhandledRejection:', reason))
 
 app.setName('Codexa')
+
+// Pin the EXACT packaged renderer entry URLs so the IPC sender-trust gate can
+// reject any other local file (a suffix check alone would trust
+// file:///tmp/evil/renderer/index.html). Prod only; dev uses the origin check.
+if (!process.env.ELECTRON_RENDERER_URL) {
+  configureTrustedSenderEntries([
+    pathToFileURL(join(__dirname, '../renderer/index.html')).href,
+    pathToFileURL(join(__dirname, '../renderer/island.html')).href
+  ])
+}
 
 // Spoken replies (KittenTTS clips) are played by an <audio> element in the
 // always-on-top island window, which is shown with showInactive() and never

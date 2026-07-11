@@ -203,7 +203,9 @@ export function listScrubbed(env: NodeJS.ProcessEnv = process.env): string[] {
  */
 const TEXT_SECRET_PATTERNS: readonly RegExp[] = [
   // Known provider token prefixes — highest-confidence, redact unconditionally.
-  /\b(?:sk-[a-zA-Z0-9]{16,}|sk-or-v1-[a-zA-Z0-9]{16,}|sk-ant-[a-zA-Z0-9-]{16,})\b/g,
+  // Allow dashed segments so modern OpenAI keys (sk-proj-…, sk-svcacct-…) and
+  // sk-or-v1-… / sk-ant-… are all caught, not just the pre-dash prefix.
+  /\bsk-(?:proj|svcacct|admin|or-v1|ant)?-?[A-Za-z0-9_-]{16,}\b/g,
   /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g,
   /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
   /\bAKIA[0-9A-Z]{16}\b/g,

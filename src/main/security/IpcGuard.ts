@@ -165,11 +165,22 @@ export class IpcGuard {
    * Combined check: lockout → channel → rate in one call for convenience.
    * Returns the channel config for further validation if needed.
    */
-  checkAll(senderWindowId: number, channel: string, workspace?: WorkspaceId, expectedWorkspace?: WorkspaceId): ChannelRateConfig | undefined {
+  checkAll(
+    senderWindowId: number,
+    channel: string,
+    workspace?: WorkspaceId,
+    expectedWorkspace?: WorkspaceId,
+    payloadBytes?: number
+  ): ChannelRateConfig | undefined {
     this.checkLockout(senderWindowId)
     this.checkChannel(senderWindowId, channel)
     if (workspace !== undefined && expectedWorkspace !== undefined) {
       this.checkOwnership(senderWindowId, workspace, expectedWorkspace)
+    }
+    // Fold payload-size enforcement into the convenience path so callers can't
+    // silently skip it (it was previously never part of checkAll).
+    if (payloadBytes !== undefined) {
+      this.checkPayloadSize(senderWindowId, channel, payloadBytes)
     }
     this.checkRate(senderWindowId, channel)
     return this.allowedChannels.get(channel)

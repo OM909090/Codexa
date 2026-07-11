@@ -85,17 +85,25 @@ const PROTECTED_HOME_RELATIVE: readonly string[] = [
  * happen to live inside a granted project root.
  */
 const SENSITIVE_FILENAME_PATTERNS: readonly RegExp[] = [
-  /^\.env(?:\..+)?$/,            // .env, .env.local, .env.production
-  /^id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?$/,
-  /^.*\.pem$/,
-  /^.*\.key$/,
-  /^.*\.p12$/,
-  /^.*\.pfx$/,
-  /^.*\.jks$/,
-  /^master\.key$/,
-  /^credentials\.json$/,
-  /^service[_-]?account.*\.json$/
+  /^\.env(?:\..+)?$/i,            // .env, .env.local, .env.production
+  /^id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?$/i,
+  /^.*\.pem$/i,
+  /^.*\.key$/i,
+  /^.*\.p12$/i,
+  /^.*\.pfx$/i,
+  /^.*\.jks$/i,
+  /^master\.key$/i,
+  /^credentials\.json$/i,
+  /^service[_-]?account.*\.json$/i
 ]
+
+/** On case-insensitive filesystems (macOS default, Windows) `~/.SSH/id_rsa`
+ *  resolves to the same file as `~/.ssh/id_rsa`, so case-sensitive protected-
+ *  path comparisons can be bypassed. Compare case-insensitively there. */
+const CASE_INSENSITIVE_FS = process.platform === 'darwin' || process.platform === 'win32'
+function fold(s: string): string {
+  return CASE_INSENSITIVE_FS ? s.toLowerCase() : s
+}
 
 export class PathValidator {
   private readonly roots = new Set<string>()
@@ -223,8 +231,10 @@ export class PathValidator {
   }
 
   private isWithinRoot(resolved: string): boolean {
+    const r = fold(resolved)
     for (const root of this.roots) {
-      if (resolved === root || resolved.startsWith(root + sep)) {
+      const b = fold(root)
+      if (r === b || r.startsWith(b + sep)) {
         return true
       }
     }
@@ -232,9 +242,11 @@ export class PathValidator {
   }
 
   private isProtected(resolved: string): boolean {
-    return this.protectedPaths.some(
-      (base) => resolved === base || resolved.startsWith(base + sep)
-    )
+    const r = fold(resolved)
+    return this.protectedPaths.some((base) => {
+      const b = fold(base)
+      return r === b || r.startsWith(b + sep)
+    })
   }
 
   /**

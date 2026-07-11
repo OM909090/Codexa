@@ -43,8 +43,13 @@ export class RateLimiter {
 
     // Enforce key-count cap to prevent hash-flooding.
     if (!this.hits.has(key) && this.hits.size >= MAX_TRACKED_KEYS) {
-      // Evict oldest-accessed key.
-      this.evictOldest()
+      // Drop fully-expired keys first…
+      this.gc()
+      // …and if still at capacity, FAIL CLOSED by rejecting the brand-new key.
+      // Evicting a live counter would reset an over-limit key's history — a
+      // caller could spray fresh keys to evict (and thus un-throttle) a key it
+      // is currently being rate-limited on. Never evict live counters.
+      if (this.hits.size >= MAX_TRACKED_KEYS) return false
     }
 
     const timestamps = this.hits.get(key)
@@ -102,19 +107,4 @@ export class RateLimiter {
     }
   }
 
-  /** Evict the least-recently-accessed key when at capacity. */
-  private evictOldest(): void {
-    let oldestKey: string | null = null
-    let oldestTime = Infinity
-    for (const [key, time] of this.lastAccess) {
-      if (time < oldestTime) {
-        oldestTime = time
-        oldestKey = key
-      }
-    }
-    if (oldestKey) {
-      this.hits.delete(oldestKey)
-      this.lastAccess.delete(oldestKey)
-    }
-  }
 }

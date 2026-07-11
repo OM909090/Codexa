@@ -28,8 +28,24 @@ import { createLogger } from '@shared/logger'
 
 const log = createLogger('security:ipc-sender')
 
-/** Renderer entry points shipped with the app (relative-path suffixes). */
+/** Renderer entry points shipped with the app (relative-path suffixes). Used
+ *  as a FALLBACK only when the exact packaged entry hrefs haven't been pinned
+ *  via {@link configureTrustedSenderEntries}. */
 const APP_ENTRY_SUFFIXES: readonly string[] = ['/renderer/index.html', '/renderer/island.html']
+
+/**
+ * Exact packaged renderer entry file URLs, pinned at boot from the real app
+ * directory. When set, the `file:` trust check requires an EXACT href match —
+ * so a crafted local page like `file:///tmp/evil/renderer/index.html` (which
+ * satisfies the suffix fallback) is rejected. Left null in unit tests (which
+ * can't compute an app path), where the suffix fallback applies.
+ */
+let trustedFileHrefs: Set<string> | null = null
+
+/** Pin the exact packaged entry file URLs (call once at boot, prod only). */
+export function configureTrustedSenderEntries(hrefs: string[]): void {
+  trustedFileHrefs = new Set(hrefs)
+}
 
 /** Maximum number of unique sender violations before escalating. */
 const MAX_VIOLATION_LOG = 50
@@ -54,7 +70,9 @@ export function isTrustedSenderUrl(url: string): boolean {
     return false
   }
   if (parsed.protocol === 'file:') {
-    // Packaged renderer: only the app's own entry files, not any local file.
+    // Prefer an EXACT match against the pinned packaged entry hrefs; a suffix
+    // check alone would trust ANY local file ending in the entry name.
+    if (trustedFileHrefs) return trustedFileHrefs.has(parsed.href)
     return APP_ENTRY_SUFFIXES.some((s) => parsed.pathname.endsWith(s))
   }
   // Dev renderer served by electron-vite — exact origin match only.
@@ -71,11 +89,12 @@ export function isValidWebContents(wc: WebContents): boolean {
   if (wc.isDestroyed()) return false
   // Check if crashed.
   if (wc.isCrashed()) return false
-  // Reject guest WebContents (<webview> tags). The getType() method returns
-  // 'webview' for guest contents, 'window' for main BrowserWindow contents,
-  // and 'browserView' for BrowserView contents.
+  // Allowlist rather than blocklist: only top-level BrowserWindow contents
+  // ('window') may drive privileged IPC. This rejects <webview> guests AND
+  // 'browserView' — the embedded agent browser, which hosts arbitrary,
+  // attacker-influenced web content and must never reach privileged channels.
   const type = wc.getType()
-  if (type === 'webview') return false
+  if (type !== 'window') return false
   return true
 }
 
