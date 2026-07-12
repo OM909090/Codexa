@@ -38,13 +38,6 @@ const SUGGESTIONS: Suggestion[] = [
   { id: 'screenshot', label: 'Screenshot', icon: <Monitor size={14} />, prompt: 'Take a screenshot of my desktop' }
 ]
 
-const QUICK_STARTS = [
-  { icon: <FolderSearch size={15} />, text: 'Explain the structure of my project' },
-  { icon: <Search size={15} />, text: 'Find all TODO comments in my codebase' },
-  { icon: <Globe size={15} />, text: "What's new in React 19?" },
-  { icon: <Monitor size={15} />, text: 'Take a screenshot of my desktop' }
-]
-
 interface DashboardProps {
   onSessionActivity?: () => void
 }
@@ -223,7 +216,7 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
       <section className="cdx-dash__primary">
         <div className="cdx-dash__stream" role="log" aria-live="polite" ref={streamRef}>
           {isEmpty ? (
-            <Onboarding onPick={send} />
+            <Onboarding />
           ) : (
             <MessageList tasks={tasks} />
           )}
@@ -557,7 +550,7 @@ function Panel({
   )
 }
 
-function Onboarding({ onPick }: { onPick: (text: string) => void }) {
+function Onboarding() {
   return (
     <motion.div className="cdx-onboard" variants={fadeUp} initial="hidden" animate="visible">
       <div className="cdx-onboard__bg" aria-hidden="true">
@@ -575,15 +568,6 @@ function Onboarding({ onPick }: { onPick: (text: string) => void }) {
       </div>
       <h1 className="cdx-onboard__title">Welcome to Codexa</h1>
       <p className="cdx-onboard__subtitle">Your AI assistant that can see, think, and build for you.</p>
-      <div className="cdx-onboard__quickstart">
-        <div className="cdx-onboard__qs-label">Try it now</div>
-        {QUICK_STARTS.map((q) => (
-          <button key={q.text} className="cdx-onboard__qs-item" onClick={() => onPick(q.text)}>
-            <span className="cdx-onboard__qs-icon">{q.icon}</span>
-            <span>{q.text}</span>
-          </button>
-        ))}
-      </div>
     </motion.div>
   )
 }
