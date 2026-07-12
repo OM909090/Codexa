@@ -27,6 +27,7 @@ import { MessageList } from '../components/MessageList'
 import { formatCost, formatRelativeTime, formatTokens } from '../lib/format'
 import { WORKSPACE_ACCENT } from '../lib/routes'
 import { pushToast } from '../components/Toast'
+import { SparklesCore } from '../components/SparklesCore'
 import { fadeUp } from '../lib/motion'
 import './Dashboard.css'
 
@@ -559,6 +560,16 @@ function Panel({
 function Onboarding({ onPick }: { onPick: (text: string) => void }) {
   return (
     <motion.div className="cdx-onboard" variants={fadeUp} initial="hidden" animate="visible">
+      <div className="cdx-onboard__bg" aria-hidden="true">
+        <SparklesCore
+          background="transparent"
+          minSize={0.6}
+          maxSize={1.4}
+          particleDensity={90}
+          speed={3}
+          particleColor="#aab2ff"
+        />
+      </div>
       <div className="cdx-onboard__icon">
         <Sparkles size={28} />
       </div>

@@ -288,6 +288,7 @@
 
 /* Onboarding — premium centered hero */
 .cdx-onboard {
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -297,6 +298,23 @@
      horizontally, while staying scrollable if the viewport is short. */
   margin: auto;
   text-align: center;
+}
+/* Animated sparkles field behind the hero. Extends beyond the 620px box for a
+   full-bleed feel; the stream clips the overflow. Non-interactive + masked so
+   particles fade toward the edges rather than ending in a hard rectangle. */
+.cdx-onboard__bg {
+  position: absolute;
+  inset: -160px -22vw;
+  z-index: 0;
+  pointer-events: none;
+  -webkit-mask-image: radial-gradient(ellipse 60% 60% at 50% 42%, #000 55%, transparent 100%);
+  mask-image: radial-gradient(ellipse 60% 60% at 50% 42%, #000 55%, transparent 100%);
+}
+.cdx-onboard__bg .cdx-sparkles__canvas { width: 100%; height: 100%; }
+/* Keep the real hero content above the particle field. */
+.cdx-onboard > *:not(.cdx-onboard__bg) { position: relative; z-index: 1; }
+@media (prefers-reduced-motion: reduce) {
+  .cdx-onboard__bg { display: none; }
 }
 /* Glowing gradient orb — the app's "presence", echoing the inspiration. */
 .cdx-onboard__icon {
