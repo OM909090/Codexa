@@ -79,7 +79,7 @@
 .cdx-mkt__loading { display: flex; flex-direction: column; align-items: center; gap: var(--cdx-space-3); padding: var(--cdx-space-8) 0; }
 .cdx-mkt__banner {
   display: flex; align-items: center; gap: 8px; padding: 8px 12px; margin-bottom: var(--cdx-space-3);
-  background: var(--cdx-state-warning-soft, rgba(251,191,36,0.12)); color: var(--cdx-state-warn-text, #fbbf24);
+  background: var(--cdx-state-warning-soft, rgba(251,191,36,0.12)); color: var(--cdx-state-warning-text, #fbbf24);
   border-radius: var(--cdx-radius-sm); font-size: var(--cdx-text-body-sm);
 }
 .cdx-mkt__attrib { margin-top: var(--cdx-space-5); font-size: var(--cdx-text-micro); color: var(--cdx-text-muted); }
@@ -87,8 +87,8 @@
 
 /* ── Add-MCP modal ────────────────────────────────────────────────────────── */
 .cdx-mkt__overlay {
-  position: fixed; inset: 0; z-index: 200; display: flex; align-items: center; justify-content: center;
-  background: rgba(0,0,0,0.5); backdrop-filter: blur(2px);
+  position: fixed; inset: 0; z-index: var(--cdx-z-modal, 1000); display: flex; align-items: center; justify-content: center;
+  background: var(--cdx-bg-overlay, rgba(0,0,0,0.5)); backdrop-filter: blur(2px);
 }
 .cdx-mkt__modal {
   width: min(480px, 92vw); background: var(--cdx-bg-elevated, #21262d);

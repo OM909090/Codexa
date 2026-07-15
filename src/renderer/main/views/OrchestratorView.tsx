@@ -48,6 +48,9 @@ export function OrchestratorView() {
   const active = run ? isActivePhase(run.phase) : false
 
   const submit = (): void => {
+    // Guard against a second Run (rapid click) while a run is starting but the
+    // phase hasn't flipped to active yet — otherwise start() fires twice.
+    if (busy) return
     const g = goal.trim() || run?.goal || 'General health audit'
     // commit ⇒ fix ⇒ deep; send the whole chain so the engine primes context.
     void start(g, { deep: deep || fix || commit, fix: fix || commit, commit })
@@ -85,6 +88,7 @@ export function OrchestratorView() {
           <button
             className={`cdx-orch__deep ${deep && !fix ? 'on' : ''} ${fix ? 'implied' : ''}`}
             onClick={() => setDeep((v) => !v)}
+            aria-pressed={deep || fix || commit}
             title="Run LLM mapping + analysis waves via isolated subagents"
           >
             <Zap size={13} /> Deep
@@ -92,6 +96,7 @@ export function OrchestratorView() {
           <button
             className={`cdx-orch__deep cdx-orch__fix ${fix || commit ? 'on' : ''} ${commit ? 'implied' : ''}`}
             onClick={() => setFix((v) => !v)}
+            aria-pressed={fix || commit}
             title="Run fixing + verifying waves — subagents EDIT code under file locks, then run tests"
           >
             <Wrench size={13} /> Fix
@@ -99,6 +104,7 @@ export function OrchestratorView() {
           <button
             className={`cdx-orch__deep cdx-orch__commit ${commit ? 'on' : ''}`}
             onClick={() => setCommit((v) => !v)}
+            aria-pressed={commit}
             title="Commit each fix atomically with the finding id (git only)"
           >
             <GitCommitHorizontal size={13} /> Commit
@@ -114,6 +120,7 @@ export function OrchestratorView() {
               whileTap={{ scale: 0.97 }}
               transition={SPRING_SNAPPY}
               onClick={submit}
+              disabled={busy}
             >
               <Play size={13} /> Run
             </motion.button>

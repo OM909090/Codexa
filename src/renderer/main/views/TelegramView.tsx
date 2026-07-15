@@ -129,7 +129,7 @@ export function TelegramView() {
             ) : (
               <div className="cdx-tg__sessions">
                 {tgSessions.map((s) => (
-                  <button key={s.id} className="cdx-tg__session" onClick={() => codexa.restoreSession(s.id)}>
+                  <button key={s.id} className="cdx-tg__session" onClick={() => void codexa.restoreSession(s.id).catch(() => pushToast('Failed to open session', 'error'))}>
                     <span className="cdx-tg__session-title">{s.title}</span>
                     <span className="cdx-tg__session-time">{formatRelativeTime(s.createdAt)}</span>
                   </button>

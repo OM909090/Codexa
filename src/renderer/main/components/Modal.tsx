@@ -1,9 +1,22 @@
 import * as Dialog from '@radix-ui/react-dialog'
 import { AnimatePresence, motion } from 'framer-motion'
-import type { ReactNode } from 'react'
+import type { ReactNode, CSSProperties } from 'react'
 import { X } from 'lucide-react'
 import { SPRING_SNAPPY, TRANSITION_FAST } from '../lib/motion'
 import './Modal.css'
+
+/** Screen-reader-only styling for the fallback dialog title. */
+const VISUALLY_HIDDEN: CSSProperties = {
+  position: 'absolute',
+  width: 1,
+  height: 1,
+  padding: 0,
+  margin: -1,
+  overflow: 'hidden',
+  clip: 'rect(0 0 0 0)',
+  whiteSpace: 'nowrap',
+  border: 0
+}
 
 interface ModalProps {
   open: boolean
@@ -38,6 +51,13 @@ export function Modal({ open, onClose, title, description, children, footer, siz
                 exit={{ opacity: 0, scale: 0.96, y: 12 }}
                 transition={SPRING_SNAPPY}
               >
+                {/* Radix requires a Dialog.Title for the dialog to be named for
+                    assistive tech (and warns if it's missing). When no visible
+                    title is provided, render a visually-hidden one so the
+                    dialog still has an accessible name. */}
+                {!title && (
+                  <Dialog.Title style={VISUALLY_HIDDEN}>Dialog</Dialog.Title>
+                )}
                 {(title || description) && (
                   <header className="cdx-modal__header">
                     <div className="cdx-modal__titles">

@@ -4,10 +4,13 @@ import { codexa, hasBridge } from '../lib/api'
 
 /**
  * Live view of the shared artifacts for a scope (a workspace, or
- * `workspace#conversation`). Refreshes on mount, whenever the PARENT agent
- * itself writes an artifact (a `write_artifact` tool_result), and whenever an
- * agent task finishes — that's when subagents have written their hand-off
- * artifacts. Debounced so a burst of events coalesces into one fetch.
+ * `workspace#conversation`). Refreshes on mount and — primarily — whenever the
+ * backend emits `artifact:changed(scope)` for THIS scope (the real write signal,
+ * fired for the parent's `write_artifact`, subagents' writes, and swarm output
+ * alike). The prior `done`/tool-result heuristic is kept as a back-compat
+ * fallback so refresh still works if the `artifact:changed` signal is ever
+ * unavailable (e.g. an older preload). Debounced so a burst of events coalesces
+ * into one fetch.
  */
 export function useArtifacts(scope: string): { artifacts: Artifact[]; refresh: () => void } {
   const [artifacts, setArtifacts] = useState<Artifact[]>([])
@@ -30,7 +33,15 @@ export function useArtifacts(scope: string): { artifacts: Artifact[]; refresh: (
       if (timer) return
       timer = setTimeout(() => { timer = null; refresh() }, 400)
     }
-    const unsub = codexa.onAgentEvent((e) => {
+    // Primary signal (§2.15): the backend tells us exactly when an artifact in a
+    // scope was written/overwritten, so this scope's bar refreshes off a real
+    // event instead of inferring it from agent activity.
+    const unsubArtifact = codexa.onArtifactChanged((changedScope) => {
+      if (changedScope === scope) schedule()
+    })
+    // Fallback heuristic (kept for back-compat): infer a likely write from the
+    // agent stream when the direct signal isn't observed.
+    const unsubAgent = codexa.onAgentEvent((e) => {
       if (e.type === 'tool_call' && e.name === 'write_artifact') {
         artifactCallsRef.current.add(e.toolId)
         return
@@ -45,8 +56,8 @@ export function useArtifacts(scope: string): { artifacts: Artifact[]; refresh: (
       }
       if (e.type === 'done' || (e.type === 'subagent' && e.status === 'completed')) schedule()
     })
-    return () => { if (timer) clearTimeout(timer); unsub() }
-  }, [refresh])
+    return () => { if (timer) clearTimeout(timer); unsubArtifact(); unsubAgent() }
+  }, [refresh, scope])
 
   return { artifacts, refresh }
 }

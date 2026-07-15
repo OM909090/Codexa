@@ -22,7 +22,15 @@ export type WireFormat = z.infer<typeof WireFormat>
 export const ProviderSettings = z.object({
   baseURL: z.string().default('https://openrouter.ai/api/v1'),
   apiKey: z.string().default(''),
-  model: z.string().default('anthropic/claude-3.5-sonnet'),
+  /**
+   * Active model id. Default is the EMPTY "auto/unset" sentinel (bugfix.md
+   * §2.25 / Property 18): an empty value means "no model explicitly chosen", so
+   * `ProviderService` derives the default FROM the live `/models` registry
+   * (`resolveDefaultModel`) rather than a hardcoded string, falling back to
+   * `ProviderService.FALLBACK_MODEL` only when `/models` is empty/unreachable.
+   * A NON-EMPTY value is an explicit user choice and is always honored verbatim.
+   */
+  model: z.string().default(''),
   wireFormat: WireFormat.default('auto'),
   // 0 = auto: let the model decide its output length (OpenAI omits the cap;
   // Anthropic, which requires a cap, uses a generous default).
@@ -141,12 +149,13 @@ export const VoiceSettings = z.object({
    * island mode a captured utterance is NOT sent to the agent immediately: it's
    * HELD for this long, and any further speech that arrives within the window is
    * COMBINED and RESETS the timer. Only once the user has paused for the full
-   * window is the entire combined message sent as ONE turn (answered via the
-   * `say` tool). This sits ON TOP of `endpointMs` (which ends one clip); this
-   * one stitches consecutive clips into a single message. 0 = send each
-   * utterance immediately (no aggregation). Default 2.5s.
+   * window is the entire combined message sent as ONE turn. This sits ON TOP
+   * of `endpointMs` (which ends one clip); this one stitches consecutive clips
+   * into a single message. 0 = send each utterance immediately. The 650ms
+   * default tolerates a natural micro-pause without adding the old 2.5s delay
+   * to every voice response.
    */
-  aggregateMs: z.number().int().min(0).max(10_000).default(2500),
+  aggregateMs: z.number().int().min(0).max(10_000).default(650),
   /** Hard cap for one renderer VAD utterance clip. Prevents runaway recordings. */
   maxSegmentMs: z.number().int().min(5_000).max(60_000).default(15_000),
   /** Max queued overheard utterances before the wake word in island mode. */
@@ -238,6 +247,33 @@ export const SearchSettings = z.object({
 })
 export type SearchSettings = z.infer<typeof SearchSettings>
 
+/**
+ * Semantic retrieval (vector-embedding RAG). Past turns are embedded and stored
+ * as vectors; each new turn retrieves the most relevant memories by cosine
+ * similarity and pins them into the prompt as an extra context layer. Uses an
+ * OpenAI-compatible `/embeddings` endpoint — by default the SAME provider
+ * (baseURL/apiKey) as chat, overridable so a user can point embeddings at a
+ * local server (Ollama/LM Studio/llama.cpp) or OpenAI while chatting elsewhere.
+ * Degrades gracefully: if the endpoint doesn't support embeddings, retrieval
+ * disables itself for the session and the deterministic digest + knowledge
+ * graph layers still apply — so this is safe to leave enabled.
+ */
+export const RetrievalSettings = z.object({
+  enabled: z.boolean().default(true),
+  /** Embedding model id. `text-embedding-3-small` (OpenAI) is a safe default;
+   *  local servers typically accept any model string (e.g. `nomic-embed-text`). */
+  embedModel: z.string().default('text-embedding-3-small'),
+  /** Embeddings endpoint base URL. Empty = reuse `provider.baseURL`. */
+  baseURL: z.string().default(''),
+  /** Embeddings API key. Empty = reuse `provider.apiKey`. */
+  apiKey: z.string().default(''),
+  /** Max memories injected per turn (Req 10.4 — configurable maximum count). */
+  maxResults: z.number().int().min(1).max(50).default(5),
+  /** Minimum cosine similarity for a memory to be considered relevant (0..1). */
+  minScore: z.number().min(0).max(1).default(0.35)
+})
+export type RetrievalSettings = z.infer<typeof RetrievalSettings>
+
 export const ApprovalPolicy = z.enum(['auto', 'confirm-destructive', 'confirm-all'])
 export type ApprovalPolicy = z.infer<typeof ApprovalPolicy>
 
@@ -294,9 +330,9 @@ export const Settings = z.object({
   telegram: TelegramSettings.default(() => TelegramSettings.parse({})),
   whatsapp: WhatsAppSettings.default(() => WhatsAppSettings.parse({})),
   search: SearchSettings.default(() => SearchSettings.parse({})),
+  retrieval: RetrievalSettings.default(() => RetrievalSettings.parse({})),
   limits: OperationalLimits.default(() => OperationalLimits.parse({})),
-  approvalPolicy: ApprovalPolicy.default('confirm-destructive'),
-  location: z.string().default('local')
+  approvalPolicy: ApprovalPolicy.default('confirm-destructive')
 })
 export type Settings = z.infer<typeof Settings>
 
@@ -305,7 +341,40 @@ export function defaultSettings(): Settings {
 }
 
 /** Keys whose values must never leave the main process unredacted. */
-export const SECRET_PATHS: readonly string[] = ['provider.apiKey', 'telegram.botToken']
+export const SECRET_PATHS: readonly string[] = ['provider.apiKey', 'telegram.botToken', 'retrieval.apiKey']
+
+/**
+ * Redaction marker used in the settings save→consume diagnostic trace (defect
+ * 1.24 / §2.24). A secret leaf (see {@link SECRET_PATHS}) records ONLY that its
+ * key changed — its value is replaced with this marker so a raw secret never
+ * reaches a log line or the in-memory {@link SettingsChange}.
+ */
+export const REDACTED = '***'
+
+/**
+ * One changed leaf in a {@link SettingsChange}. `path` is the dotted key-path
+ * (e.g. `provider.model`). For a secret leaf, `secret` is true and both `from`
+ * and `to` are {@link REDACTED} — the real secret value is never stored.
+ */
+export interface SettingsChangeEntry {
+  path: string
+  secret: boolean
+  from: unknown
+  to: unknown
+}
+
+/**
+ * The redacted diff of the most recent `ConfigService.save`, exposed via
+ * `IConfigService.lastChange()` for the dev-only settings diagnostics surface
+ * (§2.24). `changed` lists the dotted key-paths whose value changed (empty for
+ * a no-op save); `entries` carries the parallel per-path redacted diff. This is
+ * purely observational — it never affects what is saved or which consumer fires.
+ */
+export interface SettingsChange {
+  at: number
+  changed: string[]
+  entries: SettingsChangeEntry[]
+}
 
 /** Recursive partial used for settings patches crossing the IPC boundary. */
 export type DeepPartialSettings = {

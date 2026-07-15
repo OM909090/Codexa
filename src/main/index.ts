@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { initFileLogging, disposeFileLogging } from './core/fileLogger'
 import { configureTrustedSenderEntries } from './security/IpcSenderGuard'
 import { createBackend, type BackendContext } from './backend/createBackend'
+import { reportError } from './core/ErrorReporter'
 
 // Persist all logs to ~/.config/codexa/logs/codexa.log before anything else, so
 // boot + voice + MCP lines are captured on disk (not just the console).
@@ -16,8 +17,36 @@ const logFile = initFileLogging()
 const log = createLogger('main')
 if (logFile) log.info('file logging →', logFile)
 
-process.on('uncaughtException', (err) => log.error('uncaughtException:', err))
-process.on('unhandledRejection', (reason) => log.error('unhandledRejection:', reason))
+// Global crash backstop (fail-loud spine): a top-level uncaught error or
+// unhandled rejection used to be logged ONLY — invisible to the user. Route it
+// through the unified error contract so it surfaces as a toast once the backend
+// (and its bus) is up. `reportUncaught` is a hoisted declaration referenced by
+// the handlers below; `ctx` is resolved at call time (null until boot), and the
+// report is fully guarded so a crash handler can never throw.
+function reportUncaught(code: string, err: unknown): void {
+  const bus = ctx?.bus
+  if (!bus) return
+  try {
+    reportError(bus, {
+      code,
+      source: 'process',
+      severity: 'error',
+      userMessage: 'An unexpected internal error occurred. Some work may not have completed.',
+      error: err,
+      recoverable: false
+    })
+  } catch {
+    /* a crash handler must never throw */
+  }
+}
+process.on('uncaughtException', (err) => {
+  log.error('uncaughtException:', err)
+  reportUncaught('process.uncaught_exception', err)
+})
+process.on('unhandledRejection', (reason) => {
+  log.error('unhandledRejection:', reason)
+  reportUncaught('process.unhandled_rejection', reason)
+})
 
 app.setName('Codexa')
 
@@ -191,7 +220,17 @@ app.on('before-quit', (e) => {
       }
       ctx = null
     }
-    await disposeFileLogging()
-    app.exit(0)
+    // Guarantee the process actually exits: before-quit already called
+    // preventDefault() + latched `quitting`, so if disposeFileLogging() throws
+    // (e.g. a log write-stream EPIPE on final flush) and we didn't reach
+    // app.exit, the app would hang with its window closed but process alive
+    // (unquittable). try/finally makes the exit unconditional.
+    try {
+      await disposeFileLogging()
+    } catch (err) {
+      log.error('dispose file logging failed:', err)
+    } finally {
+      app.exit(0)
+    }
   })()
 })

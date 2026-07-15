@@ -1,4 +1,13 @@
-import type { AgentEvent, IslandState, VoiceState, WorkspaceId } from './types'
+import type {
+  ActivitySnapshot,
+  AgentEvent,
+  AppError,
+  ChannelHealth,
+  IslandState,
+  ToolFailure,
+  VoiceState,
+  WorkspaceId
+} from './types'
 import type { Settings } from './settings'
 
 /**
@@ -32,6 +41,13 @@ export interface BusEvents {
    */
   'voice:notice': (notice: import('./types').VoiceNotice) => void
   'settings:changed': (settings: Settings) => void
+  /**
+   * The unified error contract. Any subsystem that hits a failure it can't
+   * silently and fully recover from emits one of these (via `reportError`); the
+   * RendererFanout forwards it and the renderer surfaces it as a toast. This is
+   * the "fail loud" spine — no subsystem may swallow an error without one.
+   */
+  'app:error': (err: AppError) => void
   'workspace:active-changed': (workspace: WorkspaceId) => void
   'mcp:tools-changed': () => void
   'browser:state': (state: import('./types').BrowserState) => void
@@ -63,6 +79,37 @@ export interface BusEvents {
   'marketplace:changed': () => void
   /** A multi-agent orchestration (Swarm) run emitted a progress update. */
   'orchestration:event': (event: import('./orchestration').OrchEvent) => void
+  /**
+   * A tool result came back with `isError`. Emitted in ADDITION to — never a
+   * replacement for — the existing `agent:event` `tool_result { isError }`
+   * timeline row: that inline row still renders in place; this event lets the
+   * SAME failure also surface globally (toast/indicator) so a tool failure is
+   * never mistaken for a success on any view.
+   */
+  'tool:failed': (f: ToolFailure) => void
+  /**
+   * A long-lived channel (voice/telegram/whatsapp) changed liveness — one of
+   * connected/degraded/disconnected/retrying. Emitted at each real transition
+   * so the renderer can render a live per-channel status.
+   */
+  'channel:health': (h: ChannelHealth) => void
+  /**
+   * The live per-workspace/channel activity snapshot changed — which session is
+   * active and what it's currently doing — so the renderer can bind a "what's
+   * happening" view without polling.
+   */
+  'activity:changed': (a: ActivitySnapshot) => void
+  /**
+   * An artifact was written/overwritten in the given `scope`. Lets artifact
+   * surfaces refresh off a real signal instead of a done/tool heuristic.
+   */
+  'artifact:changed': (scope: string) => void
+  /**
+   * A browser navigation / in-page DOM change invalidated the last `snapshot()`
+   * / `inspectAt()` ref map (`reason` says why), signalling that a fresh
+   * snapshot is needed before acting on a stale `data-codexa-ref`.
+   */
+  'browser:clickmap-stale': (reason: string) => void
 }
 
 export type BusEventName = keyof BusEvents

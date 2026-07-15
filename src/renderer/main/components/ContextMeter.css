@@ -2,7 +2,7 @@
    look via shared theme tokens, but with its own `cdx-ctxmeter` prefix so it
    can drop into any workspace sidebar without depending on Dashboard styles. */
 .cdx-ctxmeter {
-  font-size: 11.5px;
+  font-size: var(--cdx-text-caption);
   color: var(--cdx-text-tertiary, #8b949e);
   font-variant-numeric: tabular-nums;
 }

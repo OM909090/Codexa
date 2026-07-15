@@ -1,4 +1,4 @@
-import { WebContentsView, session as electronSession, type BrowserWindow } from 'electron'
+import { WebContentsView, session as electronSession, type BrowserWindow, type WebContents } from 'electron'
 import { createLogger } from '@shared/logger'
 import type { Rect, BrowserState } from '@shared/types'
 import type { ClipInspect } from '@shared/ipc'
@@ -25,6 +25,15 @@ const BROWSER_PARTITION = 'persist:codexa-agent-browser'
 export class BrowserController implements IBrowserController {
   private view: WebContentsView | null = null
   private bounds: Rect = { x: 0, y: 0, width: 800, height: 600 }
+  /**
+   * True once a `snapshot()` has tagged the page with numbered
+   * `data-codexa-ref`s and not yet been invalidated by a navigation. Gates the
+   * `browser:clickmap-stale` signal so it fires ONLY when there is an
+   * outstanding click-map to go stale — never when no snapshot was taken, and
+   * only once per snapshot (cleared on the first invalidating navigation, re-armed
+   * by the next snapshot). Prevents spamming the agent on every navigation.
+   */
+  private clickmapOutstanding = false
 
   constructor(private readonly bus: IEventBus) {}
 
@@ -55,10 +64,34 @@ export class BrowserController implements IBrowserController {
     view.setVisible(false)
     view.setBounds(this.bounds)
 
-    const wc = view.webContents
+    this.bindLifecycle(view.webContents)
+    log.info('embedded browser attached')
+  }
+
+  /**
+   * Wire the browser's lifecycle listeners (navigation state refresh + the
+   * scheme/popup firewall) onto a `webContents`. Extracted from {@link attach}
+   * so the navigation → click-map-staleness behavior is unit-testable with a
+   * fake `webContents` (the real `attach` needs a live Electron window). The
+   * firewall handlers (`setWindowOpenHandler`/`will-navigate`/`will-redirect`)
+   * are moved verbatim — their behavior is unchanged.
+   */
+  private bindLifecycle(wc: WebContents): void {
     const emit = (): void => this.emitState()
-    wc.on('did-navigate', emit)
-    wc.on('did-navigate-in-page', emit)
+    // A committed navigation (full OR in-page) re-renders the DOM and
+    // invalidates the numbered `data-codexa-ref` click-map from the last
+    // snapshot(). Signal staleness (only when a map is outstanding) IN ADDITION
+    // to the usual state refresh, so the agent re-snapshots before acting on a
+    // now-stale ref. `page-title-updated`/`did-start-loading`/`did-stop-loading`
+    // don't change element identity, so they only refresh state (unchanged).
+    wc.on('did-navigate', () => {
+      emit()
+      this.signalClickmapStale('did-navigate')
+    })
+    wc.on('did-navigate-in-page', () => {
+      emit()
+      this.signalClickmapStale('did-navigate-in-page')
+    })
     wc.on('page-title-updated', emit)
     wc.on('did-start-loading', emit)
     wc.on('did-stop-loading', emit)
@@ -90,7 +123,6 @@ export class BrowserController implements IBrowserController {
         log.warn('blocked redirect to disallowed target', url)
       }
     })
-    log.info('embedded browser attached')
   }
 
   /**
@@ -320,6 +352,11 @@ export class BrowserController implements IBrowserController {
     })()`
     const res = (await wc.executeJavaScript(js)) as unknown
     const text = typeof res === 'string' ? res : ''
+    // A numbered `data-codexa-ref` click-map is now outstanding: arm the
+    // staleness signal so the next invalidating navigation warns the agent to
+    // re-snapshot before acting on a ref. Additive tracking only — the returned
+    // click-map (and the injected refs clickRef/fillRef act on) are unchanged.
+    this.clickmapOutstanding = true
     return text || '(no interactive elements found)'
   }
 
@@ -375,6 +412,20 @@ export class BrowserController implements IBrowserController {
 
   private emitState(): void {
     this.bus.emit('browser:state', this.state())
+  }
+
+  /**
+   * Emit `browser:clickmap-stale` over the bus IFF a snapshot() ref map is
+   * outstanding, then clear the flag so a single navigation signals exactly
+   * once (re-armed by the next snapshot). No-op when no snapshot was taken —
+   * so we never spam the agent on ordinary navigations with no click-map in
+   * play. Routes over the existing spine (RendererFanout → IPC → renderer
+   * consumer); introduces no parallel mechanism (Requirement 3.3 / Property 24).
+   */
+  private signalClickmapStale(reason: string): void {
+    if (!this.clickmapOutstanding) return
+    this.clickmapOutstanding = false
+    this.bus.emit('browser:clickmap-stale', reason)
   }
 
   private toViewPixels(nx: number, ny: number): { x: number; y: number } {

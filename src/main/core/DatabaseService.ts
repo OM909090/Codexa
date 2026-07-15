@@ -34,7 +34,19 @@ export class DatabaseService implements IDatabaseService {
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     try { chmodSync(dir, 0o700) } catch { /* best-effort on pre-existing dirs */ }
 
-    this.db = new Database(this.path)
+    // Opening the handle can fail (corrupt file, WAL lock held by another
+    // process, unreadable path). Without a guard the raw better-sqlite3 error
+    // would propagate up and crash the entire main process during boot. Wrap
+    // it so the failure surfaces as a clear, actionable message; behavior is
+    // otherwise identical (a working DB opens exactly as before).
+    try {
+      this.db = new Database(this.path)
+    } catch (err) {
+      log.error('failed to open database', this.path, err)
+      throw new Error(
+        `Failed to open database at ${this.path}: ${err instanceof Error ? err.message : String(err)}`
+      )
+    }
     try { chmodSync(this.path, 0o600) } catch (err) { log.warn('could not chmod db file', err) }
     // WAL mode creates -wal/-shm sidecar files that also hold live data.
     try {
@@ -78,7 +90,7 @@ export class DatabaseService implements IDatabaseService {
    * conversations and contacts survive an app restart/upgrade.
    */
   private migrate(): void {
-    const SCHEMA_VERSION = 9
+    const SCHEMA_VERSION = 16
     const current = this.db.pragma('user_version', { simple: true }) as number
 
     // All schema mutations run in ONE transaction so a mid-migration failure
@@ -119,6 +131,17 @@ export class DatabaseService implements IDatabaseService {
         content TEXT,
         meta TEXT,
         created_at INTEGER
+      );
+
+      -- Logical conversation → durable session mapping (v10). Workspaces such
+      -- as WhatsApp have one isolated conversation per remote JID; keeping this
+      -- mapping only in ChatService made every contact start a new agent session
+      -- after an app restart even though the transcript was still on disk.
+      CREATE TABLE IF NOT EXISTS conversation_sessions (
+        conversation_key TEXT PRIMARY KEY,
+        session_id       TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        workspace        TEXT NOT NULL,
+        updated_at       INTEGER NOT NULL
       );
 
       -- Episodic memory: one row per completed agent task (v6, additive). Lets
@@ -163,6 +186,14 @@ export class DatabaseService implements IDatabaseService {
         input_tokens INTEGER DEFAULT 0,
         output_tokens INTEGER DEFAULT 0,
         cost_usd REAL DEFAULT 0,
+        -- v15: per-call metrics. model attributes the row to a specific model
+        -- (per-model distribution); cached/reasoning are provider-conditional
+        -- token dimensions; latency_ms is the response generation time. All
+        -- additive — old rows read model=NULL and 0 for the numeric columns.
+        model TEXT,
+        cached_tokens INTEGER DEFAULT 0,
+        reasoning_tokens INTEGER DEFAULT 0,
+        latency_ms INTEGER DEFAULT 0,
         created_at INTEGER
       );
 
@@ -176,6 +207,7 @@ export class DatabaseService implements IDatabaseService {
         country TEXT,
         flag TEXT,
         paused INTEGER DEFAULT 0,
+        quarantined INTEGER DEFAULT 0,
         last_active_at INTEGER,
         updated_at INTEGER
       );
@@ -188,6 +220,31 @@ export class DatabaseService implements IDatabaseService {
         direction TEXT,
         text TEXT,
         created_at INTEGER
+      );
+
+      -- Durable unsent replies for the unattended WhatsApp bridge (v10).
+      -- A process restart or machine reboot must not erase messages produced
+      -- while the socket was reconnecting.
+      CREATE TABLE IF NOT EXISTS whatsapp_outbox (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        jid        TEXT NOT NULL,
+        text       TEXT NOT NULL,
+        position   INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      -- Inbound dead-letter store (v11, section 2.12). An inbound WhatsApp turn
+      -- that crashes or times out before producing a reply is captured here
+      -- (with a bounded attempts counter) IN ADDITION to the Phase-1 apology, so
+      -- no inbound message is silently lost and a later retry can be capped.
+      -- Purely additive — empty on upgrade, never touches existing history.
+      CREATE TABLE IF NOT EXISTS whatsapp_dead_letters (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        jid        TEXT NOT NULL,
+        text       TEXT NOT NULL,
+        reason     TEXT,
+        attempts   INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL
       );
 
       -- Shared artifact store (v7, additive): the durable hand-off surface for
@@ -207,12 +264,52 @@ export class DatabaseService implements IDatabaseService {
         updated_at INTEGER NOT NULL
       );
 
+      -- Artifact version history (v12, section 2.16). When a (scope,name)
+      -- artifact is overwritten, its current head row is copied here BEFORE the
+      -- head is updated (version+1), so no prior version is silently lost. The
+      -- artifacts head row is the active artifact; these are the superseded ones
+      -- (lifecycle draft -> active -> versioned -> archived). FK to artifacts(id)
+      -- ON DELETE CASCADE so deleting a head takes its history with it. Purely
+      -- additive -- empty on upgrade, never touches existing rows.
+      CREATE TABLE IF NOT EXISTS artifact_versions (
+        id            TEXT PRIMARY KEY,
+        artifact_id   TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
+        scope         TEXT NOT NULL,
+        name          TEXT NOT NULL,
+        version       INTEGER NOT NULL,
+        content       TEXT,
+        producer      TEXT,
+        superseded_at INTEGER NOT NULL
+      );
+
+      -- Per-subagent results (v13, section 2.18). One row per subagent's FINAL
+      -- outcome from a settled spawn_subagents batch, keyed by parent_task_id so
+      -- a parent's individual per-node results survive beyond the aggregate
+      -- summary string and can be audited later. files_touched holds a JSON
+      -- array. Purely additive -- empty on upgrade; the aggregate summary +
+      -- spawnBatchDetailed results are unchanged (this store is in ADDITION).
+      CREATE TABLE IF NOT EXISTS subagent_results (
+        id             TEXT PRIMARY KEY,
+        parent_task_id TEXT NOT NULL,
+        sub_agent_id   TEXT NOT NULL,
+        role           TEXT,
+        title          TEXT,
+        status         TEXT,
+        summary        TEXT,
+        files_touched  TEXT,
+        error          TEXT,
+        created_at     INTEGER NOT NULL
+      );
+
       CREATE INDEX IF NOT EXISTS idx_messages_session ON messages (session_id);
       CREATE INDEX IF NOT EXISTS idx_sessions_created ON sessions (created_at);
+      CREATE INDEX IF NOT EXISTS idx_conversation_sessions_session ON conversation_sessions (session_id);
       CREATE INDEX IF NOT EXISTS idx_episodes_ws ON episodes (workspace, ended_at);
       CREATE INDEX IF NOT EXISTS idx_episodes_outcome ON episodes (workspace, outcome, ended_at);
       CREATE UNIQUE INDEX IF NOT EXISTS idx_artifacts_scope_name ON artifacts (scope, name);
       CREATE INDEX IF NOT EXISTS idx_artifacts_scope ON artifacts (scope, updated_at);
+      CREATE INDEX IF NOT EXISTS idx_artifact_versions_scope_name ON artifact_versions (scope, name, version);
+      CREATE INDEX IF NOT EXISTS idx_subagent_results_parent ON subagent_results (parent_task_id, id);
 
       -- Marketplace registry (v8, additive): installed MCP servers + skills.
       -- Metadata store only — installing an MCP server records its launch spec
@@ -234,6 +331,8 @@ export class DatabaseService implements IDatabaseService {
       CREATE INDEX IF NOT EXISTS idx_usage_events_ws ON usage_events (workspace, created_at);
       CREATE INDEX IF NOT EXISTS idx_wa_messages_jid ON whatsapp_messages (jid, id);
       CREATE INDEX IF NOT EXISTS idx_wa_contacts_active ON whatsapp_contacts (last_active_at);
+      CREATE INDEX IF NOT EXISTS idx_wa_outbox_jid ON whatsapp_outbox (jid, position, id);
+      CREATE INDEX IF NOT EXISTS idx_wa_dead_letters_jid ON whatsapp_dead_letters (jid, id);
 
       -- ── Knowledge graph (v5, additive) ───────────────────────────────────
       -- A local, cross-session property graph derived from everything already
@@ -311,11 +410,56 @@ export class DatabaseService implements IDatabaseService {
     // against re-adding it so the migration stays idempotent.
     this.addColumnIfMissing('whatsapp_contacts', 'paused', 'INTEGER DEFAULT 0')
 
+    // Corrupted-session quarantine (Requirement 2.11): add the `quarantined`
+    // marker to pre-existing whatsapp_contacts tables. Additive + guarded so
+    // old rows load as not-quarantined (default 0) — back-compat preserved.
+    this.addColumnIfMissing('whatsapp_contacts', 'quarantined', 'INTEGER DEFAULT 0')
+
     // 5 → 6: add the `meta` column to pre-existing messages tables so the tool
     // trail (assistant tool_use blocks + compact tool_result blocks) persists
     // alongside each turn. Additive + guarded — existing rows keep NULL meta and
     // load as plain text (back-compat).
     this.addColumnIfMissing('messages', 'meta', 'TEXT')
+
+    // 14 → 15: per-call usage metrics on the append-only usage_events ledger —
+    // model attribution + cached/reasoning token dimensions + response latency.
+    // Additive + guarded so existing installs keep their usage history; old rows
+    // load with model=NULL and 0 for the numeric columns (degrade gracefully).
+    this.addColumnIfMissing('usage_events', 'model', 'TEXT')
+    this.addColumnIfMissing('usage_events', 'cached_tokens', 'INTEGER DEFAULT 0')
+    this.addColumnIfMissing('usage_events', 'reasoning_tokens', 'INTEGER DEFAULT 0')
+    this.addColumnIfMissing('usage_events', 'latency_ms', 'INTEGER DEFAULT 0')
+    // Index the model column for the per-model distribution aggregate. Created
+    // AFTER the column is guaranteed to exist (fresh installs via CREATE TABLE;
+    // existing installs via the addColumnIfMissing above), so an upgrade never
+    // references a not-yet-added column inside the migration transaction.
+    try {
+      this.db.exec('CREATE INDEX IF NOT EXISTS idx_usage_events_model ON usage_events (model, created_at)')
+    } catch (err) {
+      log.warn('could not create idx_usage_events_model', err)
+    }
+
+    // 15 → 16: semantic-retrieval vector store (Req 10). One row per embedded
+    // memory — the text, its provider embedding (Float32 bytes in `vector`), a
+    // dedup `hash`, and the `scope` (workspace or workspace#conversation) it
+    // belongs to. Purely additive: empty on upgrade, never touches history. A
+    // UNIQUE (scope, hash) index makes re-indexing the same text idempotent.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS memory_embeddings (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        scope      TEXT NOT NULL,
+        kind       TEXT,
+        role       TEXT,
+        text       TEXT NOT NULL,
+        hash       TEXT NOT NULL,
+        model      TEXT,
+        dim        INTEGER NOT NULL,
+        vector     BLOB NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_mem_emb_scope ON memory_embeddings (scope, created_at);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_mem_emb_dedup ON memory_embeddings (scope, hash);
+    `)
 
     // Full-text search over node names/summaries for the UI + lexical retrieval.
     // FTS5 is usually compiled into better-sqlite3, but guard it: if the virtual
@@ -384,7 +528,17 @@ export class DatabaseService implements IDatabaseService {
 
       CREATE INDEX IF NOT EXISTS idx_orch_slices_run   ON orch_slices (run_id);
       CREATE INDEX IF NOT EXISTS idx_orch_edges_run    ON orch_edges (run_id);
+      -- Composite lookup/dedupe index on the edge identity tuple. Intentionally
+      -- NON-unique: OrchestrationRepository.saveEdges does a plain INSERT (no
+      -- OR IGNORE / UPSERT) after DELETE-by-run, so a run legitimately may hold
+      -- repeated (run_id,src,dst) tuples with different weights — a UNIQUE index
+      -- would throw and break existing inserts. See CROSS_TERRITORY_NEEDS for
+      -- the UNIQUE/PK gap that requires a repository-side OR IGNORE change first.
+      CREATE INDEX IF NOT EXISTS idx_orch_edges_run_src_dst ON orch_edges (run_id, src, dst);
       CREATE INDEX IF NOT EXISTS idx_orch_findings_run ON orch_findings (run_id);
+      -- orch_runs.latestRun() sorts by created_at; per-workspace filtering and
+      -- the workspace column both benefit from this composite index.
+      CREATE INDEX IF NOT EXISTS idx_orch_runs_workspace ON orch_runs (workspace, created_at);
     `)
 
       this.db.pragma(`user_version = ${SCHEMA_VERSION}`)

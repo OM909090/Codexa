@@ -57,6 +57,12 @@
   line-height: 1.6;
   color: var(--cdx-text-secondary);
   padding: var(--cdx-space-1) 0;
+  /* Long unbroken tokens (URLs, hashes, paths) wrap inside the message column
+     instead of widening the view; min-width:0 lets it shrink as a flex child.
+     No-op at wide widths — normal prose never hits the wrap boundary (Req 2.28). */
+  min-width: 0;
+  overflow-wrap: break-word;
+  word-break: break-word;
 }
 .cdx-msg__text :first-child { margin-top: 0; }
 .cdx-msg__text :last-child { margin-bottom: 0; }
@@ -66,6 +72,9 @@
   border: 1px solid var(--cdx-border-subtle);
   border-radius: var(--cdx-radius-md);
   padding: var(--cdx-space-3);
+  /* Code blocks scroll within their own box (max-width caps them to the column)
+     rather than stretching the message view. No-op at wide widths (Req 2.28). */
+  max-width: 100%;
   overflow-x: auto;
   font-family: var(--cdx-font-mono);
   font-size: var(--cdx-text-code);
@@ -79,6 +88,8 @@
 }
 .cdx-msg__text pre code { background: none; padding: 0; }
 .cdx-msg__text a { color: var(--cdx-text-accent); }
+/* Markdown images never exceed the message column width (Req 2.28). */
+.cdx-msg__text img { max-width: 100%; height: auto; }
 .cdx-msg__text ul, .cdx-msg__text ol { margin: 0 0 var(--cdx-space-2); padding-left: var(--cdx-space-5); }
 .cdx-msg__text table { border-collapse: collapse; width: 100%; }
 .cdx-msg__text th, .cdx-msg__text td {
@@ -275,7 +286,7 @@
   color: var(--cdx-text-tertiary);
   font-style: italic;
 }
-.cdx-notice.warn { color: var(--cdx-state-warn-text, #fbbf24); }
+.cdx-notice.warn { color: var(--cdx-state-warning-text, #fbbf24); }
 .cdx-notice__icon { flex-shrink: 0; opacity: 0.8; }
 .cdx-notice__text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
@@ -340,3 +351,47 @@
 .cdx-todos__item--in_progress { background: var(--cdx-interactive-hover); }
 .cdx-todos__item--in_progress .cdx-todos__text { color: var(--cdx-text-primary); font-weight: 500; }
 .cdx-todos__text { min-width: 0; }
+
+/* Abnormal task-stop footer (S6): surfaces max-steps / error / cancelled stops
+   so an agent halt is never silent. */
+.cdx-task__stop {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  margin-top: 2px;
+  padding: 4px 8px;
+  border-radius: var(--cdx-radius-sm);
+  font-size: var(--cdx-text-micro);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--cdx-text-tertiary);
+  background: var(--cdx-bg-surface);
+  border: 1px solid var(--cdx-border-subtle);
+  width: fit-content;
+}
+.cdx-task__stop--error {
+  color: var(--cdx-state-error-text, #f87171);
+  border-color: var(--cdx-state-error, #f87171);
+}
+.cdx-task__stop--max_steps {
+  color: var(--cdx-state-warning-text, #fbbf24);
+}
+
+/* Browser click-map staleness banner (§2.33): a navigation invalidated the last
+   browser_snapshot's data-codexa-ref map — warn (transiently) before the agent
+   acts on a stale ref. Warning-tinted, subtle, and wraps within the column. */
+.cdx-clickmap-stale {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  padding: 6px 10px;
+  border-radius: var(--cdx-radius-sm);
+  font-size: var(--cdx-text-body-sm);
+  color: var(--cdx-state-warning-text, #fbbf24);
+  background: var(--cdx-bg-surface);
+  border: 1px solid var(--cdx-border-subtle);
+  border-left: 2px solid var(--cdx-state-warning-text, #fbbf24);
+  min-width: 0;
+}
+.cdx-clickmap-stale svg { flex-shrink: 0; }
+.cdx-clickmap-stale span { min-width: 0; overflow-wrap: break-word; }

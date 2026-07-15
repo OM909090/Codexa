@@ -265,7 +265,13 @@ export function useContinuousListen(opts: ContinuousListenOptions): void {
         return
       }
       const Ctor = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
-      if (!Ctor) return
+      if (!Ctor) {
+        // No AudioContext — release the mic stream we already opened instead of
+        // leaving it held (mic light on) for the enabled lifetime.
+        stream.getTracks().forEach((t) => t.stop())
+        stream = null
+        return
+      }
       audioCtx = new Ctor()
       const source = audioCtx.createMediaStreamSource(stream)
       analyser = audioCtx.createAnalyser()

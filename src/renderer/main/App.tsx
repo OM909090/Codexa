@@ -20,6 +20,8 @@ import { viewFromHash, VIEW_TITLE, VIEW_WORKSPACE, type ViewId } from './lib/rou
 import { parseSessionWorkspace, type WorkspaceId } from '@shared/types'
 import { useSettings } from './hooks/useSettings'
 import { useVoicePlayback } from './hooks/useVoicePlayback'
+import { useBackgroundActivity } from './hooks/useBackgroundActivity'
+import { useClipWatch } from './hooks/useClipWatch'
 import { TooltipProvider } from './components/Tooltip'
 import { Titlebar } from './components/Titlebar'
 import { Sidebar } from './components/Sidebar'
@@ -87,6 +89,13 @@ export function App() {
   }, [])
   // Main window plays the reply UNLESS the island currently owns audio.
   useVoicePlayback(!islandOwnsAudio)
+  // Surface background work (Swarm edits/commits, blocked sub-agents, MCP
+  // changes, knowledge reindex) as toasts so nothing runs invisibly.
+  useBackgroundActivity()
+  // DEV-ONLY: enumerate per-view horizontal clipping (scrollWidth > clientWidth)
+  // on resize so Task 8.2 fixes the specific offenders (no guess-fix). Fully
+  // inert in production — the hook body is gated behind import.meta.env.DEV.
+  useClipWatch(view)
   // Remembers the view we were on before the agent pulled us to the standalone
   // Browser view, so we can return there when it finishes.
   const prevViewRef = useRef<ViewId | null>(null)
@@ -282,6 +291,20 @@ export function App() {
     void codexa.restoreSession(id)
   }, [navigate])
 
+  const deleteSession = useCallback((id: string) => {
+    if (!hasBridge) return
+    // Confirm — deletion is irreversible for the transcript (the knowledge graph
+    // keeps what was learned; the backend maps it into the KB before removing).
+    const ok = window.confirm(
+      'Delete this session?\n\nIts content is saved to the knowledge graph first, then the transcript is permanently removed.'
+    )
+    if (!ok) return
+    void codexa
+      .deleteSession(id)
+      .then(() => codexa.listSessions(50).then((s) => setSessions(s)))
+      .catch(() => pushToast('Failed to delete session', 'error'))
+  }, [])
+
   const newTask = useCallback(async () => {
     navigate('dashboard')
     if (!hasBridge) return
@@ -339,6 +362,7 @@ export function App() {
           onNewTask={() => void newTask()}
           onOpenSearch={() => setPaletteOpen(true)}
           onRestoreSession={restoreSession}
+          onDeleteSession={deleteSession}
           onOpenIsland={() => void codexa.windowControl('to-island')}
         />
         <main id="main" className="cdx-app__view">

@@ -1,7 +1,8 @@
 import type { ChatMessage } from '@shared/types'
-import type { ModelInfo } from '@shared/ipc'
+import type { ModelInfo, ModelKind } from '@shared/ipc'
 import type { ProviderSettings, WireFormat, ReasoningEffort } from '@shared/settings'
 import { createLogger } from '@shared/logger'
+import { resolveDefaultModel, DEFAULT_MODEL_FALLBACK } from './resolveDefaultModel'
 import type { IConfigService, IProviderService, ProviderStreamEvent, ProviderCallOptions } from '../contracts'
 
 /**
@@ -81,6 +82,10 @@ const HEADER_TIMEOUT_MS = 60_000
  *  on to the next candidate (or returns an empty list). */
 const MODELS_TIMEOUT_MS = 15_000
 
+/** Conservative context-window assumed when the provider hasn't reported one.
+ *  Single source of truth for the fallback (was duplicated inline). */
+const DEFAULT_CONTEXT_WINDOW = 128_000
+
 /**
  * Escalating backoff (ms) for transient provider failures (rate limits, 5xx,
  * network blips): 3s, 10s, 15s, then +5s each. The number of attempts and the
@@ -96,6 +101,32 @@ function retryDelayMs(attempt: number): number {
 }
 
 /**
+ * The consolidated capability shape returned by {@link ProviderService.capabilitiesFor}
+ * — the single authoritative registry surface (§2.26/§2.27) that feeds
+ * context-fitting/compaction, subagent auto-select, and capability display.
+ * Every field is derived from the provider's warm caches; `contextLength` is
+ * always the same value {@link ProviderService.contextWindowFor} returns.
+ */
+export interface ModelCapabilities {
+  /** The resolved model id these capabilities describe. */
+  model: string
+  /** Context window in tokens (registry value, else the 128k default). */
+  contextLength: number
+  /** Accepts image input. Unknown → false (conservative). */
+  vision: boolean
+  /** Accepts audio input, when the registry reported it. */
+  audio?: boolean
+  /** Accepts video input, when the registry reported it. */
+  video?: boolean
+  /** Supports reasoning/effort (registry-first, name-hint fallback). */
+  reasoning: boolean
+  /** Effort levels to offer for this model ([] when it has no reasoning). */
+  efforts?: ReasoningEffort[]
+  /** Per-token USD pricing, when the registry reported it. */
+  pricing?: { prompt: number; completion: number }
+}
+
+/**
  * OpenAI-compatible provider. Talks to any `${baseURL}` exposing `/models`
  * and a streaming `/chat/completions` endpoint (OpenRouter, OpenAI, etc.).
  *
@@ -104,6 +135,14 @@ function retryDelayMs(attempt: number): number {
  * without re-instantiating the service.
  */
 export class ProviderService implements IProviderService {
+  /**
+   * Safe default model used ONLY when no model is explicitly chosen AND the
+   * registry (`/models`) is empty or unreachable (§2.25 / Property 18). This is
+   * the historical hardcoded default, DEMOTED from the `settings.ts` schema
+   * default to a last-resort fallback — so offline behavior is unchanged while
+   * a reachable registry now supplies the default (via {@link resolveDefaultModel}).
+   */
+  static readonly FALLBACK_MODEL = DEFAULT_MODEL_FALLBACK
   /** Models that rejected image input — future calls strip images up-front. */
   private readonly noImageModels = new Set<string>()
   /** Cached model → context length (from listModels) for context fitting. */
@@ -112,6 +151,22 @@ export class ProviderService implements IProviderService {
   private readonly visionByModel = new Map<string, boolean>()
   /** Cached model → per-token USD pricing (from listModels) for cost tracking. */
   private readonly pricingByModel = new Map<string, { prompt: number; completion: number }>()
+  /** Cached model → audio-input support (from listModels), for {@link capabilitiesFor}. */
+  private readonly audioByModel = new Map<string, boolean>()
+  /** Cached model → video-input support (from listModels), for {@link capabilitiesFor}. */
+  private readonly videoByModel = new Map<string, boolean>()
+  /**
+   * Cached model → reasoning/effort support, populated ONLY when the provider
+   * actually reports it (`supported_parameters`). This is the registry's
+   * authoritative reasoning truth, so {@link capabilitiesFor} can prefer it over
+   * the name-hint fallback (§2.27) — a silent registry (no entry) is what lets
+   * the hint apply.
+   */
+  private readonly reasoningByModel = new Map<string, boolean>()
+  /** Cached model → coarse kind (chat/embedding/image/rerank) from listModels,
+   *  so the UI can categorize models (e.g. surface an embedding-model picker
+   *  instead of dumping embedding/image/rerank models into the chat dropdown). */
+  private readonly kindByModel = new Map<string, ModelKind>()
   /** In-flight lazy pricing fetch so we only probe /models once at a time. */
   private pricingFetch: Promise<void> | null = null
   /** Global cap on concurrent in-flight streams (see ProviderSemaphore). */
@@ -121,6 +176,25 @@ export class ProviderService implements IProviderService {
 
   private provider(): ProviderSettings {
     return this.config.get().provider
+  }
+
+  /**
+   * Resolve the model id for a call (§2.25 / Property 18). Precedence:
+   *   1. a per-call `explicit` override (subagents) — honored VERBATIM;
+   *   2. the configured `provider.model` when set — an explicit user choice,
+   *      honored VERBATIM (never overridden by the registry);
+   *   3. otherwise (the empty "auto/unset" default) derive the default FROM the
+   *      known-model registry, falling back to {@link FALLBACK_MODEL} only when
+   *      the registry is empty/unreachable — i.e. identical to today offline.
+   * Reads the warm `cachedModels()` snapshot (never a per-call network probe),
+   * so it is synchronous and safe on the hot streaming path.
+   */
+  private resolveModel(explicit?: string): string {
+    const override = explicit?.trim()
+    if (override) return override
+    const chosen = this.provider().model?.trim()
+    if (chosen) return chosen
+    return resolveDefaultModel(this.cachedModels(), ProviderService.FALLBACK_MODEL)
   }
 
   private static trimSlash(url: string): string {
@@ -133,11 +207,108 @@ export class ProviderService implements IProviderService {
    * the cached /models architecture data, returning 'unknown' if never listed.
    */
   modelVision(): 'yes' | 'no' | 'unknown' {
-    const model = this.provider().model
+    // Resolve the empty "auto" default to the same model stream() will use, so
+    // vision gating reflects the REAL model rather than always 'unknown'.
+    const model = this.resolveModel()
     if (this.noImageModels.has(model)) return 'no'
     const v = this.visionByModel.get(model)
     if (v === undefined) return 'unknown'
     return v ? 'yes' : 'no'
+  }
+
+  /**
+   * Context window (in tokens) for the active — or a specified — model, from the
+   * cached /models data, falling back to {@link DEFAULT_CONTEXT_WINDOW}. Single
+   * source of truth for context-size decisions (context fitting, and any future
+   * compaction threshold), so the fallback isn't duplicated inline.
+   */
+  contextWindowFor(model?: string): number {
+    // Resolve through the same path stream() uses so the empty "auto" default
+    // maps to the real registry-chosen model instead of falling through to the
+    // 128k default (which made the context meter + compaction thresholds wrong).
+    const m = this.resolveModel(model)
+    return this.contextLengths.get(m) ?? DEFAULT_CONTEXT_WINDOW
+  }
+
+  /**
+   * The single authoritative capability surface for a model (§2.26/§2.27).
+   * Consolidates every capability axis the app reads piecemeal today —
+   * context window, vision/audio/video input, reasoning support (+ effort
+   * levels), and per-token pricing — into ONE accessor built PURELY from the
+   * already-warm caches (`contextLengths`/`visionByModel`/`audioByModel`/
+   * `videoByModel`/`pricingByModel`/`reasoningByModel`) plus {@link contextWindowFor}.
+   * It performs NO network probe, so it is synchronous and safe on the hot path.
+   *
+   * Guarantees:
+   *   • `contextLength` is routed through {@link contextWindowFor}, so it ALWAYS
+   *     agrees with it — including the shared {@link DEFAULT_CONTEXT_WINDOW}
+   *     (128k) fallback for a model the registry has never listed.
+   *   • `reasoning` prefers the REGISTRY's reported value (`reasoningByModel`,
+   *     from `/models` `supported_parameters`); the name-hint fallback
+   *     ({@link detectReasoningByName}) applies ONLY when the registry is silent
+   *     about this model — never overriding a known registry value.
+   *   • `vision` treats a model that rejected image input at runtime
+   *     (`noImageModels`) as non-vision, consistent with {@link modelVision}.
+   *
+   * Deliberately a method on the CONCRETE class (not `IProviderService`) so the
+   * many `as IProviderService` test doubles keep compiling unchanged — exactly
+   * as {@link cachedModels} did.
+   */
+  capabilitiesFor(model?: string): ModelCapabilities {
+    // Resolve the "auto" default to the real model (same as stream()/modelVision)
+    // so capability/pricing/context are reported for the model actually used.
+    const m = this.resolveModel(model)
+    // Route through contextWindowFor so the two can never disagree (incl. the
+    // 128k fallback for an unknown model).
+    const contextLength = this.contextWindowFor(m)
+    const vision = this.noImageModels.has(m) ? false : this.visionByModel.get(m) ?? false
+    // Registry-first, hint-fallback: a known registry value wins; the name hint
+    // only fills the gap when the registry never reported reasoning for `m`.
+    const known = this.reasoningByModel.get(m)
+    const reasoning = known !== undefined ? known : detectReasoningByName(m)
+    const audio = this.audioByModel.get(m)
+    const video = this.videoByModel.get(m)
+    const pricing = this.pricingByModel.get(m)
+    return {
+      model: m,
+      contextLength,
+      vision,
+      ...(audio !== undefined ? { audio } : {}),
+      ...(video !== undefined ? { video } : {}),
+      reasoning,
+      efforts: effortsFor(reasoning),
+      ...(pricing ? { pricing: { prompt: pricing.prompt, completion: pricing.completion } } : {})
+    }
+  }
+
+  /**
+   * Synchronous snapshot of the models already KNOWN to the provider — built
+   * from the caches populated by earlier `listModels()` calls (the Settings
+   * model picker + the cold-start warmup in `stream`). This is the read-only
+   * registry the subagent model auto-select heuristic consumes (§2.20/§2.26):
+   * it must NOT trigger a network probe on every subagent spawn, so it reads
+   * the cache and returns whatever is warm (empty on a cold start → the
+   * heuristic safely falls back to the main model, i.e. today's behavior).
+   *
+   * NOTE (Task 7): consolidate this behind `capabilitiesFor(model)` once it
+   * exists; the `ModelInfo` fields returned here already mirror those caches.
+   */
+  cachedModels(): ModelInfo[] {
+    const ids = new Set<string>([...this.contextLengths.keys(), ...this.visionByModel.keys()])
+    const out: ModelInfo[] = []
+    for (const id of ids) {
+      const contextLength = this.contextLengths.get(id)
+      const vision = this.visionByModel.get(id)
+      const kind = this.kindByModel.get(id)
+      out.push({
+        id,
+        name: id,
+        ...(contextLength !== undefined ? { contextLength } : {}),
+        ...(vision !== undefined ? { vision } : {}),
+        ...(kind !== undefined ? { kind } : {})
+      })
+    }
+    return out
   }
 
   async listModels(): Promise<ModelInfo[]> {
@@ -192,6 +363,18 @@ export class ProviderService implements IProviderService {
     const pricing = parsePricing(m)
     if (pricing) this.pricingByModel.set(m.id, pricing)
     const reasoning = detectReasoning(m)
+    // Cache the remaining capability axes so `capabilitiesFor` — the single
+    // authoritative capability surface (§2.26/§2.27) — can read them straight
+    // from the registry without re-probing. Only cache a KNOWN value: an
+    // absent entry keeps a capability "unknown" so the accessor stays neutral.
+    if (audio !== undefined) this.audioByModel.set(m.id, audio)
+    if (video !== undefined) this.videoByModel.set(m.id, video)
+    if (reasoning !== undefined) this.reasoningByModel.set(m.id, reasoning)
+    // Coarse category so the UI can group models (chat picker vs an embedding
+    // picker, etc.) — a provider like NVIDIA NIM lists chat/embedding/rerank/
+    // image models together, and mixing them into one dropdown is the bug.
+    const kind = detectModelKind(m)
+    this.kindByModel.set(m.id, kind)
     return {
       id: m.id,
       name: m.name ?? m.display_name ?? m.id,
@@ -201,7 +384,8 @@ export class ProviderService implements IProviderService {
       ...(audio !== undefined ? { audio } : {}),
       ...(video !== undefined ? { video } : {}),
       reasoning,
-      efforts: effortsFor(reasoning)
+      efforts: effortsFor(reasoning),
+      kind
     }
   }
 
@@ -213,10 +397,11 @@ export class ProviderService implements IProviderService {
   ): AsyncIterable<ProviderStreamEvent> {
     const base = this.provider()
     // Per-call overrides (subagents run a cheaper model / lower effort). Anything
-    // omitted falls back to the configured provider settings.
+    // omitted falls back to the configured provider settings; an unset (empty)
+    // model is resolved from the registry (§2.25) via resolveModel.
     const p: ProviderSettings = {
       ...base,
-      model: opts?.model && opts.model.trim() ? opts.model.trim() : base.model,
+      model: this.resolveModel(opts?.model),
       reasoningEffort: opts?.reasoningEffort ?? base.reasoningEffort
     }
     const { baseURL, apiKey, model } = p
@@ -319,6 +504,11 @@ export class ProviderService implements IProviderService {
       try {
         res = await request(stripImages)
       } catch (err) {
+        // A user Stop aborts the shared signal and rejects the in-flight fetch.
+        // That is a clean cancellation, NOT a network failure — surface it as a
+        // stop so the user never sees a spurious "network issue — retrying"
+        // notice or a red error for something they intentionally cancelled.
+        if (signal.aborted) { yield { type: 'stop' }; return }
         // Network/transport error → retry while within BOTH the attempt cap and
         // the cumulative-wait budget, else fail fast with a clear error.
         const delay = retryDelayMs(attempt)
@@ -404,6 +594,13 @@ export class ProviderService implements IProviderService {
     // (streams take seconds), the cost attaches this turn; otherwise next turn.
     if (!this.pricingByModel.has(model)) void this.ensurePricing()
 
+    // Measure response latency from the moment the response body starts
+    // streaming (headers already acquired via the retry loop above) to the
+    // usage event — i.e. the model's generation time (Req 2.3). Enrich every
+    // usage event with the resolved model id (Req 2.2) so downstream can build
+    // per-model metrics, plus this latency and the streamed cached/reasoning
+    // token dimensions the parsers surfaced.
+    const streamStartedAt = Date.now()
     const source = format === 'anthropic' ? parseAnthropicStream(resBody, signal) : parseOpenAIStream(resBody, signal)
     for await (const ev of source) {
       // A user cancel mid-body must end the turn cleanly, not keep draining
@@ -412,6 +609,8 @@ export class ProviderService implements IProviderService {
       if (ev.type === 'usage' && ev.usage) {
         const pr = this.pricingByModel.get(model)
         if (pr) ev.usage.costUsd = ev.usage.inputTokens * pr.prompt + ev.usage.outputTokens * pr.completion
+        ev.usage.model = model
+        ev.usage.latencyMs = Date.now() - streamStartedAt
       }
       yield ev
     }
@@ -446,46 +645,59 @@ export class ProviderService implements IProviderService {
   ): Record<string, unknown> {
     const { model, maxTokens, temperature, reasoningEffort } = p
 
-    let system = messages
+    const systemParts = messages
       .filter((m) => m.role === 'system')
       .map((m) => m.content)
-      .join('\n\n')
-      .trim()
+    const stableSystem = systemParts[0] ?? ''
+    let volatileSystem = systemParts.slice(1).join('\n\n')
     if (stripImages) {
       const note =
         'Note: the current model cannot view images. Screenshots return no ' +
         'visual data — use text tools like browser_extract_text (or read the ' +
         'tool result text) to understand page or screen content, and continue.'
-      system = system ? `${system}\n\n${note}` : note
+      volatileSystem = volatileSystem ? `${volatileSystem}\n\n${note}` : note
     }
+    const fullSystem = [stableSystem, volatileSystem].filter(Boolean).join('\n\n')
 
     const nonSystem = messages.filter((m) => m.role !== 'system')
     const normalized = normalizeConvo(nonSystem)
-    const maxOut = effectiveMaxTokens('anthropic', maxTokens, this.contextLengths.get(model))
-    const systemTokens = Math.ceil(system.length / 4)
+    const reasoningOn = Boolean(reasoningEffort && reasoningEffort !== 'off')
+    const nativeAnthropic = isNativeAnthropic(p.baseURL)
+    // Native-Anthropic reasoning bumps max_tokens to (thinking budget + reply
+    // headroom). Compute that BUMPED output reservation BEFORE fitting input, so
+    // fitToContext trims history against the REAL reservation. Otherwise the
+    // input was fitted against the smaller base cap while max_tokens was raised
+    // afterward, and input + max_tokens could exceed the model window → HTTP 400
+    // exactly when reasoning is requested with a small maxTokens.
+    const baseMaxOut = effectiveMaxTokens('anthropic', maxTokens, this.contextLengths.get(model))
+    const thinkBudget = reasoningOn && nativeAnthropic ? Math.max(1024, thinkingBudget(reasoningEffort)) : 0
+    const maxOut = thinkBudget > 0 ? Math.max(baseMaxOut, thinkBudget + 1024) : baseMaxOut
+    const systemTokens = Math.ceil(fullSystem.length / 4)
     // Tool JSON schemas count toward the input context too — reserve them so a
     // large tool set (built-ins + MCP) can't push the request over the window.
     const toolTokens = estimateToolTokens(tools)
     const fitted = this.fitToContext(normalized, model, maxOut, systemTokens + toolTokens)
     const convo = fitted.map((m) => toAnthropicMessage(m, stripImages))
 
-    const reasoningOn = Boolean(reasoningEffort && reasoningEffort !== 'off')
     const body: Record<string, unknown> = {
       model,
       max_tokens: maxOut,
       stream: true,
       messages: convo
     }
-    // Prompt caching: mark the stable prefix (the big system prompt + the tool
-    // schemas) with `cache_control` so the provider caches it and re-bills it at
-    // ~10% instead of full price on every subsequent step of a long run. The
-    // system block and the LAST tool carry the cache breakpoints (a breakpoint
-    // caches everything up to and including it). Gated by the promptCache setting.
+    // Prompt caching: mark only the stable system prefix and the tool schemas
+    // with `cache_control`; per-turn system content remains in a following,
+    // uncached block. The system block and the LAST tool carry the cache
+    // breakpoints (a breakpoint caches everything up to and including it).
+    // Gated by the promptCache setting.
     const useCache = p.promptCache !== false
-    if (system) {
+    if (fullSystem) {
       body.system = useCache
-        ? [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }]
-        : system
+        ? [
+            { type: 'text', text: stableSystem, cache_control: { type: 'ephemeral' } },
+            ...(volatileSystem ? [{ type: 'text', text: volatileSystem }] : [])
+          ]
+        : fullSystem
     }
     if (tools.length > 0) {
       const anthTools = tools.map(toAnthropicTool) as unknown as Record<string, unknown>[]
@@ -502,13 +714,12 @@ export class ProviderService implements IProviderService {
     // a custom temperature). Previously this sent `output_config`, which neither
     // endpoint reads — so the effort had no effect at all.
     if (reasoningOn) {
-      if (isNativeAnthropic(p.baseURL)) {
-        // Anthropic requires the thinking budget to be strictly LESS than
-        // max_tokens. Size the budget from the effort level, then guarantee
-        // max_tokens leaves room for the response on top of the budget.
-        const budget = Math.max(1024, thinkingBudget(reasoningEffort))
-        body.max_tokens = Math.max(maxOut, budget + 1024)
-        body.thinking = { type: 'enabled', budget_tokens: budget }
+      if (nativeAnthropic) {
+        // maxOut already reserves (thinkBudget + reply headroom) and the input
+        // was fitToContext'd against it above, so input + max_tokens stays
+        // within the model window. Anthropic requires the thinking budget to be
+        // strictly LESS than max_tokens, which maxOut ≥ thinkBudget + 1024 holds.
+        body.thinking = { type: 'enabled', budget_tokens: thinkBudget }
       } else {
         body.reasoning = { effort: normalizeEffort(reasoningEffort) }
       }
@@ -596,7 +807,7 @@ export class ProviderService implements IProviderService {
     maxTokens: number,
     systemTokens: number
   ): ChatMessage[] {
-    const contextLength = this.contextLengths.get(model) ?? 128_000
+    const contextLength = this.contextWindowFor(model)
     const budget = Math.max(2_000, contextLength - maxTokens - systemTokens - 2_000)
 
     // Walk newest → oldest, keeping messages until the budget is exhausted.
@@ -614,18 +825,50 @@ export class ProviderService implements IProviderService {
     }
 
     let tail = messages.slice(start)
-    // Anthropic requires the first message to be a `user` turn, and a leading
-    // tool_result whose tool_use was trimmed is invalid. Drop leading assistant
-    // turns and orphaned tool_result turns until the tail starts cleanly.
-    while (tail.length > 0) {
-      const head = tail[0]
+    // The provider requires the first message to be a `user` turn, and a leading
+    // tool_result whose tool_use was trimmed away is invalid. Drop leading
+    // ORPHANED tool_result turns (their tool_use is gone). Then, if the tail
+    // still begins with an assistant turn, PREPEND a minimal synthetic user turn
+    // instead of stripping it.
+    //
+    // Why not strip the leading assistant (the old behavior): a long recursive
+    // tool loop has NO "clean" user turn after the very first prompt — every
+    // later user turn is a tool_result. Once the budget forced the initial
+    // prompt out, "strip assistant + orphaned tool_result until a clean user
+    // turn" cascaded through EVERY valid tool_use/tool_result pair and collapsed
+    // the entire recent conversation to nothing, so the model was sent an EMPTY
+    // history (a hard 400 on the Anthropic wire; total mid-task context loss on
+    // OpenAI). A synthetic user boundary keeps the recent working context valid.
+    const CONTINUATION =
+      '(Continuing the task — earlier turns were trimmed to fit the model context window.)'
+    // Preferred path: strip leading assistant + orphaned tool_result turns until
+    // the tail begins with a CLEAN user turn — the provider's required start.
+    let cleaned = tail
+    while (cleaned.length > 0) {
+      const head = cleaned[0]
       if (!head) break
       const orphanResult = head.role === 'user' && Boolean(head.toolResults?.length)
       if (head.role === 'assistant' || orphanResult) {
-        tail = tail.slice(1)
+        cleaned = cleaned.slice(1)
         continue
       }
       break
+    }
+    if (cleaned.length > 0) {
+      tail = cleaned
+    } else {
+      // No clean user turn exists in the retained window — a long RECURSIVE TOOL
+      // loop, where every user turn after the first prompt is a tool_result.
+      // Stripping to "a clean user turn" (the old behavior) therefore removed the
+      // ENTIRE recent conversation and sent the model an EMPTY history (a hard
+      // 400 on the Anthropic wire; total mid-task context loss). Instead retain
+      // the recent window behind a synthetic user boundary, dropping only a
+      // leading orphaned tool_result whose tool_use was trimmed away.
+      let recent = messages.slice(start)
+      while (recent.length > 0 && recent[0]!.role === 'user' && Boolean(recent[0]!.toolResults?.length)) {
+        recent = recent.slice(1)
+      }
+      tail = recent.length > 0 ? [{ role: 'user', content: CONTINUATION }, ...recent] : [{ role: 'user', content: CONTINUATION }]
     }
 
     // Safety net: the newest turn is ALWAYS retained (the loop above never
@@ -809,6 +1052,26 @@ function detectVision(m: OpenAIModel): boolean | undefined {
 }
 
 /**
+ * Name-hint tokens for reasoning/thinking support, used ONLY as a fallback by
+ * {@link ProviderService.capabilitiesFor} when the registry (`/models`
+ * `supported_parameters`) is silent about a model. Mirrors the renderer's
+ * `useProviderControls` hint list, but lives here so `capabilitiesFor` is the
+ * single main-process authority: a registry-reported value always wins, and
+ * this hint only fills the gap. A miss returns `false` (never marks a
+ * registry-known reasoning model as non-reasoning).
+ */
+const REASONING_NAME_HINTS = [
+  'o1', 'o3', 'o4', 'gpt-5', 'reason', 'think', 'deepseek-r', 'qwq',
+  'claude-3.7', 'claude-sonnet-4', 'claude-opus-4', 'grok-3', 'gemini-2.5', 'gemini-3'
+]
+
+/** Reasoning-support name heuristic (fallback only; see {@link REASONING_NAME_HINTS}). */
+function detectReasoningByName(model: string): boolean {
+  const hay = model.toLowerCase()
+  return REASONING_NAME_HINTS.some((h) => hay.includes(h))
+}
+
+/**
  * Keyword hints for modality when a provider's `/models` carries NO capability
  * metadata (e.g. NVIDIA NIM returns bare OpenAI records — no `architecture`).
  * These are pattern tokens that generalize across providers and future models,
@@ -835,6 +1098,37 @@ const MODALITY_HINTS: Record<'image' | 'audio' | 'video', string[]> = {
 function detectModalityByName(idAndName: string, kind: 'image' | 'audio' | 'video'): boolean | undefined {
   const hay = idAndName.toLowerCase()
   return MODALITY_HINTS[kind].some((h) => hay.includes(h)) ? true : undefined
+}
+
+/** Id/name hints for EMBEDDING models (asymmetric retrieval + general text). */
+const EMBED_HINTS = [
+  'embed', 'embedding', 'embedqa', 'text-embedding', 'nv-embed',
+  'bge-m3', 'bge-large', 'bge-base', 'bge-small', 'gte-', 'e5-',
+  'arctic-embed', 'mxbai-embed', 'nomic-embed', 'jina-embed', 'gte-qwen'
+]
+/** Id/name hints for IMAGE-GENERATION models. */
+const IMAGE_HINTS = [
+  'stable-diffusion', 'sdxl', 'sd3', 'flux', 'dall-e', 'dalle', 'kandinsky',
+  'text-to-image', 'consistory', 'sana', 'playground-v', 'stable-cascade', 'pixart'
+]
+
+/**
+ * Classify a model into a coarse {@link ModelKind} from its id/name (and output
+ * modalities when the provider reports them). Order matters: rerank first (a
+ * `bge-reranker` is NOT an embedder), then embedding, then image generation;
+ * everything else is a chat/completions model. Pattern-based so it generalizes
+ * across providers (NVIDIA NIM, OpenAI, OpenRouter, local servers) rather than
+ * being a hardcoded per-provider allow-list.
+ */
+function detectModelKind(m: OpenAIModel): ModelKind {
+  const hay = `${m.id} ${m.name ?? ''}`.toLowerCase()
+  if (hay.includes('rerank')) return 'rerank'
+  if (EMBED_HINTS.some((h) => hay.includes(h))) return 'embedding'
+  if (IMAGE_HINTS.some((h) => hay.includes(h))) return 'image'
+  // Output-modality metadata (OpenRouter-style) that emits ONLY images.
+  const out = m.architecture?.output_modalities
+  if (Array.isArray(out) && out.length > 0 && out.every((x) => x.toLowerCase() === 'image')) return 'image'
+  return 'chat'
 }
 
 /**
@@ -960,12 +1254,18 @@ async function* parseAnthropicStream(
 ): AsyncIterable<ProviderStreamEvent> {
   let inputTokens = 0
   let outputTokens = 0
+  // Prompt tokens served from Anthropic's prompt cache (cache_read_input_tokens),
+  // when caching is active. 0 when the provider reports none (degrades cleanly).
+  let cachedTokens = 0
   try {
     for await (const parsed of parseSSE(body)) {
       const ev = parsed as AnthropicStreamEvent
       switch (ev.type) {
         case 'message_start':
           inputTokens = ev.message?.usage?.input_tokens ?? 0
+          if (typeof ev.message?.usage?.cache_read_input_tokens === 'number') {
+            cachedTokens = ev.message.usage.cache_read_input_tokens
+          }
           break
         case 'content_block_start':
           if (ev.content_block?.type === 'tool_use') {
@@ -986,20 +1286,21 @@ async function* parseAnthropicStream(
           if (ev.usage) {
             if (typeof ev.usage.input_tokens === 'number') inputTokens = ev.usage.input_tokens
             if (typeof ev.usage.output_tokens === 'number') outputTokens = ev.usage.output_tokens
+            if (typeof ev.usage.cache_read_input_tokens === 'number') cachedTokens = ev.usage.cache_read_input_tokens
           }
           break
         case 'error':
           yield { type: 'error', message: ev.error?.message ?? 'provider stream error' }
           return
         case 'message_stop':
-          if (inputTokens || outputTokens) yield { type: 'usage', usage: { inputTokens, outputTokens } }
+          if (inputTokens || outputTokens) yield { type: 'usage', usage: { inputTokens, outputTokens, cachedTokens } }
           yield { type: 'stop' }
           return
         default:
           break
       }
     }
-    if (inputTokens || outputTokens) yield { type: 'usage', usage: { inputTokens, outputTokens } }
+    if (inputTokens || outputTokens) yield { type: 'usage', usage: { inputTokens, outputTokens, cachedTokens } }
     yield { type: 'stop' }
   } catch (err) {
     // A caller abort (user cancel) surfaces here as an AbortError on the body
@@ -1029,6 +1330,10 @@ async function* parseOpenAIStream(
   // which the incremental-add consumer would otherwise double-count.
   let usageInput = 0
   let usageOutput = 0
+  // Prompt tokens served from the provider cache + reasoning/thinking tokens,
+  // when the provider reports the *_tokens_details breakdown. 0 otherwise.
+  let usageCached = 0
+  let usageReasoning = 0
   let sawUsage = false
 
   function* flush(idx: number, acc: ToolAcc): Generator<ProviderStreamEvent> {
@@ -1074,6 +1379,8 @@ async function* parseOpenAIStream(
         sawUsage = true
         usageInput = chunk.usage.prompt_tokens ?? usageInput
         usageOutput = chunk.usage.completion_tokens ?? usageOutput
+        usageCached = chunk.usage.prompt_tokens_details?.cached_tokens ?? usageCached
+        usageReasoning = chunk.usage.completion_tokens_details?.reasoning_tokens ?? usageReasoning
       }
     }
     // Emit any tool that never received a name (fallback) so its args aren't
@@ -1085,7 +1392,12 @@ async function* parseOpenAIStream(
         if (acc.argBuf) yield { type: 'tool_input', inputJson: acc.argBuf }
       }
     }
-    if (sawUsage) yield { type: 'usage', usage: { inputTokens: usageInput, outputTokens: usageOutput } }
+    if (sawUsage) {
+      yield {
+        type: 'usage',
+        usage: { inputTokens: usageInput, outputTokens: usageOutput, cachedTokens: usageCached, reasoningTokens: usageReasoning }
+      }
+    }
     yield { type: 'stop' }
   } catch (err) {
     if (signal?.aborted || (err as Error)?.name === 'AbortError') { yield { type: 'stop' }; return }

@@ -27,7 +27,16 @@ const CREDENTIAL_PATTERNS: readonly RegExp[] = [
   /\.aws\/(?:credentials|config)\b/i,
   /\.gnupg\b/i,
   /\.config\/codexa\b/i,
-  /whatsapp-auth\b/i
+  /whatsapp-auth\b/i,
+  // Additional well-known credential stores / secret files. Kept narrow to
+  // items rarely named literally by legit builds/installs/tests, so normal
+  // work is unaffected while the obvious exfil targets are blocked.
+  /\/etc\/shadow\b/i,
+  /\.git-credentials\b/i,
+  /\.pgpass\b/i,
+  /\.kube\/config\b/i,
+  /\bkubeconfig\b/i,
+  /\.docker\/config\.json\b/i
 ]
 
 /**

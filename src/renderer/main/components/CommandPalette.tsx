@@ -58,13 +58,22 @@ export function CommandPalette({ open, onClose, commands, onFreeText }: CommandP
   const [query, setQuery] = useState('')
   const [selected, setSelected] = useState(0)
   const inputRef = useRef<HTMLInputElement>(null)
+  const dialogRef = useRef<HTMLDivElement>(null)
+  // The element focused before the palette opened, so focus can be RESTORED to
+  // it on close (otherwise focus is lost to <body> and keyboard users are
+  // stranded).
+  const prevFocusRef = useRef<HTMLElement | null>(null)
 
   useEffect(() => {
     if (open) {
+      prevFocusRef.current = document.activeElement as HTMLElement | null
       setQuery('')
       setSelected(0)
       const t = window.setTimeout(() => inputRef.current?.focus(), 40)
-      return () => window.clearTimeout(t)
+      return () => {
+        window.clearTimeout(t)
+        prevFocusRef.current?.focus?.()
+      }
     }
     return undefined
   }, [open])
@@ -113,6 +122,25 @@ export function CommandPalette({ open, onClose, commands, onFreeText }: CommandP
     } else if (e.key === 'Enter') {
       e.preventDefault()
       run(selected)
+    } else if (e.key === 'Tab') {
+      // Focus trap: keep Tab within the dialog so focus can't escape behind the
+      // modal backdrop (which would break Esc/arrow handling and lose the user).
+      const root = dialogRef.current
+      if (!root) return
+      const focusables = Array.from(
+        root.querySelectorAll<HTMLElement>('button, input, [href], [tabindex]:not([tabindex="-1"])')
+      ).filter((el) => !el.hasAttribute('disabled'))
+      const first = focusables[0]
+      const last = focusables[focusables.length - 1]
+      if (!first || !last) return
+      const activeEl = document.activeElement as HTMLElement | null
+      if (e.shiftKey && activeEl === first) {
+        e.preventDefault()
+        last.focus()
+      } else if (!e.shiftKey && activeEl === last) {
+        e.preventDefault()
+        first.focus()
+      }
     }
   }
 
@@ -130,8 +158,10 @@ export function CommandPalette({ open, onClose, commands, onFreeText }: CommandP
           onMouseDown={onClose}
         >
           <motion.div
+            ref={dialogRef}
             className="cdx-cmd"
             role="dialog"
+            aria-modal="true"
             aria-label="Command palette"
             initial={{ opacity: 0, scale: 0.96, y: -8 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}

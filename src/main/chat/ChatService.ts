@@ -77,30 +77,25 @@ export class ChatService implements IChatService {
     if (!sessionId && workspace === 'assistant' && conversationId === 'voice') {
       const voiceId = makeSessionId('assistant', 'voice')
       this.session.ensure(voiceId, 'assistant')
-      this.sessionByKey.set(key, voiceId)
+      this.adoptConversation(key, voiceId, 'assistant')
       sessionId = voiceId
-      // Reseed the live memory window for the voice key from the permanent
-      // transcript so recall carries across restarts.
-      this.memory.reset(key)
-      for (const m of this.session.messages(voiceId)) {
-        this.memory.remember(key, {
-          role: m.role,
-          content: m.content,
-          ...(m.toolUses && m.toolUses.length > 0 ? { toolUses: m.toolUses } : {}),
-          ...(m.toolResults && m.toolResults.length > 0 ? { toolResults: m.toolResults } : {})
-        })
-      }
     }
     if (!sessionId) {
-      // Telegram keeps ONE continuing session: on the first prompt after a
-      // restart, resume the most recent stored telegram session (rehydrating
-      // its memory) instead of spawning a fresh one. Assistant/code keep their
-      // multi-session behavior; whatsapp stays isolated per-contact.
-      if (workspace === 'telegram' && !conversationId) {
-        const latest = this.session.latestForWorkspace('telegram')
+      // First prefer an exact durable conversation binding. This is essential
+      // for WhatsApp: one JID owns one session, and that ownership must survive
+      // rebuilding all in-memory services after a restart.
+      const bound = this.session.sessionForConversation(key)
+      if (bound) {
+        this.adoptConversation(key, bound, workspace)
+        sessionId = bound
+      } else if (!conversationId) {
+        // Backward-compatible recovery for sessions created before durable
+        // bindings existed. Bare workspaces resume their most recently-active
+        // persisted session instead of silently creating a new conversation.
+        const latest = this.session.latestForWorkspace(workspace)
         if (latest) {
-          await this.session.restore(latest)
-          sessionId = this.sessionByKey.get(key)
+          this.adoptConversation(key, latest, workspace)
+          sessionId = latest
         }
       }
       if (!sessionId) {
@@ -108,6 +103,7 @@ export class ChatService implements IChatService {
         this.sessionByKey.set(key, sessionId)
       }
     }
+    this.session.bindConversation(key, sessionId, workspace)
 
     // Fold user attachments into the turn: text-like files are inlined into the
     // prompt (so the transcript records them) and images ride along as vision
@@ -189,6 +185,25 @@ export class ChatService implements IChatService {
     set.clear()
   }
 
+  resetConversation(workspace: WorkspaceId, conversationId?: string): string {
+    const key = conversationId ? `${workspace}#${conversationId}` : workspace
+    // Cancel any in-flight turn for this conversation so a superseded loop
+    // can't keep streaming into the freshly-reset context.
+    const inFlight = this.activeTaskByKey.get(key)
+    if (inFlight) this.cancel(inFlight)
+    // A brand-new session: the previous one remains persisted in storage (its
+    // transcript + usage are untouched), but the NEXT turn opens a clean one.
+    // For telegram this is what stops `start()` from resuming the old session.
+    const { sessionId } = this.session.create(workspace)
+    this.sessionByKey.set(key, sessionId)
+    this.session.bindConversation(key, sessionId, workspace)
+    // Full reset of the live window AND the rolling digest so no gist of the
+    // previous conversation bleeds into the new one.
+    this.memory.reset(key)
+    log.info('reset conversation', { workspace, key, sessionId })
+    return sessionId
+  }
+
   clearSessionMemory(workspace: WorkspaceId): void {
     // Clear the bare-workspace live window AND any isolated conversation keys
     // under it (`workspace#<conversationId>`) — a WhatsApp/Telegram workspace
@@ -217,7 +232,28 @@ export class ChatService implements IChatService {
     const voiceId = makeSessionId('assistant', 'voice')
     this.session.ensure(voiceId, 'assistant')
     this.sessionByKey.set(key, voiceId)
+    this.session.bindConversation(key, voiceId, 'assistant')
     void this.session.restore(voiceId)
+  }
+
+  /** Hydrate one logical conversation without broadcasting `session:history`.
+   * Channel conversations resume in the backend without unexpectedly replacing
+   * the desktop renderer's currently-open transcript. */
+  private adoptConversation(key: string, sessionId: string, workspace: WorkspaceId): void {
+    this.session.ensure(sessionId, workspace)
+    this.sessionByKey.set(key, sessionId)
+    // Preserve the durable digest while replacing only the live window. Calling
+    // reset() here used to erase the voice session's compacted older context on
+    // every restart.
+    this.memory.clear(key)
+    for (const m of this.session.messages(sessionId)) {
+      this.memory.remember(key, {
+        role: m.role,
+        content: m.content,
+        ...(m.toolUses && m.toolUses.length > 0 ? { toolUses: m.toolUses } : {}),
+        ...(m.toolResults && m.toolResults.length > 0 ? { toolResults: m.toolResults } : {})
+      })
+    }
   }
 
   private adoptRestored(sessionId: string, messages: SessionMessage[]): void {
@@ -235,6 +271,7 @@ export class ChatService implements IChatService {
     // the "voice session isn't reused / doesn't update in the UI" bug.
     const key = sessionId === makeSessionId('assistant', 'voice') ? 'assistant#voice' : workspace
     this.sessionByKey.set(key, sessionId)
+    this.session.bindConversation(key, sessionId, workspace)
     this.memory.clear(key)
     for (const m of messages) {
       // Rehydrate the FULL trail: assistant turns carry the tool_use blocks they

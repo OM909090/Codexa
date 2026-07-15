@@ -16,6 +16,8 @@ import type { SecurityGateway } from '../security/SecurityGateway'
 import type { PathValidator } from '../security/PathValidator'
 import { IpcGuard, RateLimiter, assertTrustedIpcSender } from '../security'
 import { sanitizeVoiceAudioPayload } from '../voice/audioPayload'
+import { reportError } from '../core/ErrorReporter'
+import type { IChannelHealthRegistry } from '../core/channelHealth'
 
 const log = createLogger('ipc')
 
@@ -27,6 +29,7 @@ const log = createLogger('ipc')
 export function registerIpc(c: Container): void {
   const config = c.resolve<IConfigService>(KEYS.config)
   const bus = c.resolve<IEventBus>(KEYS.eventBus)
+  const channelHealth = c.resolve<IChannelHealthRegistry>(KEYS.channelHealth)
   const security = c.resolve<SecurityGateway>(KEYS.security)
   const paths = c.resolve<PathValidator>(KEYS.pathValidator)
   const chat = c.resolve<IChatService>(KEYS.chat)
@@ -210,6 +213,13 @@ export function registerIpc(c: Container): void {
   // ── sessions ──────────────────────────────────────────────────────────────
   handle(IPC.sessionList, (_e, limit: number) => session.list(clampLimit(limit, 20)))
   handle(IPC.sessionListState, () => session.listState())
+  // system-stability spine: seeds useActivitySnapshot() before it subscribes to
+  // the activity:changed pushes forwarded by RendererFanout (defect 1.7 / 2.7).
+  handle(IPC.activitySnapshot, () => session.activitySnapshot())
+  // system-stability spine: seeds useChannelHealth() before it subscribes to the
+  // channel:health pushes forwarded by RendererFanout (defect 1.3 / 2.3). The
+  // registry is a passive bus-subscriber that cached transitions since boot.
+  handle(IPC.channelGetHealth, () => channelHealth.snapshot())
   handle(IPC.sessionMessages, (_e, id: string) => session.messages(str(id)))
   handle(IPC.sessionNew, (_e, w: unknown) => session.create(ws(w)))
   handle(IPC.sessionRestore, (_e, id: string) => session.restore(str(id)))
@@ -402,6 +412,32 @@ export function registerIpc(c: Container): void {
   handle(IPC.knowledgeReindex, (e) => {
     rl(e, 'knowledge:reindex', 4, 60_000)
     return knowledge.reindex()
+  })
+
+  // Delete a session — but map its content into the knowledge graph FIRST, so
+  // the people/decisions/facts the agent learned survive the transcript's
+  // deletion (the KB is the durable memory; the transcript is disposable).
+  // reindex() runs the bounded backfill that ingests any not-yet-processed
+  // messages (including this session's) before we drop the rows.
+  handle(IPC.sessionDelete, async (e, id: string) => {
+    rl(e, 'session:delete', 30, 60_000)
+    const sid = str(id)
+    if (!sid) return
+    try {
+      await knowledge.reindex()
+    } catch (err) {
+      // Don't block deletion on a KB hiccup, but surface it — the user asked to
+      // delete, and the mapping is best-effort insurance, not a hard gate.
+      reportError(bus, {
+        code: 'session.kb_map_failed',
+        source: 'session',
+        severity: 'warning',
+        userMessage: 'Could not fully map this session into the knowledge graph before deleting it.',
+        error: err,
+        recoverable: true
+      })
+    }
+    session.deleteSession(sid)
   })
 
   // ── multi-agent orchestration (Swarm) ───────────────────────────────────────

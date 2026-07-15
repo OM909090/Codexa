@@ -15,12 +15,15 @@ import {
   Globe,
   Network,
   Blocks,
-  Boxes
+  Boxes,
+  Trash2
 } from 'lucide-react'
 import type { SessionEntry } from '@shared/ipc'
+import type { ChannelHealth, WorkspaceId } from '@shared/types'
 import { WORKSPACE_ACCENT, type ViewId } from '../lib/routes'
 import { formatRelativeTime, timeGroup } from '../lib/format'
 import { SPRING_SNAPPY } from '../lib/motion'
+import { useChannelHealth } from '../hooks/useChannelHealth'
 import { Tooltip } from './Tooltip'
 import './Sidebar.css'
 
@@ -34,7 +37,16 @@ interface SidebarProps {
   onNewTask: () => void
   onOpenSearch: () => void
   onRestoreSession: (id: string) => void
+  onDeleteSession?: (id: string) => void
   onOpenIsland: () => void
+}
+
+/** Short workspace tag shown on each session row (which workspace it belongs to). */
+const WORKSPACE_LABEL: Record<WorkspaceId, string> = {
+  assistant: 'Assistant',
+  code: 'Code',
+  telegram: 'Telegram',
+  whatsapp: 'WhatsApp'
 }
 
 const WORKSPACES: { id: ViewId; icon: typeof Sparkles; label: string; accent: string; shortcut: string }[] = [
@@ -46,6 +58,20 @@ const WORKSPACES: { id: ViewId; icon: typeof Sparkles; label: string; accent: st
 
 const GROUP_ORDER = ['Today', 'Yesterday', 'Last 7 days', 'Older'] as const
 
+/** Workspace tabs that map 1:1 to a long-lived channel (gets a live health dot). */
+const TAB_CHANNEL: Partial<Record<ViewId, ChannelHealth['channel']>> = {
+  telegram: 'telegram',
+  whatsapp: 'whatsapp'
+}
+
+/** Short human label for a channel-health status (dot tooltip). */
+const HEALTH_LABEL: Record<ChannelHealth['status'], string> = {
+  connected: 'connected',
+  degraded: 'degraded',
+  disconnected: 'disconnected',
+  retrying: 'reconnecting'
+}
+
 export function Sidebar({
   view,
   collapsed,
@@ -56,8 +82,11 @@ export function Sidebar({
   onNewTask,
   onOpenSearch,
   onRestoreSession,
+  onDeleteSession,
   onOpenIsland
 }: SidebarProps) {
+  // Live per-channel liveness (voice/telegram/whatsapp) for the status dots.
+  const channelHealth = useChannelHealth()
   const grouped = useMemo(() => {
     const map = new Map<string, SessionEntry[]>()
     for (const s of [...sessions].sort((a, b) => b.createdAt - a.createdAt)) {
@@ -112,6 +141,8 @@ export function Sidebar({
           {WORKSPACES.map((ws) => {
             const Icon = ws.icon
             const active = view === ws.id
+            const channel = TAB_CHANNEL[ws.id]
+            const status = channel ? channelHealth[channel]?.status : undefined
             return (
               <Tooltip key={ws.id} label={ws.label} shortcut={ws.shortcut} side="right">
                 <button
@@ -123,6 +154,15 @@ export function Sidebar({
                 >
                   <span className="cdx-ws-tab__icon">
                     <Icon size={15} />
+                    {/* Live channel-health dot (telegram/whatsapp) — minimal by
+                        design; visual polish is deferred to runtime QA. */}
+                    {status && (
+                      <span
+                        className={`cdx-ws-tab__health cdx-ws-tab__health--${status}`}
+                        title={`${ws.label}: ${HEALTH_LABEL[status]}`}
+                        aria-hidden
+                      />
+                    )}
                   </span>
                   <span className="cdx-sidebar__label">{ws.label}</span>
                 </button>
@@ -145,19 +185,36 @@ export function Sidebar({
                 {items.map((s) => {
                   const active = s.id === activeSessionId
                   return (
-                    <motion.button
+                    <motion.div
                       key={s.id}
                       className={`cdx-sess ${active ? 'selected' : ''}`}
                       style={{ ['--ws-color' as string]: WORKSPACE_ACCENT[s.workspace] }}
                       whileHover={{ x: 2 }}
                       transition={SPRING_SNAPPY}
-                      onClick={() => onRestoreSession(s.id)}
-                      title={s.title}
                     >
-                      <span className="cdx-sess__dot" />
-                      <span className="cdx-sess__title cdx-sidebar__label">{s.title}</span>
-                      <span className="cdx-sess__time cdx-sidebar__label">{formatRelativeTime(s.createdAt)}</span>
-                    </motion.button>
+                      <button
+                        className="cdx-sess__open"
+                        onClick={() => onRestoreSession(s.id)}
+                        title={s.title}
+                      >
+                        <span className="cdx-sess__dot" />
+                        <span className="cdx-sess__title cdx-sidebar__label">{s.title}</span>
+                        {/* Workspace tag so the session history says WHICH workspace
+                            it belongs to (the color dot alone wasn't legible). */}
+                        <span className="cdx-sess__tag cdx-sidebar__label">{WORKSPACE_LABEL[s.workspace]}</span>
+                        <span className="cdx-sess__time cdx-sidebar__label">{formatRelativeTime(s.createdAt)}</span>
+                      </button>
+                      {onDeleteSession && (
+                        <button
+                          className="cdx-sess__del cdx-sidebar__label"
+                          onClick={(e) => { e.stopPropagation(); onDeleteSession(s.id) }}
+                          aria-label={`Delete session: ${s.title}`}
+                          title="Delete session"
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      )}
+                    </motion.div>
                   )
                 })}
               </div>

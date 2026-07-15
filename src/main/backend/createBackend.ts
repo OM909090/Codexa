@@ -13,8 +13,9 @@ import {
   type WhatsAppPersistence,
   type KnowledgePersistence,
   type EpisodePersistence,
-  type ArtifactPersistence,
   type MarketplacePersistence,
+  type SubAgentPersistence,
+  type RetrievalPersistence,
   type IMarketplaceService,
   type ISessionService
 } from '../contracts'
@@ -23,6 +24,9 @@ import { ConfigService } from '../core/ConfigService'
 import { EventBus } from '../core/EventBus'
 import { LifecycleManager } from '../core/LifecycleManager'
 import { RendererFanout } from '../core/RendererFanout'
+import { ChannelHealthRegistry } from '../core/channelHealth'
+import { changedUnder } from '../core/settingsDiagnostics'
+import { reportError } from '../core/ErrorReporter'
 import { DatabaseService } from '../core/DatabaseService'
 import { SessionRepository } from '../db/repositories/SessionRepository'
 import { MessageRepository } from '../db/repositories/MessageRepository'
@@ -30,14 +34,17 @@ import { UsageRepository } from '../db/repositories/UsageRepository'
 import { WhatsAppRepository } from '../db/repositories/WhatsAppRepository'
 import { KnowledgeRepository } from '../db/repositories/KnowledgeRepository'
 import { EpisodeRepository } from '../db/repositories/EpisodeRepository'
-import { ArtifactRepository } from '../db/repositories/ArtifactRepository'
 import { MarketplaceRepository } from '../db/repositories/MarketplaceRepository'
 import { OrchestrationRepository, type OrchestrationPersistence } from '../db/repositories/OrchestrationRepository'
+import { SubAgentResultsRepository } from '../db/repositories/SubAgentResultsRepository'
+import { RetrievalRepository } from '../db/repositories/RetrievalRepository'
+import { buildArtifactStore } from './artifactStore'
 
 import { PathValidator } from '../security/PathValidator'
 import { SecurityGateway } from '../security/SecurityGateway'
 
 import { ProviderService } from '../provider/ProviderService'
+import { EmbeddingService } from '../embedding/EmbeddingService'
 import { ToolRegistry, createBuiltinTools } from '../agent/tools'
 import { createSubAgentTools } from '../agent/tools/builtin/SubAgentTools'
 import { createOrchestrationTools } from '../agent/tools/builtin/OrchestrationTools'
@@ -46,12 +53,14 @@ import { createTodoTools } from '../agent/tools/builtin/TodoTools'
 import { createVoiceTools } from '../agent/tools/builtin/VoiceTools'
 import { Orchestrator } from '../agent/Orchestrator'
 import { SubAgentService } from '../agent/SubAgentService'
+import { selectSubAgentModel, inferRequiresVision } from '../agent/subAgentModelSelect'
 import { OrchestrationService } from '../agent/OrchestrationService'
 import { McpService } from '../agent/mcp/McpService'
 import { AgentControlCoordinator } from '../agent/AgentControlCoordinator'
 import { SearchEngineService } from '../search/SearchEngineService'
 
 import { MemoryService } from '../memory/MemoryService'
+import { RetrievalService } from '../memory/RetrievalService'
 import { EpisodeService } from '../memory/EpisodeService'
 import { MarketplaceService } from '../marketplace/MarketplaceService'
 import { IdentityService } from '../identity/IdentityService'
@@ -89,6 +98,9 @@ export interface BackendContext {
   mainWindow: BrowserWindow
   islandWindow: BrowserWindow
   config: ConfigService
+  /** The event bus, exposed so the process-level crash handlers can report
+   *  uncaught failures through the unified error contract (fail-loud spine). */
+  bus: EventBus
 }
 
 /**
@@ -146,7 +158,22 @@ export async function createBackend(container = new Container()): Promise<Backen
   // computer-use surfaces: desktop (X11) + embedded browser (WebContentsView)
   const desktop = container.register(KEYS.desktop, new DesktopController())
   const browser = container.register(KEYS.browser, new BrowserController(bus))
-  tools.registerAll(createDesktopTools(desktop))
+  // Gate the coordinate-driven desktop pointer tools on the active model's
+  // vision capability (§2.31/§2.32): a no-vision model with no element-
+  // coordinate source cannot aim, so those tools fail loud with a structured
+  // `requires_vision` error (surfaced via `tool:failed`) instead of a false
+  // "Clicked at (x,y)". Both getters are read LIVE each call so switching models
+  // (vision) or gaining/losing the a11y bridge (element source) updates the
+  // guard immediately. `hasElementCoordinateSource` reflects the controller's
+  // real element-tree availability (§2.32) — when present, the `desktop_snapshot`
+  // element read gives a text-only model a non-vision way to target elements, so
+  // the pointer guard relaxes; when absent, pointer tools stay gated.
+  tools.registerAll(
+    createDesktopTools(desktop, {
+      modelVision: () => provider.modelVision(),
+      hasElementCoordinateSource: () => desktop.elementSourceAvailable()
+    })
+  )
   tools.registerAll(createBrowserTools(browser))
 
   // Long-term identity: owner profile + per-conversation profiles + summaries,
@@ -162,7 +189,7 @@ export async function createBackend(container = new Container()): Promise<Backen
   const approval = container.register(KEYS.approval, new ApprovalService(config, bus))
   // Shared artifact store (assistant + code): the durable hand-off surface for
   // subagents — write once, reference by name. Degrades to a no-op without a db.
-  const artifactStore = container.register(KEYS.artifacts, buildArtifactStore(db))
+  const artifactStore = container.register(KEYS.artifacts, buildArtifactStore(db, bus))
   if (artifactStore) tools.registerAll(createArtifactTools(artifactStore))
   // Live task checklist (assistant + code) — the agent's plan, streamed to the UI.
   tools.registerAll(createTodoTools(bus))
@@ -183,15 +210,35 @@ export async function createBackend(container = new Container()): Promise<Backen
       knowledge: () => container.resolveOptional<import('../contracts').IKnowledgeService>(KEYS.knowledge),
       episodes: () => container.resolveOptional<import('../contracts').IEpisodeService>(KEYS.episodes),
       marketplace: () => container.resolveOptional<IMarketplaceService>(KEYS.marketplace)
-    }, () => config.get().limits, () => {
-      // Subagent model tier: cheaper/faster model + lower reasoning effort for
-      // focused, tool-driven subagents (empty subAgentModel → use main model).
+    }, () => config.get().limits, (ctx) => {
+      // Subagent model tier (§2.20 / Property 17). The explicit
+      // `provider.subAgentModel` override wins VERBATIM; otherwise the model is
+      // AUTO-SELECTED from the provider's cached registry by task type /
+      // required capability / context size — never blindly the main model.
+      // `cachedModels()` reads the model cache SYNCHRONOUSLY (no per-spawn
+      // network probe); an empty cache → undefined → the main model, exactly as
+      // before (no regression). Reasoning effort is unchanged: always
+      // `subAgentReasoningEffort`.
+      // NOTE (Task 7): route `provider.cachedModels()` through the consolidated
+      // `capabilitiesFor` registry once ProviderService exposes it.
       const prov = config.get().provider
+      const requiresVision =
+        ctx?.requiresVision ?? inferRequiresVision(`${ctx?.role ?? ''} ${ctx?.task ?? ''} ${ctx?.context ?? ''}`)
+      const model = selectSubAgentModel({
+        override: prov.subAgentModel,
+        role: ctx?.role,
+        task: ctx?.task,
+        context: ctx?.context,
+        requiresVision,
+        models: provider.cachedModels()
+      })
       return {
-        ...(prov.subAgentModel && prov.subAgentModel.trim() ? { model: prov.subAgentModel } : {}),
+        ...(model && model.trim() ? { model } : {}),
         reasoningEffort: prov.subAgentReasoningEffort
       }
-    })
+    // Per-subagent result persistence (§2.18): each settled result is stored
+    // keyed by the parent task id. null (no db) → undefined → no-op persistence.
+    }, buildSubAgentStore(db) ?? undefined)
   )
   tools.registerAll(createSubAgentTools(subAgents))
   // Multi-agent codebase orchestrator (Swarm): runs the deterministic Phase-0
@@ -239,6 +286,16 @@ export async function createBackend(container = new Container()): Promise<Backen
   // agent's actions/results survive a restart. Lazy resolve for the same reason.
   const persistTurn = (taskId: string, message: ChatMessage): void =>
     container.resolveOptional<ISessionService>(KEYS.session)?.appendForTask(taskId, message)
+  // Semantic retrieval (vector-embedding RAG): embeds turns and retrieves the
+  // most relevant past memories for each prompt as an extra context layer.
+  // EmbeddingService talks to an OpenAI-compatible /embeddings endpoint (the
+  // chat provider's by default); both degrade to a no-op when embeddings are
+  // unavailable, so the orchestrator's existing memory layers are never lost.
+  const embedding = container.register(KEYS.embedding, new EmbeddingService(config))
+  const retrieval = container.register(
+    KEYS.retrieval,
+    new RetrievalService(embedding, buildRetrievalStore(db), () => config.get().retrieval)
+  )
   const orchestrator = container.register(
     KEYS.orchestrator,
     new Orchestrator(
@@ -246,7 +303,8 @@ export async function createBackend(container = new Container()): Promise<Backen
       // Lazy: marketplace is constructed just below; installed skills' playbooks
       // are injected into the system prompt at run time.
       (w) => container.resolveOptional<IMarketplaceService>(KEYS.marketplace)?.skillContextFor(w) ?? '',
-      () => config.get().limits
+      () => config.get().limits,
+      retrieval
     )
   )
   const session = container.register(KEYS.session, new SessionService(db, bus, buildSessionStore(db)))
@@ -275,6 +333,11 @@ export async function createBackend(container = new Container()): Promise<Backen
     onUtterance: (wav) => { void voice.ingestWavFile(wav) }
   })
   const syncWakeWord = (): void => {
+    // Settings diagnostics (§2.24): record which voice key made this consumer
+    // react, so the save→consume trace shows the wake-word sync firing for a
+    // real voice change (vs. a voice control that drives nothing = unwired).
+    const reacted = changedUnder(config.lastChange(), 'voice')
+    if (reacted.length > 0) log.info('wakeword sync reacting to settings change:', reacted.join(', '))
     const v = config.get().voice
     if (v.enabled && v.wakeWord) void wakeWord.start()
     else void wakeWord.stop()
@@ -313,14 +376,46 @@ export async function createBackend(container = new Container()): Promise<Backen
   fanout.start()
   container.register(KEYS.fanout, fanout)
 
+  // Passive channel-health cache: subscribes to `channel:health` at boot and
+  // records the latest health per channel (voice/telegram/whatsapp). Kept a
+  // pure bus-subscriber so the emit sites never import it. Seeds the renderer's
+  // useChannelHealth() hook via the channel:get-health IPC getter (2.3).
+  const channelHealth = container.register(KEYS.channelHealth, new ChannelHealthRegistry(bus))
+  container.registerDisposable('channel-health', () => channelHealth.dispose())
+
   // ── lifecycle ─────────────────────────────────────────────────────────────
-  const lifecycle = new LifecycleManager()
+  // Surface a boot hook that fails to start through the unified error contract
+  // (fail-loud spine) — a channel/subsystem that can't start is no longer
+  // silent. Marked recoverable:false + warning severity (boot is best-effort;
+  // one broken domain doesn't brick the app).
+  const lifecycle = new LifecycleManager((_phase, name, err) =>
+    reportError(bus, {
+      code: 'lifecycle.hook_failed',
+      source: 'startup',
+      severity: 'warning',
+      userMessage: `A startup step failed to run (${name}). That feature may be unavailable this session.`,
+      error: err,
+      recoverable: false
+    })
+  )
   container.register(KEYS.lifecycle, lifecycle)
   lifecycle.on('post-init', 'app-indexer.refresh', () => {
     setTimeout(() => container.resolve<AppIndexer>(KEYS.appIndexer).refresh(), 100)
   })
-  lifecycle.on('post-init', 'telegram.start', () => telegram.start())
-  lifecycle.on('post-init', 'whatsapp.start', () => whatsapp.start())
+  // Re-register the active session per workspace from persisted state so the
+  // frontend's live/fleet snapshot (session.listState) attaches to the resumed
+  // sessions right after a restart instead of showing nothing (fixes S4). Runs
+  // before the channels start so an inbound message finds its session already
+  // registered. Synchronous + cheap (indexed latest-per-workspace lookups).
+  lifecycle.on('post-init', 'sessions.restore', () => session.restoreActiveSessions())
+  // Fire-and-forget (like search.start / marketplace.init below): both start()
+  // calls connect over the NETWORK, and awaiting them here would let a slow/
+  // stalled connect block `lifecycle.boot()` — which in turn delays createBackend
+  // resolving and the post-boot window/quit wiring. Both services handle their
+  // own connect errors internally; a stray rejection is caught by the global
+  // unhandledRejection handler.
+  lifecycle.on('post-init', 'telegram.start', () => { void telegram.start() })
+  lifecycle.on('post-init', 'whatsapp.start', () => { void whatsapp.start() })
   // Bounded knowledge-graph catch-up over existing sessions/messages/contacts
   // (non-blocking; high-water marks in kg_extract_state keep it cheap).
   lifecycle.on('post-init', 'kg.backfill', () => {
@@ -381,10 +476,20 @@ export async function createBackend(container = new Container()): Promise<Backen
   await lifecycle.boot()
 
   if (current.island.mode === 'persistent') {
-    islandWindow.once('ready-to-show', () => islandWindow.showInactive())
+    // Show the persistent island pill once its renderer is ready. `ready-to-show`
+    // is a ONE-SHOT event that has very likely ALREADY fired during the awaited
+    // `lifecycle.boot()` above (the island renderer is tiny), in which case a
+    // freshly-attached `.once` listener would never run and the configured pill
+    // would silently never appear. So also show immediately when the renderer
+    // has already finished loading; isVisible() guards against a double-show.
+    const showIsland = (): void => {
+      if (!islandWindow.isDestroyed() && !islandWindow.isVisible()) islandWindow.showInactive()
+    }
+    islandWindow.once('ready-to-show', showIsland)
+    if (!islandWindow.webContents.isLoading()) showIsland()
   }
 
-  return { container, mainWindow, islandWindow, config }
+  return { container, mainWindow, islandWindow, config, bus }
 }
 
 /** Builds the SQLite-backed session persistence adapter (null when no db). */
@@ -397,9 +502,12 @@ function buildSessionStore(db: DatabaseService | null): SessionPersistence | nul
     insertSession: (s) => sessions.insert(s),
     listRecent: (limit) => sessions.listRecent(limit),
     latestForWorkspace: (workspace) => sessions.latestForWorkspace(workspace),
+    sessionForConversation: (key) => sessions.sessionForConversation(key),
+    bindConversation: (key, sessionId, workspace) => sessions.bindConversation(key, sessionId, workspace),
     getSession: (id) => sessions.get(id),
     insertMessage: (m) => messages.insert(m),
     listMessages: (id) => messages.listBySession(id),
+    deleteSession: (id) => { messages.deleteBySession(id); sessions.delete(id) },
     upsertUsage: (d) => usage.upsert(d),
     recordUsageEvent: (d) => usage.insertEvent(d),
     sumUsage: () => usage.sum(),
@@ -445,6 +553,22 @@ function buildKnowledgeStore(db: DatabaseService | null): KnowledgePersistence |
   }
 }
 
+/**
+ * Builds the SQLite-backed semantic-retrieval vector store (null → no db → the
+ * RetrievalService degrades to a no-op). Delegates the seam methods to the
+ * prepared-statement repository so the service stays decoupled from SQLite.
+ */
+function buildRetrievalStore(db: DatabaseService | null): RetrievalPersistence | null {
+  if (!db) return null
+  const repo = new RetrievalRepository(db)
+  return {
+    insert: (row) => repo.insert(row),
+    hasHash: (scope, hash) => repo.hasHash(scope, hash),
+    listByScope: (scope, limit) => repo.listByScope(scope, limit),
+    pruneScope: (scope, keep) => repo.pruneScope(scope, keep)
+  }
+}
+
 /** Builds the SQLite-backed marketplace-registry adapter (null → no db). */
 function buildMarketplaceStore(db: DatabaseService | null): MarketplacePersistence | null {
   if (!db) return null
@@ -463,14 +587,17 @@ function buildOrchestrationStore(db: DatabaseService | null): OrchestrationPersi
   return db ? new OrchestrationRepository(db) : null
 }
 
-/** Builds the SQLite-backed shared-artifact persistence adapter (null → no db). */
-function buildArtifactStore(db: DatabaseService | null): ArtifactPersistence | null {
+/**
+ * Builds the SQLite-backed per-subagent results adapter (§2.18; null → no db →
+ * no-op persistence). Delegates the two seam methods to the prepared-statement
+ * repository so {@link SubAgentService} stays decoupled from the SQLite layer.
+ */
+function buildSubAgentStore(db: DatabaseService | null): SubAgentPersistence | null {
   if (!db) return null
-  const repo = new ArtifactRepository(db)
+  const repo = new SubAgentResultsRepository(db)
   return {
-    put: (input) => repo.put(input),
-    get: (scope, name) => repo.get(scope, name),
-    list: (scope, limit) => repo.list(scope, limit)
+    insert: (result) => repo.insert(result),
+    listByParent: (parentTaskId) => repo.listByParent(parentTaskId)
   }
 }
 
@@ -495,6 +622,10 @@ function buildWhatsAppStore(db: DatabaseService | null): WhatsAppPersistence | n
     listContacts: () => repo.listContacts(),
     insertMessage: (m) => repo.insertMessage(m),
     listMessages: (jid) => repo.listMessages(jid),
+    listOutbound: () => repo.listOutbound(),
+    replaceOutbound: (jid, texts) => repo.replaceOutbound(jid, texts),
+    insertDeadLetter: (entry) => repo.insertDeadLetter(entry),
+    listDeadLetters: () => repo.listDeadLetters(),
     clearAll: () => repo.clearAll()
   }
 }

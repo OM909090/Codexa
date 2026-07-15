@@ -1,0 +1,209 @@
+/* =============================================================================
+ * ActivityPanel — the live "what's happening" strip (§2.30, Domain G).
+ * Token-only styling; ActivityTone maps to the same semantic state tokens the
+ * sidebar health dots use. Minimal by design — visual polish is runtime QA.
+ * ===========================================================================*/
+
+.cdx-activity {
+  display: flex;
+  flex-direction: column;
+  gap: var(--cdx-space-2);
+  padding: var(--cdx-space-3);
+  min-width: 0;
+  background: var(--cdx-glass-l1-bg);
+  border: var(--cdx-glass-l1-border);
+  border-radius: var(--cdx-radius-card);
+  box-shadow: var(--cdx-inset-highlight);
+}
+
+.cdx-activity__head {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-1-5);
+  min-width: 0;
+}
+
+.cdx-activity__head-icon {
+  color: var(--cdx-text-tertiary);
+  flex: none;
+}
+
+.cdx-activity__title {
+  margin: 0;
+  font-size: var(--cdx-text-h5);
+  font-weight: 600;
+  color: var(--cdx-text-secondary);
+  letter-spacing: 0.01em;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Live "working" pulse, shown only while a session actively runs. */
+.cdx-activity__pulse {
+  margin-left: auto;
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: var(--cdx-radius-full);
+  background: var(--cdx-state-success);
+  box-shadow: var(--cdx-glow-success);
+  animation: cdx-pulse 1.6s var(--cdx-ease-smooth) infinite;
+}
+
+/* ── Live session rows ─────────────────────────────────────────────────── */
+.cdx-activity__rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--cdx-space-1-5);
+}
+
+.cdx-activity__row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--cdx-space-2);
+  min-width: 0;
+  padding: var(--cdx-space-2);
+  border-radius: var(--cdx-radius-sm);
+  background: var(--cdx-bg-inset);
+  border-left: 2px solid var(--tone-color, var(--cdx-text-muted));
+}
+
+.cdx-activity__row-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.cdx-activity__row-top {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-1-5);
+  min-width: 0;
+}
+
+.cdx-activity__ws {
+  font-size: var(--cdx-text-caption);
+  font-weight: 600;
+  color: var(--ws-color, var(--cdx-text-secondary));
+  text-transform: capitalize;
+  flex: none;
+}
+
+.cdx-activity__label {
+  font-size: var(--cdx-text-micro);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--tone-color, var(--cdx-text-muted));
+  flex: none;
+}
+
+.cdx-activity__channel {
+  margin-left: auto;
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-muted);
+  padding: 1px var(--cdx-space-1-5);
+  border-radius: var(--cdx-radius-badge);
+  background: var(--cdx-interactive-hover);
+  flex: none;
+}
+
+.cdx-activity__row-title {
+  font-size: var(--cdx-text-body-sm);
+  color: var(--cdx-text-primary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cdx-activity__doing {
+  font-size: var(--cdx-text-caption);
+  color: var(--cdx-text-tertiary);
+  font-family: var(--cdx-font-mono);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── Channel-health chips ──────────────────────────────────────────────── */
+.cdx-activity__channels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--cdx-space-1-5);
+  min-width: 0;
+}
+
+.cdx-activity__chip-wrap {
+  display: inline-flex;
+  min-width: 0;
+}
+
+.cdx-activity__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--cdx-space-1-5);
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px var(--cdx-space-2);
+  border-radius: var(--cdx-radius-badge);
+  background: var(--cdx-interactive-hover);
+  border: 1px solid var(--cdx-border-subtle);
+  font-size: var(--cdx-text-caption);
+  cursor: default;
+}
+
+.cdx-activity__chip-name {
+  color: var(--cdx-text-secondary);
+  font-weight: 600;
+  flex: none;
+}
+
+.cdx-activity__chip-status {
+  color: var(--tone-color, var(--cdx-text-muted));
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── Shared tone dot ───────────────────────────────────────────────────── */
+.cdx-activity__dot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  margin-top: 4px;
+  border-radius: var(--cdx-radius-full);
+  background: var(--tone-color, var(--cdx-text-muted));
+}
+.cdx-activity__chip .cdx-activity__dot {
+  margin-top: 0;
+}
+
+/* ── ActivityTone → semantic state tokens (mirrors the sidebar health dots) ─ */
+.cdx-activity--active {
+  --tone-color: var(--cdx-state-success);
+}
+.cdx-activity--warn {
+  --tone-color: var(--cdx-state-warning);
+}
+.cdx-activity--error {
+  --tone-color: var(--cdx-state-error);
+}
+.cdx-activity--idle {
+  --tone-color: var(--cdx-text-muted);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cdx-activity__pulse {
+    animation: none;
+  }
+}

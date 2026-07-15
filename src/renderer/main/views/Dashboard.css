@@ -16,8 +16,15 @@
   position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1fr) clamp(288px, 24vw, 360px);
+  /* Explicitly bound the single row to the container height. Without a definite
+     row track, the grid row grows to content height, so the side rail's
+     `overflow-y: auto` had nothing to scroll against — the panels overflowed
+     and the rail couldn't scroll (issue 3). minmax(0,1fr) makes the track
+     exactly the container height and lets children shrink + scroll. */
+  grid-template-rows: minmax(0, 1fr);
   gap: var(--cdx-space-5);
   height: 100%;
+  min-height: 0;
   padding: var(--cdx-space-6) var(--cdx-space-7);
   overflow: hidden;
 }
@@ -85,12 +92,8 @@
   padding-right: var(--cdx-space-2);
   min-height: 0;
 }
-/* When the conversation is empty, vertically center the welcome hero so the
-   orb + heading + input feel composed and spacious (like the inspiration). */
-.cdx-dash__stream:has(.cdx-onboard) {
-  display: flex;
-  flex-direction: column;
-}
+/* Empty conversation: intentionally blank (no welcome hero / animation). */
+.cdx-dash__empty { flex: 1; }
 .cdx-dash__composer { flex-shrink: 0; }
 
 .cdx-dash__secondary {
@@ -107,14 +110,18 @@
   color: var(--cdx-text-muted);
 }
 
-/* Panels */
+/* Panels — the base Stat_Container. A defined border + soft shadow make the box
+   read as a distinct container in EVERY workspace view (Req 6.1 — "header and
+   body both visible"), not only the Dashboard. The `.cdx-dash .cdx-panel`
+   override further below layers the premium gradient on top for the dashboard. */
 .cdx-panel {
   background: var(--cdx-glass-l1-bg);
   backdrop-filter: var(--cdx-glass-l1-blur) var(--cdx-glass-saturate);
   -webkit-backdrop-filter: var(--cdx-glass-l1-blur) var(--cdx-glass-saturate);
-  border: 1px solid var(--cdx-border-subtle);
+  border: 1px solid var(--cdx-border-default, var(--cdx-border-subtle));
   border-radius: var(--cdx-radius-lg);
   padding: var(--cdx-space-4);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.04);
 }
 .cdx-panel__head {
   display: flex;
@@ -286,146 +293,9 @@
   max-width: 100%;
 }
 
-/* Onboarding — premium centered hero */
-.cdx-onboard {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  padding: var(--cdx-space-8) var(--cdx-space-6);
-  max-width: 620px;
-  /* `auto` on all sides centers vertically inside the flex-column stream AND
-     horizontally, while staying scrollable if the viewport is short. */
-  margin: auto;
-  text-align: center;
-}
-/* Animated sparkles field behind the hero. Extends beyond the 620px box for a
-   full-bleed feel; the stream clips the overflow. Non-interactive + masked so
-   particles fade toward the edges rather than ending in a hard rectangle. */
-.cdx-onboard__bg {
-  position: absolute;
-  inset: -160px -22vw;
-  z-index: 0;
-  pointer-events: none;
-  -webkit-mask-image: radial-gradient(ellipse 60% 60% at 50% 42%, #000 55%, transparent 100%);
-  mask-image: radial-gradient(ellipse 60% 60% at 50% 42%, #000 55%, transparent 100%);
-}
-.cdx-onboard__bg .cdx-sparkles__canvas { width: 100%; height: 100%; }
-/* Keep the real hero content above the particle field. */
-.cdx-onboard > *:not(.cdx-onboard__bg) { position: relative; z-index: 1; }
-@media (prefers-reduced-motion: reduce) {
-  .cdx-onboard__bg { display: none; }
-}
-/* Glowing gradient orb — the app's "presence", echoing the inspiration. */
-.cdx-onboard__icon {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 96px;
-  height: 96px;
-  border-radius: var(--cdx-radius-full);
-  background: var(--dash-accent-grad);
-  border: none;
-  color: #fff;
-  margin-bottom: var(--cdx-space-7);
-  box-shadow:
-    0 0 60px var(--dash-glow-violet),
-    0 0 120px var(--dash-glow-blue),
-    inset 0 2px 14px rgba(255, 255, 255, 0.35),
-    inset 0 -8px 22px rgba(30, 20, 60, 0.4);
-  animation: cdx-orb-float 6s ease-in-out infinite;
-}
-.cdx-onboard__icon > svg {
-  filter: drop-shadow(0 1px 4px rgba(0, 0, 0, 0.35));
-  opacity: 0.95;
-}
-@keyframes cdx-orb-float {
-  0%, 100% { transform: translateY(0); }
-  50% { transform: translateY(-8px); }
-}
-.cdx-onboard__title {
-  margin: 0 0 var(--cdx-space-3);
-  font-size: var(--cdx-text-display);
-  font-weight: 700;
-  letter-spacing: -0.03em;
-  line-height: 1.1;
-  background: linear-gradient(180deg, var(--cdx-text-primary), color-mix(in srgb, var(--cdx-text-primary) 62%, transparent));
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-}
-.cdx-onboard__subtitle {
-  margin: 0 0 var(--cdx-space-8);
-  font-size: var(--cdx-text-body-lg);
-  line-height: 1.6;
-  color: var(--cdx-text-tertiary);
-  max-width: 44ch;
-}
-.cdx-onboard__quickstart {
-  width: 100%;
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: var(--cdx-space-3);
-  text-align: left;
-}
-.cdx-onboard__qs-label {
-  grid-column: 1 / -1;
-  font-size: var(--cdx-text-overline);
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: var(--cdx-text-faint);
-  padding: 0 var(--cdx-space-1);
-  margin-bottom: calc(-1 * var(--cdx-space-1));
-}
-.cdx-onboard__qs-item {
-  display: flex;
-  align-items: center;
-  gap: var(--cdx-space-3);
-  padding: var(--cdx-space-3-5) var(--cdx-space-4);
-  background: var(--cdx-glass-l1-bg);
-  backdrop-filter: var(--cdx-glass-l1-blur);
-  -webkit-backdrop-filter: var(--cdx-glass-l1-blur);
-  border: 1px solid var(--cdx-border-subtle);
-  border-radius: var(--cdx-radius-lg);
-  color: var(--cdx-text-secondary);
-  font-size: var(--cdx-text-body);
-  cursor: pointer;
-  transition:
-    transform var(--cdx-duration-normal) var(--cdx-ease-default),
-    background var(--cdx-duration-normal) var(--cdx-ease-default),
-    border-color var(--cdx-duration-normal) var(--cdx-ease-default),
-    box-shadow var(--cdx-duration-normal) var(--cdx-ease-default);
-}
-.cdx-onboard__qs-item:hover {
-  background: var(--cdx-interactive-hover);
-  border-color: color-mix(in srgb, var(--cdx-accent-500) 45%, transparent);
-  color: var(--cdx-text-primary);
-  transform: translateY(-2px);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32), 0 0 20px rgba(99, 102, 241, 0.12);
-}
-.cdx-onboard__qs-item:active { transform: translateY(0); }
-.cdx-onboard__qs-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 30px;
-  height: 30px;
-  border-radius: var(--cdx-radius-md);
-  background: color-mix(in srgb, var(--cdx-accent-500) 16%, transparent);
-  color: var(--cdx-accent-400);
-  flex-shrink: 0;
-}
-@media (max-width: 560px) {
-  .cdx-onboard__quickstart { grid-template-columns: 1fr; }
-}
-@media (prefers-reduced-motion: reduce) {
-  .cdx-onboard__icon { animation: none; }
-}
-
 .cdx-usage__context {
   margin-top: 8px;
-  font-size: 11.5px;
+  font-size: var(--cdx-text-caption);
   color: var(--cdx-text-tertiary, #8b949e);
   font-variant-numeric: tabular-nums;
 }
@@ -467,7 +337,7 @@
   align-items: center;
   gap: 6px;
   padding: 8px 12px;
-  font-size: 12px;
+  font-size: var(--cdx-text-body-sm);
   font-weight: 500;
   color: var(--cdx-accent-500, #3b82f6);
   background: var(--cdx-accent-soft, rgba(59, 130, 246, 0.12));
@@ -502,7 +372,7 @@
 /* Live usage-by-workspace panel */
 .cdx-wsusage { display: flex; flex-direction: column; gap: 10px; }
 .cdx-wsusage__row { display: flex; flex-direction: column; gap: 4px; }
-.cdx-wsusage__head { display: flex; align-items: center; gap: 6px; font-size: 12.5px; }
+.cdx-wsusage__head { display: flex; align-items: center; gap: 6px; font-size: var(--cdx-text-body-sm); }
 .cdx-wsusage__dot {
   width: 7px; height: 7px; border-radius: 50%;
   background: var(--ws-color, #3b82f6); opacity: 0.5;
@@ -529,14 +399,14 @@
 }
 .cdx-wsusage__meta {
   display: flex; justify-content: space-between;
-  font-size: 11px; color: var(--cdx-text-tertiary, #8b949e);
+  font-size: var(--cdx-text-overline); color: var(--cdx-text-tertiary, #8b949e);
   font-variant-numeric: tabular-nums;
 }
 .cdx-wsusage__total {
   display: flex; justify-content: space-between;
   padding-top: 8px; margin-top: 2px;
   border-top: 1px solid var(--cdx-border-default, rgba(255, 255, 255, 0.08));
-  font-size: 12px; color: var(--cdx-text-secondary, #b1bac4);
+  font-size: var(--cdx-text-body-sm); color: var(--cdx-text-secondary, #b1bac4);
 }
 
 /* Persistent "Usage this month" panel (cross-workspace, survives restarts). */
@@ -545,10 +415,10 @@
 .cdx-musage__month { font-size: var(--cdx-text-body-sm); color: var(--cdx-text-secondary, #b1bac4); text-transform: capitalize; }
 .cdx-musage__cost { font-size: var(--cdx-text-body-sm); color: var(--cdx-text-accent); }
 .cdx-musage__total { font-size: var(--cdx-text-body); font-weight: 600; color: var(--cdx-text-primary); }
-.cdx-musage__split { font-size: 11.5px; color: var(--cdx-text-tertiary, #8b949e); }
+.cdx-musage__split { font-size: var(--cdx-text-caption); color: var(--cdx-text-tertiary, #8b949e); }
 .cdx-musage__ws { display: flex; flex-direction: column; gap: 10px; margin-top: 2px; }
 .cdx-musage__row { display: flex; flex-direction: column; gap: 4px; }
-.cdx-musage__row-head { display: flex; align-items: center; gap: 6px; font-size: 12.5px; }
+.cdx-musage__row-head { display: flex; align-items: center; gap: 6px; font-size: var(--cdx-text-body-sm); }
 .cdx-musage__dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ws-color, #3b82f6); }
 .cdx-musage__name { flex: 1; text-transform: capitalize; color: var(--cdx-text-secondary, #b1bac4); }
 .cdx-musage__tok { color: var(--cdx-text-primary, #e6edf3); }
@@ -563,13 +433,13 @@
 }
 .cdx-musage__meta {
   display: flex; justify-content: space-between;
-  font-size: 11px; color: var(--cdx-text-tertiary, #8b949e);
+  font-size: var(--cdx-text-overline); color: var(--cdx-text-tertiary, #8b949e);
 }
 .cdx-musage__alltime {
   display: flex; justify-content: space-between;
   padding-top: 8px; margin-top: 2px;
   border-top: 1px solid var(--cdx-border-default, rgba(255, 255, 255, 0.08));
-  font-size: 12px; color: var(--cdx-text-secondary, #b1bac4);
+  font-size: var(--cdx-text-body-sm); color: var(--cdx-text-secondary, #b1bac4);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -661,4 +531,130 @@
 @media (prefers-reduced-motion: reduce) {
   .cdx-dash .cdx-panel,
   .cdx-dash__composer .cdx-composer { transition: none; }
+}
+
+/* ── Right-rail overflow hardening ─────────────────────────────────────────
+   The side panels live in a narrow column. Their flex rows (space-between
+   header rows, usage legends, fleet bars) had no `min-width: 0`, so a row's
+   content couldn't shrink below its intrinsic width — it overflowed the panel
+   to the right and got clipped by `.cdx-dash { overflow: hidden }`, cutting off
+   values like the IDLE badge, "$0.00", and token counts. Making every
+   container shrinkable + ellipsizing the flexible label keeps the numeric
+   values on-screen at any rail width. Presentation-only. */
+.cdx-dash__secondary { min-width: 0; }
+.cdx-dash .cdx-panel,
+.cdx-dash .cdx-panel__body { min-width: 0; }
+.cdx-dash .cdx-usage__head,
+.cdx-dash .cdx-usage__legend-row,
+.cdx-dash .cdx-fleet-card,
+.cdx-dash .cdx-fleet-card__bar,
+.cdx-dash .cdx-fleet-card__meta,
+.cdx-dash .cdx-wsusage__row,
+.cdx-dash .cdx-wsusage__head,
+.cdx-dash .cdx-wsusage__meta,
+.cdx-dash .cdx-wsusage__total,
+.cdx-dash .cdx-musage__head,
+.cdx-dash .cdx-musage__row,
+.cdx-dash .cdx-musage__row-head,
+.cdx-dash .cdx-musage__meta,
+.cdx-dash .cdx-musage__alltime,
+.cdx-dash .cdx-sess-row {
+  min-width: 0;
+}
+/* Truncate the flexible label so a long name can't push the value off the edge. */
+.cdx-dash .cdx-fleet-card__ws,
+.cdx-dash .cdx-fleet-card__title,
+.cdx-dash .cdx-wsusage__name,
+.cdx-dash .cdx-musage__name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Keep the right-hand values from being clipped: never let them collapse, and
+   give the rail a hair of right breathing room from the panel border. */
+.cdx-dash .cdx-usage__cost,
+.cdx-dash .cdx-usage__total,
+.cdx-dash .cdx-fleet-card__badge,
+.cdx-dash .cdx-wsusage__tok,
+.cdx-dash .cdx-musage__tok,
+.cdx-dash .cdx-musage__cost {
+  flex-shrink: 0;
+}
+
+/* ── Monthly detailed metrics grid (requests / latency / avg reply / cached /
+ * reasoning) + model distribution list. Presentation-only; shares the panel's
+ * scoped indigo accent. ─────────────────────────────────────────────────── */
+.cdx-musage__metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(64px, 1fr));
+  gap: var(--cdx-space-2);
+  margin-top: 2px;
+}
+.cdx-musage__metric {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  padding: var(--cdx-space-2);
+  background: var(--cdx-bg-inset, rgba(255, 255, 255, 0.04));
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-sm);
+}
+.cdx-musage__metric-val {
+  font-size: var(--cdx-text-body-sm);
+  font-weight: 600;
+  color: var(--cdx-text-primary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cdx-musage__metric-label {
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-tertiary, #8b949e);
+  text-transform: capitalize;
+}
+
+.cdx-mdl { display: flex; flex-direction: column; gap: 10px; margin-top: 4px; }
+.cdx-mdl__title {
+  font-size: var(--cdx-text-micro);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--cdx-text-tertiary, #8b949e);
+}
+.cdx-mdl__row { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.cdx-mdl__head { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: var(--cdx-text-body-sm); }
+.cdx-mdl__name {
+  flex: 1;
+  min-width: 0;
+  color: var(--cdx-text-secondary, #b1bac4);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cdx-mdl__pct { flex-shrink: 0; color: var(--cdx-text-primary, #e6edf3); font-variant-numeric: tabular-nums; }
+.cdx-mdl__bar {
+  height: 5px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--cdx-bg-inset, rgba(255, 255, 255, 0.06));
+}
+.cdx-mdl__fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--dash-accent-grad, linear-gradient(90deg, #6366f1, #818cf8));
+  transition: width 300ms ease;
+}
+.cdx-mdl__meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  font-size: var(--cdx-text-overline);
+  color: var(--cdx-text-tertiary, #8b949e);
+  font-variant-numeric: tabular-nums;
+}
+@media (prefers-reduced-motion: reduce) {
+  .cdx-mdl__fill { transition: none; }
 }

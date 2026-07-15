@@ -147,6 +147,15 @@ export class OrchestrationService implements IOrchestrationService {
    *  run header immediately so the Swarm view can stream into it. */
   async start(goal: string, opts?: OrchStartOptions): Promise<OrchRun> {
     const { run, flags, signal } = this.begin(goal, opts)
+    // §2.19: a UI-initiated swarm run must attribute its subagent `agent:event`s
+    // to a BINDABLE chat task id, not the throwaway run id. Mint one here — the
+    // same id space `ChatService` mints (randomUUID) — and thread it as the
+    // subagent `parentTaskId` (via `swarmParentTaskId`, consumed by `safeBatch`),
+    // so every subagent event this run emits keys to a task the UI can bind to
+    // instead of `run.id`, which no chat task corresponds to. `begin()` reset it
+    // to null, so set it AFTER begin — mirroring how `orchestrate()` supplies
+    // its real parentTaskId. Also unifies the subagent budget under this key.
+    this.swarmParentTaskId = randomUUID()
     void this.runGuarded(run, flags, signal)
     return run
   }

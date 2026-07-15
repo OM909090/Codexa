@@ -80,6 +80,10 @@ export interface ChatCompletionChoice {
 export interface ChatCompletionUsage {
   prompt_tokens?: number
   completion_tokens?: number
+  /** OpenAI: prompt-token breakdown, incl. tokens served from the prompt cache. */
+  prompt_tokens_details?: { cached_tokens?: number }
+  /** OpenAI: completion-token breakdown, incl. reasoning/thinking tokens. */
+  completion_tokens_details?: { reasoning_tokens?: number }
 }
 
 export interface ChatCompletionChunk {
@@ -98,9 +102,18 @@ export interface AnthropicStreamEvent {
   index?: number
   content_block?: { type?: string; id?: string; name?: string }
   delta?: { type?: string; text?: string; thinking?: string; partial_json?: string; stop_reason?: string }
-  usage?: { input_tokens?: number; output_tokens?: number }
-  message?: { usage?: { input_tokens?: number; output_tokens?: number } }
+  usage?: AnthropicUsage
+  message?: { usage?: AnthropicUsage }
   error?: { message?: string }
+}
+
+/** Anthropic Messages usage block. `cache_*` fields appear when prompt caching
+ *  is active; absent otherwise (capability degrades gracefully). */
+export interface AnthropicUsage {
+  input_tokens?: number
+  output_tokens?: number
+  cache_read_input_tokens?: number
+  cache_creation_input_tokens?: number
 }
 
 export type AnthropicContentBlock =

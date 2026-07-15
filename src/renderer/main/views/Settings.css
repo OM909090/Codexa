@@ -186,7 +186,7 @@ select.cdx-input { cursor: pointer; appearance: none; }
   gap: 8px;
 }
 .cdx-voice-empty {
-  font-size: 12.5px;
+  font-size: var(--cdx-text-body-sm);
   color: var(--cdx-text-tertiary, #8b949e);
 }
 .cdx-voice-chip {
@@ -255,10 +255,10 @@ select.cdx-input { cursor: pointer; appearance: none; }
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 11px;
+  font-size: var(--cdx-text-overline);
   opacity: 0.75;
 }
-.cdx-vwarn { color: var(--cdx-text-warning, #f59e0b) !important; }
+.cdx-vwarn { color: var(--cdx-state-warning-text, #f59e0b) !important; }
 
 /* Search */
 .cdx-vsearch {
@@ -275,7 +275,7 @@ select.cdx-input { cursor: pointer; appearance: none; }
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 11px;
+  font-size: var(--cdx-text-overline);
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--cdx-text-tertiary, #8b949e);
@@ -286,12 +286,12 @@ select.cdx-input { cursor: pointer; appearance: none; }
   border-radius: 999px;
   background: var(--cdx-bg-surface, #161b22);
   border: 1px solid var(--cdx-border-default, rgba(255, 255, 255, 0.08));
-  font-size: 10px;
+  font-size: var(--cdx-text-micro);
 }
 
 /* Grade + download badges on a voice chip */
 .cdx-voice-grade {
-  font-size: 10px;
+  font-size: var(--cdx-text-micro);
   font-weight: 700;
   padding: 1px 5px;
   border-radius: 5px;
@@ -329,4 +329,56 @@ select.cdx-input { cursor: pointer; appearance: none; }
   border-radius: 5px;
   background: rgba(245, 158, 11, 0.16);
   color: #f59e0b;
+}
+
+/* ── Allowlist editor (Settings → Telegram / WhatsApp) ───────────────────── */
+.cdx-list-editor {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--cdx-space-1-5);
+}
+.cdx-list-empty {
+  font-size: var(--cdx-text-caption);
+  color: var(--cdx-text-muted);
+}
+.cdx-list-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--cdx-space-1-5);
+  padding: 4px 6px 4px 10px;
+  background: var(--cdx-bg-base);
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-sm);
+  font-size: var(--cdx-text-body-sm);
+  color: var(--cdx-text-primary);
+  word-break: break-all;
+}
+.cdx-list-chip button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  border-radius: var(--cdx-radius-sm);
+  color: var(--cdx-text-tertiary);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+.cdx-list-chip button:hover {
+  background: var(--cdx-interactive-hover);
+  color: var(--cdx-text-primary);
+}
+.cdx-list-add {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  margin-top: var(--cdx-space-2);
+}
+.cdx-list-add .cdx-input {
+  flex: 1;
+  min-width: 0;
 }

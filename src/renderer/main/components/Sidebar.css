@@ -34,6 +34,17 @@
 
 .cdx-sidebar__top { display: flex; flex-direction: column; gap: var(--cdx-space-1-5); }
 
+/* Nav / button labels truncate instead of clipping mid-word or forcing the
+   fixed-width rail wider at narrow widths (Requirement 2.28). Collapsed mode
+   still hides them via display:none, which wins over this. No-op when a label
+   already fits — the ellipsis only engages on overflow. */
+.cdx-sidebar__label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .cdx-sidebar__brand {
   display: flex;
   align-items: center;
@@ -87,7 +98,7 @@
 }
 .cdx-sidebar__new:hover {
   background: rgba(255, 255, 255, 0.08);
-  border-color: color-mix(in srgb, #8b5cf6 45%, transparent);
+  border-color: color-mix(in srgb, var(--cdx-violet-500) 45%, transparent);
   box-shadow: var(--cdx-glow-violet-sm), inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 .cdx-sidebar__new .cdx-sidebar__label { flex: 1; text-align: left; }
@@ -151,8 +162,8 @@
 .cdx-ws-tab:hover { color: var(--cdx-text-primary); background: var(--cdx-interactive-hover); }
 .cdx-ws-tab.active {
   color: var(--cdx-text-primary);
-  background: color-mix(in srgb, #8b5cf6 18%, var(--cdx-interactive-selected));
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, #8b5cf6 30%, transparent);
+  background: color-mix(in srgb, var(--cdx-violet-500) 18%, var(--cdx-interactive-selected));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--cdx-violet-500) 30%, transparent);
 }
 .cdx-ws-tab.active::after {
   content: '';
@@ -165,7 +176,27 @@
   border-radius: 1px;
   background: var(--ws-color, var(--cdx-accent-500));
 }
-.cdx-ws-tab__icon { display: inline-flex; }
+.cdx-ws-tab__icon { display: inline-flex; position: relative; }
+/* Live channel-health dot on the telegram/whatsapp workspace tabs. Minimal by
+   design (visual polish deferred to runtime QA); reuses the semantic state
+   tokens + the shared cdx-pulse animation for the transient 'retrying' state. */
+.cdx-ws-tab__health {
+  position: absolute;
+  top: -3px;
+  right: -4px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1.5px var(--cdx-bg-base);
+  background: var(--cdx-text-muted);
+}
+.cdx-ws-tab__health--connected { background: var(--cdx-state-success); }
+.cdx-ws-tab__health--degraded { background: var(--cdx-state-warning); }
+.cdx-ws-tab__health--disconnected { background: var(--cdx-state-error); }
+.cdx-ws-tab__health--retrying {
+  background: var(--cdx-state-warning);
+  animation: cdx-pulse 1.4s ease-in-out infinite;
+}
 
 .cdx-sidebar__scroll {
   flex: 1;
@@ -195,8 +226,20 @@
 .cdx-sess {
   display: flex;
   align-items: center;
-  gap: var(--cdx-space-2);
+  gap: 2px;
   width: 100%;
+  border-radius: var(--cdx-radius-sm);
+  transition: background var(--cdx-duration-fast) var(--cdx-ease-default);
+}
+.cdx-sess:hover { background: var(--cdx-interactive-hover); }
+.cdx-sess.selected { background: var(--cdx-interactive-selected); }
+/* The clickable open area (was the whole row; now split from the delete btn). */
+.cdx-sess__open {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  flex: 1;
+  min-width: 0;
   padding: 6px 8px;
   min-height: 32px;
   background: transparent;
@@ -205,10 +248,38 @@
   color: var(--cdx-text-secondary);
   cursor: pointer;
   text-align: left;
-  transition: background var(--cdx-duration-fast) var(--cdx-ease-default);
 }
-.cdx-sess:hover { background: var(--cdx-interactive-hover); }
-.cdx-sess.selected { background: var(--cdx-interactive-selected); }
+/* Workspace tag chip. */
+.cdx-sess__tag {
+  flex-shrink: 0;
+  font-size: var(--cdx-text-micro);
+  color: var(--ws-color, var(--cdx-text-tertiary));
+  background: color-mix(in srgb, var(--ws-color, #6366f1) 16%, transparent);
+  padding: 1px 6px;
+  border-radius: var(--cdx-radius-full);
+  text-transform: capitalize;
+}
+/* Delete button — hidden until row hover so the list stays calm. */
+.cdx-sess__del {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+  margin-right: 4px;
+  background: transparent;
+  border: none;
+  border-radius: var(--cdx-radius-sm);
+  color: var(--cdx-text-faint);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity var(--cdx-duration-fast) var(--cdx-ease-default),
+    background var(--cdx-duration-fast) var(--cdx-ease-default),
+    color var(--cdx-duration-fast) var(--cdx-ease-default);
+}
+.cdx-sess:hover .cdx-sess__del { opacity: 1; }
+.cdx-sess__del:hover { background: var(--cdx-state-error-muted); color: var(--cdx-state-error-text); }
 .cdx-sess__dot {
   width: 6px;
   height: 6px;
@@ -251,7 +322,7 @@
 .cdx-nav-row .cdx-sidebar__label { flex: 1; }
 .cdx-nav-row:hover { background: var(--cdx-interactive-hover); color: var(--cdx-text-primary); }
 .cdx-nav-row.selected {
-  background: color-mix(in srgb, #8b5cf6 16%, var(--cdx-interactive-selected));
+  background: color-mix(in srgb, var(--cdx-violet-500) 16%, var(--cdx-interactive-selected));
   color: var(--cdx-text-primary);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, #8b5cf6 26%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--cdx-violet-500) 26%, transparent);
 }

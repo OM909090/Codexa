@@ -19,6 +19,11 @@
 }
 .cdx-composer__textarea {
   flex: 1;
+  /* Shrink below the textarea's intrinsic (~20ch) min-content width so a narrow
+     composer / compact code-agent panel never forces the input row wider than
+     its cell. No-op at wide widths — flex:1 still fills the row (Req 2.28). */
+  min-width: 0;
+  max-width: 100%;
   background: none;
   border: none;
   outline: none;
@@ -275,7 +280,7 @@
   border-radius: var(--cdx-radius-sm, 6px);
   background: transparent;
   color: var(--cdx-text-secondary, #b1bac4);
-  font-size: 12.5px;
+  font-size: var(--cdx-text-body-sm);
   text-align: left;
   cursor: pointer;
 }
@@ -315,7 +320,7 @@
 .cdx-composer__cap--video { color: var(--cdx-state-warning); border-color: color-mix(in srgb, var(--cdx-state-warning) 40%, transparent); }
 .cdx-composer__menu-meta {
   flex-shrink: 0;
-  font-size: 11px;
+  font-size: var(--cdx-text-overline);
   color: var(--cdx-text-tertiary, #8b949e);
   font-variant-numeric: tabular-nums;
 }

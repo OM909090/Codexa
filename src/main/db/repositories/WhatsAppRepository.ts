@@ -1,5 +1,5 @@
 import type { Statement, Transaction } from 'better-sqlite3'
-import type { WhatsAppContact, WhatsAppContactStatus, WhatsAppMessage } from '@shared/types'
+import type { WhatsAppContact, WhatsAppContactStatus, WhatsAppDeadLetter, WhatsAppMessage } from '@shared/types'
 import type { DatabaseService } from '../../core/DatabaseService'
 
 /** Row shapes as stored. */
@@ -11,6 +11,7 @@ interface ContactRow {
   country: string | null
   flag: string | null
   paused: number | null
+  quarantined: number | null
   last_active_at: number | null
 }
 
@@ -21,8 +22,27 @@ interface MessageRow {
   created_at: number | null
 }
 
+interface OutboundRow {
+  jid: string
+  text: string
+  position: number
+}
+
+interface DeadLetterRow {
+  jid: string
+  text: string | null
+  reason: string | null
+  attempts: number | null
+  created_at: number | null
+}
+
 /** How many messages to retain (and return) per WhatsApp thread. */
 const MAX_PER_JID = 500
+
+/** Global cap on retained dead-lettered inbound turns. They hold inbound PII and
+ *  were previously append-only with no bound, so keep only the newest N as a
+ *  ring buffer (mirrors the per-thread message prune). */
+const MAX_DEAD_LETTERS = 500
 
 /**
  * Persistence for the WhatsApp workspace: the contact registry and per-thread
@@ -38,13 +58,23 @@ export class WhatsAppRepository {
   private readonly pruneMessagesStmt: Statement
   private readonly clearContactsStmt: Statement
   private readonly clearMessagesStmt: Statement
+  private readonly listOutboundStmt: Statement
+  private readonly clearOutboundJidStmt: Statement
+  private readonly insertOutboundStmt: Statement
+  private readonly clearOutboundStmt: Statement
+  private readonly insertDeadLetterStmt: Statement
+  private readonly pruneDeadLettersStmt: Statement
+  private readonly listDeadLettersStmt: Statement
+  private readonly clearDeadLettersStmt: Statement
   private readonly insertMessageTxn: Transaction
+  private readonly insertDeadLetterTxn: Transaction
+  private readonly replaceOutboundTxn: Transaction
   private readonly clearAllTxn: Transaction
 
   constructor(db: DatabaseService) {
     this.upsertContactStmt = db.raw.prepare(
-      `INSERT INTO whatsapp_contacts (jid, name, status, phone, country, flag, paused, last_active_at, updated_at)
-       VALUES (@jid, @name, @status, @phone, @country, @flag, @paused, @lastActiveAt, @updatedAt)
+      `INSERT INTO whatsapp_contacts (jid, name, status, phone, country, flag, paused, quarantined, last_active_at, updated_at)
+       VALUES (@jid, @name, @status, @phone, @country, @flag, @paused, @quarantined, @lastActiveAt, @updatedAt)
        ON CONFLICT(jid) DO UPDATE SET
          name = excluded.name,
          status = excluded.status,
@@ -52,11 +82,12 @@ export class WhatsAppRepository {
          country = excluded.country,
          flag = excluded.flag,
          paused = excluded.paused,
+         quarantined = excluded.quarantined,
          last_active_at = excluded.last_active_at,
          updated_at = excluded.updated_at`
     )
     this.listContactsStmt = db.raw.prepare(
-      `SELECT jid, name, status, phone, country, flag, paused, last_active_at
+      `SELECT jid, name, status, phone, country, flag, paused, quarantined, last_active_at
        FROM whatsapp_contacts
        ORDER BY last_active_at DESC`
     )
@@ -79,16 +110,63 @@ export class WhatsAppRepository {
     )
     this.clearContactsStmt = db.raw.prepare(`DELETE FROM whatsapp_contacts`)
     this.clearMessagesStmt = db.raw.prepare(`DELETE FROM whatsapp_messages`)
+    this.listOutboundStmt = db.raw.prepare(
+      `SELECT jid, text, position
+       FROM whatsapp_outbox
+       ORDER BY id ASC`
+    )
+    this.clearOutboundJidStmt = db.raw.prepare(`DELETE FROM whatsapp_outbox WHERE jid = ?`)
+    this.insertOutboundStmt = db.raw.prepare(
+      `INSERT INTO whatsapp_outbox (jid, text, position, created_at)
+       VALUES (@jid, @text, @position, @createdAt)`
+    )
+    this.clearOutboundStmt = db.raw.prepare(`DELETE FROM whatsapp_outbox`)
+    this.insertDeadLetterStmt = db.raw.prepare(
+      `INSERT INTO whatsapp_dead_letters (jid, text, reason, attempts, created_at)
+       VALUES (@jid, @text, @reason, @attempts, @createdAt)`
+    )
+    this.pruneDeadLettersStmt = db.raw.prepare(
+      `DELETE FROM whatsapp_dead_letters
+       WHERE id NOT IN (SELECT id FROM whatsapp_dead_letters ORDER BY id DESC LIMIT @keep)`
+    )
+    this.listDeadLettersStmt = db.raw.prepare(
+      `SELECT jid, text, reason, attempts, created_at
+       FROM whatsapp_dead_letters
+       ORDER BY id ASC`
+    )
+    this.clearDeadLettersStmt = db.raw.prepare(`DELETE FROM whatsapp_dead_letters`)
     // Insert + ring-buffer prune atomically (a prune failure must not leave the
     // row written under a thrown error).
     this.insertMessageTxn = db.raw.transaction((m: WhatsAppMessage) => {
       this.insertMessageStmt.run({ jid: m.jid, direction: m.direction, text: m.text, createdAt: m.createdAt })
       this.pruneMessagesStmt.run({ jid: m.jid, keep: MAX_PER_JID })
     })
+    // Insert + newest-N ring-buffer prune atomically (same pattern as messages).
+    this.insertDeadLetterTxn = db.raw.transaction(
+      (entry: { jid: string; text: string; reason: string; attempts: number }) => {
+        this.insertDeadLetterStmt.run({
+          jid: entry.jid,
+          text: entry.text,
+          reason: entry.reason,
+          attempts: entry.attempts,
+          createdAt: Date.now()
+        })
+        this.pruneDeadLettersStmt.run({ keep: MAX_DEAD_LETTERS })
+      }
+    )
+    this.replaceOutboundTxn = db.raw.transaction((jid: string, texts: string[]) => {
+      this.clearOutboundJidStmt.run(jid)
+      texts.forEach((text, position) => {
+        this.insertOutboundStmt.run({ jid, text, position, createdAt: Date.now() })
+      })
+    })
     // Wipe messages + contacts atomically so unlink can't leave contacts
-    // without messages (or vice-versa) if it's interrupted mid-way.
+    // without messages (or vice-versa) if it's interrupted mid-way. Dead
+    // letters carry inbound message text (PII), so they are wiped on unlink too.
     this.clearAllTxn = db.raw.transaction(() => {
       this.clearMessagesStmt.run()
+      this.clearOutboundStmt.run()
+      this.clearDeadLettersStmt.run()
       this.clearContactsStmt.run()
     })
   }
@@ -102,6 +180,7 @@ export class WhatsAppRepository {
       country: c.country ?? null,
       flag: c.flag ?? null,
       paused: c.paused ? 1 : 0,
+      quarantined: c.quarantined ? 1 : 0,
       lastActiveAt: c.lastActiveAt ?? null,
       updatedAt: Date.now()
     })
@@ -115,6 +194,7 @@ export class WhatsAppRepository {
       status: (r.status as WhatsAppContactStatus | null) ?? 'known_unchatted',
       lastActiveAt: r.last_active_at ?? undefined,
       paused: r.paused === 1,
+      quarantined: r.quarantined === 1,
       phone: r.phone ?? undefined,
       country: r.country ?? undefined,
       flag: r.flag ?? undefined
@@ -139,4 +219,43 @@ export class WhatsAppRepository {
       createdAt: r.created_at ?? 0
     }))
   }
+
+  listOutbound(): Array<{ jid: string; texts: string[] }> {
+    return groupOutboundRows(this.listOutboundStmt.all() as OutboundRow[])
+  }
+
+  replaceOutbound(jid: string, texts: string[]): void {
+    this.replaceOutboundTxn(jid, texts)
+  }
+
+  /** Persist a dead-lettered inbound turn (crash/timeout before a reply),
+   *  bounding the table to the newest {@link MAX_DEAD_LETTERS} entries. */
+  insertDeadLetter(entry: { jid: string; text: string; reason: string; attempts: number }): void {
+    this.insertDeadLetterTxn(entry)
+  }
+
+  /** All dead-lettered inbound turns (oldest → newest) for inspection/retry. */
+  listDeadLetters(): WhatsAppDeadLetter[] {
+    const rows = this.listDeadLettersStmt.all() as DeadLetterRow[]
+    return rows.map((r) => ({
+      jid: r.jid,
+      text: r.text ?? '',
+      reason: r.reason ?? '',
+      attempts: r.attempts ?? 1,
+      createdAt: r.created_at ?? 0
+    }))
+  }
+}
+
+/** Fold ordered SQL rows into isolated per-contact FIFO queues. Exported as a
+ * pure function so queue restoration can be regression-tested without loading
+ * Electron's native SQLite build in the Node test process. */
+export function groupOutboundRows(rows: OutboundRow[]): Array<{ jid: string; texts: string[] }> {
+  const grouped = new Map<string, string[]>()
+  for (const row of rows) {
+    const texts = grouped.get(row.jid) ?? []
+    texts.push(row.text)
+    grouped.set(row.jid, texts)
+  }
+  return [...grouped].map(([jid, texts]) => ({ jid, texts }))
 }

@@ -79,5 +79,10 @@ export function useProviderControls(): ProviderControls {
       : []
   const supportsReasoning = efforts.length > 0
 
-  return { models, activeModel, setModel, effort, setEffort, supportsReasoning, efforts }
+  // The composer model picker lists CHAT models only — a provider like NVIDIA
+  // NIM returns embedding/image/rerank models in the same /models list, and
+  // those must never appear as selectable chat models.
+  const chatModels = models.filter((m) => (m.kind ?? 'chat') === 'chat')
+
+  return { models: chatModels, activeModel, setModel, effort, setEffort, supportsReasoning, efforts }
 }

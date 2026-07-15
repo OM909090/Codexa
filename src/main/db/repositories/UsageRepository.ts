@@ -1,5 +1,5 @@
 import type { Statement } from 'better-sqlite3'
-import type { MonthlyUsage, UsageStats, UsageSummary, WorkspaceUsage } from '@shared/ipc'
+import type { ModelUsage, MonthlyUsage, UsageStats, UsageSummary, WorkspaceUsage } from '@shared/ipc'
 import { WORKSPACE_IDS, type WorkspaceId } from '@shared/types'
 import type { DatabaseService } from '../../core/DatabaseService'
 
@@ -20,6 +20,21 @@ interface MonthUsageRow extends UsageSumRow {
   month: string | null
 }
 
+/** Row shape returned by the per-model monthly aggregate query. */
+interface ModelUsageRow extends UsageSumRow {
+  model: string | null
+  requests: number | null
+}
+
+/** Row shape returned by the monthly detail-metrics query. */
+interface MetricsRow {
+  requests: number | null
+  cached_tokens: number | null
+  reasoning_tokens: number | null
+  avg_output: number | null
+  avg_latency: number | null
+}
+
 export interface UsageDelta {
   sessionId: string
   inputTokens: number
@@ -31,6 +46,14 @@ export interface UsageDelta {
 export interface UsageEvent extends UsageDelta {
   workspace: WorkspaceId
   createdAt?: number
+  /** Resolved model id that produced the response (per-model metrics). */
+  model?: string
+  /** Prompt tokens served from a provider cache (provider-conditional). */
+  cachedTokens?: number
+  /** Reasoning/thinking tokens (provider-conditional). */
+  reasoningTokens?: number
+  /** Response generation latency in milliseconds. */
+  latencyMs?: number
 }
 
 /** How long a raw usage-event ledger row is kept before pruning (~2 years) —
@@ -49,6 +72,8 @@ export class UsageRepository {
   private readonly insertEventStmt: Statement
   private readonly monthWorkspaceStmt: Statement
   private readonly monthsStmt: Statement
+  private readonly monthModelStmt: Statement
+  private readonly monthMetricsStmt: Statement
   private readonly pruneEventsStmt: Statement
 
   constructor(db: DatabaseService) {
@@ -72,8 +97,10 @@ export class UsageRepository {
       `SELECT input_tokens, output_tokens, cost_usd FROM usage WHERE session_id = ?`
     )
     this.insertEventStmt = db.raw.prepare(
-      `INSERT INTO usage_events (session_id, workspace, input_tokens, output_tokens, cost_usd, created_at)
-       VALUES (@sessionId, @workspace, @inputTokens, @outputTokens, @costUsd, @createdAt)`
+      `INSERT INTO usage_events
+         (session_id, workspace, input_tokens, output_tokens, cost_usd, model, cached_tokens, reasoning_tokens, latency_ms, created_at)
+       VALUES
+         (@sessionId, @workspace, @inputTokens, @outputTokens, @costUsd, @model, @cachedTokens, @reasoningTokens, @latencyMs, @createdAt)`
     )
     // Per-workspace totals for a single local `YYYY-MM` bucket. created_at is
     // stored in epoch-millis, so divide by 1000 for the unixepoch modifier.
@@ -97,6 +124,34 @@ export class UsageRepository {
        ORDER BY month DESC
        LIMIT ?`
     )
+    // Per-model distribution for a single local `YYYY-MM` bucket (model
+    // attribution + request count). A NULL model (pre-v15 rows) is grouped as
+    // its own bucket and mapped to 'unknown' in stats().
+    this.monthModelStmt = db.raw.prepare(
+      `SELECT model,
+         COALESCE(SUM(input_tokens), 0) AS input_tokens,
+         COALESCE(SUM(output_tokens), 0) AS output_tokens,
+         COALESCE(SUM(cost_usd), 0) AS cost_usd,
+         COUNT(*) AS requests
+       FROM usage_events
+       WHERE strftime('%Y-%m', created_at / 1000, 'unixepoch', 'localtime') = ?
+       GROUP BY model
+       ORDER BY (COALESCE(SUM(input_tokens), 0) + COALESCE(SUM(output_tokens), 0)) DESC`
+    )
+    // Aggregate detail metrics for a single local `YYYY-MM` bucket: request
+    // count, cached/reasoning token sums, average response (output) tokens, and
+    // average NON-ZERO latency. AVG(NULLIF(latency_ms,0)) ignores pre-v15 rows
+    // (latency_ms = 0) so the average reflects only measured latencies.
+    this.monthMetricsStmt = db.raw.prepare(
+      `SELECT
+         COUNT(*) AS requests,
+         COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
+         COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+         COALESCE(AVG(output_tokens), 0) AS avg_output,
+         COALESCE(AVG(NULLIF(latency_ms, 0)), 0) AS avg_latency
+       FROM usage_events
+       WHERE strftime('%Y-%m', created_at / 1000, 'unixepoch', 'localtime') = ?`
+    )
     this.pruneEventsStmt = db.raw.prepare(
       `DELETE FROM usage_events WHERE created_at < ?`
     )
@@ -116,21 +171,28 @@ export class UsageRepository {
   upsert(delta: UsageDelta): void {
     this.upsertStmt.run({
       sessionId: delta.sessionId,
-      inputTokens: delta.inputTokens,
-      outputTokens: delta.outputTokens,
-      costUsd: delta.costUsd ?? 0,
+      inputTokens: safeTokens(delta.inputTokens),
+      outputTokens: safeTokens(delta.outputTokens),
+      costUsd: safeCost(delta.costUsd),
       updatedAt: Date.now()
     })
   }
 
-  /** Append a usage delta to the ledger for month/workspace bucketing. */
+  /** Append a usage delta to the ledger for month/workspace/model bucketing. */
   insertEvent(ev: UsageEvent): void {
     this.insertEventStmt.run({
       sessionId: ev.sessionId,
       workspace: ev.workspace,
-      inputTokens: ev.inputTokens,
-      outputTokens: ev.outputTokens,
-      costUsd: ev.costUsd ?? 0,
+      inputTokens: safeTokens(ev.inputTokens),
+      outputTokens: safeTokens(ev.outputTokens),
+      costUsd: safeCost(ev.costUsd),
+      // model is nullable (pre-v15 rows / providers that don't report it);
+      // the numeric dimensions reuse safeTokens (non-negative finite integer,
+      // 0 on absence) — latency_ms is also a non-negative integer of ms.
+      model: ev.model ?? null,
+      cachedTokens: safeTokens(ev.cachedTokens),
+      reasoningTokens: safeTokens(ev.reasoningTokens),
+      latencyMs: safeTokens(ev.latencyMs),
       createdAt: ev.createdAt ?? Date.now()
     })
   }
@@ -190,12 +252,29 @@ export class UsageRepository {
       },
       { inputTokens: 0, outputTokens: 0, costUsd: 0 }
     )
+    // Per-model distribution + detailed metrics for the current month (Req 4).
+    const modelRows = this.monthModelStmt.all(monthKey) as ModelUsageRow[]
+    const byModel: ModelUsage[] = modelRows.map((r) => ({
+      model: r.model ?? 'unknown',
+      inputTokens: r.input_tokens ?? 0,
+      outputTokens: r.output_tokens ?? 0,
+      costUsd: r.cost_usd ?? 0,
+      requests: r.requests ?? 0
+    }))
+    const metrics = this.monthMetricsStmt.get(monthKey) as MetricsRow | undefined
+
     const currentMonth: MonthlyUsage = {
       month: monthKey,
       inputTokens: currentTotals.inputTokens,
       outputTokens: currentTotals.outputTokens,
       costUsd: currentTotals.costUsd,
-      byWorkspace
+      byWorkspace,
+      requests: metrics?.requests ?? 0,
+      cachedTokens: metrics?.cached_tokens ?? 0,
+      reasoningTokens: metrics?.reasoning_tokens ?? 0,
+      avgResponseTokens: Math.round(metrics?.avg_output ?? 0),
+      avgLatencyMs: Math.round(metrics?.avg_latency ?? 0),
+      byModel
     }
 
     return { allTime, currentMonth, months }
@@ -208,6 +287,22 @@ function localMonthKey(ts: number): string {
   const y = d.getFullYear()
   const m = `${d.getMonth() + 1}`.padStart(2, '0')
   return `${y}-${m}`
+}
+
+/** Sanitize an accumulating token delta. `upsert` does `col = col + delta`, so a
+ *  NaN/Infinity delta would poison the running total (SUM becomes NULL/garbage)
+ *  and a negative delta would silently subtract usage — neither is a valid token
+ *  count. Coerce to a non-negative finite integer (floor of 0). */
+function safeTokens(v: number | undefined): number {
+  if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) return 0
+  return Math.floor(v)
+}
+
+/** Sanitize an accumulating cost delta. Same accumulation hazard as tokens, but
+ *  cost is fractional so it isn't floored. Non-finite or negative → 0. */
+function safeCost(v: number | undefined): number {
+  if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) return 0
+  return v
 }
 
 /** Coerce a stored workspace string back to a known WorkspaceId. */

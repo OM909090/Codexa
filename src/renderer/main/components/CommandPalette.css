@@ -32,6 +32,7 @@
 .cdx-cmd__search-icon { color: var(--cdx-text-muted); flex-shrink: 0; }
 .cdx-cmd__input {
   flex: 1;
+  min-width: 0;
   background: none;
   border: none;
   outline: none;
@@ -81,8 +82,26 @@
 .cdx-cmd__item.danger { color: var(--cdx-state-error-text); }
 .cdx-cmd__item-icon { display: inline-flex; color: var(--cdx-text-accent); flex-shrink: 0; }
 .cdx-cmd__item.danger .cdx-cmd__item-icon { color: var(--cdx-state-error-text); }
-.cdx-cmd__item-label { flex: 1; font-size: var(--cdx-text-body); font-weight: 500; }
-.cdx-cmd__item-desc { font-size: var(--cdx-text-caption); color: var(--cdx-text-muted); }
+/* Long command labels/descriptions truncate within the palette rather than
+   widening it (the palette is already viewport-capped at min(560px, 94vw)).
+   No-op at normal widths — short labels never reach the ellipsis (Req 2.28). */
+.cdx-cmd__item-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--cdx-text-body);
+  font-weight: 500;
+}
+.cdx-cmd__item-desc {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--cdx-text-caption);
+  color: var(--cdx-text-muted);
+}
 .cdx-cmd__item-kbd {
   font-family: var(--cdx-font-mono);
   font-size: var(--cdx-text-micro);

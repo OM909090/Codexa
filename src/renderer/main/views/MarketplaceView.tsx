@@ -68,9 +68,13 @@ function McpTab() {
         <span className="cdx-mkt__count">{items.filter((i) => i.installed).length} installed · {items.length} available</span>
         <Button size="sm" variant="outline" leading={<Plus size={14} />} onClick={() => setAdding(true)}>Add server</Button>
       </div>
-      <div className="cdx-mkt__grid">
-        {items.map((it) => <McpCard key={it.id} item={it} onAct={act} />)}
-      </div>
+      {items.length === 0 ? (
+        <div className="cdx-mkt__loading"><Server size={22} /><p>No MCP servers available. Click “Add server” to connect one.</p></div>
+      ) : (
+        <div className="cdx-mkt__grid">
+          {items.map((it) => <McpCard key={it.id} item={it} onAct={act} />)}
+        </div>
+      )}
       {adding && <AddMcpModal onClose={() => setAdding(false)} onAdded={(c) => { setItems(c.filter((i) => i.type === 'mcp')); setAdding(false) }} />}
     </div>
   )
@@ -202,18 +206,29 @@ function SkillsTab() {
   const [error, setError] = useState<string | undefined>()
   const [installing, setInstalling] = useState<string | null>(null)
   const debounce = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // Guards against setState after unmount when a ClawHub fetch resolves late.
+  const alive = useRef(true)
 
   const load = useCallback((q: string) => {
     if (!hasBridge) return
     setLoading(true)
     void codexa.browseClawHubSkills(q).then((page) => {
+      if (!alive.current) return
       setItems(page.items)
       setError(page.error)
       setLoading(false)
-    }).catch(() => { setError('Failed to reach ClawHub'); setLoading(false) })
+    }).catch(() => { if (alive.current) { setError('Failed to reach ClawHub'); setLoading(false) } })
   }, [])
 
   useEffect(() => { load('') }, [load])
+  // Clear the pending search debounce and stop late setState on unmount.
+  useEffect(() => {
+    alive.current = true
+    return () => {
+      alive.current = false
+      if (debounce.current) clearTimeout(debounce.current)
+    }
+  }, [])
 
   const onSearch = (q: string): void => {
     setQuery(q)

@@ -86,8 +86,8 @@
 .cdx-btn--danger {
   background: var(--cdx-state-error-muted);
   color: var(--cdx-state-error-text);
-  border-color: rgba(239, 68, 68, 0.25);
+  border-color: var(--cdx-state-error-muted);
 }
 .cdx-btn--danger:hover {
-  background: rgba(239, 68, 68, 0.2);
+  background: var(--cdx-state-error-soft);
 }

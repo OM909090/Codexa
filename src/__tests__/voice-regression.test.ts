@@ -28,6 +28,7 @@ describe('voice regressions', () => {
     const settings = defaultSettings()
 
     expect(settings.voice.maxSegmentMs).toBe(15_000)
+    expect(settings.voice.aggregateMs).toBe(650)
     expect(settings.voice.wakeQueueMax).toBe(40)
     expect(settings.voice.sttTimeoutMs).toBe(60_000)
     expect(settings.limits.voiceAudioMaxBytes).toBe(9 * 1024 * 1024)

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, useId, isValidElement, cloneElement, type ReactElement } from 'react'
 import { motion, useReducedMotion } from 'framer-motion'
 import {
   Key,
@@ -17,7 +17,11 @@ import {
   Search,
   Download,
   AlertTriangle,
-  Lock
+  Lock,
+  MessageCircle,
+  SlidersHorizontal,
+  Bot,
+  Database
 } from 'lucide-react'
 import type { ModelInfo, DeepPartial } from '@shared/ipc'
 import type { VoiceOption, VoiceEngineInfo } from '@shared/types'
@@ -28,13 +32,29 @@ import { pushToast } from '../components/Toast'
 import { Toggle } from '../components/Toggle'
 import './Settings.css'
 
-type TabId = 'provider' | 'voice' | 'appearance' | 'telegram' | 'permissions' | 'about'
+type TabId =
+  | 'provider'
+  | 'voice'
+  | 'appearance'
+  | 'telegram'
+  | 'whatsapp'
+  | 'search'
+  | 'memory'
+  | 'limits'
+  | 'swarm'
+  | 'permissions'
+  | 'about'
 
 const TABS: { id: TabId; label: string; icon: typeof Key }[] = [
   { id: 'provider', label: 'Provider', icon: Key },
   { id: 'voice', label: 'Voice', icon: Mic },
   { id: 'appearance', label: 'Appearance', icon: Palette },
   { id: 'telegram', label: 'Telegram', icon: Send },
+  { id: 'whatsapp', label: 'WhatsApp', icon: MessageCircle },
+  { id: 'search', label: 'Search', icon: Search },
+  { id: 'memory', label: 'Memory', icon: Database },
+  { id: 'limits', label: 'Limits', icon: SlidersHorizontal },
+  { id: 'swarm', label: 'Swarm', icon: Bot },
   { id: 'permissions', label: 'Permissions', icon: ShieldCheck },
   { id: 'about', label: 'About', icon: Info }
 ]
@@ -56,6 +76,11 @@ export function Settings() {
   // every character; seeded from settings once loaded.
   const [baseUrlDraft, setBaseUrlDraft] = useState('')
   const providerBaseURL = settings?.provider.baseURL
+  // Categorize the provider's model list so each picker shows only its kind: the
+  // chat/subagent dropdowns list chat models, the Memory tab lists embedding
+  // models. A provider like NVIDIA NIM returns all kinds in one /models list.
+  const chatModels = models.filter((m) => (m.kind ?? 'chat') === 'chat')
+  const embeddingModels = models.filter((m) => m.kind === 'embedding')
 
   const loadModels = useCallback(async () => {
     if (!hasBridge) return
@@ -100,6 +125,13 @@ export function Settings() {
       setSaving(false)
     }
   }
+
+  // Clear the "Saved" confirmation after a beat so it doesn't linger forever.
+  useEffect(() => {
+    if (!savedAt) return
+    const t = window.setTimeout(() => setSavedAt(0), 2000)
+    return () => window.clearTimeout(t)
+  }, [savedAt])
 
   if (loading || !settings) {
     return (
@@ -189,16 +221,16 @@ export function Settings() {
               }
             >
               <div className="cdx-model-row">
-                {models.length > 0 ? (
+                {chatModels.length > 0 ? (
                   <select
                     className="cdx-input"
                     value={settings.provider.model}
                     onChange={(e) => commit({ provider: { model: e.target.value } })}
                   >
-                    {models.some((m) => m.id === settings.provider.model) ? null : (
+                    {chatModels.some((m) => m.id === settings.provider.model) ? null : (
                       <option value={settings.provider.model}>{settings.provider.model || 'Select a model…'}</option>
                     )}
-                    {models.map((m) => (
+                    {chatModels.map((m) => (
                       <option key={m.id} value={m.id}>
                         {m.name}
                         {m.contextLength ? ` · ${Math.round(m.contextLength / 1000)}k` : ''}
@@ -528,6 +560,313 @@ export function Settings() {
                 }}
               />
             </Field>
+            <ToggleField
+              label="Answer everyone (disable allowlist)"
+              hint="DANGEROUS: serves every Telegram user who finds the bot. Leave off and add owner chat ids below."
+              checked={settings.telegram.allowAll}
+              onChange={(v) => commit({ telegram: { allowAll: v } })}
+            />
+            <ListField
+              label="Allowed chat ids"
+              hint="Numeric Telegram chat ids permitted to drive the agent. Empty + allowlist on is fail-closed (the first sender is auto-paired)."
+              placeholder="123456789"
+              items={settings.telegram.allowedChatIds.map(String)}
+              onAdd={(raw) => {
+                const n = Number(raw)
+                if (!Number.isInteger(n)) {
+                  pushToast('Enter a numeric chat id', 'error')
+                  return
+                }
+                if (settings.telegram.allowedChatIds.includes(n)) return
+                void commit({ telegram: { allowedChatIds: [...settings.telegram.allowedChatIds, n] } })
+              }}
+              onRemove={(value) => {
+                const n = Number(value)
+                void commit({ telegram: { allowedChatIds: settings.telegram.allowedChatIds.filter((id) => id !== n) } })
+              }}
+            />
+          </Section>
+        )}
+
+        {tab === 'whatsapp' && (
+          <Section title="WhatsApp" subtitle="Control the WhatsApp bridge and its contact allowlist.">
+            <ToggleField
+              label="Enable WhatsApp bridge"
+              hint="Master switch for the WhatsApp channel."
+              checked={settings.whatsapp.enabled}
+              onChange={(v) => commit({ whatsapp: { enabled: v } })}
+            />
+            <ToggleField
+              label="Auto-reply"
+              hint="When off, inbound messages are logged but not auto-answered."
+              checked={settings.whatsapp.autoReply}
+              onChange={(v) => commit({ whatsapp: { autoReply: v } })}
+            />
+            <ToggleField
+              label="Answer everyone (disable allowlist)"
+              hint="DANGEROUS: auto-answers every contact who messages you. Leave off and add JIDs below."
+              checked={settings.whatsapp.allowAll}
+              onChange={(v) => commit({ whatsapp: { allowAll: v } })}
+            />
+            <ListField
+              label="Allowed contacts (JIDs)"
+              hint="Bare WhatsApp JIDs (e.g. 15551234567@s.whatsapp.net) allowed to drive the agent. Empty + allowlist on is fail-closed."
+              placeholder="15551234567@s.whatsapp.net"
+              items={settings.whatsapp.allowedJids}
+              onAdd={(raw) => {
+                const jid = raw.trim()
+                if (!jid || settings.whatsapp.allowedJids.includes(jid)) return
+                void commit({ whatsapp: { allowedJids: [...settings.whatsapp.allowedJids, jid] } })
+              }}
+              onRemove={(value) => {
+                void commit({ whatsapp: { allowedJids: settings.whatsapp.allowedJids.filter((j) => j !== value) } })
+              }}
+            />
+          </Section>
+        )}
+
+        {tab === 'search' && (
+          <Section title="Search" subtitle="Free, unlimited web search via a local SearXNG instance — no API keys, no rate limits.">
+            <ToggleField
+              label="Enable web search"
+              hint="Master switch for the parallel_web_search tool."
+              checked={settings.search.enabled}
+              onChange={(v) => commit({ search: { enabled: v } })}
+            />
+            <TextField
+              label="SearXNG endpoint"
+              hint="Local SearXNG JSON API. The host is added to the SSRF allow-list so only this local target is reachable."
+              value={settings.search.endpoint}
+              placeholder="http://localhost:8888"
+              onCommit={(v) => commit({ search: { endpoint: v } })}
+            />
+            <TextField
+              label="Default engines"
+              hint="Optional comma-list of SearXNG engines (empty = all engines)."
+              value={settings.search.engines}
+              placeholder="google,brave,duckduckgo"
+              onCommit={(v) => commit({ search: { engines: v } })}
+            />
+            <NumberField
+              label="Max results per query"
+              hint="Cap on results returned per query (1–50). The agent may request fewer."
+              value={settings.search.maxResults}
+              min={1}
+              max={50}
+              onCommit={(n) => commit({ search: { maxResults: n } })}
+            />
+          </Section>
+        )}
+
+        {tab === 'memory' && (
+          <Section
+            title="Memory & Retrieval"
+            subtitle="Semantic memory (vector-embedding RAG): your turns are embedded and the most relevant ones are recalled into context on every message. The embedding model is chosen from your provider and is used across every workspace."
+          >
+            <ToggleField
+              label="Enable semantic memory"
+              hint="Embed past turns and retrieve the most relevant ones each message. Degrades to a no-op if the embedding endpoint is unavailable, so it's safe to leave on."
+              checked={settings.retrieval.enabled}
+              onChange={(v) => commit({ retrieval: { enabled: v } })}
+            />
+            <Field
+              label="Embedding model"
+              hint={
+                embeddingModels.length > 0
+                  ? 'Embedding models detected from your provider. The selected one is used for retrieval in every workspace.'
+                  : 'No embedding models detected — type one (e.g. nvidia/nv-embedqa-e5-v5 or text-embedding-3-small), or Refresh the model list on the Provider tab.'
+              }
+            >
+              <div className="cdx-model-row">
+                {embeddingModels.length > 0 ? (
+                  <select
+                    className="cdx-input"
+                    value={settings.retrieval.embedModel}
+                    onChange={(e) => commit({ retrieval: { embedModel: e.target.value } })}
+                  >
+                    {embeddingModels.some((m) => m.id === settings.retrieval.embedModel) ? null : (
+                      <option value={settings.retrieval.embedModel}>
+                        {settings.retrieval.embedModel || 'Select an embedding model…'}
+                      </option>
+                    )}
+                    {embeddingModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name}
+                        {m.contextLength ? ` · ${Math.round(m.contextLength / 1000)}k` : ''}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    className="cdx-input"
+                    value={settings.retrieval.embedModel}
+                    placeholder="nvidia/nv-embedqa-e5-v5"
+                    onChange={(e) => commit({ retrieval: { embedModel: e.target.value } })}
+                  />
+                )}
+                <button
+                  className="cdx-model-refresh"
+                  onClick={() => void loadModels()}
+                  disabled={modelsLoading}
+                  aria-label="Refresh model list"
+                  title="Fetch models from the provider"
+                >
+                  {modelsLoading ? <Loader2 size={14} className="cdx-spin" /> : <RefreshCw size={14} />}
+                </button>
+              </div>
+            </Field>
+            <TextField
+              label="Embeddings Base URL (optional)"
+              hint="Blank = reuse the chat provider's Base URL + key. Set this to run embeddings on a different endpoint (e.g. a local server)."
+              value={settings.retrieval.baseURL}
+              placeholder="(reuse provider)"
+              onCommit={(v) => commit({ retrieval: { baseURL: v } })}
+            />
+            <NumberField
+              label="Max retrieved memories"
+              hint="How many relevant memories to inject per message (1–50)."
+              value={settings.retrieval.maxResults}
+              min={1}
+              max={50}
+              onCommit={(n) => commit({ retrieval: { maxResults: n } })}
+            />
+            <Field
+              label={`Min similarity — ${settings.retrieval.minScore.toFixed(2)}`}
+              hint="Only memories at least this cosine-similar to your message are recalled. Higher = stricter."
+            >
+              <input
+                className="cdx-range"
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={settings.retrieval.minScore}
+                onChange={(e) => commit({ retrieval: { minScore: Number(e.target.value) } })}
+              />
+            </Field>
+          </Section>
+        )}
+
+        {tab === 'limits' && (
+          <Section title="Limits" subtitle="Operational runtime knobs. Defaults match the historical constants; every value is bounded and validated.">
+            <NumberField
+              label="Command timeout (ms)"
+              hint="run_command hard timeout before the process tree is killed."
+              value={settings.limits.commandTimeoutMs}
+              min={1000}
+              onCommit={(n) => commit({ limits: { commandTimeoutMs: n } })}
+            />
+            <NumberField
+              label="Max steps"
+              hint="Orchestrator runaway-loop ceiling per task."
+              value={settings.limits.maxSteps}
+              min={1}
+              onCommit={(n) => commit({ limits: { maxSteps: n } })}
+            />
+            <NumberField
+              label="Subagent max parallel"
+              hint="Concurrent subagents in a wave (1–16)."
+              value={settings.limits.subAgentMaxParallel}
+              min={1}
+              max={16}
+              onCommit={(n) => commit({ limits: { subAgentMaxParallel: n } })}
+            />
+            <NumberField
+              label="Subagent max steps"
+              hint="ReAct steps allowed per subagent."
+              value={settings.limits.subAgentMaxSteps}
+              min={1}
+              onCommit={(n) => commit({ limits: { subAgentMaxSteps: n } })}
+            />
+            <NumberField
+              label="Subagent token budget"
+              hint="Cumulative input+output tokens across one parent task's subagents. 0 = unbounded."
+              value={settings.limits.subAgentTokenBudget}
+              min={0}
+              onCommit={(n) => commit({ limits: { subAgentTokenBudget: n } })}
+            />
+            <NumberField
+              label="Provider max retries"
+              hint="Retry attempts on transient provider failures."
+              value={settings.limits.providerMaxRetries}
+              min={0}
+              onCommit={(n) => commit({ limits: { providerMaxRetries: n } })}
+            />
+            <NumberField
+              label="Provider max concurrent"
+              hint="Max concurrent in-flight provider streams app-wide (0–64). 0 = unbounded."
+              value={settings.limits.providerMaxConcurrent}
+              min={0}
+              max={64}
+              onCommit={(n) => commit({ limits: { providerMaxConcurrent: n } })}
+            />
+            <NumberField
+              label="Memory window size"
+              hint="Live memory window (turns) before older turns roll into the digest."
+              value={settings.limits.memoryWindowSize}
+              min={10}
+              onCommit={(n) => commit({ limits: { memoryWindowSize: n } })}
+            />
+          </Section>
+        )}
+
+        {tab === 'swarm' && (
+          <Section title="Swarm & Subagents" subtitle="Model tiering for spawned subagents. The main model handles planning/synthesis; subagents can run cheaper/faster.">
+            <Field
+              label="Subagent model"
+              hint="Model for subagents. Leave on Auto to inherit the main model / registry-derived selection; set to override."
+            >
+              {chatModels.length > 0 ? (
+                <select
+                  className="cdx-input"
+                  value={settings.provider.subAgentModel}
+                  onChange={(e) => commit({ provider: { subAgentModel: e.target.value } })}
+                >
+                  <option value="">Auto (inherit main model)</option>
+                  {settings.provider.subAgentModel && !chatModels.some((m) => m.id === settings.provider.subAgentModel) ? (
+                    <option value={settings.provider.subAgentModel}>{settings.provider.subAgentModel}</option>
+                  ) : null}
+                  {chatModels.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name}
+                      {m.contextLength ? ` · ${Math.round(m.contextLength / 1000)}k` : ''}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  className="cdx-input"
+                  value={settings.provider.subAgentModel}
+                  placeholder="Auto (inherit main model)"
+                  onChange={(e) => commit({ provider: { subAgentModel: e.target.value } })}
+                />
+              )}
+            </Field>
+            <Field
+              label="Subagent reasoning effort"
+              hint="Reasoning depth for subagent turns. Mechanical work rarely needs deep thinking."
+            >
+              <select
+                className="cdx-input"
+                value={settings.provider.subAgentReasoningEffort}
+                onChange={(e) =>
+                  commit({ provider: { subAgentReasoningEffort: e.target.value as typeof settings.provider.subAgentReasoningEffort } })
+                }
+              >
+                <option value="off">Off</option>
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+                <option value="xhigh">Extra high</option>
+                <option value="max">Max</option>
+              </select>
+            </Field>
+            <ToggleField
+              label="Prompt caching"
+              hint="Send provider prompt-caching hints on the stable system + tools prefix. Cuts input-token cost on long multi-step runs."
+              checked={settings.provider.promptCache}
+              onChange={(v) => commit({ provider: { promptCache: v } })}
+            />
           </Section>
         )}
 
@@ -568,7 +907,6 @@ export function Settings() {
             </p>
             <div className="cdx-about__grid">
               <AboutCard title="Provider" value={settings.provider.model} />
-              <AboutCard title="Location" value={settings.location} />
               <AboutCard title="Island" value={settings.island.mode} />
               <AboutCard title="Approval" value={settings.approvalPolicy} />
             </div>
@@ -592,10 +930,18 @@ function Section({ title, subtitle, children }: { title: string; subtitle?: stri
 }
 
 function Field({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
+  // Associate the visible label with its control so screen readers announce the
+  // field name and clicking the label focuses the input. When the single child
+  // element already carries an id we reuse it; otherwise we inject a generated
+  // one and point htmlFor at it.
+  const autoId = useId()
+  const el = isValidElement(children) ? (children as ReactElement<{ id?: string }>) : null
+  const id = el?.props.id ?? autoId
+  const control = el && el.props.id === undefined ? cloneElement(el, { id }) : children
   return (
     <div className="cdx-field">
-      <label className="cdx-field__label">{label}</label>
-      {children}
+      <label className="cdx-field__label" htmlFor={el ? id : undefined}>{label}</label>
+      {control}
       {hint && <p className="cdx-field__hint">{hint}</p>}
     </div>
   )
@@ -628,6 +974,165 @@ function AboutCard({ title, value }: { title: string; value: string }) {
     <div className="cdx-about__card">
       <span className="cdx-about__card-title">{title}</span>
       <span className="cdx-about__card-value">{value}</span>
+    </div>
+  )
+}
+
+/**
+ * Numeric setting with a local draft committed on blur, clamped to the schema's
+ * [min, max] so a mid-typing keystroke never persists an out-of-bounds value
+ * (which zod would reject). Mirrors the baseURL draft-on-blur pattern. Re-seeds
+ * from `value` when the persisted setting changes underneath it.
+ */
+function NumberField({
+  label,
+  hint,
+  value,
+  min,
+  max,
+  onCommit
+}: {
+  label: string
+  hint?: string
+  value: number
+  min?: number
+  max?: number
+  onCommit: (n: number) => void
+}) {
+  const [draft, setDraft] = useState(String(value))
+  useEffect(() => {
+    setDraft(String(value))
+  }, [value])
+  const flush = (): void => {
+    const n = Number(draft)
+    if (!Number.isFinite(n)) {
+      setDraft(String(value))
+      return
+    }
+    let next = Math.round(n)
+    if (min != null) next = Math.max(min, next)
+    if (max != null) next = Math.min(max, next)
+    setDraft(String(next))
+    if (next !== value) onCommit(next)
+  }
+  return (
+    <Field label={label} hint={hint}>
+      <input
+        className="cdx-input"
+        type="number"
+        min={min}
+        max={max}
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={flush}
+      />
+    </Field>
+  )
+}
+
+/**
+ * Text setting with a local draft committed on blur, so a save doesn't fire on
+ * every keystroke. Seeded from the persisted value and re-seeded on change.
+ */
+function TextField({
+  label,
+  hint,
+  value,
+  placeholder,
+  onCommit
+}: {
+  label: string
+  hint?: string
+  value: string
+  placeholder?: string
+  onCommit: (v: string) => void
+}) {
+  const [draft, setDraft] = useState(value)
+  useEffect(() => {
+    setDraft(value)
+  }, [value])
+  return (
+    <Field label={label} hint={hint}>
+      <input
+        className="cdx-input"
+        value={draft}
+        placeholder={placeholder}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={() => {
+          if (draft !== value) onCommit(draft)
+        }}
+      />
+    </Field>
+  )
+}
+
+/**
+ * Allowlist editor — renders the current entries as removable chips plus an
+ * add-row. Values are displayed as strings; the parent validates/maps them
+ * (numeric chat ids vs JIDs) and persists via `commit`.
+ */
+function ListField({
+  label,
+  hint,
+  items,
+  placeholder,
+  onAdd,
+  onRemove
+}: {
+  label: string
+  hint?: string
+  items: string[]
+  placeholder?: string
+  onAdd: (raw: string) => void
+  onRemove: (value: string) => void
+}) {
+  const [draft, setDraft] = useState('')
+  const add = (): void => {
+    const v = draft.trim()
+    if (!v) return
+    onAdd(v)
+    setDraft('')
+  }
+  return (
+    <div className="cdx-field">
+      <label className="cdx-field__label">{label}</label>
+      <div className="cdx-list-editor">
+        {items.length === 0 ? (
+          <span className="cdx-list-empty">None yet.</span>
+        ) : (
+          items.map((it) => (
+            <span key={it} className="cdx-list-chip">
+              {it}
+              <button type="button" onClick={() => onRemove(it)} aria-label={`Remove ${it}`}>
+                ×
+              </button>
+            </span>
+          ))
+        )}
+      </div>
+      <div className="cdx-list-add">
+        <input
+          className="cdx-input"
+          value={draft}
+          placeholder={placeholder}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault()
+              add()
+            }
+          }}
+        />
+        <button
+          className="cdx-model-refresh"
+          style={{ width: 'auto', padding: '0 12px', fontSize: 12 }}
+          type="button"
+          onClick={add}
+        >
+          Add
+        </button>
+      </div>
+      {hint && <p className="cdx-field__hint">{hint}</p>}
     </div>
   )
 }

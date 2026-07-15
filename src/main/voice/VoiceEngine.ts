@@ -5,8 +5,10 @@ import type { IChatService, IConfigService, IEventBus, IVoiceEngine } from '../c
 import { PluginRegistry } from './plugins/PluginRegistry'
 import { VoiceRuntime } from './runtime/VoiceRuntime'
 import type { SpeakOptions } from './runtime/types'
-import { transcribe as sttTranscribe, transcribeWav, disposeStt } from './stt/SpeechToText'
+import { transcribe as sttTranscribe, transcribeWav, disposeStt, warmupStt } from './stt/SpeechToText'
 import { isNoiseTranscript } from './transcriptGuards'
+import { emitChannelHealth } from '../core/channelHealth'
+import { changedUnder } from '../core/settingsDiagnostics'
 
 const log = createLogger('voice')
 
@@ -22,6 +24,9 @@ const VOICE_CONVERSATION = 'voice'
 
 /** Minimum chars of a completed sentence before it's worth speaking on its own. */
 const MIN_SPEAK_CHARS = 2
+/** Final VAD clips wait here while Whisper handles the preceding utterance.
+ * The old path dropped every clip received while STT was busy, losing speech. */
+const MAX_FINAL_STT_QUEUE = 8
 
 /**
  * Sub-300ms reflex commands handled locally — no LLM/agent round-trip. A spoken
@@ -51,10 +56,9 @@ const PLAYBACK_DRAIN_SAFETY_MS = 8000
  * then hands off to continuous listening.
  */
 const ISLAND_WELCOME_PROMPT =
-  '(System cue: the user just switched you into hands-free voice mode. Call the `say` tool ONCE with a ' +
-  'warm, natural ONE-sentence greeting that tells them you are listening and will jump in when they call ' +
-  'your name. Speaking is done ONLY through `say` — if you just write text, they hear nothing. Do not ask ' +
-  'what they need, and do not call any other tool — just the single `say` greeting.)'
+  '(System cue: the user just switched you into hands-free voice mode. Reply with a warm, natural ' +
+  'ONE-sentence greeting that tells them you are listening and will jump in when they call your name. ' +
+  'Just write the greeting as your normal reply — do not call any tool, and do not ask what they need.)'
 
 /**
  * Voice loop for the local-first assistant.
@@ -92,8 +96,8 @@ export class VoiceEngine implements IVoiceEngine {
   private readonly narratedSub = new Set<string>()
   /** True while a transcription is in flight. In continuous/island listening the
    *  renderer streams many segments; running STT concurrently spawns overlapping
-   *  model loads and pegs the CPU. We serialize: at most ONE transcription at a
-   *  time, dropping extra segments while busy (the mic keeps listening). */
+   *  model work and pegs the CPU. Final clips are serialized by `finalSttTail`;
+   *  this flag also coordinates the independent wake-word WAV path. */
   private sttBusy = false
 
   /** Monotonic epoch bumped by stop()/bargeIn(). An STT transcription captures
@@ -164,6 +168,8 @@ export class VoiceEngine implements IVoiceEngine {
   private sayToolUsed = false
   /** Rate limiting window for STT transcriptions (hardening). */
   private _sttRateWindow: { start: number; count: number } | null = null
+  private finalSttTail: Promise<void> = Promise.resolve()
+  private finalSttQueued = 0
 
   constructor(
     private readonly bus: IEventBus,
@@ -194,10 +200,22 @@ export class VoiceEngine implements IVoiceEngine {
     // listening / queue / timers — otherwise a zombie keep-listen timer or
     // continuous state lingers after the master switch is off (audit #6).
     this.bus.on('settings:changed', () => {
-      if (!this.config.get().voice.enabled && this.current.status !== 'idle') void this.stop()
+      // Settings diagnostics (§2.24): record which voice key made the engine
+      // react, so the save→consume trace shows the voice engine firing for a
+      // real voice change (a voice control that drives nothing = unwired).
+      const reacted = changedUnder(this.config.lastChange(), 'voice')
+      if (reacted.length > 0) log.info('settings reaction:', reacted.join(', '))
+      const voice = this.config.get().voice
+      if (!voice.enabled && this.current.status !== 'idle') void this.stop()
+      // Only re-warm STT when a VOICE setting actually changed — otherwise every
+      // unrelated settings save (theme, provider, …) triggered a redundant model
+      // touch. First-run warmup still happens in the constructor below.
+      else if (voice.enabled && reacted.length > 0) void warmupStt(voice.sttModel, voice.sttTimeoutMs)
     })
     // The agent chose to speak a line via the `say` tool → synthesize just that.
     this.bus.on('voice:say', (text) => this.speakFromTool(text as string))
+    const voice = this.config.get().voice
+    if (voice.enabled) void warmupStt(voice.sttModel, voice.sttTimeoutMs)
   }
 
   /** Speak a line the agent emitted via the `say` tool. This is the only audio
@@ -218,7 +236,11 @@ export class VoiceEngine implements IVoiceEngine {
     }
     // A manual mic start supersedes any hands-free follow-up window.
     this.cancelFollowUp()
+    const voice = this.config.get().voice
+    void warmupStt(voice.sttModel, voice.sttTimeoutMs)
     this.set({ status: 'listening' })
+    // Additive channel-health: the voice engine is online (mic open).
+    emitChannelHealth(this.bus, { channel: 'voice', status: 'connected' })
   }
 
   /** Whether the given workspace is allowed to speak (per-workspace isolation).
@@ -263,8 +285,18 @@ export class VoiceEngine implements IVoiceEngine {
     }
     // A manual stop is also a barge-in: flush any speaking reply + follow-up.
     this.cancelFollowUp()
+    // Also cancel any in-flight agent turn. flushSpeech() only stops TTS; without
+    // this the LLM turn (and any tools it's running, including desktop control)
+    // would keep executing in the background after the user left/disabled voice
+    // — every other stop path (bargeIn/startVoiceTurn/handleReflex) cancels it.
+    if (this.voiceTaskId) {
+      this.chat.cancel(this.voiceTaskId)
+      this.voiceTaskId = null
+    }
     if (this.current.status === 'speaking') this.flushSpeech()
     if (this.current.status !== 'idle') this.set({ status: 'idle' })
+    // Additive channel-health: the voice engine went offline.
+    emitChannelHealth(this.bus, { channel: 'voice', status: 'disconnected' })
   }
 
   // ── island wake-word queue mode ─────────────────────────────────────────────
@@ -280,6 +312,10 @@ export class VoiceEngine implements IVoiceEngine {
     if (!this.config.get().voice.enabled) return
     if (this.islandMode) return
     this.islandMode = true
+    const voice = this.config.get().voice
+    void warmupStt(voice.sttModel, voice.sttTimeoutMs)
+    // Additive channel-health: hands-free voice is online.
+    emitChannelHealth(this.bus, { channel: 'voice', status: 'connected', detail: 'island mode' })
     this.wakeQueue = []
     this.cancelFollowUp()
     // Open the permanent voice session in the FRONTEND up front, so island
@@ -490,6 +526,35 @@ export class VoiceEngine implements IVoiceEngine {
   }
 
   async ingestAudio(audioBase64: string): Promise<void> {
+    if (this.finalSttQueued >= MAX_FINAL_STT_QUEUE) {
+      log.warn('final STT queue full; rejecting segment')
+      this.bus.emit('voice:notice', {
+        level: 'warn',
+        reason: 'runtime-error',
+        message: 'Voice transcription is falling behind; one audio segment could not be queued.',
+        hint: 'Use a smaller STT model or pause briefly before continuing.'
+      })
+      return
+    }
+    this.finalSttQueued++
+    const epoch = this.sttEpoch
+    const run = this.finalSttTail.then(() => {
+      // stop()/bargeIn() invalidates every clip queued before it, not only the
+      // transcription that happened to be active at that exact moment.
+      if (epoch !== this.sttEpoch) return
+      return this.processAudio(audioBase64)
+    })
+    // Keep the serializer alive after a failed item; the caller still receives
+    // the original rejection through `run`.
+    this.finalSttTail = run.catch(() => undefined)
+    try {
+      await run
+    } finally {
+      this.finalSttQueued--
+    }
+  }
+
+  private async processAudio(audioBase64: string): Promise<void> {
     if (!this.config.get().voice.enabled) {
       this.set({ status: 'idle' })
       return
@@ -508,12 +573,21 @@ export class VoiceEngine implements IVoiceEngine {
       return
     }
 
-    // Serialize transcription FIRST (before the rate check). In continuous/
-    // island listening the renderer streams a segment per utterance; while one
-    // transcription is in flight, DROP new segments — the mic keeps listening.
-    // Checking busy BEFORE the rate limit means segments dropped for being busy
-    // don't burn the 20/min budget and wrongly lock out real audio.
-    if (this.sttBusy) return
+    // A wake-word WAV can be using the shared worker outside finalSttTail. Wait
+    // for that authoritative transcription instead of dropping this VAD clip.
+    const waitStarted = Date.now()
+    while (this.sttBusy && Date.now() - waitStarted < this.sttTimeoutMs()) {
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    if (this.sttBusy) {
+      this.bus.emit('voice:notice', {
+        level: 'warn',
+        reason: 'runtime-error',
+        message: 'Voice transcription remained busy and the queued segment timed out.',
+        hint: 'Try a smaller STT model.'
+      })
+      return
+    }
 
     // --- Hardening: transcription rate limit (max 20/min of ADMITTED work) ---
     const now = Date.now()
@@ -543,6 +617,9 @@ export class VoiceEngine implements IVoiceEngine {
         'Speech-to-text unavailable. The Codexa voice venv (faster-whisper) could not run — ' +
           'ensure ~/.config/codexa/venv exists, or install whisper.cpp (`whisper-cli`), plus ffmpeg.'
       )
+      // Additive channel-health: STT is unavailable → the voice channel is
+      // degraded (it can still speak, but can't hear).
+      emitChannelHealth(this.bus, { channel: 'voice', status: 'degraded', detail: 'speech-to-text unavailable' })
       if (this.islandMode) this.enterListening()
       else this.set({ status: 'idle' })
       return
@@ -654,16 +731,24 @@ export class VoiceEngine implements IVoiceEngine {
     }
     this.set({ status: 'processing' })
     let transcript = ''
+    const epoch = this.sttEpoch
     this.sttBusy = true
     try {
       transcript = await transcribeWav(wavPath, this.config.get().voice.sttModel || 'base.en', this.sttTimeoutMs())
     } catch (err) {
       log.error('wake transcription failed:', err)
+      // Additive channel-health: STT is unavailable → voice channel degraded.
+      emitChannelHealth(this.bus, { channel: 'voice', status: 'degraded', detail: 'speech-to-text unavailable' })
       this.set({ status: 'idle' })
       return
     } finally {
       this.sttBusy = false
       await rm(wavPath, { force: true }).catch(() => undefined)
+    }
+    // stop()/bargeIn() while Whisper was running invalidates this capture.
+    if (epoch !== this.sttEpoch) {
+      this.set({ status: 'idle' })
+      return
     }
     if (!transcript.trim()) {
       this.set({ status: 'idle' })
@@ -901,7 +986,9 @@ export class VoiceEngine implements IVoiceEngine {
       this.agentActive = true
       this.cancelFollowUp()
       // Speak this desktop task's narration (including anything already streamed
-      // before it seized the desktop).
+      // before it seized the desktop). Voice mode for desktop control is opt-in:
+      // a voice-invoked task (taskId === voiceTaskId) speaks concise say-lines;
+      // a normal/typed task keeps default behavior (no forced limiting).
       this.beginSpeaking(c.taskId)
     } else {
       this.agentActive = false
@@ -986,10 +1073,10 @@ export class VoiceEngine implements IVoiceEngine {
     this.spokenLen = 0
     this.emittedForTurn = false
     this.sayToolUsed = false
-    // Voice turns (started via startVoiceTurn → voiceTaskId) speak ONLY through
-    // the `say` tool. Desktop-control narration and typed replies auto-speak the
-    // streamed text as before.
-    this.sayMode = taskId === this.voiceTaskId
+    // The `say` tool is disabled, so EVERY turn — voice, desktop, typed — speaks
+    // the normal streamed reply text. (Previously voice turns waited for a `say`
+    // line, which drove the greeting/echo loop.)
+    this.sayMode = false
     const buf = this.streamBuf.get(taskId) ?? ''
     // Speak whatever reply text has already streamed (text mode only). No canned
     // "Right away." pre-ack — the agent's own words are the only voice heard.
@@ -1117,8 +1204,19 @@ function truncateSpoken(s: string): string {
   return clean.length > 80 ? `${clean.slice(0, 79)}…` : clean
 }
 
-/** How long a spoken line stays in the echo-guard window (ms). */
-const ECHO_WINDOW_MS = 6000
+/**
+ * How long a spoken line stays in the echo-guard window (ms).
+ *
+ * This MUST cover the full round-trip from when a line is queued for synthesis
+ * to when its echo (the bot's own voice bleeding through the mic) comes back as
+ * a transcript: synth (~1s) + playback (a few s) + endpoint silence (~0.9s) +
+ * Whisper STT (~1–2s). The old 6s window expired right as that echo arrived, so
+ * `isSelfEcho` missed it and the bot answered its own greeting — an island
+ * self-talk loop. 15s comfortably covers the real latency. The only tradeoff is
+ * that a user repeating the bot's exact recent line within 15s is ignored, which
+ * is the correct half-duplex behaviour for a hands-free assistant.
+ */
+const ECHO_WINDOW_MS = 15_000
 
 /** Normalize text for echo comparison (lowercase, de-punctuated, single-spaced). */
 function normalizeForEcho(s: string): string {

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { parseSessionWorkspace, type AgentEvent, type SubAgentStatus, type TodoItem, type WorkspaceId } from '@shared/types'
 import type { SessionMessage } from '@shared/ipc'
 import { codexa, hasBridge } from '../lib/api'
@@ -47,6 +47,13 @@ export interface TimelineTask {
   toolCount: number
   /** The agent's live task checklist (from write_todos), if any. */
   todos?: TodoItem[]
+  /** Why the task stopped (from the `done` event). Rendered so an abnormal stop
+   *  — max steps, provider/tool error, cancellation, or one of the extended
+   *  reasons (context_exhausted/rate_limited/tool_failure/model_error/crashed)
+   *  — is never silent (S6). Derived from the shared `done` reason union so it
+   *  stays in lockstep with the contract; unknown labels fall through to a
+   *  generic "Stopped" in MessageList (no new render logic here — that's 2.4). */
+  doneReason?: Extract<AgentEvent, { type: 'done' }>['reason']
 }
 
 export interface SessionStatus {
@@ -264,6 +271,7 @@ export function useAgentStream(scope?: WorkspaceId) {
             break
           case 'done':
             task.status = e.reason === 'error' ? 'error' : 'done'
+            task.doneReason = e.reason
             // Prune the per-task append cursors — they'd otherwise accumulate
             // one dead entry per finished task for the lifetime of the view.
             delete lastTextId.current[e.taskId]
@@ -280,11 +288,15 @@ export function useAgentStream(scope?: WorkspaceId) {
     return unsub
   }, [scope])
 
-  const clear = () => {
+  // Stable identity: consumers key effects/callbacks on `clear` (Dashboard,
+  // CodeWorkspace). A fresh arrow each render made those effects re-subscribe
+  // the onSessionCreated IPC listener on every streamed token. Refs + setTasks
+  // are stable, so an empty dep array is correct.
+  const clear = useCallback(() => {
     setTasks([])
     lastTextId.current = {}
     lastThinkId.current = {}
-  }
+  }, [])
 
   return { tasks, statuses, clear }
 }

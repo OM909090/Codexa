@@ -2,6 +2,7 @@ import { createRequire } from 'node:module'
 import { createLogger } from '@shared/logger'
 import type { McpServerInfo } from '@shared/ipc'
 import type { IEventBus, IMcpService, McpConnectSpec, McpServerStatus, ToolResult } from '../../contracts'
+import { reportError } from '../../core/ErrorReporter'
 import type { Tool } from '../types'
 import type { ToolRegistry } from '../tools/ToolRegistry'
 import { McpCommandValidator } from '../../security/McpCommandValidator'
@@ -74,6 +75,40 @@ const MAX_RESULT_IMAGES = 10
 const SERVER_RATE_LIMIT = 120
 const SERVER_RATE_WINDOW_MS = 60_000
 
+/** Global call rate limit across ALL servers — a flood spread thinly over many
+ *  servers can each stay under the per-server cap yet still overwhelm the app,
+ *  so a second, aggregate cap is enforced. */
+const GLOBAL_RATE_LIMIT = 600
+const GLOBAL_RATE_WINDOW_MS = 60_000
+
+// ── Schema sanitization limits ───────────────────────────────────────────────
+
+/** Max recursion depth walked when sanitizing a server-supplied inputSchema
+ *  (guards against a deeply-nested schema blowing the stack). */
+const MAX_SCHEMA_DEPTH = 8
+/** Max length kept for any free-text schema string (description/pattern/format)
+ *  — bounds the prompt-injection / bloat surface a hostile server can inject. */
+const MAX_SCHEMA_TEXT_LEN = 1024
+/** Max enum/subschema-array entries kept. */
+const MAX_SCHEMA_ARRAY_ITEMS = 100
+/** Max object properties kept per schema node. */
+const MAX_SCHEMA_PROPS = 200
+
+/**
+ * JSON-Schema keywords we forward to the provider. Everything else (title,
+ * $comment, $ref, $schema, $id, examples, externalDocs, deprecated, vendor
+ * `x-*` keys, …) is DROPPED so a hostile MCP server can't smuggle free-text
+ * "instructions" into the model's tool list (prompt injection) or bloat the
+ * provider request with arbitrary metadata.
+ */
+const ALLOWED_SCHEMA_KEYS = new Set([
+  'type', 'properties', 'required', 'items', 'enum', 'const', 'description',
+  'minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf',
+  'minLength', 'maxLength', 'pattern', 'format', 'default',
+  'additionalProperties', 'minItems', 'maxItems', 'uniqueItems',
+  'anyOf', 'oneOf', 'allOf', 'not', 'nullable'
+])
+
 /** Connection timeout for MCP client connect. */
 const CONNECT_TIMEOUT_MS = 30_000
 
@@ -86,6 +121,58 @@ const TOOL_CALL_TIMEOUT_MS = 60_000
  * schema instead) and ensures `type: 'object'` + a plain `properties` map, so a
  * malformed schema can't break tool registration or the provider request.
  */
+/**
+ * Recursively coerce a server-supplied JSON-Schema node into a SAFE subset:
+ *   • only {@link ALLOWED_SCHEMA_KEYS} are kept (drops title/$comment/$ref/
+ *     $schema/examples/vendor `x-*` etc.) so a hostile server can't smuggle
+ *     free-text "instructions" into the model's tool list or bloat the request;
+ *   • recursion is bounded to {@link MAX_SCHEMA_DEPTH} (stack-safety);
+ *   • free-text strings are truncated to {@link MAX_SCHEMA_TEXT_LEN};
+ *   • enum / subschema arrays are capped to {@link MAX_SCHEMA_ARRAY_ITEMS};
+ *   • object property maps are capped to {@link MAX_SCHEMA_PROPS}.
+ */
+function sanitizeSchemaNode(raw: unknown, depth: number): unknown {
+  if (typeof raw === 'string') {
+    return raw.length > MAX_SCHEMA_TEXT_LEN ? raw.slice(0, MAX_SCHEMA_TEXT_LEN) : raw
+  }
+  if (Array.isArray(raw)) {
+    if (depth >= MAX_SCHEMA_DEPTH) return []
+    return raw.slice(0, MAX_SCHEMA_ARRAY_ITEMS).map((v) => sanitizeSchemaNode(v, depth + 1))
+  }
+  if (!raw || typeof raw !== 'object') return raw
+  if (depth >= MAX_SCHEMA_DEPTH) return {}
+  const src = raw as Record<string, unknown>
+  const out: Record<string, unknown> = {}
+  let kept = 0
+  for (const key of Object.keys(src)) {
+    if (!ALLOWED_SCHEMA_KEYS.has(key)) continue
+    if (kept >= MAX_SCHEMA_PROPS) break
+    kept++
+    const val = src[key]
+    if (key === 'properties' && val && typeof val === 'object' && !Array.isArray(val)) {
+      const srcProps = val as Record<string, unknown>
+      const props: Record<string, unknown> = {}
+      let n = 0
+      for (const pk of Object.keys(srcProps)) {
+        if (n >= MAX_SCHEMA_PROPS) break
+        n++
+        props[pk] = sanitizeSchemaNode(srcProps[pk], depth + 1)
+      }
+      out[key] = props
+    } else {
+      out[key] = sanitizeSchemaNode(val, depth + 1)
+    }
+  }
+  return out
+}
+
+/**
+ * Coerce a server-supplied inputSchema into a safe JSON-Schema object. Rejects
+ * non-objects, arrays, and oversized blobs (returning a permissive empty object
+ * schema instead), deep-sanitizes via {@link sanitizeSchemaNode}, and ensures
+ * `type: 'object'` + a plain `properties` map, so a malformed OR hostile schema
+ * can neither break tool registration/the provider request nor inject metadata.
+ */
 function sanitizeInputSchema(raw: unknown): Record<string, unknown> {
   const fallback = { type: 'object', properties: {} }
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return fallback
@@ -94,7 +181,9 @@ function sanitizeInputSchema(raw: unknown): Record<string, unknown> {
   } catch {
     return fallback // circular / non-serializable
   }
-  const s = raw as Record<string, unknown>
+  const sanitized = sanitizeSchemaNode(raw, 0)
+  if (!sanitized || typeof sanitized !== 'object' || Array.isArray(sanitized)) return fallback
+  const s = sanitized as Record<string, unknown>
   const props = s.properties && typeof s.properties === 'object' && !Array.isArray(s.properties) ? s.properties : {}
   return { ...s, type: 'object', properties: props }
 }
@@ -118,6 +207,11 @@ function sanitizeInputSchema(raw: unknown): Record<string, unknown> {
 export class McpService implements IMcpService {
   private readonly servers = new Map<string, Live>()
   private readonly validator = new McpCommandValidator()
+  /** Aggregate call counter across ALL servers, for the global rate cap — a
+   *  flood spread thinly across many servers can each stay under the per-server
+   *  cap yet still overwhelm the app, so a second aggregate cap is enforced. */
+  private globalCallCount = 0
+  private globalWindowStart = 0
 
   constructor(
     private readonly tools: ToolRegistry,
@@ -284,6 +378,17 @@ export class McpService implements IMcpService {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       log.warn(`MCP "${name}" (${id}) failed:`, message)
+      // Surface the connect failure so an unavailable MCP server (and the tools
+      // the agent expected from it) isn't a silent gap.
+      reportError(this.bus, {
+        code: 'mcp.connect_failed',
+        source: 'mcp',
+        severity: 'warning',
+        userMessage: `MCP server "${name}" failed to connect — its tools are unavailable.`,
+        error: message,
+        recoverable: true,
+        suggestedAction: 'Check the server command/URL in the Marketplace.'
+      })
       // Close any half-open client + kill its child process, and drop its tools,
       // rather than leaving a connected-but-unusable server leaking a subprocess.
       // Only touch the registry/servers map if THIS attempt's record is still
@@ -318,6 +423,21 @@ export class McpService implements IMcpService {
 
   async disconnectAll(): Promise<void> {
     for (const id of [...this.servers.keys()]) await this.disconnect(id)
+  }
+
+  /**
+   * Check the GLOBAL (all-servers) rate limit. Returns true if the call is
+   * allowed. A sliding fixed window: the counter resets once the window elapses.
+   */
+  private checkGlobalRate(): boolean {
+    const now = Date.now()
+    if (now - this.globalWindowStart > GLOBAL_RATE_WINDOW_MS) {
+      this.globalWindowStart = now
+      this.globalCallCount = 1
+      return true
+    }
+    this.globalCallCount++
+    return this.globalCallCount <= GLOBAL_RATE_LIMIT
   }
 
   /**
@@ -365,7 +485,10 @@ export class McpService implements IMcpService {
       // Arrow function so `this` resolves lexically to the McpService instance
       // (no `this`-aliasing), keeping the rate-limit check bound to the manager.
       run: async (input, signal): Promise<ToolResult> => {
-        // --- Hardening: per-server rate limit ---
+        // --- Hardening: global (all-servers) cap first, then per-server ---
+        if (!this.checkGlobalRate()) {
+          return { text: `MCP: global rate limit exceeded (${GLOBAL_RATE_LIMIT} calls/min across all servers). Please slow down.`, isError: true }
+        }
         if (!this.checkServerRate(serverId)) {
           return { text: `MCP ${serverName}: rate limit exceeded (${SERVER_RATE_LIMIT} calls/min). Please slow down.`, isError: true }
         }

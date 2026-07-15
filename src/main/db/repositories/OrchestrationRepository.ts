@@ -80,6 +80,7 @@ export class OrchestrationRepository implements OrchestrationPersistence {
   private readonly insertSlice: Statement
   private readonly deleteEdges: Statement
   private readonly insertEdge: Statement
+  private readonly deleteFindings: Statement
   private readonly upsertFinding: Statement
   private readonly latestStmt: Statement
   private readonly slicesStmt: Statement
@@ -106,6 +107,7 @@ export class OrchestrationRepository implements OrchestrationPersistence {
     this.insertEdge = db.raw.prepare(
       `INSERT INTO orch_edges (run_id, src, dst, weight) VALUES (@runId, @src, @dst, @weight)`
     )
+    this.deleteFindings = db.raw.prepare(`DELETE FROM orch_findings WHERE run_id = ?`)
     this.upsertFinding = db.raw.prepare(
       `INSERT INTO orch_findings (id, run_id, slice_id, severity, category, title, file, line, status, created_at)
        VALUES (@id, @runId, @sliceId, @severity, @category, @title, @file, @line, @status, @createdAt)
@@ -164,6 +166,11 @@ export class OrchestrationRepository implements OrchestrationPersistence {
 
   saveFindings(runId: string, findings: OrchFinding[]): void {
     const tx = this.db.raw.transaction((rows: OrchFinding[]) => {
+      // Replace the run's findings (same full-set persist as saveSlices/
+      // saveEdges): `findings` is the service's complete accumulated set for the
+      // run, so clearing first prevents stale rows from a prior persist lingering
+      // and keeps orch_runs.finding_count in sync with the actual row count.
+      this.deleteFindings.run(runId)
       for (const f of rows) {
         this.upsertFinding.run({
           id: f.id,

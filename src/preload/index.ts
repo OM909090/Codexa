@@ -17,6 +17,7 @@ function on(channel: string, cb: (...args: never[]) => void): () => void {
 const api: CodexaApi = {
   // app
   ping: () => invoke(IPC.appPing),
+  onAppError: (cb) => on(IPC.appError, cb as never),
   // settings
   getSettings: () => invoke(IPC.settingsGet),
   saveSettings: (patch) => invoke(IPC.settingsSave, patch),
@@ -41,6 +42,7 @@ const api: CodexaApi = {
   getSessionMessages: (sessionId) => invoke(IPC.sessionMessages, sessionId),
   startNewSession: (workspace) => invoke(IPC.sessionNew, workspace),
   restoreSession: (sessionId) => invoke(IPC.sessionRestore, sessionId),
+  deleteSession: (sessionId) => invoke(IPC.sessionDelete, sessionId),
   getUsageTotal: () => invoke(IPC.usageTotal),
   getSessionUsage: (sessionId) => invoke(IPC.usageSession, sessionId),
   getUsageStats: () => invoke(IPC.usageStats),
@@ -129,6 +131,14 @@ const api: CodexaApi = {
   getOrchestrationState: () => invoke(IPC.orchestrationState),
   clearOrchestration: () => invoke(IPC.orchestrationClear),
   onOrchestrationEvent: (cb) => on(IPC.orchestrationEvent, cb as never),
+  // system-stability spine — new renderer-facing signals (inert until subscribed)
+  onToolFailed: (cb) => on(IPC.toolFailed, cb as never),
+  onChannelHealth: (cb) => on(IPC.channelHealth, cb as never),
+  getChannelHealth: () => invoke(IPC.channelGetHealth),
+  onActivityChanged: (cb) => on(IPC.activityChanged, cb as never),
+  getActivitySnapshot: () => invoke(IPC.activitySnapshot),
+  onArtifactChanged: (cb) => on(IPC.artifactChanged, cb as never),
+  onBrowserClickmapStale: (cb) => on(IPC.browserClickmapStale, cb as never),
   // dependency check
   onDepCheckResult: (cb) => on(IPC.depCheckResult, cb as never)
 }

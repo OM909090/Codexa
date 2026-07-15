@@ -1,4 +1,4 @@
-import { memo, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { motion } from 'framer-motion'
@@ -25,6 +25,22 @@ function Thinking({ text }: { text: string }) {
 
 /** File tools whose target should open in the code editor when clicked. */
 const FILE_TOOLS = new Set(['read_file', 'write_file', 'edit_file', 'apply_patch', 'create_file'])
+
+/** Human labels for an abnormal task stop reason (S6: never a silent halt). */
+const STOP_LABEL: Record<string, string> = {
+  cancelled: 'Stopped — cancelled',
+  error: 'Stopped — error',
+  max_steps: 'Stopped — reached the step limit',
+  // Extended abnormal-stop taxonomy (S6) — label-only additions. The footer
+  // below already renders ANY non-`end_turn` reason via this map (with a
+  // `?? 'Stopped'` fallback), so these give each specific cause a readable
+  // label without touching the render logic.
+  context_exhausted: 'Stopped — context exhausted',
+  rate_limited: 'Stopped — rate limited',
+  tool_failure: 'Stopped — tool failure',
+  model_error: 'Stopped — model error',
+  crashed: 'Stopped — crashed'
+}
 
 const ToolRow = memo(function ToolRow({
   item,
@@ -130,12 +146,13 @@ const SubAgentRow = memo(function SubAgentRow({ item }: { item: Extract<Timeline
         <div className="cdx-sa__prompt">
           <input
             className="cdx-sa__input"
+            aria-label="Steer sub-agent"
             placeholder={
               sent ? 'Guidance sent — you can send more…' : blocked ? 'Tell this subagent how to proceed…' : 'Steer this subagent…'
             }
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Enter') send() }}
+            onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) send() }}
           />
           <button className="cdx-sa__send" onClick={send} disabled={!draft.trim()} aria-label="Send guidance">
             <SendHorizonal size={13} />
@@ -219,8 +236,34 @@ export const MessageList = memo(function MessageList({
   /** When set, clicking a file-tool row opens that file in the code editor. */
   onOpenFile?: (path: string) => void
 }) {
+  // Browser click-map staleness (§2.33): a navigation invalidated the last
+  // `browser_snapshot`'s numbered `data-codexa-ref` map, so acting on a stale
+  // ref would hit the wrong element. Surface a transient warning so the agent
+  // (and user) know a fresh snapshot is needed first. Consumes the spine signal
+  // `browser:clickmap-stale` (forwarded over the same bus/IPC path as the rest).
+  const [clickmapStale, setClickmapStale] = useState(false)
+  const staleTimer = useRef<number | undefined>(undefined)
+  useEffect(() => {
+    if (!hasBridge) return
+    const unsub = codexa.onBrowserClickmapStale(() => {
+      setClickmapStale(true)
+      if (staleTimer.current !== undefined) window.clearTimeout(staleTimer.current)
+      staleTimer.current = window.setTimeout(() => setClickmapStale(false), 6000)
+    })
+    return () => {
+      unsub()
+      if (staleTimer.current !== undefined) window.clearTimeout(staleTimer.current)
+    }
+  }, [])
+
   return (
     <div className="cdx-msglist">
+      {clickmapStale && (
+        <div className="cdx-clickmap-stale" role="status">
+          <AlertTriangle size={12} />
+          <span>The browser page changed — take a fresh browser_snapshot before clicking by reference.</span>
+        </div>
+      )}
       {tasks.map((task) => (
         <motion.section
           key={task.taskId}
@@ -241,6 +284,12 @@ export const MessageList = memo(function MessageList({
               </motion.div>
             ))}
           </div>
+          {task.doneReason && task.doneReason !== 'end_turn' && (
+            <div className={`cdx-task__stop cdx-task__stop--${task.doneReason}`}>
+              <AlertTriangle size={12} />
+              <span>{STOP_LABEL[task.doneReason] ?? 'Stopped'}</span>
+            </div>
+          )}
         </motion.section>
       ))}
     </div>

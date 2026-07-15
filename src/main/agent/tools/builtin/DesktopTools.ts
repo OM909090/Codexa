@@ -7,13 +7,79 @@ const norm = { type: 'number', description: 'Normalized coordinate in [0,1].' }
  *  longer string risks exceeding the tool timeout and being killed mid-type. */
 const MAX_TYPE_CHARS = 2000
 
+/** Strip C0/C1 control chars EXCEPT tab/newline before typing so an embedded
+ *  ESC/etc. can't be emitted as a raw keypress that fires a shortcut. Mirrors
+ *  the controller's own guard (defense-in-depth at the tool boundary). */
+const CONTROL_CHARS = /[\x00-\x08\x0b-\x1f\x7f]/g
+
+/**
+ * Capability seams the desktop tools consult before driving the real machine.
+ * Both are optional so existing callers / tests keep working unchanged; when
+ * omitted, the tools behave exactly as before (no gating).
+ */
+export interface DesktopToolsDeps {
+  /**
+   * Vision capability of the currently-selected model (`ProviderService.modelVision`).
+   * A coordinate-driven pointer action is only meaningful if the model can SEE
+   * the screen to choose the point. `'no'` blocks the pointer tools (unless an
+   * element-coordinate source exists); `'yes'` and `'unknown'` do NOT block —
+   * matching how the Orchestrator uses it (`noVision = vision === 'no'`), so a
+   * capable-but-unlisted model is never falsely gated.
+   */
+  modelVision?: () => 'yes' | 'no' | 'unknown'
+  /**
+   * Whether a non-vision element-coordinate source (a desktop accessibility /
+   * element-tree read, analogous to `browser_snapshot`) is available to resolve
+   * targets WITHOUT a screenshot. When present it satisfies the guard so a
+   * text-only model can still target elements. That source is introduced in
+   * task 9.2; until then this is absent (treated as `false`) and a no-vision
+   * model's pointer actions stay gated behind the `requires_vision` error.
+   */
+  hasElementCoordinateSource?: () => boolean
+}
+
+/** The structured, fail-loud error a pointer tool returns instead of a false
+ *  "Clicked at (x,y)" success when the active model cannot see the screen and
+ *  has no element-coordinate source (§2.31/§2.32, Property 21). */
+function requiresVision(action: string): ToolResult {
+  return {
+    text:
+      `Cannot ${action}: the active model has no vision (it cannot see the screen to aim), and no ` +
+      'desktop element-coordinate source is available. Switch to a vision-capable model, or orient ' +
+      'without vision using desktop_snapshot (when an accessibility bridge is available) / ' +
+      'desktop_list_windows / desktop_active_window / desktop_focus_window ' +
+      '(and desktop_type / desktop_key act on the focused element without coordinates).',
+    isError: true,
+    code: 'requires_vision'
+  }
+}
+
 /**
  * Computer-use tools (UI-TARS style). The model perceives via `desktop_screenshot`
  * and acts via normalized-coordinate pointer/keyboard tools, exactly like
  * `click(start_box:[x,y])`. All are scoped to the assistant workspace and the
  * mutating ones are destructive (they drive the real machine).
+ *
+ * Coordinate-driven POINTER tools (`desktop_click`/`desktop_move`/`desktop_drag`/
+ * `desktop_scroll`) are gated on capability (§2.31/§2.32): a model with no
+ * vision AND no element-coordinate source cannot choose a meaningful point, so
+ * they FAIL LOUD with a structured `requires_vision` error instead of pretending
+ * to act. The Orchestrator surfaces that error through the existing `tool:failed`
+ * path (Domain A §2.5) because it returns `isError: true`. Non-coordinate tools
+ * (screenshot, type, key, window orientation, wait, cursor position, and the
+ * `desktop_snapshot` element-tree read) are never gated — a text model uses
+ * them to orient and act without vision. When `desktop_snapshot`'s accessibility
+ * source IS available it also becomes the element-coordinate source that
+ * relaxes the pointer guard above (§2.32).
  */
-export function createDesktopTools(desktop: IDesktopController): Tool[] {
+export function createDesktopTools(desktop: IDesktopController, deps: DesktopToolsDeps = {}): Tool[] {
+  /**
+   * True when a coordinate-driven pointer action must be refused: the model has
+   * NO vision AND there is NO element-coordinate source to resolve the target.
+   * `'yes'`/`'unknown'` vision, or an available element source, both pass.
+   */
+  const pointerGated = (): boolean =>
+    deps.modelVision?.() === 'no' && deps.hasElementCoordinateSource?.() !== true
   const screenshot: Tool = {
     name: 'desktop_screenshot',
     description: 'Capture the current screen. Returns an image the assistant can look at to decide the next action.',
@@ -45,6 +111,7 @@ export function createDesktopTools(desktop: IDesktopController): Tool[] {
       required: ['x', 'y']
     },
     async run(input): Promise<ToolResult> {
+      if (pointerGated()) return requiresVision('click')
       await desktop.click(num(input.x), num(input.y), {
         button: input.button === 'right' || input.button === 'middle' ? input.button : 'left',
         double: input.double === true
@@ -60,6 +127,7 @@ export function createDesktopTools(desktop: IDesktopController): Tool[] {
     destructive: false,
     inputSchema: { type: 'object', properties: { x: norm, y: norm }, required: ['x', 'y'] },
     async run(input): Promise<ToolResult> {
+      if (pointerGated()) return requiresVision('move the pointer')
       await desktop.move(num(input.x), num(input.y))
       return { text: 'Moved.' }
     }
@@ -84,6 +152,7 @@ export function createDesktopTools(desktop: IDesktopController): Tool[] {
       required: ['fromX', 'fromY', 'toX', 'toY']
     },
     async run(input): Promise<ToolResult> {
+      if (pointerGated()) return requiresVision('drag')
       await desktop.drag(num(input.fromX), num(input.fromY), num(input.toX), num(input.toY), {
         button: input.button === 'right' || input.button === 'middle' ? input.button : 'left'
       })
@@ -125,13 +194,20 @@ export function createDesktopTools(desktop: IDesktopController): Tool[] {
     destructive: true,
     inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
     async run(input): Promise<ToolResult> {
-      const text = String(input.text ?? '')
+      const raw = String(input.text ?? '')
       // Clamp length: xdotool types character-by-character, so a very long
       // string would exceed the registry's 30s tool timeout and be killed
       // mid-type (leaving the input half-entered). Reject with a clear error so
-      // the model splits it into chunks instead.
-      if (text.length > MAX_TYPE_CHARS) {
-        return { text: `text too long (${text.length} chars, max ${MAX_TYPE_CHARS}) — type it in smaller chunks.`, isError: true }
+      // the model splits it into chunks instead. Check the RAW length before
+      // stripping so the model's own budgeting matches what it sent.
+      if (raw.length > MAX_TYPE_CHARS) {
+        return { text: `text too long (${raw.length} chars, max ${MAX_TYPE_CHARS}) — type it in smaller chunks.`, isError: true }
+      }
+      // Strip control chars that could trigger shortcuts rather than being
+      // typed literally (defense-in-depth; the controller strips too).
+      const text = raw.replace(CONTROL_CHARS, '')
+      if (!text) {
+        return { text: 'nothing to type (text was empty or only control characters).', isError: true }
       }
       await desktop.type(text)
       return { text: 'Typed.' }
@@ -145,8 +221,17 @@ export function createDesktopTools(desktop: IDesktopController): Tool[] {
     destructive: true,
     inputSchema: { type: 'object', properties: { key: { type: 'string' } }, required: ['key'] },
     async run(input): Promise<ToolResult> {
-      await desktop.key(String(input.key ?? ''))
-      return { text: `Pressed ${String(input.key)}.` }
+      // Strip control chars at the boundary (defense-in-depth); the controller
+      // validates the combo against a safe-key allowlist and rejects
+      // session-seizing chords, throwing on anything unsafe. Surface that as a
+      // clean structured failure instead of letting it bubble as a crash.
+      const combo = String(input.key ?? '').replace(CONTROL_CHARS, '')
+      try {
+        await desktop.key(combo)
+      } catch (err) {
+        return { text: err instanceof Error ? err.message : `key press failed: ${String(err)}`, isError: true }
+      }
+      return { text: `Pressed ${combo}.` }
     }
   }
 
@@ -161,6 +246,7 @@ export function createDesktopTools(desktop: IDesktopController): Tool[] {
       required: ['x', 'y', 'amount']
     },
     async run(input): Promise<ToolResult> {
+      if (pointerGated()) return requiresVision('scroll')
       await desktop.scroll(num(input.x), num(input.y), num(input.amount))
       return { text: 'Scrolled.' }
     }
@@ -202,7 +288,37 @@ export function createDesktopTools(desktop: IDesktopController): Tool[] {
     }
   }
 
-  return [screenshot, click, move, drag, cursorPosition, wait, type, key, scroll, listWindows, focusWindow, activeWindow]
+  const snapshot: Tool = {
+    name: 'desktop_snapshot',
+    description:
+      'List on-screen UI elements as a numbered map (#ref <role> label @ (x,y)) read from the desktop ' +
+      'accessibility tree — the non-vision analogue of browser_snapshot. Use this to orient and find what ' +
+      'to target WITHOUT a screenshot, then act at the element\'s center coordinate with desktop_click. ' +
+      'Returns a graceful "unavailable" note (never an error) when no accessibility bridge is present.',
+    workspaces: ['assistant'],
+    destructive: false,
+    // NOTE: NEVER gated by pointerGated() — a no-vision model must be able to
+    // call this to orient (it is the very source that would relax the guard).
+    inputSchema: { type: 'object', properties: {} },
+    async run(): Promise<ToolResult> {
+      const tree = await desktop.elementTree()
+      if (!tree.available || tree.elements.length === 0) {
+        const why = tree.detail ? ` (${tree.detail})` : ''
+        return {
+          text:
+            `Desktop element tree unavailable${why}. Orient without vision using desktop_list_windows / ` +
+            'desktop_active_window / desktop_focus_window instead.'
+        }
+      }
+      const lines = tree.elements.map(
+        (el) =>
+          `#${el.ref} <${el.role}> ${el.label || '(no label)'} @ (${el.center.x.toFixed(3)}, ${el.center.y.toFixed(3)})`
+      )
+      return { text: `Desktop elements:\n${lines.join('\n')}` }
+    }
+  }
+
+  return [screenshot, click, move, drag, cursorPosition, wait, type, key, scroll, listWindows, focusWindow, activeWindow, snapshot]
 }
 
 function num(v: unknown): number {

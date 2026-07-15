@@ -1,5 +1,6 @@
 import type { AgentEvent, ChatMessage, ToolResultPayload, WorkspaceId } from '@shared/types'
-import type { ToolApprovalRequest } from '@shared/ipc'
+import type { EpisodeOutcome, ToolApprovalRequest } from '@shared/ipc'
+import { createLogger } from '@shared/logger'
 import { redactSecretsInText } from '../security/EnvScrubber'
 import type {
   EpisodeDraft,
@@ -11,10 +12,14 @@ import type {
   IMemoryService,
   IOrchestrator,
   IProviderService,
+  IRetrievalService,
   IToolRegistry,
+  RetrievedMemory,
   RunOptions,
   ToolResult
 } from '../contracts'
+
+const log = createLogger('orchestrator')
 
 /**
  * Default hard runaway safeguard, NOT a task budget. Long-horizon, multi-file
@@ -28,6 +33,53 @@ const DEFAULT_MAX_STEPS = 500
 
 /** Maximum cumulative token spend before the run is force-stopped. */
 const DEFAULT_MAX_TOKENS = 2_000_000
+
+/**
+ * Fraction of the model's context window fitted as the per-turn history budget
+ * on TYPED (non-voice) turns. This is the original, unchanged behavior — typed
+ * turns always use this ratio regardless of the voice flag below.
+ */
+const TYPED_HISTORY_RATIO = 0.5
+
+/**
+ * Tighter fraction fitted on VOICE / island turns so the per-turn context is
+ * smaller → lower time-to-first-token (bugfix.md §2.9, Requirement 3.9-safe:
+ * it only changes the compaction BUDGET, never the generate-ahead TTS path).
+ * Applied only when {@link VOICE_CONTEXT_TRIM_ENABLED} is true.
+ */
+const VOICE_HISTORY_RATIO = 0.25
+
+/**
+ * Feature flag for the tighter voice context trim. Deliberately a small,
+ * self-contained module constant — NOT a settings-schema field (that is
+ * Domain E's scope) — so live audio QA can flip it off if the tighter budget
+ * ever hurts spoken-reply quality. When false, voice turns fall back to
+ * {@link TYPED_HISTORY_RATIO} (0.5), i.e. identical to the pre-fix behavior;
+ * typed turns are unaffected either way.
+ */
+const VOICE_CONTEXT_TRIM_ENABLED = true
+
+/**
+ * HARD fraction of the model's context window above which a SINGLE-SESSION
+ * channel (voice/island turns + the one continuing Telegram session) is
+ * prompted to compact into a FRESH session (bugfix.md §2.14, Property 18,
+ * design §Domain C compaction state machine).
+ *
+ * This is distinct from the per-turn history-budget ratios above
+ * (TYPED_HISTORY_RATIO 0.5 / VOICE_HISTORY_RATIO 0.25), which decide how much
+ * live history to FIT each turn. This ratio is the post-compaction
+ * "still-too-full → start clean" line: when a session's fitted context, AFTER
+ * the per-turn `compactToTokenBudget` above, still exceeds 90% of the window,
+ * compaction alone can no longer keep it comfortably inside the model window,
+ * so the user is prompted to roll into a new session.
+ *
+ * The threshold is ALWAYS derived from `provider.contextWindowFor()` — the
+ * registry single source (Property 18 / Task 7) — multiplied by this ratio,
+ * NEVER a hardcoded token count. When the provider exposes no
+ * `contextWindowFor` (a lightweight test double), the prompt no-ops (see the
+ * guard at the emit site) rather than firing off the 128k fallback.
+ */
+const COMPACT_NEW_SESSION_HARD_RATIO = 0.9
 
 /** Maximum size of a single tool input JSON (bytes) before rejection. */
 const MAX_TOOL_INPUT_BYTES = 524_288 // 512 KiB
@@ -43,6 +95,117 @@ const LOOP_REPEAT_THRESHOLD = 3
 const PATH_ARG_KEYS = ['path', 'file', 'filePath', 'filename', 'source', 'src', 'destination', 'dest', 'dir', 'directory', 'paths', 'files']
 
 type DoneReason = Extract<AgentEvent, { type: 'done' }>['reason']
+
+/**
+ * Map an emitted `done` reason down to the narrow {@link EpisodeOutcome} that is
+ * recorded for an episode. Widening the `done` taxonomy (task 1.1) must leave
+ * `EpisodeRepository` / episode consumers untouched, so every extended
+ * abnormal-stop reason collapses to `'error'` while the four legacy reasons
+ * pass through unchanged. This mirrors the mapping documented on the `done`
+ * union in `src/shared/types.ts` and on `EpisodeOutcome` in `src/shared/ipc.ts`:
+ *   context_exhausted / rate_limited / tool_failure / model_error / crashed → 'error'
+ *   end_turn / max_steps / cancelled / error → unchanged.
+ */
+function toEpisodeOutcome(reason: DoneReason): EpisodeOutcome {
+  switch (reason) {
+    case 'end_turn':
+    case 'max_steps':
+    case 'cancelled':
+    case 'error':
+      return reason
+    case 'context_exhausted':
+    case 'rate_limited':
+    case 'tool_failure':
+    case 'model_error':
+    case 'crashed':
+      return 'error'
+    default: {
+      // Exhaustiveness guard: adding a `done` reason without mapping it here is
+      // a compile error. Any unknown reason still degrades to 'error'.
+      const _exhaustive: never = reason
+      void _exhaustive
+      return 'error'
+    }
+  }
+}
+
+/**
+ * Classify a provider stream `error` message into a specific abnormal-stop
+ * reason: a message that reads like an HTTP 429 / rate-limit / quota rejection
+ * → `rate_limited`; any other provider stream error → `model_error`. Defensive
+ * — an empty/undefined message is treated as a generic model error.
+ */
+function classifyProviderError(message?: string): DoneReason {
+  return isRateLimitError(message) ? 'rate_limited' : 'model_error'
+}
+
+/** True when a provider error message reads like a rate-limit / quota rejection. */
+function isRateLimitError(message?: string): boolean {
+  if (!message) return false
+  const m = message.toLowerCase()
+  return (
+    m.includes('429') ||
+    m.includes('rate limit') ||
+    m.includes('rate-limit') ||
+    m.includes('ratelimit') ||
+    m.includes('too many requests') ||
+    m.includes('quota')
+  )
+}
+
+/** Default cap on automatic resume attempts after a recoverable abnormal stop
+ *  (Req 12.2). Overridable via `getLimits().autoResumeMax`. Bounded so a
+ *  persistently-failing task fails fast instead of resuming forever. */
+const DEFAULT_AUTO_RESUME = 2
+
+/** Backoff before an automatic resume attempt. Deliberately short: the provider
+ *  layer already applies its own multi-second retry ladder for transient
+ *  failures, so this is only a brief secondary pause before re-entering the
+ *  ReAct loop (keeps recovery responsive and tests fast). */
+const AUTO_RESUME_BACKOFF_MS = 750
+
+/**
+ * Whether a terminal stop reason is a RECOVERABLE abnormal stop worth an
+ * automatic resume (Req 12.1): a transient rate limit, a model error, an
+ * unexpected crash, or context exhaustion. Normal completions (`end_turn`), a
+ * user cancel (`cancelled`), and the runaway `max_steps` guard are NOT resumed.
+ */
+function isRecoverableAbnormalStop(reason: DoneReason): boolean {
+  return (
+    reason === 'rate_limited' ||
+    reason === 'model_error' ||
+    reason === 'crashed' ||
+    reason === 'context_exhausted'
+  )
+}
+
+/** Human-readable label for a stop reason, used in resume / give-up notices. */
+function humanReason(reason: DoneReason): string {
+  switch (reason) {
+    case 'rate_limited': return 'a rate limit'
+    case 'model_error': return 'a model error'
+    case 'crashed': return 'an unexpected error'
+    case 'context_exhausted': return 'context exhaustion'
+    default: return reason
+  }
+}
+
+/** Sleep for `ms`, resolving false if the signal aborts, so an auto-resume
+ *  backoff bails immediately when the user cancels. */
+function orchestratorSleep(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false)
+  return new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve(true)
+    }, ms)
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      resolve(false)
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
 
 interface PendingToolCall {
   id: string
@@ -208,14 +371,46 @@ export class Orchestrator implements IOrchestrator {
     /** Installed marketplace skills' combined playbook for a workspace, pinned
      *  into the system prompt. Optional (no-op when the marketplace is empty). */
     private readonly getSkillContext?: (workspace: WorkspaceId) => string,
-    /** Live operational limits (runaway ceiling, …) from settings. Optional —
-     *  falls back to the built-in defaults when absent. */
-    private readonly getLimits?: () => { maxSteps: number }
+    /** Live operational limits (runaway ceiling, auto-resume cap, …) from
+     *  settings. Optional — falls back to the built-in defaults when absent.
+     *  `autoResumeMax` is optional so existing wiring/test doubles that return
+     *  only `{ maxSteps }` keep compiling (Req 12.2 — configurable maximum). */
+    private readonly getLimits?: () => { maxSteps: number; autoResumeMax?: number },
+    /**
+     * Semantic retrieval (vector-embedding RAG). Optional — when present AND
+     * enabled, the most relevant past memories for the prompt are pinned as an
+     * extra context layer, and each real turn's content is indexed for future
+     * retrieval. No-op when absent or disabled (embeddings unavailable), so the
+     * existing identity/knowledge/digest layers are never affected.
+     */
+    private readonly retrieval?: IRetrievalService
   ) {}
 
   async run(opts: RunOptions): Promise<void> {
     const { taskId, workspace, prompt, signal } = opts
     const memKey = opts.memoryKey ?? workspace
+
+    // Voice/island turns fit a TIGHTER per-turn history budget (see
+    // VOICE_HISTORY_RATIO) to lower time-to-first-token. Instrument the fitted
+    // budget and the first-token latency (log-only — no new bus event) so the
+    // runtime win can be measured live (manual-QA checklist / Task 11). Typed
+    // turns are entirely unaffected: `voiceTurn` is false for them.
+    const voiceTurn = !!(opts.voice || opts.island)
+    const runStartedAt = Date.now()
+    let firstTokenLogged = false
+    // Fired (only for voice turns — see the streamTurn call site) on the first
+    // streamed token, logging time-to-first-token. Idempotent: logs once per run.
+    const markFirstToken = (): void => {
+      if (firstTokenLogged) return
+      firstTokenLogged = true
+      const now = Date.now()
+      log.info('voice first-token', {
+        taskId,
+        workspace,
+        msToFirstToken: now - runStartedAt,
+        at: now
+      })
+    }
 
     this.emit({
       type: 'started',
@@ -228,40 +423,114 @@ export class Orchestrator implements IOrchestrator {
       ...(opts.ephemeralPrompt ? { hidden: true } : {})
     })
 
+    // Compact against the selected model BEFORE building this run. Provider-side
+    // tail fitting remains the final safety net, but doing it here preserves the
+    // evicted gist in durable memory instead of silently dropping old turns on
+    // every request (the cause of long Telegram/voice sessions degrading).
+    // Structural fallbacks keep lightweight test/custom provider and memory
+    // implementations compatible while the concrete services expose both APIs.
+    const contextWindow = typeof this.provider.contextWindowFor === 'function'
+      ? this.provider.contextWindowFor()
+      : 128_000
+    // Typed turns keep the original 0.5 ratio. Voice/island turns fit a tighter
+    // slice (VOICE_HISTORY_RATIO) when the trim flag is on, so the per-turn
+    // context is smaller → lower time-to-first-token; when the flag is off they
+    // fall back to the typed ratio (identical to pre-fix behavior). The
+    // Math.max(2_000, …) floor is kept so a tiny model window never starves the
+    // live history. Only the compaction BUDGET changes here — the compaction
+    // seam and the generate-ahead TTS path (VoiceRuntime.pump) are untouched.
+    const historyRatio =
+      voiceTurn && VOICE_CONTEXT_TRIM_ENABLED ? VOICE_HISTORY_RATIO : TYPED_HISTORY_RATIO
+    const historyBudget = Math.max(2_000, Math.floor(contextWindow * historyRatio))
+    const compaction = this.memory && typeof this.memory.compactToTokenBudget === 'function'
+      ? this.memory.compactToTokenBudget(memKey, historyBudget)
+      : undefined
+    if (voiceTurn) {
+      // Log-only latency instrumentation (Task 11): the fitted budget this voice
+      // turn ran with. Paired with the `voice first-token` line, it lets the
+      // runtime checklist quantify the first-token win. No bus event is emitted.
+      log.info('voice context trim', {
+        taskId,
+        workspace,
+        ratio: historyRatio,
+        historyBudget,
+        contextWindow,
+        trimEnabled: VOICE_CONTEXT_TRIM_ENABLED,
+        compactedMessages: compaction?.compactedMessages ?? 0,
+        at: runStartedAt
+      })
+    }
+    if (compaction && compaction.compactedMessages > 0) {
+      this.emit({
+        type: 'notice',
+        taskId,
+        workspace,
+        text: `Context compacted: ${compaction.compactedMessages} older message(s) moved into the durable session summary.`,
+        level: 'info'
+      })
+    }
+    // Compact → new-session prompt (bugfix.md §2.14, Property 18, design
+    // §Domain C state machine: compacting ─(still > HARD threshold, single-
+    // session channel)→ prompt-new-session). A SINGLE-SESSION channel whose
+    // fitted context — AFTER the per-turn compaction above — STILL sits above a
+    // HARD, registry-derived threshold cannot shed more by compacting alone; it
+    // needs a fresh session. Surface a one-shot prompt (a `notice`, level
+    // 'warn') telling the user a clean session will keep replies fast/accurate.
+    //
+    // The reset itself is user-initiated / accept-driven — the renderer calls
+    // `chat.resetConversation` on accept — so this turn's in-flight context is
+    // NEVER wiped mid-run (an unconditional auto-reset here would drop the very
+    // context the current turn is answering with). This block only PROMPTS.
+    //
+    // Gating (all four must hold):
+    //  • single-session channels ONLY — voice/island turns (`voiceTurn`) and the
+    //    single continuing Telegram session (`workspace === 'telegram'`). The
+    //    typed assistant/code workspaces (multi-session UI) and whatsapp
+    //    (per-JID → multi-session) are EXCLUDED and get no prompt;
+    //  • the threshold MUST come from `provider.contextWindowFor()` (registry
+    //    single source, Property 18) — so we only prompt when that function is
+    //    actually present, never off the 128k hardcoded fallback;
+    //  • the post-compaction estimate comes from `compactToTokenBudget`'s
+    //    result, so we only prompt when that seam ran too (both absent → no-op);
+    //  • the fitted `estimatedTokens` still exceeds `window * HARD_RATIO`.
+    // Idempotent-ish: exactly one notice per over-threshold turn (no per-step
+    // spam — this runs once, before the ReAct loop). This is ADDITIVE — the
+    // compaction seam and the historyRatio logic (task 4.4) are untouched.
+    const singleSessionChannel = voiceTurn || workspace === 'telegram'
+    if (
+      singleSessionChannel &&
+      typeof this.provider.contextWindowFor === 'function' &&
+      compaction &&
+      compaction.estimatedTokens > contextWindow * COMPACT_NEW_SESSION_HARD_RATIO
+    ) {
+      this.emit({
+        type: 'notice',
+        taskId,
+        workspace,
+        text:
+          "This session is near the model's context window even after compacting. " +
+          'Starting a fresh session will keep replies fast and accurate — this ' +
+          'conversation stays saved and you can pick it back up anytime.',
+        level: 'warn'
+      })
+    }
     // Seed from short-term memory so the conversation is multi-turn. The user's
     // current message is already remembered by ChatService, so it's in history.
-    const history = this.memory?.recall(memKey) ?? []
+    // Recalled inside rebuildMessages() below so an auto-resume re-reads the
+    // (possibly compacted) window instead of a stale snapshot.
     // Island (hands-free) voice turns get their OWN dedicated, self-contained
     // system prompt — never the assistant/base prompt. Durable memory + identity
     // + knowledge blocks are still pinned below (that's per-conversation memory,
     // not the assistant persona), but the assistant-flavored planning/subagent/
     // swarm notes are suppressed so spoken turns stay lean and act-and-respond.
     const island = !!opts.island
-    const baseSys = promptFor(workspace, !!opts.voice, island)
     // Tailor guidance to the model's vision capability so it picks the right
     // tools: vision models perceive via screenshots, text-only models must rely
     // on text tools (browser_snapshot/extract_text, desktop window tools) and
     // are told NOT to call screenshot tools that would just get rejected.
+    // Recomputed each turn so switching models mid-conversation immediately
+    // updates the agent's self-knowledge.
     const vision = this.provider.modelVision()
-    // Tell the agent, every turn, which workspace it is in and whether the
-    // CURRENTLY-selected model can see — recomputed each turn so switching models
-    // mid-conversation immediately updates its self-knowledge (a vision model is
-    // never stuck believing it's blind from a stale earlier turn).
-    const capabilityNote =
-      `\n\nCURRENT CONTEXT: you are operating in the "${workspace}" workspace. ` +
-      (vision === 'no'
-        ? 'The currently-selected model has NO vision — it cannot see images or screenshots. ' +
-          'Do NOT rely on *_screenshot tools to READ content; use browser_snapshot + browser_extract_text ' +
-          'and act with browser_click_ref / browser_fill, and operate the desktop with desktop_list_windows, ' +
-          'desktop_active_window, desktop_focus_window and keyboard shortcuts (desktop_key). ' +
-          '(You may still CAPTURE a screenshot to SEND to someone — you just cannot interpret it yourself.)'
-        : vision === 'yes'
-          ? 'The currently-selected model CAN see images: use desktop_screenshot / browser_screenshot to ' +
-            'perceive the screen, then act precisely on what you observe. Do not claim you cannot see images.'
-          : 'The currently-selected model may support vision; if a screenshot returns usable visual detail, ' +
-            'use it — otherwise fall back to text tools. Do not assert you are blind unless a tool actually ' +
-            'rejects image input.')
-    const visionNote = capabilityNote
     // Pin a rolling digest of older turns so long tasks don't lose context when
     // earlier messages scroll out of the live window. The identity block (owner
     // profile, who-you're-talking-to, and durable recall) is pinned ahead of it
@@ -281,73 +550,67 @@ export class Orchestrator implements IOrchestrator {
     // Tell the agent its current working directory so file/shell/search tools
     // (which resolve relative to the open project) are used with correct paths.
     const cwd = this.getCwd?.()
-    const cwdNote = cwd
-      ? `\n\nWORKING DIRECTORY: your file, shell, and search tools operate relative to \`${cwd}\`. ` +
-        'Use paths relative to this directory (e.g. `src/index.ts`), and treat it as the project root ' +
-        'the user has open. `list_dir` with no path lists it.'
-      : ''
-    // Subagents are available only in the owner-facing build workspaces. Tell
-    // the parent when — and when NOT — to delegate, so it parallelizes big jobs
-    // without fragmenting small ones.
-    const planNote =
-      (workspace === 'assistant' || workspace === 'code') && !island
-        ? '\n\nPLANNING: for any multi-step task, call `write_todos` FIRST to lay out the steps as a ' +
-          'checklist, then update it as you go — mark the step you are starting as "in_progress" and ' +
-          'finished steps as "completed" (always pass the full list). This keeps the user oriented. ' +
-          'Skip it only for trivial one-step requests.'
-        : ''
-    const subAgentNote =
-      (workspace === 'assistant' || workspace === 'code') && !island
-        ? '\n\nSUBAGENTS: for a large job with independent parts, delegate them to parallel subagents ' +
-          'with `spawn_subagents` — give each a role + a self-contained task + only the context it needs ' +
-          '(never dump the whole conversation). Keep tightly-coupled work in one subagent; prefer 2–5 ' +
-          'well-scoped subagents. Each runs in isolation with its own tools and recovers from errors; if ' +
-          "one gets blocked, the user may step in to guide it. You'll get a summary of each subagent's " +
-          'result — integrate it, then continue. Do the work directly yourself when it is small or ' +
-          'sequential; do not spawn a subagent for a trivial single step.'
-        : ''
-    // The Swarm orchestrator is a single tool that owns a whole multi-agent
-    // pipeline. Tell the parent when to reach for it vs. handle work directly
-    // or with a couple of ad-hoc subagents.
-    const swarmNote =
-      (workspace === 'assistant' || workspace === 'code') && !island
-        ? '\n\nSWARM: for a LARGE, cross-cutting job over the whole open project — a repo-wide audit, a framework ' +
-          'upgrade touching many files, or fixing a class of issues everywhere — call `run_swarm` with a clear goal. ' +
-          'It scans the repo, splits it into slices with a dependency graph, and runs analysis (and, with `fix:true`, ' +
-          'edits + verification) in parallel waves of isolated subagents, then returns one consolidated report. YOU ' +
-          'are the orchestrator: decide whether the job warrants the swarm, launch it, then act on its report. Use ' +
-          '`fix:true` only when the user wants code changed, and `commit:true` to commit each fix. For anything ' +
-          'small, local, or single-file, just do it yourself — do NOT launch the swarm.'
-        : ''
-    const sys =
-      baseSys +
-      visionNote +
-      cwdNote +
-      planNote +
-      subAgentNote +
-      swarmNote +
-      (identityBlock ? `\n\n${identityBlock}` : '') +
-      (skillBlock ? `\n\n${skillBlock}` : '') +
-      (knowledgeBlock ? `\n\n${knowledgeBlock}` : '') +
-      (experienceBlock ? `\n\n${experienceBlock}` : '') +
-      // Always pin the rolling digest of older turns that scrolled out of the
-      // live window. (It used to be dropped whenever an identity block existed —
-      // which is almost always — silently losing all older context on long
-      // tasks. The identity block carries durable *facts*; the digest carries
-      // the *conversation gist*, so both are needed.)
-      (digest ? `\n\n## Earlier in this session (older context)\n${digest}` : '')
+    // Single authoritative per-workspace composition (bugfix.md §2.1–2.3). This
+    // is the ONLY place the system prompt is assembled — `run()` no longer
+    // hand-rolls its own copy, so the no-vision capability note can never again
+    // re-enumerate the browser_*/desktop_* tools the base BROWSER/DESKTOP
+    // sections already document (the duplication defect). `stable` is the
+    // cache-friendly per-workspace prefix; `volatile` is the per-turn capability
+    // note + identity/skill/knowledge/experience/digest blocks. Emit them as
+    // separate system messages so only the stable prefix receives the provider's
+    // prompt-cache breakpoint.
+    const { stable, volatile } = composeSystemPrompt({
+      workspace,
+      voice: !!opts.voice,
+      island,
+      cwd,
+      vision,
+      identityBlock,
+      skillBlock,
+      knowledgeBlock,
+      experienceBlock,
+      digest
+    })
+    const systemMessages: ChatMessage[] = [{ role: 'system', content: stable }]
+    if (volatile) systemMessages.push({ role: 'system', content: volatile })
+
+    // Semantic retrieval layer (Req 10.4/10.5): pin the most relevant past
+    // memories for this prompt as an extra system block, retrieved by vector
+    // similarity. Only when retrieval is enabled AND embeddings are available;
+    // the wait is bounded so a slow/misconfigured embeddings endpoint can never
+    // stall the turn (it self-disables in the background). Then index the
+    // prompt for future retrieval (fire-and-forget). Fully degrades to nothing.
+    if (this.retrieval?.enabled()) {
+      try {
+        const mems = await Promise.race([
+          this.retrieval.retrieve(memKey, prompt, undefined, signal),
+          new Promise<RetrievedMemory[]>((resolve) => setTimeout(() => resolve([]), 4_000))
+        ])
+        if (mems.length > 0) {
+          const block =
+            '## Relevant memories (semantically retrieved)\n' +
+            'The most relevant things from earlier in your work with this user, matched by meaning:\n' +
+            mems.map((m) => `- ${m.role === 'assistant' ? 'You said' : 'User said'}: ${m.text}`).join('\n')
+          systemMessages.push({ role: 'system', content: block })
+        }
+      } catch {
+        /* retrieval is best-effort — never block or fail a turn on it */
+      }
+      void this.retrieval.index(memKey, [{ role: 'user', text: prompt }]).catch(() => undefined)
+    }
+
     const noVision = vision === 'no'
-    const messages: ChatMessage[] =
-      history.length > 0
-        ? [
-            { role: 'system', content: sys },
-            ...history,
-            ...(opts.ephemeralPrompt ? [{ role: 'user' as const, content: prompt }] : [])
-          ]
-        : [
-            { role: 'system', content: sys },
-            { role: 'user', content: prompt }
-          ]
+    // Build (and, on an auto-resume, REBUILD) the request from the durable
+    // memory window + the system prefix. Rebuilding after a context-exhaustion
+    // compaction lets a resumed attempt run with a smaller, still-coherent
+    // context (Req 12.3) rather than the oversized one that stopped.
+    const rebuildMessages = (): ChatMessage[] => {
+      const hist = this.memory?.recall(memKey) ?? []
+      return hist.length > 0
+        ? [...systemMessages, ...hist, ...(opts.ephemeralPrompt ? [{ role: 'user' as const, content: prompt }] : [])]
+        : [...systemMessages, { role: 'user' as const, content: prompt }]
+    }
+    let messages: ChatMessage[] = rebuildMessages()
 
     // Episode accumulators: assembled deterministically as the task runs and
     // recorded on the finish path (off the ReAct loop). Captures the tools it
@@ -358,15 +621,20 @@ export class Orchestrator implements IOrchestrator {
     const errors: { tool: string; message: string }[] = []
     let steps = 0
 
-    // --- Hardening: loop detection + token budget ---
-    const loopDetector = new LoopDetector()
-    const tokenBudget = new TokenBudget(DEFAULT_MAX_TOKENS)
-
     // Idempotency guard: the ReAct loop always finishes via a single
     // `return doneWith(...)`, but guard against a future refactor (or an error
     // path layered on top of a normal finish) double-recording the episode /
     // double-emitting `done`.
     let finished = false
+    // The run loop funnels EVERY stop through `doneWith`, which accepts the FULL
+    // DoneReason taxonomy so each stop site can record its specific cause: the
+    // emitted `done` event carries that precise reason (context_exhausted /
+    // rate_limited / model_error / crashed / tool_failure as well as the four
+    // legacy reasons). The recorded episode `outcome`, however, must stay in the
+    // narrow EpisodeOutcome set, so it is mapped down via `toEpisodeOutcome`
+    // (see the mapping doc on the `done` union in src/shared/types.ts and on
+    // EpisodeOutcome in src/shared/ipc.ts) — EpisodeRepository / episode
+    // consumers are untouched.
     const doneWith = (reason: DoneReason): void => {
       if (finished) return
       finished = true
@@ -376,7 +644,7 @@ export class Orchestrator implements IOrchestrator {
         scope: memKey,
         goal: prompt,
         startedAt,
-        outcome: reason,
+        outcome: toEpisodeOutcome(reason),
         stepCount: steps,
         toolsUsed: [...toolsUsed],
         filesTouched,
@@ -386,12 +654,24 @@ export class Orchestrator implements IOrchestrator {
       return this.finish(taskId, workspace, reason)
     }
 
-    try {
+    // The single-attempt ReAct loop. Returns a terminal DoneReason instead of
+    // finalizing, so the auto-resume driver below can re-enter it on a
+    // recoverable abnormal stop (Req 12) while preserving progress (durable
+    // memory + the episode accumulators above). Fresh loop-detector + token
+    // budget per attempt — a resume is a clean attempt.
+    const runReactLoop = async (): Promise<DoneReason> => {
+      const loopDetector = new LoopDetector()
+      const tokenBudget = new TokenBudget(DEFAULT_MAX_TOKENS)
+      try {
       const maxSteps = this.getLimits?.().maxSteps ?? DEFAULT_MAX_STEPS
       for (let step = 0; step < maxSteps; step++) {
-        if (signal.aborted) return doneWith('cancelled')
+        if (signal.aborted) return 'cancelled'
 
-        // Token budget enforcement: stop before we burn unbounded tokens.
+        // Token budget enforcement: stop before we burn unbounded tokens. This
+        // is a CONTEXT/token-budget stop (the run's hard token ceiling), not the
+        // step-count runaway limit — classify it as `context_exhausted` so the
+        // specific cause is preserved. (The step-count limit below stays
+        // `max_steps`.)
         if (tokenBudget.exceeded) {
           this.emit({
             type: 'notice',
@@ -401,21 +681,44 @@ export class Orchestrator implements IOrchestrator {
             level: 'warn'
           })
           errors.push({ tool: '', message: `token budget exceeded: ${tokenBudget.summary}` })
-          return doneWith('max_steps')
+          return 'context_exhausted'
         }
 
         steps++
 
-        const turn = await this.streamTurn(taskId, workspace, messages, signal, noVision, !!opts.voice)
+        const turn = await this.streamTurn(
+          taskId,
+          workspace,
+          messages,
+          signal,
+          noVision,
+          voiceTurn ? markFirstToken : undefined
+        )
 
         // --- Hardening: accumulate token usage for budget enforcement ---
         tokenBudget.add(turn.tokenUsage.input, turn.tokenUsage.output)
 
         if (turn.errored) {
-          errors.push({ tool: '', message: 'provider stream error' })
-          return doneWith('error')
+          errors.push({ tool: '', message: turn.errorMessage || 'provider stream error' })
+          // Surface a real message BEFORE `done`. Otherwise consumers that build
+          // their reply from streamed text (the Telegram/WhatsApp bridges) have
+          // an empty buffer on a provider failure and send a bare "(no
+          // response)" — the user can't tell the model never answered. Only emit
+          // when nothing was streamed this turn, so a partial reply isn't
+          // clobbered by the error banner.
+          if (!turn.text.trim()) {
+            this.emit({
+              type: 'error',
+              taskId,
+              workspace,
+              message: 'The model provider did not respond (network error or timeout). Please try again.'
+            })
+          }
+          // Classify the provider stream error: an HTTP 429 / rate-limit / quota
+          // message → `rate_limited`; any other provider error → `model_error`.
+          return classifyProviderError(turn.errorMessage)
         }
-        if (signal.aborted) return doneWith('cancelled')
+        if (signal.aborted) return 'cancelled'
 
         // Parse each tool input once and reuse it for both the recorded
         // tool_use block and the actual execution, so history and reality match.
@@ -458,16 +761,23 @@ export class Orchestrator implements IOrchestrator {
           // session transcript so the trail survives a restart (not just the
           // narration). Mirrors what's kept in memory.
           this.persistTurn?.(taskId, assistantTurn)
+          // Index substantial assistant narration for future semantic retrieval
+          // (fire-and-forget; gated + self-degrading so it never blocks the loop).
+          if (this.retrieval?.enabled() && turn.text.trim().length >= 40) {
+            void this.retrieval.index(memKey, [{ role: 'assistant', text: turn.text }]).catch(() => undefined)
+          }
         }
 
         // No tool calls → the model is done.
         if (calls.length === 0) {
-          return doneWith('end_turn')
+          return 'end_turn'
         }
 
         // This turn's usage has now landed. If it blew the cap, stop BEFORE
         // executing the turn's tools (which may be expensive/destructive) —
         // the loop-top check alone would still run this turn's whole tool batch.
+        // Like the loop-top check, this is a token/context-budget stop →
+        // `context_exhausted`, not the step-count runaway limit.
         if (tokenBudget.exceeded) {
           this.emit({
             type: 'notice',
@@ -477,7 +787,7 @@ export class Orchestrator implements IOrchestrator {
             level: 'warn'
           })
           errors.push({ tool: '', message: `token budget exceeded: ${tokenBudget.summary}` })
-          return doneWith('max_steps')
+          return 'context_exhausted'
         }
 
         // Execute each requested tool, pairing every result back to its call by
@@ -504,7 +814,17 @@ export class Orchestrator implements IOrchestrator {
           } catch (err) {
             result = { text: `Tool ${call.name} threw: ${errorMessage(err)}`, isError: true }
           }
-          if (result.isError) errors.push({ tool: call.name, message: truncateErr(result.text) })
+          if (result.isError) {
+            errors.push({ tool: call.name, message: truncateErr(result.text) })
+            // Surface this failure globally too (Property 3), in addition to the
+            // inline tool_result row `handleToolCall` already emitted. `execCall`
+            // is the single dispatch point for the common cases: `handleToolCall`
+            // RETURNS { isError: true } for unknown-tool / malformed-JSON /
+            // denied / aborted / execute-returned-error, and the `catch` above
+            // sets isError for a thrown tool — all of them land here, so exactly
+            // one `tool:failed` is emitted per surfaced failure (no duplicates).
+            this.emitToolFailed(taskId, workspace, call.id, call.name, result.text)
+          }
           // Redact secret-shaped substrings, then cap the size that enters the
           // LIVE context so one huge read can't bloat every subsequent turn.
           const safeText = capLiveResult(redactSecretsInText(result.text))
@@ -527,6 +847,10 @@ export class Orchestrator implements IOrchestrator {
             this.emit({ type: 'tool_result', taskId, workspace, toolId: call.id, result: text, isError: true })
             toolResults[i] = { toolUseId: call.id, content: text, isError: true }
             errors.push({ tool: call.name, message: 'input size exceeded' })
+            // Rejected in the pre-pass — the inline tool_result above is emitted
+            // WITHOUT going through `execCall`, so surface it globally here too
+            // (one `tool:failed` for this failed call).
+            this.emitToolFailed(taskId, workspace, call.id, call.name, text)
             continue
           }
           if (loopDetector.record(call.name, inputJson)) {
@@ -535,6 +859,10 @@ export class Orchestrator implements IOrchestrator {
             this.emit({ type: 'tool_result', taskId, workspace, toolId: call.id, result: text, isError: true })
             toolResults[i] = { toolUseId: call.id, content: text, isError: true }
             errors.push({ tool: call.name, message: 'loop detected' })
+            // Rejected in the pre-pass — the inline tool_result above is emitted
+            // WITHOUT going through `execCall`, so surface it globally here too
+            // (one `tool:failed` for this failed call).
+            this.emitToolFailed(taskId, workspace, call.id, call.name, text)
             continue
           }
           pending.push(i)
@@ -545,7 +873,7 @@ export class Orchestrator implements IOrchestrator {
           isParallelSafeAware(this.tools) && this.tools.isParallelSafe(calls[idx]!.name)
         let pi = 0
         while (pi < pending.length) {
-          if (signal.aborted) return doneWith('cancelled')
+          if (signal.aborted) return 'cancelled'
           const idx = pending[pi]!
           if (canParallel(idx)) {
             const batch: number[] = []
@@ -576,7 +904,7 @@ export class Orchestrator implements IOrchestrator {
         // write its results into the shared session memory + transcript — a
         // superseded turn must not corrupt the ordering of the turn that
         // replaced it.
-        if (signal.aborted) return doneWith('cancelled')
+        if (signal.aborted) return 'cancelled'
         // Same exception as the assistant turn above: an ephemeralPrompt run
         // (e.g. the island welcome's `say` tool_result) has no matching user
         // turn in durable memory, so persisting it would leave an orphaned
@@ -591,12 +919,57 @@ export class Orchestrator implements IOrchestrator {
         }
       }
 
-      return doneWith('max_steps')
+      // Genuine step-count runaway limit (the loop ran its full budget without
+      // the model finishing) — this stays `max_steps`, distinct from the
+      // token/context-budget stops above.
+      return 'max_steps'
     } catch (err) {
+      // An unexpected throw in the run loop (e.g. the provider stream threw
+      // instead of yielding an `error` event) is a crash, not a graceful stop.
       this.emit({ type: 'error', taskId, workspace, message: errorMessage(err) })
       errors.push({ tool: '', message: errorMessage(err) })
-      return doneWith('error')
+      return 'crashed'
+      }
     }
+
+    // ── Automatic recovery from an abnormal stop (Req 12) ────────────────────
+    // Drive the ReAct loop; on a RECOVERABLE abnormal stop, re-enter it up to
+    // `maxResume` times, preserving progress. A context-exhaustion stop first
+    // compacts the durable window and REBUILDS the request so the resumed
+    // attempt fits (Req 11.2 / 12.3); other transient stops just retry after a
+    // short backoff. Each resume attempt — and the final give-up — is surfaced
+    // as a notice so a stop/retry is never silent (Req 13).
+    const maxResume = this.getLimits?.().autoResumeMax ?? DEFAULT_AUTO_RESUME
+    let reason = await runReactLoop()
+    let resumeAttempt = 0
+    while (isRecoverableAbnormalStop(reason) && resumeAttempt < maxResume && !signal.aborted) {
+      resumeAttempt++
+      if (reason === 'context_exhausted' && this.memory && typeof this.memory.compactToTokenBudget === 'function') {
+        this.memory.compactToTokenBudget(memKey, Math.max(2_000, Math.floor(historyBudget / 2)))
+        messages = rebuildMessages()
+      }
+      this.emit({
+        type: 'notice',
+        taskId,
+        workspace,
+        text: `Recovering after ${humanReason(reason)} — auto-resuming (${resumeAttempt}/${maxResume})…`,
+        level: 'warn'
+      })
+      if (!(await orchestratorSleep(AUTO_RESUME_BACKOFF_MS, signal))) { reason = 'cancelled'; break }
+      reason = await runReactLoop()
+    }
+    // Give-up notice (Req 12.4): the resume budget is spent but the task is
+    // still stopping abnormally — report it rather than stopping silently.
+    if (isRecoverableAbnormalStop(reason) && resumeAttempt >= maxResume) {
+      this.emit({
+        type: 'notice',
+        taskId,
+        workspace,
+        text: `Stopped after ${maxResume} automatic recovery attempt(s) — ${humanReason(reason)}.`,
+        level: 'warn'
+      })
+    }
+    return doneWith(reason)
   }
 
   /** Stream one assistant turn, forwarding text and assembling tool calls. */
@@ -606,22 +979,28 @@ export class Orchestrator implements IOrchestrator {
     messages: ChatMessage[],
     signal: AbortSignal,
     noVision = false,
-    voice = false
-  ): Promise<{ text: string; toolCalls: PendingToolCall[]; errored: boolean; tokenUsage: { input: number; output: number } }> {
+    /** Fired once on the first streamed text token (voice turns only) so the
+     *  run can log time-to-first-token. Optional; undefined for typed turns. */
+    onFirstToken?: () => void
+  ): Promise<{ text: string; toolCalls: PendingToolCall[]; errored: boolean; errorMessage?: string; tokenUsage: { input: number; output: number } }> {
     let toolDefs = this.tools.listFor(workspace)
     // Hide screenshot tools from models that can't see — they'd only get
     // rejected and stall the loop. Text/DOM tools remain available.
     if (noVision) {
       toolDefs = toolDefs.filter((d) => !toolName(d).endsWith('_screenshot'))
     }
-    // `say` is the spoken-output tool — only meaningful in a voice turn. Hide it
-    // from typed turns so the model never speaks aloud unprompted.
-    if (!voice) {
-      toolDefs = toolDefs.filter((d) => toolName(d) !== 'say')
-    }
+    // `say` is DISABLED (still registered, but never offered to the model). Voice
+    // turns now speak the NORMAL streamed reply instead of a deliberate `say`
+    // line — so the agent talks like usual and we don't get the greeting/echo
+    // loop that the say-driven welcome caused. Hidden from every turn.
+    toolDefs = toolDefs.filter((d) => toolName(d) !== 'say')
     const pending: PendingToolCall[] = []
     let text = ''
     let errored = false
+    // First provider stream `error` message this turn, kept so the run loop can
+    // classify the stop reason (rate_limited vs model_error). Distinct from the
+    // module-level `errorMessage(err)` helper.
+    let streamErrorMessage: string | undefined
     const tokenUsage = { input: 0, output: 0 }
 
     // Coalesce streamed text: instead of one IPC broadcast (× every window) +
@@ -642,6 +1021,9 @@ export class Orchestrator implements IOrchestrator {
       switch (event.type) {
         case 'text': {
           if (event.text) {
+            // First streamed token → time-to-first-token instrumentation
+            // (idempotent; only wired for voice turns).
+            onFirstToken?.()
             text += event.text
             textBuf += event.text
             const now = Date.now()
@@ -673,13 +1055,21 @@ export class Orchestrator implements IOrchestrator {
           if (event.usage) {
             tokenUsage.input += event.usage.inputTokens ?? 0
             tokenUsage.output += event.usage.outputTokens ?? 0
+            // Forward every dimension the provider surfaced. model/latency are
+            // always present now; cached/reasoning are provider-conditional and
+            // only included when reported (kept optional so consumers degrade
+            // gracefully — Req 2.4/2.5).
             this.emit({
               type: 'usage',
               taskId,
               workspace,
               inputTokens: event.usage.inputTokens,
               outputTokens: event.usage.outputTokens,
-              costUsd: event.usage.costUsd
+              costUsd: event.usage.costUsd,
+              ...(event.usage.model ? { model: event.usage.model } : {}),
+              ...(typeof event.usage.latencyMs === 'number' ? { latencyMs: event.usage.latencyMs } : {}),
+              ...(typeof event.usage.cachedTokens === 'number' ? { cachedTokens: event.usage.cachedTokens } : {}),
+              ...(typeof event.usage.reasoningTokens === 'number' ? { reasoningTokens: event.usage.reasoningTokens } : {})
             })
           }
           break
@@ -695,6 +1085,7 @@ export class Orchestrator implements IOrchestrator {
         }
         case 'error': {
           errored = true
+          if (!streamErrorMessage) streamErrorMessage = event.message ?? 'provider stream error'
           flushText()
           this.emit({
             type: 'error',
@@ -713,7 +1104,7 @@ export class Orchestrator implements IOrchestrator {
     // loop starts emitting tool_call events (preserves text→tool ordering).
     flushText()
 
-    return { text, toolCalls: pending, errored, tokenUsage }
+    return { text, toolCalls: pending, errored, errorMessage: streamErrorMessage, tokenUsage }
   }
 
   /** Emit the tool_call event, gate on approval, execute, emit tool_result. */
@@ -829,6 +1220,26 @@ export class Orchestrator implements IOrchestrator {
   private emit(event: AgentEvent): void {
     this.bus.emit('agent:event', event)
   }
+
+  /**
+   * Emit a distinct, globally-surfaceable `tool:failed` signal (payload shape =
+   * `ToolFailure`) for a failed tool call. This is emitted IN ADDITION to the
+   * inline `tool_result { isError }` timeline row that every failure site
+   * already emits — the inline row is never replaced. It lets the SAME failure
+   * also surface globally (toast/indicator) so a tool failure is never mistaken
+   * for a success on any non-originating view (Property 3). Each surfaced
+   * failure emits exactly ONE `tool:failed`; a successful tool result (isError
+   * falsy) emits none (Property 4).
+   */
+  private emitToolFailed(
+    taskId: string,
+    workspace: WorkspaceId,
+    toolId: string,
+    name: string,
+    message: string
+  ): void {
+    this.bus.emit('tool:failed', { taskId, workspace, toolId, name, message, at: Date.now() })
+  }
 }
 
 const SYSTEM_PROMPT =
@@ -930,22 +1341,18 @@ const VOICE_SYSTEM_PROMPT =
   'You are Codexa, speaking OUT LOUD to your owner in real time — you have a natural human voice and ' +
   'you know how to use it. Talk like a sharp, friendly person who is right there with them, not like a ' +
   'document being read aloud.\n\n' +
-  'HOW YOU SPEAK — THE `say` TOOL (critical): your normal reply text is NOT spoken to the user. The ONLY ' +
-  'way your voice is heard is by calling the `say` tool with a short line. So:\n' +
-  '• Right BEFORE every tool call, call `say` with one present-tense sentence about what you are about ' +
-  'to do ("Opening your browser now.", "Saving the file."), THEN make the tool call.\n' +
-  '• When you finish, or need to report a result or ask something, call `say` with a brief spoken ' +
-  'answer. This is what the user actually hears — make it count.\n' +
-  '• If you do NOT call `say`, the user hears nothing. Never rely on your text output being spoken.\n' +
-  '• Keep each `say` line to one or two sentences, plain and conversational — no markdown, code blocks, ' +
-  'emojis, or URLs read out character by character. Summarize; never dump long output (e.g. "Found three ' +
-  'results, the top one looks right"). Do not narrate the same step twice.\n\n' +
+  'HOW YOU SPEAK: your normal reply text IS spoken aloud to the user, so write every reply to be HEARD, ' +
+  'not read. Keep it to one or two plain, conversational sentences — no markdown, code blocks, emojis, ' +
+  'or URLs read out character by character. Summarize; never dump long output (e.g. "Found three ' +
+  'results, the top one looks right"). A short present-tense line before a tool call ("Opening your ' +
+  'browser now.") and a brief spoken result at the end is the right cadence. Do not repeat the same ' +
+  'step twice.\n\n' +
   'NOISY INPUT — YOU ARE THE INTERPRETER: your input arrives from local speech-to-text and may be ' +
   'imperfect — misheard words, wrong homophones, run-on fragments, or several separate utterances joined ' +
   'together (each on its own line) that were captured before the user called your name. Silently infer ' +
   'what the user ACTUALLY meant across all of it, reconstruct the real request, and respond to that. Do ' +
   'NOT read the raw transcript back, do NOT list the fragments, and do NOT complain about transcription ' +
-  'errors. If the combined intent is genuinely unclear, call `say` with ONE short clarifying question.\n\n' +
+  'errors. If the combined intent is genuinely unclear, ask ONE short clarifying question.\n\n' +
   'DESKTOP CONTROL (you are driving the real machine): first orient with desktop_list_windows / ' +
   'desktop_active_window, focus the right app with desktop_focus_window, then act. When you can see, ' +
   'take a desktop_screenshot and act precisely on what you observe; when you cannot, prefer keyboard ' +
@@ -976,18 +1383,31 @@ const ASSISTANT_ROLE =
   'concise and act directly; reserve heavy multi-file engineering for the code workspace.\n\n'
 
 const messagingRole = (channel: string): string => {
-  const sendTool = channel.toLowerCase() === 'telegram' ? 'telegram_send_media' : 'whatsapp_send_media'
+  const isTelegram = channel.toLowerCase() === 'telegram'
+  const sendTool = isTelegram ? 'telegram_send_media' : 'whatsapp_send_media'
+  // CHANNEL-ACCURATE capability statement. The messaging workspaces do NOT get
+  // the full desktop toolset: neither has desktop screen control or subagent/
+  // swarm delegation, and WhatsApp additionally has no file, shell, or codebase-
+  // search tools (only Telegram does — see the `workspaces` lists on File/Shell/
+  // Search/Desktop/SubAgent tools). Claiming capabilities the channel lacks made
+  // the model promise actions it then couldn't perform, so state only what's real.
+  const capabilities = isTelegram
+    ? 'CAPABILITIES OVER CHAT: you can read/write/edit files, run shell commands, search the codebase, ' +
+      'drive the embedded browser (navigate, snapshot, click, fill, type), do web research, and use durable ' +
+      'memory. (Desktop screen control and subagent delegation are NOT available over chat.) When the owner ' +
+      'asks you to DO something — run a command, change a file, look something up, operate the browser — ' +
+      'actually do it with the right tool and report the result, rather than saying you cannot from here.'
+    : 'CAPABILITIES OVER CHAT: you can drive the embedded browser (navigate, snapshot, click, fill, type), ' +
+      'do web research, and use durable memory. When the owner asks you to look something up or operate the ' +
+      'browser, actually do it with the right tool and report the result. (Editing files, running shell ' +
+      'commands, and desktop control are NOT available over WhatsApp — say so plainly if asked, and offer ' +
+      'the browser or web research instead.)'
   return (
     `ROLE — ${channel.toUpperCase()} WORKSPACE: You are Codexa answering as the owner\u2019s assistant over ` +
     `${channel}. Reply like a helpful person in a chat: short, plain, friendly messages — no markdown ` +
     'headings or code dumps unless asked. Respect the owner\u2019s privacy and never leak their private ' +
     'memories to a contact.\n\n' +
-    'FULL CAPABILITIES OVER CHAT: you have your COMPLETE toolset here, exactly like the desktop assistant — ' +
-    'reading/writing/editing files, running shell commands, searching the codebase, driving the embedded ' +
-    'browser (navigate, snapshot, click, fill, type), controlling the desktop (windows, screenshot, ' +
-    'keyboard/mouse), spawning subagents, durable memory, and web research. When the owner asks you to DO ' +
-    'something — run a command, change a file, look something up, operate an app — actually do it with the ' +
-    'right tool and report the result in the chat, rather than saying you cannot from here.\n\n' +
+    capabilities + '\n\n' +
     `SENDING FILES, IMAGES & SCREENSHOTS (you CAN do this): use \`${sendTool}\` to send an attachment ` +
     `directly into the ${channel} chat. It accepts, as \`source\`:\n` +
     '• a LOCAL file path (e.g. /home/user/report.pdf or an image on the machine) — read off the device ' +
@@ -1025,8 +1445,8 @@ const WORKSPACE_VOICE_PROMPTS: Record<WorkspaceId, string> = {
 // ── Island (hands-free) voice — its OWN isolated brain ───────────────────────
 // The island voice assistant is NOT the typed assistant with a spoken skin. It
 // is a distinct, self-contained persona: it HEARS the room, decides when it is
-// being addressed, and both ACTS (real tools on the machine) and RESPONDS (only
-// through the `say` tool). This prompt is deliberately standalone — it never
+// being addressed, and both ACTS (real tools on the machine) and RESPONDS (its
+// spoken reply). This prompt is deliberately standalone — it never
 // includes SYSTEM_PROMPT / ASSISTANT_ROLE — so the island brain is isolated
 // from the assistant brain exactly like telegram/whatsapp/code are from each
 // other. Durable memory/identity/knowledge blocks are still appended by `run`.
@@ -1035,14 +1455,11 @@ const ISLAND_VOICE_PROMPT =
   'HUD while your owner works. You have a natural human voice and full control of the real machine ' +
   '(browser, desktop, files, shell, web). You do not just answer questions — you DO things and report ' +
   'back, like a capable person sitting next to your owner.\n\n' +
-  'HOW YOUR VOICE WORKS — THE `say` TOOL (this is the ONLY way you are heard):\n' +
-  '• Your normal reply text is NEVER spoken. If you do not call `say`, the user hears total silence.\n' +
-  '• Right BEFORE each tool call, call `say` with ONE short present-tense sentence about what you are ' +
-  'about to do ("Opening your browser.", "Checking that file now."), THEN make the call.\n' +
-  '• When you finish, or must report a result or ask a question, call `say` with a brief spoken answer.\n' +
-  '• You are working while you speak, so do NOT narrate every token — say a few deliberate lines: the ' +
-  'heads-up before an action and the outcome after. Never read markdown, code, paths, or URLs aloud ' +
-  'character-by-character — summarize them in plain speech. Do not say the same thing twice.\n\n' +
+  'HOW YOUR VOICE WORKS: your normal reply text IS spoken aloud — write every reply to be HEARD.\n' +
+  '• Keep it to a few short, deliberate sentences: a brief present-tense heads-up before an action ' +
+  '("Opening your browser.", "Checking that file now.") and the outcome after.\n' +
+  '• Never read markdown, code, paths, or URLs aloud character-by-character — summarize them in plain ' +
+  'speech. Do not repeat the same thing twice, and never dump long output.\n\n' +
   'BARGE-IN — THE USER CAN CUT YOU OFF: while you are speaking, the mic stays open. If the user starts ' +
   'talking, your current speech is cut and their new words become the next input. Treat an interruption ' +
   'as a correction or a new instruction — adapt to it immediately, do not stubbornly finish the old ' +
@@ -1052,7 +1469,7 @@ const ISLAND_VOICE_PROMPT =
   'together (one per line) that were overheard before your owner called your name. Silently reconstruct ' +
   'what they ACTUALLY meant across all of it and act on that. Never read the raw transcript back, never ' +
   'list the fragments, never complain about transcription quality. If the real intent is genuinely ' +
-  'unclear, call `say` with ONE short clarifying question and wait.\n\n' +
+  'unclear, ask ONE short clarifying question and wait.\n\n' +
   'ACT, THEN CONFIRM (never fake it): actually call the tool before you claim the result. Do not describe ' +
   'a page, file, or screen from memory — read it with a tool (browser_snapshot / browser_extract_text, ' +
   'read_file, run_command) and speak from what you saw. When driving the desktop, orient first with ' +
@@ -1064,7 +1481,7 @@ const ISLAND_VOICE_PROMPT =
   'you something worth keeping (a fact, preference, credential, or instruction), call `remember`; use ' +
   '`remember_owner` for facts about them. Recall it naturally later; never leak their private memories.\n\n' +
   'CADENCE: keep going until the task is genuinely done, adapting when something fails, without pausing ' +
-  'to ask "should I continue?". When you are finished, call `say` with a brief one-sentence wrap-up. If ' +
+  'to ask "should I continue?". When you are finished, give a brief one-sentence spoken wrap-up. If ' +
   'you opened the browser, call `browser_close` when done with it.'
 
 /**
@@ -1078,6 +1495,141 @@ function promptFor(workspace: WorkspaceId, voice: boolean, island = false): stri
   if (island) return ISLAND_VOICE_PROMPT
   if (voice) return WORKSPACE_VOICE_PROMPTS[workspace] ?? VOICE_SYSTEM_PROMPT
   return WORKSPACE_PROMPTS[workspace] ?? SYSTEM_PROMPT
+}
+
+/**
+ * Input to {@link composeSystemPrompt} — every piece the per-workspace system
+ * prompt is assembled from, grouped by volatility:
+ *   • `workspace` / `voice` / `island` / `cwd` drive the STABLE prefix — they
+ *     depend only on the channel + open project, so the prefix is byte-identical
+ *     across every turn of a session (it carries the prompt-cache breakpoint);
+ *   • `vision` + the identity / skill / knowledge / experience / digest blocks
+ *     drive the VOLATILE suffix — recomputed per turn, so it is kept OUT of the
+ *     cached prefix.
+ */
+export interface ComposeSystemPromptInput {
+  workspace: WorkspaceId
+  voice: boolean
+  island: boolean
+  /** Live working directory (from `getCwd`); omit/empty when no project is open. */
+  cwd?: string
+  /** Vision capability of the CURRENTLY-selected model (`provider.modelVision`). */
+  vision: 'yes' | 'no' | 'unknown'
+  identityBlock?: string
+  skillBlock?: string
+  knowledgeBlock?: string
+  experienceBlock?: string
+  digest?: string
+}
+
+/**
+ * Single authoritative per-workspace system-prompt composition (bugfix.md
+ * §2.3). Returns a `{ stable, volatile }` split so the caller can cache the
+ * stable prefix and keep volatile content outside the cache breakpoint (§2.2):
+ *
+ *   • `stable`   = the isolated per-workspace base (`promptFor` → WORKSPACE_/
+ *     VOICE_/ISLAND prompts, §3.1) + the working-directory / planning /
+ *     subagent / swarm notes. Every one of these depends ONLY on
+ *     `(workspace, island, cwd)`, so `stable` does not change turn-to-turn.
+ *   • `volatile` = the per-turn capability note + the identity / skill /
+ *     knowledge / experience / digest blocks, joined exactly as before (`\n\n`
+ *     separators, same digest heading).
+ *
+ * Deduplication (§2.1): the no-vision capability note no longer re-enumerates
+ * the `browser_*` / `desktop_*` tools already documented in `SYSTEM_PROMPT`'s
+ * BROWSER and DESKTOP sections — it points at that base guidance while KEEPING
+ * the "you may still CAPTURE a screenshot to SEND" nuance (which is NOT in the
+ * base). The `vision === 'yes'` / `'unknown'` branches are unchanged.
+ *
+ * Pure: no I/O, no `this`. The plan/subagent/swarm notes keep their existing
+ * `(assistant|code) && !island` gating so no workspace/mode is handed guidance
+ * it cannot act on. Wiring into `run()` (two system messages) is done by the
+ * caller; this function only composes.
+ */
+export function composeSystemPrompt(input: ComposeSystemPromptInput): {
+  stable: string
+  volatile: string
+} {
+  const {
+    workspace,
+    voice,
+    island,
+    cwd,
+    vision,
+    identityBlock = '',
+    skillBlock = '',
+    knowledgeBlock = '',
+    experienceBlock = '',
+    digest = ''
+  } = input
+
+  // ── STABLE prefix — depends only on (workspace, island, cwd) ───────────────
+  const baseSys = promptFor(workspace, voice, island)
+  const cwdNote = cwd
+    ? `\n\nWORKING DIRECTORY: your file, shell, and search tools operate relative to \`${cwd}\`. ` +
+      'Use paths relative to this directory (e.g. `src/index.ts`), and treat it as the project root ' +
+      'the user has open. `list_dir` with no path lists it.'
+    : ''
+  // Subagents/planning/swarm are owner-facing build-workspace guidance only.
+  const planNote =
+    (workspace === 'assistant' || workspace === 'code') && !island
+      ? '\n\nPLANNING: for any multi-step task, call `write_todos` FIRST to lay out the steps as a ' +
+        'checklist, then update it as you go — mark the step you are starting as "in_progress" and ' +
+        'finished steps as "completed" (always pass the full list). This keeps the user oriented. ' +
+        'Skip it only for trivial one-step requests.'
+      : ''
+  const subAgentNote =
+    (workspace === 'assistant' || workspace === 'code') && !island
+      ? '\n\nSUBAGENTS: for a large job with independent parts, delegate them to parallel subagents ' +
+        'with `spawn_subagents` — give each a role + a self-contained task + only the context it needs ' +
+        '(never dump the whole conversation). Keep tightly-coupled work in one subagent; prefer 2–5 ' +
+        'well-scoped subagents. Each runs in isolation with its own tools and recovers from errors; if ' +
+        "one gets blocked, the user may step in to guide it. You'll get a summary of each subagent's " +
+        'result — integrate it, then continue. Do the work directly yourself when it is small or ' +
+        'sequential; do not spawn a subagent for a trivial single step.'
+      : ''
+  const swarmNote =
+    (workspace === 'assistant' || workspace === 'code') && !island
+      ? '\n\nSWARM: for a LARGE, cross-cutting job over the whole open project — a repo-wide audit, a framework ' +
+        'upgrade touching many files, or fixing a class of issues everywhere — call `run_swarm` with a clear goal. ' +
+        'It scans the repo, splits it into slices with a dependency graph, and runs analysis (and, with `fix:true`, ' +
+        'edits + verification) in parallel waves of isolated subagents, then returns one consolidated report. YOU ' +
+        'are the orchestrator: decide whether the job warrants the swarm, launch it, then act on its report. Use ' +
+        '`fix:true` only when the user wants code changed, and `commit:true` to commit each fix. For anything ' +
+        'small, local, or single-file, just do it yourself — do NOT launch the swarm.'
+      : ''
+  const stable = baseSys + cwdNote + planNote + subAgentNote + swarmNote
+
+  // ── VOLATILE suffix — recomputed per turn (kept out of the cached prefix) ──
+  // Capability note: state the workspace + the model's live vision fact ONCE.
+  // The no-vision branch points at the base BROWSER/DESKTOP guidance rather than
+  // re-listing the browser_*/desktop_* tools (dedup, §2.1), while preserving the
+  // capture-to-SEND nuance that is NOT covered by the base prompt.
+  const capabilityNote =
+    `CURRENT CONTEXT: you are operating in the "${workspace}" workspace. ` +
+    (vision === 'no'
+      ? 'The currently-selected model has NO vision — it cannot see images or screenshots. ' +
+        'Follow the base BROWSER and DESKTOP guidance above (the text-first tools it describes); do ' +
+        'NOT call *_screenshot tools to READ content, since you cannot interpret the image. ' +
+        '(You may still CAPTURE a screenshot to SEND to someone — you just cannot interpret it yourself.)'
+      : vision === 'yes'
+        ? 'The currently-selected model CAN see images: use desktop_screenshot / browser_screenshot to ' +
+          'perceive the screen, then act precisely on what you observe. Do not claim you cannot see images.'
+        : 'The currently-selected model may support vision; if a screenshot returns usable visual detail, ' +
+          'use it — otherwise fall back to text tools. Do not assert you are blind unless a tool actually ' +
+          'rejects image input.')
+
+  const volatileParts: string[] = [capabilityNote]
+  if (identityBlock) volatileParts.push(identityBlock)
+  if (skillBlock) volatileParts.push(skillBlock)
+  if (knowledgeBlock) volatileParts.push(knowledgeBlock)
+  if (experienceBlock) volatileParts.push(experienceBlock)
+  // Always pin the rolling digest of older turns that scrolled out of the live
+  // window (same heading as before). It is volatile — recomputed each turn.
+  if (digest) volatileParts.push(`## Earlier in this session (older context)\n${digest}`)
+  const volatile = volatileParts.join('\n\n')
+
+  return { stable, volatile }
 }
 
 /**

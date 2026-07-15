@@ -21,6 +21,9 @@ import type {
 import { jidMeta } from './phoneCountry'
 import { installSignalLogFilter } from './signalLogFilter'
 import type { PathValidator } from '../security/PathValidator'
+import { reportError } from '../core/ErrorReporter'
+import { emitChannelHealth, whatsAppStatusToHealth } from '../core/channelHealth'
+import { changedUnder } from '../core/settingsDiagnostics'
 
 const log = createLogger('whatsapp')
 
@@ -85,6 +88,25 @@ export class WhatsAppBridge implements IWhatsAppService {
   private readonly contactMap = new Map<string, WhatsAppContact>()
   private readonly paused = new Set<string>()
   private readonly takeoverUntil = new Map<string, number>()
+  /**
+   * Corrupted-session quarantine state machine (Requirement 2.11 / Property 9),
+   * tracked per JID alongside `paused`/`takeoverUntil`:
+   *
+   *   healthy ──(SUSPECT_STREAK consecutive turn failures)──▶ suspect
+   *   suspect ──(one more failure → QUARANTINE_STREAK)──▶ quarantined
+   *   quarantined ──(successful turn OR owner unpause)──▶ recovered → healthy
+   *
+   * `failStreak` is the consecutive-failure counter (a SUCCESS resets it to 0);
+   * `quarantined` holds the JIDs whose auto-reply is suspended. The flag is
+   * persisted on the contact record so the hold survives a restart. Isolated
+   * per JID — quarantining one contact never affects another (Property 10).
+   */
+  private readonly failStreak = new Map<string, number>()
+  private readonly quarantined = new Set<string>()
+  /** Consecutive turn failures that mark a JID as `suspect` (logged only). */
+  private static readonly SUSPECT_STREAK = 2
+  /** Consecutive turn failures that quarantine a JID (stop auto-reply + reset). */
+  private static readonly QUARANTINE_STREAK = 3
   /** Timestamps of recent auto-replies per JID, for the sliding-window rate
    *  limit + bot-to-bot loop guard. A contact (or another bot) that fires
    *  rapid-fire messages can otherwise drive an unbounded reply storm — cost
@@ -112,6 +134,9 @@ export class WhatsAppBridge implements IWhatsAppService {
    *  dropped (bugfix.md §2.15). Bounded so a long outage can't grow it forever. */
   private readonly outboundQueue = new Map<string, string[]>()
   private static readonly MAX_QUEUED_PER_JID = 20
+  /** Persistence failures are surfaced once per operation code to avoid a
+   * broken database flooding the renderer on every incoming message. */
+  private readonly reportedPersistenceErrors = new Map<string, number>()
 
   private unsubBus: (() => void) | null = null
   private activeEnabled = false
@@ -138,6 +163,7 @@ export class WhatsAppBridge implements IWhatsAppService {
     // contact list immediately — without waiting for a fresh history sync (or a
     // relink) just to repopulate it.
     this.loadPersistedContacts()
+    this.loadPersistedOutbound()
     if (!this.unsubBus) this.unsubBus = this.bus.on('agent:event', (ev) => this.onAgentEvent(ev as AgentEvent))
     // Auto-resume if the workspace is enabled and we already have credentials.
     if (this.activeEnabled) await this.autoConnect().catch((err) => log.error('auto-connect failed', err))
@@ -150,7 +176,14 @@ export class WhatsAppBridge implements IWhatsAppService {
         // Rehydrate the paused set so per-contact "pause agent" survives a
         // restart (otherwise the agent would resume replying to paused chats).
         if (c.paused) this.paused.add(c.jid)
-        this.contactMap.set(c.jid, { ...c, paused: this.paused.has(c.jid) })
+        // Rehydrate the quarantine hold too, so a poisoned contact stays
+        // isolated across a restart instead of immediately replaying (§2.11/§6).
+        if (c.quarantined) this.quarantined.add(c.jid)
+        this.contactMap.set(c.jid, {
+          ...c,
+          paused: this.paused.has(c.jid),
+          quarantined: this.quarantined.has(c.jid)
+        })
       }
       if (this.contactMap.size > 0) {
         log.info('restored', this.contactMap.size, 'whatsapp contacts from disk')
@@ -158,18 +191,37 @@ export class WhatsAppBridge implements IWhatsAppService {
       }
     } catch (err) {
       log.error('failed to restore whatsapp contacts', err)
+      this.reportPersistenceError('restore_contacts', 'WhatsApp contacts could not be restored from local storage.', err)
+    }
+  }
+
+  private loadPersistedOutbound(): void {
+    if (!this.store || this.outboundQueue.size > 0) return
+    try {
+      for (const { jid, texts } of this.store.listOutbound()) {
+        if (texts.length > 0) this.outboundQueue.set(jid, texts.slice(0, WhatsAppBridge.MAX_QUEUED_PER_JID))
+      }
+    } catch (err) {
+      log.error('failed to restore whatsapp outbox', err)
+      this.reportPersistenceError('restore_outbox', 'Pending WhatsApp replies could not be restored.', err)
     }
   }
 
   /** Persist a contact, swallowing any DB error so a write failure can NEVER
    *  abort a contact sync or stop the list from rendering. */
   private persistContact(c: WhatsAppContact): void {
-    try { this.store?.upsertContact(c) } catch (err) { log.error('contact persist failed', err) }
+    try { this.store?.upsertContact(c) } catch (err) {
+      log.error('contact persist failed', err)
+      this.reportPersistenceError('persist_contact', 'A WhatsApp contact update could not be saved.', err)
+    }
   }
 
   /** Persist a message, swallowing any DB error (best-effort history). */
   private persistMessage(m: WhatsAppMessage): void {
-    try { this.store?.insertMessage(m) } catch (err) { log.error('message persist failed', err) }
+    try { this.store?.insertMessage(m) } catch (err) {
+      log.error('message persist failed', err)
+      this.reportPersistenceError('persist_message', 'A WhatsApp message could not be saved to history.', err)
+    }
   }
 
   async stop(): Promise<void> {
@@ -178,12 +230,16 @@ export class WhatsAppBridge implements IWhatsAppService {
     this.unsubBus = null
     try { this.sock?.end(undefined) } catch { /* ignore */ }
     this.sock = null
-    for (const t of this.laneWatchdogs.values()) clearTimeout(t)
-    this.laneWatchdogs.clear()
+    this.cancelTrackedTasks()
     this.setStatus('disconnected')
   }
 
   async reconfigure(): Promise<void> {
+    // Settings diagnostics (§2.24): record which whatsapp key made this consumer
+    // react, so the save→consume trace attributes the reconfigure to a real
+    // whatsapp change (a whatsapp control that fires nothing here = unwired).
+    const reacted = changedUnder(this.config.lastChange(), 'whatsapp')
+    if (reacted.length > 0) log.info('reconfigure reacting to settings change:', reacted.join(', '))
     const enabled = this.config.get().whatsapp.enabled
     if (enabled === this.activeEnabled) return
     this.activeEnabled = enabled
@@ -196,6 +252,8 @@ export class WhatsAppBridge implements IWhatsAppService {
    *  workspace). Clears any prior give-up so the user can always retry. */
   async connect(): Promise<void> {
     this.giveUp = false
+    this.reconnectAttempts = 0
+    this.backoff = 2000
     await this.openSocket()
   }
 
@@ -209,7 +267,6 @@ export class WhatsAppBridge implements IWhatsAppService {
   private async openSocket(): Promise<void> {
     if (this.sock || this.connecting) return
     this.connecting = true
-    this.reconnectAttempts = 0
     this.setStatus('connecting')
     try {
       const { state, saveCreds } = await initAuthState(this.authDir)
@@ -261,7 +318,21 @@ export class WhatsAppBridge implements IWhatsAppService {
       sock.ev.on('messages.upsert', (m: any) => this.onMessages(m))
     } catch (err) {
       log.error('connect failed', err)
+      this.sock = null
       this.setStatus('disconnected')
+      reportError(this.bus, {
+        code: 'whatsapp.connect_failed',
+        source: 'whatsapp',
+        severity: 'warning',
+        userMessage: 'WhatsApp could not connect and will retry automatically.',
+        error: err,
+        recoverable: true
+      })
+      if (this.activeEnabled && !this.giveUp) {
+        this.reconnectAttempts += 1
+        if (this.reconnectAttempts <= 10) this.scheduleReconnect()
+        else this.giveUp = true
+      }
     } finally {
       this.connecting = false
     }
@@ -282,8 +353,10 @@ export class WhatsAppBridge implements IWhatsAppService {
     this.paused.clear()
     this.takeoverUntil.clear()
     this.replyTimes.clear()
-    for (const t of this.laneWatchdogs.values()) clearTimeout(t)
-    this.laneWatchdogs.clear()
+    this.quarantined.clear()
+    this.failStreak.clear()
+    this.cancelTrackedTasks()
+    this.outboundQueue.clear()
     // Wipe persisted contacts + message history so an unlinked account's data
     // doesn't reappear on next launch (privacy).
     try { this.store?.clearAll() } catch (err) { log.error('failed to clear whatsapp store', err) }
@@ -405,6 +478,7 @@ export class WhatsAppBridge implements IWhatsAppService {
         status: existing?.status ?? 'known_unchatted',
         lastActiveAt: existing?.lastActiveAt,
         paused: this.paused.has(jid),
+        quarantined: this.quarantined.has(jid),
         unread: existing?.unread ?? 0,
         phone: meta.phone,
         country: meta.country,
@@ -428,6 +502,7 @@ export class WhatsAppBridge implements IWhatsAppService {
       status: 'engaged',
       lastActiveAt: Date.now(),
       paused: this.paused.has(jid),
+      quarantined: this.quarantined.has(jid),
       unread: existing?.unread ?? 0,
       phone: meta.phone,
       country: meta.country,
@@ -455,6 +530,7 @@ export class WhatsAppBridge implements IWhatsAppService {
         status: 'engaged',
         lastActiveAt: c.conversationTimestamp ? Number(c.conversationTimestamp) * 1000 : existing?.lastActiveAt ?? Date.now(),
         paused: this.paused.has(jid),
+        quarantined: this.quarantined.has(jid),
         unread: existing?.unread ?? 0,
         phone: meta.phone,
         country: meta.country,
@@ -504,7 +580,29 @@ export class WhatsAppBridge implements IWhatsAppService {
   /** Per-JID FIFO lane: same contact serializes, different contacts parallelize. */
   private enqueue(jid: string, text: string): void {
     const prev = this.lanes.get(jid) ?? Promise.resolve()
-    const next = prev.then(() => this.process(jid, text)).catch((err) => log.error('lane error', jid, err))
+    const next = prev
+      .then(() => this.process(jid, text))
+      .catch(async (err) => {
+        log.error('lane error', redactJid(jid), err)
+        this.recordTurnFailure(jid, err)
+        reportError(this.bus, {
+          code: 'whatsapp.turn_failed',
+          source: 'whatsapp',
+          severity: 'warning',
+          userMessage: 'A WhatsApp message could not be processed. The contact was notified.',
+          error: err,
+          recoverable: true
+        })
+        await this.send(jid, 'Sorry — I could not process that message. Please try again.')
+        // §2.12: after the Phase-1 apology + report, dead-letter the crashed
+        // inbound message (bounded retry) so it is recoverable, not dropped.
+        this.deadLetter(jid, text, err instanceof Error ? err.message : typeof err === 'string' ? err : 'turn crashed')
+      })
+      .finally(() => {
+        // Keep only active lanes. Retaining every resolved promise forever made
+        // a 24/7 bridge grow with every contact it had ever seen.
+        if (this.lanes.get(jid) === next) this.lanes.delete(jid)
+      })
     this.lanes.set(jid, next)
   }
 
@@ -512,7 +610,9 @@ export class WhatsAppBridge implements IWhatsAppService {
     const wa = this.config.get().whatsapp
     const autoReply = wa.autoReply
     const onCooldown = (this.takeoverUntil.get(jid) ?? 0) > Date.now()
-    if (!autoReply || this.paused.has(jid) || onCooldown) return // logged, not answered
+    // A quarantined JID (corrupted/poisoned context) is held like `paused`: the
+    // message is still logged, but the bad context is NOT replayed (§2.11).
+    if (!autoReply || this.paused.has(jid) || this.quarantined.has(jid) || onCooldown) return // logged, not answered
     // Sender authorization (fail-closed). The `whatsapp` workspace can drive the
     // autonomous agent + its tools, so only allow-listed contacts are answered.
     // Unlike Telegram there is no first-contact pairing here — on WhatsApp the
@@ -557,7 +657,22 @@ export class WhatsAppBridge implements IWhatsAppService {
       const watchdog = setTimeout(() => {
         if (this.taskResolve.has(taskId)) {
           log.warn('whatsapp task watchdog fired; cancelling + releasing lane', redactJid(jid))
+          // 24/7 unattended: a stalled turn must be recoverable AND visible.
+          // Report it through the error contract and tell the contact instead of
+          // dropping their message silently (S3).
+          reportError(this.bus, {
+            code: 'whatsapp.turn_timeout',
+            source: 'whatsapp',
+            severity: 'warning',
+            userMessage: 'A WhatsApp conversation turn timed out and was cancelled.',
+            recoverable: true
+          })
+          this.recordTurnFailure(jid, 'turn timed out')
           try { this.chat.cancel(taskId) } catch { /* best-effort */ }
+          void this.send(jid, 'Sorry — that took too long to process and was cancelled. Please try again.')
+          // §2.12: after the Phase-1 apology + report, dead-letter the timed-out
+          // inbound message (bounded retry) so it is recoverable, not dropped.
+          this.deadLetter(jid, text, 'turn timed out')
           this.finishTask(taskId)
         }
       }, WhatsAppBridge.LANE_WATCHDOG_MS)
@@ -576,15 +691,15 @@ export class WhatsAppBridge implements IWhatsAppService {
     } else if (ev.type === 'done') {
       const text = (this.taskBuf.get(ev.taskId) ?? '').trim()
       if (text) {
-        // Log the reply as outbound only when we can actually send it now;
-        // otherwise `send` queues it and emits a "queued" notice instead, so
-        // the thread never shows an undelivered reply as sent (§2.15).
-        if (this.isConnected()) this.emitMessage({ jid, direction: 'outbound', text, createdAt: Date.now() })
         void this.send(jid, text)
       }
+      // A completed turn is a healthy turn: reset the failure streak and lift
+      // any quarantine hold for this JID (recovered → healthy).
+      this.recordTurnSuccess(jid)
       this.finishTask(ev.taskId)
     } else if (ev.type === 'error') {
       void this.send(jid, `⚠ ${ev.message}`)
+      this.recordTurnFailure(jid, ev.message)
       this.finishTask(ev.taskId)
     }
   }
@@ -598,35 +713,172 @@ export class WhatsAppBridge implements IWhatsAppService {
     if (resolve) { this.taskResolve.delete(taskId); resolve() }
   }
 
-  private async send(jid: string, text: string): Promise<void> {
+  /** Cancel and release every tracked agent turn before a socket/service
+   * teardown. Clearing only watchdog timers left their lane promises unresolved,
+   * so the same JID stayed blocked forever after reconfigure/reconnect. */
+  private cancelTrackedTasks(): void {
+    for (const taskId of [...this.taskChat.keys()]) {
+      try { this.chat.cancel(taskId) } catch { /* best-effort */ }
+      this.finishTask(taskId)
+    }
+    for (const timer of this.laneWatchdogs.values()) clearTimeout(timer)
+    this.laneWatchdogs.clear()
+    this.taskChat.clear()
+    this.taskBuf.clear()
+    for (const resolve of this.taskResolve.values()) resolve()
+    this.taskResolve.clear()
+    this.lanes.clear()
+  }
+
+  // ── corrupted-session quarantine (Requirement 2.11 / Property 9) ───────────
+  /**
+   * Record a FAILED inbound turn for `jid` (agent error, watchdog timeout, or a
+   * thrown lane). Advances the per-JID consecutive-failure streak and, once it
+   * crosses {@link WhatsAppBridge.QUARANTINE_STREAK}, quarantines the JID. Only
+   * CONSECUTIVE failures count — a successful turn resets the streak — so a
+   * transient blip never quarantines a healthy contact (Property 10).
+   */
+  private recordTurnFailure(jid: string, reason?: unknown): void {
+    if (this.quarantined.has(jid)) return // already held; nothing to escalate
+    const streak = (this.failStreak.get(jid) ?? 0) + 1
+    this.failStreak.set(jid, streak)
+    if (streak === WhatsAppBridge.SUSPECT_STREAK) {
+      log.warn('whatsapp jid entered suspect state', redactJid(jid), `(${streak} consecutive failures)`)
+    }
+    if (streak >= WhatsAppBridge.QUARANTINE_STREAK) this.quarantine(jid, reason)
+  }
+
+  /**
+   * Record a SUCCESSFUL inbound turn for `jid`: reset the failure streak to
+   * healthy and lift any quarantine hold (recovered → healthy).
+   */
+  private recordTurnSuccess(jid: string): void {
+    this.failStreak.delete(jid)
+    if (this.quarantined.has(jid)) this.clearQuarantine(jid)
+  }
+
+  /**
+   * Move a JID into the `quarantined` state: suspend its auto-reply (parallel to
+   * `paused`), mark + persist the contact, report the quarantine loudly over the
+   * error contract, and reset the poisoned agent context so it is not replayed.
+   * Other JIDs are completely unaffected (per-JID state — Property 10).
+   */
+  private quarantine(jid: string, reason?: unknown): void {
+    if (this.quarantined.has(jid)) return
+    this.quarantined.add(jid)
+    // The streak has done its job; the JID is now held by the quarantine flag.
+    this.failStreak.delete(jid)
+    this.markQuarantined(jid, true)
+    const detail = reason instanceof Error ? reason.message : typeof reason === 'string' ? reason : undefined
+    reportError(this.bus, {
+      code: 'whatsapp.quarantined',
+      source: 'whatsapp',
+      severity: 'warning',
+      userMessage: 'A WhatsApp conversation was quarantined after repeated failures; auto-reply is paused for it until it recovers.',
+      error: `${redactJid(jid)}${detail ? `: ${detail}` : ''}`,
+      recoverable: true
+    })
+    // Drop the poisoned conversation context so a later turn (after the owner
+    // clears the hold, or a successful turn) starts from a clean slate rather
+    // than replaying the corruption that caused the failures.
+    try {
+      this.chat.resetConversation('whatsapp', jid)
+    } catch (err) {
+      log.error('quarantine conversation reset failed', redactJid(jid), err)
+    }
+    log.warn('whatsapp jid quarantined', redactJid(jid))
+  }
+
+  /** Lift a quarantine hold for `jid` (recovered/owner-cleared → healthy). */
+  private clearQuarantine(jid: string): void {
+    if (!this.quarantined.delete(jid)) return
+    this.failStreak.delete(jid)
+    this.markQuarantined(jid, false)
+    log.info('whatsapp jid quarantine cleared', redactJid(jid))
+  }
+
+  /** Reflect the quarantine flag onto the in-memory + persisted contact record
+   *  and push the refreshed contact list to the renderer. */
+  private markQuarantined(jid: string, quarantined: boolean): void {
+    const c = this.contactMap.get(jid)
+    if (c) {
+      const next = { ...c, quarantined }
+      this.contactMap.set(jid, next)
+      this.persistContact(next)
+    }
+    this.emitContacts()
+  }
+
+  private async send(jid: string, text: string, fromOutbox = false): Promise<boolean> {
     // Gate on the SENDABLE state, not just a non-null socket: mid-reconnect the
     // socket can exist but not be open, and sendMessage would throw (caught +
     // logged), silently dropping the reply. Queue it for flush on reconnect.
     if (!this.isConnected() || !this.sock) {
-      this.queueOutbound(jid, text)
-      return
+      if (!fromOutbox) this.queueOutbound(jid, text)
+      return false
     }
-    try {
-      for (const chunk of chunkByCodepoints(text, WA_MAX)) {
+    const chunks = chunkByCodepoints(text, WA_MAX)
+    const delivered: string[] = []
+    for (let i = 0; i < chunks.length; i++) {
+      const chunk = chunks[i]
+      if (!chunk) continue
+      try {
         const sent = await this.sock.sendMessage(jid, { text: chunk })
         this.trackSent(sent)
+        delivered.push(chunk)
         await delay(400 + Math.random() * 500) // human-ish pacing
+      } catch (err) {
+        // Queue ONLY the unsent suffix. Re-queuing the whole reply after chunk
+        // 1/3 succeeded duplicated already-delivered text on reconnect.
+        const remainder = chunks.slice(i).join('')
+        if (delivered.length > 0) {
+          this.emitMessage({ jid, direction: 'outbound', text: delivered.join(''), createdAt: Date.now() })
+        }
+        log.error('whatsapp send failed; queuing remainder for reconnect', err)
+        reportError(this.bus, {
+          code: 'whatsapp.send_failed',
+          source: 'whatsapp',
+          severity: 'warning',
+          userMessage: 'A WhatsApp reply could not be sent; its unsent remainder is queued for reconnect.',
+          error: err,
+          recoverable: true
+        })
+        if (remainder) {
+          if (fromOutbox) this.replaceOutboundHead(jid, text, remainder)
+          else this.queueOutbound(jid, remainder)
+        }
+        return false
       }
-      await this.sock.sendPresenceUpdate('paused', jid).catch(() => undefined)
-    } catch (err) {
-      // The socket dropped mid-send — queue the reply so reconnect delivers it
-      // instead of losing it.
-      log.error('whatsapp send failed; queuing for reconnect', err)
-      this.queueOutbound(jid, text)
     }
+    if (delivered.length > 0) {
+      this.emitMessage({ jid, direction: 'outbound', text: delivered.join(''), createdAt: Date.now() })
+    }
+    try {
+      await this.sock.sendPresenceUpdate('paused', jid).catch(() => undefined)
+    } catch { /* presence is best-effort */ }
+    return true
   }
 
   /** Append a reply to the bounded per-JID outbound queue and notify the UI. */
   private queueOutbound(jid: string, text: string): void {
     const q = this.outboundQueue.get(jid) ?? []
     q.push(text)
-    while (q.length > WhatsAppBridge.MAX_QUEUED_PER_JID) q.shift() // drop-oldest
+    let dropped = false
+    while (q.length > WhatsAppBridge.MAX_QUEUED_PER_JID) {
+      q.shift()
+      dropped = true
+    }
     this.outboundQueue.set(jid, q)
+    this.persistOutbound(jid)
+    if (dropped) {
+      reportError(this.bus, {
+        code: 'whatsapp.outbox_overflow',
+        source: 'whatsapp',
+        severity: 'error',
+        userMessage: 'The WhatsApp outbox reached its safety limit; the oldest pending reply was dropped.',
+        recoverable: false
+      })
+    }
     log.warn(`whatsapp not connected — queued reply for ${jid} (${q.length} pending)`)
     this.emitMessage({
       jid,
@@ -636,20 +888,45 @@ export class WhatsAppBridge implements IWhatsAppService {
     })
   }
 
+  /** Re-entrancy guard: Baileys emits multiple `connection: open` updates per
+   *  connection, and flushOutbound is `await`-heavy, so two invocations would
+   *  otherwise interleave over the SAME shared per-JID arrays — double-sending
+   *  the head and shift()-dropping a second, un-sent reply. */
+  private flushing = false
+
   /** Flush every queued reply once the socket is open again. */
   private async flushOutbound(): Promise<void> {
     if (!this.isConnected()) return
-    for (const [jid, texts] of [...this.outboundQueue.entries()]) {
-      this.outboundQueue.delete(jid)
-      for (const text of texts) {
-        if (!this.isConnected()) {
-          // Lost the socket again mid-flush — requeue the rest.
-          this.queueOutbound(jid, text)
-          continue
+    if (this.flushing) return
+    this.flushing = true
+    try {
+      for (const [jid, texts] of [...this.outboundQueue.entries()]) {
+        while (texts.length > 0 && this.isConnected()) {
+          const text = texts[0]
+          if (!text) {
+            texts.shift()
+            this.persistOutbound(jid)
+            continue
+          }
+          // Keep the head persisted until the entire remote send succeeds. This
+          // gives the unattended bridge at-least-once semantics across crashes.
+          const delivered = await this.send(jid, text, true)
+          if (!delivered) break
+          texts.shift()
+          if (texts.length === 0) this.outboundQueue.delete(jid)
+          this.persistOutbound(jid)
         }
-        await this.send(jid, text)
       }
+    } finally {
+      this.flushing = false
     }
+  }
+
+  private replaceOutboundHead(jid: string, expected: string, remainder: string): void {
+    const q = this.outboundQueue.get(jid)
+    if (!q || q[0] !== expected) return
+    q[0] = remainder
+    this.persistOutbound(jid)
   }
 
   /** Remember an outgoing message id so its fromMe echo is ignored. Bounded. */
@@ -681,7 +958,10 @@ export class WhatsAppBridge implements IWhatsAppService {
 
   /** Persisted history for one thread (oldest → newest). */
   messages(jid: string): WhatsAppMessage[] {
-    try { return this.store?.listMessages(jid) ?? [] } catch { return [] }
+    try { return this.store?.listMessages(jid) ?? [] } catch (err) {
+      this.reportPersistenceError('read_messages', 'WhatsApp history could not be read from local storage.', err)
+      return []
+    }
   }
 
   /** True once paired and the socket is open (used by media tools). */
@@ -730,11 +1010,18 @@ export class WhatsAppBridge implements IWhatsAppService {
   }
 
   setPaused(jid: string, paused: boolean): void {
-    if (paused) this.paused.add(jid)
-    else this.paused.delete(jid)
+    if (paused) {
+      this.paused.add(jid)
+    } else {
+      this.paused.delete(jid)
+      // Unpausing is an explicit owner override: also lift any quarantine hold
+      // and reset the failure streak so the contact starts fresh (§2.11 recovery).
+      this.quarantined.delete(jid)
+      this.failStreak.delete(jid)
+    }
     const c = this.contactMap.get(jid)
     if (c) {
-      const next = { ...c, paused }
+      const next = { ...c, paused, ...(paused ? {} : { quarantined: false }) }
       this.contactMap.set(jid, next)
       this.persistContact(next)
     }
@@ -752,6 +1039,10 @@ export class WhatsAppBridge implements IWhatsAppService {
   private setStatus(s: WhatsAppStatus): void {
     this.statusValue = s
     this.bus.emit('whatsapp:state', this.state())
+    // Additive: surface the same transition as a typed channel-health signal on
+    // the shared spine so the frontend can render live liveness. Never replaces
+    // the `whatsapp:state` emit above.
+    emitChannelHealth(this.bus, { channel: 'whatsapp', status: whatsAppStatusToHealth(s), detail: s })
   }
 
   private emitContacts(): void {
@@ -761,6 +1052,56 @@ export class WhatsAppBridge implements IWhatsAppService {
   private emitMessage(m: WhatsAppMessage): void {
     this.persistMessage(m)
     this.bus.emit('whatsapp:message', m)
+  }
+
+  private persistOutbound(jid: string): void {
+    try {
+      this.store?.replaceOutbound(jid, this.outboundQueue.get(jid) ?? [])
+    } catch (err) {
+      log.error('outbox persist failed', err)
+      this.reportPersistenceError('persist_outbox', 'A pending WhatsApp reply could not be saved to the outbox.', err)
+    }
+  }
+
+  /**
+   * Dead-letter an inbound turn that crashed or timed out before producing a
+   * reply (Requirement 2.12 / Property 11). Persists the failed inbound message
+   * to the durable dead-letter store with a bounded `attempts` counter so no
+   * inbound message is silently lost and a later retry can be capped — this is
+   * a recovery surface, NOT an auto-redelivery loop. Strictly ADDITIVE to the
+   * Phase-1 apology + `turn_failed`/`turn_timeout` report; a store write failure
+   * is swallowed via the existing `reportPersistenceError` pattern so
+   * dead-lettering can never cascade a new failure back into the lane.
+   */
+  private deadLetter(jid: string, text: string, reason: string): void {
+    if (!text) return
+    try {
+      this.store?.insertDeadLetter({ jid, text, reason, attempts: 1 })
+      log.warn('whatsapp inbound turn dead-lettered', redactJid(jid), `(${reason})`)
+    } catch (err) {
+      log.error('dead-letter persist failed', redactJid(jid), err)
+      this.reportPersistenceError('dead_letter', 'A failed WhatsApp message could not be saved to the dead-letter store.', err)
+    }
+  }
+
+  private reportPersistenceError(code: string, userMessage: string, error: unknown): void {
+    // Re-surface a recurring persistence failure at most once per 5 min PER code
+    // — the previous Set reported each code once EVER, so a single transient DB
+    // error permanently silenced all later failures of that kind (incl. a real
+    // later corruption). A time window keeps the signal without flooding.
+    const WINDOW_MS = 5 * 60_000
+    const now = Date.now()
+    const last = this.reportedPersistenceErrors.get(code)
+    if (last !== undefined && now - last < WINDOW_MS) return
+    this.reportedPersistenceErrors.set(code, now)
+    reportError(this.bus, {
+      code: `whatsapp.${code}`,
+      source: 'whatsapp',
+      severity: 'error',
+      userMessage,
+      error,
+      recoverable: true
+    })
   }
 }
 

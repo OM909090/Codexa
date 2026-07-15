@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { parseSessionWorkspace, type AgentEvent, type WorkspaceId } from '@shared/types'
+import type { ModelInfo } from '@shared/ipc'
 import { codexa, hasBridge } from '../lib/api'
 
 export interface ContextWindowInfo {
@@ -18,18 +19,22 @@ export interface ContextWindowInfo {
  * cumulative session tokens would wrongly peg the bar at 100%).
  */
 export function useContextWindow(workspace: WorkspaceId): ContextWindowInfo {
-  const [contextWindow, setContextWindow] = useState<number | null>(null)
+  const [models, setModels] = useState<ModelInfo[]>([])
+  const [activeModelId, setActiveModelId] = useState<string>('')
   const [lastInputTokens, setLastInputTokens] = useState(0)
 
-  // Resolve the active model's context window; re-resolve when settings change.
+  // Resolve the model list + configured model; re-resolve when settings change.
+  // The configured model may be empty ("auto") — activeModelId is then filled
+  // from the model id carried on each usage event below, so the meter resolves
+  // even in auto mode instead of staying blank.
   useEffect(() => {
     if (!hasBridge) return
     let alive = true
     const resolve = async () => {
-      const [settings, models] = await Promise.all([codexa.getSettings(), codexa.listModels()])
+      const [settings, ms] = await Promise.all([codexa.getSettings(), codexa.listModels()])
       if (!alive) return
-      const active = models.find((m) => m.id === settings.provider.model)
-      setContextWindow(active?.contextLength ?? null)
+      setModels(ms)
+      if (settings.provider.model) setActiveModelId(settings.provider.model)
     }
     void resolve().catch(() => undefined)
     const unsub = codexa.onSettingsChanged(() => void resolve())
@@ -39,12 +44,14 @@ export function useContextWindow(workspace: WorkspaceId): ContextWindowInfo {
     }
   }, [])
 
-  // Track the most recent turn's input tokens for this workspace.
+  // Track the most recent turn's input tokens for this workspace, and resolve
+  // the active model from the id carried on the usage event (handles "auto").
   useEffect(() => {
     if (!hasBridge) return
     const unsub = codexa.onAgentEvent((e: AgentEvent) => {
-      if (e.type === 'usage' && e.workspace === workspace && e.inputTokens > 0) {
-        setLastInputTokens(e.inputTokens)
+      if (e.type === 'usage' && e.workspace === workspace) {
+        if (e.inputTokens > 0) setLastInputTokens(e.inputTokens)
+        if (e.model) setActiveModelId(e.model)
       }
     })
     return () => unsub()
@@ -67,6 +74,7 @@ export function useContextWindow(workspace: WorkspaceId): ContextWindowInfo {
     }
   }, [workspace])
 
+  const contextWindow = models.find((m) => m.id === activeModelId)?.contextLength ?? null
   const contextPct = contextWindow
     ? Math.min(100, Math.max(0, Math.round((lastInputTokens / contextWindow) * 100)))
     : 0

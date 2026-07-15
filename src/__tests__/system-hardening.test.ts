@@ -264,6 +264,23 @@ describe('MemoryService', () => {
     expect(mem.digest('k')).toBe('')
     expect(mockStore.saveSummary).toHaveBeenCalledWith('k', '')
   })
+
+  it('compacts old turns to a token budget and preserves their gist', () => {
+    const mem = new MemoryService(null)
+    for (let i = 0; i < 12; i++) {
+      mem.remember('long', {
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        content: `turn-${i} ${'context '.repeat(80)}`
+      })
+    }
+
+    const result = mem.compactToTokenBudget('long', 400)
+
+    expect(result.compactedMessages).toBeGreaterThan(0)
+    expect(result.estimatedTokens).toBeLessThanOrEqual(400)
+    expect(mem.recall('long')[0]?.role).toBe('user')
+    expect(mem.digest('long')).toContain('turn-0')
+  })
 })
 
 // ── 6. AudioCache (voice TTS caching) ────────────────────────────────────
@@ -396,6 +413,133 @@ describe('Settings schema', () => {
     expect(s.limits.maxSteps).toBeGreaterThanOrEqual(1)
     expect(s.limits.fileReadMaxBytes).toBeGreaterThanOrEqual(64 * 1024)
   })
+
+  // ── Property 19 (Bug Condition, part 1) — the dead `location` setting is gone ──
+  //
+  // Task 6.1 / defect 1.23 / §2.23. `settings.location` had NO backend consumer
+  // (only an About card read it), so it is a non-functional control shown as if
+  // it did something. On the UNFIXED schema (a) FAILS because
+  // `location: z.string().default('local')` is still present in the parsed model.
+  // After the fix (field removed) (a) passes, and (b) guards BACK-COMPAT: an old
+  // persisted settings.json that still carries `location` must still parse — zod
+  // is non-strict and strips the unknown key rather than throwing — so an
+  // upgrader's row loads without error and the key is simply dropped.
+  it('has no dead `location` field in the parsed/default settings model (Property 19)', () => {
+    const fromDefault = defaultSettings() as Record<string, unknown>
+    const fromParse = Settings.parse({}) as Record<string, unknown>
+    expect('location' in fromDefault).toBe(false)
+    expect('location' in fromParse).toBe(false)
+    expect(Object.keys(fromDefault)).not.toContain('location')
+  })
+
+  it('still parses a persisted object that includes the old `location` key, dropping it (back-compat)', () => {
+    // An upgrader's old row: a settings object that still carries the now-removed
+    // `location`. Parse MUST succeed and MUST omit `location` (unknown key
+    // stripped), leaving every other setting intact — no save/load throw on upgrade.
+    const persistedOld = { provider: { model: 'gpt-4' }, location: 'local' }
+    const result = Settings.safeParse(persistedOld)
+    expect(result.success).toBe(true)
+    if (result.success) {
+      expect('location' in result.data).toBe(false)
+      expect((result.data as Record<string, unknown>).location).toBeUndefined()
+      // Preservation: the drop does not disturb the rest of the model.
+      expect(result.data.provider.model).toBe('gpt-4')
+      expect(result.data.approvalPolicy).toBe('confirm-destructive')
+    }
+  })
+})
+
+// ── 8b. Settings reachability — previously-unbacked tabs & controls (Property 19, part 2) ──
+//
+// Task 6.2 / defect 1.21 + 1.22 / §2.21 + §2.22. Several REAL, backend-consumed
+// settings had NO UI control, and whole Settings tabs were missing entirely
+// (`search`, `whatsapp`, `limits`, `swarm/subagents`). The fix is PURE UI WIRING
+// to EXISTING, already-consumed zod fields through the existing save loop
+// (useSettings.save → settings:save → ConfigService.save → settings:changed):
+// NO new schema field and NO new backend consumer — the fields are already
+// wired end-to-end (createBackend reads limits.*/search.*/provider.subAgentModel;
+// the Telegram/WhatsApp bridges read the allowlists).
+//
+// Property 19 (Bug Condition, part 2 — unbacked controls become reachable) is
+// checked headlessly in two parts, matching the design's §7 test mapping:
+//   (a) SCHEMA BACKING — every field a control binds to EXISTS in the parsed
+//       settings model, proving each control drives a REAL, validated field
+//       (unlike the dead `location` removed in part 1).
+//   (b) STRUCTURAL REACHABILITY — Settings.tsx registers each new tab id AND
+//       references each field path (`settings.<group>.<field>`), so a control
+//       for it is wired into a rendered tab. Settings.tsx is a renderer
+//       component (no jsdom in this node env), so — exactly like the STOP_LABEL
+//       check above — we assert against the component SOURCE via readFileSync
+//       rather than mounting it. Pixel layout is deliberately NOT asserted:
+//       visual polish is [needs visual QA], deferred to Task 11 / the manual-QA
+//       checklist.
+describe('Settings reachability — previously-unbacked tabs & controls (Property 19, part 2)', () => {
+  const settingsSource = readFileSync(
+    fileURLToPath(new URL('../renderer/main/views/Settings.tsx', import.meta.url)),
+    'utf8'
+  )
+  // The parsed default model is the single source of truth for "does this field
+  // really exist" — a control bound to a missing field would fail part (a).
+  const parsed = defaultSettings() as unknown as Record<string, Record<string, unknown>>
+
+  // [settings group, field] — every entry is a pre-existing, backend-consumed
+  // zod field (see src/shared/settings.ts); ONLY the UI control is new. Each
+  // control reads `settings.<group>.<field>` in Settings.tsx (asserted in (b)).
+  const WIRED_FIELDS: readonly { group: string; field: string }[] = [
+    // search tab — SearchSettings (consumed by the web-search tool wiring)
+    { group: 'search', field: 'enabled' },
+    { group: 'search', field: 'endpoint' },
+    { group: 'search', field: 'engines' },
+    { group: 'search', field: 'maxResults' },
+    // limits tab — OperationalLimits (consumed brain-wide via config.get().limits.*)
+    { group: 'limits', field: 'commandTimeoutMs' },
+    { group: 'limits', field: 'maxSteps' },
+    { group: 'limits', field: 'subAgentMaxParallel' },
+    { group: 'limits', field: 'subAgentMaxSteps' },
+    { group: 'limits', field: 'subAgentTokenBudget' },
+    { group: 'limits', field: 'providerMaxRetries' },
+    { group: 'limits', field: 'providerMaxConcurrent' },
+    { group: 'limits', field: 'memoryWindowSize' },
+    // swarm/subagents tab — ProviderSettings (consumed by SubAgentService tiering)
+    { group: 'provider', field: 'subAgentModel' },
+    { group: 'provider', field: 'subAgentReasoningEffort' },
+    { group: 'provider', field: 'promptCache' },
+    // whatsapp tab — WhatsAppSettings (consumed by the WhatsApp bridge allowlist)
+    { group: 'whatsapp', field: 'enabled' },
+    { group: 'whatsapp', field: 'autoReply' },
+    { group: 'whatsapp', field: 'allowAll' },
+    { group: 'whatsapp', field: 'allowedJids' },
+    // telegram allowlist controls (defect 1.21) — consumed by the Telegram bridge
+    { group: 'telegram', field: 'allowedChatIds' },
+    { group: 'telegram', field: 'allowAll' }
+  ]
+
+  // The four tabs that were entirely missing before this fix (§2.22).
+  const NEW_TABS = ['search', 'whatsapp', 'limits', 'swarm'] as const
+
+  it('(a) every wired control targets a REAL backing field in the parsed settings model', () => {
+    for (const { group, field } of WIRED_FIELDS) {
+      expect(parsed, `settings group "${group}" must exist in the schema`).toHaveProperty(group)
+      expect(
+        parsed[group],
+        `settings.${group}.${field} must be a real, backed schema field (no dead controls)`
+      ).toHaveProperty(field)
+    }
+  })
+
+  it('(b) Settings.tsx references each field path — the control is wired into a tab', () => {
+    for (const { group, field } of WIRED_FIELDS) {
+      const ref = `settings.${group}.${field}`
+      expect(settingsSource, `Settings.tsx must bind a control to ${ref}`).toContain(ref)
+    }
+  })
+
+  it('(b) Settings.tsx registers AND renders the four previously-missing tabs', () => {
+    for (const id of NEW_TABS) {
+      expect(settingsSource, `TABS must register the "${id}" tab`).toContain(`id: '${id}'`)
+      expect(settingsSource, `Settings.tsx must render the "${id}" tab panel`).toContain(`tab === '${id}'`)
+    }
+  })
 })
 
 // ── 9. Voice shouldSpeakTrailingReply (island-only enforcement) ───────────
@@ -484,5 +628,303 @@ describe('ShellTools run_command env scrubbing', () => {
     const tool = runCmd()
     const result = await tool.run({ command: '   ' }, new AbortController().signal)
     expect(result.isError).toBe(true)
+  })
+})
+
+// ── 12. Orchestrator stop/tool PRESERVATION properties (Properties 2 & 4) ──
+//
+// Task 2.6 — preservation property tests for Domain A. These run on the FIXED
+// code (tasks 2.2/2.3 already applied) and MUST PASS: they guard that the
+// abnormal-stop taxonomy widening and the new `tool:failed` signal did NOT
+// change behavior for non-buggy inputs (¬C(X)).
+//
+// ┌─ CRITICAL: what the run loop's preservation set actually is ─────────────┐
+// │ Task 2.2 INTENTIONALLY reclassified some stops, so the fixed run loop     │
+// │ emits: `end_turn` (clean finish), `cancelled` (abort), and `max_steps`    │
+// │ ONLY for the genuine step-count runaway. The former `error`/`max_steps`   │
+// │ collapses were REPLACED (token-budget stop → `context_exhausted`;         │
+// │ provider stream errors → `rate_limited`/`model_error`; thrown exception   │
+// │ → `crashed`) — those are Property 1, covered by orchestrator-stop.test.   │
+// │ So the run-loop PRESERVATION set is exactly {end_turn, cancelled,         │
+// │ max_steps(step-count)}. We do NOT assert a provider error yields `error`  │
+// │ or that a token-budget stop yields `max_steps` — asserting the OLD        │
+// │ behavior would contradict Property 1. The `error` label's rendering shape │
+// │ is preserved separately by the STOP_LABEL map check below.                │
+// └───────────────────────────────────────────────────────────────────────────┘
+//
+// Property 2 — Preservation: normal and existing stops unchanged. Validates: 3.5, 3.16
+// Property 4 — Preservation: successful tool results unchanged.     Validates: 3.16
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { Orchestrator } from '../main/agent/Orchestrator'
+import { EventBus } from '../main/core/EventBus'
+import { WORKSPACE_IDS } from '../shared/types'
+import type { AgentEvent, ToolFailure, WorkspaceId } from '@shared/types'
+import type { IProviderService, IToolRegistry, ProviderStreamEvent } from '../main/contracts'
+
+/** Deterministic seeded PRNG (mulberry32) — property-style domain coverage
+ *  without a PBT dependency (fast-check is not installed). Same seed → same
+ *  sequence, so a failure is always reproducible. */
+function makeRng(seed: number): () => number {
+  let a = seed >>> 0
+  return () => {
+    a = (a + 0x6d2b79f5) | 0
+    let t = Math.imul(a ^ (a >>> 15), 1 | a)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+/** Benign words that are NOT secret-shaped (so redactSecretsInText is a no-op)
+ *  and contain no credential keywords — safe to assert round-trip equality. */
+const BENIGN_WORDS = ['ok', 'done', 'sure', 'here', 'result', 'value', 'summary', 'reply', 'answer', 'output', 'fine', 'ready', 'complete', 'yes', 'noted', 'received'] as const
+
+function randomBenignText(rng: () => number): string {
+  const n = 1 + Math.floor(rng() * 6)
+  const parts: string[] = []
+  for (let i = 0; i < n; i++) parts.push(BENIGN_WORDS[Math.floor(rng() * BENIGN_WORDS.length)]!)
+  return parts.join(' ')
+}
+
+/** Pick a random workspace to blanket the domain (stop reason is workspace-independent). */
+function pickWorkspace(rng: () => number): WorkspaceId {
+  return WORKSPACE_IDS[Math.floor(rng() * WORKSPACE_IDS.length)]!
+}
+
+// ── Fake providers (mirror the orchestrator-stop / tool-failure harness) ────
+
+/** One turn of benign text and NO tool calls → the model is done (end_turn). */
+function providerCleanFinish(text: string): IProviderService {
+  return {
+    listModels: async () => [],
+    modelVision: () => 'no' as const,
+    contextWindowFor: () => 128_000,
+    stream: (): AsyncIterable<ProviderStreamEvent> =>
+      (async function* () {
+        yield { type: 'text', text }
+        yield { type: 'stop' }
+      })()
+  } as IProviderService
+}
+
+/** Requests a tool on EVERY turn (varying args so the loop detector never
+ *  trips) and emits NO usage — so the loop can only ever end by exhausting the
+ *  step-count budget, and the token budget never pre-empts as context_exhausted. */
+function providerAlwaysRequestsTool(): IProviderService {
+  let turn = 0
+  return {
+    listModels: async () => [],
+    modelVision: () => 'no' as const,
+    contextWindowFor: () => 128_000,
+    stream: (): AsyncIterable<ProviderStreamEvent> => {
+      const i = turn++
+      return (async function* () {
+        yield { type: 'tool_use', toolId: `call_${i}`, toolName: 'noop_tool' }
+        yield { type: 'tool_input', toolId: `call_${i}`, inputJson: JSON.stringify({ i }) }
+        yield { type: 'stop' }
+      })()
+    }
+  } as IProviderService
+}
+
+/** Turn 0 requests `tool`; every later turn finishes cleanly (end_turn). */
+function providerOneToolThenFinish(tool: string): IProviderService {
+  let turn = 0
+  return {
+    listModels: async () => [],
+    modelVision: () => 'no' as const,
+    contextWindowFor: () => 128_000,
+    stream: (): AsyncIterable<ProviderStreamEvent> => {
+      const t = turn++
+      return (async function* () {
+        if (t === 0) {
+          yield { type: 'tool_use', toolId: 'call_1', toolName: tool }
+          yield { type: 'tool_input', toolId: 'call_1', inputJson: '{}' }
+          yield { type: 'stop' }
+        } else {
+          yield { type: 'text', text: 'done' }
+          yield { type: 'stop' }
+        }
+      })()
+    }
+  } as IProviderService
+}
+
+// ── Fake tool registries ────────────────────────────────────────────────────
+
+function noToolRegistry(): IToolRegistry {
+  return { listFor: () => [], has: () => false, execute: async () => ({ text: '' }) }
+}
+
+/** One always-succeeding no-op tool (isError falsy). */
+function noopToolRegistry(): IToolRegistry {
+  return {
+    listFor: () => [{ type: 'function', function: { name: 'noop_tool', description: 'noop', parameters: { type: 'object', properties: {} } } }],
+    has: (name: string) => name === 'noop_tool',
+    execute: async () => ({ text: 'ok' })
+  }
+}
+
+/** One tool that always succeeds and returns `text` (isError falsy). */
+function successToolRegistry(name: string, text: string): IToolRegistry {
+  return {
+    listFor: () => [{ type: 'function', function: { name, description: 'ok', parameters: { type: 'object', properties: {} } } }],
+    has: (n: string) => n === name,
+    execute: async () => ({ text })
+  }
+}
+
+/** Build an Orchestrator, optionally with a low `maxSteps` via `getLimits`
+ *  (the 12th constructor arg) to exercise the genuine step-count runaway. */
+function buildOrchestrator(provider: IProviderService, tools: IToolRegistry, bus: EventBus, maxSteps?: number): Orchestrator {
+  if (maxSteps === undefined) return new Orchestrator(provider, tools, bus)
+  return new Orchestrator(
+    provider, tools, bus,
+    undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+    () => ({ maxSteps })
+  )
+}
+
+interface RunCapture {
+  events: AgentEvent[]
+  toolFailures: ToolFailure[]
+}
+
+/** Run one task to completion, capturing every `agent:event` and `tool:failed`. */
+async function runCapture(
+  provider: IProviderService,
+  tools: IToolRegistry,
+  opts: { taskId?: string; workspace: WorkspaceId; prompt: string; signal?: AbortSignal; maxSteps?: number }
+): Promise<RunCapture> {
+  const bus = new EventBus()
+  const events: AgentEvent[] = []
+  const toolFailures: ToolFailure[] = []
+  bus.on('agent:event', (e: unknown) => events.push(e as AgentEvent))
+  bus.on('tool:failed', (f: unknown) => toolFailures.push(f as ToolFailure))
+  const orch = buildOrchestrator(provider, tools, bus, opts.maxSteps)
+  await orch.run({
+    taskId: opts.taskId ?? 't1',
+    workspace: opts.workspace,
+    prompt: opts.prompt,
+    signal: opts.signal ?? new AbortController().signal
+  })
+  return { events, toolFailures }
+}
+
+function doneReasonOf(events: AgentEvent[]): string | undefined {
+  const done = events.find((e) => e.type === 'done')
+  return done && done.type === 'done' ? done.reason : undefined
+}
+
+describe('Orchestrator preservation — normal & existing stops unchanged (Property 2)', () => {
+  it('a clean finish (text, no tool calls) preserves done.reason = "end_turn" across randomized turns', async () => {
+    const rng = makeRng(0xc0ffee)
+    for (let iter = 0; iter < 64; iter++) {
+      const { events, toolFailures } = await runCapture(
+        providerCleanFinish(randomBenignText(rng)),
+        noToolRegistry(),
+        { workspace: pickWorkspace(rng), prompt: `benign ${iter}` }
+      )
+      expect(doneReasonOf(events)).toBe('end_turn')
+      expect(toolFailures).toHaveLength(0) // a clean finish never fails a tool
+    }
+  })
+
+  it('an abort BEFORE the first turn boundary preserves done.reason = "cancelled" across randomized turns', async () => {
+    const rng = makeRng(0xabcdef)
+    for (let iter = 0; iter < 48; iter++) {
+      const controller = new AbortController()
+      controller.abort() // aborted before run → caught at the top-of-loop boundary check
+      const { events } = await runCapture(
+        providerCleanFinish(randomBenignText(rng)),
+        noToolRegistry(),
+        { workspace: pickWorkspace(rng), prompt: `cancel-early ${iter}`, signal: controller.signal }
+      )
+      expect(doneReasonOf(events)).toBe('cancelled')
+    }
+  })
+
+  it('an abort AT a post-turn boundary (mid-run) preserves done.reason = "cancelled"', async () => {
+    const rng = makeRng(0x5150)
+    for (let iter = 0; iter < 24; iter++) {
+      const controller = new AbortController()
+      // A tool that aborts the run the first time it runs, then reports success:
+      // the loop catches the abort at the boundary right after the tool batch.
+      let aborted = false
+      const tools: IToolRegistry = {
+        listFor: () => [{ type: 'function', function: { name: 'noop_tool', description: 'noop', parameters: { type: 'object', properties: {} } } }],
+        has: (n: string) => n === 'noop_tool',
+        execute: async () => {
+          if (!aborted) { aborted = true; controller.abort() }
+          return { text: 'ok' }
+        }
+      }
+      const { events } = await runCapture(
+        providerAlwaysRequestsTool(),
+        tools,
+        { workspace: pickWorkspace(rng), prompt: `cancel-mid ${iter}`, signal: controller.signal, maxSteps: 50 }
+      )
+      expect(doneReasonOf(events)).toBe('cancelled')
+    }
+  })
+
+  it('a genuine step-count runaway preserves done.reason = "max_steps" (token budget kept below cap)', async () => {
+    const rng = makeRng(0x1234)
+    for (let iter = 0; iter < 32; iter++) {
+      const maxSteps = 1 + Math.floor(rng() * 5) // 1..5 — full budget consumed, model never finishes
+      const { events, toolFailures } = await runCapture(
+        providerAlwaysRequestsTool(),
+        noopToolRegistry(),
+        { workspace: pickWorkspace(rng), prompt: `runaway ${iter}`, maxSteps }
+      )
+      // Step-count runaway stays `max_steps` — NOT `context_exhausted` (no usage
+      // emitted ⇒ the token-budget stop cannot pre-empt it).
+      expect(doneReasonOf(events)).toBe('max_steps')
+      expect(toolFailures).toHaveLength(0) // each noop tool succeeds
+    }
+  })
+
+  it('preserves the MessageList STOP_LABEL entries for cancelled/error/max_steps (Phase-1 footer rendering shape)', () => {
+    // Label/shape check only — the STOP_LABEL map is module-local (not exported)
+    // and MessageList.tsx is a renderer component (jsdom-free node env here), so
+    // we assert the source keeps the three legacy labels rather than importing
+    // it. This does NOT assert the run loop emits `error` (it no longer does);
+    // it only guards that the footer still renders these reasons as before.
+    const src = readFileSync(
+      fileURLToPath(new URL('../renderer/main/components/MessageList.tsx', import.meta.url)),
+      'utf8'
+    )
+    expect(src).toContain("cancelled: 'Stopped — cancelled'")
+    expect(src).toContain("error: 'Stopped — error'")
+    expect(src).toContain("max_steps: 'Stopped — reached the step limit'")
+  })
+})
+
+describe('Orchestrator preservation — successful tool results unchanged (Property 4)', () => {
+  it('a successful tool result emits exactly one tool_result (isError falsy) and NO tool:failed, across randomized results', async () => {
+    const rng = makeRng(0x0ff1ce)
+    for (let iter = 0; iter < 64; iter++) {
+      const resultText = randomBenignText(rng)
+      const { events, toolFailures } = await runCapture(
+        providerOneToolThenFinish('ok_tool'),
+        successToolRegistry('ok_tool', resultText),
+        { workspace: pickWorkspace(rng), prompt: `success ${iter}` }
+      )
+
+      // Exactly the normal success signal: one tool_result row for the call,
+      // isError falsy, its (redaction-passthrough) text preserved verbatim.
+      const toolResults = events.filter(
+        (e): e is Extract<AgentEvent, { type: 'tool_result' }> => e.type === 'tool_result' && e.toolId === 'call_1'
+      )
+      expect(toolResults).toHaveLength(1)
+      expect(toolResults[0]!.isError).toBeFalsy()
+      expect(toolResults[0]!.result).toBe(resultText)
+
+      // Property 4 core: a successful tool NEVER raises the global tool:failed signal.
+      expect(toolFailures).toHaveLength(0)
+
+      // The success path is not derailed: the run finishes cleanly.
+      expect(doneReasonOf(events)).toBe('end_turn')
+    }
   })
 })

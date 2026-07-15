@@ -24,6 +24,14 @@ export class LifecycleManager implements ILifecycleManager {
     'post-init': []
   }
 
+  /**
+   * @param onHookError Optional sink for a failing boot hook, so a subsystem
+   *   that fails to start (e.g. a channel) is surfaced through the unified error
+   *   contract instead of only landing in the log. Kept as a plain callback so
+   *   this core primitive stays decoupled from the event bus.
+   */
+  constructor(private readonly onHookError?: (phase: LifecyclePhase, name: string, err: unknown) => void) {}
+
   on(phase: LifecyclePhase, name: string, fn: () => void | Promise<void>): void {
     this.hooks[phase].push({ name, fn })
   }
@@ -39,6 +47,14 @@ export class LifecycleManager implements ILifecycleManager {
           log.info(`  ✓ ${phase}:${hook.name} finished`)
         } catch (err) {
           log.error(`  ✗ ${phase}:${hook.name} failed:`, err)
+          // Fail loud: a boot hook that throws (e.g. a channel that can't start)
+          // is surfaced through the error contract, not just the log. Isolated
+          // so a reporter fault can't abort the rest of the phase.
+          try {
+            this.onHookError?.(phase, hook.name, err)
+          } catch {
+            /* reporting must never break boot */
+          }
         }
       }
       log.info(`phase '${phase}' finished`)

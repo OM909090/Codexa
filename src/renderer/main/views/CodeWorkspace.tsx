@@ -8,7 +8,6 @@ import {
   ChevronRight,
   TerminalSquare,
   Save,
-  GitBranch,
   GitCompare,
   Bot,
   Globe,
@@ -343,9 +342,30 @@ export function CodeWorkspace() {
     })
   }, [clear])
 
+  // Resume the last ACTIVE code session after a restart (issue 4: every
+  // workspace should reopen what the user was working in, not a blank chat).
+  // The backend re-registers it (SessionService.restoreActiveSessions); we
+  // attach here so useAgentStream('code') rebuilds the timeline via
+  // onSessionHistory. Runs once on mount.
+  useEffect(() => {
+    if (!hasBridge) return
+    let alive = true
+    void codexa.listSessionState().then((s) => {
+      if (!alive) return
+      const code = s.find((e) => e.workspace === 'code')
+      if (code) void codexa.restoreSession(code.sessionId).catch(() => undefined)
+    })
+    return () => { alive = false }
+  }, [])
+
   // Persist panel widths whenever they change.
   useEffect(() => { localStorage.setItem('cdx.code.agentW', String(agentW)) }, [agentW])
   useEffect(() => { localStorage.setItem('cdx.code.treeW', String(treeW)) }, [treeW])
+
+  // Active drag-resize teardown, so a mid-drag unmount still removes the global
+  // window listeners — onUp only fires on mouseup, which never arrives if the
+  // view unmounts (route change) while the mouse button is still held.
+  const resizeTeardownRef = useRef<(() => void) | null>(null)
 
   // Drag-to-resize the agent panel / file tree. Editor takes the remaining space.
   const startResize = useCallback((which: 'agent' | 'tree', e: ReactMouseEvent) => {
@@ -363,12 +383,17 @@ export function CodeWorkspace() {
       window.removeEventListener('mouseup', onUp)
       document.body.style.cursor = ''
       document.body.style.userSelect = ''
+      resizeTeardownRef.current = null
     }
+    resizeTeardownRef.current = onUp
     document.body.style.cursor = 'col-resize'
     document.body.style.userSelect = 'none'
     window.addEventListener('mousemove', onMove)
     window.addEventListener('mouseup', onUp)
   }, [agentW, treeW])
+
+  // Remove any in-progress drag listeners if the view unmounts mid-drag.
+  useEffect(() => () => resizeTeardownRef.current?.(), [])
 
   return (
     <div
@@ -417,9 +442,11 @@ export function CodeWorkspace() {
             <div
               key={p}
               role="tab"
+              tabIndex={0}
               aria-selected={activeTab === 'file' && activePath === p}
               className={`cdx-code__tab ${activeTab === 'file' && activePath === p ? 'active' : ''}`}
               onClick={() => void openFile(p)}
+              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void openFile(p) } }}
             >
               <FileIcon size={12} />
               <span className="cdx-code__tab-name">{basename(p)}</span>
@@ -436,9 +463,11 @@ export function CodeWorkspace() {
           {browserCtrl.active && (
             <div
               role="tab"
+              tabIndex={0}
               aria-selected={activeTab === 'browser'}
               className={`cdx-code__tab cdx-code__tab--browser ${activeTab === 'browser' ? 'active' : ''}`}
               onClick={() => setActiveTab('browser')}
+              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setActiveTab('browser') } }}
             >
               <Globe size={12} />
               <span className="cdx-code__tab-name">Agent Browser</span>
@@ -454,9 +483,11 @@ export function CodeWorkspace() {
           {diff && (
             <div
               role="tab"
+              tabIndex={0}
               aria-selected={activeTab === 'diff'}
               className={`cdx-code__tab cdx-code__tab--diff ${activeTab === 'diff' ? 'active' : ''}`}
               onClick={() => setActiveTab('diff')}
+              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setActiveTab('diff') } }}
               title={`Agent changes to ${basename(diff.path)}`}
             >
               <GitCompare size={12} />
@@ -589,9 +620,6 @@ export function CodeWorkspace() {
         </div>
 
         <footer className="cdx-code__statusbar">
-          <span className="cdx-code__status-item">
-            <GitBranch size={12} /> main
-          </span>
           <span className="cdx-code__status-item">{fileLang}</span>
           <span className="cdx-code__status-spacer" />
           <span className="cdx-code__status-item">{root ? basename(root) : 'no workspace'}</span>

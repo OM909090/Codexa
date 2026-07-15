@@ -10,6 +10,7 @@
  * key in the composition root, and depend only on other domains' interfaces.
  */
 import type {
+  ActivitySnapshot,
   AgentEvent,
   IslandState,
   IslandMode,
@@ -19,7 +20,7 @@ import type {
   Rect,
   BrowserState
 } from '@shared/types'
-import type { Settings, DeepPartialSettings, ReasoningEffort } from '@shared/settings'
+import type { Settings, DeepPartialSettings, ReasoningEffort, SettingsChange } from '@shared/settings'
 import type {
   AppEntry,
   SessionEntry,
@@ -42,6 +43,7 @@ import type {
   KgStats,
   Episode,
   Artifact,
+  ArtifactVersion,
   MarketplaceItem,
   McpInstallSpec,
   SkillInstallSpec,
@@ -56,6 +58,7 @@ export const KEYS = {
   eventBus: 'core.eventBus',
   lifecycle: 'core.lifecycle',
   fanout: 'core.fanout',
+  channelHealth: 'core.channelHealth',
   database: 'core.database',
   security: 'security.gateway',
   pathValidator: 'security.pathValidator',
@@ -67,6 +70,8 @@ export const KEYS = {
   provider: 'agent.provider',
   mcp: 'agent.mcp',
   memory: 'memory.service',
+  embedding: 'agent.embedding',
+  retrieval: 'memory.retrieval',
   identity: 'identity.service',
   chat: 'chat.service',
   approval: 'chat.approval',
@@ -96,6 +101,13 @@ export interface IConfigService {
   /** Returns settings with secret fields blanked — safe for the renderer. */
   redacted(): Settings
   save(patch: DeepPartialSettings): Settings
+  /**
+   * Redacted diff of the most recent {@link save} for the settings diagnostics
+   * trace (§2.24); null until the first save. Secret values are redacted — never
+   * the raw secret. Consumers of `settings:changed` read this to log which key
+   * made them react.
+   */
+  lastChange(): SettingsChange | null
 }
 
 export interface IEventBus {
@@ -123,8 +135,30 @@ export interface ProviderStreamEvent {
   toolName?: string
   toolId?: string
   inputJson?: string
-  usage?: { inputTokens: number; outputTokens: number; costUsd?: number }
+  usage?: ProviderUsage
   message?: string
+}
+
+/**
+ * Token usage reported for a single provider response. `inputTokens` /
+ * `outputTokens` are always present; every other field is OPTIONAL and only
+ * populated when the active provider actually reports it (Req 2). Consumers
+ * MUST degrade gracefully when an optional dimension is absent — never block or
+ * corrupt the base input/output metrics.
+ */
+export interface ProviderUsage {
+  inputTokens: number
+  outputTokens: number
+  /** Computed USD cost for this response (from registry per-token pricing). */
+  costUsd?: number
+  /** The resolved model id that produced this response (per-model metrics). */
+  model?: string
+  /** Wall-clock request latency in milliseconds (request start → stream end). */
+  latencyMs?: number
+  /** Prompt tokens served from a provider-side prompt cache, when reported. */
+  cachedTokens?: number
+  /** Reasoning/thinking tokens spent, when the provider reports them. */
+  reasoningTokens?: number
 }
 
 /**
@@ -144,6 +178,8 @@ export interface IProviderService {
   listModels(): Promise<ModelInfo[]>
   /** Vision capability of the currently-selected model: known yes/no, or unknown. */
   modelVision(): 'yes' | 'no' | 'unknown'
+  /** Context capacity for the active or specified model. */
+  contextWindowFor(model?: string): number
   stream(
     messages: ChatMessage[],
     tools: unknown[],
@@ -157,6 +193,15 @@ export interface ToolResult {
   text: string
   images?: string[]
   isError?: boolean
+  /**
+   * Optional machine-readable failure classifier accompanying `isError: true`
+   * (e.g. `'requires_vision'` when a desktop pointer action is refused because
+   * the active model cannot see the screen — §2.31/§2.32). Additive: existing
+   * tools/consumers ignore it; it lets a caller branch on the KIND of failure
+   * without string-matching `text`. Surfaced through the same inline
+   * `tool_result`/`tool:failed` spine as any other error — no new channel.
+   */
+  code?: string
 }
 
 export interface IToolRegistry {
@@ -192,12 +237,19 @@ export interface IOrchestrator {
 /**
  * Persistence seam for the shared artifact store (mirrors the other seams).
  * Artifacts are keyed by `(scope, name)`; writing an existing name overwrites
- * and bumps the version. Null = no database → artifact tools degrade to a note.
+ * the head row and bumps its version. Before an overwrite, the prior row is
+ * copied into version history so no version is silently lost (§2.16); that
+ * history is retrievable via {@link listVersions} / {@link getVersion}. Null =
+ * no database → artifact tools degrade to a note.
  */
 export interface ArtifactPersistence {
   put(input: { scope: string; workspace?: WorkspaceId; name: string; kind?: string; content: string; producer?: string }): Artifact
   get(scope: string, name: string): Artifact | undefined
   list(scope: string, limit?: number): Artifact[]
+  /** Retained prior versions for `(scope, name)`, newest superseded first. */
+  listVersions(scope: string, name: string): ArtifactVersion[]
+  /** A specific retained prior version, or undefined if never superseded. */
+  getVersion(scope: string, name: string, version: number): ArtifactVersion | undefined
 }
 
 // ── Subagents (parent-orchestrated parallel work — assistant/code only) ──────
@@ -231,6 +283,52 @@ export interface SubAgentRunResult {
   /** Files the subagent actually WROTE/edited (destructive tools only). */
   filesTouched: string[]
   error?: string
+}
+
+/**
+ * A persisted per-subagent result row (the read shape of {@link SubAgentPersistence}).
+ * Keyed by `parentTaskId` so a completed batch's individual outcomes survive
+ * beyond the aggregate summary string — parent↔swarm coordination + later audit
+ * (§2.18). `subAgentId` is the runtime subagent id; `filesTouched` is decoded
+ * from the stored JSON column.
+ */
+export interface SubAgentResultRecord {
+  id: string
+  parentTaskId: string
+  subAgentId: string
+  role: string
+  title: string
+  status: 'completed' | 'failed'
+  summary: string
+  filesTouched: string[]
+  error?: string
+  createdAt: number
+}
+
+/**
+ * Persistence seam for per-subagent results (mirrors {@link ArtifactPersistence}
+ * / {@link SessionPersistence}). The composition root builds an adapter over
+ * `SubAgentResultsRepository` and injects it into {@link SubAgentService}, which
+ * persists EACH final `SubAgentRunResult` after a batch settles — keyed by the
+ * parent task id — so the batch's individual outcomes are recoverable (§2.18).
+ * Additive to the aggregate summary + `spawnBatchDetailed` results; never
+ * replaces them. Null = no database → the service degrades to a no-op (persists
+ * nothing; the batch still runs and returns its aggregate exactly as before).
+ */
+export interface SubAgentPersistence {
+  /** Persist ONE subagent's final result, keyed by the parent task id. */
+  insert(result: {
+    parentTaskId: string
+    subAgentId: string
+    role: string
+    title: string
+    status: 'completed' | 'failed'
+    summary: string
+    filesTouched: string[]
+    error?: string
+  }): void
+  /** All persisted per-subagent results for a parent task (oldest → newest). */
+  listByParent(parentTaskId: string): SubAgentResultRecord[]
 }
 
 export interface ISubAgentService {
@@ -379,6 +477,92 @@ export interface IMemoryService {
   clear(key: string): void
   /** Full reset: clear the live window AND the rolling digest (fresh session). */
   reset(key: string): void
+  /** Fold oldest turns into the durable digest until the live history fits the
+   * supplied approximate token budget. */
+  compactToTokenBudget(key: string, maxTokens: number): { compactedMessages: number; estimatedTokens: number }
+}
+
+// ── Semantic retrieval (vector-embedding RAG) ────────────────────────────────
+
+/** Generates text embeddings via an OpenAI-compatible `/embeddings` endpoint. */
+export interface IEmbeddingService {
+  /**
+   * Whether embeddings are usable right now: configured (endpoint + key) AND
+   * not disabled after a failed probe this session. Synchronous + cheap so
+   * callers can gate hot paths without awaiting.
+   */
+  available(): boolean
+  /**
+   * Embed a batch of texts, returning one vector per input (order-preserving),
+   * or null when embeddings are unavailable or the request failed — callers
+   * MUST treat null as "degrade to no-op", never as an error.
+   */
+  embed(texts: string[], signal?: AbortSignal, inputType?: 'query' | 'passage'): Promise<number[][] | null>
+}
+
+/** One memory returned by semantic retrieval, with its similarity score. */
+export interface RetrievedMemory {
+  text: string
+  role?: string
+  /** Cosine similarity to the query, 0..1. */
+  score: number
+  createdAt: number
+}
+
+/**
+ * Semantic retrieval over a conversation's past turns (Req 10). Indexes turns
+ * as embedding vectors and, given the current prompt, returns the most relevant
+ * prior memories (bounded by a configurable max count + min score). No-ops when
+ * disabled or when embeddings are unavailable, so it only ever ADDS context and
+ * never blocks a turn.
+ */
+export interface IRetrievalService {
+  /** Whether retrieval is enabled AND embeddings are currently available. */
+  enabled(): boolean
+  /** Embed + persist memories for a scope (deduped by content). Never throws. */
+  index(scope: string, entries: Array<{ role?: string; text: string }>, signal?: AbortSignal): Promise<void>
+  /** Most relevant memories for `query` within `scope`, ranked by cosine similarity. */
+  retrieve(
+    scope: string,
+    query: string,
+    opts?: { limit?: number; minScore?: number },
+    signal?: AbortSignal
+  ): Promise<RetrievedMemory[]>
+}
+
+/** A stored embedding row (read shape) for the retrieval vector store. */
+export interface RetrievalRecord {
+  id: number
+  scope: string
+  role?: string
+  text: string
+  /** The raw embedding vector (decoded from the stored Float32 bytes). */
+  vector: Float32Array
+  createdAt: number
+}
+
+/**
+ * Persistence seam for the semantic-retrieval vector store (mirrors the other
+ * seams). Backed by the `memory_embeddings` table; null = no database → the
+ * retrieval service degrades to a no-op.
+ */
+export interface RetrievalPersistence {
+  /** Insert one embedded memory. `vector` is the raw Float32 embedding. */
+  insert(row: {
+    scope: string
+    kind?: string
+    role?: string
+    text: string
+    hash: string
+    model: string
+    vector: Float32Array
+  }): void
+  /** Whether a memory with this content hash already exists in the scope (dedup). */
+  hasHash(scope: string, hash: string): boolean
+  /** Most-recent embeddings for a scope (newest first), capped at `limit`. */
+  listByScope(scope: string, limit: number): RetrievalRecord[]
+  /** Prune a scope to its most-recent `keep` rows to bound growth. */
+  pruneScope(scope: string, keep: number): void
 }
 
 // ── Identity (owner + per-conversation profiles + summaries) ─────────────────
@@ -434,6 +618,16 @@ export interface IChatService {
   cancelWorkspace(workspace: WorkspaceId): void
   clearSessionMemory(workspace: WorkspaceId): void
   /**
+   * Start a genuinely fresh conversation for a workspace (optionally a specific
+   * `conversationId`): cancel any in-flight task for it, create a NEW session
+   * (the previous one stays persisted in storage), rebind it as active, and
+   * reset the live memory window + rolling digest so the next turn starts from
+   * a clean slate. Used by the Telegram `/reset` command — the single-owner
+   * bridge otherwise never rolls its one continuing session. Does NOT touch the
+   * knowledge graph or durable identity memories. Returns the new session id.
+   */
+  resetConversation(workspace: WorkspaceId, conversationId?: string): string
+  /**
    * Ensure the single permanent voice session exists and OPEN it in the
    * frontend (emit `session:history`), so island voice reuses + displays ONE
    * session — the assistant page shows its conversation, the nav updates, and
@@ -451,8 +645,27 @@ export interface IApprovalService {
 export interface ISessionService {
   list(limit: number): SessionEntry[]
   listState(): SessionStateEntry[]
+  /**
+   * Live per-workspace/channel activity snapshot: one entry per active
+   * workspace ({@link ActivitySnapshot}) derived from the same session state
+   * `listState()` reads. Seeds the renderer's `useActivitySnapshot` hook before
+   * it subscribes to `activity:changed` pushes.
+   */
+  activitySnapshot(): ActivitySnapshot[]
+  /**
+   * Boot-time restore: re-register the most-recent persisted session per
+   * workspace as active so the frontend's `listState()` snapshot reflects
+   * resumed sessions immediately after a restart (fixes S4). Idempotent; no-op
+   * without a store.
+   */
+  restoreActiveSessions(): void
   /** Most recent session id for a workspace (resume the single Telegram session). */
   latestForWorkspace(workspace: WorkspaceId): string | undefined
+  /** Persisted session assigned to a logical conversation key such as
+   * `whatsapp#<jid>`. This is what preserves per-contact identity on restart. */
+  sessionForConversation(key: string): string | undefined
+  /** Assign a logical conversation key to one durable session. */
+  bindConversation(key: string, sessionId: string, workspace: WorkspaceId): void
   messages(sessionId: string): SessionMessage[]
   create(workspace: WorkspaceId): { sessionId: string }
   /**
@@ -476,6 +689,10 @@ export interface ISessionService {
    */
   appendForTask(taskId: string, message: ChatMessage): void
   restore(sessionId: string): Promise<void>
+  /** Permanently delete a session + its messages (in-memory + persisted). The
+   *  caller is responsible for ensuring the session is mapped into the knowledge
+   *  graph BEFORE calling this, so its knowledge survives the deletion. */
+  deleteSession(sessionId: string): void
   usageTotal(): UsageSummary
   /** Cumulative token usage for a single session (persisted across restarts). */
   usageForSession(sessionId: string): UsageSummary
@@ -493,18 +710,31 @@ export interface SessionPersistence {
   listRecent(limit: number): SessionEntry[]
   /** Most recent session id for a workspace (targeted query, or undefined). */
   latestForWorkspace(workspace: WorkspaceId): string | undefined
+  /** Durable logical-conversation lookup (for per-contact/channel continuity). */
+  sessionForConversation(key: string): string | undefined
+  /** Atomically create or replace a logical-conversation binding. */
+  bindConversation(key: string, sessionId: string, workspace: WorkspaceId): void
   getSession(id: string): SessionEntry | undefined
   insertMessage(m: { sessionId: string; role: 'user' | 'assistant' | 'system'; content: string; meta?: string }): void
   listMessages(sessionId: string): SessionMessage[]
+  /** Delete a session and all its messages. */
+  deleteSession(id: string): void
   upsertUsage(d: { sessionId: string; inputTokens: number; outputTokens: number; costUsd?: number }): void
-  /** Append a usage delta to the ledger, stamped with workspace + time, so
-   *  totals can be bucketed by calendar month and split per workspace. */
+  /** Append a usage delta to the ledger, stamped with workspace + time (and,
+   *  when known, the model + provider-conditional cached/reasoning tokens +
+   *  response latency), so totals can be bucketed by month, workspace, and
+   *  model. The extra fields are OPTIONAL — a caller that omits them records a
+   *  base row exactly as before. */
   recordUsageEvent(d: {
     sessionId: string
     workspace: WorkspaceId
     inputTokens: number
     outputTokens: number
     costUsd?: number
+    model?: string
+    cachedTokens?: number
+    reasoningTokens?: number
+    latencyMs?: number
   }): void
   sumUsage(): UsageSummary
   /** Cumulative usage for one session. */
@@ -604,6 +834,19 @@ export interface WhatsAppPersistence {
   listContacts(): import('@shared/types').WhatsAppContact[]
   insertMessage(m: import('@shared/types').WhatsAppMessage): void
   listMessages(jid: string): import('@shared/types').WhatsAppMessage[]
+  /** Pending replies grouped by contact, in FIFO order. */
+  listOutbound(): Array<{ jid: string; texts: string[] }>
+  /** Replace one contact's durable pending-reply queue atomically. */
+  replaceOutbound(jid: string, texts: string[]): void
+  /**
+   * Persist an inbound turn that crashed/timed out before producing a reply so
+   * no inbound message is silently lost (§2.12). `attempts` is a bounded retry
+   * counter carried on the record (1 on first capture) so a later retry can be
+   * capped — this is a recovery store, not an auto-redelivery loop.
+   */
+  insertDeadLetter(entry: { jid: string; text: string; reason: string; attempts: number }): void
+  /** All dead-lettered inbound turns (oldest → newest) for inspection/retry. */
+  listDeadLetters(): import('@shared/types').WhatsAppDeadLetter[]
   /** Remove all persisted contacts + messages (called when the user unlinks). */
   clearAll(): void
 }
@@ -786,6 +1029,41 @@ export interface DesktopShot {
   height: number
 }
 
+/**
+ * One enumerated on-screen UI element from the desktop accessibility / element
+ * tree (§2.32) — the non-vision analogue of a `browser_snapshot` row. A stable
+ * `ref` + role/label + a normalized center the agent can target WITHOUT a
+ * screenshot, so a text-only model can orient on the desktop. `bounds`
+ * (normalized) is optional extra context.
+ */
+export interface DesktopElement {
+  /** Stable index the model targets (analogous to the browser `data-codexa-ref`). */
+  ref: number
+  /** Accessibility role (e.g. 'button', 'text', 'menu item', 'window'). */
+  role: string
+  /** Human-readable name/label ('' when the element is unlabeled). */
+  label: string
+  /** Normalized [0,1] center point for pointer targeting. */
+  center: { x: number; y: number }
+  /** Optional normalized [0,1] bounds of the element. */
+  bounds?: { x: number; y: number; width: number; height: number }
+}
+
+/**
+ * Result of a desktop element-tree read. `available` is false whenever the
+ * accessibility bridge is absent (no AT-SPI, no display — the headless/CI
+ * condition) OR the read failed; in that case `elements` is empty and the read
+ * NEVER throws. When `available` is true, this is the non-vision
+ * "element-coordinate source" that relaxes the requires-vision pointer guard
+ * (§2.31/§2.32) — a text-only model can target the listed elements.
+ */
+export interface DesktopElementTree {
+  available: boolean
+  elements: DesktopElement[]
+  /** Optional human-readable reason (e.g. why the read is unavailable). */
+  detail?: string
+}
+
 /** Coordinates are normalized [0,1] (UI-TARS style) and scaled to screen size. */
 export interface IDesktopController {
   screenshot(): Promise<DesktopShot>
@@ -810,6 +1088,24 @@ export interface IDesktopController {
   focusWindow(query: string): Promise<boolean>
   /** Title of the currently focused window. */
   activeWindow(): Promise<string>
+  /**
+   * Whether the non-vision element/accessibility read is usable right now (a
+   * bridge is present + a display). Synchronous, cheap, and NEVER throws so the
+   * desktop tools can consult it as `hasElementCoordinateSource` on every call.
+   * When true, a no-vision model's coordinate pointer tools are no longer gated
+   * because {@link elementTree} gives it a way to target elements (§2.32).
+   */
+  elementSourceAvailable(): boolean
+  /**
+   * Read the desktop accessibility / element tree as coordinate-bearing
+   * elements so a text-only model can orient WITHOUT a screenshot (the
+   * `desktop_snapshot` tool, analogous to `browser_snapshot`). GUARDED: returns
+   * `{ available: false, elements: [] }` when no bridge/display is present — it
+   * never assumes a live X session and never throws (headless/CI-safe). The
+   * LIVE AT-SPI/window-tree enumeration on a real X session is deferred to
+   * Task 11 (Requirement 3.17).
+   */
+  elementTree(): Promise<DesktopElementTree>
 }
 
 // ── Embedded browser control (agent-driven WebContentsView) ──────────────────

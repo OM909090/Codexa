@@ -19,6 +19,7 @@ const FORWARDS: ReadonlyArray<readonly [BusEventName, string]> = [
   ['voice:transcript', IPC.voiceTranscript],
   ['voice:notice', IPC.voiceNotice],
   ['settings:changed', IPC.settingsChanged],
+  ['app:error', IPC.appError],
   ['workspace:active-changed', IPC.workspaceActiveChanged],
   ['mcp:tools-changed', IPC.mcpToolsChanged],
   ['browser:state', IPC.browserState],
@@ -33,7 +34,13 @@ const FORWARDS: ReadonlyArray<readonly [BusEventName, string]> = [
   ['whatsapp:message', IPC.whatsappMessage],
   ['knowledge:changed', IPC.knowledgeChanged],
   ['marketplace:changed', IPC.marketplaceChanged],
-  ['orchestration:event', IPC.orchestrationEvent]
+  ['orchestration:event', IPC.orchestrationEvent],
+  // system-stability spine — new renderer-facing signals (additive; existing pairs unchanged).
+  ['tool:failed', IPC.toolFailed],
+  ['channel:health', IPC.channelHealth],
+  ['activity:changed', IPC.activityChanged],
+  ['artifact:changed', IPC.artifactChanged],
+  ['browser:clickmap-stale', IPC.browserClickmapStale]
 ]
 
 /**

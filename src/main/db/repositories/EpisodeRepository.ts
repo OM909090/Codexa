@@ -1,5 +1,14 @@
 import type { Statement, Transaction } from 'better-sqlite3'
 import type { Episode, EpisodeOutcome } from '@shared/ipc'
+
+/** Known episode outcomes (mirrors EpisodeOutcome in src/shared/ipc.ts). A row
+ *  whose stored outcome isn't one of these degrades to 'end_turn' rather than
+ *  surfacing an unchecked cast. */
+const EPISODE_OUTCOMES: readonly EpisodeOutcome[] = ['end_turn', 'max_steps', 'cancelled', 'error']
+
+function toOutcome(v: string | null): EpisodeOutcome {
+  return (EPISODE_OUTCOMES as readonly string[]).includes(v ?? '') ? (v as EpisodeOutcome) : 'end_turn'
+}
 import { isWorkspaceId, type WorkspaceId } from '@shared/types'
 import type { DatabaseService } from '../../core/DatabaseService'
 
@@ -153,7 +162,7 @@ function toEpisode(row: EpisodeRow): Episode {
     goal: row.goal ?? '',
     startedAt: row.started_at ?? 0,
     endedAt: row.ended_at ?? 0,
-    outcome: (row.outcome as EpisodeOutcome) ?? 'end_turn',
+    outcome: toOutcome(row.outcome),
     stepCount: row.step_count ?? 0,
     toolsUsed: parseArr(row.tools_used),
     filesTouched: parseArr(row.files_touched),

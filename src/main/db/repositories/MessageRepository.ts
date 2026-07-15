@@ -37,6 +37,7 @@ export interface NewMessage {
 export class MessageRepository {
   private readonly insertStmt: Statement
   private readonly listBySessionStmt: Statement
+  private readonly deleteBySessionStmt: Statement
 
   constructor(db: DatabaseService) {
     this.insertStmt = db.raw.prepare(
@@ -49,6 +50,12 @@ export class MessageRepository {
        WHERE session_id = ?
        ORDER BY id ASC`
     )
+    this.deleteBySessionStmt = db.raw.prepare(`DELETE FROM messages WHERE session_id = ?`)
+  }
+
+  /** Delete every message belonging to a session (used on session delete). */
+  deleteBySession(sessionId: string): void {
+    this.deleteBySessionStmt.run(sessionId)
   }
 
   insert(message: NewMessage): void {

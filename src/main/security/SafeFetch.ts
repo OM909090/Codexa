@@ -9,8 +9,10 @@ const log = createLogger('security:safe-fetch')
  * Lazily load undici's Agent so we can PIN each request to the exact IP we
  * validated, closing the DNS-rebinding TOCTOU (validate resolves one IP, the
  * bare `fetch` re-resolves and could get a different, private one). Loaded via
- * require in a try/catch: if undici isn't resolvable at runtime we fall back to
- * the un-pinned path (still IP-firewalled, just theoretically rebind-able).
+ * require in a try/catch. If undici isn't resolvable at runtime we CANNOT pin,
+ * so a fetch to a resolved (non-allow-listed) host FAILS CLOSED rather than
+ * proceeding un-pinned — an un-pinned request re-resolves the hostname and can
+ * be rebound to a private address between validation and connect (SSRF).
  */
 const nodeRequire = createRequire(__filename)
 let undiciAgent: (new (opts: unknown) => unknown) | null | undefined
@@ -21,10 +23,34 @@ function getUndiciAgent(): (new (opts: unknown) => unknown) | null {
     const agent = (nodeRequire('undici') as any).Agent
     undiciAgent = (typeof agent === 'function' ? agent : null) as (new (opts: unknown) => unknown) | null
   } catch {
-    log.warn('undici unavailable — SafeFetch cannot pin connections (DNS-rebind window remains)')
+    log.warn('undici unavailable — SafeFetch will FAIL CLOSED on pinned fetches (DNS-rebind guard)')
     undiciAgent = null
   }
   return undiciAgent
+}
+
+/**
+ * Resolve the per-request connection pin for a validated host, failing CLOSED
+ * when a pin is required but cannot be built.
+ *
+ *   - `pinned === null`  → allow-listed host (trusted by name); no pin needed.
+ *   - `pinned` is an IP  → we MUST pin the socket to exactly that address. If
+ *     the pinning transport (undici) is unavailable, `pinnedDispatcher` returns
+ *     no `dispatcher`; issuing an un-pinned fetch would re-resolve the hostname
+ *     and could be rebound to a private target (DNS-rebind SSRF), so we THROW.
+ *
+ * Returns the RequestInit fragment (`{}` or `{ dispatcher }`) to spread.
+ */
+function resolveDispatch(pinned: string | null): { dispatcher?: unknown } {
+  if (pinned === null) return {}
+  const dispatch = pinnedDispatcher(pinned)
+  if (!('dispatcher' in dispatch)) {
+    throw new SafeFetchError(
+      'connection pinning unavailable — refusing un-pinned fetch to avoid DNS-rebind SSRF',
+      'ssrf'
+    )
+  }
+  return dispatch
 }
 
 const DEFAULT_TIMEOUT_MS = 15_000
@@ -120,8 +146,11 @@ export async function safeFetch(rawUrl: string, opts: SafeFetchOptions = {}): Pr
         },
         redirect: 'manual',
         signal: ctl.signal,
-        // Pin to the validated IP (when undici + a concrete pin are available).
-        ...(pinned ? pinnedDispatcher(pinned) : {})
+        // Pin the socket to the exact validated IP. resolveDispatch FAILS CLOSED
+        // (throws) when a pin is required but the pinning transport (undici) is
+        // unavailable, rather than issuing an un-pinned fetch that could be
+        // DNS-rebound to a private target between validation and connect.
+        ...resolveDispatch(pinned)
       } as RequestInit)
     } catch (err) {
       clearTimeout(timer)
@@ -433,7 +462,8 @@ export async function safeFetchBinary(rawUrl: string, opts: SafeFetchOptions = {
         },
         redirect: 'manual',
         signal: ctl.signal,
-        ...(pinned ? pinnedDispatcher(pinned) : {})
+        // Fail-closed pin (see safeFetch): never fetch un-pinned when a pin is required.
+        ...resolveDispatch(pinned)
       } as RequestInit)
     } catch (err) {
       clearTimeout(timer)

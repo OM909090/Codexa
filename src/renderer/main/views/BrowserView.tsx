@@ -86,6 +86,17 @@ export function BrowserView({ workspace = 'assistant' }: { workspace?: Workspace
     return () => { alive = false; unsub() }
   }, [])
 
+  // Browser click-map staleness (§2.33): a navigation / in-page DOM change
+  // invalidated the last snapshot()/inspect ref map. Warn the user (the agent
+  // must take a fresh browser_snapshot before acting on a stale data-codexa-ref).
+  // Consumes the spine signal `browser:clickmap-stale` — no parallel mechanism.
+  useEffect(() => {
+    if (!hasBridge) return
+    return codexa.onBrowserClickmapStale(() => {
+      pushToast('The page changed — the agent needs a fresh snapshot before clicking by reference.', 'warning', 5000)
+    })
+  }, [])
+
   // Esc cancels an in-progress clip. Calls through the ref so it always runs the
   // latest cancelClip (no stale closure), while the listener stays registered
   // for the whole clip session.
@@ -255,6 +266,7 @@ export function BrowserView({ workspace = 'assistant' }: { workspace?: Workspace
         <input
           id="cdx-url"
           className="cdx-browser__url"
+          aria-label="Address bar"
           value={input}
           placeholder="Search or enter address — the agent drives this too"
           onChange={(e) => setInput(e.target.value)}

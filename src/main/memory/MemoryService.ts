@@ -128,6 +128,44 @@ export class MemoryService implements IMemoryService {
     this.store?.saveSummary(key, '')
   }
 
+  compactToTokenBudget(key: string, maxTokens: number): { compactedMessages: number; estimatedTokens: number } {
+    const budget = Math.max(1, Math.floor(maxTokens))
+    const window = this.windows.get(key) ?? []
+    let estimatedTokens = window.reduce((total, message) => total + estimateMessageTokens(message), 0)
+    let compactedMessages = 0
+
+    // Preserve a leading system message; the orchestrator normally supplies its
+    // system prompt separately, but MemoryService supports one defensively.
+    const minimumLength = window[0]?.role === 'system' ? 3 : 2
+    while (estimatedTokens > budget && window.length > minimumLength) {
+      const index = window[0]?.role === 'system' ? 1 : 0
+      const [removed] = window.splice(index, 1)
+      if (!removed) break
+      estimatedTokens -= estimateMessageTokens(removed)
+      compactedMessages++
+      this.appendDigest(key, removed)
+    }
+
+    // Provider protocols require a clean user turn at the front. If compaction
+    // cut immediately before an assistant/tool-result pair, fold those orphaned
+    // rows into the digest as well rather than making ProviderService discard
+    // them silently later.
+    const systemOffset = window[0]?.role === 'system' ? 1 : 0
+    while (window.length > systemOffset + 1) {
+      const first = window[systemOffset]
+      const orphan = first?.role === 'assistant' || Boolean(first?.toolResults?.length)
+      if (!first || !orphan) break
+      window.splice(systemOffset, 1)
+      estimatedTokens -= estimateMessageTokens(first)
+      compactedMessages++
+      this.appendDigest(key, first)
+    }
+
+    if (window.length > 0) this.windows.set(key, window)
+    else this.windows.delete(key)
+    return { compactedMessages, estimatedTokens: Math.max(0, estimatedTokens) }
+  }
+
   /** Number of active conversations (diagnostics). */
   get conversationCount(): number {
     return this.windows.size
@@ -220,7 +258,7 @@ export class MemoryService implements IMemoryService {
   /** Fold one evicted turn into the rolling digest, capped at DIGEST_LIMIT. */
   private appendDigest(key: string, m: ChatMessage): void {
     if (m.role === 'system') return
-    const text = (m.content ?? '').trim()
+    const text = digestText(m)
     if (!text) return
     this.hydrate(key)
     const line = `${m.role === 'assistant' ? 'Assistant' : 'User'}: ${truncate(text, 240)}`
@@ -231,6 +269,31 @@ export class MemoryService implements IMemoryService {
     // Persist so the gist survives a restart and is re-pinned next session.
     try { this.store?.saveSummary(key, next) } catch { /* best-effort */ }
   }
+}
+
+function estimateMessageTokens(message: ChatMessage): number {
+  let chars = message.content?.length ?? 0
+  if (message.toolUses?.length) chars += JSON.stringify(message.toolUses).length
+  if (message.toolResults?.length) chars += JSON.stringify(message.toolResults).length
+  if (message.images?.length) chars += message.images.reduce((total, image) => total + Math.min(image.length, 8_000), 0)
+  return Math.max(1, Math.ceil(chars / 4))
+}
+
+function digestText(message: ChatMessage): string {
+  const parts: string[] = []
+  const content = (message.content ?? '').trim()
+  if (content) parts.push(content)
+  if (message.toolUses?.length) {
+    parts.push(`Tools requested: ${message.toolUses.map((tool) => tool.name).join(', ')}`)
+  }
+  if (message.toolResults?.length) {
+    const results = message.toolResults
+      .map((result) => result.content.trim())
+      .filter(Boolean)
+      .join(' | ')
+    if (results) parts.push(`Tool outcomes: ${results}`)
+  }
+  return parts.join(' ').trim()
 }
 
 function truncate(s: string, max: number): string {

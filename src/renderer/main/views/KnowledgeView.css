@@ -203,12 +203,17 @@
   .cdx-kg__inspector { display: none; }
 }
 
+/* Base Stat_Container. Kept in lockstep with the Dashboard.css definition (both
+   are globally bundled; the last-declared wins for every `.cdx-panel`) so the
+   box reads as a clearly-defined container in every view regardless of load
+   order — a defined border + soft shadow (Req 6.1). */
 .cdx-panel {
   background: var(--cdx-glass-l1-bg);
   backdrop-filter: var(--cdx-glass-l1-blur) var(--cdx-glass-saturate);
   -webkit-backdrop-filter: var(--cdx-glass-l1-blur) var(--cdx-glass-saturate);
-  border: 1px solid var(--cdx-border-subtle);
+  border: 1px solid var(--cdx-border-default, var(--cdx-border-subtle));
   border-radius: var(--cdx-radius-panel);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.04);
 }
 
 .cdx-kg__canvas {

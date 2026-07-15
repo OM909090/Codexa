@@ -99,7 +99,7 @@ export function WhatsAppView() {
               Unlink
             </Button>
           ) : (
-            <Button size="sm" variant="solid" leading={<RefreshCw size={14} />} onClick={handleConnect}>
+            <Button size="sm" variant="solid" leading={<RefreshCw size={14} />} onClick={handleConnect} disabled={state.status === 'connecting'}>
               {state.status === 'connecting' ? 'Connecting…' : 'Generate QR'}
             </Button>
           )}
@@ -182,7 +182,7 @@ export function WhatsAppView() {
                   ) : (
                     selectedMsgs.map((m, i) => (
                       <motion.div
-                        key={i}
+                        key={`${m.jid}-${m.createdAt}-${i}`}
                         className={`cdx-wa__msg ${m.direction}`}
                         initial={{ opacity: 0, y: 4 }}
                         animate={{ opacity: 1, y: 0 }}

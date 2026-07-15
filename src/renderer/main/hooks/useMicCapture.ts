@@ -14,8 +14,14 @@ export function useMicCapture() {
   const recorderRef = useRef<MediaRecorder | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
   const chunksRef = useRef<Blob[]>([])
+  // True between start() and stop()/unmount. Guards the async gap in start(): if
+  // we were stopped or unmounted while the mic-permission prompt was open, the
+  // resolved stream must be released rather than starting an orphaned recorder
+  // (which would leave the OS mic indicator on and `recording` stuck true).
+  const wantActiveRef = useRef(false)
 
   const stop = useCallback(() => {
+    wantActiveRef.current = false
     const rec = recorderRef.current
     try {
       if (rec && rec.state !== 'inactive') rec.stop()
@@ -32,11 +38,18 @@ export function useMicCapture() {
       setError('Microphone unavailable')
       return
     }
+    wantActiveRef.current = true
     let stream: MediaStream
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true })
     } catch {
       setError('Microphone access denied')
+      return
+    }
+    // Stopped or unmounted while the permission prompt was open → release the
+    // freshly-granted stream and bail instead of starting an orphaned recorder.
+    if (!wantActiveRef.current) {
+      stream.getTracks().forEach((t) => t.stop())
       return
     }
     streamRef.current = stream
@@ -77,6 +90,7 @@ export function useMicCapture() {
   // Tear down on unmount so the mic light never stays on.
   useEffect(() => {
     return () => {
+      wantActiveRef.current = false
       const wasRecording = recorderRef.current && recorderRef.current.state !== 'inactive'
       try {
         if (wasRecording) recorderRef.current?.stop()

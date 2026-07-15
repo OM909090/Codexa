@@ -88,7 +88,22 @@ export type AgentEvent =
   | { type: 'tool_result'; taskId: string; workspace: WorkspaceId; toolId: string; result: string; isError?: boolean; images?: string[] }
   | { type: 'diff'; taskId: string; workspace: WorkspaceId; toolId: string; path: string; added: number; removed: number }
   | { type: 'frame'; taskId: string; workspace: WorkspaceId; image: string; source: 'desktop' | 'browser' }
-  | { type: 'usage'; taskId: string; workspace: WorkspaceId; inputTokens: number; outputTokens: number; costUsd?: number }
+  | {
+      type: 'usage'
+      taskId: string
+      workspace: WorkspaceId
+      inputTokens: number
+      outputTokens: number
+      costUsd?: number
+      /** Resolved model id that produced this response (per-model usage metrics). */
+      model?: string
+      /** Wall-clock request latency in milliseconds. */
+      latencyMs?: number
+      /** Prompt tokens served from a provider-side cache, when reported. */
+      cachedTokens?: number
+      /** Reasoning/thinking tokens, when the provider reports them. */
+      reasoningTokens?: number
+    }
   | { type: 'error'; taskId: string; workspace: WorkspaceId; message: string }
   // Transient, non-fatal status the user should see (e.g. "rate limited —
   // retrying in 10s…"). Surfaced as a subtle timeline row, not an error.
@@ -96,7 +111,34 @@ export type AgentEvent =
   // The agent's live task checklist (plan). Replaced wholesale each update so
   // the UI can render a to-do list that ticks off as the work progresses.
   | { type: 'todos'; taskId: string; workspace: WorkspaceId; items: TodoItem[] }
-  | { type: 'done'; taskId: string; workspace: WorkspaceId; reason: 'end_turn' | 'cancelled' | 'error' | 'max_steps' }
+  // Terminal reason for a task. The first four values are the original enum;
+  // the trailing five are the extended abnormal-stop taxonomy so a specific
+  // cause is preserved instead of collapsing every abnormal halt into `error`.
+  // This union is APPEND-ONLY — existing consumers that only handle the first
+  // four fall through to their default branches unchanged.
+  //
+  // The narrow `EpisodeOutcome` (src/shared/ipc.ts) stays fixed; the
+  // Orchestrator maps the new reasons down when recording an episode so
+  // `EpisodeRepository` / episode consumers are untouched:
+  //   context_exhausted → 'error'   rate_limited → 'error'
+  //   model_error       → 'error'   crashed      → 'error'
+  //   tool_failure      → 'error'
+  //   end_turn / max_steps / cancelled → unchanged (same value)
+  | {
+      type: 'done'
+      taskId: string
+      workspace: WorkspaceId
+      reason:
+        | 'end_turn'
+        | 'cancelled'
+        | 'error'
+        | 'max_steps'
+        | 'context_exhausted'
+        | 'rate_limited'
+        | 'tool_failure'
+        | 'model_error'
+        | 'crashed'
+    }
   | { type: 'session_status'; workspace: WorkspaceId; status: 'idle' | 'running' | 'error'; title?: string; toolCount?: number }
   // Progress of a subagent spawned by the parent orchestrator (assistant/code
   // only). Multiplexed on the same stream, keyed by `subAgentId`, so the UI can
@@ -210,6 +252,90 @@ export interface VoiceNotice {
   hint?: string
 }
 
+// ── App-wide error contract (fail loud, degrade gracefully) ─────────────────
+/** Severity of an {@link AppError} — drives how the UI surfaces it. */
+export type AppErrorSeverity = 'info' | 'warning' | 'error' | 'fatal'
+
+/**
+ * The single error envelope. Emitted on the `app:error` bus event and forwarded
+ * to the renderer. Any subsystem that catches a failure it can't fully recover
+ * from reports one of these (via `reportError`) instead of swallowing it — so
+ * nothing fails silently. `technicalDetail` is for logs/debugging;
+ * `userMessage` is what the UI shows.
+ */
+export interface AppError {
+  /** Stable, machine-readable code (e.g. 'process.uncaught_exception'). */
+  code: string
+  /** Subsystem that raised it (e.g. 'voice', 'telegram', 'provider', 'process'). */
+  source: string
+  severity: AppErrorSeverity
+  /** Short, human-facing message safe to show in a toast. */
+  userMessage: string
+  /** Full technical detail (stack/message) for logs — may be omitted from the UI. */
+  technicalDetail?: string
+  /** Whether the subsystem recovered / will retry automatically. */
+  recoverable?: boolean
+  /** Optional next step the user can take. */
+  suggestedAction?: string
+  /** When it happened (ms epoch). */
+  at: number
+}
+
+// ── Channel health / tool failure / live activity ───────────────────────────
+// These accompany the error contract as the typed payloads for the new
+// renderer-facing signals (`channel:health`, `tool:failed`, `activity:changed`).
+// They are contract-only here — emitters and consumers are wired in later
+// tasks. All three flow over the existing bus/fanout/IPC spine, never a new
+// notification mechanism.
+
+/**
+ * Live health of one long-lived channel. Emitted on `channel:health` at real
+ * transitions so the frontend can show whether Voice/Telegram/WhatsApp are
+ * alive, degraded, disconnected, or retrying.
+ */
+export interface ChannelHealth {
+  channel: 'voice' | 'telegram' | 'whatsapp'
+  status: 'connected' | 'degraded' | 'disconnected' | 'retrying'
+  /** Optional short reason/context for the current status. */
+  detail?: string
+  /** When the transition happened (ms epoch). */
+  at: number
+}
+
+/**
+ * A distinct, surfaceable tool failure. Emitted on `tool:failed` in ADDITION to
+ * the inline `tool_result { isError }` timeline row, so a tool failure can be
+ * surfaced globally (toast/indicator) rather than looking like a success.
+ */
+export interface ToolFailure {
+  taskId: string
+  workspace: WorkspaceId
+  toolId: string
+  name: string
+  message: string
+  /** When it failed (ms epoch). */
+  at: number
+}
+
+/**
+ * A snapshot of what is live per workspace/channel — which session is active
+ * and what it is currently doing. Served via `getActivitySnapshot()` and pushed
+ * on `activity:changed`, so the frontend can bind a live "what's happening" view
+ * without waiting for the next event.
+ */
+export interface ActivitySnapshot {
+  workspace: WorkspaceId
+  sessionId?: string
+  status: 'idle' | 'running' | 'error'
+  title?: string
+  /** Human-readable current activity (e.g. "Reading SettingsPage.tsx"). */
+  activity?: string
+  /** The channel driving this workspace's session, when applicable. */
+  channel?: ChannelHealth['channel']
+  /** When the snapshot was last updated (ms epoch). */
+  updatedAt: number
+}
+
 // ── Platforms (session grouping) ────────────────────────────────────────────
 export type PlatformId = 'desktop' | 'code_editor' | 'telegram'
 
@@ -240,6 +366,10 @@ export interface WhatsAppContact {
   status: WhatsAppContactStatus
   lastActiveAt?: number
   paused?: boolean
+  /** Corrupted-session hold: auto-reply is suspended for this contact after
+   *  repeated consecutive turn failures poisoned its context. Additive +
+   *  nullable — old persisted rows load as not-quarantined (defaults false). */
+  quarantined?: boolean
   unread?: number
   /** E.164 phone (without +) when the JID is a real phone number. */
   phone?: string
@@ -264,6 +394,24 @@ export interface WhatsAppMessage {
   jid: string
   direction: 'inbound' | 'outbound'
   text: string
+  createdAt: number
+}
+
+/**
+ * An inbound WhatsApp turn that crashed or timed out before producing a reply,
+ * captured in the durable dead-letter store IN ADDITION to the Phase-1 apology
+ * so no inbound message is ever silently lost (§2.12 / Property 11). `attempts`
+ * is a bounded processing/retry counter carried on the record so a later retry
+ * can be capped — the store is the recovery surface, not an auto-redelivery loop.
+ */
+export interface WhatsAppDeadLetter {
+  jid: string
+  /** The original inbound message text that failed to be processed. */
+  text: string
+  /** Why the turn failed (crash message / 'turn timed out'). */
+  reason: string
+  /** Processing attempts made so far (1 on first capture). */
+  attempts: number
   createdAt: number
 }
 

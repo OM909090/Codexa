@@ -43,7 +43,13 @@ export function createSubAgentTools(subagents: ISubAgentService): Tool[] {
                 items: { type: 'string' },
                 description: 'Optional hard constraints (stack, conventions, files to avoid).'
               },
-              context: { type: 'string', description: 'Optional extra context (a spec/API contract snippet).' }
+              context: { type: 'string', description: 'Optional extra context (a spec/API contract snippet).' },
+              id: { type: 'string', description: 'Optional stable id so other subagents can declare a dependency on this one.' },
+              dependsOn: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Ids of subagents that must finish before this one starts (a DAG edge). A dependent receives its upstreams\u2019 summaries + shared artifacts as context. Use this to sequence work (e.g. an analyzer that depends on a mapper) instead of assuming order.'
+              }
             },
             required: ['task']
           }
@@ -81,7 +87,7 @@ export function createSubAgentTools(subagents: ISubAgentService): Tool[] {
   return [spawn]
 }
 
-function normalizeSpecs(raw: unknown): SubAgentSpec[] {
+export function normalizeSpecs(raw: unknown): SubAgentSpec[] {
   if (!Array.isArray(raw)) return []
   const out: SubAgentSpec[] = []
   for (const item of raw.slice(0, 8)) {
@@ -94,7 +100,14 @@ function normalizeSpecs(raw: unknown): SubAgentSpec[] {
       task,
       goal: typeof o.goal === 'string' ? o.goal.trim() : undefined,
       constraints: Array.isArray(o.constraints) ? o.constraints.filter((c): c is string => typeof c === 'string').slice(0, 20) : undefined,
-      context: typeof o.context === 'string' ? o.context : undefined
+      context: typeof o.context === 'string' ? o.context : undefined,
+      // A caller-supplied stable id + dependency edges let the parent declare a
+      // DAG (e.g. analyzer dependsOn mapper); the scheduler honors both. Dropped
+      // before → dependency ordering was unreachable via the tool (S13).
+      id: typeof o.id === 'string' && o.id.trim() ? o.id.trim() : undefined,
+      dependsOn: Array.isArray(o.dependsOn)
+        ? o.dependsOn.filter((d): d is string => typeof d === 'string' && d.trim().length > 0).slice(0, 8)
+        : undefined
     })
   }
   return out

@@ -1,6 +1,7 @@
 import type { AgentEvent, ChatMessage, SubAgentStatus, ToolResultPayload, WorkspaceId } from '@shared/types'
 import { createLogger } from '@shared/logger'
 import { redactSecretsInText } from '../security/EnvScrubber'
+import { reportError } from '../core/ErrorReporter'
 import type {
   ArtifactPersistence,
   IApprovalService,
@@ -13,11 +14,13 @@ import type {
   IToolRegistry,
   ISubAgentService,
   ProviderCallOptions,
+  SubAgentPersistence,
   SubAgentSpec,
   SubAgentRunResult,
   ToolResult
 } from '../contracts'
 import type { ToolDefinition } from './types'
+import type { SubAgentModelContext } from './subAgentModelSelect'
 
 /** Hooks the scheduler passes into a running subagent so a BLOCKED subagent
  *  (awaiting human guidance) frees its concurrency slot for peers instead of
@@ -113,6 +116,16 @@ interface PendingCall { id: string; name: string; inputJson: string }
  *  the backstop against that fan-out (a slow-motion fork bomb). */
 const MAX_SUBAGENTS_PER_TASK = 40
 
+/**
+ * Bounded per-node re-dispatch budget for FAILED subagents (§2.17). After a
+ * batch settles, the parent audits it and re-runs each failed node this many
+ * times before escalating loudly — small on purpose: a subagent that fails
+ * even after a fresh attempt is escalated, not retried indefinitely. Every
+ * re-dispatch still counts against `MAX_SUBAGENTS_PER_TASK` and the cumulative
+ * `subAgentTokenBudget`, so retries can never breach the per-task ceilings.
+ */
+const SUBAGENT_RETRY_CAP = 1
+
 export class SubAgentService implements ISubAgentService {
   /** subAgentId → resolver for a blocked subagent awaiting user guidance. */
   private readonly blocked = new Map<string, (guidance: string | null) => void>()
@@ -141,9 +154,21 @@ export class SubAgentService implements ISubAgentService {
       subAgentInterventionMs: number
       subAgentTokenBudget: number
     },
-    /** Per-call provider overrides for subagents (cheaper model / lower effort).
-     *  Optional — omitted means subagents use the configured main model. */
-    private readonly getModelOpts?: () => ProviderCallOptions
+    /** Per-subagent provider overrides (model tier + reasoning effort). Called
+     *  once per turn with the running subagent's selection context ({@link
+     *  SubAgentModelContext}: role/task/context) so the composition root can
+     *  AUTO-SELECT the model by task type / capability / context size (§2.20) —
+     *  the explicit `provider.subAgentModel` override still wins verbatim. The
+     *  `ctx` is optional so a context-free call falls back to the override/main
+     *  model exactly as before. Optional — omitted means subagents use the
+     *  configured main model. */
+    private readonly getModelOpts?: (ctx?: SubAgentModelContext) => ProviderCallOptions,
+    /** Persist EACH settled subagent's result, keyed by the parent task id
+     *  (§2.18), so a batch's per-node outcomes survive beyond the aggregate
+     *  string. Optional — undefined (no db) → persistence is a no-op and the
+     *  batch behaves exactly as before. Additive: never replaces `lastResults`
+     *  or the aggregate summary. */
+    private readonly subAgentResults?: SubAgentPersistence
   ) {}
 
   private get maxParallel(): number { return this.getLimits?.().subAgentMaxParallel ?? MAX_PARALLEL }
@@ -192,6 +217,16 @@ export class SubAgentService implements ISubAgentService {
     })
 
     const results = await this.schedule(parentTaskId, workspace, nodes, signal)
+    // Audit the settled batch (§2.17): if any node ended `failed`, bounded-
+    // re-dispatch the recoverable ones and, if any remain failed, escalate
+    // loudly via the error contract. No-op when every node completed, so
+    // all-completed batches behave EXACTLY as before (¬C(X) — Property 15).
+    await this.auditFailedBatch(parentTaskId, workspace, nodes, results, signal)
+    // §2.18: persist EACH subagent's FINAL result (post-audit, so retries are
+    // reflected), keyed by the parent task id, so the batch's per-node outcomes
+    // survive beyond the aggregate string. Purely additive — the aggregate +
+    // `lastResults` below are unchanged. No-op when no store is injected.
+    this.persistResults(parentTaskId, results)
     const warnings = supervise(results)
     this.emitSupervisor(parentTaskId, workspace, results, warnings)
     let out = renderAggregate(results, warnings, this.artifacts?.list(workspace, 50) ?? [])
@@ -230,12 +265,138 @@ export class SubAgentService implements ISubAgentService {
    *  map should still have a ceiling for defense-in-depth). */
   private pruneSpawnCounts(): void {
     const MAX_TRACKED_TASKS = 2_000
-    if (this.spawnCounts.size <= MAX_TRACKED_TASKS) return
-    const excess = this.spawnCounts.size - MAX_TRACKED_TASKS
-    let i = 0
-    for (const key of this.spawnCounts.keys()) {
-      if (i++ >= excess) break
-      this.spawnCounts.delete(key)
+    pruneCounterMap(this.spawnCounts, MAX_TRACKED_TASKS)
+    // tokenCounts is written per running task (addTokens) and, like spawnCounts,
+    // is never keyed-deleted on task completion — bound it too so a long-lived
+    // session with many distinct parent tasks can't grow it without limit.
+    pruneCounterMap(this.tokenCounts, MAX_TRACKED_TASKS)
+  }
+
+  /**
+   * Persist each settled subagent's FINAL result keyed by the parent task id
+   * (§2.18 / Property 16). Called once per {@link spawnBatch}, AFTER the audit
+   * (task 5.2) has merged any retry outcomes into `results`, so the persisted
+   * status reflects the true post-retry result. Additive — the aggregate
+   * summary + `lastResults` are unchanged; a batch WITHOUT a store still runs
+   * and returns identically (the guard makes persistence a no-op). Best-effort:
+   * a persistence failure is logged, never thrown (it must never crash a batch).
+   */
+  private persistResults(parentTaskId: string, results: SubAgentResult[]): void {
+    if (!this.subAgentResults) return
+    for (const r of results) {
+      try {
+        this.subAgentResults.insert({
+          parentTaskId,
+          subAgentId: r.subAgentId,
+          role: r.role,
+          title: r.title,
+          status: r.status,
+          summary: r.summary,
+          filesTouched: r.filesTouched,
+          ...(r.error !== undefined ? { error: r.error } : {})
+        })
+      } catch (err) {
+        log.debug('subagent result persist failed', err)
+      }
+    }
+  }
+
+  /**
+   * Audit a settled batch and ACT on failures (§2.17 / Property 14). Today's
+   * `supervise()` only appends a warning string — a failed subagent is neither
+   * retried nor escalated, so the parent silently proceeds on incomplete work.
+   *
+   * This adds a bounded audit/retry loop AROUND the existing scheduler (never
+   * inside it — the DAG scheduling in {@link schedule} is unchanged):
+   *   • A failed node is RE-DISPATCHED only when every dependency it declared is
+   *     now `completed` — so a node whose upstream is still failed (or a cycle /
+   *     unknown-dependency validation failure, whose dep never completes) is NOT
+   *     retried and stays failed. Recoverable nodes re-run through the SAME
+   *     {@link schedule} path for up to {@link SUBAGENT_RETRY_CAP} rounds, and a
+   *     retried node that completes flips to `completed` (merged in place).
+   *   • Retries respect the SAME safety accounting as the initial dispatch: they
+   *     count against `MAX_SUBAGENTS_PER_TASK` via `spawnCounts`, and a retry is
+   *     skipped once the cumulative `subAgentTokenBudget` is exhausted — a retry
+   *     can never push either ceiling past its limit.
+   *   • If one or more nodes are STILL failed after the bounded retries, escalate
+   *     loudly with `reportError({ code: 'subagent.batch_failed', … })` — IN
+   *     ADDITION to (never replacing) the supervisor warning + `emitSupervisor`.
+   *
+   * Mutates `results` in place so the aggregate summary, supervisor row, and
+   * `spawnBatchDetailed` all reflect the final post-retry outcomes. Never throws.
+   */
+  private async auditFailedBatch(
+    parentTaskId: string,
+    workspace: WorkspaceId,
+    nodes: SubAgentNode[],
+    results: SubAgentResult[],
+    signal: AbortSignal
+  ): Promise<void> {
+    // ¬C(X): a batch with no failure behaves exactly as before — no audit, no
+    // retry, no escalation (Property 15 preservation).
+    if (!results.some((r) => r.status === 'failed')) return
+
+    for (let round = 0; round < SUBAGENT_RETRY_CAP; round++) {
+      if (signal.aborted) break
+      // A budget-exhausted retry stops before dispatching another turn.
+      if (this.tokenBudgetExceeded(parentTaskId)) break
+
+      const statusById = new Map(results.map((r) => [r.id, r.status]))
+      // A failed node is recoverable only if EVERY declared dependency has now
+      // COMPLETED. Keeping unknown/self deps in this check (they never reach
+      // `completed`) means cycle + unknown-dependency validation failures are
+      // never retried — only genuine execution failures with satisfied deps are.
+      const recoverable = nodes.filter((n) => {
+        if (statusById.get(n.id) !== 'failed') return false
+        return (n.dependsOn ?? [])
+          .filter((d) => d !== n.id)
+          .every((d) => statusById.get(d) === 'completed')
+      })
+      if (recoverable.length === 0) break
+
+      // Re-dispatch counts against the cumulative per-task ceiling via the SAME
+      // `spawnCounts` accounting the initial dispatch used — so retries can't
+      // exceed `MAX_SUBAGENTS_PER_TASK`.
+      const spawnedSoFar = this.spawnCounts.get(parentTaskId) ?? 0
+      const remaining = Math.max(0, MAX_SUBAGENTS_PER_TASK - spawnedSoFar)
+      if (remaining === 0) break
+      const retryNodes = recoverable.slice(0, remaining)
+      this.spawnCounts.delete(parentTaskId)
+      this.spawnCounts.set(parentTaskId, spawnedSoFar + retryNodes.length)
+      this.pruneSpawnCounts()
+
+      // Every dependency of a recoverable node has completed, so it is runnable
+      // standalone; drop the (satisfied) dep edges so the re-run through
+      // `schedule` doesn't flag the completed upstreams as unknown ids.
+      const retryIds = new Set(retryNodes.map((n) => n.id))
+      const scheduled: SubAgentNode[] = retryNodes.map((n) => ({
+        ...n,
+        dependsOn: (n.dependsOn ?? []).filter((d) => retryIds.has(d))
+      }))
+
+      const retried = await this.schedule(parentTaskId, workspace, scheduled, signal)
+      // Merge retry outcomes in place — a retried node that completes flips to completed.
+      for (const rr of retried) {
+        const idx = results.findIndex((r) => r.id === rr.id)
+        if (idx >= 0) results[idx] = rr
+      }
+    }
+
+    // Loud escalation if the bounded retries didn't clear every failure. This is
+    // ADDITIVE to the supervisor warning string + `emitSupervisor` below.
+    const stillFailed = results.filter((r) => r.status === 'failed')
+    if (stillFailed.length > 0) {
+      const detail = stillFailed
+        .map((r) => `${r.id} [${r.role}]: ${r.error ?? 'unknown error'}`)
+        .join('; ')
+      reportError(this.bus, {
+        code: 'subagent.batch_failed',
+        source: 'subagent',
+        severity: 'warning',
+        userMessage: `${stillFailed.length} subagent${stillFailed.length === 1 ? '' : 's'} failed after retry.`,
+        error: detail,
+        recoverable: true
+      })
     }
   }
 
@@ -261,10 +422,44 @@ export class SubAgentService implements ISubAgentService {
     // starve the rest of the wave.
     let blocked = 0
 
+    const failNode = (id: string, error: string): void => {
+      const node = byId.get(id)
+      if (!node) return
+      done.set(id, {
+        id,
+        subAgentId: id,
+        role: node.role || 'Assistant',
+        title: deriveTitle(node.task),
+        status: 'failed',
+        summary: `Not run: ${error}`,
+        filesTouched: [],
+        error
+      })
+      remaining.delete(id)
+      this.emit(parentTaskId, workspace, id, node.role || 'Assistant', deriveTitle(node.task), 'failed', {
+        error,
+        detail: `Not run: ${error}`
+      })
+    }
+
+    // Validate the DAG up front and FAIL CLOSED. Force-running a cycle (the old
+    // behavior) executed dependents without their upstream context — the exact
+    // out-of-order corruption dependsOn exists to prevent. An unknown id is a
+    // caller typo, silently ignoring it has the same effect.
+    for (const node of nodes) {
+      const unknown = (node.dependsOn ?? []).filter((dep) => dep !== node.id && !byId.has(dep))
+      if (unknown.length > 0) {
+        failNode(node.id, `unknown dependency id(s): ${unknown.join(', ')} — declared dependencies must match spawned agent ids.`)
+      }
+    }
+    for (const id of findDependencyCycles(nodes, byId)) {
+      if (!done.has(id)) failNode(id, 'dependency cycle detected — restructure dependsOn so it forms a DAG.')
+    }
+
     const depsMet = (id: string): boolean =>
-      (byId.get(id)!.dependsOn ?? [])
+      (byId.get(id)?.dependsOn ?? [])
         .filter((d) => byId.has(d) && d !== id)
-        .every((d) => done.has(d))
+        .every((d) => done.get(d)?.status === 'completed' || done.has(d))
 
     return new Promise<SubAgentResult[]>((resolveAll) => {
       const finalize = (): SubAgentResult[] =>
@@ -291,11 +486,17 @@ export class SubAgentService implements ISubAgentService {
         if (remaining.size === 0 && inFlight.size === 0) { resolveAll(finalize()); return }
         const max = this.maxParallel
         while (inFlight.size - blocked < max) {
-          let ready = [...remaining].filter((id) => !inFlight.has(id) && depsMet(id))
-          // Nothing ready but nothing running → a cycle or dangling dep. Break
-          // the deadlock by force-running the remainder (deps best-effort).
+          const ready = [...remaining].filter((id) => !inFlight.has(id) && depsMet(id))
+          // Nothing ready and nothing running should be impossible now that
+          // cycles/unknown deps fail during validation — treat any residue as a
+          // scheduler invariant violation and fail it visibly instead of
+          // force-running dependents without their upstream context.
           if (ready.length === 0 && inFlight.size === 0 && remaining.size > 0) {
-            ready = [...remaining].filter((id) => !inFlight.has(id))
+            for (const id of [...remaining]) {
+              failNode(id, 'unschedulable: its dependencies never became runnable.')
+            }
+            resolveAll(finalize())
+            return
           }
           const id = ready[0]
           if (id === undefined) break
@@ -386,6 +587,14 @@ export class SubAgentService implements ISubAgentService {
     const loop = new SubLoopDetector()
     const role = (node.role || 'Assistant').trim()
     const title = deriveTitle(node.task)
+    // Per-subagent model-selection context (§2.20): the subtask's role/task/
+    // context drive the auto-select heuristic in the injected `getModelOpts`.
+    // Stable for this subagent, so its model tier is consistent across turns.
+    const modelCtx: SubAgentModelContext = {
+      role,
+      task: node.task,
+      ...(node.context ? { context: node.context } : {})
+    }
     this.guidance.set(subAgentId, [])
     this.emit(parentTaskId, workspace, subAgentId, role, title, 'spawned', { detail: 'Starting…' })
 
@@ -429,7 +638,11 @@ export class SubAgentService implements ISubAgentService {
         // subagent cleanly before another expensive turn if the shared budget
         // is exhausted (a fan-out of many subagents can't burn tokens forever).
         if (this.tokenBudgetExceeded(parentTaskId)) {
-          return fin('completed', undefined, 'Stopped: the task\u2019s subagent token budget was exhausted.')
+          return fin(
+            'failed',
+            'subagent token budget exhausted before the task finished.',
+            'Stopped: the task\u2019s subagent token budget was exhausted.'
+          )
         }
         steps++
         // Drain any user guidance queued while working (steer mid-flight).
@@ -438,7 +651,7 @@ export class SubAgentService implements ISubAgentService {
         let turn: { text: string; toolCalls: PendingCall[]; usage: { input: number; output: number } }
         try {
           turn = await this.streamTurn(messages, toolDefs, parentSignal, (msg) =>
-            this.emit(parentTaskId, workspace, subAgentId, role, title, 'working', { detail: msg })
+            this.emit(parentTaskId, workspace, subAgentId, role, title, 'working', { detail: msg }), modelCtx
           )
         } catch (err) {
           errors.push({ tool: '', message: errorMessage(err) })
@@ -491,9 +704,10 @@ export class SubAgentService implements ISubAgentService {
         messages.push({ role: 'user', content: '', toolResults })
       }
 
-      // Hit the step ceiling — report as a soft completion with a note so the
-      // parent can decide whether to re-dispatch.
-      return fin('completed', undefined, 'Reached the step limit before finishing; partial progress only.')
+      // Hit the step ceiling with the task still unfinished. Reporting this as
+      // "completed" made parents and swarm waves treat unfinished work as done
+      // and skip re-dispatch — the definition of a silent failure.
+      return fin('failed', 'step limit reached before finishing.', 'Reached the step limit before finishing; partial progress only.')
     } catch (err) {
       // Absolute backstop — a subagent failure must never crash the parent.
       log.error('subagent crashed', subAgentId, err)
@@ -511,12 +725,16 @@ export class SubAgentService implements ISubAgentService {
     messages: ChatMessage[],
     toolDefs: ToolDefinition[],
     signal: AbortSignal,
-    onNotice?: (msg: string) => void
+    onNotice?: (msg: string) => void,
+    modelCtx?: SubAgentModelContext
   ): Promise<{ text: string; toolCalls: PendingCall[]; usage: { input: number; output: number } }> {
     const pending: PendingCall[] = []
     let text = ''
     const usage = { input: 0, output: 0 }
-    const opts = this.getModelOpts?.()
+    // Pass the subtask's selection context so the model tier is AUTO-SELECTED
+    // per subagent (override honored; else registry-derived by task/capability/
+    // size — §2.20). A context-free call keeps the prior override/main behavior.
+    const opts = this.getModelOpts?.(modelCtx)
     for await (const ev of this.provider.stream(messages, toolDefs, signal, opts)) {
       if (signal.aborted) break
       if (ev.type === 'text' && ev.text) text += ev.text
@@ -819,6 +1037,55 @@ function buildTaskPrompt(spec: SubAgentSpec, upstreamContext = ''): string {
 }
 
 /**
+ * Find every node id that participates in a `dependsOn` cycle, via standard
+ * three-color (white/gray/black) DFS. A back edge to a GRAY (on-path) ancestor
+ * closes a cycle; every node on the current path from that ancestor down to the
+ * current node is a member and is recorded. Self-deps (`d === node.id`) and
+ * unknown ids (`!byId.has(d)`) are NOT cycle edges — they are handled by the
+ * validation just above the call site — so they are skipped here. Pure: no
+ * side effects, no logging. Returns ids in deterministic declaration order,
+ * without duplicates (spawned ids are unique).
+ */
+function findDependencyCycles(nodes: SubAgentNode[], byId: Map<string, SubAgentNode>): string[] {
+  const WHITE = 0
+  const GRAY = 1
+  const BLACK = 2
+  const color = new Map<string, number>()
+  const stack: string[] = []
+  const onCycle = new Set<string>()
+
+  const visit = (id: string): void => {
+    color.set(id, GRAY)
+    stack.push(id)
+    for (const dep of byId.get(id)?.dependsOn ?? []) {
+      // Only follow edges to a known, distinct node — self/unknown deps are not
+      // cycle edges here (they are reported separately by the caller).
+      if (dep === id || !byId.has(dep)) continue
+      const c = color.get(dep) ?? WHITE
+      if (c === GRAY) {
+        // Back edge: the current path from `dep` to `id` is a cycle — record all.
+        const from = stack.indexOf(dep)
+        if (from >= 0) {
+          for (let i = from; i < stack.length; i++) {
+            const member = stack[i]
+            if (member !== undefined) onCycle.add(member)
+          }
+        }
+      } else if (c === WHITE) {
+        visit(dep)
+      }
+    }
+    stack.pop()
+    color.set(id, BLACK)
+  }
+
+  for (const node of nodes) {
+    if ((color.get(node.id) ?? WHITE) === WHITE) visit(node.id)
+  }
+  return nodes.map((n) => n.id).filter((id) => onCycle.has(id))
+}
+
+/**
  * Deterministic supervisor pass (no LLM): flag failures and file-edit conflicts
  * (the same file touched by more than one subagent) so the parent can verify
  * they didn't clobber each other. Returns a list of human-readable warnings.
@@ -918,6 +1185,19 @@ function truncate(s: string, max: number): string {
 
 function delay(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms))
+}
+
+/** Bound a per-parent-task counter Map by evicting the oldest entries (Map keys
+ *  iterate in insertion order) once it exceeds `max`. Entries are tiny ints, but
+ *  neither counter is deleted on task completion, so a ceiling is defense-in-depth. */
+function pruneCounterMap(map: Map<string, number>, max: number): void {
+  if (map.size <= max) return
+  const excess = map.size - max
+  let i = 0
+  for (const key of map.keys()) {
+    if (i++ >= excess) break
+    map.delete(key)
+  }
 }
 
 function errorMessage(err: unknown): string {

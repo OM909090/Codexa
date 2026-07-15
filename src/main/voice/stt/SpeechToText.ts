@@ -58,6 +58,9 @@ def main():
         rid = req.get("id")
         try:
             m = model(req.get("model"))
+            if req.get("cmd") == "warmup":
+                emit({"id": rid, "ok": True, "text": ""})
+                continue
             # Reject non-speech AT THE MODEL, not by pattern-matching output text.
             #  • vad_filter: Silero VAD strips silence/non-speech BEFORE decoding,
             #    so silent clips yield empty text (nothing to hallucinate from).
@@ -125,6 +128,32 @@ class WhisperWorker {
         resolve(null)
       }
     })
+  }
+
+  /** Load the selected model before the user's first utterance. The worker's
+   * initial `ready` only means Python imported faster-whisper; model weights are
+   * otherwise loaded lazily by the first real transcription, causing a long
+   * and avoidable first-response stall. */
+  async warmup(model: string, timeoutMs = 90_000): Promise<boolean> {
+    if (this.unavailable) return false
+    if (!(await this.ensureReady()) || !this.proc) return false
+    const id = crypto.randomUUID()
+    const payload = JSON.stringify({ id, cmd: 'warmup', model: model || 'base.en' }) + '\n'
+    const result = await new Promise<string | null>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id)
+        resolve(null)
+      }, timeoutMs)
+      this.pending.set(id, { resolve, timer })
+      try {
+        this.proc?.stdin.write(payload)
+      } catch {
+        clearTimeout(timer)
+        this.pending.delete(id)
+        resolve(null)
+      }
+    })
+    return result !== null
   }
 
   async dispose(): Promise<void> {
@@ -331,6 +360,11 @@ export async function transcribeWav(wavPath: string, model: string, timeoutMs = 
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => undefined)
   }
+}
+
+/** Preload faster-whisper + the selected model off the user's critical path. */
+export async function warmupStt(model: string, timeoutMs = 90_000): Promise<boolean> {
+  return getWorker().warmup(model, timeoutMs)
 }
 
 /** Release the persistent whisper worker (shutdown). */

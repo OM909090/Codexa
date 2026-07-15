@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { motion } from 'framer-motion'
 import {
-  Sparkles,
   FolderSearch,
   Globe,
   Monitor,
@@ -12,22 +11,25 @@ import {
   Activity,
   CalendarDays
 } from 'lucide-react'
-import type { AppEntry, SessionEntry, SessionStateEntry, UsageSummary } from '@shared/ipc'
+import type { AppEntry, ModelInfo, SessionEntry, SessionStateEntry, UsageSummary } from '@shared/ipc'
 import { parseSessionWorkspace, type WorkspaceId } from '@shared/types'
 import { codexa, hasBridge } from '../lib/api'
 import { useAgentStream } from '../hooks/useAgentStream'
 import { useProviderControls } from '../hooks/useProviderControls'
 import { useMicCapture } from '../hooks/useMicCapture'
 import { useWorkspaceUsage } from '../hooks/useWorkspaceUsage'
-import { useUsageStats } from '../hooks/useUsageStats'
+import { useUsage, type ModelShare } from '../hooks/useUsage'
+import { useActivitySnapshot } from '../hooks/useActivitySnapshot'
 import { useAgentControl } from '../hooks/useAgentControl'
+import { deriveFleet } from '../lib/deriveFleet'
 import { Composer, type Suggestion } from '../components/Composer'
 import { BrowserView } from './BrowserView'
 import { MessageList } from '../components/MessageList'
+import { ArtifactsBar } from '../components/ArtifactsBar'
+import { ActivityPanel } from '../components/ActivityPanel'
 import { formatCost, formatRelativeTime, formatTokens } from '../lib/format'
 import { WORKSPACE_ACCENT } from '../lib/routes'
 import { pushToast } from '../components/Toast'
-import { SparklesCore } from '../components/SparklesCore'
 import { fadeUp } from '../lib/motion'
 import './Dashboard.css'
 
@@ -43,18 +45,23 @@ interface DashboardProps {
 }
 
 export function Dashboard({ onSessionActivity }: DashboardProps) {
-  const { tasks, statuses, clear } = useAgentStream('assistant')
+  const { tasks, clear } = useAgentStream('assistant')
   const provider = useProviderControls()
   const mic = useMicCapture()
   const wsUsage = useWorkspaceUsage()
-  const { stats: usageStats } = useUsageStats()
+  const { stats: usageStats, models: modelShares } = useUsage()
+  const activity = useActivitySnapshot()
   const browserCtrl = useAgentControl('assistant', 'browser')
   const [sessions, setSessions] = useState<SessionEntry[]>([])
-  const [fleet, setFleet] = useState<SessionStateEntry[]>([])
+  // Live per-workspace session state (real ids + tool counts) from the backend.
+  // Combined with the live activity snapshot into the fleet via deriveFleet —
+  // never a synthesized `ws:${workspace}` placeholder (§2.29, Property 6).
+  const [sessionState, setSessionState] = useState<SessionStateEntry[]>([])
   const [apps, setApps] = useState<AppEntry[]>([])
   const [sessionQuery, setSessionQuery] = useState('')
   const [appQuery, setAppQuery] = useState('')
-  const [contextWindow, setContextWindow] = useState<number | null>(null)
+  const [models, setModels] = useState<ModelInfo[]>([])
+  const [activeModelId, setActiveModelId] = useState<string>('')
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null)
   const [sessionUsage, setSessionUsage] = useState<UsageSummary>({ inputTokens: 0, outputTokens: 0, costUsd: 0 })
   // Input tokens of the most recent turn ≈ how full the context window currently
@@ -66,7 +73,18 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
     if (!hasBridge) return
     let alive = true
     void codexa.listSessions(50).then((s) => alive && setSessions(s))
-    void codexa.listSessionState().then((s) => alive && setFleet(s))
+    void codexa.listSessionState().then((s) => {
+      if (!alive) return
+      setSessionState(s)
+      // After a restart the backend re-registers the last ACTIVE session per
+      // workspace (SessionService.restoreActiveSessions). Attach the dashboard
+      // to the assistant one so the conversation the user was last working in
+      // (including the voice session, if that was most recent) is shown again —
+      // instead of a blank/new chat. onSessionHistory then hydrates the timeline
+      // + sets activeSessionId. Only on mount, and only if nothing is active yet.
+      const assistant = s.find((e) => e.workspace === 'assistant')
+      if (assistant) void codexa.restoreSession(assistant.sessionId).catch(() => undefined)
+    })
     void codexa.listApps().then((a) => alive && setApps(a))
     const unsubCreated = codexa.onSessionCreated((id) => {
       void codexa.listSessions(50).then((s) => alive && setSessions(s))
@@ -118,8 +136,11 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
     refresh()
     const unsub = codexa.onAgentEvent((e) => {
       if ((e.type === 'usage' || e.type === 'done') && e.workspace === 'assistant') refresh()
-      if (e.type === 'usage' && e.workspace === 'assistant' && e.inputTokens > 0) {
-        setLastInputTokens(e.inputTokens)
+      if (e.type === 'usage' && e.workspace === 'assistant') {
+        if (e.inputTokens > 0) setLastInputTokens(e.inputTokens)
+        // Resolve the meter even when the configured model is "auto": the event
+        // carries the real model id that actually produced this response.
+        if (e.model) setActiveModelId(e.model)
       }
     })
     return () => {
@@ -128,39 +149,50 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
     }
   }, [activeSessionId])
 
-  // Resolve the active model's context window for the usage meter.
+  // Resolve the model list + the configured model for the usage meter. The
+  // configured model may be empty ("auto"), in which case activeModelId is
+  // filled from the real model id carried on each usage event below — so the
+  // context meter resolves even in auto mode (Req 5.1) instead of staying blank.
   useEffect(() => {
     if (!hasBridge) return
     let alive = true
     const resolve = async () => {
-      const [settings, models] = await Promise.all([codexa.getSettings(), codexa.listModels()])
+      const [settings, ms] = await Promise.all([codexa.getSettings(), codexa.listModels()])
       if (!alive) return
-      const active = models.find((m) => m.id === settings.provider.model)
-      setContextWindow(active?.contextLength ?? null)
+      setModels(ms)
+      if (settings.provider.model) setActiveModelId(settings.provider.model)
     }
     void resolve().catch(() => undefined)
     const unsub = codexa.onSettingsChanged(() => void resolve())
     return () => { alive = false; unsub() }
   }, [])
 
-  // Refresh fleet status whenever an agent emits a session_status event.
+  // The active model's context window, derived from the resolved model id.
+  const contextWindow = useMemo(
+    () => models.find((m) => m.id === activeModelId)?.contextLength ?? null,
+    [models, activeModelId]
+  )
+
+  // Keep the session-state (REAL ids + live tool counts) fresh alongside the
+  // live activity snapshot. The snapshot changes identity on every real backend
+  // transition (status change + tool_call), which is exactly when a fleet card's
+  // status or tool count changes — so that's the cue to re-read listSessionState().
+  // This replaces the old session_status merge that synthesized a fake
+  // `ws:${workspace}` id (defect 1.29): both inputs to deriveFleet now carry
+  // genuine backend session ids.
   useEffect(() => {
     if (!hasBridge) return
-    setFleet((prev) => {
-      const byWs = new Map(prev.map((f) => [f.workspace, f]))
-      for (const st of Object.values(statuses)) {
-        const existing = byWs.get(st.workspace)
-        byWs.set(st.workspace, {
-          sessionId: existing?.sessionId ?? `ws:${st.workspace}`,
-          workspace: st.workspace,
-          status: st.status,
-          title: st.title ?? existing?.title ?? 'Session',
-          toolCount: st.toolCount ?? existing?.toolCount ?? 0
-        })
-      }
-      return Array.from(byWs.values())
-    })
-  }, [statuses])
+    let alive = true
+    void codexa.listSessionState().then((s) => alive && setSessionState(s))
+    return () => {
+      alive = false
+    }
+  }, [activity])
+
+  // The fleet is the live per-workspace session list, bound to REAL session ids
+  // from the activity snapshot + session state (never a placeholder). Selecting
+  // a card therefore refers to exactly the session the sidebar/orchestrator use.
+  const fleet = useMemo(() => deriveFleet(activity, sessionState), [activity, sessionState])
 
   // Auto-follow the conversation: keep the latest agent output in view while it
   // streams, unless the user has scrolled up to read earlier messages.
@@ -183,7 +215,7 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
   }
 
   const cancelWorkspace = (ws: WorkspaceId) => {
-    void codexa.cancelWorkspace(ws)
+    void codexa.cancelWorkspace(ws).catch(() => pushToast('Failed to stop workspace', 'error'))
   }
 
   const filteredSessions = useMemo(() => {
@@ -204,7 +236,9 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
   // model's window is.
   const totalTokens = sessionUsage.inputTokens + sessionUsage.outputTokens
   const inputPct = totalTokens > 0 ? Math.round((sessionUsage.inputTokens / totalTokens) * 100) : 0
-  const outputPct = 100 - inputPct
+  // Guard on total: without it an empty session (0 tokens) would render the
+  // output bar at 100% (100 - 0), implying usage that doesn't exist.
+  const outputPct = totalTokens > 0 ? 100 - inputPct : 0
   const contextPct = contextWindow ? Math.min(100, Math.round((lastInputTokens / contextWindow) * 100)) : 0
   const isEmpty = tasks.length === 0
   // The assistant is busy while any of its tasks is still running — used to
@@ -216,11 +250,15 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
       <section className="cdx-dash__primary">
         <div className="cdx-dash__stream" role="log" aria-live="polite" ref={streamRef}>
           {isEmpty ? (
-            <Onboarding />
+            <div className="cdx-dash__empty" aria-hidden="true" />
           ) : (
             <MessageList tasks={tasks} />
           )}
         </div>
+        {/* Assistant-scoped shared artifacts (§2.15): surface hand-off artifacts
+            the assistant/subagents produce, not only the code workspace. Renders
+            nothing until an assistant-scope artifact exists. */}
+        <ArtifactsBar scope="assistant" />
         <div className="cdx-dash__composer">
           <Composer
             onSend={(t, ctx, atts) => send(t, ctx, atts)}
@@ -263,6 +301,12 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
       )}
 
       <aside className="cdx-dash__secondary">
+        {/* Live "what's happening" strip (§2.30): consumes the same activity +
+            channel-health spine (via deriveActivity) to surface which sessions
+            are working right now and each channel's connection health. Renders
+            nothing until something is live, so it stays out of the way. */}
+        <ActivityPanel />
+
         {/* Fleet / session status */}
         <Panel title="Fleet" icon={<AppWindow size={14} />}>
           {fleet.length === 0 ? (
@@ -340,7 +384,7 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
         {/* Usage this month — persistent, aggregated across ALL workspaces
             (survives restarts; does not reset per session). */}
         <Panel title="Usage this month" icon={<CalendarDays size={14} />}>
-          <MonthlyUsagePanel stats={usageStats} />
+          <MonthlyUsagePanel stats={usageStats} models={modelShares} />
         </Panel>
 
         {/* Live usage by workspace */}
@@ -400,7 +444,7 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
                   key={s.id}
                   className="cdx-sess-row"
                   style={{ ['--ws-color' as string]: WORKSPACE_ACCENT[s.workspace] }}
-                  onClick={() => codexa.restoreSession(s.id)}
+                  onClick={() => void codexa.restoreSession(s.id).catch(() => pushToast('Failed to open session', 'error'))}
                 >
                   <span className="cdx-sess-row__dot" />
                   <span className="cdx-sess-row__body">
@@ -443,7 +487,21 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
                   title={a.name}
                 >
                   <span className="cdx-app-tile__icon">
-                    {a.icon ? <img src={a.icon} alt="" /> : <AppWindow size={18} />}
+                    {a.icon ? (
+                      <img
+                        src={a.icon}
+                        alt=""
+                        // A broken/missing .desktop icon path would otherwise
+                        // render the browser's broken-image glyph; hide it and
+                        // reveal the AppWindow fallback beside it instead.
+                        onError={(e) => {
+                          e.currentTarget.style.display = 'none'
+                          const fb = e.currentTarget.nextElementSibling as HTMLElement | null
+                          if (fb) fb.style.display = ''
+                        }}
+                      />
+                    ) : null}
+                    <AppWindow size={18} style={{ display: a.icon ? 'none' : undefined }} />
                   </span>
                   <span className="cdx-app-tile__name">{a.name}</span>
                 </button>
@@ -462,7 +520,7 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
  * beneath. Backed by SQLite (useUsageStats), so it never resets on a new
  * session or an app restart — the fix for "usage disappears".
  */
-function MonthlyUsagePanel({ stats }: { stats: import('@shared/ipc').UsageStats }) {
+function MonthlyUsagePanel({ stats, models }: { stats: import('@shared/ipc').UsageStats; models: ModelShare[] }) {
   const cm = stats.currentMonth
   const monthTotal = cm.inputTokens + cm.outputTokens
   const label = formatMonthLabel(cm.month)
@@ -478,6 +536,17 @@ function MonthlyUsagePanel({ stats }: { stats: import('@shared/ipc').UsageStats 
       <div className="cdx-musage__total">{formatTokens(monthTotal)} tokens</div>
       <div className="cdx-musage__split">
         ↑ {formatTokens(cm.inputTokens)} input · ↓ {formatTokens(cm.outputTokens)} output
+      </div>
+
+      {/* Detailed metrics (Req 4): request count, avg latency + avg reply size,
+          and the provider-conditional cached/reasoning totals (shown only when
+          the active provider actually reported them). */}
+      <div className="cdx-musage__metrics">
+        <Metric label="requests" value={String(cm.requests ?? 0)} />
+        <Metric label="avg latency" value={formatLatency(cm.avgLatencyMs)} />
+        <Metric label="avg reply" value={formatTokens(cm.avgResponseTokens ?? 0)} />
+        {(cm.cachedTokens ?? 0) > 0 && <Metric label="cached" value={formatTokens(cm.cachedTokens ?? 0)} />}
+        {(cm.reasoningTokens ?? 0) > 0 && <Metric label="reasoning" value={formatTokens(cm.reasoningTokens ?? 0)} />}
       </div>
 
       {active.length === 0 ? (
@@ -511,12 +580,57 @@ function MonthlyUsagePanel({ stats }: { stats: import('@shared/ipc').UsageStats 
         </div>
       )}
 
+      {/* Model distribution (Req 4.4): share of this month's tokens per model. */}
+      {models.length > 0 && (
+        <div className="cdx-mdl">
+          <div className="cdx-mdl__title">Models</div>
+          {models.map((m) => (
+            <div key={m.model} className="cdx-mdl__row">
+              <div className="cdx-mdl__head">
+                <span className="cdx-mdl__name" title={m.model}>{shortModel(m.model)}</span>
+                <span className="cdx-mdl__pct">{m.pct}%</span>
+              </div>
+              <div className="cdx-mdl__bar">
+                <div className="cdx-mdl__fill" style={{ width: `${m.pct}%` }} />
+              </div>
+              <div className="cdx-mdl__meta">
+                <span>{formatTokens(m.inputTokens + m.outputTokens)} · {m.requests} req</span>
+                <span>{formatCost(m.costUsd)}</span>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
       <div className="cdx-musage__alltime">
         <span>All time</span>
         <span>{formatTokens(allTimeTotal)} tokens · {formatCost(stats.allTime.costUsd)}</span>
       </div>
     </div>
   )
+}
+
+/** A single compact labelled metric cell in the monthly usage panel. */
+function Metric({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="cdx-musage__metric">
+      <span className="cdx-musage__metric-val">{value}</span>
+      <span className="cdx-musage__metric-label">{label}</span>
+    </div>
+  )
+}
+
+/** Format a latency in ms as a compact string ("820ms" / "1.4s"); em-dash when
+ *  no latency has been measured yet (0/undefined). */
+function formatLatency(ms?: number): string {
+  if (!ms || ms <= 0) return '—'
+  return ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`
+}
+
+/** Drop a provider prefix for display ("anthropic/claude-sonnet" → "claude-sonnet"). */
+function shortModel(id: string): string {
+  const slash = id.lastIndexOf('/')
+  return slash >= 0 ? id.slice(slash + 1) : id
 }
 
 /** `2026-06` → `June 2026`. Falls back to the raw key when unparseable. */
@@ -550,24 +664,3 @@ function Panel({
   )
 }
 
-function Onboarding() {
-  return (
-    <motion.div className="cdx-onboard" variants={fadeUp} initial="hidden" animate="visible">
-      <div className="cdx-onboard__bg" aria-hidden="true">
-        <SparklesCore
-          background="transparent"
-          minSize={0.6}
-          maxSize={1.4}
-          particleDensity={90}
-          speed={3}
-          particleColor="#aab2ff"
-        />
-      </div>
-      <div className="cdx-onboard__icon">
-        <Sparkles size={28} />
-      </div>
-      <h1 className="cdx-onboard__title">Welcome to Codexa</h1>
-      <p className="cdx-onboard__subtitle">Your AI assistant that can see, think, and build for you.</p>
-    </motion.div>
-  )
-}

@@ -1,4 +1,4 @@
-import type { AgentEvent, IslandState, VoiceState, VoiceOption, VoiceEngineInfo, WorkspaceId, PlatformId, Rect, BrowserState, AgentControl, WhatsAppState, WhatsAppContact, WhatsAppMessage, KgNodeType, KgEdgeType, ToolUseBlock, ToolResultPayload } from './types'
+import type { AgentEvent, AppError, IslandState, VoiceState, VoiceOption, VoiceEngineInfo, WorkspaceId, PlatformId, Rect, BrowserState, AgentControl, WhatsAppState, WhatsAppContact, WhatsAppMessage, KgNodeType, KgEdgeType, ToolUseBlock, ToolResultPayload, ChannelHealth, ToolFailure, ActivitySnapshot } from './types'
 import type { Settings, ReasoningEffort } from './settings'
 import type { OrchState, OrchRun, OrchEvent, OrchStartOptions } from './orchestration'
 
@@ -16,6 +16,7 @@ import type { OrchState, OrchRun, OrchEvent, OrchStartOptions } from './orchestr
 export const IPC = {
   // app
   appPing: 'app:ping',
+  appError: 'app:error',
   // settings
   settingsGet: 'settings:get',
   settingsSave: 'settings:save',
@@ -40,6 +41,7 @@ export const IPC = {
   sessionMessages: 'session:messages',
   sessionNew: 'session:new',
   sessionRestore: 'session:restore',
+  sessionDelete: 'session:delete',
   sessionCreated: 'session:created',
   sessionHistory: 'session:history',
   usageTotal: 'usage:total',
@@ -130,6 +132,19 @@ export const IPC = {
   orchestrationState: 'orchestration:state',
   orchestrationClear: 'orchestration:clear',
   orchestrationEvent: 'orchestration:event',
+  // system-stability spine — renderer-facing push signals (see events.ts / RendererFanout).
+  // Each value mirrors its `BusEvents` name and is forwarded 1:1 by RendererFanout.FORWARDS.
+  toolFailed: 'tool:failed',
+  channelHealth: 'channel:health',
+  activityChanged: 'activity:changed',
+  artifactChanged: 'artifact:changed',
+  browserClickmapStale: 'browser:clickmap-stale',
+  // system-stability spine — request/response getters that seed the push signals
+  // above. Dedicated invoke channels per getter (mirrors browserGetState /
+  // whatsappGetState); their `ipcMain.handle` handlers are registered by later
+  // tasks (getActivitySnapshot → 3.3, getChannelHealth → 4.1).
+  activitySnapshot: 'activity:snapshot',
+  channelGetHealth: 'channel:get-health',
   // dependency check
   depCheckResult: 'dep:check-result'
 } as const
@@ -198,6 +213,27 @@ export interface Artifact {
   version: number
   createdAt: number
   updatedAt: number
+}
+
+/**
+ * A retained prior version of an artifact. When a `(scope, name)` artifact is
+ * overwritten, its current row is copied into version history BEFORE the head
+ * row is updated (version+1), so no version is silently lost. The head row is
+ * the `active` artifact; these are the `superseded` ones (see the artifact
+ * lifecycle `draft → active → (versioned) → archived`).
+ */
+export interface ArtifactVersion {
+  id: string
+  /** The head artifact this version was superseded from (`Artifact.id`). */
+  artifactId: string
+  scope: string
+  name: string
+  /** The version number this content was the head at (monotonic, 1-based). */
+  version: number
+  content: string
+  producer?: string
+  /** When this version was superseded by a newer write. */
+  supersededAt: number
 }
 
 // ── Marketplace (MCP servers + skills) ───────────────────────────────────────
@@ -284,7 +320,14 @@ export interface MarketplaceItem {
   toolCount?: number
 }
 
-/** How a task run terminated (mirrors the agent `done` reasons). */
+/**
+ * How a task run terminated. Deliberately kept NARROW — it does not track the
+ * extended `AgentEvent 'done'` abnormal-stop taxonomy (`src/shared/types.ts`).
+ * The Orchestrator maps the extended reasons down to this set when recording an
+ * episode, so `EpisodeRepository` and episode consumers stay untouched:
+ *   context_exhausted / rate_limited / model_error / crashed / tool_failure → 'error'
+ *   end_turn / max_steps / cancelled → unchanged.
+ */
 export type EpisodeOutcome = 'end_turn' | 'max_steps' | 'cancelled' | 'error'
 
 /**
@@ -322,6 +365,19 @@ export interface WorkspaceUsage {
 }
 
 /**
+ * Per-model usage aggregate within a bucket (the model-distribution row). `model`
+ * is the resolved model id, or `'unknown'` for pre-v15 rows recorded before
+ * per-model attribution existed. `requests` is the number of recorded calls.
+ */
+export interface ModelUsage {
+  model: string
+  inputTokens: number
+  outputTokens: number
+  costUsd: number
+  requests: number
+}
+
+/**
  * Usage aggregated into a single calendar month across all workspaces. `month`
  * is a local `YYYY-MM` key. `byWorkspace` is only populated for the current
  * month (the historical `months` list carries totals only, to stay light).
@@ -332,6 +388,19 @@ export interface MonthlyUsage {
   outputTokens: number
   costUsd: number
   byWorkspace: WorkspaceUsage[]
+  /**
+   * Detailed metrics (Req 4). Populated for `currentMonth`; the historical
+   * `months` list carries totals only, so these stay undefined there. All
+   * OPTIONAL so existing consumers/test doubles are unaffected. Cached/reasoning
+   * are provider-conditional (0 when the active provider never reported them).
+   */
+  requests?: number
+  avgLatencyMs?: number
+  avgResponseTokens?: number
+  cachedTokens?: number
+  reasoningTokens?: number
+  /** Model distribution for the period, most-used first. */
+  byModel?: ModelUsage[]
 }
 
 /**
@@ -345,6 +414,15 @@ export interface UsageStats {
   currentMonth: MonthlyUsage
   months: MonthlyUsage[]
 }
+
+/**
+ * Coarse category of a model, inferred from its id/name/modalities. A provider
+ * like NVIDIA NIM exposes chat, embedding, rerank, and image-generation models
+ * side by side in one `/models` list; `kind` lets the UI show each in its own
+ * category (e.g. an embedding-model picker) instead of dumping every type into
+ * the chat model dropdown. Defaults to `'chat'` when nothing else matches.
+ */
+export type ModelKind = 'chat' | 'embedding' | 'image' | 'rerank'
 
 export interface ModelInfo {
   id: string
@@ -363,6 +441,8 @@ export interface ModelInfo {
   /** Effort levels offered for this model (derived from capability + provider
    *  format). Empty/undefined → no reasoning control. */
   efforts?: ReasoningEffort[]
+  /** Category of the model (chat / embedding / image / rerank). Absent = chat. */
+  kind?: ModelKind
 }
 
 export interface FileNode {
@@ -505,6 +585,8 @@ type Unsub = () => void
 export interface CodexaApi {
   // app
   ping(): Promise<PingResult>
+  /** Subscribe to the unified error stream (fail-loud contract) — surfaced as toasts. */
+  onAppError(cb: (err: AppError) => void): Unsub
   // settings (returns redacted settings to the renderer)
   getSettings(): Promise<Settings>
   saveSettings(patch: DeepPartial<Settings>): Promise<Settings>
@@ -530,6 +612,9 @@ export interface CodexaApi {
   getSessionMessages(sessionId: string): Promise<SessionMessage[]>
   startNewSession(workspace: WorkspaceId): Promise<{ sessionId: string }>
   restoreSession(sessionId: string): Promise<void>
+  /** Delete a session. Its content is mapped into the knowledge graph FIRST so
+   *  nothing the agent learned is lost, then the transcript is removed. */
+  deleteSession(sessionId: string): Promise<void>
   getUsageTotal(): Promise<UsageSummary>
   /** Cumulative token usage for one session. */
   getSessionUsage(sessionId: string): Promise<UsageSummary>
@@ -669,6 +754,24 @@ export interface CodexaApi {
   clearOrchestration(): Promise<void>
   /** Live streaming updates for the Swarm view. */
   onOrchestrationEvent(cb: (e: OrchEvent) => void): Unsub
+  // system-stability spine — renderer-facing consumers for the new signals.
+  // Purely additive; every method above is unchanged. `on*` subscribe to the
+  // push channels forwarded by RendererFanout; `get*` seed current state via
+  // invoke (their handlers are owned by tasks 3.3 / 4.1).
+  /** A tool returned `isError` — surfaced distinctly (toast/indicator) in ADDITION to the inline row. */
+  onToolFailed(cb: (f: ToolFailure) => void): Unsub
+  /** A long-lived channel (voice/telegram/whatsapp) changed liveness. */
+  onChannelHealth(cb: (h: ChannelHealth) => void): Unsub
+  /** Current health of every long-lived channel (seed before subscribing). */
+  getChannelHealth(): Promise<ChannelHealth[]>
+  /** The live per-workspace/channel activity snapshot changed. */
+  onActivityChanged(cb: (a: ActivitySnapshot) => void): Unsub
+  /** Current live activity per workspace/channel (seed before subscribing). */
+  getActivitySnapshot(): Promise<ActivitySnapshot[]>
+  /** An artifact was written/overwritten in the given `scope`. */
+  onArtifactChanged(cb: (scope: string) => void): Unsub
+  /** A browser nav / in-page DOM change invalidated the last click-map (`reason` says why). */
+  onBrowserClickmapStale(cb: (reason: string) => void): Unsub
   // dependency check
   onDepCheckResult(cb: (r: { missing: string[]; present: string[] }) => void): Unsub
 }

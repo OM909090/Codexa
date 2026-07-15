@@ -46,3 +46,6 @@ Thumbs.db
 .qodo/
 .commandcode/
 .claude/
+
+# ── Cloned reference material (not part of this project) ─────────────────────
+Agent-Skills-for-Context-Engineering/

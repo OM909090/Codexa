@@ -96,6 +96,16 @@ export class KnowledgeRepository {
   private readonly insertFtsStmt: Statement | null
   private readonly deleteFtsStmt: Statement | null
   private readonly findByPropStmt: Statement
+  private readonly invalidateNodeStmt: Statement
+  // Node + FTS insert wrapped as one transaction (see insertNode). The FTS write
+  // stays best-effort INSIDE the transaction, so a missing/failed index row
+  // never discards the authoritative node row.
+  private readonly insertNodeTx: (p: {
+    node: Record<string, unknown>
+    name: string
+    summary: string
+    id: string
+  }) => void
 
   constructor(dbService: DatabaseService) {
     this.db = dbService.raw
@@ -191,6 +201,25 @@ export class KnowledgeRepository {
       this.insertFtsStmt = null
       this.deleteFtsStmt = null
     }
+
+    // Prepared once (was re-prepared on every call). Named params so the two
+    // timestamps bind explicitly.
+    this.invalidateNodeStmt = this.db.prepare(
+      `UPDATE kg_nodes SET invalidated_at = @now, updated_at = @now WHERE id = @id AND invalidated_at IS NULL`
+    )
+    // Node row + FTS index row committed together. The FTS insert is caught
+    // inside the transaction so an index failure logs but never rolls back (or
+    // discards) the authoritative node row.
+    this.insertNodeTx = this.db.transaction(
+      (p: { node: Record<string, unknown>; name: string; summary: string; id: string }) => {
+        this.insertNodeStmt.run(p.node)
+        try {
+          this.insertFtsStmt?.run(p.name, p.summary, p.id)
+        } catch (err) {
+          log.warn('fts insert failed', err)
+        }
+      }
+    )
   }
 
   private detectFts(): boolean {
@@ -206,25 +235,26 @@ export class KnowledgeRepository {
   insertNode(draft: KgNodeDraft): string {
     const id = randomUUID()
     const now = Date.now()
-    this.insertNodeStmt.run({
-      id,
-      type: draft.type,
+    // Node + FTS written in ONE transaction (FTS best-effort inside it).
+    this.insertNodeTx({
+      node: {
+        id,
+        type: draft.type,
+        name: draft.name,
+        normName: normName(draft.name),
+        summary: draft.summary ?? null,
+        scope: draft.scope,
+        ownerPrivate: draft.ownerPrivate ? 1 : 0,
+        confidence: draft.confidence,
+        props: draft.props ? JSON.stringify(draft.props) : null,
+        validFrom: draft.validFrom ?? now,
+        createdAt: now,
+        updatedAt: now
+      },
       name: draft.name,
-      normName: normName(draft.name),
-      summary: draft.summary ?? null,
-      scope: draft.scope,
-      ownerPrivate: draft.ownerPrivate ? 1 : 0,
-      confidence: draft.confidence,
-      props: draft.props ? JSON.stringify(draft.props) : null,
-      validFrom: draft.validFrom ?? now,
-      createdAt: now,
-      updatedAt: now
+      summary: draft.summary ?? '',
+      id
     })
-    try {
-      this.insertFtsStmt?.run(draft.name, draft.summary ?? '', id)
-    } catch (err) {
-      log.warn('fts insert failed', err)
-    }
     return id
   }
 
@@ -268,9 +298,7 @@ export class KnowledgeRepository {
    */
   invalidateNode(id: string): void {
     const now = Date.now()
-    this.db
-      .prepare(`UPDATE kg_nodes SET invalidated_at = ?, updated_at = ? WHERE id = ? AND invalidated_at IS NULL`)
-      .run(now, now, id)
+    this.invalidateNodeStmt.run({ now, id })
     if (this.ftsAvailable) {
       try { this.deleteFtsStmt?.run(id) } catch { /* fts is best-effort */ }
     }

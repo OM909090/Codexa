@@ -6,7 +6,7 @@
   gap: var(--cdx-space-3, 12px);
 }
 .cdx-wsu__usage {
-  font-size: 11.5px;
+  font-size: var(--cdx-text-caption);
   color: var(--cdx-text-tertiary, #8b949e);
   font-variant-numeric: tabular-nums;
 }
@@ -34,4 +34,45 @@
 }
 .cdx-wsu__split {
   color: var(--cdx-text-tertiary, #8b949e);
+}
+
+/* Live real-time row: current-turn context size + tokens spent this session.
+   A small labelled strip that sits between the context meter and the monthly
+   figures so a workspace surfaces real-time token context, not only a month
+   total. */
+.cdx-wsu__live {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2, 8px);
+  min-width: 0;
+  font-size: var(--cdx-text-caption);
+  color: var(--cdx-text-tertiary, #8b949e);
+  font-variant-numeric: tabular-nums;
+}
+.cdx-wsu__live-dot {
+  flex-shrink: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--cdx-text-muted, #6b7280);
+}
+.cdx-wsu__live-dot.running {
+  background: var(--cdx-state-success, #22c55e);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--cdx-state-success, #22c55e) 22%, transparent);
+}
+.cdx-wsu__live-label {
+  color: var(--cdx-text-secondary, #b1bac4);
+  font-weight: 600;
+}
+.cdx-wsu__live--idle .cdx-wsu__live-label {
+  font-weight: 400;
+  color: var(--cdx-text-muted, #6b7280);
+}
+.cdx-wsu__live-val {
+  margin-left: auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--cdx-text-primary, #e6edf3);
 }

@@ -38,10 +38,15 @@ type ConsoleMethod = 'error' | 'warn' | 'info' | 'log'
 let installed = false
 let restore: (() => void) | null = null
 
-function isSignalNoise(args: unknown[]): boolean {
+export function isSignalNoise(args: unknown[]): boolean {
   const first = args[0]
   if (typeof first !== 'string') return false
-  return SIGNAL_NOISE.some((sig) => first.startsWith(sig) || first.includes(sig))
+  // Match ONLY when the message STARTS WITH a known-benign libsignal signature
+  // (exactly as the rationale above promises). The previous `|| includes(sig)`
+  // also demoted ANY console line merely CONTAINING a short signature like
+  // "Bad MAC" / "Session error:" anywhere in it — which could silently hide a
+  // genuine, unrelated error that happened to quote one of those strings.
+  return SIGNAL_NOISE.some((sig) => first.startsWith(sig))
 }
 
 /**

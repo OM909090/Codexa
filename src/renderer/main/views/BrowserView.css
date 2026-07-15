@@ -13,6 +13,9 @@
   padding: var(--cdx-space-2, 8px) var(--cdx-space-3, 12px);
   border-bottom: 1px solid var(--cdx-border-default, rgba(255, 255, 255, 0.08));
   flex-shrink: 0;
+  /* Let the address row shrink within the browser column so its children can
+     compress rather than push the view wider at narrow widths (Req 2.28). */
+  min-width: 0;
 }
 
 .cdx-browser__nav {
@@ -66,6 +69,9 @@
 
 .cdx-browser__url {
   flex: 1;
+  /* Shrink below the input's intrinsic (~20ch) width so the address bar fits a
+     narrow browser view; no-op at wide widths where flex:1 fills the row. */
+  min-width: 0;
   height: 32px;
   padding: 0 var(--cdx-space-3, 12px);
   border: 1px solid var(--cdx-border-default, rgba(255, 255, 255, 0.08));
@@ -111,12 +117,12 @@
 }
 .cdx-browser__placeholder p {
   margin: 0;
-  font-size: 15px;
+  font-size: var(--cdx-text-body-lg);
   font-weight: 600;
   color: var(--cdx-text-secondary, #b1bac4);
 }
 .cdx-browser__placeholder span {
-  font-size: 12.5px;
+  font-size: var(--cdx-text-body-sm);
 }
 
 .cdx-spin {
