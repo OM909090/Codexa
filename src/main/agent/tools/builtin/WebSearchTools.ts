@@ -1,4 +1,3 @@
-import crypto from 'node:crypto'
 import type { SearchSettings } from '@shared/settings'
 import { createLogger } from '@shared/logger'
 import { safeFetch, SafeFetchError } from '../../../security/SafeFetch'
@@ -19,42 +18,6 @@ export interface SearchHit {
   url: string
   snippet: string
   engine?: string
-}
-
-/**
- * Chained-context store. Each search/extract call records a bounded interaction
- * so the model can pass `previous_interaction_id` on follow-ups and we can
- * remind it what was already retrieved (the "chain context" rule). Bounded to
- * avoid unbounded memory growth in a long session.
- */
-interface Interaction {
-  id: string
-  at: number
-  kind: 'search' | 'extract'
-  summary: string
-  urls: string[]
-}
-
-const MAX_INTERACTIONS = 60
-const interactions = new Map<string, Interaction>()
-
-function recordInteraction(kind: Interaction['kind'], summary: string, urls: string[]): string {
-  const id = `int_${crypto.randomBytes(5).toString('hex')}`
-  interactions.set(id, { id, at: Date.now(), kind, summary, urls })
-  // Evict oldest when over the cap.
-  if (interactions.size > MAX_INTERACTIONS) {
-    const oldest = [...interactions.values()].sort((a, b) => a.at - b.at)[0]
-    if (oldest) interactions.delete(oldest.id)
-  }
-  return id
-}
-
-function priorContext(prevId: unknown): string {
-  if (typeof prevId !== 'string' || !prevId) return ''
-  const prev = interactions.get(prevId)
-  if (!prev) return ''
-  const urls = prev.urls.slice(0, 8).join(', ')
-  return `\n\n[chained from ${prev.id} — ${prev.kind}: ${prev.summary}${urls ? `; prior URLs: ${urls}` : ''}]`
 }
 
 /** Extract the SearXNG endpoint host so SafeFetch permits this one local target. */
@@ -159,20 +122,6 @@ async function searxngQuery(
   return hits
 }
 
-/**
- * Run one query against the local SearXNG engine (paged to the requested
- * result count). Errors propagate so the tool can report a clear, actionable
- * message; the engine is auto-started on app boot so it's normally up.
- */
-async function runQuery(
-  query: string,
-  cfg: SearchSettings,
-  opts: { engines?: string; categories?: string; timeRange?: string; limit: number },
-  signal: AbortSignal
-): Promise<SearchHit[]> {
-  return searxngQuery(query, cfg, opts, signal)
-}
-
 function formatHits(query: string, hits: SearchHit[]): string {
   if (hits.length === 0) return `### "${query}"\nNo results.`
   const lines = hits.map((h, i) => {
@@ -225,26 +174,23 @@ function extractError(err: unknown, url: string): string {
 
 /**
  * Free, unlimited web search + extract tools backed by a self-hosted SearXNG
- * instance (github.com/vksco/free-web-search). No API keys, no rate limits.
+ * instance. No API keys, no rate limits.
  *
- * - `web_search` runs MANY queries in parallel (the "never cap yourself /
- *   parallel research" workflow) and returns ranked hits with citations.
+ * - `parallel_web_search` runs MANY queries at once and returns ranked hits
+ *   with citations (snippets are summaries).
  * - `web_extract` fetches the FULL readable text of one or more URLs in
- *   parallel (snippets are summaries; extract is ground truth).
- *
- * Both accept `previous_interaction_id` to chain follow-ups onto earlier
- * retrievals, and both return an `interaction_id` to pass forward.
+ *   parallel (extract is the ground truth when precision matters).
  */
 export function createWebSearchTools(getSearch: () => SearchSettings): Tool[] {
   const webSearch: Tool = {
     name: 'parallel_web_search',
     description:
-      'Free, unlimited web search over 70+ engines via a self-hosted SearXNG instance (Google, Bing, ' +
-      'DuckDuckGo, GitHub, Reddit, YouTube, …). Run MULTIPLE queries IN PARALLEL by passing an array to ' +
-      '`queries` — never cap the number of searches; run as many as the task needs (they execute ' +
-      'concurrently). Returns ranked, de-duplicated results (10–20+ per query) with titles, URLs, and ' +
-      'snippets from many engines. Snippets are summaries — use web_extract on a URL when precision ' +
-      'matters. Pass `previous_interaction_id` to chain a follow-up, and reuse the returned interaction id.',
+      'Search the live web over 70+ engines (Google, Bing, DuckDuckGo, GitHub, Reddit, YouTube, …) via a ' +
+      'self-hosted SearXNG instance — free and unlimited. WHEN: you need current or external information; ' +
+      'run as many searches as the task needs. Pass an array to `queries` to run several IN PARALLEL (they ' +
+      'execute concurrently); use `query` for a single one. RETURNS: per query, a ranked, de-duplicated list ' +
+      'of results (title, URL, snippet, source engine). Snippets are summaries only — call web_extract on a ' +
+      'promising URL when you need the exact page content.',
     workspaces: 'all',
     destructive: false,
     parallelSafe: true,
@@ -257,7 +203,7 @@ export function createWebSearchTools(getSearch: () => SearchSettings): Tool[] {
         queries: {
           type: 'array',
           items: { type: 'string' },
-          description: 'One or more search queries to run IN PARALLEL (up to 8). Prefer this for research.'
+          description: 'One or more search queries to run IN PARALLEL (up to 8), e.g. ["rust async traits", "tokio select macro"]. Prefer this for research.'
         },
         query: { type: 'string', description: 'A single search query (use `queries` for parallel search).' },
         engines: {
@@ -268,24 +214,20 @@ export function createWebSearchTools(getSearch: () => SearchSettings): Tool[] {
           type: 'string',
           description: 'Optional category filter: general | news | images | videos | science | it.'
         },
-        time_range: { type: 'string', enum: ['day', 'week', 'month', 'year'], description: 'Recency filter.' },
-        max_results: { type: 'number', description: 'Max results per query (default 10, up to 30 — pages automatically).' },
+        time_range: { type: 'string', enum: ['day', 'week', 'month', 'year'], description: 'Optional recency filter.' },
+        max_results: { type: 'number', description: 'Max results per query (default from settings; 1–30, pages automatically).' },
         processor: {
           type: 'string',
           enum: ['lite-fast', 'ultra'],
           description:
-            'Effort hint: "lite-fast" for simple lookups (~6 results), "ultra" for architecture-level ' +
-            'decisions (~20 results per query). Use proportionally.'
-        },
-        previous_interaction_id: {
-          type: 'string',
-          description: 'Chain this search onto a prior parallel_web_search/web_extract interaction id.'
+            'Effort preset that sets a default result count when `max_results` is omitted: "lite-fast" (~6) for ' +
+            'simple lookups, "ultra" (~20) for architecture-level decisions. `max_results` overrides it.'
         }
       }
     },
     async run(input, signal): Promise<ToolResult> {
       const cfg = getSearch()
-      if (!cfg.enabled) return { text: 'Web search is disabled in settings.', isError: true }
+      if (!cfg.enabled) return { text: 'Web search is disabled. Enable it in Settings → Search, then retry.', isError: true }
 
       const list: string[] = []
       if (Array.isArray(input.queries)) {
@@ -293,7 +235,12 @@ export function createWebSearchTools(getSearch: () => SearchSettings): Tool[] {
       }
       if (typeof input.query === 'string' && input.query.trim()) list.push(input.query.trim())
       const queries = [...new Set(list)].slice(0, MAX_PARALLEL_QUERIES)
-      if (queries.length === 0) return { text: 'Provide `query` or `queries`.', isError: true }
+      if (queries.length === 0) {
+        return {
+          text: 'Provide `query` (a single search string) or `queries` (an array of strings to run in parallel), e.g. queries: ["rust async traits", "tokio select macro"].',
+          isError: true
+        }
+      }
 
       const processor = input.processor === 'ultra' ? 'ultra' : input.processor === 'lite-fast' ? 'lite-fast' : undefined
       const requested = typeof input.max_results === 'number' ? input.max_results : undefined
@@ -305,33 +252,27 @@ export function createWebSearchTools(getSearch: () => SearchSettings): Tool[] {
       const timeRange = typeof input.time_range === 'string' ? input.time_range : undefined
 
       const settled = await Promise.allSettled(
-        queries.map((q) => runQuery(q, cfg, { engines, categories, timeRange, limit }, signal))
+        queries.map((q) => searxngQuery(q, cfg, { engines, categories, timeRange, limit }, signal))
       )
 
       const sections: string[] = []
-      const allUrls: string[] = []
       let anyOk = false
       settled.forEach((r, i) => {
         const q = queries[i] ?? ''
         if (r.status === 'fulfilled') {
           anyOk = true
           sections.push(formatHits(q, r.value))
-          for (const h of r.value) allUrls.push(h.url)
         } else {
           sections.push(`### "${q}"\n[error] ${friendlyError(r.reason, cfg.endpoint)}`)
         }
       })
 
-      if (!anyOk) {
-        return { text: sections.join('\n\n'), isError: true }
-      }
+      if (!anyOk) return { text: sections.join('\n\n'), isError: true }
 
-      const id = recordInteraction('search', `${queries.length} quer${queries.length === 1 ? 'y' : 'ies'}`, allUrls)
-      const header = `Searched ${queries.length} quer${queries.length === 1 ? 'y' : 'ies'} in parallel.${priorContext(input.previous_interaction_id)}`
+      const header = `Searched ${queries.length} quer${queries.length === 1 ? 'y' : 'ies'} in parallel.`
       const footer =
-        `\n\ninteraction_id: ${id}\n` +
-        `Tip: run web_extract on the most relevant URLs for exact content, and cross-reference any ` +
-        `factual claim across ≥2 independent sources before using it.`
+        '\n\nTip: run web_extract on the most relevant URLs for exact content, and cross-reference any ' +
+        'factual claim across ≥2 independent sources before using it.'
       return { text: `${header}\n\n${sections.join('\n\n')}${footer}` }
     }
   }
@@ -339,10 +280,11 @@ export function createWebSearchTools(getSearch: () => SearchSettings): Tool[] {
   const webExtract: Tool = {
     name: 'web_extract',
     description:
-      'Fetch the FULL readable text of one or more web pages (pass an array to `urls` for parallel ' +
-      'extraction). Snippets from web_search are summaries; extract is the ground truth — use it before ' +
-      'putting any retrieved fact into code or an architecture decision. SSRF-hardened: only public ' +
-      'http/https URLs are allowed.',
+      'Fetch the FULL readable text of one or more web pages. WHEN: after parallel_web_search, to read the ' +
+      'ground truth of a page before putting any retrieved fact into code or an architecture decision ' +
+      '(snippets are only summaries). Pass an array to `urls` to extract several IN PARALLEL, or `url` for ' +
+      'one. RETURNS: per page, the extracted text under a `## <url> — HTTP <status>` header, capped at ' +
+      '`max_chars`. SSRF-hardened: only public http/https URLs are allowed.',
     workspaces: 'all',
     destructive: false,
     parallelSafe: true,
@@ -353,14 +295,10 @@ export function createWebSearchTools(getSearch: () => SearchSettings): Tool[] {
         urls: {
           type: 'array',
           items: { type: 'string' },
-          description: 'One or more page URLs to extract IN PARALLEL (up to 6).'
+          description: 'One or more page URLs to extract IN PARALLEL (up to 6), e.g. ["https://example.com/docs"].'
         },
         url: { type: 'string', description: 'A single URL (use `urls` for parallel extraction).' },
-        max_chars: { type: 'number', description: `Max characters returned per page (default ${MAX_EXTRACT_CHARS}).` },
-        previous_interaction_id: {
-          type: 'string',
-          description: 'Chain this extraction onto a prior web_search/web_extract interaction id.'
-        }
+        max_chars: { type: 'number', description: `Max characters returned per page (default ${MAX_EXTRACT_CHARS}).` }
       }
     },
     async run(input, signal): Promise<ToolResult> {
@@ -370,7 +308,12 @@ export function createWebSearchTools(getSearch: () => SearchSettings): Tool[] {
       }
       if (typeof input.url === 'string' && input.url.trim()) list.push(input.url.trim())
       const urls = [...new Set(list)].slice(0, MAX_PARALLEL_URLS)
-      if (urls.length === 0) return { text: 'Provide `url` or `urls`.', isError: true }
+      if (urls.length === 0) {
+        return {
+          text: 'Provide `url` (one page) or `urls` (an array of pages), e.g. urls: ["https://example.com/docs"]. Only public http/https URLs are allowed.',
+          isError: true
+        }
+      }
 
       const cap = Math.max(
         500,
@@ -387,13 +330,11 @@ export function createWebSearchTools(getSearch: () => SearchSettings): Tool[] {
       )
 
       const sections: string[] = []
-      const okUrls: string[] = []
       let anyOk = false
       settled.forEach((r, i) => {
         const u = urls[i] ?? ''
         if (r.status === 'fulfilled') {
           anyOk = true
-          okUrls.push(u)
           const trunc = r.value.truncated ? ' _(truncated)_' : ''
           sections.push(`## ${u} — HTTP ${r.value.status}${trunc}\n${r.value.text || '(no extractable text)'}`)
         } else {
@@ -401,9 +342,8 @@ export function createWebSearchTools(getSearch: () => SearchSettings): Tool[] {
         }
       })
 
-      const id = recordInteraction('extract', `${urls.length} URL(s)`, okUrls)
-      const header = `Extracted ${urls.length} page(s).${priorContext(input.previous_interaction_id)}`
-      const result: ToolResult = { text: `${header}\n\n${sections.join('\n\n---\n\n')}\n\ninteraction_id: ${id}` }
+      const header = `Extracted ${urls.length} page(s).`
+      const result: ToolResult = { text: `${header}\n\n${sections.join('\n\n---\n\n')}` }
       if (!anyOk) result.isError = true
       return result
     }

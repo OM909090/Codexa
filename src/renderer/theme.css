@@ -275,11 +275,20 @@
   --cdx-z-tooltip: 2500;
   --cdx-z-max: 9999;
 
-  /* ═══ Workspace accents ═════════════════════════════════════════════════ */
-  --cdx-ws-assistant: var(--cdx-slate-900);
-  --cdx-ws-code: var(--cdx-slate-700);
-  --cdx-ws-telegram: var(--cdx-slate-600);
+  /* ═══ Workspace accents ═════════════════════════════════════════════════
+     Each workspace gets a DISTINCT identity color (was near-identical grays).
+     Real brand colors where they exist (Telegram sky, WhatsApp green); violet
+     is the Codexa signature; code gets a warm amber for hue separation. The
+     `-soft` companions are low-opacity washes for tinted chips/backgrounds
+     (mirrors the --cdx-state-*-soft pattern). */
+  --cdx-ws-assistant: var(--cdx-violet-500);
+  --cdx-ws-code: var(--cdx-amber-500);
+  --cdx-ws-telegram: #229ed9;
   --cdx-ws-whatsapp: #25d366;
+  --cdx-ws-assistant-soft: rgba(139, 92, 246, 0.16);
+  --cdx-ws-code-soft: rgba(245, 158, 11, 0.16);
+  --cdx-ws-telegram-soft: rgba(34, 158, 217, 0.16);
+  --cdx-ws-whatsapp-soft: rgba(37, 211, 102, 0.16);
 
   /* Runtime accent (overridden from settings.appearance.accent) */
   --cdx-accent: var(--cdx-accent-500);
@@ -405,6 +414,16 @@
   --cdx-accent-secondary-soft: rgba(139, 92, 246, 0.12);
   --cdx-focus-ring: 0 0 0 2px var(--cdx-bg-void), 0 0 0 4px #64748b;
   --cdx-focus-ring-inset: inset 0 0 0 2px #64748b;
+
+  /* Workspace accents — deepened for contrast on light backgrounds. */
+  --cdx-ws-assistant: #7c3aed;
+  --cdx-ws-code: #d97706;
+  --cdx-ws-telegram: #1d84b5;
+  --cdx-ws-whatsapp: #128c7e;
+  --cdx-ws-assistant-soft: rgba(124, 58, 237, 0.12);
+  --cdx-ws-code-soft: rgba(217, 119, 6, 0.12);
+  --cdx-ws-telegram-soft: rgba(29, 132, 181, 0.12);
+  --cdx-ws-whatsapp-soft: rgba(18, 140, 126, 0.12);
 }
 
 /* =============================================================================
@@ -538,6 +557,88 @@ a {
 }
 @media (prefers-reduced-motion: reduce) {
   .cdx-skeleton { animation: none; }
+}
+
+/* =============================================================================
+ * Animated glow field — rotating conic-gradient border + ambient bloom.
+ * Ported from a Tailwind reference into token-driven Vanilla CSS. Any bordered
+ * input surface opts in by adding the `.cdx-glow-field` class. Two layers, both
+ * pinned to the element's own rounded rect (inset:0) so they never rely on
+ * being drawn OUTSIDE the box — that keeps the effect intact even inside
+ * overflow:hidden containers (e.g. the command palette):
+ *   ::before — the same ring, blurred, for a soft ambient bloom.
+ *   ::after  — a sharp gradient ring, masked to just the border edge.
+ * The gradient rotates via the animated --cdx-glow-angle custom property and
+ * intensifies + spins faster on :hover / :focus-within (mirrors the reference's
+ * focus acceleration). Frozen under prefers-reduced-motion.
+ * ===========================================================================*/
+@property --cdx-glow-angle {
+  syntax: '<angle>';
+  inherits: false;
+  initial-value: 0deg;
+}
+
+.cdx-glow-field {
+  position: relative;
+  isolation: isolate;
+  --cdx-glow-ring: 1.5px;   /* ring thickness */
+  --cdx-glow-rest: 0.45;    /* intensity at rest */
+  --cdx-glow-active: 1;     /* intensity on hover / focus */
+  --cdx-glow-i: var(--cdx-glow-rest);
+  --cdx-glow-magenta: #cf30aa;
+}
+.cdx-glow-field::before,
+.cdx-glow-field::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: var(--cdx-glow-ring);
+  pointer-events: none;
+  /* Signature violet → magenta sweep on a transparent field so only two arcs of
+     color rotate around the border (rest reuses the Codexa brand hues). */
+  background: conic-gradient(
+    from var(--cdx-glow-angle),
+    transparent 0%,
+    var(--cdx-violet-500) 10%,
+    transparent 26%,
+    transparent 52%,
+    var(--cdx-glow-magenta) 66%,
+    transparent 84%
+  );
+  /* Cut out the interior so only the border-width band paints (gradient ring). */
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+          mask-composite: exclude;
+  animation: cdx-glow-spin 8s linear infinite;
+  transition: opacity var(--cdx-duration-moderate) var(--cdx-ease-default);
+}
+/* Sharp ring sits just above the element's own border edge. */
+.cdx-glow-field::after {
+  z-index: 0;
+  opacity: var(--cdx-glow-i);
+}
+/* Blurred copy behind everything = ambient bloom. */
+.cdx-glow-field::before {
+  z-index: -1;
+  filter: blur(7px);
+  opacity: calc(var(--cdx-glow-i) * 0.7);
+}
+.cdx-glow-field:hover,
+.cdx-glow-field:focus-within {
+  --cdx-glow-i: var(--cdx-glow-active);
+}
+.cdx-glow-field:focus-within::before,
+.cdx-glow-field:focus-within::after {
+  animation-duration: 4s;
+}
+@keyframes cdx-glow-spin {
+  to { --cdx-glow-angle: 360deg; }
+}
+/* Freeze rotation (but keep the static gradient ring) for reduced motion. */
+@media (prefers-reduced-motion: reduce) {
+  .cdx-glow-field::before,
+  .cdx-glow-field::after { animation: none; }
 }
 
 /* =============================================================================

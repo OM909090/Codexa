@@ -35,6 +35,8 @@
  */
 import { describe, expect, it } from 'vitest'
 import { ProviderService } from '../main/provider/ProviderService'
+import { buildProfile } from '../main/provider/resolve'
+import type { ModelProfile } from '../main/provider/profile'
 import { defaultSettings } from '../shared/settings'
 import type { ProviderSettings } from '@shared/settings'
 import type { ChatMessage } from '@shared/types'
@@ -168,8 +170,10 @@ function systemTextBlocks(body: Record<string, unknown>): SystemTextBlock[] {
 }
 
 function setContextWindow(svc: ProviderService, model: string, tokens: number): void {
-  const internals = svc as unknown as { contextLengths: Map<string, number> }
-  internals.contextLengths.set(model, tokens)
+  // Seed the unified profile store as if the provider itself advertised this
+  // context_length (provenance 'provider'), which is what the fit path reads.
+  const internals = svc as unknown as { profiles: Map<string, ModelProfile> }
+  internals.profiles.set(model, buildProfile({ id: model, context_length: tokens }))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

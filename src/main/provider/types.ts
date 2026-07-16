@@ -24,30 +24,13 @@ export interface OpenAIModel {
     input_modalities?: string[]
     output_modalities?: string[]
   }
-}
-
-export interface OpenAIModelsResponse {
-  data?: OpenAIModel[]
-}
-
-// ── /chat/completions request ────────────────────────────────────────────────
-export type WirePart =
-  | { type: 'text'; text: string }
-  | { type: 'image_url'; image_url: { url: string } }
-
-/** OpenAI message content: a plain string or an array of multimodal parts. */
-export type WireContent = string | WirePart[]
-
-export interface ChatCompletionRequest {
-  model: string
-  max_tokens: number
-  temperature: number
-  messages: { role: string; content: WireContent }[]
-  tools?: unknown[]
-  stream: true
-  stream_options?: { include_usage: boolean }
-  reasoning?: { effort: string }
-  [key: string]: unknown
+  /** Provider-advertised capability flags (e.g. the tokenrouter/kiro proxy).
+   *  When present, these are the provider's OWN signal and win over heuristics. */
+  capabilities?: {
+    thinking?: boolean
+    agentic?: boolean
+    vision?: boolean
+  }
 }
 
 // ── /chat/completions streaming response (SSE chunks) ─────────────────────────
@@ -89,11 +72,6 @@ export interface ChatCompletionUsage {
 export interface ChatCompletionChunk {
   choices?: ChatCompletionChoice[]
   usage?: ChatCompletionUsage | null
-}
-
-// ── Type guards ───────────────────────────────────────────────────────────────
-export function isChatCompletionChunk(v: unknown): v is ChatCompletionChunk {
-  return typeof v === 'object' && v !== null
 }
 
 // ── Anthropic Messages streaming (OpenRouter /v1/messages) ───────────────────

@@ -53,34 +53,30 @@ describe('Domain G preservation — panels stay bound to LIVE sources (Requireme
   const activityPanel = src('../renderer/main/components/ActivityPanel.tsx')
   const orchestrator = src('../renderer/main/views/OrchestratorView.tsx')
 
-  it('Dashboard binds "Usage by workspace" to the live useWorkspaceUsage hook', () => {
-    expect(dashboard).toMatch(/useWorkspaceUsage\s*\(/)
+  it('Dashboard reserves the right side for the browser pane (usage/fleet/activity panels removed)', () => {
+    // The right-side usage-by-workspace / monthly-usage / activity / fleet
+    // panels were removed so the right side renders only the AgentBrowserPane.
+    // The Dashboard hands the composer an onBrowser handler that opens that pane
+    // in place, and mounts the pane itself — the live surface is the composer
+    // gauge (asserted below), never a static right-side stat block.
+    expect(dashboard).toMatch(/onBrowser=/)
+    expect(dashboard).toMatch(/<AgentBrowserPane/)
   })
 
-  it('Dashboard binds "Usage this month" to the live usage hook — a CalendarDays-labelled LIVE panel, not a cron surface', () => {
-    // The Dashboard consolidates the monthly stats behind the live useUsage
-    // hook, which itself wraps the SQLite-backed useUsageStats (asserted in the
-    // next case) — so the panel is fed live stats, never a static object.
-    expect(dashboard).toMatch(/useUsage\s*\(/)
-    // The CalendarDays icon labels the monthly USAGE panel, fed the live stats.
-    expect(dashboard).toMatch(/title="Usage this month"\s+icon={<CalendarDays/)
-    expect(dashboard).toMatch(/<MonthlyUsagePanel\s+stats={usageStats}/)
+  it('ContextGauge — the in-composer live usage surface — binds to the live useContextWindow hook', () => {
+    // Live token/context usage moved OUT of the right-side panels and INTO the
+    // composer gauge, which must stay bound to the live window hook (input /
+    // output / thinking / cached from the usage stream), never a static count.
+    const contextGauge = src('../renderer/main/components/ContextGauge.tsx')
+    expect(contextGauge).toMatch(/useContextWindow\s*\(/)
   })
 
-  it('useUsage keeps the monthly panel bound to the live SQLite-backed useUsageStats source', () => {
-    // Consolidation must not sever the live chain: useUsage wraps useUsageStats
-    // (which fetches usage:stats and refetches on every usage/done agent event),
-    // so the monthly panel is still fed a live source, never a static object.
-    const useUsage = src('../renderer/main/hooks/useUsage.ts')
-    expect(useUsage).toMatch(/useUsageStats\s*\(/)
-  })
-
-  it('Dashboard fleet is derived from the live snapshot + session state (deriveFleet), never a ws:${workspace} placeholder', () => {
-    // The fleet must come from the two real-id-bearing live sources, not a
-    // literal array: deriveFleet(activity, sessionState) with activity from the
-    // live useActivitySnapshot hook (defect 1.29 / §2.29, Property 6).
-    expect(dashboard).toMatch(/useActivitySnapshot\s*\(/)
-    expect(dashboard).toMatch(/deriveFleet\(\s*activity\s*,\s*sessionState\s*\)/)
+  it('Composer mounts the ContextGauge so every workspace shows live in-composer usage', () => {
+    // Applied uniformly across workspaces: the gauge renders for any workspace
+    // the composer is given, so Dashboard/Telegram/Code all get the same live
+    // in-composer usage readout instead of per-view right-side panels.
+    const composer = src('../renderer/main/components/Composer.tsx')
+    expect(composer).toMatch(/<ContextGauge\s+workspace=/)
   })
 
   it('ContextMeter binds the token fill to the live useContextWindow hook (vs the registry-derived window)', () => {

@@ -34,6 +34,35 @@ export const VIEW_WORKSPACE: Partial<Record<ViewId, WorkspaceId>> = {
   whatsapp: 'whatsapp'
 }
 
+/**
+ * Inverse of {@link VIEW_WORKSPACE}: the view that owns each workspace. Used to
+ * route the UI to the right page when the BACKEND activates a workspace (e.g.
+ * an inbound Telegram/WhatsApp message), keeping the view in sync with the
+ * backend's active workspace.
+ */
+export const WORKSPACE_VIEW: Record<WorkspaceId, ViewId> = {
+  assistant: 'dashboard',
+  code: 'code',
+  telegram: 'telegram',
+  whatsapp: 'whatsapp'
+}
+
+/**
+ * Views that host their OWN agent-browser pane in-place, so the global
+ * agent-control effect must NOT yank the user to the standalone `browser` view
+ * when the agent starts browsing:
+ *  - `dashboard` / `telegram` / `whatsapp`: right-docked `AgentBrowserPane`.
+ *  - `code`: the browser is an editor tab (see CodeWorkspace).
+ * Any view NOT listed here falls back to navigating to the standalone `browser`
+ * view, which frames the native WebContentsView with its own toolbar.
+ */
+export const VIEW_EMBEDS_BROWSER: ReadonlySet<ViewId> = new Set<ViewId>([
+  'dashboard',
+  'code',
+  'telegram',
+  'whatsapp'
+])
+
 export const WORKSPACE_ACCENT: Record<WorkspaceId, string> = {
   assistant: 'var(--cdx-ws-assistant)',
   code: 'var(--cdx-ws-code)',

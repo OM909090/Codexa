@@ -609,7 +609,21 @@ export class WhatsAppBridge implements IWhatsAppService {
   private async process(jid: string, text: string): Promise<void> {
     const wa = this.config.get().whatsapp
     const autoReply = wa.autoReply
-    const onCooldown = (this.takeoverUntil.get(jid) ?? 0) > Date.now()
+    const takeoverExpiry = this.takeoverUntil.get(jid) ?? 0
+    const onCooldown = takeoverExpiry > Date.now()
+    // Evict this JID's takeover hold once it lapses. Without this, every JID the
+    // owner ever replied to accumulated a dead entry that only cleared on a full
+    // disconnect — a slow unbounded leak on a 24/7 bridge. If the map has grown,
+    // opportunistically sweep every other expired hold too (lazy GC, no timer).
+    if (takeoverExpiry !== 0 && !onCooldown) {
+      this.takeoverUntil.delete(jid)
+      if (this.takeoverUntil.size > 256) {
+        const now = Date.now()
+        for (const [k, until] of this.takeoverUntil) {
+          if (until <= now) this.takeoverUntil.delete(k)
+        }
+      }
+    }
     // A quarantined JID (corrupted/poisoned context) is held like `paused`: the
     // message is still logged, but the bad context is NOT replayed (§2.11).
     if (!autoReply || this.paused.has(jid) || this.quarantined.has(jid) || onCooldown) return // logged, not answered

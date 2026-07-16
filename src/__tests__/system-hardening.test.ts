@@ -491,19 +491,10 @@ describe('Settings reachability — previously-unbacked tabs & controls (Propert
     { group: 'search', field: 'endpoint' },
     { group: 'search', field: 'engines' },
     { group: 'search', field: 'maxResults' },
-    // limits tab — OperationalLimits (consumed brain-wide via config.get().limits.*)
-    { group: 'limits', field: 'commandTimeoutMs' },
-    { group: 'limits', field: 'maxSteps' },
-    { group: 'limits', field: 'subAgentMaxParallel' },
-    { group: 'limits', field: 'subAgentMaxSteps' },
-    { group: 'limits', field: 'subAgentTokenBudget' },
-    { group: 'limits', field: 'providerMaxRetries' },
-    { group: 'limits', field: 'providerMaxConcurrent' },
-    { group: 'limits', field: 'memoryWindowSize' },
-    // swarm/subagents tab — ProviderSettings (consumed by SubAgentService tiering)
-    { group: 'provider', field: 'subAgentModel' },
-    { group: 'provider', field: 'subAgentReasoningEffort' },
-    { group: 'provider', field: 'promptCache' },
+    // NOTE: the Limits and Swarm tabs were removed by user request — their
+    // OperationalLimits / subagent ProviderSettings fields remain in the schema
+    // at their defaults (still validated elsewhere) but no longer have UI
+    // controls, so they are intentionally not asserted as wired here.
     // whatsapp tab — WhatsAppSettings (consumed by the WhatsApp bridge allowlist)
     { group: 'whatsapp', field: 'enabled' },
     { group: 'whatsapp', field: 'autoReply' },
@@ -514,8 +505,9 @@ describe('Settings reachability — previously-unbacked tabs & controls (Propert
     { group: 'telegram', field: 'allowAll' }
   ]
 
-  // The four tabs that were entirely missing before this fix (§2.22).
-  const NEW_TABS = ['search', 'whatsapp', 'limits', 'swarm'] as const
+  // The tabs that were entirely missing before this fix (§2.22). The Limits and
+  // Swarm tabs were later removed by user request, so only these two remain.
+  const NEW_TABS = ['search', 'whatsapp'] as const
 
   it('(a) every wired control targets a REAL backing field in the parsed settings model', () => {
     for (const { group, field } of WIRED_FIELDS) {
@@ -534,7 +526,7 @@ describe('Settings reachability — previously-unbacked tabs & controls (Propert
     }
   })
 
-  it('(b) Settings.tsx registers AND renders the four previously-missing tabs', () => {
+  it('(b) Settings.tsx registers AND renders the previously-missing tabs', () => {
     for (const id of NEW_TABS) {
       expect(settingsSource, `TABS must register the "${id}" tab`).toContain(`id: '${id}'`)
       expect(settingsSource, `Settings.tsx must render the "${id}" tab panel`).toContain(`tab === '${id}'`)

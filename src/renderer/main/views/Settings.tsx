@@ -19,9 +19,11 @@ import {
   AlertTriangle,
   Lock,
   MessageCircle,
-  SlidersHorizontal,
-  Bot,
-  Database
+  Database,
+  Cpu,
+  Video,
+  Brain,
+  Sparkles
 } from 'lucide-react'
 import type { ModelInfo, DeepPartial } from '@shared/ipc'
 import type { VoiceOption, VoiceEngineInfo } from '@shared/types'
@@ -40,8 +42,6 @@ type TabId =
   | 'whatsapp'
   | 'search'
   | 'memory'
-  | 'limits'
-  | 'swarm'
   | 'permissions'
   | 'about'
 
@@ -53,11 +53,18 @@ const TABS: { id: TabId; label: string; icon: typeof Key }[] = [
   { id: 'whatsapp', label: 'WhatsApp', icon: MessageCircle },
   { id: 'search', label: 'Search', icon: Search },
   { id: 'memory', label: 'Memory', icon: Database },
-  { id: 'limits', label: 'Limits', icon: SlidersHorizontal },
-  { id: 'swarm', label: 'Swarm', icon: Bot },
   { id: 'permissions', label: 'Permissions', icon: ShieldCheck },
   { id: 'about', label: 'About', icon: Info }
 ]
+
+/** NVIDIA NIM's OpenAI-compatible inference endpoint (all hosted NIM models). */
+const NIM_BASE_URL = 'https://integrate.api.nvidia.com/v1'
+/** Neutral fallback for the "Custom / OpenRouter" preset. */
+const OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1'
+/** Is the active provider NVIDIA NIM? (matches the hosted-inference host). */
+function isNimBase(url: string): boolean {
+  return url.toLowerCase().includes('integrate.api.nvidia.com')
+}
 
 export function Settings() {
   const { settings, loading, save } = useSettings()
@@ -141,6 +148,17 @@ export function Settings() {
     )
   }
 
+  // When NIM is the active provider, surface a live connection state derived
+  // purely from the existing model-fetch signals (no extra probe).
+  const nimActive = isNimBase(settings.provider.baseURL)
+  const nimStatus = modelsLoading
+    ? { kind: 'loading' as const, text: 'Connecting to NVIDIA NIM…' }
+    : models.length > 0
+      ? { kind: 'ok' as const, text: `Connected · ${models.length} models` }
+      : modelsError
+        ? { kind: 'error' as const, text: modelsError }
+        : { kind: 'idle' as const, text: 'Add your API key to load models.' }
+
   return (
     <div className="cdx-settings">
       <nav className="cdx-settings__nav" role="tablist" aria-label="Settings sections">
@@ -176,6 +194,62 @@ export function Settings() {
       <div className="cdx-settings__content" role="tabpanel">
         {tab === 'provider' && (
           <Section title="Provider" subtitle="Model provider and inference parameters.">
+            <div className="cdx-provider-presets" role="group" aria-label="Provider presets">
+              <button
+                type="button"
+                className={`cdx-preset ${nimActive ? 'active' : ''}`}
+                aria-pressed={nimActive}
+                onClick={() => {
+                  setBaseUrlDraft(NIM_BASE_URL)
+                  void commit({ provider: { baseURL: NIM_BASE_URL, wireFormat: 'openai' } })
+                }}
+              >
+                <span className="cdx-preset__icon cdx-preset__icon--nim"><Cpu size={16} /></span>
+                <span className="cdx-preset__body">
+                  <span className="cdx-preset__name">NVIDIA NIM</span>
+                  <span className="cdx-preset__meta">integrate.api.nvidia.com</span>
+                </span>
+              </button>
+              <button
+                type="button"
+                className={`cdx-preset ${nimActive ? '' : 'active'}`}
+                aria-pressed={!nimActive}
+                onClick={() => {
+                  setBaseUrlDraft(OPENROUTER_BASE_URL)
+                  void commit({ provider: { baseURL: OPENROUTER_BASE_URL, wireFormat: 'auto' } })
+                }}
+              >
+                <span className="cdx-preset__icon"><Sparkles size={16} /></span>
+                <span className="cdx-preset__body">
+                  <span className="cdx-preset__name">Custom / OpenRouter</span>
+                  <span className="cdx-preset__meta">Any OpenAI-compatible endpoint</span>
+                </span>
+              </button>
+            </div>
+            {nimActive && (
+              <div className={`cdx-nim-status cdx-nim-status--${nimStatus.kind}`} role="status">
+                {nimStatus.kind === 'loading' ? (
+                  <Loader2 size={14} className="cdx-spin" />
+                ) : nimStatus.kind === 'ok' ? (
+                  <Check size={14} />
+                ) : nimStatus.kind === 'error' ? (
+                  <AlertTriangle size={14} />
+                ) : (
+                  <Key size={14} />
+                )}
+                <span className="cdx-nim-status__text">{nimStatus.text}</span>
+                <button
+                  type="button"
+                  className="cdx-nim-status__refresh"
+                  onClick={() => void loadModels()}
+                  disabled={modelsLoading}
+                  title="Refresh models"
+                  aria-label="Refresh models"
+                >
+                  <RefreshCw size={13} className={modelsLoading ? 'cdx-spin' : ''} />
+                </button>
+              </div>
+            )}
             <Field label="API Key" hint="Stored locally. Leave blank to keep the saved key; redacted after save.">
               <div className="cdx-input-wrap">
                 <input
@@ -303,6 +377,13 @@ export function Settings() {
                 onChange={(e) => commit({ provider: { temperature: Number(e.target.value) } })}
               />
             </Field>
+            {nimActive && (
+              <NimCapabilityPanel
+                models={models}
+                activeModel={settings.provider.model}
+                onPick={(id) => void commit({ provider: { model: id } })}
+              />
+            )}
           </Section>
         )}
 
@@ -335,64 +416,6 @@ export function Settings() {
               checked={settings.voice.islandWelcome}
               onChange={(v) => commit({ voice: { islandWelcome: v } })}
             />
-            <Field
-              label={
-                `Endpoint pause — ${(settings.voice.endpointMs / 1000).toFixed(1)}s`
-              }
-              hint="Silence after real speech before an utterance is sent to STT. Longer values wait for you to continue."
-            >
-              <input
-                className="cdx-range"
-                type="range"
-                min={500}
-                max={5000}
-                step={250}
-                value={settings.voice.endpointMs}
-                onChange={(e) => commit({ voice: { endpointMs: Number(e.target.value) } })}
-              />
-            </Field>
-            <Field
-              label={`Max utterance — ${Math.round(settings.voice.maxSegmentMs / 1000)}s`}
-              hint="Hard cap for one captured utterance. Prevents noisy rooms from creating oversized clips."
-            >
-              <input
-                className="cdx-range"
-                type="range"
-                min={5000}
-                max={60000}
-                step={1000}
-                value={settings.voice.maxSegmentMs}
-                onChange={(e) => commit({ voice: { maxSegmentMs: Number(e.target.value) } })}
-              />
-            </Field>
-            <Field label="Keep listening for" hint="How long to keep the island mic open with no wake word before going idle.">
-              <select
-                className="cdx-input"
-                value={String(settings.voice.keepListeningMs)}
-                onChange={(e) => commit({ voice: { keepListeningMs: Number(e.target.value) } })}
-              >
-                <option value="0">Until I leave the island (no timeout)</option>
-                <option value="30000">30 seconds</option>
-                <option value="60000">1 minute</option>
-                <option value="120000">2 minutes</option>
-                <option value="300000">5 minutes</option>
-                <option value="600000">10 minutes</option>
-              </select>
-            </Field>
-            <Field
-              label={`Wake queue cap — ${settings.voice.wakeQueueMax} utterances`}
-              hint="Maximum overheard utterances buffered before the wake word. Oldest entries are dropped first."
-            >
-              <input
-                className="cdx-range"
-                type="range"
-                min={1}
-                max={200}
-                step={1}
-                value={settings.voice.wakeQueueMax}
-                onChange={(e) => commit({ voice: { wakeQueueMax: Number(e.target.value) } })}
-              />
-            </Field>
             <ToggleField
               label={'Wake word ("Hey Jarvis")'}
               hint="Always-listening, fully offline (openWakeWord). Say “Hey Jarvis”, then your request — hands-free."
@@ -411,31 +434,11 @@ export function Settings() {
               checked={settings.voice.followUp}
               onChange={(v) => commit({ voice: { followUp: v } })}
             />
-            <Field
-              label={`Follow-up window — ${Math.round(settings.voice.followUpMs / 1000)}s`}
-              hint="How long Codexa listens after a spoken reply for a hands-free follow-up."
-            >
-              <input
-                className="cdx-range"
-                type="range"
-                min={2000}
-                max={20000}
-                step={1000}
-                value={settings.voice.followUpMs}
-                onChange={(e) => commit({ voice: { followUpMs: Number(e.target.value) } })}
-              />
-            </Field>
             <ToggleField
               label="Barge-in"
               hint="Allow speech over Codexa's reply to interrupt playback. Best with OS echo cancellation enabled."
               checked={settings.voice.bargeIn}
               onChange={(v) => commit({ voice: { bargeIn: v } })}
-            />
-            <ToggleField
-              label="Speak all replies"
-              hint="Speak assistant replies aloud even for typed messages — not just voice/wake-word turns. Turn off for a quiet workflow."
-              checked={settings.voice.speakAllReplies}
-              onChange={(v) => commit({ voice: { speakAllReplies: v } })}
             />
             <ToggleField
               label="Earcons (sound cues)"
@@ -467,32 +470,6 @@ export function Settings() {
                 <option value="large-v3">large-v3 — best, slowest</option>
               </select>
             </Field>
-            <Field
-              label={`STT timeout — ${Math.round(settings.voice.sttTimeoutMs / 1000)}s`}
-              hint="Per-utterance faster-whisper timeout. Raise it for larger models or slower CPUs."
-            >
-              <input
-                className="cdx-range"
-                type="range"
-                min={15000}
-                max={180000}
-                step={5000}
-                value={settings.voice.sttTimeoutMs}
-                onChange={(e) => commit({ voice: { sttTimeoutMs: Number(e.target.value) } })}
-              />
-            </Field>
-            <ToggleField
-              label="Speak in Assistant workspace"
-              hint="Whether the Assistant workspace's replies are spoken aloud."
-              checked={settings.voice.profiles.assistant.speak}
-              onChange={(v) => commit({ voice: { profiles: { ...settings.voice.profiles, assistant: { speak: v } } } })}
-            />
-            <ToggleField
-              label="Speak in Code workspace"
-              hint="Whether the Code workspace's replies are spoken aloud (isolated from the Assistant)."
-              checked={settings.voice.profiles.code.speak}
-              onChange={(v) => commit({ voice: { profiles: { ...settings.voice.profiles, code: { speak: v } } } })}
-            />
           </Section>
         )}
 
@@ -747,129 +724,6 @@ export function Settings() {
           </Section>
         )}
 
-        {tab === 'limits' && (
-          <Section title="Limits" subtitle="Operational runtime knobs. Defaults match the historical constants; every value is bounded and validated.">
-            <NumberField
-              label="Command timeout (ms)"
-              hint="run_command hard timeout before the process tree is killed."
-              value={settings.limits.commandTimeoutMs}
-              min={1000}
-              onCommit={(n) => commit({ limits: { commandTimeoutMs: n } })}
-            />
-            <NumberField
-              label="Max steps"
-              hint="Orchestrator runaway-loop ceiling per task."
-              value={settings.limits.maxSteps}
-              min={1}
-              onCommit={(n) => commit({ limits: { maxSteps: n } })}
-            />
-            <NumberField
-              label="Subagent max parallel"
-              hint="Concurrent subagents in a wave (1–16)."
-              value={settings.limits.subAgentMaxParallel}
-              min={1}
-              max={16}
-              onCommit={(n) => commit({ limits: { subAgentMaxParallel: n } })}
-            />
-            <NumberField
-              label="Subagent max steps"
-              hint="ReAct steps allowed per subagent."
-              value={settings.limits.subAgentMaxSteps}
-              min={1}
-              onCommit={(n) => commit({ limits: { subAgentMaxSteps: n } })}
-            />
-            <NumberField
-              label="Subagent token budget"
-              hint="Cumulative input+output tokens across one parent task's subagents. 0 = unbounded."
-              value={settings.limits.subAgentTokenBudget}
-              min={0}
-              onCommit={(n) => commit({ limits: { subAgentTokenBudget: n } })}
-            />
-            <NumberField
-              label="Provider max retries"
-              hint="Retry attempts on transient provider failures."
-              value={settings.limits.providerMaxRetries}
-              min={0}
-              onCommit={(n) => commit({ limits: { providerMaxRetries: n } })}
-            />
-            <NumberField
-              label="Provider max concurrent"
-              hint="Max concurrent in-flight provider streams app-wide (0–64). 0 = unbounded."
-              value={settings.limits.providerMaxConcurrent}
-              min={0}
-              max={64}
-              onCommit={(n) => commit({ limits: { providerMaxConcurrent: n } })}
-            />
-            <NumberField
-              label="Memory window size"
-              hint="Live memory window (turns) before older turns roll into the digest."
-              value={settings.limits.memoryWindowSize}
-              min={10}
-              onCommit={(n) => commit({ limits: { memoryWindowSize: n } })}
-            />
-          </Section>
-        )}
-
-        {tab === 'swarm' && (
-          <Section title="Swarm & Subagents" subtitle="Model tiering for spawned subagents. The main model handles planning/synthesis; subagents can run cheaper/faster.">
-            <Field
-              label="Subagent model"
-              hint="Model for subagents. Leave on Auto to inherit the main model / registry-derived selection; set to override."
-            >
-              {chatModels.length > 0 ? (
-                <select
-                  className="cdx-input"
-                  value={settings.provider.subAgentModel}
-                  onChange={(e) => commit({ provider: { subAgentModel: e.target.value } })}
-                >
-                  <option value="">Auto (inherit main model)</option>
-                  {settings.provider.subAgentModel && !chatModels.some((m) => m.id === settings.provider.subAgentModel) ? (
-                    <option value={settings.provider.subAgentModel}>{settings.provider.subAgentModel}</option>
-                  ) : null}
-                  {chatModels.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.name}
-                      {m.contextLength ? ` · ${Math.round(m.contextLength / 1000)}k` : ''}
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <input
-                  className="cdx-input"
-                  value={settings.provider.subAgentModel}
-                  placeholder="Auto (inherit main model)"
-                  onChange={(e) => commit({ provider: { subAgentModel: e.target.value } })}
-                />
-              )}
-            </Field>
-            <Field
-              label="Subagent reasoning effort"
-              hint="Reasoning depth for subagent turns. Mechanical work rarely needs deep thinking."
-            >
-              <select
-                className="cdx-input"
-                value={settings.provider.subAgentReasoningEffort}
-                onChange={(e) =>
-                  commit({ provider: { subAgentReasoningEffort: e.target.value as typeof settings.provider.subAgentReasoningEffort } })
-                }
-              >
-                <option value="off">Off</option>
-                <option value="low">Low</option>
-                <option value="medium">Medium</option>
-                <option value="high">High</option>
-                <option value="xhigh">Extra high</option>
-                <option value="max">Max</option>
-              </select>
-            </Field>
-            <ToggleField
-              label="Prompt caching"
-              hint="Send provider prompt-caching hints on the stable system + tools prefix. Cuts input-token cost on long multi-step runs."
-              checked={settings.provider.promptCache}
-              onChange={(v) => commit({ provider: { promptCache: v } })}
-            />
-          </Section>
-        )}
-
         {tab === 'permissions' && (
           <Section title="Permissions" subtitle="Control how the agent asks before running tools.">
             <Field label="Approval policy">
@@ -1027,6 +881,157 @@ function NumberField({
         onBlur={flush}
       />
     </Field>
+  )
+}
+
+/**
+ * One capability pill — three honest states mirroring the resolver's contract:
+ * `true` = supported, `false` = KNOWN not-supported, `undefined` = unknown
+ * (never a fabricated negative). Rendered muted for the unknown case.
+ */
+function CapPill({ icon, label, state }: { icon: ReactElement; label: string; state?: boolean }) {
+  const mod = state === true ? 'on' : state === false ? 'off' : 'unknown'
+  const title =
+    state === true ? `${label}: supported` : state === false ? `${label}: not supported` : `${label}: unknown`
+  return (
+    <span className={`cdx-cap-pill cdx-cap-pill--${mod}`} title={title}>
+      {icon}
+      <span>{label}</span>
+    </span>
+  )
+}
+
+/** Format a context window as `128K` / `~200K` / `1M`, marking inferred sizes. */
+function formatContext(m: ModelInfo): string | null {
+  if (!m.contextLength) return null
+  const n = m.contextLength
+  const size = n >= 1_000_000 ? `${(n / 1_000_000).toFixed(n % 1_000_000 ? 1 : 0)}M` : `${Math.round(n / 1000)}K`
+  return `${m.contextInferred ? '~' : ''}${size}`
+}
+
+/** A single model card: name, id, context badge, and (for chat models) the
+ *  capability pills + reasoning-effort ladder, plus a "use this model" action. */
+function NimModelCard({
+  m,
+  active,
+  onPick
+}: {
+  m: ModelInfo
+  active: boolean
+  onPick: (id: string) => void
+}) {
+  const ctx = formatContext(m)
+  const isChat = (m.kind ?? 'chat') === 'chat'
+  const efforts = (m.efforts ?? []).filter((e) => e !== 'off')
+  return (
+    <div className={`cdx-nim-card ${active ? 'active' : ''}`}>
+      <div className="cdx-nim-card__top">
+        <span className="cdx-nim-card__name" title={m.id}>{m.name}</span>
+        {active && <Check size={14} className="cdx-nim-card__check" />}
+      </div>
+      <span className="cdx-nim-card__id">{m.id}</span>
+      <div className="cdx-nim-card__ctx">
+        {ctx ? (
+          <span
+            className="cdx-nim-ctx"
+            title={m.contextInferred ? 'Inferred context window' : 'Provider-reported context window'}
+          >
+            {ctx} context{m.contextInferred ? ' (est.)' : ''}
+          </span>
+        ) : (
+          <span className="cdx-nim-ctx cdx-nim-ctx--unknown">context unknown</span>
+        )}
+      </div>
+      {isChat && (
+        <div className="cdx-nim-caps">
+          <CapPill icon={<Eye size={12} />} label="Vision" state={m.vision} />
+          <CapPill icon={<Volume2 size={12} />} label="Audio" state={m.audio} />
+          <CapPill icon={<Video size={12} />} label="Video" state={m.video} />
+          <CapPill icon={<Brain size={12} />} label="Reasoning" state={m.reasoning} />
+        </div>
+      )}
+      {isChat && m.reasoning && efforts.length > 0 && (
+        <div className="cdx-nim-efforts" aria-label="Reasoning effort levels">
+          {efforts.map((e) => (
+            <span key={e} className="cdx-nim-effort">{e}</span>
+          ))}
+        </div>
+      )}
+      <button type="button" className="cdx-nim-use" onClick={() => onPick(m.id)} disabled={active}>
+        {active ? 'In use' : 'Use this model'}
+      </button>
+    </div>
+  )
+}
+
+/**
+ * Live capability display for the active NIM provider. Lists every fetched model
+ * grouped by kind (Chat / Image / Embedding / Rerank) with a search filter. All
+ * data comes straight from `ModelInfo` (resolved by the provider layer), so what
+ * the user sees is exactly what the agent will honor — accurate, not hardcoded.
+ */
+function NimCapabilityPanel({
+  models,
+  activeModel,
+  onPick
+}: {
+  models: ModelInfo[]
+  activeModel: string
+  onPick: (id: string) => void
+}) {
+  const [query, setQuery] = useState('')
+  if (models.length === 0) return null
+
+  const q = query.trim().toLowerCase()
+  const filtered = q ? models.filter((m) => `${m.name} ${m.id}`.toLowerCase().includes(q)) : models
+  const KIND_ORDER: { key: NonNullable<ModelInfo['kind']>; label: string }[] = [
+    { key: 'chat', label: 'Chat' },
+    { key: 'image', label: 'Image' },
+    { key: 'embedding', label: 'Embedding' },
+    { key: 'rerank', label: 'Rerank' }
+  ]
+  const groups = KIND_ORDER.map((g) => ({
+    ...g,
+    items: filtered.filter((m) => (m.kind ?? 'chat') === g.key)
+  })).filter((g) => g.items.length > 0)
+
+  return (
+    <div className="cdx-nim-panel">
+      <div className="cdx-nim-panel__head">
+        <h3 className="cdx-nim-panel__title"><Cpu size={14} /> Model capabilities</h3>
+        <span className="cdx-nim-panel__sub">Live from your NIM catalog · {models.length} models</span>
+      </div>
+      {models.length > 6 && (
+        <div className="cdx-vsearch cdx-nim-search">
+          <Search size={14} />
+          <input
+            className="cdx-input"
+            placeholder={`Search ${models.length} models…`}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+        </div>
+      )}
+      <div className="cdx-nim-groups">
+        {groups.length === 0 ? (
+          <span className="cdx-voice-empty">No models match “{query}”.</span>
+        ) : (
+          groups.map((g) => (
+            <div key={g.key} className="cdx-nim-group">
+              <div className="cdx-vgroup-head">
+                {g.label}
+                <span className="cdx-vgroup-count">{g.items.length}</span>
+              </div>
+              <div className="cdx-nim-grid">
+                {g.items.map((m) => (
+                  <NimModelCard key={m.id} m={m} active={m.id === activeModel} onPick={onPick} />
+                ))}
+              </div>
+            </div>
+          ))
+        )}
+      </div>
+    </div>
   )
 }
 

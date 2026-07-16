@@ -5,8 +5,12 @@ import { homedir } from 'node:os'
 import { createLogger } from '@shared/logger'
 import type { WorkspaceId } from '@shared/types'
 import type { IIdentityService, MemoryNote } from '../contracts'
+import { tokenService } from '../provider/TokenService'
 
 const log = createLogger('identity')
+
+/** Token budget for the durable-memory block pinned into the system prompt. */
+const MEMORY_BLOCK_TOKEN_BUDGET = 600
 
 /** Minimum substring length for a `forget` text match — shorter fragments risk
  *  wiping most of the store, so they're refused in favour of an exact id. */
@@ -237,15 +241,19 @@ export class IdentityService implements IIdentityService {
       ? this.listMemories(scope)
       : this.memories.filter((m) => m.scope && m.scope === scope)
     if (notes.length > 0) {
+      // Most-recent-first within a token budget (temporal scoping: newer facts
+      // win the limited space). Budgeted via the shared TokenService so this
+      // block's real prompt cost is bounded, not guessed from character length.
       const recent = notes.slice(-60)
       const rendered: string[] = []
-      let budget = 3500
+      let budget = MEMORY_BLOCK_TOKEN_BUDGET
       for (let i = recent.length - 1; i >= 0; i--) {
         const n = recent[i]
         if (!n) continue
         const line = `- ${n.label ? `[${n.label}] ` : ''}${n.text}`
-        if (line.length > budget) break
-        budget -= line.length
+        const cost = tokenService.countText(line)
+        if (cost > budget) break
+        budget -= cost
         rendered.unshift(line)
       }
       parts.push(
@@ -277,14 +285,13 @@ export class IdentityService implements IIdentityService {
       }
     }
 
-    const summary = this.getSummary(scope)
-    if (summary.trim()) {
-      const heading = isolated
-        ? 'What you remember from earlier with them'
-        : 'What you remember from earlier'
-      parts.push(`## ${heading}\n${summary.trim()}`)
-    }
-
+    // NOTE: the rolling conversation digest is intentionally NOT injected here.
+    // It is the SAME text MemoryService persists through this service's summary
+    // store (getSummary/saveSummary) and MemoryService.digest() already pins it
+    // into the system prompt as "Earlier in this session". Injecting it here too
+    // duplicated the whole block every turn — pure prompt bloat. The store
+    // methods remain (they back MemoryService's durable digest); only the
+    // redundant injection is removed.
     return parts.join('\n\n')
   }
 

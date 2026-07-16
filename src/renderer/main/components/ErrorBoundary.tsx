@@ -44,12 +44,14 @@ export class ErrorBoundary extends Component<Props, State> {
           gap: 16,
           padding: 32,
           textAlign: 'center',
-          color: '#ededf0',
-          background: '#09090b',
-          fontFamily: 'Inter, system-ui, sans-serif'
+          color: 'var(--cdx-text-primary, #ededf0)',
+          background: 'var(--cdx-bg-void, #09090b)',
+          fontFamily: 'var(--cdx-font-sans, Inter, system-ui, sans-serif)'
         }}
       >
-        <h1 style={{ fontSize: 18, fontWeight: 600, margin: 0 }}>Something broke in the UI</h1>
+        <h1 style={{ fontSize: 'var(--cdx-text-h3, 18px)', fontWeight: 600, margin: 0 }}>
+          Something broke in the UI
+        </h1>
         <p style={{ fontSize: 13, opacity: 0.7, maxWidth: 520, margin: 0, wordBreak: 'break-word' }}>
           {error.message || 'An unexpected error occurred while rendering.'}
         </p>
@@ -57,14 +59,28 @@ export class ErrorBoundary extends Component<Props, State> {
           <button
             type="button"
             onClick={this.reset}
-            style={{ padding: '8px 16px', borderRadius: 8, border: '1px solid #333', background: '#1a1a1e', color: '#ededf0', cursor: 'pointer' }}
+            style={{
+              padding: '8px 16px',
+              borderRadius: 'var(--cdx-radius-md, 8px)',
+              border: '1px solid var(--cdx-border-strong, #333)',
+              background: 'var(--cdx-bg-raised, #1a1a1e)',
+              color: 'var(--cdx-text-primary, #ededf0)',
+              cursor: 'pointer'
+            }}
           >
             Try again
           </button>
           <button
             type="button"
             onClick={this.reload}
-            style={{ padding: '8px 16px', borderRadius: 8, border: 'none', background: '#ededf0', color: '#09090b', cursor: 'pointer' }}
+            style={{
+              padding: '8px 16px',
+              borderRadius: 'var(--cdx-radius-md, 8px)',
+              border: 'none',
+              background: 'var(--cdx-accent-500, #ededf0)',
+              color: 'var(--cdx-text-on-accent, #09090b)',
+              cursor: 'pointer'
+            }}
           >
             Reload app
           </button>

@@ -22,7 +22,13 @@ export function createSearchTools(getRoot: () => string, paths?: PathValidator):
   const searchFiles: Tool = {
     name: 'search_files',
     description:
-      'Recursively search the workspace for a substring in file names and/or file contents. Returns bounded results.',
+      'Recursively search the workspace for a substring across file names and/or file contents — the ' +
+      'codebase-search tool. WHEN: locating where something is defined or used across the project. Set ' +
+      '`mode`: "name" returns matching file PATHS only (most concise), "content" returns matching LINES, ' +
+      '"both" (default) does both. RETURNS: up to `maxResults` hits — a bare path for a name match and ' +
+      '"path:line: <matched line>" for a content match — with a trailing "… results capped" note when ' +
+      'there were more (narrow the query to see the rest). Case-insensitive; skips .git/node_modules/dist ' +
+      'and never follows symlinks. Use read_file to open a hit.',
     workspaces: ['assistant', 'code', 'telegram'],
     destructive: false,
     parallelSafe: true,
@@ -30,11 +36,15 @@ export function createSearchTools(getRoot: () => string, paths?: PathValidator):
     inputSchema: {
       type: 'object',
       properties: {
-        query: { type: 'string', description: 'Substring to search for (case-insensitive).' },
+        query: { type: 'string', description: 'Substring to search for (case-insensitive), e.g. "createBackend".' },
         mode: {
           type: 'string',
           enum: ['content', 'name', 'both'],
-          description: 'Search file contents, file names, or both. Defaults to both.'
+          description: 'What to match: "content" (lines inside files), "name" (file paths only — most concise), or "both" (default).'
+        },
+        maxResults: {
+          type: 'number',
+          description: `Max hits to return (default ${MAX_RESULTS}, capped at ${MAX_RESULTS}). Lower it for a quick, concise scan.`
         }
       },
       required: ['query']
@@ -51,13 +61,16 @@ export function createSearchTools(getRoot: () => string, paths?: PathValidator):
         }
       }
       const query = typeof input.query === 'string' ? input.query : ''
-      if (!query) return { text: 'query must be a non-empty string', isError: true }
+      if (!query) return { text: 'Provide `query` — a non-empty substring to search for, e.g. "createBackend".', isError: true }
       const mode = input.mode === 'content' || input.mode === 'name' ? input.mode : 'both'
+      // Bounded output: default to the hard cap (correctness — never silently
+      // hide matches), but let the caller request FEWER for a concise scan.
+      const cap = Math.max(1, Math.min(MAX_RESULTS, typeof input.maxResults === 'number' ? input.maxResults : MAX_RESULTS))
       const needle = query.toLowerCase()
       const hits: string[] = []
 
       const walk = async (dir: string): Promise<void> => {
-        if (hits.length >= MAX_RESULTS || signal.aborted) return
+        if (hits.length >= cap || signal.aborted) return
         let entries: import('node:fs').Dirent[]
         try {
           entries = await fs.readdir(dir, { withFileTypes: true })
@@ -65,7 +78,7 @@ export function createSearchTools(getRoot: () => string, paths?: PathValidator):
           return
         }
         for (const entry of entries) {
-          if (hits.length >= MAX_RESULTS || signal.aborted) return
+          if (hits.length >= cap || signal.aborted) return
           if (entry.name.startsWith('.git')) continue
           // Never follow symlinks: a link inside the workspace could dereference
           // to a protected/out-of-root location and leak its contents.
@@ -97,7 +110,7 @@ export function createSearchTools(getRoot: () => string, paths?: PathValidator):
               const line = lines[i]
               if (line !== undefined && line.toLowerCase().includes(needle)) {
                 hits.push(`${rel}:${i + 1}: ${line.trim().slice(0, 200)}`)
-                if (hits.length >= MAX_RESULTS) break
+                if (hits.length >= cap) break
               }
             }
           } catch {
@@ -112,8 +125,8 @@ export function createSearchTools(getRoot: () => string, paths?: PathValidator):
         return { text: err instanceof Error ? err.message : String(err), isError: true }
       }
 
-      if (hits.length === 0) return { text: `No matches for "${query}".` }
-      const capped = hits.length >= MAX_RESULTS ? `\n… results capped at ${MAX_RESULTS}` : ''
+      if (hits.length === 0) return { text: `No matches for "${query}". Try a shorter or different substring, or set mode:"name" to match file paths.` }
+      const capped = hits.length >= cap ? `\n… results capped at ${cap} — narrow the query to see more.` : ''
       return { text: hits.join('\n') + capped }
     }
   }

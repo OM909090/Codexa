@@ -1,25 +1,28 @@
 /**
- * Short-term conversational memory + rolling long-term digest for the agent.
+ * Short-term conversational memory + a STRUCTURED rolling digest for the agent.
  *
  * Per conversation we keep two things:
- *   • a sliding window of the most recent `WINDOW_SIZE` turns (verbatim), and
- *   • a bounded text "digest" of older turns that scrolled out of the window,
- *     so a long-running task never fully loses earlier context — the digest is
- *     pinned into the system prompt by the orchestrator.
+ *   • a sliding window of the most recent turns (verbatim), and
+ *   • a bounded, section-structured "digest" of older turns that scrolled out of
+ *     the window, so a long-running task never fully loses earlier context — the
+ *     digest is pinned into the system prompt by the orchestrator.
  *
- * The digest is built deterministically (truncated turn text, no extra LLM
- * call) so it's cheap and predictable. Long-term DB persistence remains the
- * SessionService's job (it records every turn and reseeds memory on restore);
+ * The digest is an ANCHORED ITERATIVE SUMMARY (context-compression skill): it is
+ * built incrementally from the turns that get evicted, and every fact lands in a
+ * fixed section — Session intent / Files touched / Tools used / Decisions /
+ * Recent activity / Next steps. Explicit sections act as a checklist so the
+ * artifact trail (which files/tools were involved) survives instead of being
+ * silently dropped into prose. It is deterministic (no extra LLM call), so it is
+ * cheap and predictable. Long-term DB persistence remains SessionService's job;
  * this service is the in-process working memory.
  *
- * Hardening:
- *   - Maximum tracked conversations (prevents unbounded Map growth).
- *   - Per-message content size validation (rejects oversized messages).
- *   - Conversation eviction (LRU) when at capacity.
- *   - Digest content sanitization (strips injection markers).
+ * Hardening: max tracked conversations (LRU), per-message size validation,
+ * digest bounded by a token budget (via the shared TokenService), best-effort
+ * durable persistence through the injected {@link DigestStore}.
  */
 import type { ChatMessage } from '@shared/types'
 import type { IMemoryService, IDatabaseService } from '../contracts'
+import { tokenService } from '../provider/TokenService'
 import { createLogger } from '@shared/logger'
 
 const log = createLogger('memory:service')
@@ -29,21 +32,32 @@ const log = createLogger('memory:service')
  * generous because the real token gate is ProviderService.fitToContext (which
  * trims to the SELECTED model's actual context window). A small cap here would
  * silently discard a long task's steps before the model ever gets to decide
- * what fits — which made the agent "forget" mid-session. Tool I/O stored in
- * memory is already truncated by the orchestrator, so a large window is cheap.
+ * what fits. Tool I/O stored in memory is already truncated by the orchestrator.
  */
 const WINDOW_SIZE = 400
-/** Max characters retained in the rolling digest of evicted turns. */
-const DIGEST_LIMIT = 12_000
+
+/** Token budget for the rendered digest (via TokenService). The digest is
+ *  pinned every turn, so it stays small; older activity is dropped first. */
+const DIGEST_TOKEN_BUDGET = 1_200
+/** Hard character backstop so a pathological render can never grow unbounded. */
+const DIGEST_CHAR_LIMIT = 12_000
 
 /** Maximum number of tracked conversations before LRU eviction. */
 const MAX_CONVERSATIONS = 100
-
 /** Maximum content size per individual message (characters). */
 const MAX_MESSAGE_CONTENT = 524_288 // 512 KiB per message
-
-/** Maximum tool results array entries per message. */
+/** Maximum tool results/uses array entries retained per message. */
 const MAX_TOOL_RESULTS_PER_MSG = 50
+
+/** Per-section caps for the structured digest state (bound growth + tokens). */
+const MAX_FILES = 40
+const MAX_TOOLS = 24
+const MAX_DECISIONS = 10
+const MAX_ACTIVITY = 16
+const MAX_NEXT_STEPS = 8
+
+/** Tool-input keys that name a filesystem path (artifact-trail extraction). */
+const PATH_ARG_KEYS = ['path', 'file', 'filePath', 'filename', 'source', 'src', 'destination', 'dest', 'dir', 'directory', 'paths', 'files']
 
 /**
  * Persistence seam for the rolling digest. The composition root backs this with
@@ -55,12 +69,34 @@ export interface DigestStore {
   saveSummary(scope: string, text: string): void
 }
 
+/** Structured, incrementally-merged digest for one conversation scope. */
+interface DigestState {
+  /** A prior (pre-restart) digest kept verbatim as a preamble, once. */
+  carryover?: string
+  /** The task's goal — the first user turn seen (a protected early-turn fact). */
+  intent: string
+  /** Verbatim file paths touched by tools (artifact trail). */
+  files: string[]
+  /** Tool names used. */
+  tools: string[]
+  /** Decision-like assistant statements. */
+  decisions: string[]
+  /** Rolling compact log of the most recent evicted turns. */
+  activity: string[]
+  /** Next-step-like assistant statements. */
+  nextSteps: string[]
+}
+
 export class MemoryService implements IMemoryService {
   /** Per-conversation sliding window of recent messages, keyed by a string
    *  scope (a workspace id, or `workspace#conversationId` for isolated chats). */
   private readonly windows = new Map<string, ChatMessage[]>()
-  /** Per-conversation rolling digest of turns evicted from the window. */
+  /** Canonical rendered digest string per scope (what {@link digest} returns
+   *  and what is persisted). Set either by hydration (raw store text) or by an
+   *  incremental render from {@link states}. */
   private readonly digests = new Map<string, string>()
+  /** Structured digest accumulators, populated as turns are evicted. */
+  private readonly states = new Map<string, DigestState>()
   /** Scopes whose digest has been hydrated from the store this session. */
   private readonly hydrated = new Set<string>()
   /** LRU tracking: most recently accessed conversations. */
@@ -69,26 +105,22 @@ export class MemoryService implements IMemoryService {
   constructor(
     _db: IDatabaseService | null,
     private readonly store: DigestStore | null = null,
-    /** Live window size from settings (§2.14). Optional — defaults to WINDOW_SIZE. */
+    /** Live window size from settings. Optional — defaults to WINDOW_SIZE. */
     private readonly getWindowSize?: () => number
   ) {
     // Long-term transcript persistence is owned by SessionService; this is the
-    // in-process working memory plus a durable rolling digest via `store`.
+    // in-process working memory plus a durable structured digest via `store`.
   }
 
   private get windowSize(): number {
-    // Clamp: a 0 / negative / NaN setting would break the trim math
-    // (keep = windowSize - 1 could go negative and drop the whole window).
     const v = this.getWindowSize?.()
     return typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : WINDOW_SIZE
   }
 
   remember(key: string, message: ChatMessage): void {
-    // --- Hardening: validate message before storing ---
     const validated = this.validateMessage(message)
     if (!validated) return
 
-    // --- Hardening: LRU eviction when at capacity ---
     if (!this.windows.has(key) && this.windows.size >= MAX_CONVERSATIONS) {
       this.evictLru()
     }
@@ -111,19 +143,19 @@ export class MemoryService implements IMemoryService {
 
   clear(key: string): void {
     this.windows.delete(key)
-    // Note: the durable summary is intentionally NOT erased here — clearing the
+    // Note: the durable digest is intentionally NOT erased here — clearing the
     // live window on a workspace switch should not wipe long-term recall.
   }
 
   /**
    * Full reset for a genuinely fresh conversation: drop the live window AND the
    * rolling digest (in memory and in the durable store) so the previous
-   * session's gist cannot bleed into the new one. Used when the user starts a
-   * brand-new session for a non-isolated workspace.
+   * session's gist cannot bleed into the new one.
    */
   reset(key: string): void {
     this.windows.delete(key)
     this.digests.delete(key)
+    this.states.delete(key)
     this.hydrated.add(key) // don't re-hydrate the just-cleared digest from store
     this.store?.saveSummary(key, '')
   }
@@ -177,31 +209,23 @@ export class MemoryService implements IMemoryService {
     this.hydrated.add(key)
     if (this.digests.has(key) || !this.store) return
     const saved = this.store.getSummary(key)
-    if (saved.trim()) this.digests.set(key, saved.slice(-DIGEST_LIMIT))
+    if (saved.trim()) this.digests.set(key, saved.slice(-DIGEST_CHAR_LIMIT))
   }
 
-  /**
-   * Validate and sanitize a message before storing. Returns the sanitized
-   * message or null if it should be rejected.
-   */
+  /** Validate and sanitize a message before storing (or null to reject). */
   private validateMessage(message: ChatMessage): ChatMessage | null {
-    // Reject messages with no role.
     if (!message.role) return null
 
-    // Enforce content size limit.
     let content = message.content ?? ''
     if (content.length > MAX_MESSAGE_CONTENT) {
       content = content.slice(0, MAX_MESSAGE_CONTENT)
       log.debug('message content truncated', message.role, content.length)
     }
 
-    // Cap tool results to prevent memory bloat from massive batches.
     let toolResults = message.toolResults
     if (toolResults && toolResults.length > MAX_TOOL_RESULTS_PER_MSG) {
       toolResults = toolResults.slice(0, MAX_TOOL_RESULTS_PER_MSG)
     }
-
-    // Cap tool uses similarly.
     let toolUses = message.toolUses
     if (toolUses && toolUses.length > MAX_TOOL_RESULTS_PER_MSG) {
       toolUses = toolUses.slice(0, MAX_TOOL_RESULTS_PER_MSG)
@@ -233,8 +257,8 @@ export class MemoryService implements IMemoryService {
   }
 
   /**
-   * Trim `window` to at most `WINDOW_SIZE` turns. Any non-system turn that
-   * scrolls off the front is folded into the conversation's rolling digest so
+   * Trim `window` to at most `windowSize` turns. Any non-system turn that
+   * scrolls off the front is folded into the conversation's structured digest so
    * its gist is preserved. A leading system turn is pinned.
    */
   private trim(key: string, window: ChatMessage[]): ChatMessage[] {
@@ -255,48 +279,146 @@ export class MemoryService implements IMemoryService {
     return window
   }
 
-  /** Fold one evicted turn into the rolling digest, capped at DIGEST_LIMIT. */
+  /**
+   * Fold one evicted turn into the structured digest (anchored iterative
+   * summarization): update the section state, re-render, trim to the token
+   * budget (dropping oldest activity first), and persist best-effort.
+   */
   private appendDigest(key: string, m: ChatMessage): void {
     if (m.role === 'system') return
-    const text = digestText(m)
-    if (!text) return
     this.hydrate(key)
-    const line = `${m.role === 'assistant' ? 'Assistant' : 'User'}: ${truncate(text, 240)}`
-    const current = this.digests.get(key) ?? ''
-    let next = current ? `${current}\n${line}` : line
-    if (next.length > DIGEST_LIMIT) next = next.slice(next.length - DIGEST_LIMIT)
-    this.digests.set(key, next)
-    // Persist so the gist survives a restart and is re-pinned next session.
-    try { this.store?.saveSummary(key, next) } catch { /* best-effort */ }
+    const state = this.ensureState(key)
+    updateDigestState(state, m)
+
+    let rendered = renderDigest(state)
+    // Token-budget the digest: shed the oldest activity lines first (they are
+    // the least valuable — the artifact trail + intent + decisions stay).
+    while (state.activity.length > 1 && tokenService.countText(rendered) > DIGEST_TOKEN_BUDGET) {
+      state.activity.shift()
+      rendered = renderDigest(state)
+    }
+    if (state.carryover && tokenService.countText(rendered) > DIGEST_TOKEN_BUDGET) {
+      state.carryover = undefined
+      rendered = renderDigest(state)
+    }
+    if (rendered.length > DIGEST_CHAR_LIMIT) rendered = rendered.slice(rendered.length - DIGEST_CHAR_LIMIT)
+
+    this.digests.set(key, rendered)
+    try { this.store?.saveSummary(key, rendered) } catch { /* best-effort */ }
   }
+
+  /** Lazily create the structured state, seeding a prior digest as carryover. */
+  private ensureState(key: string): DigestState {
+    let state = this.states.get(key)
+    if (state) return state
+    const prior = this.digests.get(key)?.trim()
+    state = {
+      ...(prior ? { carryover: prior } : {}),
+      intent: '',
+      files: [],
+      tools: [],
+      decisions: [],
+      activity: [],
+      nextSteps: []
+    }
+    this.states.set(key, state)
+    return state
+  }
+}
+
+/** Update the structured digest state from one evicted turn (no LLM). */
+function updateDigestState(state: DigestState, m: ChatMessage): void {
+  const content = (m.content ?? '').trim()
+  if (m.role === 'user') {
+    if (!state.intent && content) state.intent = truncate(content, 240)
+    if (content) pushCapped(state.activity, `User: ${truncate(content, 200)}`, MAX_ACTIVITY)
+  } else if (m.role === 'assistant') {
+    if (content) {
+      pushCapped(state.activity, `Assistant: ${truncate(content, 200)}`, MAX_ACTIVITY)
+      for (const d of extractClauses(content, DECISION_RE)) addUnique(state.decisions, d, MAX_DECISIONS)
+      for (const n of extractClauses(content, NEXT_STEP_RE)) addUnique(state.nextSteps, n, MAX_NEXT_STEPS)
+    }
+  }
+  for (const use of m.toolUses ?? []) {
+    if (use.name) addUnique(state.tools, use.name, MAX_TOOLS)
+    for (const p of extractPaths(use.input)) addUnique(state.files, p, MAX_FILES)
+  }
+}
+
+/** Render the structured digest to markdown, omitting empty sections. */
+function renderDigest(state: DigestState): string {
+  const parts: string[] = []
+  if (state.carryover) parts.push(state.carryover)
+  if (state.intent) parts.push(`**Session intent:** ${state.intent}`)
+  if (state.files.length) parts.push(`**Files touched:** ${state.files.join(', ')}`)
+  if (state.tools.length) parts.push(`**Tools used:** ${state.tools.join(', ')}`)
+  if (state.decisions.length) parts.push(`**Decisions:**\n${bullets(state.decisions)}`)
+  if (state.activity.length) parts.push(`**Recent activity:**\n${bullets(state.activity)}`)
+  if (state.nextSteps.length) parts.push(`**Next steps:**\n${bullets(state.nextSteps)}`)
+  return parts.join('\n')
+}
+
+/** Decision / next-step sentence cues (kept conservative to avoid noise). */
+const DECISION_RE = /\b(decided|chose|choosing|will use|going with|opted for|switch(?:ed|ing)? to|instead of|the approach|use[sd]? .* because)\b/i
+const NEXT_STEP_RE = /\b(next[,: ]|then i'?ll|to-?do|remaining|still need|next step|i'?ll now|plan to)\b/i
+
+/** Pull up to two short clauses matching `re` from assistant text. */
+function extractClauses(text: string, re: RegExp): string[] {
+  const out: string[] = []
+  const clauses = text.slice(0, 4_000).split(/(?<=[.!?\n])\s+/)
+  for (const clause of clauses) {
+    const c = clause.trim()
+    if (c.length >= 8 && re.test(c)) {
+      out.push(truncate(c, 160))
+      if (out.length >= 2) break
+    }
+  }
+  return out
+}
+
+/** Collect verbatim path-like values from a tool-use input. */
+function extractPaths(input: Record<string, unknown> | undefined): string[] {
+  if (!input) return []
+  const out: string[] = []
+  for (const key of PATH_ARG_KEYS) {
+    const v = input[key]
+    if (typeof v === 'string' && v.trim()) out.push(v.trim())
+    else if (Array.isArray(v)) {
+      for (const item of v) if (typeof item === 'string' && item.trim()) out.push(item.trim())
+    }
+  }
+  return out
 }
 
 function estimateMessageTokens(message: ChatMessage): number {
-  let chars = message.content?.length ?? 0
-  if (message.toolUses?.length) chars += JSON.stringify(message.toolUses).length
-  if (message.toolResults?.length) chars += JSON.stringify(message.toolResults).length
-  if (message.images?.length) chars += message.images.reduce((total, image) => total + Math.min(image.length, 8_000), 0)
-  return Math.max(1, Math.ceil(chars / 4))
+  let tokens = tokenService.countText(message.content)
+  if (message.toolUses?.length) tokens += tokenService.countJson(message.toolUses)
+  if (message.toolResults?.length) tokens += tokenService.countJson(message.toolResults)
+  if (message.images?.length) {
+    // Cap each image's contribution so one huge data-URL can't dominate.
+    tokens += message.images.reduce((total, image) => total + Math.ceil(Math.min(image.length, 8_000) / 4), 0)
+  }
+  return Math.max(1, tokens)
 }
 
-function digestText(message: ChatMessage): string {
-  const parts: string[] = []
-  const content = (message.content ?? '').trim()
-  if (content) parts.push(content)
-  if (message.toolUses?.length) {
-    parts.push(`Tools requested: ${message.toolUses.map((tool) => tool.name).join(', ')}`)
-  }
-  if (message.toolResults?.length) {
-    const results = message.toolResults
-      .map((result) => result.content.trim())
-      .filter(Boolean)
-      .join(' | ')
-    if (results) parts.push(`Tool outcomes: ${results}`)
-  }
-  return parts.join(' ').trim()
+/** Push to a bounded, most-recent-wins list (drops the oldest past `max`). */
+function pushCapped(list: string[], value: string, max: number): void {
+  list.push(value)
+  if (list.length > max) list.splice(0, list.length - max)
+}
+
+/** Append if not already present, keeping at most `max` (oldest dropped). */
+function addUnique(list: string[], value: string, max: number): void {
+  if (list.includes(value)) return
+  list.push(value)
+  if (list.length > max) list.splice(0, list.length - max)
+}
+
+function bullets(items: string[]): string {
+  return items.map((i) => `- ${i}`).join('\n')
 }
 
 function truncate(s: string, max: number): string {
-  const clean = s.replace(/\s+/g, ' ')
+  const clean = (s ?? '').replace(/\s+/g, ' ').trim()
   return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean
 }

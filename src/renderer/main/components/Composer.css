@@ -9,8 +9,11 @@
     box-shadow var(--cdx-duration-moderate) var(--cdx-ease-default);
 }
 .cdx-composer:focus-within {
+  /* The animated .cdx-glow-field ring is now the primary focus indicator, so we
+     drop the hard --cdx-focus-ring here to avoid a doubled outline. Keep the
+     border tint + float shadow for depth. */
   border-color: var(--cdx-border-strong);
-  box-shadow: var(--cdx-focus-ring), var(--cdx-shadow-float);
+  box-shadow: var(--cdx-shadow-float);
 }
 
 .cdx-composer__input {
@@ -330,8 +333,20 @@
   border-color: color-mix(in srgb, var(--cdx-accent-500) 45%, transparent);
 }
 .cdx-composer--drag {
-  border-color: var(--cdx-border-accent, rgba(255, 255, 255, 0.28));
-  box-shadow: 0 0 0 2px var(--cdx-interactive-selected, rgba(255, 255, 255, 0.12)), var(--cdx-shadow-float);
+  /* Active drop-zone: a clear dashed accent outline + tinted wash so dragging a
+     file over the panel unmistakably reads as “drop here”. Uses the workspace/
+     accent tokens so it stays on-brand and theme-aware. */
+  border-color: transparent;
+  outline: 2px dashed var(--cdx-accent, var(--cdx-violet-500, #8b5cf6));
+  outline-offset: -4px;
+  background:
+    linear-gradient(
+      0deg,
+      color-mix(in srgb, var(--cdx-accent, var(--cdx-violet-500, #8b5cf6)) 12%, transparent),
+      color-mix(in srgb, var(--cdx-accent, var(--cdx-violet-500, #8b5cf6)) 12%, transparent)
+    ),
+    var(--cdx-glass-l1-bg);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--cdx-accent, var(--cdx-violet-500, #8b5cf6)) 30%, transparent), var(--cdx-shadow-float);
 }
 
 /* ── Multi-type input: staged attachment chips ────────────────────────────── */
@@ -341,6 +356,15 @@
   gap: var(--cdx-space-2);
   padding: var(--cdx-space-3) var(--cdx-space-4) 0;
 }
+/* Staged items animate in when pasted/dropped/picked (smart-paste entrance). */
+.cdx-composer__attachments > * {
+  animation: cdx-attach-in var(--cdx-duration-moderate, 200ms) var(--cdx-ease-out, cubic-bezier(0.22, 1, 0.36, 1)) both;
+}
+@keyframes cdx-attach-in {
+  from { opacity: 0; transform: translateY(4px) scale(0.94); }
+  to   { opacity: 1; transform: translateY(0) scale(1); }
+}
+
 .cdx-composer__chip-file {
   display: inline-flex;
   align-items: center;
@@ -351,16 +375,58 @@
   border: 1px solid var(--cdx-border-subtle, rgba(255, 255, 255, 0.08));
   border-radius: var(--cdx-radius-md, 8px);
 }
-.cdx-composer__chip-thumb {
-  width: 26px;
-  height: 26px;
-  border-radius: var(--cdx-radius-sm, 6px);
-  object-fit: cover;
+
+/* ── Image attachments: smart-paste preview cards ─────────────────────────── */
+.cdx-composer__thumb-card {
+  position: relative;
+  width: 56px;
+  height: 56px;
+  border-radius: var(--cdx-radius-md, 8px);
+  overflow: hidden;
   flex-shrink: 0;
-  cursor: zoom-in;
-  transition: transform var(--cdx-duration-fast, 100ms) var(--cdx-ease-out, ease);
+  box-shadow: inset 0 0 0 1px var(--cdx-border-subtle, rgba(255, 255, 255, 0.1));
+  transition: box-shadow var(--cdx-duration-fast, 100ms) var(--cdx-ease-out, ease),
+    transform var(--cdx-duration-fast, 100ms) var(--cdx-ease-out, ease);
 }
-.cdx-composer__chip-thumb:hover { transform: scale(1.08); }
+.cdx-composer__thumb-card:hover {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--cdx-accent, var(--cdx-violet-500, #8b5cf6)) 55%, transparent);
+  transform: translateY(-1px);
+}
+.cdx-composer__thumb-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  cursor: zoom-in;
+}
+/* Remove button overlaid at the top-right corner; hidden until hover/focus. */
+.cdx-composer__thumb-x {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: var(--cdx-radius-full, 999px);
+  background: color-mix(in srgb, #000 62%, transparent);
+  color: #fff;
+  cursor: pointer;
+  opacity: 0;
+  transform: scale(0.8);
+  transition: opacity var(--cdx-duration-fast, 100ms) var(--cdx-ease-out, ease),
+    transform var(--cdx-duration-fast, 100ms) var(--cdx-ease-out, ease),
+    background var(--cdx-duration-fast, 100ms) var(--cdx-ease-out, ease);
+}
+.cdx-composer__thumb-card:hover .cdx-composer__thumb-x,
+.cdx-composer__thumb-x:focus-visible {
+  opacity: 1;
+  transform: scale(1);
+}
+.cdx-composer__thumb-x:hover { background: color-mix(in srgb, #000 78%, transparent); }
 .cdx-composer__chip-glyph {
   display: inline-flex;
   align-items: center;

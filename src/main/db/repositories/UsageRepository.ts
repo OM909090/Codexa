@@ -1,5 +1,5 @@
 import type { Statement } from 'better-sqlite3'
-import type { ModelUsage, MonthlyUsage, UsageStats, UsageSummary, WorkspaceUsage } from '@shared/ipc'
+import type { LastTurnUsage, ModelUsage, MonthlyUsage, UsageStats, UsageSummary, WorkspaceUsage } from '@shared/ipc'
 import { WORKSPACE_IDS, type WorkspaceId } from '@shared/types'
 import type { DatabaseService } from '../../core/DatabaseService'
 
@@ -33,6 +33,15 @@ interface MetricsRow {
   reasoning_tokens: number | null
   avg_output: number | null
   avg_latency: number | null
+}
+
+/** Row shape returned by the last-turn ledger query. */
+interface LastTurnRow {
+  input_tokens: number | null
+  output_tokens: number | null
+  cached_tokens: number | null
+  reasoning_tokens: number | null
+  model: string | null
 }
 
 export interface UsageDelta {
@@ -75,6 +84,7 @@ export class UsageRepository {
   private readonly monthModelStmt: Statement
   private readonly monthMetricsStmt: Statement
   private readonly pruneEventsStmt: Statement
+  private readonly lastTurnStmt: Statement
 
   constructor(db: DatabaseService) {
     this.upsertStmt = db.raw.prepare(
@@ -95,6 +105,16 @@ export class UsageRepository {
     )
     this.getStmt = db.raw.prepare(
       `SELECT input_tokens, output_tokens, cost_usd FROM usage WHERE session_id = ?`
+    )
+    // Most recent ledger row for a session — the per-turn token counts that
+    // approximate the live context-window fill (the cumulative `usage` table
+    // would wrongly peg the gauge near 100% on a long conversation).
+    this.lastTurnStmt = db.raw.prepare(
+      `SELECT input_tokens, output_tokens, cached_tokens, reasoning_tokens, model
+         FROM usage_events
+        WHERE session_id = ?
+        ORDER BY created_at DESC
+        LIMIT 1`
     )
     this.insertEventStmt = db.raw.prepare(
       `INSERT INTO usage_events
@@ -205,6 +225,24 @@ export class UsageRepository {
   get(sessionId: string): UsageSummary {
     const row = this.getStmt.get(sessionId) as UsageSumRow | undefined
     return toSummary(row)
+  }
+
+  /**
+   * The most recent turn's per-turn token counts for a session, read from the
+   * append-only `usage_events` ledger (NOT the cumulative `usage` table). This
+   * is the correct source for the composer context gauge's window fill on a
+   * restored session: cumulative input tokens would wrongly peg the bar near
+   * 100%. Returns zeros when the session has no ledger row yet.
+   */
+  lastTurn(sessionId: string): LastTurnUsage {
+    const row = this.lastTurnStmt.get(sessionId) as LastTurnRow | undefined
+    return {
+      inputTokens: row?.input_tokens ?? 0,
+      outputTokens: row?.output_tokens ?? 0,
+      cachedTokens: row?.cached_tokens ?? 0,
+      reasoningTokens: row?.reasoning_tokens ?? 0,
+      ...(row?.model ? { model: row.model } : {})
+    }
   }
 
   /**

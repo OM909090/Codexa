@@ -4,14 +4,16 @@ import { createLogger } from '@shared/logger'
 import type { Episode, EpisodeOutcome } from '@shared/ipc'
 import type { WorkspaceId } from '@shared/types'
 import type { EpisodeDraft, EpisodePersistence, IEpisodeService, IEventBus } from '../contracts'
+import { tokenService } from '../provider/TokenService'
 
 const log = createLogger('memory:episodes')
 
 /** Resolves the session a running task is bound to (backed by SessionService). */
 type TaskSessionLookup = (taskId: string) => string | undefined
 
-/** ~500-token budget for the injected experience block (≈ 2000 chars). */
-const EXPERIENCE_CHAR_BUDGET = 2000
+/** Token budget for the injected "past experience" block (kept small so recall
+ *  stays relevant, not a growing wall of history). Bounded via TokenService. */
+const EXPERIENCE_TOKEN_BUDGET = 500
 /** Episodes shown in the block, at most. */
 const MAX_EPISODES = 4
 
@@ -112,15 +114,16 @@ export class EpisodeService implements IEpisodeService {
     const rankedSuccesses = rank(successes, tokens)
 
     const lines: string[] = ['## Relevant past experience', "You previously worked on similar tasks in this workspace:"]
-    let used = lines.join('\n').length
+    let used = tokenService.countText(lines.join('\n'))
     const fileSet = new Set<string>()
     let shown = 0
 
     const push = (line: string): boolean => {
       if (shown >= MAX_EPISODES) return false
-      if (used + line.length + 1 > EXPERIENCE_CHAR_BUDGET) return false
+      const cost = tokenService.countText(line)
+      if (used + cost > EXPERIENCE_TOKEN_BUDGET) return false
       lines.push(line)
-      used += line.length + 1
+      used += cost
       shown += 1
       return true
     }
@@ -146,7 +149,7 @@ export class EpisodeService implements IEpisodeService {
     if (fileSet.size > 0) {
       const files = [...fileSet].map((p) => basename(p) || p).slice(0, 8)
       const fileLine = `Relevant files you've touched: ${files.join(', ')}.`
-      if (used + fileLine.length + 1 <= EXPERIENCE_CHAR_BUDGET) lines.push(fileLine)
+      if (used + tokenService.countText(fileLine) <= EXPERIENCE_TOKEN_BUDGET) lines.push(fileLine)
     }
 
     return lines.join('\n')

@@ -10,12 +10,12 @@ import {
   type CSSProperties
 } from 'react'
 import { createPortal } from 'react-dom'
-import { Globe, Mic, Plus, ArrowUp, Square, ChevronDown, Cpu, Gauge, X, Image as ImageIcon, FileText } from 'lucide-react'
+import { Globe, Mic, Plus, ArrowUp, Square, ChevronDown, Cpu, Gauge, X, Image as ImageIcon, FileText, PanelRight } from 'lucide-react'
 import type { ModelInfo, ChatAttachment } from '@shared/ipc'
 import type { WorkspaceId } from '@shared/types'
 import type { ReasoningEffort } from '@shared/settings'
 import { Tooltip } from './Tooltip'
-import { ContextMeter } from './ContextMeter'
+import { ContextGauge } from './ContextGauge'
 import { pushToast } from './Toast'
 import { clipBus } from '../lib/clipBus'
 import { openImage } from '../lib/imageViewer'
@@ -82,6 +82,9 @@ function modelCapabilities(m: ModelInfo): string[] {
   if (m.vision) caps.push('vision')
   if (m.audio) caps.push('audio')
   if (m.video) caps.push('video')
+  // Thinking is a capability, not an input modality — surfaced so the picker
+  // shows at a glance which models reason (extended-thinking / reasoning-effort).
+  if (m.reasoning) caps.push('thinking')
   return caps
 }
 
@@ -107,6 +110,8 @@ interface ComposerProps {
   recording?: boolean
   /** Compact single-row layout for narrow panels (e.g. the code agent panel). */
   compact?: boolean
+  /** Opens this workspace's embedded browser pane (the reserved right-side render region). */
+  onBrowser?: () => void
 }
 
 export function Composer({
@@ -126,7 +131,8 @@ export function Composer({
   onEffortChange,
   supportsReasoning = false,
   efforts = [],
-  compact = false
+  compact = false,
+  onBrowser
 }: ComposerProps) {
   const [value, setValue] = useState('')
   const [web, setWeb] = useState(false)
@@ -364,7 +370,7 @@ export function Composer({
 
   return (
     <div
-      className={`cdx-composer ${busy ? 'cdx-composer--busy' : ''} ${dragOver ? 'cdx-composer--drag' : ''} ${compact ? 'cdx-composer--compact' : ''}`}
+      className={`cdx-composer cdx-glow-field ${busy ? 'cdx-composer--busy' : ''} ${dragOver ? 'cdx-composer--drag' : ''} ${compact ? 'cdx-composer--compact' : ''}`}
       onDragOver={(e) => { e.preventDefault(); setDragOver(true) }}
       onDragLeave={() => setDragOver(false)}
       onDrop={onDrop}
@@ -379,32 +385,45 @@ export function Composer({
 
       {attachments.length > 0 && (
         <div className="cdx-composer__attachments" role="list" aria-label="Attachments">
-          {attachments.map((a) => (
-            <div key={a.id} className="cdx-composer__chip-file" role="listitem">
-              {a.isImage && a.url ? (
+          {attachments.map((a) =>
+            a.isImage && a.url ? (
+              // Image → smart-paste preview card: the thumbnail IS the label, with
+              // a remove button overlaid at the corner (revealed on hover/focus).
+              <div key={a.id} className="cdx-composer__thumb-card" role="listitem">
                 <img
-                  className="cdx-composer__chip-thumb"
+                  className="cdx-composer__thumb-img"
                   src={a.url}
                   alt={a.name}
-                  title="Click to view"
+                  title={a.name}
                   onClick={() => a.url && openImage(a.url)}
                 />
-              ) : (
+                <button
+                  type="button"
+                  className="cdx-composer__thumb-x"
+                  onClick={() => removeAttachment(a.id)}
+                  aria-label={`Remove ${a.name}`}
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            ) : (
+              // Non-image file → glyph + name + remove.
+              <div key={a.id} className="cdx-composer__chip-file" role="listitem">
                 <span className="cdx-composer__chip-glyph">
                   {a.isImage ? <ImageIcon size={13} /> : <FileText size={13} />}
                 </span>
-              )}
-              <span className="cdx-composer__chip-name">{a.name}</span>
-              <button
-                type="button"
-                className="cdx-composer__chip-x"
-                onClick={() => removeAttachment(a.id)}
-                aria-label={`Remove ${a.name}`}
-              >
-                <X size={11} />
-              </button>
-            </div>
-          ))}
+                <span className="cdx-composer__chip-name">{a.name}</span>
+                <button
+                  type="button"
+                  className="cdx-composer__chip-x"
+                  onClick={() => removeAttachment(a.id)}
+                  aria-label={`Remove ${a.name}`}
+                >
+                  <X size={11} />
+                </button>
+              </div>
+            )
+          )}
         </div>
       )}
 
@@ -482,13 +501,18 @@ export function Composer({
                       <span className="cdx-composer__menu-name">{m.name}</span>
                       <span className="cdx-composer__menu-caps">
                         {modelCapabilities(m).map((cap) => (
-                          <span key={cap} className={`cdx-composer__cap cdx-composer__cap--${cap}`} title={`${cap} input`}>
+                          <span key={cap} className={`cdx-composer__cap cdx-composer__cap--${cap}`} title={cap === 'thinking' ? 'reasoning / thinking' : cap === 'text' ? 'text input' : `${cap} input`}>
                             {cap}
                           </span>
                         ))}
                       </span>
                       {m.contextLength ? (
-                        <span className="cdx-composer__menu-meta">{Math.round(m.contextLength / 1000)}K</span>
+                        <span
+                          className="cdx-composer__menu-meta"
+                          title={m.contextInferred ? 'Estimated context window (not reported by the provider)' : 'Context window reported by the provider'}
+                        >
+                          {m.contextInferred ? '~' : ''}{Math.round(m.contextLength / 1000)}K
+                        </span>
                       ) : null}
                     </button>
                   ))}
@@ -546,6 +570,21 @@ export function Composer({
 
         <div className="cdx-composer__spacer" />
 
+        {onBrowser && (
+          <Tooltip label="Open browser">
+            <button
+              type="button"
+              className="cdx-composer__tool"
+              onClick={onBrowser}
+              aria-label="Open browser"
+            >
+              <PanelRight size={16} />
+            </button>
+          </Tooltip>
+        )}
+
+        {workspace && <ContextGauge workspace={workspace} />}
+
         {onMic && (
           <Tooltip label={recording ? 'Stop recording' : 'Voice input'}>
             <button
@@ -577,11 +616,6 @@ export function Composer({
         )}
       </div>
 
-      {workspace && (
-        <div className="cdx-composer__context">
-          <ContextMeter workspace={workspace} />
-        </div>
-      )}
     </div>
   )
 }

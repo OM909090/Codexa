@@ -51,6 +51,7 @@ export interface BusEvents {
   'workspace:active-changed': (workspace: WorkspaceId) => void
   'mcp:tools-changed': () => void
   'browser:state': (state: import('./types').BrowserState) => void
+  'browser:action': (action: import('./types').BrowserAction) => void
   'tool:approval-request': (req: import('./ipc').ToolApprovalRequest) => void
   /**
    * A pending approval was resolved WITHOUT a user response — its task was

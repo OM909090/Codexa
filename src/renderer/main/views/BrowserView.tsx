@@ -39,6 +39,14 @@ export function BrowserView({ workspace = 'assistant' }: { workspace?: Workspace
   const [sel, setSel] = useState<SelRect | null>(null)
   const dragStart = useRef<{ x: number; y: number } | null>(null)
   const clipping = clipShot !== null
+  // Live agent-control indicator: true while the agent is actively driving the
+  // native view, cleared after a short idle. Because the native WebContentsView
+  // is layered ABOVE this renderer region, per-action cues can't be drawn over
+  // the live page (the clip feature hides the view for exactly this reason), so
+  // the visible signal is an OUTSET glowing border painted outside the view's
+  // bounds. Driven by the browser:action signal; gated by prefers-reduced-motion.
+  const [controlling, setControlling] = useState(false)
+  const controlTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   // Always-fresh reference to cancelClip so the Esc key listener (registered
   // once per clip session) never invokes a stale closure that captured an old
   // `closed`/state snapshot.
@@ -95,6 +103,22 @@ export function BrowserView({ workspace = 'assistant' }: { workspace?: Workspace
     return codexa.onBrowserClickmapStale(() => {
       pushToast('The page changed — the agent needs a fresh snapshot before clicking by reference.', 'warning', 5000)
     })
+  }, [])
+
+  // Live agent-control visuals (browser:action): while the agent drives the
+  // native view, glow the viewport border. Each action refreshes an idle timer
+  // so the glow reflects ACTIVE control rather than a single stale action.
+  useEffect(() => {
+    if (!hasBridge) return
+    const unsub = codexa.onBrowserAction(() => {
+      setControlling(true)
+      if (controlTimer.current) clearTimeout(controlTimer.current)
+      controlTimer.current = setTimeout(() => setControlling(false), 1200)
+    })
+    return () => {
+      unsub()
+      if (controlTimer.current) clearTimeout(controlTimer.current)
+    }
   }, [])
 
   // Esc cancels an in-progress clip. Calls through the ref so it always runs the
@@ -288,7 +312,10 @@ export function BrowserView({ workspace = 'assistant' }: { workspace?: Workspace
           <X size={15} />
         </button>
       </div>
-      <div ref={viewportRef} className="cdx-browser__viewport">
+      <div
+        ref={viewportRef}
+        className={`cdx-browser__viewport ${controlling && !clipping ? 'cdx-browser__viewport--controlling' : ''}`}
+      >
         {(closed || !state.url) && !clipping && (
           <div className="cdx-browser__placeholder">
             <p>{closed ? 'Browser closed' : 'Embedded browser'}</p>

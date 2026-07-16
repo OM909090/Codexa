@@ -225,6 +225,7 @@ export function registerIpc(c: Container): void {
   handle(IPC.sessionRestore, (_e, id: string) => session.restore(str(id)))
   handle(IPC.usageTotal, () => session.usageTotal())
   handle(IPC.usageSession, (_e, id: string) => session.usageForSession(str(id)))
+  handle(IPC.usageLastTurn, (_e, id: string) => session.lastTurnUsage(str(id)))
   handle(IPC.usageStats, () => session.usageStats())
 
   // ── episodic memory ─────────────────────────────────────────────────────────

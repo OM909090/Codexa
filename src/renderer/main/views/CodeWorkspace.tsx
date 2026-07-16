@@ -26,11 +26,8 @@ import { useAgentControl } from '../hooks/useAgentControl'
 import { Composer } from '../components/Composer'
 import { MessageList } from '../components/MessageList'
 import { ArtifactsBar } from '../components/ArtifactsBar'
-import { ContextGauge } from '../components/ContextGauge'
 import { Button } from '../components/Button'
 import { pushToast } from '../components/Toast'
-import { useUsageStats, currentMonthFor } from '../hooks/useUsageStats'
-import { formatTokens } from '../lib/format'
 import { TerminalPane } from '../components/TerminalPane'
 import { BrowserView } from './BrowserView'
 import './CodeWorkspace.css'
@@ -95,8 +92,6 @@ export function CodeWorkspace() {
   const { tasks, clear } = useAgentStream('code')
   const provider = useProviderControls()
   const mic = useMicCapture()
-  const { stats: usageStats } = useUsageStats()
-  const codeMonth = currentMonthFor(usageStats, 'code')
   const browserCtrl = useAgentControl('code', 'browser')
   const [root, setRoot] = useState<string | null>(null)
   // Resizable panel widths (agent panel + file tree), persisted across sessions.
@@ -623,10 +618,6 @@ export function CodeWorkspace() {
           <span className="cdx-code__status-item">{fileLang}</span>
           <span className="cdx-code__status-spacer" />
           <span className="cdx-code__status-item">{root ? basename(root) : 'no workspace'}</span>
-          <span className="cdx-code__status-item" title="Code workspace token usage this month (persisted)">
-            {formatTokens(codeMonth.inputTokens + codeMonth.outputTokens)} tok/mo
-          </span>
-          <ContextGauge workspace="code" />
         </footer>
       </main>
 
@@ -666,6 +657,7 @@ export function CodeWorkspace() {
             placeholder="Ask the code agent…"
             compact
             workspace="code"
+            onBrowser={browserCtrl.open}
             busy={codeTasks.some((t) => t.status === 'running')}
             onCancel={() => codexa.cancelWorkspace('code')}
             onMic={mic.toggle}

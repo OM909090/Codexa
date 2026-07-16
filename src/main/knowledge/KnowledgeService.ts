@@ -1,8 +1,9 @@
 import { createLogger } from '@shared/logger'
 import type { AgentEvent, WorkspaceId } from '@shared/types'
-import type { Episode, KgFilter, KgGraph, KgNode, KgNodeDetail, KgStats } from '@shared/ipc'
+import type { KgFilter, KgGraph, KgNode, KgNodeDetail, KgStats } from '@shared/ipc'
 import type { IEventBus, IIdentityService, IKnowledgeService, KnowledgePersistence } from '../contracts'
 import { KnowledgeExtractor } from './KnowledgeExtractor'
+import { tokenService } from '../provider/TokenService'
 
 const log = createLogger('kg:service')
 
@@ -11,8 +12,8 @@ const IDLE_DEBOUNCE_MS = 5_000
 /** Node types worth pinning into the agent's system prompt (structural/noisy
  *  types like session/tool/file/url are excluded from the block, kept for UI). */
 const CONTEXT_TYPES = new Set(['person', 'project', 'decision', 'fact', 'topic', 'organization', 'event'])
-/** Hard character budget for the injected block (~800 tokens ≈ 3200 chars). */
-const CONTEXT_CHAR_BUDGET = 3200
+/** Token budget for the injected knowledge block (via the shared TokenService). */
+const CONTEXT_TOKEN_BUDGET = 800
 
 /** Resolves the active session id for a workspace (backed by SessionService). */
 type SessionLookup = (workspace: WorkspaceId) => string | undefined
@@ -36,7 +37,6 @@ export class KnowledgeService implements IKnowledgeService {
   private running = false
   private rerun = false
   private unsub: (() => void) | null = null
-  private unsubEpisode: (() => void) | null = null
 
   constructor(
     private readonly store: KnowledgePersistence | null,
@@ -51,10 +51,12 @@ export class KnowledgeService implements IKnowledgeService {
       return
     }
     this.unsub = this.bus.on('agent:event', (ev) => this.onAgentEvent(ev as AgentEvent))
-    // Enrich the graph when a task finishes and is recorded as an episode:
-    // task/error/outcome nodes + their relations, linked across workspaces via
-    // shared files/sessions. Runs off the ReAct loop (fired on the finish path).
-    this.unsubEpisode = this.bus.on('episode:recorded', (ep) => this.onEpisode(ep as Episode))
+    // NOTE: finished tasks are NOT mirrored into the graph as task/error/outcome
+    // nodes anymore. That was a second copy of data EpisodeService already owns
+    // (its episodes table drives the "past experience" prompt block), and those
+    // node types were never surfaced in contextFor — pure duplication + churn.
+    // Experience recall now lives solely in EpisodeService; the graph keeps the
+    // semantic entities (people/projects/facts/topics/…) it is actually good at.
   }
 
   dispose(): void {
@@ -62,22 +64,6 @@ export class KnowledgeService implements IKnowledgeService {
     this.idleTimer = null
     this.unsub?.()
     this.unsub = null
-    this.unsubEpisode?.()
-    this.unsubEpisode = null
-  }
-
-  private onEpisode(ep: Episode): void {
-    if (!this.extractor) return
-    // Defer off the synchronous finish path so the graph writes never delay the
-    // task's `done` emission (kept cheap + off the ReAct loop, KG-PLAN §4.1).
-    setTimeout(() => {
-      try {
-        const changed = this.extractor!.recordEpisode(ep)
-        if (changed) this.scheduleChanged()
-      } catch (err) {
-        log.error('episode enrichment failed', err)
-      }
-    }, 0)
   }
 
   // ── bus-driven triggers (off the critical path) ─────────────────────────────
@@ -198,7 +184,7 @@ export class KnowledgeService implements IKnowledgeService {
       .filter((t) => t.length >= 3)
     const now = Date.now()
     const scored = candidates
-      .filter((n) => CONTEXT_TYPES.has(n.type) && !(n.props && n.props.sensitive === true))
+      .filter((n) => CONTEXT_TYPES.has(n.type) && !isSensitive(n) && !dupedByIdentity(n))
       .map((n) => {
         const hay = `${n.name} ${n.summary ?? ''}`.toLowerCase()
         const lexical = tokens.reduce((acc, t) => (hay.includes(t) ? acc + 6 : acc), 0)
@@ -221,7 +207,7 @@ export class KnowledgeService implements IKnowledgeService {
       for (const nb of hood.nodes) {
         if (chosen.size >= 24) break
         if (!CONTEXT_TYPES.has(nb.type)) continue
-        if (nb.props && nb.props.sensitive === true) continue
+        if (isSensitive(nb) || dupedByIdentity(nb)) continue
         if (!chosen.has(nb.id)) chosen.set(nb.id, nb)
       }
     }
@@ -249,7 +235,7 @@ export class KnowledgeService implements IKnowledgeService {
     ]
     const header = '## Knowledge graph (what you know across sessions)'
     const lines: string[] = [header]
-    let used = header.length
+    let used = tokenService.countText(header)
 
     for (const g of groups) {
       const items = nodes
@@ -262,14 +248,15 @@ export class KnowledgeService implements IKnowledgeService {
         rendered.push(entry)
       }
       const line = `${g.label}: ${rendered.join('; ')}.`
-      if (used + line.length + 1 > CONTEXT_CHAR_BUDGET) {
-        // Truncate this group to fit the remaining budget, then stop.
-        const remaining = CONTEXT_CHAR_BUDGET - used - g.label.length - 4
-        if (remaining > 24) lines.push(`${g.label}: ${truncateList(rendered, remaining)}.`)
+      const cost = tokenService.countText(line)
+      if (used + cost > CONTEXT_TOKEN_BUDGET) {
+        // Truncate this group to fit the remaining token budget, then stop.
+        const remaining = CONTEXT_TOKEN_BUDGET - used - tokenService.countText(`${g.label}: .`)
+        if (remaining > 8) lines.push(`${g.label}: ${truncateList(rendered, remaining)}.`)
         break
       }
       lines.push(line)
-      used += line.length + 1
+      used += cost
     }
 
     return lines.length > 1 ? lines.join('\n') : ''
@@ -280,13 +267,30 @@ function uniq(items: string[]): string[] {
   return [...new Set(items.filter(Boolean))]
 }
 
-function truncateList(items: string[], budget: number): string {
+/** Owner-private, secret-flagged nodes never enter the prompt block. */
+function isSensitive(n: KgNode): boolean {
+  return n.props?.sensitive === true
+}
+
+/**
+ * Nodes already injected by IdentityService (the owner person node and the
+ * durable-memory mirror facts). Excluding them here removes the biggest
+ * knowledge/identity overlap — the same owner + "things to remember" were being
+ * pinned by both blocks every turn.
+ */
+function dupedByIdentity(n: KgNode): boolean {
+  return n.props?.owner === true || n.props?.memoryId !== undefined
+}
+
+/** Greedily join list items while staying within a TOKEN budget. */
+function truncateList(items: string[], tokenBudget: number): string {
   const out: string[] = []
   let used = 0
   for (const it of items) {
-    if (used + it.length + 2 > budget) break
+    const cost = tokenService.countText(`${it}; `)
+    if (used + cost > tokenBudget) break
     out.push(it)
-    used += it.length + 2
+    used += cost
   }
   return out.join('; ')
 }

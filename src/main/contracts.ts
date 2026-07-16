@@ -27,6 +27,7 @@ import type {
   SessionStateEntry,
   SessionMessage,
   UsageSummary,
+  LastTurnUsage,
   UsageStats,
   ModelInfo,
   FileNode,
@@ -696,6 +697,8 @@ export interface ISessionService {
   usageTotal(): UsageSummary
   /** Cumulative token usage for a single session (persisted across restarts). */
   usageForSession(sessionId: string): UsageSummary
+  /** The most recent turn's per-turn token usage for a session (context-gauge fill). */
+  lastTurnUsage(sessionId: string): LastTurnUsage
   /** Persistent cross-workspace usage stats (all-time + monthly buckets). */
   usageStats(): UsageStats
 }
@@ -739,6 +742,8 @@ export interface SessionPersistence {
   sumUsage(): UsageSummary
   /** Cumulative usage for one session. */
   getUsage(sessionId: string): UsageSummary
+  /** The most recent turn's per-turn token counts for one session (context-gauge fill). */
+  lastTurn(sessionId: string): LastTurnUsage
   /** Persistent cross-workspace usage stats (all-time + monthly buckets). */
   usageStats(): UsageStats
 }

@@ -10,7 +10,6 @@ import './ContextMeter.css'
  */
 export function ContextMeter({ workspace }: { workspace: WorkspaceId }) {
   const { contextWindow, contextPct } = useContextWindow(workspace)
-  if (contextWindow === null) return null
 
   return (
     <div className="cdx-ctxmeter">

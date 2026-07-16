@@ -79,6 +79,7 @@ import { BrowserController } from '../browser/BrowserController'
 import { createDesktopTools } from '../agent/tools/builtin/DesktopTools'
 import { createBrowserTools } from '../agent/tools/builtin/BrowserTools'
 import { createIdentityTools } from '../agent/tools/builtin/IdentityTools'
+import { createKnowledgeTools } from '../agent/tools/builtin/KnowledgeTools'
 import { createMessagingTools } from '../agent/tools/builtin/MessagingTools'
 import { createWebSearchTools } from '../agent/tools/builtin/WebSearchTools'
 import { FileService } from '../services/FileService'
@@ -269,6 +270,12 @@ export async function createBackend(container = new Container()): Promise<Backen
       (w) => container.resolveOptional<ISessionService>(KEYS.session)?.latestForWorkspace(w)
     )
   )
+  // Expose the graph as PULL tools (search + neighbor expansion) so every
+  // workspace agent — and its subagents — can recall a specific durable fact
+  // mid-task that the always-on injected context block didn't include. Privacy
+  // is gated inside the tools identically to that block (owner-private nodes
+  // stay hidden from whatsapp/telegram threads).
+  tools.registerAll(createKnowledgeTools(knowledge))
   // Episodic + procedural memory. Records every finished task as an episode and
   // feeds prior experience (successes to imitate, failures to avoid) back into
   // the next task's system prompt. The session lookup is lazy (SessionService is
@@ -512,6 +519,7 @@ function buildSessionStore(db: DatabaseService | null): SessionPersistence | nul
     recordUsageEvent: (d) => usage.insertEvent(d),
     sumUsage: () => usage.sum(),
     getUsage: (id) => usage.get(id),
+    lastTurn: (id) => usage.lastTurn(id),
     usageStats: () => usage.stats(Date.now())
   }
 }

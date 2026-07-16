@@ -248,7 +248,7 @@ describe('System-prompt guidance dedup (Property 1 — bug condition, expected t
 // defense block ("SECURITY — PROMPT INJECTION DEFENSE …") lives in the shared
 // SYSTEM_PROMPT and is therefore embedded in all FOUR typed WORKSPACE_PROMPTS
 // (assistant / code / telegram / whatsapp). The spoken bases
-// (WORKSPACE_VOICE_PROMPTS) and the standalone ISLAND_VOICE_PROMPT do NOT embed
+// (the shared VOICE_SYSTEM_PROMPT) and the standalone ISLAND_VOICE_PROMPT do NOT embed
 // that exact block. So this baseline asserts the injection-defense text where it
 // actually exists (the typed workspaces — bugfix.md §3.2 "every workspace
 // prompt") and asserts BASE ISOLATION for EVERY mode, typed and spoken/island
@@ -270,8 +270,7 @@ const BASE = {
   codeTyped: 'senior software engineer inside', // CODE_ROLE
   telegramTyped: 'TELEGRAM WORKSPACE', // messagingRole('Telegram')
   whatsappTyped: 'WHATSAPP WORKSPACE', // messagingRole('WhatsApp')
-  assistantVoice: 'You are Codexa, speaking OUT LOUD to your owner in real time', // VOICE_SYSTEM_PROMPT
-  codeVoice: 'You are speaking OUT LOUD while doing engineering work', // CODE_VOICE_ROLE
+  assistantVoice: 'You are Codexa, speaking OUT LOUD to your owner in real time', // VOICE_SYSTEM_PROMPT (shared spoken base)
   island: 'You are Codexa in HANDS-FREE ISLAND MODE' // ISLAND_VOICE_PROMPT
 } as const
 
@@ -357,9 +356,11 @@ describe('Workspace prompt isolation & safety text (Property 10 — preservation
     expect(joined).not.toContain(BASE.island)
   })
 
-  it('code voice turn uses the isolated spoken-code base, never the typed code prompt', async () => {
+  it('code voice turn uses the shared spoken base (no per-workspace spoken variant), never the typed code prompt', async () => {
     const { first, joined } = await captureSystemPrompt({ workspace: 'code', voice: true })
-    expect(first.startsWith(BASE.codeVoice)).toBe(true)
+    // Voice turns always run the shared VOICE_SYSTEM_PROMPT — the per-workspace
+    // spoken variants were unreachable (VOICE_WORKSPACE is hardcoded) and removed.
+    expect(first.startsWith(BASE.assistantVoice)).toBe(true)
     expect(joined).not.toContain(BASE.codeTyped)
     expect(joined).not.toContain(BASE.island)
   })

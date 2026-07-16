@@ -1,6 +1,6 @@
 import crypto from 'node:crypto'
 import { createLogger } from '@shared/logger'
-import type { SessionEntry, SessionMessage, SessionStateEntry, UsageStats, UsageSummary } from '@shared/ipc'
+import type { LastTurnUsage, SessionEntry, SessionMessage, SessionStateEntry, UsageStats, UsageSummary } from '@shared/ipc'
 import { makeSessionId, WORKSPACE_IDS, type ActivitySnapshot, type AgentEvent, type ChatMessage, type WorkspaceId } from '@shared/types'
 import type { IDatabaseService, IEventBus, ISessionService, SessionPersistence } from '../contracts'
 import { reportError } from '../core/ErrorReporter'
@@ -441,6 +441,18 @@ export class SessionService implements ISessionService {
     // the in-memory record when there's no store.
     if (this.store) return this.store.getUsage(sessionId)
     return { ...(this.records.get(sessionId)?.usage ?? zeroUsage()) }
+  }
+
+  /**
+   * The most recent turn's per-turn token counts for a session, from the
+   * persisted usage ledger. This is what the composer context gauge hydrates
+   * from when restoring an existing session — the cumulative figure from
+   * {@link usageForSession} would wrongly peg the window fill near 100%. Returns
+   * zeros when there's no store or the session has no ledger row yet.
+   */
+  lastTurnUsage(sessionId: string): LastTurnUsage {
+    if (this.store) return this.store.lastTurn(sessionId)
+    return { inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0 }
   }
 
   /**

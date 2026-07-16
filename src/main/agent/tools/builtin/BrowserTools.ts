@@ -11,15 +11,20 @@ const norm = { type: 'number', description: 'Normalized coordinate in [0,1].' }
 export function createBrowserTools(browser: IBrowserController): Tool[] {
   const navigate: Tool = {
     name: 'browser_navigate',
-    description: 'Open a URL in the embedded browser (and reveal it).',
+    description:
+      'Open a URL in the embedded browser and reveal it. WHEN: starting or redirecting a web task. RETURNS: ' +
+      'the resolved URL and page title after load. Then call browser_snapshot to find elements to act on, or ' +
+      'browser_extract_text to read the page.',
     workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
     destructive: false,
-    inputSchema: { type: 'object', properties: { url: { type: 'string' } }, required: ['url'] },
+    inputSchema: { type: 'object', properties: { url: { type: 'string', description: 'Absolute URL to open, e.g. "https://example.com".' } }, required: ['url'] },
     async run(input): Promise<ToolResult> {
+      const url = String(input.url ?? '').trim()
+      if (!url) return { text: 'Provide `url` — an absolute URL to open, e.g. "https://example.com".', isError: true }
       browser.show(true)
-      await browser.navigate(String(input.url ?? ''))
+      await browser.navigate(url)
       const s = browser.state()
-      return { text: `Navigated to ${s.url || input.url} — "${s.title}".` }
+      return { text: `Navigated to ${s.url || url} — "${s.title}".` }
     }
   }
 
@@ -45,7 +50,10 @@ export function createBrowserTools(browser: IBrowserController): Tool[] {
 
   const extract: Tool = {
     name: 'browser_extract_text',
-    description: 'Return the visible text content of the current page.',
+    description:
+      'Read the visible text of the current page (no vision needed). WHEN: you need the page CONTENT rather ' +
+      'than its clickable elements. RETURNS: the readable text, or "(empty page)" when there is none. For ' +
+      'elements to click/fill use browser_snapshot; for pixel layout use browser_screenshot.',
     workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
     destructive: false,
     inputSchema: { type: 'object', properties: {} },
@@ -70,7 +78,10 @@ export function createBrowserTools(browser: IBrowserController): Tool[] {
 
   const clickRef: Tool = {
     name: 'browser_click_ref',
-    description: 'Click an interactive element by its #ref number from browser_snapshot (no pixels needed).',
+    description:
+      'Click an interactive element by its #ref number from browser_snapshot — the PREFERRED way to click ' +
+      '(precise, needs no vision). WHEN: activating a link or button you found in a snapshot. RETURNS: the ' +
+      'URL and title after the click. If the ref is stale, re-run browser_snapshot for fresh numbers.',
     // Destructive page interaction is owner-workspaces only: a remote messaging
     // sender can't answer the resulting approval prompt (stranding the agent)
     // and it's an action-injection/takeover vector. Remote research keeps the
@@ -89,7 +100,10 @@ export function createBrowserTools(browser: IBrowserController): Tool[] {
 
   const fill: Tool = {
     name: 'browser_fill',
-    description: 'Type text into an input/textarea by its #ref number from browser_snapshot.',
+    description:
+      'Type text into an input/textarea by its #ref number from browser_snapshot — the PREFERRED way to enter ' +
+      'text (targets a specific field, needs no vision). WHEN: filling a form field you found in a snapshot. ' +
+      'RETURNS: confirmation. Use browser_type only to type into the already-focused element.',
     workspaces: ['assistant', 'code'],
     destructive: true,
     inputSchema: {
@@ -107,7 +121,10 @@ export function createBrowserTools(browser: IBrowserController): Tool[] {
 
   const click: Tool = {
     name: 'browser_click',
-    description: 'Click the page at normalized [0,1] viewport coordinates.',
+    description:
+      'Click the page at normalized [0,1] viewport coordinates (0,0 = top-left). VISION-ONLY FALLBACK: prefer ' +
+      'browser_click_ref with a snapshot ref (no pixels needed) — use this only for a target that has no ' +
+      'snapshot ref (e.g. a canvas) and only when you can SEE the page. RETURNS: the clicked coordinates.',
     workspaces: ['assistant', 'code'],
     destructive: true,
     inputSchema: { type: 'object', properties: { x: norm, y: norm }, required: ['x', 'y'] },
@@ -119,7 +136,10 @@ export function createBrowserTools(browser: IBrowserController): Tool[] {
 
   const type: Tool = {
     name: 'browser_type',
-    description: 'Type text into the currently focused element on the page.',
+    description:
+      'Type text into whatever element is CURRENTLY FOCUSED on the page. WHEN: you already focused a field ' +
+      '(e.g. right after a browser_click). To target a specific field by its number, prefer browser_fill. ' +
+      'RETURNS: confirmation.',
     workspaces: ['assistant', 'code'],
     destructive: true,
     inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },

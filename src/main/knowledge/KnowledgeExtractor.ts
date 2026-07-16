@@ -1,7 +1,6 @@
 import { basename } from 'node:path'
 import { createLogger } from '@shared/logger'
 import type { WorkspaceId } from '@shared/types'
-import type { Episode } from '@shared/ipc'
 import { normName } from '../db/repositories/KnowledgeRepository'
 import { detectPreferences, detectStyle, detectInterests, interestLabel, STYLE_VALUES, type PreferenceSignal } from './UserSignals'
 import type {
@@ -17,8 +16,6 @@ const log = createLogger('kg:extract')
 
 /** Max sessions scanned per backfill pass (bounded so boot stays snappy). */
 const MAX_SESSIONS_PER_PASS = 60
-/** Upper bound on the in-memory task-chaining LRU (one entry per scope). */
-const MAX_TASK_SCOPES = 500
 /** Max new messages processed per session per pass. */
 const MAX_MESSAGES_PER_SESSION = 300
 /** Sessions with fewer than this many messages still mirror (structural) but
@@ -148,179 +145,11 @@ export class KnowledgeExtractor {
     return changed
   }
 
-  // ── episode enrichment (task / error / outcome graph) ───────────────────────
-  /** Last recorded task node per scope, to chain tasks with NEXT edges. */
-  private readonly lastTaskByScope = new Map<string, string>()
-
-  /**
-   * Turn a finished {@link Episode} into graph structure (off the ReAct loop):
-   * a `task` node linked to the files it TOUCHED, the session it OCCURRED_IN,
-   * the `outcome` it PRODUCED, `error` nodes via FAILED_WITH (CAUSED by the
-   * failing tool), chained NEXT to the previous task, and — for a success —
-   * a RESOLVED_BY edge back from any earlier failed task on the same files.
-   * Dedupes by episode id so re-processing is idempotent.
-   */
-  recordEpisode(ep: Episode): boolean {
-    try {
-      const scope = ep.scope || ep.workspace
-      const fileBasenames = ep.filesTouched.map((p) => basename(p) || p)
-      const taskId = this.resolveNode(
-        {
-          type: 'task',
-          name: truncate(ep.goal || 'Task', 80),
-          summary: ep.summary || undefined,
-          scope,
-          ownerPrivate: false,
-          confidence: 1.0,
-          props: {
-            episodeId: ep.id,
-            outcome: ep.outcome,
-            stepCount: ep.stepCount,
-            files: fileBasenames.slice(0, 40),
-            ...(ep.sessionId ? { sessionId: ep.sessionId } : {})
-          },
-          validFrom: ep.startedAt,
-          naturalKey: { field: 'episodeId', value: ep.id }
-        },
-        { sourceKind: 'session', sourceRef: ep.id, sessionId: ep.sessionId, workspace: ep.workspace, quote: ep.summary }
-      )
-
-      // Outcome node (global, shared across tasks): task PRODUCED outcome.
-      const outcomeId = this.resolveNode(
-        {
-          type: 'outcome',
-          name: ep.outcome,
-          scope: 'global',
-          ownerPrivate: false,
-          confidence: 1.0,
-          props: { outcome: ep.outcome },
-          naturalKey: { field: 'outcome', value: ep.outcome }
-        },
-        { sourceKind: 'session', sourceRef: ep.id, sessionId: ep.sessionId, workspace: ep.workspace }
-      )
-      this.resolveEdge(
-        { sourceId: taskId, targetId: outcomeId, rel: 'PRODUCED', scope, ownerPrivate: false },
-        { sourceKind: 'session', sourceRef: ep.id, sessionId: ep.sessionId, workspace: ep.workspace }
-      )
-
-      // Session it occurred in.
-      if (ep.sessionId) {
-        const sessionNodeId = this.ensureSessionNodeById(ep.sessionId, ep.workspace)
-        if (sessionNodeId) {
-          this.resolveEdge(
-            { sourceId: taskId, targetId: sessionNodeId, rel: 'OCCURRED_IN', scope, ownerPrivate: false },
-            { sourceKind: 'session', sourceRef: ep.id, sessionId: ep.sessionId, workspace: ep.workspace }
-          )
-        }
-      }
-
-      // Files it touched.
-      for (const path of ep.filesTouched.slice(0, 40)) {
-        const fileId = this.resolveNode(
-          {
-            type: 'file',
-            name: basename(path) || path,
-            scope: ep.workspace,
-            ownerPrivate: false,
-            confidence: 1.0,
-            props: { path },
-            naturalKey: { field: 'path', value: path }
-          },
-          { sourceKind: 'session', sourceRef: ep.id, sessionId: ep.sessionId, workspace: ep.workspace, quote: path }
-        )
-        this.resolveEdge(
-          { sourceId: taskId, targetId: fileId, rel: 'TOUCHED', scope: ep.workspace, ownerPrivate: false },
-          { sourceKind: 'session', sourceRef: ep.id, sessionId: ep.sessionId, workspace: ep.workspace }
-        )
-      }
-
-      // Errors it hit → error nodes (FAILED_WITH), CAUSED by the failing tool.
-      for (const err of ep.errors.slice(0, 12)) {
-        const msg = truncate(err.message, 80)
-        if (!msg) continue
-        const errorId = this.resolveNode(
-          {
-            type: 'error',
-            name: msg,
-            summary: err.message.length > 80 ? truncate(err.message, 200) : undefined,
-            scope: ep.workspace,
-            ownerPrivate: false,
-            confidence: 0.9,
-            props: { ...(err.tool ? { tool: err.tool } : {}) }
-          },
-          { sourceKind: 'session', sourceRef: ep.id, sessionId: ep.sessionId, workspace: ep.workspace, quote: truncate(err.message, 200) }
-        )
-        this.resolveEdge(
-          { sourceId: taskId, targetId: errorId, rel: 'FAILED_WITH', scope, ownerPrivate: false },
-          { sourceKind: 'session', sourceRef: ep.id, sessionId: ep.sessionId, workspace: ep.workspace }
-        )
-        if (err.tool) {
-          const toolId = this.resolveNode(
-            {
-              type: 'tool',
-              name: err.tool,
-              scope: 'global',
-              ownerPrivate: false,
-              confidence: 1.0,
-              props: { tool: err.tool },
-              naturalKey: { field: 'tool', value: err.tool }
-            },
-            { sourceKind: 'tool_call', sourceRef: err.tool, sessionId: ep.sessionId, workspace: ep.workspace }
-          )
-          this.resolveEdge(
-            { sourceId: toolId, targetId: errorId, rel: 'CAUSED', scope: ep.workspace, ownerPrivate: false, confidence: 0.8 },
-            { sourceKind: 'session', sourceRef: ep.id, sessionId: ep.sessionId, workspace: ep.workspace }
-          )
-        }
-      }
-
-      // Chain to the previous task in this scope (temporal order).
-      const prev = this.lastTaskByScope.get(scope)
-      if (prev && prev !== taskId) {
-        this.resolveEdge(
-          { sourceId: prev, targetId: taskId, rel: 'NEXT', scope, ownerPrivate: false, confidence: 0.8 },
-          { sourceKind: 'session', sourceRef: ep.id, sessionId: ep.sessionId, workspace: ep.workspace }
-        )
-      }
-      // Re-insert (delete first) so the map behaves as an LRU and bound it — one
-      // entry per scope (workspace or workspace#contact) would otherwise grow
-      // without limit over a long-lived process with many contacts.
-      this.lastTaskByScope.delete(scope)
-      this.lastTaskByScope.set(scope, taskId)
-      if (this.lastTaskByScope.size > MAX_TASK_SCOPES) {
-        const oldest = this.lastTaskByScope.keys().next().value
-        if (oldest !== undefined) this.lastTaskByScope.delete(oldest)
-      }
-
-      // A success plausibly RESOLVED an earlier failed task on the same files.
-      if (ep.outcome === 'end_turn' && fileBasenames.length > 0) {
-        this.linkResolutions(taskId, scope, ep, fileBasenames)
-      }
-
-      return true
-    } catch (err) {
-      log.error('recordEpisode failed', err)
-      return false
-    }
-  }
-
-  /** Add earlier-failed-task → RESOLVED_BY → this-success edges (file overlap). */
-  private linkResolutions(successTaskId: string, scope: string, ep: Episode, fileBasenames: string[]): void {
-    const files = new Set(fileBasenames)
-    const scopes = uniqueScopes(scope, ep.workspace)
-    const recent = this.store.recentTaskNodes(scopes, 40)
-    for (const node of recent) {
-      if (node.id === successTaskId) continue
-      const outcome = node.props?.outcome
-      if (outcome !== 'error' && outcome !== 'max_steps') continue
-      const nodeFiles = Array.isArray(node.props?.files) ? (node.props.files as unknown[]).filter((f): f is string => typeof f === 'string') : []
-      if (!nodeFiles.some((f) => files.has(f))) continue
-      this.resolveEdge(
-        { sourceId: node.id, targetId: successTaskId, rel: 'RESOLVED_BY', scope, ownerPrivate: false, confidence: 0.7 },
-        { sourceKind: 'session', sourceRef: ep.id, sessionId: ep.sessionId, workspace: ep.workspace }
-      )
-    }
-  }
+  // NOTE: episode→graph mirroring (task/outcome/error nodes + NEXT/RESOLVED_BY
+  // edges) was removed. It duplicated the episodes EpisodeService already stores
+  // and drives the "past experience" prompt from, and none of those node types
+  // were ever surfaced in contextFor — so it was write-only churn on the graph.
+  // "Successes to imitate / failures to avoid" now lives solely in EpisodeService.
 
   // ── bounded backfill / incremental pass ─────────────────────────────────────
   /**
@@ -745,11 +574,6 @@ function looksSecret(text: string): boolean {
     return true
   }
   return false
-}
-
-/** Scopes to search for prior tasks: the exact scope plus the workspace. */
-function uniqueScopes(scope: string, workspace: WorkspaceId): string[] {
-  return [...new Set([scope, workspace].filter(Boolean))]
 }
 
 /** A precompiled word-boundary matcher for a known person node. */

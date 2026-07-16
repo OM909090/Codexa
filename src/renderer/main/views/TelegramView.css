@@ -11,6 +11,16 @@
   .cdx-tg__side { display: none; }
 }
 
+/* Agent browser split: replace the side aside with a right-docked browser pane
+   (shared AgentBrowserPane), matching the Dashboard split so placement is
+   identical across workspaces. */
+.cdx-tg--browser {
+  grid-template-columns: minmax(360px, 1fr) minmax(440px, 1.25fr);
+}
+.cdx-tg--browser .cdx-tg__side {
+  display: none;
+}
+
 .cdx-tg__main { display: flex; flex-direction: column; gap: var(--cdx-space-4); min-height: 0; }
 .cdx-tg__header {
   display: flex;
@@ -103,3 +113,54 @@
   text-overflow: ellipsis;
 }
 .cdx-tg__session-time { font-size: var(--cdx-text-micro); color: var(--cdx-text-faint); }
+
+/* Header: live connection chip + optional agent-run status, side by side. */
+.cdx-tg__health-group { display: inline-flex; align-items: center; gap: var(--cdx-space-2); }
+.cdx-tg__conn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--cdx-space-1);
+  font-size: var(--cdx-text-micro);
+  letter-spacing: 0.02em;
+  padding: 4px 10px;
+  border-radius: var(--cdx-radius-full);
+  background: var(--cdx-bg-surface);
+  color: var(--cdx-text-tertiary);
+  white-space: nowrap;
+}
+.cdx-tg__conn--connected { color: var(--cdx-state-success-text); background: var(--cdx-state-success-muted); }
+.cdx-tg__conn--degraded { color: var(--cdx-state-warning-text); background: var(--cdx-state-warning-muted); }
+.cdx-tg__conn--retrying { color: var(--cdx-state-warning-text); background: var(--cdx-state-warning-muted); }
+.cdx-tg__conn--disconnected { color: var(--cdx-state-error-text); background: var(--cdx-state-error-muted); }
+.cdx-tg__conn--inactive { color: var(--cdx-text-muted); background: var(--cdx-bg-surface); }
+
+/* Inline security/inactive warnings in the Bot panel. */
+.cdx-tg__warn {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--cdx-space-1);
+  margin: 0;
+  font-size: var(--cdx-text-caption);
+  color: var(--cdx-state-warning-text);
+  line-height: 1.4;
+}
+.cdx-tg__warn svg { flex-shrink: 0; margin-top: 1px; }
+
+/* Allowlist row + id chips (read-only). */
+.cdx-tg__row-label { display: inline-flex; align-items: center; gap: var(--cdx-space-1); }
+.cdx-tg__allow {
+  font-size: var(--cdx-text-caption);
+  padding: 2px 8px;
+  border-radius: var(--cdx-radius-full);
+  background: var(--cdx-bg-surface);
+  color: var(--cdx-text-secondary);
+}
+.cdx-tg__ids { display: flex; flex-wrap: wrap; gap: var(--cdx-space-1); }
+.cdx-tg__id {
+  font-family: var(--cdx-font-mono, monospace);
+  font-size: var(--cdx-text-micro);
+  padding: 2px 6px;
+  border-radius: var(--cdx-radius-sm);
+  background: var(--cdx-interactive-hover);
+  color: var(--cdx-text-secondary);
+}

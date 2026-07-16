@@ -58,6 +58,9 @@ function makeStore(seed: SessionEntry[], messagesById: Record<string, SessionMes
     getUsage() {
       return { ...zero }
     },
+    lastTurn() {
+      return { inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0 }
+    },
     usageStats(): UsageStats {
       return { allTime: { ...zero }, currentMonth: { month: '2026-01', inputTokens: 0, outputTokens: 0, costUsd: 0, byWorkspace: [] }, months: [] }
     }

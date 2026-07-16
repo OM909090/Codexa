@@ -14,10 +14,10 @@ export function createIdentityTools(identity: IIdentityService): Tool[] {
   const rememberContact: Tool = {
     name: 'remember_contact',
     description:
-      'Save what you have learned about the person in THIS conversation (their ' +
-      'name, what to call them, their relationship to your owner, or any notes). ' +
-      'Call this as soon as you learn any of it so you recognise them next time. ' +
-      'Only the fields you pass are updated.',
+      'Save who the person in THIS chat thread is — their name, what to call them, their relationship to your ' +
+      'owner, or notes. WHEN: you learn any of that about the CONTACT you are messaging so you recognise them ' +
+      'next time (this is NOT your owner — use remember_owner for the owner). Only the fields you pass are ' +
+      'updated. RETURNS: confirmation of what is now known about them.',
     // Isolated, per-person threads only.
     workspaces: ['whatsapp', 'telegram'],
     destructive: false,
@@ -57,9 +57,11 @@ export function createIdentityTools(identity: IIdentityService): Tool[] {
   const rememberOwner: Tool = {
     name: 'remember_owner',
     description:
-      'Save a stable fact about your OWNER (the person you work for): their name, ' +
-      'what they want to be called, or a lasting preference. Shared across every ' +
-      'workspace. Only the fields you pass are updated.',
+      'Save a stable fact about your OWNER (the person you work for): their name, what they want to be ' +
+      'called, or a lasting preference. WHEN: the owner tells you their identity or a durable preference. ' +
+      'This is the OWNER profile — distinct from remember_contact (someone you are chatting with) and from ' +
+      'remember (any other fact). Shared across every workspace; only the fields you pass are updated. ' +
+      'RETURNS: confirmation.',
     // Owner-workspaces only: the owner identity is cross-workspace and durable,
     // so an untrusted WhatsApp/Telegram contact must not be able to overwrite
     // who the assistant thinks it works for (identity spoofing).
@@ -86,11 +88,11 @@ export function createIdentityTools(identity: IIdentityService): Tool[] {
   const remember: Tool = {
     name: 'remember',
     description:
-      'Durably remember ANY important information for the long term — a fact, a ' +
-      'command, a credential/secret, an instruction, or anything the user flags as ' +
-      'important or says to "remember". Works in every workspace; by default the ' +
-      'memory is global and recalled in all future conversations. Use this whenever ' +
-      'the user shares something worth keeping or explicitly asks you to remember it.',
+      'Durably remember an arbitrary piece of information for the long term — a fact, a command, a ' +
+      'credential/secret, an instruction, or anything the user flags as important or says to "remember". ' +
+      'WHEN: keeping something worth recalling that is NOT specifically the owner\u2019s identity (use ' +
+      'remember_owner) or a chat contact\u2019s identity (use remember_contact). Global by default (recalled ' +
+      'in all future conversations) unless `scopeToThisChat` is set. RETURNS: confirmation.',
     workspaces: 'all',
     // Durable, cross-session memory — pinned into EVERY future system prompt
     // via identity.contextFor(). A prompt-injected model (e.g. instructed by
@@ -139,8 +141,9 @@ export function createIdentityTools(identity: IIdentityService): Tool[] {
   const forget: Tool = {
     name: 'forget',
     description:
-      'Delete a previously remembered item when the user asks you to forget it. ' +
-      'Pass a fragment of the remembered text (or its id) to match.',
+      'Delete a previously remembered item (saved via `remember`) when the user asks you to forget it. ' +
+      'WHEN: the user says to forget or drop something. Pass a fragment of the remembered text (or its id) ' +
+      'to match. RETURNS: how many items were removed.',
     // Owner-workspaces only: deleting durable memories from an untrusted remote
     // thread would let a contact wipe the owner's data.
     workspaces: ['assistant', 'code'],

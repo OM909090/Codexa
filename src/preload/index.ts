@@ -45,6 +45,7 @@ const api: CodexaApi = {
   deleteSession: (sessionId) => invoke(IPC.sessionDelete, sessionId),
   getUsageTotal: () => invoke(IPC.usageTotal),
   getSessionUsage: (sessionId) => invoke(IPC.usageSession, sessionId),
+  getLastTurnUsage: (sessionId) => invoke(IPC.usageLastTurn, sessionId),
   getUsageStats: () => invoke(IPC.usageStats),
   listEpisodes: (workspace, limit) => invoke(IPC.episodesList, workspace, limit),
   promptSubAgent: (subAgentId, text) => invoke(IPC.subagentPrompt, subAgentId, text),
@@ -101,6 +102,7 @@ const api: CodexaApi = {
   browserReload: () => invoke(IPC.browserReload),
   getBrowserState: () => invoke(IPC.browserGetState),
   onBrowserState: (cb) => on(IPC.browserState, cb as never),
+  onBrowserAction: (cb) => on(IPC.browserAction, cb as never),
   browserScreenshot: () => invoke(IPC.browserScreenshot),
   browserInspectAt: (nx, ny) => invoke(IPC.browserInspectAt, nx, ny),
   // tool approval

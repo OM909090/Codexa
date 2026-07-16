@@ -7,6 +7,9 @@ const log = createLogger('clawhub')
 const BASE = 'https://clawhub.ai/api/v1'
 /** Cache TTL for browse/search pages — ClawHub asks third parties to cache. */
 const CACHE_TTL_MS = 60_000
+/** Hard cap on cached pages. The cache is keyed by query|sort|cursor, so many
+ *  distinct searches would otherwise grow it without bound. */
+const MAX_CACHE_ENTRIES = 128
 const UA = 'Codexa/1.0 (+marketplace)'
 
 interface CacheEntry {
@@ -34,6 +37,7 @@ export class ClawHubClient {
     try {
       const page = q ? await this.search(q) : await this.list(sort, cursor)
       this.cache.set(key, { at: Date.now(), page })
+      this.evictStale()
       return page
     } catch (err) {
       log.warn('clawhub browse failed', err)
@@ -53,6 +57,20 @@ export class ClawHubClient {
   }
 
   // ── internals ───────────────────────────────────────────────────────────────
+  /** Drop expired entries, then evict oldest-first until under the size cap.
+   *  Bounds the cache regardless of how many distinct queries are issued. */
+  private evictStale(): void {
+    const now = Date.now()
+    for (const [k, entry] of this.cache) {
+      if (now - entry.at >= CACHE_TTL_MS) this.cache.delete(k)
+    }
+    while (this.cache.size > MAX_CACHE_ENTRIES) {
+      const oldest = this.cache.keys().next().value
+      if (oldest === undefined) break
+      this.cache.delete(oldest)
+    }
+  }
+
   private async list(sort: string, cursor?: string): Promise<ClawSkillPage> {
     const params = new URLSearchParams({ limit: '40', sort: safeSort(sort), nonSuspiciousOnly: 'true' })
     if (cursor) params.set('cursor', cursor)

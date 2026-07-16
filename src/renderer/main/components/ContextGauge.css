@@ -1,9 +1,11 @@
 .cdx-ctxgauge {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 5px;
   font-variant-numeric: tabular-nums;
   color: var(--cdx-text-tertiary);
+  cursor: default;
 }
 .cdx-ctxgauge__ring { display: block; flex-shrink: 0; }
 .cdx-ctxgauge__track {
@@ -19,3 +21,79 @@
   transition: stroke-dashoffset 0.4s ease;
 }
 .cdx-ctxgauge__pct { color: var(--cdx-text-tertiary); }
+
+/* Hover breakdown popover — anchored above the gauge, revealed on hover/focus. */
+.cdx-ctxgauge__pop {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  right: 0;
+  z-index: 40;
+  min-width: 208px;
+  padding: 10px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-radius: 10px;
+  background: var(--cdx-surface-raised, rgba(24, 24, 28, 0.98));
+  border: 1px solid var(--cdx-border-strong, rgba(255, 255, 255, 0.12));
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  opacity: 0;
+  transform: translateY(4px);
+  pointer-events: none;
+  transition: opacity 0.14s ease, transform 0.14s ease;
+}
+.cdx-ctxgauge:hover .cdx-ctxgauge__pop,
+.cdx-ctxgauge:focus-within .cdx-ctxgauge__pop {
+  opacity: 1;
+  transform: translateY(0);
+}
+.cdx-ctxgauge__pop-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+.cdx-ctxgauge__pop-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--cdx-text-secondary, #c7c7cf);
+}
+.cdx-ctxgauge__pop-meta {
+  font-size: 11px;
+  color: var(--cdx-text-tertiary);
+}
+.cdx-ctxgauge__bar {
+  display: block;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--cdx-border-strong, rgba(255, 255, 255, 0.14));
+  overflow: hidden;
+}
+.cdx-ctxgauge__bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--cdx-text-primary, #ededf0);
+  transition: width 0.4s ease;
+}
+.cdx-ctxgauge__rows {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.cdx-ctxgauge__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11px;
+}
+.cdx-ctxgauge__row-label { color: var(--cdx-text-tertiary); }
+.cdx-ctxgauge__row-val {
+  color: var(--cdx-text-secondary, #c7c7cf);
+  font-weight: 600;
+}
+.cdx-ctxgauge__idle {
+  font-size: 11px;
+  color: var(--cdx-text-muted, rgba(255, 255, 255, 0.4));
+}

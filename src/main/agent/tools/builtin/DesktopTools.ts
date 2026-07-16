@@ -95,9 +95,10 @@ export function createDesktopTools(desktop: IDesktopController, deps: DesktopToo
   const click: Tool = {
     name: 'desktop_click',
     description:
-      'Click the screen at normalized [0,1] coordinates (0,0 = top-left, 1,1 = bottom-right). ' +
-      'Take a desktop_screenshot first and aim at the CENTER of the target. Optionally right/middle ' +
-      'button or double-click.',
+      'Click the screen at normalized [0,1] coordinates (0,0 = top-left, 1,1 = bottom-right). WHEN: clicking ' +
+      'a target you located — take a desktop_screenshot (vision) or desktop_snapshot (accessibility) first and ' +
+      'aim at its CENTER. Optional right/middle button or double-click. RETURNS: the clicked coordinates. ' +
+      'Refused with a requires_vision error if the model can neither see the screen nor read an element tree.',
     workspaces: ['assistant'],
     destructive: true,
     inputSchema: {
@@ -189,7 +190,10 @@ export function createDesktopTools(desktop: IDesktopController, deps: DesktopToo
 
   const type: Tool = {
     name: 'desktop_type',
-    description: 'Type text at the current focus.',
+    description:
+      'Type text at the current keyboard focus (no coordinates needed). WHEN: entering text after focusing a ' +
+      `field or window. RETURNS: confirmation. Control characters are stripped; max ${MAX_TYPE_CHARS} chars — ` +
+      'split longer text into chunks.',
     workspaces: ['assistant'],
     destructive: true,
     inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
@@ -216,7 +220,10 @@ export function createDesktopTools(desktop: IDesktopController, deps: DesktopToo
 
   const key: Tool = {
     name: 'desktop_key',
-    description: 'Press a key or combo using xdotool syntax (e.g. "Return", "ctrl+s", "alt+Tab").',
+    description:
+      'Press a key or key combo using xdotool syntax (e.g. "Return", "ctrl+s", "alt+Tab"). WHEN: keyboard ' +
+      'shortcuts and navigation — the reliable way to act WITHOUT vision. RETURNS: confirmation, or an error ' +
+      'if the combo is unsafe (a screen-lock or VT-switch chord is refused).',
     workspaces: ['assistant'],
     destructive: true,
     inputSchema: { type: 'object', properties: { key: { type: 'string' } }, required: ['key'] },
@@ -254,7 +261,9 @@ export function createDesktopTools(desktop: IDesktopController, deps: DesktopToo
 
   const listWindows: Tool = {
     name: 'desktop_list_windows',
-    description: 'List open application windows by title. Use to orient WITHOUT vision before acting.',
+    description:
+      'List open application windows by title. WHEN: orienting WITHOUT vision before acting — pair with ' +
+      'desktop_focus_window to switch apps. RETURNS: one window title per line.',
     workspaces: ['assistant'],
     destructive: false,
     inputSchema: { type: 'object', properties: {} },
@@ -265,7 +274,9 @@ export function createDesktopTools(desktop: IDesktopController, deps: DesktopToo
 
   const focusWindow: Tool = {
     name: 'desktop_focus_window',
-    description: 'Raise/focus the window whose title contains the given text (no vision needed).',
+    description:
+      'Raise and focus the window whose title contains `name` (no vision needed). WHEN: switching to an app ' +
+      'before typing or acting. RETURNS: success, or an error naming the query that matched no window.',
     workspaces: ['assistant'],
     destructive: true,
     inputSchema: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
@@ -279,7 +290,7 @@ export function createDesktopTools(desktop: IDesktopController, deps: DesktopToo
 
   const activeWindow: Tool = {
     name: 'desktop_active_window',
-    description: 'Return the title of the currently focused window.',
+    description: 'Return the title of the currently focused window. WHEN: confirming which app is active before you act.',
     workspaces: ['assistant'],
     destructive: false,
     inputSchema: { type: 'object', properties: {} },

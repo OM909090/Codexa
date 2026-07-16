@@ -47,7 +47,14 @@ interface Live {
 
 /** Namespace an MCP tool so servers never collide: `mcp__<id>__<tool>`. */
 function nsPrefix(id: string): string {
-  return `mcp__${id.replace(/[^a-zA-Z0-9_.-]/g, '_')}__`
+  // The provider requires tool names match ^[a-zA-Z0-9_-]{1,64}$ — a DOT is
+  // illegal. Server ids like `mcp.github` would otherwise yield names such as
+  // `mcp__mcp.github__create_issue`, which makes the entire tools array (and
+  // thus EVERY request on that model) 400 with "Invalid tool use format". The
+  // tool portion is sanitized separately at registration; this closes the
+  // prefix half. register()/unregisterByPrefix() both call nsPrefix(id), so
+  // the prefix stays consistent, and the real MCP call still uses def.name.
+  return `mcp__${id.replace(/[^a-zA-Z0-9_-]/g, '_')}__`
 }
 
 /** Largest serialized inputSchema we accept from a server before falling back

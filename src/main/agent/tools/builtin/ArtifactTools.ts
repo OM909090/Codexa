@@ -55,7 +55,10 @@ export function createArtifactTools(store: ArtifactPersistence): Tool[] {
 
   const read: Tool = {
     name: 'read_artifact',
-    description: 'Read a shared artifact by name (created via write_artifact). Returns its latest content.',
+    description:
+      'Read a shared artifact by name (created via write_artifact). WHEN: picking up a spec/plan/result you ' +
+      'or another agent saved, instead of re-deriving it. RETURNS: the latest content with a version header, ' +
+      'or an error pointing you to list_artifacts when the name does not exist.',
     workspaces: ['assistant', 'code'],
     destructive: false,
     parallelSafe: true,
@@ -76,7 +79,10 @@ export function createArtifactTools(store: ArtifactPersistence): Tool[] {
 
   const list: Tool = {
     name: 'list_artifacts',
-    description: 'List the shared artifacts available in this conversation (names, versions, producers).',
+    description:
+      'List the shared artifacts available in this conversation. WHEN: discovering what has been handed off ' +
+      'before reading one by name. RETURNS: each artifact\u2019s name, version, kind, and producer (or a note ' +
+      'when there are none yet).',
     workspaces: ['assistant', 'code'],
     destructive: false,
     parallelSafe: true,

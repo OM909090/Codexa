@@ -23,6 +23,7 @@ const FORWARDS: ReadonlyArray<readonly [BusEventName, string]> = [
   ['workspace:active-changed', IPC.workspaceActiveChanged],
   ['mcp:tools-changed', IPC.mcpToolsChanged],
   ['browser:state', IPC.browserState],
+  ['browser:action', IPC.browserAction],
   ['tool:approval-request', IPC.toolApprovalRequest],
   ['tool:approval-resolved', IPC.toolApprovalResolved],
   ['terminal:data', IPC.terminalData],

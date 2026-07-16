@@ -26,6 +26,16 @@ export class BrowserController implements IBrowserController {
   private view: WebContentsView | null = null
   private bounds: Rect = { x: 0, y: 0, width: 800, height: 600 }
   /**
+   * True once the RENDERER has reserved and measured a region via `setBounds()`.
+   * Gates `show(true)`: the native `WebContentsView` must never be revealed
+   * before the renderer has positioned it — otherwise it flashes at the default
+   * `{0,0,800,600}` with no surrounding chrome (the "naked floating box" the
+   * agent appeared to launch). Hiding is always allowed. Set only by the public
+   * `setBounds` (the IPC entry point the renderer calls), never by `attach`'s
+   * own initial `view.setBounds`, so the seed bounds don't prematurely arm it.
+   */
+  private boundsReady = false
+  /**
    * True once a `snapshot()` has tagged the page with numbered
    * `data-codexa-ref`s and not yet been invalidated by a navigation. Gates the
    * `browser:clickmap-stale` signal so it fires ONLY when there is an
@@ -179,6 +189,8 @@ export class BrowserController implements IBrowserController {
 
   setBounds(rect: Rect): void {
     this.bounds = rect
+    // The renderer has now reserved a region for the view — safe to reveal.
+    this.boundsReady = true
     this.view?.setBounds({
       x: Math.round(rect.x),
       y: Math.round(rect.y),
@@ -188,6 +200,13 @@ export class BrowserController implements IBrowserController {
   }
 
   show(visible: boolean): void {
+    // Never reveal before the renderer has positioned the view (see
+    // `boundsReady`): a backend `show(true)` from the browser tool / control
+    // coordinator can race ahead of the React `BrowserView` mounting, and
+    // showing at the default bounds produces a chrome-less box floating over
+    // the app. The renderer calls `setBounds` then `show(true)` once mounted,
+    // so the view only ever appears already-positioned inside its toolbar.
+    if (visible && !this.boundsReady) return
     this.view?.setVisible(visible)
   }
 
@@ -212,10 +231,12 @@ export class BrowserController implements IBrowserController {
     const wc = this.requireView().webContents
     wc.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 })
     wc.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: 1 })
+    this.bus.emit('browser:action', { kind: 'click', x: clamp01(nx), y: clamp01(ny) })
   }
 
   async type(text: string): Promise<void> {
     this.requireView().webContents.insertText(text)
+    this.bus.emit('browser:action', { kind: 'type' })
   }
 
   async key(combo: string): Promise<void> {
@@ -228,10 +249,12 @@ export class BrowserController implements IBrowserController {
     wc.sendInputEvent({ type: 'keyDown', keyCode: key, modifiers })
     wc.sendInputEvent({ type: 'char', keyCode: key, modifiers })
     wc.sendInputEvent({ type: 'keyUp', keyCode: key, modifiers })
+    this.bus.emit('browser:action', { kind: 'key' })
   }
 
   async scroll(nx: number, ny: number, dy: number): Promise<void> {
     const { x, y } = this.toViewPixels(nx, ny)
+    this.bus.emit('browser:action', { kind: 'scroll', x: clamp01(nx), y: clamp01(ny), dir: dy >= 0 ? 1 : -1 })
     this.requireView().webContents.sendInputEvent({
       type: 'mouseWheel',
       x,

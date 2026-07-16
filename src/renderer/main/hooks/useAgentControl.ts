@@ -29,5 +29,13 @@ export function useAgentControl(workspace: WorkspaceId, surface: AgentControl['s
     setActive(false)
   }, [surface])
 
-  return { active, prompt, close }
+  // Manual open (mirrors close): lets the composer's browser button reveal the
+  // embedded browser pane on demand — the right side is otherwise empty and
+  // reserved purely for rendering the browser/files.
+  const open = useCallback(() => {
+    if (surface === 'browser' && hasBridge) void codexa.browserShow(true)
+    setActive(true)
+  }, [surface])
+
+  return { active, prompt, close, open }
 }

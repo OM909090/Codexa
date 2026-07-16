@@ -86,6 +86,9 @@ function makeStore(opts: { dropMessages?: boolean } = {}): FakeStore {
     getUsage() {
       return { ...zero }
     },
+    lastTurn() {
+      return { inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0 }
+    },
     usageStats(): UsageStats {
       return {
         allTime: { ...zero },

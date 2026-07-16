@@ -1,4 +1,4 @@
-import type { AgentEvent, AppError, IslandState, VoiceState, VoiceOption, VoiceEngineInfo, WorkspaceId, PlatformId, Rect, BrowserState, AgentControl, WhatsAppState, WhatsAppContact, WhatsAppMessage, KgNodeType, KgEdgeType, ToolUseBlock, ToolResultPayload, ChannelHealth, ToolFailure, ActivitySnapshot } from './types'
+import type { AgentEvent, AppError, IslandState, VoiceState, VoiceOption, VoiceEngineInfo, WorkspaceId, PlatformId, Rect, BrowserState, BrowserAction, AgentControl, WhatsAppState, WhatsAppContact, WhatsAppMessage, KgNodeType, KgEdgeType, ToolUseBlock, ToolResultPayload, ChannelHealth, ToolFailure, ActivitySnapshot } from './types'
 import type { Settings, ReasoningEffort } from './settings'
 import type { OrchState, OrchRun, OrchEvent, OrchStartOptions } from './orchestration'
 
@@ -46,6 +46,7 @@ export const IPC = {
   sessionHistory: 'session:history',
   usageTotal: 'usage:total',
   usageSession: 'usage:session',
+  usageLastTurn: 'usage:lastTurn',
   usageStats: 'usage:stats',
   // episodic memory
   episodesList: 'episodes:list',
@@ -102,6 +103,7 @@ export const IPC = {
   browserForward: 'browser:forward',
   browserReload: 'browser:reload',
   browserState: 'browser:state',
+  browserAction: 'browser:action',
   browserGetState: 'browser:get-state',
   browserScreenshot: 'browser:screenshot',
   browserInspectAt: 'browser:inspect-at',
@@ -195,6 +197,21 @@ export interface UsageSummary {
   inputTokens: number
   outputTokens: number
   costUsd?: number
+}
+
+/**
+ * The most recent turn's per-turn token counts for a session, sourced from the
+ * append-only usage ledger. Unlike {@link UsageSummary} (which is cumulative),
+ * this reflects a SINGLE turn, so it is the correct source for the composer
+ * context gauge's window fill when restoring an existing session.
+ */
+export interface LastTurnUsage {
+  inputTokens: number
+  outputTokens: number
+  cachedTokens: number
+  reasoningTokens: number
+  /** Model id that produced the turn, when the ledger recorded it. */
+  model?: string
 }
 
 /**
@@ -438,6 +455,10 @@ export interface ModelInfo {
   video?: boolean
   /** Whether the model supports reasoning/thinking effort (when known). */
   reasoning?: boolean
+  /** True when `contextLength` is INFERRED (curated registry / name heuristic)
+   *  rather than reported by the provider — the UI marks it with a `~` so the
+   *  number reads as an estimate, not a hard fact. */
+  contextInferred?: boolean
   /** Effort levels offered for this model (derived from capability + provider
    *  format). Empty/undefined → no reasoning control. */
   efforts?: ReasoningEffort[]
@@ -618,6 +639,8 @@ export interface CodexaApi {
   getUsageTotal(): Promise<UsageSummary>
   /** Cumulative token usage for one session. */
   getSessionUsage(sessionId: string): Promise<UsageSummary>
+  /** The most recent turn's per-turn token usage for one session (context-gauge fill). */
+  getLastTurnUsage(sessionId: string): Promise<LastTurnUsage>
   /** Persistent, cross-workspace usage stats: all-time totals + monthly buckets. */
   getUsageStats(): Promise<UsageStats>
   /** Recently recorded task episodes (most-recent-first), optionally by workspace. */
@@ -708,6 +731,8 @@ export interface CodexaApi {
   /** Fetch the current browser state (to seed the UI on mount). */
   getBrowserState(): Promise<BrowserState>
   onBrowserState(cb: (s: BrowserState) => void): Unsub
+  /** A live input action the agent just performed on the browser (for control visuals). */
+  onBrowserAction(cb: (a: BrowserAction) => void): Unsub
   /** Capture the current embedded page as a PNG data-URL (for the clip overlay). */
   browserScreenshot(): Promise<string>
   /** Inspect the element under a normalized [0,1] point (visual clip DOM data). */

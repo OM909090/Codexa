@@ -53,6 +53,11 @@ export interface ChatMessage {
   images?: string[]
   /** Assistant turn: tool calls requested this turn (proper tool-use protocol). */
   toolUses?: ToolUseBlock[]
+  /** Assistant turn: the model's streamed reasoning/thinking text for this turn.
+   *  Replayed on the follow-up tool-result request so extended-thinking models
+   *  behind an OpenAI→Anthropic proxy can rebuild their thinking block (a missing
+   *  block is rejected as "Invalid tool use format"). Absent for non-thinking turns. */
+  reasoning?: string
   /** User turn: results for the assistant's prior tool calls. */
   toolResults?: ToolResultPayload[]
 }
@@ -72,6 +77,23 @@ export interface BrowserState {
   canGoBack: boolean
   canGoForward: boolean
   loading: boolean
+}
+
+/**
+ * A single input action the agent just performed on the embedded browser, so
+ * the renderer can render live "the agent is doing something" visuals (a ripple
+ * at a click point, a directional scroll cue, a border glow). Coordinates are
+ * normalized [0,1] against the viewport — absent for `type`/`key`, which have no
+ * position. Purely presentational: the actual input already happened in-process.
+ */
+export interface BrowserAction {
+  kind: 'click' | 'scroll' | 'type' | 'key'
+  /** Normalized [0,1] X within the viewport (click/scroll only). */
+  x?: number
+  /** Normalized [0,1] Y within the viewport (click/scroll only). */
+  y?: number
+  /** Scroll direction cue: +1 = down, -1 = up (scroll only). */
+  dir?: number
 }
 
 // ── Agent event stream (main → renderer, multiplexed over `agent:event`) ────

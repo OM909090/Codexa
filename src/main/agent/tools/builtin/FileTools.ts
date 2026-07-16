@@ -27,13 +27,16 @@ export function createFileTools(getRoot: () => string, paths?: PathValidator): T
   /** Resolve a user-supplied path under the live workspace root, throwing if it escapes. */
   function resolveJailed(rel: unknown): string {
     if (typeof rel !== 'string' || rel.length === 0) {
-      throw new Error('path must be a non-empty string')
+      throw new Error('path must be a non-empty string relative to the workspace root, e.g. "src/index.ts".')
     }
     const base = path.resolve(getRoot())
     const resolved = path.resolve(base, rel)
     const relToBase = path.relative(base, resolved)
     if (relToBase.startsWith('..') || path.isAbsolute(relToBase)) {
-      throw new Error(`path escapes workspace root: ${rel}`)
+      throw new Error(
+        `path "${rel}" escapes the workspace root. Pass a path INSIDE the project, relative to its root ` +
+          '(e.g. "src/index.ts") — not an absolute path and not one containing "..".'
+      )
     }
     // Defense-in-depth: realpath + protected-path + granted-root firewall.
     // This is what defeats symlink escapes and blocks credential stores; the
@@ -47,8 +50,10 @@ export function createFileTools(getRoot: () => string, paths?: PathValidator): T
   async function readOne(rel: unknown, offset?: number, limit?: number): Promise<string> {
     const target = resolveJailed(rel)
     const stat = await fs.stat(target)
-    if (!stat.isFile()) throw new Error(`Not a file: ${String(rel)}`)
-    if (stat.size > MAX_READ_BYTES) throw new Error(`File too large (${stat.size} bytes, max ${MAX_READ_BYTES})`)
+    if (!stat.isFile()) throw new Error(`"${String(rel)}" is not a file (it may be a directory — use list_dir to list a directory's entries).`)
+    if (stat.size > MAX_READ_BYTES) {
+      throw new Error(`file "${String(rel)}" is too large (${stat.size} bytes, max ${MAX_READ_BYTES}). Read a line range with offset/limit instead of the whole file.`)
+    }
     const content = await fs.readFile(target, 'utf8')
     const hasRange = (typeof offset === 'number' && offset > 0) || (typeof limit === 'number' && limit > 0)
     if (!hasRange) return content
@@ -64,38 +69,13 @@ export function createFileTools(getRoot: () => string, paths?: PathValidator): T
   const readFile: Tool = {
     name: 'read_file',
     description:
-      'Read the UTF-8 contents of a file within the workspace. For large files, pass `offset` (1-based ' +
-      'start line) and `limit` (max lines) to read only a slice instead of the whole file.',
-    workspaces: ['assistant', 'code', 'telegram'],
-    destructive: false,
-    parallelSafe: true,
-    timeoutMs: 15_000,
-    inputSchema: {
-      type: 'object',
-      properties: {
-        path: { type: 'string', description: 'Path relative to the workspace root.' },
-        offset: { type: 'number', description: 'Optional 1-based first line to read.' },
-        limit: { type: 'number', description: 'Optional maximum number of lines to read.' }
-      },
-      required: ['path']
-    },
-    async run(input): Promise<ToolResult> {
-      try {
-        const offset = typeof input.offset === 'number' ? input.offset : undefined
-        const limit = typeof input.limit === 'number' ? input.limit : undefined
-        return { text: await readOne(input.path, offset, limit) }
-      } catch (err) {
-        return { text: errorMessage(err), isError: true }
-      }
-    }
-  }
-
-  const readFiles: Tool = {
-    name: 'read_files',
-    description:
-      'Read MULTIPLE files in one call (up to 20). Far faster than calling read_file repeatedly — ' +
-      'collapses N round-trips into one. Returns each file under a `=== path ===` header; a file that ' +
-      'fails to read is reported inline without failing the others.',
+      'Read the UTF-8 text of one OR many files in the workspace. WHEN: before editing a file, or to ' +
+      'inspect source/config/data. Read ONE file with `path` (optionally a line range via `offset`/`limit` ' +
+      'for a large file), or MANY at once with `paths` (an array, up to 20) — batching avoids repeated ' +
+      'round-trips. RETURNS: for a single `path`, the file text (prefixed with a `[lines a–b of N]` note ' +
+      'when a range is applied); for `paths`, each file under a `=== path ===` header, where a file that ' +
+      'fails to read is reported inline as `[error: …]` without failing the rest. Paths are relative to ' +
+      'the workspace root (e.g. "src/index.ts").',
     workspaces: ['assistant', 'code', 'telegram'],
     destructive: false,
     parallelSafe: true,
@@ -103,35 +83,57 @@ export function createFileTools(getRoot: () => string, paths?: PathValidator): T
     inputSchema: {
       type: 'object',
       properties: {
+        path: { type: 'string', description: 'A single file to read, relative to the workspace root, e.g. "src/index.ts".' },
         paths: {
           type: 'array',
           items: { type: 'string' },
-          description: 'File paths (relative to the workspace root) to read, max 20.'
-        }
-      },
-      required: ['paths']
+          description: 'Several files to read in one call (up to 20), relative to the workspace root. Use instead of `path` for batch reads.'
+        },
+        offset: { type: 'number', description: 'Single-file only: 1-based first line to read (for slicing a large file).' },
+        limit: { type: 'number', description: 'Single-file only: maximum number of lines to read starting at `offset`.' }
+      }
     },
     async run(input): Promise<ToolResult> {
-      const list = Array.isArray(input.paths) ? input.paths.filter((p): p is string => typeof p === 'string') : []
-      if (list.length === 0) return { text: 'Provide `paths` as a non-empty array of file paths.', isError: true }
-      const capped = list.slice(0, 20)
-      const parts = await Promise.all(
-        capped.map(async (p) => {
-          try {
-            return `=== ${p} ===\n${await readOne(p)}`
-          } catch (err) {
-            return `=== ${p} ===\n[error: ${errorMessage(err)}]`
-          }
-        })
-      )
-      const extra = list.length > capped.length ? `\n\n… ${list.length - capped.length} more path(s) omitted (max 20).` : ''
-      return { text: parts.join('\n\n') + extra }
+      // Batch mode wins when `paths` is a non-empty array; otherwise single `path`.
+      const many = Array.isArray(input.paths) ? input.paths.filter((p): p is string => typeof p === 'string') : []
+      const one = typeof input.path === 'string' ? input.path : ''
+      if (many.length === 0 && !one) {
+        return {
+          text: 'Provide `path` (one file, e.g. "src/index.ts") or `paths` (an array of files to read in one call).',
+          isError: true
+        }
+      }
+      if (many.length > 0) {
+        const capped = many.slice(0, 20)
+        const parts = await Promise.all(
+          capped.map(async (p) => {
+            try {
+              return `=== ${p} ===\n${await readOne(p)}`
+            } catch (err) {
+              return `=== ${p} ===\n[error: ${errorMessage(err)}]`
+            }
+          })
+        )
+        const extra = many.length > capped.length ? `\n\n… ${many.length - capped.length} more path(s) omitted (max 20 per call).` : ''
+        return { text: parts.join('\n\n') + extra }
+      }
+      try {
+        const offset = typeof input.offset === 'number' ? input.offset : undefined
+        const limit = typeof input.limit === 'number' ? input.limit : undefined
+        return { text: await readOne(one, offset, limit) }
+      } catch (err) {
+        return { text: errorMessage(err), isError: true }
+      }
     }
   }
 
   const writeFile: Tool = {
     name: 'write_file',
-    description: 'Create or overwrite a file within the workspace with the given contents.',
+    description:
+      'Create a new file, or overwrite an existing one wholesale, with `content` (full UTF-8 text). WHEN: ' +
+      'writing a file from scratch or replacing all of it. To change PART of an existing file use edit_file ' +
+      'instead — it preserves the rest. Missing parent directories are created automatically. RETURNS: the ' +
+      'number of bytes written. Path is relative to the workspace root (e.g. "src/new.ts").',
     workspaces: ['assistant', 'code', 'telegram'],
     destructive: true,
     inputSchema: {
@@ -149,10 +151,10 @@ export function createFileTools(getRoot: () => string, paths?: PathValidator): T
         // Guard against OOM (huge writes) and accidental binary/corrupt writes
         // (a NUL byte means the model handed us non-text content).
         if (content.includes('\0')) {
-          return { text: 'content contains a NUL byte — binary writes are not supported.', isError: true }
+          return { text: 'content contains a NUL byte — only UTF-8 text can be written (binary writes are not supported). Provide text content.', isError: true }
         }
         if (Buffer.byteLength(content, 'utf8') > MAX_WRITE_BYTES) {
-          return { text: `content too large (max ${MAX_WRITE_BYTES} bytes).`, isError: true }
+          return { text: `content is too large (${Buffer.byteLength(content, 'utf8')} bytes, max ${MAX_WRITE_BYTES}). Write a smaller file or split it across files.`, isError: true }
         }
         await fs.mkdir(path.dirname(target), { recursive: true })
         await fs.writeFile(target, content, 'utf8')
@@ -166,10 +168,11 @@ export function createFileTools(getRoot: () => string, paths?: PathValidator): T
   const editFile: Tool = {
     name: 'edit_file',
     description:
-      'Make a SURGICAL edit to an existing file by replacing an exact snippet. `oldText` must match ' +
-      'exactly once in the file (include enough surrounding context to be unique). Prefer this over ' +
-      'write_file for changing part of a file — it preserves the rest and shows a precise diff. To ' +
-      'create a new file or replace it wholesale, use write_file instead.',
+      'Make a SURGICAL edit to an existing file by replacing an exact snippet. WHEN: changing part of a ' +
+      'file (the common case) — prefer this over write_file because it preserves everything else. `oldText` ' +
+      'must occur EXACTLY ONCE; include enough surrounding context (whitespace included) to make it unique. ' +
+      'To create a file or replace it entirely, use write_file. RETURNS: the edited path with an approximate ' +
+      '+added/-removed line count.',
     workspaces: ['assistant', 'code', 'telegram'],
     destructive: true,
     inputSchema: {
@@ -186,9 +189,9 @@ export function createFileTools(getRoot: () => string, paths?: PathValidator): T
         const target = resolveJailed(input.path)
         const oldText = typeof input.oldText === 'string' ? input.oldText : ''
         const newText = typeof input.newText === 'string' ? input.newText : ''
-        if (!oldText) return { text: 'oldText must be a non-empty snippet to replace.', isError: true }
+        if (!oldText) return { text: 'oldText must be a non-empty snippet to replace (copy the exact text to change, including its indentation).', isError: true }
         const stat = await fs.stat(target).catch(() => null)
-        if (!stat || !stat.isFile()) return { text: `Not a file: ${input.path}`, isError: true }
+        if (!stat || !stat.isFile()) return { text: `"${input.path}" is not an existing file. Use write_file to create it, or check the path.`, isError: true }
         // Guard against reading a huge file entirely into memory (OOM) — mirrors
         // the read_file cap, which edit_file previously lacked.
         if (stat.size > MAX_READ_BYTES) {
@@ -215,7 +218,12 @@ export function createFileTools(getRoot: () => string, paths?: PathValidator): T
 
   const listDir: Tool = {
     name: 'list_dir',
-    description: 'List the entries of a directory within the workspace.',
+    description:
+      'List the immediate entries of one directory in the workspace (non-recursive). WHEN: discovering ' +
+      'what a folder contains before reading or searching. RETURNS: a sorted, newline-separated list of ' +
+      'names with subdirectories suffixed "/", capped at 500 entries (a "… N more" line indicates more). ' +
+      'To find files anywhere in the tree use search_files; to read a file use read_file. Path is relative ' +
+      'to the workspace root and defaults to the root.',
     workspaces: ['assistant', 'code', 'telegram'],
     destructive: false,
     parallelSafe: true,
@@ -225,7 +233,7 @@ export function createFileTools(getRoot: () => string, paths?: PathValidator): T
       properties: {
         path: {
           type: 'string',
-          description: 'Directory path relative to the workspace root. Defaults to root.'
+          description: 'Directory to list, relative to the workspace root (e.g. "src"). Defaults to the root.'
         }
       }
     },
@@ -234,7 +242,7 @@ export function createFileTools(getRoot: () => string, paths?: PathValidator): T
         const rel = typeof input.path === 'string' && input.path.length > 0 ? input.path : '.'
         const target = resolveJailed(rel)
         const stat = await fs.stat(target)
-        if (!stat.isDirectory()) return { text: `Not a directory: ${rel}`, isError: true }
+        if (!stat.isDirectory()) return { text: `"${rel}" is not a directory (it may be a file — use read_file to read a file).`, isError: true }
         const entries = await fs.readdir(target, { withFileTypes: true })
         const lines = entries
           .slice(0, MAX_LIST_ENTRIES)
@@ -248,7 +256,7 @@ export function createFileTools(getRoot: () => string, paths?: PathValidator): T
     }
   }
 
-  return [readFile, readFiles, writeFile, editFile, listDir]
+  return [readFile, writeFile, editFile, listDir]
 }
 
 function errorMessage(err: unknown): string {

@@ -10,15 +10,19 @@ import {
   Search,
   Pause,
   Play,
-  ShieldAlert
+  ShieldAlert,
+  ShieldOff,
+  WifiOff
 } from 'lucide-react'
 import type { WhatsAppContact, WhatsAppStatus } from '@shared/types'
 import { useWhatsApp } from '../hooks/useWhatsApp'
+import { useChannelHealth } from '../hooks/useChannelHealth'
+import { useAgentControl } from '../hooks/useAgentControl'
 import { useStickToBottom } from '../hooks/useStickToBottom'
 import { useSettings } from '../hooks/useSettings'
 import { Button } from '../components/Button'
 import { Toggle } from '../components/Toggle'
-import { WorkspaceUsage } from '../components/WorkspaceUsage'
+import { AgentBrowserPane } from './AgentBrowserPane'
 import { pushToast } from '../components/Toast'
 import { fadeUp } from '../lib/motion'
 import './WhatsAppView.css'
@@ -40,11 +44,20 @@ const BUCKET_LABEL: Record<WhatsAppContact['status'], string> = {
 export function WhatsAppView() {
   const { state, contacts, messages, connect, disconnect, setPaused, setAutoReply, refresh, loadHistory } = useWhatsApp()
   const { settings, save } = useSettings()
+  const channelHealth = useChannelHealth()
+  // Agent-driven browser, scoped to this workspace. When active it right-docks
+  // the shared AgentBrowserPane in-place instead of yanking the user to the
+  // standalone Browser view (see App's agent-control effect + VIEW_EMBEDS_BROWSER).
+  const browserCtrl = useAgentControl('whatsapp', 'browser')
   const [query, setQuery] = useState('')
   const [selected, setSelected] = useState<string | null>(null)
 
   const connected = state.status === 'connected'
   const meta = STATUS_META[state.status]
+  // Live transport health from the bus — surfaces reconnection/degradation that
+  // the coarse Baileys pairing status (connected/qr/logged_out) doesn't convey.
+  const waHealth = channelHealth.whatsapp
+  const showHealth = waHealth && waHealth.status !== 'connected' && (connected || waHealth.status === 'retrying')
 
   const selectContact = (jid: string) => {
     setSelected(jid)
@@ -76,7 +89,7 @@ export function WhatsAppView() {
   }
 
   return (
-    <div className="cdx-wa">
+    <div className={`cdx-wa ${browserCtrl.active ? 'cdx-wa--browser' : ''}`}>
       <motion.header className="cdx-wa__head" variants={fadeUp} initial="hidden" animate="visible">
         <div className="cdx-wa__title">
           <span className="cdx-wa__logo"><MessageCircle size={16} /></span>
@@ -87,6 +100,13 @@ export function WhatsAppView() {
               {meta.label}
               {state.me ? ` · ${state.me.name}` : ''}
             </span>
+            {showHealth && waHealth && (
+              <span className={`cdx-wa__health cdx-wa__health--${waHealth.status}`} title={waHealth.detail ?? ''}>
+                {waHealth.status === 'retrying' ? <Loader2 size={11} className="cdx-spin" /> : <WifiOff size={11} />}
+                {waHealth.status === 'retrying' ? 'Reconnecting' : waHealth.status === 'degraded' ? 'Degraded' : 'Offline'}
+                {waHealth.detail ? ` · ${waHealth.detail}` : ''}
+              </span>
+            )}
           </div>
         </div>
         <div className="cdx-wa__actions">
@@ -111,9 +131,6 @@ export function WhatsAppView() {
       ) : (
         <div className="cdx-wa__main">
           <aside className="cdx-wa__contacts">
-            <div className="cdx-wa__ctxmeter">
-              <WorkspaceUsage workspace="whatsapp" />
-            </div>
             <div className="cdx-wa__search">
               <Search size={13} className="cdx-wa__search-icon" />
               <input
@@ -151,7 +168,11 @@ export function WhatsAppView() {
                         </span>
                       </span>
                     </span>
-                    {c.paused && <Pause size={12} className="cdx-wa__paused-ic" />}
+                    {c.quarantined ? (
+                      <ShieldOff size={12} className="cdx-wa__quarantine-ic" aria-label="Quarantined — auto-reply held" />
+                    ) : c.paused ? (
+                      <Pause size={12} className="cdx-wa__paused-ic" aria-label="Paused" />
+                    ) : null}
                   </button>
                 ))
               )}
@@ -176,6 +197,15 @@ export function WhatsAppView() {
                     {selectedContact.paused ? 'Resume agent' : 'Pause agent'}
                   </Button>
                 </div>
+                {selectedContact.quarantined && (
+                  <div className="cdx-wa__quarantine-banner">
+                    <ShieldOff size={14} />
+                    <span>
+                      Auto-reply is <b>quarantined</b> for this chat after repeated turn failures poisoned its
+                      context. Replies are held to protect it — take over manually below, or resume the agent to retry.
+                    </span>
+                  </div>
+                )}
                 <div className="cdx-wa__msgs" ref={msgsRef}>
                   {selectedMsgs.length === 0 ? (
                     <p className="cdx-wa__empty">No messages yet in this session.</p>
@@ -206,6 +236,14 @@ export function WhatsAppView() {
             )}
           </main>
         </div>
+      )}
+
+      {browserCtrl.active && (
+        <AgentBrowserPane
+          workspace="whatsapp"
+          prompt={browserCtrl.prompt}
+          onClose={browserCtrl.close}
+        />
       )}
     </div>
   )

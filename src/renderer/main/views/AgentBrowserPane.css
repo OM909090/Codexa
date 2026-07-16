@@ -1,0 +1,49 @@
+/* ── Shared agent-browser pane ────────────────────────────────────────────────
+   Promoted from Dashboard's cdx-dash__browser rules so the Dashboard, Telegram,
+   and WhatsApp workspaces frame the native WebContentsView identically. The host
+   view sets the surrounding grid (e.g. cdx-dash--browser) so this column fills
+   the reserved region. */
+.cdx-agent-browser {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-left: 1px solid var(--cdx-border-default, rgba(255, 255, 255, 0.08));
+  background: var(--cdx-bg-base, #0f1117);
+}
+.cdx-agent-browser__banner {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  font-size: var(--cdx-text-body-sm);
+  font-weight: 500;
+  color: var(--cdx-accent-500, #3b82f6);
+  background: var(--cdx-accent-soft, rgba(59, 130, 246, 0.12));
+  border-bottom: 1px solid var(--cdx-border-default, rgba(255, 255, 255, 0.08));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cdx-agent-browser__close {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px;
+  border: none;
+  border-radius: 6px;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s ease;
+}
+.cdx-agent-browser__close:hover {
+  background: var(--cdx-accent-soft, rgba(59, 130, 246, 0.2));
+}
+.cdx-agent-browser__pane {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}

@@ -54,21 +54,26 @@ export function createShellTools(getRoot: () => string, getLimits: () => Operati
   const runCommand: Tool = {
     name: 'run_command',
     description:
-      'Run a shell command in the workspace directory and capture its stdout/stderr. Suited to long-running builds/installs/tests (generous timeout).',
+      'Run a shell command in the workspace directory and capture its combined stdout/stderr. WHEN: building, ' +
+      'installing dependencies, running tests/linters, git, or any CLI step — the main way to act on the ' +
+      'project beyond file edits. Uses the system shell with a generous timeout for long builds; output over ' +
+      'the size limit is TRUNCATED (not discarded), and a non-zero exit is reported with its code rather than ' +
+      'throwing. RETURNS: the captured output, with a "[stderr]" section when there is any and an "[error] …" ' +
+      'line describing a non-zero exit / timeout / abort. Runs relative to the workspace root.',
     workspaces: ['assistant', 'code', 'telegram'],
     destructive: true,
     longRunning: true,
     inputSchema: {
       type: 'object',
       properties: {
-        command: { type: 'string', description: 'The full shell command line to execute.' }
+        command: { type: 'string', description: 'The full shell command line to execute, e.g. "npm test" or "git status".' }
       },
       required: ['command']
     },
     run(input, signal): Promise<ToolResult> {
       const command = typeof input.command === 'string' ? input.command.trim() : ''
       if (!command) {
-        return Promise.resolve({ text: 'command must be a non-empty string', isError: true })
+        return Promise.resolve({ text: 'Provide `command` — a non-empty shell command line to run, e.g. "npm test".', isError: true })
       }
       if (CREDENTIAL_PATTERNS.some((re) => re.test(command))) {
         return Promise.resolve({

@@ -1,30 +1,17 @@
 import type { ModelInfo } from '@shared/ipc'
 
 /**
- * Subagent model auto-select heuristic (§2.20 / Property 17).
- *
- * A PURE, deterministic function that picks the model tier a spawned subagent
- * should run on. The defect it fixes: with an empty `provider.subAgentModel`
- * the composition-root wiring omitted `model`, so every subagent blindly
- * inherited the MAIN model with no match to the subtask. This derives one from
- * the provider registry instead — while still honoring an explicit override
- * exactly, and degrading to the main model (return `undefined`) when the
- * registry is empty/unreachable, so there is NO regression from today.
- *
- * The three dimensions (all from `ModelInfo`, the provider's own capability
- * data — the single source of truth per §2.26):
- *   • task type   — read/summarize roles (mapper/analyzer/reviewer/researcher/
- *                   summarizer) prefer a cheaper/smaller-context model; edit/
- *                   build roles (fixer/engineer/builder/implementer) prefer a
- *                   stronger/larger-context one. `contextLength` is the size axis.
- *   • capability  — `requiresVision` restricts the pool to `vision === true`.
- *   • context size — a large `task`/`context` body biases toward a higher
- *                   `contextLength`, regardless of role wording.
- *
- * NOTE (Task 7): the provider registry will be consolidated behind
- * `ProviderService.capabilitiesFor(model)`. Route this heuristic's model list
- * through it once available — the `ModelInfo` shape already carries every field
- * this function reads, so there is no forward dependency here.
+ * Subagent model auto-select heuristic — a PURE, deterministic pick of the
+ * model tier a spawned subagent runs on. An explicit `provider.subAgentModel`
+ * override wins verbatim; otherwise the tier is derived from the provider
+ * registry by three dimensions from `ModelInfo`:
+ *   • task type    — read/summarize roles (mapper/analyzer/reviewer/…) prefer a
+ *                    cheaper/smaller-context model; edit/build roles (fixer/
+ *                    engineer/builder/…) prefer a stronger/larger one.
+ *   • capability   — `requiresVision` restricts the pool to `vision === true`.
+ *   • context size — a large task/context body biases toward more headroom.
+ * An empty/unreachable registry returns `undefined` so the caller falls back to
+ * the main model (no regression).
  */
 
 /** The lightweight per-subagent selection context threaded from the running
@@ -87,27 +74,22 @@ type SizeBias = 'small' | 'large'
  * (empty registry, or a required capability nothing in the registry satisfies).
  */
 export function selectSubAgentModel(input: SubAgentModelSelectInput): string | undefined {
-  // 1. Explicit override always wins — returned VERBATIM, registry ignored,
-  //    fully synchronous. This is the Property-17 guarantee that a set
-  //    `provider.subAgentModel` is used exactly (behavior byte-identical to
-  //    today's override path).
+  // An explicit override wins verbatim (registry ignored).
   const override = input.override
   if (typeof override === 'string' && override.trim().length > 0) return override
 
   const models = Array.isArray(input.models) ? input.models : []
   if (models.length === 0) return undefined // no registry → caller uses main model
 
-  // 2. Required-capability filter. A vision-requiring subtask restricts the
-  //    pool to vision-capable models; if none exist, fall back to the main
-  //    model (undefined) rather than picking a model that can't do the job.
+  // A vision-requiring subtask restricts the pool; if nothing qualifies, fall
+  // back to the main model rather than pick a model that can't do the job.
   let pool = models
   if (input.requiresVision) {
     pool = pool.filter((m) => m.vision === true)
     if (pool.length === 0) return undefined
   }
 
-  // 3 + 4. Size bias from role/task classification, escalated by a large
-  //         task/context body.
+  // Size bias from role/task classification, escalated by a large body.
   return pickByContext(pool, biasFor(input))
 }
 

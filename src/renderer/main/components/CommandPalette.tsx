@@ -159,7 +159,7 @@ export function CommandPalette({ open, onClose, commands, onFreeText }: CommandP
         >
           <motion.div
             ref={dialogRef}
-            className="cdx-cmd"
+            className="cdx-cmd cdx-glow-field"
             role="dialog"
             aria-modal="true"
             aria-label="Command palette"

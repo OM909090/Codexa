@@ -16,7 +16,7 @@ import {
 } from 'lucide-react'
 import type { ToolApprovalRequest, SessionEntry } from '@shared/ipc'
 import { codexa, hasBridge } from './lib/api'
-import { viewFromHash, VIEW_TITLE, VIEW_WORKSPACE, type ViewId } from './lib/routes'
+import { viewFromHash, VIEW_TITLE, VIEW_WORKSPACE, WORKSPACE_VIEW, VIEW_EMBEDS_BROWSER, type ViewId } from './lib/routes'
 import { parseSessionWorkspace, type WorkspaceId } from '@shared/types'
 import { useSettings } from './hooks/useSettings'
 import { useVoicePlayback } from './hooks/useVoicePlayback'
@@ -103,13 +103,41 @@ export function App() {
   const navigate = useCallback((v: ViewId) => {
     setView(v)
     window.location.hash = `/${v}`
+    // Keep the backend WorkspaceService in lock-step with the UI: when the
+    // target view maps to a real workspace, tell the backend it's now active so
+    // its per-workspace memory flush (onBeforeSwitch) + tool policy track what
+    // the user is actually looking at. Best-effort — the backend rate-limits
+    // switches (throws on rapid re-switch), which is a no-op we can ignore.
+    const ws = VIEW_WORKSPACE[v]
+    if (ws && hasBridge) void codexa.switchWorkspace(ws).catch(() => undefined)
   }, [])
 
-  // Hash sync (back/forward).
+  // Hash sync (back/forward). Also re-assert the backend active workspace on
+  // hash-driven navigation (browser back/forward, deep links) so it doesn't
+  // drift from the view when the user navigates WITHOUT going through navigate().
   useEffect(() => {
-    const onHash = () => setView(viewFromHash())
+    const onHash = () => {
+      const v = viewFromHash()
+      setView(v)
+      const ws = VIEW_WORKSPACE[v]
+      if (ws && hasBridge) void codexa.switchWorkspace(ws).catch(() => undefined)
+    }
     window.addEventListener('hashchange', onHash)
     return () => window.removeEventListener('hashchange', onHash)
+  }, [])
+
+  // Seed the backend with the initial workspace on mount (the first view is set
+  // from the hash before navigate() ever runs), and follow backend-initiated
+  // switches — e.g. an incoming Telegram/WhatsApp message that activates its
+  // workspace — by routing to the matching view so the UI reflects reality.
+  useEffect(() => {
+    if (!hasBridge) return
+    const initial = VIEW_WORKSPACE[viewFromHash()]
+    if (initial) void codexa.switchWorkspace(initial).catch(() => undefined)
+    return codexa.onWorkspaceActiveChanged((ws) => {
+      const target = WORKSPACE_VIEW[ws]
+      if (target) setView((cur) => (cur === target ? cur : target))
+    })
   }, [])
 
   // Persist collapse state.
@@ -193,15 +221,18 @@ export function App() {
     })
   }, [])
 
-  // When the agent opens the embedded browser, surface it. The Dashboard
-  // (assistant) and Code workspaces embed their OWN browser pane, so don't yank
-  // the user to the standalone Browser view for those — only navigate for other
-  // views, and navigate back where we came from when the agent is done.
+  // When the agent opens the embedded browser, surface it. Only the Dashboard
+  // (assistant) embeds its OWN browser pane (see Dashboard's cdx-dash__browser
+  // section), so don't yank the user to the standalone Browser view for it. All
+  // other views — INCLUDING Code, which has no embedded pane — must navigate to
+  // the standalone Browser view, otherwise the native WebContentsView is shown
+  // with no host component to position it or draw its toolbar (a chrome-less box
+  // floating over the app). Navigate back where we came from when the agent is done.
   useEffect(() => {
     if (!hasBridge) return
     return codexa.onAgentControl((c) => {
       if (c.surface !== 'browser') return
-      const embedsBrowser = view === 'dashboard' || view === 'code'
+      const embedsBrowser = VIEW_EMBEDS_BROWSER.has(view)
       if (c.active) {
         if (!embedsBrowser && view !== 'browser') {
           prevViewRef.current = view

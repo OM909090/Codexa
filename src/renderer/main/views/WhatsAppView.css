@@ -6,6 +6,29 @@
   overflow: hidden;
 }
 
+/* Agent browser split: right-dock the shared AgentBrowserPane while keeping the
+   header + conversation stacked on the left, so placement matches the Dashboard
+   and Telegram workspaces. Switches the flex column into a two-column grid. */
+.cdx-wa--browser {
+  display: grid;
+  grid-template-columns: minmax(360px, 1fr) minmax(440px, 1.25fr);
+  grid-template-rows: auto 1fr;
+}
+.cdx-wa--browser .cdx-wa__head {
+  grid-column: 1;
+  grid-row: 1;
+}
+.cdx-wa--browser .cdx-wa__main,
+.cdx-wa--browser .cdx-wa__pair {
+  grid-column: 1;
+  grid-row: 2;
+  min-height: 0;
+}
+.cdx-wa--browser .cdx-agent-browser {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+}
+
 /* ── header ─────────────────────────────────────────────────────────────── */
 .cdx-wa__head {
   display: flex;
@@ -221,6 +244,37 @@
 .cdx-wa__bucket--known_unchatted { color: var(--cdx-text-tertiary); }
 .cdx-wa__bucket--external_only { color: var(--cdx-text-faint); }
 .cdx-wa__paused-ic { color: var(--cdx-state-warning, #f59e0b); flex-shrink: 0; }
+.cdx-wa__quarantine-ic { color: var(--cdx-state-error-text, #ef4444); flex-shrink: 0; }
+
+/* Live transport-health chip in the header (retrying/degraded/offline). */
+.cdx-wa__health {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: var(--cdx-space-2);
+  padding: 2px 8px;
+  border-radius: var(--cdx-radius-full);
+  font-size: var(--cdx-text-micro);
+  font-weight: 500;
+}
+.cdx-wa__health--retrying { color: var(--cdx-state-warning-text); background: var(--cdx-state-warning-muted); }
+.cdx-wa__health--degraded { color: var(--cdx-state-warning-text); background: var(--cdx-state-warning-muted); }
+.cdx-wa__health--disconnected { color: var(--cdx-state-error-text); background: var(--cdx-state-error-muted); }
+
+/* Quarantine explainer banner above the message stream. */
+.cdx-wa__quarantine-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--cdx-space-2);
+  margin: var(--cdx-space-3) var(--cdx-space-4) 0;
+  padding: var(--cdx-space-2) var(--cdx-space-3);
+  border-radius: var(--cdx-radius-md);
+  background: var(--cdx-state-error-muted);
+  color: var(--cdx-state-error-text);
+  font-size: var(--cdx-text-caption);
+  line-height: 1.45;
+}
+.cdx-wa__quarantine-banner svg { flex-shrink: 0; margin-top: 1px; }
 
 /* ── conversation inspector ─────────────────────────────────────────────── */
 .cdx-wa__convo { display: flex; flex-direction: column; min-height: 0; }

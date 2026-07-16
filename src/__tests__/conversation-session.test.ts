@@ -61,6 +61,7 @@ function makeStore(): SessionPersistence & { sessionCount(): number } {
         months: []
       }
     },
+    lastTurn: () => ({ inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0 }),
     sessionCount: () => sessions.size
   }
 }
