@@ -269,9 +269,42 @@ export interface VoiceEngineInfo {
 export interface VoiceNotice {
   level: 'info' | 'warn' | 'error'
   /** Machine-readable reason code (used for dedup + i18n). */
-  reason: 'tts-unavailable' | 'stt-unavailable' | 'setup-required' | 'runtime-error'
+  reason: 'tts-unavailable' | 'stt-unavailable' | 'setup-required' | 'runtime-error' | 'lifecycle'
   message: string
   hint?: string
+}
+
+// ── Inter-agent communication (the agent network) ──────────────────────────
+/**
+ * A single directed message between two workspace agents. The `assistant` agent
+ * (or any workspace agent) can relay a task to a neighbour agent — e.g. ask the
+ * `whatsapp` gateway to deliver something to a contact — and this record tracks
+ * the whole exchange: who asked whom, when, the intent, and the response. It is
+ * emitted on `agent:comm` at each transition and surfaced in the UI so the owner
+ * can see the network's traffic (like a subagent trail, but across workspaces).
+ */
+export type AgentCommStatus = 'sent' | 'responded' | 'timeout' | 'failed' | 'declined'
+
+export interface AgentCommRecord {
+  /** Correlation id shared by every transition of one exchange. */
+  id: string
+  /** The agent that INITIATED the relay. */
+  fromWorkspace: WorkspaceId
+  /** The agent asked to handle it. */
+  toWorkspace: WorkspaceId
+  /** For a per-conversation target (e.g. a WhatsApp JID / Telegram chat id). */
+  toConversation?: string
+  /** What the initiator asked the target to do. */
+  intent: string
+  /** Human-readable "who this is from & why" injected into the target's turn. */
+  provenance?: string
+  status: AgentCommStatus
+  /** The target agent's reply (on `responded`). */
+  response?: string
+  /** Failure/timeout detail (on `failed`/`timeout`/`declined`). */
+  error?: string
+  createdAt: number
+  resolvedAt?: number
 }
 
 // ── App-wide error contract (fail loud, degrade gracefully) ─────────────────
@@ -382,6 +415,9 @@ export type WhatsAppStatus =
 /** A contact bucket per the workspace spec. */
 export type WhatsAppContactStatus = 'engaged' | 'known_unchatted' | 'external_only'
 
+/** A WhatsApp thread is either a 1:1 contact (`dm`) or a `group`. */
+export type WhatsAppThreadKind = 'dm' | 'group'
+
 export interface WhatsAppContact {
   jid: string
   name: string
@@ -399,6 +435,18 @@ export interface WhatsAppContact {
   country?: string
   /** Flag emoji for the country. */
   flag?: string
+  /** Whether this thread is a 1:1 contact or a group. Additive — old rows load
+   *  as 'dm'. Groups are only auto-answered when the agent is @-tagged. */
+  kind?: WhatsAppThreadKind
+  /** The contact's LID (`@lid`) form when known, so a LID-addressed message and
+   *  the phone-addressed contact collapse to ONE identity/session. */
+  lid?: string
+  /** Human-facing identifier resolved by the bridge: `+<number>` for a phone,
+   *  the group subject for a group, or a neutral label for a LID — so the UI
+   *  never renders a LID/group id as a fake `+number` (the wrong-country bug). */
+  display?: string
+  /** Number of participants (groups only). */
+  participantCount?: number
 }
 
 export interface WhatsAppState {

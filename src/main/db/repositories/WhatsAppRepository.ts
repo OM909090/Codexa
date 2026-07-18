@@ -13,6 +13,10 @@ interface ContactRow {
   paused: number | null
   quarantined: number | null
   last_active_at: number | null
+  kind: string | null
+  lid: string | null
+  display: string | null
+  participant_count: number | null
 }
 
 interface MessageRow {
@@ -73,8 +77,8 @@ export class WhatsAppRepository {
 
   constructor(db: DatabaseService) {
     this.upsertContactStmt = db.raw.prepare(
-      `INSERT INTO whatsapp_contacts (jid, name, status, phone, country, flag, paused, quarantined, last_active_at, updated_at)
-       VALUES (@jid, @name, @status, @phone, @country, @flag, @paused, @quarantined, @lastActiveAt, @updatedAt)
+      `INSERT INTO whatsapp_contacts (jid, name, status, phone, country, flag, paused, quarantined, last_active_at, updated_at, kind, lid, display, participant_count)
+       VALUES (@jid, @name, @status, @phone, @country, @flag, @paused, @quarantined, @lastActiveAt, @updatedAt, @kind, @lid, @display, @participantCount)
        ON CONFLICT(jid) DO UPDATE SET
          name = excluded.name,
          status = excluded.status,
@@ -84,10 +88,14 @@ export class WhatsAppRepository {
          paused = excluded.paused,
          quarantined = excluded.quarantined,
          last_active_at = excluded.last_active_at,
-         updated_at = excluded.updated_at`
+         updated_at = excluded.updated_at,
+         kind = excluded.kind,
+         lid = excluded.lid,
+         display = excluded.display,
+         participant_count = excluded.participant_count`
     )
     this.listContactsStmt = db.raw.prepare(
-      `SELECT jid, name, status, phone, country, flag, paused, quarantined, last_active_at
+      `SELECT jid, name, status, phone, country, flag, paused, quarantined, last_active_at, kind, lid, display, participant_count
        FROM whatsapp_contacts
        ORDER BY last_active_at DESC`
     )
@@ -182,7 +190,11 @@ export class WhatsAppRepository {
       paused: c.paused ? 1 : 0,
       quarantined: c.quarantined ? 1 : 0,
       lastActiveAt: c.lastActiveAt ?? null,
-      updatedAt: Date.now()
+      updatedAt: Date.now(),
+      kind: c.kind ?? 'dm',
+      lid: c.lid ?? null,
+      display: c.display ?? null,
+      participantCount: c.participantCount ?? null
     })
   }
 
@@ -197,7 +209,11 @@ export class WhatsAppRepository {
       quarantined: r.quarantined === 1,
       phone: r.phone ?? undefined,
       country: r.country ?? undefined,
-      flag: r.flag ?? undefined
+      flag: r.flag ?? undefined,
+      kind: r.kind === 'group' ? 'group' : 'dm',
+      lid: r.lid ?? undefined,
+      display: r.display ?? undefined,
+      participantCount: r.participant_count ?? undefined
     }))
   }
 

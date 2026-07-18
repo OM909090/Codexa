@@ -12,20 +12,50 @@ import {
   Play,
   ShieldAlert,
   ShieldOff,
-  WifiOff
+  WifiOff,
+  AlertTriangle,
+  Users,
+  X
 } from 'lucide-react'
 import type { WhatsAppContact, WhatsAppStatus } from '@shared/types'
 import { useWhatsApp } from '../hooks/useWhatsApp'
 import { useChannelHealth } from '../hooks/useChannelHealth'
 import { useAgentControl } from '../hooks/useAgentControl'
+import { useAgentStream, type TimelineTask } from '../hooks/useAgentStream'
 import { useStickToBottom } from '../hooks/useStickToBottom'
 import { useSettings } from '../hooks/useSettings'
 import { Button } from '../components/Button'
 import { Toggle } from '../components/Toggle'
+import { STOP_LABEL } from '../components/MessageList'
 import { AgentBrowserPane } from './AgentBrowserPane'
 import { pushToast } from '../components/Toast'
 import { fadeUp } from '../lib/motion'
 import './WhatsAppView.css'
+
+/** The most recent notable agent signal for the WhatsApp workspace, so errors,
+ *  abnormal stops, and live work are persistently visible on the tab (parity
+ *  with Telegram/assistant/code) — not just a transient toast. */
+type WaAgentSignal = { tone: 'error' | 'stopped' | 'working'; text: string; taskId: string }
+
+function deriveWaAgentSignal(tasks: TimelineTask[], status: string): WaAgentSignal | null {
+  const t = tasks[tasks.length - 1]
+  if (t) {
+    if (t.status === 'error') {
+      const err = [...t.items].reverse().find((it) => it.kind === 'text' && it.text.startsWith('⚠'))
+      const text = err && err.kind === 'text' ? err.text.replace(/^⚠\s*/, '') : 'The agent hit an error.'
+      return { tone: 'error', text, taskId: t.taskId }
+    }
+    if (t.doneReason && t.doneReason !== 'end_turn' && t.doneReason !== 'cancelled') {
+      return { tone: 'stopped', text: STOP_LABEL[t.doneReason] ?? 'Stopped', taskId: t.taskId }
+    }
+  }
+  if (status === 'running') {
+    const notice = t ? [...t.items].reverse().find((it) => it.kind === 'notice') : undefined
+    const text = notice && notice.kind === 'notice' ? notice.text : 'Agent working…'
+    return { tone: 'working', text, taskId: t?.taskId ?? 'running' }
+  }
+  return null
+}
 
 const STATUS_META: Record<WhatsAppStatus, { label: string; color: string }> = {
   disconnected: { label: 'Disconnected', color: 'var(--cdx-text-muted)' },
@@ -45,6 +75,10 @@ export function WhatsAppView() {
   const { state, contacts, messages, connect, disconnect, setPaused, setAutoReply, refresh, loadHistory } = useWhatsApp()
   const { settings, save } = useSettings()
   const channelHealth = useChannelHealth()
+  // Agent activity for this workspace — surfaced as a persistent in-view strip
+  // (errors / abnormal stops / live work), so a failure isn't only an 8s toast.
+  const { tasks, statuses } = useAgentStream('whatsapp')
+  const [dismissedTask, setDismissedTask] = useState<string | null>(null)
   // Agent-driven browser, scoped to this workspace. When active it right-docks
   // the shared AgentBrowserPane in-place instead of yanking the user to the
   // standalone Browser view (see App's agent-control effect + VIEW_EMBEDS_BROWSER).
@@ -58,6 +92,14 @@ export function WhatsAppView() {
   // the coarse Baileys pairing status (connected/qr/logged_out) doesn't convey.
   const waHealth = channelHealth.whatsapp
   const showHealth = waHealth && waHealth.status !== 'connected' && (connected || waHealth.status === 'retrying')
+  // Persistent in-view agent activity/error strip (parity with the other
+  // workspaces). Errors/abnormal-stops are dismissible; a live "working" state
+  // is not (it clears itself when the turn ends).
+  const waTasks = tasks.filter((t) => t.workspace === 'whatsapp')
+  const agentStatus = statuses['whatsapp']?.status ?? 'idle'
+  const agentSignal = deriveWaAgentSignal(waTasks, agentStatus)
+  const agentDismissible = agentSignal?.tone === 'error' || agentSignal?.tone === 'stopped'
+  const showAgentStrip = agentSignal && !(agentDismissible && agentSignal.taskId === dismissedTask)
 
   const selectContact = (jid: string) => {
     setSelected(jid)
@@ -126,6 +168,27 @@ export function WhatsAppView() {
         </div>
       </motion.header>
 
+      {showAgentStrip && agentSignal && (
+        <div className={`cdx-wa__agent cdx-wa__agent--${agentSignal.tone}`} role="status" aria-live="polite">
+          {agentSignal.tone === 'working' ? (
+            <Loader2 size={13} className="cdx-spin" />
+          ) : (
+            <AlertTriangle size={13} />
+          )}
+          <span className="cdx-wa__agent-text">{agentSignal.text}</span>
+          {agentDismissible && (
+            <button
+              className="cdx-wa__agent-x"
+              onClick={() => setDismissedTask(agentSignal.taskId)}
+              aria-label="Dismiss agent message"
+              title="Dismiss"
+            >
+              <X size={13} />
+            </button>
+          )}
+        </div>
+      )}
+
       {!connected ? (
         <Pairing status={state.status} qr={state.qr} onConnect={handleConnect} enabled={settings?.whatsapp.enabled ?? false} />
       ) : (
@@ -162,10 +225,18 @@ export function WhatsAppView() {
                     <span className="cdx-wa__contact-body">
                       <span className="cdx-wa__contact-name">{c.name}</span>
                       <span className="cdx-wa__contact-sub">
-                        {c.flag ? <span className="cdx-wa__flag">{c.flag}</span> : null}
-                        <span className={`cdx-wa__bucket cdx-wa__bucket--${c.status}`}>
-                          {c.country ?? BUCKET_LABEL[c.status]}
-                        </span>
+                        {c.kind === 'group' ? (
+                          <span className="cdx-wa__bucket cdx-wa__bucket--engaged">
+                            <Users size={10} /> {c.display ?? 'Group'}
+                          </span>
+                        ) : (
+                          <>
+                            {c.flag ? <span className="cdx-wa__flag">{c.flag}</span> : null}
+                            <span className={`cdx-wa__bucket cdx-wa__bucket--${c.status}`}>
+                              {c.country ?? BUCKET_LABEL[c.status]}
+                            </span>
+                          </>
+                        )}
                       </span>
                     </span>
                     {c.quarantined ? (
@@ -186,7 +257,7 @@ export function WhatsAppView() {
                   <span className="cdx-wa__avatar">{initials(selectedContact.name)}</span>
                   <div className="cdx-wa__convo-id">
                     <span className="cdx-wa__contact-name">{selectedContact.name}</span>
-                    <span className="cdx-wa__convo-jid">{prettyJid(selectedContact.jid)}</span>
+                    <span className="cdx-wa__convo-jid">{selectedContact.display ?? prettyJid(selectedContact.jid)}</span>
                   </div>
                   <Button
                     size="xs"
@@ -305,6 +376,13 @@ function initials(name: string): string {
   return ((parts[0]?.[0] ?? '') + (parts[1]?.[0] ?? '')).toUpperCase()
 }
 
+/** Human-facing thread identifier. Only a real phone number gets a leading `+`;
+ *  a group id or a LID (`@lid`) is NEVER rendered as `+<opaque-id>` (that showed
+ *  up as a random wrong-country number). The backend usually supplies a resolved
+ *  `display`; this is the fallback. */
 function prettyJid(jid: string): string {
-  return `+${jid.split('@')[0] ?? jid}`
+  if (jid.endsWith('@g.us')) return 'Group chat'
+  const user = (jid.split('@')[0] ?? jid).split(':')[0] ?? ''
+  if (jid.endsWith('@lid') || !/^\d+$/.test(user)) return 'WhatsApp user'
+  return `+${user}`
 }

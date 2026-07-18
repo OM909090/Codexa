@@ -90,7 +90,7 @@ export class DatabaseService implements IDatabaseService {
    * conversations and contacts survive an app restart/upgrade.
    */
   private migrate(): void {
-    const SCHEMA_VERSION = 16
+    const SCHEMA_VERSION = 17
     const current = this.db.pragma('user_version', { simple: true }) as number
 
     // All schema mutations run in ONE transaction so a mid-migration failure
@@ -209,7 +209,11 @@ export class DatabaseService implements IDatabaseService {
         paused INTEGER DEFAULT 0,
         quarantined INTEGER DEFAULT 0,
         last_active_at INTEGER,
-        updated_at INTEGER
+        updated_at INTEGER,
+        kind TEXT DEFAULT 'dm',
+        lid TEXT,
+        display TEXT,
+        participant_count INTEGER
       );
 
       -- WhatsApp per-thread message log (so a conversation reopens with its
@@ -415,6 +419,15 @@ export class DatabaseService implements IDatabaseService {
     // old rows load as not-quarantined (default 0) — back-compat preserved.
     this.addColumnIfMissing('whatsapp_contacts', 'quarantined', 'INTEGER DEFAULT 0')
 
+    // WhatsApp group support + LID→phone identity + resolved display label
+    // (this WhatsApp overhaul). Additive + guarded so pre-existing contact rows
+    // load as 1:1 DMs ('dm') with no LID/display/participant data — full
+    // back-compat. Groups and LID-addressed contacts populate these on re-sync.
+    this.addColumnIfMissing('whatsapp_contacts', 'kind', "TEXT DEFAULT 'dm'")
+    this.addColumnIfMissing('whatsapp_contacts', 'lid', 'TEXT')
+    this.addColumnIfMissing('whatsapp_contacts', 'display', 'TEXT')
+    this.addColumnIfMissing('whatsapp_contacts', 'participant_count', 'INTEGER')
+
     // 5 → 6: add the `meta` column to pre-existing messages tables so the tool
     // trail (assistant tool_use blocks + compact tool_result blocks) persists
     // alongside each turn. Additive + guarded — existing rows keep NULL meta and
@@ -541,10 +554,41 @@ export class DatabaseService implements IDatabaseService {
       CREATE INDEX IF NOT EXISTS idx_orch_runs_workspace ON orch_runs (workspace, created_at);
     `)
 
+    // 16 → 17: knowledge-graph provenance uniqueness. The idle extractor
+    // re-mirrors unchanged entities every pass, so kg_node_sources had grown
+    // ~400× with byte-identical rows (one per pass per contact/memory). Collapse
+    // to a single row per distinct source (keep the earliest = first-seen), then
+    // add a UNIQUE index so future inserts (now INSERT OR IGNORE) are idempotent.
+    // Cleanup only — no node/edge/fact data is touched. NULL node_id/edge_id are
+    // coalesced to '' so the (exactly one of node/edge is set) rows dedupe too.
+    this.db.exec(`
+      DELETE FROM kg_node_sources
+       WHERE id NOT IN (
+         SELECT MIN(id) FROM kg_node_sources
+         GROUP BY COALESCE(node_id, ''), COALESCE(edge_id, ''), source_kind, source_ref
+       );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_kg_srcs_unique
+        ON kg_node_sources (COALESCE(node_id, ''), COALESCE(edge_id, ''), source_kind, source_ref);
+    `)
+
       this.db.pragma(`user_version = ${SCHEMA_VERSION}`)
     }
     })
     migrateTxn()
+
+    // v17 dedups a large number of kg_node_sources rows; VACUUM ONCE (outside
+    // the transaction — VACUUM cannot run inside one) to reclaim the freed pages
+    // so the file actually shrinks (verified ~73 MB → ~6 MB on a real DB).
+    // Best-effort + guarded: a VACUUM failure (locked db / low disk) must never
+    // brick boot, and it runs only on the boot that actually upgraded.
+    if (current < SCHEMA_VERSION) {
+      try {
+        this.db.exec('VACUUM')
+        log.info('post-migration VACUUM complete')
+      } catch (err) {
+        log.warn('post-migration VACUUM skipped', err)
+      }
+    }
   }
 
   /**

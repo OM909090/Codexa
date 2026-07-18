@@ -127,8 +127,15 @@ export interface JidMeta {
 }
 
 export function jidMeta(jid: string): JidMeta {
-  const userPart = jid.split('@')[0] ?? jid
+  // Drop the `:device` suffix BEFORE extracting digits — a JID like
+  // `15551234567:12@s.whatsapp.net` would otherwise fold the device id (12)
+  // into the phone number, producing a wrong/overlong number and a mis-matched
+  // country code.
+  const userPart = (jid.split('@')[0] ?? jid).split(':')[0] ?? ''
   if (jid.endsWith('@lid')) {
+    // A LID is an anonymous id, NOT a phone number. Never derive a country/
+    // number from it (that was the "wrong country" bug) — the bridge resolves
+    // the real phone JID separately when WhatsApp provides the mapping.
     return { isLid: true, display: 'WhatsApp ID' }
   }
   // Phone JID (`@s.whatsapp.net`) or anything numeric.

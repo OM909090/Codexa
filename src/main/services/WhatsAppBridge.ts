@@ -19,11 +19,21 @@ import type {
   WhatsAppPersistence
 } from '../contracts'
 import { jidMeta } from './phoneCountry'
+import {
+  normalizeJid,
+  isGroupJid,
+  isBroadcastJid,
+  isLidJid,
+  isPhoneJid,
+  phoneDigits,
+  displayJid
+} from './waJid'
 import { installSignalLogFilter } from './signalLogFilter'
 import type { PathValidator } from '../security/PathValidator'
 import { reportError } from '../core/ErrorReporter'
 import { emitChannelHealth, whatsAppStatusToHealth } from '../core/channelHealth'
 import { changedUnder } from '../core/settingsDiagnostics'
+import { CONTACT_ERROR_MESSAGE, contactStopNotice } from './contactMessages'
 
 const log = createLogger('whatsapp')
 
@@ -86,6 +96,16 @@ export class WhatsAppBridge implements IWhatsAppService {
   private reconnectAttempts = 0
 
   private readonly contactMap = new Map<string, WhatsAppContact>()
+  /**
+   * LID (`@lid`) → phone JID (`@s.whatsapp.net`) mapping, learned from contact
+   * records that carry BOTH forms. WhatsApp's privacy addressing means the same
+   * person can arrive as a LID in one event and a phone number in another; this
+   * map lets {@link resolveJid} collapse both to ONE canonical identity/session
+   * so a contact never fragments into two threads (and the workspace shows the
+   * real number, not the opaque LID that looked like a wrong-country number). */
+  private readonly lidToPhone = new Map<string, string>()
+  /** Trailing-debounce handle for coalesced `whatsapp:contacts` emits. */
+  private contactsEmitTimer: ReturnType<typeof setTimeout> | null = null
   private readonly paused = new Set<string>()
   private readonly takeoverUntil = new Map<string, number>()
   /**
@@ -224,8 +244,50 @@ export class WhatsAppBridge implements IWhatsAppService {
     }
   }
 
+  // ── JID identity resolution (LID ↔ phone) ─────────────────────────────────
+  /** Remember that a LID and a phone JID are the SAME person, from a contact
+   *  record that carries both. Only records real (@lid ↔ @s.whatsapp.net) pairs. */
+  private rememberLid(lid?: string | null, phoneJid?: string | null): void {
+    if (!lid || !phoneJid) return
+    const l = normalizeJid(lid)
+    const p = normalizeJid(phoneJid)
+    if (isLidJid(l) && isPhoneJid(p)) this.lidToPhone.set(l, p)
+  }
+
+  /**
+   * The canonical, STABLE routing JID for any incoming jid: normalize it, and
+   * if it's a LID we've mapped to a real phone number, return the PHONE jid so a
+   * LID-addressed event and the phone contact collapse to ONE session/identity.
+   * A LID with no known phone stays a LID (still a stable id) — never a fake
+   * phone number. Groups/broadcast are returned normalized, unchanged.
+   */
+  private resolveJid(jid: string): string {
+    const norm = normalizeJid(jid)
+    if (isLidJid(norm)) return this.lidToPhone.get(norm) ?? norm
+    return norm
+  }
+
+  /**
+   * Human-facing identifier for a thread, resolved from its canonical jid +
+   * best-known name. For a phone contact this is `+<number>`; for a group it's
+   * the subject; for a LID with no phone mapping it's a neutral label — NEVER a
+   * `+<lid>` (which rendered as a random wrong-country number). Falls back to the
+   * name when nothing better exists.
+   */
+  private computeDisplay(jid: string, name?: string): string {
+    if (isGroupJid(jid)) return name?.trim() || 'Group chat'
+    if (isPhoneJid(jid)) {
+      const digits = phoneDigits(jid)
+      return digits ? `+${digits}` : (name?.trim() || displayJid(jid))
+    }
+    // LID or unknown: a real number isn't derivable — prefer the name, else a
+    // neutral label. Never emit `+<opaque-id>`.
+    return name?.trim() || displayJid(jid)
+  }
+
   async stop(): Promise<void> {
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null }
+    if (this.contactsEmitTimer) { clearTimeout(this.contactsEmitTimer); this.contactsEmitTimer = null }
     this.unsubBus?.()
     this.unsubBus = null
     try { this.sock?.end(undefined) } catch { /* ignore */ }
@@ -284,13 +346,14 @@ export class WhatsAppBridge implements IWhatsAppService {
         auth: state,
         printQRInTerminal: false,
         browser: Browsers.ubuntu('Chrome'),
-        // Full-history sync makes WhatsApp replay the ENTIRE backlog on connect;
-        // many of those old envelopes can't be decrypted against the current
-        // ratchet state, so libsignal emits a storm of (benign) "Bad MAC"
-        // failures and it costs real CPU. We persist our own contacts/messages
-        // and still receive recent history + live contact upserts, so the full
-        // backlog isn't needed — disabling it removes the amplifier at its root.
-        syncFullHistory: false,
+        // Full-history sync so a fresh link populates the WHOLE address book +
+        // chat list + groups — otherwise the workspace shows "no users" until
+        // someone messages, which is exactly the reported relink regression.
+        // The cost is a one-time replay of old envelopes that can't be decrypted
+        // against the current ratchet (libsignal's benign "Bad MAC" chatter);
+        // that noise is already quieted by installSignalLogFilter() above, so the
+        // amplifier is handled without sacrificing the sync we actually need.
+        syncFullHistory: true,
         markOnlineOnConnect: false,
         qrTimeout: 60_000,
         connectTimeoutMs: 60_000,
@@ -314,6 +377,12 @@ export class WhatsAppBridge implements IWhatsAppService {
       })
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       sock.ev.on('chats.upsert', (cs: any[]) => this.ingestChats(cs))
+      // Group metadata (subject/participants) — folds each group into the
+      // workspace as a `group` thread so it's visible + targetable.
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      sock.ev.on('groups.upsert', (gs: any[]) => this.ingestGroups(gs))
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      sock.ev.on('groups.update', (gs: any[]) => this.ingestGroups(gs))
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       sock.ev.on('messages.upsert', (m: any) => this.onMessages(m))
     } catch (err) {
@@ -344,12 +413,26 @@ export class WhatsAppBridge implements IWhatsAppService {
     // the socket we're deliberately dropping.
     this.giveUp = true
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null }
-    try { await this.sock?.logout() } catch { /* ignore */ }
-    try { this.sock?.end(undefined) } catch { /* ignore */ }
+    // Take the socket private and DETACH ALL ITS LISTENERS FIRST. This is the
+    // fix for "relink resumes the old session instead of showing a QR": both
+    // `logout()` and the socket closing emit a final `creds.update`, whose
+    // `saveCreds` listener would RE-WRITE the auth dir AFTER we wipe it below —
+    // so the next connect() loaded stale creds and silently reconnected in the
+    // background instead of pairing fresh. With the listeners gone nothing can
+    // recreate the auth dir, and a trailing `close` can't fire
+    // onConnectionUpdate against the socket we're dropping.
+    const sock = this.sock
     this.sock = null
+    this.connecting = false
+    try { sock?.ev?.removeAllListeners?.() } catch { /* best-effort */ }
+    // Best-effort server-side logout, BOUNDED — a dead network must never hang
+    // the unlink. If it doesn't settle within 3s we proceed to wipe anyway.
+    try { await Promise.race([Promise.resolve(sock?.logout?.()), delay(3000)]) } catch { /* ignore */ }
+    try { sock?.end?.(undefined) } catch { /* ignore */ }
     this.me = undefined
     this.qr = undefined
     this.contactMap.clear()
+    this.lidToPhone.clear()
     this.paused.clear()
     this.takeoverUntil.clear()
     this.replyTimes.clear()
@@ -360,7 +443,11 @@ export class WhatsAppBridge implements IWhatsAppService {
     // Wipe persisted contacts + message history so an unlinked account's data
     // doesn't reappear on next launch (privacy).
     try { this.store?.clearAll() } catch (err) { log.error('failed to clear whatsapp store', err) }
-    await rm(this.authDir, { recursive: true, force: true }).catch(() => undefined)
+    // Wipe auth LAST — after listeners are detached + the socket ended — so no
+    // late creds.update can recreate it. A leftover auth dir is exactly what
+    // made relink skip the QR and resume the old session. Surface a wipe failure
+    // (it would break the next pairing) instead of swallowing it.
+    await rm(this.authDir, { recursive: true, force: true }).catch((err) => log.error('failed to wipe whatsapp auth dir', err))
     this.setStatus('logged_out')
     this.emitContacts()
   }
@@ -389,6 +476,10 @@ export class WhatsAppBridge implements IWhatsAppService {
       }
       // Deliver anything that was queued while the socket was down (§2.15).
       void this.flushOutbound()
+      // Actively pull the full group list on link (the history sync alone can
+      // miss groups the account hasn't recently touched). Best-effort + bounded
+      // so a fetch failure never blocks the connection.
+      void this.syncGroups()
     }
     if (u.connection === 'close') {
       const code = u.lastDisconnect?.error?.output?.statusCode
@@ -460,18 +551,38 @@ export class WhatsAppBridge implements IWhatsAppService {
   }
 
   // ── contacts ─────────────────────────────────────────────────────────────
+  /**
+   * Derive the CANONICAL contact jid from a Baileys contact record (which may
+   * carry `id` [phone OR lid], `jid` [phone form], and `lid` [lid form]),
+   * recording any LID↔phone pairing along the way. Prefers the phone identity so
+   * the same person never fragments into a LID thread + a phone thread.
+   */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private canonicalContactJid(c: any): string | undefined {
+    const idNorm = typeof c?.id === 'string' ? normalizeJid(c.id) : undefined
+    const phoneField = typeof c?.jid === 'string' && isPhoneJid(c.jid) ? normalizeJid(c.jid) : undefined
+    const lidField = typeof c?.lid === 'string' && isLidJid(c.lid) ? normalizeJid(c.lid) : undefined
+    const phone = phoneField ?? (idNorm && isPhoneJid(idNorm) ? idNorm : undefined)
+    const lid = lidField ?? (idNorm && isLidJid(idNorm) ? idNorm : undefined)
+    this.rememberLid(lid, phone)
+    return phone ?? lid ?? idNorm
+  }
+
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private ingestContacts(list: any[]): void {
+    if (!Array.isArray(list)) return
     let changed = false
     for (const c of list) {
-      const jid = typeof c?.id === 'string' ? c.id : undefined
-      if (!jid || isGroup(jid) || jid === 'status@broadcast') continue
+      const jid = this.canonicalContactJid(c)
+      // Skip groups/broadcast here — groups arrive via groups.upsert/chats and
+      // are tracked as their own `group` threads.
+      if (!jid || isGroupJid(jid) || isBroadcastJid(jid)) continue
       const meta = jidMeta(jid)
-      // Prefer a real saved/business name, then the contact's push name, then a
-      // formatted number. Never downgrade a known name to a bare number.
+      // Prefer a real saved/business name, then the contact's push name, then the
+      // resolved display. Never downgrade a known name to a bare number.
       const realName = c.name || c.verifiedName || c.notify
       const existing = this.contactMap.get(jid)
-      const name = realName || existing?.name || meta.display
+      const name = realName || existing?.name || this.computeDisplay(jid, meta.isLid ? undefined : meta.display)
       const contact: WhatsAppContact = {
         jid,
         name,
@@ -482,7 +593,10 @@ export class WhatsAppBridge implements IWhatsAppService {
         unread: existing?.unread ?? 0,
         phone: meta.phone,
         country: meta.country,
-        flag: meta.flag
+        flag: meta.flag,
+        kind: 'dm',
+        lid: isLidJid(jid) ? jid : existing?.lid,
+        display: this.computeDisplay(jid, name)
       }
       this.contactMap.set(jid, contact)
       this.persistContact(contact)
@@ -491,56 +605,176 @@ export class WhatsAppBridge implements IWhatsAppService {
     if (changed) this.emitContacts()
   }
 
+  /** Mark a 1:1 contact engaged (they messaged, or we messaged them). `jid` is
+   *  expected already-resolved by the caller; re-resolving is idempotent. */
   private markEngaged(jid?: string, name?: string): void {
-    if (!jid || isGroup(jid) || jid === 'status@broadcast') return
-    const meta = jidMeta(jid)
-    const existing = this.contactMap.get(jid)
+    if (!jid) return
+    const resolved = this.resolveJid(jid)
+    if (isGroupJid(resolved) || isBroadcastJid(resolved)) return
+    const meta = jidMeta(resolved)
+    const existing = this.contactMap.get(resolved)
     const keptName = existing?.name && existing.name !== meta.display ? existing.name : undefined
+    const finalName = name || keptName || this.computeDisplay(resolved, meta.isLid ? undefined : meta.display)
     const contact: WhatsAppContact = {
-      jid,
-      name: name || keptName || meta.display,
+      jid: resolved,
+      name: finalName,
       status: 'engaged',
       lastActiveAt: Date.now(),
-      paused: this.paused.has(jid),
-      quarantined: this.quarantined.has(jid),
+      paused: this.paused.has(resolved),
+      quarantined: this.quarantined.has(resolved),
       unread: existing?.unread ?? 0,
       phone: meta.phone,
       country: meta.country,
-      flag: meta.flag
+      flag: meta.flag,
+      kind: 'dm',
+      lid: isLidJid(resolved) ? resolved : existing?.lid,
+      display: this.computeDisplay(resolved, finalName)
     }
-    this.contactMap.set(jid, contact)
+    this.contactMap.set(resolved, contact)
     this.persistContact(contact)
     this.emitContacts()
   }
 
-  /** Fold the synced chat list into engaged contacts (people you've talked to). */
+  /** Fold the synced chat list into engaged threads. A chat may be a 1:1 OR a
+   *  group; group chats are tracked as `group` threads (subject = chat name). */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private ingestChats(list: any[]): void {
+    if (!Array.isArray(list)) return
     let changed = false
     for (const c of list) {
-      const jid = typeof c?.id === 'string' ? c.id : undefined
-      if (!jid || isGroup(jid) || jid === 'status@broadcast') continue
+      const rawJid = typeof c?.id === 'string' ? c.id : undefined
+      if (!rawJid || isBroadcastJid(rawJid)) continue
+      const lastActive = c.conversationTimestamp ? Number(c.conversationTimestamp) * 1000 : undefined
+      if (isGroupJid(rawJid)) {
+        // A group chat entry: track it as a group thread using the chat name as
+        // the subject (groups.upsert/groupFetchAllParticipating fill richer data).
+        if (this.upsertGroupContact(normalizeJid(rawJid), c.name, undefined, lastActive)) changed = true
+        continue
+      }
+      const jid = this.resolveJid(rawJid)
       const meta = jidMeta(jid)
       const existing = this.contactMap.get(jid)
       const chatName = c.name || c.notify
       const keptName = existing?.name && existing.name !== meta.display ? existing.name : undefined
+      const name = chatName || keptName || this.computeDisplay(jid, meta.isLid ? undefined : meta.display)
       const contact: WhatsAppContact = {
         jid,
-        name: chatName || keptName || meta.display,
+        name,
         status: 'engaged',
-        lastActiveAt: c.conversationTimestamp ? Number(c.conversationTimestamp) * 1000 : existing?.lastActiveAt ?? Date.now(),
+        lastActiveAt: lastActive ?? existing?.lastActiveAt ?? Date.now(),
         paused: this.paused.has(jid),
         quarantined: this.quarantined.has(jid),
         unread: existing?.unread ?? 0,
         phone: meta.phone,
         country: meta.country,
-        flag: meta.flag
+        flag: meta.flag,
+        kind: 'dm',
+        lid: isLidJid(jid) ? jid : existing?.lid,
+        display: this.computeDisplay(jid, name)
       }
       this.contactMap.set(jid, contact)
       this.persistContact(contact)
       changed = true
     }
     if (changed) this.emitContacts()
+  }
+
+  // ── groups ───────────────────────────────────────────────────────────────
+  /** Upsert a group thread into the contact registry. Returns true if changed.
+   *  Keeps the richest known subject (never downgrades a real name to a label). */
+  private upsertGroupContact(
+    groupJid: string,
+    subject?: string,
+    participantCount?: number,
+    lastActiveAt?: number
+  ): boolean {
+    if (!isGroupJid(groupJid)) return false
+    const existing = this.contactMap.get(groupJid)
+    const name = subject?.trim() || existing?.name || 'Group chat'
+    const contact: WhatsAppContact = {
+      jid: groupJid,
+      name,
+      status: 'engaged',
+      lastActiveAt: lastActiveAt ?? existing?.lastActiveAt ?? Date.now(),
+      paused: this.paused.has(groupJid),
+      quarantined: this.quarantined.has(groupJid),
+      unread: existing?.unread ?? 0,
+      kind: 'group',
+      participantCount: participantCount ?? existing?.participantCount,
+      display: participantCount ? `${participantCount} members` : (existing?.display ?? 'Group')
+    }
+    this.contactMap.set(groupJid, contact)
+    this.persistContact(contact)
+    return true
+  }
+
+  /** Ingest a batch of Baileys group metadata objects (groups.upsert/update). */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private ingestGroups(list: any[]): void {
+    if (!Array.isArray(list)) return
+    let changed = false
+    for (const g of list) {
+      const jid = typeof g?.id === 'string' ? normalizeJid(g.id) : undefined
+      if (!jid || !isGroupJid(jid)) continue
+      const size = typeof g?.size === 'number' ? g.size : Array.isArray(g?.participants) ? g.participants.length : undefined
+      if (this.upsertGroupContact(jid, g.subject, size)) changed = true
+    }
+    if (changed) this.emitContacts()
+  }
+
+  /** Actively fetch every group the account participates in. Best-effort +
+   *  bounded: a failure is logged (and retried once) but never blocks connect. */
+  private async syncGroups(retry = true): Promise<void> {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const sock = this.sock as any
+    if (!sock || typeof sock.groupFetchAllParticipating !== 'function') return
+    try {
+      const all = (await sock.groupFetchAllParticipating()) as Record<string, { id?: string; subject?: string; size?: number; participants?: unknown[] }>
+      const groups = Object.values(all ?? {})
+      if (groups.length > 0) this.ingestGroups(groups)
+      log.info('synced', groups.length, 'whatsapp groups')
+    } catch (err) {
+      log.warn('group sync failed', err)
+      // Self-recovery: one delayed retry (the socket may still be settling on a
+      // fresh link). Never surface to the user — groups also arrive via events.
+      if (retry) setTimeout(() => { void this.syncGroups(false) }, 5_000)
+    }
+  }
+
+  /** Best-known display name for a group participant. */
+  private senderName(participantJid: string | undefined, pushName?: string): string {
+    if (!participantJid) return pushName?.trim() || 'Someone'
+    const resolved = this.resolveJid(participantJid)
+    const known = this.contactMap.get(resolved)?.name
+    return known || pushName?.trim() || this.computeDisplay(resolved)
+  }
+
+  /**
+   * Handle one inbound GROUP message. Phase A: attribute the sender, store it in
+   * the group thread's history (so the workspace shows the conversation and the
+   * agent has context to seed from later), and keep the group thread fresh. The
+   * agent does NOT auto-reply to groups here — that is gated behind an explicit
+   * @-tag in {@link onGroupDirective} (Phase B).
+   */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private onGroupMessage(m: any, groupJid: string): void {
+    const text = extractText(m.message)
+    if (!text) return
+    const gjid = normalizeJid(groupJid)
+    if (m.key?.fromMe) {
+      // Skip echoes of our own sends; record a genuine owner message so group
+      // history stays complete.
+      const id: string | undefined = m.key?.id
+      if (id && this.sentMessageIds.has(id)) { this.sentMessageIds.delete(id); return }
+      this.upsertGroupContact(gjid, undefined, undefined, Date.now())
+      this.emitMessage({ jid: gjid, direction: 'outbound', text, createdAt: Date.now() })
+      return
+    }
+    const who = this.senderName(m.key?.participant, m.pushName)
+    this.upsertGroupContact(gjid, undefined, undefined, Date.now())
+    // Store with sender attribution so multi-party history is readable and the
+    // agent can tell who said what when it's summoned.
+    this.emitMessage({ jid: gjid, direction: 'inbound', text: `${who}: ${text}`, createdAt: Date.now() })
   }
 
   // ── inbound messages ───────────────────────────────────────────────────────
@@ -548,8 +782,10 @@ export class WhatsAppBridge implements IWhatsAppService {
   private onMessages(payload: any): void {
     if (payload?.type !== 'notify' || !Array.isArray(payload.messages)) return
     for (const m of payload.messages) {
-      const jid: string | undefined = m?.key?.remoteJid
-      if (!jid || isGroup(jid) || jid === 'status@broadcast') continue
+      const rawJid: string | undefined = m?.key?.remoteJid
+      if (!rawJid || isBroadcastJid(rawJid)) continue
+      if (isGroupJid(rawJid)) { this.onGroupMessage(m, rawJid); continue }
+      const jid = this.resolveJid(rawJid)
       const text = extractText(m.message)
 
       if (m.key.fromMe) {
@@ -706,13 +942,21 @@ export class WhatsAppBridge implements IWhatsAppService {
       const text = (this.taskBuf.get(ev.taskId) ?? '').trim()
       if (text) {
         void this.send(jid, text)
+      } else {
+        // Nothing streamed: on an abnormal stop, give the contact a short reason
+        // instead of silence. Normal/cancelled stops stay silent (unchanged).
+        const notice = contactStopNotice(ev.reason)
+        if (notice) void this.send(jid, notice)
       }
       // A completed turn is a healthy turn: reset the failure streak and lift
       // any quarantine hold for this JID (recovered → healthy).
       this.recordTurnSuccess(jid)
       this.finishTask(ev.taskId)
     } else if (ev.type === 'error') {
-      void this.send(jid, `⚠ ${ev.message}`)
+      // The OPERATOR sees the real actionable message (in-app timeline + toast)
+      // and the failure is recorded for quarantine below; the external contact
+      // gets a GENERIC message so owner-oriented setup text never leaks to them.
+      void this.send(jid, CONTACT_ERROR_MESSAGE)
       this.recordTurnFailure(jid, ev.message)
       this.finishTask(ev.taskId)
     }
@@ -983,6 +1227,20 @@ export class WhatsAppBridge implements IWhatsAppService {
     return this.statusValue === 'connected' && this.sock !== null
   }
 
+  /**
+   * Agent-initiated OUTBOUND text send. Delivers a plain message to `jid` over
+   * the SAME reliable path as auto-replies: chunked, echoed into the thread log,
+   * and — if the socket is mid-reconnect — queued to the durable outbox and
+   * flushed on reconnect. Returns true if delivered now, false if queued.
+   * This is what lets the assistant/gateway send a message the owner composed
+   * (outbound was previously impossible — only inbound auto-replies existed).
+   */
+  async sendMessage(jid: string, text: string): Promise<boolean> {
+    const body = text.trim()
+    if (!body) return false
+    return this.send(jid, body)
+  }
+
   /** Search the contact registry by name or number — lets the assistant
    *  workspace resolve "send X to <name>" to a real JID. */
   findContacts(query: string): Array<{ jid: string; name: string }> {
@@ -1059,8 +1317,19 @@ export class WhatsAppBridge implements IWhatsAppService {
     emitChannelHealth(this.bus, { channel: 'whatsapp', status: whatsAppStatusToHealth(s), detail: s })
   }
 
+  /**
+   * Broadcast the contact list, COALESCED. A full-history sync fires
+   * ingestContacts/ingestChats/ingestGroups in many rapid batches; emitting the
+   * whole (potentially large) list per batch would flood IPC + the renderer.
+   * Debouncing to a trailing flush emits the settled list once. Reads live state
+   * at flush time, so the latest snapshot is always what ships.
+   */
   private emitContacts(): void {
-    this.bus.emit('whatsapp:contacts', this.contacts())
+    if (this.contactsEmitTimer) return
+    this.contactsEmitTimer = setTimeout(() => {
+      this.contactsEmitTimer = null
+      this.bus.emit('whatsapp:contacts', this.contacts())
+    }, 250)
   }
 
   private emitMessage(m: WhatsAppMessage): void {
@@ -1120,10 +1389,6 @@ export class WhatsAppBridge implements IWhatsAppService {
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────────
-function isGroup(jid: string): boolean {
-  return jid.endsWith('@g.us') || jid.endsWith('@broadcast')
-}
-
 /** Mask the phone-number portion of a JID for logs (PII hygiene): keep the last
  *  3 digits + the server suffix so lines stay correlatable without exposing the
  *  full number. e.g. "15551234567@s.whatsapp.net" → "***567@s.whatsapp.net". */
