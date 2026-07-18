@@ -18,6 +18,7 @@ import type {
   ToolResult
 } from '../contracts'
 import { ContextAssembler } from './context'
+import { isPermanentProviderError } from '../provider/wire'
 
 // The pure system-prompt composer now lives in the context engine
 // (src/main/agent/context/). Re-exported here so existing importers and tests
@@ -86,12 +87,19 @@ function toEpisodeOutcome(reason: DoneReason): EpisodeOutcome {
 }
 
 /**
- * Classify a provider stream `error` message into a specific abnormal-stop
- * reason: a message that reads like an HTTP 429 / rate-limit / quota rejection
- * -> `rate_limited`; any other provider stream error -> `model_error`.
+ * Classify a provider stream `error` message into a terminal stop reason:
+ *   • HTTP 429 / rate-limit / quota                → `rate_limited` (recoverable);
+ *   • a PERMANENT client error (4xx other than 408/425/429) OR a gateway
+ *     COOLDOWN replay ("reset after Nm" / REQUEST_BODY_INVALID / "improperly
+ *     formed request") → `error` — NOT recoverable, because auto-resuming just
+ *     re-sends the same rejected request and can EXTEND the cooldown (this is
+ *     the loop that made one bad image knock out every workspace for ~2 min);
+ *   • anything else (5xx, overloaded, network blip) → `model_error` (recoverable).
  */
 function classifyProviderError(message?: string): DoneReason {
-  return isRateLimitError(message) ? 'rate_limited' : 'model_error'
+  if (isRateLimitError(message)) return 'rate_limited'
+  if (isPermanentProviderError(message)) return 'error'
+  return 'model_error'
 }
 
 /** True when a provider error message reads like a rate-limit / quota rejection. */
@@ -549,22 +557,14 @@ export class Orchestrator implements IOrchestrator {
 
         if (turn.errored) {
           errors.push({ tool: '', message: turn.errorMessage || 'provider stream error' })
-          // Surface a real message BEFORE `done`. Otherwise consumers that build
-          // their reply from streamed text (the Telegram/WhatsApp bridges) have
-          // an empty buffer on a provider failure and send a bare "(no
-          // response)" — the user can't tell the model never answered. Only emit
-          // when nothing was streamed this turn, so a partial reply isn't
-          // clobbered by the error banner.
-          if (!turn.text.trim()) {
-            this.emit({
-              type: 'error',
-              taskId,
-              workspace,
-              message: 'The model provider did not respond (network error or timeout). Please try again.'
-            })
-          }
-          // Classify the provider stream error: an HTTP 429 / rate-limit / quota
-          // message -> `rate_limited`; any other provider error -> `model_error`.
+          // streamTurn ALREADY emitted the provider's real `error` event (its
+          // `case 'error'` both sets `errored` and emits) — the actionable
+          // message ("No model selected…", "No API key…", or the network detail)
+          // that the UI renders and the Telegram/WhatsApp bridges relay. Emitting
+          // a second generic "did not respond (network error)" here duplicated the
+          // toast/timeline row and mislabeled config errors as network faults, so
+          // it's intentionally omitted. Classify the error for the terminal
+          // reason: a rate-limit/quota message → `rate_limited`; else `model_error`.
           return classifyProviderError(turn.errorMessage)
         }
         if (signal.aborted) return 'cancelled'
@@ -1023,7 +1023,7 @@ export class Orchestrator implements IOrchestrator {
       }
       const approved = await this.approval.request(req, signal)
       if (!approved) {
-        const text = `Tool ${call.name} denied by user.`
+        const text = `Tool ${call.name} was cancelled by the user. Do not retry it; continue without this tool or ask what they'd like instead.`
         this.emit({
           type: 'tool_result',
           taskId,

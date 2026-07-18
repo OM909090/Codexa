@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync } from 'node:fs'
+import { readFileSync, readdirSync, existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 
@@ -103,7 +103,10 @@ describe('Domain G preservation — no cron surface exists to regress (Requireme
     // source: src/main/cron is empty. If a cron module is ever added here, this
     // guard fails so the "no cron surface" contract is re-evaluated deliberately.
     const cronDir = fileURLToPath(new URL('../main/cron', import.meta.url))
-    const entries = readdirSync(cronDir)
+    // The directory not existing at all satisfies the contract even more
+    // strongly than an empty one — treat a missing dir as "no modules" instead
+    // of letting readdirSync throw ENOENT (which fails the guard spuriously).
+    const entries = existsSync(cronDir) ? readdirSync(cronDir) : []
     const modules = entries.filter((e) => e.endsWith('.ts') || e.endsWith('.tsx'))
     expect(modules).toEqual([])
   })

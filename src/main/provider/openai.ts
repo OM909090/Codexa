@@ -13,6 +13,7 @@ import { estimateToolTokens } from './tokens'
 import { normalizeConvo, fitToContext } from './conversation'
 import { normalizeEffort } from './reasoning'
 import { effectiveMaxTokens, isOpenRouter } from './wire'
+import { providerImageUrlSync } from './image'
 import { parseSSE } from './stream'
 import type { ChatCompletionChunk } from './types'
 
@@ -118,7 +119,12 @@ export function toOpenAIMessages(m: ChatMessage, stripImages: boolean): unknown[
     const images: string[] = []
     for (const r of m.toolResults) {
       out.push({ role: 'tool', tool_call_id: r.toolUseId, content: r.content && r.content.trim() ? r.content : '(no output)' })
-      if (!stripImages && r.images) images.push(...r.images.filter(isValidImageUrl))
+      if (!stripImages && r.images) {
+        for (const u of r.images) {
+          const safe = providerImageUrlSync(u)
+          if (safe) images.push(safe)
+        }
+      }
     }
     // OpenAI tool messages can't hold images, so attach screenshots as a
     // follow-up user message with image_url parts (vision models only).
@@ -136,7 +142,9 @@ export function toOpenAIMessages(m: ChatMessage, stripImages: boolean): unknown[
 
   // Plain message (with optional images for vision models).
   if (!stripImages && m.images && m.images.length > 0) {
-    const valid = m.images.filter(isValidImageUrl)
+    const valid = m.images
+      .map((u) => providerImageUrlSync(u))
+      .filter((u): u is string => u !== null)
     if (valid.length > 0) {
       return [
         {
@@ -169,17 +177,6 @@ export function toOpenAITool(tool: unknown): unknown {
       parameters: t.input_schema ?? { type: 'object', properties: {} }
     }
   }
-}
-
-/**
- * Whether a URL is safe to send as image content: a base64 image data-URL with
- * a non-trivial payload, or an http(s) URL. Guards against empty/blank captures
- * that providers reject with "invalid image: got text/plain".
- */
-function isValidImageUrl(url: string): boolean {
-  const m = /^data:image\/[a-zA-Z.+-]+;base64,(.+)$/.exec(url)
-  if (m && m[1] && m[1].length > 100) return true
-  return /^https?:\/\//.test(url)
 }
 
 /**

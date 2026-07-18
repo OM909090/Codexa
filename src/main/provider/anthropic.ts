@@ -19,6 +19,7 @@ import { estimateToolTokens } from './tokens'
 import { normalizeConvo, fitToContext } from './conversation'
 import { normalizeEffort, thinkingBudget } from './reasoning'
 import { effectiveMaxTokens, isNativeAnthropic } from './wire'
+import { dataUrlToProviderImage } from './image'
 import { parseSSE } from './stream'
 import type { AnthropicStreamEvent, AnthropicContentBlock, AnthropicTool } from './types'
 
@@ -176,15 +177,20 @@ export function toAnthropicMessage(
   return { role, content: blocks }
 }
 
-/** Build an Anthropic image block from a data-URL or remote URL. */
+/**
+ * Build an Anthropic image block from a data-URL or remote URL. The media type
+ * is taken from the ACTUAL bytes (via {@link dataUrlToProviderImage}), never the
+ * caller's label — a mismatch (e.g. PNG bytes tagged image/jpeg) is a hard 400
+ * on Bedrock and can trip a provider-wide cooldown. Non-PNG/JPEG data URLs are
+ * transcoded to PNG up front (see ProviderService image pre-normalization); if
+ * one still arrives here undecodable it is dropped rather than risking a 400.
+ */
 function imageBlock(
   url: string
 ): { type: 'image'; source: { type: 'base64' | 'url'; media_type?: string; data?: string; url?: string } } | null {
-  const m = /^data:(image\/[a-zA-Z.+-]+);base64,(.+)$/.exec(url)
-  // Require a non-trivial payload so a blank/failed capture (empty or a few
-  // bytes of base64) is never sent — that decodes to text/plain and 400s.
-  if (m && m[1] && m[2] && m[2].length > 100) {
-    return { type: 'image', source: { type: 'base64', media_type: m[1], data: m[2] } }
+  const img = dataUrlToProviderImage(url)
+  if (img) {
+    return { type: 'image', source: { type: 'base64', media_type: img.mediaType, data: img.base64 } }
   }
   if (/^https?:\/\//.test(url)) {
     return { type: 'image', source: { type: 'url', url } }

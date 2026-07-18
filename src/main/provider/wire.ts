@@ -17,7 +17,7 @@ export const MODELS_TIMEOUT_MS = 15_000
 
 /** Conservative context window assumed when the provider hasn't reported one.
  *  Single source of truth for the fallback. */
-export const DEFAULT_CONTEXT_WINDOW = 128_000
+export const DEFAULT_CONTEXT_WINDOW = 200_000
 
 export function trimSlash(url: string): string {
   return url.replace(/\/+$/, '')
@@ -73,6 +73,27 @@ export function modelsUrlCandidates(base: string): string[] {
 }
 
 /**
+ * Candidate per-model DETAIL URLs to probe when a listed record omits
+ * `context_length` (custom providers only). Best-effort: the first that returns
+ * a JSON object with real capability fields wins; all failures are ignored and
+ * the caller falls back to name heuristics + the 200K default.
+ */
+export function modelDetailUrlCandidates(base: string, id: string): string[] {
+  const t = trimSlash(base)
+  const out = new Set<string>()
+  out.add(`${t}/models/${id}`)
+  out.add(versionedUrl(t, `models/${id}`))
+  try {
+    const origin = new URL(t).origin
+    out.add(`${origin}/v1/models/${id}`)
+    out.add(`${origin}/models/${id}`)
+  } catch {
+    /* non-absolute base — skip origin candidates */
+  }
+  return [...out]
+}
+
+/**
  * Resolve the effective output cap. 0 = auto: OpenAI omits the cap entirely
  * (returns 0 here), Anthropic — which REQUIRES max_tokens — uses a generous
  * default scaled to the model's context window.
@@ -107,7 +128,12 @@ export function isTransient(status: number): boolean {
   return status === 408 || status === 425 || status === 429 || status >= 500
 }
 
-/** Heuristic: does this provider error mean "this model can't accept images"? */
+/** Heuristic: does this provider error mean "this model can't accept images"
+ *  (or couldn't process the ONE we sent)? Also matches the Bedrock/Anthropic
+ *  content-validation phrasings — IMAGE_FORMAT_UNSUPPORTED ("could not process
+ *  image", "unsupported") and IMAGE_MIME_MISMATCH ("media type … but the image
+ *  appears to be …") — so a picture-specific rejection triggers the image-strip
+ *  retry instead of hard-failing the turn. */
 export function isImageInputError(status: number, detail: string): boolean {
   const d = detail.toLowerCase()
   if (!d.includes('image')) return false
@@ -121,9 +147,64 @@ export function isImageInputError(status: number, detail: string): boolean {
     // rather than hard-failing the whole turn.
     d.includes('invalid image') ||
     d.includes('mime type') ||
+    d.includes('media type') ||
+    d.includes('appears to be') ||
+    d.includes('mismatch') ||
+    d.includes('could not process image') ||
+    d.includes('image_format') ||
+    d.includes('image_mime') ||
     d.includes('expected image') ||
     status === 404
   )
+}
+
+/** Extract an HTTP status code from a surfaced provider error message. Matches
+ *  our own {@link failMessage} prefix ("…failed: 400 …") and a gateway's
+ *  bracketed form ("[kr/model] [400]: …"). Undefined when none is present. */
+export function httpStatusFromMessage(message?: string): number | undefined {
+  if (!message) return undefined
+  const failed = /failed:\s*(\d{3})\b/.exec(message)
+  if (failed) return Number(failed[1])
+  const bracket = /\[(\d{3})\]/.exec(message)
+  if (bracket) return Number(bracket[1])
+  return undefined
+}
+
+/** A provider "cooldown" / rejected-body signal. Some gateways answer a bad
+ *  request with a countdown ("reset after 2m") and then replay the SAME error
+ *  for EVERY request (even valid text) until it expires. Retrying or resuming
+ *  into that window is futile and can EXTEND it, so callers must treat these as
+ *  terminal rather than transient. */
+export function isCooldownError(message?: string): boolean {
+  if (!message) return false
+  const m = message.toLowerCase()
+  return (
+    m.includes('reset after') ||
+    m.includes('request_body_invalid') ||
+    m.includes('improperly formed request')
+  )
+}
+
+/** Whether a surfaced error is a PERMANENT client failure (a 4xx other than the
+ *  transient 408/425/429) or a cooldown replay — neither is worth an automatic
+ *  retry/resume. 5xx and status-less stream errors are NOT permanent (they may
+ *  be transient), so they stay resumable. */
+export function isPermanentProviderError(message?: string): boolean {
+  if (isCooldownError(message)) return true
+  const status = httpStatusFromMessage(message)
+  if (status === undefined) return false
+  if (status === 408 || status === 425 || status === 429) return false
+  return status >= 400 && status < 500
+}
+
+/** Parse a "reset after 2m" / "reset after 30s" cooldown hint into ms, for a
+ *  clearer user-facing message. Undefined when no hint is present. */
+export function parseResetHintMs(message?: string): number | undefined {
+  if (!message) return undefined
+  const m = /reset after\s+(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?/i.exec(message)
+  if (!m || (!m[1] && !m[2])) return undefined
+  const ms = ((m[1] ? Number(m[1]) : 0) * 60 + (m[2] ? Number(m[2]) : 0)) * 1000
+  return ms > 0 ? ms : undefined
 }
 
 export function failMessage(res: Response, detail: string): string {
