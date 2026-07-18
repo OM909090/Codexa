@@ -1042,15 +1042,21 @@ export class WhatsAppBridge implements IWhatsAppService {
     await this.awaitTaskWithWatchdog(taskId, groupJid, request)
   }
 
-  /** Build a compact, sender-attributed recent-history block for a group, from
-   *  the persisted thread log. Empty string when there's nothing (or depth 0). */
+  /**
+   * Build a compact, sender-attributed recent-history block for a group from the
+   * persisted thread log. Lines are already attributed at store time — inbound
+   * as "Sender: text", the owner's own messages as "You: text" — so we render
+   * them as-is (an agent reply is the unprefixed line). Empty when nothing
+   * (or depth 0). Bounded by `depth`.
+   */
   private buildGroupContext(groupJid: string, depth: number): string {
     if (depth <= 0) return ''
     let msgs: WhatsAppMessage[]
     try { msgs = this.store?.listMessages(groupJid) ?? [] } catch { return '' }
     return msgs
       .slice(-depth)
-      .map((m) => (m.direction === 'outbound' ? `You (assistant): ${m.text}` : m.text))
+      .map((m) => m.text)
+      .filter((t) => t.trim().length > 0)
       .join('\n')
   }
 
