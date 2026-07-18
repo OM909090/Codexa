@@ -1380,15 +1380,56 @@ export class WhatsAppBridge implements IWhatsAppService {
     return this.send(jid, body)
   }
 
-  /** Search the contact registry by name or number — lets the assistant
-   *  workspace resolve "send X to <name>" to a real JID. */
+  /**
+   * Search the contact registry by name or number so the gateway can resolve
+   * "send X to <name>" to a real JID. EXACT matches (a name that equals the
+   * query, or a phone number that equals its digits) win OUTRIGHT — so "Om"
+   * resolves to the contact named "Om" instead of colliding with "Omkar"/"Tom"
+   * and forcing a disambiguation. Only when there's no exact hit do we fall back
+   * to substring matching.
+   */
   findContacts(query: string): Array<{ jid: string; name: string }> {
-    const q = query.trim().toLowerCase()
+    const raw = query.trim()
+    const q = raw.toLowerCase()
+    const digits = raw.replace(/\D/g, '')
     const all = this.contacts()
-    const hits = q
-      ? all.filter((c) => c.name.toLowerCase().includes(q) || c.jid.includes(q) || (c.phone ?? '').includes(q))
-      : all
-    return hits.slice(0, 20).map((c) => ({ jid: c.jid, name: c.name }))
+    if (!q) return all.slice(0, 20).map((c) => ({ jid: c.jid, name: c.name }))
+    // Exact matches (unambiguous) win outright.
+    const exact = all.filter(
+      (c) =>
+        c.name.trim().toLowerCase() === q ||
+        (digits.length >= 5 && (c.phone === digits || phoneDigits(c.jid) === digits))
+    )
+    const pool = exact.length > 0 ? exact : all.filter(
+      (c) =>
+        c.name.toLowerCase().includes(q) ||
+        c.jid.toLowerCase().includes(q) ||
+        (digits.length >= 3 && (c.phone ?? '').includes(digits))
+    )
+    return pool.slice(0, 20).map((c) => ({ jid: c.jid, name: c.name }))
+  }
+
+  /**
+   * Verify a raw phone number is registered on WhatsApp and return its canonical
+   * JID, or null when it isn't reachable / can't be checked. Lets the gateway
+   * text a number the owner typed that isn't a synced contact yet — without
+   * blindly sending to an unregistered number (which silently black-holes).
+   */
+  async resolveNumber(number: string): Promise<string | null> {
+    const digits = number.replace(/\D/g, '')
+    if (digits.length < 5) return null
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const sock = this.sock as any
+    if (!sock || typeof sock.onWhatsApp !== 'function') return null
+    try {
+      const res = await sock.onWhatsApp(`${digits}@s.whatsapp.net`)
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const hit = Array.isArray(res) ? res.find((r: any) => r?.exists && typeof r?.jid === 'string') : undefined
+      return hit?.jid ? normalizeJid(hit.jid) : null
+    } catch (err) {
+      log.warn('onWhatsApp number resolve failed', err)
+      return null
+    }
   }
 
   /**

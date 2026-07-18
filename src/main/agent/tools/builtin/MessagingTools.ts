@@ -58,14 +58,53 @@ export interface WhatsAppMediaSender {
     jid: string,
     opts: { type: MediaType; source: string; caption?: string; fileName?: string; mimetype?: string }
   ): Promise<void>
+  /** Plain TEXT outbound send. Returns true if delivered now, false if queued
+   *  (socket mid-reconnect) — the message still lands on reconnect. */
+  sendMessage(jid: string, text: string): Promise<boolean>
   findContacts(query: string): Array<{ jid: string; name: string }>
+  /** Verify a raw phone number on WhatsApp → canonical JID (or null). Optional
+   *  so tests/other senders don't have to implement it. */
+  resolveNumber?(number: string): Promise<string | null>
 }
 
 export interface TelegramMediaSender {
   isConnected(): boolean
   sendMedia(chatId: number, opts: { type: MediaType; source: string; caption?: string }): Promise<void>
+  /** Plain TEXT outbound send to a chat id. */
+  sendMessage(chatId: number, text: string): Promise<void>
   /** Default recipient (the last chat we heard from) when none is specified. */
   currentChatId(): number | null
+}
+
+/**
+ * Resolve a WhatsApp recipient from a raw `to` (a JID, a phone fragment, or a
+ * contact name) to a concrete JID. Returns an error string when nothing/too
+ * many match, so the agent is told to disambiguate instead of guessing a wrong
+ * recipient (sending a private message to the wrong person is unrecoverable).
+ */
+async function resolveWaRecipient(rawTo: string, wa: WhatsAppMediaSender): Promise<{ jid?: string; label?: string; error?: string }> {
+  const to = rawTo.trim()
+  if (!to) return { error: 'No recipient — pass `to` (a contact name, phone, or JID), or send from inside a WhatsApp chat.' }
+  // Already a JID (…@s.whatsapp.net) → use directly.
+  if (to.includes('@')) return { jid: to }
+  const hits = wa.findContacts(to)
+  if (hits.length === 1) return { jid: hits[0]!.jid, label: hits[0]!.name }
+  if (hits.length > 1) {
+    const list = hits.slice(0, 8).map((h) => `${h.name} — ${h.jid}`).join('\n')
+    return { error: `"${to}" matches multiple contacts — pass the exact JID of the one you mean:\n${list}` }
+  }
+  // No contact match. If `to` looks like a phone number, verify it's on WhatsApp
+  // and use it directly, so the owner can text a number that isn't saved — but
+  // never blindly send to an unregistered number (that silently black-holes).
+  const digits = to.replace(/\D/g, '')
+  if (digits.length >= 7 && wa.resolveNumber) {
+    const jid = await wa.resolveNumber(digits)
+    if (jid) return { jid }
+    return {
+      error: `"${to}" isn't a saved contact and isn't reachable on WhatsApp. Double-check the number (include the country code), or search with whatsapp_find_contact.`
+    }
+  }
+  return { error: `No WhatsApp contact matches "${to}". Search with whatsapp_find_contact, or pass a full JID or a phone number with its country code.` }
 }
 
 const SOURCE_DESC =
@@ -129,8 +168,9 @@ export function createMessagingTools(
     description:
       'Look up WhatsApp contacts by name or number. Returns matching JIDs so you ' +
       'can target whatsapp_send_media from the assistant workspace.',
-    workspaces: ['assistant', 'whatsapp', 'code'],
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
     destructive: false,
+    parallelSafe: true,
     inputSchema: {
       type: 'object',
       properties: { query: { type: 'string', description: 'Name or phone fragment to search for.' } },
@@ -154,8 +194,12 @@ export function createMessagingTools(
       'sticker). Inside a WhatsApp chat the current contact is used automatically; ' +
       'from the assistant workspace, pass `to` (a JID from whatsapp_find_contact). ' +
       'To send a plain emoji or text, just reply normally — emojis are text.',
-    workspaces: ['assistant', 'whatsapp', 'code'],
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
     destructive: true,
+    // Media uploads (large video/docs) can exceed the registry's 30s default;
+    // give the send headroom so a real transfer isn't killed mid-flight and
+    // reported as a false timeout.
+    timeoutMs: 120_000,
     inputSchema: {
       type: 'object',
       properties: {
@@ -187,6 +231,12 @@ export function createMessagingTools(
     },
     async run(input): Promise<ToolResult> {
       if (!wa.isConnected()) return { text: 'WhatsApp is not connected.', isError: true }
+      // The external whatsapp surface must never CAPTURE the owner's live screen
+      // or embedded browser to send to a contact (that reads the owner's device).
+      // Local file paths and http(s) URLs are still allowed.
+      if (String(input.__workspace ?? '') === 'whatsapp' && VIRTUAL_SOURCE_RE.test(String(input.source ?? '').trim())) {
+        return { text: 'Capturing the owner\u2019s screen or browser is not available over WhatsApp — send a file path or an http(s) URL instead.', isError: true }
+      }
       const jid = pick(input.to, input.__conversationId)
       if (!jid) return { text: 'No recipient — pass `to` (a JID) or call this from inside a WhatsApp chat.', isError: true }
       const type = mediaType(input.type)
@@ -217,14 +267,95 @@ export function createMessagingTools(
     }
   }
 
+  const whatsappSendMessage: Tool = {
+    name: 'whatsapp_send_message',
+    description:
+      'Send a plain TEXT message over WhatsApp to a contact. Pass `to` as a contact NAME, phone number, ' +
+      'or JID (from whatsapp_find_contact); inside a WhatsApp chat it defaults to the current contact. ' +
+      'This is how you PROACTIVELY message someone (e.g. the owner asks you to text a person) — it resolves ' +
+      'the contact, delivers the message, and reports whether it was delivered or queued (if offline).',
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    destructive: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        to: { type: 'string', description: 'Recipient: a contact name, phone number, or JID. Defaults to the current WhatsApp chat.' },
+        message: { type: 'string', description: 'The plain-text message to send.' }
+      },
+      required: ['message']
+    },
+    approvalReason(input): string | undefined {
+      const to = pick(input.to, input.__conversationId) || 'the current chat'
+      return `Sends a WhatsApp message to ${to}.`
+    },
+    async run(input): Promise<ToolResult> {
+      const message = String(input.message ?? '').trim()
+      if (!message) return { text: 'Provide a `message` to send.', isError: true }
+      const recipient = await resolveWaRecipient(pick(input.to, input.__conversationId), wa)
+      if (recipient.error) return { text: recipient.error, isError: true }
+      const jid = recipient.jid!
+      const who = recipient.label ?? jid
+      try {
+        const delivered = await wa.sendMessage(jid, message)
+        return {
+          text: delivered
+            ? `Sent WhatsApp message to ${who}.`
+            : `WhatsApp is offline — the message to ${who} was queued and will send on reconnect.`
+        }
+      } catch (err) {
+        return { text: `WhatsApp send failed: ${msg(err)}`, isError: true }
+      }
+    }
+  }
+
+  const telegramSendMessage: Tool = {
+    name: 'telegram_send_message',
+    description:
+      'Send a plain TEXT message over Telegram to a chat. Pass `to` as a numeric chat id; inside a ' +
+      'Telegram chat it defaults to the current chat. Use this to proactively message a Telegram chat.',
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    destructive: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        to: { type: 'string', description: 'Recipient chat id (integer). Defaults to the current Telegram chat.' },
+        message: { type: 'string', description: 'The plain-text message to send.' }
+      },
+      required: ['message']
+    },
+    approvalReason(input): string | undefined {
+      const to = pick(input.to, input.__conversationId) || 'the current chat'
+      return `Sends a Telegram message to ${to}.`
+    },
+    async run(input): Promise<ToolResult> {
+      if (!tg.isConnected()) return { text: 'Telegram bot is not running.', isError: true }
+      const message = String(input.message ?? '').trim()
+      if (!message) return { text: 'Provide a `message` to send.', isError: true }
+      const raw = pick(input.to, input.__conversationId) || (tg.currentChatId() != null ? String(tg.currentChatId()) : '')
+      // Same strict chat-id validation as telegram_send_media: reject non-integer
+      // / precision-losing ids so a large channel id can't round to the wrong chat.
+      if (!/^-?\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) {
+        return { text: 'No valid recipient — pass an integer `to` chat id, or send a message to the bot first.', isError: true }
+      }
+      const chatId = Number(raw)
+      try {
+        await tg.sendMessage(chatId, message)
+        return { text: `Sent Telegram message to chat ${chatId}.` }
+      } catch (err) {
+        return { text: `Telegram send failed: ${msg(err)}`, isError: true }
+      }
+    }
+  }
+
   const telegramSendMedia: Tool = {
     name: 'telegram_send_media',
     description:
       'Send a media attachment over Telegram (image, video, document, audio, or ' +
       'sticker). Inside a Telegram chat the current chat is used automatically; ' +
       'from the assistant workspace, pass `to` (a numeric chat id).',
-    workspaces: ['assistant', 'telegram', 'code'],
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
     destructive: true,
+    timeoutMs: 120_000,
     inputSchema: {
       type: 'object',
       properties: {
@@ -252,6 +383,11 @@ export function createMessagingTools(
     },
     async run(input): Promise<ToolResult> {
       if (!tg.isConnected()) return { text: 'Telegram bot is not running.', isError: true }
+      // A whatsapp-driven turn must not capture the owner's live screen/browser
+      // to send off-device (even via the Telegram sender) — same privacy rule.
+      if (String(input.__workspace ?? '') === 'whatsapp' && VIRTUAL_SOURCE_RE.test(String(input.source ?? '').trim())) {
+        return { text: 'Capturing the owner\u2019s screen or browser is not available from a WhatsApp conversation — send a file path or an http(s) URL instead.', isError: true }
+      }
       const raw = pick(input.to, input.__conversationId) || (tg.currentChatId() != null ? String(tg.currentChatId()) : '')
       // Reject non-integer / precision-losing chat ids: Number() accepts floats
       // and scientific notation, and large channel ids (-100…) exceed
@@ -278,7 +414,7 @@ export function createMessagingTools(
     }
   }
 
-  return [whatsappFindContact, whatsappSendMedia, telegramSendMedia]
+  return [whatsappFindContact, whatsappSendMessage, whatsappSendMedia, telegramSendMessage, telegramSendMedia]
 }
 
 function pick(...vals: unknown[]): string {
