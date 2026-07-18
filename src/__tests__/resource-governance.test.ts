@@ -36,7 +36,7 @@ class NoopChat implements IChatService {
  *  block then returns before starting a turn — so no agent round-trip is needed. */
 function makeConfig(): IConfigService {
   const settings = defaultSettings()
-  settings.whatsapp = { enabled: false, autoReply: false, allowedJids: [], allowAll: true }
+  settings.whatsapp = { ...settings.whatsapp, enabled: false, autoReply: false, allowedJids: [], allowAll: true }
   return {
     get: () => settings,
     redacted: () => settings,

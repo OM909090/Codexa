@@ -150,7 +150,7 @@ class FakeChat implements IChatService {
 /** Minimal mutable IConfigService over the validated defaults. */
 function makeConfig(): IConfigService {
   const settings = defaultSettings()
-  settings.whatsapp = { enabled: false, autoReply: true, allowedJids: [], allowAll: true }
+  settings.whatsapp = { ...settings.whatsapp, enabled: false, autoReply: true, allowedJids: [], allowAll: true }
   return {
     get: () => settings,
     redacted: () => settings,

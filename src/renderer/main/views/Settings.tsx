@@ -5,7 +5,6 @@ import {
   Mic,
   Palette,
   Send,
-  ShieldCheck,
   Info,
   Eye,
   EyeOff,
@@ -27,7 +26,7 @@ import {
 } from 'lucide-react'
 import type { ModelInfo, DeepPartial } from '@shared/ipc'
 import type { VoiceOption, VoiceEngineInfo } from '@shared/types'
-import type { ApprovalPolicy, Settings as SettingsType } from '@shared/settings'
+import type { Settings as SettingsType } from '@shared/settings'
 import { codexa, hasBridge } from '../lib/api'
 import { useSettings } from '../hooks/useSettings'
 import { pushToast } from '../components/Toast'
@@ -42,7 +41,6 @@ type TabId =
   | 'whatsapp'
   | 'search'
   | 'memory'
-  | 'permissions'
   | 'about'
 
 const TABS: { id: TabId; label: string; icon: typeof Key }[] = [
@@ -53,7 +51,6 @@ const TABS: { id: TabId; label: string; icon: typeof Key }[] = [
   { id: 'whatsapp', label: 'WhatsApp', icon: MessageCircle },
   { id: 'search', label: 'Search', icon: Search },
   { id: 'memory', label: 'Memory', icon: Database },
-  { id: 'permissions', label: 'Permissions', icon: ShieldCheck },
   { id: 'about', label: 'About', icon: Info }
 ]
 
@@ -150,7 +147,7 @@ export function Settings() {
 
   // When NIM is the active provider, surface a live connection state derived
   // purely from the existing model-fetch signals (no extra probe).
-  const nimActive = isNimBase(settings.provider.baseURL)
+  const nimActive = settings.provider.type === 'nvidia'
   const nimStatus = modelsLoading
     ? { kind: 'loading' as const, text: 'Connecting to NVIDIA NIM…' }
     : models.length > 0
@@ -200,8 +197,21 @@ export function Settings() {
                 className={`cdx-preset ${nimActive ? 'active' : ''}`}
                 aria-pressed={nimActive}
                 onClick={() => {
+                  // Switching provider invalidates the stored model + subagent
+                  // model (they belong to the previous provider); reset to auto so
+                  // the new provider's own default resolves instead of sending an
+                  // unknown id that would 404 in every workspace. Skip the reset on
+                  // a no-op click (already NVIDIA).
+                  const switching = settings.provider.type !== 'nvidia'
                   setBaseUrlDraft(NIM_BASE_URL)
-                  void commit({ provider: { baseURL: NIM_BASE_URL, wireFormat: 'openai' } })
+                  void commit({
+                    provider: {
+                      type: 'nvidia',
+                      baseURL: NIM_BASE_URL,
+                      wireFormat: 'openai',
+                      ...(switching ? { model: '', subAgentModel: '' } : {})
+                    }
+                  })
                 }}
               >
                 <span className="cdx-preset__icon cdx-preset__icon--nim"><Cpu size={16} /></span>
@@ -215,8 +225,25 @@ export function Settings() {
                 className={`cdx-preset ${nimActive ? '' : 'active'}`}
                 aria-pressed={!nimActive}
                 onClick={() => {
-                  setBaseUrlDraft(OPENROUTER_BASE_URL)
-                  void commit({ provider: { baseURL: OPENROUTER_BASE_URL, wireFormat: 'auto' } })
+                  // Preserve an existing custom endpoint; only reset to the
+                  // neutral default when switching away from NVIDIA's fixed URL.
+                  const nextBase = isNimBase(settings.provider.baseURL)
+                    ? OPENROUTER_BASE_URL
+                    : settings.provider.baseURL
+                  // Reset the stored model when the provider identity actually
+                  // changes (type nvidia→custom, or the base URL changes) so a
+                  // now-invalid id can't be sent to the new endpoint.
+                  const switching =
+                    settings.provider.type !== 'custom' || nextBase !== settings.provider.baseURL
+                  setBaseUrlDraft(nextBase)
+                  void commit({
+                    provider: {
+                      type: 'custom',
+                      baseURL: nextBase,
+                      wireFormat: 'auto',
+                      ...(switching ? { model: '', subAgentModel: '' } : {})
+                    }
+                  })
                 }}
               >
                 <span className="cdx-preset__icon"><Sparkles size={16} /></span>
@@ -274,15 +301,29 @@ export function Settings() {
                 </button>
               </div>
             </Field>
-            <Field label="Base URL" hint="Any OpenAI-compatible endpoint (must expose /models and /messages).">
+            <Field
+              label="Base URL"
+              hint={
+                nimActive
+                  ? 'Locked to NVIDIA NIM’s hosted inference endpoint.'
+                  : 'Any OpenAI-compatible endpoint (must expose /models and /messages).'
+              }
+            >
               <input
                 className="cdx-input"
-                value={baseUrlDraft}
+                value={nimActive ? NIM_BASE_URL : baseUrlDraft}
                 placeholder="https://your-provider.example/v1"
+                disabled={nimActive}
+                readOnly={nimActive}
                 onChange={(e) => setBaseUrlDraft(e.target.value)}
                 onBlur={() => {
+                  if (nimActive) return
                   const v = baseUrlDraft.trim()
-                  if (v && v !== settings.provider.baseURL) void commit({ provider: { baseURL: v } })
+                  // A new endpoint has its own models — reset the stored model +
+                  // subagent model to auto so a stale id isn't sent to it.
+                  if (v && v !== settings.provider.baseURL) {
+                    void commit({ provider: { baseURL: v, model: '', subAgentModel: '' } })
+                  }
                 }}
               />
             </Field>
@@ -599,6 +640,29 @@ export function Settings() {
                 void commit({ whatsapp: { allowedJids: settings.whatsapp.allowedJids.filter((j) => j !== value) } })
               }}
             />
+            <TextField
+              label="Group agent tag"
+              hint='Mention this in a group (e.g. "@jarvis do X") to summon the agent into that group. "@jarvis _hold" pauses it there.'
+              value={settings.whatsapp.agentTag}
+              placeholder="jarvis"
+              onCommit={(v) => commit({ whatsapp: { agentTag: v.trim() } })}
+            />
+            <ToggleField
+              label="Let anyone summon the agent in groups"
+              hint="Off (recommended): only YOU can @-tag the agent in a group. On: any participant can summon it."
+              checked={settings.whatsapp.groupAllowAnyone}
+              onChange={(v) => commit({ whatsapp: { groupAllowAnyone: v } })}
+            />
+            <TextField
+              label="Group context depth"
+              hint="How many recent group messages the agent is given as context when summoned (0–100)."
+              value={String(settings.whatsapp.groupContextDepth)}
+              placeholder="25"
+              onCommit={(v) => {
+                const n = Number.parseInt(v, 10)
+                if (Number.isFinite(n)) commit({ whatsapp: { groupContextDepth: Math.max(0, Math.min(100, n)) } })
+              }}
+            />
           </Section>
         )}
 
@@ -724,35 +788,6 @@ export function Settings() {
           </Section>
         )}
 
-        {tab === 'permissions' && (
-          <Section title="Permissions" subtitle="Control how the agent asks before running tools.">
-            <Field label="Approval policy">
-              <div className="cdx-radio-group">
-                {(
-                  [
-                    { v: 'auto', label: 'Auto', desc: 'Never ask — run every tool automatically.' },
-                    { v: 'confirm-destructive', label: 'Confirm destructive', desc: 'Ask only before destructive actions.' },
-                    { v: 'confirm-all', label: 'Confirm all', desc: 'Ask before every tool call.' }
-                  ] as { v: ApprovalPolicy; label: string; desc: string }[]
-                ).map((opt) => (
-                  <label key={opt.v} className={`cdx-radio ${settings.approvalPolicy === opt.v ? 'active' : ''}`}>
-                    <input
-                      type="radio"
-                      name="approval"
-                      checked={settings.approvalPolicy === opt.v}
-                      onChange={() => commit({ approvalPolicy: opt.v })}
-                    />
-                    <span className="cdx-radio__body">
-                      <span className="cdx-radio__label">{opt.label}</span>
-                      <span className="cdx-radio__desc">{opt.desc}</span>
-                    </span>
-                  </label>
-                ))}
-              </div>
-            </Field>
-          </Section>
-        )}
-
         {tab === 'about' && (
           <Section title="About Codexa" subtitle="Personal AI desktop assistant.">
             <p className="cdx-about__text">
@@ -762,7 +797,6 @@ export function Settings() {
             <div className="cdx-about__grid">
               <AboutCard title="Provider" value={settings.provider.model} />
               <AboutCard title="Island" value={settings.island.mode} />
-              <AboutCard title="Approval" value={settings.approvalPolicy} />
             </div>
           </Section>
         )}

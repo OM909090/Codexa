@@ -265,7 +265,9 @@ export function WhatsAppView() {
                     leading={selectedContact.paused ? <Play size={13} /> : <Pause size={13} />}
                     onClick={() => setPaused(selectedContact.jid, !selectedContact.paused)}
                   >
-                    {selectedContact.paused ? 'Resume agent' : 'Pause agent'}
+                    {selectedContact.kind === 'group'
+                      ? (selectedContact.paused ? 'Activate here' : 'Hold in group')
+                      : (selectedContact.paused ? 'Resume agent' : 'Pause agent')}
                   </Button>
                 </div>
                 {selectedContact.quarantined && (

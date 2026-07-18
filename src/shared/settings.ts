@@ -19,16 +19,37 @@ export type ReasoningEffort = z.infer<typeof ReasoningEffort>
 export const WireFormat = z.enum(['auto', 'anthropic', 'openai'])
 export type WireFormat = z.infer<typeof WireFormat>
 
+/**
+ * NVIDIA NIM's fixed OpenAI-compatible endpoint. When `provider.type` is
+ * 'nvidia' this is the EFFECTIVE base URL regardless of the stored `baseURL`
+ * (see {@link effectiveBaseURL}) — NIM is the one provider whose /models omits
+ * context_length, so curated per-model context is justified only for it.
+ */
+export const NVIDIA_BASE_URL = 'https://integrate.api.nvidia.com/v1'
+
+/**
+ * Provider kind. 'nvidia' pins the base URL to NVIDIA NIM and permits curated
+ * per-model context/capabilities (NIM advertises none over /models). 'custom'
+ * is any other OpenAI/Anthropic-compatible endpoint whose real model data is
+ * FETCHED, never hardcoded, falling back to 200K when unknown.
+ */
+export const ProviderType = z.enum(['nvidia', 'custom'])
+export type ProviderType = z.infer<typeof ProviderType>
+
 export const ProviderSettings = z.object({
+  /** Which provider this config targets (see {@link ProviderType}). Defaults to
+   *  'custom' so existing installs (with a user baseURL) are unchanged. */
+  type: ProviderType.default('custom'),
   baseURL: z.string().default('https://openrouter.ai/api/v1'),
   apiKey: z.string().default(''),
   /**
-   * Active model id. Default is the EMPTY "auto/unset" sentinel (bugfix.md
-   * §2.25 / Property 18): an empty value means "no model explicitly chosen", so
-   * `ProviderService` derives the default FROM the live `/models` registry
-   * (`resolveDefaultModel`) rather than a hardcoded string, falling back to
-   * `ProviderService.FALLBACK_MODEL` only when `/models` is empty/unreachable.
-   * A NON-EMPTY value is an explicit user choice and is always honored verbatim.
+   * Active model id. Default is the EMPTY "auto/unset" sentinel: an empty value
+   * means "no model explicitly chosen", so `ProviderService` derives the default
+   * FROM the live `/models` registry (`resolveDefaultModel`) for the CURRENTLY-
+   * selected provider — never a hardcoded model string. When the registry is
+   * empty/unreachable and no model is chosen, the provider surfaces an actionable
+   * error instead of guessing a (likely-invalid) id. A NON-EMPTY value is an
+   * explicit user choice and is always honored verbatim.
    */
   model: z.string().default(''),
   wireFormat: WireFormat.default('auto'),
@@ -56,6 +77,15 @@ export const ProviderSettings = z.object({
   promptCache: z.boolean().default(true)
 })
 export type ProviderSettings = z.infer<typeof ProviderSettings>
+
+/**
+ * Effective chat base URL: NVIDIA's fixed endpoint when `type === 'nvidia'`,
+ * otherwise the user-configured `baseURL`. One source of truth so every consumer
+ * (chat stream, /models discovery, embeddings) targets the right host.
+ */
+export function effectiveBaseURL(p: Pick<ProviderSettings, 'type' | 'baseURL'>): string {
+  return p.type === 'nvidia' ? NVIDIA_BASE_URL : p.baseURL
+}
 
 /** JARVIS-style assistant personas — tune verbosity/tone of spoken narration. */
 export const VoicePersonality = z.enum(['jarvis', 'friday', 'plain'])
@@ -226,7 +256,27 @@ export const WhatsAppSettings = z.object({
    */
   allowedJids: z.array(z.string()).default([]),
   /** Explicit, dangerous opt-out of the allowlist (auto-answers every contact). */
-  allowAll: z.boolean().default(false)
+  allowAll: z.boolean().default(false),
+  /**
+   * Handle that SUMMONS the agent inside a GROUP chat. In a group the agent is
+   * silent by default; mentioning it (e.g. "@jarvis what's the plan?") activates
+   * it for that group so it joins the conversation, and "@jarvis _hold" pauses it
+   * again. Matched case-insensitively, with or without a leading '@', plus
+   * WhatsApp's native @-mention of the linked number.
+   */
+  agentTag: z.string().default('jarvis'),
+  /**
+   * Who may summon the agent in a group. FALSE (default) = only the OWNER (you,
+   * from your own phone) can @-tag it — safest, so a stranger in a group can't
+   * drive your agent. TRUE = any participant who @-tags it can.
+   */
+  groupAllowAnyone: z.boolean().default(false),
+  /**
+   * How many recent group messages are handed to the agent as context when it
+   * is summoned, so it understands the ongoing conversation instead of replying
+   * cold. 0 disables context seeding.
+   */
+  groupContextDepth: z.number().int().min(0).max(100).default(25)
 })
 export type WhatsAppSettings = z.infer<typeof WhatsAppSettings>
 
@@ -274,9 +324,6 @@ export const RetrievalSettings = z.object({
 })
 export type RetrievalSettings = z.infer<typeof RetrievalSettings>
 
-export const ApprovalPolicy = z.enum(['auto', 'confirm-destructive', 'confirm-all'])
-export type ApprovalPolicy = z.infer<typeof ApprovalPolicy>
-
 /**
  * Operational limits — the runtime knobs that used to be hardcoded module
  * constants scattered across the brain (`bugfix.md` §1.14/§2.14). Every value
@@ -317,6 +364,15 @@ export const OperationalLimits = z.object({
   providerMaxConcurrent: z.number().int().min(0).max(64).default(6),
   /** Live memory window size (turns) before older turns roll into the digest. */
   memoryWindowSize: z.number().int().min(10).default(400),
+  /** Token budget for the rolling conversation digest pinned into the prompt
+   *  every turn. Larger = more retained context, higher per-turn input cost. */
+  memoryDigestTokenBudget: z.number().int().min(200).default(1_200),
+  /** Token budget for the cross-session knowledge block pinned into the system
+   *  prompt (people/projects/facts/topics). Larger = more recall, higher cost. */
+  knowledgeContextTokenBudget: z.number().int().min(0).default(800),
+  /** Token budget for the "past experience" block (prior successes/failures the
+   *  Orchestrator replays into the next task). 0 disables the block. */
+  experienceTokenBudget: z.number().int().min(0).default(500),
   /** Max decoded mic audio bytes accepted over IPC for one utterance. */
   voiceAudioMaxBytes: z.number().int().min(256 * 1024).max(64 * 1024 * 1024).default(9 * 1024 * 1024)
 })
@@ -331,8 +387,7 @@ export const Settings = z.object({
   whatsapp: WhatsAppSettings.default(() => WhatsAppSettings.parse({})),
   search: SearchSettings.default(() => SearchSettings.parse({})),
   retrieval: RetrievalSettings.default(() => RetrievalSettings.parse({})),
-  limits: OperationalLimits.default(() => OperationalLimits.parse({})),
-  approvalPolicy: ApprovalPolicy.default('confirm-destructive')
+  limits: OperationalLimits.default(() => OperationalLimits.parse({}))
 })
 export type Settings = z.infer<typeof Settings>
 

@@ -26,7 +26,8 @@ import {
   isLidJid,
   isPhoneJid,
   phoneDigits,
-  displayJid
+  displayJid,
+  parseAgentDirective
 } from './waJid'
 import { installSignalLogFilter } from './signalLogFilter'
 import type { PathValidator } from '../security/PathValidator'
@@ -690,6 +691,12 @@ export class WhatsAppBridge implements IWhatsAppService {
   ): boolean {
     if (!isGroupJid(groupJid)) return false
     const existing = this.contactMap.get(groupJid)
+    // A group is INACTIVE (held) by default — the agent must be @-tagged to
+    // join, so it never auto-replies in a group it was merely added to. For a
+    // group we reuse the `paused` flag INVERTED: paused ⇔ not active. A NEW group
+    // is added to `paused` on first sight so the default is silent. (A persisted
+    // group reloads its paused/active state from disk via loadPersistedContacts.)
+    if (!existing && !this.paused.has(groupJid)) this.paused.add(groupJid)
     const name = subject?.trim() || existing?.name || 'Group chat'
     const contact: WhatsAppContact = {
       jid: groupJid,
@@ -750,31 +757,70 @@ export class WhatsAppBridge implements IWhatsAppService {
   }
 
   /**
-   * Handle one inbound GROUP message. Phase A: attribute the sender, store it in
-   * the group thread's history (so the workspace shows the conversation and the
-   * agent has context to seed from later), and keep the group thread fresh. The
-   * agent does NOT auto-reply to groups here — that is gated behind an explicit
-   * @-tag in {@link onGroupDirective} (Phase B).
+   * Handle one inbound GROUP message:
+   *  1. attribute the sender and store it in the group thread (readable
+   *     multi-party history + context to seed from);
+   *  2. detect an agent directive (`@tag` mention, native @-mention, `_hold`,
+   *     `_resume`) — see {@link parseAgentDirective};
+   *  3. an authorized mention ACTIVATES the group (agent joins) and answers; a
+   *     `_hold` deactivates it; while ACTIVE the agent replies to participants'
+   *     messages too (but never talks over the owner's own untagged messages).
+   *
+   * A group is INACTIVE by default (reuses the `paused` flag inverted), so the
+   * agent stays silent in every group until the owner (or, when
+   * `groupAllowAnyone`, any participant) summons it.
    */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private onGroupMessage(m: any, groupJid: string): void {
     const text = extractText(m.message)
     if (!text) return
     const gjid = normalizeJid(groupJid)
-    if (m.key?.fromMe) {
-      // Skip echoes of our own sends; record a genuine owner message so group
-      // history stays complete.
+    const fromMe = Boolean(m.key?.fromMe)
+
+    // Skip echoes of the agent's OWN sends (tracked ids) — not owner input.
+    if (fromMe) {
       const id: string | undefined = m.key?.id
       if (id && this.sentMessageIds.has(id)) { this.sentMessageIds.delete(id); return }
-      this.upsertGroupContact(gjid, undefined, undefined, Date.now())
-      this.emitMessage({ jid: gjid, direction: 'outbound', text, createdAt: Date.now() })
+    }
+
+    const who = fromMe ? (this.me?.name?.trim() || 'You') : this.senderName(m.key?.participant, m.pushName)
+    this.upsertGroupContact(gjid, undefined, undefined, Date.now())
+    this.emitMessage({ jid: gjid, direction: fromMe ? 'outbound' : 'inbound', text: `${who}: ${text}`, createdAt: Date.now() })
+
+    const wa = this.config.get().whatsapp
+    if (!wa.enabled || !wa.autoReply) return
+    // A quarantined group is held like `paused`: logged, never replayed (§2.11).
+    if (this.quarantined.has(gjid)) return
+
+    const tag = (wa.agentTag ?? '').trim()
+    const dir = parseAgentDirective(text, tag, this.isSelfMentioned(m))
+    const active = !this.paused.has(gjid) // group active ⇔ not held
+
+    if (dir.mentioned) {
+      // Authorization: the owner (fromMe) may always summon; a participant only
+      // when the owner opted into groupAllowAnyone. Fail-closed otherwise.
+      if (!fromMe && !wa.groupAllowAnyone) {
+        log.info('whatsapp group mention from non-owner ignored (owner-only)', redactJid(gjid))
+        return
+      }
+      if (dir.hold) {
+        if (active) {
+          this.setPaused(gjid, true)
+          void this.send(gjid, `Okay — holding here. Mention me with "@${tag || 'me'} _resume" to bring me back.`)
+        }
+        return
+      }
+      // Plain mention or `_resume` → ACTIVATE the group and answer.
+      if (!active) this.setPaused(gjid, false)
+      const request = dir.cleaned || (dir.resume ? "I'm back — how can I help?" : 'Hi — how can I help the group?')
+      this.enqueueGroup(gjid, request, who, text)
       return
     }
-    const who = this.senderName(m.key?.participant, m.pushName)
-    this.upsertGroupContact(gjid, undefined, undefined, Date.now())
-    // Store with sender attribution so multi-party history is readable and the
-    // agent can tell who said what when it's summoned.
-    this.emitMessage({ jid: gjid, direction: 'inbound', text: `${who}: ${text}`, createdAt: Date.now() })
+
+    // Not addressed to the agent. Participate ONLY while active, and never reply
+    // to the owner's own untagged messages (they're steering the conversation).
+    if (!active || fromMe) return
+    this.enqueueGroup(gjid, text, who, text)
   }
 
   // ── inbound messages ───────────────────────────────────────────────────────
@@ -815,9 +861,26 @@ export class WhatsAppBridge implements IWhatsAppService {
 
   /** Per-JID FIFO lane: same contact serializes, different contacts parallelize. */
   private enqueue(jid: string, text: string): void {
+    this.runOnLane(jid, () => this.process(jid, text), text)
+  }
+
+  /** Enqueue a GROUP turn on the same per-JID FIFO lane as DMs. `request` is the
+   *  cleaned prompt (tag stripped); `original` is kept for dead-lettering. */
+  private enqueueGroup(groupJid: string, request: string, sender: string, original: string): void {
+    this.runOnLane(groupJid, () => this.processGroup(groupJid, request, sender), original)
+  }
+
+  /**
+   * Run one agent turn on the per-JID serialization lane, with the shared
+   * failure handling: record the failure (quarantine streak), report it over the
+   * error contract, send the contact/group a generic apology, and dead-letter
+   * the original inbound so it's recoverable. Same-JID turns serialize; different
+   * JIDs run in parallel.
+   */
+  private runOnLane(jid: string, task: () => Promise<void>, original: string): void {
     const prev = this.lanes.get(jid) ?? Promise.resolve()
     const next = prev
-      .then(() => this.process(jid, text))
+      .then(task)
       .catch(async (err) => {
         log.error('lane error', redactJid(jid), err)
         this.recordTurnFailure(jid, err)
@@ -832,7 +895,7 @@ export class WhatsAppBridge implements IWhatsAppService {
         await this.send(jid, 'Sorry — I could not process that message. Please try again.')
         // §2.12: after the Phase-1 apology + report, dead-letter the crashed
         // inbound message (bounded retry) so it is recoverable, not dropped.
-        this.deadLetter(jid, text, err instanceof Error ? err.message : typeof err === 'string' ? err : 'turn crashed')
+        this.deadLetter(jid, original, err instanceof Error ? err.message : typeof err === 'string' ? err : 'turn crashed')
       })
       .finally(() => {
         // Keep only active lanes. Retaining every resolved promise forever made
@@ -899,10 +962,18 @@ export class WhatsAppBridge implements IWhatsAppService {
     const { taskId } = await this.chat.start('whatsapp', clamped, { conversationId: jid })
     this.taskChat.set(taskId, jid)
     this.taskBuf.set(taskId, '')
-    // Hold the lane until this turn completes, keeping same-JID order — but with
-    // a watchdog: if the agent never emits done/error (crash, dropped event),
-    // cancel the task and release the lane so this JID isn't wedged forever.
-    await new Promise<void>((resolve) => {
+    await this.awaitTaskWithWatchdog(taskId, jid, text)
+  }
+
+  /**
+   * Hold a lane until the agent turn `taskId` completes, keeping same-JID order,
+   * with a watchdog: if the agent never emits done/error (crash, dropped event),
+   * cancel the task, notify the recipient, dead-letter the input, and release the
+   * lane so the JID isn't wedged forever. Shared by DM ({@link process}) and
+   * group ({@link processGroup}) turns.
+   */
+  private awaitTaskWithWatchdog(taskId: string, jid: string, original: string): Promise<void> {
+    return new Promise<void>((resolve) => {
       this.taskResolve.set(taskId, resolve)
       const watchdog = setTimeout(() => {
         if (this.taskResolve.has(taskId)) {
@@ -922,11 +993,79 @@ export class WhatsAppBridge implements IWhatsAppService {
           void this.send(jid, 'Sorry — that took too long to process and was cancelled. Please try again.')
           // §2.12: after the Phase-1 apology + report, dead-letter the timed-out
           // inbound message (bounded retry) so it is recoverable, not dropped.
-          this.deadLetter(jid, text, 'turn timed out')
+          this.deadLetter(jid, original, 'turn timed out')
           this.finishTask(taskId)
         }
       }, WhatsAppBridge.LANE_WATCHDOG_MS)
       this.laneWatchdogs.set(taskId, watchdog)
+    })
+  }
+
+  /**
+   * Run one GROUP turn: apply the same rate-limit/loop guard as DMs (auto-HOLD
+   * the group on a flood), seed the agent with recent group context so it
+   * understands the ongoing multi-party conversation, then run the turn on the
+   * lane. The reply streams out through {@link onAgentEvent} to the group jid.
+   */
+  private async processGroup(groupJid: string, request: string, sender: string): Promise<void> {
+    const wa = this.config.get().whatsapp
+    // A hold placed AFTER the enqueue (e.g. an owner `_hold` that raced the lane)
+    // or a quarantine must suppress the reply.
+    if (!wa.autoReply || this.paused.has(groupJid) || this.quarantined.has(groupJid)) return
+
+    const now = Date.now()
+    const recent = (this.replyTimes.get(groupJid) ?? []).filter((t) => now - t < WhatsAppBridge.RATE_WINDOW_MS)
+    if (recent.length >= WhatsAppBridge.MAX_REPLIES_PER_WINDOW) {
+      log.warn('whatsapp group reply rate cap hit; auto-holding', redactJid(groupJid))
+      this.setPaused(groupJid, true) // hold the group (owner can @-tag to resume)
+      this.replyTimes.delete(groupJid)
+      void this.send(groupJid, "I'll step back for a moment — mention me again when you need me.")
+      return
+    }
+    recent.push(now)
+    this.replyTimes.set(groupJid, recent)
+
+    try { await this.sock?.sendPresenceUpdate('composing', groupJid) } catch { /* best-effort */ }
+
+    const subject = this.contactMap.get(groupJid)?.name ?? 'this group'
+    const context = this.buildGroupContext(groupJid, wa.groupContextDepth ?? 25)
+    const clampedReq = request.length > MAX_INBOUND_CHARS ? request.slice(0, MAX_INBOUND_CHARS) : request
+    const prompt = [
+      `You are a participant in the WhatsApp GROUP "${subject}". Several people are talking; each context line is "Sender: message". Reply to the WHOLE group (everyone sees it) — concise, helpful, and do NOT prefix your reply with your own name.`,
+      context ? `\nRecent conversation:\n${context}` : '',
+      `\n${sender} is addressing you: ${clampedReq}`
+    ].join('\n')
+
+    const { taskId } = await this.chat.start('whatsapp', prompt, { conversationId: groupJid })
+    this.taskChat.set(taskId, groupJid)
+    this.taskBuf.set(taskId, '')
+    await this.awaitTaskWithWatchdog(taskId, groupJid, request)
+  }
+
+  /** Build a compact, sender-attributed recent-history block for a group, from
+   *  the persisted thread log. Empty string when there's nothing (or depth 0). */
+  private buildGroupContext(groupJid: string, depth: number): string {
+    if (depth <= 0) return ''
+    let msgs: WhatsAppMessage[]
+    try { msgs = this.store?.listMessages(groupJid) ?? [] } catch { return '' }
+    return msgs
+      .slice(-depth)
+      .map((m) => (m.direction === 'outbound' ? `You (assistant): ${m.text}` : m.text))
+      .join('\n')
+  }
+
+  /** Whether the linked account is @-mentioned in a message via WhatsApp's
+   *  native mention metadata (someone tapped the @-autocomplete for our number). */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private isSelfMentioned(m: any): boolean {
+    const mentioned = m?.message?.extendedTextMessage?.contextInfo?.mentionedJid
+    if (!Array.isArray(mentioned) || !this.me?.jid) return false
+    const meNorm = normalizeJid(this.me.jid)
+    const mePhone = this.resolveJid(this.me.jid)
+    return mentioned.some((j: unknown) => {
+      if (typeof j !== 'string') return false
+      const n = normalizeJid(j)
+      return n === meNorm || n === mePhone || this.resolveJid(j) === mePhone
     })
   }
 
