@@ -113,6 +113,11 @@ export function useAgentStream(scope?: WorkspaceId) {
       // ignore the dedicated frame channel in the timeline reducer.
       if (e.type === 'frame') return
 
+      // Live artifact stream (Canvas-style) is consumed by useArtifacts and
+      // rendered in the dock — it must NOT fold into the chat timeline (it would
+      // otherwise churn task state on every streamed character for no reason).
+      if (e.type === 'artifact_open' || e.type === 'artifact_delta' || e.type === 'artifact_close') return
+
       // Workspace isolation: only fold in task events for this hook's scope.
       if (scope && e.workspace !== scope) return
 

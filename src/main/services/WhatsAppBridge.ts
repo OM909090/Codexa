@@ -18,6 +18,7 @@ import type {
   IWhatsAppService,
   WhatsAppPersistence
 } from '../contracts'
+import type { ChatAttachment } from '@shared/ipc'
 import { jidMeta } from './phoneCountry'
 import {
   normalizeJid,
@@ -35,6 +36,7 @@ import { reportError } from '../core/ErrorReporter'
 import { emitChannelHealth, whatsAppStatusToHealth } from '../core/channelHealth'
 import { changedUnder } from '../core/settingsDiagnostics'
 import { CONTACT_ERROR_MESSAGE, contactStopNotice } from './contactMessages'
+import { extractMentionJids, formatGroupRoster, type RosterMember } from './messaging/waMentions'
 
 const log = createLogger('whatsapp')
 
@@ -49,6 +51,11 @@ const nodeRequire = createRequire(__filename)
 const baileys: any = nodeRequire('@whiskeysockets/baileys')
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const makeWASocket: (opts: any) => any = baileys.default ?? baileys.makeWASocket ?? baileys
+// Media downloader for inbound images. Resolved off the same require (it lives
+// on the namespace OR its `.default`, mirroring makeWASocket's interop dance).
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const downloadMediaMessage: ((...args: any[]) => Promise<Buffer>) | undefined =
+  baileys.downloadMediaMessage ?? baileys.default?.downloadMediaMessage
 // Aliased away from a `use*` name so the React hooks lint rule doesn't mistake
 // this Baileys helper for a React hook when it's called inside a class method.
 const initAuthState = baileys.useMultiFileAuthState
@@ -57,6 +64,11 @@ const Browsers = baileys.Browsers
 const fetchLatestBaileysVersion = baileys.fetchLatestBaileysVersion
 
 const WA_MAX = 4000
+
+/** The placeholder posted while the agent works; it is EDITED in place into the
+ *  final reply when the turn completes (so the contact sees one message that
+ *  turns from "thinking" into the answer), or deleted if there's nothing to say. */
+const THINKING_TEXT = '💭 Thinking…'
 /** After the owner replies to a thread themselves, pause auto-reply this long. */
 const TAKEOVER_COOLDOWN_MS = 5 * 60_000
 /** Upper bound on inbound message text handed to the agent. Inbound bridge
@@ -64,6 +76,24 @@ const TAKEOVER_COOLDOWN_MS = 5 * 60_000
  *  hostile/huge WhatsApp message (up to ~64KB) would otherwise bloat the agent
  *  context + token spend unchecked. Clamp defensively before it enters a turn. */
 const MAX_INBOUND_CHARS = 8000
+/** Cap on an inbound IMAGE we will download + forward to the vision model.
+ *  Larger media is skipped (the agent still gets the `[sent a photo]` text
+ *  label). The provider normalizer downscales anyway — this only bounds the
+ *  download itself so a huge blob can't be pulled just to be dropped. */
+const MAX_INBOUND_IMAGE_BYTES = 16 * 1024 * 1024
+
+/** Documents the attachment gateway can turn into model-readable input (PDF →
+ *  extracted text; text/code/config → inlined). Other document binaries
+ *  (audio/video/archives) are NOT downloaded — they stay a text label. */
+const FORWARDABLE_DOC_MIME =
+  /^(application\/pdf|text\/|application\/(json|xml|javascript|typescript|x-yaml|yaml|x-sh)|application\/[a-z0-9.+-]*\+(json|xml))/i
+function isForwardableWhatsAppDoc(mime: string, name: string): boolean {
+  const m = mime.split(';')[0]?.trim().toLowerCase() ?? ''
+  if (m) return FORWARDABLE_DOC_MIME.test(m)
+  return /\.(pdf|txt|md|markdown|json|xml|csv|tsv|log|ya?ml|toml|ini|cfg|conf|ts|tsx|js|jsx|py|rb|go|rs|java|c|h|cpp|cs|php|sh|sql|html?|css)$/i.test(
+    name
+  )
+}
 
 /** A no-op logger satisfying Baileys' (pino-shaped) logger interface. */
 const noop = (): void => undefined
@@ -92,11 +122,34 @@ export class WhatsAppBridge implements IWhatsAppService {
   private qr: string | undefined
   private me: { jid: string; name: string } | undefined
   private connecting = false
+  /** In-flight {@link disconnect} promise. A relink ({@link connect}) awaits it
+   *  so a fresh pairing never races a still-running unlink (which would read the
+   *  half-wiped/stale auth dir and silently reconnect the old session instead of
+   *  showing a QR). Null when no disconnect is running. */
+  private disconnecting: Promise<void> | null = null
+  /** Monotonic connection generation. {@link openSocket} captures it after its
+   *  guard and, once its `await`s (auth load + version fetch) resolve, bails if
+   *  the value moved — meaning a {@link teardownAndWipe}/{@link stop} ran while
+   *  it was suspended. Without this, a resuming openSocket would re-assign
+   *  `this.sock` and re-attach `saveCreds`, RESURRECTING a socket the user just
+   *  unlinked and RE-CREATING the auth dir we just wiped. */
+  private connGen = 0
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private backoff = 2000
   private reconnectAttempts = 0
+  /** Liveness watchdog. Baileys only flips status to disconnected on an EXPLICIT
+   *  `connection: 'close'`; a silently-dead link (machine sleep / network drop
+   *  with no close frame) otherwise leaves status stuck 'connected' with no
+   *  inbound — the "false connected" zombie. This timer checks the real
+   *  WebSocket state and forces a reconnect when it's dead. */
+  private livenessTimer: ReturnType<typeof setInterval> | null = null
+  private static readonly LIVENESS_INTERVAL_MS = 45_000
 
   private readonly contactMap = new Map<string, WhatsAppContact>()
+  /** Group roster: jid → participants (name + phone + admin), so the agent can
+   *  be told who's in a group and @mention them by number. Populated from group
+   *  sync + group-metadata events; discarded knowledge before this. */
+  private readonly groupParticipants = new Map<string, Array<{ jid: string } & RosterMember>>()
   /**
    * LID (`@lid`) → phone JID (`@s.whatsapp.net`) mapping, learned from contact
    * records that carry BOTH forms. WhatsApp's privacy addressing means the same
@@ -145,6 +198,10 @@ export class WhatsAppBridge implements IWhatsAppService {
   private readonly taskChat = new Map<string, string>()
   private readonly taskBuf = new Map<string, string>()
   private readonly taskResolve = new Map<string, () => void>()
+  /** Per-task "thinking" placeholder message key, edited into the final reply on
+   *  done. Absent when the socket was offline at turn start (falls back to the
+   *  durable-outbox send path). */
+  private readonly taskThinking = new Map<string, { key: unknown; jid: string }>()
   /** Per-task lane watchdog timers (cleared when the task finishes normally). */
   private readonly laneWatchdogs = new Map<string, ReturnType<typeof setTimeout>>()
   /** How long a JID lane waits for a task's done/error before force-releasing. */
@@ -180,6 +237,9 @@ export class WhatsAppBridge implements IWhatsAppService {
     // bypasses Baileys' silent logger and would otherwise flood the console.
     installSignalLogFilter()
     this.activeEnabled = this.config.get().whatsapp.enabled
+    // Guard against zombie "connected" sockets for the whole bridge lifetime
+    // (the check is a no-op unless status is 'connected' AND the WS is dead).
+    this.startLiveness()
     // Rehydrate the contact registry from disk so the workspace shows the full
     // contact list immediately — without waiting for a fresh history sync (or a
     // relink) just to repopulate it.
@@ -255,6 +315,36 @@ export class WhatsAppBridge implements IWhatsAppService {
     if (isLidJid(l) && isPhoneJid(p)) this.lidToPhone.set(l, p)
   }
 
+  /** Handle the server's LID→phone reveal (`chats.phoneNumberShare`): learn the
+   *  mapping AND backfill the resolved number/country/flag onto the existing LID
+   *  contact so it stops rendering as a numberless "WhatsApp user" (the reported
+   *  "names fetched but number shows unknown country" bug). Best-effort + guarded
+   *  so a malformed payload can never throw out of the socket event handler. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private onPhoneNumberShare(p: any): void {
+    try {
+      const lidRaw = typeof p?.lid === 'string' ? p.lid : undefined
+      const phoneRaw =
+        typeof p?.jid === 'string' && isPhoneJid(p.jid) ? p.jid
+        : typeof p?.phoneNumber === 'string' ? p.phoneNumber
+        : undefined
+      if (!lidRaw || !phoneRaw) return
+      const lid = normalizeJid(lidRaw)
+      const phone = normalizeJid(phoneRaw)
+      if (!isLidJid(lid) || !isPhoneJid(phone)) return
+      this.rememberLid(lid, phone)
+      const existing = this.contactMap.get(lid)
+      if (!existing) return
+      const meta = jidMeta(phone)
+      const updated: WhatsAppContact = { ...existing, phone: meta.phone, country: meta.country, flag: meta.flag, lid }
+      this.contactMap.set(lid, updated)
+      this.persistContact(updated)
+      this.emitContacts()
+    } catch (err) {
+      log.warn('onPhoneNumberShare failed', err)
+    }
+  }
+
   /**
    * The canonical, STABLE routing JID for any incoming jid: normalize it, and
    * if it's a LID we've mapped to a real phone number, return the PHONE jid so a
@@ -287,8 +377,12 @@ export class WhatsAppBridge implements IWhatsAppService {
   }
 
   async stop(): Promise<void> {
+    this.stopLiveness()
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null }
     if (this.contactsEmitTimer) { clearTimeout(this.contactsEmitTimer); this.contactsEmitTimer = null }
+    // Invalidate any in-flight openSocket() so a suspended connect can't resurrect
+    // the socket we're stopping (see connGen).
+    this.connGen++
     this.unsubBus?.()
     this.unsubBus = null
     try { this.sock?.end(undefined) } catch { /* ignore */ }
@@ -314,6 +408,12 @@ export class WhatsAppBridge implements IWhatsAppService {
   /** Manual connect (user "Generate QR"/reconnect, or re-enabling the
    *  workspace). Clears any prior give-up so the user can always retry. */
   async connect(): Promise<void> {
+    // A relink must NOT race an in-flight unlink: if a disconnect is still
+    // running (its bounded logout can take a few seconds), wait for it to fully
+    // finish — including wiping the auth dir — so this connect pairs FRESH (new
+    // QR) instead of `initAuthState` reading the old creds and silently resuming
+    // the previous session in the background.
+    if (this.disconnecting) { try { await this.disconnecting } catch { /* proceed to fresh connect */ } }
     this.giveUp = false
     this.reconnectAttempts = 0
     this.backoff = 2000
@@ -330,6 +430,10 @@ export class WhatsAppBridge implements IWhatsAppService {
   private async openSocket(): Promise<void> {
     if (this.sock || this.connecting) return
     this.connecting = true
+    // Capture this attempt's generation AFTER the single-flight guard. If a
+    // teardown/stop bumps connGen while we're awaiting below, we abort instead
+    // of resurrecting a socket the user just unlinked.
+    const gen = ++this.connGen
     this.setStatus('connecting')
     try {
       const { state, saveCreds } = await initAuthState(this.authDir)
@@ -361,6 +465,14 @@ export class WhatsAppBridge implements IWhatsAppService {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         logger: silentLogger as any
       })
+      if (gen !== this.connGen) {
+        // A disconnect()/stop() ran while initAuthState/fetchLatestBaileysVersion
+        // was awaiting: this attempt is stale. Drop the freshly-created socket
+        // WITHOUT attaching listeners, so nothing re-writes the wiped auth dir or
+        // resurrects the unlinked session (mirror of connect() awaiting disconnect).
+        try { sock.end(undefined) } catch { /* ignore */ }
+        return
+      }
       this.sock = sock
       if (!this.unsubBus) this.unsubBus = this.bus.on('agent:event', (ev) => this.onAgentEvent(ev as AgentEvent))
 
@@ -378,6 +490,11 @@ export class WhatsAppBridge implements IWhatsAppService {
       })
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       sock.ev.on('chats.upsert', (cs: any[]) => this.ingestChats(cs))
+      // LID→phone reveal (WhatsApp privacy addressing): when the server shares a
+      // contact's real phone number for a @lid, learn it so the contact stops
+      // showing as a numberless "WhatsApp user" with an unknown country.
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      sock.ev.on('chats.phoneNumberShare', (p: any) => this.onPhoneNumberShare(p))
       // Group metadata (subject/participants) — folds each group into the
       // workspace as a `group` thread so it's visible + targetable.
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -409,25 +526,52 @@ export class WhatsAppBridge implements IWhatsAppService {
   }
 
   async disconnect(): Promise<void> {
+    // Serialize + make idempotent: a second disconnect — or a relink's awaited
+    // wait (see connect()) — joins the SAME in-flight teardown instead of racing
+    // a second one. `connect()` awaits this promise so a fresh pairing can never
+    // overlap an unlink.
+    if (this.disconnecting) return this.disconnecting
+    this.disconnecting = this.teardownAndWipe()
+    try {
+      await this.disconnecting
+    } finally {
+      this.disconnecting = null
+    }
+  }
+
+  /**
+   * The actual unlink. Order matters for the "relink resumes the old session
+   * instead of showing a QR" bug:
+   *   1. detach ALL socket listeners (so no final `creds.update` from
+   *      logout/close can RE-WRITE the auth dir via `saveCreds`);
+   *   2. WIPE THE AUTH DIR IMMEDIATELY — before the bounded, possibly-slow
+   *      logout — so a relink that races this teardown reads an EMPTY dir and
+   *      pairs fresh, instead of `initAuthState` loading stale creds and
+   *      silently reconnecting in the background;
+   *   3. best-effort server-side logout (the socket holds its creds in memory,
+   *      so wiping the dir first doesn't break it);
+   *   4. clear all in-memory + persisted state and go to `logged_out`.
+   */
+  private async teardownAndWipe(): Promise<void> {
     // Block auto-reconnect BEFORE tearing down: a connection.update handler
     // firing mid-teardown could otherwise schedule a reconnect that resurrects
     // the socket we're deliberately dropping.
     this.giveUp = true
+    // Invalidate any in-flight openSocket() (suspended at initAuthState/version
+    // fetch) so it can't resume and resurrect the socket we're wiping.
+    this.connGen++
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null }
-    // Take the socket private and DETACH ALL ITS LISTENERS FIRST. This is the
-    // fix for "relink resumes the old session instead of showing a QR": both
-    // `logout()` and the socket closing emit a final `creds.update`, whose
-    // `saveCreds` listener would RE-WRITE the auth dir AFTER we wipe it below —
-    // so the next connect() loaded stale creds and silently reconnected in the
-    // background instead of pairing fresh. With the listeners gone nothing can
-    // recreate the auth dir, and a trailing `close` can't fire
-    // onConnectionUpdate against the socket we're dropping.
+    if (this.contactsEmitTimer) { clearTimeout(this.contactsEmitTimer); this.contactsEmitTimer = null }
     const sock = this.sock
     this.sock = null
     this.connecting = false
     try { sock?.ev?.removeAllListeners?.() } catch { /* best-effort */ }
+    // Wipe auth NOW (listeners are detached, so nothing can recreate it). Doing
+    // it BEFORE the logout race is what closes the relink window. Surface a wipe
+    // failure — it would break the next pairing — instead of swallowing it.
+    await rm(this.authDir, { recursive: true, force: true }).catch((err) => log.error('failed to wipe whatsapp auth dir', err))
     // Best-effort server-side logout, BOUNDED — a dead network must never hang
-    // the unlink. If it doesn't settle within 3s we proceed to wipe anyway.
+    // the unlink. If it doesn't settle within 3s we proceed anyway.
     try { await Promise.race([Promise.resolve(sock?.logout?.()), delay(3000)]) } catch { /* ignore */ }
     try { sock?.end?.(undefined) } catch { /* ignore */ }
     this.me = undefined
@@ -444,11 +588,6 @@ export class WhatsAppBridge implements IWhatsAppService {
     // Wipe persisted contacts + message history so an unlinked account's data
     // doesn't reappear on next launch (privacy).
     try { this.store?.clearAll() } catch (err) { log.error('failed to clear whatsapp store', err) }
-    // Wipe auth LAST — after listeners are detached + the socket ended — so no
-    // late creds.update can recreate it. A leftover auth dir is exactly what
-    // made relink skip the QR and resume the old session. Surface a wipe failure
-    // (it would break the next pairing) instead of swallowing it.
-    await rm(this.authDir, { recursive: true, force: true }).catch((err) => log.error('failed to wipe whatsapp auth dir', err))
     this.setStatus('logged_out')
     this.emitContacts()
   }
@@ -549,6 +688,58 @@ export class WhatsAppBridge implements IWhatsAppService {
       this.reconnectTimer = null
       void this.autoConnect()
     }, delay)
+  }
+
+  // ── liveness watchdog (zombie-connection recovery) ─────────────────────────
+  private startLiveness(): void {
+    if (this.livenessTimer) return
+    this.livenessTimer = setInterval(() => this.checkLiveness(), WhatsAppBridge.LIVENESS_INTERVAL_MS)
+    // Never let this timer alone keep the process alive at quit time.
+    this.livenessTimer.unref?.()
+  }
+
+  private stopLiveness(): void {
+    if (this.livenessTimer) { clearInterval(this.livenessTimer); this.livenessTimer = null }
+  }
+
+  /** True when the underlying Baileys WebSocket is provably CLOSED. Conservative:
+   *  an unknown state is treated as ALIVE, so a healthy socket is never killed on
+   *  a false signal (which would cause a reconnect storm). */
+  private wsClosed(): boolean {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const ws = (this.sock as any)?.ws
+    if (!ws) return true
+    if (typeof ws.isClosed === 'boolean') return ws.isClosed
+    if (typeof ws.isOpen === 'boolean') return !ws.isOpen
+    return false
+  }
+
+  /**
+   * Detect + recover the "false connected" zombie: status is 'connected' but the
+   * real WebSocket is dead (no `connection: 'close'` was ever emitted — e.g. the
+   * machine slept or the link dropped without a close frame), so inbound/outbound
+   * silently black-hole. Correct the status and force a reconnect. A no-op while
+   * genuinely connected or mid-reconnect, so it can't disturb a healthy link.
+   */
+  private checkLiveness(): void {
+    if (this.statusValue !== 'connected') return
+    if (!this.wsClosed()) return
+    log.warn('whatsapp liveness watchdog: status was connected but the WebSocket is dead — forcing reconnect')
+    reportError(this.bus, {
+      code: 'whatsapp.zombie_connection',
+      source: 'whatsapp',
+      severity: 'warning',
+      userMessage: 'WhatsApp looked connected but the link had died; reconnecting now.',
+      recoverable: true
+    })
+    try { this.sock?.end(undefined) } catch { /* ignore */ }
+    this.sock = null
+    if (this.activeEnabled && !this.giveUp) {
+      if (!this.qr) this.setStatus('connecting')
+      this.scheduleReconnect()
+    } else {
+      this.setStatus('disconnected')
+    }
   }
 
   // ── contacts ─────────────────────────────────────────────────────────────
@@ -725,8 +916,48 @@ export class WhatsAppBridge implements IWhatsAppService {
       if (!jid || !isGroupJid(jid)) continue
       const size = typeof g?.size === 'number' ? g.size : Array.isArray(g?.participants) ? g.participants.length : undefined
       if (this.upsertGroupContact(jid, g.subject, size)) changed = true
+      // Keep the participant roster (name + number + admin) so the agent can be
+      // told who's present and @mention them — this was previously discarded.
+      if (Array.isArray(g?.participants)) this.captureParticipants(jid, g.participants)
     }
     if (changed) this.emitContacts()
+  }
+
+  /** Map + store a group's raw Baileys participant list as roster members
+   *  (jid + resolved name + phone digits + admin). */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private captureParticipants(groupJid: string, raw: any[]): void {
+    const members: Array<{ jid: string } & RosterMember> = []
+    for (const p of raw) {
+      const rawId = typeof p?.id === 'string' ? p.id : typeof p?.jid === 'string' ? p.jid : ''
+      if (!rawId) continue
+      const jid = normalizeJid(rawId)
+      // Prefer the phone form (a LID participant resolves to its phone jid when known).
+      const phoneJid = isPhoneJid(jid) ? jid : this.resolveJid(jid)
+      const phone = isPhoneJid(phoneJid) ? phoneDigits(phoneJid) : undefined
+      const admin = p?.admin === 'admin' || p?.admin === 'superadmin' || p?.isAdmin === true || p?.isSuperAdmin === true
+      members.push({ jid, name: this.senderName(jid), phone, admin })
+    }
+    if (members.length > 0) this.groupParticipants.set(groupJid, members)
+  }
+
+  /**
+   * Group session info for the agent: subject, participant count, and the roster
+   * (each member's name, phone number, jid, admin flag) so it knows who is in
+   * the group and can @mention them. Returns null for a non-group / unknown jid.
+   */
+  groupInfo(jid: string): { jid: string; subject: string; count: number; participants: Array<{ jid: string } & RosterMember> } | null {
+    const gjid = normalizeJid(jid)
+    if (!isGroupJid(gjid)) return null
+    const contact = this.contactMap.get(gjid)
+    const participants = this.groupParticipants.get(gjid) ?? []
+    if (!contact && participants.length === 0) return null
+    return {
+      jid: gjid,
+      subject: contact?.name ?? 'Group chat',
+      count: contact?.participantCount ?? participants.length,
+      participants
+    }
   }
 
   /** Actively fetch every group the account participates in. Best-effort +
@@ -813,20 +1044,84 @@ export class WhatsAppBridge implements IWhatsAppService {
       // Plain mention or `_resume` → ACTIVATE the group and answer.
       if (!active) this.setPaused(gjid, false)
       const request = dir.cleaned || (dir.resume ? "I'm back — how can I help?" : 'Hi — how can I help the group?')
-      this.enqueueGroup(gjid, request, who, text)
+      this.enqueueGroup(gjid, request, who, text, m)
       return
     }
 
     // Not addressed to the agent. Participate ONLY while active, and never reply
     // to the owner's own untagged messages (they're steering the conversation).
     if (!active || fromMe) return
-    this.enqueueGroup(gjid, text, who, text)
+    this.enqueueGroup(gjid, text, who, text, m)
+  }
+
+  /**
+   * Download an inbound WhatsApp IMAGE into a bounded `data:` URL so it reaches
+   * the vision model through the SAME normalized path as a desktop/browser
+   * screenshot: ChatService attachment → live memory → Orchestrator →
+   * the ProviderService.stream() preflight gateway (media-type sniff + downscale/transcode) →
+   * provider. ONLY images are forwarded — video/audio/documents stay
+   * text-described (the model can't view them). Best-effort: returns null on a
+   * non-image message, an oversized file, a missing downloader, or ANY download
+   * error, so the caller cleanly falls back to the existing `[sent a photo]`
+   * text label (no regression, never a thrown lane).
+   */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private async downloadInboundMedia(m: any): Promise<ChatAttachment | null> {
+    if (typeof downloadMediaMessage !== 'function') return null
+    const img = m?.message?.imageMessage
+    const doc = m?.message?.documentMessage
+    const isImg = Boolean(img)
+    const media = img ?? doc
+    if (!media) return null
+    // A document rides through only when the gateway can turn it into model
+    // input (PDF/text). Audio/video/archives sent as a document are left as the
+    // existing `[sent a document]` text label, so a channel never forwards media
+    // that would earn a guaranteed provider rejection.
+    if (!isImg) {
+      const dmime = typeof doc.mimetype === 'string' ? doc.mimetype : ''
+      const dname = typeof doc.fileName === 'string' ? doc.fileName : 'whatsapp-file'
+      if (!isForwardableWhatsAppDoc(dmime, dname)) return null
+    }
+    // Skip an already-too-large blob up front (fileLength is advisory) so we
+    // never pull a huge file just to drop it after the fact.
+    const advertised = Number(media.fileLength ?? 0)
+    if (advertised && advertised > MAX_INBOUND_IMAGE_BYTES) return null
+    try {
+      const buf = (await downloadMediaMessage(
+        m,
+        'buffer',
+        {},
+        // reuploadRequest lets Baileys re-fetch media whose keys rotated; bound
+        // to the live socket so an expired file can still be pulled.
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        { logger: silentLogger as any, reuploadRequest: this.sock?.updateMediaMessage?.bind(this.sock) }
+      )) as Buffer
+      if (!buf || buf.length === 0 || buf.length > MAX_INBOUND_IMAGE_BYTES) return null
+      if (isImg) {
+        const mime =
+          typeof img.mimetype === 'string' && /^image\//i.test(img.mimetype)
+            ? img.mimetype.split(';')[0]!.trim()
+            : 'image/jpeg'
+        return { name: 'whatsapp-image', mime, kind: 'image', dataUrl: `data:${mime};base64,${buf.toString('base64')}` }
+      }
+      const mime = (typeof doc.mimetype === 'string' ? doc.mimetype.split(';')[0]?.trim() : '') || 'application/octet-stream'
+      const name = typeof doc.fileName === 'string' && doc.fileName ? doc.fileName : 'whatsapp-file'
+      return { name, mime, kind: 'file', dataUrl: `data:${mime};base64,${buf.toString('base64')}` }
+    } catch (err) {
+      log.warn('inbound whatsapp media download failed', err)
+      return null
+    }
   }
 
   // ── inbound messages ───────────────────────────────────────────────────────
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private onMessages(payload: any): void {
     if (payload?.type !== 'notify' || !Array.isArray(payload.messages)) return
+    // Visibility: log every real-time inbound batch so "not receiving messages"
+    // is diagnosable from the logs — no log line here for a message you sent
+    // means the socket isn't actually delivering (a dead/zombie link), not a
+    // downstream filter.
+    log.info('whatsapp inbound:', payload.messages.length, 'message(s) received')
     for (const m of payload.messages) {
       const rawJid: string | undefined = m?.key?.remoteJid
       if (!rawJid || isBroadcastJid(rawJid)) continue
@@ -855,19 +1150,26 @@ export class WhatsAppBridge implements IWhatsAppService {
       if (!text) continue
       this.markEngaged(jid, m.pushName)
       this.emitMessage({ jid, direction: 'inbound', text, createdAt: Date.now() })
-      this.enqueue(jid, text)
+      // Pass the raw message node so the lane can download any inbound image and
+      // forward it to the vision model (best-effort — see downloadInboundImage).
+      this.enqueue(jid, text, m)
     }
   }
 
-  /** Per-JID FIFO lane: same contact serializes, different contacts parallelize. */
-  private enqueue(jid: string, text: string): void {
-    this.runOnLane(jid, () => this.process(jid, text), text)
+  /** Per-JID FIFO lane: same contact serializes, different contacts parallelize.
+   *  `m` is the raw Baileys message node (carried so the lane can download an
+   *  inbound image after the auth/active gates pass). */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private enqueue(jid: string, text: string, m?: any): void {
+    this.runOnLane(jid, () => this.process(jid, text, m), text)
   }
 
   /** Enqueue a GROUP turn on the same per-JID FIFO lane as DMs. `request` is the
-   *  cleaned prompt (tag stripped); `original` is kept for dead-lettering. */
-  private enqueueGroup(groupJid: string, request: string, sender: string, original: string): void {
-    this.runOnLane(groupJid, () => this.processGroup(groupJid, request, sender), original)
+   *  cleaned prompt (tag stripped); `original` is kept for dead-lettering; `m` is
+   *  the raw Baileys node carried so the lane can forward an inbound image. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private enqueueGroup(groupJid: string, request: string, sender: string, original: string, m?: any): void {
+    this.runOnLane(groupJid, () => this.processGroup(groupJid, request, sender, m), original)
   }
 
   /**
@@ -905,7 +1207,8 @@ export class WhatsAppBridge implements IWhatsAppService {
     this.lanes.set(jid, next)
   }
 
-  private async process(jid: string, text: string): Promise<void> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private async process(jid: string, text: string, m?: any): Promise<void> {
     const wa = this.config.get().whatsapp
     const autoReply = wa.autoReply
     const takeoverExpiry = this.takeoverUntil.get(jid) ?? 0
@@ -959,9 +1262,19 @@ export class WhatsAppBridge implements IWhatsAppService {
     // Clamp before the turn: inbound text bypasses IPC's security.clamp, so an
     // oversized message would otherwise enter the agent context unbounded.
     const clamped = text.length > MAX_INBOUND_CHARS ? text.slice(0, MAX_INBOUND_CHARS) : text
-    const { taskId } = await this.chat.start('whatsapp', clamped, { conversationId: jid })
+    // If the inbound message carried an image, download it (bounded, best-effort)
+    // and forward it as a vision attachment. It rides the SAME normalized path
+    // to the provider as any screenshot; a download failure falls back to the
+    // text label alone (the `[sent a photo]` clamp above), never breaking the turn.
+    const media = m ? await this.downloadInboundMedia(m) : null
+    const { taskId } = await this.chat.start('whatsapp', clamped, {
+      conversationId: jid,
+      ...(media ? { attachments: [media] } : {})
+    })
     this.taskChat.set(taskId, jid)
     this.taskBuf.set(taskId, '')
+    // Post a "thinking" placeholder we'll edit into the reply on done.
+    await this.sendThinkingPlaceholder(jid, taskId)
     await this.awaitTaskWithWatchdog(taskId, jid, text)
   }
 
@@ -1007,7 +1320,8 @@ export class WhatsAppBridge implements IWhatsAppService {
    * understands the ongoing multi-party conversation, then run the turn on the
    * lane. The reply streams out through {@link onAgentEvent} to the group jid.
    */
-  private async processGroup(groupJid: string, request: string, sender: string): Promise<void> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private async processGroup(groupJid: string, request: string, sender: string, m?: any): Promise<void> {
     const wa = this.config.get().whatsapp
     // A hold placed AFTER the enqueue (e.g. an owner `_hold` that raced the lane)
     // or a quarantine must suppress the reply.
@@ -1029,16 +1343,27 @@ export class WhatsAppBridge implements IWhatsAppService {
 
     const subject = this.contactMap.get(groupJid)?.name ?? 'this group'
     const context = this.buildGroupContext(groupJid, wa.groupContextDepth ?? 25)
+    // Session awareness: tell the agent who is in the group (names + numbers) so
+    // it can @mention participants correctly.
+    const info = this.groupInfo(groupJid)
+    const roster = info ? formatGroupRoster(info.subject, info.count, info.participants) : ''
     const clampedReq = request.length > MAX_INBOUND_CHARS ? request.slice(0, MAX_INBOUND_CHARS) : request
     const prompt = [
       `You are a participant in the WhatsApp GROUP "${subject}". Several people are talking; each context line is "Sender: message". Reply to the WHOLE group (everyone sees it) — concise, helpful, and do NOT prefix your reply with your own name.`,
+      roster ? `\n${roster}` : '',
       context ? `\nRecent conversation:\n${context}` : '',
       `\n${sender} is addressing you: ${clampedReq}`
     ].join('\n')
 
-    const { taskId } = await this.chat.start('whatsapp', prompt, { conversationId: groupJid })
+    // Forward an inbound group image/document to the model too (best-effort).
+    const media = m ? await this.downloadInboundMedia(m) : null
+    const { taskId } = await this.chat.start('whatsapp', prompt, {
+      conversationId: groupJid,
+      ...(media ? { attachments: [media] } : {})
+    })
     this.taskChat.set(taskId, groupJid)
     this.taskBuf.set(taskId, '')
+    await this.sendThinkingPlaceholder(groupJid, taskId)
     await this.awaitTaskWithWatchdog(taskId, groupJid, request)
   }
 
@@ -1084,15 +1409,12 @@ export class WhatsAppBridge implements IWhatsAppService {
     if (ev.type === 'text_delta') {
       this.taskBuf.set(ev.taskId, (this.taskBuf.get(ev.taskId) ?? '') + ev.text)
     } else if (ev.type === 'done') {
-      const text = (this.taskBuf.get(ev.taskId) ?? '').trim()
-      if (text) {
-        void this.send(jid, text)
-      } else {
-        // Nothing streamed: on an abnormal stop, give the contact a short reason
-        // instead of silence. Normal/cancelled stops stay silent (unchanged).
-        const notice = contactStopNotice(ev.reason)
-        if (notice) void this.send(jid, notice)
-      }
+      // Prefer the streamed reply; on an abnormal stop with nothing streamed,
+      // give the contact a short reason. Editing the placeholder into this final
+      // text (or deleting it when empty) is handled by deliverReply.
+      const buffered = (this.taskBuf.get(ev.taskId) ?? '').trim()
+      const finalText = buffered || contactStopNotice(ev.reason) || ''
+      void this.deliverReply(ev.taskId, jid, finalText)
       // A completed turn is a healthy turn: reset the failure streak and lift
       // any quarantine hold for this JID (recovered → healthy).
       this.recordTurnSuccess(jid)
@@ -1100,8 +1422,9 @@ export class WhatsAppBridge implements IWhatsAppService {
     } else if (ev.type === 'error') {
       // The OPERATOR sees the real actionable message (in-app timeline + toast)
       // and the failure is recorded for quarantine below; the external contact
-      // gets a GENERIC message so owner-oriented setup text never leaks to them.
-      void this.send(jid, CONTACT_ERROR_MESSAGE)
+      // gets a GENERIC message (edited into the placeholder) so owner-oriented
+      // setup text never leaks to them.
+      void this.deliverReply(ev.taskId, jid, CONTACT_ERROR_MESSAGE)
       this.recordTurnFailure(jid, ev.message)
       this.finishTask(ev.taskId)
     }
@@ -1110,10 +1433,75 @@ export class WhatsAppBridge implements IWhatsAppService {
   private finishTask(taskId: string): void {
     this.taskChat.delete(taskId)
     this.taskBuf.delete(taskId)
+    this.taskThinking.delete(taskId)
     const watchdog = this.laneWatchdogs.get(taskId)
     if (watchdog) { clearTimeout(watchdog); this.laneWatchdogs.delete(taskId) }
     const resolve = this.taskResolve.get(taskId)
     if (resolve) { this.taskResolve.delete(taskId); resolve() }
+  }
+
+  /**
+   * Post the "thinking" placeholder for a turn (best-effort). Only when the
+   * socket is live — offline, we skip it and the reply rides the durable outbox
+   * on `done` exactly as before. The key is remembered so {@link deliverReply}
+   * can edit this same message into the final answer.
+   */
+  private async sendThinkingPlaceholder(jid: string, taskId: string): Promise<void> {
+    if (!this.isConnected() || !this.sock) return
+    try {
+      const sent = await this.sock.sendMessage(jid, { text: THINKING_TEXT })
+      this.trackSent(sent)
+      if (sent?.key) this.taskThinking.set(taskId, { key: sent.key, jid })
+    } catch (err) {
+      log.warn('whatsapp thinking placeholder send failed', err)
+    }
+  }
+
+  /**
+   * Deliver a turn's final reply. When a "thinking" placeholder is live, EDIT it
+   * in place into the reply (one message that turns from "thinking" into the
+   * answer); a rare multi-chunk reply edits the first chunk and sends the rest
+   * over the normal reliable path. Empty reply → the placeholder is removed. If
+   * editing is unsupported/fails, the placeholder is deleted and the reply is
+   * sent normally — so the contact ALWAYS gets exactly one final message and
+   * never a stuck "thinking". With no placeholder (offline start) it falls back
+   * to the normal chunked/outbox `send`.
+   */
+  private async deliverReply(taskId: string, jid: string, text: string): Promise<void> {
+    const ph = this.taskThinking.get(taskId)
+    this.taskThinking.delete(taskId)
+    const body = text.trim()
+    if (!ph || !this.isConnected() || !this.sock) {
+      if (body) await this.send(jid, body)
+      return
+    }
+    if (!body) {
+      try {
+        await this.sock.sendMessage(jid, { delete: ph.key })
+      } catch (err) {
+        log.warn('whatsapp placeholder delete failed', err)
+      }
+      return
+    }
+    const chunks = chunkByCodepoints(body, WA_MAX)
+    const first = chunks[0] ?? body
+    try {
+      const mentions = extractMentionJids(first)
+      await this.sock.sendMessage(jid, mentions.length ? { text: first, edit: ph.key, mentions } : { text: first, edit: ph.key })
+      this.emitMessage({ jid, direction: 'outbound', text: first, createdAt: Date.now() })
+      for (let i = 1; i < chunks.length; i++) {
+        const c = chunks[i]
+        if (c) await this.send(jid, c)
+      }
+    } catch (err) {
+      log.warn('whatsapp thinking edit failed; deleting placeholder + sending', err)
+      try {
+        await this.sock.sendMessage(jid, { delete: ph.key })
+      } catch {
+        /* best-effort */
+      }
+      await this.send(jid, body)
+    }
   }
 
   /** Cancel and release every tracked agent turn before a socket/service
@@ -1128,6 +1516,7 @@ export class WhatsAppBridge implements IWhatsAppService {
     this.laneWatchdogs.clear()
     this.taskChat.clear()
     this.taskBuf.clear()
+    this.taskThinking.clear()
     for (const resolve of this.taskResolve.values()) resolve()
     this.taskResolve.clear()
     this.lanes.clear()
@@ -1226,7 +1615,10 @@ export class WhatsAppBridge implements IWhatsAppService {
       const chunk = chunks[i]
       if (!chunk) continue
       try {
-        const sent = await this.sock.sendMessage(jid, { text: chunk })
+        // Turn any @<number> tokens into real WhatsApp mentions (notifies them,
+        // and renders as a tappable @name in a group).
+        const mentions = extractMentionJids(chunk)
+        const sent = await this.sock.sendMessage(jid, mentions.length ? { text: chunk, mentions } : { text: chunk })
         this.trackSent(sent)
         delivered.push(chunk)
         await delay(400 + Math.random() * 500) // human-ish pacing
@@ -1353,6 +1745,14 @@ export class WhatsAppBridge implements IWhatsAppService {
       autoReply: this.config.get().whatsapp.autoReply,
       contactCount: this.contactMap.size
     }
+  }
+
+  /** Signal that a RELAYED message was delivered to `jid` during agent task
+   *  `taskId` (called by whatsapp_send_message). Emitted so the agent-comm layer
+   *  can report the contact's later reply back to the originating workspace. */
+  noteRelaySend(taskId: string, jid: string): void {
+    if (!taskId || !jid) return
+    this.bus.emit('whatsapp:relay-sent', { taskId, jid: normalizeJid(jid) })
   }
 
   contacts(): WhatsAppContact[] {

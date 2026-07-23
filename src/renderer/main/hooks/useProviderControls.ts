@@ -33,22 +33,26 @@ export function useProviderControls(): ProviderControls {
   useEffect(() => {
     if (!hasBridge) return
     let alive = true
-    const sync = async () => {
+    // Track the provider identity (type + base URL) so a real provider SWITCH is
+    // distinguished from an unrelated settings change. On a switch we replace the
+    // model list even when the new provider returns NONE (so the previous
+    // provider's now-invalid models can't linger and get picked → 404). On an
+    // unrelated change we keep the last non-empty list so a transient empty /
+    // timeout response doesn't blank the picker.
+    let prevKey: string | null = null
+    const apply = async () => {
       const [settings, list] = await Promise.all([codexa.getSettings(), codexa.listModels()])
       if (!alive) return
       setActiveModel(settings.provider.model)
       setEffortState(settings.provider.reasoningEffort)
-      if (list.length > 0) setModels(list)
+      const key = `${settings.provider.type}|${settings.provider.baseURL}`
+      const providerChanged = prevKey !== null && key !== prevKey
+      const initial = prevKey === null
+      prevKey = key
+      if (initial || providerChanged || list.length > 0) setModels(list)
     }
-    void sync().catch(() => undefined)
-    const unsub = codexa.onSettingsChanged((s) => {
-      setActiveModel(s.provider.model)
-      setEffortState(s.provider.reasoningEffort)
-      // The provider (baseURL/apiKey) may have changed → re-fetch the live model
-      // list from the new endpoint so the picker reflects the current provider
-      // instead of a stale list.
-      void codexa.listModels().then((list) => { if (alive && list.length > 0) setModels(list) })
-    })
+    void apply().catch(() => undefined)
+    const unsub = codexa.onSettingsChanged(() => void apply().catch(() => undefined))
     return () => { alive = false; unsub() }
   }, [])
 

@@ -18,7 +18,9 @@ import type {
   WorkspaceId,
   ChatMessage,
   Rect,
-  BrowserState
+  BrowserState,
+  AgentCommRecord,
+  AgentCommStatus
 } from '@shared/types'
 import type { Settings, DeepPartialSettings, ReasoningEffort, SettingsChange } from '@shared/settings'
 import type {
@@ -63,6 +65,10 @@ export const KEYS = {
   database: 'core.database',
   security: 'security.gateway',
   pathValidator: 'security.pathValidator',
+  /** Runtime per-workspace Full-Access flags (composer toggle). Not persisted —
+   *  full access is an explicit per-session opt-in that resets to "ask" on
+   *  restart. Shape: `{ full: Partial<Record<WorkspaceId, boolean>> }`. */
+  access: 'security.access-mode',
   toolRegistry: 'agent.toolRegistry',
   orchestrator: 'agent.orchestrator',
   subAgents: 'agent.subAgents',
@@ -71,8 +77,6 @@ export const KEYS = {
   provider: 'agent.provider',
   mcp: 'agent.mcp',
   memory: 'memory.service',
-  embedding: 'agent.embedding',
-  retrieval: 'memory.retrieval',
   identity: 'identity.service',
   chat: 'chat.service',
   approval: 'chat.approval',
@@ -84,16 +88,21 @@ export const KEYS = {
   island: 'island.controller',
   voice: 'voice.engine',
   desktop: 'system.desktop',
+  cuaDriver: 'system.cuaDriver',
   browser: 'system.browser',
   file: 'services.file',
+  documents: 'services.documents',
+  fileViewer: 'services.fileViewer',
   terminal: 'services.terminal',
   telegram: 'services.telegram',
   whatsapp: 'services.whatsapp',
   knowledge: 'knowledge.service',
   marketplace: 'agent.marketplace',
   appIndexer: 'system.appIndexer',
+  agentComm: 'agent.comm',
   windowMain: 'windows.main',
-  windowIsland: 'windows.island'
+  windowIsland: 'windows.island',
+  windowOverlay: 'windows.overlay'
 } as const
 
 // ── Core ────────────────────────────────────────────────────────────────────
@@ -394,8 +403,18 @@ export interface McpConnectSpec {
   command?: string
   args?: string[]
   env?: Record<string, string>
+  /** Working directory for a stdio server. Lets a server that writes files
+   *  relative to its cwd (e.g. the tldraw MCP server saving `whiteboard.tldr`)
+   *  target a workspace's data folder so its output lands where the app watches
+   *  + renders it. Ignored for remote (url) servers. */
+  cwd?: string
   /** Remote MCP endpoint (https) — connect over HTTP/SSE instead of stdio. */
   url?: string
+  /** Workspaces this server's tools are offered to. Omitted/empty = all four
+   *  (backward-compatible). Set e.g. ['assistant','code'] so a heavy server's
+   *  tools don't load in every workspace (WhatsApp/Telegram), cutting per-turn
+   *  tool-catalog tokens. */
+  workspaces?: WorkspaceId[]
 }
 /** Live status of one connected (or failed) MCP server. */
 export interface McpServerStatus {
@@ -483,89 +502,6 @@ export interface IMemoryService {
   compactToTokenBudget(key: string, maxTokens: number): { compactedMessages: number; estimatedTokens: number }
 }
 
-// ── Semantic retrieval (vector-embedding RAG) ────────────────────────────────
-
-/** Generates text embeddings via an OpenAI-compatible `/embeddings` endpoint. */
-export interface IEmbeddingService {
-  /**
-   * Whether embeddings are usable right now: configured (endpoint + key) AND
-   * not disabled after a failed probe this session. Synchronous + cheap so
-   * callers can gate hot paths without awaiting.
-   */
-  available(): boolean
-  /**
-   * Embed a batch of texts, returning one vector per input (order-preserving),
-   * or null when embeddings are unavailable or the request failed — callers
-   * MUST treat null as "degrade to no-op", never as an error.
-   */
-  embed(texts: string[], signal?: AbortSignal, inputType?: 'query' | 'passage'): Promise<number[][] | null>
-}
-
-/** One memory returned by semantic retrieval, with its similarity score. */
-export interface RetrievedMemory {
-  text: string
-  role?: string
-  /** Cosine similarity to the query, 0..1. */
-  score: number
-  createdAt: number
-}
-
-/**
- * Semantic retrieval over a conversation's past turns (Req 10). Indexes turns
- * as embedding vectors and, given the current prompt, returns the most relevant
- * prior memories (bounded by a configurable max count + min score). No-ops when
- * disabled or when embeddings are unavailable, so it only ever ADDS context and
- * never blocks a turn.
- */
-export interface IRetrievalService {
-  /** Whether retrieval is enabled AND embeddings are currently available. */
-  enabled(): boolean
-  /** Embed + persist memories for a scope (deduped by content). Never throws. */
-  index(scope: string, entries: Array<{ role?: string; text: string }>, signal?: AbortSignal): Promise<void>
-  /** Most relevant memories for `query` within `scope`, ranked by cosine similarity. */
-  retrieve(
-    scope: string,
-    query: string,
-    opts?: { limit?: number; minScore?: number },
-    signal?: AbortSignal
-  ): Promise<RetrievedMemory[]>
-}
-
-/** A stored embedding row (read shape) for the retrieval vector store. */
-export interface RetrievalRecord {
-  id: number
-  scope: string
-  role?: string
-  text: string
-  /** The raw embedding vector (decoded from the stored Float32 bytes). */
-  vector: Float32Array
-  createdAt: number
-}
-
-/**
- * Persistence seam for the semantic-retrieval vector store (mirrors the other
- * seams). Backed by the `memory_embeddings` table; null = no database → the
- * retrieval service degrades to a no-op.
- */
-export interface RetrievalPersistence {
-  /** Insert one embedded memory. `vector` is the raw Float32 embedding. */
-  insert(row: {
-    scope: string
-    kind?: string
-    role?: string
-    text: string
-    hash: string
-    model: string
-    vector: Float32Array
-  }): void
-  /** Whether a memory with this content hash already exists in the scope (dedup). */
-  hasHash(scope: string, hash: string): boolean
-  /** Most-recent embeddings for a scope (newest first), capped at `limit`. */
-  listByScope(scope: string, limit: number): RetrievalRecord[]
-  /** Prune a scope to its most-recent `keep` rows to bound growth. */
-  pruneScope(scope: string, keep: number): void
-}
-
 // ── Identity (owner + per-conversation profiles + summaries) ─────────────────
 export interface OwnerProfile {
   name?: string
@@ -627,7 +563,19 @@ export interface IChatService {
    * bridge otherwise never rolls its one continuing session. Does NOT touch the
    * knowledge graph or durable identity memories. Returns the new session id.
    */
-  resetConversation(workspace: WorkspaceId, conversationId?: string): string
+  /**
+   * Reset a conversation's context.
+   *   • telegram / whatsapp (single-session channels): REUSE the one persistent
+   *     session — never spawn a new session row. Always clears the live memory
+   *     window + rolling digest. When `opts.fresh` is set (owner-initiated
+   *     `/new` on Telegram), it ALSO maps the old transcript into the knowledge
+   *     graph and then wipes the transcript so the reused session starts fully
+   *     clean (knowledge preserved, no session proliferation).
+   *   • assistant / code (multi-session): opens a genuinely NEW session (the
+   *     previous one stays in the sidebar), matching the "New Task" model.
+   * Never touches durable identity memories. Returns the active session id.
+   */
+  resetConversation(workspace: WorkspaceId, conversationId?: string, opts?: { fresh?: boolean }): string
   /**
    * Ensure the single permanent voice session exists and OPEN it in the
    * frontend (emit `session:history`), so island voice reuses + displays ONE
@@ -641,6 +589,37 @@ export interface IChatService {
 export interface IApprovalService {
   request(req: ToolApprovalRequest, signal?: AbortSignal): Promise<boolean>
   respond(taskId: string, toolId: string, approved: boolean): void
+}
+
+/** One directed agent→agent relay request (the agent network). */
+export interface AgentCommRelayInput {
+  fromWorkspace: WorkspaceId
+  fromTaskId: string
+  toWorkspace: WorkspaceId
+  /** Per-conversation target: a WhatsApp JID / Telegram chat id. */
+  toConversation?: string
+  intent: string
+  /** Optional caller-supplied provenance; the service supplies a default. */
+  provenance?: string
+}
+
+export interface AgentCommResult {
+  id: string
+  status: AgentCommStatus
+  response?: string
+  error?: string
+}
+
+/**
+ * The inter-agent communication router (the "agent network"). A workspace agent
+ * relays a task to a neighbour agent, which wakes with its FULL context/tools,
+ * processes it, and returns a response — recorded + surfaced in the UI. Modelled
+ * on the subagent pattern but targeting real, persistent workspace agents.
+ */
+export interface IAgentCommService {
+  relay(input: AgentCommRelayInput, signal?: AbortSignal): Promise<AgentCommResult>
+  /** Most-recent exchanges (newest first) to seed the UI before live pushes. */
+  recent(limit?: number): AgentCommRecord[]
 }
 
 export interface ISessionService {
@@ -690,10 +669,25 @@ export interface ISessionService {
    */
   appendForTask(taskId: string, message: ChatMessage): void
   restore(sessionId: string): Promise<void>
+  /**
+   * Restore a workspace's CONTINUING conversation (its attached active session,
+   * else the most recently-ACTIVE persisted one — the same activity-ordered
+   * lookup the channel bridge resumes with) by emitting `session:history`.
+   * Channel views (Telegram) call this on mount so switching workspaces, or
+   * receiving turns on the device while unmounted, always re-surfaces the one
+   * persisted conversation instead of a divergent `listRecent` (created_at)
+   * pick. Returns the restored session id, or undefined when the workspace has
+   * no session yet.
+   */
+  restoreWorkspace(workspace: WorkspaceId): string | undefined
   /** Permanently delete a session + its messages (in-memory + persisted). The
    *  caller is responsible for ensuring the session is mapped into the knowledge
    *  graph BEFORE calling this, so its knowledge survives the deletion. */
   deleteSession(sessionId: string): void
+  /** Clear a session's transcript (all messages) while KEEPING the session row
+   *  and its conversation binding. Used to roll a reused single-session channel
+   *  (Telegram) to a fresh conversation without spawning a new session id. */
+  clearTranscript(sessionId: string): void
   usageTotal(): UsageSummary
   /** Cumulative token usage for a single session (persisted across restarts). */
   usageForSession(sessionId: string): UsageSummary
@@ -722,6 +716,9 @@ export interface SessionPersistence {
   listMessages(sessionId: string): SessionMessage[]
   /** Delete a session and all its messages. */
   deleteSession(id: string): void
+  /** Delete all messages for a session but KEEP the session row (fresh
+   *  transcript for a reused single-session channel). */
+  clearMessages(sessionId: string): void
   upsertUsage(d: { sessionId: string; inputTokens: number; outputTokens: number; costUsd?: number }): void
   /** Append a usage delta to the ledger, stamped with workspace + time (and,
    *  when known, the model + provider-conditional cached/reasoning tokens +
@@ -854,6 +851,20 @@ export interface WhatsAppPersistence {
   listDeadLetters(): import('@shared/types').WhatsAppDeadLetter[]
   /** Remove all persisted contacts + messages (called when the user unlinks). */
   clearAll(): void
+}
+
+/**
+ * Durable persistence for the inter-agent communication network. The composition
+ * root builds an adapter over `AgentCommRepository` and injects it so
+ * {@link IAgentCommService} stays decoupled from concrete repository classes.
+ * Null = in-memory only (records are lost on restart).
+ */
+export interface AgentCommPersistence {
+  /** Insert-or-update one relay record, keyed by its correlation id. */
+  record(rec: import('@shared/types').AgentCommRecord): void
+  /** Most recent relay records, NEWEST FIRST — used to seed the in-memory ring
+   *  on startup so the network log survives a restart. */
+  recent(limit: number): import('@shared/types').AgentCommRecord[]
 }
 
 // ── Knowledge graph ─────────────────────────────────────────────────────────
@@ -1072,6 +1083,14 @@ export interface DesktopElementTree {
 /** Coordinates are normalized [0,1] (UI-TARS style) and scaled to screen size. */
 export interface IDesktopController {
   screenshot(): Promise<DesktopShot>
+  /**
+   * Optional: capture a SPECIFIC window matched by a title/app substring, rather
+   * than the whole screen — for "show me that application" requests. Returns
+   * null when the engine can't target windows or nothing matches (the caller
+   * then falls back to a full-screen capture). Implemented by both the cua
+   * (get_window_state) and xdotool (`import -window`) engines.
+   */
+  screenshotTarget?(query: string): Promise<DesktopShot | null>
   click(nx: number, ny: number, opts?: { button?: 'left' | 'right' | 'middle'; double?: boolean }): Promise<void>
   move(nx: number, ny: number): Promise<void>
   /** Press-hold-drag from one normalized point to another (selections, drag-drop). */
@@ -1116,29 +1135,31 @@ export interface IDesktopController {
 // ── Embedded browser control (agent-driven WebContentsView) ──────────────────
 
 export interface IBrowserController {
-  navigate(url: string): Promise<void>
-  setBounds(rect: Rect): void
-  show(visible: boolean): void
-  goBack(): void
-  goForward(): void
-  reload(): void
+  // Every method is scoped to a workspace (default 'assistant') so each
+  // workspace drives its OWN embedded browser view with no cross-workspace bleed.
+  navigate(url: string, workspace?: WorkspaceId): Promise<void>
+  setBounds(rect: Rect, workspace?: WorkspaceId): void
+  show(visible: boolean, workspace?: WorkspaceId): void
+  goBack(workspace?: WorkspaceId): void
+  goForward(workspace?: WorkspaceId): void
+  reload(workspace?: WorkspaceId): void
   /** Click at normalized [0,1] coordinates within the browser viewport. */
-  click(nx: number, ny: number): Promise<void>
-  type(text: string): Promise<void>
-  key(combo: string): Promise<void>
-  scroll(nx: number, ny: number, dy: number): Promise<void>
+  click(nx: number, ny: number, workspace?: WorkspaceId): Promise<void>
+  type(text: string, workspace?: WorkspaceId): Promise<void>
+  key(combo: string, workspace?: WorkspaceId): Promise<void>
+  scroll(nx: number, ny: number, dy: number, workspace?: WorkspaceId): Promise<void>
   /** PNG data-URL of the current page. */
-  screenshot(): Promise<string>
-  extractText(): Promise<string>
+  screenshot(workspace?: WorkspaceId): Promise<string>
+  extractText(workspace?: WorkspaceId): Promise<string>
   /** Vision-free DOM map: numbered interactive elements (links/buttons/inputs). */
-  snapshot(): Promise<string>
+  snapshot(workspace?: WorkspaceId): Promise<string>
   /** Click an element by its snapshot ref number. Returns success. */
-  clickRef(ref: number): Promise<boolean>
+  clickRef(ref: number, workspace?: WorkspaceId): Promise<boolean>
   /** Type `text` into an input element by its snapshot ref. Returns success. */
-  fillRef(ref: number, text: string): Promise<boolean>
+  fillRef(ref: number, text: string, workspace?: WorkspaceId): Promise<boolean>
   /** DevTools-grade inspection of the element at a normalized [0,1] point. */
-  inspectAt(nx: number, ny: number): Promise<ClipInspect | null>
-  state(): BrowserState
+  inspectAt(nx: number, ny: number, workspace?: WorkspaceId): Promise<ClipInspect | null>
+  state(workspace?: WorkspaceId): BrowserState
 }
 
 // ── Files / terminal / apps ──────────────────────────────────────────────────

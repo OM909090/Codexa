@@ -30,12 +30,28 @@ function fakeKnowledge(nodes: KgNode[]): IKnowledgeService {
     node: (id: string): KgNodeDetail | null => {
       const n = nodes.find((x) => x.id === id)
       if (!n) return null
-      return { node: n, edges: [], sources: [], neighbors: nodes.filter((x) => x.id !== id) }
+      const neighbors = nodes.filter((x) => x.id !== id)
+      // Real KgNodeDetail always carries the edges connecting the node to its
+      // neighbors (neighborNodes is derived from edgesForNode), so mirror that —
+      // the tool renders relations FROM the edges.
+      const edges = neighbors.map((nb, i) => ({
+        id: `e-${id}-${i}`,
+        sourceId: id,
+        targetId: nb.id,
+        rel: 'RELATED_TO',
+        scope: 'global',
+        ownerPrivate: nb.ownerPrivate,
+        confidence: 1,
+        weight: 1
+      }))
+      return { node: n, edges, sources: [], neighbors }
     },
     search: (query: string, filter?: KgFilter): KgNode[] => {
       const q = query.toLowerCase()
+      const types = filter?.types && filter.types.length > 0 ? new Set(filter.types) : null
       return nodes
         .filter((n) => (filter?.includePrivate ? true : !n.ownerPrivate))
+        .filter((n) => !types || types.has(n.type))
         .filter((n) => `${n.name} ${n.summary ?? ''}`.toLowerCase().includes(q))
     },
     reindex: async () => ({ nodes: 0, edges: 0, byType: {} }),
@@ -78,9 +94,13 @@ describe('knowledge tools', () => {
     expect(r.text).not.toContain('api key')
   })
 
-  it('owner-private nodes surface for assistant/code but NOT whatsapp/telegram', async () => {
+  it('owner-private nodes surface for owner surfaces (assistant/code/telegram) but NOT whatsapp', async () => {
     const owner = await run(searchKnowledge, { query: 'Apollo', __workspace: 'code' })
     expect(owner.text).toContain('owner note')
+    // Telegram is the owner's own channel — it sees owner-private knowledge too.
+    const telegram = await run(searchKnowledge, { query: 'Apollo', __workspace: 'telegram' })
+    expect(telegram.text).toContain('owner note')
+    // WhatsApp is the external contact surface — it must NOT.
     const contact = await run(searchKnowledge, { query: 'Apollo', __workspace: 'whatsapp' })
     expect(contact.text).not.toContain('owner note')
   })
@@ -96,11 +116,23 @@ describe('knowledge tools', () => {
     expect(r.text.toLowerCase()).toContain('no knowledge')
   })
 
-  it('neighbors expands a node and lists related ids', async () => {
+  it('neighbors expands a node and lists related ids with the relation named + directed', async () => {
     const r = await run(knowledgeNeighbors, { id: 'p1', __workspace: 'assistant' })
     expect(r.isError).toBeFalsy()
     expect(r.text).toContain('Alice')
     expect(r.text).toContain('(id: pr1)')
+    // The relationship itself is now surfaced (named + directed), not just the node.
+    expect(r.text).toContain('related to')
+    expect(r.text).toContain('→')
+  })
+
+  it('search can filter to a single node type', async () => {
+    const all = await run(searchKnowledge, { query: 'Apollo', __workspace: 'assistant' })
+    expect(all.text).toContain('(id: pr1)') // the project
+    const onlyProjects = await run(searchKnowledge, { query: 'Apollo', type: 'project', __workspace: 'assistant' })
+    expect(onlyProjects.text).toContain('(id: pr1)')
+    // "Apollo owner note" is a fact, so a project-only filter drops it.
+    expect(onlyProjects.text).not.toContain('owner note')
   })
 
   it('neighbors hides an owner-private node from a contact thread even by id', async () => {

@@ -2,7 +2,7 @@ import { app, ipcMain, dialog, BrowserWindow } from 'electron'
 import { IPC, type WindowControl, type VoiceControl, type ChatAttachment, type KgFilter, type AddMcpInput } from '@shared/ipc'
 import type { DeepPartialSettings } from '@shared/settings'
 import { isWorkspaceId, type WorkspaceId } from '@shared/types'
-import { createLogger } from '@shared/logger'
+import { createLogger, logEvent } from '@shared/logger'
 import {
   KEYS,
   type IChatService, type IConfigService, type IEventBus, type IFileService, type IIslandController,
@@ -12,12 +12,17 @@ import {
   type IOrchestrationService
 } from '../contracts'
 import type { Container } from '../di/Container'
+import type { CuaDriverService } from '../system/cua/CuaDriverService'
 import type { SecurityGateway } from '../security/SecurityGateway'
 import type { PathValidator } from '../security/PathValidator'
 import { IpcGuard, RateLimiter, assertTrustedIpcSender } from '../security'
 import { sanitizeVoiceAudioPayload } from '../voice/audioPayload'
+import { sanitizeAttachments } from './attachmentFirewall'
 import { reportError } from '../core/ErrorReporter'
 import type { IChannelHealthRegistry } from '../core/channelHealth'
+import type { DocumentService } from '../documents/DocumentService'
+import type { FileViewer } from '../documents/FileViewer'
+import type { WhiteboardDrawBuffer } from '../documents/WhiteboardDrawBuffer'
 
 const log = createLogger('ipc')
 
@@ -90,35 +95,13 @@ export function registerIpc(c: Container): void {
     return Math.min(Math.floor(v), max)
   }
 
-  // Attachment firewall: bound count, validate shape, whitelist image mime
-  // types, and hard-cap sizes so a compromised/renderer bug can't push huge or
-  // malformed payloads (data-URL bombs, non-image "images") into the agent.
-  const MAX_ATTACHMENTS = 8
-  const MAX_IMAGE_B64 = 8 * 1024 * 1024 // ~6 MiB decoded
-  const MAX_TEXT_CHARS = 200_000
-  const IMAGE_MIME = /^image\/(png|jpe?g|gif|webp|bmp|svg\+xml)$/i
-  const IMAGE_DATA_URL = /^data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+$/i
-  const attachments = (v: unknown): ChatAttachment[] => {
-    if (!Array.isArray(v)) return []
-    const out: ChatAttachment[] = []
-    for (const raw of v.slice(0, MAX_ATTACHMENTS)) {
-      if (typeof raw !== 'object' || raw === null) continue
-      const a = security.sanitize(raw) as Record<string, unknown>
-      const name = typeof a.name === 'string' ? security.clamp(a.name, 256) : 'attachment'
-      const mime = typeof a.mime === 'string' ? security.clamp(a.mime, 128) : ''
-      if (a.kind === 'image') {
-        const dataUrl = typeof a.dataUrl === 'string' ? a.dataUrl : ''
-        if (!IMAGE_DATA_URL.test(dataUrl) || dataUrl.length > MAX_IMAGE_B64) continue
-        if (mime && !IMAGE_MIME.test(mime)) continue
-        out.push({ name, mime: mime || 'image/png', kind: 'image', dataUrl })
-      } else if (a.kind === 'text') {
-        const text = typeof a.text === 'string' ? security.clamp(a.text, MAX_TEXT_CHARS) : ''
-        if (!text) continue
-        out.push({ name, mime: mime || 'text/plain', kind: 'text', text })
-      }
-    }
-    return out
-  }
+  // Attachment firewall (bound count, well-formed base64 data: URLs, size caps).
+  // Extracted into a pure, unit-tested module (attachmentFirewall.ts). Unlike
+  // the previous inline version it CARRIES kind:'file' (PDF/audio/binary)
+  // through to the gateway instead of silently dropping it, and accepts a
+  // generous image size (the provider gateway downscales every image up front),
+  // so valid photos are never silently stripped at ingress.
+  const attachments = (v: unknown): ChatAttachment[] => sanitizeAttachments(v, security)
   // File bodies must NOT be length-clamped — clamping silently truncates and
   // corrupts large files on save. PathValidator still gates which paths are
   // writable; the body itself is passed through verbatim.
@@ -143,6 +126,115 @@ export function registerIpc(c: Container): void {
       platform: `${process.platform} ${process.arch}`
     }
   }))
+
+  // Renderer → main structured log. Closes the "renderer never logs" gap so
+  // route/view changes and UI faults land in the same persisted trace as the
+  // backend. Hardened against an abusive/looping renderer: rate-limited, the
+  // category/event are clamped, only PRIMITIVE fields are forwarded (never a
+  // nested object/body), the field count is capped, and everything is emitted
+  // under a fixed `renderer.` namespace so a client can't forge another
+  // subsystem's events. logEvent then redacts secret-ish keys + truncates values.
+  handle(IPC.logClient, (e, category: unknown, event: unknown, fields: unknown) => {
+    rl(e, 'log:client', 600)
+    const cat = security.clamp(str(category), 32)
+    const ev = security.clamp(str(event), 48)
+    const safeFields: Record<string, unknown> = {}
+    if (fields && typeof fields === 'object' && !Array.isArray(fields)) {
+      let n = 0
+      for (const [k, v] of Object.entries(fields as Record<string, unknown>)) {
+        if (n++ >= 20) break
+        if (v === null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+          safeFields[security.clamp(k, 64)] = typeof v === 'string' ? security.clamp(v, 200) : v
+        }
+      }
+    }
+    logEvent('renderer', ev ? `${cat}.${ev}` : cat, safeFields)
+  })
+
+  // Persist a rasterized whiteboard PNG (data URL from the mounted tldraw editor,
+  // approach A) into the CALLING workspace's data folder, then reveal it in the
+  // viewer. Returns the saved relative path so the agent can then deliver it to
+  // WhatsApp/Telegram via the existing media tools. The image bytes are written
+  // through DocumentService (same jail + PathValidator firewall + size cap as
+  // every other document write), scoped to the workspace.
+  handle(IPC.whiteboardSave, async (_e, w: unknown, dataUrl: unknown) => {
+    const workspace = ws(w)
+    const url = str(dataUrl)
+    // Bound the payload before decoding so a runaway data URL can't be inflated.
+    if (url.length > 40 * 1024 * 1024) throw new Error('whiteboard image too large')
+    const m = /^data:image\/png;base64,([A-Za-z0-9+/=]+)$/.exec(url)
+    if (!m?.[1]) throw new Error('expected a PNG data URL (data:image/png;base64,…)')
+    const buf = Buffer.from(m[1], 'base64')
+    const documents = c.resolve<DocumentService>(KEYS.documents)
+    const rel = `whiteboard-${Date.now()}.png`
+    const doc = await documents.writeBinary(rel, buf, false, workspace)
+    c.resolveOptional<FileViewer>(KEYS.fileViewer)?.open(doc.path, workspace)
+    return doc.path
+  })
+
+  // Whiteboard document (.tldr) two-way sync. Load hydrates the canvas from the
+  // workspace's shared board file (so a diagram drawn by the tldraw MCP server /
+  // file tools appears); save persists the canvas' current snapshot back to it.
+  const wbDocs = c.resolve<DocumentService>(KEYS.documents)
+  handle(IPC.whiteboardLoadDoc, (_e, w: unknown) => wbDocs.readWhiteboard(ws(w)))
+  handle(IPC.whiteboardSaveDoc, (_e, w: unknown, json: unknown) => {
+    const body = str(json)
+    if (body.length > 40 * 1024 * 1024) throw new Error('whiteboard document too large')
+    return wbDocs.writeWhiteboard(body, ws(w))
+  })
+  // Drain the workspace's buffered agent draw spec(s) (mount-race safe): the
+  // whiteboard_draw tool enqueues here + pokes; the open canvas pulls on mount
+  // and on each poke, then creates editable tldraw shapes on the shared board.
+  const wbDraws = c.resolveOptional<WhiteboardDrawBuffer>('whiteboard.draws')
+  handle(IPC.whiteboardPullDraw, (_e, w: unknown) => (wbDraws ? wbDraws.drain(ws(w)) : []))
+
+  // Export a live artifact (a render_document's streamed content) to a real
+  // PDF/DOCX in the workspace's artifacts/ folder, then reveal it in the viewer.
+  // Markdown exports as a rich document; every other kind (code/mermaid/svg/html)
+  // is wrapped in a fenced block so its SOURCE is preserved in the document.
+  // Never throws to the renderer — a failure returns { ok:false } for a toast.
+  handle(IPC.artifactExport, async (_e, raw: unknown) => {
+    const input = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
+    const workspace = ws(input.workspace)
+    const kind = str(input.kind) || 'markdown'
+    const title = security.clamp(str(input.title) || 'artifact', 200)
+    const content = str(input.content)
+    const format = str(input.format) === 'docx' ? 'docx' : 'pdf'
+    if (!content.trim()) return { ok: false, error: 'Nothing to export (the artifact is empty).' }
+    const fence = kind === 'svg' ? 'xml' : kind === 'html' ? 'html' : kind === 'mermaid' ? 'mermaid' : ''
+    const md = kind === 'markdown' ? content : `\`\`\`${fence}\n${content}\n\`\`\``
+    const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'artifact'
+    const rel = `artifacts/${slug}-${Date.now().toString(36)}.${format}`
+    try {
+      const doc =
+        format === 'docx'
+          ? await wbDocs.createDocx(rel, md, { title, ws: workspace })
+          : await wbDocs.createPdf(rel, md, { title, ws: workspace })
+      c.resolveOptional<FileViewer>(KEYS.fileViewer)?.open(doc.path, workspace)
+      return { ok: true, path: doc.path }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  })
+
+  // Capture a rectangular region of the calling renderer's OWN page (including
+  // the file/artifact viewer iframes) as a PNG data URL. Powers the render-area
+  // clip tool — the DOM analogue of the browser's native-view screenshot, since
+  // files are rendered in this window rather than a separate WebContentsView.
+  // `e.sender` is the invoking renderer's webContents; a failure returns null.
+  handle(IPC.windowCaptureRegion, async (e, r: unknown) => {
+    const rect = (r && typeof r === 'object' ? r : {}) as Record<string, unknown>
+    const x = Math.max(0, Math.round(Number(rect.x) || 0))
+    const y = Math.max(0, Math.round(Number(rect.y) || 0))
+    const width = Math.max(1, Math.round(Number(rect.width) || 0))
+    const height = Math.max(1, Math.round(Number(rect.height) || 0))
+    try {
+      const img = await e.sender.capturePage({ x, y, width, height })
+      return img.isEmpty() ? null : img.toDataURL()
+    } catch {
+      return null
+    }
+  })
 
   // ── settings ──────────────────────────────────────────────────────────────
   handle(IPC.settingsGet, () => config.redacted())
@@ -210,6 +302,16 @@ export function registerIpc(c: Container): void {
   // ── workspace ─────────────────────────────────────────────────────────────
   handle(IPC.workspaceSwitch, (_e, w: unknown) => workspace.switch(ws(w)))
 
+  // ── permissions (per-workspace Full-Access toggle) ──────────────────────────
+  // Runtime-only holder (registered by the composition root). `set` flips a
+  // workspace between "ask" (approval-gated + jailed) and "full" (no prompts,
+  // no jail). Never persisted — resets to "ask" on restart.
+  const access = c.resolveOptional<{ full: Partial<Record<WorkspaceId, boolean>> }>(KEYS.access)
+  handle(IPC.permissionsGet, () => ({ ...(access?.full ?? {}) }))
+  handle(IPC.permissionsSet, (_e, w: unknown, full: unknown) => {
+    if (access) access.full[ws(w)] = Boolean(full)
+  })
+
   // ── sessions ──────────────────────────────────────────────────────────────
   handle(IPC.sessionList, (_e, limit: number) => session.list(clampLimit(limit, 20)))
   handle(IPC.sessionListState, () => session.listState())
@@ -220,9 +322,17 @@ export function registerIpc(c: Container): void {
   // channel:health pushes forwarded by RendererFanout (defect 1.3 / 2.3). The
   // registry is a passive bus-subscriber that cached transitions since boot.
   handle(IPC.channelGetHealth, () => channelHealth.snapshot())
+  // Seeds useAgentComm() with recent inter-agent exchanges before it subscribes
+  // to the live agent:comm pushes forwarded by RendererFanout.
+  handle(IPC.agentCommList, () => c.resolveOptional<import('../contracts').IAgentCommService>(KEYS.agentComm)?.recent(100) ?? [])
   handle(IPC.sessionMessages, (_e, id: string) => session.messages(str(id)))
   handle(IPC.sessionNew, (_e, w: unknown) => session.create(ws(w)))
   handle(IPC.sessionRestore, (_e, id: string) => session.restore(str(id)))
+  // Authoritative per-workspace restore for channel views (Telegram): resolves
+  // the CONTINUING session the backend owns (active → latestForWorkspace) and
+  // re-emits its history, so the desktop transcript survives workspace switches
+  // and reflects turns processed on the device while the view was unmounted.
+  handle(IPC.sessionRestoreWorkspace, (_e, w: unknown) => session.restoreWorkspace(ws(w)))
   handle(IPC.usageTotal, () => session.usageTotal())
   handle(IPC.usageSession, (_e, id: string) => session.usageForSession(str(id)))
   handle(IPC.usageLastTurn, (_e, id: string) => session.lastTurnUsage(str(id)))
@@ -267,6 +377,7 @@ export function registerIpc(c: Container): void {
       name: typeof s.name === 'string' ? security.clamp(s.name, 80) : 'Custom MCP',
       ...(typeof s.command === 'string' ? { command: security.clamp(s.command, 200) } : {}),
       ...(args && args.length ? { args } : {}),
+      ...(typeof s.cwd === 'string' ? { cwd: security.clamp(s.cwd, 500) } : {}),
       ...(typeof s.url === 'string' ? { url: security.clamp(s.url, 500) } : {}),
       ...(env && Object.keys(env).length ? { env } : {})
     }
@@ -311,6 +422,25 @@ export function registerIpc(c: Container): void {
   handle(IPC.fileRead, (e, p: string) => { rl(e, 'file:read', 240); return file.read(str(p)) })
   handle(IPC.fileWrite, (e, p: string, content: string) => { rl(e, 'file:write', 120); return file.write(str(p), body(content)) })
   handle(IPC.fileTree, (e, root: string) => { rl(e, 'file:tree', 120); return file.tree(str(root)) })
+  handle(IPC.fileGetOpen, (_e, w: unknown) => c.resolveOptional<import('../documents/FileViewer').FileViewer>(KEYS.fileViewer)?.getOpen(ws(w)) ?? null)
+  // Per-workspace central file store (the right-side Files dock): list the
+  // workspace's dedicated data folder as a tree, and open one of its files by
+  // path in the render pane. Root is resolved server-side (the renderer never
+  // sees the absolute root). Listing an absent/never-used store yields [].
+  const workspaceRootFor = c.resolveOptional<(w?: WorkspaceId) => string>('workspace.root')
+  handle(IPC.workspaceFilesList, async (e, w: unknown) => {
+    rl(e, 'workspace:files-list', 120)
+    if (!workspaceRootFor) return []
+    try {
+      return await file.tree(workspaceRootFor(ws(w)))
+    } catch {
+      return []
+    }
+  })
+  handle(IPC.workspaceOpenFile, (e, w: unknown, p: unknown) => {
+    rl(e, 'workspace:open-file', 240)
+    return c.resolveOptional<import('../documents/FileViewer').FileViewer>(KEYS.fileViewer)?.open(str(p), ws(w)) ?? undefined
+  })
 
   // ── terminal ──────────────────────────────────────────────────────────────
   // terminal:create is capped low (a real user opens a handful of shells); input
@@ -364,20 +494,31 @@ export function registerIpc(c: Container): void {
     approval.respond(str(taskId), str(toolId), Boolean(approved))
   )
 
-  // ── embedded browser ────────────────────────────────────────────────────────
+  // ── embedded browser (per-workspace views) ──────────────────────────────────
   const browser = c.resolve<import('../contracts').IBrowserController>(KEYS.browser)
-  handle(IPC.browserNavigate, (e, url: string) => { rl(e, 'browser:navigate', 60); return browser.navigate(str(url)) })
-  handle(IPC.browserSetBounds, (_e, rect: unknown) => browser.setBounds(sanitizeRect(rect)))
-  handle(IPC.browserShow, (_e, visible: boolean) => browser.show(Boolean(visible)))
-  handle(IPC.browserBack, () => browser.goBack())
-  handle(IPC.browserForward, () => browser.goForward())
-  handle(IPC.browserReload, () => browser.reload())
-  handle(IPC.browserGetState, () => browser.state())
-  handle(IPC.browserScreenshot, (e) => { rl(e, 'browser:screenshot', 60); return browser.screenshot() })
-  handle(IPC.browserInspectAt, (e, nx: number, ny: number) => {
+  // Coerce the optional trailing workspace arg; an invalid/missing value falls
+  // back to the controller's default ('assistant') rather than throwing.
+  const bws = (w: unknown): WorkspaceId | undefined => (isWorkspaceId(w) ? w : undefined)
+  handle(IPC.browserNavigate, (e, url: string, w: unknown) => { rl(e, 'browser:navigate', 60); return browser.navigate(str(url), bws(w)) })
+  handle(IPC.browserSetBounds, (_e, rect: unknown, w: unknown) => browser.setBounds(sanitizeRect(rect), bws(w)))
+  handle(IPC.browserShow, (_e, visible: boolean, w: unknown) => browser.show(Boolean(visible), bws(w)))
+  handle(IPC.browserBack, (_e, w: unknown) => browser.goBack(bws(w)))
+  handle(IPC.browserForward, (_e, w: unknown) => browser.goForward(bws(w)))
+  handle(IPC.browserReload, (_e, w: unknown) => browser.reload(bws(w)))
+  handle(IPC.browserGetState, (_e, w: unknown) => browser.state(bws(w)))
+  handle(IPC.browserScreenshot, (e, w: unknown) => { rl(e, 'browser:screenshot', 60); return browser.screenshot(bws(w)) })
+  handle(IPC.browserInspectAt, (e, nx: number, ny: number, w: unknown) => {
     rl(e, 'browser:inspect', 120)
-    return browser.inspectAt(typeof nx === 'number' ? nx : 0, typeof ny === 'number' ? ny : 0)
+    return browser.inspectAt(typeof nx === 'number' ? nx : 0, typeof ny === 'number' ? ny : 0, bws(w))
   })
+
+  // ── desktop control (cua-driver background engine) ────────────────────────
+  const cuaDriver = c.resolve<CuaDriverService>(KEYS.cuaDriver)
+  handle(IPC.desktopCuaStatus, () => cuaDriver.status())
+  // Install is heavy + touches the network (fetches trycua's official
+  // installer), so it is tightly rate-limited. It is USER-INITIATED here (the
+  // Settings button) — never auto-run.
+  handle(IPC.desktopCuaInstall, (e) => { rl(e, 'desktop:cua-install', 3, 60_000); return cuaDriver.install() })
 
   // ── whatsapp workspace ────────────────────────────────────────────────────
   const whatsapp = c.resolve<import('../contracts').IWhatsAppService>(KEYS.whatsapp)

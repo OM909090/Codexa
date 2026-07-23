@@ -4,13 +4,12 @@ import type {
   IIdentityService,
   IKnowledgeService,
   IMemoryService,
-  IProviderService,
-  IRetrievalService,
-  RetrievedMemory
+  IProviderService
 } from '../../contracts'
 import { tokenService, type ITokenService } from '../../provider/TokenService'
 import { composeSystemPrompt, DIGEST_HEADING } from './systemPrompt'
-import { budgetVolatileBlocks, volatileBudgetFor, type VolatileBlock } from './volatileBudget'
+import { budgetVolatileBlocks, volatileBudgetFor, VOLATILE_UNBUDGETED_HEADROOM, type VolatileBlock } from './volatileBudget'
+import { isTrivialTurn } from './triviality'
 
 /**
  * ContextAssembler — the "context engine" seam that turns a turn's inputs into
@@ -18,7 +17,7 @@ import { budgetVolatileBlocks, volatileBudgetFor, type VolatileBlock } from './v
  * should not:
  *   1. system-prompt assembly (via the pure `composeSystemPrompt`);
  *   2. gathering + budgeting the volatile memory blocks (identity, knowledge,
- *      experience, skills, digest, semantic retrieval) under ONE shared cap; and
+ *      experience, skills, digest) under ONE shared cap; and
  *   3. the per-turn compaction seam (fit live history to a token budget, and
  *      decide whether a single-session channel should roll to a fresh session).
  *
@@ -28,7 +27,7 @@ import { budgetVolatileBlocks, volatileBudgetFor, type VolatileBlock } from './v
  */
 
 /** Default context window when the provider exposes no `contextWindowFor`. */
-const DEFAULT_CONTEXT_WINDOW = 128_000
+const DEFAULT_CONTEXT_WINDOW = 200_000
 
 /** Per-turn history budget as a fraction of the window on TYPED turns. */
 const TYPED_HISTORY_RATIO = 0.5
@@ -61,7 +60,7 @@ const COMPACT_NEW_SESSION_HARD_RATIO = 0.9
 
 /** Everything the Orchestrator needs from a turn's context assembly. */
 export interface AssembledContext {
-  /** System messages to prepend: stable prefix, volatile suffix, optional retrieval. */
+  /** System messages to prepend: stable prefix + volatile suffix. */
   systemMessages: ChatMessage[]
   /** Model context window used (registry value or the default fallback). */
   contextWindow: number
@@ -96,9 +95,15 @@ export interface ContextAssemblerDeps {
   identity?: IIdentityService
   knowledge?: IKnowledgeService
   episodes?: IEpisodeService
-  retrieval?: IRetrievalService
   getCwd?: () => string
   getSkillContext?: (workspace: WorkspaceId) => string
+  /**
+   * Sum of the CONFIGURED per-block memory budgets (digest + knowledge +
+   * experience). Used to raise the shared volatile ceiling so it never clips
+   * what the owner explicitly configured (throughput safety). Optional — when
+   * absent the ceiling falls back to its baseline.
+   */
+  getVolatileBlockBudgetSum?: () => number
 }
 
 export class ContextAssembler {
@@ -115,7 +120,7 @@ export class ContextAssembler {
    * degrades gracefully rather than failing the turn.
    */
   async assemble(input: ContextAssemblyInput): Promise<AssembledContext> {
-    const { workspace, memKey, prompt, voice, island, voiceTurn, signal } = input
+    const { workspace, memKey, prompt, voice, island, voiceTurn } = input
 
     // ── Compaction seam ──────────────────────────────────────────────────
     // Structural probes keep lightweight test/custom provider + memory doubles
@@ -142,13 +147,20 @@ export class ContextAssembler {
       compaction.estimatedTokens > contextWindow * COMPACT_NEW_SESSION_HARD_RATIO
 
     // ── Gather the volatile memory blocks ─────────────────────────────────
+    // On a trivial greeting/acknowledgement turn, SKIP gathering the retrieval
+    // blocks (knowledge / experience / skills): a greeting doesn't need them,
+    // and skipping the gather here avoids ~a dozen SQLite queries (incl. a
+    // recursive graph CTE) PER TURN plus the tokens they'd add. Identity (who
+    // you serve) and the session digest (continuity) are kept — both are cheap
+    // / in-memory and matter even for a short turn. Durable facts remain
+    // pullable on demand via `search_knowledge`, so nothing is lost.
+    const trivial = isTrivialTurn(prompt)
     const vision = this.provider.modelVision()
     const identityBlock = this.deps.identity?.contextFor(memKey, workspace) ?? ''
-    const knowledgeBlock = this.deps.knowledge?.contextFor(memKey, workspace, prompt) ?? ''
-    const skillBlock = this.deps.getSkillContext?.(workspace) ?? ''
-    const experienceBlock = this.deps.episodes?.experienceFor(memKey, workspace, prompt) ?? ''
+    const knowledgeBlock = trivial ? '' : (this.deps.knowledge?.contextFor(memKey, workspace, prompt) ?? '')
+    const skillBlock = trivial ? '' : (this.deps.getSkillContext?.(workspace) ?? '')
+    const experienceBlock = trivial ? '' : (this.deps.episodes?.experienceFor(memKey, workspace, prompt) ?? '')
     const digest = memory?.digest(memKey) ?? ''
-    const retrievalBlock = await this.retrievalBlock(memKey, prompt, signal)
     const cwd = this.deps.getCwd?.()
 
     // ── ONE shared budget across all six blocks, by priority ───────────────
@@ -158,10 +170,14 @@ export class ContextAssembler {
       { kind: 'skill', text: skillBlock },
       { kind: 'experience', text: experienceBlock },
       // Count the digest at its rendered size (it is wrapped with a heading).
-      { kind: 'digest', text: digest, rendered: digest ? `${DIGEST_HEADING}\n${digest}` : '' },
-      { kind: 'retrieval', text: retrievalBlock }
+      { kind: 'digest', text: digest, rendered: digest ? `${DIGEST_HEADING}\n${digest}` : '' }
     ]
-    const admitted = budgetVolatileBlocks(candidates, volatileBudgetFor(contextWindow), this.tokens)
+    // Derive the shared ceiling from the configured per-block budgets (+ headroom
+    // for the un-budgeted identity/skill/retrieval blocks) so it never clips
+    // configured recall; falls back to the baseline ceiling when unknown.
+    const blockBudgetSum = this.deps.getVolatileBlockBudgetSum?.() ?? 0
+    const minCeiling = blockBudgetSum > 0 ? blockBudgetSum + VOLATILE_UNBUDGETED_HEADROOM : 0
+    const admitted = budgetVolatileBlocks(candidates, volatileBudgetFor(contextWindow, minCeiling), this.tokens)
 
     // ── Compose the cache-friendly stable/volatile split ───────────────────
     const { stable, volatile } = composeSystemPrompt({
@@ -178,13 +194,9 @@ export class ContextAssembler {
     })
 
     // Emit stable + volatile as separate system messages so only the stable
-    // prefix carries the provider's prompt-cache breakpoint (KV-cache). The
-    // semantically-retrieved block rides as its own uncached message after them.
+    // prefix carries the provider's prompt-cache breakpoint (KV-cache).
     const systemMessages: ChatMessage[] = [{ role: 'system', content: stable }]
     if (volatile) systemMessages.push({ role: 'system', content: volatile })
-    if (retrievalBlock && admitted.has('retrieval')) {
-      systemMessages.push({ role: 'system', content: retrievalBlock })
-    }
 
     return {
       systemMessages,
@@ -195,35 +207,5 @@ export class ContextAssembler {
       compaction,
       shouldPromptNewSession
     }
-  }
-
-  /**
-   * Best-effort semantic-retrieval block for this prompt, plus fire-and-forget
-   * indexing of the prompt for future retrieval. Bounded so a slow/misconfigured
-   * embeddings endpoint can never stall the turn. Returns '' when retrieval is
-   * disabled, times out, or finds nothing.
-   */
-  private async retrievalBlock(memKey: string, prompt: string, signal: AbortSignal): Promise<string> {
-    const retrieval = this.deps.retrieval
-    if (!retrieval?.enabled()) return ''
-    let block = ''
-    try {
-      const mems = await Promise.race([
-        retrieval.retrieve(memKey, prompt, undefined, signal),
-        new Promise<RetrievedMemory[]>((resolve) => setTimeout(() => resolve([]), 4_000))
-      ])
-      if (mems.length > 0) {
-        block =
-          '## Relevant memories (semantically retrieved)\n' +
-          'The most relevant things from earlier in your work with this user, matched by meaning:\n' +
-          mems.map((m) => `- ${m.role === 'assistant' ? 'You said' : 'User said'}: ${m.text}`).join('\n')
-      }
-    } catch {
-      /* retrieval is best-effort — never block or fail a turn on it */
-    }
-    // Index the prompt for future retrieval whenever retrieval is enabled,
-    // regardless of whether this lookup returned anything (fire-and-forget).
-    void retrieval.index(memKey, [{ role: 'user', text: prompt }]).catch(() => undefined)
-    return block
   }
 }

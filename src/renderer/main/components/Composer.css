@@ -134,14 +134,16 @@
 /* Keep every control on ONE row: the model/effort chips shrink and truncate,
    the mic + send sit inline on the right (matches the reference composer). */
 .cdx-composer--compact .cdx-composer__toolbar {
-  flex-wrap: nowrap;
+  /* Wrap (not nowrap): the code agent panel can be as narrow as ~260px, so
+     controls must REFLOW onto extra rows instead of overlapping or being
+     clipped. Chips still truncate; nothing overlaps at any width. */
+  flex-wrap: wrap;
   gap: var(--cdx-space-1);
   padding: var(--cdx-space-1-5) var(--cdx-space-2) var(--cdx-space-2);
 }
 .cdx-composer--compact .cdx-composer__group {
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   min-width: 0;
-  overflow: hidden;
 }
 .cdx-composer--compact .cdx-composer__chip {
   min-width: 0;
@@ -321,6 +323,15 @@
 .cdx-composer__cap--vision { color: var(--cdx-state-info); border-color: color-mix(in srgb, var(--cdx-state-info) 40%, transparent); }
 .cdx-composer__cap--audio { color: var(--cdx-state-success); border-color: color-mix(in srgb, var(--cdx-state-success) 40%, transparent); }
 .cdx-composer__cap--video { color: var(--cdx-state-warning); border-color: color-mix(in srgb, var(--cdx-state-warning) 40%, transparent); }
+
+/* Persistent "this model can't see images" flag on the active-model chip, so
+   the no-vision state is legible at a glance (not just a transient toast). */
+.cdx-composer__chip-novision {
+  display: inline-flex;
+  align-items: center;
+  color: var(--cdx-state-warning, #fbbf24);
+  cursor: help;
+}
 .cdx-composer__menu-meta {
   flex-shrink: 0;
   font-size: var(--cdx-text-overline);
@@ -469,3 +480,157 @@
   border-top: 1px solid var(--cdx-border-subtle, rgba(255, 255, 255, 0.06));
 }
 .cdx-composer__context:empty { display: none; }
+
+/* ── Ask / Full-access toggle (replaces the old web-search icon) ─────────────── */
+.cdx-composer__access {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 10px;
+  flex-shrink: 0;
+  border: 1px solid var(--cdx-border-default, rgba(255, 255, 255, 0.1));
+  border-radius: var(--cdx-radius-md, 8px);
+  background: transparent;
+  color: var(--cdx-text-tertiary);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.cdx-composer__access:hover {
+  background: var(--cdx-interactive-hover, rgba(255, 255, 255, 0.06));
+  color: var(--cdx-text-primary, #e6edf3);
+}
+.cdx-composer__access > svg { flex-shrink: 0; }
+/* Full access = the guard is off — surfaced in the warning tint so it's obvious
+   the agent is unrestricted for this workspace. */
+.cdx-composer__access.full {
+  color: var(--cdx-state-warning-text, #eab308);
+  border-color: color-mix(in srgb, var(--cdx-state-warning-text, #eab308) 45%, transparent);
+  background: color-mix(in srgb, var(--cdx-state-warning-text, #eab308) 12%, transparent);
+}
+.cdx-composer__access-label { line-height: 1; }
+/* Compact (narrow code panel): icon-only to save width; the tooltip still
+   explains the mode. */
+.cdx-composer--compact .cdx-composer__access { height: 28px; padding: 0 7px; }
+.cdx-composer--compact .cdx-composer__access-label { display: none; }
+
+/* ── Drag-and-drop overlay ────────────────────────────────────────────────── */
+/* Shown while a file is dragged over the composer. pointer-events:none so the
+   drop still lands on the composer container beneath it. The dashed accent wash
+   is provided by .cdx-composer--drag; this adds the illustrated hint. */
+.cdx-composer__dropzone {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  border-radius: inherit;
+  background: color-mix(in srgb, var(--cdx-bg-void) 55%, transparent);
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
+  animation: cdx-fade-in var(--cdx-duration-fast, 100ms) var(--cdx-ease-out, ease);
+}
+.cdx-composer__dropzone-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  text-align: center;
+  padding: var(--cdx-space-3) var(--cdx-space-5);
+}
+.cdx-composer__dropzone-icon {
+  color: var(--cdx-text-accent);
+  margin-bottom: 2px;
+  animation: cdx-dropzone-bob 1.4s ease-in-out infinite;
+}
+@keyframes cdx-dropzone-bob {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-4px); }
+}
+.cdx-composer__dropzone-title {
+  font-size: var(--cdx-text-body);
+  font-weight: 600;
+  color: var(--cdx-text-primary);
+}
+.cdx-composer__dropzone-hint {
+  font-size: var(--cdx-text-body-sm);
+  color: var(--cdx-text-muted);
+}
+
+/* ── Uploading (staging) progress card ────────────────────────────────────── */
+.cdx-composer__uploading {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  width: 232px;
+  max-width: 100%;
+  padding: 6px 6px 6px 8px;
+  background: var(--cdx-bg-surface);
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-md);
+}
+.cdx-composer__uploading-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  border-radius: var(--cdx-radius-sm);
+  background: var(--cdx-bg-base);
+  color: var(--cdx-text-accent);
+}
+.cdx-composer__uploading-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+.cdx-composer__uploading-top {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+}
+.cdx-composer__uploading-name {
+  font-size: 12px;
+  color: var(--cdx-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+.cdx-composer__uploading-pct {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--cdx-text-tertiary);
+  flex-shrink: 0;
+}
+.cdx-composer__uploading-track {
+  display: block;
+  width: 100%;
+  height: 4px;
+  border-radius: var(--cdx-radius-full);
+  background: var(--cdx-bg-inset, rgba(255, 255, 255, 0.06));
+  overflow: hidden;
+}
+.cdx-composer__uploading-bar {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--cdx-gradient-brand, linear-gradient(90deg, #a78bfa, #6366f1 52%, #38bdf8));
+  transition: width 90ms linear;
+}
+.cdx-composer__uploading-meta {
+  font-size: 10.5px;
+  color: var(--cdx-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

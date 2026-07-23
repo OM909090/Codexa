@@ -37,7 +37,8 @@ export default defineConfig({
       rollupOptions: {
         input: {
           index: resolve(__dirname, 'src/renderer/index.html'),
-          island: resolve(__dirname, 'src/renderer/island.html')
+          island: resolve(__dirname, 'src/renderer/island.html'),
+          overlay: resolve(__dirname, 'src/renderer/overlay.html')
         }
       }
     }

@@ -166,9 +166,10 @@ export class KnowledgeService implements IKnowledgeService {
 
   contextFor(scope: string, workspace: WorkspaceId, query: string): string {
     if (!this.store) return ''
-    // Owner-facing workspaces may see owner-private knowledge; isolated
-    // contact threads (whatsapp/telegram) must never — enforced in SQL (§8).
-    const allowPrivate = workspace === 'assistant' || workspace === 'code'
+    // Owner surfaces (assistant/code/telegram — all the owner) may see owner-
+    // private knowledge; the external whatsapp surface (a different person)
+    // must never — enforced in SQL (§8).
+    const allowPrivate = workspace === 'assistant' || workspace === 'code' || workspace === 'telegram'
     const scopes = uniq(['global', workspace, scope])
     // Filter to context-worthy types IN SQL so the limited window isn't
     // dominated by high-churn structural nodes (file/tool/session) that render()

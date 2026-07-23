@@ -50,6 +50,7 @@ function makeStore(seed: SessionEntry[], messagesById: Record<string, SessionMes
       return [...(msgs.get(sessionId) ?? [])]
     },
     deleteSession() {},
+    clearMessages() {},
     upsertUsage() {},
     recordUsageEvent() {},
     sumUsage() {
@@ -471,5 +472,88 @@ describe('SessionService.restoreActiveSessions — Property 7 preservation (idem
     expect(whatsappIdx, 'whatsapp.start hook registration not found').toBeGreaterThan(-1)
     expect(restoreIdx, 'sessions.restore must be registered before telegram.start').toBeLessThan(telegramIdx)
     expect(restoreIdx, 'sessions.restore must be registered before whatsapp.start').toBeLessThan(whatsappIdx)
+  })
+})
+
+/**
+ * Coverage for the Telegram session-persistence fix. The desktop channel view
+ * must re-surface the ONE continuing conversation authoritatively on mount,
+ * regardless of the renderer's created_at-ordered `listRecent`. `restoreWorkspace`
+ * resolves the session the BACKEND owns for the workspace (attached active →
+ * `latestForWorkspace`, the SAME activity-ordered lookup the bridge resumes
+ * with) and emits `session:history` for it — so switching workspaces, or
+ * receiving turns on the device while the view was unmounted, never loses the
+ * transcript and never appears to "start a new session".
+ */
+describe('SessionService.restoreWorkspace (Telegram continuity)', () => {
+  let bus: EventBus
+  beforeEach(() => {
+    bus = new EventBus()
+  })
+
+  it('emits session:history with the continuing transcript on a cold restore (no prior activation)', () => {
+    const transcript: SessionMessage[] = [
+      { role: 'user', content: 'hi from the device', createdAt: 10 },
+      { role: 'assistant', content: 'hello — I remember our chat', createdAt: 20 }
+    ]
+    const store = makeStore(
+      [{ id: 'ws:telegram-1', title: 'Telegram', workspace: 'telegram', createdAt: 100 }],
+      { 'ws:telegram-1': transcript }
+    )
+    const svc = new SessionService(null, bus, store)
+    const histories: Array<{ sessionId: string; messages: SessionMessage[] }> = []
+    bus.on('session:history', (sid, msgs) =>
+      histories.push({ sessionId: sid as string, messages: msgs as SessionMessage[] })
+    )
+
+    const restored = svc.restoreWorkspace('telegram')
+
+    expect(restored).toBe('ws:telegram-1')
+    expect(histories).toHaveLength(1)
+    expect(histories[0]?.sessionId).toBe('ws:telegram-1')
+    expect(histories[0]?.messages).toEqual(transcript)
+    // Side effect: the restored session is now the attached active one for the ws.
+    expect(svc.listState().find((s) => s.workspace === 'telegram')?.sessionId).toBe('ws:telegram-1')
+  })
+
+  it('prefers the attached active session over the persisted latest lookup', () => {
+    const store = makeStore(
+      [
+        { id: 'ws:telegram-old', title: 'old', workspace: 'telegram', createdAt: 100 },
+        { id: 'ws:telegram-new', title: 'new', workspace: 'telegram', createdAt: 200 }
+      ],
+      { 'ws:telegram-old': [{ role: 'user', content: 'older but active', createdAt: 1 }] }
+    )
+    const svc = new SessionService(null, bus, store)
+    // A live turn already attached the OLDER session (what the bridge writes to).
+    svc.ensure('ws:telegram-old', 'telegram')
+    const histories: string[] = []
+    bus.on('session:history', (sid) => histories.push(sid as string))
+
+    const restored = svc.restoreWorkspace('telegram')
+
+    // Restores the ATTACHED session, not the created_at-newer idle one.
+    expect(restored).toBe('ws:telegram-old')
+    expect(histories).toEqual(['ws:telegram-old'])
+  })
+
+  it('returns undefined and emits nothing when the workspace has no session yet', () => {
+    const store = makeStore([{ id: 'ws:telegram-1', title: 'T', workspace: 'telegram', createdAt: 1 }])
+    const svc = new SessionService(null, bus, store)
+    const histories: string[] = []
+    bus.on('session:history', (sid) => histories.push(sid as string))
+
+    const restored = svc.restoreWorkspace('code') // nothing persisted for code
+
+    expect(restored).toBeUndefined()
+    expect(histories).toEqual([])
+  })
+
+  it('no-ops without a store', () => {
+    const svc = new SessionService(null, bus, null)
+    const histories: string[] = []
+    bus.on('session:history', (sid) => histories.push(sid as string))
+    expect(svc.restoreWorkspace('telegram')).toBeUndefined()
+    expect(histories).toEqual([])
   })
 })

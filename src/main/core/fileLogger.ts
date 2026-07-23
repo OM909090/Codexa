@@ -8,11 +8,16 @@ import { setLogSink, type LogLevel } from '@shared/logger'
  * `~/.config/codexa/logs/codexa.log`, in addition to the console. Best-effort:
  * any failure silently disables file logging so the app never breaks over logs.
  *
- * A single previous file is kept: when the log passes ~5 MB it is rotated to
- * `codexa.log.1` on startup so the log can't grow without bound.
+ * A rolling window of {@link KEEP_FILES} previous files is kept: when the live
+ * log passes {@link MAX_BYTES} (at startup or mid-session) it is rotated to
+ * `codexa.log.1`, the older generations shift down (`.1`→`.2` … dropping the
+ * oldest), so the trace survives long enough to diagnose an issue without
+ * growing without bound (~{@link MAX_BYTES} × ({@link KEEP_FILES}+1) total).
  */
 
-const MAX_BYTES = 5 * 1024 * 1024
+const MAX_BYTES = 10 * 1024 * 1024
+/** How many rotated generations to retain (codexa.log.1 … codexa.log.N). */
+const KEEP_FILES = 5
 
 let stream: WriteStream | null = null
 /** Bytes written to the CURRENT log file since it was opened (drives rotation). */
@@ -26,7 +31,7 @@ export function initFileLogging(): string | null {
 
     // Rotate once on startup if the current log is large.
     try {
-      if (statSync(file).size > MAX_BYTES) renameSync(file, `${file}.1`)
+      if (statSync(file).size > MAX_BYTES) rotateFiles(file)
     } catch {
       /* no existing file / rotate failed — ignore */
     }
@@ -46,7 +51,7 @@ export function initFileLogging(): string | null {
     const rotate = (): void => {
       const old = stream
       stream = null
-      try { renameSync(file, `${file}.1`) } catch { /* ignore */ }
+      rotateFiles(file)
       try {
         const next = createWriteStream(file, { flags: 'a', mode: 0o600 })
         next.on('error', () => { stream = null })
@@ -92,6 +97,28 @@ export function disposeFileLogging(): Promise<void> {
       resolve()
     }
   })
+}
+
+/**
+ * Shift the rotated generations and move the live file to `.1`:
+ *   `.{KEEP_FILES-1}` → `.{KEEP_FILES}` (dropping the oldest) … `.1` → `.2`,
+ *   then `codexa.log` → `codexa.log.1`.
+ * Each rename is independent + best-effort, so a missing generation (a gap)
+ * just skips rather than aborting the whole rotation.
+ */
+function rotateFiles(file: string): void {
+  for (let i = KEEP_FILES - 1; i >= 1; i--) {
+    try {
+      renameSync(`${file}.${i}`, `${file}.${i + 1}`)
+    } catch {
+      /* that generation doesn't exist yet — skip */
+    }
+  }
+  try {
+    renameSync(file, `${file}.1`)
+  } catch {
+    /* no live file to rotate — ignore */
+  }
 }
 
 /** Render a log argument to a compact, safe string (Errors → message + stack). */

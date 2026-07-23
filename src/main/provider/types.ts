@@ -10,7 +10,28 @@ export interface OpenAIModel {
   id: string
   name?: string
   description?: string
+  /**
+   * Context window in tokens. Providers advertise it under several different
+   * keys, so {@link import('./modelRegistry').readContextLength} probes all of
+   * them (not just this canonical one). Kept optional here; a real value can
+   * arrive via any of the aliases below.
+   */
   context_length?: number
+  /** vLLM (the most common self-/custom-hosted OpenAI server) reports the window
+   *  here, NOT as `context_length`. */
+  max_model_len?: number
+  /** Alternate window keys seen across OpenAI-compatible servers/gateways. */
+  context_window?: number
+  max_context_length?: number
+  max_context_window_tokens?: number
+  /** Some gateways expose the input budget as the effective window. */
+  max_input_tokens?: number
+  /** OpenRouter nests the routed provider's real window here in addition to the
+   *  top-level `context_length`. */
+  top_provider?: {
+    context_length?: number
+    max_completion_tokens?: number
+  }
   /** OpenRouter: list of request params the model accepts (e.g. 'reasoning'). */
   supported_parameters?: string[]
   /** OpenRouter per-token pricing in USD (strings), used for cost tracking. */

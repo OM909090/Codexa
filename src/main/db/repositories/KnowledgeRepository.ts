@@ -161,7 +161,13 @@ export class KnowledgeRepository {
        WHERE source_id = ? AND target_id = ? AND rel = ? AND invalidated_at IS NULL LIMIT 1`
     )
     this.insertSourceStmt = this.db.prepare(
-      `INSERT INTO kg_node_sources
+      // OR IGNORE: a repeated idle extraction pass re-mirrors unchanged entities,
+      // so without this every pass appended an IDENTICAL provenance row (the
+      // table had grown ~400×, one dup per pass per contact/memory). The v17
+      // UNIQUE index on (COALESCE(node_id,''), COALESCE(edge_id,''), source_kind,
+      // source_ref) turns a duplicate into a no-op — exactly one row per distinct
+      // source, so provenance stays unique and the DB stops bloating.
+      `INSERT OR IGNORE INTO kg_node_sources
          (node_id, edge_id, source_kind, source_ref, session_id, workspace, quote, created_at)
        VALUES (@nodeId, @edgeId, @sourceKind, @sourceRef, @sessionId, @workspace, @quote, @createdAt)`
     )
@@ -462,7 +468,12 @@ export class KnowledgeRepository {
     const limit = clampLimit(filter.limit, 50)
     const trimmed = query.trim()
     if (!trimmed) return []
-    const ids = this.ftsAvailable ? this.ftsMatch(trimmed, limit * 2) : null
+    // Optional type filter (person/project/decision/fact/…) lets the caller ask
+    // precisely for one kind of node. Over-fetch more candidates when it's set
+    // so post-filtering still fills the requested limit.
+    const typeSet = filter.types && filter.types.length > 0 ? new Set(filter.types) : null
+    const fetch = typeSet ? limit * 6 : limit * 2
+    const ids = this.ftsAvailable ? this.ftsMatch(trimmed, fetch) : null
     let rows: NodeRow[]
     if (ids && ids.length > 0) {
       rows = this.nodeRowsByIds(ids)
@@ -476,9 +487,11 @@ export class KnowledgeRepository {
            WHERE invalidated_at IS NULL AND (name LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\')
            ORDER BY mention_count DESC LIMIT ?`
         )
-        .all(like, like, limit) as NodeRow[]
+        .all(like, like, fetch) as NodeRow[]
     }
-    const filtered = rows.filter((r) => (filter.includePrivate ? true : r.owner_private === 0))
+    const filtered = rows.filter(
+      (r) => (filter.includePrivate ? true : r.owner_private === 0) && (!typeSet || typeSet.has(r.type))
+    )
     return filtered.slice(0, limit).map(toNode)
   }
 

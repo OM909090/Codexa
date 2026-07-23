@@ -3,8 +3,8 @@ import type { ITokenService } from '../../provider/TokenService'
 /**
  * Shared token budget for the volatile memory-context blocks.
  *
- * WHY: the six memory blocks (identity, knowledge, experience, skills, digest,
- * semantic retrieval) each used to self-append to the system prompt with NO
+ * WHY: the five memory blocks (identity, knowledge, experience, skills, digest)
+ * each used to self-append to the system prompt with NO
  * shared cap. Individually bounded, collectively unbounded — on a rich session
  * they could crowd out live history and dilute attention (context-degradation:
  * distraction; context-fundamentals: signal density over volume). This module
@@ -14,14 +14,13 @@ import type { ITokenService } from '../../provider/TokenService'
  * All token counts go through {@link ITokenService.countText} (never chars/4).
  */
 
-/** The six volatile block kinds, in priority order (highest kept first). */
+/** The five volatile block kinds, in priority order (highest kept first). */
 export type VolatileBlockKind =
   | 'identity'
   | 'digest'
   | 'knowledge'
   | 'experience'
   | 'skill'
-  | 'retrieval'
 
 /**
  * Priority ranking (1 = kept first when the budget is tight). Rationale:
@@ -30,15 +29,13 @@ export type VolatileBlockKind =
  *  3. knowledge  — durable cross-session facts the digest doesn't capture.
  *  4. experience — procedural recall (past successes to imitate / failures to avoid).
  *  5. skill      — installed playbooks (useful, but static workspace guidance).
- *  6. retrieval  — semantic best-effort memories (lowest signal-per-token; already gated).
  */
 const PRIORITY: Record<VolatileBlockKind, number> = {
   identity: 1,
   digest: 2,
   knowledge: 3,
   experience: 4,
-  skill: 5,
-  retrieval: 6
+  skill: 5
 }
 
 /** A candidate volatile block plus the rendered text used for token accounting. */
@@ -65,10 +62,38 @@ export const VOLATILE_CONTEXT_BUDGET_RATIO = 0.25
 /** Floor so a tiny model window still admits the top-priority blocks. */
 const VOLATILE_CONTEXT_BUDGET_FLOOR = 2_000
 
-/** Resolve the volatile budget (tokens) for a given model context window. */
-export function volatileBudgetFor(contextWindow: number): number {
-  const win = Number.isFinite(contextWindow) && contextWindow > 0 ? contextWindow : 128_000
-  return Math.max(VOLATILE_CONTEXT_BUDGET_FLOOR, Math.floor(win * VOLATILE_CONTEXT_BUDGET_RATIO))
+/**
+ * Absolute ceiling (tokens) on the combined volatile blocks, regardless of the
+ * model's window size. WHY: with only the 25% ratio, a large window (e.g. 200k)
+ * reserves ~50k tokens for memory — so the cross-session blocks (identity +
+ * knowledge slice + digest + experience + skills) could pack tens of
+ * thousands of tokens into EVERY turn, even a "hi". That burns tokens and
+ * dilutes attention (context-degradation: distraction). 8k is generous for these
+ * blocks in normal use while capping the pathological, window-scaled bloat.
+ */
+export const VOLATILE_CONTEXT_BUDGET_CEILING = 8_000
+
+/** Headroom (tokens) reserved ABOVE the sum of the configured per-block budgets
+ *  (digest + knowledge + experience) for the blocks that have NO per-block cap —
+ *  identity and skills. The caller folds this into
+ *  `minCeiling` so the shared cap never clips what the user configured. */
+export const VOLATILE_UNBUDGETED_HEADROOM = 4_000
+
+/**
+ * Resolve the volatile budget (tokens) for a given model context window: the
+ * 25% share, clamped to [FLOOR, ceiling]. The ceiling is the MAX of the baseline
+ * {@link VOLATILE_CONTEXT_BUDGET_CEILING} and `minCeiling` — so when the caller
+ * derives `minCeiling` from the CONFIGURED per-block budgets, raising those
+ * budgets raises this aggregate cap too and it never clips configured recall.
+ * The 25% ratio still binds on small windows (protecting live history), so a
+ * large configured budget can't starve the conversation on a tiny model.
+ */
+export function volatileBudgetFor(contextWindow: number, minCeiling = 0): number {
+  const win = Number.isFinite(contextWindow) && contextWindow > 0 ? contextWindow : 200_000
+  const ratioBudget = Math.floor(win * VOLATILE_CONTEXT_BUDGET_RATIO)
+  const floorForCeiling = Number.isFinite(minCeiling) && minCeiling > 0 ? minCeiling : 0
+  const ceiling = Math.max(VOLATILE_CONTEXT_BUDGET_CEILING, floorForCeiling)
+  return Math.min(ceiling, Math.max(VOLATILE_CONTEXT_BUDGET_FLOOR, ratioBudget))
 }
 
 /**

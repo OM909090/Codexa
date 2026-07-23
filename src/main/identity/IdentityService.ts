@@ -231,12 +231,13 @@ export class IdentityService implements IIdentityService {
       parts.push(lines.join('\n'))
     }
 
-    // Durable free-form memories. In the OWNER workspaces (assistant/code) we
-    // inject global memories plus any tied to this conversation. In ISOLATED
-    // third-party threads (whatsapp/telegram) we inject ONLY conversation-scoped
-    // memories — never the global ones, which can contain the owner's secrets
-    // (credentials, private facts) and must not surface in a stranger's chat.
-    const allowGlobal = workspace === 'assistant' || workspace === 'code'
+    // Durable free-form memories. In the OWNER workspaces (assistant/code/
+    // telegram — all the owner) we inject global memories plus any tied to this
+    // conversation. On the EXTERNAL whatsapp surface (a different person) we
+    // inject ONLY conversation-scoped memories — never the owner's global ones,
+    // which can contain secrets (credentials, private facts) and must not
+    // surface in a contact's chat.
+    const allowGlobal = workspace === 'assistant' || workspace === 'code' || workspace === 'telegram'
     const notes = allowGlobal
       ? this.listMemories(scope)
       : this.memories.filter((m) => m.scope && m.scope === scope)
@@ -262,7 +263,10 @@ export class IdentityService implements IIdentityService {
       )
     }
 
-    const isolated = workspace === 'whatsapp' || workspace === 'telegram'
+    // WhatsApp is the only isolated third-party surface (a different person).
+    // Telegram is the owner's own channel — treated like the desktop, so no
+    // "who are you?" contact-learning prompt fires there.
+    const isolated = workspace === 'whatsapp'
     if (isolated) {
       const p = this.contacts.get(scope)
       const known = p && (p.name || p.relation || p.callThem)

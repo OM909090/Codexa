@@ -264,6 +264,8 @@ export class SessionService implements ISessionService {
     if (!sid) return
     const rec = this.records.get(sid)
     const sm: SessionMessage = { role: message.role, content: message.content, createdAt: Date.now() }
+    if (message.images && message.images.length > 0) sm.images = message.images
+    if (message.reasoning) sm.reasoning = message.reasoning
     if (message.toolUses && message.toolUses.length > 0) sm.toolUses = message.toolUses
     if (message.toolResults && message.toolResults.length > 0) sm.toolResults = message.toolResults
     if (rec) rec.messages.push(sm)
@@ -279,6 +281,7 @@ export class SessionService implements ISessionService {
   append(sessionId: string, message: ChatMessage): void {
     const rec = this.records.get(sessionId)
     const msg: SessionMessage = { role: message.role, content: message.content, createdAt: Date.now() }
+    if (message.images && message.images.length > 0) msg.images = message.images
     if (rec) {
       rec.messages.push(msg)
       // First user line becomes the session title.
@@ -292,7 +295,13 @@ export class SessionService implements ISessionService {
         })
       }
     }
-    this.persistMessage({ sessionId, role: message.role, content: message.content })
+    const meta = buildMeta(message)
+    this.persistMessage({
+      sessionId,
+      role: message.role,
+      content: message.content,
+      ...(meta ? { meta } : {})
+    })
   }
 
   /**
@@ -312,13 +321,67 @@ export class SessionService implements ISessionService {
       if (sid === sessionId) this.taskSession.delete(taskId)
     }
     this.store?.deleteSession(sessionId)
+    // Tell the rest of the app the session is gone so anything caching its id
+    // (ChatService's conversation→session map) can drop it. Without this, a
+    // channel bridge (telegram/whatsapp) whose active session was deleted would
+    // keep the stale id and, on the next inbound message, try to bind a
+    // conversation to a non-existent session row → FOREIGN KEY constraint failed
+    // → the bridge silently stops replying.
+    this.bus.emit('session:deleted', sessionId)
     log.info('deleted session', sessionId)
+  }
+
+  /**
+   * Clear a session's transcript (all messages) while KEEPING the session row
+   * and its conversation binding. This is how a reused single-session channel
+   * (Telegram `/new`) rolls to a fresh conversation WITHOUT spawning a new
+   * session id — the durable knowledge has already been mapped into the graph
+   * by the caller, so wiping the disposable transcript loses nothing. The
+   * in-memory record + divergence baseline are reset in lockstep with the store.
+   */
+  clearTranscript(sessionId: string): void {
+    const rec = this.records.get(sessionId)
+    if (rec) rec.messages = []
+    this.expectedPersisted.set(sessionId, 0)
+    this.divergenceReported.delete(sessionId)
+    try {
+      this.store?.clearMessages(sessionId)
+    } catch (err) {
+      log.warn('clearTranscript store write failed', sessionId, err)
+    }
+    log.info('cleared session transcript', sessionId)
   }
 
   async restore(sessionId: string): Promise<void> {
     // The manual restore path (a user reopening an old session) is unchanged —
     // it hydrates + emits `session:history` through the shared path below.
     this.emitHistory(sessionId)
+  }
+
+  /**
+   * Restore a workspace's CONTINUING conversation authoritatively (fixes the
+   * Telegram "fresh session on every switch / background turns never surface"
+   * bug). Resolves the session the BACKEND actually owns for the workspace —
+   * the attached active session if any, else the most-recently-ACTIVE persisted
+   * session ({@link latestForWorkspace}, the SAME activity-ordered lookup the
+   * Telegram bridge uses to resume) — and emits `session:history` for it via the
+   * shared {@link emitHistory} path. This deliberately does NOT depend on the
+   * renderer's `listRecent` (created_at) ordering, which diverges from the
+   * bridge's activity ordering when more than one channel session row exists and
+   * made the desktop view restore the wrong (often empty) session while the bot
+   * silently accumulated turns in another.
+   *
+   * Channel views (Telegram) call this on mount so switching workspaces — or
+   * receiving turns on the DEVICE while the view was unmounted — always
+   * re-surfaces the one continuing transcript. No-op (returns undefined) when
+   * the workspace has no session yet, so a brand-new channel stays cleanly
+   * empty. Returns the restored session id for the IPC caller.
+   */
+  restoreWorkspace(workspace: WorkspaceId): string | undefined {
+    const sessionId = this.activeByWorkspace.get(workspace) ?? this.latestForWorkspace(workspace)
+    if (!sessionId) return undefined
+    this.emitHistory(sessionId)
+    return sessionId
   }
 
   /**
@@ -609,10 +672,17 @@ function zeroUsage(): UsageSummary {
  * Returns undefined for plain-text turns (stored as NULL meta → back-compat).
  */
 function buildMeta(message: ChatMessage): string | undefined {
-  const meta: { toolUses?: ChatMessage['toolUses']; toolResults?: ChatMessage['toolResults'] } = {}
+  const meta: {
+    images?: ChatMessage['images']
+    reasoning?: ChatMessage['reasoning']
+    toolUses?: ChatMessage['toolUses']
+    toolResults?: ChatMessage['toolResults']
+  } = {}
+  if (message.images && message.images.length > 0) meta.images = message.images
+  if (message.reasoning) meta.reasoning = message.reasoning
   if (message.toolUses && message.toolUses.length > 0) meta.toolUses = message.toolUses
   if (message.toolResults && message.toolResults.length > 0) meta.toolResults = message.toolResults
-  return meta.toolUses || meta.toolResults ? JSON.stringify(meta) : undefined
+  return meta.images || meta.reasoning || meta.toolUses || meta.toolResults ? JSON.stringify(meta) : undefined
 }
 
 /** Local `YYYY-MM` key for a timestamp (used only for the empty-store fallback). */

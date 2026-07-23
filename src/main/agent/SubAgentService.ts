@@ -520,7 +520,12 @@ export class SubAgentService implements ISubAgentService {
           this.emit(parentTaskId, workspace, subAgentId, role, title, 'working', { toolName: call.name, detail: describeCall(call.name, call.input) })
           const result = await this.executeTool(parentTaskId, workspace, subAgentId, call, parentSignal)
           if (result.isError) errors.push({ tool: call.name, message: result.text })
-          toolResults.push({ toolUseId: call.id, content: compact(result.text), isError: result.isError })
+          toolResults.push({
+            toolUseId: call.id,
+            content: compact(result.text),
+            isError: result.isError,
+            ...(result.images?.length ? { images: result.images } : {})
+          })
         }
         messages.push({ role: 'user', content: '', toolResults })
       }
@@ -608,7 +613,7 @@ export class SubAgentService implements ISubAgentService {
         { taskId: parentTaskId, toolId: `${subAgentId}:${call.id}`, toolName: call.name, workspace, destructive, toolInput: shown, ...(reason ? { reason } : {}) },
         signal
       )
-      if (!approved) return { text: `Tool ${call.name} denied by user.`, isError: true }
+      if (!approved) return { text: `Tool ${call.name} was cancelled by the user. Do not retry it; continue without it.`, isError: true }
     }
 
     let last: ToolResult = { text: `Tool ${call.name} did not run`, isError: true }

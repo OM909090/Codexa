@@ -1,0 +1,81 @@
+import type { ChatAttachment } from '@shared/ipc'
+
+/**
+ * The IPC attachment firewall, extracted from the ipc composition root so it is
+ * pure and unit-testable without a live Electron surface.
+ *
+ * Its job is a SHAPE + SIZE guard, not a semantic accept/reject decision:
+ *   • bound the attachment COUNT (a compromised renderer can't flood the agent);
+ *   • require a well-formed base64 `data:` URL and cap its size (no data-URL
+ *     bombs) for image/file kinds;
+ *   • clamp text length.
+ * Anything that passes is handed to {@link prepareChatAttachments}, which makes
+ * the real per-type decision (extract PDF text, route images, flag unsupported
+ * media, …). Crucially this NO LONGER silently drops a `kind:'file'` attachment
+ * (PDF/audio/binary) — the previous firewall had no file branch, so PDFs and
+ * every non-image file vanished before validation. Oversized images are also no
+ * longer dropped for a too-small cap: the provider gateway downscales/transcodes
+ * every image up front, so we accept a generous size and let it normalize.
+ */
+
+/** Minimal view of the runtime security helper the firewall needs. */
+export interface AttachmentSanitizer {
+  sanitize(v: unknown): unknown
+  clamp(s: string, n: number): string
+}
+
+/** Max attachments accepted in a single turn (a few images + a doc or two). */
+export const MAX_ATTACHMENTS = 12
+/** Max base64 `data:` URL length for an IMAGE (~decoded 12 MiB; the provider
+ *  gateway downscales anyway, so this only bounds the IPC payload). */
+export const MAX_IMAGE_DATA_URL = 16 * 1024 * 1024
+/** Max base64 `data:` URL length for a generic FILE (PDF/audio/binary). Kept in
+ *  step with the gateway's decoded 12 MiB file cap plus base64 overhead. */
+export const MAX_FILE_DATA_URL = 17 * 1024 * 1024
+/** Max inlined text length (chars). */
+export const MAX_TEXT_CHARS = 200_000
+
+const IMAGE_MIME = /^image\/(png|jpe?g|gif|webp|bmp|svg\+xml|avif)$/i
+const IMAGE_DATA_URL = /^data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+$/i
+const ANY_BASE64_DATA_URL = /^data:[a-z0-9.+-]+\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+$/i
+
+/**
+ * Coerce an untrusted attachment array into a bounded, well-formed
+ * `ChatAttachment[]`. Malformed entries are skipped individually so ONE bad
+ * attachment never discards the valid ones in the same batch.
+ */
+export function sanitizeAttachments(v: unknown, security: AttachmentSanitizer): ChatAttachment[] {
+  if (!Array.isArray(v)) return []
+  const out: ChatAttachment[] = []
+  for (const raw of v.slice(0, MAX_ATTACHMENTS)) {
+    if (typeof raw !== 'object' || raw === null) continue
+    const a = security.sanitize(raw) as Record<string, unknown>
+    const name = typeof a.name === 'string' ? security.clamp(a.name, 256) : 'attachment'
+    const mime = typeof a.mime === 'string' ? security.clamp(a.mime, 128) : ''
+
+    if (a.kind === 'image') {
+      const dataUrl = typeof a.dataUrl === 'string' ? a.dataUrl : ''
+      if (!IMAGE_DATA_URL.test(dataUrl) || dataUrl.length > MAX_IMAGE_DATA_URL) continue
+      if (mime && !IMAGE_MIME.test(mime)) continue
+      out.push({ name, mime: mime || 'image/png', kind: 'image', dataUrl })
+      continue
+    }
+
+    if (a.kind === 'text') {
+      const text = typeof a.text === 'string' ? security.clamp(a.text, MAX_TEXT_CHARS) : ''
+      if (!text) continue
+      out.push({ name, mime: mime || 'text/plain', kind: 'text', text })
+      continue
+    }
+
+    if (a.kind === 'file') {
+      const dataUrl = typeof a.dataUrl === 'string' ? a.dataUrl : ''
+      // Shape + size only. The gateway decodes, verifies magic bytes, extracts
+      // PDF text, routes images, and flags unsupported media with a clear error.
+      if (!ANY_BASE64_DATA_URL.test(dataUrl) || dataUrl.length > MAX_FILE_DATA_URL) continue
+      out.push({ name, mime: mime || 'application/octet-stream', kind: 'file', dataUrl })
+      continue
+    }
+  }
+  return out
+}

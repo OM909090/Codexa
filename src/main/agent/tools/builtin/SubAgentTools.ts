@@ -4,9 +4,11 @@ import type { Tool } from '../../types'
 
 /**
  * `spawn_subagents` — the parent orchestrator's tool for delegating focused
- * subtasks to parallel subagents (assistant + code workspaces ONLY). Each
- * subagent runs in an isolated context with a restricted tool set and full
- * error recovery; the aggregated result comes back as this tool's output.
+ * subtasks to parallel subagents. Each subagent runs in an isolated context
+ * with a restricted tool set (whatever is visible in the parent's workspace)
+ * and full error recovery; the aggregated result comes back as this tool's
+ * output. Exposure is governed by the tool's `workspaces` visibility, not a
+ * hardcoded runtime check.
  *
  * The parent's taskId + workspace are injected by the orchestrator as
  * `__taskId` / `__workspace`, so the model never supplies them and every
@@ -22,7 +24,7 @@ export function createSubAgentTools(subagents: ISubAgentService): Tool[] {
       'constraints/context — NOT the whole conversation. Subagents run with isolated context and cannot ' +
       'spawn further subagents. Prefer 2–5 well-scoped subagents over one broad one; keep truly ' +
       'dependent work in the same subagent. You will receive a summary of what each accomplished.',
-    workspaces: ['assistant', 'code'],
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
     destructive: false,
     // Orchestrating subagents can take minutes — exempt from the 30s tool cap.
     longRunning: true,
@@ -65,10 +67,10 @@ export function createSubAgentTools(subagents: ISubAgentService): Tool[] {
       if (!parentTaskId) {
         return { text: 'Internal error: missing parent task id; cannot spawn subagents.', isError: true }
       }
+      // Exposure is controlled by the tool's `workspaces` visibility (the
+      // registry only offers this tool where it's listed), so any workspace
+      // that can see it may spawn — no hardcoded workspace restriction here.
       const workspace: WorkspaceId = isWorkspaceId(input.__workspace) ? input.__workspace : 'assistant'
-      if (workspace !== 'assistant' && workspace !== 'code') {
-        return { text: 'Subagents are only available in the assistant and code workspaces.', isError: true }
-      }
       const specs = normalizeSpecs(input.agents)
       if (specs.length === 0) {
         return { text: 'Provide `agents` as a non-empty array of { role, task }.', isError: true }

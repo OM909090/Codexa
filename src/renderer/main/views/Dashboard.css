@@ -52,6 +52,7 @@
 /* Keep real content above the aurora. */
 .cdx-dash__primary,
 .cdx-dash__secondary,
+.cdx-dash__right,
 .cdx-dash__browser {
   position: relative;
   z-index: 1;
@@ -236,7 +237,17 @@
 .cdx-search__input::placeholder { color: var(--cdx-text-muted); }
 
 /* Session rows */
-.cdx-sess-list { display: flex; flex-direction: column; gap: 1px; }
+/* Compact: show ~the top 3 sessions in order, then scroll for the rest so the
+   panel can't dominate the rail. */
+.cdx-sess-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 150px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-right: 2px;
+}
 .cdx-sess-row {
   display: flex;
   align-items: center;
@@ -317,11 +328,47 @@
   transition: width var(--cdx-duration-slow) var(--cdx-ease-out);
 }
 
-/* ── Agent browser split ──────────────────────────────────────────────────── */
-.cdx-dash--browser {
+/* ── Agent browser / file-viewer split ────────────────────────────────────── */
+.cdx-dash--browser,
+.cdx-dash--files {
   grid-template-columns: minmax(360px, 1fr) minmax(440px, 1.25fr);
 }
-.cdx-dash--browser .cdx-dash__secondary {
+/* Widen the right column whenever the render dock is present (browser /
+   whiteboard / file / artifact) so it always uses the full right side instead
+   of the narrow default rail width. */
+.cdx-dash:has(.cdx-dock) {
+  grid-template-columns: minmax(360px, 1fr) minmax(440px, 1.25fr);
+}
+
+/* ── Right column: render dock stacked ABOVE the side-rail panels ───────────
+   The dock (browser / whiteboard / files / artifacts) and the panels rail now
+   live in ONE grid cell (.cdx-dash__right), so the grid always has exactly two
+   children — the panels can no longer wrap into an implicit row over the chat.
+   Without a dock the rail fills the column; with a dock open the panels drop
+   into the free space beneath it and scroll (fixes the overlap + uses the empty
+   space under the Files box). */
+.cdx-dash__right {
+  grid-column: 2;
+  display: flex;
+  flex-direction: column;
+  gap: var(--cdx-space-5);
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+/* No dock present → the rail owns the whole column. */
+.cdx-dash__right > .cdx-dash__secondary {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+/* Dock present → it fills the WHOLE right column and the side-rail hides, so the
+   render area (browser / whiteboard / file / artifact) uses the full right side
+   instead of being boxed into a partial strip. Matches the original layout. */
+.cdx-dash__right > .cdx-dock {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.cdx-dash__right:has(.cdx-dock) > .cdx-dash__secondary {
   display: none;
 }
 .cdx-dash__browser {
@@ -662,7 +709,16 @@
 /* ── Recent tasks (episodic memory) ────────────────────────────────────────
    Compact log of completed tasks: an outcome glyph, the goal (ellipsized),
    and a workspace-tinted meta line. Reuses shared tokens + WORKSPACE_ACCENT. */
-.cdx-episodes { display: flex; flex-direction: column; gap: 2px; }
+/* Compact: show ~the top 3 recent tasks in order, then scroll for the rest. */
+.cdx-episodes {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 156px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-right: 2px;
+}
 .cdx-episode {
   display: flex;
   align-items: flex-start;
@@ -689,3 +745,68 @@
 }
 .cdx-episode__ws { font-weight: 600; text-transform: capitalize; }
 .cdx-episode__tools { display: inline-flex; align-items: center; gap: 3px; margin-left: auto; flex-shrink: 0; }
+
+/* ── Agent communications (compact, scrollable, overflow-safe) ──────────────
+   Replaces the old inline-styled panel. Every row can shrink (min-width: 0),
+   long tokens wrap (overflow-wrap), and the intent/detail are line-clamped so
+   a relay can't blow out the panel height or bleed past the card edge (the
+   clipping seen before). The list shows ~the top 3 relays and scrolls for the
+   rest — matching the Sessions and Recent-tasks panels. */
+.cdx-comm {
+  display: flex;
+  flex-direction: column;
+  gap: var(--cdx-space-2-5);
+  min-width: 0;
+  max-height: 210px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-right: 2px;
+}
+.cdx-comm__row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  font-size: var(--cdx-text-body-sm);
+}
+.cdx-comm__head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.cdx-comm__arrow { flex-shrink: 0; color: var(--cdx-text-tertiary); }
+.cdx-comm__ws {
+  font-weight: 600;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+/* The destination can carry a conversation suffix, so let it ellipsize instead
+   of pushing the status label off the edge. */
+.cdx-comm__ws--to {
+  min-width: 0;
+  flex-shrink: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cdx-comm__status {
+  margin-left: auto;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: var(--cdx-text-caption);
+}
+.cdx-comm__intent,
+.cdx-comm__detail {
+  min-width: 0;
+  font-size: var(--cdx-text-caption);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.cdx-comm__intent { color: var(--cdx-text-muted); }
+.cdx-comm__detail { color: var(--cdx-text-secondary); }

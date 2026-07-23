@@ -129,14 +129,17 @@ class FakeWebContents {
 
 /** The private controller surface this test drives (the production bind seam). */
 interface ControllerInternals {
-  view: { webContents: WebContents } | null
-  bindLifecycle(wc: WebContents): void
+  views: Map<string, { webContents: WebContents }>
+  visibleWorkspace: string | null
+  bindLifecycle(ws: string, wc: WebContents): void
 }
 
 /**
- * Build a controller whose active view is a fake webContents, wired through the
- * SAME `bindLifecycle` production `attach()` uses. Returns the bus-captured
- * `browser:clickmap-stale` reasons + `browser:state` payloads.
+ * Build a per-workspace controller whose 'assistant' view is a fake webContents,
+ * wired through the SAME `bindLifecycle` production uses. The workspace is marked
+ * VISIBLE so its browser events actually emit (the controller now gates
+ * `browser:state`/`clickmap-stale` to the visible workspace to prevent
+ * cross-workspace bleed). Returns the bus-captured stale reasons + states.
  */
 function harness() {
   const bus = new EventBus()
@@ -148,8 +151,11 @@ function harness() {
   const controller = new BrowserController(bus)
   const wc = new FakeWebContents()
   const internals = controller as unknown as ControllerInternals
-  internals.view = { webContents: wc as unknown as WebContents }
-  internals.bindLifecycle(wc as unknown as WebContents)
+  // Seed the per-workspace view directly (no real window) + mark it visible so
+  // its lifecycle events emit; then wire the same lifecycle listeners.
+  internals.views.set('assistant', { webContents: wc as unknown as WebContents })
+  internals.visibleWorkspace = 'assistant'
+  internals.bindLifecycle('assistant', wc as unknown as WebContents)
 
   return { controller, wc, stale, states }
 }
@@ -228,17 +234,18 @@ describe('browser click-map staleness (preservation)', () => {
 })
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Task 9.4 · Property 22 (browser half) — the SSRF/scheme firewall and the
-// click-by-ref targeting contract are UNTOUCHED by the 9.3 staleness work.
+// Browser host/scheme firewall — relaxed for the owner-driven embedded browser.
 //
-// The firewall is exercised through the SAME wired handlers `bindLifecycle`
-// installs on the (fake) webContents — `will-navigate`, `will-redirect`, and the
-// `setWindowOpenHandler` popup handler — so NO product change and NO export of
-// the pure `safeTarget`/`isPrivateHost` helpers is needed: driving the handlers
-// reaches both helpers transitively. `window.open`'s re-navigation to a
-// validated target is captured by spying the public `navigate()` (the real
-// method also does a DNS-resolving check + live loadURL, neither of which can
-// run under the plain-node runner).
+// The embedded browser is visible and owner-only (assistant/code/telegram), so
+// local + LAN targets (localhost, 127.*, RFC1918, *.local) are ALLOWED — opening
+// the owner's own dev server is a core workflow, not SSRF. The firewall still
+// refuses non-http(s) schemes (file/chrome/data/javascript) and the cloud
+// instance-metadata endpoint. It is exercised through the SAME wired handlers
+// `bindLifecycle` installs on the (fake) webContents — `will-navigate`,
+// `will-redirect`, and the `setWindowOpenHandler` popup handler — which reach the
+// pure `safeTarget`/`isBlockedHost` helpers transitively. `window.open`'s
+// re-navigation to a validated target is captured by spying the public
+// `navigate()` (the strict DNS-resolving check was removed with the relaxation).
 // ─────────────────────────────────────────────────────────────────────────────
 
 /** Seeded PRNG (mulberry32) — same seed ⇒ reproducible URL sampling. */
@@ -268,37 +275,43 @@ function firewallHarness() {
   const controller = new BrowserController(bus)
   const wc = new FakeWebContents()
   const internals = controller as unknown as ControllerInternals
-  internals.view = { webContents: wc as unknown as WebContents }
+  internals.views.set('assistant', { webContents: wc as unknown as WebContents })
   const navigateSpy = vi.spyOn(controller, 'navigate').mockResolvedValue(undefined)
-  internals.bindLifecycle(wc as unknown as WebContents)
+  internals.bindLifecycle('assistant', wc as unknown as WebContents)
   return { controller, wc, navigateSpy }
 }
 
-/** Public http(s) targets the firewall MUST allow (canonical: safeTarget(u) === u). */
+/** http(s) targets the firewall MUST allow (canonical: safeTarget(u) === u). The
+ *  embedded browser is owner-driven and visible, so local + LAN dev servers are
+ *  allowed alongside public hosts — opening the owner's own dev server is a core
+ *  workflow, not SSRF. Only the cloud metadata endpoint and non-http(s) schemes
+ *  are refused (see BLOCKED_URLS). */
 const ALLOWED_URLS: string[] = [
   'https://example.com/',
   'http://example.org/',
   'https://github.com/user/repo',
   'https://sub.domain.co.uk/path?q=1',
   'https://api.openai.com/v1/models',
-  'http://93.184.216.34/' // a PUBLIC numeric IP (not loopback / RFC1918 / link-local)
+  'http://93.184.216.34/', // a PUBLIC numeric IP
+  // Local + LAN targets — now allowed (owner's own machine / network).
+  'http://127.0.0.1/',
+  'http://localhost:3000/',
+  'http://[::1]/',
+  'http://10.0.0.5/',
+  'http://172.20.1.1/',
+  'http://192.168.1.10/',
+  'http://printer.local/'
 ]
 
-/** Disallowed targets by host/scheme class the firewall MUST block. */
+/** Disallowed targets the firewall MUST still block: non-http(s) schemes and the
+ *  cloud instance-metadata endpoint (the one host that stays refused). */
 const BLOCKED_URLS: Array<{ label: string; url: string }> = [
   { label: 'file://', url: 'file:///etc/passwd' },
   { label: 'chrome://', url: 'chrome://settings' },
   { label: 'data:', url: 'data:text/html,<h1>x</h1>' },
   { label: 'javascript:', url: 'javascript:alert(1)' },
   { label: 'about: (non-blank)', url: 'about:config' },
-  { label: 'loopback 127.0.0.1', url: 'http://127.0.0.1/' },
-  { label: 'loopback localhost', url: 'http://localhost:3000/' },
-  { label: 'loopback ::1', url: 'http://[::1]/' },
-  { label: 'RFC1918 10.x', url: 'http://10.0.0.5/' },
-  { label: 'RFC1918 172.16–31.x', url: 'http://172.20.1.1/' },
-  { label: 'RFC1918 192.168.x', url: 'http://192.168.1.10/' },
-  { label: 'link-local / cloud metadata 169.254.169.254', url: 'http://169.254.169.254/' },
-  { label: '*.local mDNS', url: 'http://printer.local/' }
+  { label: 'cloud metadata 169.254.169.254', url: 'http://169.254.169.254/' }
 ]
 
 /** A public http(s) URL is permitted by all three handlers; window.open re-navigates. */
@@ -318,7 +331,8 @@ function assertFirewallAllows(url: string, expectedTarget: string): void {
   const response = wc.fireWindowOpen(url)
   expect(response).toEqual({ action: 'deny' })
   expect(navigateSpy).toHaveBeenCalledTimes(1)
-  expect(navigateSpy).toHaveBeenCalledWith(expectedTarget)
+  // window.open re-navigation is now scoped to the view's workspace.
+  expect(navigateSpy).toHaveBeenCalledWith(expectedTarget, 'assistant')
 }
 
 /** A disallowed target is refused by all three handlers; window.open never navigates. */
@@ -338,9 +352,9 @@ function assertFirewallBlocks(url: string): void {
   expect(navigateSpy).not.toHaveBeenCalled()
 }
 
-describe('browser SSRF/scheme firewall preservation (task 9.4, Property 22)', () => {
+describe('browser host/scheme firewall (owner-driven: local/LAN allowed, metadata + non-http blocked)', () => {
   // Exhaustive per-class checks — GUARANTEE every host/scheme class is covered.
-  it('allows every public http(s) target (no preventDefault; window.open re-navigates to it)', () => {
+  it('allows every http(s) target incl. local/LAN (no preventDefault; window.open re-navigates to it)', () => {
     for (const url of ALLOWED_URLS) assertFirewallAllows(url, url)
   })
 
@@ -348,14 +362,14 @@ describe('browser SSRF/scheme firewall preservation (task 9.4, Property 22)', ()
     const { wc, navigateSpy } = firewallHarness()
     const response = wc.fireWindowOpen('example.com')
     expect(response).toEqual({ action: 'deny' })
-    expect(navigateSpy).toHaveBeenCalledWith('https://example.com/')
+    expect(navigateSpy).toHaveBeenCalledWith('https://example.com/', 'assistant')
   })
 
   it('allows about:blank (window.open re-navigates to about:blank)', () => {
     const { wc, navigateSpy } = firewallHarness()
     const response = wc.fireWindowOpen('about:blank')
     expect(response).toEqual({ action: 'deny' })
-    expect(navigateSpy).toHaveBeenCalledWith('about:blank')
+    expect(navigateSpy).toHaveBeenCalledWith('about:blank', 'assistant')
   })
 
   for (const { label, url } of BLOCKED_URLS) {

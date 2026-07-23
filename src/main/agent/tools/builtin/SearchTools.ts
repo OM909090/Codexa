@@ -1,5 +1,6 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
+import type { WorkspaceId } from '@shared/types'
 import type { ToolResult } from '../../../contracts'
 import type { PathValidator } from '../../../security/PathValidator'
 import type { Tool } from '../../types'
@@ -18,7 +19,11 @@ const IGNORED_DIRS = new Set(['.git', 'node_modules', '.venv', '.venv-kokoro', '
  * inside the workspace can't leak the contents of files outside it (e.g. a
  * `link → /home/user/.ssh` planted in the tree).
  */
-export function createSearchTools(getRoot: () => string, paths?: PathValidator): Tool[] {
+export function createSearchTools(
+  getRoot: (ws?: WorkspaceId) => string,
+  paths?: PathValidator,
+  isFullAccess?: (ws: WorkspaceId) => boolean
+): Tool[] {
   const searchFiles: Tool = {
     name: 'search_files',
     description:
@@ -29,7 +34,7 @@ export function createSearchTools(getRoot: () => string, paths?: PathValidator):
       '"path:line: <matched line>" for a content match — with a trailing "… results capped" note when ' +
       'there were more (narrow the query to see the rest). Case-insensitive; skips .git/node_modules/dist ' +
       'and never follows symlinks. Use read_file to open a hit.',
-    workspaces: ['assistant', 'code', 'telegram'],
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
     destructive: false,
     parallelSafe: true,
     timeoutMs: 30_000,
@@ -50,10 +55,14 @@ export function createSearchTools(getRoot: () => string, paths?: PathValidator):
       required: ['query']
     },
     async run(input, signal): Promise<ToolResult> {
-      // Resolved fresh each call so search targets the currently-open project.
-      let base = path.resolve(getRoot())
-      // Firewall the search root (realpath + granted-root + protected blocklist).
-      if (paths) {
+      // Resolved fresh each call, scoped to the CALLING workspace's data root
+      // (or the open project for code), so search stays within that workspace.
+      const ws = input.__workspace
+      let base = path.resolve(getRoot(typeof ws === 'string' ? (ws as WorkspaceId) : undefined))
+      const full = typeof ws === 'string' && isFullAccess ? isFullAccess(ws as WorkspaceId) : false
+      // Firewall the search root (realpath + granted-root + protected blocklist)
+      // — skipped in Full-Access mode so the walk can start from any allowed root.
+      if (paths && !full) {
         try {
           base = paths.validate(base)
         } catch (err) {

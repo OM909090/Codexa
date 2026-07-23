@@ -1,18 +1,23 @@
 import type { ModelInfo } from '@shared/ipc'
 
 /**
- * Default-model resolution from the provider/model registry (§2.25 / Property 18).
+ * Default-model resolution derived PURELY from the live `/models` registry.
  *
- * The defect: the DEFAULT model was a hardcoded string in `settings.ts`
- * (`'anthropic/claude-3.5-sonnet'`) instead of a value derived from the live
- * `/models` registry. This PURE, deterministic function derives a sensible
- * default FROM the registry, keeping the old hardcoded string only as a safe
- * fallback for when `/models` is empty or unreachable — so offline behavior is
- * byte-identical to today and an explicit user choice is never touched (the
- * caller only consults this when NO model has been chosen).
+ * There is intentionally NO hardcoded default model anywhere in the system: a
+ * fixed cross-provider slug (e.g. a Claude/OpenAI name) would be invalid on
+ * NVIDIA NIM and most custom endpoints, so it would 404 every workspace on a
+ * fresh/auto setup. Instead, when the user hasn't chosen a model we pick the
+ * safest one FROM whatever the current provider actually advertises.
  *
- * Selection rule (deterministic + order-independent, so the same registry
- * always yields the same pick regardless of `/models` response order):
+ * This function is PURE + deterministic + order-independent, so the same
+ * registry always yields the same pick regardless of `/models` response order.
+ * The `fallback` argument is whatever the CALLER wants when the registry has no
+ * usable entry — the production caller ({@link
+ * import('./ProviderService').ProviderService}) passes the EMPTY string, which
+ * means "still unresolved" and is turned into an actionable error rather than a
+ * fabricated model id.
+ *
+ * Selection rule:
  *   1. no valid entry (empty / malformed) → return `fallback`;
  *   2. prefer entries with a known positive `contextLength` (a "capable",
  *      fully-described model) — the most context-capable one is the safe
@@ -21,19 +26,7 @@ import type { ModelInfo } from '@shared/ipc'
  *   3. tie-break by `id` ascending so the choice is stable;
  *   4. when NO entry reports a context length, rank by `id` alone — still an
  *      in-registry id (never the fallback), still deterministic.
- *
- * NOTE (Task 7.2): the registry will be consolidated behind
- * `ProviderService.capabilitiesFor(model)`. This resolver reads only the
- * `ModelInfo` fields that mirror those caches, so there is no forward dependency.
  */
-
-/**
- * The historical hardcoded default model, DEMOTED from the `settings.ts` schema
- * default to a last-resort fallback used only when the registry is empty or
- * unreachable. Kept as the single source of the fallback value so
- * `ProviderService.FALLBACK_MODEL` and the resolver agree.
- */
-export const DEFAULT_MODEL_FALLBACK = 'anthropic/claude-3.5-sonnet'
 
 /** A registry entry is usable only if it carries a non-empty string id. */
 function isValid(m: ModelInfo | undefined | null): m is ModelInfo {

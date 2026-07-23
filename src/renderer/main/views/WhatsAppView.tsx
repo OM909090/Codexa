@@ -21,13 +21,17 @@ import type { WhatsAppContact, WhatsAppStatus } from '@shared/types'
 import { useWhatsApp } from '../hooks/useWhatsApp'
 import { useChannelHealth } from '../hooks/useChannelHealth'
 import { useAgentControl } from '../hooks/useAgentControl'
+import { useFileTabs } from '../hooks/useFileTabs'
+import { useRenderArtifacts } from '../hooks/useRenderArtifacts'
 import { useAgentStream, type TimelineTask } from '../hooks/useAgentStream'
+import { deriveAgentActivity } from '../lib/agentActivity'
 import { useStickToBottom } from '../hooks/useStickToBottom'
 import { useSettings } from '../hooks/useSettings'
 import { Button } from '../components/Button'
 import { Toggle } from '../components/Toggle'
+import { AgentActivity } from '../components/AgentActivity'
 import { STOP_LABEL } from '../components/MessageList'
-import { AgentBrowserPane } from './AgentBrowserPane'
+import { RenderDock } from './RenderDock'
 import { pushToast } from '../components/Toast'
 import { fadeUp } from '../lib/motion'
 import './WhatsAppView.css'
@@ -50,8 +54,11 @@ function deriveWaAgentSignal(tasks: TimelineTask[], status: string): WaAgentSign
     }
   }
   if (status === 'running') {
+    // Prefer a transient notice (retry countdown); otherwise show the live
+    // phase (Thinking / Searching the web / …) rather than a static label.
     const notice = t ? [...t.items].reverse().find((it) => it.kind === 'notice') : undefined
-    const text = notice && notice.kind === 'notice' ? notice.text : 'Agent working…'
+    const phase = deriveAgentActivity(t)
+    const text = notice && notice.kind === 'notice' ? notice.text : phase.active ? phase.label : 'Working'
     return { tone: 'working', text, taskId: t?.taskId ?? 'running' }
   }
   return null
@@ -83,6 +90,10 @@ export function WhatsAppView() {
   // the shared AgentBrowserPane in-place instead of yanking the user to the
   // standalone Browser view (see App's agent-control effect + VIEW_EMBEDS_BROWSER).
   const browserCtrl = useAgentControl('whatsapp', 'browser')
+  const fileTabs = useFileTabs('whatsapp')
+  const artifacts = useRenderArtifacts('whatsapp')
+  // Agent whiteboard (tldraw), right-docked in-place like the browser/file panes.
+  const whiteboardCtrl = useAgentControl('whatsapp', 'whiteboard')
   const [query, setQuery] = useState('')
   const [selected, setSelected] = useState<string | null>(null)
 
@@ -108,9 +119,15 @@ export function WhatsAppView() {
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
-    return q
+    const base = q
       ? contacts.filter((c) => c.name.toLowerCase().includes(q) || c.jid.includes(q))
       : contacts
+    // Surface 1:1 chats ABOVE groups so a large group list (often dozens) can't
+    // bury the DM contacts — the "I can only see groups, not contacts" report.
+    // Order within each section preserves the backend's recency sort.
+    const dms = base.filter((c) => c.kind !== 'group')
+    const groups = base.filter((c) => c.kind === 'group')
+    return [...dms, ...groups]
   }, [contacts, query])
 
   const selectedMsgs = selected ? messages[selected] ?? [] : []
@@ -131,7 +148,7 @@ export function WhatsAppView() {
   }
 
   return (
-    <div className={`cdx-wa ${browserCtrl.active ? 'cdx-wa--browser' : ''}`}>
+    <div className={`cdx-wa ${browserCtrl.active || fileTabs.files.length > 0 || artifacts.artifacts.length > 0 || whiteboardCtrl.active ? 'cdx-wa--browser' : ''}`}>
       <motion.header className="cdx-wa__head" variants={fadeUp} initial="hidden" animate="visible">
         <div className="cdx-wa__title">
           <span className="cdx-wa__logo"><MessageCircle size={16} /></span>
@@ -171,20 +188,22 @@ export function WhatsAppView() {
       {showAgentStrip && agentSignal && (
         <div className={`cdx-wa__agent cdx-wa__agent--${agentSignal.tone}`} role="status" aria-live="polite">
           {agentSignal.tone === 'working' ? (
-            <Loader2 size={13} className="cdx-spin" />
+            <AgentActivity label={agentSignal.text} />
           ) : (
-            <AlertTriangle size={13} />
-          )}
-          <span className="cdx-wa__agent-text">{agentSignal.text}</span>
-          {agentDismissible && (
-            <button
-              className="cdx-wa__agent-x"
-              onClick={() => setDismissedTask(agentSignal.taskId)}
-              aria-label="Dismiss agent message"
-              title="Dismiss"
-            >
-              <X size={13} />
-            </button>
+            <>
+              <AlertTriangle size={13} />
+              <span className="cdx-wa__agent-text">{agentSignal.text}</span>
+              {agentDismissible && (
+                <button
+                  className="cdx-wa__agent-x"
+                  onClick={() => setDismissedTask(agentSignal.taskId)}
+                  aria-label="Dismiss agent message"
+                  title="Dismiss"
+                >
+                  <X size={13} />
+                </button>
+              )}
+            </>
           )}
         </div>
       )}
@@ -311,13 +330,15 @@ export function WhatsAppView() {
         </div>
       )}
 
-      {browserCtrl.active && (
-        <AgentBrowserPane
-          workspace="whatsapp"
-          prompt={browserCtrl.prompt}
-          onClose={browserCtrl.close}
-        />
-      )}
+      <RenderDock
+        workspace="whatsapp"
+        browser={browserCtrl}
+        whiteboard={whiteboardCtrl}
+        files={fileTabs.files}
+        onCloseFile={fileTabs.close}
+        artifacts={artifacts.artifacts}
+        onCloseArtifact={artifacts.close}
+      />
     </div>
   )
 }

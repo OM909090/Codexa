@@ -18,13 +18,12 @@ import {
   AlertTriangle,
   Lock,
   MessageCircle,
-  Database,
   Cpu,
   Video,
   Brain,
   Sparkles
 } from 'lucide-react'
-import type { ModelInfo, DeepPartial } from '@shared/ipc'
+import type { ModelInfo, DeepPartial, CuaDriverStatus } from '@shared/ipc'
 import type { VoiceOption, VoiceEngineInfo } from '@shared/types'
 import type { Settings as SettingsType } from '@shared/settings'
 import { codexa, hasBridge } from '../lib/api'
@@ -36,21 +35,21 @@ import './Settings.css'
 type TabId =
   | 'provider'
   | 'voice'
+  | 'desktop'
   | 'appearance'
   | 'telegram'
   | 'whatsapp'
   | 'search'
-  | 'memory'
   | 'about'
 
 const TABS: { id: TabId; label: string; icon: typeof Key }[] = [
   { id: 'provider', label: 'Provider', icon: Key },
   { id: 'voice', label: 'Voice', icon: Mic },
+  { id: 'desktop', label: 'Desktop', icon: Cpu },
   { id: 'appearance', label: 'Appearance', icon: Palette },
   { id: 'telegram', label: 'Telegram', icon: Send },
   { id: 'whatsapp', label: 'WhatsApp', icon: MessageCircle },
   { id: 'search', label: 'Search', icon: Search },
-  { id: 'memory', label: 'Memory', icon: Database },
   { id: 'about', label: 'About', icon: Info }
 ]
 
@@ -80,11 +79,9 @@ export function Settings() {
   // every character; seeded from settings once loaded.
   const [baseUrlDraft, setBaseUrlDraft] = useState('')
   const providerBaseURL = settings?.provider.baseURL
-  // Categorize the provider's model list so each picker shows only its kind: the
-  // chat/subagent dropdowns list chat models, the Memory tab lists embedding
-  // models. A provider like NVIDIA NIM returns all kinds in one /models list.
+  // The chat/subagent model dropdowns list CHAT models only — a provider like
+  // NVIDIA NIM returns embedding/image/rerank models in the same /models list.
   const chatModels = models.filter((m) => (m.kind ?? 'chat') === 'chat')
-  const embeddingModels = models.filter((m) => m.kind === 'embedding')
 
   const loadModels = useCallback(async () => {
     if (!hasBridge) return
@@ -514,6 +511,41 @@ export function Settings() {
           </Section>
         )}
 
+        {tab === 'desktop' && (
+          <Section
+            title="Desktop control"
+            subtitle="How the agent drives your machine. Background (cua-driver) acts without moving your cursor or stealing focus; foreground (xdotool) is the visible takeover."
+          >
+            <ToggleField
+              label="Background engine (cua-driver)"
+              hint="When on AND installed, the agent clicks/types/scrolls in the BACKGROUND — your cursor and focus stay put. When off or not installed, it uses the visible foreground engine (xdotool). Either way desktop control works."
+              checked={settings.desktopControl.cuaEnabled}
+              onChange={(v) => commit({ desktopControl: { cuaEnabled: v } })}
+            />
+            <Field
+              label="Default mode"
+              hint="Which engine the agent uses unless it explicitly switches. Background falls back to foreground automatically when cua-driver isn't available."
+            >
+              <select
+                className="cdx-input"
+                value={settings.desktopControl.defaultMode}
+                onChange={(e) => commit({ desktopControl: { defaultMode: e.target.value as 'background' | 'foreground' } })}
+              >
+                <option value="background">Background — cua-driver (no cursor/focus steal)</option>
+                <option value="foreground">Foreground — xdotool (visible takeover)</option>
+              </select>
+            </Field>
+            <CuaDriverField />
+            <TextField
+              label="cua binary path (optional)"
+              hint="Leave blank to auto-detect (~/.local/bin, PATH). Set only if you installed cua-driver somewhere custom."
+              value={settings.desktopControl.cuaBinPath}
+              placeholder="~/.local/bin/cua-driver"
+              onCommit={(v) => commit({ desktopControl: { cuaBinPath: v.trim() } })}
+            />
+          </Section>
+        )}
+
         {tab === 'appearance' && (
           <Section title="Appearance" subtitle="Accent color and motion preferences.">
             <Field label="Accent color">
@@ -642,7 +674,7 @@ export function Settings() {
             />
             <TextField
               label="Group agent tag"
-              hint='Mention this in a group (e.g. "@jarvis do X") to summon the agent into that group. "@jarvis _hold" pauses it there.'
+              hint='Mention this in a group (e.g. "@jarvis do X" or "@jarvis_message do X") to summon the agent. "@jarvis_hold" pauses it there; "@jarvis_resume" brings it back.'
               value={settings.whatsapp.agentTag}
               placeholder="jarvis"
               onCommit={(v) => commit({ whatsapp: { agentTag: v.trim() } })}
@@ -696,95 +728,6 @@ export function Settings() {
               max={50}
               onCommit={(n) => commit({ search: { maxResults: n } })}
             />
-          </Section>
-        )}
-
-        {tab === 'memory' && (
-          <Section
-            title="Memory & Retrieval"
-            subtitle="Semantic memory (vector-embedding RAG): your turns are embedded and the most relevant ones are recalled into context on every message. The embedding model is chosen from your provider and is used across every workspace."
-          >
-            <ToggleField
-              label="Enable semantic memory"
-              hint="Embed past turns and retrieve the most relevant ones each message. Degrades to a no-op if the embedding endpoint is unavailable, so it's safe to leave on."
-              checked={settings.retrieval.enabled}
-              onChange={(v) => commit({ retrieval: { enabled: v } })}
-            />
-            <Field
-              label="Embedding model"
-              hint={
-                embeddingModels.length > 0
-                  ? 'Embedding models detected from your provider. The selected one is used for retrieval in every workspace.'
-                  : 'No embedding models detected — type one (e.g. nvidia/nv-embedqa-e5-v5 or text-embedding-3-small), or Refresh the model list on the Provider tab.'
-              }
-            >
-              <div className="cdx-model-row">
-                {embeddingModels.length > 0 ? (
-                  <select
-                    className="cdx-input"
-                    value={settings.retrieval.embedModel}
-                    onChange={(e) => commit({ retrieval: { embedModel: e.target.value } })}
-                  >
-                    {embeddingModels.some((m) => m.id === settings.retrieval.embedModel) ? null : (
-                      <option value={settings.retrieval.embedModel}>
-                        {settings.retrieval.embedModel || 'Select an embedding model…'}
-                      </option>
-                    )}
-                    {embeddingModels.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.name}
-                        {m.contextLength ? ` · ${Math.round(m.contextLength / 1000)}k` : ''}
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <input
-                    className="cdx-input"
-                    value={settings.retrieval.embedModel}
-                    placeholder="nvidia/nv-embedqa-e5-v5"
-                    onChange={(e) => commit({ retrieval: { embedModel: e.target.value } })}
-                  />
-                )}
-                <button
-                  className="cdx-model-refresh"
-                  onClick={() => void loadModels()}
-                  disabled={modelsLoading}
-                  aria-label="Refresh model list"
-                  title="Fetch models from the provider"
-                >
-                  {modelsLoading ? <Loader2 size={14} className="cdx-spin" /> : <RefreshCw size={14} />}
-                </button>
-              </div>
-            </Field>
-            <TextField
-              label="Embeddings Base URL (optional)"
-              hint="Blank = reuse the chat provider's Base URL + key. Set this to run embeddings on a different endpoint (e.g. a local server)."
-              value={settings.retrieval.baseURL}
-              placeholder="(reuse provider)"
-              onCommit={(v) => commit({ retrieval: { baseURL: v } })}
-            />
-            <NumberField
-              label="Max retrieved memories"
-              hint="How many relevant memories to inject per message (1–50)."
-              value={settings.retrieval.maxResults}
-              min={1}
-              max={50}
-              onCommit={(n) => commit({ retrieval: { maxResults: n } })}
-            />
-            <Field
-              label={`Min similarity — ${settings.retrieval.minScore.toFixed(2)}`}
-              hint="Only memories at least this cosine-similar to your message are recalled. Higher = stricter."
-            >
-              <input
-                className="cdx-range"
-                type="range"
-                min={0}
-                max={1}
-                step={0.05}
-                value={settings.retrieval.minScore}
-                onChange={(e) => commit({ retrieval: { minScore: Number(e.target.value) } })}
-              />
-            </Field>
           </Section>
         )}
 
@@ -862,6 +805,114 @@ function AboutCard({ title, value }: { title: string; value: string }) {
     <div className="cdx-about__card">
       <span className="cdx-about__card-title">{title}</span>
       <span className="cdx-about__card-value">{value}</span>
+    </div>
+  )
+}
+
+/**
+ * cua-driver status + install/update control. Reads live status on mount; the
+ * Install button runs trycua's official open-source installer (USER-INITIATED)
+ * and reflects the fresh result. When it reports available, the agent switches
+ * to the background engine automatically — no app restart. When unavailable,
+ * the visible foreground (xdotool) engine keeps desktop control working.
+ */
+function CuaDriverField() {
+  const [status, setStatus] = useState<CuaDriverStatus | null>(null)
+  const [installing, setInstalling] = useState(false)
+
+  const refresh = useCallback(() => {
+    if (!hasBridge) return
+    void codexa.getCuaDriverStatus().then(setStatus).catch(() => setStatus(null))
+  }, [])
+  useEffect(() => {
+    refresh()
+  }, [refresh])
+
+  const install = async (): Promise<void> => {
+    if (!hasBridge || installing) return
+    setInstalling(true)
+    try {
+      const s = await codexa.installCuaDriver()
+      setStatus(s)
+      pushToast(
+        s.available
+          ? 'cua-driver installed — background desktop control is ready.'
+          : s.installed
+            ? 'cua-driver installed. The daemon will start on demand.'
+            : 'cua-driver install did not complete — check your connection and the logs.',
+        s.available || s.installed ? 'info' : 'error'
+      )
+    } catch {
+      pushToast('cua-driver install failed — check your connection and try again.', 'error')
+    } finally {
+      setInstalling(false)
+    }
+  }
+
+  const state: 'ready' | 'installed' | 'missing' | 'unknown' = !status
+    ? 'unknown'
+    : status.available
+      ? 'ready'
+      : status.installed
+        ? 'installed'
+        : 'missing'
+  const label =
+    state === 'ready'
+      ? 'Background engine ready'
+      : state === 'installed'
+        ? 'Installed — daemon starts on demand'
+        : state === 'missing'
+          ? 'Not installed — using foreground (xdotool) fallback'
+          : 'Checking…'
+
+  return (
+    <div className="cdx-field">
+      <label className="cdx-field__label">cua-driver</label>
+      <div className="cdx-list-editor" style={{ alignItems: 'center', gap: 8 }}>
+        {state === 'ready' ? (
+          <Check size={15} />
+        ) : state === 'missing' ? (
+          <AlertTriangle size={15} />
+        ) : (
+          <Loader2 size={15} className={state === 'unknown' ? 'cdx-spin' : ''} />
+        )}
+        <span>{label}</span>
+        {status?.version ? <span className="cdx-list-chip">{status.version}</span> : null}
+      </div>
+      <div className="cdx-list-add">
+        <button
+          className="cdx-model-refresh"
+          style={{ width: 'auto', padding: '0 12px', fontSize: 12 }}
+          type="button"
+          onClick={() => void install()}
+          disabled={installing}
+        >
+          {installing ? (
+            <>
+              <Loader2 size={13} className="cdx-spin" /> Installing…
+            </>
+          ) : (
+            <>
+              <Download size={13} /> {state === 'missing' || state === 'unknown' ? 'Install cua-driver' : 'Update'}
+            </>
+          )}
+        </button>
+        <button
+          className="cdx-model-refresh"
+          style={{ width: 'auto', padding: '0 12px', fontSize: 12 }}
+          type="button"
+          onClick={refresh}
+          disabled={installing}
+          title="Re-check status"
+          aria-label="Re-check cua-driver status"
+        >
+          <RefreshCw size={13} />
+        </button>
+      </div>
+      <p className="cdx-field__hint">
+        Runs trycua&apos;s official open-source installer into a user path (no admin needed), or run{' '}
+        <code>npm run setup:cua</code>.{status ? ` · ${status.binPath}` : ''}
+      </p>
     </div>
   )
 }

@@ -2,28 +2,62 @@
  * Provider image normalization.
  *
  * Vision providers (Anthropic / Bedrock Claude, OpenAI-compatible gateways)
- * validate that an image's DECLARED media type matches its ACTUAL bytes, and
- * accept only a small set of formats. A mislabeled or unsupported image is
- * rejected with a 400 — and some gateways then enter a multi-minute COOLDOWN
- * during which every subsequent request (even valid text) fails. To make sure
- * we never trip that, we sniff the real type from the magic bytes and:
+ * validate that an image's DECLARED media type matches its ACTUAL bytes, accept
+ * only a small set of formats, AND reject images that exceed their size /
+ * dimension limits. Any of these is a hard 400 — and some gateways then enter a
+ * multi-minute COOLDOWN during which every subsequent request (even valid text)
+ * fails. To make sure we never trip that, we sniff the real type from the magic
+ * bytes and, up front (before the request body is built):
  *
  *   • pass PNG / JPEG through with the CORRECT media type (fixing any mislabel
- *     — this alone fixes the confirmed IMAGE_MIME_MISMATCH trigger);
- *   • transcode GIF / WebP / BMP / anything else decodable to PNG via Electron's
- *     `nativeImage`, so the declared type always matches the bytes;
+ *     — the confirmed IMAGE_MIME_MISMATCH trigger) WHEN they are already within
+ *     the size/dimension budget;
+ *   • DOWNSCALE + re-encode any image whose longest edge or decoded byte size
+ *     exceeds the budget — a full-resolution / multi-monitor screenshot or a
+ *     large pasted photo is the confirmed IMAGE_FORMAT_UNSUPPORTED ("could not
+ *     process image") trigger on strict gateways;
+ *   • transcode GIF / WebP / BMP / anything else decodable to PNG (also bounded)
+ *     so the declared type always matches the bytes;
  *   • drop anything we can't decode (returns null → caller omits it + notes),
  *     rather than sending bytes that would trip the provider.
  *
  * `nativeImage` is an Electron main API. It is loaded through a GUARDED dynamic
- * import so this module also works under vitest/node (where transcoding is
- * unavailable): the pure PNG/JPEG passthrough — which is the confirmed
- * mismatch fix — still works everywhere; only the exotic-format transcode
- * degrades to "drop" when Electron isn't present.
+ * import so this module also works under vitest/node (where transcoding and
+ * resizing are unavailable): the pure PNG/JPEG passthrough — the confirmed
+ * mismatch fix — still works everywhere; only the resize / exotic-format
+ * transcode degrades to "ship the original bytes" (passthrough) or "drop"
+ * (exotic) when Electron isn't present, so a bad image is never emitted.
+ *
+ * Every DROP (a `null` return) is logged with a concrete reason — an omitted
+ * image is surfaced to the user as a notice, and this log is what turns that
+ * notice from a mystery ("couldn't be converted") into something diagnosable
+ * (unreadable bytes vs unsupported format vs remote-fetch failure).
  */
+
+import { createLogger } from '@shared/logger'
+
+const log = createLogger('provider:image')
 
 /** Media types a provider accepts verbatim (declared must equal sniffed). */
 const PASSTHROUGH_TYPES = new Set(['image/png', 'image/jpeg'])
+
+/**
+ * Longest edge (px) we are willing to send. Anthropic already downsamples
+ * anything larger than ~1568px on the long edge, and strict gateways reject
+ * very large images outright, so capping here both prevents the rejection and
+ * cuts token cost with no perceptible loss. Coordinate tools are unaffected:
+ * pointer coordinates are normalized [0,1] and scaled to the LIVE display
+ * geometry, not to the resolution of the image we ship to the model.
+ */
+const MAX_EDGE = 1568
+
+/**
+ * Max DECODED image byte size we are willing to send. Providers reject images
+ * above ~5MB ("could not process image"); we keep a safety margin below that so
+ * the base64-inflated wire payload also stays comfortably within request-size
+ * limits.
+ */
+const MAX_BYTES = 4_500_000
 
 export interface ProviderImage {
   /** Media type that MATCHES the actual bytes (never the caller's label). */
@@ -56,25 +90,47 @@ export function sniffImageType(buf: Buffer): string | null {
   return null
 }
 
-/** Parse a base64 `data:` URL into its declared media type + decoded bytes. */
+/**
+ * Parse a base64 `data:` URL into its declared media type + decoded bytes.
+ * Lenient by design so we normalize (rather than silently drop) the real-world
+ * variants a capture / paste / MCP server can produce:
+ *   • media-type PARAMETERS before the `;base64` marker (e.g.
+ *     `data:image/png;charset=utf-8;base64,…`) — the strict form only allowed a
+ *     bare type and rejected these, sending the raw (unnormalized) URL instead;
+ *   • surrounding whitespace and newline-wrapped base64 payloads;
+ *   • case-insensitive `data:` / `;base64` markers.
+ * Non-base64 data URLs (e.g. `data:image/svg+xml,<svg…>`) are rejected — we only
+ * ship base64 image payloads, and SVG/text is not a provider-accepted format.
+ */
 function parseDataUrl(url: string): { declared: string; buf: Buffer } | null {
-  const m = /^data:([^;,]*);base64,(.*)$/is.exec(url)
+  const m = /^\s*data:([^,]*?)(;base64)?,([\s\S]*)$/i.exec(url)
   if (!m) return null
-  const declared = (m[1] ?? '').toLowerCase()
-  const payload = m[2] ?? ''
-  // Buffer.from(..'base64') is lenient and never throws; guard on the decoded
-  // length so a blank/failed capture (empty payload) is dropped, not sent.
+  const isBase64 = Boolean(m[2])
+  if (!isBase64) return null
+  // Strip any media-type parameters (charset, etc.) — we sniff the real type
+  // from the bytes anyway, so the declared value is advisory only.
+  const declared = (m[1] ?? '').trim().toLowerCase().split(';')[0] ?? ''
+  const payload = m[3] ?? ''
+  // Buffer.from(..'base64') is lenient (ignores embedded whitespace/newlines)
+  // and never throws; guard on the decoded length so a blank/failed capture
+  // (empty payload) is dropped, not sent.
   const buf = Buffer.from(payload, 'base64')
   if (buf.length < 8) return null
   return { declared, buf }
+}
+
+/** Assemble a base64 `data:` URL from a media type + raw bytes. */
+function toDataUrl(mediaType: string, buf: Buffer): string {
+  return `data:${mediaType};base64,${buf.toString('base64')}`
 }
 
 /**
  * SYNCHRONOUS normalization used by the pure wire builders. Accepts only
  * already-provider-safe formats (PNG/JPEG), returning them with the media type
  * corrected to the sniffed bytes. Returns null for anything else — those are
- * expected to have been transcoded up front by {@link normalizeImageUrl}; if
- * one still reaches here it is dropped rather than risking a provider 400.
+ * expected to have been transcoded/downscaled up front by
+ * {@link normalizeImageUrl}; if one still reaches here it is dropped rather than
+ * risking a provider 400.
  */
 export function dataUrlToProviderImage(url: string): ProviderImage | null {
   const parsed = parseDataUrl(url)
@@ -86,8 +142,17 @@ export function dataUrlToProviderImage(url: string): ProviderImage | null {
   return null
 }
 
+/** Minimal structural view of Electron's `NativeImage` (only what we use). */
+interface NativeImageHandle {
+  isEmpty(): boolean
+  getSize(): { width: number; height: number }
+  resize(opts: { width?: number; height?: number; quality?: 'good' | 'better' | 'best' }): NativeImageHandle
+  toPNG(): Buffer
+  toJPEG(quality: number): Buffer
+}
+type NativeImageStatic = { createFromBuffer(b: Buffer): NativeImageHandle }
+
 /** Cached `nativeImage` handle: `undefined` = not tried, `null` = unavailable. */
-type NativeImageStatic = { createFromBuffer(b: Buffer): { isEmpty(): boolean; toPNG(): Buffer } }
 let nativeImageCache: NativeImageStatic | null | undefined
 
 /** Load Electron's `nativeImage` defensively (absent under vitest/node). */
@@ -105,17 +170,148 @@ async function getNativeImage(): Promise<NativeImageStatic | null> {
   return nativeImageCache
 }
 
-/** Transcode arbitrary decodable image bytes to PNG. Null when Electron's
- *  decoder is unavailable or the bytes can't be decoded. */
-async function transcodeToPng(buf: Buffer): Promise<Buffer | null> {
-  const ni = await getNativeImage()
-  if (!ni) return null
+/** Decode bytes into a NativeImage, or null when undecodable / empty. */
+function decode(ni: NativeImageStatic, buf: Buffer): NativeImageHandle | null {
   try {
     const img = ni.createFromBuffer(buf)
-    if (img.isEmpty()) return null
-    const png = img.toPNG()
-    return png.length > 0 ? png : null
+    return img.isEmpty() ? null : img
   } catch {
+    return null
+  }
+}
+
+/** Resize options that scale the LONGEST edge down to {@link MAX_EDGE} while
+ *  preserving aspect ratio (nativeImage infers the missing dimension). */
+function fitLongEdge(size: { width: number; height: number }): {
+  width?: number
+  height?: number
+  quality: 'better'
+} {
+  return size.width >= size.height
+    ? { width: MAX_EDGE, quality: 'better' }
+    : { height: MAX_EDGE, quality: 'better' }
+}
+
+/**
+ * Re-encode a decoded image into a provider-safe, size-bounded data URL:
+ *   • downscale so the longest edge ≤ {@link MAX_EDGE} (skipped when already
+ *     smaller — then we only re-encode to shrink an over-{@link MAX_BYTES}
+ *     payload);
+ *   • prefer PNG (lossless, ideal for UI screenshots); fall back to JPEG when
+ *     the PNG is still over the byte budget (photographic content compresses
+ *     far better as JPEG).
+ * Returns null only when the encoder yields nothing usable.
+ */
+function reencode(img: NativeImageHandle): string | null {
+  const size = img.getSize()
+  const scaled = Math.max(size.width, size.height) > MAX_EDGE ? img.resize(fitLongEdge(size)) : img
+  const png = scaled.toPNG()
+  if (png && png.length > 0 && png.length <= MAX_BYTES) return toDataUrl('image/png', png)
+  // PNG missing or still too large → try JPEG, which is dramatically smaller for
+  // photos/complex frames.
+  const jpeg = scaled.toJPEG(80)
+  if (jpeg && jpeg.length > 0) return toDataUrl('image/jpeg', jpeg)
+  // Last resort: an oversized PNG is still a VALID image the provider may accept
+  // (and is preferable to dropping the frame entirely).
+  if (png && png.length > 0) return toDataUrl('image/png', png)
+  return null
+}
+
+/** Ceiling on bytes downloaded for a remote image before giving up (pre-decode,
+ *  so above the decoded {@link MAX_BYTES} to allow for compressed formats). */
+const MAX_REMOTE_FETCH_BYTES = 8_000_000
+/** Header+body deadline for a remote image fetch. */
+const REMOTE_FETCH_TIMEOUT_MS = 8_000
+
+/**
+ * Best-effort SSRF guard: reject loopback / link-local / private / cloud-metadata
+ * hosts so a remote image URL can't be used to probe the local network. Operates
+ * on the hostname only (a full resolve-and-check is out of scope); combined with
+ * the desktop threat model (URLs originate from the user's own agent/history, not
+ * arbitrary external input) this blocks the obvious targets.
+ */
+function isBlockedImageHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  if (!h) return true
+  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) return true
+  if (h === '0.0.0.0' || h === '::1' || h === '::') return true
+  if (h === '169.254.169.254' || h === 'metadata.google.internal') return true // cloud metadata endpoints
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h)
+  if (v4) {
+    const a = Number(v4[1])
+    const b = Number(v4[2])
+    if (a === 127 || a === 10 || a === 0) return true // loopback / private / "this host"
+    if (a === 169 && b === 254) return true // link-local
+    if (a === 192 && b === 168) return true // private
+    if (a === 172 && b >= 16 && b <= 31) return true // private
+  }
+  if (h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80')) return true // IPv6 ULA / link-local
+  return false
+}
+
+/**
+ * Fetch + VERIFY a remote image so the provider only ever receives bytes we have
+ * CONFIRMED are a supported image. This closes the "pass any http(s) URL straight
+ * through" gap: a non-image URL (e.g. an HTML page mistaken for an image) is a
+ * hard provider 400 that can trip a cooldown. Bounded by the SSRF host guard, a
+ * timeout, and a size cap; the downloaded bytes are then routed through the SAME
+ * data-URL normalizer (magic-byte sniff → transcode/downscale). Returns null on
+ * ANY failure so the caller simply omits the image (with a notice).
+ */
+async function normalizeRemoteImage(url: string): Promise<string | null> {
+  let hostname: string
+  try {
+    hostname = new URL(url).hostname
+  } catch {
+    log.warn('remote image dropped: unparseable URL')
+    return null
+  }
+  if (isBlockedImageHost(hostname)) {
+    log.warn(`remote image dropped: host ${hostname} blocked by the SSRF guard`)
+    return null
+  }
+  try {
+    const res = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(REMOTE_FETCH_TIMEOUT_MS) })
+    if (!res.ok) {
+      log.warn(`remote image dropped: HTTP ${res.status} fetching ${hostname}`)
+      return null
+    }
+    // A redirect could have landed on an internal host (the pre-fetch guard only
+    // saw the ORIGINAL url). Re-validate the FINAL url's host to close a
+    // redirect-to-metadata blind SSRF.
+    if (res.url) {
+      try {
+        if (isBlockedImageHost(new URL(res.url).hostname)) {
+          log.warn('remote image dropped: redirected to a host blocked by the SSRF guard')
+          return null
+        }
+      } catch {
+        /* unparseable final url — fall through to the content-type + magic-byte checks */
+      }
+    }
+    // Reject obvious non-images early via the declared content type (HTML/JSON/…),
+    // but never TRUST it — the magic-byte sniff below is authoritative.
+    const ctype = (res.headers.get('content-type') ?? '').toLowerCase().trim()
+    if (ctype && !ctype.startsWith('image/')) {
+      log.warn(`remote image dropped: non-image content-type "${ctype}" from ${hostname}`)
+      return null
+    }
+    const ab = await res.arrayBuffer()
+    if (ab.byteLength === 0 || ab.byteLength > MAX_REMOTE_FETCH_BYTES) {
+      log.warn(`remote image dropped: body ${ab.byteLength} bytes is empty or over the ${MAX_REMOTE_FETCH_BYTES}-byte fetch cap`)
+      return null
+    }
+    const buf = Buffer.from(ab)
+    const sniffed = sniffImageType(buf)
+    if (!sniffed) {
+      log.warn(`remote image dropped: ${buf.length} bytes from ${hostname} are not a recognized image`)
+      return null // not a recognized image → drop, don't gamble
+    }
+    // Re-enter the data-URL path so remote images get the exact same passthrough
+    // / transcode / downscale treatment as pasted or captured ones.
+    return await normalizeImageUrl(toDataUrl(sniffed, buf))
+  } catch (err) {
+    log.warn(`remote image dropped: fetch failed for ${hostname} (${err instanceof Error ? err.message : String(err)})`)
     return null
   }
 }
@@ -123,26 +319,71 @@ async function transcodeToPng(buf: Buffer): Promise<Buffer | null> {
 /**
  * ASYNC full normalization for one image URL, run up front (before the request
  * body is built):
- *   • http(s) URL   → returned as-is (the provider fetches it);
- *   • PNG/JPEG data → corrected data: URL (media type matched to bytes);
- *   • other data    → transcoded to a PNG data: URL via `nativeImage`;
+ *   • http(s) URL   → FETCHED + verified + normalized to a provider-safe data
+ *     URL (or dropped) — never passed through unverified;
+ *   • PNG/JPEG data within budget → corrected data: URL (media type matched to
+ *     bytes);
+ *   • PNG/JPEG data over the size/dimension budget → downscaled + re-encoded;
+ *   • other data (GIF/WebP/BMP/…) → transcoded (and bounded) to a PNG/JPEG
+ *     data: URL via `nativeImage`;
  *   • undecodable / non-image → null (caller omits it).
  */
 export async function normalizeImageUrl(url: string): Promise<string | null> {
-  if (/^https?:\/\//i.test(url)) return url
+  if (/^https?:\/\//i.test(url)) return normalizeRemoteImage(url)
   const parsed = parseDataUrl(url)
-  if (!parsed) return null
-  const sniffed = sniffImageType(parsed.buf)
-  if (sniffed && PASSTHROUGH_TYPES.has(sniffed)) {
-    return `data:${sniffed};base64,${parsed.buf.toString('base64')}`
+  if (!parsed) {
+    // Not a base64 `data:` URL (e.g. a non-base64 data URL like `data:image/
+    // svg+xml,<svg…>`, a blank/failed capture, or a payload under 8 bytes).
+    log.warn(`image dropped: not a decodable base64 data: URL (starts with "${url.slice(0, 24)}", length ${url.length})`)
+    return null
   }
-  const png = await transcodeToPng(parsed.buf)
-  return png ? `data:image/png;base64,${png.toString('base64')}` : null
+  const sniffed = sniffImageType(parsed.buf)
+  const ni = await getNativeImage()
+
+  if (sniffed && PASSTHROUGH_TYPES.has(sniffed)) {
+    // Already a provider-safe format. Without the native decoder (vitest/node)
+    // we can't measure or resize, so ship the bytes with the corrected media
+    // type — the confirmed mismatch fix, unchanged from before.
+    if (!ni) return toDataUrl(sniffed, parsed.buf)
+    const img = decode(ni, parsed.buf)
+    // Decode failed but the magic bytes are a real PNG/JPEG → ship as-is.
+    if (!img) return toDataUrl(sniffed, parsed.buf)
+    const size = img.getSize()
+    const withinBudget = Math.max(size.width, size.height) <= MAX_EDGE && parsed.buf.length <= MAX_BYTES
+    // Within limits → passthrough the ORIGINAL bytes (no needless re-encode).
+    if (withinBudget) return toDataUrl(sniffed, parsed.buf)
+    // Oversized → downscale / re-encode; if the encoder somehow yields nothing,
+    // fall back to the original bytes rather than dropping the frame.
+    return reencode(img) ?? toDataUrl(sniffed, parsed.buf)
+  }
+
+  // Exotic / unknown format → must decode to transcode. No decoder available
+  // (vitest/node) → drop rather than ship bytes the provider would reject.
+  if (!ni) {
+    log.warn(
+      `image dropped: ${sniffed ?? 'unrecognized bytes'} needs the native decoder to transcode, but it is unavailable (declared "${parsed.declared || 'none'}", ${parsed.buf.length} bytes)`
+    )
+    return null
+  }
+  const img = decode(ni, parsed.buf)
+  if (!img) {
+    log.warn(
+      `image dropped: native decoder could not read the bytes (sniffed ${sniffed ?? 'nothing'}, declared "${parsed.declared || 'none'}", ${parsed.buf.length} bytes) — likely corrupt or an unsupported codec`
+    )
+    return null
+  }
+  const out = reencode(img)
+  if (!out) {
+    log.warn(
+      `image dropped: re-encode produced no usable PNG/JPEG (sniffed ${sniffed ?? 'unknown'}, ${parsed.buf.length} bytes)`
+    )
+  }
+  return out
 }
 
 /** SYNC variant of {@link normalizeImageUrl} for the OpenAI wire path: keeps
  *  http(s) URLs, corrects PNG/JPEG data URLs, drops everything else (already
- *  transcoded up front). */
+ *  transcoded/downscaled up front). */
 export function providerImageUrlSync(url: string): string | null {
   if (/^https?:\/\//i.test(url)) return url
   const img = dataUrlToProviderImage(url)

@@ -41,7 +41,11 @@ const FORWARDS: ReadonlyArray<readonly [BusEventName, string]> = [
   ['channel:health', IPC.channelHealth],
   ['activity:changed', IPC.activityChanged],
   ['artifact:changed', IPC.artifactChanged],
-  ['browser:clickmap-stale', IPC.browserClickmapStale]
+  ['browser:clickmap-stale', IPC.browserClickmapStale],
+  ['agent:comm', IPC.agentComm],
+  ['file:open', IPC.fileOpen],
+  ['whiteboard:changed', IPC.whiteboardChanged],
+  ['whiteboard:draw', IPC.whiteboardDraw]
 ]
 
 /**

@@ -1,4 +1,4 @@
-import type { AgentEvent, AppError, IslandState, VoiceState, VoiceOption, VoiceEngineInfo, WorkspaceId, PlatformId, Rect, BrowserState, BrowserAction, AgentControl, WhatsAppState, WhatsAppContact, WhatsAppMessage, KgNodeType, KgEdgeType, ToolUseBlock, ToolResultPayload, ChannelHealth, ToolFailure, ActivitySnapshot } from './types'
+import type { AgentEvent, AppError, IslandState, VoiceState, VoiceOption, VoiceEngineInfo, WorkspaceId, PlatformId, Rect, BrowserState, BrowserAction, AgentControl, WhatsAppState, WhatsAppContact, WhatsAppMessage, KgNodeType, KgEdgeType, ToolUseBlock, ToolResultPayload, ChannelHealth, ToolFailure, ActivitySnapshot, AgentCommRecord, OpenFile, ArtifactKind, WhiteboardDrawSpec } from './types'
 import type { Settings, ReasoningEffort } from './settings'
 import type { OrchState, OrchRun, OrchEvent, OrchStartOptions } from './orchestration'
 
@@ -17,6 +17,25 @@ export const IPC = {
   // app
   appPing: 'app:ping',
   appError: 'app:error',
+  // diagnostics: renderer → main structured log (route/view changes, UI faults)
+  logClient: 'log:client',
+  // whiteboard: persist a rasterized (tldraw) PNG into the workspace's data folder
+  whiteboardSave: 'whiteboard:save',
+  // whiteboard document (.tldr) two-way sync: load the workspace's board into the
+  // canvas (so programmatically-drawn diagrams appear) + persist canvas edits
+  whiteboardLoadDoc: 'whiteboard:load-doc',
+  whiteboardSaveDoc: 'whiteboard:save-doc',
+  // push: a workspace's whiteboard.tldr changed on disk → reload the open canvas
+  whiteboardChanged: 'whiteboard:changed',
+  // push: agent asked to draw on the editable board → canvas pulls buffered specs
+  whiteboardDraw: 'whiteboard:draw',
+  // pull: drain the workspace's buffered agent draw spec(s) (mount-race safe)
+  whiteboardPullDraw: 'whiteboard:pull-draw',
+  // export a live artifact (markdown/code/diagram/page) to a PDF/DOCX file
+  artifactExport: 'artifact:export',
+  // capture a region of the app window's OWN renderer (incl. file/artifact
+  // viewer iframes) for the render-area clip tool
+  windowCaptureRegion: 'window:capture-region',
   // settings
   settingsGet: 'settings:get',
   settingsSave: 'settings:save',
@@ -35,12 +54,16 @@ export const IPC = {
   // workspace
   workspaceSwitch: 'workspace:switch',
   workspaceActiveChanged: 'workspace:active-changed',
+  // permissions (per-workspace Full-Access toggle)
+  permissionsGet: 'permissions:get',
+  permissionsSet: 'permissions:set',
   // sessions
   sessionList: 'session:list',
   sessionListState: 'session:list-state',
   sessionMessages: 'session:messages',
   sessionNew: 'session:new',
   sessionRestore: 'session:restore',
+  sessionRestoreWorkspace: 'session:restore-workspace',
   sessionDelete: 'session:delete',
   sessionCreated: 'session:created',
   sessionHistory: 'session:history',
@@ -72,6 +95,13 @@ export const IPC = {
   fileRead: 'file:read',
   fileWrite: 'file:write',
   fileTree: 'file:tree',
+  // per-workspace file store: list the workspace's central folder tree, and open
+  // one of its files by path in the render pane (the right-side Files dock).
+  workspaceFilesList: 'workspace:files-list',
+  workspaceOpenFile: 'workspace:open-file',
+  // in-app file viewer (surface:'files') — push of the opened file + seed getter.
+  fileOpen: 'file:open',
+  fileGetOpen: 'file:get-open',
   // terminal
   terminalCreate: 'terminal:create',
   terminalInput: 'terminal:input',
@@ -107,6 +137,9 @@ export const IPC = {
   browserGetState: 'browser:get-state',
   browserScreenshot: 'browser:screenshot',
   browserInspectAt: 'browser:inspect-at',
+  // desktop control (cua-driver background engine) — status + user-initiated install
+  desktopCuaStatus: 'desktop:cua-status',
+  desktopCuaInstall: 'desktop:cua-install',
   // tool approval
   toolApprovalRequest: 'tool:approval-request',
   toolApprovalRespond: 'tool:approval-respond',
@@ -141,12 +174,16 @@ export const IPC = {
   activityChanged: 'activity:changed',
   artifactChanged: 'artifact:changed',
   browserClickmapStale: 'browser:clickmap-stale',
+  // inter-agent communication (the agent network) — forwarded 1:1 like above.
+  agentComm: 'agent:comm',
   // system-stability spine — request/response getters that seed the push signals
   // above. Dedicated invoke channels per getter (mirrors browserGetState /
   // whatsappGetState); their `ipcMain.handle` handlers are registered by later
   // tasks (getActivitySnapshot → 3.3, getChannelHealth → 4.1).
   activitySnapshot: 'activity:snapshot',
   channelGetHealth: 'channel:get-health',
+  // recent inter-agent communication records (seeds the UI before live pushes).
+  agentCommList: 'agent:comm-list',
   // dependency check
   depCheckResult: 'dep:check-result'
 } as const
@@ -182,6 +219,10 @@ export interface SessionMessage {
   role: 'user' | 'assistant' | 'system'
   content: string
   createdAt?: number
+  /** User-supplied images preserved in bounded message metadata for restore. */
+  images?: string[]
+  /** Assistant reasoning replayed with tool-use history when the provider requires it. */
+  reasoning?: string
   /**
    * Optional tool trail persisted alongside the turn (from the `messages.meta`
    * JSON column). An assistant turn carries the `toolUses` it requested; the
@@ -265,8 +306,15 @@ export interface McpInstallSpec {
   command?: string
   args?: string[]
   env?: Record<string, string>
+  /** Working directory for a stdio server (e.g. a workspace folder so the tldraw
+   *  MCP server's whiteboard.tldr lands where the app watches + renders it). */
+  cwd?: string
   /** Remote MCP endpoint (https). When set, connects over HTTP/SSE instead of stdio. */
   url?: string
+  /** Workspaces this server's tools are offered to (omitted/empty = all four).
+   *  Lets a heavy server be scoped so it doesn't inflate every workspace's tool
+   *  catalog. */
+  workspaces?: WorkspaceId[]
 }
 
 /** A skill listed on ClawHub (clawhub.ai), browsed live inside the app. */
@@ -299,7 +347,14 @@ export interface AddMcpInput {
   command?: string
   args?: string[]
   env?: Record<string, string>
+  /** Working directory for a stdio server (e.g. a workspace data folder so the
+   *  tldraw MCP server's `whiteboard.tldr` lands where the app renders it). */
+  cwd?: string
   url?: string
+  /** Workspaces the server's tools are offered to (omitted/empty = all four).
+   *  Lets a custom server be scoped at add-time so it doesn't inflate every
+   *  workspace's per-turn tool catalog. */
+  workspaces?: WorkspaceId[]
 }
 
 /** A skill = a reusable prompt playbook (optionally scoped to workspaces). */
@@ -485,8 +540,8 @@ export interface FileNode {
 export interface ChatAttachment {
   name: string
   mime: string
-  kind: 'image' | 'text'
-  /** Images only: a `data:image/...;base64,...` URL. */
+  kind: 'image' | 'text' | 'file'
+  /** Image or binary file: a bounded `data:<mime>;base64,...` URL. */
   dataUrl?: string
   /** Text-like files only: decoded UTF-8 content. */
   text?: string
@@ -592,6 +647,19 @@ export interface KgStats {
   byType: Record<string, number>
 }
 
+/**
+ * Status of the cua-driver background desktop engine. `installed` = the binary
+ * is present; `available` = the daemon is confirmed usable right now (so the
+ * agent drives the desktop in the background instead of the xdotool foreground
+ * fallback); `binPath` = the resolved binary path; `version` best-effort.
+ */
+export interface CuaDriverStatus {
+  installed: boolean
+  available: boolean
+  binPath: string
+  version?: string
+}
+
 export type WindowControl = 'close' | 'minimize' | 'maximize' | 'to-island' | 'restore'
 export type VoiceControl = 'start' | 'stop' | 'bargein'
 
@@ -608,6 +676,50 @@ export interface CodexaApi {
   ping(): Promise<PingResult>
   /** Subscribe to the unified error stream (fail-loud contract) — surfaced as toasts. */
   onAppError(cb: (err: AppError) => void): Unsub
+  /** Fire-and-forget structured client log → the main-process trace/file sink.
+   *  Closes the "renderer never logs" gap (route/view changes, UI faults). Pass
+   *  METADATA only (ids, counts, statuses) — the main handler redacts secret-ish
+   *  keys and truncates values, but never send message bodies or raw secrets. */
+  logClient(category: string, event: string, fields?: Record<string, unknown>): Promise<void>
+  /** Persist a rasterized whiteboard PNG (a data URL from the mounted tldraw
+   *  editor) into the workspace's data folder and reveal it in the viewer.
+   *  Resolves to the saved relative path, or null on failure. Lets the agent
+   *  then deliver it to WhatsApp/Telegram via the existing media tools. */
+  saveWhiteboardImage(workspace: WorkspaceId, pngDataUrl: string): Promise<string | null>
+  /** Load the workspace's whiteboard document (`whiteboard.tldr`, a tldraw
+   *  snapshot) so the canvas can render a diagram drawn programmatically (the
+   *  tldraw MCP server / file tools). Resolves to the JSON string, or null when
+   *  the workspace has no board yet. */
+  loadWhiteboardDoc(workspace: WorkspaceId): Promise<string | null>
+  /** Persist the workspace's whiteboard document (the canvas' current snapshot)
+   *  to the shared `whiteboard.tldr`, so edits survive + can be exported/sent. */
+  saveWhiteboardDoc(workspace: WorkspaceId, json: string): Promise<void>
+  /** Subscribe to live whiteboard-file changes so the open canvas reloads as the
+   *  agent draws (the diagram builds up step-by-step). Fires per workspace. */
+  onWhiteboardChanged(cb: (payload: { workspace: WorkspaceId }) => void): Unsub
+  /** Subscribe to agent DRAW pokes (the `whiteboard_draw` tool). On each poke for
+   *  this workspace the canvas pulls the buffered spec(s) and creates editable
+   *  tldraw shapes on the SAME board the user edits — generation + manual canvas
+   *  unified, no MCP. Fires per workspace. */
+  onWhiteboardDraw(cb: (payload: { workspace: WorkspaceId }) => void): Unsub
+  /** Drain + return this workspace's buffered agent draw spec(s). Buffered in
+   *  main so a draw emitted before the lazy canvas mounted is still applied once
+   *  it mounts (mount-race safe). Resolves to [] when nothing is pending. */
+  pullWhiteboardDraw(workspace: WorkspaceId): Promise<WhiteboardDrawSpec[]>
+  /** Export a live artifact's content to a PDF or DOCX in the workspace's
+   *  artifacts/ folder and open it in the viewer. Markdown exports as a rich
+   *  document; other kinds preserve their source. Never throws to the renderer. */
+  exportArtifact(input: {
+    workspace: WorkspaceId
+    title: string
+    kind: ArtifactKind
+    content: string
+    format: 'pdf' | 'docx'
+  }): Promise<{ ok: boolean; path?: string; error?: string }>
+  /** Capture a rectangular region (viewport CSS px) of the app window's own
+   *  renderer — including the file/artifact viewer iframes — as a PNG data URL,
+   *  for the render-area clip tool. Null when capture fails/empty. */
+  captureWindowRegion(rect: Rect): Promise<string | null>
   // settings (returns redacted settings to the renderer)
   getSettings(): Promise<Settings>
   saveSettings(patch: DeepPartial<Settings>): Promise<Settings>
@@ -627,12 +739,24 @@ export interface CodexaApi {
   // workspace
   switchWorkspace(workspace: WorkspaceId): Promise<void>
   onWorkspaceActiveChanged(cb: (w: WorkspaceId) => void): Unsub
+  /** Per-workspace Full-Access mode (the composer's Ask/Full toggle). When full,
+   *  the agent runs without approval prompts and outside the workspace jail.
+   *  Runtime-only: resets to "ask" on restart (an explicit per-session opt-in).
+   *  `getFullAccess` returns the current map; `setFullAccess` flips one. */
+  getFullAccess(): Promise<Partial<Record<WorkspaceId, boolean>>>
+  setFullAccess(workspace: WorkspaceId, full: boolean): Promise<void>
   // sessions
   listSessions(limit?: number): Promise<SessionEntry[]>
   listSessionState(): Promise<SessionStateEntry[]>
   getSessionMessages(sessionId: string): Promise<SessionMessage[]>
   startNewSession(workspace: WorkspaceId): Promise<{ sessionId: string }>
   restoreSession(sessionId: string): Promise<void>
+  /** Restore a workspace's continuing conversation (the session the backend owns
+   *  for that workspace — activity-ordered, matching the channel bridge) by
+   *  re-emitting its `session:history`. Channel views call this on mount so the
+   *  transcript survives workspace switches and reflects background device turns.
+   *  Resolves to the restored session id, or undefined when there is none yet. */
+  restoreWorkspaceSession(workspace: WorkspaceId): Promise<string | undefined>
   /** Delete a session. Its content is mapped into the knowledge graph FIRST so
    *  nothing the agent learned is lost, then the transcript is removed. */
   deleteSession(sessionId: string): Promise<void>
@@ -678,6 +802,18 @@ export interface CodexaApi {
   readFile(path: string): Promise<string>
   writeFile(path: string, content: string): Promise<void>
   getFileTree(root: string): Promise<FileNode[]>
+  /** List the per-workspace central file store (the workspace's dedicated data
+   *  folder) as a tree — powers the right-side Files dock. Resolved server-side
+   *  so the renderer never needs the absolute root. */
+  listWorkspaceFiles(workspace: WorkspaceId): Promise<FileNode[]>
+  /** Open one of the workspace store's files (by the absolute path from the
+   *  tree) in the render pane — clicking a file in the Files dock renders it. */
+  openWorkspaceFile(workspace: WorkspaceId, path: string): Promise<void>
+  // in-app file viewer
+  /** The agent opened a file in the viewer pane (created PDF/DOCX or open_file). */
+  onFileOpen(cb: (file: OpenFile) => void): Unsub
+  /** Seed the viewer with the last file opened for a workspace (on mount). */
+  getOpenFile(workspace: WorkspaceId): Promise<OpenFile | null>
   // terminal
   createTerminal(cwd?: string): Promise<{ id: string }>
   sendTerminalInput(id: string, data: string): Promise<void>
@@ -721,22 +857,28 @@ export interface CodexaApi {
   // mcp
   listMcpServers(): Promise<McpServerInfo[]>
   onMcpToolsChanged(cb: () => void): Unsub
-  // embedded browser
-  browserNavigate(url: string): Promise<void>
-  browserSetBounds(rect: Rect): Promise<void>
-  browserShow(visible: boolean): Promise<void>
-  browserBack(): Promise<void>
-  browserForward(): Promise<void>
-  browserReload(): Promise<void>
-  /** Fetch the current browser state (to seed the UI on mount). */
-  getBrowserState(): Promise<BrowserState>
+  // embedded browser (per-workspace: each workspace drives its own view)
+  browserNavigate(url: string, workspace?: WorkspaceId): Promise<void>
+  browserSetBounds(rect: Rect, workspace?: WorkspaceId): Promise<void>
+  browserShow(visible: boolean, workspace?: WorkspaceId): Promise<void>
+  browserBack(workspace?: WorkspaceId): Promise<void>
+  browserForward(workspace?: WorkspaceId): Promise<void>
+  browserReload(workspace?: WorkspaceId): Promise<void>
+  /** Fetch the current browser state for a workspace (to seed the UI on mount). */
+  getBrowserState(workspace?: WorkspaceId): Promise<BrowserState>
   onBrowserState(cb: (s: BrowserState) => void): Unsub
   /** A live input action the agent just performed on the browser (for control visuals). */
   onBrowserAction(cb: (a: BrowserAction) => void): Unsub
-  /** Capture the current embedded page as a PNG data-URL (for the clip overlay). */
-  browserScreenshot(): Promise<string>
+  /** Capture the workspace's embedded page as a PNG data-URL (for the clip overlay). */
+  browserScreenshot(workspace?: WorkspaceId): Promise<string>
   /** Inspect the element under a normalized [0,1] point (visual clip DOM data). */
-  browserInspectAt(nx: number, ny: number): Promise<ClipInspect | null>
+  browserInspectAt(nx: number, ny: number, workspace?: WorkspaceId): Promise<ClipInspect | null>
+  // desktop control (cua-driver background engine)
+  /** Current cua-driver status (installed / available / path / version). */
+  getCuaDriverStatus(): Promise<CuaDriverStatus>
+  /** Install (or update) cua-driver via trycua's official installer, then
+   *  re-probe. USER-INITIATED (Settings button). Resolves with the fresh status. */
+  installCuaDriver(): Promise<CuaDriverStatus>
   // tool approval
   onToolApprovalRequest(cb: (req: ToolApprovalRequest) => void): Unsub
   respondToolApproval(taskId: string, toolId: string, approved: boolean): Promise<void>
@@ -793,6 +935,10 @@ export interface CodexaApi {
   onActivityChanged(cb: (a: ActivitySnapshot) => void): Unsub
   /** Current live activity per workspace/channel (seed before subscribing). */
   getActivitySnapshot(): Promise<ActivitySnapshot[]>
+  /** An inter-agent communication exchange changed state (the agent network). */
+  onAgentComm(cb: (r: AgentCommRecord) => void): Unsub
+  /** Recent inter-agent communication records (seed before subscribing). */
+  listAgentComm(): Promise<AgentCommRecord[]>
   /** An artifact was written/overwritten in the given `scope`. */
   onArtifactChanged(cb: (scope: string) => void): Unsub
   /** A browser nav / in-page DOM change invalidated the last click-map (`reason` says why). */

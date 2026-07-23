@@ -25,7 +25,7 @@ export function createOrchestrationTools(orchestration: IOrchestrationService): 
       'report. Do NOT use it for a small, single-file, or purely local change — just do that yourself. ' +
       'Modes: set `fix:true` to let subagents EDIT code (scheduled contract-first under file locks, then verified ' +
       'with the project test/build command), and `commit:true` to commit each fix atomically. Read-only by default.',
-    workspaces: ['code', 'assistant'],
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
     destructive: false,
     // Waves run for minutes — exempt from the 30s tool cap. Abort still
     // propagates through the parent task's signal.

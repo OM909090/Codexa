@@ -5,17 +5,17 @@ import { mkdirSync } from 'node:fs'
 import { execFile } from 'node:child_process'
 import { createLogger } from '@shared/logger'
 import { Container } from '../di/Container'
-import type { ChatMessage } from '@shared/types'
+import type { ChatMessage, WorkspaceId } from '@shared/types'
 import {
   KEYS,
   type SessionPersistence,
   type IVoiceEngine,
   type WhatsAppPersistence,
+  type AgentCommPersistence,
   type KnowledgePersistence,
   type EpisodePersistence,
   type MarketplacePersistence,
   type SubAgentPersistence,
-  type RetrievalPersistence,
   type IMarketplaceService,
   type ISessionService
 } from '../contracts'
@@ -32,23 +32,27 @@ import { SessionRepository } from '../db/repositories/SessionRepository'
 import { MessageRepository } from '../db/repositories/MessageRepository'
 import { UsageRepository } from '../db/repositories/UsageRepository'
 import { WhatsAppRepository } from '../db/repositories/WhatsAppRepository'
+import { AgentCommRepository } from '../db/repositories/AgentCommRepository'
 import { KnowledgeRepository } from '../db/repositories/KnowledgeRepository'
 import { EpisodeRepository } from '../db/repositories/EpisodeRepository'
 import { MarketplaceRepository } from '../db/repositories/MarketplaceRepository'
 import { OrchestrationRepository, type OrchestrationPersistence } from '../db/repositories/OrchestrationRepository'
 import { SubAgentResultsRepository } from '../db/repositories/SubAgentResultsRepository'
-import { RetrievalRepository } from '../db/repositories/RetrievalRepository'
 import { buildArtifactStore } from './artifactStore'
 
 import { PathValidator } from '../security/PathValidator'
 import { SecurityGateway } from '../security/SecurityGateway'
 
 import { ProviderService } from '../provider/ProviderService'
-import { EmbeddingService } from '../embedding/EmbeddingService'
 import { ToolRegistry, createBuiltinTools } from '../agent/tools'
+import { workspaceRootDirs, resolveWorkspaceRoot } from '../agent/tools/workspaceRoots'
 import { createSubAgentTools } from '../agent/tools/builtin/SubAgentTools'
+import { createAgentCommTools } from '../agent/tools/builtin/AgentCommTools'
+import { AgentCommService } from '../agent/AgentCommService'
 import { createOrchestrationTools } from '../agent/tools/builtin/OrchestrationTools'
 import { createArtifactTools } from '../agent/tools/builtin/ArtifactTools'
+import { createRenderDocumentTools } from '../agent/tools/builtin/RenderDocumentTools'
+import { createWhiteboardTools } from '../agent/tools/builtin/WhiteboardTools'
 import { createTodoTools } from '../agent/tools/builtin/TodoTools'
 import { createVoiceTools } from '../agent/tools/builtin/VoiceTools'
 import { Orchestrator } from '../agent/Orchestrator'
@@ -60,7 +64,6 @@ import { AgentControlCoordinator } from '../agent/AgentControlCoordinator'
 import { SearchEngineService } from '../search/SearchEngineService'
 
 import { MemoryService } from '../memory/MemoryService'
-import { RetrievalService } from '../memory/RetrievalService'
 import { EpisodeService } from '../memory/EpisodeService'
 import { MarketplaceService } from '../marketplace/MarketplaceService'
 import { IdentityService } from '../identity/IdentityService'
@@ -75,9 +78,18 @@ import { VoiceEngine } from '../voice/VoiceEngine'
 import { WakeWordEngine } from '../voice/WakeWordEngine'
 import { AppIndexer } from '../system/AppIndexer'
 import { DesktopController } from '../system/DesktopController'
+import { CuaDriverService } from '../system/cua/CuaDriverService'
+import { CuaDesktopController } from '../system/cua/CuaDesktopController'
+import { DesktopControlRouter } from '../system/DesktopControlRouter'
 import { BrowserController } from '../browser/BrowserController'
 import { createDesktopTools } from '../agent/tools/builtin/DesktopTools'
 import { createBrowserTools } from '../agent/tools/builtin/BrowserTools'
+import { createDocumentTools } from '../agent/tools/builtin/DocumentTools'
+import { DocumentService } from '../documents/DocumentService'
+import { createPdfRenderer } from '../documents/pdfRender'
+import { FileViewer } from '../documents/FileViewer'
+import { WhiteboardWatcher } from '../documents/WhiteboardWatcher'
+import { WhiteboardDrawBuffer } from '../documents/WhiteboardDrawBuffer'
 import { createIdentityTools } from '../agent/tools/builtin/IdentityTools'
 import { createKnowledgeTools } from '../agent/tools/builtin/KnowledgeTools'
 import { createMessagingTools } from '../agent/tools/builtin/MessagingTools'
@@ -89,6 +101,7 @@ import { WhatsAppBridge } from '../services/WhatsAppBridge'
 
 import { createMainWindow } from '../windows/mainWindow'
 import { createIslandWindow } from '../windows/islandWindow'
+import { createOverlayWindow } from '../windows/overlayWindow'
 import { applyCspHeaders } from '../windows/lockdown'
 import { registerIpc } from './ipc'
 
@@ -139,13 +152,53 @@ export async function createBackend(container = new Container()): Promise<Backen
   container.register(KEYS.database, db)
 
   // ── agent brain ──────────────────────────────────────────────────────────
+  // The provider is the single choke point for every LLM call. It owns a
+  // PER-MODEL cooldown internally (via the ProviderGateway), so a model the
+  // upstream rejects can't lock out the models that are still working — one bad
+  // model no longer breaks every workspace.
   const provider = container.register(KEYS.provider, new ProviderService(config))
   const tools = new ToolRegistry()
   // Mutable workspace root the builtin tools resolve on every call. Defaults to
   // home; opening a project folder (project:open) re-points it so the agent's
   // file/shell/search tools operate on the folder the user actually loaded.
   const projectRoot = container.register(KEYS.projectRoot, { path: homedir() })
-  tools.registerAll(createBuiltinTools(() => projectRoot.path, () => config.get().limits, pathValidator))
+  // Runtime per-workspace Full-Access flags (the composer's Ask/Full toggle,
+  // set via the `permissions:set` IPC). When a workspace is "full", approval
+  // prompts are skipped AND the file/shell/search tools operate outside the
+  // workspace jail. NOT persisted — resets to "ask" on restart, so full access
+  // is always an explicit per-session opt-in.
+  const access = container.register(KEYS.access, { full: {} as Partial<Record<WorkspaceId, boolean>> })
+  // Telegram + WhatsApp are the owner's own single-purpose bridges (Telegram is
+  // owner-only; WhatsApp is gated by the contact allowlist), so they run with
+  // FULL ACCESS ALWAYS — no workspace jail, no path/credential firewall, no
+  // approval gate — by design. assistant/code stay opt-in via the composer's
+  // "Full access" toggle. This is what makes an agent on those channels able to
+  // reach any path/location the owner asks for (e.g. /home/om/portfolio-cyber)
+  // instead of hitting "escapes the workspace root".
+  const isFullAccess = (w: WorkspaceId): boolean =>
+    w === 'telegram' || w === 'whatsapp' || access.full[w] === true
+  // Per-workspace data roots: each workspace gets its OWN folder so agents in
+  // different workspaces create/store/retrieve files in isolated spaces that
+  // never collide. Created + granted to the PathValidator up front (they live
+  // under ~/.codexa/workspaces, NOT the PathValidator-blocked ~/.config/codexa).
+  // The CODE workspace instead follows the explicitly-opened project when one is
+  // loaded (its purpose); every other workspace always uses its dedicated folder.
+  const homeDefault = homedir()
+  const wsRootDirs = workspaceRootDirs(homeDefault)
+  for (const dir of Object.values(wsRootDirs)) {
+    try {
+      mkdirSync(dir, { recursive: true })
+      pathValidator.grantRoot(dir)
+    } catch (err) {
+      log.warn('could not create workspace data dir:', (err as Error).message)
+    }
+  }
+  const workspaceRoot = (ws?: WorkspaceId): string =>
+    resolveWorkspaceRoot(ws, projectRoot.path, homeDefault, wsRootDirs)
+  // Expose the resolver so IPC handlers (the right-side Files dock) can list +
+  // open a workspace's central file store without knowing the absolute root.
+  container.register('workspace.root', workspaceRoot)
+  tools.registerAll(createBuiltinTools((ws) => workspaceRoot(ws), () => config.get().limits, pathValidator, isFullAccess))
 
   // Auto-managed local SearXNG engine (Podman/Docker), started on boot and
   // stopped on quit. Constructed before the web-search tools for clarity.
@@ -156,8 +209,39 @@ export async function createBackend(container = new Container()): Promise<Backen
   // search settings each call.
   tools.registerAll(createWebSearchTools(() => config.get().search))
 
-  // computer-use surfaces: desktop (X11) + embedded browser (WebContentsView)
-  const desktop = container.register(KEYS.desktop, new DesktopController())
+  // computer-use surfaces: desktop + embedded browser (WebContentsView).
+  //
+  // Desktop control has TWO coexisting engines behind one IDesktopController:
+  //   • BACKGROUND (cua-driver) — the default; drives apps without moving the
+  //     user's real pointer or stealing focus, element-aware (AT-SPI), with a
+  //     painted agent cursor + trajectory "live tracks".
+  //   • FOREGROUND (xdotool, the existing DesktopController) — the visible
+  //     takeover, used when the user explicitly asks for foreground.
+  // The router picks per the configured default mode and transparently falls
+  // back to foreground when cua-driver isn't installed/running, so control
+  // never dead-ends. CuaDriverService owns the daemon lifecycle + availability.
+  const dcSettings = config.get().desktopControl
+  const cuaDriver = container.register(KEYS.cuaDriver, new CuaDriverService({ binPath: dcSettings.cuaBinPath }))
+  const foregroundDesktop = new DesktopController()
+  const backgroundDesktop = new CuaDesktopController({ binPath: cuaDriver.binPath() })
+  const desktop = container.register(
+    KEYS.desktop,
+    new DesktopControlRouter({
+      background: backgroundDesktop,
+      foreground: foregroundDesktop,
+      defaultMode: dcSettings.cuaEnabled ? dcSettings.defaultMode : 'foreground',
+      backgroundAvailable: () => dcSettings.cuaEnabled && cuaDriver.isAvailable()
+    })
+  )
+  // Bring the cua daemon up in the background (non-blocking). Until it's
+  // confirmed, background requests fall back to the foreground engine; once
+  // ready, background control engages automatically.
+  if (dcSettings.cuaEnabled) {
+    void cuaDriver
+      .ensureRunning()
+      .then((ok) => log.info(`cua-driver background desktop engine ${ok ? 'ready' : 'unavailable — using xdotool foreground fallback'}`))
+      .catch((err) => log.warn('cua-driver ensureRunning failed', err))
+  }
   const browser = container.register(KEYS.browser, new BrowserController(bus))
   // Gate the coordinate-driven desktop pointer tools on the active model's
   // vision capability (§2.31/§2.32): a no-vision model with no element-
@@ -172,10 +256,57 @@ export async function createBackend(container = new Container()): Promise<Backen
   tools.registerAll(
     createDesktopTools(desktop, {
       modelVision: () => provider.modelVision(),
-      hasElementCoordinateSource: () => desktop.elementSourceAvailable()
+      hasElementCoordinateSource: () => desktop.elementSourceAvailable(),
+      // Let the agent read/switch the background(cua)↔foreground(xdotool) mode.
+      modeControl: {
+        get: () => desktop.getMode(),
+        set: (mode) => desktop.setMode(mode),
+        backgroundAvailable: () => dcSettings.cuaEnabled && cuaDriver.isAvailable()
+      }
     })
   )
   tools.registerAll(createBrowserTools(browser))
+
+  // Documents: create/read PDF + DOCX + batch extraction, and reveal a created
+  // or opened file in the right-side viewer pane (surface:'files'). PDF creation
+  // uses Chromium's printToPDF via an offscreen window; every path is jailed to
+  // the workspace root (+ PathValidator firewall) exactly like the file tools.
+  const documents = container.register(
+    KEYS.documents,
+    new DocumentService({ getRoot: (ws) => workspaceRoot(ws), renderPdf: createPdfRenderer(), paths: pathValidator, isFullAccess })
+  )
+  const fileViewer = container.register(KEYS.fileViewer, new FileViewer({ documents, bus, isFullAccess }))
+  tools.registerAll(
+    createDocumentTools(documents, {
+      // Fire-and-forget: revealing the viewer must never fail the tool.
+      openInViewer: (rel, ws) => {
+        void fileViewer.open(rel, ws)
+      }
+    })
+  )
+  // Live artifact render surface (render_document): the orchestrator streams
+  // this tool's `content` input to a dedicated dock pane AS IT IS TYPED, and the
+  // tool persists a durable copy under artifacts/ via DocumentService's jailed,
+  // size-capped writes. Distinct from the subagent artifact STORE above.
+  tools.registerAll(createRenderDocumentTools({ persist: documents }))
+  // Whiteboard PERCEPTION + DRAW on ONE shared, user-editable canvas (no MCP):
+  //   • whiteboard_read summarizes the current board (verify what landed / see
+  //     the user's hand edits), and
+  //   • whiteboard_draw hands a simple node/edge spec to the OPEN canvas, which
+  //     creates real, editable tldraw shapes on the SAME board — so the agent's
+  //     generated diagram and the manual canvas are unified, not two surfaces.
+  // The draw spec is buffered per-workspace (mount-race safe) and the canvas is
+  // poked to pull it; the tool_call also reveals the pane (AgentControlCoordinator).
+  const whiteboardDraws = container.register('whiteboard.draws', new WhiteboardDrawBuffer())
+  tools.registerAll(
+    createWhiteboardTools(documents, {
+      enqueue: (ws, spec) => {
+        if (!ws) return
+        whiteboardDraws.push(ws, spec)
+        bus.emit('whiteboard:draw', { workspace: ws })
+      }
+    })
+  )
 
   // Long-term identity: owner profile + per-conversation profiles + summaries,
   // stored in a dedicated directory so the agent remembers who it serves and
@@ -187,7 +318,7 @@ export async function createBackend(container = new Container()): Promise<Backen
   // Memory persists its rolling digest through the identity summary store, so a
   // conversation's gist survives a restart.
   const memory = container.register(KEYS.memory, new MemoryService(db, identity, () => config.get().limits.memoryWindowSize))
-  const approval = container.register(KEYS.approval, new ApprovalService(config, bus))
+  const approval = container.register(KEYS.approval, new ApprovalService(bus, isFullAccess))
   // Shared artifact store (assistant + code): the durable hand-off surface for
   // subagents — write once, reference by name. Degrades to a no-op without a db.
   const artifactStore = container.register(KEYS.artifacts, buildArtifactStore(db, bus))
@@ -293,16 +424,6 @@ export async function createBackend(container = new Container()): Promise<Backen
   // agent's actions/results survive a restart. Lazy resolve for the same reason.
   const persistTurn = (taskId: string, message: ChatMessage): void =>
     container.resolveOptional<ISessionService>(KEYS.session)?.appendForTask(taskId, message)
-  // Semantic retrieval (vector-embedding RAG): embeds turns and retrieves the
-  // most relevant past memories for each prompt as an extra context layer.
-  // EmbeddingService talks to an OpenAI-compatible /embeddings endpoint (the
-  // chat provider's by default); both degrade to a no-op when embeddings are
-  // unavailable, so the orchestrator's existing memory layers are never lost.
-  const embedding = container.register(KEYS.embedding, new EmbeddingService(config))
-  const retrieval = container.register(
-    KEYS.retrieval,
-    new RetrievalService(embedding, buildRetrievalStore(db), () => config.get().retrieval)
-  )
   const orchestrator = container.register(
     KEYS.orchestrator,
     new Orchestrator(
@@ -310,12 +431,17 @@ export async function createBackend(container = new Container()): Promise<Backen
       // Lazy: marketplace is constructed just below; installed skills' playbooks
       // are injected into the system prompt at run time.
       (w) => container.resolveOptional<IMarketplaceService>(KEYS.marketplace)?.skillContextFor(w) ?? '',
-      () => config.get().limits,
-      retrieval
+      () => config.get().limits
     )
   )
   const session = container.register(KEYS.session, new SessionService(db, bus, buildSessionStore(db)))
-  const chat = container.register(KEYS.chat, new ChatService(config, orchestrator, memory, session, bus))
+  // `knowledge` is registered above; pass its bounded reindex as the "map the
+  // old transcript into the graph before wiping it" hook for Telegram `/new`
+  // (so a fresh conversation never loses what the agent learned).
+  const chat = container.register(
+    KEYS.chat,
+    new ChatService(orchestrator, memory, session, bus, () => knowledge.reindex())
+  )
   // Live MCP client: connects stdio/remote MCP servers and registers their
   // tools (`mcp__<id>__<tool>`) into the agent's registry.
   const mcp = container.register(KEYS.mcp, new McpService(tools, bus))
@@ -368,20 +494,47 @@ export async function createBackend(container = new Container()): Promise<Backen
   // server-side (data URL) so the agent can send a screenshot to a chat without
   // piping a huge base64 blob through the model.
   tools.registerAll(
-    createMessagingTools(whatsapp, telegram, pathValidator, {
-      screen: async () => {
-        try { return (await desktop.screenshot()).dataUrl } catch { return null }
+    createMessagingTools(
+      whatsapp,
+      telegram,
+      pathValidator,
+      {
+        screen: async () => {
+          try { return (await desktop.screenshot()).dataUrl } catch { return null }
+        },
+        browser: async () => {
+          try { return await browser.screenshot() } catch { return null }
+        }
       },
-      browser: async () => {
-        try { return await browser.screenshot() } catch { return null }
-      }
-    })
+      // Resolve a relative media `source` against the calling workspace's data
+      // folder, so the agent can send a file it just created (e.g. an exported
+      // whiteboard PNG) to the current WhatsApp/Telegram chat by bare name.
+      (ws) => workspaceRoot(ws)
+    )
   )
+
+  // ── inter-agent communication (the agent network) ────────────────────────
+  // Routes a task from one workspace agent to a neighbour agent (e.g. assistant
+  // → whatsapp gateway → deliver to a contact) via ChatService, collects the
+  // reply, records it, and emits `agent:comm` for the UI. `knowledge` is
+  // registered above; passed lazily so a completed relay can be mapped into the
+  // graph. The `message_agent` tool is the owner-facing edge (assistant/code/
+  // telegram only — a whatsapp contact's agent is a target, never an initiator).
+  const agentComm = container.register(KEYS.agentComm, new AgentCommService(chat, bus, () => knowledge, buildAgentCommStore(db)))
+  tools.registerAll(createAgentCommTools(agentComm))
 
   // ── renderer fanout (bus → all windows) ──────────────────────────────────
   const fanout = new RendererFanout(bus, () => BrowserWindow.getAllWindows())
   fanout.start()
   container.register(KEYS.fanout, fanout)
+
+  // Live whiteboard: watch each workspace's whiteboard.tldr so the OPEN canvas
+  // reloads as the agent draws (the diagram builds up step-by-step, instead of
+  // only appearing when the pane is reopened). Uses the SAME per-workspace data
+  // dirs the file tools + DocumentService write to.
+  const whiteboardWatcher = new WhiteboardWatcher(bus, wsRootDirs)
+  whiteboardWatcher.start()
+  container.registerDisposable('whiteboard.watcher', () => whiteboardWatcher.dispose())
 
   // Passive channel-health cache: subscribes to `channel:health` at boot and
   // records the latest health per channel (voice/telegram/whatsapp). Kept a
@@ -457,6 +610,21 @@ export async function createBackend(container = new Container()): Promise<Backen
   const islandWindow = createIslandWindow()
   container.register(KEYS.windowMain, mainWindow)
   container.register(KEYS.windowIsland, islandWindow)
+  // Full-screen transparent click-through overlay for desktop-control visuals
+  // (sparkling border + foreground cursor glide). Created hidden; shown only
+  // while a desktop-control task is active. RendererFanout (getAllWindows)
+  // already delivers agent:control/agent:event to it.
+  const overlayWindow = createOverlayWindow()
+  container.register(KEYS.windowOverlay, overlayWindow)
+  bus.on('agent:control', (c) => {
+    const ctrl = c as import('@shared/types').AgentControl
+    if (ctrl.surface !== 'desktop' || overlayWindow.isDestroyed()) return
+    if (ctrl.active) {
+      if (!overlayWindow.isVisible()) overlayWindow.showInactive()
+    } else if (overlayWindow.isVisible()) {
+      overlayWindow.hide()
+    }
+  })
   browser.attach(mainWindow)
 
   // Terminals are hosted only in the main window. If its renderer crashes or the
@@ -473,7 +641,18 @@ export async function createBackend(container = new Container()): Promise<Backen
     browser,
     island: container.resolve<import('../contracts').IIslandController>(KEYS.island),
     getMainWindow: () => container.resolveOptional<BrowserWindow>(KEYS.windowMain),
-    getIslandWindow: () => container.resolveOptional<BrowserWindow>(KEYS.windowIsland)
+    getIslandWindow: () => container.resolveOptional<BrowserWindow>(KEYS.windowIsland),
+    // Desktop control unlocked voice; when it ends the main window is restored,
+    // so voice must be torn down (see exitDesktopMode). `voice` is registered
+    // above, so hand it over directly.
+    getVoice: () => voice,
+    // Stamp the EFFECTIVE engine (background=cua / foreground=xdotool) onto the
+    // desktop control signal so the overlay + live-tracks UI know which is REALLY
+    // driving. effectiveMode() (not getMode()) accounts for the transparent
+    // fallback: a 'background' request while cua is unavailable actually runs in
+    // the foreground (xdotool moves the real pointer), so the overlay must show
+    // its glide cursor — getMode() would have said 'background' and painted nothing.
+    getDesktopMode: () => desktop.effectiveMode()
   })
   container.register('agent.control', agentControl)
   container.registerDisposable('agent.control', () => agentControl.dispose())
@@ -515,6 +694,7 @@ function buildSessionStore(db: DatabaseService | null): SessionPersistence | nul
     insertMessage: (m) => messages.insert(m),
     listMessages: (id) => messages.listBySession(id),
     deleteSession: (id) => { messages.deleteBySession(id); sessions.delete(id) },
+    clearMessages: (id) => messages.deleteBySession(id),
     upsertUsage: (d) => usage.upsert(d),
     recordUsageEvent: (d) => usage.insertEvent(d),
     sumUsage: () => usage.sum(),
@@ -558,22 +738,6 @@ function buildKnowledgeStore(db: DatabaseService | null): KnowledgePersistence |
     listSessions: (limit) => repo.listSessions(limit),
     messagesForSessionAfter: (sessionId, afterId, limit) => repo.messagesForSessionAfter(sessionId, afterId, limit),
     listSourceContacts: () => repo.listSourceContacts()
-  }
-}
-
-/**
- * Builds the SQLite-backed semantic-retrieval vector store (null → no db → the
- * RetrievalService degrades to a no-op). Delegates the seam methods to the
- * prepared-statement repository so the service stays decoupled from SQLite.
- */
-function buildRetrievalStore(db: DatabaseService | null): RetrievalPersistence | null {
-  if (!db) return null
-  const repo = new RetrievalRepository(db)
-  return {
-    insert: (row) => repo.insert(row),
-    hasHash: (scope, hash) => repo.hasHash(scope, hash),
-    listByScope: (scope, limit) => repo.listByScope(scope, limit),
-    pruneScope: (scope, keep) => repo.pruneScope(scope, keep)
   }
 }
 
@@ -635,6 +799,17 @@ function buildWhatsAppStore(db: DatabaseService | null): WhatsAppPersistence | n
     insertDeadLetter: (entry) => repo.insertDeadLetter(entry),
     listDeadLetters: () => repo.listDeadLetters(),
     clearAll: () => repo.clearAll()
+  }
+}
+/** Builds the SQLite-backed agent-communication persistence adapter (null when
+ *  no db) — durably records every inter-agent relay so the network log survives
+ *  a restart, and seeds the in-memory ring on startup. */
+function buildAgentCommStore(db: DatabaseService | null): AgentCommPersistence | null {
+  if (!db) return null
+  const repo = new AgentCommRepository(db)
+  return {
+    record: (rec) => repo.record(rec),
+    recent: (limit) => repo.recent(limit)
   }
 }
 

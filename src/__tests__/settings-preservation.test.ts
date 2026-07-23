@@ -39,7 +39,6 @@ import { EventBus } from '../main/core/EventBus'
 import { changedUnder, formatSettingsChange } from '../main/core/settingsDiagnostics'
 import {
   REDACTED,
-  type ApprovalPolicy,
   type DeepPartialSettings,
   type ReasoningEffort,
   type Settings,
@@ -73,9 +72,9 @@ afterAll(() => {
 })
 
 // ── The already-wired groups Requirement 3.12 / Property 20 protects ─────────
-type WiredGroup = 'provider' | 'voice' | 'telegram' | 'whatsapp' | 'island' | 'approvalPolicy' | 'appearance'
+type WiredGroup = 'provider' | 'voice' | 'telegram' | 'whatsapp' | 'island' | 'appearance'
 const WIRED_GROUPS: readonly WiredGroup[] = [
-  'provider', 'voice', 'telegram', 'whatsapp', 'island', 'approvalPolicy', 'appearance'
+  'provider', 'voice', 'telegram', 'whatsapp', 'island', 'appearance'
 ]
 
 // ── One randomized single-leaf patch under a group ───────────────────────────
@@ -103,7 +102,6 @@ const WIRE_FORMATS: readonly WireFormat[] = ['auto', 'anthropic', 'openai']
 const REASONING: readonly ReasoningEffort[] = ['off', 'low', 'medium', 'high', 'xhigh', 'max']
 const PERSONALITIES: readonly VoicePersonality[] = ['jarvis', 'friday', 'plain']
 const ISLAND_MODES = ['hidden', 'compact', 'persistent'] as const
-const APPROVALS: readonly ApprovalPolicy[] = ['auto', 'confirm-destructive', 'confirm-all']
 const MODELS = ['gpt-4o', 'openai/gpt-4.1', 'minimax/abab6.5', 'anthropic/claude-3-haiku'] as const
 const BASE_URLS = ['https://api.openai.com/v1', 'https://api.anthropic.com', 'https://example.test/v1'] as const
 const SUBAGENT_MODELS = ['gpt-4o-mini', 'anthropic/claude-3-haiku', 'minimax/abab6.5', 'llama3-8b'] as const
@@ -153,9 +151,6 @@ const NON_SECRET_LEAVES: Record<WiredGroup, readonly LeafGen[]> = {
   ],
   island: [
     (rng, c) => { const v = pickDifferent(rng, ISLAND_MODES, c.island.mode); return { path: 'island.mode', value: v, patch: { island: { mode: v } } } }
-  ],
-  approvalPolicy: [
-    (rng, c) => { const v = pickDifferent(rng, APPROVALS, c.approvalPolicy); return { path: 'approvalPolicy', value: v, patch: { approvalPolicy: v } } }
   ],
   appearance: [
     (rng, c) => { const v = pickDifferent(rng, ACCENTS, c.appearance.accent); return { path: 'appearance.accent', value: v, patch: { appearance: { accent: v } } } },

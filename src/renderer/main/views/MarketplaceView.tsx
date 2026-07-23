@@ -4,6 +4,7 @@ import {
   Star, Download, Server, Globe, AlertTriangle, X
 } from 'lucide-react'
 import type { MarketplaceItem, ClawSkill, AddMcpInput } from '@shared/ipc'
+import type { WorkspaceId } from '@shared/types'
 import { codexa, hasBridge } from '../lib/api'
 import { pushToast } from '../components/Toast'
 import { Button } from '../components/Button'
@@ -129,19 +130,35 @@ function StatusDot({ item }: { item: MarketplaceItem }) {
   return <span className={`cdx-dot cdx-dot--${map[s] ?? 'off'}`} title={s} />
 }
 
+const MCP_WORKSPACES: readonly { id: WorkspaceId; label: string }[] = [
+  { id: 'assistant', label: 'Assistant' },
+  { id: 'code', label: 'Code' },
+  { id: 'telegram', label: 'Telegram' },
+  { id: 'whatsapp', label: 'WhatsApp' }
+]
+
 function AddMcpModal({ onClose, onAdded }: { onClose: () => void; onAdded: (c: MarketplaceItem[]) => void }) {
   const [mode, setMode] = useState<'stdio' | 'remote'>('stdio')
   const [name, setName] = useState('')
   const [command, setCommand] = useState('npx')
   const [args, setArgs] = useState('')
   const [url, setUrl] = useState('')
+  // Empty = offered to all workspaces (backward-compatible). Selecting any
+  // narrows the server's tools to just those, keeping other workspaces' tool
+  // catalog lean.
+  const [workspaces, setWorkspaces] = useState<WorkspaceId[]>([])
   const [busy, setBusy] = useState(false)
+
+  const toggleWorkspace = (id: WorkspaceId): void => {
+    setWorkspaces((prev) => (prev.includes(id) ? prev.filter((w) => w !== id) : [...prev, id]))
+  }
 
   const submit = async (): Promise<void> => {
     if (!name.trim()) return
-    const input: AddMcpInput = mode === 'remote'
+    const base = mode === 'remote'
       ? { name: name.trim(), url: url.trim() }
       : { name: name.trim(), command: command.trim(), args: args.trim() ? args.trim().split(/\s+/) : [] }
+    const input: AddMcpInput = workspaces.length > 0 ? { ...base, workspaces } : base
     setBusy(true)
     try {
       const c = await codexa.addMcpServer(input)
@@ -187,6 +204,17 @@ function AddMcpModal({ onClose, onAdded }: { onClose: () => void; onAdded: (c: M
             <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://example.com/mcp" />
           </label>
         )}
+        <div className="cdx-mkt__field">
+          <span>Workspaces</span>
+          <div className="cdx-mkt__seg">
+            {MCP_WORKSPACES.map((w) => (
+              <button type="button" key={w.id} className={workspaces.includes(w.id) ? 'active' : ''} onClick={() => toggleWorkspace(w.id)}>
+                {w.label}
+              </button>
+            ))}
+          </div>
+        </div>
+        <p className="cdx-mkt__hint">Leave all off to offer this server everywhere. Select some to limit it — keeps other workspaces’ tool list lean.</p>
         <div className="cdx-mkt__modal-foot">
           <Button variant="ghost" onClick={onClose}>Cancel</Button>
           <Button variant="solid" disabled={busy || !name.trim()} leading={busy ? <Loader2 size={14} className="cdx-spin" /> : <Plus size={14} />} onClick={submit}>

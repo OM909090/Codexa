@@ -53,14 +53,16 @@ describe('Domain G preservation — panels stay bound to LIVE sources (Requireme
   const activityPanel = src('../renderer/main/components/ActivityPanel.tsx')
   const orchestrator = src('../renderer/main/views/OrchestratorView.tsx')
 
-  it('Dashboard reserves the right side for the browser pane (usage/fleet/activity panels removed)', () => {
+  it('Dashboard reserves the right side for the agent render dock (usage/fleet/activity panels removed)', () => {
     // The right-side usage-by-workspace / monthly-usage / activity / fleet
-    // panels were removed so the right side renders only the AgentBrowserPane.
-    // The Dashboard hands the composer an onBrowser handler that opens that pane
-    // in place, and mounts the pane itself — the live surface is the composer
-    // gauge (asserted below), never a static right-side stat block.
+    // panels were removed so the right side renders only the agent render dock
+    // (the tabbed <RenderDock> that hosts the browser / whiteboard / file
+    // surfaces — it superseded the single AgentBrowserPane). The Dashboard hands
+    // the composer an onBrowser handler that opens the browser surface in place,
+    // and mounts the dock itself — the live surface is the composer gauge
+    // (asserted below), never a static right-side stat block.
     expect(dashboard).toMatch(/onBrowser=/)
-    expect(dashboard).toMatch(/<AgentBrowserPane/)
+    expect(dashboard).toMatch(/<RenderDock/)
   })
 
   it('ContextGauge — the in-composer live usage surface — binds to the live useContextWindow hook', () => {

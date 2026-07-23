@@ -79,6 +79,8 @@ export class MessageRepository {
       // Rehydrate the tool trail from meta when present. Malformed/absent meta
       // silently degrades to a plain-text turn (back-compat).
       const trail = parseMeta(row.meta)
+      if (trail?.images?.length) msg.images = trail.images
+      if (trail?.reasoning) msg.reasoning = trail.reasoning
       if (trail?.toolUses?.length) msg.toolUses = trail.toolUses
       if (trail?.toolResults?.length) msg.toolResults = trail.toolResults
       return msg
@@ -87,6 +89,8 @@ export class MessageRepository {
 }
 
 interface MessageMeta {
+  images?: SessionMessage['images']
+  reasoning?: SessionMessage['reasoning']
   toolUses?: SessionMessage['toolUses']
   toolResults?: SessionMessage['toolResults']
 }

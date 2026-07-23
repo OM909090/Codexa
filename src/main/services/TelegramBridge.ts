@@ -1,12 +1,18 @@
-import { Bot, GrammyError, HttpError, InputFile } from 'grammy'
+import { Bot, GrammyError, HttpError } from 'grammy'
 import { run, type RunnerHandle } from '@grammyjs/runner'
+import { fetch as undiciFetch, FormData as UndiciFormData } from 'undici'
+import { readFile } from 'node:fs/promises'
+import { basename, extname } from 'node:path'
 import { createLogger } from '@shared/logger'
-import type { AgentEvent } from '@shared/types'
+import type { AgentEvent, ChannelHealth } from '@shared/types'
+import type { ChatAttachment } from '@shared/ipc'
 import type { IChatService, IConfigService, IEventBus, ITelegramService } from '../contracts'
 import type { PathValidator } from '../security/PathValidator'
 import { reportError } from '../core/ErrorReporter'
 import { emitChannelHealth } from '../core/channelHealth'
 import { changedUnder } from '../core/settingsDiagnostics'
+import { CONTACT_ERROR_MESSAGE, contactStopNotice } from './contactMessages'
+import { summarizeToolCall, buildStreamStatus } from './messaging/stepStream'
 
 const log = createLogger('telegram')
 
@@ -15,6 +21,59 @@ const TG_MAX = 4096
  *  but inbound bridge messages bypass IPC's security.clamp (they call
  *  chat.start directly), so clamp defensively as a second line of defense. */
 const MAX_INBOUND_CHARS = 8000
+/** Cap on an inbound IMAGE (photo / image document) we download + forward to
+ *  the vision model. Larger media is skipped (the agent still gets the text
+ *  label). The provider normalizer downscales anyway; this only bounds the
+ *  download. */
+const MAX_INBOUND_IMAGE_BYTES = 16 * 1024 * 1024
+
+/** Bound the startup receive-capability probe (getMe / webhook check) so a dead
+ *  or slow network can't hang bot startup indefinitely. */
+const STARTUP_PROBE_TIMEOUT_MS = 10_000
+
+/** Steady interval (ms) between periodic liveness probes once running. */
+const HEALTH_MONITOR_INTERVAL_MS = 60_000
+/** Delay (ms) to the FIRST liveness probe after start — short, so a transient
+ *  boot-time network blip (getMe failing before the network is ready) recovers
+ *  to connected within seconds instead of waiting a full interval. */
+const HEALTH_MONITOR_FIRST_MS = 15_000
+/** Consecutive failed reachability probes (startup counts as the first) before
+ *  the monitor escalates to a single `telegram.unreachable` error report — so a
+ *  brief blip that recovers by the next tick never cries wolf. */
+const UNREACHABLE_ESCALATE_TICKS = 3
+
+/** Documents the attachment gateway can turn into model-readable input: PDFs
+ *  (text extracted) and text/code/config (inlined). Other binaries (audio /
+ *  video / archives sent as a document) are NOT forwarded — they stay a text
+ *  label, exactly as before, so the bridge never earns a provider rejection. */
+const FORWARDABLE_DOC_MIME =
+  /^(application\/pdf|text\/|application\/(json|xml|javascript|typescript|x-yaml|yaml|x-sh)|application\/[a-z0-9.+-]*\+(json|xml))/i
+function isForwardableDocument(mime: string, name: string): boolean {
+  const m = mime.split(';')[0]?.trim().toLowerCase() ?? ''
+  if (m) return FORWARDABLE_DOC_MIME.test(m)
+  return /\.(pdf|txt|md|markdown|json|xml|csv|tsv|log|ya?ml|toml|ini|cfg|conf|ts|tsx|js|jsx|mjs|cjs|py|rb|go|rs|java|kt|c|h|cpp|cc|hpp|cs|php|swift|sh|bash|sql|html?|css|scss|less)$/i.test(
+    name
+  )
+}
+
+/** Best-effort MIME from a filename extension for outbound uploads. Telegram
+ *  also infers the type from the filename/content, so this only sharpens the
+ *  hint; unknown extensions fall back to a generic binary type. */
+function mimeForFilename(name: string): string {
+  const ext = extname(name).slice(1).toLowerCase()
+  const map: Record<string, string> = {
+    png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml',
+    mp4: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm', mkv: 'video/x-matroska',
+    mp3: 'audio/mpeg', ogg: 'audio/ogg', oga: 'audio/ogg', wav: 'audio/wav', m4a: 'audio/mp4', flac: 'audio/flac',
+    pdf: 'application/pdf', zip: 'application/zip', gz: 'application/gzip', tar: 'application/x-tar',
+    json: 'application/json', xml: 'application/xml', csv: 'text/csv', txt: 'text/plain',
+    md: 'text/markdown', markdown: 'text/markdown', log: 'text/plain', yml: 'text/yaml', yaml: 'text/yaml',
+    doc: 'application/msword',
+    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    html: 'text/html', htm: 'text/html', css: 'text/css', js: 'text/javascript'
+  }
+  return map[ext] || 'application/octet-stream'
+}
 
 /**
  * Telegram bot bridge. Incoming text messages become `telegram`-workspace agent
@@ -27,6 +86,13 @@ export class TelegramBotService implements ITelegramService {
   private unsubBus: (() => void) | null = null
   private readonly taskChat = new Map<string, number>()
   private readonly taskBuf = new Map<string, string>()
+  /** Per-task live "status" message that streams the agent's steps to the chat:
+   *  ONE message we EDIT as tool calls happen, so the user sees live progress
+   *  without a flood of messages. Cleared on done/error/reset. */
+  private readonly taskStream = new Map<
+    string,
+    { chatId: number; messageId: number | null; steps: string[]; timer: ReturnType<typeof setTimeout> | null }
+  >()
   /** Most recent chat id we heard from — the default recipient for media sends
    *  now that the session is no longer scoped by chat id. */
   private lastChatId: number | null = null
@@ -39,6 +105,9 @@ export class TelegramBotService implements ITelegramService {
    *  reply. The watchdog force-cleans up + sends a fallback. */
   private readonly taskWatchdogs = new Map<string, ReturnType<typeof setTimeout>>()
   private static readonly TASK_WATCHDOG_MS = 5 * 60_000
+  /** Debounce (ms) between live status-message edits — Telegram rate-limits
+   *  edits, so rapid tool calls are coalesced into at most one edit per window. */
+  private static readonly STREAM_DEBOUNCE_MS = 1200
   /** Cap per-task reply-buffer growth. A runaway/looping agent could otherwise
    *  stream unbounded `text_delta` into taskBuf and exhaust memory before
    *  done/error fires. Once hit we stop appending and mark the reply truncated. */
@@ -47,6 +116,30 @@ export class TelegramBotService implements ITelegramService {
   /** Throttle (ms) for the `allowAll` security warning so an open bot never
    *  floods the log on every inbound message while still surfacing the risk. */
   private lastAllowAllWarn = 0
+  /** Last channel-health `status|detail` we emitted, so {@link setHealth} only
+   *  fires on a REAL transition — the dot flips to degraded on send/task
+   *  failures and back to connected on recovery, instead of showing a permanent
+   *  green "connected" while every message silently fails. */
+  private lastHealthKey = ''
+  /** Throttle (ms) for bot.catch API/network degradation reports so a flaky
+   *  connection can't spam the error toast on every failed call. */
+  private lastCatchReport = 0
+  /** Periodic liveness-probe timer (self-rescheduling). Null when not running.
+   *  This is what makes the health dot RECOVER on its own after a transient
+   *  outage and flip to degraded/retrying on a real mid-session break, instead
+   *  of freezing on whatever state boot happened to observe. */
+  private healthTimer: ReturnType<typeof setTimeout> | null = null
+  /** Guards against overlapping probes if one getMe/webhook call runs long. */
+  private healthTickInFlight = false
+  /** Consecutive failed reachability probes (getMe). Escalates to an error only
+   *  once it crosses {@link UNREACHABLE_ESCALATE_TICKS}. Reset on recovery. */
+  private consecutiveUnreachable = 0
+  /** Whether the current unreachable outage has already been reported (so we
+   *  report ONCE per outage, re-armed when reachability returns). */
+  private unreachableReported = false
+  /** Throttle (ms) for the webhook-conflict report so a persistent conflict
+   *  re-probed on the monitor can't spam the error contract every tick. */
+  private lastWebhookConflictReport = 0
 
   constructor(
     private readonly config: IConfigService,
@@ -71,6 +164,24 @@ export class TelegramBotService implements ITelegramService {
       if (e instanceof GrammyError) log.error('telegram api error:', e.description)
       else if (e instanceof HttpError) log.error('telegram network error:', e)
       else log.error('telegram error:', e)
+      // The bot is reachable enough to poll but an API/network call failed → the
+      // channel is DEGRADED, not cleanly connected. Flip the health dot (so the
+      // UI stops lying "connected") and report it (throttled) so a real problem
+      // is visible instead of only living in the log.
+      const desc = e instanceof GrammyError ? e.description : e instanceof HttpError ? 'network error' : String(e)
+      this.setHealth('degraded', desc)
+      const now = Date.now()
+      if (now - this.lastCatchReport > 30_000) {
+        this.lastCatchReport = now
+        reportError(this.bus, {
+          code: 'telegram.api_error',
+          source: 'telegram',
+          severity: 'warning',
+          userMessage: 'The Telegram bot hit a network/API error and is retrying.',
+          error: e instanceof Error ? e : String(e),
+          recoverable: true
+        })
+      }
     })
 
     bot.command('start', (ctx) => {
@@ -102,7 +213,10 @@ export class TelegramBotService implements ITelegramService {
       // reply for the superseded turn (its `done` event finds no chat mapping).
       this.clearAllTasks()
       try {
-        this.chat.resetConversation('telegram')
+        // `fresh: true` → reuse the ONE telegram session (no new session id),
+        // map the old transcript into the knowledge graph, then wipe it so the
+        // conversation restarts fully clean while durable learnings are kept.
+        this.chat.resetConversation('telegram', undefined, { fresh: true })
         return ctx.reply('🔄 Started a fresh conversation. Previous context cleared.')
       } catch (err) {
         log.error('telegram /reset failed:', err)
@@ -124,34 +238,69 @@ export class TelegramBotService implements ITelegramService {
         try { await ctx.reply('This assistant is private and not paired with this chat.') } catch { /* ignore */ }
         return
       }
-      try {
-        // The "typing…" indicator is cosmetic and MUST NOT gate the turn. It's
-        // the first network call in this handler, so a transient failure here
-        // (Telegram API hiccup) would otherwise throw before `chat.start` runs —
-        // the agent turn never starts and the user gets no reply at all. Fire it
-        // best-effort and swallow any error so the task always starts.
-        void ctx.replyWithChatAction('typing').catch(() => undefined)
-        // The Telegram bot is a SINGLE-owner bridge: only the owner talks to it,
-        // so every message continues ONE persistent 'telegram' session (resumed
-        // across restarts by ChatService). We intentionally do NOT scope by chat
-        // id — that would fragment the owner's context into a new session per
-        // chat and defeat the "one continuing conversation" model. Reply routing
-        // stays correct because we map taskId → chatId here, independent of the
-        // session/memory key.
-        this.lastChatId = chatId
-        const { taskId } = await this.chat.start('telegram', text)
-        this.taskChat.set(taskId, chatId)
-        this.taskBuf.set(taskId, '')
-        this.armWatchdog(taskId, chatId)
-      } catch (err) {
-        log.error('failed to start telegram task:', err)
-        // Best-effort: the reply itself can fail over the same flaky network —
-        // don't let that surface as an unhandled rejection.
-        try { await ctx.reply('Sorry — I could not start that task.') } catch { /* ignore */ }
+      // The Telegram bot is a SINGLE-owner bridge: only the owner talks to it,
+      // so every message continues ONE persistent 'telegram' session (resumed
+      // across restarts by ChatService). Reply routing stays correct because we
+      // map taskId → chatId in startTurn, independent of the session/memory key.
+      await this.startTurn(chatId, text)
+    })
+
+    // Inbound PHOTOS → forward the image to the vision model through the SAME
+    // normalized path as a screenshot. Telegram delivers several resized copies
+    // of a photo; the LAST entry is the highest resolution.
+    bot.on('message:photo', async (ctx) => {
+      const chatId = ctx.chat.id
+      if (!this.authorize(chatId)) {
+        log.warn('ignoring telegram photo from unauthorized chat', chatId)
+        try { await ctx.reply('This assistant is private and not paired with this chat.') } catch { /* ignore */ }
+        return
       }
+      const photos = ctx.message.photo
+      const largest = photos[photos.length - 1]
+      const caption = (ctx.message.caption ?? '').slice(0, MAX_INBOUND_CHARS)
+      const text = caption ? `[sent a photo] ${caption}` : '[sent a photo]'
+      const image = largest ? await this.downloadInbound(largest.file_id, 'image/jpeg', 'telegram-photo.jpg', 'image') : null
+      await this.startTurn(chatId, text, image ? [image] : undefined)
+    })
+
+    // Inbound DOCUMENTS. An uncompressed image sent "as a file" rides the image
+    // path; a PDF / text / code document rides through as kind:'file' so the
+    // gateway can extract/inline it. Other binaries (audio/video/archives as a
+    // document) are still not forwarded — unchanged graceful behavior.
+    bot.on('message:document', async (ctx) => {
+      const doc = ctx.message.document
+      const mime = (doc.mime_type ?? '').split(';')[0]?.trim() ?? ''
+      const name = doc.file_name ?? 'telegram-file'
+      const isImage = /^image\//i.test(mime)
+      if (!isImage && !isForwardableDocument(mime, name)) return
+      const chatId = ctx.chat.id
+      if (!this.authorize(chatId)) {
+        log.warn('ignoring telegram document from unauthorized chat', chatId)
+        try { await ctx.reply('This assistant is private and not paired with this chat.') } catch { /* ignore */ }
+        return
+      }
+      const caption = (ctx.message.caption ?? '').slice(0, MAX_INBOUND_CHARS)
+      if (isImage) {
+        const text = caption ? `[sent an image] ${caption}` : '[sent an image]'
+        const image = await this.downloadInbound(doc.file_id, mime || 'image/png', name, 'image')
+        await this.startTurn(chatId, text, image ? [image] : undefined)
+        return
+      }
+      const text = caption ? `[sent a file: ${name}] ${caption}` : `[sent a file: ${name}]`
+      const file = await this.downloadInbound(doc.file_id, mime || 'application/octet-stream', name, 'file')
+      await this.startTurn(chatId, text, file ? [file] : undefined)
     })
 
     this.unsubBus = this.bus.on('agent:event', (ev) => this.onAgentEvent(ev as AgentEvent))
+
+    // Verify we can actually RECEIVE before claiming "connected". Launching the
+    // grammy runner proves nothing about inbound flow — the #1 reason the bot
+    // shows connected yet processes nothing is a webhook still registered on the
+    // token: while one is set Telegram REFUSES getUpdates (409), so long-polling
+    // silently receives zero updates. getMe proves the token authenticates + the
+    // bot is reachable; getWebhookInfo detects the conflict. This app is
+    // polling-only, so a stray webhook is always a misconfiguration we clear.
+    const health = await this.verifyReceivable(bot.api)
 
     // Long-polling runner (non-blocking).
     this.runner = run(bot)
@@ -159,8 +308,192 @@ export class TelegramBotService implements ITelegramService {
     this.activeToken = tg.botToken
     this.activeEnabled = tg.enabled
     log.info('telegram bot started')
-    // Additive channel-health: polling is live → connected.
-    emitChannelHealth(this.bus, { channel: 'telegram', status: 'connected' })
+    // Channel-health now reflects a REAL receive-capability check, not merely
+    // "runner launched": `connected` only when getMe succeeded AND no webhook
+    // blocks polling; otherwise `retrying`/`degraded` with a concrete reason so
+    // the dot stops lying green while inbound is dead.
+    this.setHealth(health.status, health.detail)
+    // Seed the reachability counter from the initial probe (a boot miss counts
+    // as the first strike but does NOT report yet) and start the periodic
+    // liveness monitor so the dot recovers to connected once the network is back
+    // and degrades on a real mid-session break.
+    this.consecutiveUnreachable = health.reachable ? 0 : 1
+    this.unreachableReported = false
+    this.startHealthMonitor()
+  }
+
+  /**
+   * Preflight the bot's ability to RECEIVE updates before we report "connected".
+   * Starting the long-poll runner says nothing about inbound, so:
+   *   • getMe() confirms the token authenticates and Telegram is reachable;
+   *   • getWebhookInfo() detects a registered webhook — while one is set,
+   *     Telegram refuses getUpdates (409) and long-polling receives NOTHING.
+   *     This app is polling-only, so we deleteWebhook() to restore inbound and
+   *     report it (so the operator learns WHY the bot had gone mute). Pending
+   *     updates are preserved (no drop), so queued messages still arrive.
+   * Never throws: a probe failure returns a truthful `retrying`/`degraded`
+   * health so the caller can still start the self-recovering runner without the
+   * dot lying "connected". `api` is grammy's `bot.api` (typed structurally so
+   * the probe is unit-testable with a fake). Each call is time-bounded so a dead
+   * network can't hang startup.
+   */
+  private async verifyReceivable(
+    api: {
+      getMe: () => Promise<unknown>
+      getWebhookInfo: () => Promise<{ url?: string }>
+      deleteWebhook: () => Promise<unknown>
+    }
+  ): Promise<{ status: ChannelHealth['status']; detail?: string; reachable: boolean }> {
+    try {
+      await this.withTimeout(api.getMe(), STARTUP_PROBE_TIMEOUT_MS, 'getMe')
+    } catch (err) {
+      // getMe failed = we can't reach Telegram (or the token is bad). Do NOT
+      // fire an error report here: at boot the network is often not ready for a
+      // beat (the runner + the liveness monitor recover within seconds), so
+      // reporting on the FIRST miss cries wolf. The monitor escalates to an
+      // error only once the outage PERSISTS across several probes.
+      const desc = err instanceof GrammyError ? err.description : err instanceof Error ? err.message : String(err)
+      log.warn('telegram: getMe probe failed (will keep retrying):', desc)
+      return { status: 'retrying', detail: 'unreachable', reachable: false }
+    }
+    try {
+      const info = await this.withTimeout(api.getWebhookInfo(), STARTUP_PROBE_TIMEOUT_MS, 'getWebhookInfo')
+      if (info?.url) {
+        // A webhook is registered → Telegram refuses getUpdates, so long-polling
+        // receives nothing. Clear it so inbound can flow (keeping any pending
+        // updates), and report it so the mute period has a visible cause.
+        log.warn('telegram: a webhook is registered on this bot; removing it so long-polling can receive updates:', info.url)
+        try {
+          await this.withTimeout(api.deleteWebhook(), STARTUP_PROBE_TIMEOUT_MS, 'deleteWebhook')
+        } catch (delErr) {
+          log.error('telegram: failed to delete the conflicting webhook:', delErr)
+          // Throttle: the monitor re-probes on a timer, so a persistent conflict
+          // must not spam the error contract every tick.
+          const now = Date.now()
+          if (now - this.lastWebhookConflictReport > 300_000) {
+            this.lastWebhookConflictReport = now
+            reportError(this.bus, {
+              code: 'telegram.webhook_conflict',
+              source: 'telegram',
+              severity: 'error',
+              userMessage:
+                'A webhook is registered on this Telegram bot, which blocks it from receiving messages, and it could not be removed automatically. Remove it via @BotFather or your other integration.',
+              error: delErr instanceof Error ? delErr : String(delErr),
+              recoverable: false
+            })
+          }
+          return { status: 'degraded', detail: 'webhook active — polling blocked', reachable: true }
+        }
+        reportError(this.bus, {
+          code: 'telegram.webhook_cleared',
+          source: 'telegram',
+          severity: 'warning',
+          userMessage:
+            'A webhook was registered on this Telegram bot (which blocked incoming messages); it was removed so the bot can receive messages again.',
+          error: `cleared webhook: ${info.url}`,
+          recoverable: true
+        })
+      }
+    } catch (err) {
+      // getWebhookInfo failing is non-fatal: getMe already proved reachability,
+      // so we can poll. Note it, but don't block `connected` on a flaky metadata
+      // call (if a webhook truly blocks polling, superviseRunner's 409 handling
+      // still flips the dot to retrying).
+      log.warn('telegram: getWebhookInfo failed (non-fatal); proceeding to poll:', err)
+    }
+    return { status: 'connected', reachable: true }
+  }
+
+  /**
+   * Periodic liveness monitor — what keeps the health dot TRUTHFUL over time,
+   * not just at connect. Launching the poller says nothing about whether inbound
+   * still flows, and a transient boot failure would otherwise leave the dot on
+   * `retrying` forever. So while enabled we re-probe (getMe + webhook) on a
+   * self-rescheduling timer — first soon (fast boot-blip recovery), then steady
+   * — and drive the health/report state from the result.
+   */
+  private startHealthMonitor(): void {
+    if (this.healthTimer) return
+    this.scheduleHealthTick(HEALTH_MONITOR_FIRST_MS)
+  }
+
+  private scheduleHealthTick(delayMs: number): void {
+    this.healthTimer = setTimeout(() => {
+      void this.healthTick().finally(() => {
+        // Reschedule ONLY while still enabled (stop() nulls the bot + clears the
+        // timer), so the monitor never outlives the bridge.
+        if (this.bot && this.activeEnabled) this.scheduleHealthTick(HEALTH_MONITOR_INTERVAL_MS)
+      })
+    }, delayMs)
+  }
+
+  private async healthTick(): Promise<void> {
+    if (!this.bot || !this.activeEnabled || this.healthTickInFlight) return
+    // Defer to the runner supervisor while it's actively recovering a polling
+    // failure (e.g. a 409 getUpdates conflict from another instance): getMe +
+    // webhook look perfectly healthy in that window, so upgrading to `connected`
+    // here would MASK a real inbound outage the supervisor is already handling.
+    if (this.restartTimer) return
+    this.healthTickInFlight = true
+    try {
+      const h = await this.verifyReceivable(this.bot.api)
+      // The poller died out from under us (not merely a reachability blip) →
+      // reflect that instead of a false green.
+      if (h.status === 'connected' && this.runner && !this.runner.isRunning()) {
+        this.setHealth('retrying', 'poller not running')
+        return
+      }
+      this.setHealth(h.status, h.detail)
+      if (!h.reachable) {
+        this.consecutiveUnreachable++
+        if (this.consecutiveUnreachable >= UNREACHABLE_ESCALATE_TICKS && !this.unreachableReported) {
+          this.unreachableReported = true
+          reportError(this.bus, {
+            code: 'telegram.unreachable',
+            source: 'telegram',
+            severity: 'warning',
+            userMessage: 'The Telegram bot has been unable to reach Telegram for a while — it will keep retrying.',
+            error: 'getMe probe failing repeatedly',
+            recoverable: true
+          })
+        }
+      } else {
+        // Reachability returned — clear the outage so a future one re-reports.
+        this.consecutiveUnreachable = 0
+        this.unreachableReported = false
+      }
+    } finally {
+      this.healthTickInFlight = false
+    }
+  }
+
+  /**
+   * Race a probe promise against a timeout so a black-holed network can't hang
+   * bot startup before the long-poll runner is even launched. The original
+   * promise is settled-guarded so a late rejection (after the timeout wins)
+   * never escapes as an unhandledRejection. The underlying request isn't hard-
+   * aborted (grammy owns the fetch), which is fine for a one-shot startup probe.
+   */
+  private withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms)
+    })
+    p.catch(() => undefined) // swallow a late rejection once the race is decided
+    return Promise.race([p, timeout]).finally(() => { if (timer) clearTimeout(timer) }) as Promise<T>
+  }
+
+  /**
+   * Emit a telegram channel-health transition, DE-DUPED so only real changes
+   * reach the renderer. This is what makes the status dot TRUTHFUL: it flips to
+   * `degraded` on send/task/API failures and back to `connected` on recovery,
+   * instead of showing a permanent green "connected" while every message fails.
+   */
+  private setHealth(status: ChannelHealth['status'], detail?: string): void {
+    const key = `${status}|${detail ?? ''}`
+    if (key === this.lastHealthKey) return
+    this.lastHealthKey = key
+    emitChannelHealth(this.bus, { channel: 'telegram', status, ...(detail ? { detail } : {}) })
   }
 
   /**
@@ -188,7 +521,7 @@ export class TelegramBotService implements ITelegramService {
       // ourselves forever. Non-conflict errors retry quickly.
       if (this.bot && this.activeEnabled) {
         // Additive channel-health: a backoff restart is scheduled → retrying.
-        emitChannelHealth(this.bus, { channel: 'telegram', status: 'retrying', detail: conflict ? 'polling conflict' : desc })
+        this.setHealth('retrying', conflict ? 'polling conflict' : desc)
         this.scheduleRestart(conflict ? 45_000 : 5_000)
       }
     })
@@ -223,16 +556,21 @@ export class TelegramBotService implements ITelegramService {
       this.superviseRunner(this.runner)
       log.info('telegram polling restarted')
       // Additive channel-health: polling recovered → connected.
-      emitChannelHealth(this.bus, { channel: 'telegram', status: 'connected' })
+      this.setHealth('connected')
     } catch (err) {
       log.error('telegram polling restart failed; will retry:', err)
-      emitChannelHealth(this.bus, { channel: 'telegram', status: 'retrying', detail: 'restart failed' })
+      this.setHealth('retrying', 'restart failed')
       this.scheduleRestart(30_000)
     }
   }
 
   async stop(): Promise<void> {
     if (this.restartTimer) { clearTimeout(this.restartTimer); this.restartTimer = null }
+    // Stop the liveness monitor so it never probes (or reschedules) after stop.
+    if (this.healthTimer) { clearTimeout(this.healthTimer); this.healthTimer = null }
+    this.healthTickInFlight = false
+    this.consecutiveUnreachable = 0
+    this.unreachableReported = false
     this.unsubBus?.()
     this.unsubBus = null
     if (this.runner?.isRunning()) await this.runner.stop()
@@ -247,7 +585,7 @@ export class TelegramBotService implements ITelegramService {
     this.lastChatId = null
     log.info('telegram bot stopped')
     // Additive channel-health: polling stopped → disconnected.
-    emitChannelHealth(this.bus, { channel: 'telegram', status: 'disconnected' })
+    this.setHealth('disconnected')
   }
 
   async reconfigure(): Promise<void> {
@@ -312,6 +650,26 @@ export class TelegramBotService implements ITelegramService {
   }
 
   /**
+   * Agent-initiated OUTBOUND text send. Delivers a plain message to `chatId`
+   * over the same retry/chunk path as reply delivery, so the assistant/gateway
+   * can proactively message a Telegram chat (not just reply to an inbound turn).
+   */
+  async sendMessage(chatId: number, text: string): Promise<void> {
+    const body = text.trim()
+    if (!body) return
+    await this.send(chatId, body)
+  }
+
+  /** Signal that a RELAYED message was delivered to `chatId` during agent task
+   *  `taskId` (called by telegram_send_message). Lets the agent-comm layer report
+   *  the chat's later reply back to the originating workspace (relay round-trip). */
+  noteRelaySend(taskId: string, chatId: string): void {
+    const id = String(chatId).trim()
+    if (!taskId || !id) return
+    this.bus.emit('telegram:relay-sent', { taskId, jid: id })
+  }
+
+  /**
    * Send a media attachment to a chat. `source` is a local file path, an
    * http(s) URL, or a Telegram file_id. Mirrors the WhatsApp media tool so the
    * assistant can attach images/video/documents/audio/stickers anywhere.
@@ -321,47 +679,199 @@ export class TelegramBotService implements ITelegramService {
     opts: { type: 'image' | 'video' | 'document' | 'audio' | 'sticker'; source: string; caption?: string }
   ): Promise<void> {
     if (!this.bot) throw new Error('Telegram bot is not running')
-    const file = this.resolveMediaInput(opts.source)
+    const bot = this.bot
     const caption = opts.caption?.trim() || undefined
-    switch (opts.type) {
-      case 'image': await this.bot.api.sendPhoto(chatId, file, { caption }); break
-      case 'video': await this.bot.api.sendVideo(chatId, file, { caption }); break
-      case 'audio': await this.bot.api.sendAudio(chatId, file, { caption }); break
-      case 'sticker': await this.bot.api.sendSticker(chatId, file); break
-      case 'document':
-      default: await this.bot.api.sendDocument(chatId, file, { caption }); break
+    const src = opts.source.trim()
+    // Remote http(s) URLs and existing Telegram file_ids are sent BY REFERENCE —
+    // a tiny JSON payload, which grammy's default transport handles fine.
+    if (/^(https?:)/i.test(src) || /^-?\d+$/.test(src)) {
+      switch (opts.type) {
+        case 'image': await bot.api.sendPhoto(chatId, src, { caption }); break
+        case 'video': await bot.api.sendVideo(chatId, src, { caption }); break
+        case 'audio': await bot.api.sendAudio(chatId, src, { caption }); break
+        case 'sticker': await bot.api.sendSticker(chatId, src); break
+        case 'document':
+        default: await bot.api.sendDocument(chatId, src, { caption }); break
+      }
+      return
     }
+    // A REAL upload (local file or data: URL). grammy builds these as a Node
+    // Readable multipart stream sent through node-fetch with chunked
+    // transfer-encoding — which fails at the transport layer in the Electron
+    // main process ("Network request for 'sendDocument' failed!"), even though a
+    // text send (a tiny JSON body) succeeds on the very same connection. So we
+    // read the bytes ONCE and upload a buffered, known-length multipart body via
+    // undici, which is reliable here.
+    const media = await this.resolveMediaBytes(src)
+    await this.uploadMedia(chatId, opts.type, media, caption)
   }
 
   /**
-   * Resolve a media source to what grammy expects. Remote (http[s]) and
-   * Telegram file_ids (numeric) pass through as strings; a LOCAL path is read
-   * off-device and therefore MUST clear the PathValidator firewall first, so a
-   * model-chosen source can't exfiltrate a protected credential store.
+   * Resolve a LOCAL path or data: URL media source to its raw bytes + filename +
+   * a best-effort MIME. Local paths are read off-device and therefore MUST clear
+   * the PathValidator firewall first (a model-chosen source can't exfiltrate a
+   * protected credential store); data: URLs are decoded in-memory (nothing is
+   * read off the device).
    */
-  private resolveMediaInput(source: string): InputFile | string {
+  private async resolveMediaBytes(source: string): Promise<{ bytes: Buffer; filename: string; mime: string }> {
     const s = source.trim()
-    if (/^(https?:)/i.test(s) || /^-?\d+$/.test(s)) return s
-    // data: URL (e.g. a captured screenshot) → decode straight to a buffer so
-    // it never has to masquerade as a filesystem path (which the firewall would
-    // reject). No PathValidator needed — nothing is read off the device.
     if (/^data:/i.test(s)) {
       const m = /^data:([^;,]*)(?:;charset=[^;,]+)?(;base64)?,(.*)$/is.exec(s)
       if (!m) throw new Error('invalid data: URL for media source')
       const [, mime, isB64, payload] = m
-      const buf = isB64 ? Buffer.from(payload ?? '', 'base64') : Buffer.from(decodeURIComponent(payload ?? ''), 'utf8')
+      const bytes = isB64 ? Buffer.from(payload ?? '', 'base64') : Buffer.from(decodeURIComponent(payload ?? ''), 'utf8')
       const ext = (mime || 'image/png').split('/')[1]?.split('+')[0] || 'png'
-      return new InputFile(buf, `capture.${ext}`)
+      return { bytes, filename: `capture.${ext}`, mime: mime || 'application/octet-stream' }
     }
     const p = s.startsWith('file://') ? new URL(s).pathname : s
     const safe = this.paths ? this.paths.validate(p) : p
-    return new InputFile(safe)
+    const bytes = await readFile(safe)
+    const name = basename(safe) || 'file'
+    return { bytes, filename: name, mime: mimeForFilename(name) }
+  }
+
+  /**
+   * Upload media to the Bot API with a BUFFERED multipart body via undici. This
+   * deliberately bypasses grammy's streamed/chunked upload transport (unreliable
+   * in the Electron main process). Throws on a non-ok API response so the caller
+   * surfaces a real error instead of a silent drop.
+   */
+  private async uploadMedia(
+    chatId: number,
+    type: 'image' | 'video' | 'document' | 'audio' | 'sticker',
+    media: { bytes: Buffer; filename: string; mime: string },
+    caption?: string
+  ): Promise<void> {
+    const token = this.config.get().telegram.botToken
+    if (!token) throw new Error('Telegram bot token is not configured')
+    const route: Record<typeof type, { method: string; field: string }> = {
+      image: { method: 'sendPhoto', field: 'photo' },
+      video: { method: 'sendVideo', field: 'video' },
+      audio: { method: 'sendAudio', field: 'audio' },
+      sticker: { method: 'sendSticker', field: 'sticker' },
+      document: { method: 'sendDocument', field: 'document' }
+    }
+    const { method, field } = route[type]
+    const form = new UndiciFormData()
+    form.append('chat_id', String(chatId))
+    // Stickers reject a caption; every other type accepts one.
+    if (caption && type !== 'sticker') form.append('caption', caption)
+    // A fresh Uint8Array view (not the pooled Buffer's shared backing store) is
+    // handed to Blob so the multipart part has the exact bytes + a known length.
+    const blob = new Blob([new Uint8Array(media.bytes)], { type: media.mime })
+    form.append(field, blob, media.filename)
+
+    let res: Awaited<ReturnType<typeof undiciFetch>>
+    try {
+      res = await undiciFetch(`https://api.telegram.org/bot${token}/${method}`, {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(120_000)
+      })
+    } catch (err) {
+      throw new Error(`upload failed: ${err instanceof Error ? err.message : String(err)}`)
+    }
+    let body: { ok?: boolean; description?: string } = {}
+    try {
+      body = (await res.json()) as { ok?: boolean; description?: string }
+    } catch {
+      /* non-JSON error body — fall through to the status check */
+    }
+    if (!res.ok || body.ok === false) {
+      throw new Error(body.description || `Telegram API returned HTTP ${res.status}`)
+    }
+  }
+
+  /**
+   * Shared inbound-turn dispatch for text + image messages. Fires the cosmetic
+   * typing indicator (best-effort, never gating the turn), starts the agent turn
+   * (optionally carrying a vision attachment that rides the normalized provider
+   * path), tracks it for reply routing, arms the watchdog, and refreshes health.
+   * A start failure is surfaced over the error contract + a degraded dot — the
+   * same behavior the inline text handler had before this was extracted.
+   */
+  private async startTurn(chatId: number, text: string, attachments?: ChatAttachment[]): Promise<void> {
+    try {
+      // The typing indicator is the first network call; a transient failure here
+      // must NOT throw before chat.start runs (that would drop the turn), so it
+      // is fire-and-forget with its own catch.
+      void this.bot?.api.sendChatAction(chatId, 'typing').catch(() => undefined)
+      this.lastChatId = chatId
+      // Signal inbound so the agent-comm layer can report a relayed chat's reply
+      // back to the workspace agent that asked to message them (relay round-trip).
+      this.bus.emit('telegram:inbound', { chatId: String(chatId), text })
+      const { taskId } = await this.chat.start('telegram', text, attachments ? { attachments } : undefined)
+      this.taskChat.set(taskId, chatId)
+      this.taskBuf.set(taskId, '')
+      this.armWatchdog(taskId, chatId)
+      // Receiving + dispatching a turn worked → the channel is healthy (clears
+      // any degraded state a prior transient failure left on the dot).
+      this.setHealth('connected')
+    } catch (err) {
+      // Surface a start failure over the error contract AND degrade the health
+      // dot so a persistent break (e.g. a bad DB state) is visible instead of a
+      // stale green "connected".
+      log.error('failed to start telegram task:', err)
+      this.setHealth('degraded', 'task start failed')
+      reportError(this.bus, {
+        code: 'telegram.task_start_failed',
+        source: 'telegram',
+        severity: 'error',
+        userMessage: 'Telegram received a message but could not start processing it.',
+        error: err,
+        recoverable: true
+      })
+      // Best-effort apology over the same chunked/retrying send path.
+      try { await this.send(chatId, 'Sorry — I could not start that task.') } catch { /* ignore */ }
+    }
+  }
+
+  /**
+   * Download an inbound Telegram file (photo or image document) into a bounded
+   * `data:` URL so it reaches the vision model through the SAME normalized path
+   * as a screenshot (ChatService attachment → the ProviderService.stream() preflight gateway).
+   * The file lives on Telegram's own servers (api.telegram.org), fetched with a
+   * timeout + size cap. Best-effort: returns null on any failure / oversize, so
+   * the caller falls back to the text label alone (no thrown handler).
+   */
+  private async downloadInbound(
+    fileId: string,
+    mime: string,
+    name: string,
+    kind: 'image' | 'file'
+  ): Promise<ChatAttachment | null> {
+    if (!this.bot || !this.activeToken) return null
+    try {
+      const file = await this.bot.api.getFile(fileId)
+      const path = file.file_path
+      if (!path) return null
+      // Telegram advertises the size — skip an oversized file before fetching.
+      if (file.file_size && file.file_size > MAX_INBOUND_IMAGE_BYTES) return null
+      const url = `https://api.telegram.org/file/bot${this.activeToken}/${path}`
+      const res = await fetch(url, { signal: AbortSignal.timeout(20_000) })
+      if (!res.ok) return null
+      const buf = Buffer.from(await res.arrayBuffer())
+      if (buf.length === 0 || buf.length > MAX_INBOUND_IMAGE_BYTES) return null
+      const clean = mime.split(';')[0]?.trim() || (kind === 'image' ? 'image/jpeg' : 'application/octet-stream')
+      const safeMime = kind === 'image' ? (/^image\//i.test(clean) ? clean : 'image/jpeg') : clean
+      return { name, mime: safeMime, kind, dataUrl: `data:${safeMime};base64,${buf.toString('base64')}` }
+    } catch (err) {
+      log.warn('inbound telegram media download failed', err)
+      return null
+    }
   }
 
   private onAgentEvent(ev: AgentEvent): void {
     if (!('taskId' in ev)) return
     const chatId = this.taskChat.get(ev.taskId)
     if (chatId === undefined) return
+
+    if (ev.type === 'tool_call') {
+      // Stream each action as a live, edited status message so the Telegram user
+      // sees the agent's steps as they happen (best-effort; never blocks the turn).
+      this.pushStep(ev.taskId, chatId, summarizeToolCall(ev.name, ev.input))
+      return
+    }
 
     if (ev.type === 'text_delta') {
       const prev = this.taskBuf.get(ev.taskId) ?? ''
@@ -378,19 +888,28 @@ export class TelegramBotService implements ITelegramService {
         this.taskBuf.set(ev.taskId, next)
       }
     } else if (ev.type === 'done') {
-      const text = (this.taskBuf.get(ev.taskId) ?? '').trim() || '(no response)'
+      // Prefer the streamed reply; on an abnormal stop with nothing streamed,
+      // give the contact a short, non-technical reason instead of a bare
+      // "(no response)". Normal/cancelled stops with no text fall back to
+      // "(no response)" (unchanged).
+      const buffered = (this.taskBuf.get(ev.taskId) ?? '').trim()
+      const text = buffered || contactStopNotice(ev.reason) || '(no response)'
       // `send` handles its own delivery errors internally, but guard the
       // fire-and-forget call anyway so an unexpected throw can never escape as
       // a process-level unhandledRejection.
+      // Mark the live status message complete, then deliver the reply itself.
+      this.finalizeStream(ev.taskId)
       this.dispatchSend(chatId, text)
       this.cleanupTask(ev.taskId)
     } else if (ev.type === 'error') {
       // Harden+repro (§2.10 / Property 5): capture the turn degradation as a
       // classified reproduction log BEFORE the apology send, so the specific
       // trigger is recorded even if the apology send itself later fails. The
-      // apology send + task cleanup below are unchanged.
+      // OPERATOR gets the real actionable message via that report + the in-app
+      // timeline; the external contact gets a GENERIC message so owner-oriented
+      // setup instructions ("…choose one in Settings…") never leak to them.
       this.reportDegradation('agent_error', ev.message)
-      this.dispatchSend(chatId, `⚠ ${ev.message}`)
+      this.dispatchSend(chatId, CONTACT_ERROR_MESSAGE)
       this.cleanupTask(ev.taskId)
     }
   }
@@ -414,6 +933,53 @@ export class TelegramBotService implements ITelegramService {
     this.taskBuf.delete(taskId)
     const timer = this.taskWatchdogs.get(taskId)
     if (timer) { clearTimeout(timer); this.taskWatchdogs.delete(taskId) }
+    const st = this.taskStream.get(taskId)
+    if (st?.timer) clearTimeout(st.timer)
+    this.taskStream.delete(taskId)
+  }
+
+  /** Append a step to the task's live status and schedule a debounced edit. */
+  private pushStep(taskId: string, chatId: number, line: string): void {
+    const st = this.taskStream.get(taskId) ?? { chatId, messageId: null, steps: [], timer: null }
+    st.steps.push(line)
+    this.taskStream.set(taskId, st)
+    if (!st.timer) {
+      st.timer = setTimeout(() => {
+        st.timer = null
+        void this.flushStatus(taskId)
+      }, TelegramBotService.STREAM_DEBOUNCE_MS)
+    }
+  }
+
+  /** Send (first time) or edit the task's live status message. Best-effort: a
+   *  failed edit/send is logged and never breaks the turn. */
+  private async flushStatus(taskId: string): Promise<void> {
+    const st = this.taskStream.get(taskId)
+    if (!st || !this.bot) return
+    const text = buildStreamStatus(st.steps)
+    try {
+      if (st.messageId == null) {
+        const m = await this.bot.api.sendMessage(st.chatId, text)
+        st.messageId = m.message_id
+      } else {
+        await this.bot.api.editMessageText(st.chatId, st.messageId, text)
+      }
+    } catch (err) {
+      log.warn('telegram step-stream update failed', err)
+    }
+  }
+
+  /** Finalize the live status message (mark it done) when the turn completes. */
+  private finalizeStream(taskId: string): void {
+    const st = this.taskStream.get(taskId)
+    if (!st) return
+    if (st.timer) { clearTimeout(st.timer); st.timer = null }
+    if (st.messageId != null && st.steps.length > 0 && this.bot) {
+      this.bot.api
+        .editMessageText(st.chatId, st.messageId, buildStreamStatus(st.steps, { done: true }))
+        .catch(() => undefined)
+    }
+    this.taskStream.delete(taskId)
   }
 
   /** Forget ALL tracked tasks + their watchdogs (used on /reset). Any pending
@@ -422,6 +988,8 @@ export class TelegramBotService implements ITelegramService {
   private clearAllTasks(): void {
     for (const timer of this.taskWatchdogs.values()) clearTimeout(timer)
     this.taskWatchdogs.clear()
+    for (const st of this.taskStream.values()) if (st.timer) clearTimeout(st.timer)
+    this.taskStream.clear()
     this.taskChat.clear()
     this.taskBuf.clear()
   }
@@ -478,6 +1046,7 @@ export class TelegramBotService implements ITelegramService {
     // few times with backoff; if it still fails, surface it through the unified
     // error contract instead of swallowing. Remaining chunks are still attempted
     // so a single failed chunk doesn't lose the rest of a long reply.
+    let anyFailed = false
     for (const part of chunkByCodepoints(text, TG_MAX)) {
       let delivered = false
       for (let attempt = 0; attempt < 3 && !delivered; attempt++) {
@@ -489,6 +1058,7 @@ export class TelegramBotService implements ITelegramService {
             await new Promise((r) => setTimeout(r, 800 * (attempt + 1)))
             continue
           }
+          anyFailed = true
           log.error('telegram send failed after retries:', err)
           reportError(this.bus, {
             code: 'telegram.send_failed',
@@ -505,6 +1075,11 @@ export class TelegramBotService implements ITelegramService {
         }
       }
     }
+    // The send path is the most direct "can I actually talk to Telegram?" signal:
+    // a clean delivery recovers the health dot to connected; a failure after
+    // retries degrades it — so the UI reflects real send capability, not a stale
+    // "connected" from boot.
+    this.setHealth(anyFailed ? 'degraded' : 'connected', anyFailed ? 'send failed' : undefined)
   }
 }
 

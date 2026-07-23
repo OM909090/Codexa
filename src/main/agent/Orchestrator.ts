@@ -2,6 +2,12 @@ import type { AgentEvent, ChatMessage, ToolResultPayload, WorkspaceId } from '@s
 import type { EpisodeOutcome, ToolApprovalRequest } from '@shared/ipc'
 import { createLogger } from '@shared/logger'
 import { redactSecretsInText } from '../security/EnvScrubber'
+import {
+  ARTIFACT_TOOL,
+  artifactStreamAdvance,
+  newArtifactStreamState,
+  type ArtifactStreamState
+} from './artifactStream'
 import type {
   EpisodeDraft,
   IApprovalService,
@@ -12,13 +18,13 @@ import type {
   IMemoryService,
   IOrchestrator,
   IProviderService,
-  IRetrievalService,
   IToolRegistry,
   RunOptions,
   ToolResult
 } from '../contracts'
 import { ContextAssembler } from './context'
-import { isPermanentProviderError } from '../provider/wire'
+import { isTrivialTurn, CORE_TOOL_NAMES } from './context/triviality'
+import { isImageContentRejection, isPermanentProviderError } from '../provider/wire'
 
 // The pure system-prompt composer now lives in the context engine
 // (src/main/agent/context/). Re-exported here so existing importers and tests
@@ -87,7 +93,10 @@ function toEpisodeOutcome(reason: DoneReason): EpisodeOutcome {
 }
 
 /**
- * Classify a provider stream `error` message into a terminal stop reason:
+]
+
+
+777* Classify a provider stream `error` message into a terminal stop reason:
  *   • HTTP 429 / rate-limit / quota                → `rate_limited` (recoverable);
  *   • a PERMANENT client error (4xx other than 408/425/429) OR a gateway
  *     COOLDOWN replay ("reset after Nm" / REQUEST_BODY_INVALID / "improperly
@@ -96,9 +105,16 @@ function toEpisodeOutcome(reason: DoneReason): EpisodeOutcome {
  *     the loop that made one bad image knock out every workspace for ~2 min);
  *   • anything else (5xx, overloaded, network blip) → `model_error` (recoverable).
  */
-function classifyProviderError(message?: string): DoneReason {
+export function classifyProviderError(message?: string): DoneReason {
   if (isRateLimitError(message)) return 'rate_limited'
   if (isPermanentProviderError(message)) return 'error'
+  // An image-CONTENT rejection often arrives mid-stream as a status-less error
+  // (no "failed: 400" prefix), so isPermanentProviderError can't see it. Re-
+  // sending the SAME image just reproduces the identical error, so treat it as
+  // TERMINAL rather than a resumable model error. This is what stops the "same
+  // image error repeated / images auto-retried" loop for a vision-capable model
+  // that rejected a specific attachment (e.g. too many/too large images).
+  if (isImageContentRejection(message)) return 'error'
   return 'model_error'
 }
 
@@ -343,23 +359,30 @@ export class Orchestrator implements IOrchestrator {
     private readonly getSkillContext?: (workspace: WorkspaceId) => string,
     /** Live operational limits (runaway ceiling, auto-resume cap, …) from
      *  settings. Optional — falls back to the built-in defaults when absent. */
-    private readonly getLimits?: () => { maxSteps: number; autoResumeMax?: number },
-    /**
-     * Semantic retrieval (vector-embedding RAG). Optional — when present AND
-     * enabled, the most relevant past memories for the prompt are pinned as an
-     * extra context layer, and each real turn's content is indexed for future
-     * retrieval. No-op when absent or disabled.
-     */
-    private readonly retrieval?: IRetrievalService
+    private readonly getLimits?: () => {
+      maxSteps: number
+      autoResumeMax?: number
+      /** Per-block memory budgets — read to size the volatile ceiling so it
+       *  never clips configured recall. Present on the real OperationalLimits. */
+      memoryDigestTokenBudget?: number
+      knowledgeContextTokenBudget?: number
+      experienceTokenBudget?: number
+    }
   ) {
     this.context = new ContextAssembler(this.provider, {
       memory: this.memory,
       identity: this.identity,
       knowledge: this.knowledge,
       episodes: this.episodes,
-      retrieval: this.retrieval,
       getCwd: this.getCwd,
-      getSkillContext: this.getSkillContext
+      getSkillContext: this.getSkillContext,
+      // Feed the configured per-block memory budgets so the volatile ceiling
+      // scales with them (never clips recall the owner explicitly asked for).
+      getVolatileBlockBudgetSum: () => {
+        const l = this.getLimits?.()
+        if (!l) return 0
+        return (l.memoryDigestTokenBudget ?? 0) + (l.knowledgeContextTokenBudget ?? 0) + (l.experienceTokenBudget ?? 0)
+      }
     })
   }
 
@@ -462,6 +485,20 @@ export class Orchestrator implements IOrchestrator {
     // so switching models mid-conversation updates it immediately.
     const noVision = this.provider.modelVision() === 'no'
 
+    // Trivial FRESH first turn (a bare greeting that STARTS a conversation):
+    // offer only the small core tool set on the first step instead of the full
+    // ~59-tool catalog (~8k tokens of schemas). A greeting is answered in one
+    // text turn with no tools, and the full catalog returns automatically on
+    // the next step or any substantive/continuing turn. Excluded for internal
+    // (ephemeral) turns and any conversation that already has history, so a
+    // real task is never starved of tools. This is the tool half of the
+    // "a bare 'hi' shouldn't cost 30–40k input tokens" fix (the memory half is
+    // in ContextAssembler).
+    const trivialFresh =
+      !opts.ephemeralPrompt &&
+      isTrivialTurn(prompt) &&
+      (this.memory?.recall(memKey)?.length ?? 0) <= 1
+
     // Build (and, on an auto-resume, REBUILD) the request from the durable
     // memory window + the system prefix. Rebuilding after a context-exhaustion
     // compaction lets a resumed attempt run with a smaller, still-coherent
@@ -549,7 +586,11 @@ export class Orchestrator implements IOrchestrator {
           messages,
           signal,
           noVision,
-          voiceTurn ? markFirstToken : undefined
+          voiceTurn ? markFirstToken : undefined,
+          // Core-tools-only applies to the FIRST step of a trivial fresh turn.
+          // After step 0 (a tool ran, or the model kept going) the full catalog
+          // is offered again.
+          trivialFresh && step === 0
         )
 
         // --- Hardening: accumulate token usage for budget enforcement ---
@@ -607,11 +648,6 @@ export class Orchestrator implements IOrchestrator {
           // session transcript so the trail survives a restart (not just the
           // narration). Mirrors what's kept in memory.
           this.persistTurn?.(taskId, assistantTurn)
-          // Index substantial assistant narration for future semantic retrieval
-          // (fire-and-forget; gated + self-degrading so it never blocks the loop).
-          if (this.retrieval?.enabled() && turn.text.trim().length >= 40) {
-            void this.retrieval.index(memKey, [{ role: 'assistant', text: turn.text }]).catch(() => undefined)
-          }
         }
 
         // No tool calls -> the model is done.
@@ -825,7 +861,11 @@ export class Orchestrator implements IOrchestrator {
     noVision = false,
     /** Fired once on the first streamed text token (voice turns only) so the
      *  run can log time-to-first-token. Optional; undefined for typed turns. */
-    onFirstToken?: () => void
+    onFirstToken?: () => void,
+    /** When true (a trivial fresh first turn), offer ONLY the lightweight core
+     *  tool set instead of the full catalog — the tool half of the token-bloat
+     *  fix. Defaults false so every other turn is unaffected. */
+    coreToolsOnly = false
   ): Promise<{ text: string; reasoning: string; toolCalls: PendingToolCall[]; errored: boolean; errorMessage?: string; tokenUsage: { input: number; output: number } }> {
     let toolDefs = this.tools.listFor(workspace)
     // Hide screenshot tools from models that can't see — they'd only get
@@ -836,7 +876,20 @@ export class Orchestrator implements IOrchestrator {
     // `say` is DISABLED (still registered, but never offered to the model). Voice
     // turns speak the NORMAL streamed reply instead of a deliberate `say` line.
     toolDefs = toolDefs.filter((d) => toolName(d) !== 'say')
+    // Trivial fresh greeting: ship only the small core tool set (a greeting
+    // needs no tools; this cuts ~8k tokens of schemas from the request). The
+    // full catalog is restored on the next step / any substantive turn.
+    if (coreToolsOnly) {
+      const fullCount = toolDefs.length
+      toolDefs = toolDefs.filter((d) => CORE_TOOL_NAMES.has(toolName(d)))
+      log.debug('trivial turn — core tools only', { taskId, workspace, tools: toolDefs.length, of: fullCount })
+    }
     const pending: PendingToolCall[] = []
+    // Live-artifact cursors keyed by tool-call id: when the model calls the
+    // `render_document` tool, its streamed input is mirrored to a dedicated dock
+    // pane AS IT IS TYPED (Canvas-style). Contained entirely to that one tool —
+    // narration text streaming is untouched.
+    const artifactStates = new Map<string, ArtifactStreamState>()
     let text = ''
     // Accumulate the model's streamed reasoning/thinking so it can be REPLAYED on
     // the assistant turn (see assistantTurn below): extended-thinking models
@@ -887,16 +940,34 @@ export class Orchestrator implements IOrchestrator {
           break
         }
         case 'tool_use': {
-          pending.push({
-            id: event.toolId ?? `tool_${pending.length}`,
-            name: event.toolName ?? '',
-            inputJson: ''
-          })
+          const id = event.toolId ?? `tool_${pending.length}`
+          pending.push({ id, name: event.toolName ?? '', inputJson: '' })
+          if ((event.toolName ?? '') === ARTIFACT_TOOL) artifactStates.set(id, newArtifactStreamState())
           break
         }
         case 'tool_input': {
           const current = pending[pending.length - 1]
-          if (current && event.inputJson) current.inputJson += event.inputJson
+          if (current && event.inputJson) {
+            current.inputJson += event.inputJson
+            // Mirror render_document's streamed input to its live dock pane.
+            const st = artifactStates.get(current.id)
+            if (st) {
+              for (const step of artifactStreamAdvance(st, current.inputJson)) {
+                if (step.kind === 'open') {
+                  this.emit({
+                    type: 'artifact_open',
+                    taskId,
+                    workspace,
+                    artifactId: current.id,
+                    kind: step.artifactKind,
+                    title: step.title
+                  })
+                } else {
+                  this.emit({ type: 'artifact_delta', taskId, workspace, artifactId: current.id, text: step.text })
+                }
+              }
+            }
+          }
           break
         }
         case 'usage': {
@@ -951,6 +1022,12 @@ export class Orchestrator implements IOrchestrator {
     // Flush any buffered tail so all narration is emitted before the dispatch
     // loop starts emitting tool_call events (preserves text->tool ordering).
     flushText()
+    // The assistant message (with every tool_use input) is fully streamed by
+    // now, so any live artifact is complete — close its pane. The tool then
+    // runs to persist the durable file.
+    for (const [artifactId, st] of artifactStates) {
+      if (st.opened) this.emit({ type: 'artifact_close', taskId, workspace, artifactId })
+    }
 
     return { text, reasoning, toolCalls: pending, errored, errorMessage: streamErrorMessage, tokenUsage }
   }

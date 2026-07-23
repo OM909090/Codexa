@@ -13,16 +13,21 @@ import {
   Globe,
   X,
   Plus,
-  Loader2
+  Loader2,
+  PenTool
 } from 'lucide-react'
 import type { FileNode } from '@shared/ipc'
 import { parseSessionWorkspace } from '@shared/types'
 import { codexa, hasBridge } from '../lib/api'
 import { useAgentStream } from '../hooks/useAgentStream'
+import { deriveAgentActivity } from '../lib/agentActivity'
 import { useStickToBottom } from '../hooks/useStickToBottom'
 import { useProviderControls } from '../hooks/useProviderControls'
 import { useMicCapture } from '../hooks/useMicCapture'
 import { useAgentControl } from '../hooks/useAgentControl'
+import { useFileView } from '../hooks/useFileView'
+import { FileViewerPane } from './FileViewerPane'
+import { WhiteboardPane } from './WhiteboardPane'
 import { Composer } from '../components/Composer'
 import { MessageList } from '../components/MessageList'
 import { ArtifactsBar } from '../components/ArtifactsBar'
@@ -93,6 +98,11 @@ export function CodeWorkspace() {
   const provider = useProviderControls()
   const mic = useMicCapture()
   const browserCtrl = useAgentControl('code', 'browser')
+  const fileCtrl = useFileView('code')
+  // The agent's whiteboard (tldraw) surface — reuses the generic agent-control
+  // hook (its browser-only special-casing is guarded, so 'whiteboard' just
+  // toggles active/close like the file pane).
+  const whiteboardCtrl = useAgentControl('code', 'whiteboard')
   const [root, setRoot] = useState<string | null>(null)
   // Resizable panel widths (agent panel + file tree), persisted across sessions.
   const [agentW, setAgentW] = useState(() => clampW(Number(localStorage.getItem('cdx.code.agentW')) || 340, 260, 620))
@@ -100,7 +110,7 @@ export function CodeWorkspace() {
   const [tree, setTree] = useState<FileNode[]>([])
   const [activePath, setActivePath] = useState<string | null>(null)
   const [openFiles, setOpenFiles] = useState<string[]>([])
-  const [activeTab, setActiveTab] = useState<'browser' | 'file' | 'diff'>('file')
+  const [activeTab, setActiveTab] = useState<'browser' | 'file' | 'diff' | 'files' | 'whiteboard'>('file')
   const [content, setContent] = useState('')
   const [dirty, setDirty] = useState(false)
   // Live agent-edit diff (before → after) shown in a dedicated tab with native
@@ -118,9 +128,10 @@ export function CodeWorkspace() {
   const diffLang = languageForPath(diff?.path ?? null)
   const codeTasks = tasks.filter((t) => t.workspace === 'code')
   const agentStreamRef = useStickToBottom(codeTasks)
-  // The task currently in flight — surfaced as a "Working on…" banner at the top
-  // of the agent panel while it runs, then removed once it finishes.
+  // The task currently in flight — its live phase is shown near the composer
+  // (via <AgentActivity>), not as a separate banner at the top of the panel.
   const runningTask = codeTasks.find((t) => t.status === 'running')
+  const agentActivity = deriveAgentActivity(runningTask)
   const editorContentRef = useRef('')
   // Per-path edit buffers so switching tabs keeps unsaved changes in memory
   // instead of reloading from disk and discarding edits.
@@ -216,6 +227,20 @@ export function CodeWorkspace() {
     if (browserCtrl.active) setActiveTab('browser')
     else setActiveTab((t) => (t === 'browser' ? 'file' : t))
   }, [browserCtrl.active])
+
+  // When the agent opens a file in the viewer, surface it as (and switch to) the
+  // Files tab; when it closes, fall back to the file editor.
+  useEffect(() => {
+    if (fileCtrl.active) setActiveTab('files')
+    else setActiveTab((t) => (t === 'files' ? 'file' : t))
+  }, [fileCtrl.active])
+
+  // The agent drawing on the whiteboard (tldraw) opens + focuses the Whiteboard
+  // tab; when it closes, fall back to the file editor.
+  useEffect(() => {
+    if (whiteboardCtrl.active) setActiveTab('whiteboard')
+    else setActiveTab((t) => (t === 'whiteboard' ? 'file' : t))
+  }, [whiteboardCtrl.active])
 
   // Keep a ref of the active path so the agent-event listener (a stable closure)
   // can compare against it without re-subscribing on every tab switch.
@@ -475,6 +500,46 @@ export function CodeWorkspace() {
               </button>
             </div>
           )}
+          {fileCtrl.active && fileCtrl.file && (
+            <div
+              role="tab"
+              tabIndex={0}
+              aria-selected={activeTab === 'files'}
+              className={`cdx-code__tab cdx-code__tab--browser ${activeTab === 'files' ? 'active' : ''}`}
+              onClick={() => setActiveTab('files')}
+              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setActiveTab('files') } }}
+            >
+              <FileIcon size={12} />
+              <span className="cdx-code__tab-name">{fileCtrl.file.name}</span>
+              <button
+                className="cdx-code__tab-close"
+                onClick={(e) => { e.stopPropagation(); fileCtrl.close() }}
+                aria-label="Close file viewer"
+              >
+                <X size={11} />
+              </button>
+            </div>
+          )}
+          {whiteboardCtrl.active && (
+            <div
+              role="tab"
+              tabIndex={0}
+              aria-selected={activeTab === 'whiteboard'}
+              className={`cdx-code__tab cdx-code__tab--browser ${activeTab === 'whiteboard' ? 'active' : ''}`}
+              onClick={() => setActiveTab('whiteboard')}
+              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setActiveTab('whiteboard') } }}
+            >
+              <PenTool size={12} />
+              <span className="cdx-code__tab-name">Whiteboard</span>
+              <button
+                className="cdx-code__tab-close"
+                onClick={(e) => { e.stopPropagation(); whiteboardCtrl.close() }}
+                aria-label="Close whiteboard"
+              >
+                <X size={11} />
+              </button>
+            </div>
+          )}
           {diff && (
             <div
               role="tab"
@@ -536,6 +601,10 @@ export function CodeWorkspace() {
         <div className="cdx-code__editor">
           {activeTab === 'browser' ? (
             <BrowserView workspace="code" />
+          ) : activeTab === 'files' && fileCtrl.file ? (
+            <FileViewerPane file={fileCtrl.file} onClose={fileCtrl.close} workspace="code" />
+          ) : activeTab === 'whiteboard' ? (
+            <WhiteboardPane workspace="code" prompt={whiteboardCtrl.prompt} onClose={whiteboardCtrl.close} />
           ) : activeTab === 'diff' && diff ? (
             <DiffEditor
               theme="vs-dark"
@@ -636,13 +705,6 @@ export function CodeWorkspace() {
             <Plus size={14} />
           </button>
         </header>
-        {runningTask && (
-          <div className="cdx-code__agent-working" role="status" aria-live="polite">
-            <Loader2 size={13} className="cdx-spin" />
-            <span className="cdx-code__agent-working-label">Working on</span>
-            <span className="cdx-code__agent-working-title" title={runningTask.title}>{runningTask.title}</span>
-          </div>
-        )}
         <div className="cdx-code__agent-stream" ref={agentStreamRef}>
           {codeTasks.length === 0 ? (
             <p className="cdx-code__agent-empty">Ask the agent to work on your code.</p>
@@ -658,6 +720,7 @@ export function CodeWorkspace() {
             compact
             workspace="code"
             onBrowser={browserCtrl.open}
+            onWhiteboard={whiteboardCtrl.open}
             busy={codeTasks.some((t) => t.status === 'running')}
             onCancel={() => codexa.cancelWorkspace('code')}
             onMic={mic.toggle}
@@ -669,6 +732,7 @@ export function CodeWorkspace() {
             onEffortChange={provider.setEffort}
             supportsReasoning={provider.supportsReasoning}
             efforts={provider.efforts}
+            activity={agentActivity}
           />
         </div>
       </aside>

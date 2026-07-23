@@ -74,7 +74,27 @@ export const ProviderSettings = z.object({
    * dramatically on long multi-step runs since the large system prompt + tool
    * schemas are otherwise re-billed every step.
    */
-  promptCache: z.boolean().default(true)
+  promptCache: z.boolean().default(true),
+  /**
+   * Layer 7 — per-model capability OVERRIDES (the user escape hatch). When
+   * automatic resolution (provider metadata → curated DB → name/URL heuristics)
+   * gets a model wrong, the user pins the correct value here and it WINS over
+   * every inference layer — and over a runtime-learned no-vision flag, since an
+   * explicit user assertion is authoritative (if wrong, the failure is visible
+   * and the override can be cleared). Keyed by EXACT model id; each field is
+   * optional (omitted = don't override that dimension). Empty by default, so
+   * existing installs are unchanged and resolution behaves exactly as before.
+   */
+  modelOverrides: z
+    .record(
+      z.string(),
+      z.object({
+        vision: z.boolean().optional(),
+        reasoning: z.boolean().optional(),
+        contextWindow: z.number().int().min(1).max(10_000_000).optional()
+      })
+    )
+    .default({})
 })
 export type ProviderSettings = z.infer<typeof ProviderSettings>
 
@@ -259,10 +279,11 @@ export const WhatsAppSettings = z.object({
   allowAll: z.boolean().default(false),
   /**
    * Handle that SUMMONS the agent inside a GROUP chat. In a group the agent is
-   * silent by default; mentioning it (e.g. "@jarvis what's the plan?") activates
-   * it for that group so it joins the conversation, and "@jarvis _hold" pauses it
-   * again. Matched case-insensitively, with or without a leading '@', plus
-   * WhatsApp's native @-mention of the linked number.
+   * silent by default. ACTIVATE it with "@jarvis <request>" or "@jarvis_message
+   * <request>"; PAUSE it with "@jarvis_hold" (or "@jarvis _hold"); RESUME with
+   * "@jarvis_resume". Both the underscore-joined and spaced control forms work,
+   * matched case-insensitively, with or without a leading '@', plus WhatsApp's
+   * native @-mention of the linked number.
    */
   agentTag: z.string().default('jarvis'),
   /**
@@ -296,33 +317,6 @@ export const SearchSettings = z.object({
   maxResults: z.number().int().min(1).max(50).default(10)
 })
 export type SearchSettings = z.infer<typeof SearchSettings>
-
-/**
- * Semantic retrieval (vector-embedding RAG). Past turns are embedded and stored
- * as vectors; each new turn retrieves the most relevant memories by cosine
- * similarity and pins them into the prompt as an extra context layer. Uses an
- * OpenAI-compatible `/embeddings` endpoint — by default the SAME provider
- * (baseURL/apiKey) as chat, overridable so a user can point embeddings at a
- * local server (Ollama/LM Studio/llama.cpp) or OpenAI while chatting elsewhere.
- * Degrades gracefully: if the endpoint doesn't support embeddings, retrieval
- * disables itself for the session and the deterministic digest + knowledge
- * graph layers still apply — so this is safe to leave enabled.
- */
-export const RetrievalSettings = z.object({
-  enabled: z.boolean().default(true),
-  /** Embedding model id. `text-embedding-3-small` (OpenAI) is a safe default;
-   *  local servers typically accept any model string (e.g. `nomic-embed-text`). */
-  embedModel: z.string().default('text-embedding-3-small'),
-  /** Embeddings endpoint base URL. Empty = reuse `provider.baseURL`. */
-  baseURL: z.string().default(''),
-  /** Embeddings API key. Empty = reuse `provider.apiKey`. */
-  apiKey: z.string().default(''),
-  /** Max memories injected per turn (Req 10.4 — configurable maximum count). */
-  maxResults: z.number().int().min(1).max(50).default(5),
-  /** Minimum cosine similarity for a memory to be considered relevant (0..1). */
-  minScore: z.number().min(0).max(1).default(0.35)
-})
-export type RetrievalSettings = z.infer<typeof RetrievalSettings>
 
 /**
  * Operational limits — the runtime knobs that used to be hardcoded module
@@ -378,6 +372,26 @@ export const OperationalLimits = z.object({
 })
 export type OperationalLimits = z.infer<typeof OperationalLimits>
 
+/**
+ * Desktop-control settings. Two engines coexist:
+ *   • BACKGROUND (cua-driver) — the default. Drives apps without moving the
+ *     user's real pointer or stealing focus, element-aware (AT-SPI), with a
+ *     painted agent cursor + trajectory "live tracks".
+ *   • FOREGROUND (xdotool) — the visible takeover, used when the user
+ *     explicitly asks for foreground control.
+ * The agent uses `defaultMode` unless the user asks for a specific mode. When
+ * cua-driver isn't installed/running, background requests transparently fall
+ * back to the foreground engine so desktop control never dead-ends.
+ */
+export const DesktopControlSettings = z.object({
+  defaultMode: z.enum(['background', 'foreground']).default('background'),
+  /** Master switch for the cua-driver background engine. Off ⇒ xdotool only. */
+  cuaEnabled: z.boolean().default(true),
+  /** Explicit cua-driver binary path. Empty ⇒ auto-detect (~/.local/bin, PATH). */
+  cuaBinPath: z.string().default('')
+})
+export type DesktopControlSettings = z.infer<typeof DesktopControlSettings>
+
 export const Settings = z.object({
   provider: ProviderSettings.default(() => ProviderSettings.parse({})),
   voice: VoiceSettings.default(() => VoiceSettings.parse({})),
@@ -386,7 +400,7 @@ export const Settings = z.object({
   telegram: TelegramSettings.default(() => TelegramSettings.parse({})),
   whatsapp: WhatsAppSettings.default(() => WhatsAppSettings.parse({})),
   search: SearchSettings.default(() => SearchSettings.parse({})),
-  retrieval: RetrievalSettings.default(() => RetrievalSettings.parse({})),
+  desktopControl: DesktopControlSettings.default(() => DesktopControlSettings.parse({})),
   limits: OperationalLimits.default(() => OperationalLimits.parse({}))
 })
 export type Settings = z.infer<typeof Settings>
@@ -396,7 +410,7 @@ export function defaultSettings(): Settings {
 }
 
 /** Keys whose values must never leave the main process unredacted. */
-export const SECRET_PATHS: readonly string[] = ['provider.apiKey', 'telegram.botToken', 'retrieval.apiKey']
+export const SECRET_PATHS: readonly string[] = ['provider.apiKey', 'telegram.botToken']
 
 /**
  * Redaction marker used in the settings save→consume diagnostic trace (defect

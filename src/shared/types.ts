@@ -97,6 +97,9 @@ export interface BrowserAction {
 }
 
 // ── Agent event stream (main → renderer, multiplexed over `agent:event`) ────
+/** Kind of a live agent artifact rendered Canvas-style in the render dock. */
+export type ArtifactKind = 'markdown' | 'html' | 'svg' | 'mermaid' | 'code'
+
 export type AgentEvent =
   // `hidden` marks an internally-generated turn (e.g. the island's spoken
   // welcome cue) that must never appear in a visible chat timeline — it still
@@ -110,6 +113,14 @@ export type AgentEvent =
   | { type: 'tool_result'; taskId: string; workspace: WorkspaceId; toolId: string; result: string; isError?: boolean; images?: string[] }
   | { type: 'diff'; taskId: string; workspace: WorkspaceId; toolId: string; path: string; added: number; removed: number }
   | { type: 'frame'; taskId: string; workspace: WorkspaceId; image: string; source: 'desktop' | 'browser' }
+  // Live artifact stream (Canvas-style): the agent's render_document tool input
+  // is streamed to a dedicated dock pane AS IT IS TYPED — `open` reveals the
+  // pane with its kind, `delta` appends freshly-typed content, `close` marks it
+  // finalized. Rides the same agent:event channel; a separate renderer hook
+  // (useArtifacts) consumes these while useAgentStream ignores them.
+  | { type: 'artifact_open'; taskId: string; workspace: WorkspaceId; artifactId: string; kind: ArtifactKind; title: string }
+  | { type: 'artifact_delta'; taskId: string; workspace: WorkspaceId; artifactId: string; text: string }
+  | { type: 'artifact_close'; taskId: string; workspace: WorkspaceId; artifactId: string }
   | {
       type: 'usage'
       taskId: string
@@ -397,11 +408,35 @@ export type PlatformId = 'desktop' | 'code_editor' | 'telegram'
 /** Signals the renderer to enter/exit an agent-control layout (split browser
  *  pane, or minimized desktop-control mode on the island). */
 export interface AgentControl {
-  surface: 'browser' | 'desktop'
+  surface: 'browser' | 'desktop' | 'files' | 'whiteboard'
   active: boolean
   taskId: string
   workspace: WorkspaceId
   prompt?: string
+  /** For surface:'desktop' — which engine is driving: 'background' (cua-driver,
+   *  no focus steal) or 'foreground' (xdotool, visible takeover). Drives the
+   *  on-screen overlay (cursor glide is foreground-only) + the live-tracks UI. */
+  mode?: 'background' | 'foreground'
+}
+
+/** How the in-app file viewer should render an opened file. */
+export type FileViewKind = 'pdf' | 'image' | 'html' | 'docx' | 'markdown' | 'text' | 'audio' | 'video' | 'other'
+
+/**
+ * A file the agent opened in the right-side viewer pane (surface:'files'). The
+ * payload carries whatever the viewer needs to render inline WITHOUT filesystem
+ * access: a data URL (pdf/image/html), pre-rendered HTML (docx), or raw text
+ * (markdown/text). Exactly one of dataUrl/html/text is set per kind.
+ */
+export interface OpenFile {
+  path: string
+  name: string
+  kind: FileViewKind
+  workspace: WorkspaceId
+  dataUrl?: string
+  html?: string
+  text?: string
+  bytes?: number
 }
 
 // ── WhatsApp workspace ──────────────────────────────────────────────────────
@@ -539,3 +574,43 @@ export const KG_EDGE_TYPES = [
   'INTERESTED_IN'
 ] as const
 export type KgEdgeType = (typeof KG_EDGE_TYPES)[number]
+
+/**
+ * A simple, provider-agnostic diagram spec the agent hands to the
+ * `whiteboard_draw` tool. The renderer turns each node into an editable tldraw
+ * geo shape and each edge into a connecting arrow ON THE SAME board the user
+ * edits by hand — so the agent's generated diagram and the manual canvas are
+ * ONE surface (no separate artifact pane, no MCP server). Coordinates are
+ * optional; nodes without them are auto-laid-out in a grid by the renderer.
+ */
+export interface WhiteboardDrawNode {
+  /** Logical id edges reference (NOT the tldraw shape id, which the renderer assigns). */
+  id: string
+  /** Label text shown inside the shape. */
+  text: string
+  /** geo kind: rectangle (default) | ellipse | diamond | triangle | hexagon | cloud | star | oval | rhombus. */
+  shape?: string
+  /** tldraw color name (blue default): black|grey|violet|light-violet|blue|light-blue|yellow|orange|green|light-green|light-red|red|white. */
+  color?: string
+  x?: number
+  y?: number
+  w?: number
+  h?: number
+}
+
+/** A directed connector between two {@link WhiteboardDrawNode}s (by logical id). */
+export interface WhiteboardDrawEdge {
+  from: string
+  to: string
+  /** Optional label rendered on the connector. */
+  text?: string
+}
+
+/** The full diagram the agent asks `whiteboard_draw` to render on the board. */
+export interface WhiteboardDrawSpec {
+  title?: string
+  /** 'append' (default) adds to the current board; 'replace' clears it first. */
+  mode?: 'append' | 'replace'
+  nodes: WhiteboardDrawNode[]
+  edges?: WhiteboardDrawEdge[]
+}

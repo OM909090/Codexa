@@ -13,7 +13,7 @@
  * so fitting is content-aware and consistent with the rest of the app.
  */
 import type { ChatMessage } from '@shared/types'
-import { estimateMessageTokens } from './tokens'
+import { estimateMessageTokens } from './TokenService'
 
 /** True when any message carries image content — either a plain message image
  *  OR an image riding inside a tool result (e.g. a desktop/browser screenshot,

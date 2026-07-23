@@ -62,3 +62,72 @@ export function createLogger(scope: string): Logger {
     child: (sub) => createLogger(`${scope}:${sub}`)
   }
 }
+
+// ── structured event trace ────────────────────────────────────────────────
+
+/**
+ * Field keys whose VALUE is redacted so an accidental secret can never land in
+ * the persisted log. Substring + case-insensitive so camelCase/snake/kebab all
+ * hit — `apiKey`, `botToken`, `accessToken`, `authorization`, `session_key`,
+ * `password`, `cookie`… The singular `token(?!s)` matches `botToken`/`authToken`
+ * but deliberately spares a plural `inputTokens`/`tokens` COUNT, which is a
+ * metric, not a secret. Biased toward over-redaction: for a log safety-net,
+ * hiding a benign field is far cheaper than leaking a credential.
+ */
+const SECRET_KEY_RE =
+  /(token(?!s)|secret|password|passwd|authorization|bearer|credential|cookie|api[_-]?key|access[_-]?key|session[_-]?key|private[_-]?key)/i
+
+/** Max rendered length of ONE field value — logEvent is for metadata (ids,
+ *  counts, statuses, hostnames, durations), never message bodies. */
+const MAX_FIELD_LEN = 200
+
+/** Render one `key=value` token: redact secret-ish keys, stringify + truncate
+ *  everything else, and collapse whitespace so the line stays single-spaced and
+ *  greppable. Returns null for undefined values (omitted from the line). */
+function renderField(key: string, value: unknown): string | null {
+  if (value === undefined) return null
+  if (SECRET_KEY_RE.test(key)) return `${key}=[redacted]`
+  let out: string
+  if (typeof value === 'string') out = value
+  else if (typeof value === 'number' || typeof value === 'boolean' || value === null) out = String(value)
+  else {
+    try {
+      out = JSON.stringify(value) ?? String(value)
+    } catch {
+      out = String(value)
+    }
+  }
+  if (out.length > MAX_FIELD_LEN) out = `${out.slice(0, MAX_FIELD_LEN)}…`
+  return `${key}=${out.replace(/\s+/g, ' ')}`
+}
+
+const eventLog = createLogger('event')
+
+/**
+ * Structured, greppable event trace. Emits ONE line through the same
+ * console+file sink as {@link createLogger}:
+ *
+ *   [codexa:event] <category>.<event> key=val key2=val2
+ *
+ * Defaults to `debug` so the persisted log file captures the FULL trace
+ * (fileLogger always writes debug lines) while the dev console stays quiet
+ * unless CODEXA_DEBUG — pass `level` ('info'|'warn'|'error') to ALSO surface a
+ * notable event (a failure, a channel drop) on the console.
+ *
+ * Secret-safe by construction: secret-ish field keys are redacted and every
+ * value is truncated to {@link MAX_FIELD_LEN} chars with newlines collapsed.
+ * NEVER pass raw message bodies or secret values — this is for METADATA only.
+ */
+export function logEvent(
+  category: string,
+  event: string,
+  fields?: Record<string, unknown>,
+  level: LogLevel = 'debug'
+): void {
+  const rendered = fields
+    ? Object.entries(fields)
+        .map(([k, v]) => renderField(k, v))
+        .filter((s): s is string => s !== null)
+    : []
+  eventLog[level](`${category}.${event}${rendered.length ? ` ${rendered.join(' ')}` : ''}`)
+}

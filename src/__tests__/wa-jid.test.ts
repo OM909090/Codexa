@@ -85,4 +85,32 @@ describe('waJid — group agent directive parsing', () => {
     expect(parseAgentDirective('hello', '', false).mentioned).toBe(false)
     expect(parseAgentDirective('hello', '', true).mentioned).toBe(true)
   })
+
+  // Regression (audit #3): the underscore-joined forms the owner actually types
+  // must trigger — a prior `\b` boundary silently dropped them.
+  it('accepts the underscore-joined activate form @tag_message', () => {
+    const d = parseAgentDirective('@jarvis_message what is the plan?', TAG)
+    expect(d.mentioned).toBe(true)
+    expect(d.hold).toBe(false)
+    expect(d.resume).toBe(false)
+    expect(d.cleaned).toBe('what is the plan?')
+  })
+  it('accepts underscore-joined controls @tag_hold / _resume / _stop / _start', () => {
+    expect(parseAgentDirective('@jarvis_hold', TAG)).toMatchObject({ mentioned: true, hold: true, resume: false })
+    expect(parseAgentDirective('@jarvis_resume', TAG)).toMatchObject({ mentioned: true, resume: true, hold: false })
+    expect(parseAgentDirective('@jarvis_stop', TAG)).toMatchObject({ mentioned: true, hold: true })
+    expect(parseAgentDirective('@jarvis_start', TAG)).toMatchObject({ mentioned: true, resume: true })
+  })
+  it('treats a bare @tag_message with no request as activation (empty cleaned)', () => {
+    const d = parseAgentDirective('@jarvis_message', TAG)
+    expect(d.mentioned).toBe(true)
+    expect(d.hold).toBe(false)
+    expect(d.cleaned).toBe('')
+  })
+  it('still requires an underscore for a control — "@jarvis hold on" is a message, not a hold', () => {
+    const d = parseAgentDirective('@jarvis hold on a second', TAG)
+    expect(d.mentioned).toBe(true)
+    expect(d.hold).toBe(false)
+    expect(d.cleaned).toBe('hold on a second')
+  })
 })

@@ -90,7 +90,7 @@ export class DatabaseService implements IDatabaseService {
    * conversations and contacts survive an app restart/upgrade.
    */
   private migrate(): void {
-    const SCHEMA_VERSION = 17
+    const SCHEMA_VERSION = 19
     const current = this.db.pragma('user_version', { simple: true }) as number
 
     // All schema mutations run in ONE transaction so a mid-migration failure
@@ -452,27 +452,16 @@ export class DatabaseService implements IDatabaseService {
       log.warn('could not create idx_usage_events_model', err)
     }
 
-    // 15 → 16: semantic-retrieval vector store (Req 10). One row per embedded
-    // memory — the text, its provider embedding (Float32 bytes in `vector`), a
-    // dedup `hash`, and the `scope` (workspace or workspace#conversation) it
-    // belongs to. Purely additive: empty on upgrade, never touches history. A
-    // UNIQUE (scope, hash) index makes re-indexing the same text idempotent.
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS memory_embeddings (
-        id         INTEGER PRIMARY KEY AUTOINCREMENT,
-        scope      TEXT NOT NULL,
-        kind       TEXT,
-        role       TEXT,
-        text       TEXT NOT NULL,
-        hash       TEXT NOT NULL,
-        model      TEXT,
-        dim        INTEGER NOT NULL,
-        vector     BLOB NOT NULL,
-        created_at INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_mem_emb_scope ON memory_embeddings (scope, created_at);
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_mem_emb_dedup ON memory_embeddings (scope, hash);
-    `)
+    // The semantic-retrieval vector store (memory_embeddings) was removed along
+    // with the embeddings layer. Drop it if present so an upgraded install
+    // reclaims the space — it only ever held a regenerable vector cache of
+    // message text, never unique data, so this is safe. Idempotent; a no-op on a
+    // fresh install that never had the table.
+    try {
+      this.db.exec('DROP TABLE IF EXISTS memory_embeddings')
+    } catch (err) {
+      log.warn('could not drop deprecated memory_embeddings table', err)
+    }
 
     // Full-text search over node names/summaries for the UI + lexical retrieval.
     // FTS5 is usually compiled into better-sqlite3, but guard it: if the virtual
@@ -569,6 +558,30 @@ export class DatabaseService implements IDatabaseService {
        );
       CREATE UNIQUE INDEX IF NOT EXISTS idx_kg_srcs_unique
         ON kg_node_sources (COALESCE(node_id, ''), COALESCE(edge_id, ''), source_kind, source_ref);
+    `)
+
+    // 17 → 18: inter-agent communication log (agent network). One row per relay
+    // between workspace agents (who asked whom, when, and the response/outcome)
+    // so the network's traffic survives a restart instead of living only in the
+    // AgentCommService in-memory ring. Purely additive — empty on upgrade, never
+    // touches chat history. `id` is the relay correlation id, so the dispatch
+    // ('sent') row and its settled state ('responded'/'failed'/…) are the SAME
+    // row (upserted by the repository).
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS agent_comm (
+        id              TEXT PRIMARY KEY,
+        from_workspace  TEXT NOT NULL,
+        to_workspace    TEXT NOT NULL,
+        to_conversation TEXT,
+        intent          TEXT NOT NULL,
+        provenance      TEXT,
+        status          TEXT NOT NULL,
+        response        TEXT,
+        error           TEXT,
+        created_at      INTEGER NOT NULL,
+        resolved_at     INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_comm_created ON agent_comm (created_at);
     `)
 
       this.db.pragma(`user_version = ${SCHEMA_VERSION}`)

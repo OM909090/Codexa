@@ -1,0 +1,18 @@
+/* =============================================================================
+ * BootOverlay — full-window curtain over the whole app during boot + restore.
+ * Uses the same layered app backdrop so the transition into the live UI is
+ * seamless (no flash of a half-mounted shell).
+ * ===========================================================================*/
+.cdx-boot {
+  position: fixed;
+  inset: 0;
+  z-index: 3000; /* above workspaces + titlebar, below toasts/tooltips */
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background-color: var(--cdx-bg-void);
+  background-image: var(--cdx-gradient-app);
+  background-repeat: no-repeat;
+  background-attachment: fixed;
+  -webkit-app-region: drag; /* let the user still move the frameless window */
+}

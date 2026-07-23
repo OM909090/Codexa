@@ -1,0 +1,281 @@
+/**
+ * Wire-body preflight: the gate that fixes the kiro/CodeWhisperer
+ * "400 REQUEST_BODY_INVALID" (which failed every workspace + tripped a 120s
+ * account lock). Two concerns:
+ *   1. sanitizeWireToolSchema / sanitizeBodyToolSchemas — rewrite each tool
+ *      schema to a conservative subset (drop $ref/$defs/anyOf/oneOf/allOf/not/
+ *      nullable/title; flatten unions; force an object root), the shape OpenAI,
+ *      Anthropic AND CodeWhisperer all accept.
+ *   2. validateWireBody — reject a genuinely malformed body LOCALLY (clear
+ *      reason, no network) while never rejecting a currently-valid one.
+ */
+import { describe, it, expect } from 'vitest'
+import {
+  sanitizeWireToolSchema,
+  sanitizeBodyToolSchemas,
+  validateWireBody
+} from '../main/provider/gateway'
+
+describe('sanitizeWireToolSchema', () => {
+  it('keeps a simple builtin-style schema intact', () => {
+    const schema = {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'file path' },
+        limit: { type: 'number' }
+      },
+      required: ['path']
+    }
+    const out = sanitizeWireToolSchema(schema)
+    expect(out.type).toBe('object')
+    expect(out.properties).toEqual({
+      path: { type: 'string', description: 'file path' },
+      limit: { type: 'number' }
+    })
+    expect(out.required).toEqual(['path'])
+  })
+
+  it('strips $ref/$defs, not, and nullable (the constructs strict backends reject)', () => {
+    const schema = {
+      type: 'object',
+      $defs: { Foo: { type: 'string' } },
+      properties: {
+        x: { $ref: '#/$defs/Foo' },
+        y: { type: 'string', nullable: true },
+        z: { not: { type: 'number' }, type: 'string' }
+      }
+    }
+    const out = sanitizeWireToolSchema(schema)
+    expect(out.$defs).toBeUndefined()
+    const props = out.properties as Record<string, Record<string, unknown>>
+    expect(props.x!.$ref).toBeUndefined()
+    expect(props.y!.nullable).toBeUndefined()
+    expect(props.y!.type).toBe('string')
+    expect(props.z!.not).toBeUndefined()
+    expect(props.z!.type).toBe('string')
+  })
+
+  it('flattens an anyOf to its object branch', () => {
+    const schema = {
+      anyOf: [
+        { type: 'object', properties: { a: { type: 'string' } }, required: ['a'] },
+        { type: 'string' }
+      ]
+    }
+    const out = sanitizeWireToolSchema(schema)
+    expect(out.type).toBe('object')
+    expect((out.properties as Record<string, unknown>).a).toEqual({ type: 'string' })
+    expect(out.anyOf).toBeUndefined()
+  })
+
+  it('merges an allOf into one object node', () => {
+    const schema = {
+      type: 'object',
+      allOf: [
+        { properties: { a: { type: 'string' } } },
+        { properties: { b: { type: 'number' } }, required: ['b'] }
+      ]
+    }
+    const out = sanitizeWireToolSchema(schema)
+    const props = out.properties as Record<string, unknown>
+    expect(props.a).toEqual({ type: 'string' })
+    expect(props.b).toEqual({ type: 'number' })
+    expect(out.required).toEqual(['b'])
+    expect(out.allOf).toBeUndefined()
+  })
+
+  it('always returns an object root with a properties map, even for junk input', () => {
+    expect(sanitizeWireToolSchema(undefined)).toEqual({ type: 'object', properties: {} })
+    expect(sanitizeWireToolSchema('nonsense')).toEqual({ type: 'object', properties: {} })
+    expect(sanitizeWireToolSchema({ type: 'string' })).toEqual({ type: 'object', properties: {} })
+  })
+
+  it('prunes required entries that do not reference a declared property', () => {
+    const out = sanitizeWireToolSchema({
+      type: 'object',
+      properties: { a: { type: 'string' } },
+      required: ['a', 'ghost']
+    })
+    expect(out.required).toEqual(['a'])
+  })
+
+  it('does not blow the stack on a deeply nested schema (bounded depth)', () => {
+    let node: Record<string, unknown> = { type: 'string' }
+    for (let i = 0; i < 25; i++) node = { type: 'object', properties: { child: node } }
+    const out = sanitizeWireToolSchema(node)
+    expect(out.type).toBe('object')
+    expect(out.properties).toBeTypeOf('object')
+  })
+})
+
+describe('sanitizeBodyToolSchemas', () => {
+  it('rewrites OpenAI function.parameters while preserving type + name + description', () => {
+    const body = {
+      model: 'm',
+      messages: [],
+      tools: [
+        {
+          type: 'function',
+          function: {
+            name: 'do_thing',
+            description: 'does a thing',
+            parameters: { anyOf: [{ type: 'object', properties: { a: { type: 'string' } } }] }
+          }
+        }
+      ]
+    }
+    const out = sanitizeBodyToolSchemas(body, 'openai')
+    const tool = (out.tools as Record<string, unknown>[])[0]!
+    expect(tool.type).toBe('function')
+    const fn = tool.function as Record<string, unknown>
+    expect(fn.name).toBe('do_thing')
+    expect(fn.description).toBe('does a thing')
+    expect((fn.parameters as Record<string, unknown>).type).toBe('object')
+    expect((fn.parameters as Record<string, unknown>).anyOf).toBeUndefined()
+  })
+
+  it('rewrites Anthropic input_schema while preserving cache_control (prompt cache breakpoint)', () => {
+    const body = {
+      model: 'm',
+      max_tokens: 4096,
+      messages: [],
+      tools: [
+        {
+          name: 'do_thing',
+          description: 'does a thing',
+          input_schema: { type: 'object', properties: { a: { type: 'string', nullable: true } } },
+          cache_control: { type: 'ephemeral' }
+        }
+      ]
+    }
+    const out = sanitizeBodyToolSchemas(body, 'anthropic')
+    const tool = (out.tools as Record<string, unknown>[])[0]!
+    expect(tool.cache_control).toEqual({ type: 'ephemeral' })
+    expect(tool.name).toBe('do_thing')
+    const schema = tool.input_schema as Record<string, unknown>
+    expect((schema.properties as Record<string, Record<string, unknown>>).a!.nullable).toBeUndefined()
+  })
+
+  it('leaves a tool-less body untouched', () => {
+    const body = { model: 'm', messages: [{ role: 'user', content: 'hi' }] }
+    expect(sanitizeBodyToolSchemas(body, 'openai')).toBe(body)
+  })
+})
+
+describe('validateWireBody', () => {
+  const okOpenAI = {
+    model: 'kiro/claude-opus-4.8-thinking-agentic',
+    messages: [{ role: 'user', content: 'hi' }],
+    tools: [{ type: 'function', function: { name: 'read_file', parameters: { type: 'object', properties: {} } } }]
+  }
+  const okAnthropic = {
+    model: 'claude',
+    max_tokens: 8192,
+    messages: [{ role: 'user', content: 'hi' }],
+    tools: [{ name: 'read_file', input_schema: { type: 'object', properties: {} } }]
+  }
+
+  it('accepts a well-formed OpenAI body', () => {
+    expect(validateWireBody(okOpenAI, 'openai').ok).toBe(true)
+  })
+
+  it('accepts a well-formed Anthropic body', () => {
+    expect(validateWireBody(okAnthropic, 'anthropic').ok).toBe(true)
+  })
+
+  it('rejects an empty conversation', () => {
+    const r = validateWireBody({ model: 'm', messages: [] }, 'openai')
+    expect(r.ok).toBe(false)
+    expect(r.reason).toMatch(/empty/i)
+  })
+
+  it('rejects a missing/empty model', () => {
+    expect(validateWireBody({ model: '', messages: [{ role: 'user', content: 'x' }] }, 'openai').ok).toBe(false)
+  })
+
+  it('rejects an Anthropic body with no max_tokens', () => {
+    const r = validateWireBody({ model: 'm', messages: [{ role: 'user', content: 'x' }] }, 'anthropic')
+    expect(r.ok).toBe(false)
+    expect(r.reason).toMatch(/max_tokens/)
+  })
+
+  it('rejects a tool with an illegal name', () => {
+    const r = validateWireBody(
+      { ...okOpenAI, tools: [{ type: 'function', function: { name: 'bad name!', parameters: { type: 'object', properties: {} } } }] },
+      'openai'
+    )
+    expect(r.ok).toBe(false)
+    expect(r.reason).toMatch(/name/i)
+  })
+
+  it('rejects an OpenAI tool missing type:function', () => {
+    const r = validateWireBody(
+      { ...okOpenAI, tools: [{ function: { name: 'x', parameters: { type: 'object', properties: {} } } }] },
+      'openai'
+    )
+    expect(r.ok).toBe(false)
+  })
+
+  it('rejects a tool whose schema is not an object schema', () => {
+    const r = validateWireBody(
+      { ...okOpenAI, tools: [{ type: 'function', function: { name: 'x', parameters: 'nope' } }] },
+      'openai'
+    )
+    expect(r.ok).toBe(false)
+  })
+
+  it('sanitize → validate: a nasty union MCP schema becomes acceptable', () => {
+    const body = {
+      model: 'm',
+      messages: [{ role: 'user', content: 'hi' }],
+      tools: [
+        {
+          type: 'function',
+          function: {
+            name: 'mcp__github__create_issue',
+            parameters: { $ref: '#/$defs/X', anyOf: [{ type: 'object', properties: { title: { type: 'string' } } }] }
+          }
+        }
+      ]
+    }
+    // Before sanitize the root isn't an object schema → invalid.
+    expect(validateWireBody(body, 'openai').ok).toBe(false)
+    // After sanitize it is → valid.
+    expect(validateWireBody(sanitizeBodyToolSchemas(body, 'openai'), 'openai').ok).toBe(true)
+  })
+
+  it('rejects a non-positive or non-finite max_tokens in either format', () => {
+    const base = { model: 'm', messages: [{ role: 'user', content: 'x' }] }
+    expect(validateWireBody({ ...base, max_tokens: 0 }, 'openai').ok).toBe(false)
+    expect(validateWireBody({ ...base, max_tokens: -5 }, 'openai').ok).toBe(false)
+    expect(validateWireBody({ ...base, max_tokens: Number.NaN }, 'openai').ok).toBe(false)
+  })
+
+  it('rejects a non-boolean stream flag', () => {
+    const r = validateWireBody(
+      { model: 'm', messages: [{ role: 'user', content: 'x' }], stream: 'true' },
+      'openai'
+    )
+    expect(r.ok).toBe(false)
+    expect(r.reason).toMatch(/stream/)
+  })
+
+  it('accepts a multi-turn tool conversation (assistant tool_calls + tool result)', () => {
+    const body = {
+      model: 'm',
+      messages: [
+        { role: 'user', content: 'run it' },
+        {
+          role: 'assistant',
+          content: null,
+          tool_calls: [{ id: 't1', type: 'function', function: { name: 'read_file', arguments: '{}' } }]
+        },
+        { role: 'tool', tool_call_id: 't1', content: 'ok' },
+        { role: 'assistant', content: 'done' }
+      ]
+    }
+    expect(validateWireBody(body, 'openai').ok).toBe(true)
+  })
+})
+
+

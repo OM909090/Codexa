@@ -1,0 +1,92 @@
+/* =============================================================================
+ * AgentActivity — live, shimmering "what the agent is doing right now" line.
+ * Sits at the top of the composer (near the input). Pure-CSS shimmer + orb;
+ * label cross-fade is driven by framer-motion in the component.
+ * ===========================================================================*/
+.cdx-activity {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  padding: var(--cdx-space-2) var(--cdx-space-4) var(--cdx-space-1);
+  min-width: 0;
+}
+.cdx-activity--compact {
+  padding: var(--cdx-space-1-5) var(--cdx-space-3) 2px;
+  gap: var(--cdx-space-1-5);
+}
+
+/* Pulsing brand orb. */
+.cdx-activity__orb {
+  width: 9px;
+  height: 9px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--cdx-gradient-brand, linear-gradient(135deg, #a78bfa, #6366f1 52%, #38bdf8));
+  box-shadow: var(--cdx-glow-violet-sm, 0 0 14px rgba(139, 92, 246, 0.35));
+  animation: cdx-activity-orb 1.4s ease-in-out infinite;
+}
+.cdx-activity--compact .cdx-activity__orb { width: 7px; height: 7px; }
+
+@keyframes cdx-activity-orb {
+  0%, 100% { transform: scale(0.7); opacity: 0.55; }
+  50% { transform: scale(1); opacity: 1; }
+}
+
+/* Shimmering label: a light band sweeps across muted→primary→muted text. */
+.cdx-activity__text {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 2px;
+  min-width: 0;
+  font-size: var(--cdx-text-body-sm);
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  background: linear-gradient(
+    90deg,
+    var(--cdx-text-muted) 0%,
+    var(--cdx-text-muted) 30%,
+    var(--cdx-text-primary) 50%,
+    var(--cdx-text-muted) 70%,
+    var(--cdx-text-muted) 100%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: cdx-activity-shimmer 2.4s linear infinite;
+}
+
+@keyframes cdx-activity-shimmer {
+  0% { background-position: 120% 0; }
+  100% { background-position: -120% 0; }
+}
+
+/* Animated trailing "…" so the line reads as ongoing even mid-phase. */
+.cdx-activity__dots {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 2px;
+}
+.cdx-activity__dots span {
+  width: 2.5px;
+  height: 2.5px;
+  border-radius: 50%;
+  background: var(--cdx-text-muted);
+  animation: cdx-activity-dot 1.4s ease-in-out infinite;
+}
+.cdx-activity__dots span:nth-child(2) { animation-delay: 0.2s; }
+.cdx-activity__dots span:nth-child(3) { animation-delay: 0.4s; }
+
+@keyframes cdx-activity-dot {
+  0%, 100% { opacity: 0.2; transform: translateY(0); }
+  50% { opacity: 0.9; transform: translateY(-2px); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cdx-activity__text { animation: none; color: var(--cdx-text-secondary); }
+  .cdx-activity__orb,
+  .cdx-activity__dots span { animation: none; }
+}

@@ -18,6 +18,15 @@ const api: CodexaApi = {
   // app
   ping: () => invoke(IPC.appPing),
   onAppError: (cb) => on(IPC.appError, cb as never),
+  logClient: (category, event, fields) => invoke(IPC.logClient, category, event, fields),
+  saveWhiteboardImage: (workspace, pngDataUrl) => invoke(IPC.whiteboardSave, workspace, pngDataUrl),
+  loadWhiteboardDoc: (workspace) => invoke(IPC.whiteboardLoadDoc, workspace),
+  saveWhiteboardDoc: (workspace, json) => invoke(IPC.whiteboardSaveDoc, workspace, json),
+  onWhiteboardChanged: (cb) => on(IPC.whiteboardChanged, cb as never),
+  onWhiteboardDraw: (cb) => on(IPC.whiteboardDraw, cb as never),
+  pullWhiteboardDraw: (workspace) => invoke(IPC.whiteboardPullDraw, workspace),
+  exportArtifact: (input) => invoke(IPC.artifactExport, input),
+  captureWindowRegion: (rect) => invoke(IPC.windowCaptureRegion, rect),
   // settings
   getSettings: () => invoke(IPC.settingsGet),
   saveSettings: (patch) => invoke(IPC.settingsSave, patch),
@@ -36,12 +45,16 @@ const api: CodexaApi = {
   // workspace
   switchWorkspace: (workspace) => invoke(IPC.workspaceSwitch, workspace),
   onWorkspaceActiveChanged: (cb) => on(IPC.workspaceActiveChanged, cb as never),
+  // permissions (Full-Access toggle)
+  getFullAccess: () => invoke(IPC.permissionsGet),
+  setFullAccess: (workspace, full) => invoke(IPC.permissionsSet, workspace, full),
   // sessions
   listSessions: (limit) => invoke(IPC.sessionList, limit),
   listSessionState: () => invoke(IPC.sessionListState),
   getSessionMessages: (sessionId) => invoke(IPC.sessionMessages, sessionId),
   startNewSession: (workspace) => invoke(IPC.sessionNew, workspace),
   restoreSession: (sessionId) => invoke(IPC.sessionRestore, sessionId),
+  restoreWorkspaceSession: (workspace) => invoke(IPC.sessionRestoreWorkspace, workspace),
   deleteSession: (sessionId) => invoke(IPC.sessionDelete, sessionId),
   getUsageTotal: () => invoke(IPC.usageTotal),
   getSessionUsage: (sessionId) => invoke(IPC.usageSession, sessionId),
@@ -70,6 +83,10 @@ const api: CodexaApi = {
   readFile: (path) => invoke(IPC.fileRead, path),
   writeFile: (path, content) => invoke(IPC.fileWrite, path, content),
   getFileTree: (root) => invoke(IPC.fileTree, root),
+  listWorkspaceFiles: (workspace) => invoke(IPC.workspaceFilesList, workspace),
+  openWorkspaceFile: (workspace, path) => invoke(IPC.workspaceOpenFile, workspace, path),
+  onFileOpen: (cb) => on(IPC.fileOpen, cb as never),
+  getOpenFile: (workspace) => invoke(IPC.fileGetOpen, workspace),
   // terminal
   createTerminal: (cwd) => invoke(IPC.terminalCreate, cwd),
   sendTerminalInput: (id, data) => invoke(IPC.terminalInput, id, data),
@@ -94,17 +111,20 @@ const api: CodexaApi = {
   listMcpServers: () => invoke(IPC.mcpList),
   onMcpToolsChanged: (cb) => on(IPC.mcpToolsChanged, cb as never),
   // embedded browser
-  browserNavigate: (url) => invoke(IPC.browserNavigate, url),
-  browserSetBounds: (rect) => invoke(IPC.browserSetBounds, rect),
-  browserShow: (visible) => invoke(IPC.browserShow, visible),
-  browserBack: () => invoke(IPC.browserBack),
-  browserForward: () => invoke(IPC.browserForward),
-  browserReload: () => invoke(IPC.browserReload),
-  getBrowserState: () => invoke(IPC.browserGetState),
+  browserNavigate: (url, workspace) => invoke(IPC.browserNavigate, url, workspace),
+  browserSetBounds: (rect, workspace) => invoke(IPC.browserSetBounds, rect, workspace),
+  browserShow: (visible, workspace) => invoke(IPC.browserShow, visible, workspace),
+  browserBack: (workspace) => invoke(IPC.browserBack, workspace),
+  browserForward: (workspace) => invoke(IPC.browserForward, workspace),
+  browserReload: (workspace) => invoke(IPC.browserReload, workspace),
+  getBrowserState: (workspace) => invoke(IPC.browserGetState, workspace),
   onBrowserState: (cb) => on(IPC.browserState, cb as never),
   onBrowserAction: (cb) => on(IPC.browserAction, cb as never),
-  browserScreenshot: () => invoke(IPC.browserScreenshot),
-  browserInspectAt: (nx, ny) => invoke(IPC.browserInspectAt, nx, ny),
+  browserScreenshot: (workspace) => invoke(IPC.browserScreenshot, workspace),
+  browserInspectAt: (nx, ny, workspace) => invoke(IPC.browserInspectAt, nx, ny, workspace),
+  // desktop control (cua-driver)
+  getCuaDriverStatus: () => invoke(IPC.desktopCuaStatus),
+  installCuaDriver: () => invoke(IPC.desktopCuaInstall),
   // tool approval
   onToolApprovalRequest: (cb) => on(IPC.toolApprovalRequest, cb as never),
   respondToolApproval: (taskId, toolId, approved) =>
@@ -139,6 +159,8 @@ const api: CodexaApi = {
   getChannelHealth: () => invoke(IPC.channelGetHealth),
   onActivityChanged: (cb) => on(IPC.activityChanged, cb as never),
   getActivitySnapshot: () => invoke(IPC.activitySnapshot),
+  onAgentComm: (cb) => on(IPC.agentComm, cb as never),
+  listAgentComm: () => invoke(IPC.agentCommList),
   onArtifactChanged: (cb) => on(IPC.artifactChanged, cb as never),
   onBrowserClickmapStale: (cb) => on(IPC.browserClickmapStale, cb as never),
   // dependency check

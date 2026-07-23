@@ -135,7 +135,27 @@ export function isTransient(status: number): boolean {
  *  appears to be …") — so a picture-specific rejection triggers the image-strip
  *  retry instead of hard-failing the turn. */
 export function isImageInputError(status: number, detail: string): boolean {
-  const d = detail.toLowerCase()
+  if (isImageContentRejection(detail)) return true
+  // A 404 on an image-bearing request is a strong signal the endpoint/model
+  // lacks a vision route (preserved from the original heuristic).
+  return status === 404 && detail.toLowerCase().includes('image')
+}
+
+/**
+ * Status-LESS detector: does this provider message read like an image-CONTENT
+ * rejection ("could not process image", "does not support image input",
+ * IMAGE_FORMAT_UNSUPPORTED / mime-mismatch phrasings)? This is the shared
+ * heuristic behind {@link isImageInputError}, exported on its own because an
+ * image rejection frequently arrives MID-STREAM as an SSE `error` event that
+ * carries NO "failed: 400" HTTP-status prefix — so {@link httpStatusFromMessage}
+ * can't see it and {@link isPermanentProviderError} would wrongly call it
+ * transient. Callers use this to treat such a rejection as TERMINAL: re-sending
+ * the identical image only repeats the same error (the "image error repeated /
+ * auto-retried" symptom), so it must never trigger an automatic resume.
+ */
+export function isImageContentRejection(message?: string): boolean {
+  if (!message) return false
+  const d = message.toLowerCase()
   if (!d.includes('image')) return false
   return (
     d.includes('image input') ||
@@ -143,8 +163,7 @@ export function isImageInputError(status: number, detail: string): boolean {
     d.includes('endpoint') ||
     d.includes('not support') ||
     d.includes('unsupported') ||
-    // A malformed/blank image the provider rejected — retry without images
-    // rather than hard-failing the whole turn.
+    // A malformed/blank image the provider rejected.
     d.includes('invalid image') ||
     d.includes('mime type') ||
     d.includes('media type') ||
@@ -153,8 +172,7 @@ export function isImageInputError(status: number, detail: string): boolean {
     d.includes('could not process image') ||
     d.includes('image_format') ||
     d.includes('image_mime') ||
-    d.includes('expected image') ||
-    status === 404
+    d.includes('expected image')
   )
 }
 

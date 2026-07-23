@@ -61,7 +61,8 @@ export function detectReasoning(m: OpenAIModel): boolean | undefined {
  */
 const REASONING_NAME_HINTS = [
   'o1', 'o3', 'o4', 'gpt-5', 'reason', 'think', 'deepseek-r', 'qwq',
-  'claude-3.7', 'claude-sonnet-4', 'claude-opus-4', 'grok-3', 'gemini-2.5', 'gemini-3'
+  'claude-3.7', 'claude-sonnet-4', 'claude-opus-4', 'claude-4', 'claude-5',
+  'grok-3', 'grok-4', 'gemini-2.5', 'gemini-3'
 ]
 
 /** Reasoning-support name heuristic (fallback only; see {@link REASONING_NAME_HINTS}). */

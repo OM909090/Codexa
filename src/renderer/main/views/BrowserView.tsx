@@ -61,10 +61,10 @@ export function BrowserView({ workspace = 'assistant' }: { workspace?: Workspace
     const sync = (): void => {
       if (closed || clipping) return
       const r = el.getBoundingClientRect()
-      void codexa.browserSetBounds({ x: r.x, y: r.y, width: r.width, height: r.height })
+      void codexa.browserSetBounds({ x: r.x, y: r.y, width: r.width, height: r.height }, workspace)
     }
     sync()
-    void codexa.browserShow(!closed && !clipping)
+    void codexa.browserShow(!closed && !clipping, workspace)
 
     const ro = new ResizeObserver(sync)
     ro.observe(el)
@@ -75,14 +75,14 @@ export function BrowserView({ workspace = 'assistant' }: { workspace?: Workspace
       ro.disconnect()
       window.removeEventListener('resize', sync)
       cancelAnimationFrame(raf)
-      void codexa.browserShow(false)
+      void codexa.browserShow(false, workspace)
     }
-  }, [closed, clipping])
+  }, [closed, clipping, workspace])
 
   useEffect(() => {
     if (!hasBridge) return
     let alive = true
-    void codexa.getBrowserState().then((s) => {
+    void codexa.getBrowserState(workspace).then((s) => {
       if (!alive) return
       setState(s)
       setInput((prev) => (document.activeElement?.id === 'cdx-url' ? prev : s.url))
@@ -92,7 +92,7 @@ export function BrowserView({ workspace = 'assistant' }: { workspace?: Workspace
       setInput((prev) => (document.activeElement?.id === 'cdx-url' ? prev : s.url))
     })
     return () => { alive = false; unsub() }
-  }, [])
+  }, [workspace])
 
   // Browser click-map staleness (§2.33): a navigation / in-page DOM change
   // invalidated the last snapshot()/inspect ref map. Warn the user (the agent
@@ -135,25 +135,25 @@ export function BrowserView({ workspace = 'assistant' }: { workspace?: Workspace
     const url = input.trim()
     if (!url) return
     if (closed) setClosed(false)
-    void codexa.browserNavigate(url)
+    void codexa.browserNavigate(url, workspace)
   }
 
   const closeBrowser = (): void => {
     setClosed(true)
-    void codexa.browserShow(false)
+    void codexa.browserShow(false, workspace)
   }
 
   const startClip = (): void => {
     if (clipping || busyClip || closed || !state.url) return
     setBusyClip(true)
     void codexa
-      .browserScreenshot()
+      .browserScreenshot(workspace)
       .then((dataUrl) => {
         if (!dataUrl) {
           pushToast('Could not capture the page — it may still be loading.', 'error')
           return
         }
-        void codexa.browserShow(false) // hide native view so the overlay is on top
+        void codexa.browserShow(false, workspace) // hide native view so the overlay is on top
         setSel(null)
         setClipShot(dataUrl)
         pushToast('Drag to select a region · Esc to cancel', 'info', 3200)
@@ -166,7 +166,7 @@ export function BrowserView({ workspace = 'assistant' }: { workspace?: Workspace
     setClipShot(null)
     setSel(null)
     dragStart.current = null
-    if (!closed) void codexa.browserShow(true)
+    if (!closed) void codexa.browserShow(true, workspace)
   }
   // Keep the Esc-listener's ref pointing at the current cancelClip (fresh
   // `closed` + setters) every render.
@@ -228,7 +228,7 @@ export function BrowserView({ workspace = 'assistant' }: { workspace?: Workspace
     const ny = (region.y + region.h / 2) / img.clientHeight
     let dom: ClipInspect | null = null
     try {
-      dom = await codexa.browserInspectAt(nx, ny)
+      dom = await codexa.browserInspectAt(nx, ny, workspace)
     } catch {
       dom = null
     }
@@ -277,13 +277,13 @@ export function BrowserView({ workspace = 'assistant' }: { workspace?: Workspace
     <div className="cdx-browser">
       <div className="cdx-browser__chrome">
         <div className="cdx-browser__nav">
-          <button className="cdx-browser__btn" disabled={!state.canGoBack} onClick={() => void codexa.browserBack()} aria-label="Back">
+          <button className="cdx-browser__btn" disabled={!state.canGoBack} onClick={() => void codexa.browserBack(workspace)} aria-label="Back">
             <ArrowLeft size={15} />
           </button>
-          <button className="cdx-browser__btn" disabled={!state.canGoForward} onClick={() => void codexa.browserForward()} aria-label="Forward">
+          <button className="cdx-browser__btn" disabled={!state.canGoForward} onClick={() => void codexa.browserForward(workspace)} aria-label="Forward">
             <ArrowRight size={15} />
           </button>
-          <button className="cdx-browser__btn" onClick={() => void codexa.browserReload()} aria-label="Reload">
+          <button className="cdx-browser__btn" onClick={() => void codexa.browserReload(workspace)} aria-label="Reload">
             {state.loading ? <Loader2 size={15} className="cdx-spin" /> : <RotateCw size={15} />}
           </button>
         </div>

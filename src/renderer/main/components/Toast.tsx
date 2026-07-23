@@ -55,6 +55,10 @@ const ICONS = {
   info: Info
 } as const
 
+/** Max toasts shown at once — older ones are kept in state (and still auto-
+ *  dismiss) but not rendered, so a burst never grows a wall that covers the UI. */
+const MAX_VISIBLE_TOASTS = 4
+
 export function ToastContainer() {
   const [items, setItems] = useState<ToastItem[]>([])
 
@@ -67,10 +71,13 @@ export function ToastContainer() {
     }
   }, [])
 
+  // Show only the most recent N (newest at the bottom, nearest the corner).
+  const visible = items.slice(-MAX_VISIBLE_TOASTS)
+
   return (
     <div className="cdx-toasts" role="region" aria-label="Notifications" aria-live="polite">
       <AnimatePresence>
-        {items.map((t) => {
+        {visible.map((t) => {
           const Icon = ICONS[t.type]
           return (
             <motion.div

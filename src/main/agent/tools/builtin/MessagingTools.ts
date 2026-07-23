@@ -1,3 +1,5 @@
+import path from 'node:path'
+import type { WorkspaceId } from '@shared/types'
 import type { ToolResult } from '../../../contracts'
 import type { Tool } from '../../types'
 import type { PathValidator } from '../../../security/PathValidator'
@@ -62,9 +64,19 @@ export interface WhatsAppMediaSender {
    *  (socket mid-reconnect) — the message still lands on reconnect. */
   sendMessage(jid: string, text: string): Promise<boolean>
   findContacts(query: string): Array<{ jid: string; name: string }>
+  /** Group roster (subject + count + participants' name/number/admin) so the
+   *  agent can see who's in a group and @mention them. Optional so other
+   *  senders / tests can omit it. */
+  groupInfo?(
+    jid: string
+  ): { jid: string; subject: string; count: number; participants: Array<{ jid: string; name: string; phone?: string; admin?: boolean }> } | null
   /** Verify a raw phone number on WhatsApp → canonical JID (or null). Optional
    *  so tests/other senders don't have to implement it. */
   resolveNumber?(number: string): Promise<string | null>
+  /** Note that a RELAYED message was just delivered to `jid` during agent task
+   *  `taskId`, so the agent-comm layer can report the contact's later reply back
+   *  to the originating workspace. Optional (tests/other senders may omit it). */
+  noteRelaySend?(taskId: string, jid: string): void
 }
 
 export interface TelegramMediaSender {
@@ -74,6 +86,10 @@ export interface TelegramMediaSender {
   sendMessage(chatId: number, text: string): Promise<void>
   /** Default recipient (the last chat we heard from) when none is specified. */
   currentChatId(): number | null
+  /** Note that a RELAYED message was delivered to `chatId` during agent task
+   *  `taskId`, so the agent-comm layer can report the chat's later reply back to
+   *  the originating workspace. Optional (tests/other senders may omit it). */
+  noteRelaySend?(taskId: string, chatId: string): void
 }
 
 /**
@@ -108,10 +124,11 @@ async function resolveWaRecipient(rawTo: string, wa: WhatsAppMediaSender): Promi
 }
 
 const SOURCE_DESC =
-  'What to send. One of: a LOCAL file path (e.g. /home/me/pic.png); an http(s) URL; a data: URL; ' +
-  'the word "screen" (or "screenshot") to capture the desktop screen right now; or "browser" (or ' +
-  '"page") to capture the embedded browser page. Use this to send screenshots, photos, videos, ' +
-  'documents, audio or stickers.'
+  'What to send. One of: a file you created (a bare/relative name like "diagram.png" resolves in your ' +
+  'workspace folder — e.g. a whiteboard you exported or a chart you generated); an absolute LOCAL path; ' +
+  'an http(s) URL; a data: URL; the word "screen" (or "screenshot") to capture the desktop screen right ' +
+  'now; or "browser" (or "page") to capture the embedded browser page. Use this to send screenshots, ' +
+  'photos, videos, documents, audio or stickers.'
 
 /** Optional server-side capture providers so a media source of "screen"/"browser"
  *  is captured here (returning a data: URL) instead of forcing a huge base64
@@ -161,14 +178,19 @@ export function createMessagingTools(
   wa: WhatsAppMediaSender,
   tg: TelegramMediaSender,
   paths: PathValidator,
-  captures?: MediaCaptures
+  captures?: MediaCaptures,
+  /** Resolve a workspace's data root, so a RELATIVE local `source` (e.g. a file
+   *  the agent just created — an exported whiteboard PNG, a generated chart) is
+   *  looked up in that workspace's folder, matching where the file tools write.
+   *  Optional so tests/other callers keep the cwd-relative behavior. */
+  resolveMediaRoot?: (ws?: WorkspaceId) => string
 ): Tool[] {
   const whatsappFindContact: Tool = {
     name: 'whatsapp_find_contact',
     description:
       'Look up WhatsApp contacts by name or number. Returns matching JIDs so you ' +
-      'can target whatsapp_send_media from the assistant workspace.',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+      'can target whatsapp_send_message / whatsapp_send_media (WhatsApp gateway agent only).',
+    workspaces: ['whatsapp'],
     destructive: false,
     parallelSafe: true,
     inputSchema: {
@@ -187,14 +209,42 @@ export function createMessagingTools(
     }
   }
 
+  const whatsappGroupInfo: Tool = {
+    name: 'whatsapp_group_info',
+    description:
+      "Get the roster of a WhatsApp GROUP: its subject, participant count, and each member's name + phone " +
+      'number + admin flag — so you know who is in the group and can @mention them. Inside a group chat it ' +
+      'defaults to the current group; pass `to` (a group JID ending in @g.us) for another. To @mention ' +
+      'someone in your reply, write @<their-number> — it becomes a real mention that notifies them.',
+    workspaces: ['whatsapp'],
+    destructive: false,
+    parallelSafe: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        to: { type: 'string', description: 'Group JID (…@g.us). Defaults to the current group chat.' }
+      }
+    },
+    async run(input): Promise<ToolResult> {
+      if (!wa.groupInfo) return { text: 'Group info is not available on this connection.', isError: true }
+      const jid = pick(input.to, input.__conversationId)
+      if (!jid) return { text: 'No group — call this from inside a WhatsApp group, or pass `to` (a …@g.us JID).', isError: true }
+      if (!jid.endsWith('@g.us')) return { text: 'That is not a group JID (group JIDs end with @g.us); this tool only reports groups.', isError: true }
+      const info = wa.groupInfo(jid)
+      if (!info) return { text: `No roster is known for ${jid} yet (the group may not be synced).` }
+      const lines = info.participants.map((p) => `• ${p.name}${p.phone ? ` — @${p.phone}` : ''}${p.admin ? ' (admin)' : ''}`)
+      return { text: [`Group "${info.subject}" — ${info.count} participant${info.count === 1 ? '' : 's'}:`, ...lines].join('\n') }
+    }
+  }
+
   const whatsappSendMedia: Tool = {
     name: 'whatsapp_send_media',
     description:
       'Send a media attachment over WhatsApp (image, video, document, audio, or ' +
       'sticker). Inside a WhatsApp chat the current contact is used automatically; ' +
-      'from the assistant workspace, pass `to` (a JID from whatsapp_find_contact). ' +
+      'pass `to` (a JID from whatsapp_find_contact) to reach a specific contact. ' +
       'To send a plain emoji or text, just reply normally — emojis are text.',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    workspaces: ['whatsapp'],
     destructive: true,
     // Media uploads (large video/docs) can exceed the registry's 30s default;
     // give the send headroom so a real transfer isn't killed mid-flight and
@@ -245,8 +295,11 @@ export function createMessagingTools(
       const resolved = await resolveMediaSource(String(input.source ?? ''), captures)
       if (resolved.error) return resolved.error
       const rawSource = resolved.source ?? String(input.source ?? '')
-      // Firewall local file sources before the bridge reads them (§2.1).
-      const guard = guardMediaSource(rawSource, paths, 'wa')
+      // Resolve a relative local path against the calling workspace's folder so
+      // the agent can send a file it just created (e.g. an exported whiteboard
+      // PNG) by bare name; then firewall it before the bridge reads it (§2.1).
+      const finalSource = resolveSourcePath(rawSource, 'wa', wsOf(input), resolveMediaRoot)
+      const guard = guardMediaSource(finalSource, paths, 'wa')
       if (guard.error) return guard.error
       try {
         await wa.sendMedia(jid, {
@@ -256,7 +309,7 @@ export function createMessagingTools(
           // diverge from the approved/validated one (TOCTOU / classification
           // mismatch). Remote/data sources (incl. captured screenshots) pass
           // through unchanged.
-          source: guard.resolvedPath ?? rawSource,
+          source: guard.resolvedPath ?? finalSource,
           caption: opt(input.caption),
           fileName: opt(input.fileName)
         })
@@ -274,7 +327,7 @@ export function createMessagingTools(
       'or JID (from whatsapp_find_contact); inside a WhatsApp chat it defaults to the current contact. ' +
       'This is how you PROACTIVELY message someone (e.g. the owner asks you to text a person) — it resolves ' +
       'the contact, delivers the message, and reports whether it was delivered or queued (if offline).',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    workspaces: ['whatsapp'],
     destructive: true,
     inputSchema: {
       type: 'object',
@@ -297,6 +350,9 @@ export function createMessagingTools(
       const who = recipient.label ?? jid
       try {
         const delivered = await wa.sendMessage(jid, message)
+        // If this send is part of an owner relay, pin the recipient so their
+        // later reply is reported back to the originating workspace (best-effort).
+        try { wa.noteRelaySend?.(typeof input.__taskId === 'string' ? input.__taskId : '', jid) } catch { /* ignore */ }
         return {
           text: delivered
             ? `Sent WhatsApp message to ${who}.`
@@ -313,7 +369,7 @@ export function createMessagingTools(
     description:
       'Send a plain TEXT message over Telegram to a chat. Pass `to` as a numeric chat id; inside a ' +
       'Telegram chat it defaults to the current chat. Use this to proactively message a Telegram chat.',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    workspaces: ['telegram'],
     destructive: true,
     inputSchema: {
       type: 'object',
@@ -340,6 +396,9 @@ export function createMessagingTools(
       const chatId = Number(raw)
       try {
         await tg.sendMessage(chatId, message)
+        // If this send is part of an owner relay, pin the recipient so their
+        // later reply is reported back to the originating workspace (best-effort).
+        try { tg.noteRelaySend?.(typeof input.__taskId === 'string' ? input.__taskId : '', String(chatId)) } catch { /* ignore */ }
         return { text: `Sent Telegram message to chat ${chatId}.` }
       } catch (err) {
         return { text: `Telegram send failed: ${msg(err)}`, isError: true }
@@ -352,8 +411,8 @@ export function createMessagingTools(
     description:
       'Send a media attachment over Telegram (image, video, document, audio, or ' +
       'sticker). Inside a Telegram chat the current chat is used automatically; ' +
-      'from the assistant workspace, pass `to` (a numeric chat id).',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+      'pass `to` (a numeric chat id) to reach a specific chat.',
+    workspaces: ['telegram'],
     destructive: true,
     timeoutMs: 120_000,
     inputSchema: {
@@ -402,11 +461,13 @@ export function createMessagingTools(
       const resolved = await resolveMediaSource(String(input.source ?? ''), captures)
       if (resolved.error) return resolved.error
       const rawSource = resolved.source ?? String(input.source ?? '')
-      // Firewall local file sources before the bridge reads them (§2.1).
-      const guard = guardMediaSource(rawSource, paths, 'tg')
+      // Resolve a relative local path against the calling workspace's folder so
+      // the agent can send a file it just created by bare name; then firewall it.
+      const finalSource = resolveSourcePath(rawSource, 'tg', wsOf(input), resolveMediaRoot)
+      const guard = guardMediaSource(finalSource, paths, 'tg')
       if (guard.error) return guard.error
       try {
-        await tg.sendMedia(chatId, { type, source: guard.resolvedPath ?? rawSource, caption: opt(input.caption) })
+        await tg.sendMedia(chatId, { type, source: guard.resolvedPath ?? finalSource, caption: opt(input.caption) })
         return { text: `Sent ${type} to chat ${chatId} on Telegram.` }
       } catch (err) {
         return { text: `Telegram media send failed: ${msg(err)}`, isError: true }
@@ -414,7 +475,7 @@ export function createMessagingTools(
     }
   }
 
-  return [whatsappFindContact, whatsappSendMessage, whatsappSendMedia, telegramSendMessage, telegramSendMedia]
+  return [whatsappFindContact, whatsappGroupInfo, whatsappSendMessage, whatsappSendMedia, telegramSendMessage, telegramSendMedia]
 }
 
 function pick(...vals: unknown[]): string {
@@ -422,6 +483,31 @@ function pick(...vals: unknown[]): string {
     if (typeof v === 'string' && v.trim()) return v.trim()
   }
   return ''
+}
+
+/** The calling workspace (from the injected `__workspace`). */
+function wsOf(input: Record<string, unknown>): WorkspaceId | undefined {
+  return typeof input.__workspace === 'string' ? (input.__workspace as WorkspaceId) : undefined
+}
+
+/**
+ * Resolve a media `source` for sending. Remote sources (http/data/tg file_id)
+ * and absolute local paths pass through unchanged; a RELATIVE local path is
+ * resolved against the calling workspace's data folder (where the file tools
+ * write), so the agent can send a file it just created by bare name. Falls back
+ * to the raw string when no resolver/workspace is available (cwd-relative, the
+ * prior behavior). The result is still firewalled by {@link guardMediaSource}.
+ */
+function resolveSourcePath(
+  raw: string,
+  platform: 'wa' | 'tg',
+  ws: WorkspaceId | undefined,
+  resolveRoot?: (ws?: WorkspaceId) => string
+): string {
+  const cls = classifyMediaSource(raw, platform)
+  if (cls.kind === 'remote' || !cls.path) return raw
+  if (path.isAbsolute(cls.path) || !resolveRoot) return raw
+  return path.join(resolveRoot(ws), cls.path)
 }
 
 function opt(v: unknown): string | undefined {

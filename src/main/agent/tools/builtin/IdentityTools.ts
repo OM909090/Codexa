@@ -18,8 +18,10 @@ export function createIdentityTools(identity: IIdentityService): Tool[] {
       'owner, or notes. WHEN: you learn any of that about the CONTACT you are messaging so you recognise them ' +
       'next time (this is NOT your owner — use remember_owner for the owner). Only the fields you pass are ' +
       'updated. RETURNS: confirmation of what is now known about them.',
-    // Isolated, per-person threads only.
-    workspaces: ['whatsapp', 'telegram'],
+    // The external contact surface only (WhatsApp). Telegram is the owner's own
+    // channel, so contacts aren't tracked there — the owner uses remember /
+    // remember_owner instead.
+    workspaces: ['whatsapp'],
     destructive: false,
     inputSchema: {
       type: 'object',
@@ -62,10 +64,11 @@ export function createIdentityTools(identity: IIdentityService): Tool[] {
       'This is the OWNER profile — distinct from remember_contact (someone you are chatting with) and from ' +
       'remember (any other fact). Shared across every workspace; only the fields you pass are updated. ' +
       'RETURNS: confirmation.',
-    // Owner-workspaces only: the owner identity is cross-workspace and durable,
-    // so an untrusted WhatsApp/Telegram contact must not be able to overwrite
-    // who the assistant thinks it works for (identity spoofing).
-    workspaces: ['assistant', 'code'],
+    // Owner surfaces only (assistant/code/telegram — all driven by the owner).
+    // The owner identity is cross-workspace and durable, so the EXTERNAL
+    // whatsapp surface is deliberately excluded: an untrusted contact must not
+    // be able to overwrite who the assistant thinks it works for (spoofing).
+    workspaces: ['assistant', 'code', 'telegram'],
     destructive: false,
     inputSchema: {
       type: 'object',
@@ -123,12 +126,13 @@ export function createIdentityTools(identity: IIdentityService): Tool[] {
         return { text: `That note is too long (max ${MAX_NOTE_CHARS} chars). Store a concise summary instead.`, isError: true }
       }
       const threadScope = String(input.__scope ?? '')
-      // An isolated per-person thread (whatsapp/telegram) is marked by a '#' in
-      // the scope. FORCE such memories to conversation scope: an untrusted
-      // contact must not be able to write GLOBAL memories that then surface in
-      // the owner's (or other contacts') conversations — memory poisoning.
-      const isIsolatedThread = threadScope.includes('#')
-      const scope = isIsolatedThread
+      // Only the EXTERNAL whatsapp surface (a different person) is forced to
+      // conversation scope: an untrusted contact must not write GLOBAL memories
+      // that then surface in the owner's (or other contacts') conversations
+      // (memory poisoning). The owner surfaces (assistant/code/telegram) may
+      // write global memories, honoring `scopeToThisChat` when the owner sets it.
+      const isContactThread = String(input.__workspace ?? '') === 'whatsapp'
+      const scope = isContactThread
         ? threadScope || undefined
         : input.scopeToThisChat === true
           ? threadScope || undefined
@@ -144,9 +148,9 @@ export function createIdentityTools(identity: IIdentityService): Tool[] {
       'Delete a previously remembered item (saved via `remember`) when the user asks you to forget it. ' +
       'WHEN: the user says to forget or drop something. Pass a fragment of the remembered text (or its id) ' +
       'to match. RETURNS: how many items were removed.',
-    // Owner-workspaces only: deleting durable memories from an untrusted remote
-    // thread would let a contact wipe the owner's data.
-    workspaces: ['assistant', 'code'],
+    // Owner surfaces only (assistant/code/telegram). The external whatsapp
+    // surface is excluded so an untrusted contact can't wipe the owner's data.
+    workspaces: ['assistant', 'code', 'telegram'],
     destructive: true,
     inputSchema: {
       type: 'object',

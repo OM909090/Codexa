@@ -1,0 +1,274 @@
+import { promises as fs } from 'node:fs'
+import path from 'node:path'
+import { PDFParse } from 'pdf-parse'
+import * as mammoth from 'mammoth'
+import { createLogger } from '@shared/logger'
+import type { WorkspaceId, OpenFile, FileViewKind } from '@shared/types'
+import type { PathValidator } from '../security/PathValidator'
+import { htmlDocument, markdownToHtml } from './markdown'
+import { markdownToDocxBuffer } from './docxBuild'
+
+const log = createLogger('documents')
+
+/** Caps: documents are heavier than source files but still bounded so a
+ *  created/read doc can't spike main-process memory or the IPC payload. */
+const MAX_DOC_WRITE_BYTES = 25 * 1024 * 1024
+const MAX_DOC_READ_BYTES = 30 * 1024 * 1024
+const MAX_BATCH = 20
+
+/** The per-workspace whiteboard document (a tldraw snapshot). Fixed name so the
+ *  desktop canvas, the file tools, and the tldraw MCP server all target the SAME
+ *  file — that shared file is what makes a programmatically-drawn diagram appear
+ *  on the canvas and, in reverse, what the user's edits persist to. */
+const WHITEBOARD_FILE = 'whiteboard.tldr'
+const BATCH_CONCURRENCY = 4
+const MAX_BATCH_TOTAL_BYTES = 5 * 1024 * 1024
+
+/** Renders a full HTML document to a PDF byte buffer. Injected so the service
+ *  is testable without Electron (the real one uses webContents.printToPDF). */
+export type PdfRenderer = (html: string) => Promise<Buffer>
+
+export type DocumentKind = 'pdf' | 'docx' | 'markdown' | 'text' | 'image' | 'html' | 'audio' | 'video' | 'other'
+
+/** Classify a path by extension — drives extraction + how the viewer renders it. */
+export function documentKind(p: string): DocumentKind {
+  const ext = path.extname(String(p ?? '')).toLowerCase()
+  if (ext === '.pdf') return 'pdf'
+  if (ext === '.docx') return 'docx'
+  if (ext === '.md' || ext === '.markdown') return 'markdown'
+  if (['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg'].includes(ext)) return 'image'
+  if (ext === '.html' || ext === '.htm') return 'html'
+  if (['.mp3', '.wav', '.ogg', '.oga', '.m4a', '.flac', '.aac'].includes(ext)) return 'audio'
+  if (['.mp4', '.webm', '.mov', '.mkv', '.avi', '.m4v'].includes(ext)) return 'video'
+  if (['.txt', '.text', '.log', '.json', '.csv', '.xml', '.yaml', '.yml', ''].includes(ext)) return 'text'
+  return 'other'
+}
+
+export interface DocumentServiceDeps {
+  /** Live workspace-root getter. Optionally scoped to the calling workspace so
+   *  created/read documents land in that workspace's dedicated data folder. */
+  getRoot: (ws?: WorkspaceId) => string
+  renderPdf: PdfRenderer
+  paths?: PathValidator
+  isFullAccess?: (ws: WorkspaceId) => boolean
+}
+
+export interface WrittenDoc {
+  path: string
+  bytes: number
+  kind: DocumentKind
+}
+
+/**
+ * Creates and reads rich documents (PDF/DOCX) for the agent. Writes are BINARY
+ * (unlike FileTools/FileService which reject NUL bytes), so this is the sole
+ * sanctioned binary-write path. Every path is jailed to the workspace root and
+ * routed through the shared PathValidator firewall, exactly like FileTools —
+ * unless the workspace is in Full-Access mode.
+ */
+export class DocumentService {
+  constructor(private readonly deps: DocumentServiceDeps) {}
+
+  fullAccessFor(input: Record<string, unknown>): boolean {
+    const ws = input.__workspace
+    return typeof ws === 'string' && this.deps.isFullAccess ? this.deps.isFullAccess(ws as WorkspaceId) : false
+  }
+
+  /** Resolve a user path inside the workspace root (+ firewall), or anywhere in
+   *  Full-Access mode. Mirrors FileTools.resolveJailed. */
+  resolveJailed(rel: unknown, full = false, ws?: WorkspaceId): string {
+    if (typeof rel !== 'string' || rel.length === 0) {
+      throw new Error('path must be a non-empty string, e.g. "report.pdf".')
+    }
+    const base = path.resolve(this.deps.getRoot(ws))
+    const resolved = path.resolve(base, rel)
+    if (full) return resolved
+    const relToBase = path.relative(base, resolved)
+    if (relToBase.startsWith('..') || path.isAbsolute(relToBase)) {
+      throw new Error(
+        `path "${rel}" escapes the workspace root. Pass a path INSIDE the project (e.g. "report.pdf"), or turn on "Full access".`
+      )
+    }
+    return this.deps.paths ? this.deps.paths.validate(resolved) : resolved
+  }
+
+  /** Write raw bytes to a jailed path (creates parent dirs). Binary by design. */
+  async writeBinary(rel: string, buf: Buffer, full = false, ws?: WorkspaceId): Promise<WrittenDoc> {
+    if (buf.length > MAX_DOC_WRITE_BYTES) {
+      throw new Error(`document too large (${buf.length} bytes, max ${MAX_DOC_WRITE_BYTES}).`)
+    }
+    const target = this.resolveJailed(rel, full, ws)
+    await fs.mkdir(path.dirname(target), { recursive: true })
+    await fs.writeFile(target, buf)
+    return { path: rel, bytes: buf.length, kind: documentKind(target) }
+  }
+
+  /** Create a PDF from Markdown (rendered to styled HTML → printToPDF). */
+  async createPdf(rel: string, markdown: string, opts?: { title?: string; full?: boolean; ws?: WorkspaceId }): Promise<WrittenDoc> {
+    const html = htmlDocument(markdownToHtml(String(markdown ?? '')), opts?.title)
+    const buf = await this.deps.renderPdf(html)
+    return this.writeBinary(rel, buf, opts?.full, opts?.ws)
+  }
+
+  /** Create a .docx from Markdown-ish content. */
+  async createDocx(rel: string, content: string, opts?: { title?: string; full?: boolean; ws?: WorkspaceId }): Promise<WrittenDoc> {
+    const buf = await markdownToDocxBuffer(String(content ?? ''), opts?.title)
+    return this.writeBinary(rel, buf, opts?.full, opts?.ws)
+  }
+
+  /** Read this workspace's whiteboard document (`whiteboard.tldr`, a tldraw
+   *  snapshot JSON), or null when none exists yet. Hydrates the canvas so a
+   *  diagram drawn programmatically (tldraw MCP server / file tools writing the
+   *  shared file) shows up, in every workspace. */
+  async readWhiteboard(ws?: WorkspaceId): Promise<string | null> {
+    try {
+      const target = this.resolveJailed(WHITEBOARD_FILE, false, ws)
+      const buf = await fs.readFile(target)
+      if (buf.length > MAX_DOC_READ_BYTES) return null
+      return buf.toString('utf8')
+    } catch {
+      return null
+    }
+  }
+
+  /** Persist this workspace's whiteboard document (`whiteboard.tldr`) — the
+   *  user's canvas edits saved back to the shared file. Reuses the jailed
+   *  binary-write path (PathValidator firewall + size cap + mkdir). */
+  async writeWhiteboard(json: string, ws?: WorkspaceId): Promise<void> {
+    await this.writeBinary(WHITEBOARD_FILE, Buffer.from(json, 'utf8'), false, ws)
+  }
+
+  /** Extract the text of one document (PDF/DOCX/text). Never throws for an
+   *  unreadable binary — returns a clear note instead. */
+  async readDocument(rel: string, full = false, ws?: WorkspaceId): Promise<string> {
+    const target = this.resolveJailed(rel, full, ws)
+    const info = await fs.stat(target)
+    if (!info.isFile()) throw new Error(`"${rel}" is not a file.`)
+    if (info.size > MAX_DOC_READ_BYTES) {
+      throw new Error(`document "${rel}" is too large (${info.size} bytes, max ${MAX_DOC_READ_BYTES}).`)
+    }
+    const kind = documentKind(target)
+    const data = await fs.readFile(target)
+    if (kind === 'pdf') {
+      const parser = new PDFParse({ data })
+      try {
+        const result = await parser.getText()
+        return result?.text ?? ''
+      } finally {
+        await parser.destroy?.().catch(() => undefined)
+      }
+    }
+    if (kind === 'docx') {
+      const result = await mammoth.extractRawText({ buffer: data })
+      return result?.value ?? ''
+    }
+    if (kind === 'image' || kind === 'other') {
+      return `[${kind} file "${path.basename(target)}" — ${info.size} bytes; not text-extractable. Use open_file to view it.]`
+    }
+    // text / markdown / html → decode as UTF-8.
+    return data.toString('utf8')
+  }
+
+  /** Batch-read documents (bounded concurrency + total-text budget), each under
+   *  a `=== path ===` header; a file that fails is reported inline. */
+  async readDocuments(paths: string[], full = false, ws?: WorkspaceId): Promise<string> {
+    const capped = paths.slice(0, MAX_BATCH)
+    const parts: string[] = []
+    let total = 0
+    let budgetHit = -1
+    for (let i = 0; i < capped.length; i += BATCH_CONCURRENCY) {
+      if (total >= MAX_BATCH_TOTAL_BYTES) {
+        budgetHit = i
+        break
+      }
+      const wave = capped.slice(i, i + BATCH_CONCURRENCY)
+      const results = await Promise.all(
+        wave.map(async (p) => {
+          try {
+            return `=== ${p} ===\n${await this.readDocument(p, full, ws)}`
+          } catch (err) {
+            return `=== ${p} ===\n[error: ${err instanceof Error ? err.message : String(err)}]`
+          }
+        })
+      )
+      for (const r of results) {
+        parts.push(r)
+        total += Buffer.byteLength(r, 'utf8')
+      }
+    }
+    const budgetNote = budgetHit >= 0 ? `\n\n… ${capped.length - budgetHit} file(s) omitted (batch text budget reached).` : ''
+    const extra = paths.length > capped.length ? `\n\n… ${paths.length - capped.length} more omitted (max ${MAX_BATCH}).` : ''
+    return parts.join('\n\n') + budgetNote + extra
+  }
+
+  /** Build the in-app viewer payload for a file: a data URL (pdf/image/html),
+   *  pre-rendered HTML (docx via mammoth), or raw text (markdown/text/other).
+   *  Exactly one of dataUrl/html/text is set. Path-jailed like every read. */
+  async buildViewPayload(rel: string, full = false, ws?: WorkspaceId): Promise<Omit<OpenFile, 'workspace'>> {
+    const target = this.resolveJailed(rel, full, ws)
+    const info = await fs.stat(target)
+    const kind = documentKind(target) as FileViewKind
+    const base = { path: rel, name: path.basename(target), kind, bytes: info.size }
+    if (kind === 'pdf' || kind === 'image' || kind === 'html' || kind === 'audio' || kind === 'video') {
+      const du = await this.readAsDataUrl(rel, full, ws)
+      if (du) return { ...base, dataUrl: du.dataUrl }
+      // Too large to inline → fall back to extracted text below.
+    }
+    if (kind === 'docx') {
+      const data = await fs.readFile(target)
+      const result = await mammoth.convertToHtml({ buffer: data })
+      return { ...base, html: result?.value ?? '' }
+    }
+    return { ...base, text: await this.readDocument(rel, full, ws) }
+  }
+
+  /** Read a file as a data URL for the in-app viewer (returns null when too big
+   *  or unreadable — the caller falls back to a path/text note). */
+  async readAsDataUrl(rel: string, full = false, ws?: WorkspaceId): Promise<{ dataUrl: string; kind: DocumentKind } | null> {
+    try {
+      const target = this.resolveJailed(rel, full, ws)
+      const info = await fs.stat(target)
+      if (!info.isFile() || info.size > MAX_DOC_READ_BYTES) return null
+      const kind = documentKind(target)
+      const data = await fs.readFile(target)
+      return { dataUrl: `data:${mimeFor(kind, target)};base64,${data.toString('base64')}`, kind }
+    } catch (err) {
+      log.warn('readAsDataUrl failed', err)
+      return null
+    }
+  }
+}
+
+/** MIME for a data URL, good enough for the viewer's <iframe>/<img>. */
+function mimeFor(kind: DocumentKind, p: string): string {
+  if (kind === 'pdf') return 'application/pdf'
+  if (kind === 'html') return 'text/html'
+  if (kind === 'image') {
+    const ext = path.extname(p).toLowerCase()
+    if (ext === '.png') return 'image/png'
+    if (ext === '.gif') return 'image/gif'
+    if (ext === '.webp') return 'image/webp'
+    if (ext === '.svg') return 'image/svg+xml'
+    if (ext === '.bmp') return 'image/bmp'
+    return 'image/jpeg'
+  }
+  if (kind === 'audio') {
+    const ext = path.extname(p).toLowerCase()
+    if (ext === '.wav') return 'audio/wav'
+    if (ext === '.ogg' || ext === '.oga') return 'audio/ogg'
+    if (ext === '.m4a') return 'audio/mp4'
+    if (ext === '.flac') return 'audio/flac'
+    if (ext === '.aac') return 'audio/aac'
+    return 'audio/mpeg'
+  }
+  if (kind === 'video') {
+    const ext = path.extname(p).toLowerCase()
+    if (ext === '.webm') return 'video/webm'
+    if (ext === '.mov') return 'video/quicktime'
+    if (ext === '.mkv') return 'video/x-matroska'
+    if (ext === '.avi') return 'video/x-msvideo'
+    return 'video/mp4'
+  }
+  if (kind === 'docx') return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+  return 'text/plain'
+}

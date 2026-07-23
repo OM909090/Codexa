@@ -78,6 +78,9 @@ function makeStore(opts: { dropMessages?: boolean } = {}): FakeStore {
       byId.delete(id)
       msgs.delete(id)
     },
+    clearMessages(id) {
+      msgs.delete(id)
+    },
     upsertUsage() {},
     recordUsageEvent() {},
     sumUsage() {

@@ -21,7 +21,7 @@ export function createTodoTools(bus: IEventBus): Tool[] {
       'step you are on as "in_progress" and finished steps as "completed". Always pass the COMPLETE ' +
       'list (it replaces the previous one). Keep items short and action-oriented. Skip it for trivial ' +
       'one-step requests.',
-    workspaces: ['assistant', 'code'],
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
     destructive: false,
     inputSchema: {
       type: 'object',

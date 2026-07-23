@@ -12,21 +12,32 @@
 .cdx-wa--browser {
   display: grid;
   grid-template-columns: minmax(360px, 1fr) minmax(440px, 1.25fr);
-  grid-template-rows: auto 1fr;
+  /* head, optional agent-activity strip, then the conversation fills the rest. */
+  grid-template-rows: auto auto 1fr;
 }
-.cdx-wa--browser .cdx-wa__head {
+.cdx-wa--browser > .cdx-wa__head {
   grid-column: 1;
   grid-row: 1;
 }
-.cdx-wa--browser .cdx-wa__main,
-.cdx-wa--browser .cdx-wa__pair {
+.cdx-wa--browser > .cdx-wa__agent {
   grid-column: 1;
   grid-row: 2;
+}
+.cdx-wa--browser > .cdx-wa__main,
+.cdx-wa--browser > .cdx-wa__pair {
+  grid-column: 1;
+  grid-row: 3;
   min-height: 0;
 }
-.cdx-wa--browser .cdx-agent-browser {
+/* The render dock (browser / whiteboard / files / artifacts tabs) occupies the
+   whole right column. `.cdx-agent-browser` is the retired class name; `.cdx-dock`
+   is what RenderDock renders now — place BOTH so the render area shows instead of
+   collapsing into the implicit grid flow. */
+.cdx-wa--browser > .cdx-agent-browser,
+.cdx-wa--browser > .cdx-dock {
   grid-column: 2;
-  grid-row: 1 / span 2;
+  grid-row: 1 / -1;
+  min-height: 0;
 }
 
 /* ── header ─────────────────────────────────────────────────────────────── */
@@ -331,4 +342,52 @@
   justify-content: center;
   gap: var(--cdx-space-3);
   color: var(--cdx-text-muted);
+}
+
+/* ── Agent activity/error strip ─────────────────────────────────────────────
+   Persistent in-view surface for agent errors, abnormal stops, and live work
+   (parity with Telegram/assistant/code — not just a transient toast). */
+.cdx-wa__agent {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  font-size: 12.5px;
+  line-height: 1.35;
+  border-bottom: 1px solid var(--cdx-border, rgba(255, 255, 255, 0.08));
+}
+.cdx-wa__agent-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cdx-wa__agent-x {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: inherit;
+  opacity: 0.7;
+  cursor: pointer;
+}
+.cdx-wa__agent-x:hover {
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.1);
+}
+.cdx-wa__agent--error {
+  background: rgba(239, 68, 68, 0.12);
+  color: var(--cdx-state-error, #ef4444);
+}
+.cdx-wa__agent--stopped {
+  background: rgba(245, 158, 11, 0.12);
+  color: var(--cdx-state-warning, #f59e0b);
+}
+.cdx-wa__agent--working {
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--cdx-text-muted, #9aa0aa);
 }

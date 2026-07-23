@@ -4,23 +4,33 @@ import {
   Globe,
   Monitor,
   Search,
-  AppWindow,
   History,
   CheckCircle2,
   XCircle,
   CircleSlash,
-  Wrench
+  Wrench,
+  Network,
+  Loader2,
+  ArrowRight,
+  FolderOpen
 } from 'lucide-react'
-import type { AppEntry, Episode, EpisodeOutcome, SessionEntry } from '@shared/ipc'
-import { parseSessionWorkspace, type WorkspaceId } from '@shared/types'
+import type { Episode, EpisodeOutcome, SessionEntry } from '@shared/ipc'
+import { parseSessionWorkspace, type WorkspaceId, type AgentCommRecord } from '@shared/types'
 import { codexa, hasBridge } from '../lib/api'
 import { useAgentStream } from '../hooks/useAgentStream'
+import { deriveAgentActivity } from '../lib/agentActivity'
 import { useProviderControls } from '../hooks/useProviderControls'
 import { useMicCapture } from '../hooks/useMicCapture'
 import { useAgentControl } from '../hooks/useAgentControl'
+import { useDesktopControl } from '../hooks/useDesktopControl'
+import { useFileTabs } from '../hooks/useFileTabs'
+import { useRenderArtifacts } from '../hooks/useRenderArtifacts'
 import { useEpisodes } from '../hooks/useEpisodes'
+import { useAgentComm } from '../hooks/useAgentComm'
+import { useWorkspaceFiles } from '../hooks/useWorkspaceFiles'
 import { Composer, type Suggestion } from '../components/Composer'
-import { AgentBrowserPane } from './AgentBrowserPane'
+import { RenderDock } from './RenderDock'
+import { WorkspaceFilesPane } from './WorkspaceFilesPane'
 import { MessageList } from '../components/MessageList'
 import { ArtifactsBar } from '../components/ArtifactsBar'
 import { formatRelativeTime } from '../lib/format'
@@ -46,11 +56,19 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
   // Episodic memory across ALL workspaces — the recallable record of completed
   // tasks (goal + outcome + tools/files). Previously persisted but never shown.
   const episodes = useEpisodes(undefined, 8)
+  // Live inter-agent network traffic (assistant ↔ whatsapp/telegram/code) — the
+  // "who asked whom to do what, and the reply" trail, shown on the right rail.
+  const network = useAgentComm(20)
+  // The workspace's central file store (a compact rail panel, not a dock tab —
+  // browsing the list must not force the render area open; picking a file does).
+  const wsFiles = useWorkspaceFiles('assistant')
   const browserCtrl = useAgentControl('assistant', 'browser')
+  const fileTabs = useFileTabs('assistant')
+  const artifacts = useRenderArtifacts('assistant')
+  // Agent whiteboard (tldraw), right-docked in-place like the browser/file panes.
+  const whiteboardCtrl = useAgentControl('assistant', 'whiteboard')
   const [sessions, setSessions] = useState<SessionEntry[]>([])
-  const [apps, setApps] = useState<AppEntry[]>([])
   const [sessionQuery, setSessionQuery] = useState('')
-  const [appQuery, setAppQuery] = useState('')
   const streamRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -68,7 +86,6 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
       const assistant = s.find((e) => e.workspace === 'assistant')
       if (assistant) void codexa.restoreSession(assistant.sessionId).catch(() => undefined)
     })
-    void codexa.listApps().then((a) => alive && setApps(a))
     const unsubCreated = codexa.onSessionCreated(() => {
       void codexa.listSessions(50).then((s) => alive && setSessions(s))
     })
@@ -129,18 +146,16 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
     return [...list].sort((a, b) => b.createdAt - a.createdAt).slice(0, 20)
   }, [sessions, sessionQuery])
 
-  const filteredApps = useMemo(() => {
-    const q = appQuery.trim().toLowerCase()
-    return (q ? apps.filter((a) => a.name.toLowerCase().includes(q)) : apps).slice(0, 24)
-  }, [apps, appQuery])
-
   const isEmpty = tasks.length === 0
   // The assistant is busy while any of its tasks is still running — used to
   // block re-prompting and surface the Stop button in the composer.
-  const busy = tasks.some((t) => t.status === 'running')
+  const runningTask = tasks.find((t) => t.status === 'running')
+  const busy = runningTask !== undefined
+  // Live phase (Thinking / Searching the web / …) shown near the input.
+  const activity = deriveAgentActivity(runningTask)
 
   return (
-    <div className={`cdx-dash ${browserCtrl.active ? 'cdx-dash--browser' : ''}`}>
+    <div className={`cdx-dash ${browserCtrl.active || whiteboardCtrl.active || fileTabs.files.length > 0 || artifacts.artifacts.length > 0 ? 'cdx-dash--browser' : ''}`}>
       <section className="cdx-dash__primary">
         <div className="cdx-dash__stream" role="log" aria-live="polite" ref={streamRef}>
           {isEmpty ? (
@@ -171,19 +186,33 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
             supportsReasoning={provider.supportsReasoning}
             efforts={provider.efforts}
             onBrowser={browserCtrl.open}
+            onWhiteboard={whiteboardCtrl.open}
+            activity={activity}
           />
         </div>
       </section>
 
-      {browserCtrl.active && (
-        <AgentBrowserPane
-          workspace="assistant"
-          prompt={browserCtrl.prompt}
-          onClose={browserCtrl.close}
-        />
-      )}
+      {/* Right column: the render dock (browser / whiteboard / files / artifacts)
+          and the side-rail panels share ONE grid cell, stacked vertically, so the
+          grid always has exactly two children. That stops the panels wrapping into
+          an implicit row on top of the chat when a dock is open — instead they
+          drop into the free space beneath the dock and scroll. */}
+      <div className="cdx-dash__right">
+      <RenderDock
+        workspace="assistant"
+        browser={browserCtrl}
+        whiteboard={whiteboardCtrl}
+        files={fileTabs.files}
+        onCloseFile={fileTabs.close}
+        artifacts={artifacts.artifacts}
+        onCloseArtifact={artifacts.close}
+      />
 
       <aside className="cdx-dash__secondary">
+
+        {/* Background desktop-control live tracks — renders only while the agent
+            is driving the desktop (else null), so the rail is unchanged normally. */}
+        <DesktopTracksPanel workspace="assistant" />
 
         {/* Sessions */}
         <Panel title="Sessions">
@@ -210,8 +239,10 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
                 >
                   <span className="cdx-sess-row__dot" />
                   <span className="cdx-sess-row__body">
+                    {/* This list is already scoped to the assistant workspace, so a
+                        per-row "Assistant" label would be redundant noise — the
+                        title carries the meaning; the time sits on the right. */}
                     <span className="cdx-sess-row__title">{s.title}</span>
-                    <span className="cdx-sess-row__meta">{s.workspace}</span>
                   </span>
                   <span className="cdx-sess-row__time">{formatRelativeTime(s.createdAt)}</span>
                 </button>
@@ -220,62 +251,23 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
           </div>
         </Panel>
 
-        {/* App launcher */}
-        <Panel title="Applications">
-          <div className="cdx-search">
-            <Search size={13} className="cdx-search__icon" />
-            <input
-              className="cdx-search__input"
-              placeholder="Search apps…"
-              value={appQuery}
-              onChange={(e) => setAppQuery(e.target.value)}
-              aria-label="Search applications"
-            />
-          </div>
-          {filteredApps.length === 0 ? (
-            <p className="cdx-dash__muted">No applications found</p>
-          ) : (
-            <div className="cdx-applauncher">
-              {filteredApps.map((a) => (
-                <button
-                  key={a.id}
-                  className="cdx-app-tile"
-                  // Include the app's actual launch command (from its .desktop
-                  // Exec= field) so the agent runs it directly instead of
-                  // guessing a shell command from the display name alone —
-                  // guessed commands routinely don't match the real binary
-                  // (e.g. "Visual Studio Code" → `code`, not `visual-studio-code`).
-                  onClick={() => send(`Open the application "${a.name}" (launch command: ${a.exec}).`)}
-                  title={a.name}
-                >
-                  <span className="cdx-app-tile__icon">
-                    {a.icon ? (
-                      <img
-                        src={a.icon}
-                        alt=""
-                        // A broken/missing .desktop icon path would otherwise
-                        // render the browser's broken-image glyph; hide it and
-                        // reveal the AppWindow fallback beside it instead.
-                        onError={(e) => {
-                          e.currentTarget.style.display = 'none'
-                          const fb = e.currentTarget.nextElementSibling as HTMLElement | null
-                          if (fb) fb.style.display = ''
-                        }}
-                      />
-                    ) : null}
-                    <AppWindow size={18} style={{ display: a.icon ? 'none' : undefined }} />
-                  </span>
-                  <span className="cdx-app-tile__name">{a.name}</span>
-                </button>
-              ))}
-            </div>
-          )}
+        <Panel title="Agent Communications" icon={<Network size={14} />}>
+          <AgentCommPanel records={network} />
         </Panel>
 
         <Panel title="Recent tasks" icon={<History size={14} />}>
           <EpisodesPanel episodes={episodes} />
         </Panel>
+
+        {/* The workspace's central file store — every file the agent creates
+            here lands in ONE folder, browsable as a compact tree. Clicking a
+            file opens it in the render area (it does NOT force the area open
+            just by existing, unlike a dock tab would). */}
+        <Panel title="Files" icon={<FolderOpen size={14} />}>
+          <WorkspaceFilesPane workspace="assistant" tree={wsFiles.tree} />
+        </Panel>
       </aside>
+      </div>
     </div>
   )
 }
@@ -313,7 +305,12 @@ function EpisodesPanel({ episodes }: { episodes: Episode[] }) {
                 <span className="cdx-episode__ws" style={{ color: WORKSPACE_ACCENT[ep.workspace] }}>{ep.workspace}</span>
                 <span>· {formatRelativeTime(ep.endedAt)}</span>
                 {ep.toolsUsed.length > 0 && (
-                  <span className="cdx-episode__tools"><Wrench size={10} /> {ep.toolsUsed.length}</span>
+                  <span
+                    className="cdx-episode__tools"
+                    title={`${ep.toolsUsed.length} tool${ep.toolsUsed.length === 1 ? '' : 's'} used: ${ep.toolsUsed.join(', ')}`}
+                  >
+                    <Wrench size={10} /> {ep.toolsUsed.length}
+                  </span>
                 )}
               </span>
             </div>
@@ -321,6 +318,102 @@ function EpisodesPanel({ episodes }: { episodes: Episode[] }) {
         )
       })}
     </div>
+  )
+}
+
+/** Relay status → label + accent so pending/success/failure read at a glance. */
+const COMM_META: Record<AgentCommRecord['status'], { color: string; label: string }> = {
+  sent: { color: 'var(--cdx-text-muted)', label: 'Sent' },
+  responded: { color: 'var(--cdx-state-success-text)', label: 'Replied' },
+  timeout: { color: 'var(--cdx-state-warning-text)', label: 'Timed out' },
+  failed: { color: 'var(--cdx-state-error-text)', label: 'Failed' },
+  declined: { color: 'var(--cdx-state-warning-text)', label: 'Declined' }
+}
+
+function clipText(s: string, max: number): string {
+  const clean = (s ?? '').replace(/\s+/g, ' ').trim()
+  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean
+}
+
+/**
+ * The agent-network trail: each inter-agent relay (from → to), the intent, live
+ * status, and the reply/error. This is the UI for the `agent:comm` spine — the
+ * owner sees exactly which agent asked which to do what, and what came back.
+ */
+function AgentCommPanel({ records }: { records: AgentCommRecord[] }) {
+  if (records.length === 0) {
+    return (
+      <p className="cdx-dash__muted">
+        No agent-to-agent messages yet. When one agent relays a task to another (for example, asking the
+        WhatsApp agent to message a contact), it appears here.
+      </p>
+    )
+  }
+  return (
+    <div className="cdx-comm">
+      {records.map((r) => {
+        const meta = COMM_META[r.status]
+        const detail = r.status === 'responded' ? r.response : r.error
+        return (
+          <div key={r.id} className="cdx-comm__row" title={detail ?? ''}>
+            <div className="cdx-comm__head">
+              <span className="cdx-comm__ws" style={{ color: WORKSPACE_ACCENT[r.fromWorkspace] }}>{r.fromWorkspace}</span>
+              <ArrowRight size={11} className="cdx-comm__arrow" aria-hidden />
+              <span className="cdx-comm__ws cdx-comm__ws--to" style={{ color: WORKSPACE_ACCENT[r.toWorkspace] }}>
+                {r.toWorkspace}{r.toConversation ? ` · ${clipText(r.toConversation, 18)}` : ''}
+              </span>
+              <span className="cdx-comm__status" style={{ color: meta.color }}>
+                {r.status === 'sent' ? <Loader2 size={10} className="cdx-spin" aria-hidden /> : null}{meta.label}
+              </span>
+            </div>
+            <span className="cdx-comm__intent">{clipText(r.intent, 120)}</span>
+            {detail ? <span className="cdx-comm__detail">{clipText(detail, 160)}</span> : null}
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+/**
+ * Live tracks for BACKGROUND desktop control (cua-driver): since background mode
+ * never moves the user's real cursor, this panel is where the owner watches what
+ * the agent is doing — a mode badge, the latest desktop screenshot, and a live
+ * log of each desktop action. Renders nothing unless desktop control is active.
+ */
+function DesktopTracksPanel({ workspace }: { workspace: WorkspaceId }) {
+  const { active, mode, actions, latestFrame } = useDesktopControl(workspace)
+  if (!active) return null
+  const modeLabel = mode === 'foreground' ? 'Foreground · visible' : 'Background · co-work'
+  const modeColor = mode === 'foreground' ? 'var(--cdx-state-warning-text)' : 'var(--cdx-state-success-text)'
+  return (
+    <Panel title="Desktop control" icon={<Monitor size={14} />}>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 600, color: modeColor }}>
+          <Loader2 size={11} className="cdx-spin" aria-hidden />
+          {modeLabel}
+        </span>
+        {latestFrame && latestFrame.startsWith('data:') && (
+          <img
+            src={latestFrame}
+            alt="Latest desktop frame"
+            style={{ width: '100%', borderRadius: 6, border: '1px solid var(--cdx-border)', display: 'block' }}
+          />
+        )}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 3, maxHeight: 200, overflowY: 'auto' }}>
+          {actions.length === 0 ? (
+            <p className="cdx-dash__muted" style={{ fontSize: 11.5 }}>Waiting for the agent&apos;s first action…</p>
+          ) : (
+            [...actions].reverse().map((a) => (
+              <div key={a.id} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5 }}>
+                <span style={{ fontFamily: 'var(--cdx-font-mono, monospace)', opacity: 0.9 }}>{a.label}</span>
+                <span className="cdx-dash__muted" style={{ marginLeft: 'auto', fontSize: 10.5 }}>{formatRelativeTime(a.at)}</span>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+    </Panel>
   )
 }
 

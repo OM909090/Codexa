@@ -1,0 +1,90 @@
+/* =============================================================================
+ * Loader — boot / session-restore spinner.
+ * Three concentric rings (counter-rotating) around a softly pulsing brand core,
+ * with a title/subtitle. Token-driven; frozen under reduced motion by the
+ * global theme.css rule.
+ * ===========================================================================*/
+.cdx-loader {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--cdx-space-5);
+  text-align: center;
+}
+
+.cdx-loader__rings {
+  position: relative;
+  display: grid;
+  place-items: center;
+}
+
+/* Ring dimensions per size. */
+.cdx-loader--sm .cdx-loader__rings { width: 56px; height: 56px; }
+.cdx-loader--md .cdx-loader__rings { width: 84px; height: 84px; }
+.cdx-loader--lg .cdx-loader__rings { width: 112px; height: 112px; }
+
+.cdx-loader__ring {
+  position: absolute;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  /* Only two adjacent edges are tinted, so the ring reads as an arc sweeping
+     around as it rotates. */
+  will-change: transform;
+}
+.cdx-loader__ring--outer {
+  inset: 0;
+  border-top-color: var(--cdx-violet-500);
+  border-right-color: color-mix(in srgb, var(--cdx-violet-500) 55%, transparent);
+  animation: cdx-spin 1.5s linear infinite;
+}
+.cdx-loader__ring--mid {
+  inset: 14%;
+  border-top-color: #6366f1;
+  border-left-color: color-mix(in srgb, #6366f1 55%, transparent);
+  animation: cdx-spin 1.9s linear infinite reverse;
+}
+.cdx-loader__ring--inner {
+  inset: 28%;
+  border-top-color: #38bdf8;
+  border-right-color: color-mix(in srgb, #38bdf8 55%, transparent);
+  animation: cdx-spin 1.15s linear infinite;
+}
+
+/* Softly breathing brand core at the centre. */
+.cdx-loader__core {
+  width: 26%;
+  height: 26%;
+  border-radius: 50%;
+  background: var(--cdx-gradient-brand, linear-gradient(135deg, #a78bfa, #6366f1 52%, #38bdf8));
+  box-shadow: var(--cdx-glow-violet, 0 0 24px rgba(139, 92, 246, 0.45));
+  animation: cdx-loader-breathe 2.2s ease-in-out infinite;
+}
+
+@keyframes cdx-loader-breathe {
+  0%, 100% { transform: scale(0.82); opacity: 0.75; }
+  50% { transform: scale(1); opacity: 1; }
+}
+
+.cdx-loader__text {
+  display: flex;
+  flex-direction: column;
+  gap: var(--cdx-space-1);
+  max-width: 320px;
+}
+.cdx-loader__title {
+  margin: 0;
+  font-size: var(--cdx-text-h4);
+  font-weight: 600;
+  color: var(--cdx-text-primary);
+  letter-spacing: -0.01em;
+}
+.cdx-loader--lg .cdx-loader__title { font-size: var(--cdx-text-h3); }
+.cdx-loader--sm .cdx-loader__title { font-size: var(--cdx-text-body); }
+
+.cdx-loader__subtitle {
+  margin: 0;
+  font-size: var(--cdx-text-body-sm);
+  line-height: 1.5;
+  color: var(--cdx-text-muted);
+}

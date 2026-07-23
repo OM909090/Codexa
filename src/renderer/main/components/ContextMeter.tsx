@@ -6,7 +6,8 @@ import './ContextMeter.css'
 /**
  * Compact, self-contained context-window meter for a single workspace. Shows
  * how full the active model's context window is based on the latest turn's
- * input tokens. Renders nothing until the model's context length is known.
+ * input tokens. The window falls back to a 200K default when the provider's
+ * /models omits a context length, so the meter is always visible.
  */
 export function ContextMeter({ workspace }: { workspace: WorkspaceId }) {
   const { contextWindow, contextPct } = useContextWindow(workspace)

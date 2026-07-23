@@ -37,7 +37,10 @@ function makeStore(): SessionPersistence & { sessionCount(): number } {
     },
     insertMessage(message) {
       const list = messages.get(message.sessionId) ?? []
-      list.push({ role: message.role, content: message.content })
+      const meta = message.meta
+        ? (JSON.parse(message.meta) as Partial<SessionMessage>)
+        : {}
+      list.push({ role: message.role, content: message.content, ...meta })
       messages.set(message.sessionId, list)
     },
     listMessages(sessionId) {
@@ -49,6 +52,9 @@ function makeStore(): SessionPersistence & { sessionCount(): number } {
       for (const [key, sessionId] of conversations) {
         if (sessionId === id) conversations.delete(key)
       }
+    },
+    clearMessages(id) {
+      messages.delete(id)
     },
     upsertUsage() {},
     recordUsageEvent() {},
@@ -66,13 +72,16 @@ function makeStore(): SessionPersistence & { sessionCount(): number } {
   }
 }
 
-function makeChat(store: SessionPersistence): ChatService {
+function makeChatHarness(store: SessionPersistence): { chat: ChatService; memory: MemoryService } {
   const bus = new EventBus()
   const sessions = new SessionService(null, bus, store)
   const memory = new MemoryService(null)
   const orchestrator: IOrchestrator = { run: async () => undefined }
-  const config = { get: () => ({ approvalPolicy: 'confirm-destructive' }) }
-  return new ChatService(config as never, orchestrator, memory, sessions, bus)
+  return { chat: new ChatService(orchestrator, memory, sessions, bus), memory }
+}
+
+function makeChat(store: SessionPersistence): ChatService {
+  return makeChatHarness(store).chat
 }
 
 describe('durable conversation session binding', () => {
@@ -101,5 +110,65 @@ describe('durable conversation session binding', () => {
     expect(store.sessionForConversation('whatsapp#111@s.whatsapp.net')).not.toBe(
       store.sessionForConversation('whatsapp#222@s.whatsapp.net')
     )
+  })
+
+  it('persists user images in session metadata so restored turns keep vision context', async () => {
+    const store = makeStore()
+    const image = 'data:image/png;base64,AAAA'
+
+    await makeChat(store).start('assistant', 'What is in this image?', {
+      attachments: [{ name: 'screen.png', mime: 'image/png', kind: 'image', dataUrl: image }]
+    })
+
+    const sessionId = store.sessionForConversation('assistant')
+    expect(sessionId).toBeTruthy()
+    const persisted = store.listMessages(sessionId!)[0]
+    expect(persisted?.images).toEqual([image])
+  })
+
+  it('rehydrates persisted images into memory after restart', async () => {
+    const store = makeStore()
+    const image = 'data:image/png;base64,BBBB'
+    await makeChat(store).start('assistant', 'Review this image', {
+      attachments: [{ name: 'screen.png', mime: 'image/png', kind: 'image', dataUrl: image }]
+    })
+
+    const restarted = makeChatHarness(store)
+    await restarted.chat.start('assistant', 'Continue')
+
+    expect(restarted.memory.recall('assistant')[0]?.images).toEqual([image])
+  })
+
+  it('persists assistant reasoning on orchestrator-produced tool-use turns', () => {
+    const store = makeStore()
+    const sessions = new SessionService(null, new EventBus(), store)
+    const { sessionId } = sessions.create('assistant')
+    sessions.bindTask('task-1', sessionId)
+
+    sessions.appendForTask('task-1', {
+      role: 'assistant',
+      content: '',
+      reasoning: 'Inspect before editing.',
+      toolUses: [{ id: 'tool-1', name: 'read_file', input: { path: '/tmp/a' } }]
+    })
+
+    expect(store.listMessages(sessionId)[0]?.reasoning).toBe('Inspect before editing.')
+  })
+
+  it('rejects unsupported binary attachments before starting an agent turn', async () => {
+    const chat = makeChat(makeStore())
+    const binaryAttachment = {
+      name: 'archive.bin',
+      mime: 'application/octet-stream',
+      kind: 'file',
+      dataUrl: 'data:application/octet-stream;base64,AAECAw=='
+    } as unknown as import('@shared/ipc').ChatAttachment
+
+    // A binary with no model-usable representation is FLAGGED (named) and the
+    // turn is rejected before any session/provider side effect — never silently
+    // dropped or serialized into garbage.
+    await expect(chat.start('assistant', 'Inspect this file', {
+      attachments: [binaryAttachment]
+    })).rejects.toThrow(/archive\.bin.*can.t be sent|unsupported attachment/i)
   })
 })

@@ -2,9 +2,9 @@ import crypto from 'node:crypto'
 import { createLogger } from '@shared/logger'
 import { makeSessionId, parseSessionWorkspace, type WorkspaceId } from '@shared/types'
 import type { SessionMessage, ChatAttachment } from '@shared/ipc'
+import { prepareChatAttachments } from './AttachmentGateway'
 import type {
   IChatService,
-  IConfigService,
   IEventBus,
   IMemoryService,
   IOrchestrator,
@@ -33,13 +33,17 @@ export class ChatService implements IChatService {
   private readonly activeTaskByKey = new Map<string, string>()
 
   constructor(
-    private readonly config: IConfigService,
     private readonly orchestrator: IOrchestrator,
     private readonly memory: IMemoryService,
     private readonly session: ISessionService,
-    private readonly bus: IEventBus
+    private readonly bus: IEventBus,
+    /** Bounded knowledge-graph backfill, injected by the composition root. Used
+     *  to map a channel's old transcript into the graph BEFORE a `/new` wipes it
+     *  (so a fresh Telegram conversation never loses what the agent learned).
+     *  Optional so tests/other callers work without a knowledge service. */
+    private readonly reindexKnowledge?: () => Promise<unknown>
   ) {
-    log.debug('chat service ready', { approvalPolicy: this.config.get().approvalPolicy })
+    log.debug('chat service ready')
     // When a session is restored, adopt it as the active session for its
     // workspace and reseed short-term memory from its transcript.
     this.bus.on('session:history', (sessionId, messages) => {
@@ -53,6 +57,15 @@ export class ChatService implements IChatService {
     this.bus.on('session:created', (sessionId) => {
       this.onSessionCreated(sessionId as string)
     })
+    // When a session is deleted, forget any conversation→session mapping that
+    // pointed at it. The deleted session's DB row (and its cascade-deleted
+    // conversation binding) is gone, so a stale cache entry here would make the
+    // next turn for that conversation bind to a missing session row and throw
+    // `FOREIGN KEY constraint failed`. Dropping the entry lets the next turn
+    // resolve/create a fresh session cleanly (the intended post-delete state).
+    this.bus.on('session:deleted', (sessionId) => {
+      this.onSessionDeleted(sessionId as string)
+    })
   }
 
   async start(
@@ -62,6 +75,9 @@ export class ChatService implements IChatService {
   ): Promise<{ taskId: string }> {
     const conversationId = opts?.conversationId
     const key = conversationId ? `${workspace}#${conversationId}` : workspace
+    // Validate all untrusted attachment shapes before cancelling an active turn
+    // or creating session state. Invalid input must have zero side effects.
+    const preparedAttachments = await prepareChatAttachments(opts?.attachments ?? [])
 
     // Single-flight per conversation: a new prompt supersedes any in-flight
     // task for the same conversation so two agent loops never run concurrently.
@@ -103,14 +119,18 @@ export class ChatService implements IChatService {
         this.sessionByKey.set(key, sessionId)
       }
     }
-    this.session.bindConversation(key, sessionId, workspace)
+    // Bind the conversation to its session — self-healing. If the session row
+    // was deleted out from under us (stale cache after a delete, an orphaned
+    // binding, or manual DB surgery), the FK insert into conversation_sessions
+    // throws; instead of failing the whole turn (which is what silently killed
+    // the telegram/whatsapp bridges — every inbound message hit the same dead
+    // id), recover by starting a fresh session for this conversation.
+    sessionId = this.bindConversationResilient(key, sessionId, workspace)
 
-    // Fold user attachments into the turn: text-like files are inlined into the
-    // prompt (so the transcript records them) and images ride along as vision
-    // content blocks the provider translates per wire format.
-    const atts = opts?.attachments ?? []
-    const images = atts.filter((a) => a.kind === 'image' && a.dataUrl).map((a) => a.dataUrl as string)
-    const textFiles = atts.filter((a) => a.kind === 'text' && a.text)
+    // Fold gateway-validated user attachments into the turn: text-like files
+    // are inlined into the prompt and images ride as provider-neutral vision
+    // blocks. Unsupported binaries were rejected above before session mutation.
+    const { images, textFiles } = preparedAttachments
     let content = text
     for (const f of textFiles) {
       content += `\n\n[Attached file: ${f.name}]\n\`\`\`\n${f.text}\n\`\`\``
@@ -123,7 +143,7 @@ export class ChatService implements IChatService {
     const hidden = opts?.hidden === true
     if (!hidden) {
       this.memory.remember(key, userMessage)
-      this.session.append(sessionId, { role: 'user', content })
+      this.session.append(sessionId, userMessage)
     }
 
     const taskId = crypto.randomUUID()
@@ -185,23 +205,66 @@ export class ChatService implements IChatService {
     set.clear()
   }
 
-  resetConversation(workspace: WorkspaceId, conversationId?: string): string {
+  resetConversation(workspace: WorkspaceId, conversationId?: string, opts?: { fresh?: boolean }): string {
     const key = conversationId ? `${workspace}#${conversationId}` : workspace
     // Cancel any in-flight turn for this conversation so a superseded loop
     // can't keep streaming into the freshly-reset context.
     const inFlight = this.activeTaskByKey.get(key)
     if (inFlight) this.cancel(inFlight)
-    // A brand-new session: the previous one remains persisted in storage (its
-    // transcript + usage are untouched), but the NEXT turn opens a clean one.
-    // For telegram this is what stops `start()` from resuming the old session.
+
+    // Telegram + WhatsApp are single-session channels: telegram is ONE bridge
+    // conversation, whatsapp is ONE session per contact. A reset must NOT spawn
+    // a new session (that would fragment the channel + clutter the sidebar) —
+    // it REUSES the existing session and only rolls its context.
+    if (workspace === 'telegram' || workspace === 'whatsapp') {
+      // Resolve the current single session: in-memory cache → durable binding →
+      // (first-ever reset before any message) create the one session now.
+      let sessionId = this.sessionByKey.get(key) ?? this.session.sessionForConversation(key)
+      if (!sessionId) sessionId = this.session.create(workspace).sessionId
+      this.sessionByKey.set(key, sessionId)
+      this.session.bindConversation(key, sessionId, workspace)
+      // Always drop the live window + rolling digest so the agent's working
+      // context is genuinely fresh.
+      this.memory.reset(key)
+      // Owner-initiated `/new` (fresh): map the old transcript into the
+      // knowledge graph, THEN wipe the transcript so the reused session starts
+      // clean end-to-end. Automatic resets (e.g. WhatsApp quarantine) skip the
+      // wipe — a contact's message history is preserved.
+      if (opts?.fresh) void this.mapThenClearTranscript(sessionId)
+      log.info('reset conversation (reused session)', { workspace, key, sessionId, fresh: opts?.fresh === true })
+      return sessionId
+    }
+
+    // assistant / code are multi-session: a reset opens a genuinely NEW session
+    // (the previous one stays persisted + listed), matching the "New Task" model.
     const { sessionId } = this.session.create(workspace)
     this.sessionByKey.set(key, sessionId)
     this.session.bindConversation(key, sessionId, workspace)
-    // Full reset of the live window AND the rolling digest so no gist of the
-    // previous conversation bleeds into the new one.
     this.memory.reset(key)
-    log.info('reset conversation', { workspace, key, sessionId })
+    log.info('reset conversation (new session)', { workspace, key, sessionId })
     return sessionId
+  }
+
+  /**
+   * Map a channel's old transcript into the knowledge graph, then wipe the
+   * transcript so a REUSED single-session channel rolls to a clean conversation
+   * without losing what the agent learned (Telegram `/new`). Best-effort +
+   * fire-and-forget: a graph hiccup must never block the reset. Emits an empty
+   * `session:history` so any open UI + the live memory window reflect the fresh
+   * (empty) transcript in lockstep.
+   */
+  private async mapThenClearTranscript(sessionId: string): Promise<void> {
+    try {
+      await this.reindexKnowledge?.()
+    } catch (err) {
+      log.warn('reset: knowledge map before clear failed', errMsg(err))
+    }
+    try {
+      this.session.clearTranscript(sessionId)
+      this.bus.emit('session:history', sessionId, [])
+    } catch (err) {
+      log.warn('reset: clear transcript failed', errMsg(err))
+    }
   }
 
   clearSessionMemory(workspace: WorkspaceId): void {
@@ -250,6 +313,8 @@ export class ChatService implements IChatService {
       this.memory.remember(key, {
         role: m.role,
         content: m.content,
+        ...(m.images && m.images.length > 0 ? { images: m.images } : {}),
+        ...(m.reasoning ? { reasoning: m.reasoning } : {}),
         ...(m.toolUses && m.toolUses.length > 0 ? { toolUses: m.toolUses } : {}),
         ...(m.toolResults && m.toolResults.length > 0 ? { toolResults: m.toolResults } : {})
       })
@@ -283,6 +348,8 @@ export class ChatService implements IChatService {
       this.memory.remember(key, {
         role: m.role,
         content: m.content,
+        ...(m.images && m.images.length > 0 ? { images: m.images } : {}),
+        ...(m.reasoning ? { reasoning: m.reasoning } : {}),
         ...(m.toolUses && m.toolUses.length > 0 ? { toolUses: m.toolUses } : {}),
         ...(m.toolResults && m.toolResults.length > 0 ? { toolResults: m.toolResults } : {})
       })
@@ -307,6 +374,45 @@ export class ChatService implements IChatService {
     // into the new one (the digest is otherwise preserved across clears).
     this.memory.reset(workspace)
     log.debug('adopted new session', sessionId)
+  }
+
+  /**
+   * A session was permanently deleted. Drop every conversation→session cache
+   * entry that pointed at it (there can be more than one, e.g. a bare workspace
+   * key and its voice conversation key) plus any in-flight task tracking, so the
+   * NEXT turn for those conversations resolves/creates a fresh session instead
+   * of binding to the now-missing session row (FK failure). The live memory
+   * window is cleared too — its context belonged to the deleted session.
+   */
+  private onSessionDeleted(sessionId: string): void {
+    for (const [key, sid] of [...this.sessionByKey]) {
+      if (sid !== sessionId) continue
+      this.sessionByKey.delete(key)
+      this.memory.clear(key)
+      const inFlight = this.activeTaskByKey.get(key)
+      if (inFlight) this.cancel(inFlight)
+    }
+  }
+
+  /**
+   * Bind a conversation to its session, healing a stale/missing session row. The
+   * FK `conversation_sessions.session_id → sessions(id)` throws if the target
+   * session no longer exists; rather than let that abort the turn (silently
+   * breaking a channel bridge on every message), forget the dead mapping and
+   * create a fresh session for this conversation. Returns the id actually bound.
+   */
+  private bindConversationResilient(key: string, sessionId: string, workspace: WorkspaceId): string {
+    try {
+      this.session.bindConversation(key, sessionId, workspace)
+      return sessionId
+    } catch (err) {
+      log.warn('bindConversation failed (stale/missing session) — starting fresh', key, errMsg(err))
+      this.sessionByKey.delete(key)
+      const fresh = this.session.create(workspace).sessionId
+      this.sessionByKey.set(key, fresh)
+      this.session.bindConversation(key, fresh, workspace)
+      return fresh
+    }
   }
 
   private trackWorkspaceTask(workspace: WorkspaceId, taskId: string): void {

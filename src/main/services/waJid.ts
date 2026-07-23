@@ -133,40 +133,54 @@ function escapeRegExp(s: string): string {
 
 /**
  * Detect an agent directive in a group message body given the configured tag
- * (e.g. "jarvis"). Matches `@jarvis`, `jarvis`, `@jarvis _hold`, `@jarvis _resume`
- * (case-insensitive, `@` optional, anywhere in the text). `_hold`/`_resume` are
- * recognized only when they FOLLOW the tag, so a normal message that merely
- * contains the word "hold" never pauses the agent.
+ * (e.g. "jarvis"). ACTIVATE with `@jarvis`, `jarvis`, `@jarvis <request>`, or the
+ * explicit `@jarvis_message` / `@jarvis message`. STOP with `@jarvis_hold` /
+ * `@jarvis _hold` / `@jarvis_stop`; RESUME with `@jarvis_resume` / `@jarvis _resume`
+ * / `@jarvis_start`. Both the underscore-joined ("@jarvis_hold") and spaced
+ * ("@jarvis _hold") forms work (case-insensitive, `@` optional, anywhere in the
+ * text). A control verb is honored ONLY when underscore-prefixed and tied to the
+ * tag, so a normal message that merely contains the word "hold" never pauses the
+ * agent. A bare substring of a larger word ("jarvisson") never matches.
  *
  * `nativeMention` is set by the caller when WhatsApp's own mention metadata
  * (mentionedJid) already names the bot — in that case the agent is summoned even
  * if the text tag is absent (someone tapped the @-autocomplete). Even then a
- * trailing `_hold`/`_resume` control is still honored.
+ * leading `_hold`/`_resume` control is still honored.
  */
 export function parseAgentDirective(text: string, tag: string, nativeMention = false): AgentDirective {
   const body = (text ?? '').trim()
   const cleanTag = (tag ?? '').trim().replace(/^@+/, '')
   if (!cleanTag) return { mentioned: nativeMention, hold: false, resume: false, cleaned: body }
+  const core = escapeRegExp(cleanTag)
 
-  const tagRe = new RegExp(`@?\\b${escapeRegExp(cleanTag)}\\b`, 'i')
-  const m = tagRe.exec(body)
-  const mentioned = nativeMention || m !== null
+  // Tag mention: optional '@' + the tag as a whole token. The trailing lookahead
+  // forbids only an ALPHANUMERIC (so "jarvisson" never matches) but ALLOWS '_'
+  // and punctuation — this is the fix for the underscore-joined forms
+  // ("@jarvis_hold" / "@jarvis_message"), where a plain `\b` failed because '_'
+  // is a word char. The leading boundary stops a match inside a larger word.
+  const tagRe = new RegExp(`(?:^|[^A-Za-z0-9])@?${core}(?![A-Za-z0-9])`, 'i')
+  const mFound = tagRe.test(body)
+  const mentioned = nativeMention || mFound
 
-  // A control word must directly follow the tag: `@tag _hold` / `@tag _resume`.
-  // When only a native mention fired (no text tag), accept a leading control too.
-  const ctrlAfterTag = new RegExp(`@?\\b${escapeRegExp(cleanTag)}\\b[\\s,:]*_(hold|resume|stop|start)\\b`, 'i')
-  const ctrlLead = /^_(hold|resume|stop|start)\b/i
+  // A control command is an underscore-prefixed verb tied to the tag, in EITHER
+  // the underscore-joined ("@jarvis_hold") or spaced ("@jarvis _hold") form. A
+  // BARE word after the tag ("@jarvis hold on") stays a normal message. `_message`
+  // /`_msg` is an explicit ACTIVATE token (stripped, but not hold/resume).
+  const ctrlAfterTag = new RegExp(`@?${core}(?![A-Za-z0-9])[\\s,:]*_(hold|resume|stop|start|message|msg)\\b`, 'i')
+  const ctrlLead = /^_(hold|resume|stop|start|message|msg)\b/i
   const ctrl = ctrlAfterTag.exec(body) ?? (nativeMention ? ctrlLead.exec(body) : null)
   const word = ctrl?.[1]?.toLowerCase()
   const hold = word === 'hold' || word === 'stop'
   const resume = word === 'resume' || word === 'start'
 
-  // Strip the tag (and any control token) so the agent sees the real request.
+  // Strip the tag + any control token so the agent sees only the real request.
   let cleaned = body
-  if (m) {
-    cleaned = body.replace(ctrlAfterTag, '').replace(tagRe, '').trim()
+  if (mFound || ctrl) {
+    if (ctrl) cleaned = cleaned.replace(ctrlAfterTag, ' ')
+    cleaned = cleaned.replace(tagRe, ' ')
+    if (!mFound && ctrl) cleaned = cleaned.replace(ctrlLead, ' ')
   }
-  // Collapse a leading punctuation left by the strip (", hello" → "hello").
-  cleaned = cleaned.replace(/^[\s,:;.-]+/, '').trim()
+  // Collapse whitespace and strip leading punctuation left by the strip.
+  cleaned = cleaned.replace(/\s+/g, ' ').replace(/^[\s,:;.!?@_-]+/, '').trim()
   return { mentioned, hold, resume, cleaned }
 }

@@ -1,43 +1,54 @@
 import { createLogger } from '@shared/logger'
 import type { ToolApprovalRequest } from '@shared/ipc'
-import type { IApprovalService, IConfigService, IEventBus } from '../contracts'
+import type { WorkspaceId } from '@shared/types'
+import type { IApprovalService, IEventBus } from '../contracts'
 
 const log = createLogger('chat:approval')
 
 /**
- * Gatekeeper for tool execution. Consults the configured `approvalPolicy`:
- *   - `auto`                => approve everything without prompting.
- *   - `confirm-all`         => always prompt the user.
- *   - `confirm-destructive` => auto-approve safe tools, prompt destructive ones.
+ * Gatekeeper for tool execution. Approval is a UI action, so it is scoped to the
+ * workspaces that are actually driven from the application UI — there is no
+ * configurable policy any more:
+ *
+ *   - assistant / code    → a DESTRUCTIVE (risky) tool is gated behind an
+ *     allow/cancel prompt in the agent box; non-destructive tools run straight
+ *     through.
+ *   - telegram / whatsapp → driven from a phone/device, NOT the app UI, so there
+ *     is no modal to answer; their tools run without prompting (these bridges
+ *     are instead gated at the entry point by the owner/contact allowlists).
  *
  * When a prompt is required we emit `tool:approval-request` on the bus (the
  * RendererFanout forwards it to the UI) and park a Promise in `pending`, keyed
- * by `${taskId}:${toolId}`. The renderer's answer arrives via `respond()`,
- * which resolves the matching Promise.
+ * by `${taskId}:${toolId}`. The renderer's answer arrives via `respond()`, which
+ * resolves the matching Promise. A cancel resolves it `false`, which the
+ * orchestrator surfaces to the model as "cancelled by the user".
  */
 export class ApprovalService implements IApprovalService {
   private readonly pending = new Map<string, { resolve: (approved: boolean) => void; cleanup: () => void }>()
 
   constructor(
-    private readonly config: IConfigService,
-    private readonly bus: IEventBus
+    private readonly bus: IEventBus,
+    /** Per-workspace Full-Access probe (the composer's Ask/Full toggle). When a
+     *  workspace is "full", destructive tools run WITHOUT an approval prompt.
+     *  Optional so tests/other callers keep the prompt-on-destructive default. */
+    private readonly isFullAccess?: (ws: WorkspaceId) => boolean
   ) {}
 
   request(req: ToolApprovalRequest, signal?: AbortSignal): Promise<boolean> {
-    const policy = this.config.get().approvalPolicy
-    switch (policy) {
-      case 'auto':
-        // Honor a cancel that landed before this resolved: an aborted task must
-        // not still auto-approve (and then execute) a tool.
-        return Promise.resolve(!signal?.aborted)
-      case 'confirm-destructive':
-        return req.destructive ? this.prompt(req, signal) : Promise.resolve(true)
-      case 'confirm-all':
-        return this.prompt(req, signal)
-      default:
-        // Unknown policy: fail safe by requiring explicit approval.
-        return this.prompt(req, signal)
+    // Only the UI-driven workspaces can answer an allow/cancel prompt. Prompt
+    // there for destructive tools; everything else (safe tools, or any tool on a
+    // device-driven bridge) runs without prompting. Honor a cancel that landed
+    // before this resolved so an aborted task never still auto-approves.
+    const uiDriven = req.workspace === 'assistant' || req.workspace === 'code'
+    if (!uiDriven || !req.destructive) {
+      return Promise.resolve(!signal?.aborted)
     }
+    // Full-Access mode (owner opted in via the composer toggle): no prompt —
+    // the agent acts freely in this workspace this session.
+    if (this.isFullAccess?.(req.workspace)) {
+      return Promise.resolve(!signal?.aborted)
+    }
+    return this.prompt(req, signal)
   }
 
   respond(taskId: string, toolId: string, approved: boolean): void {

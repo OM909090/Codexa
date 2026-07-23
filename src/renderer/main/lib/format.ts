@@ -115,6 +115,8 @@ export function describeTool(
     forget: { verb: 'Forgot', target: 'a memory' },
     whatsapp_send_media: { verb: 'Sent', target: `${s(inp.type) || 'media'} on WhatsApp` },
     telegram_send_media: { verb: 'Sent', target: `${s(inp.type) || 'media'} on Telegram` },
+    whatsapp_send_message: { verb: 'Messaged', target: `${truncate(s(inp.to), 40) || 'a contact'} on WhatsApp` },
+    telegram_send_message: { verb: 'Messaged', target: `${truncate(s(inp.to), 40) || 'a chat'} on Telegram` },
     whatsapp_find_contact: { verb: 'Looked up', target: truncate(query, 40) || 'contact' }
   }
   const hit = map[name]

@@ -101,7 +101,9 @@ describe('parseOpenAIStream fault handling', () => {
     // The partial text arrives, then the failure is reported as an error event —
     // the async generator must NOT throw out to the orchestrator.
     expect(events).toContainEqual({ type: 'text', text: 'hi' })
-    const err = events.find((e) => e.type === 'error') as Extract<ProviderStreamEvent, { type: 'error' }> | undefined
+    // ProviderStreamEvent is a flat interface (not a discriminated union), so
+    // `message` is a plain optional field — no Extract narrowing needed.
+    const err = events.find((e) => e.type === 'error') as ProviderStreamEvent | undefined
     expect(err).toBeDefined()
     expect(err?.message).toMatch(/socket hangup/)
   })

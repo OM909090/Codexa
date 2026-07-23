@@ -39,6 +39,12 @@ function defaultA11yBridge(): DesktopA11yBridge {
 
 const BUTTON_CODE: Record<string, string> = { left: '1', middle: '2', right: '3' }
 
+/** Drag timing (real pauses): dwell after press / before release so the app
+ *  registers a drag rather than a click, and a per-step gap so intermediate
+ *  motion is tracked continuously. */
+const DRAG_DWELL_MS = 60
+const DRAG_STEP_MS = 16
+
 /** Upper bound on an explicit wait so the model can't stall the loop. */
 const MAX_WAIT_MS = 10_000
 
@@ -106,11 +112,32 @@ export class DesktopController implements IDesktopController {
     }
   }
 
+  /** Capture ONE window matched by title (xdotool search) via `import -window`.
+   *  Returns null when no window matches, so the caller falls back to full-screen. */
+  async screenshotTarget(query: string): Promise<DesktopShot | null> {
+    const q = String(query ?? '').trim()
+    if (!q) return null
+    try {
+      const out = await this.run('xdotool', ['search', '--name', q])
+      const id = out.trim().split(/\s+/).filter(Boolean)[0]
+      if (!id) return null
+      const png = await this.runBuffer('import', ['-window', id, 'png:-'])
+      if (png.length === 0) return null
+      const dims = readPngSize(png) ?? (await this.displayGeometry())
+      return { dataUrl: `data:image/png;base64,${png.toString('base64')}`, width: dims.width, height: dims.height }
+    } catch (err) {
+      log.warn('screenshotTarget failed', err)
+      return null
+    }
+  }
+
   async click(nx: number, ny: number, opts?: { button?: 'left' | 'right' | 'middle'; double?: boolean }): Promise<void> {
     const { x, y } = await this.toPixels(nx, ny)
     const button = BUTTON_CODE[opts?.button ?? 'left'] ?? '1'
-    // --sync ensures the pointer has actually arrived before we click.
-    const args = ['mousemove', '--sync', String(x), String(y), 'click']
+    // --sync ensures the pointer has actually arrived before we click;
+    // --clearmodifiers drops any stuck modifier so this can't misfire as a
+    // ctrl/shift-click (a common foreground-reliability failure).
+    const args = ['mousemove', '--sync', String(x), String(y), 'click', '--clearmodifiers']
     if (opts?.double) args.push('--repeat', '2', '--delay', '120')
     args.push(button)
     await this.run('xdotool', args)
@@ -132,25 +159,33 @@ export class DesktopController implements IDesktopController {
     const to = await this.toPixels(toNx, toNy)
     const button = BUTTON_CODE[opts?.button ?? 'left'] ?? '1'
     await this.run('xdotool', ['mousemove', '--sync', String(from.x), String(from.y)])
-    await this.run('xdotool', ['mousedown', button])
+    await this.run('xdotool', ['mousedown', '--clearmodifiers', button])
     try {
-      const steps = 8
+      // Dwell after pressing so the app registers a drag-START (crosses its
+      // drag threshold) instead of collapsing press+release into a click — the
+      // single biggest foreground-drag reliability failure.
+      await this.pause(DRAG_DWELL_MS)
+      const steps = 10
       for (let i = 1; i <= steps; i++) {
         const x = Math.round(from.x + ((to.x - from.x) * i) / steps)
         const y = Math.round(from.y + ((to.y - from.y) * i) / steps)
         await this.run('xdotool', ['mousemove', '--sync', String(x), String(y)])
+        // Space the motion events so the app can track the drag continuously.
+        await this.pause(DRAG_STEP_MS)
       }
+      // Settle at the destination so the drop registers before release.
+      await this.pause(DRAG_DWELL_MS)
     } finally {
-      await this.run('xdotool', ['mouseup', button]).catch(() => undefined)
+      await this.run('xdotool', ['mouseup', '--clearmodifiers', button]).catch(() => undefined)
     }
   }
 
   async mouseDown(button?: 'left' | 'right' | 'middle'): Promise<void> {
-    await this.run('xdotool', ['mousedown', BUTTON_CODE[button ?? 'left'] ?? '1'])
+    await this.run('xdotool', ['mousedown', '--clearmodifiers', BUTTON_CODE[button ?? 'left'] ?? '1'])
   }
 
   async mouseUp(button?: 'left' | 'right' | 'middle'): Promise<void> {
-    await this.run('xdotool', ['mouseup', BUTTON_CODE[button ?? 'left'] ?? '1'])
+    await this.run('xdotool', ['mouseup', '--clearmodifiers', BUTTON_CODE[button ?? 'left'] ?? '1'])
   }
 
   async cursorPosition(): Promise<{ x: number; y: number }> {
@@ -194,7 +229,10 @@ export class DesktopController implements IDesktopController {
     await this.run('xdotool', ['mousemove', '--sync', String(x), String(y)])
     const button = amount >= 0 ? '5' : '4' // 5 = down, 4 = up
     const ticks = Math.min(Math.abs(Math.round(amount)) || 1, 50)
-    await this.run('xdotool', ['click', '--repeat', String(ticks), button])
+    // --delay spaces the wheel ticks so apps that debounce the scroll wheel
+    // don't coalesce/drop them; --clearmodifiers stops a stuck ctrl from turning
+    // the wheel into a zoom gesture.
+    await this.run('xdotool', ['click', '--clearmodifiers', '--repeat', String(ticks), '--delay', '25', button])
   }
 
   async wait(ms: number): Promise<void> {
@@ -291,6 +329,12 @@ export class DesktopController implements IDesktopController {
       log.warn('elementTree enumeration failed', err)
       return { available: false, elements: [], detail: 'desktop element enumeration failed' }
     }
+  }
+
+  /** Real wall-clock pause (mousemove has no `--delay`), used to give drags the
+   *  dwell + inter-step spacing X11 apps need to track them as drags. */
+  private pause(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms))
   }
 
   private async toPixels(nx: number, ny: number): Promise<{ x: number; y: number }> {

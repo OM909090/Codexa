@@ -14,30 +14,34 @@
  *
  * Property 18 (fix-checking) — for any default-model resolution:
  *   (1) a NON-EMPTY registry derives the default FROM the registry (a real
- *       model id), NEVER the hardcoded string;
- *   (2) an EMPTY / unavailable registry falls back to the SAFE hardcoded value
- *       (today's default) so offline behavior is UNCHANGED (no regression);
+ *       model id), NEVER a hardcoded string;
+ *   (2) an EMPTY / unavailable registry returns the CALLER-supplied fallback
+ *       verbatim (production passes '' → "unresolved", surfaced as an actionable
+ *       error), so NO hardcoded model id is ever fabricated;
  *   (3) the resolver is PURE + DETERMINISTIC (same input → same output) and
  *       order-independent (a shuffled registry yields the same pick).
  * Plus the schema-level half of the fix: the `provider.model` schema default is
- * the empty "auto/unset" sentinel (registry-derived), and the old hardcoded
- * string survives only as `ProviderService.FALLBACK_MODEL`.
+ * the empty "auto/unset" sentinel (registry-derived), and there is NO hardcoded
+ * fallback model anywhere in the system.
  *
  * **Validates: Requirements 2.25**  ·  **Property: 18**
- *
- * EXPECTED on UNFIXED code: FAILS — the module `resolveDefaultModel` does not
- * exist (import error), `ProviderService.FALLBACK_MODEL` is undefined, and the
- * `provider.model` schema default is still the hardcoded `'anthropic/claude-3.5-sonnet'`.
- * After the fix these all PASS.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { resolveDefaultModel, DEFAULT_MODEL_FALLBACK } from '../main/provider/resolveDefaultModel'
+import { resolveDefaultModel } from '../main/provider/resolveDefaultModel'
 import { ProviderService } from '../main/provider/ProviderService'
+import { curatedCapabilities } from '../main/provider/registry.data'
+import { buildProfile } from '../main/provider/resolve'
 import { defaultSettings } from '../shared/settings'
 import type { ModelInfo } from '@shared/ipc'
 import type { IConfigService } from '../main/contracts'
 
-/** The historical hardcoded default — now DEMOTED to a last-resort fallback. */
+/**
+ * A sample fallback string. It is NO LONGER a hardcoded default baked into the
+ * system — `resolveDefaultModel` returns whatever fallback the CALLER passes,
+ * and the production caller passes the EMPTY string (no fabricated model id).
+ * Using a real-looking slug here just keeps the "never returns the fallback for
+ * a non-empty registry" assertions legible.
+ */
 const HARDCODED = 'anthropic/claude-3.5-sonnet'
 
 /**
@@ -105,10 +109,11 @@ describe('resolveDefaultModel — safe offline fallback (Property 18.2)', () => 
     expect(resolveDefaultModel([{ id: '' }] as ModelInfo[], HARDCODED)).toBe(HARDCODED)
   })
 
-  it('the exported fallback constant is the historical hardcoded default (today\'s value)', () => {
-    expect(DEFAULT_MODEL_FALLBACK).toBe(HARDCODED)
-    // An empty registry + the module default resolves EXACTLY to today's model.
-    expect(resolveDefaultModel([], DEFAULT_MODEL_FALLBACK)).toBe(HARDCODED)
+  it('returns the caller-supplied fallback VERBATIM — the resolver bakes in no model id', () => {
+    // No hardcoded model lives in the resolver: whatever fallback the caller
+    // hands over for an empty registry comes straight back. Production passes ''.
+    expect(resolveDefaultModel([], '')).toBe('')
+    expect(resolveDefaultModel([], 'x/y')).toBe('x/y')
   })
 })
 
@@ -134,9 +139,12 @@ describe('provider.model default is the auto/unset sentinel (Property 18 — sch
     expect(defaultSettings().provider.model).not.toBe(HARDCODED)
   })
 
-  it('ProviderService keeps the old hardcoded string only as a named FALLBACK constant', () => {
-    // Demoted, not deleted — offline / unreachable-/models behavior is preserved.
-    expect(ProviderService.FALLBACK_MODEL).toBe(HARDCODED)
+  it('ProviderService exposes NO hardcoded fallback model (the id is fully removed)', () => {
+    // The system no longer carries any hardcoded cross-provider model id — a
+    // wrong slug would 404 on NVIDIA NIM and break every workspace. Resolution
+    // is registry-derived; an empty registry + no chosen model surfaces an
+    // actionable error instead of guessing.
+    expect((ProviderService as unknown as Record<string, unknown>).FALLBACK_MODEL).toBeUndefined()
   })
 })
 
@@ -220,7 +228,7 @@ describe('resolveDefaultModel — property-based (Property 18)', () => {
  * assert the consolidated accessor:
  *   (1) `capabilitiesFor(model).contextLength === contextWindowFor(model)` for
  *       KNOWN and UNKNOWN models (both routed through the one source);
- *   (2) an UNKNOWN model falls back to the 128k default, exactly like
+ *   (2) an UNKNOWN model falls back to the 200k default, exactly like
  *       `contextWindowFor`;
  *   (3) vision + pricing are reported straight from the caches;
  *   (4) reasoning PREFERS the registry's reported value over the hardcoded
@@ -232,7 +240,7 @@ describe('resolveDefaultModel — property-based (Property 18)', () => {
  * fix these all PASS (the accessor consolidates the existing caches + routes
  * `contextLength` through `contextWindowFor`).
  */
-const DEFAULT_CONTEXT_WINDOW = 128_000
+const DEFAULT_CONTEXT_WINDOW = 200_000
 
 /**
  * A fake `/models` payload spanning every capability axis + the two reasoning
@@ -315,7 +323,7 @@ describe('ProviderService.capabilitiesFor — single authoritative registry (Pro
     expect(svc.capabilitiesFor('vendor/plain-small').contextLength).toBe(16_000)
   })
 
-  it('an UNKNOWN model falls back to the 128k default, exactly like contextWindowFor', () => {
+  it('an UNKNOWN model falls back to the 200k default, exactly like contextWindowFor', () => {
     const unknown = 'nobody/never-listed'
     expect(svc.capabilitiesFor(unknown).contextLength).toBe(DEFAULT_CONTEXT_WINDOW)
     expect(svc.capabilitiesFor(unknown).contextLength).toBe(svc.contextWindowFor(unknown))
@@ -387,5 +395,172 @@ describe('ProviderService.capabilitiesFor — single authoritative registry (Pro
       expect(svc.capabilitiesFor(id).contextLength).toBe(svc.contextWindowFor(id))
       expect(svc.capabilitiesFor(id).contextLength).toBe(DEFAULT_CONTEXT_WINDOW)
     }
+  })
+})
+
+/**
+ * Custom-provider REAL model data — the provider layer reads the context window
+ * from EVERY primary key an OpenAI-compatible server is known to use (not just
+ * `context_length`), so a custom provider surfaces its TRUE window in the UI
+ * instead of the 200K placeholder. When NO key is present, the 200K floor is
+ * used — and NEVER a curated/family guess, since curated data is NVIDIA-only.
+ */
+const CUSTOM_MODELS = [
+  { id: 'local/vllm-model', max_model_len: 262_144 }, // vLLM's key
+  { id: 'router/big', top_provider: { context_length: 400_000 } }, // OpenRouter nested
+  { id: 'gw/mid', context_window: 96_000 }, // gateway alias
+  { id: 'server/legacy', max_context_length: 48_000 }, // alias
+  { id: 'edge/inputonly', max_input_tokens: 33_000 }, // input-budget alias
+  { id: 'bare/no-window' } // nothing → 200K floor
+]
+
+function customConfig(model = ''): IConfigService {
+  const settings = {
+    provider: { type: 'custom', baseURL: 'https://custom.test/api/v1', apiKey: 'k', model },
+    limits: { providerMaxConcurrent: 0 }
+  }
+  return {
+    get: () => settings,
+    redacted: () => settings,
+    save: () => settings,
+    lastChange: () => null
+  } as unknown as IConfigService
+}
+
+describe('ProviderService — custom provider surfaces REAL model data from every window key', () => {
+  let svc: ProviderService
+
+  beforeEach(async () => {
+    // The list returns the payload; per-model DETAIL probes 404 so enrichment is
+    // a clean no-op (the bare model legitimately has no window → 200K floor).
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (/\/models\/.+/.test(String(url))) return { ok: false, json: async () => ({}) }
+      return { ok: true, json: async () => ({ data: CUSTOM_MODELS }) }
+    })
+    svc = new ProviderService(customConfig())
+    await svc.listModels()
+  })
+
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('reads the window from max_model_len / top_provider / context_window / max_context_length / max_input_tokens', () => {
+    expect(svc.contextWindowFor('local/vllm-model')).toBe(262_144)
+    expect(svc.contextWindowFor('router/big')).toBe(400_000)
+    expect(svc.contextWindowFor('gw/mid')).toBe(96_000)
+    expect(svc.contextWindowFor('server/legacy')).toBe(48_000)
+    expect(svc.contextWindowFor('edge/inputonly')).toBe(33_000)
+  })
+
+  it('surfaces the real window as EXACT (not inferred) in the model list, for the UI', async () => {
+    const listed = await svc.listModels()
+    const vllm = listed.find((m) => m.id === 'local/vllm-model')
+    expect(vllm?.contextLength).toBe(262_144)
+    // Reported by the provider → exact, not a "~" heuristic guess.
+    expect(vllm?.contextInferred).toBeUndefined()
+  })
+
+  it('uses the 200K floor when NO window key is present — never a curated/family guess (custom)', () => {
+    expect(svc.contextWindowFor('bare/no-window')).toBe(DEFAULT_CONTEXT_WINDOW)
+    // A custom model whose NAME matches an NVIDIA-curated family must NOT inherit
+    // that family's window — curated context data is NVIDIA-only.
+    expect(svc.contextWindowFor('meta/llama-3.1-8b-instruct')).toBe(DEFAULT_CONTEXT_WINDOW)
+  })
+})
+
+/**
+ * Multi-provider correctness — switching the selected provider (or editing its
+ * endpoint/key) flushes the capability caches, so a model cached for provider A
+ * can never shadow the newly-selected provider B for ANY workspace.
+ */
+describe('ProviderService — switching provider flushes stale capability caches', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('does not let a model cached for the previous provider shadow the newly-selected one', async () => {
+    // A MUTABLE config we flip from provider A → provider B mid-life.
+    const settings = {
+      provider: { type: 'custom', baseURL: 'https://a.test/v1', apiKey: 'k', model: '' },
+      limits: { providerMaxConcurrent: 0 }
+    }
+    const config = {
+      get: () => settings,
+      redacted: () => settings,
+      save: () => settings,
+      lastChange: () => null
+    } as unknown as IConfigService
+
+    // Provider A advertises a 500K window for shared/model.
+    vi.stubGlobal('fetch', async () => ({
+      ok: true,
+      json: async () => ({ data: [{ id: 'shared/model', context_length: 500_000 }] })
+    }))
+    const svc = new ProviderService(config)
+    await svc.listModels()
+    expect(svc.contextWindowFor('shared/model')).toBe(500_000)
+
+    // Switch to provider B (different baseURL). The A-era cached 500K must NOT
+    // linger: a capability read alone detects the identity change and flushes,
+    // so the id is unknown again → 200K floor, NOT the stale 500K.
+    settings.provider.baseURL = 'https://b.test/v1'
+    expect(svc.contextWindowFor('shared/model')).toBe(DEFAULT_CONTEXT_WINDOW)
+
+    // Re-listing against B surfaces B's real window for the same id.
+    vi.stubGlobal('fetch', async () => ({
+      ok: true,
+      json: async () => ({ data: [{ id: 'shared/model', context_length: 128_000 }] })
+    }))
+    await svc.listModels()
+    expect(svc.contextWindowFor('shared/model')).toBe(128_000)
+  })
+})
+
+/**
+ * Layer 2 (capability DB) — frontier proprietary families resolve to CORRECT
+ * capabilities even on a CUSTOM provider that advertises only a bare `{id}`.
+ *
+ * This is the regression guard for the reported bug: a Claude model served over
+ * the tokenrouter/kiro custom proxy resolved to vision=false/'default' →
+ * 'unknown' → its images were gambled into a hard IMAGE_FORMAT_UNSUPPORTED 400.
+ * The FRONTIER table now enriches these for ALL provider types (capability fill
+ * only — it never fabricates a model's existence, and a provider-reported value
+ * still wins).
+ */
+describe('Frontier capability DB (Layer 2) — custom proxies get real caps', () => {
+  it('resolves vision + reasoning + 1M context for Claude Opus 4.8 on a custom proxy (the reported bug)', () => {
+    const caps = curatedCapabilities('kr/claude-opus-4.8-thinking-agentic', 'custom')
+    expect(caps.vision).toBe(true)
+    expect(caps.reasoning).toBe(true)
+    expect(caps.contextWindow).toBe(1_000_000)
+  })
+
+  it('buildProfile marks the bare custom Claude id as POSITIVELY vision (source != default), so images are not gambled', () => {
+    const p = buildProfile({ id: 'claude-opus-4.8-thinking-agentic' }, 'custom')
+    expect(p.vision.value).toBe(true)
+    // The whole point: a KNOWN capability (not 'default'), so stripImages/modelVision
+    // treat it authoritatively instead of "unknown → optimistically send".
+    expect(p.vision.source).not.toBe('default')
+  })
+
+  it('covers the current 2025–2026 frontier lineup on custom providers', () => {
+    expect(curatedCapabilities('claude-sonnet-5', 'custom')).toMatchObject({ vision: true, contextWindow: 1_000_000 })
+    expect(curatedCapabilities('claude-haiku-4.5', 'custom')).toMatchObject({ vision: true, contextWindow: 200_000 })
+    expect(curatedCapabilities('claude-opus-4-5', 'custom')).toMatchObject({ vision: true, contextWindow: 200_000 })
+    expect(curatedCapabilities('gpt-5.6-sol', 'custom')).toMatchObject({ vision: true, reasoning: true, contextWindow: 1_000_000 })
+    expect(curatedCapabilities('gpt-5.1', 'custom')).toMatchObject({ vision: true, contextWindow: 400_000 })
+    expect(curatedCapabilities('gemini-3-pro', 'custom')).toMatchObject({ vision: true, contextWindow: 1_000_000 })
+    expect(curatedCapabilities('gemini-3.5-pro', 'custom')).toMatchObject({ vision: true, contextWindow: 2_000_000 })
+    expect(curatedCapabilities('grok-4-fast', 'custom')).toMatchObject({ vision: true, contextWindow: 2_000_000 })
+    expect(curatedCapabilities('grok-4', 'custom')).toMatchObject({ vision: true, contextWindow: 256_000 })
+  })
+
+  it('does NOT enrich NVIDIA open families on a custom provider (those stay provider-fetched)', () => {
+    // llama lives in the NVIDIA-scoped CURATED table, never applied for custom.
+    expect(curatedCapabilities('meta/llama-3.1-8b', 'custom').contextWindow).toBeUndefined()
+    expect(curatedCapabilities('meta/llama-3.1-8b', 'custom').vision).toBeUndefined()
+  })
+
+  it('does NOT falsely flag legacy text-only models', () => {
+    expect(curatedCapabilities('claude-2.1', 'custom').vision).toBeUndefined()
+    expect(curatedCapabilities('gpt-3.5-turbo', 'custom').vision).toBeUndefined()
+    expect(curatedCapabilities('gpt-3.5-turbo', 'custom').contextWindow).toBeUndefined()
   })
 })

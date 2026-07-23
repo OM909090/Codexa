@@ -1,6 +1,7 @@
 import { createRequire } from 'node:module'
 import { createLogger } from '@shared/logger'
 import type { McpServerInfo } from '@shared/ipc'
+import type { WorkspaceId } from '@shared/types'
 import type { IEventBus, IMcpService, McpConnectSpec, McpServerStatus, ToolResult } from '../../contracts'
 import { reportError } from '../../core/ErrorReporter'
 import type { Tool } from '../types'
@@ -96,6 +97,13 @@ const MAX_SCHEMA_DEPTH = 8
 /** Max length kept for any free-text schema string (description/pattern/format)
  *  — bounds the prompt-injection / bloat surface a hostile server can inject. */
 const MAX_SCHEMA_TEXT_LEN = 1024
+/** Max length kept for an MCP TOOL's top-level description (the free text sent
+ *  to the model as the tool's docs). Server-supplied + UNTRUSTED, so it is
+ *  bounded to cap the pathological/hostile case (a server dumping paragraphs)
+ *  and the free-text prompt-injection surface. Set to match MAX_SCHEMA_TEXT_LEN
+ *  (1024) — generous enough that a legitimate tool's description is NEVER
+ *  clipped (preserving tool-use accuracy), while still bounding an abusive one. */
+const MAX_MCP_TOOL_DESC_LEN = 1024
 /** Max enum/subschema-array entries kept. */
 const MAX_SCHEMA_ARRAY_ITEMS = 100
 /** Max object properties kept per schema node. */
@@ -196,6 +204,35 @@ function sanitizeInputSchema(raw: unknown): Record<string, unknown> {
 }
 
 /**
+ * Build the provider-facing description for an MCP tool. The server-supplied
+ * `description` is UNTRUSTED free text: a verbose or hostile server can bloat
+ * every request or smuggle instruction-like text into the model's tool list.
+ * So it is trimmed, truncated to {@link MAX_MCP_TOOL_DESC_LEN} (…-elided), and
+ * falls back to the tool name when empty. Pure — exported for unit tests.
+ */
+export function boundMcpToolDescription(serverName: string, description: string | undefined, name: string): string {
+  const raw = (typeof description === 'string' ? description : '').trim() || name
+  const clipped = raw.length > MAX_MCP_TOOL_DESC_LEN ? `${raw.slice(0, MAX_MCP_TOOL_DESC_LEN - 1)}…` : raw
+  return `[MCP: ${serverName}] ${clipped}`
+}
+
+/** The workspaces MCP tools may be offered to (the app's tool-bearing surfaces). */
+const ALL_MCP_WORKSPACES: readonly WorkspaceId[] = ['assistant', 'code', 'telegram', 'whatsapp']
+
+/**
+ * Resolve which workspaces an MCP server's tools should register for. Defaults
+ * to ALL four (backward-compatible) when nothing valid is configured; otherwise
+ * narrows to the configured subset (filtered to real tool-bearing workspaces),
+ * so a heavy server can be scoped to e.g. assistant+code and stop inflating the
+ * per-turn tool catalog of every workspace. Pure — exported for tests.
+ */
+export function resolveMcpWorkspaces(configured?: WorkspaceId[]): WorkspaceId[] {
+  if (!Array.isArray(configured) || configured.length === 0) return [...ALL_MCP_WORKSPACES]
+  const valid = configured.filter((w) => ALL_MCP_WORKSPACES.includes(w))
+  return valid.length > 0 ? valid : [...ALL_MCP_WORKSPACES]
+}
+
+/**
  * Live MCP client manager. Spawns/connects MCP servers (stdio or remote
  * Streamable-HTTP), lists their tools, and registers each into the agent's
  * ToolRegistry namespaced `mcp__<id>__<tool>` so the agent can call them like
@@ -290,7 +327,9 @@ export class McpService implements IMcpService {
         // env on top (the validator already rejected dangerous keys in spec.env).
         const baseEnv = scrubSecretEnv(process.env)
         const env = { ...baseEnv, ...(spec.env ?? {}) } as Record<string, string>
-        transport = new Stdio({ command, args, env })
+        // Optional working directory (e.g. point the tldraw MCP server at a
+        // workspace folder so its whiteboard.tldr lands where the app watches).
+        transport = new Stdio(spec.cwd ? { command, args, env, cwd: spec.cwd } : { command, args, env })
       }
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -333,6 +372,8 @@ export class McpService implements IMcpService {
       const cappedDefs = defs.slice(0, MAX_TOOLS_PER_SERVER)
 
       const prefix = nsPrefix(id)
+      // Scope this server's tools to its configured workspaces (default: all).
+      const toolWorkspaces = resolveMcpWorkspaces(spec.workspaces)
       const registeredNames: string[] = []
       for (const def of cappedDefs) {
         if (!def?.name) continue
@@ -346,7 +387,7 @@ export class McpService implements IMcpService {
           log.warn(`MCP "${name}" (${id}) skipping tool with unusable name: ${def.name}`)
           continue
         }
-        this.tools.register(this.makeTool(id, prefix, name, client, def, safeName))
+        this.tools.register(this.makeTool(id, prefix, name, client, def, safeName, toolWorkspaces))
         registeredNames.push(`${prefix}${safeName}`.slice(0, 64))
       }
 
@@ -471,7 +512,8 @@ export class McpService implements IMcpService {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     client: any,
     def: { name: string; description?: string; inputSchema?: unknown; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } },
-    safeName: string
+    safeName: string,
+    workspaces: WorkspaceId[]
   ): Tool {
     const schema = sanitizeInputSchema(def.inputSchema)
     // Fail closed: an MCP server's tools can do anything (file delete, shell,
@@ -485,9 +527,14 @@ export class McpService implements IMcpService {
       // chars. The `run` closure below still calls the server with the original
       // `def.name`, so functionality is unaffected.
       name: `${prefix}${safeName}`.slice(0, 64),
-      description: `[MCP: ${serverName}] ${def.description ?? def.name}`,
-      workspaces: ['assistant', 'code'],
+      description: boundMcpToolDescription(serverName, def.description, def.name),
+      workspaces,
       destructive,
+      // Align the registry's per-tool timeout with the MCP client's own call
+      // timeout. Without this the registry's 30s default would abort the call
+      // BEFORE the client's TOOL_CALL_TIMEOUT_MS could apply, so slower MCP
+      // tools (30–60s) were killed prematurely and never reached their budget.
+      timeoutMs: TOOL_CALL_TIMEOUT_MS,
       inputSchema: schema,
       // Arrow function so `this` resolves lexically to the McpService instance
       // (no `this`-aliasing), keeping the rate-limit check bound to the manager.

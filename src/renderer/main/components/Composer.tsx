@@ -10,15 +10,18 @@ import {
   type CSSProperties
 } from 'react'
 import { createPortal } from 'react-dom'
-import { Globe, Mic, Plus, ArrowUp, Square, ChevronDown, Cpu, Gauge, X, Image as ImageIcon, FileText, PanelRight } from 'lucide-react'
+import { Shield, ShieldOff, Mic, Plus, ArrowUp, Square, ChevronDown, Cpu, Gauge, X, Image as ImageIcon, FileText, PanelRight, PenTool, EyeOff, UploadCloud } from 'lucide-react'
 import type { ModelInfo, ChatAttachment } from '@shared/ipc'
 import type { WorkspaceId } from '@shared/types'
 import type { ReasoningEffort } from '@shared/settings'
 import { Tooltip } from './Tooltip'
 import { ContextGauge } from './ContextGauge'
+import { AgentActivity, type AgentActivityState } from './AgentActivity'
 import { pushToast } from './Toast'
+import { useFullAccess } from '../hooks/useFullAccess'
 import { clipBus } from '../lib/clipBus'
-import { openImage } from '../lib/imageViewer'
+import { attachmentReadPlan } from '../lib/attachmentPlan'
+import { ImageMarkerModal } from './ImageMarkerModal'
 import './Composer.css'
 
 export interface ComposerContext {
@@ -44,26 +47,63 @@ interface Attachment {
   url?: string
   /** Pre-built payload (used for clip-injected attachments, no File). */
   prebuilt?: ChatAttachment
+  /** Byte size (for the upload readout); absent for clip-injected payloads. */
+  size?: number
+  /** True while the staging/upload animation runs; flips to a chip when done. */
+  uploading?: boolean
+  /** 0–100 staging progress, shown while `uploading`. */
+  progress?: number
 }
 
-/** Read one staged file into the IPC attachment payload (image → data URL). */
+/** Milliseconds the staging/upload progress animation runs before an attachment
+ *  settles into its chip. Cosmetic — the bytes are read at send time — but it
+ *  gives dropped/pasted files the same tactile "uploading" feedback the rest of
+ *  the app uses. */
+const UPLOAD_ANIM_MS = 700
+const UPLOAD_STEP = 7
+
+/** Humanize a byte count: 2048 → "2 KB". */
+function formatBytes(bytes: number, decimals = 1): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  const k = 1024
+  const i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(k)))
+  return `${Number.parseFloat((bytes / k ** i).toFixed(i === 0 ? 0 : decimals))} ${units[i]}`
+}
+
+/**
+ * Read one staged file into the IPC attachment payload. The read STRATEGY is
+ * decided by {@link attachmentReadPlan}, not by a naive image/non-image split:
+ *   • images  → base64 data URL (kind:'image');
+ *   • binaries (PDF, audio, video, stickers, any file) → base64 data URL
+ *     (kind:'file') so the bytes survive intact — the OLD code read these with
+ *     File.text() and corrupted them;
+ *   • genuine text/code → UTF-8 text (kind:'text').
+ */
 function readAttachment(a: Attachment): Promise<ChatAttachment | null> {
   if (a.prebuilt) return Promise.resolve(a.prebuilt)
   const file = a.file
   if (!file) return Promise.resolve(null)
+  const plan = attachmentReadPlan(file.type, a.name)
   return new Promise((resolve) => {
-    if (a.isImage) {
-      const reader = new FileReader()
-      reader.onload = () =>
-        resolve({ name: a.name, mime: file.type || 'image/png', kind: 'image', dataUrl: String(reader.result) })
-      reader.onerror = () => resolve(null)
-      reader.readAsDataURL(file)
-    } else {
+    if (plan === 'text') {
       file
         .text()
         .then((text) => resolve({ name: a.name, mime: file.type || 'text/plain', kind: 'text', text }))
         .catch(() => resolve(null))
+      return
     }
+    const reader = new FileReader()
+    reader.onload = () => {
+      const dataUrl = String(reader.result)
+      if (plan === 'image') {
+        resolve({ name: a.name, mime: file.type || 'image/png', kind: 'image', dataUrl })
+      } else {
+        resolve({ name: a.name, mime: file.type || 'application/octet-stream', kind: 'file', dataUrl })
+      }
+    }
+    reader.onerror = () => resolve(null)
+    reader.readAsDataURL(file)
   })
 }
 
@@ -112,6 +152,14 @@ interface ComposerProps {
   compact?: boolean
   /** Opens this workspace's embedded browser pane (the reserved right-side render region). */
   onBrowser?: () => void
+  /** Opens this workspace's whiteboard pane (tldraw, full manual tools) so the
+   *  user can draw/design by hand — the escape hatch when the agent's auto-
+   *  diagram isn't enough (or fails). */
+  onWhiteboard?: () => void
+  /** Live agent phase to surface as a shimmering status line above the input
+   *  (replaces the old static "agent is working" text). When `active` is false
+   *  nothing renders. Derive it with `deriveAgentActivity(runningTask)`. */
+  activity?: AgentActivityState
 }
 
 export function Composer({
@@ -132,10 +180,14 @@ export function Composer({
   supportsReasoning = false,
   efforts = [],
   compact = false,
-  onBrowser
+  onBrowser,
+  onWhiteboard,
+  activity
 }: ComposerProps) {
   const [value, setValue] = useState('')
-  const [web, setWeb] = useState(false)
+  // Ask/Full-access toggle (owner surfaces only). Full = the agent acts without
+  // approval prompts and outside the workspace jail for this workspace.
+  const { full: fullAccess, toggle: toggleFullAccess } = useFullAccess(workspace)
   const [modelOpen, setModelOpen] = useState(false)
   const [effortOpen, setEffortOpen] = useState(false)
   // Fixed-position coordinates for the open picker menu. Using `position: fixed`
@@ -145,10 +197,21 @@ export function Composer({
   const [menuStyle, setMenuStyle] = useState<CSSProperties | undefined>(undefined)
   const [attachments, setAttachments] = useState<Attachment[]>([])
   const [dragOver, setDragOver] = useState(false)
+  // Id of the image attachment currently open in the fullscreen annotator (null = closed).
+  const [markerFor, setMarkerFor] = useState<string | null>(null)
   const ref = useRef<HTMLTextAreaElement>(null)
   const fileRef = useRef<HTMLInputElement>(null)
+  // Synchronous single-flight guard for submit(). `busy` is a PROP that only
+  // flips after the parent starts the agent stream (a later tick), so two rapid
+  // Enters (or Enter+click) in the same tick would otherwise dispatch the SAME
+  // snapshot twice — and ChatService single-flight then cancels the first task.
+  // This ref blocks the second dispatch immediately, before any re-render.
+  const submittingRef = useRef(false)
   const modelBtnRef = useRef<HTMLButtonElement>(null)
   const effortBtnRef = useRef<HTMLButtonElement>(null)
+  // Per-attachment staging/upload progress timers, so each can be cleared on
+  // removal or unmount without leaking intervals.
+  const uploadTimersRef = useRef<Map<string, ReturnType<typeof setInterval>>>(new Map())
 
   /** Anchor a dropdown above its trigger button, clamped to the viewport. */
   const menuPosFor = (btn: HTMLButtonElement | null): CSSProperties | undefined => {
@@ -215,10 +278,18 @@ export function Composer({
     }
   }, [modelOpen, effortOpen])
 
-  const activeModelName =
-    models?.find((m) => m.id === activeModel)?.name ?? activeModel ?? 'Model'
+  // An empty activeModel means "Auto" — no explicit pick, so the backend resolves
+  // a real model at send time (and on every provider switch the stored model is
+  // reset to ''). `??` won't catch '' (not nullish), so branch on it explicitly
+  // to avoid rendering a blank chip label.
+  const activeModelName = activeModel
+    ? (models?.find((m) => m.id === activeModel)?.name ?? activeModel)
+    : 'Auto'
   // Vision capability of the active model: true = supports images, false = does
-  // not, undefined = unknown (allow; the provider strips + retries if needed).
+  // NOT (image attachment is blocked below and flagged on the model chip),
+  // undefined = unknown (allowed optimistically — if the model turns out to
+  // reject the image, the send returns a CLEAR error; images are never silently
+  // stripped and re-sent).
   const activeVision = models?.find((m) => m.id === activeModel)?.vision
 
   useLayoutEffect(() => {
@@ -239,11 +310,14 @@ export function Composer({
   useEffect(() => {
     attachmentsRef.current = attachments
   }, [attachments])
+  const uploadTimers = uploadTimersRef.current
   useEffect(() => {
     return () => {
       for (const a of attachmentsRef.current) if (a.url?.startsWith('blob:')) URL.revokeObjectURL(a.url)
+      for (const timer of uploadTimers.values()) clearInterval(timer)
+      uploadTimers.clear()
     }
-  }, [])
+  }, [uploadTimers])
 
   // Receive clipped regions from the embedded browser (same workspace) and
   // stage them: DOM context always (as text), the cropped image only when the
@@ -276,6 +350,27 @@ export function Composer({
     })
   }, [workspace, activeVision])
 
+  /** Ramp a staged attachment's progress 0→100, then settle it into a chip. The
+   *  bytes are read at send time, so this is purely tactile feedback that a
+   *  drop/paste/pick landed — mirroring the app's other upload affordances. */
+  const startUploadAnim = (id: string): void => {
+    const existing = uploadTimersRef.current.get(id)
+    if (existing) clearInterval(existing)
+    let pct = 0
+    const timer = setInterval(() => {
+      pct = Math.min(100, pct + UPLOAD_STEP)
+      const done = pct >= 100
+      setAttachments((prev) =>
+        prev.map((a) => (a.id === id ? { ...a, progress: pct, ...(done ? { uploading: false } : {}) } : a))
+      )
+      if (done) {
+        clearInterval(timer)
+        uploadTimersRef.current.delete(id)
+      }
+    }, Math.max(16, UPLOAD_ANIM_MS / (100 / UPLOAD_STEP)))
+    uploadTimersRef.current.set(id, timer)
+  }
+
   const addFiles = (files: FileList | File[]) => {
     const list = Array.from(files)
     if (list.length === 0) return
@@ -292,22 +387,29 @@ export function Composer({
       pushToast('This model doesn\u2019t support image input — switch to a vision model to attach images.', 'error', 4200)
     }
     if (accepted.length === 0) return
-    setAttachments((prev) => [
-      ...prev,
-      ...accepted.map((f) => {
-        const isImage = f.type.startsWith('image/')
-        return {
-          id: `${f.name}-${f.size}-${Math.random().toString(36).slice(2, 8)}`,
-          name: f.name,
-          isImage,
-          file: f,
-          url: isImage ? URL.createObjectURL(f) : undefined
-        }
-      })
-    ])
+    const staged: Attachment[] = accepted.map((f) => {
+      const isImage = f.type.startsWith('image/')
+      return {
+        id: `${f.name}-${f.size}-${Math.random().toString(36).slice(2, 8)}`,
+        name: f.name,
+        isImage,
+        file: f,
+        size: f.size,
+        uploading: true,
+        progress: 0,
+        url: isImage ? URL.createObjectURL(f) : undefined
+      }
+    })
+    setAttachments((prev) => [...prev, ...staged])
+    for (const a of staged) startUploadAnim(a.id)
   }
 
   const removeAttachment = (id: string) => {
+    const timer = uploadTimersRef.current.get(id)
+    if (timer) {
+      clearInterval(timer)
+      uploadTimersRef.current.delete(id)
+    }
     setAttachments((prev) => {
       const found = prev.find((a) => a.id === id)
       if (found?.url?.startsWith('blob:')) URL.revokeObjectURL(found.url)
@@ -316,30 +418,64 @@ export function Composer({
   }
 
   const clearAttachments = () => {
+    for (const timer of uploadTimersRef.current.values()) clearInterval(timer)
+    uploadTimersRef.current.clear()
     setAttachments((prev) => {
       for (const a of prev) if (a.url?.startsWith('blob:')) URL.revokeObjectURL(a.url)
       return []
     })
   }
 
+  /**
+   * Replace the annotated image IN THE COMPOSER only: swap its preview `url` to
+   * the marked-up data URL and set `prebuilt` (which `readAttachment` prefers
+   * over the underlying File), so the model receives the annotated image while
+   * the original device file is never modified. The old blob: URL is revoked.
+   */
+  const applyAnnotation = (id: string, dataUrl: string) => {
+    setAttachments((prev) =>
+      prev.map((a) => {
+        if (a.id !== id) return a
+        if (a.url?.startsWith('blob:')) URL.revokeObjectURL(a.url)
+        return { ...a, url: dataUrl, prebuilt: { name: a.name, mime: 'image/png', kind: 'image', dataUrl } }
+      })
+    )
+    setMarkerFor(null)
+  }
+
+  const marking = markerFor ? attachments.find((a) => a.id === markerFor) : undefined
+
   const submit = () => {
+    // Synchronous duplicate-submit guard (see submittingRef): a second Enter/
+    // click in the same tick is ignored until this dispatch settles.
+    if (submittingRef.current) return
     const text = value.trim()
     // Block sending while the agent is working — the user must let it finish or
     // press Stop first. Prevents accidentally interrupting/queuing a new task.
     if (busy) return
     if (!text && attachments.length === 0) return
+    submittingRef.current = true
     // Snapshot + clear staged attachments immediately for responsive UI, then
     // read them into transport payloads and dispatch alongside the text.
     const staged = attachments
     setValue('')
     if (staged.length > 0) {
-      void Promise.all(staged.map(readAttachment)).then((read) => {
-        const payload = read.filter((a): a is ChatAttachment => a !== null)
-        onSend(text, { webSearch: web, thinkMode: false }, payload)
-      })
+      void Promise.all(staged.map(readAttachment))
+        .then((read) => {
+          const payload = read.filter((a): a is ChatAttachment => a !== null)
+          onSend(text, { webSearch: false, thinkMode: false }, payload)
+        })
+        .finally(() => {
+          submittingRef.current = false
+        })
       clearAttachments()
     } else {
-      onSend(text, { webSearch: web, thinkMode: false })
+      onSend(text, { webSearch: false, thinkMode: false })
+      // Release on the next microtask so a same-tick double Enter is still
+      // blocked, but the next genuine turn can send once `busy` clears.
+      queueMicrotask(() => {
+        submittingRef.current = false
+      })
     }
   }
 
@@ -383,10 +519,48 @@ export function Composer({
         onChange={(e) => { if (e.target.files) addFiles(e.target.files); e.target.value = '' }}
       />
 
+      {activity?.active && <AgentActivity label={activity.label} compact={compact} />}
+
+      {dragOver && (
+        <div className="cdx-composer__dropzone" aria-hidden="true">
+          <div className="cdx-composer__dropzone-inner">
+            <UploadCloud size={22} className="cdx-composer__dropzone-icon" />
+            <span className="cdx-composer__dropzone-title">Drop to attach</span>
+            <span className="cdx-composer__dropzone-hint">Images, PDFs, code — any file</span>
+          </div>
+        </div>
+      )}
+
       {attachments.length > 0 && (
         <div className="cdx-composer__attachments" role="list" aria-label="Attachments">
           {attachments.map((a) =>
-            a.isImage && a.url ? (
+            a.uploading ? (
+              // Staging/upload progress card — settles into the chip/thumb below
+              // once the animation completes.
+              <div key={a.id} className="cdx-composer__uploading" role="listitem" aria-label={`Attaching ${a.name}`}>
+                <span className="cdx-composer__uploading-glyph">
+                  {a.isImage ? <ImageIcon size={14} /> : <FileText size={14} />}
+                </span>
+                <span className="cdx-composer__uploading-body">
+                  <span className="cdx-composer__uploading-top">
+                    <span className="cdx-composer__uploading-name">{a.name}</span>
+                    <span className="cdx-composer__uploading-pct">{Math.round(a.progress ?? 0)}%</span>
+                  </span>
+                  <span className="cdx-composer__uploading-track">
+                    <span className="cdx-composer__uploading-bar" style={{ width: `${a.progress ?? 0}%` }} />
+                  </span>
+                  <span className="cdx-composer__uploading-meta">{formatBytes(a.size ?? 0)} · attaching…</span>
+                </span>
+                <button
+                  type="button"
+                  className="cdx-composer__chip-x"
+                  onClick={() => removeAttachment(a.id)}
+                  aria-label={`Cancel ${a.name}`}
+                >
+                  <X size={11} />
+                </button>
+              </div>
+            ) : a.isImage && a.url ? (
               // Image → smart-paste preview card: the thumbnail IS the label, with
               // a remove button overlaid at the corner (revealed on hover/focus).
               <div key={a.id} className="cdx-composer__thumb-card" role="listitem">
@@ -394,8 +568,8 @@ export function Composer({
                   className="cdx-composer__thumb-img"
                   src={a.url}
                   alt={a.name}
-                  title={a.name}
-                  onClick={() => a.url && openImage(a.url)}
+                  title={`${a.name} — click to mark up`}
+                  onClick={() => setMarkerFor(a.id)}
                 />
                 <button
                   type="button"
@@ -433,7 +607,7 @@ export function Composer({
           className="cdx-composer__textarea"
           value={value}
           rows={1}
-          placeholder={busy ? 'Agent is working… press Stop to interrupt' : placeholder}
+          placeholder={placeholder}
           onChange={(e) => setValue(e.target.value)}
           onKeyDown={onKeyDown}
           onPaste={onPaste}
@@ -463,12 +637,22 @@ export function Composer({
 
       <div className="cdx-composer__toolbar">
         <div className="cdx-composer__group">
-          <Tooltip label="Attach image or file">
+          <Tooltip
+            label={
+              activeVision === false
+                ? 'Attach a text file — this model can\u2019t see images'
+                : 'Attach image or file'
+            }
+          >
             <button
               type="button"
               className="cdx-composer__add"
               onClick={() => fileRef.current?.click()}
-              aria-label="Attach image or file"
+              aria-label={
+                activeVision === false
+                  ? 'Attach a text file (this model cannot see images)'
+                  : 'Attach image or file'
+              }
             >
               <Plus size={16} />
             </button>
@@ -486,10 +670,29 @@ export function Composer({
               >
                 <Cpu size={13} />
                 <span className="cdx-composer__chip-text">{activeModelName}</span>
+                {activeVision === false && (
+                  <span
+                    className="cdx-composer__chip-novision"
+                    title={'This model can\u2019t see images \u2014 you can attach text files only'}
+                    role="img"
+                    aria-label="No image support"
+                  >
+                    <EyeOff size={12} />
+                  </span>
+                )}
                 <ChevronDown size={12} />
               </button>
               {modelOpen && createPortal(
                 <div className="cdx-composer__menu" role="listbox" style={menuStyle}>
+                  {models.length === 0 && (
+                    <div
+                      className="cdx-composer__menu-empty"
+                      role="note"
+                      style={{ padding: '10px 12px', fontSize: 12, lineHeight: 1.4, color: 'var(--cdx-text-muted, #8a8a8a)', maxWidth: 240 }}
+                    >
+                      No models available. Add your provider API key in Settings, then Refresh.
+                    </div>
+                  )}
                   {models.map((m) => (
                     <button
                       key={m.id}
@@ -556,16 +759,25 @@ export function Composer({
             </div>
           )}
 
-          <Tooltip label="Web search">
-            <button
-              type="button"
-              className={`cdx-composer__tool ${web ? 'active' : ''}`}
-              aria-pressed={web}
-              onClick={() => setWeb((v) => !v)}
+          {(workspace === 'assistant' || workspace === 'code') && (
+            <Tooltip
+              label={
+                fullAccess
+                  ? 'Full access — the agent acts without asking and can work outside the workspace. Click for Ask mode.'
+                  : 'Ask — the agent asks before edits, risky actions, or reaching outside the workspace. Click for Full access.'
+              }
             >
-              <Globe size={16} />
-            </button>
-          </Tooltip>
+              <button
+                type="button"
+                className={`cdx-composer__access ${fullAccess ? 'full' : ''}`}
+                aria-pressed={fullAccess}
+                onClick={toggleFullAccess}
+              >
+                {fullAccess ? <ShieldOff size={15} /> : <Shield size={15} />}
+                <span className="cdx-composer__access-label">{fullAccess ? 'Full access' : 'Ask'}</span>
+              </button>
+            </Tooltip>
+          )}
         </div>
 
         <div className="cdx-composer__spacer" />
@@ -579,6 +791,19 @@ export function Composer({
               aria-label="Open browser"
             >
               <PanelRight size={16} />
+            </button>
+          </Tooltip>
+        )}
+
+        {onWhiteboard && (
+          <Tooltip label="Open whiteboard">
+            <button
+              type="button"
+              className="cdx-composer__tool"
+              onClick={onWhiteboard}
+              aria-label="Open whiteboard"
+            >
+              <PenTool size={16} />
             </button>
           </Tooltip>
         )}
@@ -615,6 +840,15 @@ export function Composer({
           </button>
         )}
       </div>
+
+      {marking && marking.url && (
+        <ImageMarkerModal
+          src={marking.url}
+          name={marking.name}
+          onClose={() => setMarkerFor(null)}
+          onSave={(dataUrl) => applyAnnotation(marking.id, dataUrl)}
+        />
+      )}
 
     </div>
   )

@@ -14,7 +14,7 @@ import {
   Blocks,
   Boxes
 } from 'lucide-react'
-import type { ToolApprovalRequest, SessionEntry } from '@shared/ipc'
+import type { SessionEntry } from '@shared/ipc'
 import { codexa, hasBridge } from './lib/api'
 import { viewFromHash, VIEW_TITLE, VIEW_WORKSPACE, WORKSPACE_VIEW, VIEW_EMBEDS_BROWSER, type ViewId } from './lib/routes'
 import { parseSessionWorkspace, type WorkspaceId } from '@shared/types'
@@ -22,12 +22,13 @@ import { useSettings } from './hooks/useSettings'
 import { useVoicePlayback } from './hooks/useVoicePlayback'
 import { useBackgroundActivity } from './hooks/useBackgroundActivity'
 import { useClipWatch } from './hooks/useClipWatch'
+import { useBootGate } from './hooks/useBootGate'
 import { TooltipProvider } from './components/Tooltip'
 import { Titlebar } from './components/Titlebar'
 import { Sidebar } from './components/Sidebar'
 import { ToastContainer, pushToast } from './components/Toast'
 import { CommandPalette, type Command } from './components/CommandPalette'
-import { ToolApprovalModal } from './components/ToolApprovalModal'
+import { ApprovalProvider } from './hooks/useApprovals'
 import { ImageViewer } from './components/ImageViewer'
 import { Dashboard } from './views/Dashboard'
 import { Settings } from './views/Settings'
@@ -38,28 +39,19 @@ import { WhatsAppView } from './views/WhatsAppView'
 import { KnowledgeView } from './views/KnowledgeView'
 import { OrchestratorView } from './views/OrchestratorView'
 import { MarketplaceView } from './views/MarketplaceView'
+import { BootOverlay } from './components/BootOverlay'
 import './App.css'
 
 export function App() {
+  // Boot curtain: cover the app on launch until the backend is responsive and
+  // the previous sessions have rehydrated from disk (shown across every view).
+  const booting = useBootGate()
   const [view, setView] = useState<ViewId>(viewFromHash)
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem('cdx.sidebar.collapsed') === '1')
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [sessions, setSessions] = useState<SessionEntry[]>([])
-  // FIFO queue of pending tool-approval requests. A scalar here dropped the
-  // previous prompt when a second arrived before the first was answered —
-  // stranding that agent forever (its request promise never resolves) and
-  // risking mis-approval (answering request B against request A's UI). We show
-  // the head of the queue and pop it as each is answered.
-  const [approvalQueue, setApprovalQueue] = useState<ToolApprovalRequest[]>([])
-  const approval = approvalQueue[0] ?? null
-  // Guards against a rapid double-click on Approve/Deny firing the response
-  // twice: the first click's setApprovalQueue update (and the IPC call it
-  // triggers) hasn't committed yet when the second click lands, so without
-  // this the second click would pop the QUEUE'S NEW head (a different,
-  // unrelated request) and answer it as a side effect of a click the user
-  // aimed at the first modal. Tracks the key of the request currently being
-  // answered so a second click on the same visible modal is a no-op.
-  const answeringRef = useRef<string | null>(null)
+  // Tool-approval state now lives in <ApprovalProvider> and renders INLINE in
+  // the agent session (MessageList) instead of a screen-covering modal.
   // Latch: once the Code workspace is opened, keep it mounted for the session so
   // its state + running agent survive navigating away and back.
   const [codeMounted, setCodeMounted] = useState(view === 'code')
@@ -150,6 +142,16 @@ export function App() {
     if (view === 'code') setCodeMounted(true)
   }, [view])
 
+  // Persist route/view changes to the main-process trace (closes the
+  // renderer-never-logs gap). Every navigation — via navigate(), hash
+  // back/forward, or a backend-initiated workspace switch — flows through
+  // `view`, so this single effect captures them all. Fire-and-forget +
+  // metadata-only (just the view id, never any content).
+  useEffect(() => {
+    if (!hasBridge) return
+    void codexa.logClient('route', 'change', { view }).catch(() => undefined)
+  }, [view])
+
   // Apply accent + reduced motion from settings.
   useEffect(() => {
     if (!settings) return
@@ -171,32 +173,7 @@ export function App() {
     }
   }, [])
 
-  // Tool-approval subscription.
-  useEffect(() => {
-    if (!hasBridge) return
-    return codexa.onToolApprovalRequest((req) =>
-      setApprovalQueue((q) => {
-        // Dedupe by (taskId,toolId): a superseded/re-emitted request for the
-        // same key replaces its queued entry rather than stacking duplicates.
-        const rest = q.filter((r) => !(r.taskId === req.taskId && r.toolId === req.toolId))
-        return [...rest, req]
-      })
-    )
-  }, [])
-
-  // A pending approval was resolved on the backend WITHOUT a user click — its
-  // task was cancelled (e.g. Stop was pressed while the modal was up) or it
-  // was superseded by a duplicate request. Drop it from the queue so its
-  // modal (if visible) disappears instead of staying stuck forever: without
-  // this, clicking Approve/Deny on an orphaned request would call
-  // respondToolApproval for a task that already finished, which is a silent
-  // no-op — the modal would just never go away.
-  useEffect(() => {
-    if (!hasBridge) return
-    return codexa.onToolApprovalResolved((taskId, toolId) =>
-      setApprovalQueue((q) => q.filter((r) => !(r.taskId === taskId && r.toolId === toolId)))
-    )
-  }, [])
+  // (Tool-approval subscription + resolution now live in <ApprovalProvider>.)
 
   // Warn once if optional native tools (ffmpeg/xdotool/wmctrl/imagemagick) that
   // power voice + desktop control are missing.
@@ -217,7 +194,25 @@ export function App() {
     if (!hasBridge) return
     return codexa.onVoiceNotice((n) => {
       const body = n.hint ? `${n.message}\n${n.hint}` : n.message
-      pushToast(body, n.level === 'error' ? 'error' : 'info', 10_000)
+      // Setup/health notices linger (they need action); lifecycle/info notices
+      // (e.g. "Voice stopped.") are transient confirmations, so keep them brief.
+      const duration = n.level === 'error' ? 10_000 : n.reason === 'lifecycle' ? 3_500 : 10_000
+      pushToast(body, n.level === 'error' ? 'error' : 'info', duration)
+    })
+  }, [])
+
+  // Inter-agent network notifications: surface when a relayed exchange resolves,
+  // so cross-agent traffic (e.g. "assistant → whatsapp: Sent to John") is never
+  // silent. The dedicated network panel shows the full trail; this is the toast.
+  useEffect(() => {
+    if (!hasBridge) return
+    return codexa.onAgentComm((r) => {
+      const clip = (s: string): string => (s.length > 90 ? `${s.slice(0, 89)}…` : s)
+      if (r.status === 'responded') {
+        pushToast(`${r.fromWorkspace} → ${r.toWorkspace}: ${clip(r.response ?? 'done')}`, 'info', 6_000)
+      } else if (r.status === 'failed' || r.status === 'timeout' || r.status === 'declined') {
+        pushToast(`${r.fromWorkspace} → ${r.toWorkspace} ${r.status}: ${clip(r.error ?? '')}`.trim(), 'error', 8_000)
+      }
     })
   }, [])
 
@@ -244,33 +239,6 @@ export function App() {
       }
     })
   }, [navigate, view])
-
-  // Reset the "answering" guard whenever the visible request actually changes,
-  // so the NEXT request in the queue can be answered once it becomes head.
-  useEffect(() => {
-    answeringRef.current = null
-  }, [approval])
-
-  const respondApproval = useCallback((approved: boolean) => {
-    // Answer the head of the queue and pop exactly it, so the response can never
-    // be mis-attributed to a different request than the one on screen.
-    //
-    // A rapid double-click (or Enter held down) fires this callback twice
-    // before React re-renders with the queue's new head. Without a guard, the
-    // SECOND call would read the queue's post-pop state — whose head is now a
-    // DIFFERENT, unrelated request — and answer THAT one on the user's behalf,
-    // even though its modal was never shown. Track which request's key we've
-    // already dispatched a response for and ignore repeats until the visible
-    // request changes (see the effect above).
-    const key = approval ? `${approval.taskId}:${approval.toolId}` : null
-    if (!key || answeringRef.current === key) return
-    answeringRef.current = key
-    setApprovalQueue((q) => {
-      const head = q[0]
-      if (head) void codexa.respondToolApproval(head.taskId, head.toolId, approved)
-      return q.slice(1)
-    })
-  }, [approval])
 
   // Global keyboard shortcuts.
   useEffect(() => {
@@ -378,6 +346,7 @@ export function App() {
 
   return (
     <TooltipProvider>
+      <ApprovalProvider>
       <MotionConfig reducedMotion="user">
       <a className="cdx-skip-link" href="#main">
         Skip to content
@@ -425,10 +394,11 @@ export function App() {
         commands={commands}
         onFreeText={sendFreeText}
       />
-      <ToolApprovalModal request={approval} onRespond={respondApproval} />
       <ImageViewer />
       <ToastContainer />
+      <BootOverlay show={booting} />
       </MotionConfig>
+      </ApprovalProvider>
     </TooltipProvider>
   )
 }

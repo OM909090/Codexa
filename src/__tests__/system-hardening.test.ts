@@ -387,7 +387,6 @@ describe('Settings schema', () => {
     expect(s.provider.baseURL).toContain('openrouter.ai')
     expect(s.voice.engine).toBe('kokoro')
     expect(s.limits.commandTimeoutMs).toBe(600_000)
-    expect(s.approvalPolicy).toBe('confirm-destructive')
   })
 
   it('validates and fills missing fields', () => {
@@ -444,7 +443,6 @@ describe('Settings schema', () => {
       expect((result.data as Record<string, unknown>).location).toBeUndefined()
       // Preservation: the drop does not disturb the rest of the model.
       expect(result.data.provider.model).toBe('gpt-4')
-      expect(result.data.approvalPolicy).toBe('confirm-destructive')
     }
   })
 })

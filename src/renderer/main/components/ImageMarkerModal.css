@@ -1,0 +1,142 @@
+/* Fullscreen composer image annotator. */
+.cdx-marker {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  background: rgba(6, 8, 12, 0.92);
+  backdrop-filter: blur(6px);
+}
+
+.cdx-marker__bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  background: var(--cdx-bg-elevated, #14161d);
+  border-bottom: 1px solid var(--cdx-border-default, rgba(255, 255, 255, 0.1));
+  flex-wrap: wrap;
+}
+.cdx-marker__title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--cdx-text-default, #e6e6e6);
+  max-width: 220px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cdx-marker__colors {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 6px;
+}
+.cdx-marker__swatch {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  cursor: pointer;
+  padding: 0;
+  transition: transform 0.1s ease, border-color 0.1s ease;
+}
+.cdx-marker__swatch:hover {
+  transform: scale(1.12);
+}
+.cdx-marker__swatch.active {
+  border-color: #fff;
+  box-shadow: 0 0 0 2px var(--cdx-accent-500, #3b82f6);
+}
+.cdx-marker__size {
+  display: inline-flex;
+  align-items: center;
+  margin: 0 4px;
+}
+.cdx-marker__size input {
+  width: 96px;
+  accent-color: var(--cdx-accent-500, #3b82f6);
+}
+.cdx-marker__btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--cdx-text-muted, #9aa0aa);
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.cdx-marker__btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--cdx-text-default, #e6e6e6);
+}
+.cdx-marker__btn.active {
+  background: var(--cdx-accent-soft, rgba(59, 130, 246, 0.18));
+  color: var(--cdx-accent-500, #3b82f6);
+  border-color: var(--cdx-accent-500, #3b82f6);
+}
+.cdx-marker__spacer {
+  flex: 1;
+}
+.cdx-marker__save {
+  background: var(--cdx-accent-500, #3b82f6);
+  color: #fff;
+}
+.cdx-marker__save:hover {
+  background: var(--cdx-accent-600, #2563eb);
+  color: #fff;
+}
+.cdx-marker__cancel:hover {
+  color: var(--cdx-state-error-text, #f87171);
+}
+
+.cdx-marker__stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  overflow: auto;
+}
+.cdx-marker__canvaswrap {
+  position: relative;
+  max-width: 100%;
+  max-height: 100%;
+  display: flex;
+  box-shadow: 0 12px 48px rgba(0, 0, 0, 0.55);
+}
+/* Both canvases share the same displayed box; intrinsic size is the image's
+   natural resolution, scaled down here to fit. */
+.cdx-marker__base,
+.cdx-marker__overlay {
+  max-width: 100%;
+  max-height: calc(100vh - 140px);
+  width: auto;
+  height: auto;
+  object-fit: contain;
+}
+.cdx-marker__base {
+  display: block;
+  background: #fff;
+  border-radius: 4px;
+}
+.cdx-marker__overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+}
+.cdx-marker__overlay.is-marker {
+  cursor: crosshair;
+}
+.cdx-marker__overlay.is-eraser {
+  cursor: cell;
+}

@@ -395,3 +395,65 @@
 }
 .cdx-clickmap-stale svg { flex-shrink: 0; }
 .cdx-clickmap-stale span { min-width: 0; overflow-wrap: break-word; }
+
+/* ── Inline tool approval (replaces the screen-covering modal) ──────────────── */
+/* Rendered directly under the tool row it gates. Minimal: a short prompt + Allow
+   / Cancel. Wraps on narrow panels (the code agent panel) so nothing overlaps. */
+.cdx-approve-inline {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  flex-wrap: wrap;
+  row-gap: 6px;
+  margin: 4px 0 6px 16px;
+  padding: 6px 10px;
+  background: var(--cdx-bg-surface);
+  border: 1px solid var(--cdx-border-strong, rgba(255, 255, 255, 0.16));
+  border-left: 2px solid var(--cdx-text-accent);
+  border-radius: var(--cdx-radius-md);
+  font-size: var(--cdx-text-body-sm);
+  min-width: 0;
+}
+.cdx-approve-inline.danger { border-left-color: var(--cdx-state-warning-text, #eab308); }
+.cdx-approve-inline__icon { color: var(--cdx-text-accent); flex-shrink: 0; }
+.cdx-approve-inline.danger .cdx-approve-inline__icon { color: var(--cdx-state-warning-text, #eab308); }
+.cdx-approve-inline__text {
+  flex: 1 1 auto;
+  min-width: 100px;
+  color: var(--cdx-text-secondary);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.cdx-approve-inline__text code {
+  font-family: var(--cdx-font-mono);
+  color: var(--cdx-text-primary);
+}
+.cdx-approve-inline__actions {
+  display: inline-flex;
+  gap: 6px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+.cdx-approve-inline__btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 10px;
+  border-radius: var(--cdx-radius-sm);
+  border: 1px solid var(--cdx-border-default);
+  background: transparent;
+  color: var(--cdx-text-secondary);
+  font-size: var(--cdx-text-body-sm);
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--cdx-duration-normal) var(--cdx-ease-default),
+    color var(--cdx-duration-normal) var(--cdx-ease-default),
+    filter var(--cdx-duration-normal) var(--cdx-ease-default);
+}
+.cdx-approve-inline__cancel:hover { background: var(--cdx-interactive-hover); color: var(--cdx-text-primary); }
+.cdx-approve-inline__allow {
+  background: var(--cdx-btn-solid-bg);
+  color: var(--cdx-btn-solid-fg);
+  border-color: transparent;
+}
+.cdx-approve-inline__allow:hover { filter: brightness(0.94); }

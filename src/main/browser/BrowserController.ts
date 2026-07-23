@@ -1,9 +1,8 @@
 import { WebContentsView, session as electronSession, type BrowserWindow, type WebContents } from 'electron'
 import { createLogger } from '@shared/logger'
-import type { Rect, BrowserState } from '@shared/types'
+import type { Rect, BrowserState, WorkspaceId } from '@shared/types'
 import type { ClipInspect } from '@shared/ipc'
 import type { IBrowserController, IEventBus } from '../contracts'
-import { assertPublicHost } from '../security/SafeFetch'
 
 const log = createLogger('browser')
 
@@ -15,44 +14,57 @@ const log = createLogger('browser')
  */
 const BROWSER_PARTITION = 'persist:codexa-agent-browser'
 
+/** Seed bounds until the renderer measures the real region. */
+const DEFAULT_BOUNDS: Rect = { x: 0, y: 0, width: 800, height: 600 }
+
+/** The default workspace for legacy/unscoped calls (keeps every call site safe
+ *  even if a caller forgets to thread its workspace). */
+const DEFAULT_WS: WorkspaceId = 'assistant'
+
 /**
- * An embedded, agent-controlled browser. A `WebContentsView` is layered over a
- * region of the main window that the renderer reserves (via `setBounds`). The
- * agent drives it through `sendInputEvent` (click/type/scroll at normalized
- * [0,1] coordinates) and reads it via `capturePage` / `executeJavaScript`, so
- * the same surface the user sees is the surface the agent operates.
+ * An embedded, agent-controlled browser — now PER WORKSPACE. Each workspace
+ * (assistant/code/telegram/whatsapp) gets its
+ * OWN `WebContentsView`, lazily created, so a background agent in one workspace
+ * drives its own independent page without touching another workspace's browser.
+ *
+ * Visibility is renderer-driven: only the workspace whose `BrowserView` is
+ * mounted (the one the user is actually looking at) calls `setBounds`/`show`, so
+ * only that view is ever revealed — a background workspace's browser stays
+ * hidden until you switch to it. Browser events (`browser:state`/`action`/
+ * `clickmap-stale`) are emitted ONLY for the currently-visible workspace, so the
+ * mounted view never reflects another workspace's activity.
  */
 export class BrowserController implements IBrowserController {
-  private view: WebContentsView | null = null
-  private bounds: Rect = { x: 0, y: 0, width: 800, height: 600 }
+  private win: BrowserWindow | null = null
+  /** Per-workspace native views, created lazily on first use. */
+  private readonly views = new Map<WorkspaceId, WebContentsView>()
+  /** Per-workspace reserved region (from the renderer's `setBounds`). */
+  private readonly bounds = new Map<WorkspaceId, Rect>()
+  /** Workspaces whose region the RENDERER has measured — gates `show(true)` so a
+   *  view never flashes at the default bounds before it's positioned. */
+  private readonly boundsReady = new Set<WorkspaceId>()
+  /** Workspaces with an outstanding snapshot() click-map (per-workspace so a
+   *  navigation in one never signals staleness for another). */
+  private readonly clickmapOutstanding = new Set<WorkspaceId>()
   /**
-   * True once the RENDERER has reserved and measured a region via `setBounds()`.
-   * Gates `show(true)`: the native `WebContentsView` must never be revealed
-   * before the renderer has positioned it — otherwise it flashes at the default
-   * `{0,0,800,600}` with no surrounding chrome (the "naked floating box" the
-   * agent appeared to launch). Hiding is always allowed. Set only by the public
-   * `setBounds` (the IPC entry point the renderer calls), never by `attach`'s
-   * own initial `view.setBounds`, so the seed bounds don't prematurely arm it.
+   * The workspace whose browser is currently VISIBLE — set when the renderer's
+   * mounted `BrowserView` shows it, cleared when it hides. Only this workspace's
+   * browser events are emitted and only it is set visible, so a background
+   * workspace's agent driving its own browser never bleeds over the view you're
+   * looking at.
    */
-  private boundsReady = false
-  /**
-   * True once a `snapshot()` has tagged the page with numbered
-   * `data-codexa-ref`s and not yet been invalidated by a navigation. Gates the
-   * `browser:clickmap-stale` signal so it fires ONLY when there is an
-   * outstanding click-map to go stale — never when no snapshot was taken, and
-   * only once per snapshot (cleared on the first invalidating navigation, re-armed
-   * by the next snapshot). Prevents spamming the agent on every navigation.
-   */
-  private clickmapOutstanding = false
+  private visibleWorkspace: WorkspaceId | null = null
 
   constructor(private readonly bus: IEventBus) {}
 
-  /** Attach the view to the main window. Called once by the composition root. */
+  /** Attach to the main window + lock down the shared browser partition once.
+   *  Views themselves are created lazily per workspace (see {@link viewFor}). */
   attach(win: BrowserWindow): void {
-    if (this.view) return
+    if (this.win) return
+    this.win = win
     // Deny ALL device permissions (mic/camera/geo/…) to browsed sites — the
     // embedded browser shows arbitrary, agent/attacker-influenced pages and has
-    // no legitimate need for them.
+    // no legitimate need for them. Applied once to the shared partition.
     try {
       const ses = electronSession.fromPartition(BROWSER_PARTITION)
       ses.setPermissionRequestHandler((_wc, _perm, cb) => cb(false))
@@ -60,6 +72,14 @@ export class BrowserController implements IBrowserController {
     } catch (err) {
       log.warn('could not lock down browser partition permissions', err)
     }
+    log.info('embedded browser attached (per-workspace views)')
+  }
+
+  /** Lazily create + wire the view for a workspace, attaching it to the window. */
+  private viewFor(ws: WorkspaceId): WebContentsView {
+    const existing = this.views.get(ws)
+    if (existing) return existing
+    if (!this.win) throw new Error('BrowserController: view not attached')
     const view = new WebContentsView({
       webPreferences: {
         contextIsolation: true,
@@ -69,64 +89,45 @@ export class BrowserController implements IBrowserController {
         partition: BROWSER_PARTITION
       }
     })
-    this.view = view
-    win.contentView.addChildView(view)
+    this.views.set(ws, view)
+    this.win.contentView.addChildView(view)
     view.setVisible(false)
-    view.setBounds(this.bounds)
-
-    this.bindLifecycle(view.webContents)
-    log.info('embedded browser attached')
+    view.setBounds(this.bounds.get(ws) ?? DEFAULT_BOUNDS)
+    this.bindLifecycle(ws, view.webContents)
+    return view
   }
 
   /**
-   * Wire the browser's lifecycle listeners (navigation state refresh + the
-   * scheme/popup firewall) onto a `webContents`. Extracted from {@link attach}
-   * so the navigation → click-map-staleness behavior is unit-testable with a
-   * fake `webContents` (the real `attach` needs a live Electron window). The
-   * firewall handlers (`setWindowOpenHandler`/`will-navigate`/`will-redirect`)
-   * are moved verbatim — their behavior is unchanged.
+   * Wire a view's lifecycle listeners (navigation state refresh + the
+   * scheme/popup firewall). Behavior is unchanged from the single-view version;
+   * it is now bound per workspace so each view's events carry that workspace and
+   * are gated to the visible one. The firewall handlers are moved verbatim.
    */
-  private bindLifecycle(wc: WebContents): void {
-    const emit = (): void => this.emitState()
-    // A committed navigation (full OR in-page) re-renders the DOM and
-    // invalidates the numbered `data-codexa-ref` click-map from the last
-    // snapshot(). Signal staleness (only when a map is outstanding) IN ADDITION
-    // to the usual state refresh, so the agent re-snapshots before acting on a
-    // now-stale ref. `page-title-updated`/`did-start-loading`/`did-stop-loading`
-    // don't change element identity, so they only refresh state (unchanged).
+  private bindLifecycle(ws: WorkspaceId, wc: WebContents): void {
+    const emit = (): void => this.emitState(ws)
     wc.on('did-navigate', () => {
       emit()
-      this.signalClickmapStale('did-navigate')
+      this.signalClickmapStale(ws, 'did-navigate')
     })
     wc.on('did-navigate-in-page', () => {
       emit()
-      this.signalClickmapStale('did-navigate-in-page')
+      this.signalClickmapStale(ws, 'did-navigate-in-page')
     })
     wc.on('page-title-updated', emit)
     wc.on('did-start-loading', emit)
     wc.on('did-stop-loading', emit)
-    // Block popups → keep everything in the single embedded view. Only re-navigate
-    // to a validated http(s) target, so a hostile page can't pivot the view to
-    // file:// / chrome:// via window.open (see safeTarget).
     wc.setWindowOpenHandler(({ url }) => {
       const target = safeTarget(url)
-      if (target) void this.navigate(target)
+      if (target) void this.navigate(target, ws)
       else log.warn('blocked window.open to disallowed scheme', url)
       return { action: 'deny' }
     })
-    // Defense-in-depth: block any in-page attempt to navigate to a non-http(s)
-    // scheme (e.g. a link/redirect to file://), even if it never routes through
-    // navigate(). loadURL is not a "will-navigate" event, so our own navigate()
-    // is unaffected.
     wc.on('will-navigate', (event, url) => {
       if (!safeTarget(url)) {
         event.preventDefault()
         log.warn('blocked in-page navigation to disallowed scheme', url)
       }
     })
-    // Re-validate SERVER redirects too (a public URL that 30x-redirects to
-    // file://, an internal service, or a literal private IP). will-navigate
-    // alone doesn't cover network-layer redirects during a load.
     wc.on('will-redirect', (event, url) => {
       if (!safeTarget(url)) {
         event.preventDefault()
@@ -136,36 +137,19 @@ export class BrowserController implements IBrowserController {
   }
 
   /**
-   * Navigate the embedded view. The URL is scheme-firewalled: only http/https
-   * (and about:blank) are allowed, and only public hosts — file://, chrome://,
-   * data:, and loopback/RFC1918/link-local hosts are rejected so neither the
-   * agent nor a remote messaging sender can read local files or pivot to
-   * internal services. Throws on a rejected URL so tool callers surface an error.
+   * Navigate the workspace's embedded view. The URL is scheme-firewalled to
+   * http/https (plus about:blank); file://, chrome://, data:, and javascript:
+   * are refused. Local/LAN hosts are allowed (owner-driven browser); only the
+   * cloud metadata endpoint stays blocked. Throws on a rejected URL.
    */
-  async navigate(url: string): Promise<void> {
+  async navigate(url: string, workspace: WorkspaceId = DEFAULT_WS): Promise<void> {
     const target = safeTarget(url)
     if (!target) {
       throw new Error(
-        `Blocked navigation to "${url}": only public http(s) URLs are allowed (file://, chrome://, data:, and internal/loopback hosts are refused).`
+        `Blocked navigation to "${url}": only http(s) URLs are allowed (file://, chrome://, data:, and the cloud metadata endpoint are refused). Local/LAN dev servers like http://localhost:5174 are fine.`
       )
     }
-    // DNS-resolving firewall (in addition to the literal-string `safeTarget`
-    // check above): a public hostname that resolves to a private/loopback/
-    // metadata address defeats a string-only check (DNS rebinding). This is
-    // the agent's primary entry point for driving the browser to a URL, so it
-    // gets the same resolver used by SafeFetch for every other network tool.
-    try {
-      const u = new URL(target)
-      if (u.protocol === 'http:' || u.protocol === 'https:') {
-        await assertPublicHost(u.hostname)
-      }
-    } catch (err) {
-      throw new Error(`Blocked navigation to "${url}": ${err instanceof Error ? err.message : String(err)}`)
-    }
-    const wc = this.requireView().webContents
-    // Bound the load and PROPAGATE real failures so the tool reports an error
-    // instead of silently claiming success on a blank/stale page. A stalled
-    // load would otherwise leave the tool call hanging forever.
+    const wc = this.viewFor(workspace).webContents
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
       await Promise.race([
@@ -179,7 +163,6 @@ export class BrowserController implements IBrowserController {
       ])
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
-      // ERR_ABORTED is benign — a redirect or a newer navigation superseded it.
       if (/ERR_ABORTED/i.test(msg)) return
       throw new Error(`Failed to load ${target}: ${msg}`)
     } finally {
@@ -187,11 +170,12 @@ export class BrowserController implements IBrowserController {
     }
   }
 
-  setBounds(rect: Rect): void {
-    this.bounds = rect
-    // The renderer has now reserved a region for the view — safe to reveal.
-    this.boundsReady = true
-    this.view?.setBounds({
+  setBounds(rect: Rect, workspace: WorkspaceId = DEFAULT_WS): void {
+    this.bounds.set(workspace, rect)
+    // The renderer has reserved a region for this workspace's view — safe to
+    // reveal it, and it is the workspace the user is currently looking at.
+    this.boundsReady.add(workspace)
+    this.viewFor(workspace).setBounds({
       x: Math.round(rect.x),
       y: Math.round(rect.y),
       width: Math.round(rect.width),
@@ -199,48 +183,53 @@ export class BrowserController implements IBrowserController {
     })
   }
 
-  show(visible: boolean): void {
-    // Never reveal before the renderer has positioned the view (see
-    // `boundsReady`): a backend `show(true)` from the browser tool / control
-    // coordinator can race ahead of the React `BrowserView` mounting, and
-    // showing at the default bounds produces a chrome-less box floating over
-    // the app. The renderer calls `setBounds` then `show(true)` once mounted,
-    // so the view only ever appears already-positioned inside its toolbar.
-    if (visible && !this.boundsReady) return
-    this.view?.setVisible(visible)
+  show(visible: boolean, workspace: WorkspaceId = DEFAULT_WS): void {
+    if (visible) {
+      // Never reveal before the renderer has positioned this workspace's view.
+      if (!this.boundsReady.has(workspace)) return
+      this.visibleWorkspace = workspace
+      // Exactly one workspace browser is visible at a time — hide every other
+      // view, then show this one. (Unmount already hides the old one; this is a
+      // belt-and-braces guard so a background view can never linger on screen.)
+      for (const [w, v] of this.views) {
+        if (w !== workspace) v.setVisible(false)
+      }
+      this.viewFor(workspace).setVisible(true)
+    } else {
+      this.views.get(workspace)?.setVisible(false)
+      if (this.visibleWorkspace === workspace) this.visibleWorkspace = null
+    }
   }
 
-  goBack(): void {
-    const nav = this.requireView().webContents.navigationHistory
+  goBack(workspace: WorkspaceId = DEFAULT_WS): void {
+    const nav = this.viewFor(workspace).webContents.navigationHistory
     if (nav.canGoBack()) nav.goBack()
   }
 
-  goForward(): void {
-    const nav = this.requireView().webContents.navigationHistory
+  goForward(workspace: WorkspaceId = DEFAULT_WS): void {
+    const nav = this.viewFor(workspace).webContents.navigationHistory
     if (nav.canGoForward()) nav.goForward()
   }
 
-  reload(): void {
-    // Hard reload (bypass cache) so the agent/preview always sees the current
-    // file on disk — avoids the "stale page" confusion during live edits.
-    this.view?.webContents.reloadIgnoringCache()
+  reload(workspace: WorkspaceId = DEFAULT_WS): void {
+    this.views.get(workspace)?.webContents.reloadIgnoringCache()
   }
 
-  async click(nx: number, ny: number): Promise<void> {
-    const { x, y } = this.toViewPixels(nx, ny)
-    const wc = this.requireView().webContents
+  async click(nx: number, ny: number, workspace: WorkspaceId = DEFAULT_WS): Promise<void> {
+    const { x, y } = this.toViewPixels(workspace, nx, ny)
+    const wc = this.viewFor(workspace).webContents
     wc.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 })
     wc.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: 1 })
-    this.bus.emit('browser:action', { kind: 'click', x: clamp01(nx), y: clamp01(ny) })
+    this.emitAction(workspace, { kind: 'click', x: clamp01(nx), y: clamp01(ny) })
   }
 
-  async type(text: string): Promise<void> {
-    this.requireView().webContents.insertText(text)
-    this.bus.emit('browser:action', { kind: 'type' })
+  async type(text: string, workspace: WorkspaceId = DEFAULT_WS): Promise<void> {
+    this.viewFor(workspace).webContents.insertText(text)
+    this.emitAction(workspace, { kind: 'type' })
   }
 
-  async key(combo: string): Promise<void> {
-    const wc = this.requireView().webContents
+  async key(combo: string, workspace: WorkspaceId = DEFAULT_WS): Promise<void> {
+    const wc = this.viewFor(workspace).webContents
     const parts = combo.split('+')
     const key = parts[parts.length - 1] ?? ''
     const modifiers = parts.slice(0, -1).map((m) => m.toLowerCase()) as Array<
@@ -249,13 +238,13 @@ export class BrowserController implements IBrowserController {
     wc.sendInputEvent({ type: 'keyDown', keyCode: key, modifiers })
     wc.sendInputEvent({ type: 'char', keyCode: key, modifiers })
     wc.sendInputEvent({ type: 'keyUp', keyCode: key, modifiers })
-    this.bus.emit('browser:action', { kind: 'key' })
+    this.emitAction(workspace, { kind: 'key' })
   }
 
-  async scroll(nx: number, ny: number, dy: number): Promise<void> {
-    const { x, y } = this.toViewPixels(nx, ny)
-    this.bus.emit('browser:action', { kind: 'scroll', x: clamp01(nx), y: clamp01(ny), dir: dy >= 0 ? 1 : -1 })
-    this.requireView().webContents.sendInputEvent({
+  async scroll(nx: number, ny: number, dy: number, workspace: WorkspaceId = DEFAULT_WS): Promise<void> {
+    const { x, y } = this.toViewPixels(workspace, nx, ny)
+    this.emitAction(workspace, { kind: 'scroll', x: clamp01(nx), y: clamp01(ny), dir: dy >= 0 ? 1 : -1 })
+    this.viewFor(workspace).webContents.sendInputEvent({
       type: 'mouseWheel',
       x,
       y,
@@ -265,18 +254,16 @@ export class BrowserController implements IBrowserController {
     })
   }
 
-  async screenshot(): Promise<string> {
-    const image = await this.requireView().webContents.capturePage()
+  async screenshot(workspace: WorkspaceId = DEFAULT_WS): Promise<string> {
+    const image = await this.viewFor(workspace).webContents.capturePage()
     const png = image.toPNG()
-    // A blank/failed capture yields an empty (or near-empty) buffer — return ''
-    // so callers can omit the image rather than send an invalid one.
     if (!png || png.length < 128) return ''
     return `data:image/png;base64,${png.toString('base64')}`
   }
 
-  async extractText(): Promise<string> {
+  async extractText(workspace: WorkspaceId = DEFAULT_WS): Promise<string> {
     try {
-      const wc = this.requireView().webContents
+      const wc = this.viewFor(workspace).webContents
       const text = (await wc.executeJavaScript('document.body ? document.body.innerText : ""')) as unknown
       return typeof text === 'string' ? text.slice(0, 50_000) : ''
     } catch {
@@ -287,11 +274,10 @@ export class BrowserController implements IBrowserController {
   /**
    * DevTools-grade inspection of the element at a normalized [0,1] viewport
    * point. Returns the CSS selector, xpath, computed styles, and outerHTML for
-   * whatever is under that point — used by the visual clip tool to give the
-   * agent precise context about the region the user framed.
+   * whatever is under that point — used by the visual clip tool.
    */
-  async inspectAt(nx: number, ny: number): Promise<ClipInspect | null> {
-    const wc = this.requireView().webContents
+  async inspectAt(nx: number, ny: number, workspace: WorkspaceId = DEFAULT_WS): Promise<ClipInspect | null> {
+    const wc = this.viewFor(workspace).webContents
     const cx = clamp01(nx)
     const cy = clamp01(ny)
     const js = `(() => {
@@ -345,12 +331,11 @@ export class BrowserController implements IBrowserController {
 
   /**
    * Vision-free DOM map. Tags every interactive element with a stable
-   * `data-codexa-ref` and returns a numbered list (ref, tag/type, text, href),
-   * so the agent can act by ref instead of guessing pixel coordinates — this is
-   * how precise control works on models without vision.
+   * `data-codexa-ref` and returns a numbered list, so the agent can act by ref
+   * instead of guessing pixel coordinates.
    */
-  async snapshot(): Promise<string> {
-    const wc = this.requireView().webContents
+  async snapshot(workspace: WorkspaceId = DEFAULT_WS): Promise<string> {
+    const wc = this.viewFor(workspace).webContents
     const js = `(() => {
       const sel = 'a,button,input,textarea,select,[role=button],[role=link],[role=tab],[onclick],[contenteditable=true]';
       const els = Array.from(document.querySelectorAll(sel));
@@ -375,16 +360,14 @@ export class BrowserController implements IBrowserController {
     })()`
     const res = (await wc.executeJavaScript(js)) as unknown
     const text = typeof res === 'string' ? res : ''
-    // A numbered `data-codexa-ref` click-map is now outstanding: arm the
-    // staleness signal so the next invalidating navigation warns the agent to
-    // re-snapshot before acting on a ref. Additive tracking only — the returned
-    // click-map (and the injected refs clickRef/fillRef act on) are unchanged.
-    this.clickmapOutstanding = true
+    // A numbered ref click-map is now outstanding for THIS workspace: arm its
+    // staleness signal so the next invalidating navigation warns the agent.
+    this.clickmapOutstanding.add(workspace)
     return text || '(no interactive elements found)'
   }
 
-  async clickRef(ref: number): Promise<boolean> {
-    const wc = this.requireView().webContents
+  async clickRef(ref: number, workspace: WorkspaceId = DEFAULT_WS): Promise<boolean> {
+    const wc = this.viewFor(workspace).webContents
     const js = `(() => {
       const el = document.querySelector('[data-codexa-ref="' + ${JSON.stringify(String(ref))} + '"]');
       if (!el) return false;
@@ -396,8 +379,8 @@ export class BrowserController implements IBrowserController {
     return Boolean(await wc.executeJavaScript(js))
   }
 
-  async fillRef(ref: number, text: string): Promise<boolean> {
-    const wc = this.requireView().webContents
+  async fillRef(ref: number, text: string, workspace: WorkspaceId = DEFAULT_WS): Promise<boolean> {
+    const wc = this.viewFor(workspace).webContents
     const js = `(() => {
       const el = document.querySelector('[data-codexa-ref="' + ${JSON.stringify(String(ref))} + '"]');
       if (!el) return false;
@@ -421,8 +404,8 @@ export class BrowserController implements IBrowserController {
     return Boolean(await wc.executeJavaScript(js))
   }
 
-  state(): BrowserState {
-    const wc = this.view?.webContents
+  state(workspace: WorkspaceId = DEFAULT_WS): BrowserState {
+    const wc = this.views.get(workspace)?.webContents
     if (!wc) return { url: '', title: '', canGoBack: false, canGoForward: false, loading: false }
     return {
       url: wc.getURL(),
@@ -433,34 +416,34 @@ export class BrowserController implements IBrowserController {
     }
   }
 
-  private emitState(): void {
-    this.bus.emit('browser:state', this.state())
+  /** Emit `browser:state` ONLY for the visible workspace, so the mounted
+   *  BrowserView never reflects a background workspace's browser. */
+  private emitState(ws: WorkspaceId): void {
+    if (ws === this.visibleWorkspace) this.bus.emit('browser:state', this.state(ws))
+  }
+
+  /** Emit a live input action ONLY for the visible workspace (control glow). */
+  private emitAction(ws: WorkspaceId, action: { kind: string; x?: number; y?: number; dir?: number }): void {
+    if (ws === this.visibleWorkspace) this.bus.emit('browser:action', action)
   }
 
   /**
-   * Emit `browser:clickmap-stale` over the bus IFF a snapshot() ref map is
-   * outstanding, then clear the flag so a single navigation signals exactly
-   * once (re-armed by the next snapshot). No-op when no snapshot was taken —
-   * so we never spam the agent on ordinary navigations with no click-map in
-   * play. Routes over the existing spine (RendererFanout → IPC → renderer
-   * consumer); introduces no parallel mechanism (Requirement 3.3 / Property 24).
+   * Emit `browser:clickmap-stale` IFF this workspace has an outstanding snapshot
+   * ref map AND it is the visible workspace, then clear the flag (re-armed by
+   * the next snapshot). No-op otherwise — so we never spam the agent.
    */
-  private signalClickmapStale(reason: string): void {
-    if (!this.clickmapOutstanding) return
-    this.clickmapOutstanding = false
-    this.bus.emit('browser:clickmap-stale', reason)
+  private signalClickmapStale(ws: WorkspaceId, reason: string): void {
+    if (!this.clickmapOutstanding.has(ws)) return
+    this.clickmapOutstanding.delete(ws)
+    if (ws === this.visibleWorkspace) this.bus.emit('browser:clickmap-stale', reason)
   }
 
-  private toViewPixels(nx: number, ny: number): { x: number; y: number } {
+  private toViewPixels(ws: WorkspaceId, nx: number, ny: number): { x: number; y: number } {
+    const b = this.bounds.get(ws) ?? DEFAULT_BOUNDS
     return {
-      x: Math.round(clamp01(nx) * this.bounds.width),
-      y: Math.round(clamp01(ny) * this.bounds.height)
+      x: Math.round(clamp01(nx) * b.width),
+      y: Math.round(clamp01(ny) * b.height)
     }
-  }
-
-  private requireView(): WebContentsView {
-    if (!this.view) throw new Error('BrowserController: view not attached')
-    return this.view
   }
 }
 
@@ -471,10 +454,8 @@ function clamp01(v: number): number {
 /**
  * Scheme + host firewall for the embedded browser. Returns the normalized URL
  * string to load, or null if it must be refused. Only http/https (plus
- * about:blank) are permitted, and only public hosts — this blocks local-file
- * disclosure (file://), internal-page access (chrome://, devtools://), inline
- * payloads (data:/javascript:), and SSRF to loopback/link-local/private ranges.
- * A bare "example.com" (no scheme) is upgraded to https:// before validation.
+ * about:blank) are permitted. Local/LAN hosts ARE allowed; only the cloud
+ * metadata endpoint is refused. A bare "example.com" is upgraded to https://.
  */
 function safeTarget(raw: string): string | null {
   const input = (raw ?? '').trim()
@@ -488,33 +469,20 @@ function safeTarget(raw: string): string | null {
     return null
   }
   if (u.protocol !== 'http:' && u.protocol !== 'https:') return null
-  if (isPrivateHost(u.hostname)) return null
+  if (isBlockedHost(u.hostname)) return null
   return u.toString()
 }
 
 /**
- * True for hosts that must not be reachable through the agent-controlled
- * browser: loopback, link-local, private RFC1918 ranges, the cloud metadata
- * address, and *.local mDNS names. Best-effort literal-IP classification;
- * hostnames that resolve to private IPs are additionally the concern of
- * SafeFetch's resolver pinning for the fetch-based tools.
+ * The only hosts the embedded browser refuses: the cloud instance-metadata
+ * endpoint (169.254.169.254 / [fd00:ec2::254]) — the classic SSRF prize.
+ * Everything else (localhost, 127.*, RFC1918 LAN, *.local, public) is ALLOWED,
+ * because the embedded browser is owner-only and the owner is looking at it.
  */
-function isPrivateHost(hostname: string): boolean {
+function isBlockedHost(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, '')
-  if (host === 'localhost' || host === '0.0.0.0' || host.endsWith('.local')) return true
-  // IPv6 loopback / link-local / unique-local.
-  if (host === '::1' || host.startsWith('fe80:') || host.startsWith('fc') || host.startsWith('fd')) return true
-  // IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1) — strip the prefix and re-check.
+  if (host === '169.254.169.254' || host === 'fd00:ec2::254') return true
   const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(host)
-  if (mapped?.[1]) return isPrivateHost(mapped[1])
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)
-  if (m) {
-    const [a, b] = [Number(m[1]), Number(m[2])]
-    if (a === 127 || a === 10 || a === 0) return true
-    if (a === 172 && b >= 16 && b <= 31) return true
-    if (a === 192 && b === 168) return true
-    if (a === 169 && b === 254) return true // link-local + cloud metadata (169.254.169.254)
-  }
+  if (mapped?.[1]) return isBlockedHost(mapped[1])
   return false
 }
-

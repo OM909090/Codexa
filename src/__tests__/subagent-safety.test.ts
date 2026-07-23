@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { SubAgentService } from '../main/agent/SubAgentService'
 import { EventBus } from '../main/core/EventBus'
 import type { IProviderService, IToolRegistry } from '../main/contracts'
-import type { AppError } from '@shared/types'
+import type { AppError, ChatMessage } from '@shared/types'
 
 function limits(maxSteps = 4) {
   return {
@@ -96,6 +96,48 @@ describe('SubAgentService safety', () => {
 
     expect(batch.results[0]?.status).toBe('failed')
     expect(batch.results[0]?.error).toContain('step limit')
+  })
+
+  it('forwards tool-result images into the next provider turn', async () => {
+    const image = 'data:image/png;base64,SHOT'
+    let followUp: ChatMessage[] | undefined
+    let turn = 0
+    const stream = vi.fn(async function* (messages: ChatMessage[]) {
+      turn++
+      if (turn === 1) {
+        yield { type: 'tool_use' as const, toolId: 'shot-1', toolName: 'desktop_screenshot' }
+        yield { type: 'tool_input' as const, toolId: 'shot-1', inputJson: '{}' }
+        yield { type: 'stop' as const }
+        return
+      }
+      followUp = structuredClone(messages)
+      yield { type: 'text' as const, text: 'Screenshot reviewed.' }
+      yield { type: 'stop' as const }
+    })
+    const provider = {
+      stream,
+      listModels: async () => [],
+      modelVision: () => 'yes' as const,
+      contextWindowFor: () => 128_000
+    } as IProviderService
+    const execute = vi.fn(async () => ({ text: 'captured', images: [image] }))
+    const registry: IToolRegistry = {
+      listFor: () => [{ type: 'function', function: { name: 'desktop_screenshot', description: 'capture', parameters: {} } }],
+      has: () => true,
+      execute
+    }
+    const service = new SubAgentService(provider, registry, new EventBus(), () => '/tmp', undefined, undefined, undefined, () => limits())
+
+    const batch = await service.spawnBatchDetailed(
+      'parent',
+      'code',
+      [{ id: 'a', role: 'A', task: 'inspect the screenshot' }],
+      new AbortController().signal
+    )
+
+    expect(batch.results[0]?.status).toBe('completed')
+    expect(execute).toHaveBeenCalledTimes(1)
+    expect(followUp?.at(-1)?.toolResults?.[0]?.images).toEqual([image])
   })
 
   // ── §2.17 / Property 14 — parent audits + acts on failed subagents ──────────

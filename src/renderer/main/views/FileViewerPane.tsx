@@ -1,0 +1,142 @@
+import { useEffect, useRef, useState } from 'react'
+import { FileText, X } from 'lucide-react'
+import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
+import type { OpenFile, WorkspaceId } from '@shared/types'
+import { PaneClip } from '../components/PaneClip'
+import './FileViewerPane.css'
+
+/**
+ * Right-docked viewer for a file the agent created/opened (surface:'files'),
+ * mirroring AgentBrowserPane. Renders by kind:
+ *   • pdf   → Chromium's built-in PDF viewer in a data: <iframe>
+ *   • image → <img> (data:)
+ *   • html  → sandboxed data: <iframe>
+ *   • docx  → sandboxed srcdoc <iframe> (mammoth-converted HTML, restyled)
+ *   • markdown → react-markdown
+ *   • text/other → <pre>
+ * CSP allows frame-src data:/blob:; the html/docx iframes are `sandbox`ed so
+ * no script in the content can run.
+ */
+export function FileViewerPane({
+  file,
+  onClose,
+  workspace
+}: {
+  file: OpenFile
+  onClose: () => void
+  workspace: WorkspaceId
+}) {
+  const paneRef = useRef<HTMLDivElement>(null)
+  return (
+    <section className="cdx-fileview">
+      <div className="cdx-fileview__banner">
+        <FileText size={13} />
+        <span className="cdx-fileview__name" title={file.path}>{file.name}</span>
+        <span className="cdx-fileview__kind">{file.kind}</span>
+        <PaneClip targetRef={paneRef} workspace={workspace} contextLabel={`the file ${file.name}`} />
+        <button className="cdx-fileview__close" onClick={onClose} aria-label="Close file" title="Close">
+          <X size={13} />
+        </button>
+      </div>
+      <div className="cdx-fileview__pane" ref={paneRef}>
+        <FileBody file={file} />
+      </div>
+    </section>
+  )
+}
+
+function FileBody({ file }: { file: OpenFile }) {
+  switch (file.kind) {
+    case 'pdf':
+      return file.dataUrl ? <PdfFrame file={file} /> : <Fallback file={file} />
+    case 'image':
+      return file.dataUrl ? (
+        <div className="cdx-fileview__imgwrap">
+          <img className="cdx-fileview__img" src={file.dataUrl} alt={file.name} />
+        </div>
+      ) : (
+        <Fallback file={file} />
+      )
+    case 'html':
+      return file.dataUrl ? (
+        <iframe className="cdx-fileview__frame" src={file.dataUrl} sandbox="" title={file.name} />
+      ) : (
+        <Fallback file={file} />
+      )
+    case 'audio':
+      return file.dataUrl ? (
+        <div className="cdx-fileview__media">
+          <audio className="cdx-fileview__audio" src={file.dataUrl} controls />
+        </div>
+      ) : (
+        <Fallback file={file} />
+      )
+    case 'video':
+      return file.dataUrl ? (
+        <div className="cdx-fileview__media">
+          <video className="cdx-fileview__video" src={file.dataUrl} controls />
+        </div>
+      ) : (
+        <Fallback file={file} />
+      )
+    case 'docx':
+      return <iframe className="cdx-fileview__frame" sandbox="" srcDoc={wrapDocHtml(file.html ?? '')} title={file.name} />
+    case 'markdown':
+      return (
+        <div className="cdx-fileview__doc">
+          <ReactMarkdown remarkPlugins={[remarkGfm]}>{file.text ?? ''}</ReactMarkdown>
+        </div>
+      )
+    default:
+      return <pre className="cdx-fileview__text">{file.text ?? '(empty)'}</pre>
+  }
+}
+
+/**
+ * Chromium's built-in PDF viewer does NOT render a `data:application/pdf`
+ * iframe (the PDFium plugin isn't invoked for data URIs), so a data-URL PDF
+ * shows BLANK. Decode the base64 payload to a Blob + object URL, which the
+ * viewer renders reliably. The object URL is revoked on unmount / file change.
+ */
+function PdfFrame({ file }: { file: OpenFile }) {
+  const [url, setUrl] = useState<string | null>(null)
+  useEffect(() => {
+    const du = file.dataUrl
+    if (!du) {
+      setUrl(null)
+      return
+    }
+    const m = /^data:([^;,]+);base64,(.*)$/s.exec(du)
+    if (!m) {
+      setUrl(du) // already a blob:/http: URL — use as-is
+      return
+    }
+    let obj: string | null = null
+    try {
+      const bytes = Uint8Array.from(atob(m[2] ?? ''), (c) => c.charCodeAt(0))
+      obj = URL.createObjectURL(new Blob([bytes], { type: m[1] || 'application/pdf' }))
+      setUrl(obj)
+    } catch {
+      setUrl(du)
+    }
+    return () => {
+      if (obj) URL.revokeObjectURL(obj)
+    }
+  }, [file.dataUrl])
+  if (!url) return <pre className="cdx-fileview__text">Loading PDF…</pre>
+  return <iframe className="cdx-fileview__frame" src={url} title={file.name} />
+}
+
+/** Shown when a payload couldn't be inlined (e.g. too large) — text or a note. */
+function Fallback({ file }: { file: OpenFile }) {
+  return <pre className="cdx-fileview__text">{file.text ?? `Cannot preview ${file.name}.`}</pre>
+}
+
+/** Wrap mammoth's docx HTML in a minimal, readable document for the iframe. */
+function wrapDocHtml(body: string): string {
+  return `<!doctype html><html><head><meta charset="utf-8"><style>
+    body{font-family:-apple-system,"Segoe UI",Roboto,Arial,sans-serif;color:#1a1a1a;background:#fff;line-height:1.6;margin:32px;font-size:14px;}
+    h1,h2,h3{line-height:1.25;} img{max-width:100%;} table{border-collapse:collapse;} td,th{border:1px solid #ddd;padding:6px 10px;}
+  </style></head><body>${body}</body></html>`
+}

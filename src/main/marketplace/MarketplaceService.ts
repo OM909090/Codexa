@@ -96,7 +96,9 @@ export class MarketplaceService implements IMarketplaceService {
           ...(input.command ? { command: input.command } : {}),
           ...(input.args ? { args: input.args } : {}),
           ...(input.env ? { env: input.env } : {}),
-          ...(input.url ? { url: input.url } : {})
+          ...(input.cwd ? { cwd: input.cwd } : {}),
+          ...(input.url ? { url: input.url } : {}),
+          ...(input.workspaces && input.workspaces.length > 0 ? { workspaces: input.workspaces } : {})
         },
         category: 'Custom'
       },
@@ -217,7 +219,14 @@ export class MarketplaceService implements IMarketplaceService {
   private async connectRecord(rec: MarketplaceRecord): Promise<void> {
     const spec = rec.install.mcp
     if (!spec) return
-    await this.mcp.connect(rec.id, rec.name, { command: spec.command, args: spec.args, env: spec.env, url: spec.url })
+    // Workspace scope: the stored record's own pin wins; otherwise fall back to
+    // the catalog seed's default (by id). This lets already-installed catalog
+    // servers (persisted BEFORE the seed carried `workspaces` — e.g. an existing
+    // filesystem/github install) pick up the code-only default on their next
+    // reconnect, with no DB migration. Custom servers (no matching seed) stay
+    // unset → McpService.resolveMcpWorkspaces offers them to all workspaces.
+    const workspaces = spec.workspaces ?? MCP_CATALOG.find((s) => s.id === rec.id)?.mcp?.workspaces
+    await this.mcp.connect(rec.id, rec.name, { command: spec.command, args: spec.args, env: spec.env, cwd: spec.cwd, url: spec.url, workspaces })
   }
 
   private recordToItem(r: MarketplaceRecord): MarketplaceItem {

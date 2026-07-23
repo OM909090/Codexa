@@ -151,6 +151,34 @@ describe('composeSystemPrompt unit behavior (Properties 1–3, 10)', () => {
     })
   }
 
+  // Agent-network relay guidance (message_agent) — exposed ONLY to the
+  // owner-trusted initiator workspaces that actually have the tool
+  // (assistant/code/telegram, typed). WhatsApp is a relay TARGET (no tool), and
+  // island/voice keep their standalone prompts clean.
+  const NETWORK_MARKER = 'AGENT NETWORK (message_agent)'
+  const networkCases: Array<{ workspace: WorkspaceId; island: boolean; enabled: boolean }> = [
+    { workspace: 'assistant', island: false, enabled: true },
+    { workspace: 'code', island: false, enabled: true },
+    { workspace: 'telegram', island: false, enabled: true },
+    { workspace: 'whatsapp', island: false, enabled: false },
+    { workspace: 'assistant', island: true, enabled: false },
+    { workspace: 'telegram', island: true, enabled: false }
+  ]
+  for (const { workspace, island, enabled } of networkCases) {
+    it(`${enabled ? 'exposes' : 'omits'} the message_agent network guidance for ${workspace} island=${island}`, () => {
+      const { stable, volatile } = composeUnitPrompt({ workspace, island })
+      if (enabled) expect(stable).toContain(NETWORK_MARKER)
+      else expect(stable).not.toContain(NETWORK_MARKER)
+      // It is stable-prefix guidance — never duplicated into the volatile suffix.
+      expect(volatile).not.toContain(NETWORK_MARKER)
+    })
+  }
+
+  it('omits the message_agent network guidance from voice turns', () => {
+    const { stable } = composeUnitPrompt({ workspace: 'assistant', voice: true })
+    expect(stable).not.toContain(NETWORK_MARKER)
+  })
+
   it('retains prompt-injection defense in every typed workspace stable base', () => {
     const workspaces: WorkspaceId[] = ['assistant', 'code', 'telegram', 'whatsapp']
     for (const workspace of workspaces) {

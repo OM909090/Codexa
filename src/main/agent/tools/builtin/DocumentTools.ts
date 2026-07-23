@@ -1,0 +1,201 @@
+import type { WorkspaceId } from '@shared/types'
+import type { ToolResult } from '../../../contracts'
+import type { Tool } from '../../types'
+import type { WrittenDoc } from '../../../documents/DocumentService'
+
+/**
+ * The subset of {@link DocumentService} the tools depend on — a structural
+ * interface so unit tests can drive the tools with a lightweight fake (no
+ * Electron / real PDF renderer). `DocumentService` satisfies it.
+ */
+export interface DocumentTooling {
+  createPdf(rel: string, markdown: string, opts?: { title?: string; full?: boolean; ws?: WorkspaceId }): Promise<WrittenDoc>
+  createDocx(rel: string, content: string, opts?: { title?: string; full?: boolean; ws?: WorkspaceId }): Promise<WrittenDoc>
+  readDocument(rel: string, full?: boolean, ws?: WorkspaceId): Promise<string>
+  readDocuments(paths: string[], full?: boolean, ws?: WorkspaceId): Promise<string>
+  fullAccessFor(input: Record<string, unknown>): boolean
+}
+
+export interface DocumentToolsDeps {
+  /**
+   * Reveal a just-created / opened file in the in-app viewer pane (the
+   * browser-like render area). Optional so tests / headless builds omit it; when
+   * absent the tools still create/read, they just don't auto-open the viewer.
+   */
+  openInViewer?: (relPath: string, workspace: WorkspaceId | undefined) => void
+}
+
+const MAX_BATCH = 20
+
+/** The workspace the orchestrator injected onto the tool input (for viewer scope). */
+function workspaceOf(input: Record<string, unknown>): WorkspaceId | undefined {
+  return typeof input.__workspace === 'string' ? (input.__workspace as WorkspaceId) : undefined
+}
+
+/**
+ * Document tools: create PDF/DOCX from Markdown, read/extract PDF/DOCX/text
+ * (single or batch), and open any workspace file in the viewer pane. Writes are
+ * binary and path-jailed by the injected {@link DocumentTooling}. After a
+ * create/open, the file is surfaced in the right-side viewer via `openInViewer`.
+ */
+export function createDocumentTools(documents: DocumentTooling, deps: DocumentToolsDeps = {}): Tool[] {
+  const reveal = (rel: string, input: Record<string, unknown>): void => {
+    try {
+      deps.openInViewer?.(rel, workspaceOf(input))
+    } catch {
+      /* revealing the viewer must never fail the tool */
+    }
+  }
+
+  const createPdf: Tool = {
+    name: 'create_pdf',
+    description:
+      'Create a PDF file from Markdown content and open it in the viewer. WHEN: the user asks for a PDF ' +
+      '(report, summary, letter, invoice, etc.). `content` is Markdown (headings, **bold**, lists, `code`, ' +
+      'code blocks, links, quotes) rendered to a nicely-typeset PDF. `title` sets the document title. ' +
+      'RETURNS: the created path + size. Path is relative to the workspace root (e.g. "report.pdf").',
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    destructive: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Output path relative to the workspace root, ending in .pdf (e.g. "report.pdf").' },
+        content: { type: 'string', description: 'The document body as Markdown.' },
+        title: { type: 'string', description: 'Optional document title (used in the PDF metadata/header).' }
+      },
+      required: ['path', 'content']
+    },
+    approvalReason(input) {
+      return `Create a PDF file at "${String(input.path ?? '')}" in the workspace.`
+    },
+    async run(input): Promise<ToolResult> {
+      const rel = typeof input.path === 'string' ? input.path : ''
+      const content = typeof input.content === 'string' ? input.content : ''
+      if (!rel) return { text: 'Provide `path` (e.g. "report.pdf") and `content` (Markdown).', isError: true }
+      try {
+        const res = await documents.createPdf(rel, content, {
+          title: typeof input.title === 'string' ? input.title : undefined,
+          full: documents.fullAccessFor(input),
+          ws: workspaceOf(input)
+        })
+        reveal(res.path, input)
+        return { text: `Created PDF ${res.path} (${res.bytes} bytes) and opened it in the viewer.` }
+      } catch (err) {
+        return { text: errorMessage(err), isError: true }
+      }
+    }
+  }
+
+  const createDocx: Tool = {
+    name: 'create_docx',
+    description:
+      'Create a Word (.docx) file from Markdown content and open it in the viewer. WHEN: the user asks for ' +
+      'a Word document / editable doc. `content` is Markdown (headings, **bold**, bullet/numbered lists); ' +
+      '`title` becomes the document title. RETURNS: the created path + size. Path is relative to the ' +
+      'workspace root (e.g. "notes.docx").',
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    destructive: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Output path relative to the workspace root, ending in .docx (e.g. "notes.docx").' },
+        content: { type: 'string', description: 'The document body as Markdown.' },
+        title: { type: 'string', description: 'Optional document title (rendered as the heading).' }
+      },
+      required: ['path', 'content']
+    },
+    approvalReason(input) {
+      return `Create a Word document at "${String(input.path ?? '')}" in the workspace.`
+    },
+    async run(input): Promise<ToolResult> {
+      const rel = typeof input.path === 'string' ? input.path : ''
+      const content = typeof input.content === 'string' ? input.content : ''
+      if (!rel) return { text: 'Provide `path` (e.g. "notes.docx") and `content` (Markdown).', isError: true }
+      try {
+        const res = await documents.createDocx(rel, content, {
+          title: typeof input.title === 'string' ? input.title : undefined,
+          full: documents.fullAccessFor(input),
+          ws: workspaceOf(input)
+        })
+        reveal(res.path, input)
+        return { text: `Created Word document ${res.path} (${res.bytes} bytes) and opened it in the viewer.` }
+      } catch (err) {
+        return { text: errorMessage(err), isError: true }
+      }
+    }
+  }
+
+  const readDocument: Tool = {
+    name: 'read_document',
+    description:
+      'Extract the TEXT of one OR many rich documents — PDF, Word (.docx), or plain text. WHEN: the user ' +
+      'attaches/points to a PDF or Word file and you need its contents (read_file only handles UTF-8 text ' +
+      'and cannot decode PDF/DOCX). Read ONE with `path`, or MANY at once with `paths` (an array, up to ' +
+      '20). RETURNS: the extracted text; for `paths`, each document under a `=== path ===` header (a file ' +
+      'that fails is reported inline as `[error: …]`). Paths are relative to the workspace root.',
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    destructive: false,
+    parallelSafe: true,
+    timeoutMs: 60_000,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'A single document (PDF/DOCX/text) to read, relative to the workspace root.' },
+        paths: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Several documents to extract in one call (up to 20), relative to the workspace root.'
+        }
+      }
+    },
+    async run(input): Promise<ToolResult> {
+      const many = Array.isArray(input.paths) ? input.paths.filter((p): p is string => typeof p === 'string') : []
+      const one = typeof input.path === 'string' ? input.path : ''
+      const full = documents.fullAccessFor(input)
+      if (many.length === 0 && !one) {
+        return { text: 'Provide `path` (one document) or `paths` (an array of PDF/DOCX/text files).', isError: true }
+      }
+      try {
+        const ws = workspaceOf(input)
+        if (many.length > 0) {
+          const text = await documents.readDocuments(many.slice(0, MAX_BATCH), full, ws)
+          const extra = many.length > MAX_BATCH ? `\n\n… ${many.length - MAX_BATCH} more omitted (max ${MAX_BATCH}).` : ''
+          return { text: text + extra }
+        }
+        return { text: await documents.readDocument(one, full, ws) }
+      } catch (err) {
+        return { text: errorMessage(err), isError: true }
+      }
+    }
+  }
+
+  const openFile: Tool = {
+    name: 'open_file',
+    description:
+      'Open a workspace file in the in-app viewer pane so the USER can see it — PDF, image, HTML, Markdown, ' +
+      'or text. WHEN: you want to show the user a file you created or found (a created PDF/DOCX is opened ' +
+      'automatically, so use this for OTHER files, e.g. an existing PDF, an image, or an HTML page). ' +
+      'RETURNS: confirmation. Path is relative to the workspace root.',
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    destructive: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'The file to display, relative to the workspace root.' }
+      },
+      required: ['path']
+    },
+    async run(input): Promise<ToolResult> {
+      const rel = typeof input.path === 'string' ? input.path : ''
+      if (!rel) return { text: 'Provide `path` (a file to show in the viewer).', isError: true }
+      reveal(rel, input)
+      return { text: `Opened ${rel} in the viewer.` }
+    }
+  }
+
+  return [createPdf, createDocx, readDocument, openFile]
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}

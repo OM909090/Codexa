@@ -9,6 +9,15 @@ import type { MarketplaceItem } from './ipc'
  *
  * Launch specs use `npx -y <pkg>` / `uvx <pkg>` (allow-listed launchers), the
  * standard dependency-light way to run official servers without a global install.
+ *
+ * `mcp.workspaces` (optional) scopes a seed's tools to specific workspaces so a
+ * heavy dev server doesn't inflate the per-turn tool catalog of every workspace
+ * (assistant/telegram/whatsapp) when it's only useful in one. Omitted = all four
+ * (backward-compatible). The dev-oriented seeds (filesystem, github) default to
+ * `['code']`: the code workspace already carries builtin file tools, and the
+ * messaging/assistant surfaces don't do repo/sandboxed-fs work — so this trims
+ * tokens with no loss of real capability. Overridable per server via the stored
+ * `workspaces` field (custom servers can set it at add-time in the Marketplace).
  */
 export const MCP_CATALOG: MarketplaceItem[] = [
   {
@@ -20,7 +29,7 @@ export const MCP_CATALOG: MarketplaceItem[] = [
     category: 'Files',
     capabilities: ['read', 'write', 'search'],
     requires: ['node'],
-    mcp: { command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem', '.'] }
+    mcp: { command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem', '.'], workspaces: ['code'] }
   },
   {
     id: 'mcp.github',
@@ -34,7 +43,8 @@ export const MCP_CATALOG: MarketplaceItem[] = [
     mcp: {
       command: 'npx',
       args: ['-y', '@modelcontextprotocol/server-github'],
-      env: { GITHUB_PERSONAL_ACCESS_TOKEN: '' }
+      env: { GITHUB_PERSONAL_ACCESS_TOKEN: '' },
+      workspaces: ['code']
     }
   },
   {

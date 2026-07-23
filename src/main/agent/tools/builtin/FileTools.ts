@@ -1,5 +1,6 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
+import type { WorkspaceId } from '@shared/types'
 import type { ToolResult } from '../../../contracts'
 import type { PathValidator } from '../../../security/PathValidator'
 import type { Tool } from '../../types'
@@ -7,6 +8,14 @@ import type { Tool } from '../../types'
 const MAX_READ_BYTES = 10 * 1024 * 1024 // 10 MiB cap on file reads
 const MAX_WRITE_BYTES = 10 * 1024 * 1024 // 10 MiB cap on file writes (OOM guard)
 const MAX_LIST_ENTRIES = 500
+/** Batch read_file: files read concurrently PER wave (bounds peak memory — a
+ *  20-file batch of large files would otherwise load them all at once). */
+const BATCH_READ_CONCURRENCY = 6
+/** Batch read_file: cumulative decoded-text budget across the whole batch.
+ *  Once reached, remaining files are skipped with a note (the orchestrator also
+ *  caps the live result, so building a multi-MiB string just to trim it wastes
+ *  memory + time). */
+const MAX_BATCH_TOTAL_BYTES = 5 * 1024 * 1024
 
 /**
  * Filesystem tools jailed to the live workspace root (resolved fresh on every
@@ -23,19 +32,77 @@ const MAX_LIST_ENTRIES = 500
  *      ~/.config/codexa, …) so credential stores are never read/written even
  *      when the workspace root is the home directory.
  */
-export function createFileTools(getRoot: () => string, paths?: PathValidator): Tool[] {
-  /** Resolve a user-supplied path under the live workspace root, throwing if it escapes. */
-  function resolveJailed(rel: unknown): string {
+export function createFileTools(
+  getRoot: (ws?: WorkspaceId) => string,
+  paths?: PathValidator,
+  isFullAccess?: (ws: WorkspaceId) => boolean
+): Tool[] {
+  /** Whether the calling workspace is in Full-Access mode (composer toggle). The
+   *  orchestrator injects `__workspace` into every tool input. */
+  function fullAccessFor(input: Record<string, unknown>): boolean {
+    const ws = input.__workspace
+    // WhatsApp is HARD-ISOLATED per user: its file tools are ALWAYS jailed to
+    // the sender's own per-user folder (see rootFor), so one contact's agent
+    // session can never read/write another contact's files or escape to the
+    // system — regardless of the global full-access flag. Every OTHER workspace
+    // still honors the composer's Full-Access toggle (telegram = owner, full
+    // system reach; assistant/code = opt-in).
+    if (ws === 'whatsapp') return false
+    return typeof ws === 'string' && isFullAccess ? isFullAccess(ws as WorkspaceId) : false
+  }
+
+  /** The calling workspace (from the injected `__workspace`), so each tool
+   *  resolves paths against THAT workspace's dedicated data root. */
+  function workspaceOf(input: Record<string, unknown>): WorkspaceId | undefined {
+    return typeof input.__workspace === 'string' ? (input.__workspace as WorkspaceId) : undefined
+  }
+
+  /**
+   * Per-user key for user-scoped workspaces. WhatsApp is multi-user, so each
+   * sender (the orchestrator injects their id as `__conversationId`) gets their
+   * OWN subfolder under the whatsapp root — their files are isolated and the
+   * directory itself records WHICH user created them. Empty for single-owner
+   * workspaces (assistant/code/telegram = one shared root, telegram being the
+   * owner-only bridge with full-system reach).
+   */
+  function userKeyOf(input: Record<string, unknown>): string {
+    if (input.__workspace !== 'whatsapp') return ''
+    const id = input.__conversationId
+    return typeof id === 'string' ? sanitizeSegment(id) : ''
+  }
+
+  /**
+   * The base directory for a call: the workspace root, plus a per-user subfolder
+   * for user-scoped workspaces (whatsapp). This is the ONE place a workspace's
+   * files land — so a whatsapp user's created files always go under their own
+   * folder rather than a shared/random location. Relative paths resolve here;
+   * Full-Access still lets the owner reach absolute paths outside it.
+   */
+  function rootFor(input: Record<string, unknown>): string {
+    const base = getRoot(workspaceOf(input))
+    const key = userKeyOf(input)
+    return key ? path.join(base, key) : base
+  }
+
+  /**
+   * Resolve a user-supplied path. In the default (jailed) mode it must stay
+   * inside the workspace root AND pass the PathValidator firewall. In
+   * Full-Access mode (`full`) both are lifted, so the agent can reach any path
+   * the owner allowed by toggling Full access in the composer.
+   */
+  function resolveJailed(rel: unknown, baseDir: string, full = false): string {
     if (typeof rel !== 'string' || rel.length === 0) {
-      throw new Error('path must be a non-empty string relative to the workspace root, e.g. "src/index.ts".')
+      throw new Error('path must be a non-empty string, e.g. "src/index.ts" (an absolute path is allowed in Full-Access mode).')
     }
-    const base = path.resolve(getRoot())
+    const base = path.resolve(baseDir)
     const resolved = path.resolve(base, rel)
+    // Full-Access: no workspace jail, no protected-path firewall.
+    if (full) return resolved
     const relToBase = path.relative(base, resolved)
     if (relToBase.startsWith('..') || path.isAbsolute(relToBase)) {
       throw new Error(
         `path "${rel}" escapes the workspace root. Pass a path INSIDE the project, relative to its root ` +
-          '(e.g. "src/index.ts") — not an absolute path and not one containing "..".'
+          '(e.g. "src/index.ts"), or turn on "Full access" in the composer to reach outside the workspace.'
       )
     }
     // Defense-in-depth: realpath + protected-path + granted-root firewall.
@@ -47,8 +114,8 @@ export function createFileTools(getRoot: () => string, paths?: PathValidator): T
 
   /** Read one jailed file, optionally a 1-based [offset, offset+limit) line
    *  range. Returns the text (with a header note when a range was applied). */
-  async function readOne(rel: unknown, offset?: number, limit?: number): Promise<string> {
-    const target = resolveJailed(rel)
+  async function readOne(rel: unknown, baseDir: string, offset?: number, limit?: number, full = false): Promise<string> {
+    const target = resolveJailed(rel, baseDir, full)
     const stat = await fs.stat(target)
     if (!stat.isFile()) throw new Error(`"${String(rel)}" is not a file (it may be a directory — use list_dir to list a directory's entries).`)
     if (stat.size > MAX_READ_BYTES) {
@@ -76,7 +143,7 @@ export function createFileTools(getRoot: () => string, paths?: PathValidator): T
       'when a range is applied); for `paths`, each file under a `=== path ===` header, where a file that ' +
       'fails to read is reported inline as `[error: …]` without failing the rest. Paths are relative to ' +
       'the workspace root (e.g. "src/index.ts").',
-    workspaces: ['assistant', 'code', 'telegram'],
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
     destructive: false,
     parallelSafe: true,
     timeoutMs: 30_000,
@@ -97,6 +164,8 @@ export function createFileTools(getRoot: () => string, paths?: PathValidator): T
       // Batch mode wins when `paths` is a non-empty array; otherwise single `path`.
       const many = Array.isArray(input.paths) ? input.paths.filter((p): p is string => typeof p === 'string') : []
       const one = typeof input.path === 'string' ? input.path : ''
+      const full = fullAccessFor(input)
+      const base = rootFor(input)
       if (many.length === 0 && !one) {
         return {
           text: 'Provide `path` (one file, e.g. "src/index.ts") or `paths` (an array of files to read in one call).',
@@ -105,22 +174,36 @@ export function createFileTools(getRoot: () => string, paths?: PathValidator): T
       }
       if (many.length > 0) {
         const capped = many.slice(0, 20)
-        const parts = await Promise.all(
-          capped.map(async (p) => {
-            try {
-              return `=== ${p} ===\n${await readOne(p)}`
-            } catch (err) {
-              return `=== ${p} ===\n[error: ${errorMessage(err)}]`
-            }
-          })
-        )
+        // Read in bounded-concurrency waves so a batch of large files can't load
+        // all 20 into memory at once, and stop once the cumulative text budget
+        // is reached (a huge combined blob would only be trimmed downstream).
+        const parts: string[] = []
+        let total = 0
+        let budgetHitAt = -1
+        for (let i = 0; i < capped.length; i += BATCH_READ_CONCURRENCY) {
+          if (total >= MAX_BATCH_TOTAL_BYTES) { budgetHitAt = i; break }
+          const wave = capped.slice(i, i + BATCH_READ_CONCURRENCY)
+          const results = await Promise.all(
+            wave.map(async (p) => {
+              try {
+                return `=== ${p} ===\n${await readOne(p, base, undefined, undefined, full)}`
+              } catch (err) {
+                return `=== ${p} ===\n[error: ${errorMessage(err)}]`
+              }
+            })
+          )
+          for (const r of results) { parts.push(r); total += Buffer.byteLength(r, 'utf8') }
+        }
+        const budgetNote = budgetHitAt >= 0
+          ? `\n\n… ${capped.length - budgetHitAt} file(s) omitted (batch size budget reached — read them in a follow-up call).`
+          : ''
         const extra = many.length > capped.length ? `\n\n… ${many.length - capped.length} more path(s) omitted (max 20 per call).` : ''
-        return { text: parts.join('\n\n') + extra }
+        return { text: parts.join('\n\n') + budgetNote + extra }
       }
       try {
         const offset = typeof input.offset === 'number' ? input.offset : undefined
         const limit = typeof input.limit === 'number' ? input.limit : undefined
-        return { text: await readOne(one, offset, limit) }
+        return { text: await readOne(one, base, offset, limit, full) }
       } catch (err) {
         return { text: errorMessage(err), isError: true }
       }
@@ -134,7 +217,7 @@ export function createFileTools(getRoot: () => string, paths?: PathValidator): T
       'writing a file from scratch or replacing all of it. To change PART of an existing file use edit_file ' +
       'instead — it preserves the rest. Missing parent directories are created automatically. RETURNS: the ' +
       'number of bytes written. Path is relative to the workspace root (e.g. "src/new.ts").',
-    workspaces: ['assistant', 'code', 'telegram'],
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
     destructive: true,
     inputSchema: {
       type: 'object',
@@ -146,7 +229,7 @@ export function createFileTools(getRoot: () => string, paths?: PathValidator): T
     },
     async run(input): Promise<ToolResult> {
       try {
-        const target = resolveJailed(input.path)
+        const target = resolveJailed(input.path, rootFor(input), fullAccessFor(input))
         const content = typeof input.content === 'string' ? input.content : String(input.content ?? '')
         // Guard against OOM (huge writes) and accidental binary/corrupt writes
         // (a NUL byte means the model handed us non-text content).
@@ -173,7 +256,7 @@ export function createFileTools(getRoot: () => string, paths?: PathValidator): T
       'must occur EXACTLY ONCE; include enough surrounding context (whitespace included) to make it unique. ' +
       'To create a file or replace it entirely, use write_file. RETURNS: the edited path with an approximate ' +
       '+added/-removed line count.',
-    workspaces: ['assistant', 'code', 'telegram'],
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
     destructive: true,
     inputSchema: {
       type: 'object',
@@ -186,7 +269,7 @@ export function createFileTools(getRoot: () => string, paths?: PathValidator): T
     },
     async run(input): Promise<ToolResult> {
       try {
-        const target = resolveJailed(input.path)
+        const target = resolveJailed(input.path, rootFor(input), fullAccessFor(input))
         const oldText = typeof input.oldText === 'string' ? input.oldText : ''
         const newText = typeof input.newText === 'string' ? input.newText : ''
         if (!oldText) return { text: 'oldText must be a non-empty snippet to replace (copy the exact text to change, including its indentation).', isError: true }
@@ -224,7 +307,7 @@ export function createFileTools(getRoot: () => string, paths?: PathValidator): T
       'names with subdirectories suffixed "/", capped at 500 entries (a "… N more" line indicates more). ' +
       'To find files anywhere in the tree use search_files; to read a file use read_file. Path is relative ' +
       'to the workspace root and defaults to the root.',
-    workspaces: ['assistant', 'code', 'telegram'],
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
     destructive: false,
     parallelSafe: true,
     timeoutMs: 15_000,
@@ -240,7 +323,7 @@ export function createFileTools(getRoot: () => string, paths?: PathValidator): T
     async run(input): Promise<ToolResult> {
       try {
         const rel = typeof input.path === 'string' && input.path.length > 0 ? input.path : '.'
-        const target = resolveJailed(rel)
+        const target = resolveJailed(rel, rootFor(input), fullAccessFor(input))
         const stat = await fs.stat(target)
         if (!stat.isDirectory()) return { text: `"${rel}" is not a directory (it may be a file — use read_file to read a file).`, isError: true }
         const entries = await fs.readdir(target, { withFileTypes: true })
@@ -261,4 +344,10 @@ export function createFileTools(getRoot: () => string, paths?: PathValidator): T
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
+}
+
+/** Reduce an arbitrary id (e.g. a WhatsApp JID) to ONE safe path segment for a
+ *  per-user subfolder — strip separators/traversal, keep it readable + bounded. */
+function sanitizeSegment(s: string): string {
+  return s.replace(/[^a-zA-Z0-9._@-]/g, '_').replace(/^\.+/, '').slice(0, 80) || 'user'
 }

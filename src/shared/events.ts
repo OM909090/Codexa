@@ -65,9 +65,27 @@ export interface BusEvents {
   'dep:check-result': (payload: { missing: string[]; present: string[] }) => void
   'session:created': (sessionId: string) => void
   'session:history': (sessionId: string, messages: import('./ipc').SessionMessage[]) => void
+  /**
+   * A session was permanently deleted (transcript removed). ChatService listens
+   * to drop any in-memory conversation→session cache entry that still points at
+   * the now-gone session id — otherwise the NEXT turn for that conversation
+   * would bind a conversation to a deleted session row and hit a
+   * `FOREIGN KEY constraint failed` (conversation_sessions → sessions), which is
+   * exactly what silently broke the Telegram/WhatsApp bridges after a delete.
+   */
+  'session:deleted': (sessionId: string) => void
   'whatsapp:state': (state: import('./types').WhatsAppState) => void
   'whatsapp:contacts': (contacts: import('./types').WhatsAppContact[]) => void
   'whatsapp:message': (message: import('./types').WhatsAppMessage) => void
+  /** A gateway relay actually DELIVERED a message to a resolved contact JID —
+   *  lets the agent-comm layer pin the recipient so their later reply can be
+   *  reported back to the workspace agent that asked (the async round-trip). */
+  'whatsapp:relay-sent': (p: { taskId: string; jid: string }) => void
+  /** Telegram equivalents: a relay delivered to a chat (`jid` = the chat id as a
+   *  string), and an inbound message arrived from a chat — together they drive
+   *  the Telegram relay reply round-trip (symmetric with WhatsApp). */
+  'telegram:relay-sent': (p: { taskId: string; jid: string }) => void
+  'telegram:inbound': (p: { chatId: string; text: string }) => void
   /** The knowledge graph changed (extraction/reindex ran) → renderer refresh. */
   'knowledge:changed': () => void
   /**
@@ -101,10 +119,39 @@ export interface BusEvents {
    */
   'activity:changed': (a: ActivitySnapshot) => void
   /**
+   * Inter-agent communication transition (the agent network): one workspace
+   * agent relayed a task to another and this is a state change of that exchange
+   * (sent → responded/timeout/failed). Forwarded to the renderer so the owner
+   * sees the traffic + gets a notification, and cached so a late-mounting view
+   * can seed its list.
+   */
+  'agent:comm': (record: import('./types').AgentCommRecord) => void
+  /**
    * An artifact was written/overwritten in the given `scope`. Lets artifact
    * surfaces refresh off a real signal instead of a done/tool heuristic.
    */
   'artifact:changed': (scope: string) => void
+  /**
+   * The agent opened a file in the in-app viewer pane (a created PDF/DOCX, or an
+   * explicit open_file). Forwarded to the renderer, which reveals the right-side
+   * 'files' surface and renders the payload (pdf/image/html/docx/markdown/text).
+   */
+  'file:open': (file: import('./types').OpenFile) => void
+  /**
+   * A workspace's `whiteboard.tldr` changed on disk (the agent drew via the
+   * tldraw MCP server / file tools, or another writer touched it). Forwarded to
+   * the renderer so the OPEN whiteboard canvas reloads live — the diagram builds
+   * up step-by-step as the agent draws, rather than only on (re)open.
+   */
+  'whiteboard:changed': (payload: { workspace: WorkspaceId }) => void
+  /**
+   * The agent asked to DRAW a diagram onto the shared editable whiteboard (via
+   * the `whiteboard_draw` tool — no MCP). A poke, per workspace: the open canvas
+   * pulls the buffered draw spec(s) and creates real, user-editable tldraw
+   * shapes. Buffered in main so a spec emitted before the lazy canvas mounts is
+   * still applied once it mounts (mount-race safe).
+   */
+  'whiteboard:draw': (payload: { workspace: WorkspaceId }) => void
   /**
    * A browser navigation / in-page DOM change invalidated the last `snapshot()`
    * / `inspectAt()` ref map (`reason` says why), signalling that a fresh

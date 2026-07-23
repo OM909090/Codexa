@@ -18,8 +18,11 @@ const APP_ENTRY_SUFFIXES: readonly string[] = ['/renderer/index.html', '/rendere
  * - `connect-src 'self' https:` — XHR/fetch to app or any HTTPS (LLM providers).
  * - `media-src 'self' blob:` — audio/video from app or blobs (voice).
  * - `worker-src 'self' blob:` — workers from app or blobs (Monaco editor).
- * - `frame-src 'none'` — no iframes whatsoever.
- * - `object-src 'none'` — no plugins/embeds.
+ * - `frame-src 'self' data: blob:` — the in-app file viewer renders the app's
+ *   OWN generated files (PDF via Chromium's viewer, HTML/DOCX in a sandboxed
+ *   iframe) from data:/blob: URLs. No remote origins are allowed, and the
+ *   HTML/DOCX iframes are additionally `sandbox`-restricted (no scripts).
+ * - `object-src 'none'` — no plugins/embeds (the viewer uses iframes, not object).
  * - `base-uri 'self'` — prevent base-tag hijacking.
  * - `form-action 'self'` — forms can only submit to the app itself.
  */
@@ -36,7 +39,7 @@ const CSP_POLICY = [
   "connect-src 'self' https: http://localhost:* ws://localhost:*",
   "media-src 'self' blob: data:",
   "worker-src 'self' blob:",
-  "frame-src 'none'",
+  "frame-src 'self' data: blob:",
   "object-src 'none'",
   "base-uri 'self'",
   "form-action 'self'"

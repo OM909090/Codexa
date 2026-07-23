@@ -101,7 +101,15 @@ export class ConfigService implements IConfigService {
     const backup = this.backupCorrupt(raw)
     if (backup) log.warn(`backed up unparseable settings to ${backup}`)
     const recovered = this.recover(parsed)
-    try { this.write(recovered) } catch { /* best-effort */ }
+    try {
+      this.write(recovered)
+    } catch (err) {
+      // Persisting the salvaged settings failed (disk full / EACCES). Non-fatal
+      // — we run with the recovered values in memory — but log WHY, because a
+      // silent swallow here meant a repeatedly-failing write looked like the
+      // salvage itself wasn't working across restarts.
+      log.warn('failed to persist recovered settings (continuing in-memory):', err)
+    }
     return recovered
   }
 

@@ -1,5 +1,5 @@
 import type { WorkspaceId } from '@shared/types'
-import { createLogger } from '@shared/logger'
+import { createLogger, logEvent } from '@shared/logger'
 import type { IToolRegistry, ToolResult } from '../../contracts'
 import type { Tool, ToolDefinition } from '../types'
 
@@ -93,6 +93,7 @@ export class ToolRegistry implements IToolRegistry {
   ): Promise<ToolResult> {
     const tool = this.tools.get(name)
     if (!tool) {
+      logEvent('tool', 'unknown', { name }, 'warn')
       return { text: `Unknown tool: ${name}`, isError: true }
     }
 
@@ -100,12 +101,27 @@ export class ToolRegistry implements IToolRegistry {
       return { text: `Tool ${name} aborted before execution`, isError: true }
     }
 
+    // Trace every dispatch (name + duration + outcome ONLY — never the input or
+    // result body, which can carry file contents / secrets) so the log shows
+    // exactly which tool ran, how long it took, and whether it failed. An error
+    // is logged at `warn` (visible), a success stays debug-only (file trace).
+    const startedAt = Date.now()
+    logEvent('tool', 'start', { name })
     try {
       // Long-running tools (e.g. subagent orchestration) opt out of the hard
       // timeout — they'd otherwise be killed mid-flight. Abort still propagates.
-      if (tool.longRunning) return await tool.run(input, signal)
-      return await this.withTimeout(tool, input, signal)
+      const result = tool.longRunning
+        ? await tool.run(input, signal)
+        : await this.withTimeout(tool, input, signal)
+      logEvent(
+        'tool',
+        result.isError ? 'error' : 'end',
+        { name, ms: Date.now() - startedAt, ok: !result.isError },
+        result.isError ? 'warn' : 'debug'
+      )
+      return result
     } catch (err) {
+      logEvent('tool', 'error', { name, ms: Date.now() - startedAt, error: errorMessage(err) }, 'warn')
       return { text: `Tool ${name} failed: ${errorMessage(err)}`, isError: true }
     }
   }
@@ -151,22 +167,20 @@ export class ToolRegistry implements IToolRegistry {
   }
 
   private static visibleIn(tool: Tool, workspace: WorkspaceId): boolean {
-    // The messaging workspaces (Telegram/WhatsApp) are granted FULL tool access
-    // — the same capability set as the assistant/code workspaces — per the
-    // owner's explicit configuration. Every builtin (file, shell, search,
-    // browser incl. interactive actions, desktop control, todos, artifacts,
-    // subagents/swarm, memory, web, media) is therefore available when driving
-    // the agent over Telegram/WhatsApp.
-    //
-    // SECURITY NOTE: this removes the previous per-workspace isolation for the
-    // chat bridges. It is safe ONLY because both bridges are authorization-
-    // gated at the entry point — Telegram obeys just the allow-listed owner
-    // chat id(s), and WhatsApp honors per-contact pause + the auto-reply switch
-    // — so unpaired third parties still cannot trigger tool execution. Tools
-    // that are also runtime-guarded (e.g. voice `say` is hidden on non-voice
-    // turns, screenshots on non-vision models) remain gated by the orchestrator
-    // regardless of this visibility grant.
-    if (workspace === 'telegram' || workspace === 'whatsapp') return true
+    // Each tool's `workspaces` field is the SINGLE source of truth for where it
+    // is exposed — there is no blanket per-workspace override. This is what
+    // makes the per-tool restrictions actually hold:
+    //   • assistant / code / telegram are owner-driven surfaces and list the
+    //     full capability set (file, shell, search, web, desktop + browser
+    //     control, subagents/swarm, MCP, memory, media).
+    //   • whatsapp is the external-contact surface: it lists every capability
+    //     tool EXCEPT the device-control ones (`desktop_*` / `browser_*`), so an
+    //     external contact can never drive the owner's screen or embedded
+    //     browser. That exclusion is expressed by those tools simply omitting
+    //     'whatsapp' from their `workspaces` array.
+    // Runtime gates still apply on top of visibility (e.g. `say` is hidden on
+    // non-voice turns, screenshots on non-vision models, destructive tools are
+    // approval-prompted in the UI workspaces).
     return tool.workspaces === 'all' || tool.workspaces.includes(workspace)
   }
 }

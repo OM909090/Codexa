@@ -1,4 +1,5 @@
 import type { ChannelHealth, WhatsAppStatus } from '@shared/types'
+import { logEvent } from '@shared/logger'
 import type { IEventBus } from '../contracts'
 
 /**
@@ -30,6 +31,16 @@ export function emitChannelHealth(
     ...(payload.detail ? { detail: payload.detail } : {}),
     at: Date.now()
   }
+  // Persist every liveness transition to the trace so a channel that silently
+  // drops/reconnects is diagnosable from the log. `detail` is already a safe
+  // human string (e.g. "polling conflict"); a disconnect is surfaced at `warn`
+  // so it's visible on the console too, healthy transitions stay debug-only.
+  logEvent(
+    'channel',
+    'health',
+    { channel: payload.channel, status: payload.status, detail: payload.detail },
+    payload.status === 'disconnected' ? 'warn' : 'debug'
+  )
   bus.emit('channel:health', health)
 }
 

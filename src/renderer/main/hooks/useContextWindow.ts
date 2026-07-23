@@ -10,7 +10,7 @@ import { codexa, hasBridge } from '../lib/api'
  * gauge and the backend's context-fitting agree on the assumed window, and the
  * gauge stays visible instead of silently rendering nothing.
  */
-const DEFAULT_CONTEXT_WINDOW = 128_000
+const DEFAULT_CONTEXT_WINDOW = 200_000
 
 export interface ContextWindowInfo {
   /** Active model's context window in tokens (falls back to a default when unknown). */
@@ -50,11 +50,24 @@ export function useContextWindow(workspace: WorkspaceId): ContextWindowInfo {
   useEffect(() => {
     if (!hasBridge) return
     let alive = true
+    // Provider identity (type + base URL) so a real provider SWITCH is handled
+    // differently from an unrelated settings change. On a switch: replace the
+    // model list (drop the old provider's models) AND reset the resolved model
+    // to the configured value (which the provider-switch flow sets to '' →
+    // clears), so the gauge stops sizing to the previous provider's window until
+    // the next usage event resolves the new one. On an unrelated change: keep the
+    // last non-empty list and the usage-derived model (no gauge flicker).
+    let prevKey: string | null = null
     const resolve = async () => {
       const [settings, ms] = await Promise.all([codexa.getSettings(), codexa.listModels()])
       if (!alive) return
-      setModels(ms)
-      if (settings.provider.model) setActiveModelId(settings.provider.model)
+      const key = `${settings.provider.type}|${settings.provider.baseURL}`
+      const providerChanged = prevKey !== null && key !== prevKey
+      const initial = prevKey === null
+      prevKey = key
+      if (initial || providerChanged || ms.length > 0) setModels(ms)
+      if (initial || providerChanged) setActiveModelId(settings.provider.model)
+      else if (settings.provider.model) setActiveModelId(settings.provider.model)
     }
     void resolve().catch(() => undefined)
     const unsub = codexa.onSettingsChanged(() => void resolve())
@@ -125,8 +138,12 @@ export function useContextWindow(workspace: WorkspaceId): ContextWindowInfo {
   const activeModel = models.find((m) => m.id === activeModelId)
   // Fall back to a sensible default window when the provider's /models omits
   // context_length (e.g. NVIDIA NIM) so the composer gauge is always visible
-  // instead of silently rendering nothing.
-  const contextWindow = activeModel?.contextLength ?? DEFAULT_CONTEXT_WINDOW
+  // instead of silently rendering nothing. Guard against a non-positive/NaN
+  // reported window too — `??` only catches null/undefined, but a 0/negative/NaN
+  // contextLength would make contextPct NaN and break the gauge stroke.
+  const reported = activeModel?.contextLength
+  const contextWindow =
+    typeof reported === 'number' && Number.isFinite(reported) && reported > 0 ? reported : DEFAULT_CONTEXT_WINDOW
   const supportsReasoning = activeModel?.reasoning ?? false
   const contextPct = Math.min(100, Math.max(0, Math.round((lastInputTokens / contextWindow) * 100)))
 

@@ -1,18 +1,15 @@
 import type { ChatMessage } from '@shared/types'
 import type { ModelInfo } from '@shared/ipc'
 import { effectiveBaseURL, type ProviderSettings, type ProviderType } from '@shared/settings'
-import { createLogger } from '@shared/logger'
+import { createLogger, logEvent } from '@shared/logger'
 import type { IConfigService, IProviderService, ProviderStreamEvent, ProviderCallOptions } from '../contracts'
 
 import { resolveDefaultModel } from './resolveDefaultModel'
-import { ProviderSemaphore } from './semaphore'
 import type { OpenAIModel } from './types'
 import { readContextLength, type ModelCapabilities } from './modelRegistry'
 import type { ModelProfile } from './profile'
 import { buildProfile } from './resolve'
 import {
-  MODELS_TIMEOUT_MS,
-  HEADER_TIMEOUT_MS,
   trimSlash,
   resolveFormat,
   versionedUrl,
@@ -30,6 +27,8 @@ import {
 } from './wire'
 import { hasImages } from './conversation'
 import { normalizeImageUrl } from './image'
+import { ProviderGateway, summarizeWireBody, type VisionCapability } from './gateway'
+import { effortsFor } from './reasoning'
 import { buildAnthropicBody, parseAnthropicStream } from './anthropic'
 import { buildOpenAIBody as buildOpenAIWireBody, parseOpenAIStream } from './openai'
 
@@ -50,8 +49,6 @@ const log = createLogger('provider')
  * the streaming retry loop.
  */
 export class ProviderService implements IProviderService {
-  /** Models that rejected image input — future calls strip images up-front. */
-  private readonly noImageModels = new Set<string>()
   /**
    * model id → unified {@link ModelProfile} (context/vision/reasoning/audio/
    * video/pricing/kind, each tagged with provenance), warmed from `/models`.
@@ -73,14 +70,25 @@ export class ProviderService implements IProviderService {
    * provider must NOT shadow the new one — so {@link provider} flushes them.
    */
   private providerIdentity = ''
-  /** Global cap on concurrent in-flight streams. */
-  private readonly sem = new ProviderSemaphore(() => this.config.get().limits.providerMaxConcurrent)
+  /**
+   * The single provider GATEWAY every request funnels through: PER-MODEL
+   * cooldown, global concurrency, image + wire-body preflight, and the actual
+   * network calls. Because this service is the one path every workspace /
+   * subagent / channel reaches the provider by, wiring the gateway here guards
+   * the whole app. Keying the cooldown by model means a route the upstream
+   * rejects (a Claude 400 that trips the proxy breaker) fast-fails ONLY that
+   * model — the models that work keep working, so one bad model can no longer
+   * break every workspace. Injectable so tests can pre-arm a model's cooldown or
+   * cap concurrency; defaults to one sized from the live concurrency limit.
+   */
+  private readonly gateway: ProviderGateway
 
-  constructor(private readonly config: IConfigService) {
+  constructor(private readonly config: IConfigService, gateway?: ProviderGateway) {
     // Seed the cache identity from the CURRENT provider so the first cache read
     // doesn't spuriously flush (the caches start empty anyway) — only a GENUINE
     // provider change from here on invalidates them.
     this.providerIdentity = this.providerKey(this.config.get().provider)
+    this.gateway = gateway ?? new ProviderGateway(() => this.config.get().limits.providerMaxConcurrent)
   }
 
   /** Cheap identity of the provider a cache belongs to: type · effective base
@@ -91,23 +99,26 @@ export class ProviderService implements IProviderService {
   }
 
   /**
-   * Self-healing cache guard. The model capability caches ({@link profiles},
-   * {@link noImageModels}) are specific to ONE provider+endpoint+key, so
-   * switching provider (nvidia ↔ custom) or changing the baseURL/apiKey must
-   * invalidate them — otherwise a model id cached for provider A would shadow a
-   * different provider B, and every workspace would read stale cross-provider
-   * data. We detect it lazily by comparing a cheap identity string, and call
-   * this from EVERY cache-touching entry point ({@link provider},
-   * {@link resolvedProfile}, {@link cachedModels}) so no read path can observe a
-   * cache that belongs to a previously-selected provider. Settings are read
-   * fresh each call, so the switch takes effect immediately for all workspaces.
+   * Self-healing cache guard. The model capability cache ({@link profiles}) is
+   * specific to ONE provider+endpoint+key, so switching provider (nvidia ↔
+   * custom) or changing the baseURL/apiKey must invalidate it — otherwise a
+   * model id cached for provider A would shadow a different provider B, and
+   * every workspace would read stale cross-provider data. We detect it lazily by
+   * comparing a cheap identity string, and call this from EVERY cache-touching
+   * entry point ({@link provider}, {@link resolvedProfile}, {@link cachedModels})
+   * so no read path can observe a cache that belongs to a previously-selected
+   * provider. Settings are read fresh each call, so the switch takes effect
+   * immediately for all workspaces.
    */
   private syncCaches(): void {
     const identity = this.providerKey(this.config.get().provider)
     if (identity !== this.providerIdentity) {
       this.providerIdentity = identity
       this.profiles.clear()
-      this.noImageModels.clear()
+      // Cooldowns belong to the PREVIOUS provider account. Switching provider /
+      // editing the base URL or API key means those lockouts are irrelevant to
+      // the freshly-configured one, so stale cooldowns must never block it.
+      this.gateway.clearCooldowns()
     }
   }
 
@@ -140,18 +151,31 @@ export class ProviderService implements IProviderService {
   }
 
   /**
-   * Vision capability of the resolved model. A model that rejected image input
-   * at runtime is 'no'; otherwise consult the cached /models data, returning
-   * 'unknown' if never listed.
+   * Vision capability of the resolved model: the user's per-model override
+   * (Layer 7) when set, otherwise the cached /models data — returning 'unknown'
+   * when the model is unlisted or advertised no modality metadata. This is the
+   * SINGLE source of truth for whether images are sent; there is no runtime
+   * "learned no-vision" signal (a genuine rejection surfaces as a clear error,
+   * never a silent image strip).
    */
-  modelVision(): 'yes' | 'no' | 'unknown' {
-    const model = this.resolveModel()
-    if (this.noImageModels.has(model)) return 'no'
-    const p = this.profiles.get(model)
-    // Not listed yet, or NO signal (default provenance) → stay neutral so the
-    // caller doesn't pre-strip images from a possibly-vision model.
-    if (!p || p.vision.source === 'default') return 'unknown'
-    return p.vision.value ? 'yes' : 'no'
+  modelVision(): VisionCapability {
+    return this.visionStateFor(this.resolveModel())
+  }
+
+  /** Resolve vision once from override + profile provenance for every caller. */
+  private visionStateFor(model: string): VisionCapability {
+    const ov = this.overrideFor(model)
+    if (ov?.vision !== undefined) return ov.vision ? 'yes' : 'no'
+    const vision = this.resolvedProfile(model).vision
+    return vision.source === 'default' ? 'unknown' : vision.value ? 'yes' : 'no'
+  }
+
+  /** Layer 7 — the user's per-model capability override for `model`, if any. The
+   *  TOP precedence layer: a set field wins over every inference layer (an
+   *  explicit user assertion is authoritative). Read fresh from config so an
+   *  edit takes effect on the very next call. */
+  private overrideFor(model: string): { vision?: boolean; reasoning?: boolean; contextWindow?: number } | undefined {
+    return this.config.get().provider.modelOverrides?.[model]
   }
 
   /**
@@ -161,7 +185,10 @@ export class ProviderService implements IProviderService {
    * (fitting + compaction).
    */
   contextWindowFor(model?: string): number {
-    return this.resolvedProfile(this.resolveModel(model)).contextWindow.value
+    const m = this.resolveModel(model)
+    const ov = this.overrideFor(m)
+    if (ov?.contextWindow !== undefined) return ov.contextWindow
+    return this.resolvedProfile(m).contextWindow.value
   }
 
   /**
@@ -176,7 +203,8 @@ export class ProviderService implements IProviderService {
     // be returned here (this path is reached with an explicit model id that
     // bypasses provider(), so the guard must run explicitly).
     this.syncCaches()
-    return this.profiles.get(model) ?? buildProfile({ id: model }, this.config.get().provider.type)
+    const p = this.config.get().provider
+    return this.profiles.get(model) ?? buildProfile({ id: model }, p.type, effectiveBaseURL(p))
   }
 
   /**
@@ -191,21 +219,30 @@ export class ProviderService implements IProviderService {
    *     unlisted model);
    *   • `reasoning` prefers the REGISTRY's reported value; the name-hint fallback
    *     ({@link detectReasoningByName}) applies ONLY when the registry is silent;
-   *   • `vision` treats a model that rejected images at runtime as non-vision,
-   *     consistent with {@link modelVision}.
+   *   • `vision` is the user override (Layer 7) when set, else the resolved
+   *     profile value — consistent with {@link modelVision}.
    */
   capabilitiesFor(model?: string): ModelCapabilities {
     const m = this.resolveModel(model)
     const p = this.resolvedProfile(m)
-    const vision = this.noImageModels.has(m) ? false : p.vision.value
+    const ov = this.overrideFor(m)
+    // Layer 7 override wins over inference; preserve provenance as tri-state so
+    // unknown custom models are never mislabeled as definitively text-only.
+    const visionState = this.visionStateFor(m)
+    const vision = visionState === 'yes'
+    const reasoning = ov?.reasoning !== undefined ? ov.reasoning : p.reasoning.value
     return {
       model: m,
-      contextLength: p.contextWindow.value,
+      // Routed through contextWindowFor so the override (and default) are applied
+      // identically — capabilitiesFor.contextLength must equal contextWindowFor.
+      contextLength: this.contextWindowFor(m),
       vision,
+      visionState,
       ...(p.audio ? { audio: p.audio.value } : {}),
       ...(p.video ? { video: p.video.value } : {}),
-      reasoning: p.reasoning.value,
-      efforts: p.efforts,
+      reasoning,
+      // When the user overrides reasoning, offer the matching effort ladder.
+      efforts: ov?.reasoning !== undefined ? effortsFor(ov.reasoning) : p.efforts,
       ...(p.pricing ? { pricing: { prompt: p.pricing.prompt, completion: p.pricing.completion } } : {})
     }
   }
@@ -245,13 +282,10 @@ export class ProviderService implements IProviderService {
     // Try sensible candidates and use the first that returns a usable list.
     for (const url of modelsUrlCandidates(baseURL)) {
       try {
-        const res = await fetch(url, {
-          method: 'GET',
-          headers: { Authorization: `Bearer ${apiKey}` },
-          // Bound each probe so a hung provider can't leave the picker awaiting
-          // forever; a timeout is caught below and moves to the next candidate.
-          signal: AbortSignal.timeout(MODELS_TIMEOUT_MS)
-        })
+        // Every probe goes through the gateway's single bounded fetch so a hung
+        // provider can't leave the picker awaiting forever; a timeout throws and
+        // is caught below, moving on to the next candidate URL.
+        const res = await this.gateway.fetchModels(url, apiKey)
         if (!res.ok) continue
         const body = (await res.json()) as { data?: unknown }
         let data = Array.isArray(body.data) ? body.data : []
@@ -260,7 +294,7 @@ export class ProviderService implements IProviderService {
         // detail endpoint to recover the true window/capabilities.
         if (ownerType === 'custom') data = await this.enrichMissingContext(baseURL, apiKey, data)
         const models = data
-          .map((raw) => this.toModelInfo(raw, ownerType, ownerIdentity))
+          .map((raw) => this.toModelInfo(raw, ownerType, ownerIdentity, baseURL))
           .filter((m): m is ModelInfo => m !== null)
         if (models.length > 0) return models
       } catch {
@@ -320,11 +354,7 @@ export class ProviderService implements IProviderService {
   private async fetchModelDetail(baseURL: string, apiKey: string, id: string): Promise<Record<string, unknown> | null> {
     for (const url of modelDetailUrlCandidates(baseURL, id)) {
       try {
-        const res = await fetch(url, {
-          method: 'GET',
-          headers: { Authorization: `Bearer ${apiKey}` },
-          signal: AbortSignal.timeout(MODELS_TIMEOUT_MS)
-        })
+        const res = await this.gateway.fetchModels(url, apiKey)
         if (!res.ok) continue
         const body = (await res.json()) as Record<string, unknown>
         // Some providers wrap the record as { data: {...} }; unwrap when present.
@@ -351,11 +381,11 @@ export class ProviderService implements IProviderService {
    * the user switched providers still returns its ModelInfo to the caller but
    * never pollutes the new provider's cache with the old provider's models.
    */
-  private toModelInfo(raw: unknown, ownerType: ProviderType, ownerIdentity: string): ModelInfo | null {
+  private toModelInfo(raw: unknown, ownerType: ProviderType, ownerIdentity: string, baseURL: string): ModelInfo | null {
     if (typeof raw !== 'object' || raw === null) return null
     const m = raw as OpenAIModel & { display_name?: string }
     if (typeof m.id !== 'string') return null
-    const profile = buildProfile(m, ownerType)
+    const profile = buildProfile(m, ownerType, baseURL)
     // Read the live identity WITHOUT syncing (syncCaches would flush here); only
     // warm the cache when this listing still owns the current provider.
     if (this.providerKey(this.config.get().provider) === ownerIdentity) {
@@ -431,6 +461,19 @@ export class ProviderService implements IProviderService {
       return
     }
 
+    // ── Per-model cooldown gate ─────────────────────────────────────────────
+    // The upstream (or the proxy's circuit breaker) may have put THIS model on a
+    // multi-minute cooldown after a rejected request; while it's active every
+    // request for it is replayed the same error, and sending into the window can
+    // EXTEND it. Fast-fail locally WITHOUT a network call — but ONLY for this
+    // model, so a broken route (e.g. a Claude model the proxy rejects) can't
+    // lock out the models that still work (a GPT route on the same account).
+    // This is what stops one bad model from breaking every workspace.
+    if (this.gateway.cooldownActive(model)) {
+      yield { type: 'error', message: this.gateway.cooldownMessage(model) }
+      return
+    }
+
     // Per-call overrides (subagents run a cheaper model / lower effort).
     const p: ProviderSettings = {
       ...base,
@@ -441,7 +484,7 @@ export class ProviderService implements IProviderService {
 
     // Bound global stream concurrency (orchestrator + parallel subagents) so a
     // large fan-out can't stampede the provider into rate limits.
-    const releaseSlot = await this.sem.acquire(signal)
+    const releaseSlot = await this.gateway.acquire(signal)
     if (signal.aborted) {
       releaseSlot()
       yield { type: 'stop' }
@@ -472,68 +515,104 @@ export class ProviderService implements IProviderService {
         if (format === 'anthropic') headers['anthropic-version'] = '2023-06-01'
       }
 
-      // Pre-strip images when we ALREADY know the model has no vision — from a
-      // prior runtime rejection OR the /models capability data — so a screenshot
-      // turn on a text-only model continues (with a note) instead of eating a
-      // guaranteed error round-trip first.
-      const knownProfile = this.profiles.get(model)
-      let stripImages =
-        this.noImageModels.has(model) ||
-        (knownProfile !== undefined && knownProfile.vision.source !== 'default' && !knownProfile.vision.value)
-
-      // Context fitting needs the model's real context length. On a cold start the
-      // cache is empty until /models is fetched, so warm it once (bounded, and
-      // signal-aware so a user cancel bails immediately) before the first call.
+      // Context fitting + capability resolution need the model's real /models
+      // data. On a cold start the cache is empty until fetched, so warm it once
+      // (bounded, signal-aware so a user cancel bails immediately) up front, so
+      // the gateway below sees the most-informed vision capability.
       if (!this.profiles.has(model)) {
         await Promise.race([this.ensurePricing(), sleep(4_000, signal)])
       }
 
-      // Normalize any images to a provider-SAFE format (media type matched to
-      // the real bytes; exotic formats transcoded to PNG) BEFORE building the
-      // body. A mislabeled/unsupported image is a hard 400 on strict providers
-      // (e.g. Bedrock) that can trip a provider-wide cooldown which then fails
-      // EVERY subsequent request — normalizing up front is what prevents it.
-      // Skipped when already stripping (no-vision model): images are dropped
-      // anyway, so there's nothing to convert.
-      let convo = messages
-      if (!stripImages && hasImages(messages)) {
-        const norm = await this.normalizeImages(messages)
-        convo = norm.messages
-        if (norm.dropped > 0) {
-          yield {
-            type: 'notice',
-            message: `${norm.dropped} image(s) couldn't be converted to a format the model accepts and were omitted from this turn.`
-          }
-        }
+      // ── Preflight gateway ──────────────────────────────────────────────────
+      // Every workspace/subagent/channel funnels through this single stream(),
+      // so this is the ONE chokepoint that guards the provider. Resolve the
+      // model's vision capability (user override → resolved profile → 'unknown')
+      // and VERIFY/normalize every image BEFORE the body is built: a mislabeled/
+      // oversized/unsupported image is a hard 400 that can trip a provider-wide
+      // cooldown, so we never let one reach the provider. A model KNOWN to lack
+      // vision omits images with a clear notice instead of eating a guaranteed
+      // error round-trip (the UI also blocks attaching images to such models).
+      // `unknown` stays optimistic (a capable-but-unlisted model is never denied
+      // vision); if such a model turns out to reject the image, that surfaces as
+      // a CLEAR error below — images are NEVER silently stripped and re-sent.
+      const knownProfile = this.profiles.get(model)
+      const visionOverride = this.overrideFor(model)?.vision
+      const vision: VisionCapability =
+        visionOverride !== undefined
+          ? visionOverride
+            ? 'yes'
+            : 'no'
+          : !knownProfile || knownProfile.vision.source === 'default'
+            ? 'unknown'
+            : knownProfile.vision.value
+              ? 'yes'
+              : 'no'
+      const pre = await this.gateway.preflightImages(
+        { messages, vision },
+        { normalizeImage: (u) => normalizeImageUrl(u) }
+      )
+      // The image policy is decided ONCE, up front. There is deliberately no
+      // runtime strip-and-retry fallback: `stripImages` is fixed for the whole
+      // request (true only for a model KNOWN to lack vision).
+      const stripImages = pre.stripImages
+      const convo = pre.messages
+      for (const message of pre.notices) {
+        yield { type: 'notice', message }
       }
 
-      const request = (strip: boolean): Promise<Response> => {
-        // Bound HEADER acquisition only: compose a timeout controller with the
-        // caller's signal and clear the timer once the response resolves, so this
-        // deadline covers "time to first headers", never the long body stream.
-        const timeoutCtl = new AbortController()
-        const timer = setTimeout(
-          () => timeoutCtl.abort(new Error(`provider did not respond within ${HEADER_TIMEOUT_MS}ms`)),
-          HEADER_TIMEOUT_MS
-        )
-        const combined = AbortSignal.any([signal, timeoutCtl.signal])
-        const body = JSON.stringify(
-          format === 'anthropic'
-            ? this.buildBody(convo, tools, p, strip)
-            : this.buildOpenAIBody(convo, tools, p, strip)
-        )
-        return fetch(url, {
-          method: 'POST',
-          headers,
-          body,
-          signal: combined
-        }).finally(() => clearTimeout(timer))
+      // ── Wire-body preflight (the LAST gate before the network) ─────────────
+      // Build the body ONCE (the image-strip decision is fixed for the whole
+      // request, so it never changes across retries), then:
+      //   1. SANITIZE every tool schema to a conservative, broadly-accepted
+      //      JSON-Schema subset — a strict backend (CodeWhisperer behind the
+      //      Kiro proxy, Bedrock) rejects the WHOLE request over one MCP tool
+      //      schema that uses $ref/anyOf/oneOf/allOf/not/nullable, and answers
+      //      with a multi-minute account cooldown that then fails even valid text;
+      //   2. VALIDATE the result and, if a structural invariant is still broken,
+      //      REJECT it here with a clear reason — so a malformed body never
+      //      reaches the provider, burns a request, or trips the cooldown.
+      const builtBody =
+        format === 'anthropic'
+          ? this.buildBody(convo, tools, p, stripImages)
+          : this.buildOpenAIBody(convo, tools, p, stripImages)
+      const pf = this.gateway.preflightBody(builtBody, format)
+      if (!pf.ok) {
+        // Terminal + local: do NOT hit the provider. Retrying an invalid body
+        // only earns a 400 and can extend the model's cooldown.
+        yield {
+          type: 'error',
+          message:
+            `Request blocked before sending — ${pf.reason}. ` +
+            'This was rejected locally to avoid a provider 400 and account cooldown; fix the input rather than retrying.'
+        }
+        return
       }
+      const safeBody = pf.body
+      const bodyJson = JSON.stringify(safeBody)
+
+      // Trace the outbound request SHAPE only — model, wire format, host, and
+      // message/tool COUNTS. Never the prompt/messages, tool arguments, or the
+      // api key (host is credential-free). This is the "what did we send, to
+      // whom" half of the provider trace; the response/error half is below.
+      logEvent('provider', 'request', {
+        model,
+        format,
+        host: hostOf(url),
+        messages: convo.length,
+        tools: Array.isArray(tools) ? tools.length : 0
+      })
+      const requestStartedAt = Date.now()
+
+      // Every chat POST goes through the gateway's single bounded fetch (a header
+      // timeout composed with the caller's signal) — the ONE place a provider
+      // chat request leaves the app.
+      const request = (): Promise<Response> => this.gateway.fetchChat(url, headers, bodyJson, signal)
 
       // Acquire a streaming response with retry. Transient failures (429, 5xx,
       // network) back off with escalating delay up to the attempt/budget caps;
-      // image-input errors trigger a one-shot image-strip retry (not counted);
-      // permanent client errors fail fast.
+      // permanent client errors fail fast. A genuine image rejection is a
+      // permanent client error too: it surfaces with a clear, actionable hint
+      // (see below) — images are NEVER silently stripped and re-sent.
       let resBody: ReadableStream<Uint8Array> | NodeJS.ReadableStream
       let attempt = 0
       for (;;) {
@@ -544,7 +623,7 @@ export class ProviderService implements IProviderService {
 
         let res: Response
         try {
-          res = await request(stripImages)
+          res = await request()
         } catch (err) {
           // A user Stop aborts the shared signal and rejects the in-flight fetch —
           // a clean cancellation, not a network failure.
@@ -564,6 +643,7 @@ export class ProviderService implements IProviderService {
             attempt++
             continue
           }
+          logEvent('provider', 'error', { model, kind: 'network', attempts: attempt + 1 }, 'warn')
           yield { type: 'error', message: `${errorMessage(err)} (gave up after ${attempt + 1} attempt(s))` }
           return
         }
@@ -573,6 +653,7 @@ export class ProviderService implements IProviderService {
             yield { type: 'error', message: 'Provider response had no body' }
             return
           }
+          logEvent('provider', 'response', { model, status: res.status, ttfbMs: Date.now() - requestStartedAt })
           resBody = res.body
           break
         }
@@ -582,35 +663,27 @@ export class ProviderService implements IProviderService {
 
         // A cooldown replay ("reset after Nm" / REQUEST_BODY_INVALID) is the
         // gateway returning the SAME error to EVERY request until it expires.
-        // Stripping images or retrying into it is futile and can EXTEND it, so
-        // never treat it as an image error — fall through and surface it.
+        // Retrying into it is futile and can EXTEND it, so it is terminal.
         const cooldown = isCooldownError(detail)
 
-        // Image-input error → strip images and retry immediately (one-shot).
-        // Trigger on an explicit image rejection OR — as a safety net so the loop
-        // never dead-ends on a picture — on any generic 400/422 when images are
-        // present and we haven't stripped yet. Suppressed during a cooldown.
-        const definiteImageError = !cooldown && isImageInputError(res.status, detail)
-        if (
-          !cooldown &&
-          !stripImages &&
-          hasImages(convo) &&
-          (definiteImageError || res.status === 400 || res.status === 422)
-        ) {
-          // Only PERMANENTLY brand the model no-vision on a DEFINITIVE rejection;
-          // a generic 400/422 can be transient/unrelated, so strip-and-retry once
-          // without persisting (a real image problem is still caught by the
-          // explicit check above).
-          if (definiteImageError) {
-            this.noImageModels.add(model)
-            log.warn(`model ${model} rejected image input (${res.status}); marking no-vision and continuing text-only`)
-          } else {
-            log.warn(`model ${model} returned ${res.status} with images present; retrying once text-only (not marking no-vision)`)
-          }
-          stripImages = true
-          yield { type: 'notice', message: 'Retrying without images for this request.' }
-          continue
+        // Diagnostic (secret-free): a 400 / cooldown means the strict backend
+        // rejected the body we sent AFTER our local sanitize+validate passed —
+        // i.e. the sanitizer missed a construct this provider dislikes. Log the
+        // body's SHAPE (tool names, message roles, sizes — never content or
+        // secrets) so a recurring REQUEST_BODY_INVALID is diagnosable instead of
+        // opaque: the offending tool schema or message structure is right here.
+        if (res.status === 400 || cooldown) {
+          log.warn(`provider rejected the request body (status ${res.status}); ${summarizeWireBody(safeBody, format)}`)
         }
+
+        // Does the provider's OWN error text implicate an image we sent
+        // (IMAGE_FORMAT_UNSUPPORTED / mime mismatch / "could not process
+        // image")? Used ONLY to enrich the surfaced error with an actionable
+        // hint — there is deliberately NO image-strip retry. The user asked that
+        // images never be silently dropped and re-sent, so a real rejection is
+        // reported plainly and the user decides (remove the image, or switch to
+        // a vision-capable model).
+        const imageError = isImageInputError(res.status, detail)
 
         // Transient error → back off and retry within the attempt + wait budget.
         // Honor a 429 Retry-After (seconds, capped) so a hostile header can't
@@ -620,7 +693,7 @@ export class ProviderService implements IProviderService {
           res.status === 429 && Number.isFinite(retryAfter) && retryAfter > 0
             ? Math.min(retryAfter * 1000, 60_000)
             : retryDelayMs(attempt)
-        if (isTransient(res.status) && attempt < maxRetries && retryWaitMs + delay <= retryBudgetMs) {
+        if (!cooldown && isTransient(res.status) && attempt < maxRetries && retryWaitMs + delay <= retryBudgetMs) {
           retryWaitMs += delay
           log.warn(`provider ${res.status}, retry ${attempt + 1}/${maxRetries} in ${delay / 1000}s`)
           const reason = res.status === 429 ? 'rate limited' : `provider error ${res.status}`
@@ -633,19 +706,35 @@ export class ProviderService implements IProviderService {
           continue
         }
 
-        // Permanent error (or retries/budget exhausted) → surface it. For a
+        // Permanent error (or retries/budget exhausted) → surface it with an
+        // actionable hint. When an image we sent was the cause, say so plainly
+        // and point to the fix (remove the image or switch to a vision-capable
+        // model) — the image is never silently stripped and retried. For a
         // cooldown replay, append how long the provider is locked out so the
-        // failure reads as "wait", not "broken", and the orchestrator won't
-        // burn auto-resume attempts hammering it (it classifies this terminal).
+        // failure reads as "wait", not "broken", and the orchestrator won't burn
+        // auto-resume attempts hammering it (it classifies this terminal).
+        const imageWasRejected = imageError && hasImages(convo)
         if (cooldown) {
           const resetMs = parseResetHintMs(detail)
-          const hint = resetMs
-            ? ` The provider is in a cooldown after a rejected request — try again in ~${Math.ceil(resetMs / 1000)}s.`
-            : ' The provider rejected a request and is briefly cooling down — try again shortly.'
+          // Record THIS model's cooldown once so every other in-flight/next
+          // request for the same model (any workspace, any subagent) fast-fails
+          // locally until it lifts — instead of each one hammering the upstream
+          // and extending the window. Keyed by model, so a rejected route can't
+          // knock out the models that are still working.
+          this.gateway.recordCooldown(model, resetMs, imageWasRejected ? 'a rejected image' : 'a rejected request')
+          const wait = resetMs ? `try again in ~${Math.ceil(resetMs / 1000)}s` : 'try again shortly'
+          const hint = imageWasRejected
+            ? ` This model rejected the attached image — it can\u2019t process images. Remove the image (or switch to a vision-capable model), then ${wait}.`
+            : ` The provider is in a cooldown after a rejected request — ${wait}.`
+          logEvent('provider', 'error', { model, status: res.status, kind: 'cooldown' }, 'warn')
           yield { type: 'error', message: failMessage(res, detail) + hint }
           return
         }
-        yield { type: 'error', message: failMessage(res, detail) }
+        const imageHint = imageWasRejected
+          ? ' This model rejected the attached image \u2014 it likely can\u2019t process images. Remove the image or switch to a vision-capable model.'
+          : ''
+        logEvent('provider', 'error', { model, status: res.status, kind: 'permanent' }, 'warn')
+        yield { type: 'error', message: failMessage(res, detail) + imageHint }
         return
       }
 
@@ -688,7 +777,14 @@ export class ProviderService implements IProviderService {
     this.pricingFetchIdentity = identity
     const fetchPromise = this.listModels()
       .then(() => undefined)
-      .catch(() => undefined)
+      .catch((err) => {
+        // Model discovery is best-effort warming (stream() still surfaces a
+        // clear error if the model is ultimately unresolved), but swallowing the
+        // reason made a mis-set base URL / key look like an empty picker with no
+        // clue why. Record it in the trace at debug so it's diagnosable.
+        logEvent('provider', 'models_discovery_failed', { error: errorMessage(err) })
+        return undefined
+      })
       .finally(() => {
         // Only clear if a newer fetch (for a different provider) hasn't replaced
         // us — otherwise we'd wipe the newer in-flight promise.
@@ -696,51 +792,6 @@ export class ProviderService implements IProviderService {
       })
     this.pricingFetch = fetchPromise
     return this.pricingFetch
-  }
-
-  /**
-   * Rewrite every image in a message list to a provider-SAFE data URL (media
-   * type matched to the real bytes; GIF/WebP/BMP/other transcoded to PNG via
-   * {@link normalizeImageUrl}). Returns a shallow-cloned list (persisted history
-   * is NEVER mutated) plus the count of images that couldn't be converted and
-   * were therefore omitted. Run once per stream, before the body is built, so a
-   * bad image never reaches the provider and trips its cooldown.
-   */
-  private async normalizeImages(
-    messages: ChatMessage[]
-  ): Promise<{ messages: ChatMessage[]; dropped: number }> {
-    let dropped = 0
-    const normList = async (urls: string[]): Promise<string[]> => {
-      const out: string[] = []
-      for (const u of urls) {
-        const safe = await normalizeImageUrl(u)
-        if (safe) out.push(safe)
-        else dropped++
-      }
-      return out
-    }
-    const out: ChatMessage[] = []
-    for (const m of messages) {
-      let mm: ChatMessage = m
-      if (m.images && m.images.length > 0) {
-        const imgs = await normList(m.images)
-        mm = { ...mm, images: imgs.length ? imgs : undefined }
-      }
-      if (mm.toolResults && mm.toolResults.length > 0) {
-        const trs: NonNullable<ChatMessage['toolResults']> = []
-        for (const r of mm.toolResults) {
-          if (r.images && r.images.length > 0) {
-            const imgs = await normList(r.images)
-            trs.push({ ...r, images: imgs.length ? imgs : undefined })
-          } else {
-            trs.push(r)
-          }
-        }
-        mm = { ...mm, toolResults: trs }
-      }
-      out.push(mm)
-    }
-    return { messages: out, dropped }
   }
 
   /**
@@ -787,5 +838,15 @@ export class ProviderService implements IProviderService {
     // runs even on the explicit-model path, which bypasses provider().
     const p = this.resolvedProfile(this.resolveModel(model))
     return p.contextWindow.source === 'provider' ? p.contextWindow.value : undefined
+  }
+}
+
+/** Hostname of a URL for the trace — never the path/query (which can carry ids)
+ *  and never credentials. Returns 'unknown' for an unparseable URL. */
+function hostOf(url: string): string {
+  try {
+    return new URL(url).host
+  } catch {
+    return 'unknown'
   }
 }

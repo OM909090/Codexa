@@ -15,7 +15,13 @@
  *
  * It is deliberately dependency-free (no native tokenizer required) so it works
  * offline in the packaged app; the heuristic is content-aware rather than flat.
+ *
+ * The per-turn / per-tool token ESTIMATORS ({@link estimateMessageTokens},
+ * {@link estimateToolTokens}) also live here — they are the only consumers that
+ * matter and they defer every count to the shared {@link tokenService}, so all
+ * budgeting is content-aware and identical everywhere (no scattered chars/4).
  */
+import type { ChatMessage } from '@shared/types'
 
 /** Estimation seam. Implementations must be synchronous and cheap. */
 export interface ITokenService {
@@ -103,3 +109,44 @@ export class TokenService implements ITokenService {
 
 /** Shared default instance. Consumers may inject their own for testing. */
 export const tokenService: ITokenService = new TokenService()
+
+// ── Per-turn / per-tool token estimators (merged from the former tokens.ts) ──
+// Both defer every count to the shared tokenService above, so budgeting is
+// content-aware and identical to every other consumer (no scattered chars/4).
+
+/**
+ * Flat per-image token charge. Vision blocks aren't text, so the tokenizer
+ * can't size them; providers bill a roughly fixed cost per image, so we reserve
+ * a conservative block cost to keep image-heavy turns inside the window.
+ */
+const IMAGE_TOKEN_COST = 1_400
+
+/**
+ * Estimate the tokens one conversation turn consumes: its text content, any
+ * tool-call inputs (as JSON) and names, any tool-result text, plus a flat block
+ * cost per attached image (message images + images riding inside tool results).
+ */
+export function estimateMessageTokens(m: ChatMessage): number {
+  let tokens = tokenService.countText(m.content)
+  if (m.toolUses) {
+    for (const t of m.toolUses) tokens += tokenService.countJson(t.input) + tokenService.countText(t.name)
+  }
+  if (m.toolResults) {
+    for (const r of m.toolResults) tokens += tokenService.countText(r.content)
+  }
+  const imageCount =
+    (m.images?.length ?? 0) + (m.toolResults?.reduce((n, r) => n + (r.images?.length ?? 0), 0) ?? 0)
+  return tokens + imageCount * IMAGE_TOKEN_COST
+}
+
+/**
+ * Estimate the tokens the tool JSON schemas add to the request. A large tool
+ * set (built-ins + MCP) can consume thousands of tokens after serialization, so
+ * this reservation keeps them from silently pushing a request over the window.
+ */
+export function estimateToolTokens(tools: unknown[]): number {
+  if (!tools || tools.length === 0) return 0
+  let tokens = 0
+  for (const t of tools) tokens += tokenService.countJson(t)
+  return tokens
+}

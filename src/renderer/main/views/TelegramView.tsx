@@ -1,18 +1,23 @@
 import { useEffect, useMemo, useState } from 'react'
 import { motion } from 'framer-motion'
-import { Send, Power, MessageSquare, Bot, Activity, Wifi, WifiOff, Loader2, Users, ShieldAlert } from 'lucide-react'
+import { Send, Power, MessageSquare, Bot, Activity, Wifi, WifiOff, Loader2, Users, ShieldAlert, FolderOpen } from 'lucide-react'
 import type { SessionEntry } from '@shared/ipc'
 import type { ChannelHealth } from '@shared/types'
 import { codexa, hasBridge } from '../lib/api'
 import { useSettings } from '../hooks/useSettings'
 import { useAgentStream } from '../hooks/useAgentStream'
+import { deriveAgentActivity } from '../lib/agentActivity'
 import { useAgentControl } from '../hooks/useAgentControl'
+import { useFileTabs } from '../hooks/useFileTabs'
+import { useRenderArtifacts } from '../hooks/useRenderArtifacts'
 import { useChannelHealth } from '../hooks/useChannelHealth'
 import { useStickToBottom } from '../hooks/useStickToBottom'
+import { useWorkspaceFiles } from '../hooks/useWorkspaceFiles'
 import { Toggle } from '../components/Toggle'
 import { Composer } from '../components/Composer'
 import { MessageList } from '../components/MessageList'
-import { AgentBrowserPane } from './AgentBrowserPane'
+import { RenderDock } from './RenderDock'
+import { WorkspaceFilesPane } from './WorkspaceFilesPane'
 import { pushToast } from '../components/Toast'
 import { formatRelativeTime } from '../lib/format'
 import { fadeUp } from '../lib/motion'
@@ -26,14 +31,27 @@ export function TelegramView() {
   // the shared AgentBrowserPane in-place instead of yanking the user to the
   // standalone Browser view (see App's agent-control effect + VIEW_EMBEDS_BROWSER).
   const browserCtrl = useAgentControl('telegram', 'browser')
+  const fileTabs = useFileTabs('telegram')
+  const artifacts = useRenderArtifacts('telegram')
+  // The workspace's central file store — a compact rail panel (not a dock tab),
+  // so browsing the list never forces the render area open; clicking a file does.
+  const wsFiles = useWorkspaceFiles('telegram')
+  // Agent whiteboard (tldraw), right-docked in-place like the browser/file panes.
+  const whiteboardCtrl = useAgentControl('telegram', 'whiteboard')
   const [sessions, setSessions] = useState<SessionEntry[]>([])
 
+  // Load the Conversations list, and refresh it when a session is created (a
+  // `/new` roll, or the first device message spinning up the telegram session)
+  // so the panel never goes stale after mounting once.
   useEffect(() => {
     if (!hasBridge) return
     let alive = true
-    void codexa.listSessions(50).then((s) => alive && setSessions(s))
+    const load = () => void codexa.listSessions(50).then((s) => alive && setSessions(s))
+    load()
+    const off = codexa.onSessionCreated(() => load())
     return () => {
       alive = false
+      off()
     }
   }, [])
 
@@ -41,8 +59,25 @@ export function TelegramView() {
     () => sessions.filter((s) => s.workspace === 'telegram' || s.platform === 'telegram'),
     [sessions]
   )
+
+  // Authoritatively re-surface the ONE continuing Telegram conversation on
+  // mount. TelegramView remounts on every nav to it, so this covers switching
+  // away and back — including the settings→telegram roundtrip that
+  // WorkspaceService.switch short-circuits (workspace === current). It restores
+  // the session the BACKEND owns for this workspace (active → latestForWorkspace,
+  // the same activity-ordered lookup the bridge resumes with) rather than the
+  // created_at-newest `listRecent` pick, which diverges when more than one
+  // telegram session row exists — the root of the "fresh session on every
+  // switch / device turns never show up" bug. The resulting `session:history`
+  // rebuilds the transcript via useAgentStream.
+  useEffect(() => {
+    if (!hasBridge) return
+    void codexa.restoreWorkspaceSession('telegram').catch(() => undefined)
+  }, [])
+
   const tgTasks = tasks.filter((t) => t.workspace === 'telegram')
   const streamRef = useStickToBottom(tgTasks)
+  const activity = deriveAgentActivity(tgTasks.find((t) => t.status === 'running'))
   const status = statuses['telegram']?.status ?? 'idle'
   const enabled = settings?.telegram.enabled ?? false
   const hasToken = Boolean(settings?.telegram.botToken)
@@ -62,7 +97,7 @@ export function TelegramView() {
   }
 
   return (
-    <div className={`cdx-tg ${browserCtrl.active ? 'cdx-tg--browser' : ''}`}>
+    <div className={`cdx-tg ${browserCtrl.active || fileTabs.files.length > 0 || artifacts.artifacts.length > 0 || whiteboardCtrl.active ? 'cdx-tg--browser' : ''}`}>
       <section className="cdx-tg__main">
         <motion.header className="cdx-tg__header" variants={fadeUp} initial="hidden" animate="visible">
           <div className="cdx-tg__header-icon">
@@ -94,7 +129,7 @@ export function TelegramView() {
         </div>
 
         <div className="cdx-tg__composer">
-          <Composer workspace="telegram" onSend={(t, _ctx, atts) => send(t, atts)} onBrowser={browserCtrl.open} placeholder="Send a message through the Telegram workspace…" />
+          <Composer workspace="telegram" onSend={(t, _ctx, atts) => send(t, atts)} onBrowser={browserCtrl.open} onWhiteboard={whiteboardCtrl.open} placeholder="Send a message through the Telegram workspace…" activity={activity} />
         </div>
       </section>
 
@@ -171,15 +206,29 @@ export function TelegramView() {
             )}
           </div>
         </section>
+
+        <section className="cdx-panel">
+          <header className="cdx-panel__head">
+            <span className="cdx-panel__icon">
+              <FolderOpen size={14} />
+            </span>
+            <h3 className="cdx-panel__title">Files</h3>
+          </header>
+          <div className="cdx-panel__body">
+            <WorkspaceFilesPane workspace="telegram" tree={wsFiles.tree} />
+          </div>
+        </section>
       </aside>
 
-      {browserCtrl.active && (
-        <AgentBrowserPane
-          workspace="telegram"
-          prompt={browserCtrl.prompt}
-          onClose={browserCtrl.close}
-        />
-      )}
+      <RenderDock
+        workspace="telegram"
+        browser={browserCtrl}
+        whiteboard={whiteboardCtrl}
+        files={fileTabs.files}
+        onCloseFile={fileTabs.close}
+        artifacts={artifacts.artifacts}
+        onCloseArtifact={artifacts.close}
+      />
     </div>
   )
 }

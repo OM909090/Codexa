@@ -26,22 +26,22 @@ import { WORKSPACE_IDS, type ChatMessage, type WorkspaceId } from '@shared/types
 import type { ProviderSettings } from '@shared/settings'
 import type { IConfigService } from '../main/contracts'
 
-const DEFAULT_CONTEXT_WINDOW = 128_000
+const DEFAULT_CONTEXT_WINDOW = 200_000
 
 /**
  * Realistic OpenRouter-shaped `/models` registry. The largest context window is
  * the one the "auto/unset" default resolves to (resolveDefaultModel picks the
  * most context-capable), so this is the window the assistant workspace uses by
- * default. Kept at 200k so the fit budget is exercised within a manageable
- * number of recursive rounds.
+ * default. Kept at 300k (distinct from the 200k default fallback) so the fit
+ * budget is exercised within a manageable number of recursive rounds.
  */
 const MODELS = [
   { id: 'meta/llama-3.1-8b', context_length: 8_192, architecture: { input_modalities: ['text'] } },
   { id: 'openai/gpt-4o', context_length: 128_000, architecture: { input_modalities: ['text', 'image'] } },
-  { id: 'anthropic/claude-sonnet', context_length: 200_000, architecture: { input_modalities: ['text', 'image'] } }
+  { id: 'anthropic/claude-sonnet', context_length: 300_000, architecture: { input_modalities: ['text', 'image'] } }
 ]
 const EXPECTED_DEFAULT_MODEL = 'anthropic/claude-sonnet' // largest context_length
-const EXPECTED_DEFAULT_WINDOW = 200_000
+const EXPECTED_DEFAULT_WINDOW = 300_000
 
 /** Config stub: an api key (so listModels/stream don't short-circuit), the
  *  empty "auto" model (so the DEFAULT resolution path runs), OpenRouter base
@@ -187,7 +187,11 @@ describe('Runtime verification — context window + token consumption per worksp
       // the raw conversation grows fast and would blow past the window if sent
       // whole — exactly the "recursive tool calls" over-consumption scenario.
       const BIG = 'x'.repeat(48_000)
-      const ROUNDS = 40
+      // Enough recursive rounds that the raw conversation grows FAR past the
+      // (300k) window, so the linear "bounded per call" cost is demonstrably
+      // less than the quadratic unbounded cost (assertion 7). At the larger
+      // window a handful of rounds only just exceeds it; 60 keeps the gap wide.
+      const ROUNDS = 60
       const conversation: ChatMessage[] = [{ role: 'user', content: 'Refactor the project; work step by step.' }]
 
       const perCallInput: number[] = []

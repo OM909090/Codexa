@@ -272,9 +272,11 @@ export class VoiceEngine implements IVoiceEngine {
   }
 
   async stop(): Promise<void> {
-    // Leaving voice entirely (e.g. restore from island): tear down island mode,
-    // drop the wake-word queue, and cancel every timer so nothing keeps
-    // "listening" or processing behind the closed session.
+    // Leaving voice entirely (e.g. restore from island, or the agent finished
+    // desktop control and the main window is back): tear down island mode, drop
+    // the wake-word queue, and cancel every timer so nothing keeps "listening"
+    // or processing behind the closed session.
+    const wasActive = this.current.status !== 'idle'
     this.islandMode = false
     this.sttEpoch++ // neutralize any in-flight STT so it can't spawn a turn
     this.wakeQueue = []
@@ -293,10 +295,27 @@ export class VoiceEngine implements IVoiceEngine {
       this.chat.cancel(this.voiceTaskId)
       this.voiceTaskId = null
     }
-    if (this.current.status === 'speaking') this.flushSpeech()
+    // ALWAYS flush — never gate on `status === 'speaking'`. TTS clips can still
+    // be draining in the (possibly hidden) window's <audio> queue even after the
+    // engine's own status has moved past 'speaking' (e.g. we're awaiting the
+    // playback-drain, or the reply text finished but audio is mid-clip). Gating
+    // on 'speaking' is exactly why voice kept playing after a window restore.
+    // flushSpeech() emits `voice:flush`, which hard-stops playback in WHICHEVER
+    // window currently owns the audio (main or island).
+    this.flushSpeech()
     if (this.current.status !== 'idle') this.set({ status: 'idle' })
     // Additive channel-health: the voice engine went offline.
     emitChannelHealth(this.bus, { channel: 'voice', status: 'disconnected' })
+    // UI notification: confirm voice actually stopped (only when it was doing
+    // something), so a background reply can never keep playing without the user
+    // knowing the session ended.
+    if (wasActive) {
+      this.bus.emit('voice:notice', {
+        level: 'info',
+        reason: 'lifecycle',
+        message: 'Voice stopped.'
+      })
+    }
   }
 
   // ── island wake-word queue mode ─────────────────────────────────────────────
@@ -559,6 +578,12 @@ export class VoiceEngine implements IVoiceEngine {
       this.set({ status: 'idle' })
       return
     }
+    // Never transcribe while the agent autonomously controls the desktop — a
+    // captured segment must not become a competing turn or hijack the narration
+    // channel. Belt-and-suspenders on top of the renderer's mic gating (which
+    // already suppresses capture whenever agent.active), so even a late/queued
+    // segment that slips through is dropped here.
+    if (this.agentActive) return
     if (!audioBase64) {
       if (!this.islandMode) this.set({ status: 'idle' })
       return
@@ -778,7 +803,9 @@ export class VoiceEngine implements IVoiceEngine {
    */
   async ingestInterim(audioBase64: string): Promise<void> {
     const v = this.config.get().voice
-    if (!v.enabled || !this.islandMode || !audioBase64) return
+    // Also dropped during agent desktop control (no live captions from a mic
+    // that must stay closed while the agent drives the machine).
+    if (!v.enabled || !this.islandMode || this.agentActive || !audioBase64) return
     if (this.interimBusy || this.sttBusy) return
     this.interimBusy = true
     try {
@@ -1152,6 +1179,12 @@ export class VoiceEngine implements IVoiceEngine {
   }
 
   private enqueueSpeak(text: string): void {
+    // Master switch, enforced at the SINGLE choke point every TTS path funnels
+    // through (streamed reply, desktop-control narration, subagent narration,
+    // the `say` tool). With voice disabled, NOTHING is synthesized — this is
+    // what closes the "voice off but the agent still talks during desktop
+    // control" path once, instead of guarding each caller.
+    if (!this.config.get().voice.enabled) return
     const clean = text.trim()
     if (!clean) return
     // Skip chunks with nothing pronounceable (e.g. "...", "—") so we don't flip

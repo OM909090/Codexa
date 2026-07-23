@@ -1,4 +1,5 @@
 import type { OperationalLimits } from '@shared/settings'
+import type { WorkspaceId } from '@shared/types'
 import type { PathValidator } from '../../security/PathValidator'
 import type { Tool } from '../types'
 import { createFileTools } from './builtin/FileTools'
@@ -23,14 +24,21 @@ export { createSearchTools } from './builtin/SearchTools'
  * though the default workspace root is the home directory. Optional so unit
  * tests can construct the tools without the full security wiring.
  */
+/**
+ * `isFullAccess(workspace)` — when true, the file/shell/search tools lift the
+ * workspace jail (and the shell credential deny-scan) for that workspace, so the
+ * agent can reach anywhere the owner explicitly allowed via the composer's
+ * Full-Access toggle. Optional so unit tests keep the jailed default.
+ */
 export function createBuiltinTools(
-  getRoot: () => string,
+  getRoot: (ws?: WorkspaceId) => string,
   getLimits: () => OperationalLimits,
-  paths?: PathValidator
+  paths?: PathValidator,
+  isFullAccess?: (ws: WorkspaceId) => boolean
 ): Tool[] {
   return [
-    ...createFileTools(getRoot, paths),
-    ...createShellTools(getRoot, getLimits),
-    ...createSearchTools(getRoot, paths)
+    ...createFileTools(getRoot, paths, isFullAccess),
+    ...createShellTools(getRoot, getLimits, isFullAccess),
+    ...createSearchTools(getRoot, paths, isFullAccess)
   ]
 }

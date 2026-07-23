@@ -1,6 +1,7 @@
 import { execFile, type ExecFileOptionsWithStringEncoding } from 'node:child_process'
 import path from 'node:path'
 import type { OperationalLimits } from '@shared/settings'
+import type { WorkspaceId } from '@shared/types'
 import type { ToolResult } from '../../../contracts'
 import type { Tool } from '../../types'
 import { scrubSecretEnv } from '../../../security/EnvScrubber'
@@ -50,7 +51,11 @@ const CREDENTIAL_PATTERNS: readonly RegExp[] = [
  * `run_command` is marked `longRunning` so `ToolRegistry` does not also wrap it
  * in its short outer timeout — abort still propagates via the AbortSignal.
  */
-export function createShellTools(getRoot: () => string, getLimits: () => OperationalLimits): Tool[] {
+export function createShellTools(
+  getRoot: (ws?: WorkspaceId) => string,
+  getLimits: () => OperationalLimits,
+  isFullAccess?: (ws: WorkspaceId) => boolean
+): Tool[] {
   const runCommand: Tool = {
     name: 'run_command',
     description:
@@ -60,7 +65,7 @@ export function createShellTools(getRoot: () => string, getLimits: () => Operati
       'the size limit is TRUNCATED (not discarded), and a non-zero exit is reported with its code rather than ' +
       'throwing. RETURNS: the captured output, with a "[stderr]" section when there is any and an "[error] …" ' +
       'line describing a non-zero exit / timeout / abort. Runs relative to the workspace root.',
-    workspaces: ['assistant', 'code', 'telegram'],
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
     destructive: true,
     longRunning: true,
     inputSchema: {
@@ -75,17 +80,23 @@ export function createShellTools(getRoot: () => string, getLimits: () => Operati
       if (!command) {
         return Promise.resolve({ text: 'Provide `command` — a non-empty shell command line to run, e.g. "npm test".', isError: true })
       }
-      if (CREDENTIAL_PATTERNS.some((re) => re.test(command))) {
+      // Credential deny-scan applies in the default (jailed) mode only. In
+      // Full-Access mode (owner opted in via the composer toggle) the command
+      // runs unrestricted.
+      const ws = input.__workspace
+      const full = typeof ws === 'string' && isFullAccess ? isFullAccess(ws as WorkspaceId) : false
+      if (!full && CREDENTIAL_PATTERNS.some((re) => re.test(command))) {
         return Promise.resolve({
-          text: 'Refused: this command references a protected credential path (ssh keys, cloud credentials, or Codexa config/auth). Handle secrets directly rather than through the agent shell.',
+          text: 'Refused: this command references a protected credential path (ssh keys, cloud credentials, or Codexa config/auth). Turn on "Full access" in the composer to allow it, or handle secrets directly.',
           isError: true
         })
       }
 
       const limits = getLimits()
-      // Resolved fresh each call so the command runs in the currently-open
-      // project directory (not the process's original home).
-      const cwd = path.resolve(getRoot())
+      // Resolved fresh each call, scoped to the CALLING workspace's data root
+      // (or the open project for code), so each workspace's commands run in its
+      // own folder — not the process's original home and not another workspace's.
+      const cwd = path.resolve(getRoot(typeof ws === 'string' ? (ws as WorkspaceId) : undefined))
       const shell = process.platform === 'win32' ? 'cmd.exe' : '/bin/sh'
       const args = process.platform === 'win32' ? ['/c', command] : ['-c', command]
 

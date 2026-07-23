@@ -2,13 +2,19 @@ import { memo, useEffect, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { motion } from 'framer-motion'
-import { Loader2, CheckCircle2, AlertTriangle, Bot, SendHorizonal, Clock, FileCode2, ListChecks, Circle } from 'lucide-react'
+import { Loader2, CheckCircle2, AlertTriangle, Bot, SendHorizonal, Clock, FileCode2, ListChecks, Circle, ShieldAlert, Check, X } from 'lucide-react'
+import type { ToolApprovalRequest } from '@shared/ipc'
 import type { TimelineItem, TimelineTask } from '../hooks/useAgentStream'
+import { useApprovals, approvalKey } from '../hooks/useApprovals'
 import { previewToolInput, describeTool } from '../lib/format'
 import { listItem, listStagger } from '../lib/motion'
 import { openImage } from '../lib/imageViewer'
 import { codexa, hasBridge } from '../lib/api'
+import { WebSearchActivity } from './WebSearchActivity'
 import './MessageList.css'
+
+/** Tools rendered with the rich live web-search animation instead of a plain row. */
+const WEB_SEARCH_TOOLS = new Set(['parallel_web_search', 'web_extract'])
 
 function Thinking({ text }: { text: string }) {
   const [open, setOpen] = useState(false)
@@ -26,8 +32,10 @@ function Thinking({ text }: { text: string }) {
 /** File tools whose target should open in the code editor when clicked. */
 const FILE_TOOLS = new Set(['read_file', 'write_file', 'edit_file', 'apply_patch', 'create_file'])
 
-/** Human labels for an abnormal task stop reason (S6: never a silent halt). */
-const STOP_LABEL: Record<string, string> = {
+/** Human labels for an abnormal task stop reason (S6: never a silent halt).
+ *  Exported so other workspace surfaces (e.g. the WhatsApp agent-activity strip)
+ *  render the same wording without duplicating the map. */
+export const STOP_LABEL: Record<string, string> = {
   cancelled: 'Stopped — cancelled',
   error: 'Stopped — error',
   max_steps: 'Stopped — reached the step limit',
@@ -202,9 +210,39 @@ function NoticeRow({ item }: { item: Extract<TimelineItem, { kind: 'notice' }> }
   )
 }
 
+/**
+ * Minimal inline tool-approval prompt, rendered directly under the tool row it
+ * gates — the replacement for the old screen-covering modal (which the embedded
+ * browser could cover). Allow / Cancel only; a cancel tells the agent the user
+ * cancelled the tool call.
+ */
+function InlineApproval({ request, onRespond }: { request: ToolApprovalRequest; onRespond: (approved: boolean) => void }) {
+  return (
+    <div className={`cdx-approve-inline ${request.destructive ? 'danger' : ''}`} role="alertdialog" aria-label={`Approve ${request.toolName}`}>
+      <ShieldAlert size={13} className="cdx-approve-inline__icon" />
+      <span className="cdx-approve-inline__text">
+        {request.reason ? request.reason : <>Allow <code>{request.toolName}</code>?</>}
+      </span>
+      <div className="cdx-approve-inline__actions">
+        <button type="button" className="cdx-approve-inline__btn cdx-approve-inline__cancel" onClick={() => onRespond(false)}>
+          <X size={12} /> Cancel
+        </button>
+        <button type="button" className="cdx-approve-inline__btn cdx-approve-inline__allow" onClick={() => onRespond(true)}>
+          <Check size={12} /> Allow
+        </button>
+      </div>
+    </div>
+  )
+}
+
 function Item({ item, onOpenFile }: { item: TimelineItem; onOpenFile?: (path: string) => void }) {
   if (item.kind === 'thinking') return <Thinking text={item.text} />
-  if (item.kind === 'tool') return <ToolRow item={item} onOpenFile={onOpenFile} />
+  if (item.kind === 'tool') {
+    // Web search / extract get the rich live animation (real queries + ranked
+    // results); every other tool keeps the compact single-line row.
+    if (WEB_SEARCH_TOOLS.has(item.name)) return <WebSearchActivity item={item} />
+    return <ToolRow item={item} onOpenFile={onOpenFile} />
+  }
   if (item.kind === 'subagent') return <SubAgentRow item={item} />
   if (item.kind === 'notice') return <NoticeRow item={item} />
   return (
@@ -241,6 +279,7 @@ export const MessageList = memo(function MessageList({
   // ref would hit the wrong element. Surface a transient warning so the agent
   // (and user) know a fresh snapshot is needed first. Consumes the spine signal
   // `browser:clickmap-stale` (forwarded over the same bus/IPC path as the rest).
+  const { approvals, respond } = useApprovals()
   const [clickmapStale, setClickmapStale] = useState(false)
   const staleTimer = useRef<number | undefined>(undefined)
   useEffect(() => {
@@ -278,11 +317,19 @@ export const MessageList = memo(function MessageList({
           </header>
           {task.todos && task.todos.length > 0 && <TodoCard todos={task.todos} />}
           <div className="cdx-task__items">
-            {task.items.map((it) => (
-              <motion.div key={it.id} variants={listItem}>
-                <Item item={it} onOpenFile={onOpenFile} />
-              </motion.div>
-            ))}
+            {task.items.map((it) => {
+              // A tool row awaiting approval gets its inline Allow/Cancel prompt
+              // right beneath it, at the exact spot the call happened.
+              const pending = it.kind === 'tool' ? approvals.get(approvalKey(task.taskId, it.toolId)) : undefined
+              return (
+                <motion.div key={it.id} variants={listItem}>
+                  <Item item={it} onOpenFile={onOpenFile} />
+                  {pending && (
+                    <InlineApproval request={pending} onRespond={(ok) => respond(pending.taskId, pending.toolId, ok)} />
+                  )}
+                </motion.div>
+              )
+            })}
           </div>
           {task.doneReason && task.doneReason !== 'end_turn' && (
             <div className={`cdx-task__stop cdx-task__stop--${task.doneReason}`}>
