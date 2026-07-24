@@ -954,6 +954,13 @@ export interface WhatsAppPersistence {
    *  re-sync never duplicates the log or re-triggers a reply. */
   insertMessage(m: import('@shared/types').WhatsAppMessage, waId?: string | null): boolean
   listMessages(jid: string): import('@shared/types').WhatsAppMessage[]
+  /**
+   * Per-thread anchors (oldest stored message id + thread depth), newest-active
+   * thread first, for WhatsApp's ON-DEMAND history sync. WhatsApp pushes its
+   * bulk history bundle only once at link time, so a restart must REQUEST older
+   * messages per chat, anchored on the oldest message we already hold.
+   */
+  historyAnchors(limit: number): Array<{ jid: string; waId: string; fromMe: boolean; createdAt: number; count: number }>
   /** Pending replies grouped by contact, in FIFO order. */
   listOutbound(): Array<{ jid: string; texts: string[] }>
   /** Replace one contact's durable pending-reply queue atomically. */

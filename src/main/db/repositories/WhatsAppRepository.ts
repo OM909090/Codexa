@@ -32,6 +32,33 @@ interface OutboundRow {
   position: number
 }
 
+interface AnchorRow {
+  jid: string
+  waId: string
+  direction: string | null
+  createdAt: number | null
+  cnt: number
+}
+
+/**
+ * Per-thread anchor for WhatsApp's ON-DEMAND history sync: the OLDEST stored
+ * message that still carries a WhatsApp message id, plus how many such messages
+ * the thread holds. WhatsApp pushes its bulk history bundle only ONCE, when a
+ * device is first linked; afterwards older messages must be REQUESTED per chat,
+ * anchored on the oldest message the client already has.
+ */
+export interface WhatsAppHistoryAnchor {
+  jid: string
+  /** WhatsApp id of the oldest stored message (the request anchor). */
+  waId: string
+  /** Whether that anchor message was sent by us (part of the anchor key). */
+  fromMe: boolean
+  /** Anchor timestamp in ms. */
+  createdAt: number
+  /** How many WhatsApp-id'd messages this thread currently holds. */
+  count: number
+}
+
 interface DeadLetterRow {
   jid: string
   text: string | null
@@ -59,6 +86,7 @@ export class WhatsAppRepository {
   private readonly listContactsStmt: Statement
   private readonly insertMessageStmt: Statement
   private readonly listMessagesStmt: Statement
+  private readonly historyAnchorsStmt: Statement
   private readonly pruneMessagesStmt: Statement
   private readonly clearContactsStmt: Statement
   private readonly clearMessagesStmt: Statement
@@ -109,6 +137,21 @@ export class WhatsAppRepository {
        FROM whatsapp_messages
        WHERE jid = ?
        ORDER BY id ASC
+       LIMIT ?`
+    )
+    // Oldest wa_id'd message per thread + that thread's depth, ordered by the
+    // thread's most recent activity. One statement: the inner aggregate picks
+    // each thread's first qualifying row id, the outer join reads that row.
+    this.historyAnchorsStmt = db.raw.prepare(
+      `SELECT m.jid AS jid, m.wa_id AS waId, m.direction AS direction, m.created_at AS createdAt, t.cnt AS cnt
+       FROM whatsapp_messages m
+       JOIN (
+         SELECT jid, MIN(id) AS firstId, MAX(created_at) AS newest, COUNT(*) AS cnt
+         FROM whatsapp_messages
+         WHERE wa_id IS NOT NULL
+         GROUP BY jid
+       ) t ON t.jid = m.jid AND t.firstId = m.id
+       ORDER BY t.newest DESC
        LIMIT ?`
     )
     this.pruneMessagesStmt = db.raw.prepare(
@@ -232,6 +275,22 @@ export class WhatsAppRepository {
    *  chat log or re-triggers a reply. */
   insertMessage(m: WhatsAppMessage, waId?: string | null): boolean {
     return this.insertMessageTxn(m, waId ?? null) as boolean
+  }
+
+  /**
+   * Backfill anchors for the most-recently-active threads (newest activity
+   * first). Only rows with a `wa_id` qualify: the agent's own sends have none
+   * and cannot anchor a server-side history request.
+   */
+  historyAnchors(limit = 25): WhatsAppHistoryAnchor[] {
+    const rows = this.historyAnchorsStmt.all(limit) as AnchorRow[]
+    return rows.map((r) => ({
+      jid: r.jid,
+      waId: r.waId,
+      fromMe: r.direction === 'outbound',
+      createdAt: r.createdAt ?? 0,
+      count: r.cnt ?? 0
+    }))
   }
 
   listMessages(jid: string, limit = MAX_PER_JID): WhatsAppMessage[] {

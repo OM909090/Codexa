@@ -25,6 +25,7 @@ class FakeStore implements WhatsAppPersistence {
   listContacts(): WhatsAppContact[] { return [...this.contacts.values()] }
   insertMessage(m: WhatsAppMessage): boolean { this.messages.push({ ...m }); return true }
   listMessages(jid: string): WhatsAppMessage[] { return this.messages.filter((m) => m.jid === jid) }
+  historyAnchors(): Array<{ jid: string; waId: string; fromMe: boolean; createdAt: number; count: number }> { return [] }
   listOutbound(): Array<{ jid: string; texts: string[] }> { return [...this.outbox.entries()].map(([jid, texts]) => ({ jid, texts: [...texts] })) }
   replaceOutbound(jid: string, texts: string[]): void { if (texts.length) this.outbox.set(jid, [...texts]); else this.outbox.delete(jid) }
   insertDeadLetter(e: { jid: string; text: string; reason: string; attempts: number }): void { this.deadLetters.push({ ...e, createdAt: Date.now() }) }

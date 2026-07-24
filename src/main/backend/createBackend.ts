@@ -888,6 +888,7 @@ function buildWhatsAppStore(db: DatabaseService | null): WhatsAppPersistence | n
     listContacts: () => repo.listContacts(),
     insertMessage: (m, waId) => repo.insertMessage(m, waId),
     listMessages: (jid) => repo.listMessages(jid),
+    historyAnchors: (limit) => repo.historyAnchors(limit),
     listOutbound: () => repo.listOutbound(),
     replaceOutbound: (jid, texts) => repo.replaceOutbound(jid, texts),
     insertDeadLetter: (entry) => repo.insertDeadLetter(entry),

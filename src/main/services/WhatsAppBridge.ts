@@ -3,7 +3,7 @@ import { homedir } from 'node:os'
 import { rm, readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import QRCode from 'qrcode'
-import { createLogger } from '@shared/logger'
+import { createLogger, logEvent } from '@shared/logger'
 import type {
   AgentEvent,
   WhatsAppContact,
@@ -91,6 +91,40 @@ const HISTORY_SETTLE_MS = 3_000
 const CATCHUP_WINDOW_MS = 24 * 60 * 60_000
 /** Cap catch-up replies per sync so a long absence can't trigger a reply storm. */
 const MAX_CATCHUP_CHATS = 5
+
+/**
+ * Boot history backfill (on-demand history sync).
+ *
+ * WhatsApp pushes its bulk history bundle exactly ONCE — when a device is newly
+ * linked — as a HISTORY_SYNC_NOTIFICATION that Baileys turns into
+ * `messaging-history.set`. On a normal restart with saved credentials that
+ * notification never arrives, so nothing back-fills and the workspace looks
+ * frozen until the user relinks. The protocol does, however, support REQUESTING
+ * older messages per chat (`fetchMessageHistory` → ON_DEMAND sync), whose result
+ * comes back through the same `messaging-history.set` handler. So on connect we
+ * ask for a shallow window of history for the threads that matter, bounded hard
+ * so a large account can't hammer the server (which risks a ban).
+ */
+/** Messages requested per thread — deep enough for the agent to understand a
+ *  group conversation, shallow enough to stay cheap. */
+const BACKFILL_TARGET_MESSAGES = 20
+/** Max threads back-filled per run. */
+const MAX_BACKFILL_THREADS = 8
+/** Spacing between on-demand requests (never burst the server). */
+const BACKFILL_SPACING_MS = 1_500
+/** Let the socket settle (and the offline queue drain) before requesting. */
+const BACKFILL_START_DELAY_MS = 8_000
+/** `connection: open` fires on every reconnect — on a flaky link that is
+ *  hundreds of times per session. Never re-run the backfill more often than this. */
+const BACKFILL_COOLDOWN_MS = 30 * 60_000
+
+/** Await a fixed delay (unref'd so a pending wait never holds the app open). */
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, ms)
+    t.unref?.()
+  })
+}
 
 /** Baileys message timestamp → epoch ms (handles number / Long / string). */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -234,6 +268,9 @@ export class WhatsAppBridge implements IWhatsAppService {
    *  latest NEW unanswered inbound message (the one we may reply to on wake). */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private readonly historyAccum = new Map<string, { lastFromMeTs: number; latest?: { text: string; ts: number; m: any } }>()
+  /** Single-flight + cooldown guards for the boot history backfill. */
+  private backfilling = false
+  private lastBackfillAt = 0
   /** Debounce handle for {@link runCatchup} — fires once the history sync settles. */
   private catchupTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -541,6 +578,22 @@ export class WhatsAppBridge implements IWhatsAppService {
       sock.ev.on('contacts.update', (cs: any[]) => this.ingestContacts(cs))
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       sock.ev.on('messaging-history.set', (h: any) => {
+        // Log the ARRIVAL itself, before any ingestion. WhatsApp only pushes this
+        // bundle on a fresh link (or in response to our on-demand request), so
+        // seeing whether it fires at all — and with how much — is the difference
+        // between "the server sent nothing" and "we dropped it".
+        logEvent(
+          'whatsapp',
+          'history.set',
+          {
+            contacts: Array.isArray(h?.contacts) ? h.contacts.length : 0,
+            chats: Array.isArray(h?.chats) ? h.chats.length : 0,
+            messages: Array.isArray(h?.messages) ? h.messages.length : 0,
+            isLatest: h?.isLatest,
+            onDemand: h?.peerDataRequestSessionId ? true : undefined
+          },
+          'info'
+        )
         if (Array.isArray(h?.contacts)) this.ingestContacts(h.contacts)
         if (Array.isArray(h?.chats)) this.ingestChats(h.chats)
         // Messages that arrived while the app was OFF / the socket was down are
@@ -630,7 +683,7 @@ export class WhatsAppBridge implements IWhatsAppService {
     this.connGen++
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null }
     if (this.contactsEmitTimer) { clearTimeout(this.contactsEmitTimer); this.contactsEmitTimer = null }
-    this.stopCatchup()
+      this.stopCatchup()
     const sock = this.sock
     this.sock = null
     this.connecting = false
@@ -685,15 +738,27 @@ export class WhatsAppBridge implements IWhatsAppService {
         this.setStatus('connected')
         log.info('whatsapp connected as', this.me.name)
       }
+      logEvent('whatsapp', 'conn.open', { me: this.me.name, receivedPending: Boolean(u.receivedPendingNotifications) }, 'info')
       // Deliver anything that was queued while the socket was down (§2.15).
       void this.flushOutbound()
       // Actively pull the full group list on link (the history sync alone can
       // miss groups the account hasn't recently touched). Best-effort + bounded
       // so a fetch failure never blocks the connection.
       void this.syncGroups()
+      // Back-fill older messages for the active threads. Required because the
+      // push-based history sync only fires on a FRESH link, which is why a plain
+      // restart used to sync nothing at all. Bounded + cooldown-guarded, so the
+      // repeated `open` updates of a flaky link can't turn this into a flood.
+      void this.backfillHistory()
     }
     if (u.connection === 'close') {
       const code = u.lastDisconnect?.error?.output?.statusCode
+      logEvent(
+        'whatsapp',
+        'conn.close',
+        { code: code ?? 'n/a', reason: u.lastDisconnect?.error?.message, attempts: this.reconnectAttempts },
+        'info'
+      )
       // Fully tear down the old socket so its listeners can't fire again and
       // spawn overlapping reconnects.
       try { this.sock?.end(undefined) } catch { /* ignore */ }
@@ -1163,6 +1228,7 @@ export class WhatsAppBridge implements IWhatsAppService {
     }
 
     const who = fromMe ? (this.me?.name?.trim() || 'You') : this.senderName(m.key?.participant, m.pushName)
+    logEvent('whatsapp', 'inbound.message', { jid: redactJid(gjid), kind: 'group', fromMe, chars: text.length })
     this.upsertGroupContact(gjid, undefined, undefined, Date.now())
     this.emitMessage({ jid: gjid, direction: fromMe ? 'outbound' : 'inbound', text: `${who}: ${text}`, createdAt: Date.now() }, m.key?.id)
 
@@ -1273,32 +1339,48 @@ export class WhatsAppBridge implements IWhatsAppService {
    * ({@link scheduleCatchup}), so an answer in a later chunk is seen first.
    */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private ingestHistoryMessages(messages: any[]): void {
+  private ingestHistoryMessages(messages: any[], opts: { emit?: boolean; source?: string } = {}): void {
     if (!Array.isArray(messages)) return
+    const source = opts.source ?? 'history'
     let stored = 0
+    let seen = 0
     for (const m of messages) {
       const rawJid: string | undefined = m?.key?.remoteJid
       const waId: string | undefined = m?.key?.id
       if (!rawJid || !waId || isBroadcastJid(rawJid)) continue
+      seen++
       const fromMe = Boolean(m.key?.fromMe)
       const text = extractText(m.message)
       const ts = waTs(m)
       const isGroup = isGroupJid(rawJid)
       const jid = isGroup ? normalizeJid(rawJid) : this.resolveJid(rawJid)
 
-      // Persist for display (deduped by wa_id) — NO live emit: the view loads
-      // persisted history on open, and emitting a whole sync would flood IPC.
+      // Persist for display, deduped by wa_id. A BULK history replay does not
+      // emit (the view loads persisted history on open, and emitting thousands
+      // of rows would flood IPC); an OFFLINE batch — the handful of messages the
+      // server queued while we were away — DOES emit (`opts.emit`) so the open
+      // workspace conversation updates the moment we reconnect.
       let isNew = false
       if (text) {
         const displayText = isGroup
           ? `${fromMe ? (this.me?.name?.trim() || 'You') : this.senderName(m.key?.participant, m.pushName)}: ${text}`
           : text
-        isNew = this.persistMessage({ jid, direction: fromMe ? 'outbound' : 'inbound', text: displayText, createdAt: ts }, waId)
+        const row: WhatsAppMessage = { jid, direction: fromMe ? 'outbound' : 'inbound', text: displayText, createdAt: ts }
+        isNew = opts.emit ? this.emitMessage(row, waId) : this.persistMessage(row, waId)
         if (isNew) {
           stored++
           if (isGroup) this.upsertGroupContact(jid, undefined, undefined, ts)
           else this.markEngaged(jid, m.pushName)
         }
+        logEvent('whatsapp', 'inbound.stored', {
+          source,
+          jid: redactJid(jid),
+          kind: isGroup ? 'group' : 'dm',
+          dir: fromMe ? 'out' : 'in',
+          chars: text.length,
+          ts,
+          fresh: isNew
+        })
       }
 
       // Catch-up accumulation (DMs only — groups require a live @-tag, never a
@@ -1311,8 +1393,101 @@ export class WhatsAppBridge implements IWhatsAppService {
         this.historyAccum.set(jid, acc)
       }
     }
-    if (stored > 0) log.info('whatsapp history sync:', stored, 'new message(s) stored')
+    // ALWAYS log the outcome — including "0 new", which is the signal that a
+    // sync ran but the server sent nothing we didn't already have. The old code
+    // only logged when stored > 0, so a sync that delivered nothing looked
+    // identical to a sync that never happened at all.
+    log.info(`whatsapp ${source} sync: ${stored} new message(s) stored (${seen} in batch)`)
+    logEvent('whatsapp', 'sync.batch', { source, batch: messages.length, usable: seen, stored }, 'info')
     this.scheduleCatchup()
+  }
+
+  /**
+   * Ask WhatsApp for a shallow window of older history for the threads that
+   * matter, so RESTARTING the app back-fills context instead of requiring a
+   * relink (see the {@link BACKFILL_TARGET_MESSAGES} block comment for why the
+   * push-based history sync alone is not enough).
+   *
+   * Results arrive asynchronously through `messaging-history.set` →
+   * {@link ingestHistoryMessages}, which persists them deduped by wa_id, so this
+   * method only issues requests. Every failure mode is non-fatal: no store, no
+   * socket, an older Baileys without the API, or a rejected request all just log
+   * and leave the existing behavior untouched.
+   *
+   * LIMITATION worth knowing: a request must be ANCHORED on a message we already
+   * hold (WhatsApp fetches what came *before* a known message), so a thread with
+   * no stored messages cannot be back-filled — there is no protocol call that
+   * says "give me this chat from scratch" outside the one-time link bundle.
+   */
+  private async backfillHistory(): Promise<void> {
+    if (this.backfilling) return
+    const sock = this.sock
+    if (!this.store || !sock || !this.activeEnabled) {
+      logEvent('whatsapp', 'backfill.skipped', { reason: !this.store ? 'no_store' : !sock ? 'no_socket' : 'disabled' }, 'info')
+      return
+    }
+    if (typeof sock.fetchMessageHistory !== 'function') {
+      // Older Baileys build without on-demand history sync.
+      logEvent('whatsapp', 'backfill.skipped', { reason: 'unsupported' }, 'info')
+      return
+    }
+    const since = Date.now() - this.lastBackfillAt
+    if (this.lastBackfillAt > 0 && since < BACKFILL_COOLDOWN_MS) {
+      logEvent('whatsapp', 'backfill.skipped', { reason: 'cooldown', sinceMs: since })
+      return
+    }
+    this.backfilling = true
+    this.lastBackfillAt = Date.now()
+    try {
+      // Let the connection settle first: the offline queue lands right after
+      // `open`, and those messages may already cover what we'd request.
+      await delayMs(BACKFILL_START_DELAY_MS)
+      if (this.sock !== sock || !this.activeEnabled) {
+        logEvent('whatsapp', 'backfill.skipped', { reason: 'socket_changed' }, 'info')
+        return
+      }
+      let anchors: Array<{ jid: string; waId: string; fromMe: boolean; createdAt: number; count: number }>
+      try {
+        anchors = this.store.historyAnchors(MAX_BACKFILL_THREADS * 4)
+      } catch (err) {
+        log.warn('whatsapp backfill: could not read history anchors', err)
+        return
+      }
+      // Only threads that are actually SHALLOW need topping up; a thread that
+      // already holds the target depth is left alone (keeps the run cheap).
+      const targets = anchors.filter((a) => a.waId && a.count < BACKFILL_TARGET_MESSAGES).slice(0, MAX_BACKFILL_THREADS)
+      log.info(
+        `whatsapp history backfill: requesting ${BACKFILL_TARGET_MESSAGES} older message(s) for ${targets.length} thread(s)` +
+          ` (${anchors.length} candidate thread(s))`
+      )
+      logEvent(
+        'whatsapp',
+        'backfill.start',
+        { candidates: anchors.length, requesting: targets.length, perThread: BACKFILL_TARGET_MESSAGES },
+        'info'
+      )
+      for (const a of targets) {
+        if (this.sock !== sock || !this.activeEnabled) return
+        try {
+          await sock.fetchMessageHistory(
+            BACKFILL_TARGET_MESSAGES,
+            { remoteJid: a.jid, id: a.waId, fromMe: a.fromMe },
+            a.createdAt
+          )
+          logEvent('whatsapp', 'backfill.request', { jid: redactJid(a.jid), held: a.count, want: BACKFILL_TARGET_MESSAGES }, 'info')
+        } catch (err) {
+          // A single rejected request must not abort the rest.
+          log.warn('whatsapp backfill request failed', redactJid(a.jid), err)
+          logEvent('whatsapp', 'backfill.failed', { jid: redactJid(a.jid), error: (err as Error)?.message }, 'info')
+        }
+        await delayMs(BACKFILL_SPACING_MS)
+      }
+      logEvent('whatsapp', 'backfill.done', { requested: targets.length }, 'info')
+    } catch (err) {
+      log.warn('whatsapp history backfill failed', err)
+    } finally {
+      this.backfilling = false
+    }
   }
 
   private scheduleCatchup(): void {
@@ -1340,34 +1515,88 @@ export class WhatsAppBridge implements IWhatsAppService {
       if (now - li.ts > CATCHUP_WINDOW_MS) continue // too old to reply now
       candidates.push({ jid, text: li.text, ts: li.ts, m: li.m })
     }
+    const considered = this.historyAccum.size
     this.historyAccum.clear()
-    if (candidates.length === 0) return
+    if (candidates.length === 0) {
+      // Why nothing was answered: every accumulated thread was already answered,
+      // or its newest missed message was older than the catch-up window.
+      logEvent('whatsapp', 'catchup.none', { threads: considered, windowMs: CATCHUP_WINDOW_MS }, 'info')
+      return
+    }
     candidates.sort((a, b) => b.ts - a.ts) // newest missed first
     const chosen = candidates.slice(0, MAX_CATCHUP_CHATS)
     const skipped = candidates.length - chosen.length
     log.info('whatsapp catch-up: replying to', chosen.length, 'missed conversation(s)', skipped > 0 ? `(${skipped} older skipped)` : '')
-    for (const c of chosen) this.enqueue(c.jid, c.text, c.m)
+    logEvent('whatsapp', 'catchup.run', { threads: considered, candidates: candidates.length, replying: chosen.length, skipped }, 'info')
+    for (const c of chosen) {
+      logEvent('whatsapp', 'catchup.reply', { jid: redactJid(c.jid), ageMs: Date.now() - c.ts, chars: c.text.length }, 'info')
+      this.enqueue(c.jid, c.text, c.m)
+    }
   }
 
   // ── inbound messages ───────────────────────────────────────────────────────
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private onMessages(payload: any): void {
-    // Any messages.upsert — even a non-'notify' history/append batch — proves
-    // the server is still pushing to us: refresh the heartbeat before the type
-    // filter below drops the non-real-time batches.
+    // Any messages.upsert — even a non-'notify' batch — proves the server is
+    // still pushing to us: refresh the heartbeat before any filtering below.
     this.markInbound()
-    if (payload?.type !== 'notify' || !Array.isArray(payload.messages)) return
+    const type = typeof payload?.type === 'string' ? payload.type : 'unknown'
+    if (!Array.isArray(payload?.messages)) {
+      logEvent('whatsapp', 'inbound.batch.empty', { type })
+      return
+    }
+    const count = payload.messages.length
+
+    // ── THE OFFLINE-DELIVERY FIX ────────────────────────────────────────────
+    // Baileys labels a batch 'notify' for a LIVE message and 'append' for one
+    // the server had QUEUED because we were offline
+    // (messages-recv: `upsertMessage(msg, node.attrs.offline ? 'append' :
+    // 'notify')`). This handler used to `return` on anything that wasn't
+    // 'notify', so EVERY message that arrived while the app was closed or the
+    // socket was down was silently discarded — the workspace never updated on
+    // boot, and people who messaged while we were away never got a reply. Worse,
+    // the log line sat BELOW that early return, so the drop left no trace at all.
+    //
+    // Offline batches now go through the history/catch-up path, which persists
+    // (deduped by wa_id), emits to the open conversation, and lets the bounded,
+    // debounced catch-up decide which missed DMs to answer — through the SAME
+    // reply gates as a live message, so nothing here bypasses them.
+    if (type === 'append') {
+      log.info(`whatsapp offline delivery: ${count} queued message(s) received`)
+      logEvent('whatsapp', 'inbound.batch', { type, count, offline: true }, 'info')
+      this.ingestHistoryMessages(payload.messages, { emit: true, source: 'offline' })
+      return
+    }
+
+    if (type !== 'notify') {
+      // Any other batch kind is not a deliverable message (Baileys internal
+      // append/replace flows). Logged — never silently dropped again.
+      logEvent('whatsapp', 'inbound.batch.ignored', { type, count }, 'info')
+      return
+    }
+
     // Visibility: log every real-time inbound batch so "not receiving messages"
     // is diagnosable from the logs — no log line here for a message you sent
     // means the socket isn't actually delivering (a dead/zombie link), not a
     // downstream filter.
-    log.info('whatsapp inbound:', payload.messages.length, 'message(s) received')
+    log.info('whatsapp inbound:', count, 'message(s) received')
+    logEvent('whatsapp', 'inbound.batch', { type, count, offline: false }, 'info')
     for (const m of payload.messages) {
       const rawJid: string | undefined = m?.key?.remoteJid
-      if (!rawJid || isBroadcastJid(rawJid)) continue
+      if (!rawJid || isBroadcastJid(rawJid)) {
+        logEvent('whatsapp', 'inbound.skipped', { reason: rawJid ? 'broadcast' : 'no_jid' })
+        continue
+      }
       if (isGroupJid(rawJid)) { this.onGroupMessage(m, rawJid); continue }
       const jid = this.resolveJid(rawJid)
       const text = extractText(m.message)
+      logEvent('whatsapp', 'inbound.message', {
+        jid: redactJid(jid),
+        kind: 'dm',
+        fromMe: Boolean(m.key?.fromMe),
+        chars: text ? text.length : 0,
+        media: !text && m?.message ? Object.keys(m.message)[0] : undefined
+      })
 
       if (m.key.fromMe) {
         // Skip echoes of messages WE sent (Baileys re-delivers our own sends as
@@ -1387,11 +1616,20 @@ export class WhatsAppBridge implements IWhatsAppService {
         continue
       }
 
-      if (!text) continue
+      if (!text) {
+        // A media-only message with no caption carries no prompt for the agent.
+        logEvent('whatsapp', 'inbound.skipped', { jid: redactJid(jid), reason: 'no_text' }, 'info')
+        continue
+      }
       this.markEngaged(jid, m.pushName)
       // Pass the WhatsApp message id so a later history re-sync of this same
       // message dedups (no duplicate row / re-reply).
-      this.emitMessage({ jid, direction: 'inbound', text, createdAt: Date.now() }, m.key?.id)
+      const fresh = this.emitMessage({ jid, direction: 'inbound', text, createdAt: Date.now() }, m.key?.id)
+      if (!fresh) {
+        // Already stored (the server re-delivered it) — logged, not re-answered.
+        logEvent('whatsapp', 'inbound.skipped', { jid: redactJid(jid), reason: 'duplicate' }, 'info')
+        continue
+      }
       // Pass the raw message node so the lane can download any inbound image and
       // forward it to the vision model (best-effort — see downloadInboundImage).
       this.enqueue(jid, text, m)
@@ -1470,7 +1708,20 @@ export class WhatsAppBridge implements IWhatsAppService {
     }
     // A quarantined JID (corrupted/poisoned context) is held like `paused`: the
     // message is still logged, but the bad context is NOT replayed (§2.11).
-    if (!autoReply || this.paused.has(jid) || this.quarantined.has(jid) || onCooldown) return // logged, not answered
+    if (!autoReply || this.paused.has(jid) || this.quarantined.has(jid) || onCooldown) {
+      // Visibility for the "it received my message but never answered" case: name
+      // the EXACT gate that held the reply back instead of returning silently.
+      const reason = !autoReply
+        ? 'autoreply_off'
+        : this.paused.has(jid)
+          ? 'paused'
+          : this.quarantined.has(jid)
+            ? 'quarantined'
+            : 'owner_takeover'
+      log.info('whatsapp reply held:', reason, redactJid(jid))
+      logEvent('whatsapp', 'reply.held', { jid: redactJid(jid), reason }, 'info')
+      return // logged, not answered
+    }
     // Sender authorization (fail-closed). The `whatsapp` workspace can drive the
     // autonomous agent + its tools, so only allow-listed contacts are answered.
     // Unlike Telegram there is no first-contact pairing here — on WhatsApp the
@@ -1479,6 +1730,7 @@ export class WhatsAppBridge implements IWhatsAppService {
     // no one (still logged above). Set whatsapp.allowAll to restore open replies.
     if (!wa.allowAll && !wa.allowedJids.includes(jid)) {
       log.info('whatsapp contact not in allowlist; logging without auto-reply', redactJid(jid))
+      logEvent('whatsapp', 'reply.held', { jid: redactJid(jid), reason: 'not_allowlisted', allowed: wa.allowedJids.length }, 'info')
       return
     }
 
@@ -1490,6 +1742,12 @@ export class WhatsAppBridge implements IWhatsAppService {
     const recent = (this.replyTimes.get(jid) ?? []).filter((t) => now - t < WhatsAppBridge.RATE_WINDOW_MS)
     if (recent.length >= WhatsAppBridge.MAX_REPLIES_PER_WINDOW) {
       log.warn('whatsapp auto-reply rate cap hit; auto-pausing', redactJid(jid))
+      logEvent(
+        'whatsapp',
+        'reply.held',
+        { jid: redactJid(jid), reason: 'rate_capped', replies: recent.length, windowMs: WhatsAppBridge.RATE_WINDOW_MS },
+        'warn'
+      )
       this.paused.add(jid)
       this.replyTimes.delete(jid)
       return
@@ -1848,10 +2106,17 @@ export class WhatsAppBridge implements IWhatsAppService {
     // socket can exist but not be open, and sendMessage would throw (caught +
     // logged), silently dropping the reply. Queue it for flush on reconnect.
     if (!this.isConnected() || !this.sock) {
+      logEvent(
+        'whatsapp',
+        'outbound.deferred',
+        { jid: redactJid(jid), chars: text.length, status: this.statusValue, fromOutbox },
+        'info'
+      )
       if (!fromOutbox) this.queueOutbound(jid, text)
       return false
     }
     const chunks = chunkByCodepoints(text, WA_MAX)
+    logEvent('whatsapp', 'outbound.send', { jid: redactJid(jid), chars: text.length, chunks: chunks.length, fromOutbox })
     const delivered: string[] = []
     for (let i = 0; i < chunks.length; i++) {
       const chunk = chunks[i]
@@ -1872,6 +2137,19 @@ export class WhatsAppBridge implements IWhatsAppService {
           this.emitMessage({ jid, direction: 'outbound', text: delivered.join(''), createdAt: Date.now() })
         }
         log.error('whatsapp send failed; queuing remainder for reconnect', err)
+        logEvent(
+          'whatsapp',
+          'outbound.failed',
+          {
+            jid: redactJid(jid),
+            chunk: i + 1,
+            of: chunks.length,
+            deliveredChars: delivered.join('').length,
+            requeuedChars: remainder.length,
+            error: (err as Error)?.message
+          },
+          'error'
+        )
         reportError(this.bus, {
           code: 'whatsapp.send_failed',
           source: 'whatsapp',
@@ -1890,6 +2168,7 @@ export class WhatsAppBridge implements IWhatsAppService {
     if (delivered.length > 0) {
       this.emitMessage({ jid, direction: 'outbound', text: delivered.join(''), createdAt: Date.now() })
     }
+    logEvent('whatsapp', 'outbound.sent', { jid: redactJid(jid), chars: delivered.join('').length, chunks: chunks.length }, 'info')
     try {
       await this.sock.sendPresenceUpdate('paused', jid).catch(() => undefined)
     } catch { /* presence is best-effort */ }
@@ -1917,6 +2196,7 @@ export class WhatsAppBridge implements IWhatsAppService {
       })
     }
     log.warn(`whatsapp not connected — queued reply for ${jid} (${q.length} pending)`)
+    logEvent('whatsapp', 'outbox.queued', { jid: redactJid(jid), pending: q.length, chars: text.length, dropped }, 'info')
     this.emitMessage({
       jid,
       direction: 'outbound',
@@ -1936,6 +2216,9 @@ export class WhatsAppBridge implements IWhatsAppService {
     if (!this.isConnected()) return
     if (this.flushing) return
     this.flushing = true
+    const pendingThreads = this.outboundQueue.size
+    const pendingMsgs = [...this.outboundQueue.values()].reduce((n, t) => n + t.length, 0)
+    if (pendingMsgs > 0) logEvent('whatsapp', 'outbox.flush', { threads: pendingThreads, pending: pendingMsgs }, 'info')
     try {
       for (const [jid, texts] of [...this.outboundQueue.entries()]) {
         while (texts.length > 0 && this.isConnected()) {
@@ -1956,6 +2239,10 @@ export class WhatsAppBridge implements IWhatsAppService {
       }
     } finally {
       this.flushing = false
+      const left = [...this.outboundQueue.values()].reduce((n, t) => n + t.length, 0)
+      if (pendingMsgs > 0) {
+        logEvent('whatsapp', 'outbox.flushed', { sent: Math.max(0, pendingMsgs - left), stillPending: left }, 'info')
+      }
     }
   }
 
@@ -2160,12 +2447,16 @@ export class WhatsAppBridge implements IWhatsAppService {
     }, 250)
   }
 
-  private emitMessage(m: WhatsAppMessage, waId?: string): void {
+  /** Persist + broadcast one message. Returns true when the row was genuinely
+   *  NEW (false when `waId` deduped it against an already-stored message), so
+   *  offline/history callers can decide whether to count or reply to it. */
+  private emitMessage(m: WhatsAppMessage, waId?: string): boolean {
     // Only broadcast to the renderer when the row is genuinely new — so an
     // offline/history re-sync that re-delivers a message we already stored can't
     // duplicate it in the live conversation view.
     const isNew = this.persistMessage(m, waId)
     if (isNew) this.bus.emit('whatsapp:message', m)
+    return isNew
   }
 
   private persistOutbound(jid: string): void {
