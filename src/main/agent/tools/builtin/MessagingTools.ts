@@ -72,6 +72,17 @@ export interface WhatsAppMediaSender {
   groupInfo?(
     jid: string
   ): { jid: string; subject: string; count: number; participants: Array<{ jid: string; name: string; phone?: string; admin?: boolean }> } | null
+  /** Post a WhatsApp STATUS ("story"). Optional so tests/other senders may omit
+   *  it; the tool reports it as unavailable when absent. */
+  sendStatus?(opts: {
+    type: 'text' | 'image' | 'video'
+    text?: string
+    source?: string
+    caption?: string
+    audience?: string[]
+    backgroundColor?: string
+    font?: number
+  }): Promise<{ recipients: number }>
   /** Verify a raw phone number on WhatsApp → canonical JID (or null). Optional
    *  so tests/other senders don't have to implement it. */
   resolveNumber?(number: string): Promise<string | null>
@@ -322,6 +333,77 @@ export function createMessagingTools(
     }
   }
 
+  const whatsappSendStatus: Tool = {
+    name: 'whatsapp_send_status',
+    description:
+      'Post a WhatsApp STATUS update (the 24-hour "story" everyone in the owner\u2019s contacts can see) as ' +
+      'text, image, or video with an optional caption. WHEN: the owner asks you to "put up a status", ' +
+      '"post a story", or share something with all their contacts at once \u2014 NOT for messaging one person ' +
+      '(use whatsapp_send_message / whatsapp_send_media for that). RETURNS: how many recipients it went to.',
+    // Gateway-only, like every other whatsapp_* tool: the owner's assistant/code
+    // agents reach this through the `message_agent` relay, never directly.
+    workspaces: ['whatsapp'],
+    destructive: true,
+    // A status carrying video/image is a real upload — same headroom as media.
+    timeoutMs: 120_000,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        type: { type: 'string', enum: ['text', 'image', 'video'], description: 'Status kind.' },
+        text: { type: 'string', description: 'Body of a TEXT status (required when type is "text").' },
+        source: { type: 'string', description: `Media for an image/video status. ${SOURCE_DESC}` },
+        caption: { type: 'string', description: 'Optional caption shown under an image/video status.' },
+        backgroundColor: { type: 'string', description: 'Optional hex background for a text status (e.g. "#0B141A").' }
+      },
+      required: ['type']
+    },
+    approvalReason(input): string | undefined {
+      const kind = String(input.type ?? 'text')
+      // A status is visible to EVERY contact, so always describe it as such —
+      // this is a broader disclosure than sending one person a message.
+      if (kind === 'text') return 'Posts a WhatsApp status visible to all of the owner\u2019s contacts.'
+      const cls = classifyMediaSource(String(input.source ?? ''), 'wa')
+      const what = cls.kind === 'local' && cls.path ? `LOCAL FILE ${cls.path}` : `a ${kind}`
+      return `Posts ${what} as a WhatsApp status visible to all of the owner\u2019s contacts.`
+    },
+    async run(input): Promise<ToolResult> {
+      if (!wa.isConnected()) return { text: 'WhatsApp is not connected.', isError: true }
+      if (!wa.sendStatus) return { text: 'Posting a WhatsApp status is not available.', isError: true }
+      const type = String(input.type ?? '')
+      if (type !== 'text' && type !== 'image' && type !== 'video') {
+        return { text: 'Invalid status type. Use one of: text, image, video.', isError: true }
+      }
+      if (type === 'text' && !String(input.text ?? '').trim()) {
+        return { text: 'A text status needs `text`.', isError: true }
+      }
+      let source: string | undefined
+      if (type !== 'text') {
+        const raw = String(input.source ?? '')
+        if (!raw.trim()) return { text: `A ${type} status needs \`source\`.`, isError: true }
+        // Same capture-resolution + firewall path as whatsapp_send_media: a
+        // status leaves the device, so a local file must be validated first.
+        const resolved = await resolveMediaSource(raw, captures)
+        if (resolved.error) return resolved.error
+        const finalSource = resolveSourcePath(resolved.source ?? raw, 'wa', wsOf(input), convOf(input), resolveMediaRoot)
+        const guard = guardMediaSource(finalSource, paths, 'wa')
+        if (guard.error) return guard.error
+        source = guard.resolvedPath ?? finalSource
+      }
+      try {
+        const res = await wa.sendStatus({
+          type,
+          text: opt(input.text),
+          source,
+          caption: opt(input.caption),
+          backgroundColor: opt(input.backgroundColor)
+        })
+        return { text: `Posted a ${type} status on WhatsApp to ${res.recipients} contact(s).` }
+      } catch (err) {
+        return { text: `WhatsApp status post failed: ${msg(err)}`, isError: true }
+      }
+    }
+  }
+
   const whatsappSendMessage: Tool = {
     name: 'whatsapp_send_message',
     description:
@@ -477,7 +559,15 @@ export function createMessagingTools(
     }
   }
 
-  return [whatsappFindContact, whatsappGroupInfo, whatsappSendMessage, whatsappSendMedia, telegramSendMessage, telegramSendMedia]
+  return [
+    whatsappFindContact,
+    whatsappGroupInfo,
+    whatsappSendMessage,
+    whatsappSendMedia,
+    whatsappSendStatus,
+    telegramSendMessage,
+    telegramSendMedia
+  ]
 }
 
 function pick(...vals: unknown[]): string {

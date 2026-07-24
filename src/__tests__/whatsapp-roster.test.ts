@@ -80,6 +80,77 @@ describe('WhatsAppBridge group roster capture', () => {
   })
 })
 
+describe('WhatsAppBridge participant naming', () => {
+  const MEMBER = '919876543210@s.whatsapp.net'
+
+  /** A Baileys group message node from `MEMBER`, carrying their pushName. */
+  function groupMsg(text: string, pushName?: string): unknown {
+    return {
+      key: { remoteJid: GROUP, id: `M${Math.random().toString(36).slice(2)}`, fromMe: false, participant: MEMBER },
+      message: { conversation: text },
+      messageTimestamp: Math.floor(Date.now() / 1000),
+      pushName
+    }
+  }
+
+  function bridgeWithGroup(): { bridge: WhatsAppBridge; b: { onMessages: (p: unknown) => void; ingestContacts: (l: unknown[]) => void } } {
+    const bridge = new WhatsAppBridge(makeConfig(), noopChat, new EventBus(), new FakeStore())
+    const b = bridge as unknown as { onMessages: (p: unknown) => void; ingestGroups: (l: unknown[]) => void; ingestContacts: (l: unknown[]) => void }
+    b.ingestGroups([{ id: GROUP, subject: 'Project Team', size: 1, participants: [{ id: MEMBER }] }])
+    return { bridge, b }
+  }
+
+  it('learns a participant name from their message pushName so the roster is no longer bare numbers', async () => {
+    const { bridge, b } = bridgeWithGroup()
+    await bridge.start()
+
+    // Before any message, all we know is the number.
+    expect(bridge.groupInfo(GROUP)?.participants[0]?.name).toBe('+919876543210')
+
+    b.onMessages({ type: 'notify', messages: [groupMsg('standup at 10', 'Ravi Kumar')] })
+
+    // The roster now names them — this is what lets the agent say who said what
+    // and @mention the right person.
+    const p = bridge.groupInfo(GROUP)?.participants[0]
+    expect(p?.name).toBe('Ravi Kumar')
+    expect(p?.phone).toBe('919876543210')
+    await bridge.stop()
+  })
+
+  it('never downgrades a saved address-book name to a pushName', async () => {
+    const { bridge, b } = bridgeWithGroup()
+    await bridge.start()
+    // Address book (app-state sync) says "Ravi (work)".
+    b.ingestContacts([{ id: MEMBER, name: 'Ravi (work)' }])
+
+    b.onMessages({ type: 'notify', messages: [groupMsg('hi', 'RaviK99')] })
+
+    expect(bridge.groupInfo(GROUP)?.participants[0]?.name).toBe('Ravi (work)')
+    await bridge.stop()
+  })
+
+  it('ignores a numeric pushName instead of storing a number as a name', async () => {
+    const { bridge, b } = bridgeWithGroup()
+    await bridge.start()
+
+    b.onMessages({ type: 'notify', messages: [groupMsg('hello', '+91 98765 43210')] })
+
+    // Still the computed number display, not a bogus "name".
+    expect(bridge.groupInfo(GROUP)?.participants[0]?.name).toBe('+919876543210')
+    await bridge.stop()
+  })
+
+  it('learns names from OFFLINE (append) batches too', async () => {
+    const { bridge, b } = bridgeWithGroup()
+    await bridge.start()
+
+    b.onMessages({ type: 'append', messages: [groupMsg('missed this while away', 'Sunita') ] })
+
+    expect(bridge.groupInfo(GROUP)?.participants[0]?.name).toBe('Sunita')
+    await bridge.stop()
+  })
+})
+
 describe('whatsapp_group_info tool', () => {
   const tgStub = { isConnected: () => false } as unknown as TelegramMediaSender
 

@@ -111,7 +111,7 @@ describe('WhatsApp offline (append) inbound delivery', () => {
     const store = new FakeStore()
     const bus = new EventBus()
     const seen: WhatsAppMessage[] = []
-    bus.on('whatsapp:message', (m) => seen.push(m))
+    bus.on('whatsapp:message', (m) => seen.push(m as WhatsAppMessage))
     const bridge = new WhatsAppBridge(makeConfig(), noopChat, bus, store)
     await bridge.start()
     const b = bridge as unknown as Internals

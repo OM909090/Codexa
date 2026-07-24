@@ -92,6 +92,13 @@ const CATCHUP_WINDOW_MS = 24 * 60 * 60_000
 /** Cap catch-up replies per sync so a long absence can't trigger a reply storm. */
 const MAX_CATCHUP_CHATS = 5
 
+/** WhatsApp's status ("story") pseudo-recipient. */
+const STATUS_BROADCAST_JID = 'status@broadcast'
+/** Max recipients a single status post is addressed to. A status is delivered
+ *  per-recipient, so an unbounded audience means a huge fan-out (slow + a real
+ *  spam/ban risk). Bounded to the most recently active contacts. */
+const MAX_STATUS_AUDIENCE = 200
+
 /**
  * Boot history backfill (on-demand history sync).
  *
@@ -117,6 +124,20 @@ const BACKFILL_START_DELAY_MS = 8_000
 /** `connection: open` fires on every reconnect — on a flaky link that is
  *  hundreds of times per session. Never re-run the backfill more often than this. */
 const BACKFILL_COOLDOWN_MS = 30 * 60_000
+
+/**
+ * True when a "name" is really just a phone number / jid placeholder (e.g.
+ * "+919348433703", "919348433703@s.whatsapp.net", "WhatsApp user"). Used so a
+ * real name always wins over a numeric stand-in, and so we never persist a
+ * number as if it were a name.
+ */
+function isNumericName(name: string): boolean {
+  const s = name.trim()
+  if (!s) return true
+  if (s.includes('@')) return true
+  if (/^whatsapp user$/i.test(s)) return true
+  return /^[+\d][\d\s()-]*$/.test(s)
+}
 
 /** Await a fixed delay (unref'd so a pending wait never holds the app open). */
 function delayMs(ms: number): Promise<void> {
@@ -750,6 +771,9 @@ export class WhatsAppBridge implements IWhatsAppService {
       // restart used to sync nothing at all. Bounded + cooldown-guarded, so the
       // repeated `open` updates of a flaky link can't turn this into a flood.
       void this.backfillHistory()
+      // Pull the owner's saved contact names so the agent knows WHO people are
+      // (and whom to @mention) instead of seeing bare phone numbers.
+      void this.resyncContacts()
     }
     if (u.connection === 'close') {
       const code = u.lastDisconnect?.error?.output?.statusCode
@@ -1149,7 +1173,11 @@ export class WhatsAppBridge implements IWhatsAppService {
       const phoneJid = isPhoneJid(jid) ? jid : this.resolveJid(jid)
       const phone = isPhoneJid(phoneJid) ? phoneDigits(phoneJid) : undefined
       const admin = p?.admin === 'admin' || p?.admin === 'superadmin' || p?.isAdmin === true || p?.isSuperAdmin === true
-      members.push({ jid, name: this.senderName(jid), phone, admin })
+      // NOTE: the name is resolved LAZILY in groupInfo(), not frozen here. Group
+      // metadata arrives at connect — before any pushName has been learned — so
+      // snapshotting the name here permanently pinned every member to their bare
+      // number even after we later learned who they are.
+      members.push({ jid, name: '', phone, admin })
     }
     if (members.length > 0) this.groupParticipants.set(groupJid, members)
   }
@@ -1163,8 +1191,12 @@ export class WhatsAppBridge implements IWhatsAppService {
     const gjid = normalizeJid(jid)
     if (!isGroupJid(gjid)) return null
     const contact = this.contactMap.get(gjid)
-    const participants = this.groupParticipants.get(gjid) ?? []
-    if (!contact && participants.length === 0) return null
+    const roster = this.groupParticipants.get(gjid) ?? []
+    if (!contact && roster.length === 0) return null
+    // Resolve each member's name AT READ TIME so names learned since the group
+    // metadata arrived (address-book sync, or a pushName from any message they
+    // sent) are reflected — that is what lets the agent tag people by name.
+    const participants = roster.map((m) => ({ ...m, name: m.name?.trim() || this.senderName(m.jid) }))
     return {
       jid: gjid,
       subject: contact?.name ?? 'Group chat',
@@ -1197,7 +1229,55 @@ export class WhatsAppBridge implements IWhatsAppService {
     if (!participantJid) return pushName?.trim() || 'Someone'
     const resolved = this.resolveJid(participantJid)
     const known = this.contactMap.get(resolved)?.name
-    return known || pushName?.trim() || this.computeDisplay(resolved)
+    // A stored "name" that is really just the number is NOT a name: prefer the
+    // live pushName over it, so the agent says "Ravi" instead of "+9193…".
+    if (known && !isNumericName(known)) return known
+    return pushName?.trim() || known || this.computeDisplay(resolved)
+  }
+
+  /**
+   * LEARN a person's display name from a message's `pushName` (the name they set
+   * on their own WhatsApp) and persist it.
+   *
+   * Why this matters: the owner's ADDRESS-BOOK names live on the phone and only
+   * reach us through app-state sync, which can be absent or incomplete — leaving
+   * the agent staring at bare numbers, unable to say who sent what or whom to
+   * @mention. Every inbound message, however, carries `pushName`. Capturing it
+   * gives every active participant a real name within one message, with no
+   * dependency on the address book at all.
+   *
+   * Never DOWNGRADES: a real stored name (address book) is kept over a pushName,
+   * and a numeric placeholder is always replaced by a real name.
+   */
+  private learnPushName(participantJid: string | undefined, pushName?: string): void {
+    const clean = pushName?.trim()
+    if (!participantJid || !clean || isNumericName(clean)) return
+    const jid = this.resolveJid(participantJid)
+    if (isGroupJid(jid) || isBroadcastJid(jid)) return
+    const existing = this.contactMap.get(jid)
+    // Keep an already-known REAL name (the address book wins over a pushName).
+    if (existing?.name && !isNumericName(existing.name)) return
+    const meta = jidMeta(jid)
+    const contact: WhatsAppContact = {
+      ...(existing ?? {
+        status: 'known_unchatted' as const,
+        paused: this.paused.has(jid),
+        quarantined: this.quarantined.has(jid),
+        unread: 0,
+        kind: 'dm' as const
+      }),
+      jid,
+      name: clean,
+      phone: meta.phone,
+      country: meta.country,
+      flag: meta.flag,
+      lid: isLidJid(jid) ? jid : existing?.lid,
+      display: clean
+    }
+    this.contactMap.set(jid, contact)
+    this.persistContact(contact)
+    logEvent('whatsapp', 'contact.name_learned', { jid: redactJid(jid), source: 'pushName' })
+    this.emitContacts()
   }
 
   /**
@@ -1227,6 +1307,9 @@ export class WhatsAppBridge implements IWhatsAppService {
       if (id && this.sentMessageIds.has(id)) { this.sentMessageIds.delete(id); return }
     }
 
+    // Learn who this participant is FIRST, so the attribution below (and the
+    // group roster the agent reads to @mention people) uses their real name.
+    if (!fromMe) this.learnPushName(m.key?.participant, m.pushName)
     const who = fromMe ? (this.me?.name?.trim() || 'You') : this.senderName(m.key?.participant, m.pushName)
     logEvent('whatsapp', 'inbound.message', { jid: redactJid(gjid), kind: 'group', fromMe, chars: text.length })
     this.upsertGroupContact(gjid, undefined, undefined, Date.now())
@@ -1362,6 +1445,9 @@ export class WhatsAppBridge implements IWhatsAppService {
       // workspace conversation updates the moment we reconnect.
       let isNew = false
       if (text) {
+        // Offline/history messages are just as good a source of names as live
+        // ones — learn the sender before attributing the line.
+        if (!fromMe) this.learnPushName(isGroup ? m.key?.participant : jid, m.pushName)
         const displayText = isGroup
           ? `${fromMe ? (this.me?.name?.trim() || 'You') : this.senderName(m.key?.participant, m.pushName)}: ${text}`
           : text
@@ -1400,6 +1486,48 @@ export class WhatsAppBridge implements IWhatsAppService {
     log.info(`whatsapp ${source} sync: ${stored} new message(s) stored (${seen} in batch)`)
     logEvent('whatsapp', 'sync.batch', { source, batch: messages.length, usable: seen, stored }, 'info')
     this.scheduleCatchup()
+  }
+
+  /**
+   * Pull the owner's ADDRESS BOOK (saved contact names) from WhatsApp's app-state
+   * store on connect.
+   *
+   * The saved names the owner sees in WhatsApp live on the PHONE and reach a
+   * companion device only through app-state sync — they are NOT part of the
+   * message stream. Without this the contact registry fills with `+91…`
+   * placeholders (the observed state: 289 of 299 contacts had no name), so the
+   * agent could not say who sent what, and had no names to @mention in a group.
+   *
+   * `resyncAppState` re-fetches those collections and emits `contacts.upsert`,
+   * which {@link ingestContacts} already turns into named contacts. Best-effort:
+   * an unsupported build or a failed patch just logs and leaves the pushName-based
+   * naming (see {@link learnPushName}) as the fallback.
+   */
+  private async resyncContacts(): Promise<void> {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const sock = this.sock as any
+    if (!sock || typeof sock.resyncAppState !== 'function') {
+      logEvent('whatsapp', 'contacts.resync.skipped', { reason: sock ? 'unsupported' : 'no_socket' }, 'info')
+      return
+    }
+    // `critical_unblock_low` carries the contact list; the `regular*` collections
+    // carry chat/contact mutations that also name people.
+    const collections = ['critical_unblock_low', 'regular_high', 'regular_low']
+    for (const name of collections) {
+      if (!this.sock || !this.activeEnabled) return
+      try {
+        await sock.resyncAppState([name], false)
+        logEvent('whatsapp', 'contacts.resync', { collection: name }, 'info')
+      } catch (err) {
+        // A single collection can fail (missing app-state key) without harming
+        // the others — never let it break the connection.
+        log.warn(`whatsapp contact resync failed for ${name}:`, (err as Error)?.message)
+        logEvent('whatsapp', 'contacts.resync.failed', { collection: name, error: (err as Error)?.message }, 'info')
+      }
+    }
+    const named = [...this.contactMap.values()].filter((c) => c.kind !== 'group' && c.name && !isNumericName(c.name)).length
+    log.info(`whatsapp address book: ${named} of ${this.contactMap.size} contacts have a real name`)
+    logEvent('whatsapp', 'contacts.resync.done', { named, total: this.contactMap.size }, 'info')
   }
 
   /**
@@ -2394,6 +2522,65 @@ export class WhatsAppBridge implements IWhatsAppService {
     const sent = await this.sock.sendMessage(jid, content)
     this.trackSent(sent)
     this.emitMessage({ jid, direction: 'outbound', text: caption ? `[${opts.type}] ${caption}` : `[${opts.type} sent]`, createdAt: Date.now() })
+  }
+
+  /**
+   * Post a WhatsApp STATUS update (the 24-hour "story" surface) as text, image,
+   * or video with an optional caption.
+   *
+   * WhatsApp requires an explicit AUDIENCE: a status is delivered to the jids
+   * listed in `statusJidList`, not broadcast blindly. We default that audience to
+   * the owner's engaged 1:1 contacts (bounded by {@link MAX_STATUS_AUDIENCE}),
+   * which mirrors "My contacts"; an explicit `audience` overrides it. Groups and
+   * LID-only identities are excluded — neither can receive a status.
+   */
+  async sendStatus(opts: {
+    type: 'text' | 'image' | 'video'
+    text?: string
+    source?: string
+    caption?: string
+    audience?: string[]
+    backgroundColor?: string
+    font?: number
+  }): Promise<{ recipients: number }> {
+    if (!this.sock) throw new Error('WhatsApp is not connected')
+    const audience = (opts.audience?.length ? opts.audience.map((j) => normalizeJid(j)) : this.statusAudience())
+      .filter((j) => isPhoneJid(j))
+      .slice(0, MAX_STATUS_AUDIENCE)
+    if (audience.length === 0) {
+      throw new Error('No status audience — no saved 1:1 contacts to deliver the status to.')
+    }
+    const caption = opts.caption?.trim() || undefined
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let content: any
+    if (opts.type === 'text') {
+      const body = opts.text?.trim()
+      if (!body) throw new Error('A text status needs `text`.')
+      content = { text: body }
+    } else {
+      if (!opts.source) throw new Error(`A ${opts.type} status needs \`source\`.`)
+      const media = await loadMedia(opts.source, this.paths)
+      content = opts.type === 'image' ? { image: media, caption } : { video: media, caption }
+    }
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const options: any = { statusJidList: audience }
+    if (opts.type === 'text') {
+      options.backgroundColor = opts.backgroundColor ?? '#0B141A'
+      options.font = typeof opts.font === 'number' ? opts.font : 0
+    }
+    const sent = await this.sock.sendMessage(STATUS_BROADCAST_JID, content, options)
+    this.trackSent(sent)
+    log.info(`whatsapp status posted (${opts.type}) to ${audience.length} recipient(s)`)
+    logEvent('whatsapp', 'status.posted', { kind: opts.type, recipients: audience.length, hasCaption: Boolean(caption) }, 'info')
+    return { recipients: audience.length }
+  }
+
+  /** Default status audience: engaged 1:1 contacts, most recently active first. */
+  private statusAudience(): string[] {
+    return [...this.contactMap.values()]
+      .filter((c) => c.kind !== 'group' && isPhoneJid(c.jid))
+      .sort((a, b) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0))
+      .map((c) => c.jid)
   }
 
   setPaused(jid: string, paused: boolean): void {

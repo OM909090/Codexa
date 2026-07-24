@@ -25,7 +25,7 @@ describe('messaging tool workspace scoping — gateway-only routing', () => {
   const byName = new Map(tools.map((t) => [t.name, t]))
 
   it('scopes whatsapp_* tools to the whatsapp gateway workspace only', () => {
-    for (const name of ['whatsapp_find_contact', 'whatsapp_send_media', 'whatsapp_send_message']) {
+    for (const name of ['whatsapp_find_contact', 'whatsapp_send_media', 'whatsapp_send_message', 'whatsapp_send_status']) {
       const t = byName.get(name)
       expect(t, `${name} should exist`).toBeTruthy()
       expect(t!.workspaces).toEqual(['whatsapp'])
