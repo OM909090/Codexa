@@ -367,6 +367,13 @@ export const OperationalLimits = z.object({
   /** Token budget for the "past experience" block (prior successes/failures the
    *  Orchestrator replays into the next task). 0 disables the block. */
   experienceTokenBudget: z.number().int().min(0).default(500),
+  /** Fully-OFFLINE semantic recall: blend a LOCAL embedding-similarity score
+   *  into knowledge-graph retrieval so relevant facts are recalled even when the
+   *  wording differs (lexical FTS misses them). OFF by default — it activates a
+   *  local embedding model (no provider/network, no chat dependency); when off,
+   *  or when the local model isn't installed, retrieval stays purely lexical and
+   *  nothing changes. Never calls the chat provider for embeddings. */
+  semanticRecall: z.boolean().default(false),
   /** Max decoded mic audio bytes accepted over IPC for one utterance. */
   voiceAudioMaxBytes: z.number().int().min(256 * 1024).max(64 * 1024 * 1024).default(9 * 1024 * 1024)
 })

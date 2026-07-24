@@ -8,7 +8,8 @@ import type {
   IEventBus,
   IMemoryService,
   IOrchestrator,
-  ISessionService
+  ISessionService,
+  IWorkingMemoryService
 } from '../contracts'
 
 const log = createLogger('chat:service')
@@ -41,7 +42,11 @@ export class ChatService implements IChatService {
      *  to map a channel's old transcript into the graph BEFORE a `/new` wipes it
      *  (so a fresh Telegram conversation never loses what the agent learned).
      *  Optional so tests/other callers work without a knowledge service. */
-    private readonly reindexKnowledge?: () => Promise<unknown>
+    private readonly reindexKnowledge?: () => Promise<unknown>,
+    /** Tier-1 working memory — cleared alongside the rolling digest on a genuine
+     *  conversation reset so a fresh conversation doesn't inherit the previous
+     *  task's checklist. Optional so tests/other callers work without it. */
+    private readonly workingMemory?: IWorkingMemoryService
   ) {
     log.debug('chat service ready')
     // When a session is restored, adopt it as the active session for its
@@ -226,6 +231,7 @@ export class ChatService implements IChatService {
       // Always drop the live window + rolling digest so the agent's working
       // context is genuinely fresh.
       this.memory.reset(key)
+      this.workingMemory?.clear(key)
       // Owner-initiated `/new` (fresh): map the old transcript into the
       // knowledge graph, THEN wipe the transcript so the reused session starts
       // clean end-to-end. Automatic resets (e.g. WhatsApp quarantine) skip the
@@ -241,6 +247,7 @@ export class ChatService implements IChatService {
     this.sessionByKey.set(key, sessionId)
     this.session.bindConversation(key, sessionId, workspace)
     this.memory.reset(key)
+    this.workingMemory?.clear(key)
     log.info('reset conversation (new session)', { workspace, key, sessionId })
     return sessionId
   }
@@ -371,8 +378,10 @@ export class ChatService implements IChatService {
     this.sessionByKey.set(workspace, sessionId)
     // A genuinely fresh session starts from a clean slate: drop the live window
     // AND the rolling digest so the previous conversation's gist can't bleed
-    // into the new one (the digest is otherwise preserved across clears).
+    // into the new one (the digest is otherwise preserved across clears). The
+    // current-plan working memory shares the digest's lifecycle — clear it too.
     this.memory.reset(workspace)
+    this.workingMemory?.clear(workspace)
     log.debug('adopted new session', sessionId)
   }
 

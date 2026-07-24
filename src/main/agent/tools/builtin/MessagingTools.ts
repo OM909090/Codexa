@@ -1,8 +1,10 @@
 import path from 'node:path'
+import { existsSync } from 'node:fs'
 import type { WorkspaceId } from '@shared/types'
 import type { ToolResult } from '../../../contracts'
 import type { Tool } from '../../types'
 import type { PathValidator } from '../../../security/PathValidator'
+import { perUserSubdir } from '../workspaceRoots'
 
 type MediaType = 'image' | 'video' | 'document' | 'audio' | 'sticker'
 const MEDIA_TYPES: MediaType[] = ['image', 'video', 'document', 'audio', 'sticker']
@@ -298,7 +300,7 @@ export function createMessagingTools(
       // Resolve a relative local path against the calling workspace's folder so
       // the agent can send a file it just created (e.g. an exported whiteboard
       // PNG) by bare name; then firewall it before the bridge reads it (§2.1).
-      const finalSource = resolveSourcePath(rawSource, 'wa', wsOf(input), resolveMediaRoot)
+      const finalSource = resolveSourcePath(rawSource, 'wa', wsOf(input), convOf(input), resolveMediaRoot)
       const guard = guardMediaSource(finalSource, paths, 'wa')
       if (guard.error) return guard.error
       try {
@@ -463,7 +465,7 @@ export function createMessagingTools(
       const rawSource = resolved.source ?? String(input.source ?? '')
       // Resolve a relative local path against the calling workspace's folder so
       // the agent can send a file it just created by bare name; then firewall it.
-      const finalSource = resolveSourcePath(rawSource, 'tg', wsOf(input), resolveMediaRoot)
+      const finalSource = resolveSourcePath(rawSource, 'tg', wsOf(input), convOf(input), resolveMediaRoot)
       const guard = guardMediaSource(finalSource, paths, 'tg')
       if (guard.error) return guard.error
       try {
@@ -490,6 +492,12 @@ function wsOf(input: Record<string, unknown>): WorkspaceId | undefined {
   return typeof input.__workspace === 'string' ? (input.__workspace as WorkspaceId) : undefined
 }
 
+/** The calling conversation id (injected `__conversationId`) — the per-user
+ *  folder key for multi-user workspaces (whatsapp). */
+function convOf(input: Record<string, unknown>): string | undefined {
+  return typeof input.__conversationId === 'string' && input.__conversationId ? input.__conversationId : undefined
+}
+
 /**
  * Resolve a media `source` for sending. Remote sources (http/data/tg file_id)
  * and absolute local paths pass through unchanged; a RELATIVE local path is
@@ -502,12 +510,33 @@ function resolveSourcePath(
   raw: string,
   platform: 'wa' | 'tg',
   ws: WorkspaceId | undefined,
+  conversationId: string | undefined,
   resolveRoot?: (ws?: WorkspaceId) => string
 ): string {
   const cls = classifyMediaSource(raw, platform)
   if (cls.kind === 'remote' || !cls.path) return raw
   if (path.isAbsolute(cls.path) || !resolveRoot) return raw
-  return path.join(resolveRoot(ws), cls.path)
+  const base = resolveRoot(ws)
+  // Multi-user workspaces (whatsapp) jail their FILE tools to a per-user
+  // sub-folder, but document/whiteboard CREATION writes to the bare workspace
+  // root — so a file the agent just made may live in EITHER. Prefer the
+  // per-user folder (where write_file/read_file operate), then the bare root,
+  // and send whichever actually EXISTS. This is what makes "send the file I
+  // just created, by name" reliable regardless of which tool created it (the
+  // reported "sending files to WhatsApp fails" — a resolved path that pointed
+  // at the wrong folder and 404'd in the firewall/read).
+  const sub = perUserSubdir(ws, conversationId)
+  const candidates = sub
+    ? [path.join(base, sub, cls.path), path.join(base, cls.path)]
+    : [path.join(base, cls.path)]
+  for (const cand of candidates) {
+    try {
+      if (existsSync(cand)) return cand
+    } catch {
+      /* ignore and try the next candidate */
+    }
+  }
+  return candidates[0]!
 }
 
 function opt(v: unknown): string | undefined {

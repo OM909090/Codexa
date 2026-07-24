@@ -3,8 +3,9 @@ import { basename } from 'node:path'
 import { createLogger } from '@shared/logger'
 import type { Episode, EpisodeOutcome } from '@shared/ipc'
 import type { WorkspaceId } from '@shared/types'
-import type { EpisodeDraft, EpisodePersistence, IEpisodeService, IEventBus } from '../contracts'
+import type { EpisodeDraft, EpisodePersistence, IEmbeddingService, IEpisodeService, IEventBus } from '../contracts'
 import { tokenService } from '../provider/TokenService'
+import { cosine } from './embedding/vectorMath'
 
 const log = createLogger('memory:episodes')
 
@@ -16,6 +17,11 @@ type TaskSessionLookup = (taskId: string) => string | undefined
 const EXPERIENCE_TOKEN_BUDGET = 500
 /** Episodes shown in the block, at most. */
 const MAX_EPISODES = 4
+/** Weight of the LOCAL semantic-similarity term blended into episode ranking.
+ *  Sized against the lexical scale here (overlap ×3/token, recency ≤3) so a
+ *  strong match (~0.7) is worth ~2 token overlaps — meaningful, not dominant.
+ *  Applied only when a goal vector + cached episode vector are both present. */
+const EPISODE_EMBED_WEIGHT = 8
 
 /**
  * Episodic + procedural memory. The Orchestrator hands each finished task here
@@ -31,7 +37,9 @@ export class EpisodeService implements IEpisodeService {
   constructor(
     private readonly store: EpisodePersistence | null,
     private readonly bus: IEventBus,
-    private readonly sessionForTask: TaskSessionLookup
+    private readonly sessionForTask: TaskSessionLookup,
+    /** Optional LOCAL semantic-recall service. Absent/inert ⇒ pure lexical. */
+    private readonly embeddings?: IEmbeddingService | null
   ) {
     if (!store) log.warn('no database; episodic memory disabled')
   }
@@ -84,7 +92,7 @@ export class EpisodeService implements IEpisodeService {
   }
 
   // ── procedural recall (pinned into the next task's system prompt) ────────────
-  experienceFor(scope: string, workspace: WorkspaceId, goal: string): string {
+  experienceFor(scope: string, workspace: WorkspaceId, goal: string, queryVector?: Float32Array): string {
     if (!this.store) return ''
     let failures: Episode[]
     let candidates: Episode[]
@@ -108,10 +116,31 @@ export class EpisodeService implements IEpisodeService {
     const tokens = tokenize(goal)
     const successes = candidates.filter((e) => e.outcome === 'end_turn')
 
+    // OPTIONAL local semantic layer: blend a cosine boost from the goal vector
+    // against cached episode vectors. Absent (disabled / no model / no vector)
+    // ⇒ semanticFor stays undefined and ranking is exactly the prior lexical.
+    const useEmbeddings = !!queryVector && !!this.embeddings?.enabled()
+    let semanticFor: ((e: Episode) => number) | undefined
+    if (useEmbeddings && queryVector) {
+      const pool = [...failures, ...successes]
+      const vecByKey = this.embeddings!.getVectors(pool.map((e) => `ep:${e.id}`))
+      semanticFor = (e): number => {
+        const v = vecByKey.get(`ep:${e.id}`)
+        return v ? Math.max(0, cosine(queryVector, v)) * EPISODE_EMBED_WEIGHT : 0
+      }
+      // Fill/refresh the LOCAL vector cache for these episodes in the background
+      // (bounded, skips unchanged text) so the boost improves next time.
+      const missing = pool
+        .filter((e) => !vecByKey.has(`ep:${e.id}`))
+        .map((e) => ({ key: `ep:${e.id}`, scope: e.scope, text: `${e.goal} ${e.summary ?? ''}`.trim() }))
+      if (missing.length > 0) void this.embeddings!.cacheVectors(missing)
+    }
+
     // Rank failures + successes by lexical overlap with the current goal, then
-    // recency. Failures are prioritized (learning from mistakes is the point).
-    const rankedFailures = rank(failures, tokens)
-    const rankedSuccesses = rank(successes, tokens)
+    // recency (+ the optional semantic term). Failures are prioritized (learning
+    // from mistakes is the point).
+    const rankedFailures = rank(failures, tokens, semanticFor)
+    const rankedSuccesses = rank(successes, tokens, semanticFor)
 
     const lines: string[] = ['## Relevant past experience', "You previously worked on similar tasks in this workspace:"]
     let used = tokenService.countText(lines.join('\n'))
@@ -156,15 +185,17 @@ export class EpisodeService implements IEpisodeService {
   }
 }
 
-/** Rank episodes by lexical overlap with the goal tokens, then recency. */
-function rank(episodes: Episode[], tokens: string[]): Episode[] {
+/** Rank episodes by lexical overlap with the goal tokens, then recency, plus an
+ *  optional LOCAL semantic-similarity term. */
+function rank(episodes: Episode[], tokens: string[], semanticFor?: (e: Episode) => number): Episode[] {
   const now = Date.now()
   return episodes
     .map((e) => {
       const hay = `${e.goal} ${e.summary} ${e.filesTouched.join(' ')}`.toLowerCase()
       const overlap = tokens.reduce((acc, t) => (hay.includes(t) ? acc + 1 : acc), 0)
       const recency = Math.max(0, 3 - (now - e.endedAt) / (1000 * 60 * 60 * 24 * 30)) // ~1mo decay
-      return { e, score: overlap * 3 + recency }
+      const semantic = semanticFor ? semanticFor(e) : 0
+      return { e, score: overlap * 3 + recency + semantic }
     })
     .sort((a, b) => b.score - a.score)
     .map((x) => x.e)

@@ -126,8 +126,27 @@ export class DesktopControlRouter implements IDesktopController {
     return this.active().listWindows()
   }
 
-  focusWindow(query: string): Promise<boolean> {
-    return this.active().focusWindow(query)
+  async focusWindow(query: string): Promise<boolean> {
+    const primary = this.active()
+    try {
+      if (await primary.focusWindow(query)) return true
+    } catch {
+      /* try the other engine below */
+    }
+    // Cross-engine fallback: the two engines focus by DIFFERENT mechanisms
+    // (cua `bring_to_front` by pid/window_id vs xdotool `windowactivate` by X11
+    // window), so when the active engine can't raise the window (unsupported
+    // driver command, or the match missing from its window list) the other
+    // engine often can. Desktop focus should never dead-end on one engine.
+    const other = primary === this.deps.background ? this.deps.foreground : this.deps.background
+    if (other !== primary) {
+      try {
+        if (await other.focusWindow(query)) return true
+      } catch {
+        /* fall through to false */
+      }
+    }
+    return false
   }
 
   activeWindow(): Promise<string> {

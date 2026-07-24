@@ -20,7 +20,8 @@ import type {
   Rect,
   BrowserState,
   AgentCommRecord,
-  AgentCommStatus
+  AgentCommStatus,
+  TodoItem
 } from '@shared/types'
 import type { Settings, DeepPartialSettings, ReasoningEffort, SettingsChange } from '@shared/settings'
 import type {
@@ -77,11 +78,15 @@ export const KEYS = {
   provider: 'agent.provider',
   mcp: 'agent.mcp',
   memory: 'memory.service',
+  workingMemory: 'memory.working',
+  recipes: 'memory.recipes',
+  profile: 'memory.profile',
   identity: 'identity.service',
   chat: 'chat.service',
   approval: 'chat.approval',
   session: 'chat.session',
   episodes: 'memory.episodes',
+  embeddings: 'memory.embeddings',
   workspace: 'workspace.service',
   projectRoot: 'workspace.root',
   searchEngine: 'search.engine',
@@ -502,6 +507,116 @@ export interface IMemoryService {
   compactToTokenBudget(key: string, maxTokens: number): { compactedMessages: number; estimatedTokens: number }
 }
 
+/**
+ * Tier-1 WORKING memory: the agent's CURRENT PLAN (its `write_todos` checklist)
+ * per conversation scope. `write_todos` writes it (via the orchestrator-injected
+ * `__scope`); the ContextAssembler reads {@link planFor} and pins it into the
+ * next turn's system prompt so the plan survives a compaction/restart instead of
+ * evaporating. Lifecycle mirrors the digest — cleared only on a genuine reset.
+ */
+export interface IWorkingMemoryService {
+  /** Store the latest plan for a scope (overwrite semantics; empty = clear). */
+  setPlan(scope: string, items: TodoItem[]): void
+  /** Rendered, status-marked "Current plan" block for the prompt, or '' when none. */
+  planFor(scope: string): string
+  /** Drop a scope's plan (in memory + durable store) — used by the reset path. */
+  clear(scope: string): void
+}
+
+/**
+ * Persistence seam for {@link IWorkingMemoryService}, backed by the
+ * WorkingMemoryRepository at the composition root. Null = no database → working
+ * memory degrades to an in-memory-only cache (plan is lost on restart, nothing
+ * else changes).
+ */
+export interface WorkingMemoryPersistence {
+  getPlan(scope: string): TodoItem[] | null
+  setPlan(scope: string, items: TodoItem[]): void
+  clear(scope: string): void
+}
+
+// ── Procedural memory (reusable recipes / workflows) ─────────────────────────
+/** A saved, re-runnable PROCEDURE: a named, ordered list of steps the agent
+ *  authored from work it did and can follow again (adapting to live state). */
+export interface Recipe {
+  id: string
+  name: string
+  description: string
+  steps: string[]
+  tags: string[]
+  /** Owner scope — 'global' (shared across the owner's workspaces) by default. */
+  scope: string
+  /** Times {@link IRecipeService.markUsed} bumped this (ranks the discovery list). */
+  useCount: number
+  createdAt: number
+  updatedAt: number
+}
+/** Lightweight recipe view for listing/discovery (omits the step bodies). */
+export interface RecipeSummary {
+  name: string
+  description: string
+  tags: string[]
+  /** Number of steps (not the steps themselves). */
+  steps: number
+  useCount: number
+}
+/** What `save_recipe` hands to {@link IRecipeService.save}. */
+export interface RecipeDraft {
+  name: string
+  description?: string
+  steps: string[]
+  tags?: string[]
+  scope?: string
+}
+export interface IRecipeService {
+  /** Upsert a recipe by name (overwrite semantics). Returns a summary. */
+  save(draft: RecipeDraft): RecipeSummary
+  /** List saved recipes (most-used first), optionally filtered by a query. */
+  list(opts?: { scope?: string; query?: string; limit?: number }): RecipeSummary[]
+  /** Fetch one recipe (with its full steps) by name, or null. */
+  get(name: string, scope?: string): Recipe | null
+  /** Bump a recipe's use counter (called when it is re-run). */
+  markUsed(name: string, scope?: string): void
+  /** Bounded "saved procedures you can run" discovery block for the prompt
+   *  (names + descriptions only) — owner workspaces only, '' otherwise. */
+  contextFor(workspace: WorkspaceId): string
+}
+/**
+ * Persistence seam for {@link IRecipeService}, backed by the RecipeRepository at
+ * the composition root. Null = no database → procedural memory degrades to a
+ * no-op (saves nothing, lists nothing, injects nothing).
+ */
+export interface RecipePersistence {
+  upsert(recipe: Recipe): void
+  getByName(scope: string, name: string): Recipe | null
+  list(scope: string, limit: number): Recipe[]
+  incrementUse(scope: string, name: string): void
+}
+
+// ── Long-term profile (frequent commands + coding style) ─────────────────────
+/**
+ * Tier-2 long-term "how the owner works" profile. Adds the two dimensions the
+ * app lacked — auto-captured, frequency-ranked shell COMMANDS and owner-recorded
+ * CODING-STYLE notes — rendered as one injected block. General preferences /
+ * interests / projects stay in the knowledge graph (this does NOT duplicate them).
+ */
+export interface IProfileService {
+  /** Record a run of a shell command (reduced to a secret-safe stem internally). */
+  recordCommand(command: string): void
+  /** Record a durable coding-style preference note. */
+  addCodingStyle(note: string): void
+  /** Bounded long-term-profile block for the prompt — owner workspaces only. */
+  contextFor(workspace: WorkspaceId): string
+}
+/**
+ * Persistence seam for {@link IProfileService}, backed by the ProfileRepository
+ * at the composition root. Null = no database → the profile degrades to a no-op.
+ */
+export interface ProfilePersistence {
+  record(entry: { id: string; scope: string; kind: string; text: string; norm: string; now: number }): void
+  topByKind(scope: string, kind: string, limit: number): Array<{ text: string; count: number }>
+}
+
 // ── Identity (owner + per-conversation profiles + summaries) ─────────────────
 export interface OwnerProfile {
   name?: string
@@ -834,7 +949,10 @@ export interface IWhatsAppService {
 export interface WhatsAppPersistence {
   upsertContact(c: import('@shared/types').WhatsAppContact): void
   listContacts(): import('@shared/types').WhatsAppContact[]
-  insertMessage(m: import('@shared/types').WhatsAppMessage): void
+  /** Insert a message; returns true when a NEW row was written. `waId` (the
+   *  WhatsApp message id) dedups inbound + offline/history-synced messages so a
+   *  re-sync never duplicates the log or re-triggers a reply. */
+  insertMessage(m: import('@shared/types').WhatsAppMessage, waId?: string | null): boolean
   listMessages(jid: string): import('@shared/types').WhatsAppMessage[]
   /** Pending replies grouped by contact, in FIFO order. */
   listOutbound(): Array<{ jid: string; texts: string[] }>
@@ -990,8 +1108,45 @@ export interface IKnowledgeService {
    * Pinned system-prompt block for a conversation, scope- + privacy-filtered
    * and token-budgeted. Injected by the Orchestrator right after the identity
    * block. Returns '' when there is nothing useful/allowed to inject.
+   *
+   * `queryVector` (optional) is the caller-precomputed LOCAL embedding of the
+   * query. When present (semantic recall enabled + local model loaded), it
+   * blends a cosine-similarity boost into the otherwise-lexical ranking so
+   * relevantly-worded-but-lexically-distinct facts still surface. Absent ⇒
+   * unchanged lexical behavior. Kept SYNC (vectors are read synchronously).
    */
-  contextFor(scope: string, workspace: WorkspaceId, query: string): string
+  contextFor(scope: string, workspace: WorkspaceId, query: string, queryVector?: Float32Array): string
+}
+
+/**
+ * Fully-OFFLINE semantic-recall service (Tier 3). Owns a LOCAL embedding model
+ * (zero provider/chat dependency) + a SQLite vector cache. Inert unless enabled
+ * in settings AND a local model is installed; every method degrades gracefully
+ * (null/empty, never throws) so retrieval falls back to lexical and the chat is
+ * never affected. Built at the composition root; injected into KnowledgeService
+ * (sync vector reads) and the ContextAssembler (async query embedding).
+ */
+export interface IEmbeddingService {
+  /** Semantic recall is active (store present + user-enabled in settings). */
+  enabled(): boolean
+  /** Embed texts → one Float32 vector each; null when unavailable/failed. */
+  embed(texts: string[]): Promise<Float32Array[] | null>
+  /** SYNC lookup of cached vectors by key ("<kind>:<id>"); missing keys absent. */
+  getVectors(keys: string[]): Map<string, Float32Array>
+  /** Embed + persist vectors for uncached/changed items (bounded; background). */
+  cacheVectors(items: Array<{ key: string; scope: string; text: string }>): Promise<void>
+  /** Tear down the local model worker. */
+  dispose(): void
+}
+
+/**
+ * Persistence seam for the embedding vector cache (built over
+ * EmbeddingRepository at the composition root). Null ⇒ no database ⇒ the
+ * embedding service stays inert.
+ */
+export interface EmbeddingPersistence {
+  getMany(keys: string[], model: string): Map<string, { vec: Float32Array; textHash: string | null }>
+  upsert(entry: { key: string; scope: string; model: string; vec: Float32Array; textHash: string }): void
 }
 
 // ── Episodic memory (procedural recall across sessions/workspaces) ───────────
@@ -1032,8 +1187,13 @@ export interface IEpisodeService {
    * current task: prior successes to imitate and failures to avoid (with their
    * resolution when a later run fixed the same files/goal). Returns '' when
    * nothing relevant — saves tokens. Injected right after the knowledge block.
+   *
+   * `queryVector` (optional) is the caller-precomputed LOCAL embedding of the
+   * goal. Present ⇒ a cosine-similarity boost is blended into the otherwise-
+   * lexical ranking (semantic recall of relevant past experience); absent ⇒
+   * unchanged lexical behavior. Kept SYNC (vectors read synchronously).
    */
-  experienceFor(scope: string, workspace: WorkspaceId, goal: string): string
+  experienceFor(scope: string, workspace: WorkspaceId, goal: string, queryVector?: Float32Array): string
   dispose(): void
 }
 

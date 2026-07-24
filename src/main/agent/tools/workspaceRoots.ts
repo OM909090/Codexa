@@ -44,3 +44,28 @@ export function resolveWorkspaceRoot(
   // Otherwise each workspace uses its own dedicated data folder.
   return dirs[ws ?? 'assistant'] ?? projectRootPath
 }
+
+/**
+ * Sanitize one path segment (a conversation id → a folder name): keep only safe
+ * filename chars, strip leading dots, cap length. SHARED so the file tools, the
+ * document service, and the messaging tools derive the SAME per-user folder for
+ * a given conversation id — otherwise a file created in one place couldn't be
+ * found (or sent) from another.
+ */
+export function sanitizeSegment(s: string): string {
+  return s.replace(/[^a-zA-Z0-9._@-]/g, '_').replace(/^\.+/, '').slice(0, 80) || 'user'
+}
+
+/**
+ * The per-user sub-folder appended to a workspace root for MULTI-USER
+ * workspaces. WhatsApp is multi-user: each sender (their JID, passed as the
+ * conversation id) gets an isolated folder under the whatsapp root so one
+ * contact's files never collide with — or are reachable by — another's. Every
+ * other workspace is single-owner → no sub-folder (''). Returns '' when there's
+ * no conversation id (falls back to the bare workspace root, exactly as before).
+ */
+export function perUserSubdir(ws: WorkspaceId | undefined, conversationId?: string): string {
+  if (ws !== 'whatsapp') return ''
+  const id = (conversationId ?? '').trim()
+  return id ? sanitizeSegment(id) : ''
+}

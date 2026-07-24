@@ -7,6 +7,9 @@ import type { WorkspaceId, OpenFile, FileViewKind } from '@shared/types'
 import type { PathValidator } from '../security/PathValidator'
 import { htmlDocument, markdownToHtml } from './markdown'
 import { markdownToDocxBuffer } from './docxBuild'
+import { IMAGE_MD_RE, MAX_EMBED_IMAGE_BYTES, parseImageDataUrl } from './imageEmbed'
+import { sniffImageType } from '../provider/image'
+import { perUserSubdir } from '../agent/tools/workspaceRoots'
 
 const log = createLogger('documents')
 
@@ -104,16 +107,95 @@ export class DocumentService {
   }
 
   /** Create a PDF from Markdown (rendered to styled HTML → printToPDF). */
-  async createPdf(rel: string, markdown: string, opts?: { title?: string; full?: boolean; ws?: WorkspaceId }): Promise<WrittenDoc> {
-    const html = htmlDocument(markdownToHtml(String(markdown ?? '')), opts?.title)
+  async createPdf(rel: string, markdown: string, opts?: { title?: string; full?: boolean; ws?: WorkspaceId; conversationId?: string }): Promise<WrittenDoc> {
+    const md = await this.embedImages(String(markdown ?? ''), opts)
+    const html = htmlDocument(markdownToHtml(md), opts?.title)
     const buf = await this.deps.renderPdf(html)
     return this.writeBinary(rel, buf, opts?.full, opts?.ws)
   }
 
   /** Create a .docx from Markdown-ish content. */
-  async createDocx(rel: string, content: string, opts?: { title?: string; full?: boolean; ws?: WorkspaceId }): Promise<WrittenDoc> {
-    const buf = await markdownToDocxBuffer(String(content ?? ''), opts?.title)
+  async createDocx(rel: string, content: string, opts?: { title?: string; full?: boolean; ws?: WorkspaceId; conversationId?: string }): Promise<WrittenDoc> {
+    const md = await this.embedImages(String(content ?? ''), opts)
+    const buf = await markdownToDocxBuffer(md, opts?.title)
     return this.writeBinary(rel, buf, opts?.full, opts?.ws)
+  }
+
+  /**
+   * Resolve every Markdown `![alt](src)` image src to an inline data: URL so the
+   * PDF (<img>) and DOCX (ImageRun) renderers embed the ACTUAL image, not a
+   * broken link / literal text. A LOCAL src is read through the same jail as
+   * file tools (trying the per-user folder first for multi-user workspaces, then
+   * the bare root — matching where the agent may have saved it); an http(s) src
+   * is fetched SSRF-safe; an existing data:image URL passes through. Anything
+   * unresolvable is left untouched (renders as its alt text). Best-effort: a
+   * failed image never fails the document.
+   */
+  async embedImages(md: string, opts?: { full?: boolean; ws?: WorkspaceId; conversationId?: string }): Promise<string> {
+    const text = String(md ?? '')
+    const srcs = [...new Set([...text.matchAll(IMAGE_MD_RE)].map((m) => m[2]!))]
+    if (srcs.length === 0) return text
+    const resolved = new Map<string, string>()
+    await Promise.all(
+      srcs.map(async (src) => {
+        const dataUrl = await this.imageToDataUrl(src, opts)
+        if (dataUrl) resolved.set(src, dataUrl)
+      })
+    )
+    if (resolved.size === 0) return text
+    return text.replace(IMAGE_MD_RE, (whole, alt: string, src: string) => {
+      const dataUrl = resolved.get(src)
+      return dataUrl ? `![${alt}](${dataUrl})` : whole
+    })
+  }
+
+  /** Resolve one image src to a base64 data: URL, or null when unresolvable. */
+  private async imageToDataUrl(src: string, opts?: { full?: boolean; ws?: WorkspaceId; conversationId?: string }): Promise<string | null> {
+    const s = (src ?? '').trim()
+    if (!s) return null
+    // Already inline — validate it's a real image, then pass through.
+    if (/^data:image\//i.test(s)) {
+      return parseImageDataUrl(s) ? s : null
+    }
+    if (/^https?:\/\//i.test(s)) {
+      try {
+        const { safeFetchBinary } = await import('../security/SafeFetch')
+        const res = await safeFetchBinary(s, { maxBytes: MAX_EMBED_IMAGE_BYTES, timeoutMs: 20_000 })
+        return this.bufToDataUrl(res.buffer)
+      } catch (err) {
+        log.warn('embed image fetch failed', s, err)
+        return null
+      }
+    }
+    // Local file: try the per-user folder then the bare root, each firewalled.
+    for (const cand of this.imagePathCandidates(s, opts)) {
+      try {
+        const target = this.deps.paths ? this.deps.paths.validate(cand) : cand
+        const buf = await fs.readFile(target)
+        const url = this.bufToDataUrl(buf)
+        if (url) return url
+      } catch {
+        /* try the next candidate */
+      }
+    }
+    return null
+  }
+
+  private bufToDataUrl(buf: Buffer): string | null {
+    if (!buf || buf.length === 0 || buf.length > MAX_EMBED_IMAGE_BYTES) return null
+    const mime = sniffImageType(buf)
+    if (!mime) return null
+    return `data:${mime};base64,${buf.toString('base64')}`
+  }
+
+  /** Candidate on-disk locations for a relative image src (per-user first for
+   *  multi-user workspaces, then the bare workspace root). Absolute paths are
+   *  only honored in Full-Access mode. */
+  private imagePathCandidates(rel: string, opts?: { full?: boolean; ws?: WorkspaceId; conversationId?: string }): string[] {
+    if (path.isAbsolute(rel)) return opts?.full ? [rel] : []
+    const base = path.resolve(this.deps.getRoot(opts?.ws))
+    const sub = perUserSubdir(opts?.ws, opts?.conversationId)
+    return sub ? [path.join(base, sub, rel), path.join(base, rel)] : [path.join(base, rel)]
   }
 
   /** Read this workspace's whiteboard document (`whiteboard.tldr`, a tldraw

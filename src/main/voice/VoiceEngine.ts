@@ -24,6 +24,14 @@ const VOICE_CONVERSATION = 'voice'
 
 /** Minimum chars of a completed sentence before it's worth speaking on its own. */
 const MIN_SPEAK_CHARS = 2
+/** Time-to-first-audio: before ANY audio has been spoken this turn, the opening
+ *  phrase may be flushed at a natural CLAUSE boundary (comma/semicolon/dash)
+ *  once it has at least this many chars — so synthesis of the first words starts
+ *  immediately instead of waiting for a full sentence terminator. */
+const FIRST_PHRASE_MIN_CHARS = 16
+/** …but if no clause boundary appears, break the opening phrase at a word
+ *  boundary by this length so the first sound is never delayed indefinitely. */
+const FIRST_PHRASE_MAX_CHARS = 90
 /** Final VAD clips wait here while Whisper handles the preceding utterance.
  * The old path dropped every clip received while STT was busy, losing speech. */
 const MAX_FINAL_STT_QUEUE = 8
@@ -1169,6 +1177,21 @@ export class VoiceEngine implements IVoiceEngine {
       return
     }
 
+    // Fast first audio: before anything has been spoken this turn AND while the
+    // opening sentence is still streaming (no terminator yet), flush the first
+    // PHRASE at a clause boundary so the TTS engine starts synthesizing the
+    // opening words immediately. This cuts perceived latency without making the
+    // rest choppy — every later chunk still uses full-sentence granularity.
+    if (this.spokenLen === 0 && !/[.!?…\n]/.test(unspoken)) {
+      const early = firstPhraseBreak(unspoken)
+      if (early > 0) {
+        const chunk = unspoken.slice(0, early).trim()
+        this.spokenLen += early
+        if (chunk.length >= MIN_SPEAK_CHARS) this.enqueueSpeak(chunk)
+        return
+      }
+    }
+
     // Greedy match from the start up to the LAST sentence terminator, so all
     // currently-complete sentences are spoken together (natural cadence).
     const match = /^[\s\S]*[.!?…\n]/.exec(unspoken)
@@ -1235,6 +1258,27 @@ export class VoiceEngine implements IVoiceEngine {
 function truncateSpoken(s: string): string {
   const clean = s.replace(/\s+/g, ' ').trim()
   return clean.length > 80 ? `${clean.slice(0, 79)}…` : clean
+}
+
+/**
+ * Index at which to break the OPENING phrase for fast first-audio, or -1 to wait
+ * for more text. Prefers a natural clause boundary (comma / semicolon / colon /
+ * dash followed by space) once past a small lead-in, so the first spoken unit is
+ * a coherent phrase — never a single word. If no clause boundary arrives, it
+ * breaks at the last word boundary before {@link FIRST_PHRASE_MAX_CHARS} so the
+ * first sound is never delayed by a long, punctuation-free opening.
+ */
+function firstPhraseBreak(text: string): number {
+  const clause = /[,;:—–-]\s/g
+  let m: RegExpExecArray | null
+  while ((m = clause.exec(text)) !== null) {
+    if (m.index + 1 >= FIRST_PHRASE_MIN_CHARS) return m.index + 1 // include the punctuation, leave the space
+  }
+  if (text.length >= FIRST_PHRASE_MAX_CHARS) {
+    const ws = text.slice(0, FIRST_PHRASE_MAX_CHARS).lastIndexOf(' ')
+    return ws >= FIRST_PHRASE_MIN_CHARS ? ws : FIRST_PHRASE_MAX_CHARS
+  }
+  return -1
 }
 
 /**

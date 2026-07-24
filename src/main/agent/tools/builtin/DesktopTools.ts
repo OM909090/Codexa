@@ -396,10 +396,19 @@ export function createDesktopTools(desktop: IDesktopController, deps: DesktopToo
     destructive: true,
     inputSchema: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
     async run(input): Promise<ToolResult> {
-      const ok = await desktop.focusWindow(String(input.name ?? ''))
-      return ok
-        ? { text: `Focused window matching "${String(input.name)}".` }
-        : { text: `Could not focus a window matching "${String(input.name)}".`, isError: true }
+      const name = String(input.name ?? '')
+      const ok = await desktop.focusWindow(name)
+      if (ok) return { text: `Focused window matching "${name}".` }
+      // A failed focus is NOT a tool malfunction (usually just no title match, or
+      // the target isn't a real app window like a desktop "panel"). Return the
+      // live window list as a NORMAL result (not an error) so the agent can pick
+      // a valid target in the next step instead of getting stuck on a bare error.
+      const windows = await desktop.listWindows().catch(() => '')
+      const hint =
+        windows && !windows.startsWith('(')
+          ? `\nOpen windows:\n${windows}\nRetry with a title fragment from this list, or check desktop_active_window — it may already be focused.`
+          : ' No focusable windows were listed — the target may not be a normal application window.'
+      return { text: `Could not focus a window matching "${name}".${hint}` }
     }
   }
 

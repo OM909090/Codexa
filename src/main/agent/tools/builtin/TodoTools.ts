@@ -1,5 +1,5 @@
 import { isWorkspaceId, type TodoItem, type WorkspaceId } from '@shared/types'
-import type { IEventBus, ToolResult } from '../../../contracts'
+import type { IEventBus, IWorkingMemoryService, ToolResult } from '../../../contracts'
 import type { Tool } from '../../types'
 
 /** Max checklist items kept — a plan longer than this is a smell. */
@@ -12,7 +12,7 @@ const MAX_TODOS = 30
  * list is broadcast as a `todos` agent event so the UI renders a ticking
  * checklist. The parent's taskId/workspace are injected by the orchestrator.
  */
-export function createTodoTools(bus: IEventBus): Tool[] {
+export function createTodoTools(bus: IEventBus, workingMemory?: IWorkingMemoryService): Tool[] {
   const writeTodos: Tool = {
     name: 'write_todos',
     description:
@@ -47,6 +47,13 @@ export function createTodoTools(bus: IEventBus): Tool[] {
       const { items, truncated, coerced } = normalizeTodos(input.todos)
       if (items.length === 0) return { text: 'Provide `todos` as a non-empty array of { text, status }.', isError: true }
       bus.emit('agent:event', { type: 'todos', taskId, workspace, items })
+      // Persist the plan into Tier-1 working memory, keyed by the SAME scope the
+      // ContextAssembler reads (the orchestrator injects __scope = memKey). This
+      // is what re-pins the checklist into the next turn's prompt and lets it
+      // survive a context compaction / app restart, instead of only streaming
+      // to the UI and evaporating.
+      const scope = typeof input.__scope === 'string' && input.__scope ? input.__scope : workspace
+      workingMemory?.setPlan(scope, items)
       const done = items.filter((t) => t.status === 'completed').length
       const current = items.find((t) => t.status === 'in_progress')
       // Surface silent normalization so the model can correct itself instead of

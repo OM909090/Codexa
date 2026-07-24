@@ -71,6 +71,16 @@ say "Installing offline voice packages (this can take a few minutes)…"
 "$PIP" install --quiet "piper-tts" >/dev/null 2>&1 && ok "piper-tts (optional) installed" || warn "piper-tts (optional) not installed — Kokoro is the default engine"
 ok "packages installed"
 
+# ── Semantic recall (OPTIONAL) — fully-offline LOCAL embeddings ──────────────
+# Powers Codexa's offline semantic memory recall. It NEVER calls a cloud/chat
+# provider: fastembed runs an ONNX model locally (no torch). The model downloads
+# ONCE (~130 MB) then runs fully offline. Enable "semantic recall" in Settings
+# after this installs; until then (or if it's skipped) recall stays lexical.
+say "Installing optional offline embedding model (semantic recall)…"
+"$PIP" install --quiet "fastembed" >/dev/null 2>&1 \
+  && ok "fastembed (semantic recall) installed" \
+  || warn "fastembed (optional) not installed — semantic recall stays off; recall falls back to lexical"
+
 # ── Kokoro language packs (OPTIONAL) ─────────────────────────────────────────
 # English + espeak-backed languages (es/fr/hi/it/pt) work out of the box.
 # Japanese and Chinese need extra G2P packs. Set CODEXA_VOICE_LANGS=all to fetch
@@ -160,3 +170,16 @@ PY
 
 ok "Offline voice pipeline ready."
 say "Codexa will now use this venv automatically (STT, TTS, and 'Hey Jarvis' wake word)."
+
+# ── Warm the embedding model (OPTIONAL, non-fatal) ───────────────────────────
+# Downloads the local semantic-recall model once so the first enabled query is
+# instant. Never fails setup — semantic recall is optional + degrades to lexical.
+if "$VENV/bin/python" -c "import fastembed" >/dev/null 2>&1; then
+  say "Warming the offline embedding model (downloads once, then offline)…"
+  EMBED_MODEL="${CODEXA_EMBED_MODEL:-BAAI/bge-small-en-v1.5}" "$VENV/bin/python" - <<'PY' && ok "semantic recall model ready — enable it in Settings" || warn "embedding model warm skipped (semantic recall will download on first use)"
+import os
+from fastembed import TextEmbedding
+m = TextEmbedding(model_name=os.environ.get("CODEXA_EMBED_MODEL", "BAAI/bge-small-en-v1.5"))
+list(m.embed(["warm up"]))
+PY
+fi

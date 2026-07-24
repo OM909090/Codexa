@@ -251,9 +251,15 @@ export interface ComposeSystemPromptInput {
   /** Vision capability of the CURRENTLY-selected model (`provider.modelVision`). */
   vision: 'yes' | 'no' | 'unknown'
   identityBlock?: string
+  /** Tier-1 working memory: the agent's current `write_todos` checklist. */
+  planBlock?: string
   skillBlock?: string
   knowledgeBlock?: string
+  /** Tier-2 long-term profile: frequent commands + coding style. */
+  profileBlock?: string
   experienceBlock?: string
+  /** Tier-4 procedural memory: discovery list of saved recipes to re-run. */
+  recipeBlock?: string
   digest?: string
 }
 
@@ -283,9 +289,12 @@ export function composeSystemPrompt(input: ComposeSystemPromptInput): { stable: 
     cwd,
     vision,
     identityBlock = '',
+    planBlock = '',
     skillBlock = '',
     knowledgeBlock = '',
+    profileBlock = '',
     experienceBlock = '',
+    recipeBlock = '',
     digest = ''
   } = input
 
@@ -354,9 +363,12 @@ export function composeSystemPrompt(input: ComposeSystemPromptInput): { stable: 
 
   const volatileParts: string[] = [capabilityNote]
   if (identityBlock) volatileParts.push(identityBlock)
+  if (planBlock) volatileParts.push(planBlock)
   if (skillBlock) volatileParts.push(skillBlock)
   if (knowledgeBlock) volatileParts.push(knowledgeBlock)
+  if (profileBlock) volatileParts.push(profileBlock)
   if (experienceBlock) volatileParts.push(experienceBlock)
+  if (recipeBlock) volatileParts.push(recipeBlock)
   if (digest) volatileParts.push(`${DIGEST_HEADING}\n${digest}`)
 
   return { stable, volatile: volatileParts.join('\n\n') }

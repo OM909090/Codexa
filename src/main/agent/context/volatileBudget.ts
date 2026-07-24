@@ -14,28 +14,40 @@ import type { ITokenService } from '../../provider/TokenService'
  * All token counts go through {@link ITokenService.countText} (never chars/4).
  */
 
-/** The five volatile block kinds, in priority order (highest kept first). */
+/** The volatile block kinds, in priority order (highest kept first). */
 export type VolatileBlockKind =
   | 'identity'
+  | 'plan'
   | 'digest'
   | 'knowledge'
+  | 'profile'
   | 'experience'
+  | 'recipe'
   | 'skill'
 
 /**
  * Priority ranking (1 = kept first when the budget is tight). Rationale:
  *  1. identity   — who you serve / who you're talking to; wrong here = wrong task.
- *  2. digest     — this session's continuity (compressed early turns; irreplaceable).
- *  3. knowledge  — durable cross-session facts the digest doesn't capture.
- *  4. experience — procedural recall (past successes to imitate / failures to avoid).
- *  5. skill      — installed playbooks (useful, but static workspace guidance).
+ *  2. plan       — the agent's live checklist for THIS task; tiny + the most
+ *                  actionable working-memory item (what's done / what's left).
+ *  3. digest     — this session's continuity (compressed early turns; irreplaceable).
+ *  4. knowledge  — durable cross-session facts the digest doesn't capture.
+ *  5. profile    — the owner's long-term "how you work" (frequent commands +
+ *                  coding style); small, durable, and directly task-shaping.
+ *  6. experience — procedural recall (past successes to imitate / failures to avoid).
+ *  7. recipe     — the owner's own saved procedures (names/descriptions) it can
+ *                  re-run; self-authored + task-specific, so above generic skills.
+ *  8. skill      — installed playbooks (useful, but static workspace guidance).
  */
 const PRIORITY: Record<VolatileBlockKind, number> = {
   identity: 1,
-  digest: 2,
-  knowledge: 3,
-  experience: 4,
-  skill: 5
+  plan: 2,
+  digest: 3,
+  knowledge: 4,
+  profile: 5,
+  experience: 6,
+  recipe: 7,
+  skill: 8
 }
 
 /** A candidate volatile block plus the rendered text used for token accounting. */

@@ -1,10 +1,12 @@
 import type { ChatMessage, WorkspaceId } from '@shared/types'
 import type {
+  IEmbeddingService,
   IEpisodeService,
   IIdentityService,
   IKnowledgeService,
   IMemoryService,
-  IProviderService
+  IProviderService,
+  IWorkingMemoryService
 } from '../../contracts'
 import { tokenService, type ITokenService } from '../../provider/TokenService'
 import { composeSystemPrompt, DIGEST_HEADING } from './systemPrompt'
@@ -92,11 +94,23 @@ export interface ContextAssemblyInput {
 /** Optional service dependencies (all no-op when absent, exactly as today). */
 export interface ContextAssemblerDeps {
   memory?: IMemoryService
+  /** Tier-1 working memory: supplies the agent's current-plan block. */
+  workingMemory?: IWorkingMemoryService
   identity?: IIdentityService
   knowledge?: IKnowledgeService
   episodes?: IEpisodeService
+  /** Optional LOCAL semantic-recall service. When enabled + a model is loaded,
+   *  the assembler embeds the query once and passes the vector to the retrieval
+   *  blocks for a hybrid (lexical + semantic) ranking. Absent ⇒ pure lexical. */
+  embeddings?: IEmbeddingService
   getCwd?: () => string
   getSkillContext?: (workspace: WorkspaceId) => string
+  /** Tier-4 procedural memory: supplies the "saved procedures you can run"
+   *  discovery block (owner workspaces only). */
+  getRecipeContext?: (workspace: WorkspaceId) => string
+  /** Tier-2 long-term memory: supplies the "how you work" profile block
+   *  (frequent commands + coding style; owner workspaces only). */
+  getProfileContext?: (workspace: WorkspaceId) => string
   /**
    * Sum of the CONFIGURED per-block memory budgets (digest + knowledge +
    * experience). Used to raise the shared volatile ceiling so it never clips
@@ -157,18 +171,40 @@ export class ContextAssembler {
     const trivial = isTrivialTurn(prompt)
     const vision = this.provider.modelVision()
     const identityBlock = this.deps.identity?.contextFor(memKey, workspace) ?? ''
-    const knowledgeBlock = trivial ? '' : (this.deps.knowledge?.contextFor(memKey, workspace, prompt) ?? '')
+    // The current plan is cheap (in-memory) and continuity-relevant even on a
+    // short follow-up ("continue"), so gather it always — like identity/digest,
+    // unlike the SQLite-backed retrieval blocks that a trivial turn skips.
+    const planBlock = this.deps.workingMemory?.planFor(memKey) ?? ''
+    // Embed the query ONCE (async, LOCAL model) so knowledge recall can blend a
+    // semantic-similarity score. Gated: skipped on trivial turns, when semantic
+    // recall is disabled, or when the local model isn't loaded — in all those
+    // cases it degrades to `undefined`, giving exactly the prior lexical recall.
+    // PER-WORKSPACE EFFICIENCY: the external whatsapp surface stays LIGHT — it
+    // does no query embedding (and therefore caches no vectors), so semantic
+    // recall spends its budget on the owner workspaces (assistant/code/telegram)
+    // where the durable knowledge actually matters.
+    const semanticWorkspace = workspace !== 'whatsapp'
+    const queryVector =
+      !trivial && semanticWorkspace && this.deps.embeddings?.enabled()
+        ? ((await this.deps.embeddings.embed([prompt]))?.[0] ?? undefined)
+        : undefined
+    const knowledgeBlock = trivial ? '' : (this.deps.knowledge?.contextFor(memKey, workspace, prompt, queryVector) ?? '')
+    const profileBlock = trivial ? '' : (this.deps.getProfileContext?.(workspace) ?? '')
     const skillBlock = trivial ? '' : (this.deps.getSkillContext?.(workspace) ?? '')
-    const experienceBlock = trivial ? '' : (this.deps.episodes?.experienceFor(memKey, workspace, prompt) ?? '')
+    const experienceBlock = trivial ? '' : (this.deps.episodes?.experienceFor(memKey, workspace, prompt, queryVector) ?? '')
+    const recipeBlock = trivial ? '' : (this.deps.getRecipeContext?.(workspace) ?? '')
     const digest = memory?.digest(memKey) ?? ''
     const cwd = this.deps.getCwd?.()
 
     // ── ONE shared budget across all six blocks, by priority ───────────────
     const candidates: VolatileBlock[] = [
       { kind: 'identity', text: identityBlock },
+      { kind: 'plan', text: planBlock },
       { kind: 'knowledge', text: knowledgeBlock },
+      { kind: 'profile', text: profileBlock },
       { kind: 'skill', text: skillBlock },
       { kind: 'experience', text: experienceBlock },
+      { kind: 'recipe', text: recipeBlock },
       // Count the digest at its rendered size (it is wrapped with a heading).
       { kind: 'digest', text: digest, rendered: digest ? `${DIGEST_HEADING}\n${digest}` : '' }
     ]
@@ -187,9 +223,12 @@ export class ContextAssembler {
       cwd,
       vision,
       identityBlock: admitted.has('identity') ? identityBlock : '',
+      planBlock: admitted.has('plan') ? planBlock : '',
       skillBlock: admitted.has('skill') ? skillBlock : '',
       knowledgeBlock: admitted.has('knowledge') ? knowledgeBlock : '',
+      profileBlock: admitted.has('profile') ? profileBlock : '',
       experienceBlock: admitted.has('experience') ? experienceBlock : '',
+      recipeBlock: admitted.has('recipe') ? recipeBlock : '',
       digest: admitted.has('digest') ? digest : ''
     })
 

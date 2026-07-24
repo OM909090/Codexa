@@ -1,9 +1,16 @@
 import { createLogger } from '@shared/logger'
 import type { AgentEvent, WorkspaceId } from '@shared/types'
 import type { KgFilter, KgGraph, KgNode, KgNodeDetail, KgStats } from '@shared/ipc'
-import type { IEventBus, IIdentityService, IKnowledgeService, KnowledgePersistence } from '../contracts'
+import type {
+  IEmbeddingService,
+  IEventBus,
+  IIdentityService,
+  IKnowledgeService,
+  KnowledgePersistence
+} from '../contracts'
 import { KnowledgeExtractor } from './KnowledgeExtractor'
 import { tokenService } from '../provider/TokenService'
+import { cosine } from '../memory/embedding/vectorMath'
 
 const log = createLogger('kg:service')
 
@@ -14,6 +21,12 @@ const IDLE_DEBOUNCE_MS = 5_000
 const CONTEXT_TYPES = new Set(['person', 'project', 'decision', 'fact', 'topic', 'organization', 'event'])
 /** Token budget for the injected knowledge block (via the shared TokenService). */
 const CONTEXT_TOKEN_BUDGET = 800
+/** Weight of the LOCAL semantic-similarity term (cosine ∈ [-1,1]) blended into
+ *  the otherwise-lexical context ranking. Sized so a strong match (~0.7) adds
+ *  roughly one-and-a-half lexical token hits — meaningful without letting
+ *  embeddings alone dominate salience/recency. Only applied when a query vector
+ *  + cached node vector are both present. */
+const EMBED_SCORE_WEIGHT = 12
 
 /** Resolves the active session id for a workspace (backed by SessionService). */
 type SessionLookup = (workspace: WorkspaceId) => string | undefined
@@ -43,7 +56,9 @@ export class KnowledgeService implements IKnowledgeService {
     private readonly bus: IEventBus,
     identity: IIdentityService,
     getProjectRoot: () => string,
-    private readonly sessionLookup: SessionLookup
+    private readonly sessionLookup: SessionLookup,
+    /** Optional LOCAL semantic-recall service. Absent/inert ⇒ pure lexical. */
+    private readonly embeddings?: IEmbeddingService | null
   ) {
     this.extractor = store ? new KnowledgeExtractor({ store, identity, getProjectRoot }) : null
     if (!store) {
@@ -164,7 +179,7 @@ export class KnowledgeService implements IKnowledgeService {
     return this.store.stats()
   }
 
-  contextFor(scope: string, workspace: WorkspaceId, query: string): string {
+  contextFor(scope: string, workspace: WorkspaceId, query: string, queryVector?: Float32Array): string {
     if (!this.store) return ''
     // Owner surfaces (assistant/code/telegram — all the owner) may see owner-
     // private knowledge; the external whatsapp surface (a different person)
@@ -178,14 +193,24 @@ export class KnowledgeService implements IKnowledgeService {
     const candidates = this.store.retrieve(scopes, allowPrivate, 48, [...CONTEXT_TYPES])
     if (candidates.length === 0) return ''
 
-    // Rank: query relevance (lexical) dominates, then salience + recency.
+    const eligible = candidates.filter((n) => CONTEXT_TYPES.has(n.type) && !isSensitive(n) && !dupedByIdentity(n))
+    if (eligible.length === 0) return ''
+
+    // OPTIONAL local semantic layer: when the caller supplied a query vector
+    // (semantic recall on + local model loaded), read the cached node vectors
+    // SYNCHRONOUSLY and blend a cosine boost into the lexical score below. Absent
+    // ⇒ vecByKey stays null and ranking is exactly the prior lexical behavior.
+    const useEmbeddings = !!queryVector && !!this.embeddings?.enabled()
+    const vecByKey = useEmbeddings ? this.embeddings!.getVectors(eligible.map((n) => `kg:${n.id}`)) : null
+
+    // Rank: query relevance (lexical) dominates, then salience + recency, plus
+    // the optional semantic term.
     const tokens = (query || '')
       .toLowerCase()
       .split(/[^a-z0-9]+/i)
       .filter((t) => t.length >= 3)
     const now = Date.now()
-    const scored = candidates
-      .filter((n) => CONTEXT_TYPES.has(n.type) && !isSensitive(n) && !dupedByIdentity(n))
+    const scored = eligible
       .map((n) => {
         const hay = `${n.name} ${n.summary ?? ''}`.toLowerCase()
         const lexical = tokens.reduce((acc, t) => (hay.includes(t) ? acc + 6 : acc), 0)
@@ -193,11 +218,26 @@ export class KnowledgeService implements IKnowledgeService {
         // Learned user preferences/strategies/interests describe HOW the user
         // wants to work — always worth pinning so the agent adapts to them.
         const userPattern = n.props?.userPattern === true || n.props?.interest === true ? 5 : 0
-        return { n, score: lexical + n.mentionCount + n.confidence * 2 + recency + userPattern }
+        let semantic = 0
+        if (vecByKey && queryVector) {
+          const vec = vecByKey.get(`kg:${n.id}`)
+          if (vec) semantic = Math.max(0, cosine(queryVector, vec)) * EMBED_SCORE_WEIGHT
+        }
+        return { n, score: lexical + n.mentionCount + n.confidence * 2 + recency + userPattern + semantic }
       })
       .sort((a, b) => b.score - a.score)
 
     if (scored.length === 0) return ''
+
+    // Fill/refresh the LOCAL vector cache for these candidates in the background
+    // (bounded + skips unchanged text) so the semantic boost improves over the
+    // next turns. Fire-and-forget — never blocks this synchronous path.
+    if (useEmbeddings) {
+      const missing = eligible
+        .filter((n) => !vecByKey?.has(`kg:${n.id}`))
+        .map((n) => ({ key: `kg:${n.id}`, scope: n.scope, text: `${n.name} ${n.summary ?? ''}`.trim() }))
+      if (missing.length > 0) void this.embeddings!.cacheVectors(missing)
+    }
 
     // Take the top seeds, then a light 1-hop expansion so relations (not just
     // isolated facts) come through — bounded + privacy-filtered.

@@ -11,6 +11,7 @@ import {
 import type {
   EpisodeDraft,
   IApprovalService,
+  IEmbeddingService,
   IEpisodeService,
   IEventBus,
   IIdentityService,
@@ -19,6 +20,7 @@ import type {
   IOrchestrator,
   IProviderService,
   IToolRegistry,
+  IWorkingMemoryService,
   RunOptions,
   ToolResult
 } from '../contracts'
@@ -55,6 +57,27 @@ const MAX_TOOL_INPUT_BYTES = 524_288 // 512 KiB
  * consecutively, the agent is stuck and we break the loop.
  */
 const LOOP_REPEAT_THRESHOLD = 3
+
+/**
+ * Tools whose repeated IDENTICAL calls are legitimate — observation / capture /
+ * wait actions. During desktop control the agent screenshots, re-reads window
+ * state, or waits between actions with the very same arguments, so a repeated
+ * fingerprint here is NOT a stuck loop. These are never loop-blocked (the
+ * per-task step ceiling still bounds them). Matched by name or by a
+ * screenshot/snapshot substring so new capture tools are covered automatically.
+ */
+const LOOP_EXEMPT_TOOLS = new Set<string>([
+  'desktop_screenshot',
+  'desktop_snapshot',
+  'desktop_cursor_position',
+  'desktop_list_windows',
+  'desktop_active_window',
+  'desktop_wait',
+  'share_screenshot'
+])
+function isLoopExempt(name: string): boolean {
+  return LOOP_EXEMPT_TOOLS.has(name) || /screenshot|snapshot/i.test(name)
+}
 
 /** Tool-input keys that name a filesystem path, harvested into the episode's
  *  `filesTouched` trail. Covers the built-in file/search/shell tools' schemas. */
@@ -214,6 +237,11 @@ class LoopDetector {
     this.head = (this.head + 1) % this.maxHistory
     if (this.count < this.maxHistory) this.count++
 
+    // Observation/capture/wait tools legitimately repeat with identical args —
+    // never flag them as a loop (history is still recorded above so a genuine
+    // loop of OTHER tools around them is still detected).
+    if (isLoopExempt(name)) return false
+
     if (this.count < LOOP_REPEAT_THRESHOLD) return false
     // Walk backwards from the most-recent slot counting identical fingerprints.
     const mostRecent = (this.head - 1 + this.maxHistory) % this.maxHistory
@@ -367,15 +395,37 @@ export class Orchestrator implements IOrchestrator {
       memoryDigestTokenBudget?: number
       knowledgeContextTokenBudget?: number
       experienceTokenBudget?: number
-    }
+    },
+    /** Tier-1 working memory — supplies the agent's current-plan block, pinned
+     *  right after identity. Optional (no-op when disabled / no database). */
+    private readonly workingMemory?: IWorkingMemoryService,
+    /** Tier-4 procedural memory — supplies the "saved procedures you can run"
+     *  discovery block for owner workspaces. Optional. */
+    private readonly getRecipeContext?: (workspace: WorkspaceId) => string,
+    /** Tier-2 long-term memory — supplies the "how you work" profile block
+     *  (frequent commands + coding style) for owner workspaces. Optional. */
+    private readonly getProfileContext?: (workspace: WorkspaceId) => string,
+    /** Fully-offline LOCAL semantic recall. When enabled + a model is loaded,
+     *  the assembler embeds the query so knowledge recall blends a semantic
+     *  score. Optional — absent/inert ⇒ pure lexical recall. */
+    private readonly embeddings?: IEmbeddingService,
+    /** Whether a workspace currently has Full Access (owner-driven, unrestricted
+     *  mode). When true, the loop guard NEVER hard-blocks a repeated tool call —
+     *  the owner is in control, so nothing is off-limits (it's still logged for
+     *  observability). Optional — absent ⇒ the guard behaves normally. */
+    private readonly isFullAccess?: (workspace: WorkspaceId) => boolean
   ) {
     this.context = new ContextAssembler(this.provider, {
       memory: this.memory,
+      workingMemory: this.workingMemory,
       identity: this.identity,
       knowledge: this.knowledge,
       episodes: this.episodes,
+      embeddings: this.embeddings,
       getCwd: this.getCwd,
       getSkillContext: this.getSkillContext,
+      getRecipeContext: this.getRecipeContext,
+      getProfileContext: this.getProfileContext,
       // Feed the configured per-block memory budgets so the volatile ceiling
       // scales with them (never clips recall the owner explicitly asked for).
       getVolatileBlockBudgetSum: () => {
@@ -733,7 +783,14 @@ export class Orchestrator implements IOrchestrator {
             this.emitToolFailed(taskId, workspace, call.id, call.name, text)
             continue
           }
-          if (loopDetector.record(call.name, inputJson)) {
+          const looped = loopDetector.record(call.name, inputJson)
+          const fullAccess = this.isFullAccess?.(workspace) ?? false
+          if (looped && fullAccess) {
+            // Full Access = the owner is driving in unrestricted mode. Never
+            // block — just log for observability and let the call run. The
+            // per-task step ceiling still bounds a genuinely runaway loop.
+            log.warn(`loop detected but Full Access is on — not blocking ${call.name} (ws=${workspace})`)
+          } else if (looped) {
             const text = `Tool ${call.name}: detected repetitive loop (same call repeated ${LOOP_REPEAT_THRESHOLD}+ times). Breaking loop — try a different approach.`
             this.emit({ type: 'notice', taskId, workspace, text: `Loop detected: ${call.name} called repeatedly with same args`, level: 'warn' })
             this.emit({ type: 'tool_result', taskId, workspace, toolId: call.id, result: text, isError: true })

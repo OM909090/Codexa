@@ -82,6 +82,27 @@ const MAX_INBOUND_CHARS = 8000
  *  download itself so a huge blob can't be pulled just to be dropped. */
 const MAX_INBOUND_IMAGE_BYTES = 16 * 1024 * 1024
 
+/** After a history sync (which fires in chunks), wait this long with no further
+ *  batch before deciding catch-up replies — so an answer in a later chunk is
+ *  seen before we'd reply to a message it already answered. */
+const HISTORY_SETTLE_MS = 3_000
+/** Only reply to a missed inbound message this recent — older ones are stored
+ *  for display but not answered (replying to a 3-day-old "hi" is worse than silence). */
+const CATCHUP_WINDOW_MS = 24 * 60 * 60_000
+/** Cap catch-up replies per sync so a long absence can't trigger a reply storm. */
+const MAX_CATCHUP_CHATS = 5
+
+/** Baileys message timestamp → epoch ms (handles number / Long / string). */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function waTs(m: any): number {
+  const raw = m?.messageTimestamp
+  let sec = 0
+  if (typeof raw === 'number') sec = raw
+  else if (raw && typeof raw.toNumber === 'function') { try { sec = raw.toNumber() } catch { sec = 0 } }
+  else if (raw != null) sec = Number(raw) || 0
+  return sec > 0 ? sec * 1000 : Date.now()
+}
+
 /** Documents the attachment gateway can turn into model-readable input (PDF →
  *  extracted text; text/code/config → inlined). Other document binaries
  *  (audio/video/archives) are NOT downloaded — they stay a text label. */
@@ -143,7 +164,23 @@ export class WhatsAppBridge implements IWhatsAppService {
    *  inbound — the "false connected" zombie. This timer checks the real
    *  WebSocket state and forces a reconnect when it's dead. */
   private livenessTimer: ReturnType<typeof setInterval> | null = null
-  private static readonly LIVENESS_INTERVAL_MS = 45_000
+  private static readonly LIVENESS_INTERVAL_MS = 30_000
+  /** Timestamp of the last inbound signal from the server (message, receipt,
+   *  presence, contact/chat/group sync, or connection update). On a live link
+   *  the server pushes ambient traffic constantly, so prolonged silence here is
+   *  the tell-tale of the "open socket, dead read-path" zombie that Baileys' own
+   *  keepalive CAN'T see: its ping/pong keeps Baileys' internal lastDateRecv
+   *  fresh even after WhatsApp has silently stopped delivering messages, so it
+   *  never fires connectionLost and the status stays stuck 'connected'. */
+  private lastInboundAt = Date.now()
+  /** Total inbound silence that triggers an ACTIVE liveness probe — NOT an
+   *  immediate reconnect. A quiet account is normal, so we verify with a real
+   *  round-trip before acting (no reconnect storms on idle links). */
+  private static readonly INBOUND_STALE_MS = 60_000
+  /** Upper bound on the active probe round-trip before it's deemed failed. */
+  private static readonly PROBE_TIMEOUT_MS = 10_000
+  /** Guards against overlapping probes from successive watchdog ticks. */
+  private probing = false
 
   private readonly contactMap = new Map<string, WhatsAppContact>()
   /** Group roster: jid → participants (name + phone + admin), so the agent can
@@ -192,6 +229,13 @@ export class WhatsAppBridge implements IWhatsAppService {
   /** Message ids WE sent, so their `fromMe` echoes aren't mistaken for the
    *  owner taking over the thread (which would pause auto-reply + double-post). */
   private readonly sentMessageIds = new Set<string>()
+  /** Per-DM catch-up accumulator, built from history-sync batches: the latest
+   *  owner-reply timestamp (to tell if a message was already answered) and the
+   *  latest NEW unanswered inbound message (the one we may reply to on wake). */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private readonly historyAccum = new Map<string, { lastFromMeTs: number; latest?: { text: string; ts: number; m: any } }>()
+  /** Debounce handle for {@link runCatchup} — fires once the history sync settles. */
+  private catchupTimer: ReturnType<typeof setTimeout> | null = null
 
   // Per-JID serialization lanes + in-flight task bookkeeping.
   private readonly lanes = new Map<string, Promise<void>>()
@@ -297,11 +341,17 @@ export class WhatsAppBridge implements IWhatsAppService {
     }
   }
 
-  /** Persist a message, swallowing any DB error (best-effort history). */
-  private persistMessage(m: WhatsAppMessage): void {
-    try { this.store?.insertMessage(m) } catch (err) {
+  /** Persist a message, swallowing any DB error (best-effort history). Returns
+   *  true when a NEW row was written (or there's no store) — false when `waId`
+   *  deduped it against an already-stored message. Callers use this to emit /
+   *  reply only for genuinely-new messages. */
+  private persistMessage(m: WhatsAppMessage, waId?: string): boolean {
+    try {
+      return this.store?.insertMessage(m, waId ?? null) ?? true
+    } catch (err) {
       log.error('message persist failed', err)
       this.reportPersistenceError('persist_message', 'A WhatsApp message could not be saved to history.', err)
+      return true // fail-open: still show it
     }
   }
 
@@ -378,6 +428,7 @@ export class WhatsAppBridge implements IWhatsAppService {
 
   async stop(): Promise<void> {
     this.stopLiveness()
+    this.stopCatchup()
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null }
     if (this.contactsEmitTimer) { clearTimeout(this.contactsEmitTimer); this.contactsEmitTimer = null }
     // Invalidate any in-flight openSocket() so a suspended connect can't resurrect
@@ -462,6 +513,11 @@ export class WhatsAppBridge implements IWhatsAppService {
         markOnlineOnConnect: false,
         qrTimeout: 60_000,
         connectTimeoutMs: 60_000,
+        // Ping more often than the 30s default so a genuine transport drop is
+        // detected and closed (→ our reconnect) in ~25s instead of ~35s. This
+        // is the first line of defense; the app-level probe below handles the
+        // nastier half-dead case Baileys' keepalive can't see.
+        keepAliveIntervalMs: 20_000,
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         logger: silentLogger as any
       })
@@ -487,6 +543,12 @@ export class WhatsAppBridge implements IWhatsAppService {
       sock.ev.on('messaging-history.set', (h: any) => {
         if (Array.isArray(h?.contacts)) this.ingestContacts(h.contacts)
         if (Array.isArray(h?.chats)) this.ingestChats(h.chats)
+        // Messages that arrived while the app was OFF / the socket was down are
+        // delivered here (never via the live messages.upsert path) — store them
+        // so the workspace shows recent conversations, and reply to the ones we
+        // missed. Without this the chat looked frozen and offline senders never
+        // got a reply.
+        if (Array.isArray(h?.messages)) this.ingestHistoryMessages(h.messages)
       })
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       sock.ev.on('chats.upsert', (cs: any[]) => this.ingestChats(cs))
@@ -503,6 +565,12 @@ export class WhatsAppBridge implements IWhatsAppService {
       sock.ev.on('groups.update', (gs: any[]) => this.ingestGroups(gs))
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       sock.ev.on('messages.upsert', (m: any) => this.onMessages(m))
+      // Ambient liveness taps: presence + receipts fire constantly on a live
+      // link but carry no state we otherwise need — they only refresh the
+      // inbound heartbeat so the watchdog can distinguish a healthy-but-quiet
+      // link from a dead read-path (see checkLiveness/probeConnection).
+      sock.ev.on('presence.update', () => this.markInbound())
+      sock.ev.on('message-receipt.update', () => this.markInbound())
     } catch (err) {
       log.error('connect failed', err)
       this.sock = null
@@ -562,6 +630,7 @@ export class WhatsAppBridge implements IWhatsAppService {
     this.connGen++
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null }
     if (this.contactsEmitTimer) { clearTimeout(this.contactsEmitTimer); this.contactsEmitTimer = null }
+    this.stopCatchup()
     const sock = this.sock
     this.sock = null
     this.connecting = false
@@ -594,6 +663,7 @@ export class WhatsAppBridge implements IWhatsAppService {
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private async onConnectionUpdate(u: any): Promise<void> {
+    this.markInbound()
     if (u.qr) {
       // A fresh QR means the link channel is healthy — treat it as progress and
       // reset the reconnect backoff so QR refreshes don't count as failures.
@@ -606,6 +676,7 @@ export class WhatsAppBridge implements IWhatsAppService {
       this.qr = undefined
       this.backoff = 2000
       this.reconnectAttempts = 0
+      this.lastInboundAt = Date.now()
       const user = this.sock?.user
       this.me = { jid: user?.id ?? '', name: user?.name ?? user?.verifiedName ?? 'WhatsApp' }
       // Only announce/emit on a real transition to avoid log spam when Baileys
@@ -693,13 +764,26 @@ export class WhatsAppBridge implements IWhatsAppService {
   // ── liveness watchdog (zombie-connection recovery) ─────────────────────────
   private startLiveness(): void {
     if (this.livenessTimer) return
-    this.livenessTimer = setInterval(() => this.checkLiveness(), WhatsAppBridge.LIVENESS_INTERVAL_MS)
+    this.livenessTimer = setInterval(() => void this.checkLiveness(), WhatsAppBridge.LIVENESS_INTERVAL_MS)
     // Never let this timer alone keep the process alive at quit time.
     this.livenessTimer.unref?.()
   }
 
   private stopLiveness(): void {
     if (this.livenessTimer) { clearInterval(this.livenessTimer); this.livenessTimer = null }
+  }
+
+  /** Cancel a pending history catch-up and drop its accumulator (on stop/unlink). */
+  private stopCatchup(): void {
+    if (this.catchupTimer) { clearTimeout(this.catchupTimer); this.catchupTimer = null }
+    this.historyAccum.clear()
+  }
+
+  /** Refresh the inbound-liveness heartbeat: the server just pushed us something
+   *  (message / receipt / presence / sync / connection update), so the read path
+   *  is provably alive right now. */
+  private markInbound(): void {
+    this.lastInboundAt = Date.now()
   }
 
   /** True when the underlying Baileys WebSocket is provably CLOSED. Conservative:
@@ -715,16 +799,14 @@ export class WhatsAppBridge implements IWhatsAppService {
   }
 
   /**
-   * Detect + recover the "false connected" zombie: status is 'connected' but the
-   * real WebSocket is dead (no `connection: 'close'` was ever emitted — e.g. the
-   * machine slept or the link dropped without a close frame), so inbound/outbound
-   * silently black-hole. Correct the status and force a reconnect. A no-op while
-   * genuinely connected or mid-reconnect, so it can't disturb a healthy link.
+   * Zombie recovery: correct the stuck 'connected' status and force a fresh
+   * reconnect. Because stored creds are intact, `openSocket` re-pairs WITHOUT a
+   * QR — so the user gets auto-recovery instead of the manual relink they've
+   * been forced into. A no-op-safe teardown of the dead socket first so its
+   * listeners can't fire again.
    */
-  private checkLiveness(): void {
-    if (this.statusValue !== 'connected') return
-    if (!this.wsClosed()) return
-    log.warn('whatsapp liveness watchdog: status was connected but the WebSocket is dead — forcing reconnect')
+  private forceZombieReconnect(reason: string): void {
+    log.warn(`whatsapp liveness watchdog: ${reason} — forcing reconnect`)
     reportError(this.bus, {
       code: 'whatsapp.zombie_connection',
       source: 'whatsapp',
@@ -739,6 +821,72 @@ export class WhatsAppBridge implements IWhatsAppService {
       this.scheduleReconnect()
     } else {
       this.setStatus('disconnected')
+    }
+  }
+
+  /**
+   * Detect + recover the "false connected" zombie in TWO ways:
+   *  1. the WebSocket is provably CLOSED (machine slept / drop with no close
+   *     frame) — Baileys never emitted 'close', so status is stuck 'connected';
+   *  2. the socket is OPEN but the server has silently stopped delivering — the
+   *     nastier half-dead case where Baileys' keepalive ping/pong still
+   *     round-trips (so it never fires connectionLost) yet real message
+   *     notifications have stopped. We catch this via prolonged inbound silence
+   *     CONFIRMED by an active round-trip probe: a quiet account alone never
+   *     reconnects (the probe must actually fail), so there is no reconnect
+   *     storm. A no-op while genuinely healthy or mid-reconnect.
+   */
+  private async checkLiveness(): Promise<void> {
+    if (this.statusValue !== 'connected') return
+    if (this.wsClosed()) {
+      this.forceZombieReconnect('status was connected but the WebSocket is dead')
+      return
+    }
+    // Open socket: only investigate after a stretch of TOTAL inbound silence.
+    if (Date.now() - this.lastInboundAt < WhatsAppBridge.INBOUND_STALE_MS) return
+    if (this.probing) return
+    this.probing = true
+    let alive: boolean
+    try {
+      alive = await this.probeConnection()
+    } finally {
+      this.probing = false
+    }
+    // A teardown/reconnect may have run while we awaited the probe.
+    if (this.statusValue !== 'connected' || !this.sock) return
+    if (alive) {
+      this.markInbound()
+      return
+    }
+    this.forceZombieReconnect('open socket but the liveness probe got no response (dead read-path)')
+  }
+
+  /**
+   * Active liveness probe: a real authenticated round-trip (`onWhatsApp` on the
+   * linked account's OWN number) bounded by {@link WhatsAppBridge.PROBE_TIMEOUT_MS}.
+   * Resolves true only if the server actually answered — the definitive test
+   * that the SESSION (not merely the TCP socket) is alive. Conservative: if we
+   * can't probe (no socket / number / api) we assume alive, so a missing probe
+   * capability never triggers a reconnect on a false signal.
+   */
+  private async probeConnection(): Promise<boolean> {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const sock = this.sock as any
+    if (!sock || typeof sock.onWhatsApp !== 'function') return true
+    const digits = this.me?.jid ? phoneDigits(normalizeJid(this.me.jid)) : ''
+    if (!digits) return true
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('probe timeout')), WhatsAppBridge.PROBE_TIMEOUT_MS)
+    })
+    try {
+      const res = await Promise.race([sock.onWhatsApp(`${digits}@s.whatsapp.net`), timeout])
+      return Array.isArray(res)
+    } catch (err) {
+      log.warn('whatsapp liveness probe failed', err)
+      return false
+    } finally {
+      if (timer) clearTimeout(timer)
     }
   }
 
@@ -1016,7 +1164,7 @@ export class WhatsAppBridge implements IWhatsAppService {
 
     const who = fromMe ? (this.me?.name?.trim() || 'You') : this.senderName(m.key?.participant, m.pushName)
     this.upsertGroupContact(gjid, undefined, undefined, Date.now())
-    this.emitMessage({ jid: gjid, direction: fromMe ? 'outbound' : 'inbound', text: `${who}: ${text}`, createdAt: Date.now() })
+    this.emitMessage({ jid: gjid, direction: fromMe ? 'outbound' : 'inbound', text: `${who}: ${text}`, createdAt: Date.now() }, m.key?.id)
 
     const wa = this.config.get().whatsapp
     if (!wa.enabled || !wa.autoReply) return
@@ -1113,9 +1261,101 @@ export class WhatsAppBridge implements IWhatsAppService {
     }
   }
 
+  // ── offline / history sync (messages received while we were away) ───────────
+  /**
+   * Ingest a Baileys history-sync batch (`messaging-history.set` h.messages):
+   * the messages that arrived while the app was OFF or the socket was down,
+   * which the live `messages.upsert` path never sees. Each is persisted (deduped
+   * by wa_id, so repeated syncs never duplicate the chat log), so the workspace
+   * shows recent conversations; NEW inbound DMs are accumulated so a bounded,
+   * debounced catch-up can reply to the ones we missed. History arrives in
+   * chunks — we accumulate across them and decide catch-up once it settles
+   * ({@link scheduleCatchup}), so an answer in a later chunk is seen first.
+   */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private ingestHistoryMessages(messages: any[]): void {
+    if (!Array.isArray(messages)) return
+    let stored = 0
+    for (const m of messages) {
+      const rawJid: string | undefined = m?.key?.remoteJid
+      const waId: string | undefined = m?.key?.id
+      if (!rawJid || !waId || isBroadcastJid(rawJid)) continue
+      const fromMe = Boolean(m.key?.fromMe)
+      const text = extractText(m.message)
+      const ts = waTs(m)
+      const isGroup = isGroupJid(rawJid)
+      const jid = isGroup ? normalizeJid(rawJid) : this.resolveJid(rawJid)
+
+      // Persist for display (deduped by wa_id) — NO live emit: the view loads
+      // persisted history on open, and emitting a whole sync would flood IPC.
+      let isNew = false
+      if (text) {
+        const displayText = isGroup
+          ? `${fromMe ? (this.me?.name?.trim() || 'You') : this.senderName(m.key?.participant, m.pushName)}: ${text}`
+          : text
+        isNew = this.persistMessage({ jid, direction: fromMe ? 'outbound' : 'inbound', text: displayText, createdAt: ts }, waId)
+        if (isNew) {
+          stored++
+          if (isGroup) this.upsertGroupContact(jid, undefined, undefined, ts)
+          else this.markEngaged(jid, m.pushName)
+        }
+      }
+
+      // Catch-up accumulation (DMs only — groups require a live @-tag, never a
+      // stale one from history). Track the latest owner reply (from ANY fromMe,
+      // even a previously-seen one) and the latest NEW unanswered inbound.
+      if (!isGroup) {
+        const acc = this.historyAccum.get(jid) ?? { lastFromMeTs: 0 }
+        if (fromMe) acc.lastFromMeTs = Math.max(acc.lastFromMeTs, ts)
+        else if (text && isNew && (!acc.latest || ts > acc.latest.ts)) acc.latest = { text, ts, m }
+        this.historyAccum.set(jid, acc)
+      }
+    }
+    if (stored > 0) log.info('whatsapp history sync:', stored, 'new message(s) stored')
+    this.scheduleCatchup()
+  }
+
+  private scheduleCatchup(): void {
+    if (this.catchupTimer) clearTimeout(this.catchupTimer)
+    this.catchupTimer = setTimeout(() => { this.catchupTimer = null; this.runCatchup() }, HISTORY_SETTLE_MS)
+    this.catchupTimer.unref?.()
+  }
+
+  /**
+   * Once the history sync settles, reply to the messages that arrived while we
+   * were away: the latest NEW, UNANSWERED, RECENT inbound per DM — bounded to
+   * {@link MAX_CATCHUP_CHATS} so a long absence can't trigger a reply storm.
+   * Each runs through the normal per-JID lane + all reply gates (autoReply /
+   * allowlist / paused / quarantine / rate-limit) via {@link enqueue}, so
+   * nothing here bypasses them.
+   */
+  private runCatchup(): void {
+    const now = Date.now()
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const candidates: Array<{ jid: string; text: string; ts: number; m: any }> = []
+    for (const [jid, acc] of this.historyAccum) {
+      const li = acc.latest
+      if (!li) continue
+      if (li.ts <= acc.lastFromMeTs) continue // already answered (by owner or agent)
+      if (now - li.ts > CATCHUP_WINDOW_MS) continue // too old to reply now
+      candidates.push({ jid, text: li.text, ts: li.ts, m: li.m })
+    }
+    this.historyAccum.clear()
+    if (candidates.length === 0) return
+    candidates.sort((a, b) => b.ts - a.ts) // newest missed first
+    const chosen = candidates.slice(0, MAX_CATCHUP_CHATS)
+    const skipped = candidates.length - chosen.length
+    log.info('whatsapp catch-up: replying to', chosen.length, 'missed conversation(s)', skipped > 0 ? `(${skipped} older skipped)` : '')
+    for (const c of chosen) this.enqueue(c.jid, c.text, c.m)
+  }
+
   // ── inbound messages ───────────────────────────────────────────────────────
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private onMessages(payload: any): void {
+    // Any messages.upsert — even a non-'notify' history/append batch — proves
+    // the server is still pushing to us: refresh the heartbeat before the type
+    // filter below drops the non-real-time batches.
+    this.markInbound()
     if (payload?.type !== 'notify' || !Array.isArray(payload.messages)) return
     // Visibility: log every real-time inbound batch so "not receiving messages"
     // is diagnosable from the logs — no log line here for a message you sent
@@ -1142,14 +1382,16 @@ export class WhatsAppBridge implements IWhatsAppService {
         // briefly so the agent doesn't talk over the owner.
         if (text) {
           this.takeoverUntil.set(jid, Date.now() + TAKEOVER_COOLDOWN_MS)
-          this.emitMessage({ jid, direction: 'outbound', text, createdAt: Date.now() })
+          this.emitMessage({ jid, direction: 'outbound', text, createdAt: Date.now() }, m.key?.id)
         }
         continue
       }
 
       if (!text) continue
       this.markEngaged(jid, m.pushName)
-      this.emitMessage({ jid, direction: 'inbound', text, createdAt: Date.now() })
+      // Pass the WhatsApp message id so a later history re-sync of this same
+      // message dedups (no duplicate row / re-reply).
+      this.emitMessage({ jid, direction: 'inbound', text, createdAt: Date.now() }, m.key?.id)
       // Pass the raw message node so the lane can download any inbound image and
       // forward it to the vision model (best-effort — see downloadInboundImage).
       this.enqueue(jid, text, m)
@@ -1918,9 +2160,12 @@ export class WhatsAppBridge implements IWhatsAppService {
     }, 250)
   }
 
-  private emitMessage(m: WhatsAppMessage): void {
-    this.persistMessage(m)
-    this.bus.emit('whatsapp:message', m)
+  private emitMessage(m: WhatsAppMessage, waId?: string): void {
+    // Only broadcast to the renderer when the row is genuinely new — so an
+    // offline/history re-sync that re-delivers a message we already stored can't
+    // duplicate it in the live conversation view.
+    const isNew = this.persistMessage(m, waId)
+    if (isNew) this.bus.emit('whatsapp:message', m)
   }
 
   private persistOutbound(jid: string): void {

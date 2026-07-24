@@ -100,8 +100,9 @@ export class WhatsAppRepository {
        ORDER BY last_active_at DESC`
     )
     this.insertMessageStmt = db.raw.prepare(
-      `INSERT INTO whatsapp_messages (jid, direction, text, created_at)
-       VALUES (@jid, @direction, @text, @createdAt)`
+      `INSERT INTO whatsapp_messages (jid, direction, text, created_at, wa_id)
+       VALUES (@jid, @direction, @text, @createdAt, @waId)
+       ON CONFLICT(jid, wa_id) DO NOTHING`
     )
     this.listMessagesStmt = db.raw.prepare(
       `SELECT jid, direction, text, created_at
@@ -145,9 +146,10 @@ export class WhatsAppRepository {
     this.clearDeadLettersStmt = db.raw.prepare(`DELETE FROM whatsapp_dead_letters`)
     // Insert + ring-buffer prune atomically (a prune failure must not leave the
     // row written under a thrown error).
-    this.insertMessageTxn = db.raw.transaction((m: WhatsAppMessage) => {
-      this.insertMessageStmt.run({ jid: m.jid, direction: m.direction, text: m.text, createdAt: m.createdAt })
-      this.pruneMessagesStmt.run({ jid: m.jid, keep: MAX_PER_JID })
+    this.insertMessageTxn = db.raw.transaction((m: WhatsAppMessage, waId: string | null) => {
+      const info = this.insertMessageStmt.run({ jid: m.jid, direction: m.direction, text: m.text, createdAt: m.createdAt, waId })
+      if (info.changes > 0) this.pruneMessagesStmt.run({ jid: m.jid, keep: MAX_PER_JID })
+      return info.changes > 0
     })
     // Insert + newest-N ring-buffer prune atomically (same pattern as messages).
     this.insertDeadLetterTxn = db.raw.transaction(
@@ -222,8 +224,14 @@ export class WhatsAppRepository {
     this.clearAllTxn()
   }
 
-  insertMessage(m: WhatsAppMessage): void {
-    this.insertMessageTxn(m)
+  /** Insert a message, returning true when a NEW row was written. When `waId`
+   *  is provided it dedups against a prior insert of the same id in this thread
+   *  (ON CONFLICT DO NOTHING → returns false); a null/absent waId always inserts
+   *  (outbound/agent sends, legacy rows). Lets callers emit/reply only for
+   *  genuinely-new messages so an offline/history re-sync never duplicates the
+   *  chat log or re-triggers a reply. */
+  insertMessage(m: WhatsAppMessage, waId?: string | null): boolean {
+    return this.insertMessageTxn(m, waId ?? null) as boolean
   }
 
   listMessages(jid: string, limit = MAX_PER_JID): WhatsAppMessage[] {

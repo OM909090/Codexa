@@ -14,6 +14,10 @@ import {
   type AgentCommPersistence,
   type KnowledgePersistence,
   type EpisodePersistence,
+  type EmbeddingPersistence,
+  type WorkingMemoryPersistence,
+  type RecipePersistence,
+  type ProfilePersistence,
   type MarketplacePersistence,
   type SubAgentPersistence,
   type IMarketplaceService,
@@ -35,6 +39,10 @@ import { WhatsAppRepository } from '../db/repositories/WhatsAppRepository'
 import { AgentCommRepository } from '../db/repositories/AgentCommRepository'
 import { KnowledgeRepository } from '../db/repositories/KnowledgeRepository'
 import { EpisodeRepository } from '../db/repositories/EpisodeRepository'
+import { EmbeddingRepository } from '../db/repositories/EmbeddingRepository'
+import { WorkingMemoryRepository } from '../db/repositories/WorkingMemoryRepository'
+import { RecipeRepository } from '../db/repositories/RecipeRepository'
+import { ProfileRepository } from '../db/repositories/ProfileRepository'
 import { MarketplaceRepository } from '../db/repositories/MarketplaceRepository'
 import { OrchestrationRepository, type OrchestrationPersistence } from '../db/repositories/OrchestrationRepository'
 import { SubAgentResultsRepository } from '../db/repositories/SubAgentResultsRepository'
@@ -54,6 +62,8 @@ import { createArtifactTools } from '../agent/tools/builtin/ArtifactTools'
 import { createRenderDocumentTools } from '../agent/tools/builtin/RenderDocumentTools'
 import { createWhiteboardTools } from '../agent/tools/builtin/WhiteboardTools'
 import { createTodoTools } from '../agent/tools/builtin/TodoTools'
+import { createRecipeTools } from '../agent/tools/builtin/RecipeTools'
+import { createProfileTools } from '../agent/tools/builtin/ProfileTools'
 import { createVoiceTools } from '../agent/tools/builtin/VoiceTools'
 import { Orchestrator } from '../agent/Orchestrator'
 import { SubAgentService } from '../agent/SubAgentService'
@@ -64,7 +74,11 @@ import { AgentControlCoordinator } from '../agent/AgentControlCoordinator'
 import { SearchEngineService } from '../search/SearchEngineService'
 
 import { MemoryService } from '../memory/MemoryService'
+import { WorkingMemoryService } from '../memory/WorkingMemoryService'
+import { RecipeService } from '../memory/RecipeService'
+import { LongTermProfileService } from '../memory/LongTermProfileService'
 import { EpisodeService } from '../memory/EpisodeService'
+import { EmbeddingService } from '../memory/EmbeddingService'
 import { MarketplaceService } from '../marketplace/MarketplaceService'
 import { IdentityService } from '../identity/IdentityService'
 import { KnowledgeService } from '../knowledge/KnowledgeService'
@@ -318,13 +332,17 @@ export async function createBackend(container = new Container()): Promise<Backen
   // Memory persists its rolling digest through the identity summary store, so a
   // conversation's gist survives a restart.
   const memory = container.register(KEYS.memory, new MemoryService(db, identity, () => config.get().limits.memoryWindowSize))
+  // Tier-1 working memory: persists the agent's current plan (write_todos
+  // checklist) per scope so it survives a restart and is re-pinned into the
+  // next turn (instead of only streaming to the UI and evaporating).
+  const workingMemory = container.register(KEYS.workingMemory, new WorkingMemoryService(buildWorkingMemoryStore(db)))
   const approval = container.register(KEYS.approval, new ApprovalService(bus, isFullAccess))
   // Shared artifact store (assistant + code): the durable hand-off surface for
   // subagents — write once, reference by name. Degrades to a no-op without a db.
   const artifactStore = container.register(KEYS.artifacts, buildArtifactStore(db, bus))
   if (artifactStore) tools.registerAll(createArtifactTools(artifactStore))
   // Live task checklist (assistant + code) — the agent's plan, streamed to the UI.
-  tools.registerAll(createTodoTools(bus))
+  tools.registerAll(createTodoTools(bus, workingMemory))
   // `say` — the agent's spoken output channel for voice turns (scoped to voice
   // turns by the orchestrator). Routes chosen lines to the VoiceEngine.
   tools.registerAll(createVoiceTools(bus))
@@ -387,6 +405,16 @@ export async function createBackend(container = new Container()): Promise<Backen
   // full wave pipeline, then manages it via `run_swarm`. Registered mutably so
   // `listFor` picks it up alongside the other builtins.
   tools.registerAll(createOrchestrationTools(orchestration))
+  // Fully-OFFLINE semantic recall (Tier 3). Owns a LOCAL embedding model + a
+  // SQLite vector cache; NEVER the chat provider. Inert unless the owner enables
+  // `limits.semanticRecall` AND a local model is installed — otherwise every
+  // call no-ops and retrieval stays purely lexical (so the chat is never
+  // affected). Constructed before the knowledge graph so it can be injected.
+  const embeddings = container.register(
+    KEYS.embeddings,
+    new EmbeddingService(buildEmbeddingStore(db), () => config.get().limits.semanticRecall)
+  )
+  container.registerDisposable('embeddings', () => embeddings.dispose())
   // Cross-session knowledge graph. Constructed before the orchestrator so its
   // context block can be pinned into the system prompt. The session lookup is
   // lazy (resolved from the container at call time) to avoid a construction
@@ -398,7 +426,8 @@ export async function createBackend(container = new Container()): Promise<Backen
       bus,
       identity,
       () => projectRoot.path,
-      (w) => container.resolveOptional<ISessionService>(KEYS.session)?.latestForWorkspace(w)
+      (w) => container.resolveOptional<ISessionService>(KEYS.session)?.latestForWorkspace(w),
+      embeddings
     )
   )
   // Expose the graph as PULL tools (search + neighbor expansion) so every
@@ -416,9 +445,21 @@ export async function createBackend(container = new Container()): Promise<Backen
     new EpisodeService(
       buildEpisodeStore(db),
       bus,
-      (taskId) => container.resolveOptional<ISessionService>(KEYS.session)?.sessionForTask(taskId)
+      (taskId) => container.resolveOptional<ISessionService>(KEYS.session)?.sessionForTask(taskId),
+      embeddings
     )
   )
+  // Tier-4 procedural memory: reusable, named PROCEDURES the owner's agent saves
+  // and re-runs. Owner-scoped (global); a small discovery block (names +
+  // descriptions) is pinned into owner workspaces, full steps pulled on demand.
+  const recipes = container.register(KEYS.recipes, new RecipeService(buildRecipeStore(db)))
+  tools.registerAll(createRecipeTools(recipes))
+  // Tier-2 long-term profile: auto-captures the owner's frequently-run command
+  // stems (off the bus) + owner-recorded coding-style notes, injected as one
+  // "how you work" block. Subscribes to the bus, so register a disposable.
+  const profile = container.register(KEYS.profile, new LongTermProfileService(buildProfileStore(db), bus))
+  container.registerDisposable('profile', () => profile.dispose())
+  tools.registerAll(createProfileTools(profile))
   // The orchestrator persists each remembered turn (assistant tool_use turn +
   // compact tool_result turn) to the active session WITH its tool trail, so the
   // agent's actions/results survive a restart. Lazy resolve for the same reason.
@@ -431,7 +472,14 @@ export async function createBackend(container = new Container()): Promise<Backen
       // Lazy: marketplace is constructed just below; installed skills' playbooks
       // are injected into the system prompt at run time.
       (w) => container.resolveOptional<IMarketplaceService>(KEYS.marketplace)?.skillContextFor(w) ?? '',
-      () => config.get().limits
+      () => config.get().limits,
+      workingMemory,
+      (w) => recipes.contextFor(w),
+      (w) => profile.contextFor(w),
+      embeddings,
+      // Full Access ⇒ the loop guard never hard-blocks repeated tool calls
+      // (owner-driven, unrestricted). Same source the tools/approval use.
+      isFullAccess
     )
   )
   const session = container.register(KEYS.session, new SessionService(db, bus, buildSessionStore(db)))
@@ -440,7 +488,7 @@ export async function createBackend(container = new Container()): Promise<Backen
   // (so a fresh conversation never loses what the agent learned).
   const chat = container.register(
     KEYS.chat,
-    new ChatService(orchestrator, memory, session, bus, () => knowledge.reindex())
+    new ChatService(orchestrator, memory, session, bus, () => knowledge.reindex(), workingMemory)
   )
   // Live MCP client: connects stdio/remote MCP servers and registers their
   // tools (`mcp__<id>__<tool>`) into the agent's registry.
@@ -709,6 +757,15 @@ function buildSessionStore(db: DatabaseService | null): SessionPersistence | nul
  * db). Delegates every seam method to the prepared-statement repository so the
  * KnowledgeService/Extractor stay decoupled from the concrete SQLite layer.
  */
+function buildEmbeddingStore(db: DatabaseService | null): EmbeddingPersistence | null {
+  if (!db) return null
+  const repo = new EmbeddingRepository(db)
+  return {
+    getMany: (keys, model) => repo.getMany(keys, model),
+    upsert: (entry) => repo.upsert(entry)
+  }
+}
+
 function buildKnowledgeStore(db: DatabaseService | null): KnowledgePersistence | null {
   if (!db) return null
   const repo = new KnowledgeRepository(db)
@@ -785,6 +842,43 @@ function buildEpisodeStore(db: DatabaseService | null): EpisodePersistence | nul
   }
 }
 
+/** Builds the SQLite-backed working-memory (current-plan) adapter (null when no
+ *  db) — persists the agent's write_todos checklist per scope so it survives a
+ *  restart and is re-pinned into the next turn. */
+function buildWorkingMemoryStore(db: DatabaseService | null): WorkingMemoryPersistence | null {
+  if (!db) return null
+  const repo = new WorkingMemoryRepository(db)
+  return {
+    getPlan: (scope) => repo.getPlan(scope),
+    setPlan: (scope, items) => repo.setPlan(scope, items),
+    clear: (scope) => repo.clear(scope)
+  }
+}
+
+/** Builds the SQLite-backed procedural-recipe adapter (null when no db) —
+ *  persists the agent's reusable named procedures so they survive a restart. */
+function buildRecipeStore(db: DatabaseService | null): RecipePersistence | null {
+  if (!db) return null
+  const repo = new RecipeRepository(db)
+  return {
+    upsert: (recipe) => repo.upsert(recipe),
+    getByName: (scope, name) => repo.getByName(scope, name),
+    list: (scope, limit) => repo.list(scope, limit),
+    incrementUse: (scope, name) => repo.incrementUse(scope, name)
+  }
+}
+
+/** Builds the SQLite-backed long-term-profile adapter (null when no db) —
+ *  frequency-counted command stems + coding-style notes. */
+function buildProfileStore(db: DatabaseService | null): ProfilePersistence | null {
+  if (!db) return null
+  const repo = new ProfileRepository(db)
+  return {
+    record: (entry) => repo.record(entry),
+    topByKind: (scope, kind, limit) => repo.topByKind(scope, kind, limit)
+  }
+}
+
 /** Builds the SQLite-backed WhatsApp persistence adapter (null when no db). */
 function buildWhatsAppStore(db: DatabaseService | null): WhatsAppPersistence | null {
   if (!db) return null
@@ -792,7 +886,7 @@ function buildWhatsAppStore(db: DatabaseService | null): WhatsAppPersistence | n
   return {
     upsertContact: (c) => repo.upsertContact(c),
     listContacts: () => repo.listContacts(),
-    insertMessage: (m) => repo.insertMessage(m),
+    insertMessage: (m, waId) => repo.insertMessage(m, waId),
     listMessages: (jid) => repo.listMessages(jid),
     listOutbound: () => repo.listOutbound(),
     replaceOutbound: (jid, texts) => repo.replaceOutbound(jid, texts),

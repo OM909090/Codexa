@@ -9,8 +9,8 @@ import type { WrittenDoc } from '../../../documents/DocumentService'
  * Electron / real PDF renderer). `DocumentService` satisfies it.
  */
 export interface DocumentTooling {
-  createPdf(rel: string, markdown: string, opts?: { title?: string; full?: boolean; ws?: WorkspaceId }): Promise<WrittenDoc>
-  createDocx(rel: string, content: string, opts?: { title?: string; full?: boolean; ws?: WorkspaceId }): Promise<WrittenDoc>
+  createPdf(rel: string, markdown: string, opts?: { title?: string; full?: boolean; ws?: WorkspaceId; conversationId?: string }): Promise<WrittenDoc>
+  createDocx(rel: string, content: string, opts?: { title?: string; full?: boolean; ws?: WorkspaceId; conversationId?: string }): Promise<WrittenDoc>
   readDocument(rel: string, full?: boolean, ws?: WorkspaceId): Promise<string>
   readDocuments(paths: string[], full?: boolean, ws?: WorkspaceId): Promise<string>
   fullAccessFor(input: Record<string, unknown>): boolean
@@ -30,6 +30,12 @@ const MAX_BATCH = 20
 /** The workspace the orchestrator injected onto the tool input (for viewer scope). */
 function workspaceOf(input: Record<string, unknown>): WorkspaceId | undefined {
   return typeof input.__workspace === 'string' ? (input.__workspace as WorkspaceId) : undefined
+}
+
+/** The conversation id (injected `__conversationId`) — used so an embedded
+ *  image saved in a multi-user workspace's per-user folder (whatsapp) is found. */
+function convOf(input: Record<string, unknown>): string | undefined {
+  return typeof input.__conversationId === 'string' && input.__conversationId ? input.__conversationId : undefined
 }
 
 /**
@@ -52,7 +58,9 @@ export function createDocumentTools(documents: DocumentTooling, deps: DocumentTo
     description:
       'Create a PDF file from Markdown content and open it in the viewer. WHEN: the user asks for a PDF ' +
       '(report, summary, letter, invoice, etc.). `content` is Markdown (headings, **bold**, lists, `code`, ' +
-      'code blocks, links, quotes) rendered to a nicely-typeset PDF. `title` sets the document title. ' +
+      'code blocks, links, quotes) rendered to a nicely-typeset PDF. EMBED IMAGES with `![alt](src)` where ' +
+      'src is a file you saved in the workspace (e.g. "chart.png"), an http(s) URL, or a data: URL — the ' +
+      'ACTUAL image is embedded where you place it, not just a link. `title` sets the document title. ' +
       'RETURNS: the created path + size. Path is relative to the workspace root (e.g. "report.pdf").',
     workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
     destructive: true,
@@ -76,7 +84,8 @@ export function createDocumentTools(documents: DocumentTooling, deps: DocumentTo
         const res = await documents.createPdf(rel, content, {
           title: typeof input.title === 'string' ? input.title : undefined,
           full: documents.fullAccessFor(input),
-          ws: workspaceOf(input)
+          ws: workspaceOf(input),
+          conversationId: convOf(input)
         })
         reveal(res.path, input)
         return { text: `Created PDF ${res.path} (${res.bytes} bytes) and opened it in the viewer.` }
@@ -90,9 +99,10 @@ export function createDocumentTools(documents: DocumentTooling, deps: DocumentTo
     name: 'create_docx',
     description:
       'Create a Word (.docx) file from Markdown content and open it in the viewer. WHEN: the user asks for ' +
-      'a Word document / editable doc. `content` is Markdown (headings, **bold**, bullet/numbered lists); ' +
-      '`title` becomes the document title. RETURNS: the created path + size. Path is relative to the ' +
-      'workspace root (e.g. "notes.docx").',
+      'a Word document / editable doc. `content` is Markdown (headings, **bold**, bullet/numbered lists). ' +
+      'EMBED IMAGES with `![alt](src)` on their own line — src being a workspace file (e.g. "chart.png"), ' +
+      'an http(s) URL, or a data: URL; the actual image is embedded. `title` becomes the document title. ' +
+      'RETURNS: the created path + size. Path is relative to the workspace root (e.g. "notes.docx").',
     workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
     destructive: true,
     inputSchema: {
@@ -115,7 +125,8 @@ export function createDocumentTools(documents: DocumentTooling, deps: DocumentTo
         const res = await documents.createDocx(rel, content, {
           title: typeof input.title === 'string' ? input.title : undefined,
           full: documents.fullAccessFor(input),
-          ws: workspaceOf(input)
+          ws: workspaceOf(input),
+          conversationId: convOf(input)
         })
         reveal(res.path, input)
         return { text: `Created Word document ${res.path} (${res.bytes} bytes) and opened it in the viewer.` }

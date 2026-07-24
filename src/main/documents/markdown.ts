@@ -29,6 +29,18 @@ function safeHref(url: string): string | null {
   return null
 }
 
+/** Allow only inline image data URLs (which DocumentService pre-resolves local
+ *  files/URLs into) and http(s) images as an <img> src — never javascript:/
+ *  file: etc. A local path is NOT allowed here: it is resolved to a data: URL
+ *  by the DocumentService image pass before this runs, so nothing on-disk is
+ *  referenced by the rendered HTML. */
+function safeImgSrc(url: string): string | null {
+  const u = url.trim()
+  if (/^data:image\/(?:png|jpe?g|gif|webp|bmp);base64,/i.test(u)) return u
+  if (/^https?:\/\//i.test(u)) return u
+  return null
+}
+
 /** Inline formatting on ALREADY-HTML-ESCAPED text: code spans first (their
  *  contents are left literal), then links, bold, italic. */
 export function inlineFormat(escaped: string): string {
@@ -40,6 +52,13 @@ export function inlineFormat(escaped: string): string {
         return `<code>${seg.slice(1, -1)}</code>`
       }
       let s = seg
+      // images ![alt](src) — MUST run before the link rule (which would else
+      // match the [alt](src) inside). Only data:image / http(s) srcs inline as
+      // an <img>; a DocumentService pass pre-resolves local files → data: URLs.
+      s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_m, alt: string, rawSrc: string) => {
+        const src = safeImgSrc(rawSrc.replace(/&amp;/g, '&'))
+        return src ? `<img src="${escapeHtml(src)}" alt="${alt}" style="max-width:100%;height:auto;" />` : alt
+      })
       // links [text](url) — url is already escaped; validate the scheme.
       s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, text: string, rawUrl: string) => {
         const href = safeHref(rawUrl.replace(/&amp;/g, '&'))

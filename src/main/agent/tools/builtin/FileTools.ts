@@ -4,6 +4,7 @@ import type { WorkspaceId } from '@shared/types'
 import type { ToolResult } from '../../../contracts'
 import type { PathValidator } from '../../../security/PathValidator'
 import type { Tool } from '../../types'
+import { sanitizeSegment } from '../workspaceRoots'
 
 const MAX_READ_BYTES = 10 * 1024 * 1024 // 10 MiB cap on file reads
 const MAX_WRITE_BYTES = 10 * 1024 * 1024 // 10 MiB cap on file writes (OOM guard)
@@ -348,6 +349,4 @@ function errorMessage(err: unknown): string {
 
 /** Reduce an arbitrary id (e.g. a WhatsApp JID) to ONE safe path segment for a
  *  per-user subfolder — strip separators/traversal, keep it readable + bounded. */
-function sanitizeSegment(s: string): string {
-  return s.replace(/[^a-zA-Z0-9._@-]/g, '_').replace(/^\.+/, '').slice(0, 80) || 'user'
-}
+

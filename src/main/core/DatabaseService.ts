@@ -90,7 +90,7 @@ export class DatabaseService implements IDatabaseService {
    * conversations and contacts survive an app restart/upgrade.
    */
   private migrate(): void {
-    const SCHEMA_VERSION = 19
+    const SCHEMA_VERSION = 24
     const current = this.db.pragma('user_version', { simple: true }) as number
 
     // All schema mutations run in ONE transaction so a mid-migration failure
@@ -165,6 +165,73 @@ export class DatabaseService implements IDatabaseService {
         created_at    INTEGER
       );
 
+      -- Tier-1 working memory (v20, additive): the agent's CURRENT PLAN — its
+      -- write_todos checklist — per conversation scope, so the plan survives a
+      -- restart and is re-pinned into the next turn instead of evaporating.
+      -- Overwrite semantics (one row per scope). Purely additive — empty on
+      -- upgrade, never touches existing history.
+      CREATE TABLE IF NOT EXISTS working_memory (
+        scope      TEXT PRIMARY KEY,
+        plan       TEXT,
+        updated_at INTEGER
+      );
+
+      -- Tier-4 procedural memory (v21, additive): reusable, named PROCEDURES
+      -- ("recipes") the agent saves and re-runs — an ordered step list keyed by
+      -- (scope, norm_name) with overwrite semantics. Purely additive — empty on
+      -- upgrade, never touches existing history. The UNIQUE(scope, norm_name)
+      -- index below is what the upsert's ON CONFLICT target requires.
+      CREATE TABLE IF NOT EXISTS recipes (
+        id          TEXT PRIMARY KEY,
+        name        TEXT NOT NULL,
+        norm_name   TEXT NOT NULL,
+        description TEXT,
+        steps       TEXT,
+        tags        TEXT,
+        scope       TEXT NOT NULL DEFAULT 'global',
+        use_count   INTEGER NOT NULL DEFAULT 0,
+        created_at  INTEGER NOT NULL,
+        updated_at  INTEGER NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_recipes_scope_name ON recipes (scope, norm_name);
+      CREATE INDEX IF NOT EXISTS idx_recipes_scope_rank ON recipes (scope, use_count, updated_at);
+
+      -- Fully-offline semantic recall (v24, additive): a LOCAL embedding vector
+      -- cache for memory rows (knowledge nodes, ...), keyed by "kind:id". The
+      -- vector is a raw Float32 BLOB; the model column records which local
+      -- embedder produced it so a model change invalidates cleanly, and
+      -- text_hash skips re-embedding unchanged text. Purely additive + optional
+      -- — empty and unused unless the owner enables semantic recall + installs a
+      -- local model. NEVER holds anything derived from a cloud/provider embedding.
+      CREATE TABLE IF NOT EXISTS embeddings (
+        key        TEXT PRIMARY KEY,
+        scope      TEXT,
+        model      TEXT NOT NULL,
+        dim        INTEGER NOT NULL,
+        vec        BLOB NOT NULL,
+        text_hash  TEXT,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_embeddings_scope ON embeddings (scope);
+
+      -- Tier-2 long-term profile (v22, additive): frequency-counted shell
+      -- command stems + owner coding-style notes ("how you work"), keyed by
+      -- (scope, kind, norm) with count-on-conflict. Purely additive — empty on
+      -- upgrade, never touches existing history. The UNIQUE index below is the
+      -- upsert's ON CONFLICT target.
+      CREATE TABLE IF NOT EXISTS profile (
+        id          TEXT PRIMARY KEY,
+        scope       TEXT NOT NULL DEFAULT 'global',
+        kind        TEXT NOT NULL,
+        text        TEXT NOT NULL,
+        norm        TEXT NOT NULL,
+        count       INTEGER NOT NULL DEFAULT 1,
+        created_at  INTEGER NOT NULL,
+        updated_at  INTEGER NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_profile_scope_kind_norm ON profile (scope, kind, norm);
+      CREATE INDEX IF NOT EXISTS idx_profile_rank ON profile (scope, kind, count, updated_at);
+
       CREATE TABLE IF NOT EXISTS usage (
         session_id TEXT PRIMARY KEY,
         input_tokens INTEGER DEFAULT 0,
@@ -223,7 +290,13 @@ export class DatabaseService implements IDatabaseService {
         jid TEXT,
         direction TEXT,
         text TEXT,
-        created_at INTEGER
+        created_at INTEGER,
+        -- v23: the WhatsApp message id (key.id). Lets inbound + offline/history-
+        -- synced messages dedup by id so a reconnect re-sync neither duplicates
+        -- the chat log nor re-triggers a reply. NULL for outbound/agent sends
+        -- (SQLite treats NULLs as distinct in a UNIQUE index, so they never
+        -- collide). See idx_wa_messages_waid.
+        wa_id TEXT
       );
 
       -- Durable unsent replies for the unattended WhatsApp bridge (v10).
@@ -433,6 +506,20 @@ export class DatabaseService implements IDatabaseService {
     // alongside each turn. Additive + guarded — existing rows keep NULL meta and
     // load as plain text (back-compat).
     this.addColumnIfMissing('messages', 'meta', 'TEXT')
+
+    // 22 → 23: add wa_id (the WhatsApp message id) to pre-existing
+    // whatsapp_messages tables so inbound + offline/history-synced messages can
+    // dedup by id. Additive + guarded; old rows load with wa_id=NULL. The unique
+    // index is created below, AFTER the column is guaranteed to exist.
+    this.addColumnIfMissing('whatsapp_messages', 'wa_id', 'TEXT')
+    try {
+      // UNIQUE(jid, wa_id): non-null wa_ids dedup per thread; NULLs (outbound /
+      // agent sends, and legacy rows) are distinct in SQLite so they never
+      // collide. This is the ON CONFLICT target for the deduped inbound insert.
+      this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_wa_messages_waid ON whatsapp_messages (jid, wa_id)')
+    } catch (err) {
+      log.warn('could not create idx_wa_messages_waid', err)
+    }
 
     // 14 → 15: per-call usage metrics on the append-only usage_events ledger —
     // model attribution + cached/reasoning token dimensions + response latency.
