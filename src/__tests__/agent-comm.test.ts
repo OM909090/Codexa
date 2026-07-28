@@ -5,23 +5,28 @@ import type { AgentCommRecord, AgentEvent, WorkspaceId } from '@shared/types'
 import type { IChatService } from '../main/contracts'
 
 /**
- * The inter-agent communication router. Its whole job is to wake a target
- * workspace agent (via ChatService), collect that agent's streamed reply off
- * the bus, and hand it back to the caller — recorded + emitted on `agent:comm`.
- * These tests drive the real service against a fake ChatService that scripts the
- * target's `agent:event` stream, so the routing + guard logic is verified
- * without a provider.
+ * The inter-agent communication router. `message_agent` is FIRE-AND-FORGET:
+ * relay() dispatches the task and returns 'sent' IMMEDIATELY (the caller never
+ * blocks on the target). The target's reply is collected in the BACKGROUND,
+ * settled on the network log (`agent:comm`), and — for a workspace target —
+ * routed BACK to the sender as a separate relay. These tests drive the real
+ * service against a fake ChatService that scripts the target's `agent:event`
+ * stream, so the routing + guard logic is verified without a provider.
  */
 
 type RespondFn = (bus: EventBus, taskId: string, workspace: WorkspaceId, text: string) => void
+
+/** Let scheduled macrotasks (the fake's setTimeout(0) emits + the background
+ *  collector's async settle/report-back) run before asserting. */
+const tick = (ms = 30): Promise<void> => new Promise((r) => setTimeout(r, ms))
 
 function fakeChat(bus: EventBus, respond: RespondFn): IChatService {
   let n = 0
   const svc: Partial<IChatService> = {
     async start(workspace, text) {
       const taskId = `t-${++n}`
-      // Emit the target's reply on a macrotask so the service has already
-      // subscribed (collectResponse runs synchronously after start resolves).
+      // Emit the target's reply on a macrotask so the background collector has
+      // already subscribed (it subscribes synchronously after start resolves).
       setTimeout(() => respond(bus, taskId, workspace, text), 0)
       return { taskId }
     },
@@ -36,8 +41,8 @@ function fakeChat(bus: EventBus, respond: RespondFn): IChatService {
 
 const ev = (e: AgentEvent): AgentEvent => e
 
-describe('AgentCommService — inter-agent relay', () => {
-  it('relays a task to the target agent and returns its streamed reply', async () => {
+describe('AgentCommService — inter-agent relay (fire-and-forget)', () => {
+  it('returns immediately as "sent" and settles the target reply in the background', async () => {
     const bus = new EventBus()
     const comm = new AgentCommService(
       fakeChat(bus, (b, taskId, workspace) => {
@@ -50,17 +55,22 @@ describe('AgentCommService — inter-agent relay', () => {
     bus.on('agent:comm', (r) => seen.push(r as AgentCommRecord))
 
     const res = await comm.relay({ fromWorkspace: 'assistant', fromTaskId: 'p1', toWorkspace: 'whatsapp', intent: 'Send to John: hi' })
+    // One-shot: the caller does NOT wait — it gets an immediate 'sent' ack.
+    expect(res.status).toBe('sent')
 
-    expect(res.status).toBe('responded')
-    expect(res.response).toBe('Sent to John.')
+    await tick()
+    // The SAME exchange (by id) settled to 'responded' asynchronously.
+    const rec = comm.recent().find((r) => r.id === res.id)
+    expect(rec?.status).toBe('responded')
+    expect(rec?.response).toBe('Sent to John.')
     // Both the dispatch and the resolution are emitted for the UI.
-    expect(seen.map((s) => s.status)).toEqual(expect.arrayContaining(['sent', 'responded']))
-    // The exchange is recorded (newest first).
-    expect(comm.recent()[0]?.status).toBe('responded')
-    expect(comm.recent()[0]?.toWorkspace).toBe('whatsapp')
+    expect(seen.filter((s) => s.id === res.id).map((s) => s.status)).toEqual(
+      expect.arrayContaining(['sent', 'responded'])
+    )
+    expect(comm.recent().find((r) => r.id === res.id)?.toWorkspace).toBe('whatsapp')
   })
 
-  it('surfaces a target-agent error as a failed relay', async () => {
+  it('records a target-agent error as a failed relay (async)', async () => {
     const bus = new EventBus()
     const comm = new AgentCommService(
       fakeChat(bus, (b, taskId, workspace) => {
@@ -70,8 +80,11 @@ describe('AgentCommService — inter-agent relay', () => {
       bus
     )
     const res = await comm.relay({ fromWorkspace: 'assistant', fromTaskId: 'p', toWorkspace: 'code', intent: 'do x' })
-    expect(res.status).toBe('failed')
-    expect(res.error).toContain('boom')
+    expect(res.status).toBe('sent')
+    await tick()
+    const rec = comm.recent().find((r) => r.id === res.id)
+    expect(rec?.status).toBe('failed')
+    expect(rec?.error).toContain('boom')
   })
 
   it('refuses a self-relay (an agent cannot message itself)', async () => {
@@ -96,7 +109,7 @@ describe('AgentCommService — inter-agent relay', () => {
     expect(res.status).toBe('declined')
   })
 
-  it('treats a done with no text but no error as a (textless) response, not a failure', async () => {
+  it('settles a done with no text (but no error) as a (textless) response, not a failure', async () => {
     const bus = new EventBus()
     const comm = new AgentCommService(
       fakeChat(bus, (b, taskId, workspace) => {
@@ -105,8 +118,11 @@ describe('AgentCommService — inter-agent relay', () => {
       bus
     )
     const res = await comm.relay({ fromWorkspace: 'assistant', fromTaskId: 'p', toWorkspace: 'code', intent: 'do x' })
-    expect(res.status).toBe('responded')
-    expect(res.response).toBeTruthy()
+    expect(res.status).toBe('sent')
+    await tick()
+    const rec = comm.recent().find((r) => r.id === res.id)
+    expect(rec?.status).toBe('responded')
+    expect(rec?.response).toBeTruthy()
   })
 
   it('runs a relay in an isolated conversation lane so it cannot cancel the target\'s live task', async () => {
@@ -129,9 +145,11 @@ describe('AgentCommService — inter-agent relay', () => {
     }
     const comm = new AgentCommService(chat as IChatService, bus)
     const res = await comm.relay({ fromWorkspace: 'assistant', fromTaskId: 'p', toWorkspace: 'code', intent: 'do x' })
-    expect(res.status).toBe('responded')
+    expect(res.status).toBe('sent')
+    await tick()
+    // The ORIGINAL relay ran on the dedicated 'relay' lane, hidden — never the bare "code" key.
     expect(starts[0]?.conversationId).toBe('relay')
-    expect(starts[0]?.conversationId).not.toBe(undefined) // never the bare "code" key
+    expect(starts[0]?.conversationId).not.toBe(undefined)
     expect(starts[0]?.hidden).toBe(true)
   })
 
@@ -149,12 +167,13 @@ describe('AgentCommService — inter-agent relay', () => {
     }
     const comm = new AgentCommService(chat as IChatService, bus)
     await comm.relay({ fromWorkspace: 'assistant', fromTaskId: 'p', toWorkspace: 'whatsapp', toConversation: '123@s.whatsapp.net', intent: 'hi' })
+    await tick()
     expect(starts[0]?.conversationId).toBe('123@s.whatsapp.net')
   })
 
-  it('reports a relay that ends in error as failed even if it streamed partial text', async () => {
+  it('records a relay that ends in error as failed even if it streamed partial text', async () => {
     // Regression: a done(reason:"error") is a failure even when partial text was
-    // streamed first — it must not be mis-reported to the caller as a success.
+    // streamed first — it must not be mis-recorded as a successful response.
     const bus = new EventBus()
     const comm = new AgentCommService(
       fakeChat(bus, (b, taskId, workspace) => {
@@ -165,8 +184,47 @@ describe('AgentCommService — inter-agent relay', () => {
       bus
     )
     const res = await comm.relay({ fromWorkspace: 'assistant', fromTaskId: 'p', toWorkspace: 'code', intent: 'do x' })
-    expect(res.status).toBe('failed')
-    expect(res.error).toContain('kaboom')
+    expect(res.status).toBe('sent')
+    await tick()
+    const rec = comm.recent().find((r) => r.id === res.id)
+    expect(rec?.status).toBe('failed')
+    expect(rec?.error).toContain('kaboom')
+  })
+
+  it('routes a WORKSPACE target\'s reply BACK to the sender when its task finishes', async () => {
+    // The core of the fire-and-forget round-trip: assistant → code (one-shot),
+    // and when code finishes, its reply is relayed back code → assistant.
+    const bus = new EventBus()
+    const starts: Array<{ workspace: WorkspaceId; text: string }> = []
+    const chat: Partial<IChatService> = {
+      async start(workspace, text) {
+        const taskId = `t-${starts.length + 1}`
+        starts.push({ workspace, text })
+        // The code agent replies with a result; the report-back turn (on the
+        // assistant) just acknowledges (and must NOT loop back again).
+        const reply = workspace === 'code' ? 'Refactor done: 3 files changed.' : 'ok'
+        setTimeout(() => {
+          bus.emit('agent:event', ev({ type: 'text_delta', taskId, workspace, text: reply }))
+          bus.emit('agent:event', ev({ type: 'done', taskId, workspace, reason: 'end_turn' }))
+        }, 0)
+        return { taskId }
+      },
+      cancel() {}, cancelWorkspace() {}, clearSessionMemory() {}, resetConversation() { return 'reset' }, openVoiceSession() {}
+    }
+    const comm = new AgentCommService(chat as IChatService, bus)
+    const seen: AgentCommRecord[] = []
+    bus.on('agent:comm', (r) => seen.push(r as AgentCommRecord))
+
+    const res = await comm.relay({ fromWorkspace: 'assistant', fromTaskId: 'p', toWorkspace: 'code', intent: 'refactor X' })
+    expect(res.status).toBe('sent')
+    await tick(60)
+
+    // A report-back relay ran code → assistant carrying the code agent's reply…
+    const report = seen.find((r) => r.fromWorkspace === 'code' && r.toWorkspace === 'assistant')
+    expect(report).toBeTruthy()
+    expect(report!.intent).toContain('Refactor done')
+    // …and it did NOT ping-pong: exactly one report-back was started on the assistant.
+    expect(starts.filter((s) => s.workspace === 'assistant').length).toBe(1)
   })
 })
 
@@ -184,11 +242,13 @@ describe('AgentCommService — durable persistence', () => {
       undefined,
       store
     )
-    await comm.relay({ fromWorkspace: 'assistant', fromTaskId: 'p', toWorkspace: 'whatsapp', intent: 'hi' })
-    // Same correlation id persisted twice: dispatched 'sent' then settled 'responded'.
-    expect(saved.map((r) => r.status)).toEqual(expect.arrayContaining(['sent', 'responded']))
-    expect(saved[saved.length - 1]?.status).toBe('responded')
-    expect(new Set(saved.map((r) => r.id)).size).toBe(1)
+    const res = await comm.relay({ fromWorkspace: 'assistant', fromTaskId: 'p', toWorkspace: 'whatsapp', intent: 'hi' })
+    expect(res.status).toBe('sent')
+    await tick()
+    // Same correlation id persisted across transitions: dispatched 'sent' then settled 'responded'.
+    const forId = saved.filter((r) => r.id === res.id)
+    expect(forId.map((r) => r.status)).toEqual(expect.arrayContaining(['sent', 'responded']))
+    expect(forId[forId.length - 1]?.status).toBe('responded')
   })
 
   it('seeds the in-memory ring from the store on startup so the log survives a restart', () => {
@@ -218,8 +278,12 @@ describe('AgentCommService — durable persistence', () => {
       store
     )
     const res = await comm.relay({ fromWorkspace: 'assistant', fromTaskId: 'p', toWorkspace: 'code', intent: 'do x' })
-    // The relay still succeeds even though every persist() threw.
-    expect(res.status).toBe('responded')
+    // The dispatch still succeeds even though every persist() threw…
+    expect(res.status).toBe('sent')
+    await tick()
+    // …and the in-memory record still settles.
+    const rec = comm.recent().find((r) => r.id === res.id)
+    expect(rec?.status).toBe('responded')
   })
 })
 
@@ -253,20 +317,20 @@ describe('AgentCommService — relay reply round-trip (async report-back)', () =
     const seen: AgentCommRecord[] = []
     bus.on('agent:comm', (r) => seen.push(r as AgentCommRecord))
 
-    // Owner → assistant → relay to the WhatsApp gateway.
+    // Owner → assistant → one-shot relay to the WhatsApp gateway.
     const res = await comm.relay({ fromWorkspace: 'assistant', fromTaskId: 'p', toWorkspace: 'whatsapp', intent: 'Message John: running late' })
-    expect(res.status).toBe('responded')
+    expect(res.status).toBe('sent')
+    await tick() // let relay-sent fire so the reply-origin is pinned
 
     // The contact REPLIES later → must trigger a report-back relay to the origin.
     bus.emit('whatsapp:message', { jid, direction: 'inbound', text: 'no problem, see you then', createdAt: Date.now() })
-    await new Promise((r) => setTimeout(r, 25)) // let the fire-and-forget report-back run
+    await tick() // let the fire-and-forget report-back run
 
     // A report-back relay was started on the ORIGIN workspace (assistant)…
     expect(starts.some((s) => s.workspace === 'assistant')).toBe(true)
     // …and recorded on the network log as whatsapp → assistant carrying the reply.
-    const report = seen.find((r) => r.fromWorkspace === 'whatsapp' && r.toWorkspace === 'assistant')
+    const report = seen.find((r) => r.fromWorkspace === 'whatsapp' && r.toWorkspace === 'assistant' && r.intent.includes('no problem'))
     expect(report).toBeTruthy()
-    expect(report!.intent).toContain('no problem')
   })
 
   it('does not report back for an inbound from a contact with no pending relay', async () => {
@@ -284,7 +348,7 @@ describe('AgentCommService — relay reply round-trip (async report-back)', () =
     const comm = new AgentCommService(chat as IChatService, bus)
     // An unsolicited inbound (no relay was ever sent to this contact).
     bus.emit('whatsapp:message', { jid: '44111222333@s.whatsapp.net', direction: 'inbound', text: 'hi', createdAt: Date.now() })
-    await new Promise((r) => setTimeout(r, 20))
+    await tick(20)
     expect(starts.length).toBe(0) // nothing relayed
     expect(comm.recent().length).toBe(0) // and nothing recorded on the network log
   })
@@ -315,14 +379,14 @@ describe('AgentCommService — relay reply round-trip (async report-back)', () =
     bus.on('agent:comm', (r) => seen.push(r as AgentCommRecord))
 
     const res = await comm.relay({ fromWorkspace: 'assistant', fromTaskId: 'p', toWorkspace: 'telegram', intent: 'Message chat 987: hi' })
-    expect(res.status).toBe('responded')
+    expect(res.status).toBe('sent')
+    await tick()
 
     bus.emit('telegram:inbound', { chatId, text: 'got it thanks' })
-    await new Promise((r) => setTimeout(r, 25))
+    await tick()
 
     expect(starts.some((s) => s.workspace === 'assistant')).toBe(true)
-    const report = seen.find((r) => r.fromWorkspace === 'telegram' && r.toWorkspace === 'assistant')
+    const report = seen.find((r) => r.fromWorkspace === 'telegram' && r.toWorkspace === 'assistant' && r.intent.includes('got it thanks'))
     expect(report).toBeTruthy()
-    expect(report!.intent).toContain('got it thanks')
   })
 })

@@ -4,8 +4,7 @@ import { sanitizeForSpeech } from '../main/voice/runtime/text'
 import { splitSentences } from '../main/voice/runtime/SentenceSplitter'
 import { VoiceRuntime } from '../main/voice/runtime/VoiceRuntime'
 import { sanitizeVoiceAudioPayload } from '../main/voice/audioPayload'
-import { isNoiseTranscript, shouldQueueIslandTranscript } from '../main/voice/transcriptGuards'
-import { shouldSpeakTrailingReply } from '../main/voice/VoiceEngine'
+import { isNoiseTranscript } from '../main/voice/transcriptGuards'
 import type { IEventBus } from '../main/contracts'
 import type { PluginRegistry } from '../main/voice/plugins/PluginRegistry'
 
@@ -28,8 +27,7 @@ describe('voice regressions', () => {
     const settings = defaultSettings()
 
     expect(settings.voice.maxSegmentMs).toBe(15_000)
-    expect(settings.voice.aggregateMs).toBe(650)
-    expect(settings.voice.wakeQueueMax).toBe(40)
+    expect(settings.voice.aggregateMs).toBe(2_000)
     expect(settings.voice.sttTimeoutMs).toBe(60_000)
     expect(settings.limits.voiceAudioMaxBytes).toBe(9 * 1024 * 1024)
   })
@@ -42,36 +40,34 @@ describe('voice regressions', () => {
     expect(sanitizeVoiceAudioPayload(Buffer.alloc(1025).toString('base64'), 1024)).toBeNull()
   })
 
-  it('treats Web Speech fallback as playback so voice turns do not self-fallback to raw text', async () => {
+  it('fails loudly instead of substituting another engine, and still releases the turn', async () => {
     const bus = { emit: vi.fn() } as unknown as IEventBus
     const registry = {
-      fallbackId: 'kitten',
       get: () => null,
-      fallback: () => null,
       disposeAll: vi.fn()
     } as unknown as PluginRegistry
     const onPlaybackEmitted = vi.fn()
-    const runtime = new VoiceRuntime(bus, registry, { onPlaybackEmitted })
+    const onSynthUnavailable = vi.fn()
+    const runtime = new VoiceRuntime(bus, registry, { onPlaybackEmitted, onSynthUnavailable })
 
     runtime.speak('Hello there.', { engine: 'missing', voice: 'default', speed: 1, noise: 0 })
-    await vi.waitFor(() => expect(bus.emit).toHaveBeenCalledWith('voice:speak', 'Hello there.'))
 
-    expect(onPlaybackEmitted).toHaveBeenCalledTimes(1)
+    // The user is told WHICH engine failed…
+    await vi.waitFor(() => expect(onSynthUnavailable).toHaveBeenCalledTimes(1))
+    expect(String(onSynthUnavailable.mock.calls[0]?.[0])).toContain('missing')
+    // …the turn is released so the mic reopens instead of waiting on a clip that
+    // will never arrive…
+    await vi.waitFor(() => expect(onPlaybackEmitted).toHaveBeenCalledTimes(1))
+    // …and the raw text is NOT handed to Web Speech, which does not work on
+    // Linux Electron and would report success while producing silence.
+    expect(bus.emit).not.toHaveBeenCalledWith('voice:speak', 'Hello there.')
   })
 
-  it('does not auto-speak raw assistant text after the say tool was used', () => {
-    expect(shouldSpeakTrailingReply({ sayMode: true, sayToolUsed: true, hasTrailing: true })).toBe(false)
-    expect(shouldSpeakTrailingReply({ sayMode: true, sayToolUsed: false, hasTrailing: true })).toBe(true)
-    expect(shouldSpeakTrailingReply({ sayMode: false, sayToolUsed: false, hasTrailing: true })).toBe(true)
-  })
-
-  it('drops common silence hallucinations and does not queue ambient island speech by default', () => {
+  it('drops common silence hallucinations Whisper emits on non-speech', () => {
     expect(isNoiseTranscript("So, I'm going to go ahead and do this.")).toBe(true)
     expect(isNoiseTranscript('Al')).toBe(true)
     expect(isNoiseTranscript("I'm here and listening. What do you need?")).toBe(true)
-    expect(shouldQueueIslandTranscript('open the browser', { continuousListen: false, hasWakeWord: false })).toBe(false)
-    expect(shouldQueueIslandTranscript('open the browser', { continuousListen: true, hasWakeWord: false })).toBe(true)
-    expect(shouldQueueIslandTranscript('jarvis open the browser', { continuousListen: false, hasWakeWord: true })).toBe(false)
+    expect(isNoiseTranscript('open the browser')).toBe(false)
   })
 })
 

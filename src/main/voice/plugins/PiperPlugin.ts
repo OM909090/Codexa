@@ -9,6 +9,8 @@ import { PARENT_WATCHDOG } from './workerPrelude'
 /** Where Piper voice models (.onnx + .onnx.json) live. */
 export const PIPER_VOICES_DIR = join(homedir(), '.config', 'codexa', 'piper-voices')
 export const DEFAULT_PIPER_VOICE = 'en_US-lessac-medium'
+/** Piper's own `noise_w` default — the baseline the emotion's cadence scales. */
+const PIPER_DEFAULT_NOISE_W = 0.8
 
 /** Curated Piper voices shown in Settings (downloaded on demand by setup). */
 const PIPER_VOICES: VoiceOption[] = [
@@ -115,7 +117,16 @@ export class PiperPlugin extends PythonWorkerPlugin {
     const model = join(PIPER_VOICES_DIR, `${params.voice || DEFAULT_PIPER_VOICE}.onnx`)
     // Piper length_scale is the inverse of speaking rate.
     const lengthScale = params.speed > 0 ? 1 / params.speed : 1
-    return { id, text, out, model, length_scale: lengthScale, noise_scale: params.noise }
+    // Piper is the one local engine that exposes real prosody, so it is the one
+    // where an emotion can be more than a tempo change:
+    //   noise_scale → pitch/prosody excursion (flat ↔ animated)
+    //   noise_w     → per-phoneme duration variance (metronomic ↔ considered)
+    // `params.noise` already carries the user's setting scaled by the emotion's
+    // variation; noise_w is derived here from Piper's own 0.8 default so the
+    // cadence multiplier composes with the engine's baseline rather than
+    // replacing it. Clamped to the range the model is trained in.
+    const noiseW = Math.min(1.2, Math.max(0.2, PIPER_DEFAULT_NOISE_W * params.prosody.cadence))
+    return { id, text, out, model, length_scale: lengthScale, noise_scale: params.noise, noise_w: noiseW }
   }
 
   listVoices(): VoiceOption[] {

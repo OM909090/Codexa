@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { WorkspaceId } from '@shared/types'
+import { swallow } from '@shared/swallow'
 import { codexa, hasBridge } from '../lib/api'
 
 const lsKey = (ws: WorkspaceId): string => `cdx.fullAccess.${ws}`
@@ -25,7 +26,14 @@ export function useFullAccess(workspace?: WorkspaceId): { full: boolean; toggle:
   useEffect(() => {
     if (!workspace) return
     let saved = false
-    try { saved = localStorage.getItem(lsKey(workspace)) === '1' } catch { /* ignore */ }
+    // This is a SECURITY toggle. A storage failure silently reverts it to
+    // "ask" (or fails to persist an enable), so the user's explicit choice
+    // disappears with no signal at all.
+    try {
+      saved = localStorage.getItem(lsKey(workspace)) === '1'
+    } catch (err) {
+      swallow(err, 'ui.full_access_persist_failed', { op: 'read' }, 'warn')
+    }
     setFull(saved)
     // Re-assert to the backend on mount — its map is runtime-only, so this is
     // what re-applies the persisted choice after an app restart.
@@ -36,7 +44,11 @@ export function useFullAccess(workspace?: WorkspaceId): { full: boolean; toggle:
     if (!workspace) return
     const next = !fullRef.current
     setFull(next)
-    try { localStorage.setItem(lsKey(workspace), next ? '1' : '0') } catch { /* ignore */ }
+    try {
+      localStorage.setItem(lsKey(workspace), next ? '1' : '0')
+    } catch (err) {
+      swallow(err, 'ui.full_access_persist_failed', { op: 'write' }, 'warn')
+    }
     if (hasBridge) void codexa.setFullAccess(workspace, next).catch(() => undefined)
   }, [workspace])
 

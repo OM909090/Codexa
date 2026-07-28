@@ -268,11 +268,15 @@ function Item({ item, onOpenFile }: { item: TimelineItem; onOpenFile?: (path: st
 
 export const MessageList = memo(function MessageList({
   tasks,
-  onOpenFile
+  onOpenFile,
+  hideTodos = false
 }: {
   tasks: TimelineTask[]
   /** When set, clicking a file-tool row opens that file in the code editor. */
   onOpenFile?: (path: string) => void
+  /** Suppress the inline per-task to-do card — used where a workspace pins the
+   *  live plan elsewhere (the studio pins it to the top of its chat). */
+  hideTodos?: boolean
 }) {
   // Browser click-map staleness (§2.33): a navigation invalidated the last
   // `browser_snapshot`'s numbered `data-codexa-ref` map, so acting on a stale
@@ -315,7 +319,7 @@ export const MessageList = memo(function MessageList({
             <span className={`cdx-task__dot ${task.status}`} />
             <span className="cdx-task__title">{task.title}</span>
           </header>
-          {task.todos && task.todos.length > 0 && <TodoCard todos={task.todos} />}
+          {!hideTodos && task.todos && task.todos.length > 0 && <TodoCard todos={task.todos} />}
           <div className="cdx-task__items">
             {task.items.map((it) => {
               // A tool row awaiting approval gets its inline Allow/Cancel prompt

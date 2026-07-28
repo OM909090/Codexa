@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { swallow } from '@shared/swallow'
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { existsSync } from 'node:fs'
@@ -169,8 +170,22 @@ export class TerminalService implements ITerminalService {
         })
         const term: Term = {
           write: (d) => pty.write(d),
-          resize: (cols, rows) => { try { pty.resize(cols, rows) } catch { /* ignore */ } },
-          kill: () => { try { pty.kill() } catch { /* ignore */ } }
+          resize: (cols, rows) => {
+            try {
+              pty.resize(cols, rows)
+            } catch (err) {
+              swallow(err, 'terminal.resize_failed', { id })
+            }
+          },
+          // A kill that fails leaves an orphaned shell process behind — the exact
+          // zombie accumulation the renderer-crash handler exists to prevent.
+          kill: () => {
+            try {
+              pty.kill()
+            } catch (err) {
+              swallow(err, 'terminal.kill_failed', { id, impl: 'node-pty' }, 'warn')
+            }
+          }
         }
         this.procs.set(id, { ...baseMeta, term })
         log.info('created terminal', id, 'node-pty', shell)
@@ -211,9 +226,33 @@ export class TerminalService implements ITerminalService {
       // signal fails (e.g. process already gone / no group).
       kill: () => {
         const pid = proc.pid
-        if (pid === undefined) { try { proc.kill() } catch { /* gone */ } return }
-        try { process.kill(-pid, 'SIGTERM') } catch { try { proc.kill('SIGTERM') } catch { /* gone */ } }
-        const t = setTimeout(() => { try { process.kill(-pid, 'SIGKILL') } catch { /* gone */ } }, 2_000)
+        if (pid === undefined) {
+          try {
+            proc.kill()
+          } catch (err) {
+            swallow(err, 'terminal.kill_failed', { impl: 'script', step: 'no_pid' }, 'warn')
+          }
+          return
+        }
+        try {
+          process.kill(-pid, 'SIGTERM')
+        } catch (groupErr) {
+          // The group signal failed (no process group, or already gone) — fall back
+          // to the child directly. Only the INNER failure is unrecoverable.
+          swallow(groupErr, 'terminal.kill_failed', { impl: 'script', step: 'group_sigterm' })
+          try {
+            proc.kill('SIGTERM')
+          } catch (err) {
+            swallow(err, 'terminal.kill_failed', { impl: 'script', step: 'child_sigterm' }, 'warn')
+          }
+        }
+        const t = setTimeout(() => {
+          try {
+            process.kill(-pid, 'SIGKILL')
+          } catch (err) {
+            swallow(err, 'terminal.kill_failed', { impl: 'script', step: 'group_sigkill' })
+          }
+        }, 2_000)
         if (t.unref) t.unref()
       }
     }

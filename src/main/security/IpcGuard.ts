@@ -140,7 +140,15 @@ export class IpcGuard {
 
   /**
    * Validate payload size against the channel's configured maximum.
-   * Should be called with the serialized payload size before deserialization.
+   *
+   * NOTE on what this can and cannot do. Ideally it runs on the serialized size
+   * BEFORE deserialization, but `ipcMain.handle` only ever sees already-decoded
+   * arguments — Electron has paid the structured-clone cost by the time any
+   * JS runs. So this does NOT prevent the memory spike of receiving an oversized
+   * payload. What it does do is refuse it before the HANDLER acts on it (no DB
+   * write, no provider call, no disk write) and record a denial, so a renderer
+   * repeatedly pushing oversized payloads trips the lockout instead of being
+   * serviced forever. Treat it as defence in depth, not as an ingress bound.
    */
   checkPayloadSize(senderWindowId: number, channel: string, payloadBytes: number): void {
     const config = this.allowedChannels.get(channel)
@@ -228,4 +236,54 @@ export class IpcGuard {
       )
     }
   }
+}
+
+/** Node budget for {@link estimatePayloadBytes} — bounds the estimator itself so
+ *  a deeply nested payload can't make the size check the expensive part. */
+const ESTIMATE_NODE_BUDGET = 20_000
+
+/**
+ * Approximate the byte size of a decoded IPC argument list.
+ *
+ * Deliberately an ESTIMATE, not `JSON.stringify(args).length`: stringifying a
+ * 200 MB payload to measure it doubles the very memory pressure the check exists
+ * to bound. Every payload that actually gets large here is large because it
+ * carries long STRINGS (base64 data URLs, file bodies, WAV audio), so summing
+ * string lengths captures the real signal at effectively zero cost — `.length`
+ * on a JS string is O(1).
+ *
+ * Walks iteratively (no recursion, so a hostile deeply-nested object cannot blow
+ * the stack) and stops after {@link ESTIMATE_NODE_BUDGET} nodes, returning what
+ * it measured so far. Under-counting a pathological shape is acceptable: the
+ * channel allow-list and rate limiter still apply.
+ */
+export function estimatePayloadBytes(args: readonly unknown[]): number {
+  let bytes = 0
+  let visited = 0
+  const stack: unknown[] = [...args]
+  const seen = new Set<object>()
+  while (stack.length > 0) {
+    if (++visited > ESTIMATE_NODE_BUDGET) break
+    const v = stack.pop()
+    if (typeof v === 'string') {
+      // Base64/ASCII (the shapes that get big) are 1 byte per char. A multi-byte
+      // UTF-8 string under-counts slightly, which is fine for a ceiling check.
+      bytes += v.length
+    } else if (typeof v === 'number' || typeof v === 'boolean' || v == null) {
+      bytes += 8
+    } else if (typeof v === 'object') {
+      // Cycles are possible in a structured-cloned payload; visit each once.
+      if (seen.has(v)) continue
+      seen.add(v)
+      if (Array.isArray(v)) {
+        for (const item of v) stack.push(item)
+      } else {
+        for (const [k, item] of Object.entries(v as Record<string, unknown>)) {
+          bytes += k.length
+          stack.push(item)
+        }
+      }
+    }
+  }
+  return bytes
 }

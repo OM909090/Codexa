@@ -1,5 +1,6 @@
 import { createLogger } from '@shared/logger'
 import type { ClawSkill, ClawSkillPage } from '@shared/ipc'
+import { swallow } from '@shared/swallow'
 
 const log = createLogger('clawhub')
 
@@ -11,6 +12,30 @@ const CACHE_TTL_MS = 60_000
  *  distinct searches would otherwise grow it without bound. */
 const MAX_CACHE_ENTRIES = 128
 const UA = 'Codexa/1.0 (+marketplace)'
+
+/**
+ * Document filenames tried in order when downloading a skill. The path used to be
+ * hardcoded to `SKILL.md`, which meant a repo naming it differently simply could
+ * not be installed.
+ */
+const SKILL_FILE_CANDIDATES: readonly string[] = ['SKILL.md', 'skill.md', 'Skill.md']
+
+/**
+ * Percent-encode a scoped skill slug WITHOUT destroying the path separator.
+ *
+ * `encodeURIComponent('acme/my-skill')` yields `acme%2Fmy-skill`, which does not
+ * address the same resource — the single most likely cause of the install
+ * failures. Encoding per segment keeps `/` structural while still escaping any
+ * unsafe characters inside a segment. Empty segments are dropped so a stray
+ * leading/double slash can't produce a malformed path.
+ */
+export function encodeSlugPath(slug: string): string {
+  return (slug ?? '')
+    .split('/')
+    .filter((seg) => seg.length > 0)
+    .map((seg) => encodeURIComponent(seg))
+    .join('/')
+}
 
 interface CacheEntry {
   at: number
@@ -45,15 +70,56 @@ export class ClawHubClient {
     }
   }
 
-  /** Download a skill's SKILL.md text (the playbook body we inject as a skill). */
+  /**
+   * Download a skill's SKILL.md text (the playbook body we inject as a skill).
+   *
+   * Two install-blocking bugs are fixed here:
+   *
+   *  1. SLUG ENCODING. This used `encodeURIComponent(slug)`, which percent-encodes
+   *     the path separator — so an owner-scoped slug `acme/my-skill` became
+   *     `acme%2Fmy-skill` and 404'd. ClawHub slugs are legitimately scoped (the
+   *     record id builder explicitly permits `/`), so each SEGMENT is encoded
+   *     independently and the separator is preserved. See {@link encodeSlugPath}.
+   *  2. NO FILENAME FALLBACK. The path was hardcoded to `SKILL.md`; a repo using
+   *     `skill.md` had no route at all. Candidates are now tried in order.
+   */
   async fetchSkillMarkdown(slug: string): Promise<{ content: string; displayName?: string; summary?: string }> {
-    // Grab detail (for name/summary) + the SKILL.md file in parallel.
-    const [detail, file] = await Promise.all([
-      this.getJson(`${BASE}/skills/${encodeURIComponent(slug)}`).catch(() => null),
-      this.getText(`${BASE}/skills/${encodeURIComponent(slug)}/file?path=SKILL.md&tag=latest`)
-    ])
+    const encoded = encodeSlugPath(slug)
+    // Detail is best-effort metadata; only the FILE fetch can fail the install.
+    // null is a legitimate VALUE here ("no detail available"), not a discarded
+    // error — but WHY it is null is now traceable instead of being
+    // indistinguishable from a skill that genuinely has no metadata.
+    const detailPromise = this.getJson(`${BASE}/skills/${encoded}`).catch((err) => {
+      swallow(err, 'marketplace.skill_detail_unavailable', { slug })
+      return null
+    })
+    const file = await this.fetchSkillFile(encoded)
+    const detail = await detailPromise
     const skill = (detail as { skill?: { displayName?: string; summary?: string } } | null)?.skill
     return { content: file, displayName: skill?.displayName, summary: skill?.summary }
+  }
+
+  /**
+   * Fetch the skill document, trying each known filename in turn. A 404 on one
+   * candidate falls through to the next; any other failure (auth, rate limit,
+   * network) propagates immediately so it is not misreported as "not found".
+   */
+  private async fetchSkillFile(encodedSlug: string): Promise<string> {
+    let lastNotFound: Error | null = null
+    for (const path of SKILL_FILE_CANDIDATES) {
+      try {
+        const text = await this.getText(`${BASE}/skills/${encodedSlug}/file?path=${encodeURIComponent(path)}&tag=latest`)
+        if (text.trim()) return text
+        lastNotFound = new Error(`ClawHub returned an empty ${path}`)
+      } catch (err) {
+        if (err instanceof NotFound) {
+          lastNotFound = err
+          continue
+        }
+        throw err
+      }
+    }
+    throw lastNotFound ?? new Error('ClawHub: no skill document found')
   }
 
   // ── internals ───────────────────────────────────────────────────────────────
@@ -91,16 +157,27 @@ export class ClawHubClient {
 
   private async getJson(url: string): Promise<unknown> {
     const res = await this.fetchWithTimeout(url, { headers: { accept: 'application/json', 'user-agent': UA } })
-    if (res.status === 429) throw new RateLimited(res.headers.get('retry-after'))
-    if (!res.ok) throw new Error(`ClawHub ${res.status}`)
+    this.assertOk(res)
     return res.json()
   }
 
   private async getText(url: string): Promise<string> {
-    const res = await this.fetchWithTimeout(url, { headers: { 'user-agent': UA } })
-    if (res.status === 429) throw new RateLimited(res.headers.get('retry-after'))
-    if (!res.ok) throw new Error(`ClawHub ${res.status}`)
+    // An `accept` header was missing here, so a content-negotiating origin could
+    // answer this request differently from the JSON ones.
+    const res = await this.fetchWithTimeout(url, {
+      headers: { accept: 'text/markdown, text/plain, */*', 'user-agent': UA }
+    })
+    this.assertOk(res)
     return res.text()
+  }
+
+  /** Classify a non-OK response so callers can branch on the KIND of failure
+   *  (a missing document is retryable against another filename; a rate limit or
+   *  auth error is not). */
+  private assertOk(res: Response): void {
+    if (res.status === 429) throw new RateLimited(res.headers.get('retry-after'))
+    if (res.status === 404) throw new NotFound(res.url)
+    if (!res.ok) throw new Error(`ClawHub responded ${res.status}`)
   }
 
   private async fetchWithTimeout(url: string, init: RequestInit, ms = 12_000): Promise<Response> {
@@ -120,10 +197,27 @@ class RateLimited extends Error {
   }
 }
 
-function friendlyError(err: unknown): string {
+/** A 404. Distinct from a transport failure so the caller can try the next
+ *  candidate filename instead of aborting the whole install. */
+export class NotFound extends Error {
+  constructor(url: string) {
+    super(`ClawHub could not find ${url}`)
+  }
+}
+
+/**
+ * Render an error for a HUMAN. Used by both the browse banner and — now — the
+ * install path, which previously swallowed the real cause behind a generic
+ * "Failed to install skill" toast, leaving no way to tell a 404 from a rate
+ * limit from being offline.
+ */
+export function friendlyError(err: unknown): string {
   if (err instanceof RateLimited) return err.message
+  if (err instanceof NotFound) return 'That skill has no SKILL.md on ClawHub (or the slug is wrong).'
   const msg = err instanceof Error ? err.message : String(err)
   if (/abort|timeout/i.test(msg)) return 'ClawHub took too long to respond — check your connection.'
+  if (/^ClawHub responded \d+/.test(msg)) return msg
+  if (/empty SKILL\.md|no skill document/i.test(msg)) return 'That skill’s document is empty on ClawHub.'
   return "Couldn't reach ClawHub — check your connection."
 }
 

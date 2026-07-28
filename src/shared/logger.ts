@@ -29,8 +29,11 @@ function emit(level: LogLevel, scope: string, args: unknown[]): void {
   if (!sink) return
   try {
     sink(level, scope, args)
-  } catch {
-    /* never let logging throw */
+  } catch (err) {
+    // SILENT-OK (Wave 2.4): this is the log transport itself. Reporting a sink
+    // failure would re-enter the sink, and a logging fault must never propagate
+    // into the code that was merely trying to log.
+    void err
   }
 }
 
@@ -104,6 +107,33 @@ function renderField(key: string, value: unknown): string | null {
 const eventLog = createLogger('event')
 
 /**
+ * Supplies ambient fields (a correlation id, the owning workspace) that are
+ * merged into EVERY {@link logEvent} line without any call site passing them
+ * down. Injected rather than imported so this shared module never pulls in
+ * `node:async_hooks` — the main process installs an AsyncLocalStorage-backed
+ * provider (see `main/core/correlation.ts`); the renderer leaves it unset.
+ */
+export type CorrelationProvider = () => Record<string, string> | undefined
+
+let correlation: CorrelationProvider | null = null
+
+/** Register the ambient-field provider (main process only). Pass null to detach. */
+export function setCorrelationProvider(fn: CorrelationProvider | null): void {
+  correlation = fn
+}
+
+/** Ambient fields for the current async context. Never throws — a broken
+ *  provider must not stop the line it was supposed to annotate. */
+function ambient(): Record<string, string> | undefined {
+  if (!correlation) return undefined
+  try {
+    return correlation() ?? undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
  * Structured, greppable event trace. Emits ONE line through the same
  * console+file sink as {@link createLogger}:
  *
@@ -124,10 +154,11 @@ export function logEvent(
   fields?: Record<string, unknown>,
   level: LogLevel = 'debug'
 ): void {
-  const rendered = fields
-    ? Object.entries(fields)
-        .map(([k, v]) => renderField(k, v))
-        .filter((s): s is string => s !== null)
-    : []
+  // Correlation fields come FIRST so every line reads `task=… ws=… key=val`,
+  // and are overridable by an explicit field of the same name.
+  const merged = { ...ambient(), ...fields }
+  const rendered = Object.entries(merged)
+    .map(([k, v]) => renderField(k, v))
+    .filter((s): s is string => s !== null)
   eventLog[level](`${category}.${event}${rendered.length ? ` ${rendered.join(' ')}` : ''}`)
 }

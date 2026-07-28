@@ -1,3 +1,4 @@
+import { swallow } from '@shared/swallow'
 import { useCallback, useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import Editor, { DiffEditor } from '@monaco-editor/react'
 import '../lib/monacoSetup'
@@ -128,8 +129,9 @@ export function CodeWorkspace() {
   const diffLang = languageForPath(diff?.path ?? null)
   const codeTasks = tasks.filter((t) => t.workspace === 'code')
   const agentStreamRef = useStickToBottom(codeTasks)
-  // The task currently in flight — its live phase is shown near the composer
-  // (via <AgentActivity>), not as a separate banner at the top of the panel.
+  // The task currently in flight — its live phase is surfaced INSIDE the
+  // composer as the input placeholder (e.g. "Responding…"), so it never adds a
+  // row that grows the input box height.
   const runningTask = codeTasks.find((t) => t.status === 'running')
   const agentActivity = deriveAgentActivity(runningTask)
   const editorContentRef = useRef('')
@@ -259,7 +261,10 @@ export function CodeWorkspace() {
 
   const refreshTree = useCallback(() => {
     if (!hasBridge || !root) return
-    void codexa.getFileTree(root).then(setTree).catch(() => undefined)
+    void codexa
+      .getFileTree(root)
+      .then(setTree)
+      .catch((err) => swallow(err, 'ui.file_tree_failed', {}, 'warn'))
   }, [root])
 
   // Live wiring to the code agent's file activity: reveal the file it touches,
@@ -373,7 +378,10 @@ export function CodeWorkspace() {
     void codexa.listSessionState().then((s) => {
       if (!alive) return
       const code = s.find((e) => e.workspace === 'code')
-      if (code) void codexa.restoreSession(code.sessionId).catch(() => undefined)
+      if (code)
+        void codexa
+          .restoreSession(code.sessionId)
+          .catch((err) => swallow(err, 'ui.restore_session_failed', { workspace: 'code' }, 'warn'))
     })
     return () => { alive = false }
   }, [])

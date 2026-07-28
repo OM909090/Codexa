@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { swallow } from '@shared/swallow'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import { Mic, MicOff, AlertTriangle, Maximize2, Square } from 'lucide-react'
 import type { IslandState, IslandStatus, VoiceState, VoiceStatus } from '@shared/types'
 import { codexa, hasBridge } from '../main/lib/api'
 import { useVoicePlayback } from '../main/hooks/useVoicePlayback'
 import { useContinuousListen } from '../main/hooks/useContinuousListen'
+import { createPushToTalkCapture, type PushToTalkCapture } from '../main/audio/pushToTalk'
+import { logClientError } from '../clientLog'
 import { playEarcon } from './earcons'
 import './island.css'
 
@@ -41,12 +44,6 @@ const VOICE_LABEL: Record<VoiceStatus, string> = {
 
 const DEFAULT_STATE: IslandState = { status: 'idle', mode: 'compact', accent: '#ededf0' }
 
-/** Strip a `data:...;base64,` prefix from a FileReader data-URL, leaving the raw payload. */
-function dataUrlToBase64(dataUrl: string): string {
-  const comma = dataUrl.indexOf(',')
-  return comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl
-}
-
 /** A tiny hint of a tool's key argument for the island activity line. */
 function toolHint(input: Record<string, unknown>): string {
   const k = ['url', 'name', 'query', 'text', 'key', 'ref'].find((key) => input[key] != null)
@@ -78,18 +75,23 @@ export function IslandView() {
   const [micError, setMicError] = useState<string | null>(null)
   const [earconsEnabled, setEarconsEnabled] = useState(true)
   const [bargeInEnabled, setBargeInEnabled] = useState(true)
-  const [endpointMs, setEndpointMs] = useState(2500)
+  // Seeded to the SETTINGS default, not a 2500 ms placeholder. `getSettings()`
+  // resolves asynchronously, so the old value applied to the first utterance of
+  // every session — and permanently if that call ever failed.
+  const [endpointMs, setEndpointMs] = useState(350)
   const [maxSegmentMs, setMaxSegmentMs] = useState(15000)
   const transcriptRef = useRef<HTMLDivElement>(null)
   const reduceMotion = useReducedMotion()
   // Previous voice status, to fire earcons only on the meaningful transitions.
   const prevVoiceStatus = useRef<VoiceStatus>('idle')
+  // Previous "turn accepted, still silent" flag — the thinking cue is edge-triggered.
+  const prevThinking = useRef(false)
 
-  // Mic capture state lives in refs — it must survive renders and be torn down
-  // imperatively on unmount without re-triggering effects.
-  const recorderRef = useRef<MediaRecorder | null>(null)
-  const streamRef = useRef<MediaStream | null>(null)
-  const chunksRef = useRef<Blob[]>([])
+  // Mic capture lives in a ref — it must survive renders and be torn down
+  // imperatively on unmount without re-triggering effects. Shared with the
+  // composer's mic button, and captures the 16 kHz mono PCM that STT wants
+  // directly (no WebM encode + ffmpeg decode round-trip).
+  const captureRef = useRef<PushToTalkCapture | null>(null)
 
   // Play synthesized KittenTTS audio here — but ONLY when this window is
   // actually visible (`mode==='persistent'` keeps it on-screen, and
@@ -101,87 +103,27 @@ export function IslandView() {
     state.mode === 'persistent' || agent.active || voice.island === true || voice.continuous === true
   )
 
-  // True while we *want* to be recording — guards the async getUserMedia race
-  // where the voice state may leave `listening` before the stream resolves.
-  const recordingDesiredRef = useRef(false)
-
-  const releaseStream = useCallback(() => {
-    const stream = streamRef.current
-    if (stream) {
-      for (const track of stream.getTracks()) track.stop()
-    }
-    streamRef.current = null
+  const capture = useCallback((): PushToTalkCapture => {
+    if (!captureRef.current) captureRef.current = createPushToTalkCapture()
+    return captureRef.current
   }, [])
 
   const stopRecording = useCallback(() => {
-    recordingDesiredRef.current = false
-    const recorder = recorderRef.current
-    if (recorder && recorder.state !== 'inactive') {
-      // `onstop` assembles + sends the blob and releases the stream.
-      recorder.stop()
-    } else {
-      releaseStream()
-    }
-  }, [releaseStream])
+    const cap = captureRef.current
+    if (!cap) return
+    cap
+      .stop()
+      .then((base64) => (base64 && hasBridge ? codexa.sendVoiceAudio(base64) : undefined))
+      .catch((err) => logClientError('voice.capture', 'could not deliver the island clip', err))
+  }, [])
 
   const startRecording = useCallback(async () => {
-    if (recorderRef.current) return // already capturing
-    recordingDesiredRef.current = true
     setMicError(null)
-
-    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-      setMicError('Microphone unavailable')
-      recordingDesiredRef.current = false
-      return
+    const result = await capture().start()
+    if (result !== 'ok') {
+      setMicError(result === 'denied' ? 'Microphone access denied' : 'Microphone unavailable')
     }
-
-    let stream: MediaStream
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true })
-    } catch {
-      setMicError('Microphone access denied')
-      recordingDesiredRef.current = false
-      return
-    }
-
-    // The voice state may have left `listening` while we awaited permission.
-    if (!recordingDesiredRef.current) {
-      for (const track of stream.getTracks()) track.stop()
-      return
-    }
-    streamRef.current = stream
-
-    const canWebm =
-      typeof MediaRecorder !== 'undefined' &&
-      typeof MediaRecorder.isTypeSupported === 'function' &&
-      MediaRecorder.isTypeSupported('audio/webm')
-    const recorder = canWebm
-      ? new MediaRecorder(stream, { mimeType: 'audio/webm' })
-      : new MediaRecorder(stream)
-    chunksRef.current = []
-
-    recorder.ondataavailable = (e: BlobEvent) => {
-      if (e.data && e.data.size > 0) chunksRef.current.push(e.data)
-    }
-    recorder.onstop = () => {
-      const type = recorder.mimeType || 'audio/webm'
-      const blob = new Blob(chunksRef.current, { type })
-      chunksRef.current = []
-      recorderRef.current = null
-      releaseStream()
-      if (blob.size === 0) return
-      const reader = new FileReader()
-      reader.onloadend = () => {
-        const result = typeof reader.result === 'string' ? reader.result : ''
-        const base64 = dataUrlToBase64(result)
-        if (base64 && hasBridge) void codexa.sendVoiceAudio(base64)
-      }
-      reader.readAsDataURL(blob)
-    }
-
-    recorderRef.current = recorder
-    recorder.start()
-  }, [releaseStream])
+  }, [capture])
 
   // ── Bridge subscriptions ──────────────────────────────────────────────────
   useEffect(() => {
@@ -192,7 +134,13 @@ export function IslandView() {
       codexa.onVoiceTranscript((t) => setVoice((prev) => ({ ...prev, transcript: t }))),
       codexa.onAgentControl((c) => {
         if (c.surface !== 'desktop') return
-        setAgent({ active: c.active, prompt: c.prompt ?? '' })
+        // The island is the FOREGROUND takeover surface (main window hides to
+        // this pill). BACKGROUND (cua) control is co-work — it's shown by the
+        // main window's live-tracks panel, NOT here — so the island must not
+        // treat it as "controlling": no forced-show, no "Agent controlling
+        // desktop" label, no island playback. Gate on the effective mode.
+        const foreground = c.mode !== 'background'
+        setAgent({ active: c.active && foreground, prompt: c.prompt ?? '' })
         if (c.active) {
           agentTaskRef.current = c.taskId
           setActivity('')
@@ -200,6 +148,12 @@ export function IslandView() {
           agentTaskRef.current = null
           setActivity('')
         }
+      }),
+      // Voice-pipeline errors (STT/TTS/turn failures). The main window toasts
+      // these, but it is usually hidden during island mode — so surface hard
+      // errors on the pill itself, where the user can actually see them.
+      codexa.onVoiceNotice((n) => {
+        if (n.level === 'error') setMicError(n.message)
       }),
       // Live work feed: surface the agent's latest action for the desktop task.
       codexa.onAgentEvent((e) => {
@@ -234,7 +188,7 @@ export function IslandView() {
   useEffect(() => {
     if (!hasBridge) return
     if ((active || followUpCapture) && voice.status === 'listening' && !voice.continuous) {
-      void startRecording()
+      startRecording().catch((err) => logClientError('voice.capture', 'island push-to-talk start failed', err))
     } else {
       // Not our turn (or left `listening`, or continuous mode owns it) → stop.
       stopRecording()
@@ -266,6 +220,11 @@ export function IslandView() {
   const onSpeechStart = useCallback(() => {
     if (hasBridge) void codexa.voiceControl('bargein')
   }, [])
+  // Continuous capture failing used to be invisible: the engine had already been
+  // put into continuous listening, so the pill said "Listening…" while no
+  // microphone was attached and no state could ever advance. Surfacing it here
+  // makes the pill show the fault (and its error tone) instead.
+  const onCaptureError = useCallback((message: string | null) => setMicError(message), [])
   useContinuousListen({
     enabled: continuousActive,
     speaking: voice.status === 'speaking',
@@ -274,7 +233,8 @@ export function IslandView() {
     maxSegmentMs,
     onSegment: sendSegment,
     onInterim: sendInterim,
-    onSpeechStart
+    onSpeechStart,
+    onError: onCaptureError
   })
 
   // Reset the mic toggle once the loop fully returns to idle.
@@ -292,7 +252,14 @@ export function IslandView() {
       setEndpointMs(s.voice.endpointMs)
       setMaxSegmentMs(s.voice.maxSegmentMs)
     }
-    void codexa.getSettings().then((s) => { if (alive) apply(s) }).catch(() => undefined)
+    // Without settings the island runs on defaults, so a failure here silently
+    // ignores the user's voice configuration (engine, endpointing, barge-in).
+    void codexa
+      .getSettings()
+      .then((s) => {
+        if (alive) apply(s)
+      })
+      .catch((err) => swallow(err, 'ui.island_settings_load_failed', {}, 'warn'))
     const unsub = codexa.onSettingsChanged(apply)
     return () => { alive = false; unsub() }
   }, [])
@@ -310,6 +277,18 @@ export function IslandView() {
     prevVoiceStatus.current = voice.status
   }, [voice.status, earconsEnabled])
 
+  // Thinking cue. Fired off `voice.thinking` rather than a status change because
+  // in island mode the status stays `listening` while the agent works (the mic is
+  // held open for barge-in) — so there is no status transition to hang this on.
+  // This is the acknowledgement that used to be missing entirely: the seconds
+  // between the user's last word and the first synthesized one were silent and
+  // unlabelled, which reads as "it never heard me".
+  useEffect(() => {
+    const thinking = voice.thinking === true
+    if (thinking && !prevThinking.current) playEarcon('think', earconsEnabled)
+    prevThinking.current = thinking
+  }, [voice.thinking, earconsEnabled])
+
   // Error tone on mic error / STT-unavailable.
   useEffect(() => {
     if (micError) playEarcon('error', earconsEnabled)
@@ -318,18 +297,10 @@ export function IslandView() {
   // ── Full teardown on unmount ───────────────────────────────────────────────
   useEffect(() => {
     return () => {
-      recordingDesiredRef.current = false
-      const recorder = recorderRef.current
-      if (recorder && recorder.state !== 'inactive') {
-        recorder.onstop = null
-        recorder.stop()
-      }
-      recorderRef.current = null
-      const stream = streamRef.current
-      if (stream) {
-        for (const track of stream.getTracks()) track.stop()
-      }
-      streamRef.current = null
+      // Abort, not stop: an unmount should release the mic, not deliver a clip
+      // to an engine whose window is going away.
+      captureRef.current?.abort()
+      captureRef.current = null
       if (typeof window !== 'undefined' && window.speechSynthesis) {
         window.speechSynthesis.cancel()
       }
@@ -351,13 +322,21 @@ export function IslandView() {
 
   const voiceEngaged = active || voice.status !== 'idle'
   const isError = Boolean(micError)
+  // A turn that is running but hasn't spoken yet reads as `thinking`, even though
+  // the underlying status is still `listening` (the mic stays open for barge-in).
+  const isThinking = voice.thinking === true
   const status: IslandStatus = isError
     ? 'idle'
     : voiceEngaged
-      ? VOICE_TO_ISLAND[voice.status]
+      ? isThinking
+        ? 'thinking'
+        : VOICE_TO_ISLAND[voice.status]
       : state.status
-  // Stop (barge-in) is only meaningful while a reply is being spoken aloud.
-  const showStop = !isError && !agent.active && voiceEngaged && voice.status === 'speaking'
+  // Stop is offered from the moment a turn is accepted, not only once it starts
+  // speaking: the several seconds an agent spends thinking or running tools used
+  // to be uninterruptible from the island, with no visible way to abandon a
+  // request the user had already changed their mind about.
+  const showStop = !isError && !agent.active && voiceEngaged && (voice.status === 'speaking' || isThinking)
   // Hands-free follow-up window → hint the user they can just keep talking.
   const inFollowUp = voice.status === 'listening' && Boolean(voice.followUp)
   // Continuous wake-word listening → show it's queueing, with the pending count.
@@ -369,13 +348,15 @@ export function IslandView() {
     : agent.active
       ? 'Agent controlling desktop'
       : voiceEngaged
-        ? continuousListening
-          ? queued > 0
-            ? `Listening · ${queued} queued`
-            : 'Listening…'
-          : inFollowUp
-            ? 'Listening for follow-up…'
-            : VOICE_LABEL[voice.status]
+        ? isThinking
+          ? 'Thinking…'
+          : continuousListening
+            ? queued > 0
+              ? `Listening · ${queued} queued`
+              : 'Listening…'
+            : inFollowUp
+              ? 'Listening for follow-up…'
+              : VOICE_LABEL[voice.status]
         : state.label || STATE_LABEL[state.status]
   const caption = agent.active ? activity || agent.prompt : voice.transcript
   const showTranscript =

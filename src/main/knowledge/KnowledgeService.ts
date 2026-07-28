@@ -1,4 +1,5 @@
 import { createLogger } from '@shared/logger'
+import { report } from '../core/ErrorReporter'
 import type { AgentEvent, WorkspaceId } from '@shared/types'
 import type { KgFilter, KgGraph, KgNode, KgNodeDetail, KgStats } from '@shared/ipc'
 import type {
@@ -96,7 +97,19 @@ export class KnowledgeService implements IKnowledgeService {
         })
         if (changed) this.scheduleChanged()
       } catch (err) {
-        log.error('tool_call capture failed', err)
+        // Runs on EVERY tool call, so a toast here would be unusable. Reported
+        // without notification: it lands in the log, the metrics counters and the
+        // diagnostics drawer, where a persistent failure reads as
+        // 'knowledge.capture_failed x214' instead of nothing at all.
+        report({
+          code: 'knowledge.capture_failed',
+          source: 'knowledge',
+          severity: 'warning',
+          userMessage: 'A tool call could not be recorded in the knowledge graph.',
+          error: err,
+          recoverable: true,
+          notify: false
+        })
       }
     } else if (ev.type === 'done') {
       // Debounced, single-flight idle extraction for the just-finished work.
@@ -134,7 +147,15 @@ export class KnowledgeService implements IKnowledgeService {
       const changed = await Promise.resolve().then(() => this.extractor!.backfill())
       if (changed) this.bus.emit('knowledge:changed')
     } catch (err) {
-      log.error('extraction pass failed', err)
+      report({
+        code: 'knowledge.extraction_failed',
+        source: 'knowledge',
+        severity: 'warning',
+        userMessage: 'A knowledge-graph extraction pass failed — recall may be incomplete.',
+        error: err,
+        recoverable: true,
+        notify: false
+      })
     } finally {
       this.running = false
       if (this.rerun) {
@@ -185,7 +206,15 @@ export class KnowledgeService implements IKnowledgeService {
     // private knowledge; the external whatsapp surface (a different person)
     // must never — enforced in SQL (§8).
     const allowPrivate = workspace === 'assistant' || workspace === 'code' || workspace === 'telegram'
-    const scopes = uniq(['global', workspace, scope])
+    // `allowPrivate` gates nodes explicitly MARKED private, but the 'global'
+    // scope is the cross-workspace store of what was learned from the owner's own
+    // usage — interests, projects, tooling — and most of it is not marked private
+    // because on an owner surface it does not need to be. Including it for the
+    // external whatsapp surface put the owner's profile into a CONTACT's system
+    // prompt ("Your interests: Python, Docker…"). An external conversation sees
+    // only its own workspace + thread scope; the privacy boundary is the scope
+    // set, not just the private flag.
+    const scopes = allowPrivate ? uniq(['global', workspace, scope]) : uniq([workspace, scope])
     // Filter to context-worthy types IN SQL so the limited window isn't
     // dominated by high-churn structural nodes (file/tool/session) that render()
     // would only discard — the reason the block used to come back near-empty on

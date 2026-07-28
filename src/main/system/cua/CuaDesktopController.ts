@@ -4,7 +4,10 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createLogger } from '@shared/logger'
+import { swallow } from '@shared/swallow'
 import type { DesktopElement, DesktopElementTree, DesktopShot, IDesktopController } from '../../contracts'
+import { parseCuaElements } from './cuaElements'
+import { report } from '../../core/ErrorReporter'
 import { scrubSecretEnv } from '../../security/EnvScrubber'
 import {
   callArgv,
@@ -83,6 +86,8 @@ export class CuaDesktopController implements IDesktopController {
   private readonly readShot: (path: string) => Promise<Buffer>
   private size: CuaScreenSize | null = null
   private sessionReady = false
+  /** One-time guard for the "no elements parsed" field-mapping debug hint. */
+  private loggedElementShape = false
 
   constructor(deps: CuaDesktopDeps = {}) {
     this.bin = deps.binPath ?? process.env.CUA_DRIVER_BIN ?? 'cua-driver'
@@ -136,10 +141,50 @@ export class CuaDesktopController implements IDesktopController {
     if (this.sessionReady) return
     try {
       await this.runner('start_session', { session: this.session, capture_scope: 'desktop' })
+      // Mark ready ONLY on a confirmed open. Previously this was set even when
+      // start_session threw, so a failed (or later-expired) session was never
+      // re-opened and every subsequent input action hit "session has ended"
+      // forever. Leaving it false on failure lets the next action retry the open.
+      this.sessionReady = true
     } catch (err) {
-      log.warn('cua start_session failed; continuing session-less', err)
+      log.warn('cua start_session failed; will retry on the next action', err)
     }
-    this.sessionReady = true
+  }
+
+  /**
+   * True when the driver rejected a call because the desktop SESSION it needs
+   * has ended. cua-driver garbage-collects idle sessions, so a controller whose
+   * session was opened a while ago (while the agent was thinking, scripting a
+   * voiceover, rendering…) finds it dead on the next click/type. The driver's
+   * own message is "session '…' has ended … Call start_session with this id to
+   * revive it". Window/query calls need no session, which is exactly why they
+   * keep working while input silently dies — the precise symptom this detects.
+   */
+  private isSessionEnded(err: unknown): boolean {
+    const msg = err instanceof Error ? err.message : String(err)
+    return /\bsession\b/i.test(msg) && /(has ended|was rejected|not found|expired|revive)/i.test(msg)
+  }
+
+  /**
+   * Run a session-scoped action, transparently REVIVING the desktop session and
+   * retrying ONCE when the driver reports it has ended. Without this, every input
+   * action (click/type/key/scroll/drag/screenshot) fails permanently after the
+   * daemon GCs an idle session — even though window/query calls keep working —
+   * and re-selecting "background" mode does NOT help (that never reopens the
+   * session). Query-only calls deliberately do NOT go through here (they need no
+   * session, so a spurious revive would only add latency).
+   */
+  private async runAction<T>(run: () => Promise<T>): Promise<T> {
+    await this.ensureSession()
+    try {
+      return await run()
+    } catch (err) {
+      if (!this.isSessionEnded(err)) throw err
+      log.warn('cua desktop session had ended — reviving it (same id) and retrying once')
+      this.sessionReady = false
+      await this.ensureSession()
+      return await run()
+    }
   }
 
   private async screenSize(): Promise<CuaScreenSize> {
@@ -156,12 +201,11 @@ export class CuaDesktopController implements IDesktopController {
   }
 
   async screenshot(): Promise<DesktopShot> {
-    await this.ensureSession()
     const size = await this.screenSize()
     const dir = await mkdtemp(join(tmpdir(), 'cua-shot-'))
     const file = join(dir, 'shot.png')
     try {
-      await this.call(screenshotCall(file, this.session))
+      await this.runAction(() => this.call(screenshotCall(file, this.session)))
       const buf = await this.readShot(file)
       return { dataUrl: `data:image/png;base64,${buf.toString('base64')}`, width: size.width, height: size.height }
     } finally {
@@ -174,7 +218,6 @@ export class CuaDesktopController implements IDesktopController {
   async screenshotTarget(query: string): Promise<DesktopShot | null> {
     const q = String(query ?? '').toLowerCase().trim()
     if (!q) return null
-    await this.ensureSession()
     const match = (await this.windows()).find((w) =>
       [w.title, w.app_name].some((s) => typeof s === 'string' && s.toLowerCase().includes(q))
     )
@@ -184,7 +227,7 @@ export class CuaDesktopController implements IDesktopController {
     try {
       const args: Record<string, unknown> = { pid: match.pid, screenshot_out_file: file, max_elements: 1, session: this.session }
       if (match.window_id !== undefined) args.window_id = match.window_id
-      await this.runner('get_window_state', args)
+      await this.runAction(() => this.runner('get_window_state', args))
       let buf: Buffer
       try {
         buf = await this.readShot(file)
@@ -206,23 +249,42 @@ export class CuaDesktopController implements IDesktopController {
       const dims = pngSize(buf) ?? { width: match.bounds?.width ?? 0, height: match.bounds?.height ?? 0 }
       return { dataUrl: `data:image/png;base64,${buf.toString('base64')}`, width: dims.width, height: dims.height }
     } catch (err) {
-      log.warn('cua screenshotTarget failed', err)
+      // As in the foreground controller: `null` already means "no window
+      // matched", so using it for a real driver failure made a broken capture
+      // path indistinguishable from a miss — the agent silently received the full
+      // desktop instead. Note this is the HARD-failure branch; the expected
+      // "driver emitted no image" case is handled above and returns null without
+      // reporting.
+      report({
+        code: 'desktop.window_screenshot_failed',
+        source: 'desktop',
+        severity: 'warning',
+        userMessage: 'A window-specific screenshot failed; the full screen was captured instead.',
+        error: err,
+        recoverable: true,
+        notify: false
+      })
       return null
     } finally {
-      await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+      await rm(dir, { recursive: true, force: true }).catch((err) =>
+        swallow(err, 'desktop.screenshot_tempdir_cleanup_failed', { dir })
+      )
     }
   }
 
   async click(nx: number, ny: number, opts?: { button?: 'left' | 'right' | 'middle'; double?: boolean }): Promise<void> {
-    await this.ensureSession()
-    const { x, y } = normToPixels(nx, ny, await this.screenSize())
-    await this.call(clickCall(x, y, { ...this.actionOpts(), button: opts?.button, double: opts?.double }))
+    const size = await this.screenSize()
+    const { x, y } = normToPixels(nx, ny, size)
+    // Diagnostic: normalized→pixel mapping + the screen size cua scaled against,
+    // so a capture-vs-click mismatch (e.g. get_screen_size disagreeing with the
+    // captured frame) is visible in the log rather than only as a wrong click.
+    log.info('cua desktop click', { nx, ny, screenW: size.width, screenH: size.height, x, y })
+    await this.runAction(() => this.call(clickCall(x, y, { ...this.actionOpts(), button: opts?.button, double: opts?.double })))
   }
 
   async move(nx: number, ny: number): Promise<void> {
-    await this.ensureSession()
     const { x, y } = normToPixels(nx, ny, await this.screenSize())
-    await this.call(moveCall(x, y, { scope: 'desktop', session: this.session }))
+    await this.runAction(() => this.call(moveCall(x, y, { scope: 'desktop', session: this.session })))
   }
 
   async drag(
@@ -232,7 +294,6 @@ export class CuaDesktopController implements IDesktopController {
     toNy: number,
     opts?: { button?: 'left' | 'right' | 'middle' }
   ): Promise<void> {
-    await this.ensureSession()
     const size = await this.screenSize()
     const from = normToPixels(fromNx, fromNy, size)
     const to = normToPixels(toNx, toNy, size)
@@ -241,7 +302,7 @@ export class CuaDesktopController implements IDesktopController {
     // single teleport press→release that many apps read as a click. Duration +
     // step count scale with distance, clamped to a sane band.
     const { durationMs, steps } = dragMotion(from, to)
-    await this.call(dragCall(from, to, { ...this.actionOpts(), button: opts?.button, durationMs, steps }))
+    await this.runAction(() => this.call(dragCall(from, to, { ...this.actionOpts(), button: opts?.button, durationMs, steps })))
   }
 
   /** Held-button sequences aren't background-safe without a window target in
@@ -268,20 +329,17 @@ export class CuaDesktopController implements IDesktopController {
   }
 
   async type(text: string): Promise<void> {
-    await this.ensureSession()
-    await this.call(typeCall(text, this.actionOpts()))
+    await this.runAction(() => this.call(typeCall(text, this.actionOpts())))
   }
 
   async key(combo: string): Promise<void> {
-    await this.ensureSession()
-    await this.call(keyCall(combo, this.actionOpts()))
+    await this.runAction(() => this.call(keyCall(combo, this.actionOpts())))
   }
 
   async scroll(_nx: number, _ny: number, amount: number): Promise<void> {
     // cua's `scroll` is direction-based on the focused region (no x,y accepted),
     // so the point is advisory; the agent focuses the target first.
-    await this.ensureSession()
-    await this.call(scrollCall(amount, this.actionOpts()))
+    await this.runAction(() => this.call(scrollCall(amount, this.actionOpts())))
   }
 
   async wait(ms: number): Promise<void> {
@@ -345,11 +403,15 @@ export class CuaDesktopController implements IDesktopController {
     return true
   }
 
-  /** Desktop orientation without a screenshot: on-screen windows as targetable
-   *  elements with normalized centers (a coordinate source for no-vision models). */
+  /** Desktop orientation without a screenshot. PREFERS the fine-grained AT-SPI
+   *  element tree (buttons, fields, menu items…) from get_desktop_state so a
+   *  model can target real controls by #ref; FALLS BACK to on-screen windows
+   *  when the driver returns nothing parseable, so behavior never regresses. */
   async elementTree(): Promise<DesktopElementTree> {
     try {
       const size = await this.screenSize()
+      const fine = await this.fineElements(size)
+      if (fine.length > 0) return { available: true, elements: fine }
       const wins = (await this.windows()).filter((w) => w.is_on_screen !== false && w.bounds)
       const elements: DesktopElement[] = wins.map((w, i) => {
         const b = w.bounds ?? {}
@@ -380,6 +442,28 @@ export class CuaDesktopController implements IDesktopController {
     } catch (err) {
       log.warn('cua elementTree failed', err)
       return { available: false, elements: [], detail: 'cua-driver element read failed' }
+    }
+  }
+
+  /**
+   * Fine-grained AT-SPI elements from get_desktop_state, normalized to [0,1].
+   * Returns [] on ANY problem (no tree, unrecognized schema, driver error) so
+   * elementTree() falls back to windows — a schema mismatch degrades, never breaks.
+   */
+  private async fineElements(size: CuaScreenSize): Promise<DesktopElement[]> {
+    try {
+      const state = await this.runAction(() => this.runner('get_desktop_state', { max_elements: 120, session: this.session }))
+      const { elements, sampleKeys } = parseCuaElements(state, size, { max: 100 })
+      if (elements.length === 0 && sampleKeys.length > 0 && !this.loggedElementShape) {
+        this.loggedElementShape = true
+        // One-time hint so the driver's real AX field names can be mapped if
+        // they differ from the tolerated set.
+        log.debug('cua get_desktop_state: no elements parsed; first node keys =', sampleKeys)
+      }
+      return elements
+    } catch (err) {
+      log.warn('cua fineElements failed; falling back to windows', err)
+      return []
     }
   }
 }

@@ -46,6 +46,8 @@ Thumbs.db
 .qodo/
 .commandcode/
 .claude/
+.wave2tmp/
+*.tldr
 
 # ── Cloned reference material (not part of this project) ─────────────────────
 Agent-Skills-for-Context-Engineering/

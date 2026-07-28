@@ -14,6 +14,17 @@ import type { IConfigService } from '../contracts'
 
 const log = createLogger('config')
 
+/**
+ * Report a failed permission tightening on the settings dir/file. `settings.json`
+ * can hold `provider.apiKey` and `telegram.botToken`, so a chmod that did not
+ * take means those secrets may be readable by other users on the machine.
+ * Not fatal (we still run), but never silent.
+ */
+function warnPerms(target: string, err: unknown): void {
+  if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return
+  log.warn(`could not restrict permissions on ${target} — it may be readable by other users`, err)
+}
+
 /** A plain object (not array, not null) — the only thing we deep-merge into. */
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -79,14 +90,26 @@ export class ConfigService implements IConfigService {
     let raw: string
     try {
       raw = fs.readFileSync(this.file, 'utf8')
-    } catch {
-      // No file yet — first run. Use defaults silently.
+    } catch (err) {
+      // A MISSING file is the normal first run — defaults, silently.
+      // Anything else (EACCES, EIO, a directory in the way) previously took the
+      // SAME path, so an unreadable settings file was indistinguishable from a
+      // fresh install: the app silently reverted every preference AND every
+      // stored secret to defaults, and the next save would overwrite the real
+      // file. That must be loud.
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        log.error(`could not read settings at ${this.file} — starting from DEFAULTS this session:`, err)
+      }
       return defaultSettings()
     }
     let parsed: unknown
     try {
       parsed = JSON.parse(raw)
-    } catch {
+    } catch (err) {
+      // Unparseable JSON. `recover()` below salvages what it can and the file is
+      // backed up, but the parse failure itself is the diagnostic that explains
+      // why — it used to vanish entirely.
+      log.warn('settings file is not valid JSON; attempting salvage:', err)
       parsed = null
     }
     const result = Settings.safeParse(parsed)
@@ -120,7 +143,11 @@ export class ConfigService implements IConfigService {
       const backup = `${this.file}.corrupt-${Date.now()}`
       fs.writeFileSync(backup, raw, { encoding: 'utf8', mode: 0o600 })
       return backup
-    } catch {
+    } catch (err) {
+      // The whole point of the backup is that the corrupt contents — which can
+      // include the only copy of the user's API key — stay recoverable. If it
+      // fails, the caller is about to overwrite them, so say so.
+      log.error('could not back up the corrupt settings file; its contents may be lost:', err)
       return null
     }
   }
@@ -203,7 +230,10 @@ export class ConfigService implements IConfigService {
 
   private write(settings: Settings): void {
     fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 })
-    try { fs.chmodSync(this.dir, 0o700) } catch { /* best-effort on pre-existing dirs */ }
+    // This directory holds settings.json, which can contain provider.apiKey and
+    // telegram.botToken. A failed tightening means it may be readable by other
+    // users on the machine — an exposure, so never silent.
+    try { fs.chmodSync(this.dir, 0o700) } catch (err) { warnPerms(this.dir, err) }
     const tmp = `${this.file}.${process.pid}.tmp`
     // Mode is passed at creation time (not chmod'd afterward) so there's no
     // window where the settings file — which can hold provider.apiKey and
@@ -216,10 +246,18 @@ export class ConfigService implements IConfigService {
       // A failed write/rename (disk full, EACCES) would otherwise leave the
       // half-written temp file behind. Remove it so it doesn't accumulate or
       // leak a partial secrets copy, then surface the original failure.
-      try { fs.unlinkSync(tmp) } catch { /* tmp may not exist; ignore */ }
+      try {
+        fs.unlinkSync(tmp)
+      } catch (cleanupErr) {
+        // A leftover temp file is a partial copy of the settings — including
+        // secrets — at an unknown path. Report it so it can be removed.
+        if ((cleanupErr as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          log.warn(`could not remove the partial settings temp file ${tmp}:`, cleanupErr)
+        }
+      }
       throw err
     }
-    try { fs.chmodSync(this.file, 0o600) } catch { /* rename should already preserve mode; belt-and-braces */ }
+    try { fs.chmodSync(this.file, 0o600) } catch (err) { warnPerms(this.file, err) }
   }
 
   redacted(): Settings {

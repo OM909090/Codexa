@@ -1,4 +1,5 @@
 import { execFile, type ExecFileOptionsWithStringEncoding } from 'node:child_process'
+import { swallow } from '@shared/swallow'
 import path from 'node:path'
 import type { OperationalLimits } from '@shared/settings'
 import type { WorkspaceId } from '@shared/types'
@@ -65,7 +66,7 @@ export function createShellTools(
       'the size limit is TRUNCATED (not discarded), and a non-zero exit is reported with its code rather than ' +
       'throwing. RETURNS: the captured output, with a "[stderr]" section when there is any and an "[error] …" ' +
       'line describing a non-zero exit / timeout / abort. Runs relative to the workspace root.',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp', 'studio'],
     destructive: true,
     longRunning: true,
     inputSchema: {
@@ -80,9 +81,16 @@ export function createShellTools(
       if (!command) {
         return Promise.resolve({ text: 'Provide `command` — a non-empty shell command line to run, e.g. "npm test".', isError: true })
       }
-      // Credential deny-scan applies in the default (jailed) mode only. In
-      // Full-Access mode (owner opted in via the composer toggle) the command
-      // runs unrestricted.
+      // Credential deny-scan applies in the default (jailed) mode only; in
+      // Full-Access mode the command runs unrestricted.
+      //
+      // Note that Full Access is NOT only the composer toggle: `isFullAccess` in
+      // createBackend also returns true unconditionally for the telegram and
+      // whatsapp workspaces, so this scan is permanently off on the two remote
+      // surfaces. That is the documented intent there ("no path/credential
+      // firewall … by design"), but it means the deny-scan protects the two
+      // LOCAL workspaces and not the two REMOTE ones — the reverse of what
+      // "defense in depth" above implies. Revisit together, not one side alone.
       const ws = input.__workspace
       const full = typeof ws === 'string' && isFullAccess ? isFullAccess(ws as WorkspaceId) : false
       if (!full && CREDENTIAL_PATTERNS.some((re) => re.test(command))) {
@@ -174,12 +182,19 @@ export function createShellTools(
           try {
             if (detached) process.kill(-pid, 'SIGTERM')
             else child.kill('SIGTERM')
-          } catch { /* already gone */ }
+          } catch (err) {
+            // ESRCH ("already gone") is the expected case. Any other errno means
+            // the process group survived the kill, which is how a runaway shell
+            // outlives its tool call.
+            swallow(err, 'shell.kill_failed', { signal: 'SIGTERM' })
+          }
           killTimer = setTimeout(() => {
             try {
               if (detached) process.kill(-pid, 'SIGKILL')
               else child.kill('SIGKILL')
-            } catch { /* already gone */ }
+            } catch (err) {
+              swallow(err, 'shell.kill_failed', { signal: 'SIGKILL' })
+            }
           }, KILL_GRACE_MS)
         }
 

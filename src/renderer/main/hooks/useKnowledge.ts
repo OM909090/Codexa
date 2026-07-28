@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { swallow } from '@shared/swallow'
 import type { KgFilter, KgGraph, KgStats } from '@shared/ipc'
 import { codexa, hasBridge } from '../lib/api'
 
@@ -66,9 +67,11 @@ export function useKnowledge(filter: KgFilter) {
     try {
       await codexa.reindexKnowledge()
       load()
-    } catch {
-      // Swallow: a failed reindex shouldn't surface as an unhandled rejection.
-      // The `finally` clears the spinner; the graph simply stays as-is.
+    } catch (err) {
+      // A failed reindex must not become an unhandled rejection, and the `finally`
+      // still clears the spinner — but the user EXPLICITLY asked for this, so
+      // "nothing happened" is now recorded and counted instead of erased.
+      swallow(err, 'ui.knowledge_reindex_failed', {}, 'warn')
     } finally {
       setState((s) => ({ ...s, reindexing: false }))
     }

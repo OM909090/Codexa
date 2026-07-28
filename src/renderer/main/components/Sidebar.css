@@ -126,35 +126,47 @@
   color: var(--cdx-text-faint);
 }
 
+/* Each nav group ("Workspaces" / "Channels") = a small header label + a card of
+   full-width rows. Groups stack vertically and inherit the top section's gap. */
+.cdx-sidebar__navgroup { display: flex; flex-direction: column; gap: var(--cdx-space-1); }
+.cdx-sidebar__group {
+  padding: var(--cdx-space-1) var(--cdx-space-2) 2px;
+  font-size: var(--cdx-text-overline);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--cdx-text-faint);
+}
 .cdx-sidebar__switcher {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 3px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
   padding: 4px;
   background: rgba(255, 255, 255, 0.03);
   border: 1px solid var(--cdx-border-subtle);
   border-radius: var(--cdx-radius-lg);
-  margin-top: var(--cdx-space-1);
 }
-.cdx-sidebar.collapsed .cdx-sidebar__switcher { grid-template-columns: 1fr; }
 .cdx-ws-tab {
   position: relative;
   min-width: 0;
   display: flex;
   align-items: center;
-  justify-content: center;
-  gap: var(--cdx-space-1-5);
-  height: 30px;
+  justify-content: flex-start;
+  gap: var(--cdx-space-2-5);
+  height: 34px;
+  padding: 0 10px;
   border: none;
   background: transparent;
-  border-radius: var(--cdx-radius-sm);
-  color: var(--cdx-text-tertiary);
+  border-radius: var(--cdx-radius-md);
+  color: var(--cdx-text-secondary);
   font-size: var(--cdx-text-body-sm);
   font-weight: 500;
   cursor: pointer;
   transition: color var(--cdx-duration-normal), background var(--cdx-duration-normal);
 }
 .cdx-ws-tab .cdx-sidebar__label {
+  flex: 1;
+  text-align: left;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -168,12 +180,12 @@
 .cdx-ws-tab.active::after {
   content: '';
   position: absolute;
-  bottom: -2px;
-  left: 50%;
-  transform: translateX(-50%);
-  width: 60%;
-  height: 2px;
-  border-radius: 1px;
+  top: 50%;
+  left: 0;
+  transform: translateY(-50%);
+  width: 3px;
+  height: 62%;
+  border-radius: 0 2px 2px 0;
   background: var(--ws-color, var(--cdx-accent-500));
 }
 .cdx-ws-tab__icon { display: inline-flex; position: relative; }

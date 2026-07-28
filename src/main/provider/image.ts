@@ -147,6 +147,8 @@ interface NativeImageHandle {
   isEmpty(): boolean
   getSize(): { width: number; height: number }
   resize(opts: { width?: number; height?: number; quality?: 'good' | 'better' | 'best' }): NativeImageHandle
+  crop(rect: { x: number; y: number; width: number; height: number }): NativeImageHandle
+  getBitmap(): Buffer
   toPNG(): Buffer
   toJPEG(quality: number): Buffer
 }
@@ -164,7 +166,11 @@ async function getNativeImage(): Promise<NativeImageStatic | null> {
       default?: { nativeImage?: NativeImageStatic }
     }
     nativeImageCache = mod.nativeImage ?? mod.default?.nativeImage ?? null
-  } catch {
+  } catch (err) {
+    // No Electron nativeImage (unit tests / a headless build). Every image then
+    // passes through un-transcoded and un-downscaled, which changes what reaches
+    // the provider — so the absence is recorded rather than assumed.
+    log.warn('electron nativeImage unavailable — images will not be transcoded/downscaled:', err)
     nativeImageCache = null
   }
   return nativeImageCache
@@ -175,7 +181,11 @@ function decode(ni: NativeImageStatic, buf: Buffer): NativeImageHandle | null {
   try {
     const img = ni.createFromBuffer(buf)
     return img.isEmpty() ? null : img
-  } catch {
+  } catch (err) {
+    // Undecodable bytes. Absorbed on purpose — the caller treats null as "not a
+    // usable image" and surfaces a notice — but traced so a systematically
+    // undecodable format is diagnosable.
+    log.debug('image decode failed:', err)
     return null
   }
 }
@@ -215,6 +225,249 @@ function reencode(img: NativeImageHandle): string | null {
   // (and is preferable to dropping the frame entirely).
   if (png && png.length > 0) return toDataUrl('image/png', png)
   return null
+}
+
+/**
+ * Long edge (px) for a screenshot shipped to a VISION model in the desktop /
+ * computer-use loop. Computer-use-tuned models (Claude computer use, UI-TARS)
+ * localize BEST around ~1280px and gain nothing from a larger frame — a bigger
+ * image only costs more image tokens (Anthropic bills roughly w*h/750) and
+ * inflates the per-turn payload. Capping here therefore makes every vision turn
+ * cheaper AND no less accurate. Deliberately smaller than the generic
+ * {@link MAX_EDGE}: this is the hot, many-turn control loop, not a one-off
+ * pasted image.
+ */
+/**
+ * Longest-edge cap (px) for a screenshot shipped to a VISION model. Set to the
+ * Claude vision ceiling: most models accept at most 1568px on the long edge and
+ * DOWNSAMPLE anything larger server-side, so sending more only wastes tokens
+ * without adding fidelity (Claude Opus 4.7 goes to 2576px; callers may pass a
+ * larger `maxEdge` for such models). To READ small text or click precisely,
+ * ZOOM instead — crop a `region` so the area of interest fills the frame at
+ * native detail — rather than sending an ever-larger full-screen image.
+ */
+const SCREENSHOT_VISION_EDGE = 1568
+
+export interface OptimizedFrame {
+  /** The (cropped/downscaled + re-encoded) data URL to send to the model. */
+  dataUrl: string
+  /**
+   * Pixel width/height of the frame ACTUALLY produced — the reference a caller
+   * uses to map a pixel-style pointer coordinate back to normalized [0,1].
+   * Undefined only when the image couldn't be decoded (nativeImage absent /
+   * undecodable bytes), in which case the caller falls back to the capture's own
+   * reported size.
+   */
+  width?: number
+  height?: number
+}
+
+export interface ScreenshotOptimizeOptions {
+  /** Longest-edge cap (px). Defaults to {@link SCREENSHOT_VISION_EDGE}. */
+  maxEdge?: number
+  /**
+   * Normalized [0,1] sub-rectangle of the source to CROP to before scaling —
+   * the "zoom" path. A small region is sent at high effective resolution so
+   * small UI text is legible and a click can be aimed precisely; the CALLER is
+   * responsible for remapping the resulting coordinate back to the full screen.
+   */
+  crop?: { x: number; y: number; width: number; height: number }
+}
+
+/** Clamp to the normalized [0,1] range (NaN → 0). */
+const clampUnit = (v: number): number => Math.max(0, Math.min(1, Number.isFinite(v) ? v : 0))
+
+/**
+ * Optimize a freshly-captured desktop screenshot for a VISION model. Two levers,
+ * both aimed at letting the model actually READ the UI and click accurately:
+ *   • optional `crop` — zoom into a normalized sub-rectangle at native
+ *     resolution (small text becomes legible; a click can be aimed precisely);
+ *   • downscale the longest edge to `maxEdge` (default 1568, the Claude ceiling
+ *     — the provider downsamples anything larger anyway).
+ * The frame is encoded as LOSSLESS PNG when it fits the byte budget (crisp text,
+ * the whole point of a screenshot the model must read), falling back to
+ * high-quality JPEG for a busy full-screen frame that would otherwise be too
+ * large. Click accuracy is unaffected by the scaling: pointer coordinates are
+ * normalized and scaled to the LIVE display geometry, never to the frame we
+ * ship.
+ *
+ * Degrades to the ORIGINAL data URL when Electron `nativeImage` is unavailable
+ * (unit tests / headless) or the bytes don't decode, so a screenshot is never
+ * lost to optimization.
+ */
+export async function optimizeScreenshotForModel(
+  dataUrl: string,
+  opts: ScreenshotOptimizeOptions = {}
+): Promise<OptimizedFrame> {
+  const maxEdge = opts.maxEdge && opts.maxEdge > 0 ? opts.maxEdge : SCREENSHOT_VISION_EDGE
+  const ni = await getNativeImage()
+  if (!ni) return { dataUrl }
+  const parsed = parseDataUrl(dataUrl)
+  if (!parsed) return { dataUrl }
+  let img = decode(ni, parsed.buf)
+  if (!img) return { dataUrl }
+  // Zoom: crop to the requested normalized sub-rectangle at native resolution
+  // BEFORE any downscale, so the cropped area keeps maximum detail.
+  if (opts.crop) {
+    const src = img.getSize()
+    const x = Math.min(Math.round(clampUnit(opts.crop.x) * src.width), Math.max(0, src.width - 1))
+    const y = Math.min(Math.round(clampUnit(opts.crop.y) * src.height), Math.max(0, src.height - 1))
+    const w = Math.max(1, Math.min(Math.round(clampUnit(opts.crop.width) * src.width), src.width - x))
+    const h = Math.max(1, Math.min(Math.round(clampUnit(opts.crop.height) * src.height), src.height - y))
+    try {
+      const cropped = img.crop({ x, y, width: w, height: h })
+      if (!cropped.isEmpty()) img = cropped
+    } catch (err) {
+      log.debug('screenshot crop failed; using full frame', err)
+    }
+  }
+  const size = img.getSize()
+  const scaled =
+    Math.max(size.width, size.height) > maxEdge
+      ? img.resize(size.width >= size.height ? { width: maxEdge, quality: 'best' } : { height: maxEdge, quality: 'best' })
+      : img
+  const out = scaled.getSize()
+  // Prefer lossless PNG for crisp text; fall back to high-quality JPEG when a
+  // full, busy frame would exceed the byte budget.
+  const png = scaled.toPNG()
+  if (png && png.length > 0 && png.length <= MAX_BYTES) {
+    return { dataUrl: toDataUrl('image/png', png), width: out.width, height: out.height }
+  }
+  const jpeg = scaled.toJPEG(90)
+  if (jpeg && jpeg.length > 0) return { dataUrl: toDataUrl('image/jpeg', jpeg), width: out.width, height: out.height }
+  if (png && png.length > 0) return { dataUrl: toDataUrl('image/png', png), width: out.width, height: out.height }
+  return { dataUrl, width: size.width, height: size.height }
+}
+
+/** A tiny grayscale thumbnail for cheap before/after screen-change detection. */
+export interface GrayThumb {
+  /** Row-major luma bytes, length = width*height. */
+  data: Uint8Array
+  width: number
+  height: number
+}
+
+/** Longest edge (px) of the diff thumbnail. Small on purpose: we only need to
+ *  know WHETHER (and roughly WHERE) the screen changed, not pixel detail — a
+ *  coarse thumb is fast and ignores sub-pixel/AA noise. */
+const DIFF_THUMB_EDGE = 96
+
+/**
+ * Downscale a screenshot data URL to a small GRAYSCALE thumbnail for cheap
+ * screen-diffing. Returns null when Electron nativeImage is unavailable (unit
+ * tests / headless) or the bytes don't decode, so callers skip the diff rather
+ * than guessing.
+ */
+export async function grayscaleThumb(dataUrl: string, edge = DIFF_THUMB_EDGE): Promise<GrayThumb | null> {
+  const ni = await getNativeImage()
+  if (!ni) return null
+  const parsed = parseDataUrl(dataUrl)
+  if (!parsed) return null
+  const img = decode(ni, parsed.buf)
+  if (!img) return null
+  const size = img.getSize()
+  const scaled =
+    Math.max(size.width, size.height) > edge
+      ? img.resize(size.width >= size.height ? { width: edge } : { height: edge })
+      : img
+  const { width, height } = scaled.getSize()
+  const bmp = scaled.getBitmap() // BGRA, length = width*height*4
+  if (!bmp || width <= 0 || height <= 0 || bmp.length < width * height * 4) return null
+  const data = new Uint8Array(width * height)
+  for (let p = 0, i = 0; p < width * height; p++, i += 4) {
+    // BGRA → Rec.601 luma. Buffer indexes are bytes; guard for the compiler.
+    const b = bmp[i] ?? 0
+    const g = bmp[i + 1] ?? 0
+    const r = bmp[i + 2] ?? 0
+    data[p] = (r * 0.299 + g * 0.587 + b * 0.114) | 0
+  }
+  return { data, width, height }
+}
+
+/**
+ * Compare two grayscale thumbnails: the fraction of pixels differing by more
+ * than `threshold`, plus the NORMALIZED [0,1] bounding box of the changed
+ * region (null when nothing changed). Pure + synchronous so it is unit-testable
+ * without Electron. Thumbnails of different sizes (a resolution change) count as
+ * a full-frame change.
+ */
+export function diffThumbs(
+  a: GrayThumb,
+  b: GrayThumb,
+  threshold = 16
+): { changedFraction: number; bbox: { x: number; y: number; width: number; height: number } | null } {
+  if (a.width !== b.width || a.height !== b.height || a.width <= 0 || a.height <= 0) {
+    return { changedFraction: 1, bbox: { x: 0, y: 0, width: 1, height: 1 } }
+  }
+  const { width, height } = a
+  let changed = 0
+  let minX = width
+  let minY = height
+  let maxX = -1
+  let maxY = -1
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = y * width + x
+      if (Math.abs((a.data[i] ?? 0) - (b.data[i] ?? 0)) > threshold) {
+        changed++
+        if (x < minX) minX = x
+        if (x > maxX) maxX = x
+        if (y < minY) minY = y
+        if (y > maxY) maxY = y
+      }
+    }
+  }
+  if (changed === 0 || maxX < 0) return { changedFraction: 0, bbox: null }
+  return {
+    changedFraction: changed / (width * height),
+    bbox: {
+      x: minX / width,
+      y: minY / height,
+      width: (maxX - minX + 1) / width,
+      height: (maxY - minY + 1) / height
+    }
+  }
+}
+
+/** Decode a base64 data URL to its raw image bytes (any format), or null. */
+export function dataUrlToBytes(dataUrl: string): Buffer | null {
+  const parsed = parseDataUrl(dataUrl)
+  return parsed ? parsed.buf : null
+}
+
+/**
+ * Crop a screenshot data URL to a normalized [0,1] sub-rectangle at NATIVE
+ * resolution (no downscale — OCR accuracy needs the full detail) and return the
+ * PNG bytes + pixel size. Null when Electron nativeImage is unavailable (unit
+ * tests / headless) or the bytes don't decode — the caller then OCRs the full
+ * frame. Lets the agent OCR just a region of the screen precisely and cheaply.
+ */
+export async function cropPngNative(
+  dataUrl: string,
+  region: { x: number; y: number; width: number; height: number }
+): Promise<{ buf: Buffer; width: number; height: number } | null> {
+  const ni = await getNativeImage()
+  if (!ni) return null
+  const parsed = parseDataUrl(dataUrl)
+  if (!parsed) return null
+  const img = decode(ni, parsed.buf)
+  if (!img) return null
+  const src = img.getSize()
+  const x = Math.min(Math.round(clampUnit(region.x) * src.width), Math.max(0, src.width - 1))
+  const y = Math.min(Math.round(clampUnit(region.y) * src.height), Math.max(0, src.height - 1))
+  const w = Math.max(1, Math.min(Math.round(clampUnit(region.width) * src.width), src.width - x))
+  const h = Math.max(1, Math.min(Math.round(clampUnit(region.height) * src.height), src.height - y))
+  try {
+    const cropped = img.crop({ x, y, width: w, height: h })
+    if (cropped.isEmpty()) return null
+    const png = cropped.toPNG()
+    if (!png || png.length === 0) return null
+    const out = cropped.getSize()
+    return { buf: png, width: out.width, height: out.height }
+  } catch (err) {
+    log.debug('cropPngNative failed', err)
+    return null
+  }
 }
 
 /** Ceiling on bytes downloaded for a remote image before giving up (pre-decode,
@@ -262,7 +515,8 @@ async function normalizeRemoteImage(url: string): Promise<string | null> {
   let hostname: string
   try {
     hostname = new URL(url).hostname
-  } catch {
+  } catch (err) {
+    void err // the warn below is the report; the parse detail adds nothing
     log.warn('remote image dropped: unparseable URL')
     return null
   }
@@ -285,8 +539,11 @@ async function normalizeRemoteImage(url: string): Promise<string | null> {
           log.warn('remote image dropped: redirected to a host blocked by the SSRF guard')
           return null
         }
-      } catch {
-        /* unparseable final url — fall through to the content-type + magic-byte checks */
+      } catch (err) {
+        // An unparseable final URL means the redirect target can't be re-checked
+        // against the SSRF blocklist. The content-type + magic-byte checks below
+        // still apply, so this is a degraded — not skipped — verification.
+        log.warn('remote image: could not re-check the redirect target host:', err)
       }
     }
     // Reject obvious non-images early via the declared content type (HTML/JSON/…),

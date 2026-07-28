@@ -13,6 +13,7 @@ import { emitChannelHealth } from '../core/channelHealth'
 import { changedUnder } from '../core/settingsDiagnostics'
 import { CONTACT_ERROR_MESSAGE, contactStopNotice } from './contactMessages'
 import { summarizeToolCall, buildStreamStatus } from './messaging/stepStream'
+import { swallow } from '@shared/swallow'
 
 const log = createLogger('telegram')
 
@@ -189,7 +190,9 @@ export class TelegramBotService implements ITelegramService {
       // the bot is online/paired. Mirror the fail-closed check used for text.
       if (!this.authorize(ctx.chat.id)) {
         log.warn('ignoring /start from unauthorized chat', ctx.chat.id)
-        return ctx.reply('This assistant is private and not paired with this chat.').catch(() => undefined)
+        return ctx
+          .reply('This assistant is private and not paired with this chat.')
+          .catch((err) => swallow(err, 'telegram.reply_failed', { cmd: 'start' }))
       }
       return ctx.reply(
         "Codexa is online. Send me a message and I'll get to work.\n\n" +
@@ -235,7 +238,11 @@ export class TelegramBotService implements ITelegramService {
       // its @username — so only allow-listed chat ids may drive the agent.
       if (!this.authorize(chatId)) {
         log.warn('ignoring telegram message from unauthorized chat', chatId)
-        try { await ctx.reply('This assistant is private and not paired with this chat.') } catch { /* ignore */ }
+        try {
+          await ctx.reply('This assistant is private and not paired with this chat.')
+        } catch (err) {
+          swallow(err, 'telegram.reply_failed', { kind: 'unauthorized_text' })
+        }
         return
       }
       // The Telegram bot is a SINGLE-owner bridge: only the owner talks to it,
@@ -252,7 +259,11 @@ export class TelegramBotService implements ITelegramService {
       const chatId = ctx.chat.id
       if (!this.authorize(chatId)) {
         log.warn('ignoring telegram photo from unauthorized chat', chatId)
-        try { await ctx.reply('This assistant is private and not paired with this chat.') } catch { /* ignore */ }
+        try {
+          await ctx.reply('This assistant is private and not paired with this chat.')
+        } catch (err) {
+          swallow(err, 'telegram.reply_failed', { kind: 'unauthorized_photo' })
+        }
         return
       }
       const photos = ctx.message.photo
@@ -276,7 +287,11 @@ export class TelegramBotService implements ITelegramService {
       const chatId = ctx.chat.id
       if (!this.authorize(chatId)) {
         log.warn('ignoring telegram document from unauthorized chat', chatId)
-        try { await ctx.reply('This assistant is private and not paired with this chat.') } catch { /* ignore */ }
+        try {
+          await ctx.reply('This assistant is private and not paired with this chat.')
+        } catch (err) {
+          swallow(err, 'telegram.reply_failed', { kind: 'unauthorized_document' })
+        }
         return
       }
       const caption = (ctx.message.caption ?? '').slice(0, MAX_INBOUND_CHARS)
@@ -479,7 +494,10 @@ export class TelegramBotService implements ITelegramService {
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms)
     })
-    p.catch(() => undefined) // swallow a late rejection once the race is decided
+    // A late rejection once the race is decided: absorbed (the race result has
+    // already been returned) but COUNTED, so a probe that always fails just
+    // after its deadline is no longer indistinguishable from a clean timeout.
+    p.catch((err) => swallow(err, 'telegram.rejected_after_timeout', { label, ms }))
     return Promise.race([p, timeout]).finally(() => { if (timer) clearTimeout(timer) }) as Promise<T>
   }
 
@@ -546,8 +564,11 @@ export class TelegramBotService implements ITelegramService {
     if (!this.bot || !this.activeEnabled) return
     try {
       if (this.runner) await this.runner.stop()
-    } catch {
-      /* runner may already be stopped */
+    } catch (err) {
+      // A stop that fails can leave the OLD runner polling, and two runners on one
+      // bot 409 each other forever — the recover-conflict loop this method exists
+      // to prevent.
+      swallow(err, 'telegram.runner_stop_failed', {}, 'warn')
     }
     this.runner = null
     if (!this.bot || !this.activeEnabled) return
@@ -774,8 +795,8 @@ export class TelegramBotService implements ITelegramService {
     let body: { ok?: boolean; description?: string } = {}
     try {
       body = (await res.json()) as { ok?: boolean; description?: string }
-    } catch {
-      /* non-JSON error body — fall through to the status check */
+    } catch (err) {
+      swallow(err, 'telegram.upload_body_unparsable')
     }
     if (!res.ok || body.ok === false) {
       throw new Error(body.description || `Telegram API returned HTTP ${res.status}`)
@@ -795,7 +816,9 @@ export class TelegramBotService implements ITelegramService {
       // The typing indicator is the first network call; a transient failure here
       // must NOT throw before chat.start runs (that would drop the turn), so it
       // is fire-and-forget with its own catch.
-      void this.bot?.api.sendChatAction(chatId, 'typing').catch(() => undefined)
+      void this.bot?.api
+        .sendChatAction(chatId, 'typing')
+        .catch((err) => swallow(err, 'telegram.typing_failed'))
       this.lastChatId = chatId
       // Signal inbound so the agent-comm layer can report a relayed chat's reply
       // back to the workspace agent that asked to message them (relay round-trip).
@@ -822,7 +845,13 @@ export class TelegramBotService implements ITelegramService {
         recoverable: true
       })
       // Best-effort apology over the same chunked/retrying send path.
-      try { await this.send(chatId, 'Sorry — I could not start that task.') } catch { /* ignore */ }
+      try {
+        await this.send(chatId, 'Sorry — I could not start that task.')
+      } catch (err) {
+        // The apology itself failed, so the user is left with NO reply at all after
+        // a failed turn.
+        swallow(err, 'telegram.apology_send_failed', {}, 'warn')
+      }
     }
   }
 
@@ -920,7 +949,11 @@ export class TelegramBotService implements ITelegramService {
     const timer = setTimeout(() => {
       if (!this.taskChat.has(taskId)) return
       log.warn('telegram task watchdog fired; cancelling + replying', taskId)
-      try { this.chat.cancel(taskId) } catch { /* best-effort */ }
+      try {
+        this.chat.cancel(taskId)
+      } catch (err) {
+        swallow(err, 'telegram.cancel_failed', { via: 'watchdog' }, 'warn')
+      }
       const buf = (this.taskBuf.get(taskId) ?? '').trim()
       this.dispatchSend(chatId, buf || 'Sorry — that took too long and was cancelled.')
       this.cleanupTask(taskId)
@@ -975,9 +1008,9 @@ export class TelegramBotService implements ITelegramService {
     if (!st) return
     if (st.timer) { clearTimeout(st.timer); st.timer = null }
     if (st.messageId != null && st.steps.length > 0 && this.bot) {
-      this.bot.api
+      void this.bot.api
         .editMessageText(st.chatId, st.messageId, buildStreamStatus(st.steps, { done: true }))
-        .catch(() => undefined)
+        .catch((err) => swallow(err, 'telegram.stream_finalize_failed', { taskId }))
     }
     this.taskStream.delete(taskId)
   }

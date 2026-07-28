@@ -38,6 +38,11 @@ export class EventBus implements IEventBus {
       try {
         listener(...args)
       } catch (err) {
+        // SILENT-OK (Wave 2.2): log-only ON PURPOSE. `reportError` emits
+        // `app:error` back through THIS method, so a subscriber that throws on
+        // every event — including the `app:error` subscribers themselves — would
+        // recurse until the stack blew. The bus is the one place the fail-loud
+        // spine cannot use itself, so the file log is the honest ceiling here.
         log.error(`listener for "${event}" threw (isolated):`, err)
       }
     }

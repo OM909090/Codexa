@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { ChannelHealth } from '@shared/types'
 import { codexa, hasBridge } from '../lib/api'
+import { swallow } from '@shared/swallow'
 
 /** Latest health per channel (voice/telegram/whatsapp), keyed by channel. */
 export type ChannelHealthMap = Partial<Record<ChannelHealth['channel'], ChannelHealth>>
@@ -34,7 +35,7 @@ export function useChannelHealth(): ChannelHealthMap {
         if (!alive) return
         for (const h of list) merge(h)
       })
-      .catch(() => undefined)
+      .catch((err) => swallow(err, 'ui.channel_health_seed_failed', {}, 'warn'))
 
     const unsub = codexa.onChannelHealth((h) => merge(h))
     return () => {

@@ -1,3 +1,4 @@
+import { swallow } from '@shared/swallow'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { MotionConfig } from 'framer-motion'
 import {
@@ -12,7 +13,8 @@ import {
   Globe,
   Network,
   Blocks,
-  Boxes
+  Boxes,
+  Clapperboard
 } from 'lucide-react'
 import type { SessionEntry } from '@shared/ipc'
 import { codexa, hasBridge } from './lib/api'
@@ -39,6 +41,7 @@ import { WhatsAppView } from './views/WhatsAppView'
 import { KnowledgeView } from './views/KnowledgeView'
 import { OrchestratorView } from './views/OrchestratorView'
 import { MarketplaceView } from './views/MarketplaceView'
+import { ContentStudioView } from './views/ContentStudioView'
 import { BootOverlay } from './components/BootOverlay'
 import './App.css'
 
@@ -101,7 +104,10 @@ export function App() {
     // the user is actually looking at. Best-effort — the backend rate-limits
     // switches (throws on rapid re-switch), which is a no-op we can ignore.
     const ws = VIEW_WORKSPACE[v]
-    if (ws && hasBridge) void codexa.switchWorkspace(ws).catch(() => undefined)
+    if (ws && hasBridge)
+      void codexa
+        .switchWorkspace(ws)
+        .catch((err) => swallow(err, 'ui.switch_workspace_failed', { ws, via: 'nav' }))
   }, [])
 
   // Hash sync (back/forward). Also re-assert the backend active workspace on
@@ -112,7 +118,10 @@ export function App() {
       const v = viewFromHash()
       setView(v)
       const ws = VIEW_WORKSPACE[v]
-      if (ws && hasBridge) void codexa.switchWorkspace(ws).catch(() => undefined)
+      if (ws && hasBridge)
+        void codexa
+          .switchWorkspace(ws)
+          .catch((err) => swallow(err, 'ui.switch_workspace_failed', { ws, via: 'hash' }))
     }
     window.addEventListener('hashchange', onHash)
     return () => window.removeEventListener('hashchange', onHash)
@@ -125,7 +134,10 @@ export function App() {
   useEffect(() => {
     if (!hasBridge) return
     const initial = VIEW_WORKSPACE[viewFromHash()]
-    if (initial) void codexa.switchWorkspace(initial).catch(() => undefined)
+    if (initial)
+      void codexa
+        .switchWorkspace(initial)
+        .catch((err) => swallow(err, 'ui.switch_workspace_failed', { ws: initial, via: 'mount' }))
     return codexa.onWorkspaceActiveChanged((ws) => {
       const target = WORKSPACE_VIEW[ws]
       if (target) setView((cur) => (cur === target ? cur : target))
@@ -149,6 +161,10 @@ export function App() {
   // metadata-only (just the view id, never any content).
   useEffect(() => {
     if (!hasBridge) return
+    // NOT routed through swallow(): this IS the log-forwarding path, so logging
+    // its own failure would recurse back into the sink. The global
+    // unhandledrejection backstop in clientLog.ts is the net here.
+    // eslint-disable-next-line no-restricted-syntax -- SILENT-OK: logging the log path recurses
     void codexa.logClient('route', 'change', { view }).catch(() => undefined)
   }, [view])
 
@@ -271,6 +287,9 @@ export function App() {
       } else if (mod && e.key === '7') {
         e.preventDefault()
         navigate('orchestrator')
+      } else if (mod && e.key === '8') {
+        e.preventDefault()
+        navigate('studio')
       } else if (mod && e.key.toLowerCase() === 'n') {
         e.preventDefault()
         void newTask()
@@ -285,7 +304,7 @@ export function App() {
     if (!hasBridge) return
     // Route to the session's workspace view so its history renders there.
     const ws = parseSessionWorkspace(id)
-    const target: Record<WorkspaceId, ViewId> = { assistant: 'dashboard', code: 'code', telegram: 'telegram', whatsapp: 'whatsapp' }
+    const target: Record<WorkspaceId, ViewId> = { assistant: 'dashboard', code: 'code', studio: 'studio', telegram: 'telegram', whatsapp: 'whatsapp' }
     navigate(target[ws])
     void codexa.restoreSession(id)
   }, [navigate])
@@ -333,6 +352,7 @@ export function App() {
       { id: 'go-telegram', label: 'Go to Telegram', category: 'navigation', icon: Send, shortcut: '⌘4', action: () => navigate('telegram') },
       { id: 'go-knowledge', label: 'Go to Knowledge', category: 'navigation', icon: Network, shortcut: '⌘6', action: () => navigate('knowledge') },
       { id: 'go-orchestrator', label: 'Go to Swarm', category: 'navigation', icon: Boxes, shortcut: '⌘7', action: () => navigate('orchestrator') },
+      { id: 'go-studio', label: 'Go to Content Studio', category: 'navigation', icon: Clapperboard, shortcut: '⌘8', action: () => navigate('studio') },
       { id: 'go-marketplace', label: 'Go to Marketplace', category: 'navigation', icon: Blocks, action: () => navigate('marketplace') },
       { id: 'go-settings', label: 'Go to Settings', category: 'navigation', icon: SettingsIcon, shortcut: '⌘,', action: () => navigate('settings') },
       { id: 'new-task', label: 'New Task', category: 'actions', icon: Plus, shortcut: '⌘N', action: () => void newTask() },
@@ -378,6 +398,7 @@ export function App() {
               <CodeWorkspace />
             </div>
           )}
+          {view === 'studio' && <ContentStudioView />}
           {view === 'browser' && <BrowserView />}
           {view === 'telegram' && <TelegramView />}
           {view === 'whatsapp' && <WhatsAppView />}

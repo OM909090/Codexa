@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { OpenFile, WorkspaceId } from '@shared/types'
 import { codexa, hasBridge } from '../lib/api'
+import { swallow } from '@shared/swallow'
 
 /** Upper bound on simultaneously-open file tabs per workspace — a runaway agent
  *  that opens file after file can't grow the dock unbounded; the oldest tab is
@@ -40,7 +41,7 @@ export function useFileTabs(workspace: WorkspaceId): {
       .then((f) => {
         if (alive && f && f.workspace === workspace) setFiles((prev) => upsert(prev, f))
       })
-      .catch(() => undefined)
+      .catch((err) => swallow(err, 'ui.open_file_seed_failed', { workspace, via: 'tabs' }))
 
     const offOpen = codexa.onFileOpen((f) => {
       if (f.workspace !== workspace) return

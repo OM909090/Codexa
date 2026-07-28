@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import type { Episode } from '@shared/ipc'
 import type { WorkspaceId } from '@shared/types'
 import { codexa, hasBridge } from '../lib/api'
+import { swallow } from '@shared/swallow'
 
 /**
  * Live episodic memory for a workspace (or all workspaces when `workspace` is
@@ -28,7 +29,7 @@ export function useEpisodes(workspace?: WorkspaceId, limit = 8): Episode[] {
         .then((eps) => {
           if (alive) setEpisodes(eps)
         })
-        .catch(() => undefined)
+        .catch((err) => swallow(err, 'ui.list_episodes_failed', { workspace }))
     }
 
     refresh()

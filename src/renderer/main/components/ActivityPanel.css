@@ -207,3 +207,148 @@
     animation: none;
   }
 }
+
+/* ── Diagnostics (Wave 2.7): failure counters + the retained error ring ──── */
+.cdx-activity__diag {
+  border-top: 1px solid var(--cdx-border-subtle);
+  padding-top: var(--cdx-space-2);
+  margin-top: var(--cdx-space-2);
+}
+.cdx-activity__diag-toggle {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-1);
+  width: 100%;
+  padding: var(--cdx-space-1) 0;
+  background: none;
+  border: 0;
+  color: var(--cdx-text-secondary);
+  font-size: var(--cdx-text-caption);
+  cursor: pointer;
+  text-align: left;
+}
+.cdx-activity__diag-toggle:hover {
+  color: var(--cdx-text-primary);
+}
+.cdx-activity__diag-toggle:focus-visible {
+  outline: 2px solid var(--cdx-accent-500);
+  outline-offset: 2px;
+  border-radius: var(--cdx-radius-sm);
+}
+.cdx-activity__diag-icon {
+  color: var(--cdx-state-warning);
+  flex: none;
+}
+.cdx-activity__diag-label {
+  flex: 1;
+  min-width: 0;
+}
+.cdx-activity__diag-count {
+  flex: none;
+  padding: 0 var(--cdx-space-2);
+  border-radius: var(--cdx-radius-full);
+  background: var(--cdx-state-error-muted);
+  color: var(--cdx-state-error-text);
+  font-variant-numeric: tabular-nums;
+}
+.cdx-activity__diag-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--cdx-space-2);
+  padding-top: var(--cdx-space-2);
+}
+
+/* Counter groups */
+.cdx-activity__counters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--cdx-space-1);
+}
+.cdx-activity__counters-label {
+  color: var(--cdx-text-secondary);
+  font-size: var(--cdx-text-caption);
+  margin-right: var(--cdx-space-1);
+}
+.cdx-activity__counter {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--cdx-space-1);
+  max-width: 100%;
+  padding: 0 var(--cdx-space-2);
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-full);
+  font-size: var(--cdx-text-caption);
+  color: var(--cdx-text-secondary);
+}
+.cdx-activity__counter-key {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cdx-activity__counter-n {
+  flex: none;
+  color: var(--cdx-text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+/* The retained error ring */
+.cdx-activity__log {
+  display: flex;
+  flex-direction: column;
+  gap: var(--cdx-space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  /* Bounded so a failure storm can't push the rest of the rail off-screen. */
+  max-height: 220px;
+  overflow-y: auto;
+}
+.cdx-activity__log-row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--cdx-space-2);
+}
+.cdx-activity__log-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+.cdx-activity__log-top {
+  display: flex;
+  align-items: baseline;
+  gap: var(--cdx-space-2);
+  min-width: 0;
+}
+.cdx-activity__log-code {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--cdx-font-mono);
+  font-size: var(--cdx-text-caption);
+  color: var(--tone-color, var(--cdx-text-secondary));
+}
+.cdx-activity__log-time {
+  flex: none;
+  font-size: var(--cdx-text-caption);
+  color: var(--cdx-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.cdx-activity__log-msg {
+  font-size: var(--cdx-text-caption);
+  color: var(--cdx-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cdx-activity__log-action {
+  font-size: var(--cdx-text-caption);
+  color: var(--cdx-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

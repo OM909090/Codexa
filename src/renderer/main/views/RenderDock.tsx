@@ -25,6 +25,19 @@ interface TabDesc {
 }
 
 /**
+ * A permanent, workspace-provided tab shown BEFORE the agent's dynamic surfaces
+ * (e.g. the Content Studio's "Preview" and "Timeline"). Unlike browser/file/
+ * artifact tabs, a leading tab is never closable and is always present — it's
+ * the workspace's own primary content sharing the same tabbed render area.
+ */
+export interface DockLeadingTab {
+  id: string
+  label: string
+  icon: ReactNode
+  render: () => ReactNode
+}
+
+/**
  * The shared render dock: a code-editor-style TABBED area that hosts the agent's
  * output surfaces — embedded browser, whiteboard, and ANY number of file viewers
  * (a `.tldr`, PDFs, DOCX, images, …) — in the SAME right-hand slot the browser
@@ -50,7 +63,8 @@ export function RenderDock({
   files,
   onCloseFile,
   artifacts,
-  onCloseArtifact
+  onCloseArtifact,
+  leadingTabs = []
 }: {
   workspace: WorkspaceId
   browser: SurfaceCtrl
@@ -59,15 +73,20 @@ export function RenderDock({
   onCloseFile: (path: string) => void
   artifacts: RenderArtifact[]
   onCloseArtifact: (id: string) => void
+  /** Permanent, non-closable tabs shown first (e.g. studio Preview + Timeline). */
+  leadingTabs?: DockLeadingTab[]
 }) {
   const tabs = useMemo<TabDesc[]>(() => {
     const t: TabDesc[] = []
+    for (const l of leadingTabs) t.push({ id: l.id, label: l.label, icon: l.icon })
     if (browser.active) t.push({ id: 'browser', label: 'Agent Browser', icon: <Globe size={12} /> })
     if (whiteboard.active) t.push({ id: 'whiteboard', label: 'Whiteboard', icon: <PenTool size={12} /> })
     for (const a of artifacts) t.push({ id: `artifact:${a.id}`, label: a.title || 'Document', icon: <Sparkles size={12} /> })
     for (const f of files) t.push({ id: `file:${f.path}`, label: f.name, icon: <FileText size={12} /> })
     return t
-  }, [browser.active, whiteboard.active, files, artifacts])
+  }, [browser.active, whiteboard.active, files, artifacts, leadingTabs])
+
+  const leadingIds = useMemo(() => new Set(leadingTabs.map((l) => l.id)), [leadingTabs])
 
   const [activeTab, setActiveTab] = useState<TabId | null>(null)
 
@@ -107,6 +126,7 @@ export function RenderDock({
   const currentArtifact = current.startsWith('artifact:')
     ? artifacts.find((a) => `artifact:${a.id}` === current)
     : undefined
+  const currentLeading = leadingTabs.find((l) => l.id === current)
 
   return (
     <section className="cdx-dock" aria-label="Agent render area">
@@ -129,20 +149,23 @@ export function RenderDock({
           >
             {t.icon}
             <span className="cdx-dock__tab-name">{t.label}</span>
-            <button
-              className="cdx-dock__tab-close"
-              onClick={(e) => {
-                e.stopPropagation()
-                closeTab(t.id)
-              }}
-              aria-label={`Close ${t.label}`}
-            >
-              <X size={11} />
-            </button>
+            {!leadingIds.has(t.id) && (
+              <button
+                className="cdx-dock__tab-close"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  closeTab(t.id)
+                }}
+                aria-label={`Close ${t.label}`}
+              >
+                <X size={11} />
+              </button>
+            )}
           </div>
         ))}
       </div>
       <div className="cdx-dock__body">
+        {currentLeading && currentLeading.render()}
         {current === 'browser' && <BrowserView workspace={workspace} />}
         {current === 'whiteboard' && (
           <WhiteboardPane workspace={workspace} prompt={whiteboard.prompt} onClose={whiteboard.close} />

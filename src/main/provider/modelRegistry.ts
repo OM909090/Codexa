@@ -319,8 +319,10 @@ export function detectProviderFamily(baseURL: string): ProviderFamily {
     const u = new URL(baseURL)
     host = u.hostname.toLowerCase()
     port = u.port
-  } catch {
-    /* keep the raw-string fallback */
+  } catch (err) {
+    // A non-absolute base URL: the raw-string substring match below still works,
+    // so this is a deliberate fallback rather than a failure.
+    void err
   }
   if (host.includes('api.openai.com')) return 'openai'
   if (host.includes('anthropic.com')) return 'anthropic'

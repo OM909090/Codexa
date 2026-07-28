@@ -52,6 +52,23 @@ const VOICE_CONTEXT_TRIM_ENABLED = true
 const HISTORY_BUDGET_FLOOR = 2_000
 
 /**
+ * Absolute ceiling (tokens) on the per-turn VERBATIM history budget, regardless
+ * of the model window. WHY: `window * ratio` on a large window (e.g. a 1M-token
+ * model) reserves HUNDREDS OF THOUSANDS of tokens of verbatim history that are
+ * re-sent on EVERY ReAct step — the single dominant token drain on long,
+ * tool-heavy tasks. Older turns fold into the rolling DIGEST (an anchored
+ * summary), so capping the verbatim window COMPRESSES context, it does not lose
+ * it, and durable facts stay pullable from the knowledge graph. Mirrors the
+ * volatile-block ceiling. Overridable via `getHistoryBudgetCap`
+ * (settings.limits.historyTokenBudget); 0/absent ⇒ this default.
+ */
+export const MAX_HISTORY_BUDGET = 64_000
+
+/** Tighter ceiling for voice/island turns — low latency and short spoken threads
+ *  need far less verbatim history than a typed coding session. */
+export const MAX_HISTORY_BUDGET_VOICE = 16_000
+
+/**
  * Hard fraction of the window above which a SINGLE-SESSION channel (voice/island
  * + the one continuing Telegram session) — whose fitted context, AFTER the
  * per-turn compaction, STILL exceeds this line — is prompted to roll into a
@@ -76,6 +93,9 @@ export interface AssembledContext {
   compaction?: { compactedMessages: number; estimatedTokens: number }
   /** True when a single-session channel is still over the hard threshold post-compaction. */
   shouldPromptNewSession: boolean
+  /** Local token estimate of the fixed prompt-side context this turn — surfaced
+   *  in the renderer's context-meter hover so the owner sees where tokens go. */
+  breakdown: { systemPrompt: number; memory: number; skills: number }
 }
 
 /** Per-turn inputs the assembler needs (a projection of the run's RunOptions). */
@@ -104,7 +124,13 @@ export interface ContextAssemblerDeps {
    *  blocks for a hybrid (lexical + semantic) ranking. Absent ⇒ pure lexical. */
   embeddings?: IEmbeddingService
   getCwd?: () => string
-  getSkillContext?: (workspace: WorkspaceId) => string
+  /**
+   * Tier-0 skill disclosure: the category census plus any skill matching THIS
+   * turn's prompt. Takes the prompt so matching is relevance-based — the previous
+   * signature received only the workspace, which is why it could do nothing but
+   * concatenate skills in install order.
+   */
+  getSkillContext?: (workspace: WorkspaceId, prompt: string) => string
   /** Tier-4 procedural memory: supplies the "saved procedures you can run"
    *  discovery block (owner workspaces only). */
   getRecipeContext?: (workspace: WorkspaceId) => string
@@ -118,6 +144,13 @@ export interface ContextAssemblerDeps {
    * absent the ceiling falls back to its baseline.
    */
   getVolatileBlockBudgetSum?: () => number
+  /**
+   * Absolute cap (tokens) on the per-turn VERBATIM history budget
+   * (settings.limits.historyTokenBudget). Bounds the conversation re-sent to the
+   * model each step so a large window doesn't drive runaway token spend. 0/absent
+   * ⇒ the built-in {@link MAX_HISTORY_BUDGET} ceiling.
+   */
+  getHistoryBudgetCap?: () => number
 }
 
 export class ContextAssembler {
@@ -142,7 +175,15 @@ export class ContextAssembler {
     const hasWindow = typeof this.provider.contextWindowFor === 'function'
     const contextWindow = hasWindow ? this.provider.contextWindowFor() : DEFAULT_CONTEXT_WINDOW
     const historyRatio = voiceTurn && VOICE_CONTEXT_TRIM_ENABLED ? VOICE_HISTORY_RATIO : TYPED_HISTORY_RATIO
-    const historyBudget = Math.max(HISTORY_BUDGET_FLOOR, Math.floor(contextWindow * historyRatio))
+    // Cap the verbatim history so a large model window can't re-send hundreds of
+    // thousands of tokens of conversation on every ReAct step. A configured cap
+    // (settings.limits.historyTokenBudget) wins; otherwise the built-in ceiling,
+    // tighter for voice. Older turns fold into the digest, so this compresses
+    // context rather than losing it.
+    const cfgCap = this.deps.getHistoryBudgetCap?.() ?? 0
+    const typedCap = cfgCap > 0 ? cfgCap : MAX_HISTORY_BUDGET
+    const absCap = voiceTurn ? Math.min(typedCap, MAX_HISTORY_BUDGET_VOICE) : typedCap
+    const historyBudget = Math.max(HISTORY_BUDGET_FLOOR, Math.min(Math.floor(contextWindow * historyRatio), absCap))
 
     const memory = this.deps.memory
     const compaction =
@@ -190,7 +231,7 @@ export class ContextAssembler {
         : undefined
     const knowledgeBlock = trivial ? '' : (this.deps.knowledge?.contextFor(memKey, workspace, prompt, queryVector) ?? '')
     const profileBlock = trivial ? '' : (this.deps.getProfileContext?.(workspace) ?? '')
-    const skillBlock = trivial ? '' : (this.deps.getSkillContext?.(workspace) ?? '')
+    const skillBlock = trivial ? '' : (this.deps.getSkillContext?.(workspace, prompt) ?? '')
     const experienceBlock = trivial ? '' : (this.deps.episodes?.experienceFor(memKey, workspace, prompt, queryVector) ?? '')
     const recipeBlock = trivial ? '' : (this.deps.getRecipeContext?.(workspace) ?? '')
     const digest = memory?.digest(memKey) ?? ''
@@ -237,6 +278,20 @@ export class ContextAssembler {
     const systemMessages: ChatMessage[] = [{ role: 'system', content: stable }]
     if (volatile) systemMessages.push({ role: 'system', content: volatile })
 
+    // Per-component token estimate for the context-meter hover: the base system
+    // prompt (stable prefix), the injected memory blocks, and the skills block.
+    // Only ADMITTED blocks are counted (a dropped block cost nothing this turn).
+    const tk = (s: string): number => (s && s.trim() ? this.tokens.countText(s) : 0)
+    const skillsTokens = admitted.has('skill') ? tk(skillBlock) : 0
+    const memoryTokens =
+      (admitted.has('identity') ? tk(identityBlock) : 0) +
+      (admitted.has('plan') ? tk(planBlock) : 0) +
+      (admitted.has('digest') ? tk(digest) : 0) +
+      (admitted.has('knowledge') ? tk(knowledgeBlock) : 0) +
+      (admitted.has('profile') ? tk(profileBlock) : 0) +
+      (admitted.has('experience') ? tk(experienceBlock) : 0) +
+      (admitted.has('recipe') ? tk(recipeBlock) : 0)
+
     return {
       systemMessages,
       contextWindow,
@@ -244,7 +299,8 @@ export class ContextAssembler {
       historyBudget,
       trimEnabled: VOICE_CONTEXT_TRIM_ENABLED,
       compaction,
-      shouldPromptNewSession
+      shouldPromptNewSession,
+      breakdown: { systemPrompt: tk(stable), memory: memoryTokens, skills: skillsTokens }
     }
   }
 }

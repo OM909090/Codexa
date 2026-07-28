@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import { createLogger } from '@shared/logger'
 import { type AgentCommRecord, type AgentEvent, type WhatsAppMessage, type WorkspaceId, WORKSPACE_IDS } from '@shared/types'
+import { swallow } from '@shared/swallow'
 import { isGroupJid, normalizeJid } from '../services/waJid'
 import type {
   AgentCommPersistence,
@@ -8,6 +9,7 @@ import type {
   AgentCommResult,
   IAgentCommService,
   IChatService,
+  IContentGatewayService,
   IEventBus,
   IKnowledgeService
 } from '../contracts'
@@ -18,6 +20,11 @@ const log = createLogger('agent-comm')
  *  its own tools, so this is generous — but bounded so a stuck target never
  *  wedges the caller's turn forever). */
 const RELAY_TIMEOUT_MS = 120_000
+/** Fire-and-forget report-back window: how long the BACKGROUND collector keeps
+ *  listening for a relayed target's reply before giving up on the report. The
+ *  target is NOT cancelled on this timeout — a long job (e.g. a studio render)
+ *  runs to completion; its reply is simply missed only if it runs past this. */
+const ASYNC_RELAY_TIMEOUT_MS = 15 * 60_000
 /** Global cap on concurrent relays — a runaway loop hits this (then the
  *  per-target guard + timeout) instead of exhausting the process. */
 const MAX_INFLIGHT = 6
@@ -84,7 +91,12 @@ export class AgentCommService implements IAgentCommService {
     /** Durable store. When present, every record is persisted and the in-memory
      *  ring is SEEDED from it on startup so the network log survives a restart.
      *  Null/omitted = in-memory only (the previous behaviour). */
-    private readonly persistence?: AgentCommPersistence | null
+    private readonly persistence?: AgentCommPersistence | null,
+    /** Lazy handle to the Content-workspace MASTER gateway. When a relay targets
+     *  'studio', the intent is auto-deposited here (provenance-tagged) so the
+     *  master always holds a record of what was sent into the content workspace —
+     *  the single stable destination the many content sessions can pull from. */
+    private readonly gateway?: () => IContentGatewayService | null | undefined
   ) {
     // Seed the in-memory ring from durable storage. The store returns newest
     // first; reverse to oldest-first so it matches the append order push() uses
@@ -114,7 +126,7 @@ export class AgentCommService implements IAgentCommService {
     return this.records.slice(-n).reverse()
   }
 
-  async relay(input: AgentCommRelayInput, signal?: AbortSignal): Promise<AgentCommResult> {
+  async relay(input: AgentCommRelayInput, _signal?: AbortSignal): Promise<AgentCommResult> {
     const id = crypto.randomUUID()
     const intent = (input.intent ?? '').trim().slice(0, MAX_INTENT_CHARS)
     const toWorkspace = input.toWorkspace
@@ -155,12 +167,36 @@ export class AgentCommService implements IAgentCommService {
     this.push(base)
     this.emit(base)
 
+    // Content gateway: anything relayed INTO the content workspace is ALSO
+    // deposited with the MASTER gateway, provenance-tagged with who sent it, so
+    // the content agents can pull it on referral even though there is no single
+    // well-known content session to address. Best-effort — never blocks or
+    // breaks the relay itself.
+    if (toWorkspace === 'studio') {
+      const gw = this.gateway?.()
+      if (gw) {
+        void gw
+          .deposit({
+            fromWorkspace: input.fromWorkspace,
+            fromTaskId: input.fromTaskId,
+            text: intent,
+            note: `relayed via message_agent${toConversation ? ` (${toConversation})` : ''}`
+          })
+          .catch((err) => swallow(err, 'agent_comm.gateway_deposit_failed', { from: input.fromWorkspace }))
+      }
+    }
+
     this.inFlight++
     this.inFlightTargets.add(targetKey)
-    let gatewayTaskId: string | undefined
+    const release = (): void => {
+      this.inFlight = Math.max(0, this.inFlight - 1)
+      this.inFlightTargets.delete(targetKey)
+    }
+
+    let taskId: string
     try {
       const wrapped = this.wrapPrompt(intent, provenance, input.fromWorkspace)
-      const { taskId } = await this.chat.start(toWorkspace, wrapped, {
+      const started = await this.chat.start(toWorkspace, wrapped, {
         // Run the relayed turn in a DEDICATED conversation lane, never the
         // target's bare-workspace key. ChatService is single-flight per key, so a
         // bare-workspace relay (e.g. assistant→code) would otherwise SUPERSEDE
@@ -172,28 +208,55 @@ export class AgentCommService implements IAgentCommService {
         // pollute the target's visible transcript as if the owner typed it.
         hidden: true
       })
-      gatewayTaskId = taskId
-      // Relay reply round-trip: for a WhatsApp channel delivery, remember who
-      // asked so the contact's later reply is reported back. If a specific
-      // recipient was addressed we know the JID now; otherwise the gateway
-      // resolves it and tells us via `whatsapp:relay-sent` (keyed by taskId).
-      if (toWorkspace === 'whatsapp' || toWorkspace === 'telegram') {
-        const origin: RelayOrigin = { fromWorkspace: input.fromWorkspace, relayId: id, at: Date.now() }
-        if (toConversation) this.rememberReplyOrigin(toWorkspace, toConversation, origin)
-        else this.relayTaskOrigin.set(taskId, origin)
-      }
-      const outcome = await this.collectResponse(taskId, signal)
-      if (outcome.status === 'responded') {
-        this.recordKnowledge(base, outcome.response)
-        return this.settle(base, 'responded', { response: outcome.response })
-      }
-      return this.settle(base, outcome.status, { error: outcome.error })
+      taskId = started.taskId
     } catch (err) {
+      release()
       return this.settle(base, 'failed', { error: err instanceof Error ? err.message : String(err) })
-    } finally {
-      this.inFlight = Math.max(0, this.inFlight - 1)
-      this.inFlightTargets.delete(targetKey)
-      if (gatewayTaskId) this.relayTaskOrigin.delete(gatewayTaskId)
+    }
+
+    // Relay reply round-trip: for a channel delivery, remember who asked so the
+    // CONTACT's later reply is reported back. If a specific recipient was
+    // addressed we know the JID now; otherwise the gateway resolves it and tells
+    // us via `*:relay-sent` (keyed by taskId).
+    if (toWorkspace === 'whatsapp' || toWorkspace === 'telegram') {
+      const origin: RelayOrigin = { fromWorkspace: input.fromWorkspace, relayId: id, at: Date.now() }
+      if (toConversation) this.rememberReplyOrigin(toWorkspace, toConversation, origin)
+      else this.relayTaskOrigin.set(taskId, origin)
+    }
+
+    // FIRE-AND-FORGET: the caller does NOT wait for the target to finish. One
+    // message_agent call = one shot: dispatch, then return an immediate ack.
+    // The target's reply is collected in the BACKGROUND; when its task completes
+    // the record is settled and — for a WORKSPACE target (a channel has its own
+    // contact reply-back) — the reply is routed BACK to the sender as a one-shot
+    // notification. The target is NEVER cancelled on the (generous) timeout, so a
+    // long job runs to completion and replies whenever it is done.
+    const relayTaskId = taskId
+    const wantReplyBack = input.expectReply !== false
+    const isChannel = toWorkspace === 'whatsapp' || toWorkspace === 'telegram'
+    void this.collectResponse(relayTaskId, { timeoutMs: ASYNC_RELAY_TIMEOUT_MS, cancelOnTimeout: false })
+      .then((outcome) => {
+        this.relayTaskOrigin.delete(relayTaskId)
+        if (outcome.status === 'responded') {
+          this.recordKnowledge(base, outcome.response)
+          this.settle(base, 'responded', { response: outcome.response })
+          if (wantReplyBack && !isChannel) {
+            this.reportAgentReply(input.fromWorkspace, toWorkspace, outcome.response ?? '')
+          }
+        } else {
+          this.settle(base, outcome.status, { error: outcome.error })
+        }
+      })
+      .catch((err) => swallow(err, 'agent_comm.background_relay_failed', { to: toWorkspace }, 'warn'))
+      .finally(release)
+
+    // Immediate acknowledgement — one-shot send; the caller continues its work.
+    return {
+      id,
+      status: 'sent',
+      response:
+        `Delivered to the ${toWorkspace} agent — it will handle the task and reply back to you when it finishes. ` +
+        'Do NOT wait; continue your work. Its reply arrives later as a separate message.'
     }
   }
 
@@ -206,8 +269,9 @@ export class AgentCommService implements IAgentCommService {
    */
   private collectResponse(
     taskId: string,
-    signal?: AbortSignal
+    opts: { signal?: AbortSignal; timeoutMs?: number; cancelOnTimeout?: boolean } = {}
   ): Promise<{ status: 'responded' | 'timeout' | 'failed'; response?: string; error?: string }> {
+    const { signal, timeoutMs = RELAY_TIMEOUT_MS, cancelOnTimeout = true } = opts
     return new Promise((resolve) => {
       let buf = ''
       let errored: string | null = null
@@ -239,12 +303,17 @@ export class AgentCommService implements IAgentCommService {
       })
 
       const timer = setTimeout(() => {
-        try { this.chat.cancel(taskId) } catch { /* best-effort */ }
+        // Fire-and-forget relays do NOT cancel the target on timeout (a long job
+        // like a render should finish on its own); a synchronous caller still
+        // cancels so a stuck target isn't left running headless after a timeout.
+        if (cancelOnTimeout) {
+          try { this.chat.cancel(taskId) } catch (err) { swallow(err, 'agent_comm.cancel_failed', { via: 'timeout' }, 'warn') }
+        }
         finish({ status: 'timeout', error: 'The target agent did not respond in time.' })
-      }, RELAY_TIMEOUT_MS)
+      }, timeoutMs)
 
       const onAbort = (): void => {
-        try { this.chat.cancel(taskId) } catch { /* best-effort */ }
+        try { this.chat.cancel(taskId) } catch (err) { swallow(err, 'agent_comm.cancel_failed', { via: 'abort' }, 'warn') }
         finish({ status: 'failed', error: 'The relay was cancelled.' })
       }
       if (signal) {
@@ -275,8 +344,31 @@ export class AgentCommService implements IAgentCommService {
   private recordKnowledge(rec: AgentCommRecord, response?: string): void {
     const kg = this.knowledge?.()
     if (!kg) return
-    void kg.reindexIfBehind().catch(() => undefined)
+    void kg
+      .reindexIfBehind()
+      .catch((err) => swallow(err, 'agent_comm.kg_reindex_failed', { from: rec.fromWorkspace, to: rec.toWorkspace }))
     log.debug('relay recorded', { from: rec.fromWorkspace, to: rec.toWorkspace, chars: response?.length ?? 0 })
+  }
+
+  /** When a target WORKSPACE agent finishes a relayed task, route its reply BACK
+   *  to the sender — the async round-trip the caller no longer blocks for. Sent
+   *  as a one-shot NOTIFICATION (`expectReply:false`) so two agents never
+   *  ping-pong. Channels are excluded here: their meaningful async reply is the
+   *  CONTACT's, handled by {@link reportContactReply}. */
+  private reportAgentReply(sender: WorkspaceId, target: WorkspaceId, reply: string): void {
+    const text = (reply ?? '').trim()
+    // Nothing meaningful to hand back (e.g. a bare completion) → skip the wake.
+    if (!text || text === '(the agent completed without a textual reply)') return
+    void this.relay({
+      fromWorkspace: target,
+      fromTaskId: '',
+      toWorkspace: sender,
+      intent:
+        `The ${target} agent finished the task you sent it and replied:\n"${text.slice(0, MAX_INTENT_CHARS)}"\n\n` +
+        'Use this result as needed (e.g. tell the owner, or continue your work).',
+      provenance: `Automated report-back: the ${target} agent completed a task you relayed to it.`,
+      expectReply: false
+    }).catch((err) => swallow(err, 'agent_comm.agent_reply_report_failed', { to: sender }, 'warn'))
   }
 
   // ── Relay reply round-trip (async report-back) ────────────────────────────
@@ -344,8 +436,13 @@ export class AgentCommService implements IAgentCommService {
         'Relay this reply back to the owner (who asked you to message them).',
       provenance:
         `Automated report from the ${channel} gateway: a recipient replied to a message you relayed for the owner. ` +
-        'Let the owner know what they said.'
-    }).catch(() => undefined)
+        'Let the owner know what they said.',
+      // Terminal notification — reporting the contact's reply must not itself
+      // spawn another reply-back (no ping-pong).
+      expectReply: false
+    }).catch((err) =>
+      swallow(err, 'agent_comm.reply_report_failed', { channel, to: origin.fromWorkspace }, 'warn')
+    )
   }
 
   private settle(

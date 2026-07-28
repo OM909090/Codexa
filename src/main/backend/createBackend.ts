@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { mkdirSync } from 'node:fs'
 import { execFile } from 'node:child_process'
 import { createLogger } from '@shared/logger'
+import { IPC } from '@shared/ipc'
 import { Container } from '../di/Container'
 import type { ChatMessage, WorkspaceId } from '@shared/types'
 import {
@@ -29,8 +30,9 @@ import { EventBus } from '../core/EventBus'
 import { LifecycleManager } from '../core/LifecycleManager'
 import { RendererFanout } from '../core/RendererFanout'
 import { ChannelHealthRegistry } from '../core/channelHealth'
+import { ErrorLogRegistry, MetricsRegistry } from '../core/diagnostics'
 import { changedUnder } from '../core/settingsDiagnostics'
-import { reportError } from '../core/ErrorReporter'
+import { report, reportError, setErrorSink } from '../core/ErrorReporter'
 import { DatabaseService } from '../core/DatabaseService'
 import { SessionRepository } from '../db/repositories/SessionRepository'
 import { MessageRepository } from '../db/repositories/MessageRepository'
@@ -57,6 +59,8 @@ import { workspaceRootDirs, resolveWorkspaceRoot } from '../agent/tools/workspac
 import { createSubAgentTools } from '../agent/tools/builtin/SubAgentTools'
 import { createAgentCommTools } from '../agent/tools/builtin/AgentCommTools'
 import { AgentCommService } from '../agent/AgentCommService'
+import { ContentGatewayService } from '../agent/ContentGatewayService'
+import { createContentGatewayTools } from '../agent/tools/builtin/ContentGatewayTools'
 import { createOrchestrationTools } from '../agent/tools/builtin/OrchestrationTools'
 import { createArtifactTools } from '../agent/tools/builtin/ArtifactTools'
 import { createRenderDocumentTools } from '../agent/tools/builtin/RenderDocumentTools'
@@ -106,6 +110,10 @@ import { WhiteboardWatcher } from '../documents/WhiteboardWatcher'
 import { WhiteboardDrawBuffer } from '../documents/WhiteboardDrawBuffer'
 import { createIdentityTools } from '../agent/tools/builtin/IdentityTools'
 import { createKnowledgeTools } from '../agent/tools/builtin/KnowledgeTools'
+import { createSkillTools } from '../agent/tools/builtin/SkillTools'
+import { createSkillDiscoveryTools } from '../agent/tools/builtin/SkillDiscoveryTools'
+import { createVideoStudioTools } from '../agent/tools/builtin/VideoStudioTools'
+import { VideoService } from '../video/VideoService'
 import { createMessagingTools } from '../agent/tools/builtin/MessagingTools'
 import { createWebSearchTools } from '../agent/tools/builtin/WebSearchTools'
 import { FileService } from '../services/FileService'
@@ -140,6 +148,12 @@ export async function createBackend(container = new Container()): Promise<Backen
   // ── core + security ──────────────────────────────────────────────────────
   const config = container.register(KEYS.config, new ConfigService())
   const bus = container.register(KEYS.eventBus, new EventBus())
+  // Install the process-wide error sink FIRST, so `report(...)` works from the
+  // many modules that hold no bus (DatabaseService, IdentityService,
+  // WorkingMemoryService, ProviderService, …) — including for failures raised
+  // during the rest of this composition, like SQLite being unavailable below.
+  setErrorSink(bus)
+  container.registerDisposable('error-sink', () => setErrorSink(null))
 
   const pathValidator = new PathValidator()
   pathValidator.grantRoot(homedir())
@@ -154,14 +168,31 @@ export async function createBackend(container = new Container()): Promise<Backen
     log.warn('could not create agent home dir:', (err as Error).message)
   }
   container.register(KEYS.pathValidator, pathValidator)
-  container.register(KEYS.security, new SecurityGateway(pathValidator))
+  // `.seal()` freezes the gateway so nothing can later swap a validator for a
+  // no-op stub — the tamper-resistance the class documents. It had ZERO call
+  // sites, so that guarantee did not exist; it also could not be turned on until
+  // the audit cursor stopped being a frozen own property (see SecurityGateway).
+  container.register(KEYS.security, new SecurityGateway(pathValidator).seal())
 
   // ── database (optional — missing native binding is non-fatal) ────────────
   let db: DatabaseService | null = null
   try {
     db = new DatabaseService()
   } catch (err) {
-    log.error('SQLite unavailable (run `npm run rebuild`):', err)
+    // The app still boots, but with NO persistence: sessions, transcripts,
+    // memory, the knowledge graph and usage all become in-memory-only and vanish
+    // on quit. That is far too consequential to leave as a log line the user
+    // never sees — it was previously indistinguishable from a healthy launch.
+    report({
+      code: 'db.unavailable',
+      source: 'database',
+      severity: 'error',
+      userMessage:
+        'The local database could not be opened. This session will not be saved — sessions, memory and history are unavailable.',
+      suggestedAction: 'Run `npm run rebuild` to rebuild the native SQLite binding, then restart.',
+      error: err,
+      recoverable: false
+    })
   }
   container.register(KEYS.database, db)
 
@@ -471,7 +502,7 @@ export async function createBackend(container = new Container()): Promise<Backen
       provider, tools, bus, approval, memory, identity, () => projectRoot.path, knowledge, episodes, persistTurn,
       // Lazy: marketplace is constructed just below; installed skills' playbooks
       // are injected into the system prompt at run time.
-      (w) => container.resolveOptional<IMarketplaceService>(KEYS.marketplace)?.skillContextFor(w) ?? '',
+      (w, prompt) => container.resolveOptional<IMarketplaceService>(KEYS.marketplace)?.skillContextFor(w, prompt) ?? '',
       () => config.get().limits,
       workingMemory,
       (w) => recipes.contextFor(w),
@@ -493,9 +524,58 @@ export async function createBackend(container = new Container()): Promise<Backen
   // Live MCP client: connects stdio/remote MCP servers and registers their
   // tools (`mcp__<id>__<tool>`) into the agent's registry.
   const mcp = container.register(KEYS.mcp, new McpService(tools, bus))
-  // Marketplace: curated MCP catalog + custom servers + live ClawHub skills.
-  // Skills become prompt playbooks injected into the assistant/code agents.
-  container.register(KEYS.marketplace, new MarketplaceService(buildMarketplaceStore(db), mcp, bus))
+  // Marketplace: curated MCP catalog + custom servers + skills from ClawHub, git
+  // repositories, and the local conventional skills directories.
+  const marketplace = container.register(
+    KEYS.marketplace,
+    new MarketplaceService(buildMarketplaceStore(db), mcp, bus)
+  )
+  // Skills are disclosed PROGRESSIVELY: the prompt carries only a category census
+  // plus this turn's best matches, and these two tools let the agent search and
+  // then read one in full on demand.
+  tools.registerAll(createSkillTools(marketplace))
+  // Skill GROWTH (assistant + code only): discover the most-starred public skill
+  // repos on GitHub and install the good ones on demand, so the agent can expand
+  // its own library. Installing is destructive (network clone) + approval-gated.
+  tools.registerAll(createSkillDiscoveryTools(marketplace))
+  // Register skills already present on disk, off the boot path. Best-effort: a
+  // missing directory is normal and must never delay or fail startup.
+  void marketplace
+    .syncLocalSkills()
+    .catch((err) => log.warn('local skill sync failed', err))
+
+  // Content Studio: the timeline-based video engine the `studio` workspace drives
+  // via the video_* tools (create timeline → add clips → subtitles/voiceover/music
+  // → render/export). Projects persist under the agent's own home (a PathValidator
+  // -granted root), and it renders with the system ffmpeg (degrades loudly when
+  // ffmpeg is absent). The tools are scoped to the studio workspace only.
+  // The Content-workspace MASTER GATEWAY: the single stable destination for all
+  // data other workspaces send INTO the content workspace. It stores each item
+  // provenance-tagged (WHO sent it), serves it back to the content agents on
+  // referral (recording WHO retrieved it), and is the safe harbour a deleted
+  // project's folder is moved into so nothing is lost on delete. Its data dir
+  // sits beside the studio projects under the already-granted agent home.
+  const studioRoot = join(homedir(), '.config', 'codexa', 'agent-home', 'content-studio')
+  const contentGateway = container.register(KEYS.contentGateway, new ContentGatewayService(join(studioRoot, '_gateway'), bus))
+  tools.registerAll(createContentGatewayTools(contentGateway))
+  const video = container.register(
+    KEYS.video,
+    new VideoService(
+      studioRoot,
+      bus,
+      () => {
+        // Default a studio voiceover to the SAME voice the user selected for the
+        // assistant (e.g. the Hindi `hm_omega`), so narration matches their pick
+        // unless the agent passes an explicit voice.
+        const v = config.get().voice
+        return v?.voices?.[v.engine]
+      },
+      // Delete-with-transfer: a deleted project's folder is archived into the
+      // gateway BEFORE removal, so its gathered/produced data is never lost.
+      (input) => contentGateway.archiveFolder(input)
+    )
+  )
+  tools.registerAll(createVideoStudioTools(video))
 
   // ── workspace / island / voice / services ────────────────────────────────
   const workspace = new WorkspaceService(bus)
@@ -504,6 +584,12 @@ export async function createBackend(container = new Container()): Promise<Backen
 
   const current = config.get()
   container.register(KEYS.island, new IslandController(bus, current.island.mode, current.appearance.accent))
+  // The voice layer is a simple, half-duplex state machine (src/main/voice/VoiceEngine.ts):
+  // listen → aggregate a short window of speech → one agent turn → stream the reply
+  // to TTS → barge-in returns to listening. It reuses the hardened low-level pieces
+  // (renderer VAD capture, the persistent Whisper worker, and the generate-ahead
+  // VoiceRuntime) and does exactly one turn at a time — new speech is a barge-in,
+  // not a second conversation.
   const voice = container.register(KEYS.voice, new VoiceEngine(bus, chat, config))
   // Fully-offline "Hey Jarvis" wake word (openWakeWord + local mic). On wake it
   // reflects 'listening' in the UI and hands the captured utterance WAV to the
@@ -547,11 +633,41 @@ export async function createBackend(container = new Container()): Promise<Backen
       telegram,
       pathValidator,
       {
+        // `null` means "no media available", which the messaging tool surfaces as
+        // "could not attach". Returning it for a genuine capture FAILURE erased
+        // the reason, so a broken desktop/browser capture was indistinguishable
+        // from having nothing to send — reported (quietly) so it is diagnosable.
         screen: async () => {
-          try { return (await desktop.screenshot()).dataUrl } catch { return null }
+          try {
+            return (await desktop.screenshot()).dataUrl
+          } catch (err) {
+            report({
+              code: 'messaging.screen_capture_failed',
+              source: 'desktop',
+              severity: 'warning',
+              userMessage: 'A screen capture for a chat attachment failed.',
+              error: err,
+              recoverable: true,
+              notify: false
+            })
+            return null
+          }
         },
         browser: async () => {
-          try { return await browser.screenshot() } catch { return null }
+          try {
+            return await browser.screenshot()
+          } catch (err) {
+            report({
+              code: 'messaging.browser_capture_failed',
+              source: 'browser',
+              severity: 'warning',
+              userMessage: 'A browser capture for a chat attachment failed.',
+              error: err,
+              recoverable: true,
+              notify: false
+            })
+            return null
+          }
         }
       },
       // Resolve a relative media `source` against the calling workspace's data
@@ -568,11 +684,40 @@ export async function createBackend(container = new Container()): Promise<Backen
   // registered above; passed lazily so a completed relay can be mapped into the
   // graph. The `message_agent` tool is the owner-facing edge (assistant/code/
   // telegram only — a whatsapp contact's agent is a target, never an initiator).
-  const agentComm = container.register(KEYS.agentComm, new AgentCommService(chat, bus, () => knowledge, buildAgentCommStore(db)))
+  const agentComm = container.register(
+    KEYS.agentComm,
+    // The gateway getter lets a relay INTO the content workspace auto-deposit its
+    // payload with the master gateway (provenance-tagged), so the content agents
+    // can pull it on referral. `contentGateway` is constructed above.
+    new AgentCommService(chat, bus, () => knowledge, buildAgentCommStore(db), () => contentGateway)
+  )
   tools.registerAll(createAgentCommTools(agentComm))
 
   // ── renderer fanout (bus → all windows) ──────────────────────────────────
   const fanout = new RendererFanout(bus, () => BrowserWindow.getAllWindows())
+  // Audio ownership, tracked in MAIN so a synthesized clip is sent to exactly the
+  // window that will play it (see the fanout.route calls after window creation).
+  //
+  // Registered BEFORE fanout.start() on purpose: the bus is synchronous and
+  // dispatches in subscription order, so these three trackers must run ahead of
+  // the fanout's own forwarders. Otherwise a clip emitted in the same tick as the
+  // state change that transferred ownership would be routed to the previous owner.
+  const audio = { islandPinned: config.get().island.mode === 'persistent', desktopControl: false, islandVoice: false }
+  bus.on('island:state', (s) => {
+    audio.islandPinned = (s as import('@shared/types').IslandState).mode === 'persistent'
+  })
+  bus.on('agent:control', (c) => {
+    const ctrl = c as import('@shared/types').AgentControl
+    if (ctrl.surface === 'desktop') audio.desktopControl = ctrl.active
+  })
+  bus.on('voice:state', (v) => {
+    const st = v as import('@shared/types').VoiceState
+    audio.islandVoice = st.island === true || st.continuous === true
+  })
+  /** True when the island pill — not the main window — should play speech. This
+   *  is the exact predicate both renderers already compute for themselves
+   *  (App.tsx `islandOwnsAudio`, IslandView's `useVoicePlayback` argument). */
+  const islandOwnsAudio = (): boolean => audio.islandPinned || audio.desktopControl || audio.islandVoice
   fanout.start()
   container.register(KEYS.fanout, fanout)
 
@@ -591,6 +736,17 @@ export async function createBackend(container = new Container()): Promise<Backen
   const channelHealth = container.register(KEYS.channelHealth, new ChannelHealthRegistry(bus))
   container.registerDisposable('channel-health', () => channelHealth.dispose())
 
+  // Diagnostics (2.7): two more passive bus subscribers, same shape as the
+  // channel-health cache above. Wave 2 made failures loud (reportError, swallow,
+  // loud catches) — these make them VISIBLE, retaining the last 200 reported
+  // errors and counting them by code/tool/channel/swallow-context so the app can
+  // answer "what has been going wrong?" without opening the log file. Registered
+  // this early on purpose: a boot-time failure is the one most worth keeping.
+  const errorLog = container.register(KEYS.errorLog, new ErrorLogRegistry(bus))
+  container.registerDisposable('error-log', () => errorLog.dispose())
+  const metrics = container.register(KEYS.metrics, new MetricsRegistry(bus))
+  container.registerDisposable('metrics', () => metrics.dispose())
+
   // ── lifecycle ─────────────────────────────────────────────────────────────
   // Surface a boot hook that fails to start through the unified error contract
   // (fail-loud spine) — a channel/subsystem that can't start is no longer
@@ -607,41 +763,62 @@ export async function createBackend(container = new Container()): Promise<Backen
     })
   )
   container.register(KEYS.lifecycle, lifecycle)
-  lifecycle.on('post-init', 'app-indexer.refresh', () => {
-    setTimeout(() => container.resolve<AppIndexer>(KEYS.appIndexer).refresh(), 100)
-  })
+  container.registerDisposable('lifecycle', () => lifecycle.dispose())
+  // ── boot hooks ────────────────────────────────────────────────────────────
+  // `on` is AWAITED; `onDetached` is started but not awaited (with an optional
+  // start delay) and still routes its rejection to `lifecycle.hook_failed`.
+  //
+  // Every slow hook below used to be `() => { void thing() }` or
+  // `() => { setTimeout(() => void thing(), N) }`. Both return `undefined`
+  // synchronously, so LifecycleManager's `await hook.fn()` completed instantly
+  // and its try/catch could never observe the real failure — `hook_failed` was
+  // structurally unreachable for exactly the hooks most likely to fail. They are
+  // detached now: identical non-blocking behaviour, failures finally reported.
+  lifecycle.onDetached(
+    'post-init',
+    'app-indexer.refresh',
+    // `refresh()` is SYNCHRONOUS and returns the app list; the hook only cares
+    // that it ran, so the value is discarded to satisfy the void-returning hook
+    // signature. Detached purely for the 100 ms delay — a synchronous throw is
+    // still caught and reported by `startDetached`.
+    () => {
+      container.resolve<AppIndexer>(KEYS.appIndexer).refresh()
+    },
+    100
+  )
   // Re-register the active session per workspace from persisted state so the
   // frontend's live/fleet snapshot (session.listState) attaches to the resumed
   // sessions right after a restart instead of showing nothing (fixes S4). Runs
   // before the channels start so an inbound message finds its session already
   // registered. Synchronous + cheap (indexed latest-per-workspace lookups).
   lifecycle.on('post-init', 'sessions.restore', () => session.restoreActiveSessions())
-  // Fire-and-forget (like search.start / marketplace.init below): both start()
-  // calls connect over the NETWORK, and awaiting them here would let a slow/
-  // stalled connect block `lifecycle.boot()` — which in turn delays createBackend
-  // resolving and the post-boot window/quit wiring. Both services handle their
-  // own connect errors internally; a stray rejection is caught by the global
-  // unhandledRejection handler.
-  lifecycle.on('post-init', 'telegram.start', () => { void telegram.start() })
+  // Both start() calls connect over the NETWORK, so awaiting them would let a
+  // slow/stalled connect block `lifecycle.boot()` — which in turn delays
+  // createBackend resolving and the post-boot window/quit wiring. Detached keeps
+  // that property while making a failed connect visible instead of relying on
+  // the generic global unhandledRejection handler.
+  lifecycle.onDetached('post-init', 'telegram.start', () => telegram.start())
   lifecycle.on('post-init', 'whatsapp.start', () => { void whatsapp.start() })
   // Bounded knowledge-graph catch-up over existing sessions/messages/contacts
   // (non-blocking; high-water marks in kg_extract_state keep it cheap).
-  lifecycle.on('post-init', 'kg.backfill', () => {
-    setTimeout(() => { void knowledge.reindexIfBehind() }, 1_500)
-  })
-  // Reconnect MCP servers the user enabled (non-blocking; failures show as
-  // 'error' status in the marketplace, never block boot).
-  lifecycle.on('post-init', 'marketplace.init', () => {
-    setTimeout(() => { void container.resolve<IMarketplaceService>(KEYS.marketplace).initEnabled() }, 2_000)
-  })
+  lifecycle.onDetached('post-init', 'kg.backfill', () => knowledge.reindexIfBehind(), 1_500)
+  // Reconnect MCP servers the user enabled. Per-server failures are already
+  // isolated (each shows 'error' status in the marketplace); a rejection here
+  // means the reconnect pass ITSELF failed, which nothing used to report.
+  lifecycle.onDetached(
+    'post-init',
+    'marketplace.init',
+    () => container.resolve<IMarketplaceService>(KEYS.marketplace).initEnabled(),
+    2_000
+  )
   // Bring the local web-search engine up on boot (non-blocking).
-  lifecycle.on('post-init', 'search.start', () => { void searchEngine.start() })
+  lifecycle.onDetached('post-init', 'search.start', () => searchEngine.start())
   // Arm the offline wake word if the user enabled it (non-blocking).
   lifecycle.on('post-init', 'wakeword.start', () => { const v = config.get().voice; if (v.enabled && v.wakeWord) void wakeWord.start() })
   // Probe for the optional native tools the voice/desktop features rely on and
   // report which are missing so the renderer can warn the user (the event had
   // no producer before, so the dependency banner never fired).
-  lifecycle.on('post-init', 'dep.check', () => { void checkDependencies(bus) })
+  lifecycle.onDetached('post-init', 'dep.check', () => checkDependencies(bus))
   registerCleanup(container, fanout, bus, db)
 
   // ── windows + IPC ─────────────────────────────────────────────────────────
@@ -658,6 +835,18 @@ export async function createBackend(container = new Container()): Promise<Backen
   const islandWindow = createIslandWindow()
   container.register(KEYS.windowMain, mainWindow)
   container.register(KEYS.windowIsland, islandWindow)
+  // Speech is point-to-point, not broadcast. A clip is a ~100 KB base64 data URL
+  // that exactly one window plays; every other window paid a full structured
+  // clone to throw it away — including the offscreen PDF window and the 220×420
+  // island pill. The two playing windows still keep their own gate as
+  // defense-in-depth (a hidden BrowserWindow's AudioContext is unreliable on
+  // Linux Electron), but this predicate is computed from the same three signals
+  // they are, so main now decides who receives the bytes at all.
+  // `voice:flush` stays broadcast — stopping playback in a window that isn't
+  // playing is a harmless no-op, and a missed flush would leak audio.
+  const audioWindow = (): BrowserWindow => (islandOwnsAudio() ? islandWindow : mainWindow)
+  fanout.route(IPC.voicePlay, audioWindow)
+  fanout.route(IPC.voiceSpeak, audioWindow)
   // Full-screen transparent click-through overlay for desktop-control visuals
   // (sparkling border + foreground cursor glide). Created hidden; shown only
   // while a desktop-control task is active. RendererFanout (getAllWindows)
@@ -667,13 +856,22 @@ export async function createBackend(container = new Container()): Promise<Backen
   bus.on('agent:control', (c) => {
     const ctrl = c as import('@shared/types').AgentControl
     if (ctrl.surface !== 'desktop' || overlayWindow.isDestroyed()) return
-    if (ctrl.active) {
+    // The overlay is the FOREGROUND takeover visual (sparkling border + cursor
+    // glide). Background (cua) control drives invisibly with no focus steal, so
+    // show it ONLY in foreground; any other signal (inactive, or a background
+    // action) hides it — so background never paints a "controlling" overlay.
+    if (ctrl.active && ctrl.mode === 'foreground') {
       if (!overlayWindow.isVisible()) overlayWindow.showInactive()
     } else if (overlayWindow.isVisible()) {
       overlayWindow.hide()
     }
   })
   browser.attach(mainWindow)
+  // Persist the embedded browser's login cookies on shutdown. The app hard-exits
+  // via app.exit() without Chromium's graceful session shutdown, and cookies
+  // commit lazily — so without flushing on dispose, an account signed into just
+  // before closing is gone on next launch (the "logins keep disappearing" bug).
+  container.registerDisposable(KEYS.browser, () => browser.flushSessions())
 
   // Terminals are hosted only in the main window. If its renderer crashes or the
   // window closes, the PTYs it owned would otherwise leak as orphaned shell
@@ -807,7 +1005,8 @@ function buildMarketplaceStore(db: DatabaseService | null): MarketplacePersisten
     get: (id) => repo.get(id),
     upsert: (rec) => repo.upsert(rec),
     setEnabled: (id, enabled) => repo.setEnabled(id, enabled),
-    remove: (id) => repo.remove(id)
+    remove: (id) => repo.remove(id),
+    getBody: (id) => repo.getBody(id)
   }
 }
 
@@ -915,7 +1114,15 @@ function registerCleanup(
   bus: EventBus,
   db: DatabaseService | null
 ): void {
-  container.registerDisposable('db', () => { try { db?.close() } catch (err) { log.error('db close failed', err) } })
+  container.registerDisposable('db', () => {
+    try {
+      db?.close()
+    } catch (err) {
+      // SILENT-OK (Wave 2.2): log-only ON PURPOSE. This runs during shutdown —
+      // there is no window left to show a report and no next turn to degrade.
+      log.error('db close failed', err)
+    }
+  })
   container.registerDisposable('search', () => container.resolve<SearchEngineService>(KEYS.searchEngine).stop())
   container.registerDisposable('telegram', () => container.resolve<TelegramBotService>(KEYS.telegram).stop())
   container.registerDisposable('whatsapp', () => container.resolve<WhatsAppBridge>(KEYS.whatsapp).stop())
@@ -943,7 +1150,11 @@ function registerCleanup(
  * effort: a probe failure just marks that tool missing.
  */
 async function checkDependencies(bus: EventBus): Promise<void> {
-  const required = ['ffmpeg', 'xdotool', 'wmctrl', 'import']
+  // `ffmpeg` is deliberately NOT probed any more. The renderer captures 16 kHz
+  // mono PCM directly, so speech-to-text no longer converts anything — ffmpeg
+  // survives only as a fallback for audio no current code path produces, and
+  // listing it here told users to install a binary the app does not need.
+  const required = ['xdotool', 'wmctrl', 'import']
   const present: string[] = []
   const missing: string[] = []
   await Promise.all(

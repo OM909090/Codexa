@@ -112,5 +112,58 @@ export const MCP_CATALOG: MarketplaceItem[] = [
     capabilities: ['planning', 'reasoning'],
     requires: ['node'],
     mcp: { command: 'npx', args: ['-y', '@modelcontextprotocol/server-sequential-thinking'] }
+  },
+  // ── Content creation ────────────────────────────────────────────────────────
+  // Research + fact-check the material a piece of content is built on. Needs a
+  // free Exa API key (exa.ai) filled into env before it will connect.
+  {
+    id: 'mcp.exa',
+    type: 'mcp',
+    name: 'Exa Search',
+    description: 'Real-time web search and research for writing, fact-checking, and content ideation.',
+    author: 'exa-labs',
+    category: 'Content',
+    capabilities: ['web-search', 'research', 'crawl'],
+    requires: ['node', 'EXA_API_KEY'],
+    mcp: { command: 'npx', args: ['-y', 'exa-mcp-server'], env: { EXA_API_KEY: '' } }
+  },
+  // Turn source material (PDFs, Office docs, images, audio) into clean Markdown
+  // the agent can quote, summarize, and repurpose into new content.
+  {
+    id: 'mcp.markitdown',
+    type: 'mcp',
+    name: 'MarkItDown',
+    description: 'Convert PDFs, Office docs, images, and audio into clean Markdown for content workflows.',
+    author: 'microsoft',
+    category: 'Content',
+    capabilities: ['convert', 'markdown', 'extract'],
+    requires: ['node'],
+    mcp: { command: 'npx', args: ['-y', 'markitdown-mcp-npx'] }
+  },
+  // Publish + manage Instagram content via the official Graph API (23 tools:
+  // publish image/reel/carousel, comments, insights, hashtags, DMs). CONNECTING:
+  // needs an Instagram BUSINESS/Creator account linked to a Facebook Page, then
+  // a Meta long-lived access token + the account id filled into env below (see
+  // the server's AUTHENTICATION_GUIDE). The agent AUTOMATES POSTS by calling its
+  // publish_media / publish_reel / publish_carousel tools with a caption + media
+  // URL; every publish is approval-gated like other destructive MCP tools.
+  {
+    id: 'mcp.instagram',
+    type: 'mcp',
+    name: 'Instagram',
+    description:
+      'Publish posts, Reels, and carousels, manage comments, read insights, and handle DMs on an Instagram ' +
+      'Business/Creator account via the Instagram Graph API.',
+    author: 'mcpware',
+    category: 'Content',
+    capabilities: ['publish', 'reels', 'carousel', 'comments', 'insights'],
+    requires: ['node', 'INSTAGRAM_ACCESS_TOKEN'],
+    mcp: {
+      command: 'npx',
+      args: ['-y', '@mcpware/instagram-mcp'],
+      // INSTAGRAM_ACCESS_TOKEN = Meta long-lived token; INSTAGRAM_ACCOUNT_ID =
+      // the Instagram business account id. Both required (fill in the Marketplace).
+      env: { INSTAGRAM_ACCESS_TOKEN: '', INSTAGRAM_ACCOUNT_ID: '' }
+    }
   }
 ]

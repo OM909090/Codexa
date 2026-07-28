@@ -1,9 +1,12 @@
-import { Activity } from 'lucide-react'
-import type { ChannelHealth } from '@shared/types'
+import { useState } from 'react'
+import { Activity, AlertTriangle, ChevronDown, ChevronRight } from 'lucide-react'
+import type { AppError, ChannelHealth, MetricCount } from '@shared/types'
 import { useActivitySnapshot } from '../hooks/useActivitySnapshot'
 import { useChannelHealth } from '../hooks/useChannelHealth'
+import { useDiagnostics } from '../hooks/useDiagnostics'
 import { deriveActivity, type ActivityTone } from '../lib/deriveActivity'
 import { WORKSPACE_ACCENT } from '../lib/routes'
+import { formatRelativeTime } from '../lib/format'
 import { Tooltip } from './Tooltip'
 import './ActivityPanel.css'
 
@@ -45,9 +48,16 @@ function toneClass(tone: ActivityTone): string {
 export function ActivityPanel() {
   // Both hooks are live: they seed once over IPC then stay current off the bus.
   const view = deriveActivity(useActivitySnapshot(), useChannelHealth())
+  // Diagnostics are collapsed by default and the hook does NOTHING while closed,
+  // so the common case (nothing wrong) costs one number.
+  const [showDiag, setShowDiag] = useState(false)
+  const diagnostics = useDiagnostics(true)
+  const errors = diagnostics.data?.errors ?? []
+  const metrics = diagnostics.data?.metrics
 
-  // Nothing live and no channel has reported → stay out of the way entirely.
-  if (view.rows.length === 0 && view.channels.length === 0) return null
+  // Nothing live, no channel reported, and nothing has failed → stay out of the
+  // way entirely.
+  if (view.rows.length === 0 && view.channels.length === 0 && errors.length === 0) return null
 
   return (
     <section className="cdx-activity" aria-label="Live activity">
@@ -115,6 +125,100 @@ export function ActivityPanel() {
           })}
         </div>
       )}
+
+      {/* ── Diagnostics (Wave 2.7) ──────────────────────────────────────────
+          The counters + the retained error ring. Rendered only once something
+          has actually failed, so a healthy session shows nothing at all. This is
+          the surface that answers "what has been going wrong?" — previously each
+          reported failure produced one dismissible toast and one line in a log
+          file, and nothing in the app could recall either. */}
+      {errors.length > 0 && (
+        <div className="cdx-activity__diag">
+          <button
+            type="button"
+            className="cdx-activity__diag-toggle"
+            aria-expanded={showDiag}
+            onClick={() => setShowDiag((v) => !v)}
+          >
+            {showDiag ? <ChevronDown size={12} aria-hidden /> : <ChevronRight size={12} aria-hidden />}
+            <AlertTriangle size={12} className="cdx-activity__diag-icon" aria-hidden />
+            <span className="cdx-activity__diag-label">Issues</span>
+            <span className="cdx-activity__diag-count">{metrics?.totals.errors ?? errors.length}</span>
+          </button>
+
+          {showDiag && (
+            <div className="cdx-activity__diag-body">
+              {metrics && <CounterRows metrics={metrics.errorsByCode} label="By code" />}
+              {metrics && metrics.toolFailures.length > 0 && (
+                <CounterRows metrics={metrics.toolFailures} label="Tool failures" />
+              )}
+              {metrics && metrics.channelDrops.length > 0 && (
+                <CounterRows metrics={metrics.channelDrops} label="Channel drops" />
+              )}
+              {/* Discarded rejections are the ones with NO user-facing signal at
+                  all, so a high count here is the strongest hint that something
+                  is quietly broken. */}
+              {metrics && metrics.swallowed.length > 0 && (
+                <CounterRows metrics={metrics.swallowed.slice(0, 5)} label="Discarded" />
+              )}
+              <ul className="cdx-activity__log" aria-label="Recent errors">
+                {errors.slice(0, 20).map((e, i) => (
+                  <ErrorRow key={`${e.code}-${e.at}-${i}`} error={e} />
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
     </section>
+  )
+}
+
+/** One labelled group of counters, descending. Purely presentational. */
+function CounterRows({ metrics, label }: { metrics: MetricCount[]; label: string }) {
+  if (metrics.length === 0) return null
+  return (
+    <div className="cdx-activity__counters">
+      <span className="cdx-activity__counters-label">{label}</span>
+      {metrics.slice(0, 6).map((m) => (
+        <span key={m.key} className="cdx-activity__counter" title={`${m.key}: ${m.count}`}>
+          <span className="cdx-activity__counter-key">{m.key}</span>
+          <span className="cdx-activity__counter-n">{m.count}</span>
+        </span>
+      ))}
+    </div>
+  )
+}
+
+/** Maps an AppError severity onto the same tone tokens the rest of the panel
+ *  uses, so severity reads at a glance without a second colour vocabulary. */
+const SEVERITY_TONE: Record<AppError['severity'], ActivityTone> = {
+  info: 'idle',
+  warning: 'warn',
+  error: 'error',
+  fatal: 'error'
+}
+
+/** One retained error. `technicalDetail` stays on hover — the row shows the
+ *  human message, so the log tail is readable rather than a wall of stacks. */
+function ErrorRow({ error }: { error: AppError }) {
+  return (
+    <li className={`cdx-activity__log-row ${toneClass(SEVERITY_TONE[error.severity])}`}>
+      <span className="cdx-activity__dot" aria-hidden />
+      <span className="cdx-activity__log-body">
+        <span className="cdx-activity__log-top">
+          <span className="cdx-activity__log-code" title={error.code}>
+            {error.code}
+          </span>
+          <span className="cdx-activity__log-time">{formatRelativeTime(error.at)}</span>
+        </span>
+        <span className="cdx-activity__log-msg" title={error.technicalDetail ?? error.userMessage}>
+          {error.userMessage}
+        </span>
+        {error.suggestedAction && (
+          <span className="cdx-activity__log-action">{error.suggestedAction}</span>
+        )}
+      </span>
+    </li>
   )
 }

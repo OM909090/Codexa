@@ -532,28 +532,6 @@ describe('Settings reachability — previously-unbacked tabs & controls (Propert
   })
 })
 
-// ── 9. Voice shouldSpeakTrailingReply (island-only enforcement) ───────────
-import { shouldSpeakTrailingReply } from '../main/voice/VoiceEngine'
-
-describe('Voice island-only enforcement', () => {
-  it('say-mode with sayToolUsed = true never speaks trailing text', () => {
-    expect(shouldSpeakTrailingReply({ sayMode: true, sayToolUsed: true, hasTrailing: true })).toBe(false)
-  })
-
-  it('say-mode without sayToolUsed speaks trailing as fallback', () => {
-    expect(shouldSpeakTrailingReply({ sayMode: true, sayToolUsed: false, hasTrailing: true })).toBe(true)
-  })
-
-  it('non-say-mode always speaks trailing', () => {
-    expect(shouldSpeakTrailingReply({ sayMode: false, sayToolUsed: false, hasTrailing: true })).toBe(true)
-  })
-
-  it('no trailing = no speech regardless of mode', () => {
-    expect(shouldSpeakTrailingReply({ sayMode: false, sayToolUsed: false, hasTrailing: false })).toBe(false)
-    expect(shouldSpeakTrailingReply({ sayMode: true, sayToolUsed: true, hasTrailing: false })).toBe(false)
-  })
-})
-
 // ── 10. EmotionAnalyzer ──────────────────────────────────────────────────
 import { inferEmotion, speedFor } from '../main/voice/runtime/EmotionAnalyzer'
 

@@ -16,7 +16,26 @@ export interface Tool {
   readonly description: string
   readonly inputSchema: Record<string, unknown>
   readonly workspaces: WorkspaceId[] | 'all'
+  /**
+   * Whether this tool can change something the user cares about. Drives the
+   * approval prompt under the `confirm-destructive` policy, so a mislabel here
+   * is a silently missing prompt — not a cosmetic issue.
+   *
+   * This is the STATIC answer. A tool whose destructiveness depends on its
+   * arguments must also implement `destructiveFor` and set this to the value for
+   * the safe default (see `run_swarm`, harmless to run read-only but able to edit
+   * and commit when asked).
+   */
   readonly destructive: boolean
+  /**
+   * Optional: decide destructiveness from the CONCRETE input, overriding
+   * `destructive` for this one call.
+   *
+   * Mirrors `approvalReason` below — same per-input shape, same optionality — so
+   * a tool that is safe by default but dangerous under a flag can say so instead
+   * of having to choose between prompting always or never.
+   */
+  destructiveFor?(input: Record<string, unknown>): boolean
   /**
    * When true, the registry does NOT apply its per-tool timeout — for tools
    * that legitimately run long (e.g. orchestrating subagents). Abort still

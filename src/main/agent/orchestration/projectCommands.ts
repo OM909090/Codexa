@@ -1,4 +1,5 @@
 import { promises as fs } from 'node:fs'
+import { swallow } from '@shared/swallow'
 import path from 'node:path'
 
 /**
@@ -31,11 +32,23 @@ export async function detectProjectCommands(root: string): Promise<ProjectComman
     if (scripts.typecheck) cmds.typecheck = `${pm} typecheck`
     else if (scripts['type-check']) cmds.typecheck = `${pm} type-check`
     if (cmds.test || cmds.build || cmds.typecheck) return cmds
-  } catch {
-    /* not a node project — fall through */
+  } catch (err) {
+    // Absence of package.json is the normal "not a node project" case. A PARSE
+    // failure is not: the project does have one and we could not read it, so the
+    // swarm silently falls back to guessing the wrong verify command.
+    swallow(err, 'orch.package_json_unreadable')
   }
   const has = async (rel: string): Promise<boolean> => {
-    try { await fs.access(path.join(root, rel)); return true } catch { return false }
+    try {
+      await fs.access(path.join(root, rel))
+      return true
+    } catch (err) {
+      // SILENT-OK (Wave 2.5): `false` is the COMPLETE semantics of an existence
+      // probe, not a fallback that hides a failure — `fs.access` rejecting is
+      // exactly how "not present" is expressed. Nothing is lost by discarding it.
+      void err
+      return false
+    }
   }
   if (await has('Cargo.toml')) return { test: 'cargo test', build: 'cargo build', lint: 'cargo clippy' }
   if (await has('go.mod')) return { test: 'go test ./...', build: 'go build ./...', lint: 'go vet ./...' }

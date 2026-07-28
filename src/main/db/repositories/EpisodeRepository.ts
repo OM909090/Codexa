@@ -11,6 +11,7 @@ function toOutcome(v: string | null): EpisodeOutcome {
 }
 import { isWorkspaceId, type WorkspaceId } from '@shared/types'
 import type { DatabaseService } from '../../core/DatabaseService'
+import { corruptRow } from './rowGuard'
 
 /** Row shape as stored in the `episodes` table. */
 interface EpisodeRow {
@@ -177,8 +178,8 @@ function parseArr(raw: string | null): string[] {
   try {
     const v = JSON.parse(raw) as unknown
     return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []
-  } catch {
-    return []
+  } catch (err) {
+    return corruptRow('episodes.tools_used/files_touched', err, [])
   }
 }
 
@@ -190,7 +191,7 @@ function parseErrs(raw: string | null): { tool: string; message: string }[] {
     return v
       .filter((x): x is { tool: string; message: string } => !!x && typeof x === 'object')
       .map((x) => ({ tool: String(x.tool ?? ''), message: String(x.message ?? '') }))
-  } catch {
-    return []
+  } catch (err) {
+    return corruptRow('episodes.errors', err, [])
   }
 }

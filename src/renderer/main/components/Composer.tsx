@@ -16,7 +16,7 @@ import type { WorkspaceId } from '@shared/types'
 import type { ReasoningEffort } from '@shared/settings'
 import { Tooltip } from './Tooltip'
 import { ContextGauge } from './ContextGauge'
-import { AgentActivity, type AgentActivityState } from './AgentActivity'
+import type { AgentActivityState } from './AgentActivity'
 import { pushToast } from './Toast'
 import { useFullAccess } from '../hooks/useFullAccess'
 import { clipBus } from '../lib/clipBus'
@@ -156,9 +156,11 @@ interface ComposerProps {
    *  user can draw/design by hand — the escape hatch when the agent's auto-
    *  diagram isn't enough (or fails). */
   onWhiteboard?: () => void
-  /** Live agent phase to surface as a shimmering status line above the input
-   *  (replaces the old static "agent is working" text). When `active` is false
-   *  nothing renders. Derive it with `deriveAgentActivity(runningTask)`. */
+  /** Live agent phase surfaced INSIDE the input as its placeholder (e.g.
+   *  "Responding…", "Reading files…") while the agent works — so the working
+   *  state never adds a row that grows the composer's height. When `active` is
+   *  false the normal placeholder shows. Derive it with
+   *  `deriveAgentActivity(runningTask)`. */
   activity?: AgentActivityState
 }
 
@@ -189,7 +191,6 @@ export function Composer({
   // approval prompts and outside the workspace jail for this workspace.
   const { full: fullAccess, toggle: toggleFullAccess } = useFullAccess(workspace)
   const [modelOpen, setModelOpen] = useState(false)
-  const [effortOpen, setEffortOpen] = useState(false)
   // Fixed-position coordinates for the open picker menu. Using `position: fixed`
   // (anchored to the trigger's viewport rect) lets the dropdown escape the
   // compact toolbar's `overflow: hidden` — which is exactly why the code panel's
@@ -208,7 +209,6 @@ export function Composer({
   // This ref blocks the second dispatch immediately, before any re-render.
   const submittingRef = useRef(false)
   const modelBtnRef = useRef<HTMLButtonElement>(null)
-  const effortBtnRef = useRef<HTMLButtonElement>(null)
   // Per-attachment staging/upload progress timers, so each can be cleared on
   // removal or unmount without leaking intervals.
   const uploadTimersRef = useRef<Map<string, ReturnType<typeof setInterval>>>(new Map())
@@ -228,18 +228,9 @@ export function Composer({
   }
 
   const toggleModel = (): void => {
-    setEffortOpen(false)
     setModelOpen((v) => {
       const next = !v
       if (next) setMenuStyle(menuPosFor(modelBtnRef.current))
-      return next
-    })
-  }
-  const toggleEffort = (): void => {
-    setModelOpen(false)
-    setEffortOpen((v) => {
-      const next = !v
-      if (next) setMenuStyle(menuPosFor(effortBtnRef.current))
       return next
     })
   }
@@ -247,8 +238,8 @@ export function Composer({
   // Close any open picker on outside-click, Escape, or viewport change (a fixed
   // menu's anchored coords go stale on scroll/resize).
   useEffect(() => {
-    if (!modelOpen && !effortOpen) return
-    const close = (): void => { setModelOpen(false); setEffortOpen(false) }
+    if (!modelOpen) return
+    const close = (): void => setModelOpen(false)
     const onDown = (e: MouseEvent): void => {
       const t = e.target as HTMLElement
       // The menu is portaled to <body>, so it's outside `.cdx-composer__picker`
@@ -276,7 +267,7 @@ export function Composer({
       window.removeEventListener('resize', close)
       window.removeEventListener('scroll', onScroll, true)
     }
-  }, [modelOpen, effortOpen])
+  }, [modelOpen])
 
   // An empty activeModel means "Auto" — no explicit pick, so the backend resolves
   // a real model at send time (and on every provider switch the stored model is
@@ -519,8 +510,6 @@ export function Composer({
         onChange={(e) => { if (e.target.files) addFiles(e.target.files); e.target.value = '' }}
       />
 
-      {activity?.active && <AgentActivity label={activity.label} compact={compact} />}
-
       {dragOver && (
         <div className="cdx-composer__dropzone" aria-hidden="true">
           <div className="cdx-composer__dropzone-inner">
@@ -607,7 +596,7 @@ export function Composer({
           className="cdx-composer__textarea"
           value={value}
           rows={1}
-          placeholder={placeholder}
+          placeholder={activity?.active ? `${activity.label}\u2026` : placeholder}
           onChange={(e) => setValue(e.target.value)}
           onKeyDown={onKeyDown}
           onPaste={onPaste}
@@ -670,6 +659,11 @@ export function Composer({
               >
                 <Cpu size={13} />
                 <span className="cdx-composer__chip-text">{activeModelName}</span>
+                {supportsReasoning && effort !== 'off' && (
+                  <span className="cdx-composer__chip-effort" title={`Reasoning effort: ${effortLabel(effort)}`}>
+                    {effortLabel(effort)}
+                  </span>
+                )}
                 {activeVision === false && (
                   <span
                     className="cdx-composer__chip-novision"
@@ -699,7 +693,9 @@ export function Composer({
                       role="option"
                       aria-selected={m.id === activeModel}
                       className={`cdx-composer__menu-item ${m.id === activeModel ? 'active' : ''}`}
-                      onClick={() => { onModelChange(m.id); setModelOpen(false) }}
+                      // Stay open after picking a model so the effort row below can
+                      // be set in the same pass ("choose the model, then the effort").
+                      onClick={() => onModelChange(m.id)}
                     >
                       <span className="cdx-composer__menu-name">{m.name}</span>
                       <span className="cdx-composer__menu-caps">
@@ -719,47 +715,39 @@ export function Composer({
                       ) : null}
                     </button>
                   ))}
+
+                  {/* Reasoning effort lives INSIDE the model menu: the two settings
+                      belong together (effort is a property OF the chosen model, and
+                      which levels exist depends on it), so picking a model and then
+                      its effort is one flow instead of two separate chips. */}
+                  {onEffortChange && supportsReasoning && efforts.length > 0 && (
+                    <div className="cdx-composer__menu-section">
+                      <span className="cdx-composer__menu-section-label">
+                        <Gauge size={11} /> Reasoning effort
+                      </span>
+                      <div className="cdx-composer__effort-row">
+                        {efforts.map((e) => (
+                          <button
+                            key={e}
+                            type="button"
+                            role="option"
+                            aria-selected={e === effort}
+                            className={`cdx-composer__effort-opt ${e === effort ? 'active' : ''}`}
+                            onClick={() => { onEffortChange(e); setModelOpen(false) }}
+                          >
+                            {effortLabel(e)}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>,
                 document.body
               )}
             </div>
           )}
 
-          {onEffortChange && supportsReasoning && (
-            <div className="cdx-composer__picker">
-              <button
-                ref={effortBtnRef}
-                type="button"
-                className={`cdx-composer__chip ${effort !== 'off' ? 'active' : ''}`}
-                onClick={toggleEffort}
-                aria-haspopup="listbox"
-                aria-expanded={effortOpen}
-                title="Reasoning effort level"
-              >
-                <Gauge size={13} />
-                <span className="cdx-composer__chip-text">{effort === 'off' ? 'Effort' : `Effort: ${effortLabel(effort)}`}</span>
-                <ChevronDown size={12} />
-              </button>
-              {effortOpen && createPortal(
-                <div className="cdx-composer__menu" role="listbox" style={menuStyle}>
-                  {efforts.map((e) => (
-                    <button
-                      key={e}
-                      role="option"
-                      aria-selected={e === effort}
-                      className={`cdx-composer__menu-item ${e === effort ? 'active' : ''}`}
-                      onClick={() => { onEffortChange(e); setEffortOpen(false) }}
-                    >
-                      <span className="cdx-composer__menu-name">{effortLabel(e)}</span>
-                    </button>
-                  ))}
-                </div>,
-                document.body
-              )}
-            </div>
-          )}
-
-          {(workspace === 'assistant' || workspace === 'code') && (
+          {(workspace === 'assistant' || workspace === 'code' || workspace === 'studio') && (
             <Tooltip
               label={
                 fullAccess

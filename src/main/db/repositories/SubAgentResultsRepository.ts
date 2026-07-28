@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { Statement } from 'better-sqlite3'
 import type { SubAgentResultRecord } from '../../contracts'
 import type { DatabaseService } from '../../core/DatabaseService'
+import { corruptRow } from './rowGuard'
 
 /** Row shape as stored in `subagent_results`. */
 interface SubAgentResultRow {
@@ -98,7 +99,7 @@ function parseFilesTouched(raw: string | null): string[] {
   try {
     const parsed: unknown = JSON.parse(raw)
     return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : []
-  } catch {
-    return []
+  } catch (err) {
+    return corruptRow('subagent_results.files_touched', err, [])
   }
 }

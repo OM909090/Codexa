@@ -1,16 +1,18 @@
+import { swallow } from '@shared/swallow'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Blocks, Package, Sparkles, Search, Plus, Loader2, Check, Power, Trash2,
-  Star, Download, Server, Globe, AlertTriangle, X
+  Star, Download, Server, Globe, AlertTriangle, X, FolderTree, ChevronRight,
+  Pencil, Save, RefreshCw, HardDrive, GitBranch, Cloud
 } from 'lucide-react'
-import type { MarketplaceItem, ClawSkill, AddMcpInput } from '@shared/ipc'
+import type { MarketplaceItem, ClawSkill, AddMcpInput, InstalledSkill, SkillSourceKind, SkillRepoCandidate } from '@shared/ipc'
 import type { WorkspaceId } from '@shared/types'
 import { codexa, hasBridge } from '../lib/api'
 import { pushToast } from '../components/Toast'
 import { Button } from '../components/Button'
 import './MarketplaceView.css'
 
-type Tab = 'mcp' | 'skills'
+type Tab = 'mcp' | 'skills' | 'library'
 
 export function MarketplaceView() {
   const [tab, setTab] = useState<Tab>('mcp')
@@ -21,7 +23,7 @@ export function MarketplaceView() {
           <Blocks size={20} />
           <div>
             <h1>Marketplace</h1>
-            <p>Connect MCP servers and install skills from ClawHub.</p>
+            <p>Connect MCP servers, browse skills, and manage your local skill library.</p>
           </div>
         </div>
         <div className="cdx-mkt__tabs" role="tablist">
@@ -29,11 +31,14 @@ export function MarketplaceView() {
             <Server size={14} /> MCP Servers
           </button>
           <button role="tab" aria-selected={tab === 'skills'} className={`cdx-mkt__tab ${tab === 'skills' ? 'active' : ''}`} onClick={() => setTab('skills')}>
-            <Sparkles size={14} /> Skills · ClawHub
+            <Sparkles size={14} /> Browse Skills
+          </button>
+          <button role="tab" aria-selected={tab === 'library'} className={`cdx-mkt__tab ${tab === 'library' ? 'active' : ''}`} onClick={() => setTab('library')}>
+            <FolderTree size={14} /> My Skills
           </button>
         </div>
       </header>
-      {tab === 'mcp' ? <McpTab /> : <SkillsTab />}
+      {tab === 'mcp' ? <McpTab /> : tab === 'skills' ? <SkillsTab /> : <SkillLibraryTab />}
     </div>
   )
 }
@@ -45,7 +50,10 @@ function McpTab() {
 
   const refresh = useCallback(() => {
     if (!hasBridge) return
-    void codexa.getMarketplaceCatalog().then((c) => setItems(c.filter((i) => i.type === 'mcp'))).catch(() => undefined)
+    void codexa
+      .getMarketplaceCatalog()
+      .then((c) => setItems(c.filter((i) => i.type === 'mcp')))
+      .catch((err) => swallow(err, 'ui.marketplace_catalog_failed', {}, 'warn'))
   }, [])
 
   useEffect(() => { refresh() }, [refresh])
@@ -58,8 +66,10 @@ function McpTab() {
     try {
       const c = await fn()
       setItems(c.filter((i) => i.type === 'mcp'))
-    } catch {
-      pushToast('Action failed', 'error')
+    } catch (err) {
+      // Show the REAL reason, like the install path below — one generic message
+      // made a permission error, an offline registry and a bad payload identical.
+      pushToast(errorText(err, 'Action failed'), 'error')
     }
   }
 
@@ -164,8 +174,8 @@ function AddMcpModal({ onClose, onAdded }: { onClose: () => void; onAdded: (c: M
       const c = await codexa.addMcpServer(input)
       onAdded(c)
       pushToast('MCP server added', 'success')
-    } catch {
-      pushToast('Failed to add server', 'error')
+    } catch (err) {
+      pushToast(errorText(err, 'Failed to add server'), 'error')
     } finally {
       setBusy(false)
     }
@@ -233,6 +243,15 @@ function SkillsTab() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | undefined>()
   const [installing, setInstalling] = useState<string | null>(null)
+  const [repoRef, setRepoRef] = useState('')
+  // The ref currently being installed (manual bar OR a discovered card), or null.
+  const [installingRepo, setInstallingRepo] = useState<string | null>(null)
+  const [syncing, setSyncing] = useState(false)
+  // GitHub high-star discovery: a topic search that returns the most-starred
+  // public skill repos, each installable in one click via the same repo path.
+  const [discoverQuery, setDiscoverQuery] = useState('')
+  const [discovered, setDiscovered] = useState<SkillRepoCandidate[]>([])
+  const [discovering, setDiscovering] = useState(false)
   const debounce = useRef<ReturnType<typeof setTimeout> | null>(null)
   // Guards against setState after unmount when a ClawHub fetch resolves late.
   const alive = useRef(true)
@@ -270,10 +289,62 @@ function SkillsTab() {
       await codexa.installClawHubSkill(slug)
       setItems((prev) => prev.map((s) => (s.slug === slug ? { ...s, installed: true, enabled: true } : s)))
       pushToast('Skill installed', 'success')
-    } catch {
-      pushToast('Failed to install skill', 'error')
+    } catch (err) {
+      // Show the REAL reason. This was a bare `catch {}` behind a single generic
+      // message, so a 404, a rate limit, an empty document and being offline were
+      // indistinguishable — which is why install failures were undiagnosable.
+      pushToast(errorText(err, 'Failed to install skill'), 'error')
     } finally {
       setInstalling(null)
+    }
+  }
+
+  /** Install a whole skill library from a git repository — the manual input, or
+   *  a `ref` picked from the discovery results. */
+  const installRepo = async (refArg?: string): Promise<void> => {
+    const ref = (refArg ?? repoRef).trim()
+    if (!ref) return
+    setInstallingRepo(ref)
+    try {
+      const items = await codexa.installSkillRepo(ref)
+      const count = items.filter((i) => i.type === 'skill').length
+      pushToast(`Installed skills from ${ref} (${count} total now available)`, 'success')
+      // Reflect the install on the matching discovery card (if any).
+      setDiscovered((prev) => prev.map((d) => (d.ref === ref ? { ...d, installed: true } : d)))
+      if (!refArg) setRepoRef('')
+      load(query)
+    } catch (err) {
+      pushToast(errorText(err, `Could not install ${ref}`), 'error')
+    } finally {
+      setInstallingRepo(null)
+    }
+  }
+
+  /** Find the most-starred public skill repos on GitHub for a topic. */
+  const discover = async (): Promise<void> => {
+    const q = discoverQuery.trim()
+    setDiscovering(true)
+    try {
+      const repos = await codexa.discoverSkillRepos(q || 'content creation', 15)
+      setDiscovered(repos)
+      if (repos.length === 0) pushToast('No skill repos found — try broader terms', 'info')
+    } catch (err) {
+      pushToast(errorText(err, 'Discovery failed'), 'error')
+    } finally {
+      setDiscovering(false)
+    }
+  }
+
+  /** Re-scan the local conventional skills directories. */
+  const syncLocal = async (): Promise<void> => {
+    setSyncing(true)
+    try {
+      const n = await codexa.syncLocalSkills()
+      pushToast(n > 0 ? `Registered ${n} local skill${n === 1 ? '' : 's'}` : 'No local skills found', n > 0 ? 'success' : 'info')
+    } catch (err) {
+      pushToast(errorText(err, 'Could not scan local skills'), 'error')
+    } finally {
+      setSyncing(false)
     }
   }
 
@@ -283,6 +354,66 @@ function SkillsTab() {
         <Search size={15} />
         <input value={query} onChange={(e) => onSearch(e.target.value)} placeholder="Search ClawHub skills… (e.g. calendar, postgres, react)" />
       </div>
+      {/* Repo + local sources. A skill library distributed as a git repository had
+          no install route at all before — only ClawHub's HTTP API was reachable. */}
+      <div className="cdx-mkt__searchbar">
+        <Package size={15} />
+        <input
+          value={repoRef}
+          onChange={(e) => setRepoRef(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter' && installingRepo === null) void installRepo() }}
+          placeholder="Install a skill repo… (owner/repo or https URL)"
+        />
+        <Button size="xs" variant="solid" disabled={installingRepo !== null || !repoRef.trim()}
+          leading={installingRepo === repoRef.trim() ? <Loader2 size={13} className="cdx-spin" /> : <Download size={13} />}
+          onClick={() => void installRepo()}>Install repo</Button>
+        <Button size="xs" variant="ghost" disabled={syncing}
+          leading={syncing ? <Loader2 size={13} className="cdx-spin" /> : <Sparkles size={13} />}
+          onClick={() => void syncLocal()}>Scan local</Button>
+      </div>
+      {/* GitHub high-star discovery: find the most-starred skill libraries for a
+          topic and install one with a click. Powered by the GitHub search API. */}
+      <div className="cdx-mkt__searchbar">
+        <GitBranch size={15} />
+        <input
+          value={discoverQuery}
+          onChange={(e) => setDiscoverQuery(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter' && !discovering) void discover() }}
+          placeholder="Discover high-star skill repos on GitHub… (e.g. content creation)"
+        />
+        <Button size="xs" variant="solid" disabled={discovering}
+          leading={discovering ? <Loader2 size={13} className="cdx-spin" /> : <Star size={13} />}
+          onClick={() => void discover()}>Discover</Button>
+      </div>
+      {discovered.length > 0 && (
+        <div className="cdx-mkt__grid">
+          {discovered.map((r) => (
+            <div key={r.ref} className={`cdx-card ${r.installed ? 'installed' : ''}`}>
+              <div className="cdx-card__head">
+                <span className="cdx-card__icon"><GitBranch size={16} /></span>
+                <span className="cdx-card__name">{r.ref}</span>
+              </div>
+              <p className="cdx-card__desc">{r.description || 'A public skill repository.'}</p>
+              {r.topics.length > 0 && (
+                <div className="cdx-card__tags">{r.topics.slice(0, 4).map((t) => <span key={t} className="cdx-card__tag">{t}</span>)}</div>
+              )}
+              <div className="cdx-card__foot">
+                <span className="cdx-card__author">@{r.owner}</span>
+                <span className="cdx-card__meta"><span className="cdx-card__stat"><Star size={11} /> {r.stars.toLocaleString()}</span></span>
+                <span className="cdx-card__actions">
+                  {r.installed ? (
+                    <span className="cdx-card__done"><Check size={13} /> Installed</span>
+                  ) : (
+                    <Button size="xs" variant="solid" disabled={installingRepo !== null}
+                      leading={installingRepo === r.ref ? <Loader2 size={13} className="cdx-spin" /> : <Download size={13} />}
+                      onClick={() => void installRepo(r.ref)}>Install</Button>
+                  )}
+                </span>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
       {error && <div className="cdx-mkt__banner"><AlertTriangle size={14} /> {error}</div>}
       {loading ? (
         <div className="cdx-mkt__loading"><Loader2 size={22} className="cdx-spin" /><p>Loading skills from ClawHub…</p></div>
@@ -320,7 +451,326 @@ function SkillsTab() {
           ))}
         </div>
       )}
-      <p className="cdx-mkt__attrib">Skills from <a href="https://clawhub.ai" target="_blank" rel="noreferrer">ClawHub</a>. Installed skills become playbooks the assistant & code agents follow.</p>
+      <p className="cdx-mkt__attrib">
+        Skills from <a href="https://clawhub.ai" target="_blank" rel="noreferrer">ClawHub</a>, any public git repo,
+        or your local skills directories. The agent sees a category index and loads a skill in full only when it needs it.
+      </p>
     </div>
   )
+}
+
+// ── My Skills tab · the local skill library, grouped by category ─────────────
+
+/** Icon per skill source, so provenance is visible at a glance. */
+function SourceIcon({ kind }: { kind: SkillSourceKind }) {
+  if (kind === 'filesystem') return <HardDrive size={11} />
+  if (kind === 'github') return <GitBranch size={11} />
+  return <Cloud size={11} />
+}
+
+/**
+ * The local skill library: every installed skill grouped by CATEGORY, with
+ * enable/disable, edit, and delete.
+ *
+ * Why grouped rather than a flat list: a real library runs to a hundred-plus
+ * skills, which is unnavigable flat — and category is also what the agent's
+ * always-on skill index is keyed on, so the UI mirrors what the model sees.
+ */
+function SkillLibraryTab() {
+  const [skills, setSkills] = useState<InstalledSkill[]>([])
+  const [loading, setLoading] = useState(true)
+  const [query, setQuery] = useState('')
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
+  const [editing, setEditing] = useState<InstalledSkill | null>(null)
+  const [busy, setBusy] = useState<string | null>(null)
+  const [syncing, setSyncing] = useState(false)
+  const alive = useRef(true)
+
+  const load = useCallback(() => {
+    if (!hasBridge) return
+    setLoading(true)
+    void codexa
+      .listInstalledSkills()
+      .then((list) => {
+        if (!alive.current) return
+        setSkills(list)
+        setLoading(false)
+      })
+      .catch((err) => {
+        if (!alive.current) return
+        pushToast(errorText(err, 'Could not read the skill library'), 'error')
+        setLoading(false)
+      })
+  }, [])
+
+  useEffect(() => {
+    alive.current = true
+    load()
+    return () => { alive.current = false }
+  }, [load])
+
+  // Re-read whenever anything installs/uninstalls elsewhere in the app.
+  useEffect(() => (hasBridge ? codexa.onMarketplaceChanged(() => load()) : undefined), [load])
+
+  const rescan = async (): Promise<void> => {
+    setSyncing(true)
+    try {
+      const n = await codexa.syncLocalSkills()
+      pushToast(n > 0 ? `Registered ${n} local skill${n === 1 ? '' : 's'}` : 'No new local skills found', n > 0 ? 'success' : 'info')
+      load()
+    } catch (err) {
+      pushToast(errorText(err, 'Scan failed'), 'error')
+    } finally {
+      setSyncing(false)
+    }
+  }
+
+  const toggle = async (s: InstalledSkill): Promise<void> => {
+    setBusy(s.id)
+    try {
+      await codexa.updateSkill(s.id, { enabled: !s.enabled })
+      setSkills((prev) => prev.map((x) => (x.id === s.id ? { ...x, enabled: !s.enabled } : x)))
+    } catch (err) {
+      pushToast(errorText(err, 'Could not update the skill'), 'error')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const remove = async (s: InstalledSkill): Promise<void> => {
+    // Deleting a skill is irreversible for a ClawHub/repo install (it must be
+    // re-fetched), so confirm rather than deleting on a single click.
+    if (!window.confirm(`Delete the skill “${s.name}”? This removes it from your library.`)) return
+    setBusy(s.id)
+    try {
+      await codexa.deleteSkill(s.id)
+      setSkills((prev) => prev.filter((x) => x.id !== s.id))
+      pushToast(`Deleted ${s.name}`, 'success')
+    } catch (err) {
+      pushToast(errorText(err, 'Could not delete the skill'), 'error')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const q = query.trim().toLowerCase()
+  const visible = q
+    ? skills.filter((s) =>
+        [s.name, s.summary, s.category, ...s.topics].some((f) => f.toLowerCase().includes(q))
+      )
+    : skills
+
+  // Group by category, preserving the service's (category, name) ordering.
+  const groups = new Map<string, InstalledSkill[]>()
+  for (const s of visible) {
+    const list = groups.get(s.category) ?? []
+    list.push(s)
+    groups.set(s.category, list)
+  }
+
+  const enabledCount = skills.filter((s) => s.enabled).length
+
+  return (
+    <div className="cdx-mkt__body">
+      <div className="cdx-mkt__searchbar">
+        <Search size={15} />
+        <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Filter your skills by name, summary, category, or topic…" />
+        <Button size="xs" variant="ghost" disabled={syncing}
+          leading={syncing ? <Loader2 size={13} className="cdx-spin" /> : <RefreshCw size={13} />}
+          onClick={() => void rescan()}>Rescan local</Button>
+      </div>
+
+      {loading ? (
+        <div className="cdx-mkt__loading"><Loader2 size={22} className="cdx-spin" /><p>Reading your skill library…</p></div>
+      ) : skills.length === 0 ? (
+        <div className="cdx-mkt__loading">
+          <FolderTree size={22} />
+          <p>No skills installed yet. Install some from Browse Skills, add a repo, or click “Rescan local”.</p>
+        </div>
+      ) : (
+        <>
+          <p className="cdx-mkt__libmeta">
+            {skills.length} skill{skills.length === 1 ? '' : 's'} · {enabledCount} enabled · {groups.size} categor{groups.size === 1 ? 'y' : 'ies'} shown
+            {q && visible.length !== skills.length ? ` · ${visible.length} match “${query}”` : ''}
+          </p>
+          <div className="cdx-mkt__groups">
+            {[...groups.entries()].map(([category, list]) => {
+              const isCollapsed = collapsed.has(category)
+              return (
+                <section key={category} className="cdx-skillgroup">
+                  <button className="cdx-skillgroup__head" aria-expanded={!isCollapsed}
+                    onClick={() => setCollapsed((prev) => {
+                      const next = new Set(prev)
+                      if (next.has(category)) next.delete(category)
+                      else next.add(category)
+                      return next
+                    })}>
+                    <ChevronRight size={14} className={`cdx-skillgroup__chev ${isCollapsed ? '' : 'open'}`} />
+                    <span className="cdx-skillgroup__name">{category}</span>
+                    <span className="cdx-skillgroup__count">{list.length}</span>
+                  </button>
+                  {!isCollapsed && (
+                    <ul className="cdx-skillgroup__list">
+                      {list.map((s) => (
+                        <li key={s.id} className={`cdx-skillrow ${s.enabled ? '' : 'disabled'}`}>
+                          <div className="cdx-skillrow__main">
+                            <span className="cdx-skillrow__name">
+                              {s.name}
+                              <span className="cdx-skillrow__src" title={s.source ?? s.sourceKind}><SourceIcon kind={s.sourceKind} /></span>
+                            </span>
+                            <span className="cdx-skillrow__summary">{s.summary || 'No summary.'}</span>
+                            {s.topics.length > 0 && (
+                              <span className="cdx-skillrow__topics">{s.topics.slice(0, 5).map((t) => <span key={t} className="cdx-card__tag">{t}</span>)}</span>
+                            )}
+                          </div>
+                          <div className="cdx-skillrow__actions">
+                            <span className="cdx-skillrow__ws" title="Workspaces this skill is offered to">{s.workspaces.join(', ')}</span>
+                            <Button size="xs" variant="ghost" disabled={busy === s.id}
+                              title={s.enabled ? 'Disable' : 'Enable'}
+                              leading={<Power size={13} />} onClick={() => void toggle(s)}>
+                              {s.enabled ? 'On' : 'Off'}
+                            </Button>
+                            <Button size="xs" variant="ghost" leading={<Pencil size={13} />} onClick={() => setEditing(s)}>Edit</Button>
+                            <Button size="xs" variant="ghost" disabled={busy === s.id}
+                              leading={<Trash2 size={13} />} onClick={() => void remove(s)}>Delete</Button>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </section>
+              )
+            })}
+          </div>
+        </>
+      )}
+
+      {editing && (
+        <SkillEditor
+          skill={editing}
+          onClose={() => setEditing(null)}
+          onSaved={(updated) => {
+            setSkills((prev) => prev.map((x) => (x.id === updated.id ? updated : x)))
+            setEditing(null)
+            pushToast(`Saved ${updated.name}`, 'success')
+          }}
+        />
+      )}
+    </div>
+  )
+}
+
+/** Modal editor for one skill: metadata plus the full SKILL.md body. */
+function SkillEditor({
+  skill,
+  onClose,
+  onSaved
+}: {
+  skill: InstalledSkill
+  onClose: () => void
+  onSaved: (s: InstalledSkill) => void
+}) {
+  const [name, setName] = useState(skill.name)
+  const [summary, setSummary] = useState(skill.summary)
+  const [category, setCategory] = useState(skill.category)
+  const [topics, setTopics] = useState(skill.topics.join(', '))
+  const [body, setBody] = useState(skill.body)
+  const [workspaces, setWorkspaces] = useState<WorkspaceId[]>(skill.workspaces)
+  const [saving, setSaving] = useState(false)
+
+  const ALL_WS: WorkspaceId[] = ['assistant', 'code', 'telegram', 'whatsapp']
+
+  const save = async (): Promise<void> => {
+    setSaving(true)
+    try {
+      const updated = await codexa.updateSkill(skill.id, {
+        name,
+        summary,
+        category,
+        topics: topics.split(',').map((t) => t.trim()).filter(Boolean),
+        workspaces,
+        body
+      })
+      onSaved(updated)
+    } catch (err) {
+      pushToast(errorText(err, 'Could not save the skill'), 'error')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div className="cdx-skilledit__scrim" role="dialog" aria-modal="true" aria-label={`Edit ${skill.name}`}>
+      <div className="cdx-skilledit">
+        <header className="cdx-skilledit__head">
+          <span><Pencil size={15} /> Edit skill</span>
+          <button className="cdx-skilledit__x" onClick={onClose} aria-label="Close"><X size={15} /></button>
+        </header>
+        <div className="cdx-skilledit__body">
+          <label>Name<input value={name} onChange={(e) => setName(e.target.value)} /></label>
+          <label>
+            Category
+            <input value={category} onChange={(e) => setCategory(e.target.value)} />
+            <small>Groups this skill in your library and in the agent&rsquo;s skill index.</small>
+          </label>
+          <label>
+            Summary
+            <textarea rows={2} value={summary} onChange={(e) => setSummary(e.target.value)} />
+            <small>The one line the agent always sees. Keep it about what the skill is FOR.</small>
+          </label>
+          <label>
+            Topics
+            <input value={topics} onChange={(e) => setTopics(e.target.value)} placeholder="comma, separated, keywords" />
+            <small>Extra keywords used to match this skill to a request.</small>
+          </label>
+          <fieldset className="cdx-skilledit__ws">
+            <legend>Workspaces</legend>
+            {ALL_WS.map((w) => (
+              <label key={w} className="cdx-skilledit__wsopt">
+                <input
+                  type="checkbox"
+                  checked={workspaces.includes(w)}
+                  onChange={(e) =>
+                    setWorkspaces((prev) => (e.target.checked ? [...prev, w] : prev.filter((x) => x !== w)))
+                  }
+                />
+                {w}
+              </label>
+            ))}
+            <small>
+              Third-party skill text reaches the system prompt. Enabling <code>code</code> exposes it to a
+              workspace with shell and file tools — only do that for skills you trust.
+            </small>
+          </fieldset>
+          <label className="cdx-skilledit__bodyfield">
+            SKILL.md body
+            <textarea rows={16} value={body} onChange={(e) => setBody(e.target.value)} spellCheck={false} />
+            <small>{body.length.toLocaleString()} characters · loaded on demand by <code>load_skill</code>, never inlined into every turn.</small>
+          </label>
+        </div>
+        <footer className="cdx-skilledit__foot">
+          {skill.dir && <span className="cdx-skilledit__path" title={skill.dir}>{skill.dir}</span>}
+          <Button size="sm" variant="ghost" onClick={onClose}>Cancel</Button>
+          <Button size="sm" variant="solid" disabled={saving || !name.trim() || !body.trim()}
+            leading={saving ? <Loader2 size={13} className="cdx-spin" /> : <Save size={13} />}
+            onClick={() => void save()}>Save</Button>
+        </footer>
+      </div>
+    </div>
+  )
+}
+
+/**
+ * Render an IPC error for a toast.
+ *
+ * Electron wraps a main-process throw as
+ * `Error invoking remote method 'x': Error: <real message>`, so the useful part
+ * is stripped out of that envelope. Falls back to `fallback` when there is no
+ * message to show — which is all the UI used to do, for every failure.
+ */
+function errorText(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : ''
+  if (!raw) return fallback
+  const unwrapped = raw.replace(/^Error invoking remote method '[^']*':\s*/, '').replace(/^Error:\s*/, '').trim()
+  return unwrapped || fallback
 }

@@ -283,10 +283,12 @@
      (mirrors the --cdx-state-*-soft pattern). */
   --cdx-ws-assistant: var(--cdx-violet-500);
   --cdx-ws-code: var(--cdx-amber-500);
+  --cdx-ws-studio: #ec4899;
   --cdx-ws-telegram: #229ed9;
   --cdx-ws-whatsapp: #25d366;
   --cdx-ws-assistant-soft: rgba(139, 92, 246, 0.16);
   --cdx-ws-code-soft: rgba(245, 158, 11, 0.16);
+  --cdx-ws-studio-soft: rgba(236, 72, 153, 0.16);
   --cdx-ws-telegram-soft: rgba(34, 158, 217, 0.16);
   --cdx-ws-whatsapp-soft: rgba(37, 211, 102, 0.16);
 

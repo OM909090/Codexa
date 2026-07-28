@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { codexa, hasBridge } from '../lib/api'
+import { swallow } from '@shared/swallow'
 
 /** Minimum time the loader is shown so it never flashes on a fast boot. */
 const MIN_VISIBLE_MS = 650
@@ -49,8 +50,14 @@ export function useBootGate(): boolean {
     // Backend responsive + initial session state read → then a short grace for
     // the boot-time transcript rehydrate before uncovering the UI.
     void Promise.all([
-      codexa.listSessions(1).catch(() => null),
-      codexa.listSessionState().catch(() => null)
+      codexa.listSessions(1).catch((err) => {
+        swallow(err, 'ui.boot_probe_failed', { probe: 'listSessions' }, 'warn')
+        return null
+      }),
+      codexa.listSessionState().catch((err) => {
+        swallow(err, 'ui.boot_probe_failed', { probe: 'listSessionState' }, 'warn')
+        return null
+      })
     ]).then(() => {
       timers.push(window.setTimeout(reveal, RESTORE_GRACE_MS))
     })

@@ -107,10 +107,6 @@ export function effectiveBaseURL(p: Pick<ProviderSettings, 'type' | 'baseURL'>):
   return p.type === 'nvidia' ? NVIDIA_BASE_URL : p.baseURL
 }
 
-/** JARVIS-style assistant personas — tune verbosity/tone of spoken narration. */
-export const VoicePersonality = z.enum(['jarvis', 'friday', 'plain'])
-export type VoicePersonality = z.infer<typeof VoicePersonality>
-
 /** Per-workspace voice profile — voice is ISOLATED per workspace so the code
  *  workspace and the assistant don't share a brain or speak when they shouldn't. */
 export const VoiceWorkspaceProfile = z.object({
@@ -125,6 +121,21 @@ export const VoiceSettings = z.object({
    * Active TTS engine id (open string for extensibility — any engine reported
    * by runtime discovery is valid). Defaults to Kokoro. The synth path
    * dispatches on this; the Settings UI lists only engines actually installed.
+   *
+   * Declared engines today, best-quality first:
+   *  - `kokoro` Neural, multilingual, and the only engine here that speaks Hindi.
+   *             A single Kokoro voice covers Hindi AND English: Devanagari is
+   *             routed to the Hindi frontend, Latin to the English one, with the
+   *             same speaker across both, so a code-switched sentence keeps one
+   *             identity. Measured ~0.6× realtime on CPU. Apache-2.0. The default.
+   *             Hindi voices: hf_alpha, hf_beta (female), hm_omega, hm_psi (male).
+   *  - `piper`  Neural, optional/legacy. One voice per language, so it cannot do
+   *             bilingual speech in a single voice.
+   *  - `kitten` Tiny and fastest, lowest quality, English only.
+   *
+   * There is no fallback between engines: whatever is selected here is what
+   * speaks, and if it cannot, the app says so instead of quietly using another
+   * voice. See VoiceRuntime.synthWith.
    */
   engine: z.string().default('kokoro'),
   /**
@@ -136,22 +147,18 @@ export const VoiceSettings = z.object({
   /** Speaking rate multiplier for all engines (Kokoro speed / Piper 1÷speed). */
   rate: z.number().min(0.5).max(2.0).default(1.0),
   wakeWord: z.boolean().default(false),
-  /** Phrase that arms a voice turn when wake-word listening is on. */
-  wakeWordPhrase: z.string().default('jarvis'),
   /**
-   * Name the assistant answers to. In continuous-listen mode it hears and
-   * remembers everything, but only REPLIES when addressed by this name (or in
-   * the hands-free follow-up window / explicit push-to-talk). Hearing is not
-   * responding — the agent decides.
+   * faster-whisper model id for speech-to-text.
+   *
+   * MULTILINGUAL by default (`base`, not `base.en`). Whisper's `.en` checkpoints
+   * are English-only: given Hindi they emit English-shaped nonsense rather than
+   * Devanagari, and because the TTS side picks its language FROM the text's
+   * script, an English-only ear silently forces the entire conversation into
+   * English — including replies in a Hindi voice. The `.en` variants are still
+   * selectable (they are marginally better on pure English) but they are a
+   * language commitment, not just a size choice.
    */
-  addressName: z.string().default('jarvis'),
-  /**
-   * Listen continuously while active: transcribe + store everything to
-   * knowledge, but stay silent unless addressed. Off = classic push-to-talk /
-   * wake-word turns only.
-   */
-  continuousListen: z.boolean().default(false),
-  sttModel: z.string().default('base.en'),
+  sttModel: z.string().default('base'),
   /** Piper prosody variation (noise_scale): 0 = flat/robotic, 1 = expressive.
    *  Piper-specific; ignored by other engines. */
   piperNoise: z.number().min(0).max(1).default(0.667),
@@ -162,28 +169,20 @@ export const VoiceSettings = z.object({
       code: VoiceWorkspaceProfile.default(() => VoiceWorkspaceProfile.parse({}))
     })
     .default(() => ({ assistant: { speak: true }, code: { speak: true } })),
-  /** Persona used when narrating (affects lead-ins/verbosity). */
-  personality: VoicePersonality.default('jarvis'),
-  /** Speak a live play-by-play of the agent's work (spawning subagents, tool
-   *  progress, completions) during a voice turn — the movie-JARVIS feel. */
-  narrateAgents: z.boolean().default(true),
-  /** After a spoken voice reply, auto-re-arm listening for a short window so the
-   *  user can continue the conversation hands-free without the wake word. */
-  followUp: z.boolean().default(true),
   /** WebAudio earcon blips in the island (listen / done / error chimes). */
   earcons: z.boolean().default(true),
-  /** How long the hands-free follow-up window stays armed (ms). */
-  followUpMs: z.number().int().min(2000).max(20000).default(8000),
   /**
    * Barge-in: keep the mic hot WHILE the assistant is speaking so the user can
-   * cut it off just by talking (the reply is silenced and it returns to
-   * listening). DEFAULT OFF: without hardware/OS echo cancellation the mic hears
-   * the assistant's own TTS and self-triggers, so this needs a working AEC
-   * source (e.g. PipeWire `module-echo-cancel`) to behave. When off, the mic is
-   * idle during playback (no self-capture); the Stop button + a spoken "stop"
-   * still interrupt.
+   * cut it off just by talking — the reply stops instantly and their words become
+   * the next turn. DEFAULT ON: this is the conversational, full-duplex feel the
+   * island is for. Three layers keep the assistant from hearing ITSELF and
+   * looping: the browser's acoustic echo cancellation, a raised VAD threshold +
+   * sustained-speech gate during playback (renderer), and a text-level echo guard
+   * that drops any transcript matching the assistant's own recent speech (engine).
+   * Turn OFF only if a machine with no working AEC still self-triggers; the mic
+   * then stays idle during playback and the Stop button / a spoken "stop" interrupt.
    */
-  bargeIn: z.boolean().default(false),
+  bargeIn: z.boolean().default(true),
   /**
    * Endpointing: how long a run of silence AFTER real speech ends ONE captured
    * clip (a "phrase"). Kept SHORT and paired with `aggregateMs`: a phrase that
@@ -193,45 +192,33 @@ export const VoiceSettings = z.object({
    * mic keeps listening indefinitely; only real speech followed by this much
    * silence finalizes a clip. Range 0.5–5s; default 0.9s.
    */
-  endpointMs: z.number().int().min(500).max(5000).default(900),
+  // Range 0.25–5 s; default 0.35 s. The previous 0.9 s default was the single
+  // largest unconditional delay in the voice loop — it fired on EVERY turn, after
+  // the user had already stopped speaking. It is safe to be this aggressive
+  // because `aggregateMs` re-stitches a phrase that was cut at a mid-thought
+  // pause, so a short endpoint finalizes fast without ever cutting the user off.
+  endpointMs: z.number().int().min(250).max(5000).default(350),
   /**
-   * Cross-utterance AGGREGATION window (ms) — the owner's turn-taking model. In
-   * island mode a captured utterance is NOT sent to the agent immediately: it's
-   * HELD for this long, and any further speech that arrives within the window is
-   * COMBINED and RESETS the timer. Only once the user has paused for the full
-   * window is the entire combined message sent as ONE turn. This sits ON TOP
-   * of `endpointMs` (which ends one clip); this one stitches consecutive clips
-   * into a single message. 0 = send each utterance immediately. The 650ms
-   * default tolerates a natural micro-pause without adding the old 2.5s delay
-   * to every voice response.
+   * Aggregation window (ms) — how long to keep waiting for MORE speech before
+   * answering. The owner's turn-taking model, and the pause the assistant leaves
+   * before it responds.
+   *
+   * This sits ON TOP of `endpointMs` (which ends one clip). Each finalized clip
+   * is transcribed and buffered, and this window (re)starts; while the user keeps
+   * talking in bursts the deadline keeps sliding, so several sentences become ONE
+   * turn. Only after this much continuous silence is the whole buffer dispatched
+   * to the agent (listening → thinking). 0 → floored to 250 ms. Default 2 s.
    */
-  aggregateMs: z.number().int().min(0).max(10_000).default(650),
+  aggregateMs: z.number().int().min(0).max(10_000).default(2_000),
   /** Hard cap for one renderer VAD utterance clip. Prevents runaway recordings. */
   maxSegmentMs: z.number().int().min(5_000).max(60_000).default(15_000),
-  /** Max queued overheard utterances before the wake word in island mode. */
-  wakeQueueMax: z.number().int().min(1).max(200).default(40),
   /** Per-utterance STT worker timeout. Larger Whisper models need more time. */
   sttTimeoutMs: z.number().int().min(15_000).max(180_000).default(60_000),
-  /**
-   * Island wake-word queue mode: how long to keep listening with NO wake word
-   * before going idle, in ms. 0 = never auto-idle (listen until the app leaves
-   * the island / voice is stopped). This is the "keep listening" duration.
-   */
-  keepListeningMs: z.number().int().min(0).max(1_800_000).default(0),
   /**
    * When the app switches to the island, auto-trigger a spoken greeting from the
    * agent and then enter continuous wake-word listening — no manual mic click.
    */
-  islandWelcome: z.boolean().default(true),
-  /**
-   * Speak the assistant's reply aloud for TYPED (composer) turns too — not just
-   * voice/wake-word turns. The JARVIS design intends every response to be
-   * audible; without this the island shows "Speaking" but no clip is emitted
-   * for typed messages because `VoiceEngine.beginSpeaking` was only wired to
-   * voice/desktop-control paths. Default on so the loop matches the design out
-   * of the box; user can opt out for a quiet workflow.
-   */
-  speakAllReplies: z.boolean().default(true)
+  islandWelcome: z.boolean().default(true)
 })
 export type VoiceSettings = z.infer<typeof VoiceSettings>
 
@@ -358,6 +345,18 @@ export const OperationalLimits = z.object({
   providerMaxConcurrent: z.number().int().min(0).max(64).default(6),
   /** Live memory window size (turns) before older turns roll into the digest. */
   memoryWindowSize: z.number().int().min(10).default(400),
+  /** Absolute cap (tokens) on the per-turn VERBATIM conversation history re-sent
+   *  to the model each ReAct step; older turns fold into the rolling digest
+   *  (compressed, not lost). This is the dominant token drain on long tool-heavy
+   *  tasks — on a 1M-window model the old `window * 0.5` reserved ~500k tokens of
+   *  history PER STEP. 0 = fall back to the window-ratio (legacy, unbounded). */
+  historyTokenBudget: z.number().int().min(0).default(64_000),
+  /** Runaway ceiling (tokens) for ONE task turn, counting FRESH (non-cache-read)
+   *  input + output — the real new-token spend, not the re-sent cached prefix.
+   *  Stops a pathological loop; not a normal-work budget. 0 = UNLIMITED (no token
+   *  ceiling; runaway protection then relies on the loop detector + maxSteps).
+   *  A genuinely absent value falls back to the 2M default. */
+  taskTokenBudget: z.number().int().min(0).default(2_000_000),
   /** Token budget for the rolling conversation digest pinned into the prompt
    *  every turn. Larger = more retained context, higher per-turn input cost. */
   memoryDigestTokenBudget: z.number().int().min(200).default(1_200),

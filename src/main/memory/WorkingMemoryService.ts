@@ -1,8 +1,6 @@
-import { createLogger } from '@shared/logger'
+import { report } from '../core/ErrorReporter'
 import type { TodoItem } from '@shared/types'
 import type { IWorkingMemoryService, WorkingMemoryPersistence } from '../contracts'
-
-const log = createLogger('memory:working')
 
 /** Max plan items rendered into the prompt block (mirrors write_todos' cap). */
 const MAX_PLAN_ITEMS = 30
@@ -12,6 +10,22 @@ const MAX_SCOPES = 200
 
 /** Heading the current-plan block is pinned under (kept stable for tests). */
 export const PLAN_HEADING = '## Current plan (your live checklist for this task)'
+
+/**
+ * Report a plan-persistence failure (Wave 2.2).
+ *
+ * All four call sites used to be `catch (err) { log.error(...) }`, so a store
+ * that had stopped accepting writes looked exactly like one that was working:
+ * the in-memory plan still rendered into the prompt, and only after a restart
+ * did the checklist silently come back empty.
+ *
+ * Reported WITHOUT a toast: persistence of a derived artifact, written on every
+ * `write_todos` call, and the live copy still functions — so it belongs in the
+ * counters and the diagnostics drawer, not in the user's face.
+ */
+function reportPlanFailure(code: string, userMessage: string, err: unknown): void {
+  report({ code, source: 'memory', severity: 'warning', userMessage, error: err, recoverable: true, notify: false })
+}
 
 /**
  * Tier-1 WORKING memory: the agent's CURRENT PLAN — its `write_todos` checklist
@@ -47,12 +61,20 @@ export class WorkingMemoryService implements IWorkingMemoryService {
     // An empty plan is a clear (the model sent an all-cleared / empty list).
     if (clean.length === 0) {
       this.plans.delete(scope)
-      try { this.store?.clear(scope) } catch (err) { log.error('working-memory clear failed', err) }
+      try {
+        this.store?.clear(scope)
+      } catch (err) {
+        reportPlanFailure('memory.plan_clear_failed', 'The agent plan could not be cleared on disk.', err)
+      }
       return
     }
     this.touch(scope)
     this.plans.set(scope, clean)
-    try { this.store?.setPlan(scope, clean) } catch (err) { log.error('working-memory persist failed', err) }
+    try {
+      this.store?.setPlan(scope, clean)
+    } catch (err) {
+      reportPlanFailure('memory.plan_persist_failed', 'The agent plan could not be saved.', err)
+    }
   }
 
   planFor(scope: string): string {
@@ -68,7 +90,11 @@ export class WorkingMemoryService implements IWorkingMemoryService {
     if (!scope) return
     this.plans.delete(scope)
     this.hydrated.add(scope)
-    try { this.store?.clear(scope) } catch (err) { log.error('working-memory clear failed', err) }
+    try {
+      this.store?.clear(scope)
+    } catch (err) {
+      reportPlanFailure('memory.plan_clear_failed', 'The agent plan could not be cleared on disk.', err)
+    }
   }
 
   /** Load a persisted plan into memory the first time a scope is read. */
@@ -83,7 +109,7 @@ export class WorkingMemoryService implements IWorkingMemoryService {
         this.plans.set(scope, saved.slice(0, MAX_PLAN_ITEMS))
       }
     } catch (err) {
-      log.error('working-memory hydrate failed', err)
+      reportPlanFailure('memory.plan_hydrate_failed', 'A saved agent plan could not be loaded.', err)
     }
   }
 
@@ -93,7 +119,16 @@ export class WorkingMemoryService implements IWorkingMemoryService {
     this.accessOrder.push(scope)
     while (this.accessOrder.length > MAX_SCOPES) {
       const evict = this.accessOrder.shift()
-      if (evict && evict !== scope) this.plans.delete(evict) // durable copy stays in the db
+      if (evict && evict !== scope) {
+        this.plans.delete(evict) // durable copy stays in the db
+        // ...and forget that it was hydrated, or it can never come BACK from the
+        // db: `hydrate()` returns early on `hydrated.has(scope)`, so an evicted
+        // scope kept its "already loaded" mark while its plan was gone. The
+        // comment above ("simply re-hydrates on next read") was false — `planFor`
+        // returned '' for that scope permanently, silently losing the agent's
+        // to-do list on a long-running install after 200 scopes.
+        this.hydrated.delete(evict)
+      }
     }
   }
 }

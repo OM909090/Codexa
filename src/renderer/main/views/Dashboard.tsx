@@ -1,3 +1,4 @@
+import { swallow } from '@shared/swallow'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   FolderSearch,
@@ -33,6 +34,7 @@ import { RenderDock } from './RenderDock'
 import { WorkspaceFilesPane } from './WorkspaceFilesPane'
 import { MessageList } from '../components/MessageList'
 import { ArtifactsBar } from '../components/ArtifactsBar'
+import { ActivityPanel } from '../components/ActivityPanel'
 import { formatRelativeTime } from '../lib/format'
 import { WORKSPACE_ACCENT } from '../lib/routes'
 import { pushToast } from '../components/Toast'
@@ -84,7 +86,10 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
       // instead of a blank/new chat. onSessionHistory then hydrates the timeline
       // + sets activeSessionId. Only on mount, and only if nothing is active yet.
       const assistant = s.find((e) => e.workspace === 'assistant')
-      if (assistant) void codexa.restoreSession(assistant.sessionId).catch(() => undefined)
+      if (assistant)
+        void codexa
+          .restoreSession(assistant.sessionId)
+          .catch((err) => swallow(err, 'ui.restore_session_failed', { workspace: 'assistant' }, 'warn'))
     })
     const unsubCreated = codexa.onSessionCreated(() => {
       void codexa.listSessions(50).then((s) => alive && setSessions(s))
@@ -213,6 +218,13 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
         {/* Background desktop-control live tracks — renders only while the agent
             is driving the desktop (else null), so the rail is unchanged normally. */}
         <DesktopTracksPanel workspace="assistant" />
+
+        {/* Live activity + channel health + the diagnostics drawer (Wave 2.7).
+            Self-hiding: renders nothing unless a session is live, a channel has
+            reported, or something has failed — so a healthy idle dashboard is
+            visually unchanged. Mounting it is what makes the reported-error ring
+            reachable at all; before this the component existed with zero uses. */}
+        <ActivityPanel />
 
         {/* Sessions */}
         <Panel title="Sessions">

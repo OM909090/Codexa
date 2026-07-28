@@ -1,4 +1,5 @@
 import type { DesktopElementTree, DesktopShot, IDesktopController } from '../contracts'
+import { swallow } from '@shared/swallow'
 
 export type DesktopMode = 'background' | 'foreground'
 
@@ -130,20 +131,28 @@ export class DesktopControlRouter implements IDesktopController {
     const primary = this.active()
     try {
       if (await primary.focusWindow(query)) return true
-    } catch {
-      /* try the other engine below */
+    } catch (err) {
+      // The catch IS the cross-engine fallback trigger, so absorbing it is correct
+      // — but a primary engine that ALWAYS throws meant every focus silently paid
+      // for two attempts, with nothing recording why.
+      swallow(err, 'desktop.focus_engine_failed', { engine: 'primary' })
     }
     // Cross-engine fallback: the two engines focus by DIFFERENT mechanisms
     // (cua `bring_to_front` by pid/window_id vs xdotool `windowactivate` by X11
     // window), so when the active engine can't raise the window (unsupported
     // driver command, or the match missing from its window list) the other
     // engine often can. Desktop focus should never dead-end on one engine.
+    // NEVER cross to the foreground engine while background is the active mode:
+    // xdotool `windowactivate` would RAISE the window and steal focus, breaking
+    // the whole point of background mode (no focus-steal). The fallback only
+    // runs when foreground is already active (falling back to cua's focus-less
+    // raise is harmless there).
     const other = primary === this.deps.background ? this.deps.foreground : this.deps.background
-    if (other !== primary) {
+    if (other !== primary && !this.isBackgroundActive()) {
       try {
         if (await other.focusWindow(query)) return true
-      } catch {
-        /* fall through to false */
+      } catch (err) {
+        swallow(err, 'desktop.focus_engine_failed', { engine: 'fallback' })
       }
     }
     return false

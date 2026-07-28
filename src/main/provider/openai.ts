@@ -8,8 +8,7 @@
 import type { ChatMessage } from '@shared/types'
 import type { ProviderSettings } from '@shared/settings'
 import type { ProviderStreamEvent } from '../contracts'
-import { tokenService } from './TokenService'
-import { estimateToolTokens } from './TokenService'
+import { tokenService, estimateToolTokens } from './TokenService'
 import { normalizeConvo, fitToContext } from './conversation'
 import { normalizeEffort } from './reasoning'
 import { effectiveMaxTokens, isOpenRouter } from './wire'
@@ -197,6 +196,8 @@ export async function* parseOpenAIStream(
     name?: string
     emitted: boolean
     argBuf: string
+    /** The id actually announced on `tool_use`, so argument deltas can name it. */
+    emittedId?: string
   }
   const tools = new Map<number, ToolAcc>()
   // Buffer the latest usage and emit ONE usage event at stop: some providers
@@ -213,9 +214,13 @@ export async function* parseOpenAIStream(
   function* flush(idx: number, acc: ToolAcc): Generator<ProviderStreamEvent> {
     if (acc.emitted || !acc.name) return
     acc.emitted = true
-    yield { type: 'tool_use', toolId: acc.id ?? `tool_${idx}`, toolName: acc.name }
+    const toolId = acc.id ?? `tool_${idx}`
+    // Remember the id we ANNOUNCED, so every later delta for this index is
+    // attributed to the same call even if `acc.id` was absent (Wave 3.2).
+    acc.emittedId = toolId
+    yield { type: 'tool_use', toolId, toolName: acc.name }
     if (acc.argBuf) {
-      yield { type: 'tool_input', inputJson: acc.argBuf }
+      yield { type: 'tool_input', toolId, inputJson: acc.argBuf }
       acc.argBuf = ''
     }
   }
@@ -243,7 +248,11 @@ export async function* parseOpenAIStream(
             yield* flush(idx, acc)
             const args = tc.function?.arguments
             if (args) {
-              if (acc.emitted) yield { type: 'tool_input', inputJson: args }
+              // THE interleaving case: `tc.index` identifies which parallel call
+              // this fragment belongs to, and providers freely alternate between
+              // indices. Naming the call is what stops these deltas landing on
+              // whichever tool happened to start most recently (Wave 3.2).
+              if (acc.emitted) yield { type: 'tool_input', toolId: acc.emittedId ?? acc.id, inputJson: args }
               else acc.argBuf += args
             }
           }
@@ -262,8 +271,9 @@ export async function* parseOpenAIStream(
     for (const [idx, acc] of tools) {
       if (acc.emitted) continue
       if (acc.id || acc.argBuf) {
-        yield { type: 'tool_use', toolId: acc.id ?? `tool_${idx}`, toolName: acc.name ?? '' }
-        if (acc.argBuf) yield { type: 'tool_input', inputJson: acc.argBuf }
+        const toolId = acc.id ?? `tool_${idx}`
+        yield { type: 'tool_use', toolId, toolName: acc.name ?? '' }
+        if (acc.argBuf) yield { type: 'tool_input', toolId, inputJson: acc.argBuf }
       }
     }
     if (sawUsage) {

@@ -1,6 +1,7 @@
 import { BrowserWindow } from 'electron'
 import { join } from 'node:path'
 import { applyWindowLockdown } from './lockdown'
+import { attachContextMenu } from './contextMenu'
 
 /**
  * Creates the main workspace window. Frameless (the renderer draws its own
@@ -37,6 +38,10 @@ export function createMainWindow(): BrowserWindow {
   // external links to the OS browser, blocks <webview>, and rejects bad certs.
   // Attached BEFORE loadURL so the very first navigation is already guarded.
   applyWindowLockdown(win)
+
+  // Native right-click clipboard menu (Cut/Copy/Paste/Select All) for text
+  // fields and selections — compact, only the items relevant to what was clicked.
+  attachContextMenu(win)
 
   const devUrl = process.env.ELECTRON_RENDERER_URL
   if (devUrl) {

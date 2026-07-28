@@ -1,4 +1,5 @@
 import { promises as fs, type Dirent } from 'node:fs'
+import { swallow } from '@shared/swallow'
 import path from 'node:path'
 import type { FindingSeverity } from '@shared/orchestration'
 
@@ -241,8 +242,10 @@ export async function loadTsconfigAliases(root: string): Promise<Record<string, 
       if (!repl.endsWith('/')) repl += '/'
       out[prefix] = repl
     }
-  } catch {
-    /* no tsconfig / parse error — keep defaults */
+  } catch (err) {
+    // Keeping defaults silently mis-resolves every path alias in the repo, so the
+    // import graph the swarm slices on is quietly wrong rather than absent.
+    swallow(err, 'orch.tsconfig_unreadable')
   }
   return out
 }

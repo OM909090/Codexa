@@ -26,7 +26,24 @@ export function createOrchestrationTools(orchestration: IOrchestrationService): 
       'Modes: set `fix:true` to let subagents EDIT code (scheduled contract-first under file locks, then verified ' +
       'with the project test/build command), and `commit:true` to commit each fix atomically. Read-only by default.',
     workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    // Read-only by default, so the static answer is false.
     destructive: false,
+    /**
+     * ...but `fix` lets subagents EDIT the codebase under file locks and `commit`
+     * makes each fix a git commit. Declaring a blanket `destructive: false` meant
+     * that under the `confirm-destructive` policy the owner was never asked
+     * before a swarm rewrote and committed across the whole repo — the single
+     * highest-blast-radius tool in the catalog ran unprompted, while a one-line
+     * `write_file` prompted. Marking it destructive unconditionally would instead
+     * prompt for harmless read-only audits, so the honest answer is per-input.
+     */
+    destructiveFor: (input) => input.fix === true || input.commit === true,
+    approvalReason: (input) =>
+      input.commit === true
+        ? 'runs a multi-agent swarm that will EDIT files across the whole project and COMMIT each change to git'
+        : input.fix === true
+          ? 'runs a multi-agent swarm that will EDIT files across the whole project'
+          : undefined,
     // Waves run for minutes — exempt from the 30s tool cap. Abort still
     // propagates through the parent task's signal.
     longRunning: true,

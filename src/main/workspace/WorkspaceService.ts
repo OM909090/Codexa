@@ -8,6 +8,7 @@ const log = createLogger('workspace')
 const VALID_WORKSPACES: ReadonlySet<WorkspaceId> = new Set([
   'assistant',
   'code',
+  'studio',
   'telegram',
   'whatsapp'
 ])
@@ -31,6 +32,14 @@ export const WORKSPACE_TOOL_POLICIES: Record<WorkspaceId, { allowed: ReadonlySet
   },
   code: {
     allowed: new Set(['*']), // Engineer: all tools available
+    denied: new Set([])
+  },
+  // Content Studio: the autonomous video-production workspace. Full tool access
+  // (owner surface) so it can research (web/browser), generate/collect assets,
+  // write files, run subagents for the production pipeline, and drive the Video
+  // Service timeline tools.
+  studio: {
+    allowed: new Set(['*']),
     denied: new Set([])
   },
   // Messaging workspaces are granted FULL tool access (owner configuration) —

@@ -34,6 +34,18 @@ export default defineConfig({
     },
     plugins: [react()],
     build: {
+      /**
+       * Never inline an AudioWorklet module.
+       *
+       * Small assets are normally inlined as `data:` URLs, which is exactly wrong
+       * for a worklet: `audioWorklet.addModule()` fetches a SCRIPT, so it answers
+       * to the page's `script-src`, and both windows declare `script-src 'self'` —
+       * which permits neither `data:` nor `blob:`. Inlined, every load failed with
+       * `AbortError: Unable to load a worklet's module` and the microphone never
+       * attached. Forcing it to a real emitted file makes it same-origin, so it
+       * loads with no CSP concession. Everything else keeps Vite's default.
+       */
+      assetsInlineLimit: (filePath) => (filePath.endsWith('.worklet.js') ? false : undefined),
       rollupOptions: {
         input: {
           index: resolve(__dirname, 'src/renderer/index.html'),

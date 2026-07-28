@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react'
+import { logClientError } from '../../clientLog'
 
 interface Props {
   children: ReactNode
@@ -23,7 +24,11 @@ export class ErrorBoundary extends Component<Props, State> {
   }
 
   componentDidCatch(error: Error, info: ErrorInfo): void {
-    console.error('[ui] render error caught by ErrorBoundary:', error, info.componentStack)
+    // Route through the client-log bridge so a render throw lands in the
+    // persisted trace. A bare `console.error` here never reached disk, which is
+    // exactly the class of invisible failure this boundary exists to catch.
+    logClientError('ui.render', error.message, error)
+    logClientError('ui.render', 'componentStack', (info.componentStack ?? '').slice(0, 400))
   }
 
   private reset = (): void => this.setState({ error: null })

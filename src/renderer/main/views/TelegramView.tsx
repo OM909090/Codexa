@@ -21,6 +21,7 @@ import { WorkspaceFilesPane } from './WorkspaceFilesPane'
 import { pushToast } from '../components/Toast'
 import { formatRelativeTime } from '../lib/format'
 import { fadeUp } from '../lib/motion'
+import { swallow } from '@shared/swallow'
 import './TelegramView.css'
 
 export function TelegramView() {
@@ -72,7 +73,9 @@ export function TelegramView() {
   // rebuilds the transcript via useAgentStream.
   useEffect(() => {
     if (!hasBridge) return
-    void codexa.restoreWorkspaceSession('telegram').catch(() => undefined)
+    void codexa
+      .restoreWorkspaceSession('telegram')
+      .catch((err) => swallow(err, 'ui.restore_session_failed', { workspace: 'telegram' }, 'warn'))
   }, [])
 
   const tgTasks = tasks.filter((t) => t.workspace === 'telegram')

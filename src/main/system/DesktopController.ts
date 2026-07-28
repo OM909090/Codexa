@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process'
 import { createLogger } from '@shared/logger'
 import type { DesktopElement, DesktopElementTree, DesktopShot, IDesktopController } from '../contracts'
+import { report } from '../core/ErrorReporter'
 import { scrubSecretEnv } from '../security/EnvScrubber'
 
 const log = createLogger('desktop')
@@ -126,7 +127,21 @@ export class DesktopController implements IDesktopController {
       const dims = readPngSize(png) ?? (await this.displayGeometry())
       return { dataUrl: `data:image/png;base64,${png.toString('base64')}`, width: dims.width, height: dims.height }
     } catch (err) {
-      log.warn('screenshotTarget failed', err)
+      // `null` is a MEANINGFUL result here ("no window matched" → the caller
+      // falls back to full screen), so returning it for a genuine tooling failure
+      // erased the difference between the two: a broken xdotool/import silently
+      // handed the agent the whole desktop every time, and it went on to reason
+      // about the wrong image. The contract is kept (Wave 4.10 owns turning this
+      // into a verified ActionResult) but the fault is now recorded and counted.
+      report({
+        code: 'desktop.window_screenshot_failed',
+        source: 'desktop',
+        severity: 'warning',
+        userMessage: 'A window-specific screenshot failed; the full screen was captured instead.',
+        error: err,
+        recoverable: true,
+        notify: false
+      })
       return null
     }
   }
@@ -341,6 +356,11 @@ export class DesktopController implements IDesktopController {
     const { width, height } = await this.displayGeometry()
     const cx = Math.round(clamp01(nx) * width)
     const cy = Math.round(clamp01(ny) * height)
+    // Diagnostic: the exact normalized→pixel mapping + the display geometry it
+    // scaled against. If clicks land wrong, this line reveals whether the fault
+    // is the incoming coordinate or a stale/mismatched screen geometry (HiDPI,
+    // multi-monitor).
+    log.info('desktop toPixels', { nx, ny, width, height, x: cx, y: cy })
     return { x: cx, y: cy }
   }
 

@@ -13,17 +13,29 @@ function wsOf(input: Record<string, unknown>): WorkspaceId | undefined {
 /**
  * Tools for the embedded, agent-controlled browser. Navigation/reads are safe;
  * clicks/typing are destructive (they can submit forms or trigger actions).
- * Available on the owner surfaces (assistant/code/telegram); the external
- * whatsapp surface is excluded from ALL browser tools (device control).
+ *
+ * Available on ALL FOUR surfaces including whatsapp — this comment previously
+ * claimed whatsapp was excluded from every browser tool, which the `workspaces`
+ * arrays below have contradicted since the bridges were granted full tool access.
+ * The gate is at the bridge, not here: Telegram is owner-only, and WhatsApp
+ * answers nobody until the owner adds a JID to `whatsapp.allowedJids` (or sets
+ * the explicitly-dangerous `allowAll`). See the rationale at the `isFullAccess`
+ * definition in createBackend.
+ *
+ * Worth knowing when changing that policy: an allowlisted CONTACT is not the
+ * owner, and these tools drive the owner's already-authenticated browser
+ * session. "May talk to the agent" and "may act as the owner on the web" are
+ * separate grants that the allowlist currently merges.
  */
 export function createBrowserTools(browser: IBrowserController): Tool[] {
   const navigate: Tool = {
     name: 'browser_navigate',
     description:
       'Open a URL in the embedded browser and reveal it. WHEN: starting or redirecting a web task. RETURNS: ' +
-      'the resolved URL and page title after load. Then call browser_snapshot to find elements to act on, or ' +
-      'browser_extract_text to read the page.',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+      'the resolved URL and page title after load. Then perceive the page: a vision model can ' +
+      'browser_screenshot and act on what it sees; otherwise browser_snapshot for a ref map, or ' +
+      'browser_extract_text to read it.',
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp', 'studio'],
     destructive: false,
     inputSchema: { type: 'object', properties: { url: { type: 'string', description: 'Absolute URL to open, e.g. "https://example.com".' } }, required: ['url'] },
     async run(input): Promise<ToolResult> {
@@ -42,10 +54,10 @@ export function createBrowserTools(browser: IBrowserController): Tool[] {
   const screenshot: Tool = {
     name: 'browser_screenshot',
     description:
-      'Capture the current page as an image (vision models only). Prefer ' +
-      'browser_extract_text to READ page content; use a screenshot only when ' +
-      'visual layout or pixel position matters.',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+      'See the current page as an image (vision models). PRIMARY perception step when you can see: capture, ' +
+      'look, then act on what you see with browser_click (coordinates) / browser_type. Use browser_extract_text ' +
+      'when you only need the text content.',
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp', 'studio'],
     destructive: false,
     inputSchema: { type: 'object', properties: {} },
     async run(input): Promise<ToolResult> {
@@ -66,7 +78,7 @@ export function createBrowserTools(browser: IBrowserController): Tool[] {
       'Read the visible text of the current page (no vision needed). WHEN: you need the page CONTENT rather ' +
       'than its clickable elements. RETURNS: the readable text, or "(empty page)" when there is none. For ' +
       'elements to click/fill use browser_snapshot; for pixel layout use browser_screenshot.',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp', 'studio'],
     destructive: false,
     inputSchema: { type: 'object', properties: {} },
     async run(input): Promise<ToolResult> {
@@ -77,10 +89,11 @@ export function createBrowserTools(browser: IBrowserController): Tool[] {
   const snapshot: Tool = {
     name: 'browser_snapshot',
     description:
-      'List the page\'s interactive elements as a numbered map (#ref <tag> label [href]). ' +
-      'Use this to find what to click or fill WITHOUT needing vision, then act with ' +
-      'browser_click_ref / browser_fill using the #ref number.',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+      'List the page\'s interactive elements as a numbered map (#ref <tag> label [href]) — the PRECISE ' +
+      'targeting path, and the way to act when the model cannot see. Use it to find what to click or fill, ' +
+      'then act with browser_click_ref / browser_fill using the #ref number. (A vision model may instead ' +
+      'browser_screenshot and act by coordinates.)',
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp', 'studio'],
     destructive: false,
     inputSchema: { type: 'object', properties: {} },
     async run(input): Promise<ToolResult> {
@@ -91,14 +104,15 @@ export function createBrowserTools(browser: IBrowserController): Tool[] {
   const clickRef: Tool = {
     name: 'browser_click_ref',
     description:
-      'Click an interactive element by its #ref number from browser_snapshot — the PREFERRED way to click ' +
-      '(precise, needs no vision). WHEN: activating a link or button you found in a snapshot. RETURNS: the ' +
-      'URL and title after the click. If the ref is stale, re-run browser_snapshot for fresh numbers.',
+      'Click an interactive element by its #ref number from browser_snapshot — precise DOM targeting that ' +
+      'needs no vision. WHEN: you have a snapshot ref, or the model cannot see the page. RETURNS: the ' +
+      'URL and title after the click. If the ref is stale, re-run browser_snapshot for fresh numbers. ' +
+      '(A vision model seeing the page may instead click by coordinates with browser_click.)',
     // Browser CONTROL is owner-surfaces only (assistant/code/telegram) and
     // excluded from the external whatsapp surface entirely — a contact must not
     // drive the owner's embedded browser (action injection / takeover). In the
     // UI workspaces these destructive actions are approval-prompted.
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp', 'studio'],
     destructive: true,
     inputSchema: { type: 'object', properties: { ref: { type: 'number' } }, required: ['ref'] },
     async run(input): Promise<ToolResult> {
@@ -114,10 +128,10 @@ export function createBrowserTools(browser: IBrowserController): Tool[] {
   const fill: Tool = {
     name: 'browser_fill',
     description:
-      'Type text into an input/textarea by its #ref number from browser_snapshot — the PREFERRED way to enter ' +
-      'text (targets a specific field, needs no vision). WHEN: filling a form field you found in a snapshot. ' +
+      'Type text into an input/textarea by its #ref number from browser_snapshot — precise field targeting ' +
+      'that needs no vision. WHEN: filling a form field you found in a snapshot. ' +
       'RETURNS: confirmation. Use browser_type only to type into the already-focused element.',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp', 'studio'],
     destructive: true,
     inputSchema: {
       type: 'object',
@@ -135,10 +149,11 @@ export function createBrowserTools(browser: IBrowserController): Tool[] {
   const click: Tool = {
     name: 'browser_click',
     description:
-      'Click the page at normalized [0,1] viewport coordinates (0,0 = top-left). VISION-ONLY FALLBACK: prefer ' +
-      'browser_click_ref with a snapshot ref (no pixels needed) — use this only for a target that has no ' +
-      'snapshot ref (e.g. a canvas) and only when you can SEE the page. RETURNS: the clicked coordinates.',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+      'Click the page at normalized [0,1] viewport coordinates (0,0 = top-left) — the primary click for a ' +
+      'VISION model acting on what it sees in a browser_screenshot, and the only way to hit targets with no ' +
+      'snapshot ref (e.g. a canvas). Aim at the CENTER of what you see. For exact DOM elements without ' +
+      'vision, use browser_click_ref instead. RETURNS: the clicked coordinates.',
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp', 'studio'],
     destructive: true,
     inputSchema: { type: 'object', properties: { x: norm, y: norm }, required: ['x', 'y'] },
     async run(input): Promise<ToolResult> {
@@ -152,20 +167,41 @@ export function createBrowserTools(browser: IBrowserController): Tool[] {
     description:
       'Type text into whatever element is CURRENTLY FOCUSED on the page. WHEN: you already focused a field ' +
       '(e.g. right after a browser_click). To target a specific field by its number, prefer browser_fill. ' +
-      'RETURNS: confirmation.',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+      'Typing is human-paced (~110ms/char), so long text is SLOW — this tool has a generous time ceiling so a ' +
+      'long caption is NOT cut off (the old 30s default was why a full Instagram caption reported a timeout). ' +
+      'OPTIONS: `clear` selects-all + deletes the field FIRST (replace, not append); `submit` presses Enter ' +
+      'after. RETURNS: confirmation.',
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp', 'studio'],
     destructive: true,
-    inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
-    async run(input): Promise<ToolResult> {
-      await browser.type(String(input.text ?? ''), wsOf(input))
-      return { text: 'Typed into page.' }
+    // Human-paced typing (~110ms/char) makes a long caption exceed the registry's
+    // 30s default and get killed mid-type; a generous ceiling lets it finish.
+    timeoutMs: 120_000,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string' },
+        clear: { type: 'boolean', description: 'Select-all + delete the field BEFORE typing (replace, not append).' },
+        submit: { type: 'boolean', description: 'Press Enter/Return after typing (submit/confirm).' }
+      },
+      required: ['text']
+    },
+    async run(input, signal): Promise<ToolResult> {
+      const ws = wsOf(input)
+      if (input.clear === true) {
+        await browser.key('ctrl+a', ws)
+        await browser.key('Delete', ws)
+      }
+      await browser.type(String(input.text ?? ''), ws, { signal })
+      if (input.submit === true) await browser.key('Return', ws)
+      const did = [input.clear === true ? 'cleared' : '', 'typed', input.submit === true ? 'submitted' : ''].filter(Boolean).join(', ')
+      return { text: `Done (${did}) into the page.` }
     }
   }
 
   const key: Tool = {
     name: 'browser_key',
     description: 'Press a key/combo in the page (e.g. "Return", "ctrl+a").',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp', 'studio'],
     destructive: true,
     inputSchema: { type: 'object', properties: { key: { type: 'string' } }, required: ['key'] },
     async run(input): Promise<ToolResult> {
@@ -177,7 +213,7 @@ export function createBrowserTools(browser: IBrowserController): Tool[] {
   const scroll: Tool = {
     name: 'browser_scroll',
     description: 'Scroll the page at normalized [0,1] coordinates. Positive dy scrolls down.',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp', 'studio'],
     destructive: false,
     inputSchema: {
       type: 'object',
@@ -193,7 +229,7 @@ export function createBrowserTools(browser: IBrowserController): Tool[] {
   const back: Tool = {
     name: 'browser_back',
     description: 'Navigate back in the embedded browser history.',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp', 'studio'],
     destructive: false,
     inputSchema: { type: 'object', properties: {} },
     async run(input): Promise<ToolResult> {
@@ -207,7 +243,7 @@ export function createBrowserTools(browser: IBrowserController): Tool[] {
     description:
       'Hard-reload the current page (bypassing cache) so you see the latest content on disk. ' +
       'Use this after editing a file the page loads, instead of assuming the page changed.',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp', 'studio'],
     destructive: false,
     inputSchema: { type: 'object', properties: {} },
     async run(input): Promise<ToolResult> {
@@ -226,7 +262,7 @@ export function createBrowserTools(browser: IBrowserController): Tool[] {
       'Close the embedded browser and return the UI to its normal layout. ' +
       'Call this once you have finished the browsing part of the task — the ' +
       'browser does NOT close on its own.',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp', 'studio'],
     destructive: false,
     inputSchema: { type: 'object', properties: {} },
     async run(input): Promise<ToolResult> {

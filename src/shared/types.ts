@@ -5,9 +5,11 @@
  */
 
 // ── Workspaces ────────────────────────────────────────────────────────────
-export type WorkspaceId = 'assistant' | 'code' | 'telegram' | 'whatsapp'
+// `studio` is the autonomous Content Studio workspace (timeline-based video
+// production). It is a first-class owner workspace alongside assistant/code.
+export type WorkspaceId = 'assistant' | 'code' | 'studio' | 'telegram' | 'whatsapp'
 
-export const WORKSPACE_IDS: readonly WorkspaceId[] = ['assistant', 'code', 'telegram', 'whatsapp']
+export const WORKSPACE_IDS: readonly WorkspaceId[] = ['assistant', 'code', 'studio', 'telegram', 'whatsapp']
 
 export function isWorkspaceId(v: unknown): v is WorkspaceId {
   return typeof v === 'string' && (WORKSPACE_IDS as readonly string[]).includes(v)
@@ -137,6 +139,27 @@ export type AgentEvent =
       /** Reasoning/thinking tokens, when the provider reports them. */
       reasoningTokens?: number
     }
+  | {
+      /** One-shot per-run estimate of WHERE the input tokens go — the fixed
+       *  prompt-side overhead re-sent every step. All figures are LOCAL token
+       *  estimates (the provider only returns the grand total). Surfaced in the
+       *  context-meter hover so the owner can see what is consuming the window. */
+      type: 'context_breakdown'
+      taskId: string
+      workspace: WorkspaceId
+      /** Base system prompt (role + instructions), the cache-friendly prefix. */
+      systemPrompt: number
+      /** Injected memory blocks (identity / digest / knowledge / profile / …). */
+      memory: number
+      /** The loaded-skills disclosure block. */
+      skills: number
+      /** ALL tool schemas offered to the model this turn. */
+      tools: number
+      /** The MCP-server subset of `tools`. */
+      mcp: number
+      /** Model context window (tokens), for the % gauge. */
+      contextWindow: number
+    }
   | { type: 'error'; taskId: string; workspace: WorkspaceId; message: string }
   // Transient, non-fatal status the user should see (e.g. "rate limited —
   // retrying in 10s…"). Surfaced as a subtle timeline row, not an error.
@@ -229,6 +252,19 @@ export interface VoiceState {
   continuous?: boolean
   /** How many overheard utterances are buffered in the pending wake-word queue. */
   queued?: number
+  /**
+   * A voice turn has been accepted and the agent is working on it, but nothing
+   * has been spoken yet.
+   *
+   * `status` cannot express this in island mode: the mic deliberately stays
+   * OPEN while the agent thinks (so the user can interrupt), which means the
+   * status stays `listening` for the several seconds between "you stopped
+   * talking" and "the first word plays". The island therefore showed
+   * "Listening…" while the agent was actually busy — indistinguishable from the
+   * utterance having been missed entirely. This flag drives the thinking cue and
+   * label, and is cleared the moment the first audio is queued.
+   */
+  thinking?: boolean
   /** True for the WHOLE hands-free island session (from enterIslandMode until
    *  stop), across every status. The island window uses this to own TTS playback
    *  for the entire session — including the spoken welcome and 'processing'
@@ -343,8 +379,61 @@ export interface AppError {
   recoverable?: boolean
   /** Optional next step the user can take. */
   suggestedAction?: string
+  /**
+   * Whether to interrupt the user with a toast. Defaults to `true`.
+   *
+   * `false` means "loud in the trace, quiet in the UI": the failure is still
+   * logged, still counted by the metrics registry and still listed in the
+   * diagnostics drawer — it just doesn't raise a notification. This is what
+   * makes it safe to report HIGH-FREQUENCY background failures (a knowledge
+   * extraction pass, a per-tool-call capture, an episode write). Reporting those
+   * with a toast would have made "no silent errors" mean "40 toasts a minute",
+   * so they would have stayed silent instead.
+   */
+  notify?: boolean
   /** When it happened (ms epoch). */
   at: number
+}
+
+// ── Diagnostics (Wave 2.7) ──────────────────────────────────────────────────
+// Making failures loud is not the same as making them visible: a reported error
+// produced one dismissible toast and one line in a log file nobody opens. These
+// are the read-only DTOs for the in-process diagnostics registries, so the app
+// can answer "what has actually been going wrong?" from inside the UI.
+
+/** One counted key and its total. */
+export interface MetricCount {
+  key: string
+  count: number
+}
+
+/** Counters over the failure signals already on the bus, since process start. */
+export interface MetricsSnapshot {
+  /** When counting began (ms epoch) — every count below is since then. */
+  since: number
+  /** Reported errors by {@link AppError.code}, descending. */
+  errorsByCode: MetricCount[]
+  /** Reported errors by {@link AppError.severity}. */
+  errorsBySeverity: MetricCount[]
+  /** Failed tool calls by tool name, descending. */
+  toolFailures: MetricCount[]
+  /** Non-healthy channel transitions, keyed `channel:status`. */
+  channelDrops: MetricCount[]
+  /** Deliberately-discarded rejections by `swallow()` context, descending. */
+  swallowed: MetricCount[]
+  totals: {
+    errors: number
+    toolFailures: number
+    channelDrops: number
+    swallowed: number
+  }
+}
+
+/** What the `diagnostics:snapshot` getter returns. */
+export interface DiagnosticsSnapshot {
+  /** The retained reported errors, newest first (bounded ring). */
+  errors: AppError[]
+  metrics: MetricsSnapshot
 }
 
 // ── Channel health / tool failure / live activity ───────────────────────────

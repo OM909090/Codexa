@@ -16,6 +16,7 @@ import {
   Network,
   Blocks,
   Boxes,
+  Clapperboard,
   Trash2
 } from 'lucide-react'
 import type { SessionEntry } from '@shared/ipc'
@@ -45,15 +46,36 @@ interface SidebarProps {
 const WORKSPACE_LABEL: Record<WorkspaceId, string> = {
   assistant: 'Assistant',
   code: 'Code',
+  studio: 'Studio',
   telegram: 'Telegram',
   whatsapp: 'WhatsApp'
 }
 
-const WORKSPACES: { id: ViewId; icon: typeof Sparkles; label: string; accent: string; shortcut: string }[] = [
+interface WsTab {
+  id: ViewId
+  icon: typeof Sparkles
+  label: string
+  accent: string
+  shortcut?: string
+}
+
+/** Primary agent workspaces (each is a full agent surface with its own chat). */
+const PRIMARY_WORKSPACES: WsTab[] = [
   { id: 'dashboard', icon: Sparkles, label: 'Assistant', accent: WORKSPACE_ACCENT.assistant, shortcut: '⌘1' },
   { id: 'code', icon: Code2, label: 'Code', accent: WORKSPACE_ACCENT.code, shortcut: '⌘2' },
+  { id: 'studio', icon: Clapperboard, label: 'Content Studio', accent: WORKSPACE_ACCENT.studio, shortcut: '⌘8' }
+]
+
+/** Messaging-channel workspaces (carry a live connection-health dot). */
+const CHANNELS: WsTab[] = [
   { id: 'telegram', icon: Send, label: 'Telegram', accent: WORKSPACE_ACCENT.telegram, shortcut: '⌘4' },
   { id: 'whatsapp', icon: MessageCircle, label: 'WhatsApp', accent: WORKSPACE_ACCENT.whatsapp, shortcut: '⌘5' }
+]
+
+/** The switcher, grouped so the rail reads as Workspaces vs. Channels. */
+const NAV_GROUPS: { label: string; items: WsTab[] }[] = [
+  { label: 'Workspaces', items: PRIMARY_WORKSPACES },
+  { label: 'Channels', items: CHANNELS }
 ]
 
 const GROUP_ORDER = ['Today', 'Yesterday', 'Last 7 days', 'Older'] as const
@@ -137,39 +159,45 @@ export function Sidebar({
           </button>
         </Tooltip>
 
-        <div className="cdx-sidebar__switcher" role="tablist" aria-label="Workspaces">
-          {WORKSPACES.map((ws) => {
-            const Icon = ws.icon
-            const active = view === ws.id
-            const channel = TAB_CHANNEL[ws.id]
-            const status = channel ? channelHealth[channel]?.status : undefined
-            return (
-              <Tooltip key={ws.id} label={ws.label} shortcut={ws.shortcut} side="right">
-                <button
-                  role="tab"
-                  aria-selected={active}
-                  className={`cdx-ws-tab ${active ? 'active' : ''}`}
-                  style={{ ['--ws-color' as string]: ws.accent }}
-                  onClick={() => onNavigate(ws.id)}
-                >
-                  <span className="cdx-ws-tab__icon">
-                    <Icon size={15} />
-                    {/* Live channel-health dot (telegram/whatsapp) — minimal by
-                        design; visual polish is deferred to runtime QA. */}
-                    {status && (
-                      <span
-                        className={`cdx-ws-tab__health cdx-ws-tab__health--${status}`}
-                        title={`${ws.label}: ${HEALTH_LABEL[status]}`}
-                        aria-hidden
-                      />
-                    )}
-                  </span>
-                  <span className="cdx-sidebar__label">{ws.label}</span>
-                </button>
-              </Tooltip>
-            )
-          })}
-        </div>
+        {NAV_GROUPS.map((group) => (
+          <div key={group.label} className="cdx-sidebar__navgroup">
+            <span className="cdx-sidebar__group cdx-sidebar__label">{group.label}</span>
+            <div className="cdx-sidebar__switcher" role="tablist" aria-label={group.label}>
+              {group.items.map((ws) => {
+                const Icon = ws.icon
+                const active = view === ws.id
+                const channel = TAB_CHANNEL[ws.id]
+                const status = channel ? channelHealth[channel]?.status : undefined
+                return (
+                  <Tooltip key={ws.id} label={ws.label} shortcut={ws.shortcut} side="right">
+                    <button
+                      role="tab"
+                      aria-selected={active}
+                      className={`cdx-ws-tab ${active ? 'active' : ''}`}
+                      style={{ ['--ws-color' as string]: ws.accent }}
+                      onClick={() => onNavigate(ws.id)}
+                    >
+                      <span className="cdx-ws-tab__icon">
+                        <Icon size={15} />
+                        {/* Live channel-health dot (telegram/whatsapp) — minimal by
+                            design; visual polish is deferred to runtime QA. */}
+                        {status && (
+                          <span
+                            className={`cdx-ws-tab__health cdx-ws-tab__health--${status}`}
+                            title={`${ws.label}: ${HEALTH_LABEL[status]}`}
+                            aria-hidden
+                          />
+                        )}
+                      </span>
+                      <span className="cdx-sidebar__label">{ws.label}</span>
+                      {ws.shortcut && <kbd className="cdx-sidebar__kbd">{ws.shortcut}</kbd>}
+                    </button>
+                  </Tooltip>
+                )
+              })}
+            </div>
+          </div>
+        ))}
       </div>
 
       <div className="cdx-sidebar__scroll">

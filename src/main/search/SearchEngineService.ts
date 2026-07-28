@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { report } from '../core/ErrorReporter'
 import crypto from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
@@ -85,7 +86,18 @@ export class SearchEngineService {
       // Fire-and-forget the launch so a cold image pull doesn't block boot.
       void this.launch(endpoint)
     } catch (err) {
-      log.error('search engine start failed:', err)
+      // Without this the agent's web_search tool silently returns nothing, which
+      // reads to the user as "the web has no answer" rather than "search never
+      // started". Once per boot, so a toast is proportionate.
+      report({
+        code: 'search.start_failed',
+        source: 'search',
+        severity: 'warning',
+        userMessage: 'Local web search could not be started — web results will be unavailable.',
+        suggestedAction: 'Install Podman (or Docker) to enable the local SearXNG search engine.',
+        error: err,
+        recoverable: false
+      })
     } finally {
       this.starting = false
     }

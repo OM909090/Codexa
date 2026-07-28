@@ -1,27 +1,35 @@
 import { useEffect, useRef } from 'react'
+import { createPcmRecorder, openCaptureContext, type PcmRecorder } from '../audio/pcmRecorder'
+import { PCM_SAMPLE_RATE, samplesToWavBase64, trimTrailingSilence } from '../audio/pcm'
+import { logClientError } from '../../clientLog'
 
 /**
  * Continuous, hands-free microphone capture for the island's wake-word queue
  * mode. While `enabled`, it keeps ONE mic stream open and runs a lightweight
- * energy VAD (Web Audio `AnalyserNode`): it starts a `MediaRecorder` when speech
- * begins and stops it after a trailing silence (`endpointMs`), emitting exactly
- * one webm clip per utterance via `onSegment` (base64, no data-URL prefix). The
- * engine transcribes each clip and buffers it until the wake word is heard.
+ * energy VAD (Web Audio `AnalyserNode`): it starts capturing when speech begins
+ * and finalizes the utterance after a trailing silence (`endpointMs`), emitting
+ * exactly one 16 kHz mono WAV clip per utterance via `onSegment` (base64, no
+ * data-URL prefix). The engine transcribes each clip and buffers it until the
+ * wake word is heard.
  *
- * It also drives two newer behaviours:
- *   • Live captions — while a segment is recording it periodically emits the
+ * It also drives three behaviours:
+ *   • Live captions — while an utterance is in progress it periodically emits the
  *     growing clip via `onInterim` so the island can show words as they're
- *     spoken (best-effort; the engine drops these if STT is busy).
+ *     spoken (best-effort; the engine may defer these).
  *   • Barge-in — the mic stays hot even while the assistant is SPEAKING. During
  *     playback a raised energy threshold + a minimum sustained-speech gate mean
  *     only a real interruption (not TTS bleed) starts a segment; when it does,
  *     `onSpeechStart` fires so the engine can cut the reply immediately. The
  *     browser's own echo cancellation removes most of the assistant's voice
  *     from the mic input; this gate + the engine's text echo guard cover the rest.
+ *   • Speech-offset pre-transcription — see {@link OFFSET_SETTLE_MS}.
  *
- * Segment-per-utterance (not one long recording) keeps clips independently
- * decodable and maps the queue 1:1 to things the user actually said. When
- * `enabled` flips false the mic is fully released.
+ * ── Why raw PCM instead of MediaRecorder ────────────────────────────────────
+ * Capture used to produce compressed WebM/Opus, which the main process then had
+ * to decode with an **ffmpeg spawn** into the 16 kHz mono WAV Whisper wants —
+ * a process launch and two disk hops per utterance, purely to undo an encode we
+ * asked for. An `AudioWorklet` hands us the samples directly, so the clip that
+ * leaves this hook is already in the model's native format.
  */
 
 // VAD tuning (float32 time-domain RMS). Hysteresis avoids chattering on/off.
@@ -35,11 +43,44 @@ const SPEECH_ON_RMS_SPEAKING = 0.045
  *  a genuine barge-in (ms) — a brief blip won't cut the assistant off. */
 const BARGEIN_MIN_MS = 350
 const MIN_SPEECH_MS = 250 // ignore blips shorter than this
-const POLL_MS = 50
-/** MediaRecorder timeslice → how often chunks flush (also the interim cadence). */
-const INTERIM_SLICE_MS = 1000
+/**
+ * VAD sampling period. Every endpoint decision is quantized to this, so at the
+ * old 50 ms it added up to 50 ms of avoidable delay to the end of each utterance
+ * — material now that the endpoint window itself is 350 ms. An RMS read over a
+ * time-domain buffer is cheap enough to run at 20 ms.
+ */
+const POLL_MS = 20
 /** Don't emit interim captions more often than this, or before this much speech. */
 const INTERIM_MIN_GAP_MS = 900
+
+/**
+ * Silence after speech at which the utterance is submitted for transcription
+ * EARLY, while the endpoint window is still running.
+ *
+ * The endpoint window exists to answer "did they stop, or just pause?" — but the
+ * audio is already complete the moment they stop. Whisper is a batch model, so
+ * waiting out the window before submitting meant the entire recognition cost
+ * (400–1200 ms) started only after the wait. This submits the same utterance as
+ * soon as speech has clearly ended; because {@link trimTrailingSilence} cuts both
+ * clips to the identical sample, the final clip is byte-for-byte the same audio
+ * and the main process serves it from the transcription already in flight.
+ *
+ * Must exceed `TRIM_KEEP_MS` plus the worklet's 32 ms buffering lag, or the early
+ * clip would be shorter than the final one and the two would not match.
+ */
+const OFFSET_SETTLE_MS = 200
+/** Trailing silence retained after the last speech (ms). Constant on purpose —
+ *  it is what makes the early clip and the final clip identical. */
+const TRIM_KEEP_MS = 100
+/**
+ * Audio kept before the VAD declares speech (ms).
+ *
+ * An energy VAD can only fire once a word is already sounding, so the leading
+ * consonant of the first word arrives before the segment nominally begins. The
+ * capture buffer runs continuously, so retaining a short rolling window costs
+ * nothing and hands Whisper the whole word. It also bounds the buffer while idle.
+ */
+const PREROLL_MS = 250
 
 export interface ContinuousListenOptions {
   /** Master gate — when false the mic is fully released. */
@@ -53,28 +94,23 @@ export interface ContinuousListenOptions {
   endpointMs: number
   /** Hard cap for one utterance clip, so a noisy room cannot record forever. */
   maxSegmentMs: number
-  /** Final utterance clip (base64 webm/wav, no data-URL prefix). */
+  /** Final utterance clip (base64 16 kHz mono WAV, no data-URL prefix). */
   onSegment: (base64: string) => void
   /** Partial, mid-utterance clip for live captions (best-effort). */
   onInterim?: (base64: string) => void
   /** Fired the moment a genuine barge-in segment begins (during playback). */
   onSpeechStart?: () => void
-}
-
-function pickMime(): string | undefined {
-  if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') return undefined
-  return MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : undefined
-}
-
-function blobToBase64(blob: Blob, cb: (base64: string) => void): void {
-  const reader = new FileReader()
-  reader.onloadend = () => {
-    const result = typeof reader.result === 'string' ? reader.result : ''
-    const comma = result.indexOf(',')
-    const base64 = comma >= 0 ? result.slice(comma + 1) : ''
-    if (base64) cb(base64)
-  }
-  reader.readAsDataURL(blob)
+  /**
+   * Capture became unavailable (message), or started successfully (null).
+   *
+   * Not optional in spirit: every failure below used to be logged and swallowed,
+   * so a mic that never attached looked exactly like a mic that was listening.
+   * The engine had already been told to listen continuously, so the UI sat in
+   * `listening` forever while nothing could ever be captured — the state could
+   * not advance because no audio was coming. Reporting it lets the surface say
+   * so instead of lying.
+   */
+  onError?: (message: string | null) => void
 }
 
 export function useContinuousListen(opts: ContinuousListenOptions): void {
@@ -95,15 +131,22 @@ export function useContinuousListen(opts: ContinuousListenOptions): void {
     let analyser: AnalyserNode | null = null
     let sampleBuf: Uint8Array<ArrayBuffer> | null = null
     let poll: ReturnType<typeof setInterval> | null = null
+    let recorder: PcmRecorder | null = null
 
-    let recorder: MediaRecorder | null = null
-    let chunks: Blob[] = []
     let recording = false
     let speechMs = 0
     let silenceMs = 0
     let segMs = 0
     let preSpeechMs = 0 // above-threshold time before a segment starts (barge-in gate)
     let lastInterimAt = 0
+    /** The early, final-shaped clip has already been submitted for this segment. */
+    let offsetSubmitted = false
+
+    /** Report capture health upward (message = broken, null = healthy). */
+    const fail = (message: string | null): void => {
+      if (disposed && message !== null) return
+      ref.current.onError?.(message)
+    }
 
     const rms = (): number => {
       if (!analyser || !sampleBuf) return 0
@@ -116,67 +159,44 @@ export function useContinuousListen(opts: ContinuousListenOptions): void {
       return Math.sqrt(sum / sampleBuf.length)
     }
 
+    /**
+     * The captured utterance with trailing silence trimmed to a fixed pad. Used
+     * for BOTH the early offset clip and the final one, which is what makes them
+     * identical audio and lets main serve the second from the first.
+     */
+    const utteranceWav = (): string | null => {
+      if (!recorder || recorder.size() === 0) return null
+      const trimmed = trimTrailingSilence(recorder.take(), PCM_SAMPLE_RATE, SPEECH_OFF_RMS, TRIM_KEEP_MS)
+      if (trimmed.length === 0) return null
+      return samplesToWavBase64(trimmed)
+    }
+
+    /** A growing mid-utterance clip, for live captions only. */
     const emitInterim = (): void => {
       const cb = ref.current.onInterim
-      if (!cb || chunks.length === 0 || disposed) return
-      const type = recorder?.mimeType || 'audio/webm'
-      // Accumulated chunks from the segment start form a complete, decodable clip.
-      const blob = new Blob(chunks, { type })
-      if (blob.size === 0) return
-      blobToBase64(blob, (b64) => { if (!disposed) cb(b64) })
+      if (!cb || disposed || !recorder || recorder.size() === 0) return
+      cb(samplesToWavBase64(recorder.take()))
     }
 
     const startSegment = (asBargeIn: boolean): void => {
-      if (!stream || recording) return
-      const mime = pickMime()
-      try {
-        recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream)
-      } catch {
-        return
-      }
-      chunks = []
+      if (!recorder || recording) return
+      // Deliberately NOT reset: whatever the idle ring retained is the pre-roll,
+      // which contains the attack of the word that just tripped the VAD.
       recording = true
       speechMs = 0
       silenceMs = 0
       segMs = 0
       lastInterimAt = 0
-      recorder.ondataavailable = (e: BlobEvent) => {
-        if (e.data && e.data.size > 0) chunks.push(e.data)
-        // Fire a live-caption update once we have enough speech, throttled.
-        if (speechMs >= INTERIM_MIN_GAP_MS && segMs - lastInterimAt >= INTERIM_MIN_GAP_MS) {
-          lastInterimAt = segMs
-          emitInterim()
-        }
-      }
-      recorder.onstop = () => {
-        const keep = speechMs >= MIN_SPEECH_MS
-        const type = recorder?.mimeType || 'audio/webm'
-        const blob = new Blob(chunks, { type })
-        chunks = []
-        recorder = null
-        recording = false
-        if (!keep || blob.size === 0 || disposed) return
-        blobToBase64(blob, (b64) => { if (!disposed) ref.current.onSegment(b64) })
-      }
-      try {
-        // Timeslice so chunks flush periodically (enables interim captions).
-        recorder.start(INTERIM_SLICE_MS)
-      } catch {
-        recording = false
-        recorder = null
-      }
+      offsetSubmitted = false
       if (asBargeIn) ref.current.onSpeechStart?.()
     }
 
-    const stopSegment = (): void => {
-      if (recorder && recording && recorder.state !== 'inactive') {
-        try {
-          recorder.stop()
-        } catch {
-          recording = false
-          recorder = null
-        }
-      }
+    const stopSegment = (keep: boolean): void => {
+      if (!recording) return
+      recording = false
+      const wav = keep ? utteranceWav() : null
+      recorder?.reset()
+      if (wav && !disposed) ref.current.onSegment(wav)
     }
 
     const tick = (): void => {
@@ -184,6 +204,9 @@ export function useContinuousListen(opts: ContinuousListenOptions): void {
       const level = rms()
 
       if (!recording) {
+        // Idle: hold the buffer to a short rolling pre-roll. Without this an open
+        // mic would accumulate every silent minute until it hit its hard cap.
+        recorder?.keepLast(Math.round((PCM_SAMPLE_RATE * PREROLL_MS) / 1000))
         // ── HARD MIC GATE (Layer 1 of echo elimination) ──────────────────
         // While the assistant is speaking (TTS playing) and barge-in is OFF
         // (the default), NO audio processing happens at all. Zero bytes of the
@@ -218,26 +241,42 @@ export function useContinuousListen(opts: ContinuousListenOptions): void {
       // fast agent reply before endpointing fires), discard the in-progress
       // segment entirely rather than risk capturing the TTS output mixed in.
       if (speaking && !bargeIn) {
-        // Discard — set speechMs to 0 so onstop drops it (< MIN_SPEECH_MS).
-        speechMs = 0
-        stopSegment()
+        stopSegment(false)
         return
       }
       segMs += POLL_MS
-      const offRms = SPEECH_OFF_RMS
-      if (level >= offRms) {
+      if (level >= SPEECH_OFF_RMS) {
         speechMs += POLL_MS
         silenceMs = 0
+        // Speech resumed → the early clip no longer represents the utterance, so
+        // allow a fresh one once they stop again.
+        offsetSubmitted = false
+        // Live captions while they're still talking, throttled.
+        if (speechMs >= INTERIM_MIN_GAP_MS && segMs - lastInterimAt >= INTERIM_MIN_GAP_MS) {
+          lastInterimAt = segMs
+          emitInterim()
+        }
       } else {
         silenceMs += POLL_MS
+        // Speech has clearly stopped. Submit the utterance NOW so recognition
+        // overlaps the rest of the endpoint window instead of starting after it.
+        // The clip is trimmed to the same sample the final one will be, so main
+        // recognizes it as the same audio and never transcribes it twice.
+        if (!offsetSubmitted && speechMs >= MIN_SPEECH_MS && silenceMs >= OFFSET_SETTLE_MS) {
+          offsetSubmitted = true
+          const wav = utteranceWav()
+          if (wav) ref.current.onInterim?.(wav)
+        }
       }
       // End on trailing silence (after real speech) or the hard cap. The silence
       // tail is the configurable endpoint window — the "wait a beat in case they
       // keep talking" pause — NOT a hard processing timeout.
-      const tail = Math.max(300, endpointMs)
+      // Honor the configured endpoint down to 200 ms. The old 300 ms floor
+      // silently overrode any faster setting, so tuning it below 300 did nothing.
+      const tail = Math.max(200, endpointMs)
       const hardCap = Math.max(5_000, maxSegmentMs)
       if ((speechMs >= MIN_SPEECH_MS && silenceMs >= tail) || segMs >= hardCap) {
-        stopSegment()
+        stopSegment(speechMs >= MIN_SPEECH_MS)
       }
     }
 
@@ -249,58 +288,63 @@ export function useContinuousListen(opts: ContinuousListenOptions): void {
           // mic input so barge-in detection only sees the user.
           audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
         })
-        // Diagnostic: confirm the island mic actually opened (a working capture
-        // device was granted). If this never logs but "listening" shows, the
-        // mic is unavailable at the OS level — capture can't work.
-        console.info('[voice] island mic opened:', stream.getAudioTracks().map((t) => t.label || 'track').join(', ') || 'no tracks')
       } catch (err) {
         // Was swallowed silently, which hid a dead mic behind a "listening"
         // state. Surface it so the cause of "nothing captured" is visible.
-        console.warn('[voice] island mic getUserMedia FAILED:', (err as Error)?.name, (err as Error)?.message)
+        logClientError('voice.capture', 'island mic getUserMedia failed — nothing can be captured', err)
+        fail('Microphone access denied')
         return
+      }
+      const release = (): void => {
+        stream?.getTracks().forEach((t) => t.stop())
+        stream = null
       }
       if (disposed) {
-        stream.getTracks().forEach((t) => t.stop())
-        stream = null
+        release()
         return
       }
-      const Ctor = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
-      if (!Ctor) {
+      audioCtx = openCaptureContext()
+      if (!audioCtx) {
         // No AudioContext — release the mic stream we already opened instead of
         // leaving it held (mic light on) for the enabled lifetime.
-        stream.getTracks().forEach((t) => t.stop())
-        stream = null
+        release()
+        fail('Audio system unavailable')
         return
       }
-      audioCtx = new Ctor()
       const source = audioCtx.createMediaStreamSource(stream)
       analyser = audioCtx.createAnalyser()
-      analyser.fftSize = 1024
+      // 512 samples ≈ 32 ms at 16 kHz — long enough for a stable RMS, short
+      // enough that the endpoint decision isn't smeared.
+      analyser.fftSize = 512
       sampleBuf = new Uint8Array(analyser.fftSize)
       source.connect(analyser)
+
+      recorder = await createPcmRecorder(audioCtx, source)
+      if (disposed || !recorder) {
+        recorder?.dispose()
+        recorder = null
+        release()
+        // A teardown is not a fault; a recorder that would not build is.
+        if (!disposed) fail('Microphone capture unavailable')
+        return
+      }
       poll = setInterval(tick, POLL_MS)
-    })()
+      // Reached the polling loop → audio really is flowing. Clears any error a
+      // previous attempt left on screen.
+      fail(null)
+    })().catch((err) => {
+      logClientError('voice.capture', 'island capture failed to start', err)
+      fail('Microphone capture failed')
+    })
 
     return () => {
       disposed = true
       if (poll) clearInterval(poll)
       poll = null
-      try {
-        if (recorder && recorder.state !== 'inactive') {
-          recorder.onstop = null
-          recorder.ondataavailable = null
-          recorder.stop()
-        }
-      } catch {
-        /* ignore */
-      }
-      recorder = null
       recording = false
-      try {
-        void audioCtx?.close()
-      } catch {
-        /* ignore */
-      }
+      recorder?.dispose()
+      recorder = null
+      audioCtx?.close().catch((err) => logClientError('voice.capture', 'capture AudioContext close failed', err))
       audioCtx = null
       analyser = null
       sampleBuf = null

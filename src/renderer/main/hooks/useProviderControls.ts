@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import type { ModelInfo } from '@shared/ipc'
 import type { ReasoningEffort } from '@shared/settings'
 import { codexa, hasBridge } from '../lib/api'
+import { swallow } from '@shared/swallow'
 
 export interface ProviderControls {
   models: ModelInfo[]
@@ -51,8 +52,10 @@ export function useProviderControls(): ProviderControls {
       prevKey = key
       if (initial || providerChanged || list.length > 0) setModels(list)
     }
-    void apply().catch(() => undefined)
-    const unsub = codexa.onSettingsChanged(() => void apply().catch(() => undefined))
+    void apply().catch((err) => swallow(err, 'ui.provider_models_failed', { via: 'mount' }, 'warn'))
+    const unsub = codexa.onSettingsChanged(
+      () => void apply().catch((err) => swallow(err, 'ui.provider_models_failed', { via: 'settings' }, 'warn'))
+    )
     return () => { alive = false; unsub() }
   }, [])
 

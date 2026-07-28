@@ -56,7 +56,10 @@ function devOrigin(): string | null {
   if (!raw) return null
   try {
     return new URL(raw).origin
-  } catch {
+  } catch (err) {
+    // A malformed ELECTRON_RENDERER_URL means the dev-origin check can never
+    // match, so every dev-server invoke would be rejected as untrusted. Say why.
+    log.warn('ELECTRON_RENDERER_URL is not a valid URL; dev-origin IPC trust is disabled:', err)
     return null
   }
 }
@@ -66,7 +69,10 @@ export function isTrustedSenderUrl(url: string): boolean {
   let parsed: URL
   try {
     parsed = new URL(url)
-  } catch {
+  } catch (err) {
+    // Unparseable sender URL → untrusted (fail-closed, correct). Bound so the
+    // rejection reason is recoverable when debugging a blocked sender.
+    void err
     return false
   }
   if (parsed.protocol === 'file:') {
@@ -168,7 +174,8 @@ function getExpectedOrigin(url: string): string | null {
     const parsed = new URL(url)
     if (parsed.protocol === 'file:') return null // file:// origins are inconsistent
     return parsed.origin
-  } catch {
+  } catch (err) {
+    void err // unparseable → no origin to compare (fail-closed at the call site)
     return null
   }
 }

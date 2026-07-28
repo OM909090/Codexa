@@ -1,4 +1,5 @@
 import path from 'node:path'
+import { swallow } from '@shared/swallow'
 import { existsSync } from 'node:fs'
 import type { WorkspaceId } from '@shared/types'
 import type { ToolResult } from '../../../contracts'
@@ -436,7 +437,13 @@ export function createMessagingTools(
         const delivered = await wa.sendMessage(jid, message)
         // If this send is part of an owner relay, pin the recipient so their
         // later reply is reported back to the originating workspace (best-effort).
-        try { wa.noteRelaySend?.(typeof input.__taskId === 'string' ? input.__taskId : '', jid) } catch { /* ignore */ }
+        // If this pin fails the recipient's later reply is never reported back to
+        // the workspace agent that asked — the round-trip just never completes.
+        try {
+          wa.noteRelaySend?.(typeof input.__taskId === 'string' ? input.__taskId : '', jid)
+        } catch (err) {
+          swallow(err, 'messaging.note_relay_failed', { channel: 'whatsapp' }, 'warn')
+        }
         return {
           text: delivered
             ? `Sent WhatsApp message to ${who}.`
@@ -482,7 +489,11 @@ export function createMessagingTools(
         await tg.sendMessage(chatId, message)
         // If this send is part of an owner relay, pin the recipient so their
         // later reply is reported back to the originating workspace (best-effort).
-        try { tg.noteRelaySend?.(typeof input.__taskId === 'string' ? input.__taskId : '', String(chatId)) } catch { /* ignore */ }
+        try {
+          tg.noteRelaySend?.(typeof input.__taskId === 'string' ? input.__taskId : '', String(chatId))
+        } catch (err) {
+          swallow(err, 'messaging.note_relay_failed', { channel: 'telegram' }, 'warn')
+        }
         return { text: `Sent Telegram message to chat ${chatId}.` }
       } catch (err) {
         return { text: `Telegram send failed: ${msg(err)}`, isError: true }
@@ -622,8 +633,11 @@ function resolveSourcePath(
   for (const cand of candidates) {
     try {
       if (existsSync(cand)) return cand
-    } catch {
-      /* ignore and try the next candidate */
+    } catch (err) {
+      // SILENT-OK (Wave 2.4): this is a pure existence probe over candidate paths
+      // — "not here, try the next one" is the complete meaning of a failure, and
+      // the loop itself is the handler.
+      void err
     }
   }
   return candidates[0]!

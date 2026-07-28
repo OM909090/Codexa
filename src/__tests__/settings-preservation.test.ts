@@ -42,7 +42,6 @@ import {
   type DeepPartialSettings,
   type ReasoningEffort,
   type Settings,
-  type VoicePersonality,
   type WireFormat
 } from '../shared/settings'
 
@@ -100,13 +99,11 @@ function pickDifferent<T>(rng: () => number, options: readonly T[], current: T):
 // Typed option pools (differ-from-current is enforced by pickDifferent).
 const WIRE_FORMATS: readonly WireFormat[] = ['auto', 'anthropic', 'openai']
 const REASONING: readonly ReasoningEffort[] = ['off', 'low', 'medium', 'high', 'xhigh', 'max']
-const PERSONALITIES: readonly VoicePersonality[] = ['jarvis', 'friday', 'plain']
 const ISLAND_MODES = ['hidden', 'compact', 'persistent'] as const
 const MODELS = ['gpt-4o', 'openai/gpt-4.1', 'minimax/abab6.5', 'anthropic/claude-3-haiku'] as const
 const BASE_URLS = ['https://api.openai.com/v1', 'https://api.anthropic.com', 'https://example.test/v1'] as const
 const SUBAGENT_MODELS = ['gpt-4o-mini', 'anthropic/claude-3-haiku', 'minimax/abab6.5', 'llama3-8b'] as const
 const ENGINES = ['piper', 'coqui', 'system', 'kokoro'] as const
-const WAKE_PHRASES = ['computer', 'friday', 'hey-jarvis', 'athena'] as const
 const ACCENTS = ['#FF3300', '#00CC88', '#123456', '#EDEDF0'] as const
 const TEMPS = [0, 0.2, 0.9, 1.3, 1.8] as const
 const MAX_TOKENS = [0, 128, 512, 2048] as const
@@ -133,10 +130,7 @@ const NON_SECRET_LEAVES: Record<WiredGroup, readonly LeafGen[]> = {
     (_rng, c) => { const v = !c.voice.enabled; return { path: 'voice.enabled', value: v, patch: { voice: { enabled: v } } } },
     (rng, c) => { const v = pickDifferent(rng, RATES, c.voice.rate); return { path: 'voice.rate', value: v, patch: { voice: { rate: v } } } },
     (_rng, c) => { const v = !c.voice.wakeWord; return { path: 'voice.wakeWord', value: v, patch: { voice: { wakeWord: v } } } },
-    (rng, c) => { const v = pickDifferent(rng, WAKE_PHRASES, c.voice.wakeWordPhrase); return { path: 'voice.wakeWordPhrase', value: v, patch: { voice: { wakeWordPhrase: v } } } },
-    (rng, c) => { const v = pickDifferent(rng, ENGINES, c.voice.engine); return { path: 'voice.engine', value: v, patch: { voice: { engine: v } } } },
-    (rng, c) => { const v = pickDifferent(rng, PERSONALITIES, c.voice.personality); return { path: 'voice.personality', value: v, patch: { voice: { personality: v } } } },
-    (_rng, c) => { const v = !c.voice.continuousListen; return { path: 'voice.continuousListen', value: v, patch: { voice: { continuousListen: v } } } }
+    (rng, c) => { const v = pickDifferent(rng, ENGINES, c.voice.engine); return { path: 'voice.engine', value: v, patch: { voice: { engine: v } } } }
   ],
   telegram: [
     (_rng, c) => { const v = !c.telegram.enabled; return { path: 'telegram.enabled', value: v, patch: { telegram: { enabled: v } } } },

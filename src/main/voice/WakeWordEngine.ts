@@ -1,4 +1,6 @@
 import { spawn, execFile, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { swallow } from '@shared/swallow'
+import { report } from '../core/ErrorReporter'
 import { writeFile, mkdtemp, rm } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { tmpdir, homedir } from 'node:os'
@@ -186,6 +188,12 @@ export class WakeWordEngine {
   private starting = false
   private unavailable = false
   private workDir: string | null = null
+  /** The desired listening state: start() sets it true, stop() false. It is
+   *  checked after the async startup awaits so a stop() that lands mid-startup
+   *  (when this.proc is still null and stop() therefore did nothing) is honored
+   *  once the worker spawns — otherwise the mic could stay live after the user
+   *  disabled wake-word. */
+  private want = false
 
   constructor(private readonly handlers: WakeWordHandlers) {}
 
@@ -195,7 +203,9 @@ export class WakeWordEngine {
 
   /** Start always-listening (idempotent). No-op if already running/unavailable. */
   async start(): Promise<void> {
-    if (this.proc || this.starting || this.unavailable) return
+    if (this.unavailable) return
+    this.want = true
+    if (this.proc || this.starting) return
     this.starting = true
     try {
       const py = await this.python()
@@ -207,6 +217,10 @@ export class WakeWordEngine {
       const scriptPath = join(this.workDir, 'wake_worker.py')
       await writeFile(scriptPath, WORKER_SCRIPT, 'utf8')
       this.spawnWorker(py, scriptPath)
+      // If a stop() landed anywhere during the async startup above, this.proc
+      // was still null when it ran, so it did nothing — honor the stop now so a
+      // just-spawned mic process can't linger after the user disabled wake-word.
+      if (!this.want) await this.stop()
     } catch (err) {
       this.markUnavailable((err as Error).message)
     } finally {
@@ -218,6 +232,7 @@ export class WakeWordEngine {
    *  the worker (or its PortAudio stream) doesn't exit promptly — so quitting
    *  never leaves a live mic process behind. */
   async stop(): Promise<void> {
+    this.want = false
     const proc = this.proc
     this.proc = null
     if (proc && proc.exitCode === null && proc.signalCode === null) {
@@ -232,7 +247,9 @@ export class WakeWordEngine {
       }, 1_500)
     }
     if (this.workDir) {
-      await rm(this.workDir, { recursive: true, force: true }).catch(() => undefined)
+      await rm(this.workDir, { recursive: true, force: true }).catch((err) =>
+        swallow(err, 'voice.wakeword_workdir_cleanup_failed')
+      )
       this.workDir = null
     }
   }
@@ -313,11 +330,39 @@ export class WakeWordEngine {
         break
       case 'wake':
         log.info('wake word detected', msg.score ?? '')
-        try { this.handlers.onWake() } catch (err) { log.error('onWake handler failed', err) }
+        // A throwing handler means the wake word FIRED but nothing happened —
+        // indistinguishable from the model never triggering, so the user
+        // reasonably concludes the wake word is broken. Reported rather than
+        // logged so it reaches the diagnostics drawer.
+        try {
+          this.handlers.onWake()
+        } catch (err) {
+          report({
+            code: 'voice.wake_handler_failed',
+            source: 'voice',
+            severity: 'warning',
+            userMessage: 'The wake word was detected but the assistant did not start listening.',
+            error: err,
+            recoverable: true
+          })
+        }
         break
       case 'utterance':
         if (msg.wav) {
-          try { this.handlers.onUtterance(msg.wav) } catch (err) { log.error('onUtterance handler failed', err) }
+          try {
+            this.handlers.onUtterance(msg.wav)
+          } catch (err) {
+            // Worse than the above: the utterance was captured and is now
+            // DISCARDED, so the user spoke and was silently ignored.
+            report({
+              code: 'voice.wake_utterance_failed',
+              source: 'voice',
+              severity: 'warning',
+              userMessage: 'A wake-word utterance was captured but could not be processed.',
+              error: err,
+              recoverable: true
+            })
+          }
         }
         break
       default:

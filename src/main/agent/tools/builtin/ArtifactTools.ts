@@ -71,7 +71,13 @@ export function createArtifactTools(store: ArtifactPersistence): Tool[] {
       const scope = scopeOf(input)
       const name = str(input.name)
       if (!name) return { text: 'Provide an artifact `name`.', isError: true }
-      const art = store.get(scope, name)
+      // Read fallback (Wave 3.6): subagents used to publish under the bare
+      // WORKSPACE while the parent reads under its memory-key scope. Both are now
+      // unified, but artifacts written before that — and any published by the
+      // swarm, whose root genuinely IS the workspace — still live under the old
+      // scope. Look there when the unified scope has nothing, so upgrading does
+      // not make existing hand-offs vanish. Removable after one release.
+      const art = store.get(scope, name) ?? store.get(legacyScopeOf(input, scope), name)
       if (!art) return { text: `No artifact named "${name}". Use list_artifacts to see what exists.`, isError: true }
       return { text: `# ${art.name} (v${art.version}${art.producer ? `, by ${art.producer}` : ''})\n${art.content}` }
     }
@@ -89,7 +95,15 @@ export function createArtifactTools(store: ArtifactPersistence): Tool[] {
     inputSchema: { type: 'object', properties: {} },
     async run(input): Promise<ToolResult> {
       const scope = scopeOf(input)
+      // Union the unified scope with the legacy workspace scope (see read's
+      // fallback above), de-duplicated by name so a re-published artifact is
+      // listed once — at its newer, unified-scope version.
+      const legacy = legacyScopeOf(input, scope)
       const items = store.list(scope, 200)
+      if (legacy !== scope) {
+        const seen = new Set(items.map((a) => a.name))
+        for (const a of store.list(legacy, 200)) if (!seen.has(a.name)) items.push(a)
+      }
       if (items.length === 0) return { text: 'No shared artifacts yet.' }
       const lines = items.map((a) => `- ${a.name} (v${a.version}${a.kind ? `, ${a.kind}` : ''}${a.producer ? `, by ${a.producer}` : ''})`)
       return { text: `Shared artifacts:\n${lines.join('\n')}` }
@@ -102,6 +116,16 @@ export function createArtifactTools(store: ArtifactPersistence): Tool[] {
 function scopeOf(input: Record<string, unknown>): string {
   const scope = str(input.__scope)
   return scope || (isWorkspaceId(input.__workspace) ? input.__workspace : 'assistant')
+}
+
+/**
+ * The pre-unification scope: the bare workspace. Returns `scope` unchanged when
+ * they are already the same (the default lane), so callers can cheaply skip the
+ * extra lookup. See the read fallback in `read_artifact`.
+ */
+function legacyScopeOf(input: Record<string, unknown>, scope: string): string {
+  const ws = isWorkspaceId(input.__workspace) ? input.__workspace : 'assistant'
+  return ws === scope ? scope : ws
 }
 
 function str(v: unknown): string {

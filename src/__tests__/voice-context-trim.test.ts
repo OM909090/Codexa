@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { Orchestrator } from '../main/agent/Orchestrator'
+import { MAX_HISTORY_BUDGET, MAX_HISTORY_BUDGET_VOICE } from '../main/agent/context/ContextAssembler'
 import { setLogSink, type LogLevel } from '../shared/logger'
 import type { ChatMessage, WorkspaceId } from '../shared/types'
 
@@ -168,9 +169,11 @@ describe('voice per-turn context trim (Task 4.4)', () => {
     const typedBudget = typedMem.compactCalls[0]!.maxTokens
     const voiceBudget = voiceMem.compactCalls[0]!.maxTokens
 
-    // Exact ratios lock the fix: typed = window * 0.5, voice = window * 0.25.
-    expect(typedBudget).toBe(Math.floor(CONTEXT_WINDOW * 0.5))
-    expect(voiceBudget).toBe(Math.floor(CONTEXT_WINDOW * 0.25))
+    // Ratios still apply, now CLAMPED to the absolute per-turn history ceilings
+    // (typed MAX_HISTORY_BUDGET, voice MAX_HISTORY_BUDGET_VOICE) so a large model
+    // window can't re-send hundreds of thousands of tokens of history every step.
+    expect(typedBudget).toBe(Math.min(Math.floor(CONTEXT_WINDOW * 0.5), MAX_HISTORY_BUDGET))
+    expect(voiceBudget).toBe(Math.min(Math.floor(CONTEXT_WINDOW * 0.25), MAX_HISTORY_BUDGET_VOICE))
     // The core property: the voice turn's per-turn context is tighter.
     expect(voiceBudget).toBeLessThan(typedBudget)
   })
@@ -180,7 +183,7 @@ describe('voice per-turn context trim (Task 4.4)', () => {
 
     await runTurn(newOrchestrator(makeProvider(), islandMem, makeBus([])), { taskId: 'island-1', island: true })
 
-    expect(islandMem.compactCalls[0]!.maxTokens).toBe(Math.floor(CONTEXT_WINDOW * 0.25))
+    expect(islandMem.compactCalls[0]!.maxTokens).toBe(Math.min(Math.floor(CONTEXT_WINDOW * 0.25), MAX_HISTORY_BUDGET_VOICE))
   })
 
   it('keeps the Math.max(2_000, …) floor for a tiny model window', async () => {
@@ -197,14 +200,14 @@ describe('voice per-turn context trim (Task 4.4)', () => {
   })
 
   it('does NOT over-trim a short in-window voice session (compaction only fires over budget)', async () => {
-    // 2 messages ≈ 2_000 tokens, far under the voice budget (32_000) → no trim.
+    // 2 messages ≈ 2_000 tokens, far under the voice budget (16_000) → no trim.
     const shortMem = new FakeMemory(2, 1_000)
     const events: BusEvent[] = []
 
     await runTurn(newOrchestrator(makeProvider(), shortMem, makeBus(events)), { taskId: 'voice-short', voice: true })
 
     // It STILL fits to the tighter voice budget…
-    expect(shortMem.compactCalls[0]!.maxTokens).toBe(Math.floor(CONTEXT_WINDOW * 0.25))
+    expect(shortMem.compactCalls[0]!.maxTokens).toBe(Math.min(Math.floor(CONTEXT_WINDOW * 0.25), MAX_HISTORY_BUDGET_VOICE))
     // …but nothing was compacted, so no "Context compacted" notice is emitted —
     // a short in-window session is byte-for-byte the same experience as before.
     const compactNotice = events.find(
@@ -241,7 +244,7 @@ describe('voice per-turn context trim (Task 4.4)', () => {
     const firstTokenLine = lines.find((l) => l.scope === 'orchestrator' && l.args[0] === 'voice first-token')
 
     expect(trimLine).toBeDefined()
-    expect((trimLine!.args[1] as { historyBudget: number }).historyBudget).toBe(Math.floor(CONTEXT_WINDOW * 0.25))
+    expect((trimLine!.args[1] as { historyBudget: number }).historyBudget).toBe(Math.min(Math.floor(CONTEXT_WINDOW * 0.25), MAX_HISTORY_BUDGET_VOICE))
     expect((trimLine!.args[1] as { ratio: number }).ratio).toBe(0.25)
     expect((trimLine!.args[1] as { trimEnabled: boolean }).trimEnabled).toBe(true)
 

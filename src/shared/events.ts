@@ -21,8 +21,16 @@ export interface BusEvents {
   'island:state': (state: IslandState) => void
   'voice:state': (state: VoiceState) => void
   'voice:speak': (text: string) => void
-  /** Synthesized TTS audio (data:audio/wav;base64,…) for the renderer to play. */
-  'voice:audio': (dataUrl: string) => void
+  /**
+   * Synthesized TTS audio (data:audio/wav;base64,…) for the renderer to play,
+   * plus the silence to leave AFTER it in ms.
+   *
+   * The gap is per-clip because it is the emotion's, not the session's: a
+   * measured warning wants ~220 ms of space after it and an excited line wants
+   * ~60 ms. Only the synthesizing side knows which was produced, and only the
+   * renderer's scheduler can apply it, so it rides along with the audio.
+   */
+  'voice:audio': (dataUrl: string, gapMs?: number) => void
   'voice:transcript': (text: string) => void
   /** Barge-in: hard-clear the TTS pipeline + renderer audio queue immediately. */
   'voice:flush': () => void
@@ -96,6 +104,12 @@ export interface BusEvents {
   'episode:recorded': (episode: import('./ipc').Episode) => void
   /** The marketplace changed (install/uninstall/enable/status) → renderer refresh. */
   'marketplace:changed': () => void
+  /** A Content Studio timeline changed (create/edit/render/delete) → renderer refresh. */
+  'studio:changed': (payload: { id: string }) => void
+  /** The studio recorded a gathered/generated/rendered asset → File dock refresh. */
+  'studio:asset': (payload: { timelineId: string; asset: import('./video').StudioAsset }) => void
+  /** The studio started/finished fetching or making something → live UI status. */
+  'studio:gathering': (payload: import('./video').StudioGathering) => void
   /** A multi-agent orchestration (Swarm) run emitted a progress update. */
   'orchestration:event': (event: import('./orchestration').OrchEvent) => void
   /**

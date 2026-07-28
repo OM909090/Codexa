@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { swallow } from '@shared/swallow'
 import { writeFile, readFile, rm, mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -6,7 +7,15 @@ import crypto from 'node:crypto'
 import { createLogger } from '@shared/logger'
 import type { VoiceOption } from '@shared/types'
 import type { TTSPlugin, SynthParams, SynthAudio } from '../runtime/types'
+import { prosodyFor } from '../runtime/EmotionAnalyzer'
 import { python, voiceEnv } from './pythonRuntime'
+
+/**
+ * The throwaway utterance used to force a full model load. Short (so warm-up is
+ * quick) but genuinely pronounceable — a punctuation-only string is rejected by
+ * every worker's `no-speakable` guard and would warm nothing.
+ */
+const WARMUP_TEXT = 'Ready.'
 
 /**
  * Base class for TTS plugins backed by a PERSISTENT Python worker.
@@ -40,6 +49,18 @@ export abstract class PythonWorkerPlugin implements TTSPlugin {
     return {}
   }
 
+  /**
+   * Optional hook: inspect the worker's `{"ready":true, …}` line.
+   *
+   * Exists so an engine can report what it actually has rather than the app
+   * guessing. An engine whose speaker set depends on the checkpoint that was
+   * downloaded would drift from a hardcoded list, so the worker can enumerate
+   * what it really has and hand it over here.
+   */
+  protected onReady(_msg: Record<string, unknown>): void {
+    /* engines that need nothing from the ready line ignore it */
+  }
+
   abstract listVoices(): VoiceOption[]
   abstract defaultVoice(): string
 
@@ -55,6 +76,43 @@ export abstract class PythonWorkerPlugin implements TTSPlugin {
   async initialize(): Promise<boolean> {
     if (this.unavailable) return false
     return this.ensureReady()
+  }
+
+  /**
+   * Fully load the model by performing ONE real, throwaway synthesis.
+   *
+   * A worker's `{"ready":true}` line only proves the interpreter imported its
+   * dependencies. Kokoro (and any engine that builds its graph lazily) then does
+   * the actual multi-second model construction inside the FIRST synth request —
+   * which is why the first spoken sentence of a session used to arrive 3–15 s
+   * after the user stopped talking, as unexplained silence.
+   *
+   * Driving a genuine `generate()` here is deliberate: it exercises the exact
+   * path a real utterance takes (pipeline construction → inference → WAV write),
+   * so nothing heavy is left to discover later. Uniform across every worker-based
+   * engine with no per-engine Python changes. Idempotent — a second call hits an
+   * already-loaded model and returns in milliseconds.
+   */
+  async warmup(signal: AbortSignal): Promise<boolean> {
+    if (this.unavailable || signal.aborted) return false
+    const startedAt = Date.now()
+    if (!(await this.ensureReady())) return false
+    try {
+      const audio = await this.generate(
+        WARMUP_TEXT,
+        { voice: this.defaultVoice(), speed: 1, noise: 0.667, emotion: 'neutral', prosody: prosodyFor('neutral') },
+        signal
+      )
+      const ms = Date.now() - startedAt
+      if (audio) this.log.info(`${this.id} warm in ${ms}ms — first spoken sentence will not pay the model load`)
+      else this.log.warn(`${this.id} warmup produced no audio after ${ms}ms`)
+      return audio !== null
+    } catch (err) {
+      // Warmup is an optimization: a failure must never break voice, but it must
+      // be visible, because the symptom otherwise is just "the first reply is slow".
+      this.log.warn(`${this.id} warmup failed (first utterance will pay the model load):`, err)
+      return false
+    }
   }
 
   async generate(text: string, params: SynthParams, signal: AbortSignal): Promise<SynthAudio | null> {
@@ -98,7 +156,11 @@ export abstract class PythonWorkerPlugin implements TTSPlugin {
     })
 
     if (!wavPath || signal.aborted) {
-      if (wavPath) await rm(wavPath, { force: true }).catch(() => undefined)
+      if (wavPath) {
+        await rm(wavPath, { force: true }).catch((err) =>
+          swallow(err, 'voice.tts_clip_cleanup_failed', { engine: this.id })
+        )
+      }
       return null
     }
     try {
@@ -108,7 +170,9 @@ export abstract class PythonWorkerPlugin implements TTSPlugin {
       this.log.warn('could not read synthesized wav:', (err as Error).message)
       return null
     } finally {
-      await rm(wavPath, { force: true }).catch(() => undefined)
+      await rm(wavPath, { force: true }).catch((err) =>
+        swallow(err, 'voice.tts_clip_cleanup_failed', { engine: this.id })
+      )
     }
   }
 
@@ -139,7 +203,9 @@ export abstract class PythonWorkerPlugin implements TTSPlugin {
     this.readyPromise = null
     this.rejectAll()
     if (this.dir) {
-      await rm(this.dir, { recursive: true, force: true }).catch(() => undefined)
+      await rm(this.dir, { recursive: true, force: true }).catch((err) =>
+        swallow(err, 'voice.tts_workdir_cleanup_failed', { engine: this.id })
+      )
       this.dir = null
     }
   }
@@ -256,6 +322,12 @@ export abstract class PythonWorkerPlugin implements TTSPlugin {
     }
     if (msg.ready) {
       this.log.info(`${this.id} worker ready`)
+      try {
+        this.onReady(msg as Record<string, unknown>)
+      } catch (err) {
+        // A bad ready payload must not stop the worker from being usable.
+        this.log.warn(`${this.id} onReady hook threw:`, err)
+      }
       ready(true)
       return
     }

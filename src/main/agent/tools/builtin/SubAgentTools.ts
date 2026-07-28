@@ -76,7 +76,12 @@ export function createSubAgentTools(subagents: ISubAgentService): Tool[] {
         return { text: 'Provide `agents` as a non-empty array of { role, task }.', isError: true }
       }
       try {
-        const summary = await subagents.spawnBatch(parentTaskId, workspace, specs, signal)
+        // Pass the PARENT's scope (the orchestrator injects `__scope` = its
+        // memory key) so the subagents' artifacts land where this task will read
+        // them. Without it they were written under the bare workspace and were
+        // invisible to any task running in a non-default lane (Wave 3.6).
+        const rootScope = typeof input.__scope === 'string' ? input.__scope : undefined
+        const summary = await subagents.spawnBatch(parentTaskId, workspace, specs, signal, rootScope)
         return { text: summary }
       } catch (err) {
         // A batch that throws must surface as a graceful tool error, not reject

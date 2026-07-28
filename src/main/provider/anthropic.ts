@@ -14,8 +14,7 @@
 import type { ChatMessage } from '@shared/types'
 import type { ProviderSettings } from '@shared/settings'
 import type { ProviderStreamEvent } from '../contracts'
-import { tokenService } from './TokenService'
-import { estimateToolTokens } from './TokenService'
+import { tokenService, estimateToolTokens } from './TokenService'
 import { normalizeConvo, fitToContext } from './conversation'
 import { normalizeEffort, thinkingBudget } from './reasoning'
 import { effectiveMaxTokens, isNativeAnthropic } from './wire'
@@ -228,6 +227,27 @@ export async function* parseAnthropicStream(
   // Prompt tokens served from Anthropic's prompt cache (cache_read_input_tokens),
   // when caching is active. 0 when the provider reports none (degrades cleanly).
   let cachedTokens = 0
+  /** Tool id of the content block currently streaming, so its `input_json_delta`
+   *  chunks can be attributed explicitly rather than positionally. */
+  let blockToolId: string | null = null
+  /** Anthropic `cache_creation_input_tokens` — declared in the wire types but
+   *  never read before Wave 3.7, so cache WRITES were billed as free. */
+  let cacheWriteTokens = 0
+  /**
+   * Anthropic reports `input_tokens` EXCLUDING both cache reads and cache
+   * writes, while the shared `ProviderUsage` contract defines `inputTokens` as
+   * the total with `cachedTokens`/`cacheWriteTokens` as subsets. Normalize here
+   * so downstream (cost, budget, metrics) can apply one rule to every provider.
+   */
+  const usageEvent = (): ProviderStreamEvent => ({
+    type: 'usage',
+    usage: {
+      inputTokens: inputTokens + cachedTokens + cacheWriteTokens,
+      outputTokens,
+      cachedTokens,
+      cacheWriteTokens
+    }
+  })
   try {
     for await (const parsed of parseSSE(body)) {
       const ev = parsed as AnthropicStreamEvent
@@ -237,21 +257,36 @@ export async function* parseAnthropicStream(
           if (typeof ev.message?.usage?.cache_read_input_tokens === 'number') {
             cachedTokens = ev.message.usage.cache_read_input_tokens
           }
+          // Anthropic reports cache WRITES here (message_start), not in
+          // message_delta — reading it only from the delta missed it entirely.
+          if (typeof ev.message?.usage?.cache_creation_input_tokens === 'number') {
+            cacheWriteTokens = ev.message.usage.cache_creation_input_tokens
+          }
           break
         case 'content_block_start':
           if (ev.content_block?.type === 'tool_use') {
-            yield {
-              type: 'tool_use',
-              toolId: ev.content_block.id ?? `tool_${ev.index ?? 0}`,
-              toolName: ev.content_block.name ?? ''
-            }
+            blockToolId = ev.content_block.id ?? `tool_${ev.index ?? 0}`
+            yield { type: 'tool_use', toolId: blockToolId, toolName: ev.content_block.name ?? '' }
+          } else {
+            // A text/thinking block: any input_json_delta that follows would not
+            // belong to the previous tool, so forget it rather than mis-attribute.
+            blockToolId = null
           }
           break
         case 'content_block_delta': {
           const d = ev.delta
           if (d?.type === 'text_delta' && d.text) yield { type: 'text', text: d.text }
           else if (d?.type === 'thinking_delta' && d.thinking) yield { type: 'reasoning', text: d.thinking }
-          else if (d?.type === 'input_json_delta' && d.partial_json) yield { type: 'tool_input', inputJson: d.partial_json }
+          // Anthropic streams one content block at a time, so the delta always
+          // belongs to the block that most recently started — but the id is
+          // carried anyway (Wave 3.2) so the consumer never has to rely on that.
+          else if (d?.type === 'input_json_delta' && d.partial_json) {
+            yield {
+              type: 'tool_input',
+              inputJson: d.partial_json,
+              ...(blockToolId ? { toolId: blockToolId } : {})
+            }
+          }
           break
         }
         case 'message_delta':
@@ -262,20 +297,23 @@ export async function* parseAnthropicStream(
             if (typeof ev.usage.input_tokens === 'number') inputTokens = ev.usage.input_tokens
             if (typeof ev.usage.output_tokens === 'number') outputTokens = ev.usage.output_tokens
             if (typeof ev.usage.cache_read_input_tokens === 'number') cachedTokens = ev.usage.cache_read_input_tokens
+            if (typeof ev.usage.cache_creation_input_tokens === 'number') {
+              cacheWriteTokens = ev.usage.cache_creation_input_tokens
+            }
           }
           break
         case 'error':
           yield { type: 'error', message: ev.error?.message ?? 'provider stream error' }
           return
         case 'message_stop':
-          if (inputTokens || outputTokens) yield { type: 'usage', usage: { inputTokens, outputTokens, cachedTokens } }
+          if (inputTokens || outputTokens || cachedTokens || cacheWriteTokens) yield usageEvent()
           yield { type: 'stop' }
           return
         default:
           break
       }
     }
-    if (inputTokens || outputTokens) yield { type: 'usage', usage: { inputTokens, outputTokens, cachedTokens } }
+    if (inputTokens || outputTokens || cachedTokens || cacheWriteTokens) yield usageEvent()
     yield { type: 'stop' }
   } catch (err) {
     // A caller abort (user cancel) surfaces here as an AbortError on the body

@@ -1,9 +1,9 @@
 import type { WorkspaceId } from '@shared/types'
 
 /** Hash-routed top-level views. */
-export type ViewId = 'dashboard' | 'code' | 'browser' | 'telegram' | 'whatsapp' | 'knowledge' | 'orchestrator' | 'marketplace' | 'settings'
+export type ViewId = 'dashboard' | 'code' | 'studio' | 'browser' | 'telegram' | 'whatsapp' | 'knowledge' | 'orchestrator' | 'marketplace' | 'settings'
 
-export const VIEW_IDS: readonly ViewId[] = ['dashboard', 'code', 'browser', 'telegram', 'whatsapp', 'knowledge', 'orchestrator', 'marketplace', 'settings']
+export const VIEW_IDS: readonly ViewId[] = ['dashboard', 'code', 'studio', 'browser', 'telegram', 'whatsapp', 'knowledge', 'orchestrator', 'marketplace', 'settings']
 
 export function isViewId(v: string): v is ViewId {
   return (VIEW_IDS as readonly string[]).includes(v)
@@ -17,6 +17,7 @@ export function viewFromHash(): ViewId {
 export const VIEW_TITLE: Record<ViewId, string> = {
   dashboard: 'Dashboard',
   code: 'Code',
+  studio: 'Content Studio',
   browser: 'Browser',
   telegram: 'Telegram',
   whatsapp: 'WhatsApp',
@@ -30,6 +31,7 @@ export const VIEW_TITLE: Record<ViewId, string> = {
 export const VIEW_WORKSPACE: Partial<Record<ViewId, WorkspaceId>> = {
   dashboard: 'assistant',
   code: 'code',
+  studio: 'studio',
   telegram: 'telegram',
   whatsapp: 'whatsapp'
 }
@@ -43,6 +45,7 @@ export const VIEW_WORKSPACE: Partial<Record<ViewId, WorkspaceId>> = {
 export const WORKSPACE_VIEW: Record<WorkspaceId, ViewId> = {
   assistant: 'dashboard',
   code: 'code',
+  studio: 'studio',
   telegram: 'telegram',
   whatsapp: 'whatsapp'
 }
@@ -53,12 +56,14 @@ export const WORKSPACE_VIEW: Record<WorkspaceId, ViewId> = {
  * when the agent starts browsing:
  *  - `dashboard` / `telegram` / `whatsapp`: right-docked `AgentBrowserPane`.
  *  - `code`: the browser is an editor tab (see CodeWorkspace).
+ *  - `studio`: the browser is a tab in the Content Studio render dock.
  * Any view NOT listed here falls back to navigating to the standalone `browser`
  * view, which frames the native WebContentsView with its own toolbar.
  */
 export const VIEW_EMBEDS_BROWSER: ReadonlySet<ViewId> = new Set<ViewId>([
   'dashboard',
   'code',
+  'studio',
   'telegram',
   'whatsapp'
 ])
@@ -66,6 +71,7 @@ export const VIEW_EMBEDS_BROWSER: ReadonlySet<ViewId> = new Set<ViewId>([
 export const WORKSPACE_ACCENT: Record<WorkspaceId, string> = {
   assistant: 'var(--cdx-ws-assistant)',
   code: 'var(--cdx-ws-code)',
+  studio: 'var(--cdx-ws-studio)',
   telegram: 'var(--cdx-ws-telegram)',
   whatsapp: 'var(--cdx-ws-whatsapp)'
 }

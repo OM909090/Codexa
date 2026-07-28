@@ -133,7 +133,9 @@ describe('parseOpenAIStream fault handling', () => {
     )
     expect(events).toContainEqual({ type: 'text', text: 'Hello' })
     expect(events).toContainEqual({ type: 'tool_use', toolId: 'call_1', toolName: 'search' })
-    expect(events).toContainEqual({ type: 'tool_input', inputJson: '{"q":1}' })
+    // The id is carried on the ARGUMENT deltas too (Wave 3.2), so a consumer never
+    // has to infer which parallel call a fragment belongs to.
+    expect(events).toContainEqual({ type: 'tool_input', toolId: 'call_1', inputJson: '{"q":1}' })
     expect(events).toContainEqual({
       type: 'usage',
       usage: { inputTokens: 10, outputTokens: 5, cachedTokens: 0, reasoningTokens: 0 }

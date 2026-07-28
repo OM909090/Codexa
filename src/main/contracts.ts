@@ -63,6 +63,10 @@ export const KEYS = {
   lifecycle: 'core.lifecycle',
   fanout: 'core.fanout',
   channelHealth: 'core.channelHealth',
+  /** Bounded ring of the last reported AppErrors (Wave 2.7 diagnostics). */
+  errorLog: 'core.errorLog',
+  /** Counters over the failure events already on the bus (Wave 2.7). */
+  metrics: 'core.metrics',
   database: 'core.database',
   security: 'security.gateway',
   pathValidator: 'security.pathValidator',
@@ -97,6 +101,7 @@ export const KEYS = {
   browser: 'system.browser',
   file: 'services.file',
   documents: 'services.documents',
+  video: 'services.video',
   fileViewer: 'services.fileViewer',
   terminal: 'services.terminal',
   telegram: 'services.telegram',
@@ -105,6 +110,10 @@ export const KEYS = {
   marketplace: 'agent.marketplace',
   appIndexer: 'system.appIndexer',
   agentComm: 'agent.comm',
+  /** The master Content-workspace gateway: accepts + stores (provenance-tagged)
+   *  all data other workspaces send into the content workspace, and serves it
+   *  back on referral. Also the safe harbour for a deleted project's folder. */
+  contentGateway: 'agent.contentGateway',
   windowMain: 'windows.main',
   windowIsland: 'windows.island',
   windowOverlay: 'windows.overlay'
@@ -133,8 +142,28 @@ export interface IEventBus {
 
 export type LifecyclePhase = 'pre-init' | 'init' | 'post-init'
 export interface ILifecycleManager {
+  /** A hook `boot()` AWAITS. Use for cheap, ordered work the next phase needs. */
   on(phase: LifecyclePhase, name: string, fn: () => void | Promise<void>): void
+  /**
+   * A hook that is STARTED during its phase but not awaited — for slow work
+   * (network connects, index catch-up) that must not delay boot. Its rejection
+   * is still routed to the same failure sink as {@link on}, which is the whole
+   * point: the previous pattern (`() => { void service.start() }`) started the
+   * work and then discarded any error, so `lifecycle.hook_failed` could never
+   * fire for it. Pass `delayMs` to defer the start off the boot critical path.
+   */
+  onDetached(
+    phase: LifecyclePhase,
+    name: string,
+    fn: () => void | Promise<void>,
+    delayMs?: number
+  ): void
   boot(): Promise<void>
+  /**
+   * Resolve once every detached hook has settled. Test-only — production never
+   * waits on this (that would defeat the purpose of detaching).
+   */
+  settleDetached(): Promise<void>
 }
 
 // ── Database ────────────────────────────────────────────────────────────────
@@ -148,6 +177,20 @@ export interface ProviderStreamEvent {
   type: 'text' | 'reasoning' | 'tool_use' | 'tool_input' | 'stop' | 'usage' | 'error' | 'notice'
   text?: string
   toolName?: string
+  /**
+   * Which tool call this event belongs to.
+   *
+   * Required on `tool_use`. REQUIRED IN PRACTICE on `tool_input` too (Wave 3.2):
+   * OpenAI-compatible providers interleave argument deltas for several
+   * `tool_calls[].index` values in one stream, and without an id the consumer can
+   * only guess — the previous code appended every delta to the most RECENTLY
+   * started call, so with two parallel calls tool 0's arguments were written onto
+   * tool 1. That produces a confidently wrong action, not an error.
+   *
+   * Consumers must still tolerate its absence and fall back to the newest call,
+   * so an adapter that cannot supply it degrades to the old behaviour rather than
+   * dropping arguments.
+   */
   toolId?: string
   inputJson?: string
   usage?: ProviderUsage
@@ -170,8 +213,28 @@ export interface ProviderUsage {
   model?: string
   /** Wall-clock request latency in milliseconds (request start → stream end). */
   latencyMs?: number
-  /** Prompt tokens served from a provider-side prompt cache, when reported. */
+  /**
+   * Prompt tokens served from a provider-side prompt cache (cache READS), when
+   * reported.
+   *
+   * ALWAYS A SUBSET OF {@link inputTokens}. The two providers disagree natively —
+   * OpenAI's `prompt_tokens` includes cached tokens, Anthropic's `input_tokens`
+   * excludes both cache reads and cache writes — so each parser NORMALIZES to
+   * this rule before yielding. Without that, the same two numbers meant
+   * different things depending on the provider, and the cost formula was wrong in
+   * opposite directions for each (Wave 3.7).
+   */
   cachedTokens?: number
+  /**
+   * Prompt tokens spent WRITING to the provider-side prompt cache, when reported
+   * (Anthropic `cache_creation_input_tokens`; OpenAI does not bill these
+   * separately, so it stays 0/absent there).
+   *
+   * Also a subset of {@link inputTokens}. Billed at a PREMIUM over normal input,
+   * which is why it needs its own tier rather than being folded into the base
+   * rate — writing a large cache is the most expensive kind of prompt token.
+   */
+  cacheWriteTokens?: number
   /** Reasoning/thinking tokens spent, when the provider reports them. */
   reasoningTokens?: number
 }
@@ -357,7 +420,14 @@ export interface ISubAgentService {
     parentTaskId: string,
     workspace: WorkspaceId,
     specs: SubAgentSpec[],
-    signal: AbortSignal
+    signal: AbortSignal,
+    /**
+     * The parent task's artifact/blackboard scope (its memory key). Subagents
+     * publish artifacts under THIS scope so the parent can read what they wrote;
+     * omitting it falls back to the workspace, which is the correct root for the
+     * swarm and preserves the previous behaviour. See Wave 3.6.
+     */
+    rootScope?: string
   ): Promise<string>
   /**
    * Like {@link spawnBatch} but also returns the structured per-subagent
@@ -368,7 +438,9 @@ export interface ISubAgentService {
     parentTaskId: string,
     workspace: WorkspaceId,
     specs: SubAgentSpec[],
-    signal: AbortSignal
+    signal: AbortSignal,
+    /** See {@link ISubAgentService.spawnBatch}. */
+    rootScope?: string
   ): Promise<{ text: string; results: SubAgentRunResult[] }>
   /**
    * Inject user guidance into a subagent — to unblock it after a failure, or to
@@ -460,15 +532,39 @@ export interface MarketplaceRecord {
   enabled: boolean
   installedAt: number
   updatedAt: number
+  /**
+   * FULL SKILL.md body, persisted in its own column and deliberately NOT
+   * returned by {@link MarketplacePersistence.list} — that runs per agent turn,
+   * and deserializing every skill's markdown there would cost hundreds of KB of
+   * parsing per turn. Fetch on demand with
+   * {@link MarketplacePersistence.getBody}.
+   */
+  body?: string
+}
+
+/**
+ * Resolve a skill record's body, preferring the dedicated `body` column and
+ * falling back to the legacy inline `install.skill.prompt` (pre-v25 installs,
+ * which were truncated to 1600 chars). Returns '' when neither is present.
+ */
+export function resolveSkillBody(rec: Pick<MarketplaceRecord, 'body' | 'install'>): string {
+  const full = typeof rec.body === 'string' ? rec.body.trim() : ''
+  if (full) return full
+  const legacy = rec.install?.skill?.prompt
+  return typeof legacy === 'string' ? legacy.trim() : ''
 }
 
 /** Persistence seam for the marketplace registry (null = in-memory only). */
 export interface MarketplacePersistence {
+  /** Registry metadata for every installed item. Excludes skill bodies by
+   *  design — this is a per-turn hot path. */
   list(): MarketplaceRecord[]
   get(id: string): MarketplaceRecord | undefined
   upsert(rec: MarketplaceRecord): void
   setEnabled(id: string, enabled: boolean): void
   remove(id: string): void
+  /** The full SKILL.md body for one record, loaded on demand. */
+  getBody(id: string): string | undefined
 }
 
 export interface IMarketplaceService {
@@ -484,10 +580,37 @@ export interface IMarketplaceService {
   setEnabled(id: string, enabled: boolean): MarketplaceItem[]
   /** Browse/search ClawHub skills live (empty query = curated list). */
   browseSkills(query: string, sort?: string, cursor?: string): Promise<ClawSkillPage>
-  /** Install a ClawHub skill by slug (downloads SKILL.md, injects as a playbook). */
+  /** Install a ClawHub skill by slug (downloads SKILL.md, stores it whole). */
   installSkill(slug: string): Promise<MarketplaceItem[]>
-  /** Enabled skills' combined system-prompt addon for a workspace ('' if none). */
-  skillContextFor(workspace: WorkspaceId): string
+  /** Install every SKILL.md in a public git repo (`owner/repo` or https URL). */
+  installSkillRepo(ref: string): Promise<MarketplaceItem[]>
+  /**
+   * Discover the most-starred public skill repositories on GitHub for a query.
+   * A pure read (no clone/install) — hand a returned `ref` to `installSkillRepo`.
+   */
+  discoverSkillRepos(query: string, limit?: number): Promise<import('@shared/ipc').SkillRepoCandidate[]>
+  /** Register skills already on disk in the conventional directories. */
+  syncLocalSkills(roots?: string[]): Promise<number>
+  /**
+   * TIER 0 of skill disclosure — the always-on prompt block: a category census
+   * plus any skill confidently matching `prompt`. Only names and one-line
+   * summaries; never full bodies. `prompt` is optional (omitted ⇒ census only).
+   */
+  skillContextFor(workspace: WorkspaceId, prompt?: string): string
+  /** TIER 1 — ranked search over installed skill metadata (the `find_skills` tool). */
+  findSkills(workspace: WorkspaceId, query: string, limit?: number): string
+  /** TIER 2 — one skill's full body, on demand (the `load_skill` tool). */
+  loadSkill(workspace: WorkspaceId, name: string): string
+  /**
+   * Every installed skill WITH its full body, for the local skills manager UI.
+   * Distinct from the agent-facing tiers: the manager needs bodies to display and
+   * edit, whereas the agent loads them one at a time on demand.
+   */
+  listInstalledSkills(): import('@shared/ipc').InstalledSkill[]
+  /** Apply an edit to one installed skill. Returns the updated record. */
+  updateSkill(id: string, patch: import('@shared/ipc').SkillUpdate): import('@shared/ipc').InstalledSkill
+  /** Delete one installed skill. Returns true when a record was removed. */
+  deleteSkill(id: string): boolean
   /** Boot hook: connect enabled MCP servers (non-blocking, off the loop). */
   initEnabled(): Promise<void>
 }
@@ -650,6 +773,8 @@ export interface IIdentityService {
   updateProfile(scope: string, patch: Partial<ContactProfile>): ContactProfile
   getSummary(scope: string): string
   saveSummary(scope: string, text: string): void
+  /** Erase a scope's persisted digest (see `DigestStore.deleteSummary`). */
+  deleteSummary(scope: string): void
   /** Durable free-form memory: store any important fact/command/secret. */
   addMemory(text: string, opts?: { label?: string; scope?: string }): MemoryNote
   listMemories(scope?: string): MemoryNote[]
@@ -716,6 +841,11 @@ export interface AgentCommRelayInput {
   intent: string
   /** Optional caller-supplied provenance; the service supplies a default. */
   provenance?: string
+  /** When false, this relay is a one-shot NOTIFICATION (e.g. a target's reply
+   *  routed back to the sender) — the service will NOT route a further reply
+   *  back, so two agents can never ping-pong. Defaults to true (a request that
+   *  gets an async reply-back). */
+  expectReply?: boolean
 }
 
 export interface AgentCommResult {
@@ -735,6 +865,107 @@ export interface IAgentCommService {
   relay(input: AgentCommRelayInput, signal?: AbortSignal): Promise<AgentCommResult>
   /** Most-recent exchanges (newest first) to seed the UI before live pushes. */
   recent(limit?: number): AgentCommRecord[]
+}
+
+// ── Content workspace gateway (the master inbox for cross-workspace data) ────
+// The content workspace runs many sessions on different reels at once, so there
+// is no single well-known session another workspace can address. The gateway is
+// that single, stable destination: ONE master that accepts everything sent INTO
+// the content workspace, stores it tagged with WHO sent it, and serves it on
+// referral to the content agents (recording WHO retrieved it). It is also where
+// a deleted project's folder is moved so nothing is lost on delete.
+
+/** One retrieval of a gateway item — WHO pulled it and WHEN (provenance OUT). */
+export interface ContentGatewayRetrieval {
+  byWorkspace: WorkspaceId
+  at: number
+}
+
+/** A file carried by a gateway item, COPIED into the gateway's own store. */
+export interface ContentGatewayFile {
+  name: string
+  /** Absolute path INSIDE the gateway store (the master's copy). */
+  path: string
+  bytes?: number
+  /** Where it was copied FROM (the file's provenance). */
+  sourcePath?: string
+}
+
+/** A provenance-tagged item deposited into the content workspace's master
+ *  gateway: WHO sent it, WHAT it is, the files it carried, and who has since
+ *  retrieved it. */
+export interface ContentGatewayItem {
+  id: string
+  /** The workspace that sent this data into the content gateway (provenance IN). */
+  fromWorkspace: WorkspaceId
+  /** Originating task id, for correlation with the agent-network log. */
+  fromTaskId?: string
+  /** Free-text payload / instruction that came with the data. */
+  text?: string
+  /** Short human label/category for the item. */
+  note?: string
+  /** Files copied into the gateway's own store. */
+  files: ContentGatewayFile[]
+  createdAt: number
+  /** Every retrieval so far — who pulled this item and when. */
+  retrievals: ContentGatewayRetrieval[]
+}
+
+/** Compact listing view (provenance IN + provenance OUT) for the overview. */
+export interface ContentGatewayItemSummary {
+  id: string
+  fromWorkspace: WorkspaceId
+  note?: string
+  /** Truncated preview of the text payload. */
+  preview?: string
+  fileCount: number
+  createdAt: number
+  /** Who has retrieved it so far (newest first). */
+  retrievedBy: ContentGatewayRetrieval[]
+}
+
+/** What {@link IContentGatewayService.deposit} accepts. */
+export interface ContentGatewayDepositInput {
+  fromWorkspace: WorkspaceId
+  fromTaskId?: string
+  text?: string
+  note?: string
+  /** Absolute source file paths to COPY into the gateway store. */
+  files?: string[]
+}
+
+/** What {@link IContentGatewayService.retrieve} accepts (referral-based pull). */
+export interface ContentGatewayRetrieveInput {
+  /** The content-workspace agent asking for the data (recorded as the retriever). */
+  byWorkspace: WorkspaceId
+  /** Only items sent by this workspace (e.g. 'whatsapp'). */
+  from?: WorkspaceId
+  /** A specific item id. */
+  id?: string
+  /** Free-text filter over note/text. */
+  query?: string
+  limit?: number
+}
+
+/**
+ * The MASTER Content-workspace gateway — the single service that ACCEPTS all
+ * data other workspaces send into the content workspace, stores it
+ * provenance-tagged (who sent what), and SERVES it on referral to the content
+ * workspace's own agents (recording who retrieved what). Also the safe harbour
+ * for a deleted session/project's folder, so nothing is lost on delete.
+ */
+export interface IContentGatewayService {
+  /** Accept + store one provenance-tagged item from another workspace. */
+  deposit(input: ContentGatewayDepositInput): Promise<ContentGatewayItem>
+  /** Provenance overview: who sent what, and who retrieved it (newest first). */
+  list(limit?: number): Promise<ContentGatewayItemSummary[]>
+  /** Serve matching items to a content agent, RECORDING the retrieval. */
+  retrieve(input: ContentGatewayRetrieveInput): Promise<ContentGatewayItem[]>
+  /** Drop an item + its files (purge rarely-used data). */
+  purge(id: string): Promise<boolean>
+  /** Move a folder (a deleted session/project's data) into the gateway's
+   *  archive under a name derived from `label`, so delete never loses data. */
+  archiveFolder(input: { label: string; dir: string }): Promise<{ archivedTo: string } | null>
 }
 
 export interface ISessionService {
@@ -1312,7 +1543,7 @@ export interface IBrowserController {
   reload(workspace?: WorkspaceId): void
   /** Click at normalized [0,1] coordinates within the browser viewport. */
   click(nx: number, ny: number, workspace?: WorkspaceId): Promise<void>
-  type(text: string, workspace?: WorkspaceId): Promise<void>
+  type(text: string, workspace?: WorkspaceId, opts?: { signal?: AbortSignal }): Promise<void>
   key(combo: string, workspace?: WorkspaceId): Promise<void>
   scroll(nx: number, ny: number, dy: number, workspace?: WorkspaceId): Promise<void>
   /** PNG data-URL of the current page. */
@@ -1327,6 +1558,19 @@ export interface IBrowserController {
   /** DevTools-grade inspection of the element at a normalized [0,1] point. */
   inspectAt(nx: number, ny: number, workspace?: WorkspaceId): Promise<ClipInspect | null>
   state(workspace?: WorkspaceId): BrowserState
+  /**
+   * Browser profile (isolated cookie jar / storage partition) active for a
+   * workspace. Distinct profiles keep separate logins genuinely separate — a
+   * single shared partition made every logged-in account linkable, which is the
+   * signal platforms cluster on when banning.
+   */
+  profileFor(workspace?: WorkspaceId): string
+  /**
+   * Switch a workspace to another browser profile. Destroys the current view so
+   * the next use is created against the new partition (cookies cannot be
+   * reassigned on a live session). Returns the sanitized profile name applied.
+   */
+  setProfile(workspace?: WorkspaceId, profile?: string): string
 }
 
 // ── Files / terminal / apps ──────────────────────────────────────────────────
@@ -1351,3 +1595,248 @@ export interface IAppIndexer {
 
 // re-export AgentEvent for convenience to domains that emit it
 export type { AgentEvent }
+
+
+// ── Content Studio (timeline-based video production) ─────────────────────────
+/** Options for adding a visual clip (video segment or held image) to a timeline. */
+export interface AddClipInput {
+  /** Absolute path or http(s) URL of the source media. */
+  source: string
+  /** 'video' (default) or 'image' (held for `durationSec`). */
+  kind?: 'video' | 'image'
+  /** Duration on the timeline in seconds. Video: auto-probed when omitted; image: required. */
+  durationSec?: number
+  /** Compositing layer (0 = base). */
+  layer?: number
+  /** In/out trim within the source media (seconds, video only). */
+  inPoint?: number
+  outPoint?: number
+  /** On-screen label burned over the clip. */
+  label?: string
+  /** Transition INTO this clip from the previous one. */
+  transition?: { kind: import('@shared/video').TransitionKind; durationSec: number }
+}
+
+/** Tier-0 visual adjustments applied to a clip (all free ffmpeg filters). */
+export interface ClipStyleInput {
+  crop?: import('@shared/video').CropRegion
+  rotate?: 0 | 90 | 180 | 270
+  flipH?: boolean
+  flipV?: boolean
+  color?: import('@shared/video').ColorGrade
+  blur?: number
+  vignette?: boolean
+  grain?: number
+  kenBurns?: import('@shared/video').KenBurns
+}
+
+/** Add a TEXT overlay (hook/title/CTA) placed anywhere on the frame. */
+export interface OverlayTextInput {
+  text: string
+  startSec: number
+  endSec: number
+  /** Normalized anchor position 0..1 (default centre 0.5, 0.5). */
+  x?: number
+  y?: number
+  anchor?: import('@shared/video').OverlayAnchor
+  fontSize?: number
+  color?: string
+  /** Background box colour (draws a box behind the text when set). */
+  bg?: string
+  bgOpacity?: number
+  opacity?: number
+  animation?: import('@shared/video').OverlayAnimation
+  animationDurationSec?: number
+  fontFile?: string
+}
+
+/** Add an IMAGE overlay (logo/sticker/still) placed anywhere on the frame. */
+export interface OverlayImageInput {
+  source: string
+  startSec: number
+  endSec: number
+  x?: number
+  y?: number
+  anchor?: import('@shared/video').OverlayAnchor
+  /** Width as a fraction of the frame width, 0..1 (default 0.3). */
+  scale?: number
+  opacity?: number
+  rotate?: number
+  animation?: import('@shared/video').OverlayAnimation
+  animationDurationSec?: number
+}
+
+/** Patch fields for an existing overlay (only provided fields change). */
+export interface OverlayPatch {
+  text?: string
+  startSec?: number
+  endSec?: number
+  x?: number
+  y?: number
+  anchor?: import('@shared/video').OverlayAnchor
+  fontSize?: number
+  color?: string
+  bg?: string
+  bgOpacity?: number
+  opacity?: number
+  scale?: number
+  rotate?: number
+  animation?: import('@shared/video').OverlayAnimation
+  animationDurationSec?: number
+  source?: string
+}
+
+/**
+ * The Content Studio engine: owns timelines (the single source of truth) and
+ * turns them into rendered video via ffmpeg. The agent drives this ENTIRELY
+ * through the video_* tools; it never edits pixels. Degrades to a safe no-op
+ * store when there is no writable directory.
+ */
+export interface IVideoService {
+  /** Create a new, empty timeline. */
+  create(input: { title?: string; aspect?: import('@shared/video').AspectRatio; fps?: number }): import('@shared/video').Timeline
+  /** Fetch one timeline (full), or null. */
+  get(id: string): import('@shared/video').Timeline | null
+  /** List all timelines as lightweight summaries. */
+  list(): import('@shared/video').TimelineSummary[]
+  /** Delete a timeline and its rendered outputs. */
+  delete(id: string): boolean
+  /** Append/insert a visual clip (auto-probes duration for video when omitted). */
+  addClip(id: string, input: AddClipInput): Promise<import('@shared/video').Timeline>
+  /** Adjust a clip's in/out trim or timeline duration. */
+  trimClip(id: string, clipId: string, input: { inPoint?: number; outPoint?: number; durationSec?: number }): import('@shared/video').Timeline
+  /** Split a clip into two at a timeline offset (seconds from the clip start). */
+  splitClip(id: string, clipId: string, atSec: number): import('@shared/video').Timeline
+  /** Set the transition INTO a clip. */
+  setTransition(id: string, clipId: string, kind: import('@shared/video').TransitionKind, durationSec: number): import('@shared/video').Timeline
+  /** Set a clip's playback speed multiplier (0.1–10; 1 = normal). */
+  setSpeed(id: string, clipId: string, speed: number): import('@shared/video').Timeline
+  /** Play a clip backwards (video only). */
+  setReverse(id: string, clipId: string, reverse: boolean): import('@shared/video').Timeline
+  /** Add a burned caption cue. */
+  addSubtitle(id: string, input: { text: string; startSec: number; endSec: number; style?: import('@shared/video').SubtitleCue['style'] }): import('@shared/video').Timeline
+  /** Remove ONE caption cue by id. */
+  removeSubtitle(id: string, cueId: string): import('@shared/video').Timeline
+  /** Remove EVERY caption cue. */
+  clearSubtitles(id: string): import('@shared/video').Timeline
+  /** Edit one caption cue in place (text / timing / style) without stacking a new one. */
+  updateSubtitle(
+    id: string,
+    cueId: string,
+    patch: { text?: string; startSec?: number; endSec?: number; style?: import('@shared/video').SubtitleCue['style'] }
+  ): import('@shared/video').Timeline
+  /** Add a free-floating TEXT overlay (hook/title/CTA) placed anywhere on the frame. */
+  addTextOverlay(id: string, input: OverlayTextInput): import('@shared/video').Timeline
+  /** Add a free-floating IMAGE overlay (logo/sticker/still) placed anywhere on the frame. */
+  addImageOverlay(id: string, input: OverlayImageInput): import('@shared/video').Timeline
+  /** Edit an existing overlay in place (position/size/text/animation/…). */
+  updateOverlay(id: string, overlayId: string, patch: OverlayPatch): import('@shared/video').Timeline
+  /** Remove ONE overlay by id. */
+  removeOverlay(id: string, overlayId: string): import('@shared/video').Timeline
+  /** Remove EVERY overlay. */
+  clearOverlays(id: string): import('@shared/video').Timeline
+  /** Append one catalogued operation (see `@shared/studio/ops`) to a clip's effect stack. */
+  applyOp(id: string, clipId: string, op: string, params?: Record<string, unknown>): { opId: string; label: string; summary: string }
+  /** Retune or bypass an applied operation. */
+  updateOp(id: string, clipId: string, opId: string, patch: { params?: Record<string, unknown>; enabled?: boolean }): void
+  /** Remove one operation from a clip, or its whole stack when opId is omitted. */
+  removeOp(id: string, clipId: string, opId?: string): { remaining: number }
+  /** Add a voiceover audio clip. */
+  addVoiceover(id: string, input: { source: string; startSec?: number; gainDb?: number }): import('@shared/video').Timeline
+  /** Add a background music audio clip. */
+  addMusic(id: string, input: { source: string; startSec?: number; gainDb?: number; fadeIn?: number; fadeOut?: number }): import('@shared/video').Timeline
+  /** Generate a voiceover from text with the local, free Kokoro TTS engine and add it as a voice clip. */
+  synthesizeVoiceover(
+    id: string,
+    input: { text: string; voice?: string; speed?: number; startSec?: number; gainDb?: number }
+  ): Promise<{ timeline: import('@shared/video').Timeline; path: string; message: string }>
+  /** Move a clip to a new timeline start. */
+  moveClip(id: string, clipId: string, startSec: number): import('@shared/video').Timeline
+  /** Remove a clip (video or audio) by id. */
+  removeClip(id: string, clipId: string): import('@shared/video').Timeline
+  /** Apply free visual adjustments (crop/rotate/flip/colour/blur/vignette/grain/Ken Burns) to a clip. */
+  styleClip(id: string, clipId: string, style: ClipStyleInput): import('@shared/video').Timeline
+  /** Toggle free audio cleanup (loudness-normalize / denoise) on one or all audio clips, and music ducking. */
+  cleanupAudio(id: string, input: { clipId?: string; normalize?: boolean; denoise?: boolean; duckMusic?: boolean }): import('@shared/video').Timeline
+  /** Detect silent ranges in a media file (free `silencedetect`) so gaps can be trimmed. */
+  findSilence(input: { source: string; thresholdDb?: number; minSilenceSec?: number }): Promise<{ source: string; ranges: Array<{ start: number; end: number }>; message: string }>
+  /** Import local media (already-picked absolute paths): copy each into the project's assets folder and add it — video/image as a visual clip, audio as a music bed. */
+  importAsset(id: string, sources: string[]): Promise<import('@shared/video').Timeline>
+  /** Auto-generate caption cues by transcribing a media source with the local, free Whisper engine (segment-level timings). */
+  autoCaption(
+    id: string,
+    input: { source: string; offsetSec?: number; maxCues?: number; style?: import('@shared/video').SubtitleCue['style']; model?: string }
+  ): Promise<{ timeline: import('@shared/video').Timeline; added: number; message: string }>
+  /** Detect scene-cut timestamps in a media file (free ffmpeg scene detection). */
+  detectScenes(input: { source: string; threshold?: number }): Promise<{ source: string; cuts: number[]; message: string }>
+  /** Detect tempo (BPM) + beat grid for cut-on-beat editing (free; needs librosa). */
+  detectBeats(input: { source: string }): Promise<{ source: string; bpm?: number; beats: number[]; message: string }>
+  /** Download a media file by URL. With `timelineId` it lands in that project's own
+   *  downloads/ folder and is recorded in its asset ledger (free; needs yt-dlp). */
+  downloadMedia(input: { url: string; timelineId?: string }): Promise<{ path?: string; message: string }>
+  /** Every file gathered/produced for a project (newest first) — the File dock feed. */
+  listAssets(id: string): Promise<import('@shared/video').StudioAsset[]>
+  /** Read ONE recorded asset as a data URL for inline preview (jailed + size-capped). */
+  previewAssetDataUrl(id: string, file: string): Promise<{ dataUrl: string; kind: string } | null>
+  /** Grab a still frame from a media source into the project's assets/ (free ffmpeg); also returns it as a data URL for vision. */
+  extractThumbnail(id: string, input: { source: string; atSec?: number; width?: number }): Promise<{ path: string; dataUrl?: string; message: string }>
+  /** Sample evenly-spaced frames from a media source as data URLs so a vision agent can SEE the content. */
+  sampleFrames(input: { source: string; count?: number; width?: number }): Promise<{
+    source: string
+    frames: Array<{ atSec: number; dataUrl: string }>
+    message: string
+  }>
+  /** Inspect a media file's structure (duration/dimensions/fps/codecs/audio) via ffprobe. */
+  probe(input: { source: string }): Promise<{
+    source: string
+    info: { durationSec?: number; width?: number; height?: number; fps?: number; hasAudio: boolean; videoCodec?: string; audioCodec?: string; sizeBytes?: number } | null
+    message: string
+  }>
+  /** Read the timeline's most recent render as a data URL for the inline studio player (null when none/too large). */
+  previewDataUrl(id: string): Promise<{ dataUrl: string; format: import('@shared/video').RenderFormat; path: string } | null>
+  /** Analyse a reference video into an editing fingerprint (cut rhythm, loudness, speech) and persist it to the pattern store. */
+  analyzeReference(input: { source: string; sceneThreshold?: number; transcribe?: boolean }): Promise<{
+    source: string
+    fingerprint: import('@shared/video').EditingFingerprint
+    savedTo?: string
+    message: string
+  }>
+  /** QC the last render against Instagram/short-form specs (and optionally match a reference fingerprint). */
+  qcCheck(
+    id: string,
+    input?: { referenceSource?: string; targetLufs?: number }
+  ): Promise<{ ok: boolean; checks: Array<{ name: string; pass: boolean; detail: string }>; summary: string }>
+  /** List saved editing-fingerprint patterns (persisted by analyzeReference). */
+  listPatterns(): Promise<Array<{ id: string; source?: string; aspect?: string; durationSec?: number; cutsPerMin?: number; avgShotSec?: number; loudnessLufs?: number; wpm?: number; hook?: string }>>
+  /** Recall one saved fingerprint by its id (filename stem) or source path/URL. */
+  recallPattern(idOrSource: string): Promise<{ id: string; fingerprint: import('@shared/video').EditingFingerprint } | null>
+  /** Re-time the video clips onto a music beat grid (cut on the beat). */
+  syncCutsToBeats(id: string, input?: { source?: string; beats?: number[] }): Promise<{ timeline: import('@shared/video').Timeline; adjusted: number; bpm?: number; message: string }>
+  /** One-call assembly line: assets → optional voiceover/captions/music/beat-sync/polish → render + QC. */
+  autoProduce(input: {
+    title?: string
+    aspect?: import('@shared/video').AspectRatio
+    sources: string[]
+    perClipSec?: number
+    voiceoverText?: string
+    captions?: Array<{ text: string; startSec?: number; endSec?: number }>
+    musicSource?: string
+    syncToBeats?: boolean
+    normalizeAudio?: boolean
+    render?: boolean
+  }): Promise<{ timelineId: string; timeline: import('@shared/video').Timeline; render?: import('@shared/video').RenderResult; qc?: { ok: boolean; summary: string }; message: string }>
+  /** Generate an image from a text prompt with a local, free model (degrades when unavailable). */
+  generateImage(
+    id: string,
+    input: { prompt: string; negativePrompt?: string; width?: number; height?: number; steps?: number; seed?: number; model?: string }
+  ): Promise<{ path?: string; dataUrl?: string; message: string }>
+  /** Rasterize agent-authored SVG markup into a PNG scene in the project (free/local: headless Chromium, cairosvg fallback). */
+  generateSvg(
+    id: string,
+    input: { svg: string; width?: number; height?: number }
+  ): Promise<{ path?: string; dataUrl?: string; message: string }>
+  /** Render the timeline to a video file via ffmpeg. */
+  render(id: string, input?: { format?: import('@shared/video').RenderFormat }): Promise<import('@shared/video').RenderResult>
+  /** Render (if needed) and finalize/copy to a destination path. */
+  export(id: string, input?: { format?: import('@shared/video').RenderFormat; destPath?: string }): Promise<import('@shared/video').RenderResult>
+}

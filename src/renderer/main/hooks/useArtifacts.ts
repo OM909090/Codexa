@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { Artifact } from '@shared/ipc'
 import { codexa, hasBridge } from '../lib/api'
+import { swallow } from '@shared/swallow'
 
 /**
  * Live view of the shared artifacts for a scope (a workspace, or
@@ -21,7 +22,10 @@ export function useArtifacts(scope: string): { artifacts: Artifact[]; refresh: (
 
   const refresh = useCallback(() => {
     if (!hasBridge) return
-    void codexa.listArtifacts(scope).then(setArtifacts).catch(() => undefined)
+    void codexa
+      .listArtifacts(scope)
+      .then(setArtifacts)
+      .catch((err) => swallow(err, 'ui.list_artifacts_failed', { scope }))
   }, [scope])
 
   useEffect(() => { refresh() }, [refresh])

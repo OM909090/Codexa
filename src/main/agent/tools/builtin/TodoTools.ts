@@ -1,16 +1,20 @@
+import { createLogger } from '@shared/logger'
 import { isWorkspaceId, type TodoItem, type WorkspaceId } from '@shared/types'
 import type { IEventBus, IWorkingMemoryService, ToolResult } from '../../../contracts'
 import type { Tool } from '../../types'
+
+const log = createLogger('tools:todos')
 
 /** Max checklist items kept — a plan longer than this is a smell. */
 const MAX_TODOS = 30
 
 /**
  * `write_todos` — the agent's live plan/checklist for the current task
- * (assistant + code). The model passes the FULL list each call (overwrite
- * semantics), marking items pending → in_progress → completed as it works. The
- * list is broadcast as a `todos` agent event so the UI renders a ticking
- * checklist. The parent's taskId/workspace are injected by the orchestrator.
+ * (assistant, code, and the content studio). The model passes the FULL list
+ * each call (overwrite semantics), marking items pending → in_progress →
+ * completed as it works. The list is broadcast as a `todos` agent event so the
+ * UI renders a ticking checklist. The parent's taskId/workspace are injected by
+ * the orchestrator.
  */
 export function createTodoTools(bus: IEventBus, workingMemory?: IWorkingMemoryService): Tool[] {
   const writeTodos: Tool = {
@@ -21,7 +25,7 @@ export function createTodoTools(bus: IEventBus, workingMemory?: IWorkingMemorySe
       'step you are on as "in_progress" and finished steps as "completed". Always pass the COMPLETE ' +
       'list (it replaces the previous one). Keep items short and action-oriented. Skip it for trivial ' +
       'one-step requests.',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    workspaces: ['assistant', 'code', 'studio', 'telegram', 'whatsapp'],
     destructive: false,
     inputSchema: {
       type: 'object',
@@ -71,20 +75,65 @@ export function createTodoTools(bus: IEventBus, workingMemory?: IWorkingMemorySe
   return [writeTodos]
 }
 
+/** Map a free-form status string onto the three canonical states. Returns
+ *  `undefined` for an unrecognized non-empty value so the caller can count it as
+ *  coerced (it still falls back to 'pending'). */
+function coerceStatus(raw: unknown): TodoItem['status'] | undefined {
+  if (typeof raw !== 'string') return undefined
+  const s = raw.toLowerCase().replace(/[\s-]+/g, '_').trim()
+  if (['in_progress', 'inprogress', 'doing', 'active', 'current', 'started', 'wip', 'running'].includes(s)) return 'in_progress'
+  if (['completed', 'complete', 'done', 'finished', 'closed', 'resolved'].includes(s)) return 'completed'
+  if (['pending', 'todo', 'to_do', 'open', 'not_started', 'queued', 'waiting', ''].includes(s)) return 'pending'
+  return undefined
+}
+
+/**
+ * Turn whatever the model sent into a clean checklist. Models are inconsistent
+ * about this call, so we accept — instead of rejecting — the common shapes:
+ *   • a real array (the advertised contract),
+ *   • a JSON STRING of that array (`"[{...}]"`),
+ *   • a wrapper object (`{ todos: [...] }` / `{ items: [...] }`),
+ *   • items keyed `text` OR `content`/`title`/`task`/`step`/`name`,
+ *   • bare strings ("step one"),
+ *   • loose status words ("done", "doing", "to-do").
+ * Anything unusable is skipped rather than failing the whole call.
+ */
 function normalizeTodos(raw: unknown): { items: TodoItem[]; truncated: number; coerced: number } {
-  if (!Array.isArray(raw)) return { items: [], truncated: 0, coerced: 0 }
-  const truncated = Math.max(0, raw.length - MAX_TODOS)
+  let value: unknown = raw
+  // A JSON string of the array — parse it before validating.
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    try {
+      value = trimmed ? JSON.parse(trimmed) : []
+    } catch (err) {
+      log.warn('write_todos: todos arrived as an unparseable JSON string', err)
+      value = []
+    }
+  }
+  // A wrapper object around the list.
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const o = value as Record<string, unknown>
+    value = Array.isArray(o.todos) ? o.todos : Array.isArray(o.items) ? o.items : []
+  }
+  if (!Array.isArray(value)) return { items: [], truncated: 0, coerced: 0 }
+  const truncated = Math.max(0, value.length - MAX_TODOS)
   const out: TodoItem[] = []
   let coerced = 0
-  for (const item of raw.slice(0, MAX_TODOS)) {
+  for (const item of value.slice(0, MAX_TODOS)) {
+    // A bare string is a perfectly good pending step.
+    if (typeof item === 'string') {
+      const t = item.trim()
+      if (t) out.push({ text: t, status: 'pending' })
+      continue
+    }
     if (!item || typeof item !== 'object') continue
     const o = item as Record<string, unknown>
-    const text = typeof o.text === 'string' ? o.text.trim() : ''
+    const pick = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
+    const text = pick(o.text) || pick(o.content) || pick(o.title) || pick(o.task) || pick(o.step) || pick(o.name)
     if (!text) continue
-    const validStatus = o.status === 'in_progress' || o.status === 'completed' || o.status === 'pending'
-    if (!validStatus && o.status !== undefined) coerced++
-    const status = o.status === 'in_progress' || o.status === 'completed' ? o.status : 'pending'
-    out.push({ text, status })
+    const status = coerceStatus(o.status)
+    if (status === undefined && o.status !== undefined) coerced++
+    out.push({ text, status: status ?? 'pending' })
   }
   return { items: out, truncated, coerced }
 }

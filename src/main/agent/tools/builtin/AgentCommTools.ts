@@ -4,7 +4,7 @@ import type { Tool } from '../../types'
 
 /** Targets a relay may address. WhatsApp/Telegram are reachable as GATEWAY
  *  agents (they resolve a contact + deliver with their own tools). */
-const RELAY_TARGETS: WorkspaceId[] = ['assistant', 'code', 'whatsapp', 'telegram']
+const RELAY_TARGETS: WorkspaceId[] = ['assistant', 'code', 'studio', 'whatsapp', 'telegram']
 
 /**
  * `message_agent` — the owner-facing edge of the agent network. Lets the
@@ -16,7 +16,9 @@ const RELAY_TARGETS: WorkspaceId[] = ['assistant', 'code', 'whatsapp', 'telegram
  *   assistant → message_agent(to:"whatsapp", message:"Send to John: I'll be late")
  *   → the WhatsApp GATEWAY agent wakes, resolves "John" (whatsapp_find_contact),
  *     delivers it (whatsapp_send_message), and replies "Sent to John."
- *   → that confirmation is routed back here as this tool's result.
+ *   → this tool returns IMMEDIATELY (one-shot send); that confirmation (and the
+ *     contact's later reply) are routed back to the caller ASYNCHRONOUSLY as
+ *     separate messages when the target finishes — the caller never blocks.
  *
  * INITIATION is restricted to the owner's own trusted workspaces
  * (assistant/code/telegram) — a WhatsApp contact's agent can be a relay TARGET
@@ -26,15 +28,17 @@ export function createAgentCommTools(comm: IAgentCommService): Tool[] {
   const messageAgent: Tool = {
     name: 'message_agent',
     description:
-      'Relay a task to ANOTHER workspace agent and get its response. Use this to reach across workspaces — ' +
+      'Hand a task to ANOTHER workspace agent — a ONE-SHOT SEND. Use this to reach across workspaces — ' +
       'e.g. ask the "whatsapp" agent to message a contact (give it the person + what to say; it resolves + ' +
-      'sends), ask the "telegram" agent to message a Telegram chat, or ask the "code" agent to do an ' +
-      'engineering subtask. The target runs with its own tools and its reply comes back as this tool\'s ' +
-      'result. For a specific WhatsApp contact you may pass their JID (or Telegram chat id) as ' +
+      'sends), ask the "telegram" agent to message a Telegram chat, ask the "code" agent to do an ' +
+      'engineering subtask, or ask the "studio" agent to make a video. You do NOT wait for it: this returns ' +
+      'IMMEDIATELY once the task is handed off, and the target agent — WHEN IT FINISHES — replies back to you ' +
+      'as a separate message (you are woken with its result). Do NOT call it again to "check"; just continue ' +
+      'your own work. For a specific WhatsApp contact you may pass their JID (or Telegram chat id) as ' +
       '`conversationId`; otherwise the target agent resolves the recipient itself.',
     // Owner-trusted initiators only. A whatsapp contact's agent is a TARGET, not
     // an initiator (guarded again in the service).
-    workspaces: ['assistant', 'code', 'telegram'],
+    workspaces: ['assistant', 'code', 'studio', 'telegram'],
     destructive: true,
     // The target may run its own tools (search, send, etc.) — exempt from the 30s cap.
     longRunning: true,
@@ -44,7 +48,7 @@ export function createAgentCommTools(comm: IAgentCommService): Tool[] {
         to: {
           type: 'string',
           enum: RELAY_TARGETS,
-          description: 'The workspace agent to hand the task to (assistant, code, whatsapp, or telegram).'
+          description: 'The workspace agent to hand the task to (assistant, code, studio, whatsapp, or telegram). Use "studio" to have the Content Studio produce a video.'
         },
         message: {
           type: 'string',
@@ -84,6 +88,16 @@ export function createAgentCommTools(comm: IAgentCommService): Tool[] {
         signal
       )
 
+      // Fire-and-forget: a successful hand-off returns 'sent' immediately. The
+      // target's reply arrives later as a separate message (do NOT wait/re-check).
+      if (result.status === 'sent') {
+        return {
+          text:
+            result.response ??
+            `Handed the task to the ${toRaw} agent. It will reply back to you when it finishes — you don't need to wait; continue your work.`
+        }
+      }
+      // Retained for a synchronous caller (if any still awaits a full reply).
       if (result.status === 'responded') {
         return { text: `${toRaw} agent replied:\n${result.response ?? '(no reply text)'}` }
       }

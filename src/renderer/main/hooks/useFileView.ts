@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { OpenFile, WorkspaceId } from '@shared/types'
 import { codexa, hasBridge } from '../lib/api'
+import { swallow } from '@shared/swallow'
 
 /**
  * Subscribes to the `files` agent-control surface for a workspace: when the
@@ -26,7 +27,7 @@ export function useFileView(workspace: WorkspaceId): { active: boolean; file: Op
           setActive(true)
         }
       })
-      .catch(() => undefined)
+      .catch((err) => swallow(err, 'ui.open_file_seed_failed', { workspace, via: 'view' }))
     const offControl = codexa.onAgentControl((c) => {
       if (c.workspace !== workspace || c.surface !== 'files') return
       setActive(c.active)

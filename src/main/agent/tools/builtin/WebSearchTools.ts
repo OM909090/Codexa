@@ -118,7 +118,11 @@ async function searxngQuery(
     if (added === 0) break // no new results — stop paging
   }
 
-  if (hits.length === 0 && lastErr) throw lastErr
+  // Normalize to a real Error: a non-Error throw reaches catches that read
+  // `.message`/`.stack` and would surface as "[object Object]" to the model.
+  if (hits.length === 0 && lastErr) {
+    throw lastErr instanceof Error ? lastErr : new Error(String(lastErr))
+  }
   return hits
 }
 

@@ -1,4 +1,5 @@
 import type { WorkspaceId } from '@shared/types'
+import { swallow } from '@shared/swallow'
 import type { ToolResult } from '../../../contracts'
 import type { Tool } from '../../types'
 import type { WrittenDoc } from '../../../documents/DocumentService'
@@ -48,8 +49,10 @@ export function createDocumentTools(documents: DocumentTooling, deps: DocumentTo
   const reveal = (rel: string, input: Record<string, unknown>): void => {
     try {
       deps.openInViewer?.(rel, workspaceOf(input))
-    } catch {
-      /* revealing the viewer must never fail the tool */
+    } catch (err) {
+      // Revealing the viewer must never fail the tool — but a viewer that never
+      // opens looked identical to one the user simply hadn't noticed.
+      swallow(err, 'documents.reveal_failed', { rel })
     }
   }
 

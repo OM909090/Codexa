@@ -22,6 +22,7 @@
  * budgeting is content-aware and identical everywhere (no scattered chars/4).
  */
 import type { ChatMessage } from '@shared/types'
+import { createLogger } from '@shared/logger'
 
 /** Estimation seam. Implementations must be synchronous and cheap. */
 export interface ITokenService {
@@ -35,6 +36,8 @@ export interface ITokenService {
    */
   setTokenizer(fn: ((text: string) => number) | null): void
 }
+
+const log = createLogger('provider:tokens')
 
 /** Approx characters-per-token by content class (English-centric models). */
 const CHARS_PER_TOKEN_PROSE = 4.0
@@ -51,9 +54,25 @@ const CJK_RE =
  */
 export class TokenService implements ITokenService {
   private precise: ((text: string) => number) | null = null
+  /** Whether the precise-tokenizer failure has already been reported. */
+  private preciseFailureReported = false
 
   setTokenizer(fn: ((text: string) => number) | null): void {
     this.precise = fn
+    this.preciseFailureReported = false
+  }
+
+  /**
+   * Report the FIRST failure of an installed precise tokenizer. `countText` is a
+   * hot path called many times per turn, so this must fire once — but it must
+   * fire: after it, every token count in the app silently becomes an estimate,
+   * which changes how much history and how many tool schemas fit in the context
+   * window. A silent downgrade here looks like unexplained context loss later.
+   */
+  private notePreciseFailure(err: unknown): void {
+    if (this.preciseFailureReported) return
+    this.preciseFailureReported = true
+    log.warn('precise tokenizer failed — falling back to the heuristic estimate for this session:', err)
   }
 
   countText(text: string | null | undefined): number {
@@ -61,9 +80,12 @@ export class TokenService implements ITokenService {
     if (this.precise) {
       try {
         return this.precise(text)
-      } catch {
+      } catch (err) {
         // Precise tokenizer failed — fall through to the heuristic rather than
-        // throwing inside a hot budgeting path.
+        // throwing inside a hot budgeting path. Reported ONCE: after this, every
+        // token count in the app is an estimate, which silently changes how much
+        // context fits, so the switch must not be invisible.
+        this.notePreciseFailure(err)
       }
     }
     return this.estimate(text)
@@ -73,8 +95,11 @@ export class TokenService implements ITokenService {
     let serialized: string
     try {
       serialized = JSON.stringify(value) ?? ''
-    } catch {
+    } catch (err) {
       // Circular or non-serializable — charge a small fixed cost rather than 0.
+      // Absorbed on purpose: a budgeting path must never throw, and the fixed
+      // cost keeps the estimate conservative.
+      void err
       return 50
     }
     return this.countText(serialized)

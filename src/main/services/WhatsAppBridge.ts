@@ -2042,19 +2042,22 @@ export class WhatsAppBridge implements IWhatsAppService {
       // text (or deleting it when empty) is handled by deliverReply.
       const buffered = (this.taskBuf.get(ev.taskId) ?? '').trim()
       const finalText = buffered || contactStopNotice(ev.reason) || ''
-      void this.deliverReply(ev.taskId, jid, finalText)
       // A completed turn is a healthy turn: reset the failure streak and lift
       // any quarantine hold for this JID (recovered → healthy).
       this.recordTurnSuccess(jid)
-      this.finishTask(ev.taskId)
+      // Release the per-JID lane ONLY after the reply is fully on the wire.
+      // Finishing before delivery let the next queued same-JID turn start and
+      // interleave its messages with this reply's still-streaming chunks — which
+      // defeated the whole point of the FIFO lane. The 5-min lane watchdog stays
+      // a safety net if delivery ever hangs.
+      void this.deliverReply(ev.taskId, jid, finalText).finally(() => this.finishTask(ev.taskId))
     } else if (ev.type === 'error') {
       // The OPERATOR sees the real actionable message (in-app timeline + toast)
       // and the failure is recorded for quarantine below; the external contact
       // gets a GENERIC message (edited into the placeholder) so owner-oriented
       // setup text never leaks to them.
-      void this.deliverReply(ev.taskId, jid, CONTACT_ERROR_MESSAGE)
       this.recordTurnFailure(jid, ev.message)
-      this.finishTask(ev.taskId)
+      void this.deliverReply(ev.taskId, jid, CONTACT_ERROR_MESSAGE).finally(() => this.finishTask(ev.taskId))
     }
   }
 

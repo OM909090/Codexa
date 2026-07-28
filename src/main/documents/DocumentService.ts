@@ -1,4 +1,5 @@
 import { promises as fs } from 'node:fs'
+import { swallow } from '@shared/swallow'
 import path from 'node:path'
 import { PDFParse } from 'pdf-parse'
 import * as mammoth from 'mammoth'
@@ -102,7 +103,22 @@ export class DocumentService {
     }
     const target = this.resolveJailed(rel, full, ws)
     await fs.mkdir(path.dirname(target), { recursive: true })
-    await fs.writeFile(target, buf)
+    // ATOMIC replace: write to a sibling temp file, then rename over the target.
+    // `fs.writeFile` truncates the destination BEFORE writing, so a crash (or a
+    // quit mid-save) left a 0-byte or half-written file where the previous good
+    // one had been — the whiteboard's shared .tldr board goes through here on
+    // every save, so an interrupted write destroyed the user's diagram rather
+    // than leaving the last saved version intact. rename(2) within the same
+    // directory is atomic, so a reader sees either the old file or the new one.
+    const tmp = `${target}.${process.pid}.${Date.now()}.tmp`
+    try {
+      await fs.writeFile(tmp, buf)
+      await fs.rename(tmp, target)
+    } catch (err) {
+      // Never leave the temp file behind to accumulate in the user's folder.
+      await fs.rm(tmp, { force: true }).catch((e) => swallow(e, 'documents.temp_cleanup_failed', { rel }))
+      throw err
+    }
     return { path: rel, bytes: buf.length, kind: documentKind(target) }
   }
 
@@ -174,8 +190,12 @@ export class DocumentService {
         const buf = await fs.readFile(target)
         const url = this.bufToDataUrl(buf)
         if (url) return url
-      } catch {
-        /* try the next candidate */
+      } catch (err) {
+        // Two very different failures land here: "this candidate path does not
+        // exist" (expected, try the next) and "the path firewall DENIED it"
+        // (a real refusal). Counted so a systematically-denied image directory is
+        // not mistaken for a missing file.
+        swallow(err, 'documents.image_candidate_unavailable')
       }
     }
     return null

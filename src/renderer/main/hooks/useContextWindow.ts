@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { parseSessionWorkspace, type AgentEvent, type WorkspaceId } from '@shared/types'
 import type { ModelInfo } from '@shared/ipc'
 import { codexa, hasBridge } from '../lib/api'
+import { swallow } from '@shared/swallow'
 
 /**
  * Fallback context window (tokens) used when the provider's /models endpoint
@@ -27,7 +28,24 @@ export interface ContextWindowInfo {
   contextPct: number
   /** Whether the active model supports reasoning/thinking (gates the Thinking line). */
   supportsReasoning: boolean
+  /** Cumulative INPUT tokens across the whole session so far (all provider calls). */
+  sessionInputTokens: number
+  /** Cumulative OUTPUT tokens across the whole session so far. */
+  sessionOutputTokens: number
+  /** Fixed per-turn prompt overhead (local token estimates) for the hover breakdown. */
+  breakdown: ContextBreakdown
 }
+
+/** Where the fixed per-turn input tokens go (local estimates). */
+export interface ContextBreakdown {
+  systemPrompt: number
+  memory: number
+  skills: number
+  tools: number
+  mcp: number
+}
+
+const ZERO_BREAKDOWN: ContextBreakdown = { systemPrompt: 0, memory: 0, skills: 0, tools: 0, mcp: 0 }
 
 /**
  * Resolves the active model's context length and tracks how full the window
@@ -42,6 +60,9 @@ export function useContextWindow(workspace: WorkspaceId): ContextWindowInfo {
   const [lastOutputTokens, setLastOutputTokens] = useState(0)
   const [lastReasoningTokens, setLastReasoningTokens] = useState(0)
   const [lastCachedTokens, setLastCachedTokens] = useState(0)
+  const [sessionInputTokens, setSessionInputTokens] = useState(0)
+  const [sessionOutputTokens, setSessionOutputTokens] = useState(0)
+  const [breakdown, setBreakdown] = useState<ContextBreakdown>(ZERO_BREAKDOWN)
 
   // Resolve the model list + configured model; re-resolve when settings change.
   // The configured model may be empty ("auto") — activeModelId is then filled
@@ -69,7 +90,7 @@ export function useContextWindow(workspace: WorkspaceId): ContextWindowInfo {
       if (initial || providerChanged) setActiveModelId(settings.provider.model)
       else if (settings.provider.model) setActiveModelId(settings.provider.model)
     }
-    void resolve().catch(() => undefined)
+    void resolve().catch((err) => swallow(err, 'ui.context_window_resolve_failed', {}, 'warn'))
     const unsub = codexa.onSettingsChanged(() => void resolve())
     return () => {
       alive = false
@@ -88,6 +109,12 @@ export function useContextWindow(workspace: WorkspaceId): ContextWindowInfo {
         if (typeof e.reasoningTokens === 'number') setLastReasoningTokens(e.reasoningTokens)
         if (typeof e.cachedTokens === 'number') setLastCachedTokens(e.cachedTokens)
         if (e.model) setActiveModelId(e.model)
+        // Accumulate cumulative session spend — each usage event is one provider
+        // call, so summing them gives the whole session's input/output totals.
+        if (e.inputTokens > 0) setSessionInputTokens((n) => n + e.inputTokens)
+        if (e.outputTokens > 0) setSessionOutputTokens((n) => n + e.outputTokens)
+      } else if (e.type === 'context_breakdown' && e.workspace === workspace) {
+        setBreakdown({ systemPrompt: e.systemPrompt, memory: e.memory, skills: e.skills, tools: e.tools, mcp: e.mcp })
       }
     })
     return () => unsub()
@@ -107,27 +134,37 @@ export function useContextWindow(workspace: WorkspaceId): ContextWindowInfo {
       setLastOutputTokens(0)
       setLastReasoningTokens(0)
       setLastCachedTokens(0)
+      setSessionInputTokens(0)
+      setSessionOutputTokens(0)
+      setBreakdown(ZERO_BREAKDOWN)
     }
-    const hydrate = async (id: string) => {
-      try {
-        const u = await codexa.getLastTurnUsage(id)
-        setLastInputTokens(u.inputTokens)
-        setLastOutputTokens(u.outputTokens)
-        setLastReasoningTokens(u.reasoningTokens)
-        setLastCachedTokens(u.cachedTokens)
-        // Resolve the model from the ledger row too, so the window (and thus
-        // the fill %) is correct for a restored session even in "auto" mode.
-        if (u.model) setActiveModelId(u.model)
-      } catch {
-        // On any failure, fall back to an empty gauge rather than a stale one.
-        reset()
-      }
+    const hydrate = async (id: string): Promise<void> => {
+      const u = await codexa.getLastTurnUsage(id)
+      setLastInputTokens(u.inputTokens)
+      setLastOutputTokens(u.outputTokens)
+      setLastReasoningTokens(u.reasoningTokens)
+      setLastCachedTokens(u.cachedTokens)
+      // Resolve the model from the ledger row too, so the window (and thus the
+      // fill %) is correct for a restored session even in "auto" mode.
+      if (u.model) setActiveModelId(u.model)
+      // Cumulative session spend (persisted) so the hover reflects the whole
+      // restored session, not just turns seen live since mount. The breakdown
+      // repopulates on the next turn (it's a per-run estimate, not persisted).
+      const s = await codexa.getSessionUsage(id)
+      setSessionInputTokens(s.inputTokens)
+      setSessionOutputTokens(s.outputTokens)
+      setBreakdown(ZERO_BREAKDOWN)
     }
     const unsubCreated = codexa.onSessionCreated((id) => {
       if (parseSessionWorkspace(id) === workspace) reset()
     })
     const unsubHistory = codexa.onSessionHistory((id) => {
-      if (parseSessionWorkspace(id) === workspace) void hydrate(id)
+      if (parseSessionWorkspace(id) !== workspace) return
+      // On any failure, fall back to an empty gauge rather than a stale one.
+      void hydrate(id).catch((err) => {
+        swallow(err, 'ui.context_window_hydrate_failed', {}, 'warn')
+        reset()
+      })
     })
     return () => {
       unsubCreated()
@@ -154,6 +191,9 @@ export function useContextWindow(workspace: WorkspaceId): ContextWindowInfo {
     lastReasoningTokens,
     lastCachedTokens,
     contextPct,
-    supportsReasoning
+    supportsReasoning,
+    sessionInputTokens,
+    sessionOutputTokens,
+    breakdown
   }
 }

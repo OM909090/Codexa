@@ -2,6 +2,7 @@ import type { Statement } from 'better-sqlite3'
 import type { LastTurnUsage, ModelUsage, MonthlyUsage, UsageStats, UsageSummary, WorkspaceUsage } from '@shared/ipc'
 import { WORKSPACE_IDS, type WorkspaceId } from '@shared/types'
 import type { DatabaseService } from '../../core/DatabaseService'
+import { maintenanceFailed } from './rowGuard'
 
 /** Row shape returned by the usage sum query. */
 interface UsageSumRow {
@@ -183,8 +184,11 @@ export class UsageRepository {
     // consumer — safe to drop. Cheap no-op when there's nothing old enough.
     try {
       this.pruneEventsStmt.run(Date.now() - RETENTION_MS)
-    } catch {
-      /* best-effort — never block startup on a prune failure */
+    } catch (err) {
+      // Never block startup on a prune failure — but a prune that has been
+      // failing for months is precisely how `usage_events` grows without bound
+      // unnoticed, so the failure is reported rather than absorbed.
+      maintenanceFailed('usage_events retention prune', err)
     }
   }
 

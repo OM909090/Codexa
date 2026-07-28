@@ -93,6 +93,21 @@
   color: var(--cdx-text-secondary, #c7c7cf);
   font-weight: 600;
 }
+/* Section subtitle inside the popover (Session total / Per-turn overhead / Last turn). */
+.cdx-ctxgauge__sub {
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--cdx-text-muted, rgba(255, 255, 255, 0.45));
+}
+/* A secondary breakdown line (e.g. "of which MCP", "cached", "thinking"). */
+.cdx-ctxgauge__row--dim .cdx-ctxgauge__row-label,
+.cdx-ctxgauge__row--dim .cdx-ctxgauge__row-val {
+  color: var(--cdx-text-muted, rgba(255, 255, 255, 0.42));
+  font-weight: 500;
+}
+.cdx-ctxgauge__row--indent { padding-left: 10px; }
 .cdx-ctxgauge__idle {
   font-size: 11px;
   color: var(--cdx-text-muted, rgba(255, 255, 255, 0.4));

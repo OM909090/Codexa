@@ -1,5 +1,6 @@
 import type { WorkspaceId } from '@shared/types'
 import { createLogger, logEvent } from '@shared/logger'
+import { swallow } from '@shared/swallow'
 import type { IToolRegistry, ToolResult } from '../../contracts'
 import type { Tool, ToolDefinition } from '../types'
 
@@ -56,8 +57,14 @@ export class ToolRegistry implements IToolRegistry {
    * approval. Not part of `IToolRegistry`; the orchestrator consults it
    * structurally when present. Unknown tools are treated as non-destructive.
    */
-  isDestructive(name: string): boolean {
-    return this.tools.get(name)?.destructive ?? false
+  isDestructive(name: string, input?: Record<string, unknown>): boolean {
+    const tool = this.tools.get(name)
+    if (!tool) return false
+    // A tool whose danger depends on its arguments gets to decide per call; the
+    // static flag is the fallback. `input` is optional so callers that only know
+    // the name (catalog filtering) still work.
+    if (input && tool.destructiveFor) return tool.destructiveFor(input)
+    return tool.destructive
   }
 
   /**
@@ -132,6 +139,19 @@ export class ToolRegistry implements IToolRegistry {
     return this.tools.get(name)?.parallelSafe === true
   }
 
+  /**
+   * Whether a tool opted out of the registry timeout because it is expected to
+   * run for a long time (subagent swarms, web search, …).
+   *
+   * Read by the voice runtime, which turns such a call into a detached task so
+   * the assistant can narrate progress instead of going silent for a minute. The
+   * information already exists here; this only exposes it, alongside the existing
+   * `destructive` and `isParallelSafe` accessors.
+   */
+  isLongRunning(name: string): boolean {
+    return this.tools.get(name)?.longRunning === true
+  }
+
   private withTimeout(
     tool: Tool,
     input: Record<string, unknown>,
@@ -157,8 +177,13 @@ export class ToolRegistry implements IToolRegistry {
     const execution = tool.run(input, controller.signal)
     // If the timeout wins the race, `execution` is still pending; a later
     // rejection from it would be an unhandledRejection (the race result already
-    // resolved). Swallow it here — it has already been surfaced via the race.
-    execution.catch(() => undefined)
+    // resolved). It is discarded here — but COUNTED and traced, because this was
+    // the single worst swallow in the repo: every tool-execution rejection that
+    // lost the timeout race vanished with no record at all, so a tool that
+    // consistently failed just after its deadline looked like a clean timeout.
+    execution.catch((err) =>
+      swallow(err, 'tool.rejected_after_timeout', { name: tool.name, timeoutMs }, 'warn')
+    )
 
     return Promise.race([execution, timeout]).finally(() => {
       if (timer) clearTimeout(timer)

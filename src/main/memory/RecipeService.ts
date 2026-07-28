@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { report } from '../core/ErrorReporter'
 import { createLogger } from '@shared/logger'
 import type { WorkspaceId } from '@shared/types'
 import type { IRecipeService, Recipe, RecipeDraft, RecipePersistence, RecipeSummary } from '../contracts'
@@ -81,7 +82,18 @@ export class RecipeService implements IRecipeService {
     try {
       this.store.upsert(recipe)
     } catch (err) {
-      log.error('recipe save failed', err)
+      // NOTE: the success-shaped return below is deliberately unchanged (fixing
+      // that is a tool-contract change, not this wave) — which is exactly why
+      // this must be reported: the caller is told the recipe was saved when it
+      // was not.
+      report({
+        code: 'memory.recipe_save_failed',
+        source: 'memory',
+        severity: 'error',
+        userMessage: `The recipe "${name}" could not be saved.`,
+        error: err,
+        recoverable: false
+      })
     }
     return { name, description, tags, steps: steps.length, useCount: recipe.useCount }
   }
@@ -128,7 +140,17 @@ export class RecipeService implements IRecipeService {
     try {
       this.store.incrementUse(scope?.trim() || 'global', clean)
     } catch (err) {
-      log.error('recipe markUsed failed', err)
+      // Usage bookkeeping only — no toast, but counted so a store that has
+      // stopped accepting writes shows up as a number instead of nothing.
+      report({
+        code: 'memory.recipe_mark_used_failed',
+        source: 'memory',
+        severity: 'warning',
+        userMessage: 'Recipe usage could not be recorded.',
+        error: err,
+        recoverable: true,
+        notify: false
+      })
     }
   }
 

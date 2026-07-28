@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { swallow } from '@shared/swallow'
 import { writeFile, readFile, rm, mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -39,9 +40,9 @@ def main():
         if m is None:
             # Cap CPU threads: CTranslate2 defaults to ALL cores, so a single
             # transcription would peg the whole machine — brutal in continuous
-            # listening where clips arrive back-to-back. 4 threads keeps base.en
+            # listening where clips arrive back-to-back. 4 threads keeps the base model
             # comfortably real-time while leaving headroom for the UI + TTS.
-            m = WhisperModel(name or "base.en", device="cpu", compute_type="int8", cpu_threads=4, num_workers=1)
+            m = WhisperModel(name or "base", device="cpu", compute_type="int8", cpu_threads=4, num_workers=1)
             cache[name] = m
         return m
     emit({"ready": True})
@@ -58,6 +59,9 @@ def main():
         rid = req.get("id")
         try:
             m = model(req.get("model"))
+            # language is deliberately NOT pinned: a multilingual checkpoint
+            # detects it per clip, which is the only thing that works for a
+            # speaker who switches language mid-conversation.
             if req.get("cmd") == "warmup":
                 emit({"id": rid, "ok": True, "text": ""})
                 continue
@@ -77,6 +81,24 @@ def main():
                     kw["vad_filter"] = True
                     kw["vad_parameters"] = dict(min_silence_duration_ms=500)
                 return m.transcribe(req["wav"], **kw)
+            # Segment-level transcription (Content Studio auto-captions): return
+            # each speech segment with its start/end so callers can build timed
+            # caption cues. faster-whisper decodes any media (mp4/mp3/wav) itself.
+            if req.get("cmd") == "segments":
+                try:
+                    segs, _ = run(True)
+                except Exception:
+                    segs, _ = run(False)
+                out = []
+                for s in segs:
+                    if getattr(s, "no_speech_prob", 0.0) >= 0.6 and getattr(s, "avg_logprob", 0.0) < -1.0:
+                        continue
+                    txt = (s.text or "").strip()
+                    if not txt:
+                        continue
+                    out.append({"start": float(getattr(s, "start", 0.0) or 0.0), "end": float(getattr(s, "end", 0.0) or 0.0), "text": txt})
+                emit({"id": rid, "ok": True, "segments": out})
+                continue
             try:
                 segs, _ = run(True)
             except Exception:
@@ -96,11 +118,55 @@ if __name__ == "__main__":
     main()
 `
 
+/**
+ * Fallback model when none is configured — MULTILINGUAL on purpose.
+ *
+ * Whisper ships two families: `<size>.en` (English-only) and `<size>`
+ * (multilingual, 99 languages). They are the same size and speed tier, so the
+ * suffix is a language commitment rather than a performance one. The default has
+ * to be the multilingual one because the TTS side derives its language from the
+ * SCRIPT of the text it is handed: an English-only ear turns Hindi speech into
+ * English-shaped text, which then routes to the English frontend, so the whole
+ * conversation collapses into English no matter which voice is selected.
+ */
+export const DEFAULT_STT_MODEL = 'base'
+
+/** True for Whisper's English-only checkpoints (`base.en`, `small.en`, …). */
+export function isEnglishOnlyModel(model: string): boolean {
+  return /\.en$/.test((model || DEFAULT_STT_MODEL).trim())
+}
+
+/**
+ * Why a given voice cannot be understood by a given STT model, or null when the
+ * pair is coherent.
+ *
+ * This exists because the failure is otherwise invisible and misattributed. A
+ * Hindi voice paired with an English-only model produces a working-looking
+ * system that simply never speaks Hindi — the user blames the voice, when the
+ * ear is what cannot hear them. `voiceLang` is the voice's own declared language
+ * ({@link VoiceOption.lang}), so this stays engine-neutral: any engine that
+ * declares a non-English voice gets the same check for free.
+ */
+export function sttLanguageMismatch(model: string, voiceLang: string | undefined): string | null {
+  if (!voiceLang || !isEnglishOnlyModel(model)) return null
+  // "American English" / "British English" are the English variants; anything
+  // else is a language this checkpoint physically cannot transcribe.
+  if (/english/i.test(voiceLang)) return null
+  return (
+    `Speech-to-text is set to "${model}", which is English-only, but the selected voice is ${voiceLang}. ` +
+    `${voiceLang} you speak will be transcribed as English, so replies will come back in English.`
+  )
+}
+
 /** Persistent faster-whisper worker: loads the model once, transcribes on demand. */
 class WhisperWorker {
   private proc: ChildProcessWithoutNullStreams | null = null
   private readyPromise: Promise<boolean> | null = null
   private readonly pending = new Map<string, { resolve: (t: string | null) => void; timer: NodeJS.Timeout }>()
+  private readonly segPending = new Map<
+    string,
+    { resolve: (s: Array<{ start: number; end: number; text: string }> | null) => void; timer: NodeJS.Timeout }
+  >()
   private stdoutBuf = ''
   private stderrTail = ''
   private unavailable = false
@@ -111,7 +177,7 @@ class WhisperWorker {
     if (this.unavailable) return null
     if (!(await this.ensureReady()) || !this.proc) return null
     const id = crypto.randomUUID()
-    const payload = JSON.stringify({ id, wav, model: model || 'base.en' }) + '\n'
+    const payload = JSON.stringify({ id, wav, model: model || DEFAULT_STT_MODEL }) + '\n'
     return new Promise<string | null>((resolve) => {
       const timer = setTimeout(() => {
         this.pending.delete(id)
@@ -130,6 +196,36 @@ class WhisperWorker {
     })
   }
 
+  /** Transcribe a media file → segment cues [{start,end,text}], or null when the
+   * worker is unavailable. faster-whisper decodes the media itself, so `media`
+   * can be any video/audio file (not only a 16 kHz wav). */
+  async transcribeSegments(
+    media: string,
+    model: string,
+    timeoutMs = 5 * 60_000
+  ): Promise<Array<{ start: number; end: number; text: string }> | null> {
+    if (this.unavailable) return null
+    if (!(await this.ensureReady()) || !this.proc) return null
+    const id = crypto.randomUUID()
+    const payload = JSON.stringify({ id, cmd: 'segments', wav: media, model: model || DEFAULT_STT_MODEL }) + '\n'
+    return new Promise<Array<{ start: number; end: number; text: string }> | null>((resolve) => {
+      const timer = setTimeout(() => {
+        this.segPending.delete(id)
+        log.warn('whisper segments timed out; restarting worker')
+        this.kill()
+        resolve(null)
+      }, timeoutMs)
+      this.segPending.set(id, { resolve, timer })
+      try {
+        this.proc?.stdin.write(payload)
+      } catch {
+        clearTimeout(timer)
+        this.segPending.delete(id)
+        resolve(null)
+      }
+    })
+  }
+
   /** Load the selected model before the user's first utterance. The worker's
    * initial `ready` only means Python imported faster-whisper; model weights are
    * otherwise loaded lazily by the first real transcription, causing a long
@@ -138,7 +234,7 @@ class WhisperWorker {
     if (this.unavailable) return false
     if (!(await this.ensureReady()) || !this.proc) return false
     const id = crypto.randomUUID()
-    const payload = JSON.stringify({ id, cmd: 'warmup', model: model || 'base.en' }) + '\n'
+    const payload = JSON.stringify({ id, cmd: 'warmup', model: model || DEFAULT_STT_MODEL }) + '\n'
     const result = await new Promise<string | null>((resolve) => {
       const timer = setTimeout(() => {
         this.pending.delete(id)
@@ -174,7 +270,9 @@ class WhisperWorker {
     this.readyPromise = null
     this.rejectAll()
     if (this.dir) {
-      await rm(this.dir, { recursive: true, force: true }).catch(() => undefined)
+      await rm(this.dir, { recursive: true, force: true }).catch((err) =>
+        swallow(err, 'voice.stt_workdir_cleanup_failed')
+      )
       this.dir = null
     }
   }
@@ -278,7 +376,14 @@ class WhisperWorker {
   }
 
   private onLine(line: string, ready: (ok: boolean) => void): void {
-    let msg: { ready?: boolean; id?: string; ok?: boolean; text?: string; error?: string }
+    let msg: {
+      ready?: boolean
+      id?: string
+      ok?: boolean
+      text?: string
+      error?: string
+      segments?: Array<{ start: number; end: number; text: string }>
+    }
     try {
       msg = JSON.parse(line)
     } catch {
@@ -290,6 +395,18 @@ class WhisperWorker {
       return
     }
     if (!msg.id) return
+    // Segment-level replies (auto-captions) resolve their own pending map.
+    const seg = this.segPending.get(msg.id)
+    if (seg) {
+      this.segPending.delete(msg.id)
+      clearTimeout(seg.timer)
+      if (msg.ok && Array.isArray(msg.segments)) seg.resolve(msg.segments)
+      else {
+        if (msg.error) log.warn('whisper segments failed:', msg.error)
+        seg.resolve(null)
+      }
+      return
+    }
     const p = this.pending.get(msg.id)
     if (!p) return
     this.pending.delete(msg.id)
@@ -307,6 +424,11 @@ class WhisperWorker {
       p.resolve(null)
     }
     this.pending.clear()
+    for (const [, s] of this.segPending) {
+      clearTimeout(s.timer)
+      s.resolve(null)
+    }
+    this.segPending.clear()
   }
 
   private kill(): void {
@@ -333,18 +455,108 @@ function getWorker(): WhisperWorker {
   return worker
 }
 
-/** Transcribe base64 audio (webm/wav) → text. Empty string = no speech heard. */
-export async function transcribe(audioBase64: string, model: string, timeoutMs = 60_000): Promise<string> {
+/** What the whisper worker consumes without any conversion at all. */
+const WHISPER_RATE = 16_000
+const WHISPER_CHANNELS = 1
+const WHISPER_BITS = 16
+
+/**
+ * Is this payload ALREADY exactly what the model wants — 16 kHz mono 16-bit PCM
+ * in a RIFF/WAVE container?
+ *
+ * The renderer now captures raw PCM through an `AudioWorklet` and encodes this
+ * header itself, so the answer is normally yes and the ffmpeg spawn below is
+ * skipped entirely. Validated rather than assumed: anything else (a WebM clip
+ * from an older build, a resampled fallback, a foreign sample rate) still goes
+ * through the converter, so this is a fast path and not a new requirement.
+ */
+export function wavIsWhisperReady(buf: Buffer): boolean {
+  // 44 bytes is the minimum canonical header; a shorter buffer can't be a WAV.
+  if (buf.length < 44) return false
+  if (buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') return false
+  if (buf.toString('ascii', 12, 16) !== 'fmt ') return false
+  return (
+    buf.readUInt16LE(20) === 1 && // audioFormat: uncompressed PCM
+    buf.readUInt16LE(22) === WHISPER_CHANNELS &&
+    buf.readUInt32LE(24) === WHISPER_RATE &&
+    buf.readUInt16LE(34) === WHISPER_BITS
+  )
+}
+
+/**
+ * Recently-transcribed audio, keyed by content, plus any transcription still in
+ * flight for that same content.
+ *
+ * This exists because the SAME utterance is deliberately submitted twice. The
+ * renderer sends it as soon as speech stops, so recognition overlaps the endpoint
+ * window, and again when that window expires. Whisper is deterministic here
+ * (greedy decode, no context carry-over), so identical bytes have an identical
+ * transcript: the second submission joins the first request instead of starting a
+ * second full pass. Without the in-flight half, the two would simply race and
+ * both would run — the overlap has to be shared, not just remembered.
+ *
+ * Bounded to a handful of entries: it only ever needs to span one utterance's
+ * offset/final pair, and each value is a short string.
+ */
+const MAX_TRANSCRIPT_CACHE = 8
+const transcriptCache = new Map<string, string>()
+const inFlight = new Map<string, Promise<string>>()
+
+function rememberTranscript(key: string, text: string): void {
+  transcriptCache.set(key, text)
+  while (transcriptCache.size > MAX_TRANSCRIPT_CACHE) {
+    const oldest = transcriptCache.keys().next().value
+    if (oldest === undefined) break
+    transcriptCache.delete(oldest)
+  }
+}
+
+/** Transcribe base64 audio (16 kHz mono WAV, or anything ffmpeg can read) → text.
+ *  Empty string = no speech heard. */
+export function transcribe(audioBase64: string, model: string, timeoutMs = 60_000): Promise<string> {
+  const bytes = Buffer.from(audioBase64, 'base64')
+  // Key on the audio + model: the same clip under a different model is a
+  // different transcription.
+  const key = `${model || DEFAULT_STT_MODEL}|${crypto.createHash('sha256').update(bytes).digest('base64')}`
+  const cached = transcriptCache.get(key)
+  if (cached !== undefined) return Promise.resolve(cached)
+  const running = inFlight.get(key)
+  if (running) return running
+
+  const work = runTranscription(bytes, model, timeoutMs)
+    .then((text) => {
+      rememberTranscript(key, text)
+      return text
+    })
+    .finally(() => {
+      // Only successes are remembered; a failure must be retryable, so clearing
+      // the in-flight entry regardless is what makes the next attempt real work.
+      inFlight.delete(key)
+    })
+  inFlight.set(key, work)
+  return work
+}
+
+/** Decode to a WAV on disk (converting only if we have to) and transcribe it. */
+async function runTranscription(bytes: Buffer, model: string, timeoutMs: number): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), 'codexa-voice-'))
-  const webm = join(dir, 'in.webm')
   const wav = join(dir, 'in.wav')
   try {
-    await writeFile(webm, Buffer.from(audioBase64, 'base64'))
-    // Normalize to 16 kHz mono WAV (what whisper expects). Cheap + one-shot.
-    await exec('ffmpeg', ['-y', '-i', webm, '-ar', '16000', '-ac', '1', wav])
+    if (wavIsWhisperReady(bytes)) {
+      // The hot path: no encoder, no decoder, no ffmpeg process — the bytes the
+      // microphone produced go straight to the model.
+      await writeFile(wav, bytes)
+    } else {
+      const source = join(dir, 'in.src')
+      await writeFile(source, bytes)
+      // Normalize to 16 kHz mono WAV (what whisper expects). Cheap + one-shot.
+      await exec('ffmpeg', ['-y', '-i', source, '-ar', String(WHISPER_RATE), '-ac', String(WHISPER_CHANNELS), wav])
+    }
     return await transcribeWavIn(wav, dir, 'out', model, timeoutMs)
   } finally {
-    await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+    await rm(dir, { recursive: true, force: true }).catch((err) =>
+      log.debug(`could not remove a transcription temp dir: ${(err as Error).message}`)
+    )
   }
 }
 
@@ -358,13 +570,29 @@ export async function transcribeWav(wavPath: string, model: string, timeoutMs = 
   try {
     return await cliFallback(wavPath, dir, 'wake-out', model, Math.max(timeoutMs, 120_000))
   } finally {
-    await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+    await rm(dir, { recursive: true, force: true }).catch((err) =>
+      swallow(err, 'voice.stt_tempdir_cleanup_failed')
+    )
   }
 }
 
 /** Preload faster-whisper + the selected model off the user's critical path. */
 export async function warmupStt(model: string, timeoutMs = 90_000): Promise<boolean> {
   return getWorker().warmup(model, timeoutMs)
+}
+
+/**
+ * Transcribe a media file → segment cues `[{start,end,text}]` via the local
+ * Whisper worker (Content Studio auto-captions). Returns null when the worker is
+ * unavailable — there is no CLI fallback because segment timings need
+ * faster-whisper's structured output, and the callers degrade to a clear notice.
+ */
+export async function transcribeSegments(
+  media: string,
+  model: string,
+  timeoutMs = 5 * 60_000
+): Promise<Array<{ start: number; end: number; text: string }> | null> {
+  return getWorker().transcribeSegments(media, model, timeoutMs)
 }
 
 /** Release the persistent whisper worker (shutdown). */
@@ -382,7 +610,7 @@ async function transcribeWavIn(wav: string, dir: string, outStem: string, model:
 
 /** whisper.cpp (`whisper-cli`) / OpenAI (`whisper`) CLI fallback — one attempt. */
 async function cliFallback(wav: string, dir: string, outStem: string, model: string, timeoutMs: number): Promise<string> {
-  const m = model || 'base.en'
+  const m = model || DEFAULT_STT_MODEL
   const candidates: Array<{ cmd: string; args: string[] }> = [
     { cmd: 'whisper-cli', args: ['-m', m, '-f', wav, '-nt', '-otxt', '-of', join(dir, outStem)] },
     { cmd: 'whisper', args: [wav, '--model', m, '--output_format', 'txt', '--output_dir', dir, '--fp16', 'False'] }
@@ -402,7 +630,10 @@ async function cliFallback(wav: string, dir: string, outStem: string, model: str
       lastErr = err
     }
   }
-  throw lastErr ?? new Error('no whisper available')
+  // Always throw a real Error — the voice engine's catch reads `.message` to
+  // build the user-facing "speech-to-text unavailable" notice.
+  if (lastErr) throw lastErr instanceof Error ? lastErr : new Error(String(lastErr))
+  throw new Error('no whisper available')
 }
 
 function exec(cmd: string, args: string[], timeout = 60_000): Promise<string> {

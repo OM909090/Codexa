@@ -21,6 +21,7 @@
  * durable persistence through the injected {@link DigestStore}.
  */
 import type { ChatMessage } from '@shared/types'
+import { report } from '../core/ErrorReporter'
 import type { IMemoryService, IDatabaseService } from '../contracts'
 import { tokenService } from '../provider/TokenService'
 import { createLogger } from '@shared/logger'
@@ -67,6 +68,12 @@ const PATH_ARG_KEYS = ['path', 'file', 'filePath', 'filename', 'source', 'src', 
 export interface DigestStore {
   getSummary(scope: string): string
   saveSummary(scope: string, text: string): void
+  /**
+   * Erase a scope's persisted digest. Optional so an older/simpler store still
+   * satisfies the interface; `reset()` degrades to blanking in memory only when
+   * it is absent.
+   */
+  deleteSummary?(scope: string): void
 }
 
 /** Structured, incrementally-merged digest for one conversation scope. */
@@ -157,7 +164,13 @@ export class MemoryService implements IMemoryService {
     this.digests.delete(key)
     this.states.delete(key)
     this.hydrated.add(key) // don't re-hydrate the just-cleared digest from store
-    this.store?.saveSummary(key, '')
+    // DELETE the persisted digest rather than saving an empty one: `saveSummary`
+    // ignores blank text (so a transient empty digest can't wipe a good one), so
+    // the old `saveSummary(key, '')` was a no-op and the file survived a reset.
+    // The in-memory state was cleared but the NEXT PROCESS re-hydrated the
+    // previous conversation's gist into a supposedly fresh session.
+    if (this.store?.deleteSummary) this.store.deleteSummary(key)
+    else this.store?.saveSummary(key, '')
   }
 
   compactToTokenBudget(key: string, maxTokens: number): { compactedMessages: number; estimatedTokens: number } {
@@ -304,7 +317,22 @@ export class MemoryService implements IMemoryService {
     if (rendered.length > DIGEST_CHAR_LIMIT) rendered = rendered.slice(rendered.length - DIGEST_CHAR_LIMIT)
 
     this.digests.set(key, rendered)
-    try { this.store?.saveSummary(key, rendered) } catch { /* best-effort */ }
+    try {
+      this.store?.saveSummary(key, rendered)
+    } catch (err) {
+      // The digest is the gist carried into the NEXT session. Failing to persist it
+      // silently loses the conversation's memory across a restart, with the live
+      // in-memory copy masking the problem for the rest of this session.
+      report({
+        code: 'memory.digest_persist_failed',
+        source: 'memory',
+        severity: 'warning',
+        userMessage: 'The conversation summary could not be saved.',
+        error: err,
+        recoverable: false,
+        notify: false
+      })
+    }
   }
 
   /** Lazily create the structured state, seeding a prior digest as carryover. */

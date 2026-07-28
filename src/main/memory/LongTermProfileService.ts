@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { report } from '../core/ErrorReporter'
 import { createLogger } from '@shared/logger'
 import type { AgentEvent, WorkspaceId } from '@shared/types'
 import type { IEventBus, IProfileService, ProfilePersistence } from '../contracts'
@@ -76,7 +77,15 @@ export class LongTermProfileService implements IProfileService {
     try {
       this.store.record({ id: randomUUID(), scope: SCOPE, kind: KIND_COMMAND, text: stem, norm: stem.toLowerCase(), now: Date.now() })
     } catch (err) {
-      log.error('command capture failed', err)
+      report({
+        code: 'profile.command_capture_failed',
+        source: 'memory',
+        severity: 'warning',
+        userMessage: 'A command could not be added to your long-term profile.',
+        error: err,
+        recoverable: true,
+        notify: false
+      })
     }
   }
 
@@ -89,7 +98,15 @@ export class LongTermProfileService implements IProfileService {
     try {
       this.store.record({ id: randomUUID(), scope: SCOPE, kind: KIND_CODING_STYLE, text, norm: text.toLowerCase(), now: Date.now() })
     } catch (err) {
-      log.error('coding-style save failed', err)
+      report({
+        code: 'profile.coding_style_save_failed',
+        source: 'memory',
+        severity: 'warning',
+        userMessage: 'A coding-style preference could not be saved.',
+        error: err,
+        recoverable: true,
+        notify: false
+      })
     }
   }
 

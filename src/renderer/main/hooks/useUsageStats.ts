@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import type { AgentEvent, WorkspaceId } from '@shared/types'
 import type { UsageStats, WorkspaceUsage } from '@shared/ipc'
 import { codexa, hasBridge } from '../lib/api'
+import { swallow } from '@shared/swallow'
 
 function emptyStats(): UsageStats {
   const d = new Date()
@@ -26,7 +27,10 @@ export function useUsageStats(): { stats: UsageStats; refresh: () => void } {
     if (!hasBridge) return
     let alive = true
     const refresh = () => {
-      void codexa.getUsageStats().then((s) => alive && setStats(s)).catch(() => undefined)
+      void codexa
+        .getUsageStats()
+        .then((s) => alive && setStats(s))
+        .catch((err) => swallow(err, 'ui.usage_stats_failed', { via: 'poll' }))
     }
     refresh()
     // Coalesce bursts of usage deltas into a single refresh so a fast stream of
@@ -50,7 +54,11 @@ export function useUsageStats(): { stats: UsageStats; refresh: () => void } {
   }, [])
 
   const refresh = () => {
-    if (hasBridge) void codexa.getUsageStats().then(setStats).catch(() => undefined)
+    if (hasBridge)
+      void codexa
+        .getUsageStats()
+        .then(setStats)
+        .catch((err) => swallow(err, 'ui.usage_stats_failed', { via: 'manual' }))
   }
   return { stats, refresh }
 }

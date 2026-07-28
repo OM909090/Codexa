@@ -1,4 +1,5 @@
 import { useEffect } from 'react'
+import { logClientError } from '../../clientLog'
 import { codexa, hasBridge } from '../lib/api'
 
 /**
@@ -6,24 +7,51 @@ import { codexa, hasBridge } from '../lib/api'
  *
  * The main-process runtime synthesizes speech sentence-by-sentence and pushes
  * each clip (a `data:audio/wav` URL) over `voice:audio`, in order. This hook is
- * the "Audio Mixer / Crossfade / Speaker" layer: it decodes each clip with the
- * Web Audio API and schedules them back-to-back on a shared timeline with a
- * short (~90 ms) crossfade, so live speech has no clicks or gaps between
- * sentences — it sounds like one continuous voice.
+ * the "Audio Mixer / Speaker" layer: it decodes each clip with the Web Audio API
+ * and schedules them on a shared timeline with a short, natural pause between
+ * sentences, through a limiter so summed clips can never clip.
  *
  * Barge-in (`voice:flush`) hard-stops every scheduled source and clears the
- * queue instantly. When the queue drains after playing, it notifies main so the
- * hands-free follow-up mic only opens once the bot is actually silent.
+ * queue instantly. When the queue drains it notifies main so the hands-free
+ * follow-up mic only opens once the bot is actually silent.
  *
  * Two windows (main + island) can subscribe; callers pass `enabled=false` in
  * the window that should NOT play (a never-shown BrowserWindow keeps its
  * AudioContext suspended on Linux Electron), and this hook then no-ops.
+ *
+ * ── Why the drain notice is unconditional ────────────────────────────────────
+ * Main arms an 8 s safety timer (`PLAYBACK_DRAIN_SAFETY_MS`) and only re-opens
+ * the mic when this hook reports idle. Previously the report was gated on audio
+ * having ACTUALLY played, so a clip that failed to decode — or a Web Speech
+ * fallback with no installed voices — reported nothing, and the conversation
+ * stalled for the full 8 s of silence with no error anywhere. The drain notice is
+ * now owed as soon as a clip is ACCEPTED and is always paid, whether the audio
+ * played, failed, or was never decodable.
  */
 
-/** Crossfade overlap between consecutive clips (seconds). */
-const CROSSFADE_S = 0.09
-/** Fade in/out envelope length (seconds). */
-const FADE_S = 0.06
+/**
+ * Default silence inserted between consecutive sentences (seconds), used when a
+ * clip arrives without an explicit gap.
+ *
+ * This used to be a NEGATIVE offset: clips were overlapped by a 90 ms crossfade,
+ * which removed the pause a human leaves at a sentence boundary and made long
+ * replies run together breathlessly — while also summing two unity-gain clips
+ * into a unity-gain master, which clips. Real speech pauses ~150–400 ms; 120 ms
+ * keeps the delivery brisk while restoring the boundary.
+ *
+ * Main now sends a per-clip gap derived from the line's inferred emotion, so a
+ * warning is given room and an excited line is not. See `Prosody.gapMs`.
+ */
+const SENTENCE_GAP_S = 0.12
+/** Clamp for a gap supplied by main, so a bad value can't stall or run together. */
+const MIN_GAP_S = 0.02
+const MAX_GAP_S = 0.6
+/** Fade in/out envelope length (seconds) — prevents edge clicks. */
+const FADE_S = 0.02
+/** Minimum lead time before a newly scheduled clip may start. */
+const SCHEDULE_LEAD_S = 0.02
+/** How many clips may decode concurrently (decode is CPU-bound, not ordered). */
+const DECODE_PARALLEL = 2
 
 /**
  * Decode a `data:<mime>;base64,<payload>` URL to an ArrayBuffer without fetch()
@@ -41,7 +69,8 @@ function dataUrlToArrayBuffer(url: string): ArrayBuffer | null {
     const bytes = new Uint8Array(bin.length)
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
     return bytes.buffer
-  } catch {
+  } catch (err) {
+    logClientError('voice.playback', 'clip payload was not valid base64', err)
     return null
   }
 }
@@ -53,19 +82,47 @@ export function useVoicePlayback(enabled: boolean = true): void {
 
     const Ctor =
       window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
-    if (!Ctor) return
+    if (!Ctor) {
+      logClientError('voice.playback', 'no AudioContext in this window — spoken replies cannot play')
+      return
+    }
 
     let disposed = false
     const ctx = new Ctor()
+    // Limiter before the destination. Every clip is synthesized at full scale, so
+    // scheduling two of them with any temporal proximity summed above unity and
+    // clipped audibly. A gentle compressor keeps the summed bus clean without
+    // audibly pumping single-clip speech.
+    const limiter = ctx.createDynamicsCompressor()
+    limiter.threshold.value = -3
+    limiter.knee.value = 6
+    limiter.ratio.value = 12
+    limiter.attack.value = 0.003
+    limiter.release.value = 0.12
     const master = ctx.createGain()
     master.gain.value = 1
-    master.connect(ctx.destination)
+    master.connect(limiter)
+    limiter.connect(ctx.destination)
 
-    const pending: string[] = []
+    // Prewarm the context so the FIRST clip doesn't pay a resume. An autoplay
+    // policy may keep it suspended until a gesture; `schedule` resumes again.
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch((err) => logClientError('voice.playback', 'AudioContext prewarm resume failed', err))
+    }
+
+    /** One queued clip and the pause its emotion asks for afterwards. */
+    const pending: Array<{ url: string; gapS: number }> = []
     const active = new Set<AudioBufferSourceNode>()
-    let decoding = false
-    let scheduledEnd = 0 // ctx-timeline end of the last scheduled clip
-    let everPlayed = false
+    let decoding = 0
+    /** Earliest ctx-timeline moment the NEXT clip may start — i.e. the end of the
+     *  last scheduled clip plus that clip's own trailing pause. */
+    let nextStart = 0
+    /**
+     * True while main is OWED a drain notice. Set the moment a clip is accepted
+     * (not when it successfully plays), so a decode failure or a mute fallback
+     * still releases main's 8 s wait instead of stalling the conversation.
+     */
+    let drainOwed = false
     let speechEpoch = 0
 
     const decodeUrl = async (dataUrl: string): Promise<AudioBuffer | null> => {
@@ -79,24 +136,32 @@ export function useVoicePlayback(enabled: boolean = true): void {
         const bytes = dataUrlToArrayBuffer(dataUrl) ?? (await (await fetch(dataUrl)).arrayBuffer())
         return await ctx.decodeAudioData(bytes)
       } catch (err) {
-        console.warn('[voice] clip decode failed:', (err as Error)?.message || err)
+        // A failed decode is the exact fault that used to stall the loop for 8 s
+        // with only a console line. It is now reported AND it still drains below.
+        logClientError('voice.playback', 'clip decode failed — this sentence will be silent', err)
         return null
       }
     }
 
     const maybeIdle = (): void => {
       if (disposed) return
-      if (pending.length === 0 && !decoding && active.size === 0 && everPlayed) {
-        everPlayed = false
-        if (hasBridge) void codexa.notifyVoicePlaybackIdle()
+      if (pending.length === 0 && decoding === 0 && active.size === 0 && drainOwed) {
+        drainOwed = false
+        codexa.notifyVoicePlaybackIdle().catch((err) =>
+          logClientError('voice.playback', 'could not report playback-idle to main', err)
+        )
       }
     }
 
-    const schedule = (buf: AudioBuffer): void => {
-      if (ctx.state === 'suspended') void ctx.resume().catch(() => undefined)
+    const schedule = (buf: AudioBuffer, gapAfterS: number): void => {
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch((err) => logClientError('voice.playback', 'AudioContext resume failed', err))
+      }
       const now = ctx.currentTime
-      // Overlap with the tail of the previous clip for a seamless crossfade.
-      const start = Math.max(now + 0.02, scheduledEnd - CROSSFADE_S)
+      // `nextStart` already includes the PREVIOUS clip's trailing pause, so the
+      // boundary is owned by the sentence that ended — which is the one whose
+      // emotion decided how much space it needed.
+      const start = Math.max(now + SCHEDULE_LEAD_S, nextStart)
       const end = start + buf.duration
 
       const src = ctx.createBufferSource()
@@ -104,41 +169,56 @@ export function useVoicePlayback(enabled: boolean = true): void {
       const g = ctx.createGain()
       src.connect(g).connect(master)
 
-      // Fade-in, hold, fade-out (exponential ramps can't hit 0 → use 1e-4).
+      // Short click-suppressing envelope (exponential ramps can't hit 0 → 1e-4).
+      const fade = Math.min(FADE_S, buf.duration / 4)
       g.gain.setValueAtTime(0.0001, start)
-      g.gain.exponentialRampToValueAtTime(1, start + FADE_S)
-      g.gain.setValueAtTime(1, Math.max(start + FADE_S, end - FADE_S))
+      g.gain.exponentialRampToValueAtTime(1, start + fade)
+      g.gain.setValueAtTime(1, Math.max(start + fade, end - fade))
       g.gain.exponentialRampToValueAtTime(0.0001, end)
 
       src.start(start)
-      scheduledEnd = end
-      everPlayed = true
+      nextStart = end + gapAfterS
       active.add(src)
       src.onended = () => {
         active.delete(src)
         try {
           g.disconnect()
-        } catch {
-          /* ignore */
+        } catch (err) {
+          void err // node already torn down by stopAll(); nothing to release
         }
         maybeIdle()
       }
     }
 
-    const pumpDecode = async (): Promise<void> => {
-      if (decoding) return
-      decoding = true
-      try {
-        while (pending.length && !disposed) {
-          const url = pending.shift()
-          if (url === undefined) break
-          const buf = await decodeUrl(url)
-          if (disposed) return
-          if (buf) schedule(buf)
-        }
-      } finally {
-        decoding = false
-        maybeIdle()
+    /**
+     * Decode workers. Clips must PLAY in order, but they may DECODE in parallel,
+     * so a long sentence no longer blocks the decode of the one after it. Order is
+     * preserved because `schedule` appends to a monotonic timeline cursor and the
+     * queue is drained head-first.
+     */
+    const pumpDecode = (): void => {
+      while (decoding < DECODE_PARALLEL && pending.length > 0 && !disposed) {
+        const clip = pending.shift()
+        if (clip === undefined) break
+        decoding++
+        void (async () => {
+          // try/finally, not a bare decrement: if scheduling throws, the decode
+          // slot must still be released or the queue wedges and main sits out its
+          // full 8 s drain timeout waiting for a clip that will never arrive.
+          try {
+            const buf = await decodeUrl(clip.url)
+            if (disposed) return
+            if (buf) schedule(buf, clip.gapS)
+          } finally {
+            decoding--
+          }
+          // Continue the chain, then settle the drain if this was the last clip.
+          pumpDecode()
+          maybeIdle()
+        })().catch((err) => {
+          logClientError('voice.playback', 'clip decode worker failed', err)
+          maybeIdle()
+        })
       }
     }
 
@@ -149,42 +229,75 @@ export function useVoicePlayback(enabled: boolean = true): void {
           src.onended = null
           src.stop()
           src.disconnect()
-        } catch {
-          /* ignore */
+        } catch (err) {
+          void err // already stopped/ended — nothing further to release
         }
       }
       active.clear()
       pending.length = 0
-      scheduledEnd = 0
-      everPlayed = false
+      nextStart = 0
+      // A barge-in means main is no longer waiting on a natural drain (it drove
+      // the interrupt), so the debt is cleared rather than paid.
+      drainOwed = false
       try {
         window.speechSynthesis?.cancel()
-      } catch {
-        /* ignore */
+      } catch (err) {
+        void err // no speechSynthesis in this window
       }
     }
 
-    const unsub = codexa.onVoiceAudio((dataUrl) => {
+    const unsub = codexa.onVoiceAudio((dataUrl, gapMs) => {
       if (!dataUrl || disposed) return
-      pending.push(dataUrl)
-      void pumpDecode()
+      drainOwed = true
+      // Main supplies the trailing pause this line's emotion asks for. Clamped
+      // here rather than trusted: a bad value would either run sentences together
+      // or leave the user waiting through silence that looks like a hang.
+      const gapS =
+        typeof gapMs === 'number' && Number.isFinite(gapMs)
+          ? Math.min(MAX_GAP_S, Math.max(MIN_GAP_S, gapMs / 1000))
+          : SENTENCE_GAP_S
+      pending.push({ url: dataUrl, gapS })
+      pumpDecode()
     })
 
     const unsubSpeak = codexa.onVoiceSpeak((text) => {
-      if (!text || disposed || typeof window === 'undefined' || !window.speechSynthesis) return
+      if (!text || disposed || typeof window === 'undefined' || !window.speechSynthesis) {
+        // Main fell back to Web Speech but this window cannot speak at all. Report
+        // idle immediately: waiting would stall the turn for the full safety window.
+        if (!disposed && text) {
+          logClientError('voice.playback', 'Web Speech fallback unavailable in this window — reply will be silent')
+          drainOwed = true
+          maybeIdle()
+        }
+        return
+      }
       const epoch = ++speechEpoch
+      drainOwed = true
+      const settle = (): void => {
+        if (disposed || epoch !== speechEpoch) return
+        maybeIdle()
+      }
       try {
         window.speechSynthesis.cancel()
-        const utterance = new SpeechSynthesisUtterance(text)
-        utterance.onend = () => {
-          if (!disposed && epoch === speechEpoch) void codexa.notifyVoicePlaybackIdle()
+        // With ZERO installed voices, `speak()` fires NEITHER onend NOR onerror,
+        // so the turn used to hang until main's 8 s safety timer — per sentence.
+        // Detect it up front and settle immediately instead.
+        const voices = window.speechSynthesis.getVoices()
+        if (voices.length === 0) {
+          logClientError('voice.playback', 'Web Speech has no installed voices — reply will be silent')
+          settle()
+          return
         }
-        utterance.onerror = () => {
-          if (!disposed && epoch === speechEpoch) void codexa.notifyVoicePlaybackIdle()
+        const utterance = new SpeechSynthesisUtterance(text)
+        utterance.onend = settle
+        utterance.onerror = (e) => {
+          logClientError('voice.playback', `Web Speech failed: ${e.error ?? 'unknown'}`)
+          settle()
         }
         window.speechSynthesis.speak(utterance)
-      } catch {
-        /* ignore */
+      } catch (err) {
+        logClientError('voice.playback', 'Web Speech threw while speaking', err)
+        settle()
       }
     })
 
@@ -199,11 +312,7 @@ export function useVoicePlayback(enabled: boolean = true): void {
       unsubSpeak()
       unsubFlush()
       stopAll()
-      try {
-        void ctx.close()
-      } catch {
-        /* ignore */
-      }
+      ctx.close().catch((err) => logClientError('voice.playback', 'AudioContext close failed', err))
     }
   }, [enabled])
 }

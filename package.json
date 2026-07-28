@@ -12,6 +12,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "lint": "eslint src/",
     "lint:fix": "eslint src/ --fix",
+    "lint:strict": "eslint src/ --max-warnings 0",
     "setup:voice": "bash scripts/setup-voice.sh",
     "setup:cua": "bash scripts/setup-cua-driver.sh",
     "setup:tldraw": "bash scripts/setup-tldraw-mcp.sh",

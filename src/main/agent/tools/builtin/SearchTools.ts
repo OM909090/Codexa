@@ -1,4 +1,5 @@
 import { promises as fs } from 'node:fs'
+import { swallow } from '@shared/swallow'
 import path from 'node:path'
 import type { WorkspaceId } from '@shared/types'
 import type { ToolResult } from '../../../contracts'
@@ -34,7 +35,7 @@ export function createSearchTools(
       '"path:line: <matched line>" for a content match — with a trailing "… results capped" note when ' +
       'there were more (narrow the query to see the rest). Case-insensitive; skips .git/node_modules/dist ' +
       'and never follows symlinks. Use read_file to open a hit.',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp', 'studio'],
     destructive: false,
     parallelSafe: true,
     timeoutMs: 30_000,
@@ -122,8 +123,12 @@ export function createSearchTools(
                 if (hits.length >= cap) break
               }
             }
-          } catch {
-            // skip unreadable / binary files
+          } catch (err) {
+            // Skipping unreadable/binary files is correct, but a search that
+            // silently skipped MOST of the tree returned "no matches" with the same
+            // confidence as one that really found none. Counted, so a permission
+            // problem across a repo shows up as a number.
+            swallow(err, 'search.file_unreadable', { rel })
           }
         }
       }

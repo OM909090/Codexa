@@ -1,6 +1,15 @@
-import type { AgentEvent, AppError, IslandState, VoiceState, VoiceOption, VoiceEngineInfo, WorkspaceId, PlatformId, Rect, BrowserState, BrowserAction, AgentControl, WhatsAppState, WhatsAppContact, WhatsAppMessage, KgNodeType, KgEdgeType, ToolUseBlock, ToolResultPayload, ChannelHealth, ToolFailure, ActivitySnapshot, AgentCommRecord, OpenFile, ArtifactKind, WhiteboardDrawSpec } from './types'
+import type { AgentEvent, AppError, IslandState, VoiceState, VoiceOption, VoiceEngineInfo, WorkspaceId, PlatformId, Rect, BrowserState, BrowserAction, AgentControl, WhatsAppState, WhatsAppContact, WhatsAppMessage, KgNodeType, KgEdgeType, ToolUseBlock, ToolResultPayload, ChannelHealth, ToolFailure, ActivitySnapshot, AgentCommRecord, OpenFile, ArtifactKind, WhiteboardDrawSpec, DiagnosticsSnapshot } from './types'
 import type { Settings, ReasoningEffort } from './settings'
 import type { OrchState, OrchRun, OrchEvent, OrchStartOptions } from './orchestration'
+import type {
+  Timeline,
+  TimelineSummary,
+  RenderResult,
+  AspectRatio,
+  RenderFormat,
+  StudioAsset,
+  StudioGathering
+} from './video'
 
 /**
  * The renderer ↔ main IPC contract. Three parts kept in lockstep:
@@ -85,7 +94,30 @@ export const IPC = {
   marketplaceAddMcp: 'marketplace:add-mcp',
   marketplaceBrowseSkills: 'marketplace:browse-skills',
   marketplaceInstallSkill: 'marketplace:install-skill',
+  marketplaceInstallSkillRepo: 'marketplace:install-skill-repo',
+  marketplaceDiscoverSkillRepos: 'marketplace:discover-skill-repos',
+  marketplaceSyncLocalSkills: 'marketplace:sync-local-skills',
+  marketplaceListSkills: 'marketplace:list-skills',
+  marketplaceUpdateSkill: 'marketplace:update-skill',
+  marketplaceDeleteSkill: 'marketplace:delete-skill',
   marketplaceChanged: 'marketplace:changed',
+  // content studio (timeline video)
+  videoList: 'video:list',
+  videoGet: 'video:get',
+  videoCreate: 'video:create',
+  videoDelete: 'video:delete',
+  videoRender: 'video:render',
+  videoExport: 'video:export',
+  videoImport: 'video:import',
+  videoPreview: 'video:preview',
+  videoAssets: 'video:assets',
+  videoAssetPreview: 'video:asset-preview',
+  videoApplyOp: 'video:apply-op',
+  videoUpdateOp: 'video:update-op',
+  videoRemoveOp: 'video:remove-op',
+  studioChanged: 'studio:changed',
+  studioAsset: 'studio:asset',
+  studioGathering: 'studio:gathering',
   // models / provider
   modelsList: 'models:list',
   // apps
@@ -182,6 +214,12 @@ export const IPC = {
   // tasks (getActivitySnapshot → 3.3, getChannelHealth → 4.1).
   activitySnapshot: 'activity:snapshot',
   channelGetHealth: 'channel:get-health',
+  /**
+   * Diagnostics snapshot: the retained `AppError` ring + the failure counters
+   * (Wave 2.7). A pull-only getter — the live signal is still `app:error`, so
+   * this adds no push channel and no parallel notification path.
+   */
+  diagnosticsSnapshot: 'diagnostics:snapshot',
   // recent inter-agent communication records (seeds the UI before live pushes).
   agentCommList: 'agent:comm-list',
   // dependency check
@@ -317,6 +355,45 @@ export interface McpInstallSpec {
   workspaces?: WorkspaceId[]
 }
 
+/**
+ * An INSTALLED skill, as shown in the local skills manager. Carries the full
+ * body so the manager can display and edit it (the agent-facing path loads bodies
+ * on demand instead — see `load_skill`).
+ */
+export interface InstalledSkill {
+  /** Persisted record id — the handle for update/delete. */
+  id: string
+  name: string
+  /** One-line summary shown in the list and in the agent's skill index. */
+  summary: string
+  category: string
+  topics: string[]
+  /** Where it came from: ClawHub, a git repo, or a local directory. */
+  sourceKind: SkillSourceKind
+  /** Origin reference (`clawhub:<slug>`, `repo:<name>/<slug>`, `local:<dir>`). */
+  source?: string
+  /** Absolute directory for filesystem/repo skills (holds any `references/`). */
+  dir?: string
+  /** Workspaces the skill is offered to. */
+  workspaces: WorkspaceId[]
+  enabled: boolean
+  /** Full SKILL.md body (frontmatter stripped). */
+  body: string
+  installedAt: number
+  updatedAt: number
+}
+
+/** Editable fields of an installed skill. Omitted fields are left unchanged. */
+export interface SkillUpdate {
+  name?: string
+  summary?: string
+  category?: string
+  topics?: string[]
+  workspaces?: WorkspaceId[]
+  enabled?: boolean
+  body?: string
+}
+
 /** A skill listed on ClawHub (clawhub.ai), browsed live inside the app. */
 export interface ClawSkill {
   slug: string
@@ -341,6 +418,30 @@ export interface ClawSkillPage {
   error?: string
 }
 
+/**
+ * A public GitHub skill repository surfaced by high-star discovery. `ref` is the
+ * `owner/repo` handed straight to `installSkillRepo`; the rest is display/ranking
+ * metadata. Discovery is a pure read — obtaining a candidate installs nothing.
+ */
+export interface SkillRepoCandidate {
+  /** `owner/repo` — pass directly to installSkillRepo(). */
+  ref: string
+  owner: string
+  name: string
+  /** GitHub web URL, for display / opening in a browser. */
+  url: string
+  /** Star count at discovery time — the ranking signal. */
+  stars: number
+  /** Repo description, trimmed; '' when none. */
+  description: string
+  /** Declared repo topics (lowercased), capped. */
+  topics: string[]
+  /** ISO timestamp of the last push (freshness hint); '' when unknown. */
+  pushedAt: string
+  /** Set by the marketplace when this repo's skills are already installed. */
+  installed?: boolean
+}
+
 /** User-supplied custom MCP server to add (stdio or remote). */
 export interface AddMcpInput {
   name: string
@@ -357,11 +458,38 @@ export interface AddMcpInput {
   workspaces?: WorkspaceId[]
 }
 
-/** A skill = a reusable prompt playbook (optionally scoped to workspaces). */
+/** Where an installed skill came from. Filesystem/github skills keep a `dir` so
+ *  their `references/` subtree stays reachable after install. */
+export type SkillSourceKind = 'clawhub' | 'filesystem' | 'github'
+
+/**
+ * A skill = a reusable playbook, loaded PROGRESSIVELY.
+ *
+ * Only `summary` (one line) reaches the system prompt by default; the full
+ * `prompt` body is fetched on demand by the `load_skill` tool. That split is what
+ * makes a large library (100+ skills) usable — concatenating every enabled skill
+ * into every turn does not scale and silently starves the newest ones.
+ */
 export interface SkillInstallSpec {
-  /** System-prompt addon injected when the skill is enabled. */
-  prompt: string
-  /** Workspaces the skill applies to (default: assistant + code). */
+  /**
+   * LEGACY inline body. Pre-v25 installs stored the SKILL.md here, truncated to
+   * 1600 chars. New installs leave this unset and put the FULL body in the
+   * record's own `body` column instead (so the per-turn registry read doesn't
+   * have to deserialize every skill's markdown). Read through
+   * `resolveSkillBody()`, which prefers `body` and falls back to this.
+   */
+  prompt?: string
+  /** One-line routing description shown in the always-on skill index. */
+  summary?: string
+  /** Topic/category used to group the index (e.g. a repo's topic pack). */
+  category?: string
+  /** Keywords for lexical relevance matching against the user's prompt. */
+  topics?: string[]
+  /** Which source installed it. */
+  sourceKind?: SkillSourceKind
+  /** Absolute directory on disk, for skills whose `references/` files matter. */
+  dir?: string
+  /** Workspaces the skill applies to (default: assistant only for 3rd-party). */
   workspaces?: WorkspaceId[]
 }
 
@@ -789,8 +917,60 @@ export interface CodexaApi {
   browseClawHubSkills(query: string, sort?: string, cursor?: string): Promise<ClawSkillPage>
   /** Install a ClawHub skill by slug (downloads SKILL.md, injects into the agent). */
   installClawHubSkill(slug: string): Promise<MarketplaceItem[]>
+  /** Install every SKILL.md from a public git repo (`owner/repo` or https URL). */
+  installSkillRepo(ref: string): Promise<MarketplaceItem[]>
+  /** Discover the most-starred public skill repos on GitHub for a query. */
+  discoverSkillRepos(query: string, limit?: number): Promise<SkillRepoCandidate[]>
+  /** Re-scan the local skills directories; resolves with the number registered. */
+  syncLocalSkills(): Promise<number>
+  /** Every installed skill with its full body, for the local skills manager. */
+  listInstalledSkills(): Promise<InstalledSkill[]>
+  /** Edit one installed skill; resolves with the updated record. */
+  updateSkill(id: string, patch: SkillUpdate): Promise<InstalledSkill>
+  /** Delete one installed skill; resolves true when a record was removed. */
+  deleteSkill(id: string): Promise<boolean>
   /** Live refresh signal — catalog/installed/status changed. */
   onMarketplaceChanged(cb: () => void): Unsub
+  // content studio (timeline-based video)
+  /** List all video timelines as lightweight summaries. */
+  listTimelines(): Promise<TimelineSummary[]>
+  /** Fetch one full timeline, or null. */
+  getTimeline(id: string): Promise<Timeline | null>
+  /** Create a new, empty timeline. */
+  createTimeline(input: { title?: string; aspect?: AspectRatio; fps?: number }): Promise<Timeline>
+  /** Delete a timeline and its rendered outputs. */
+  deleteTimeline(id: string): Promise<boolean>
+  /** Render a timeline to a video file via ffmpeg. */
+  renderTimeline(id: string, format?: RenderFormat): Promise<RenderResult>
+  /** Render and save the finished video to a destination path. */
+  exportTimeline(id: string, format?: RenderFormat, destPath?: string): Promise<RenderResult>
+  /** Open a native file picker to import local media (video/image/audio) into a
+   *  timeline: the chosen files are copied into the project and added as clips
+   *  (audio becomes a music bed). Resolves to the updated timeline, or null when
+   *  the picker was cancelled. */
+  importMedia(id: string): Promise<Timeline | null>
+  /** Read the timeline's most recent render as a data URL for the inline studio
+   *  player. Resolves to null when there's no render yet or it's too large to
+   *  inline (the UI then points to the file path). */
+  previewRender(id: string): Promise<{ dataUrl: string; format: RenderFormat; path: string } | null>
+  /** Every file the studio gathered/produced for this project (newest first) —
+   *  powers the live File dock. */
+  listStudioAssets(id: string): Promise<StudioAsset[]>
+  /** Read ONE recorded asset as a data URL so clicking it in the File dock can
+   *  preview it inline. Resolves to null when missing or too large to inline. */
+  previewStudioAsset(id: string, path: string): Promise<{ dataUrl: string; kind: string } | null>
+  /** Apply one catalogued studio operation to a clip's effect stack (Inspector). */
+  applyClipOp(id: string, clipId: string, op: string, params?: Record<string, unknown>): Promise<{ opId: string; label: string; summary: string }>
+  /** Retune or bypass an applied effect. */
+  updateClipOp(id: string, clipId: string, opId: string, patch: { params?: Record<string, unknown>; enabled?: boolean }): Promise<void>
+  /** Remove one effect, or the clip's whole stack when opId is omitted. */
+  removeClipOp(id: string, clipId: string, opId?: string): Promise<{ remaining: number }>
+  /** Live refresh signal — a timeline changed (create/edit/render/delete). */
+  onStudioChanged(cb: (p: { id: string }) => void): Unsub
+  /** Live push — the studio recorded a new asset (download/generate/render). */
+  onStudioAsset(cb: (p: { timelineId: string; asset: StudioAsset }) => void): Unsub
+  /** Live push — the studio started/finished fetching or making something. */
+  onStudioGathering(cb: (p: StudioGathering) => void): Unsub
   onSessionCreated(cb: (sessionId: string) => void): Unsub
   onSessionHistory(cb: (sessionId: string, messages: SessionMessage[]) => void): Unsub
   // models
@@ -834,8 +1014,12 @@ export interface CodexaApi {
   sendVoiceInterim(audioBase64: string): Promise<void>
   /** Main asks the renderer to speak text via the Web Speech API (fallback). */
   onVoiceSpeak(cb: (text: string) => void): Unsub
-  /** Main pushes synthesized TTS audio (data-URL) for the renderer to play. */
-  onVoiceAudio(cb: (dataUrl: string) => void): Unsub
+  /**
+   * Main pushes synthesized TTS audio (data-URL) for the renderer to play, along
+   * with the silence to leave after this clip (ms) — the emotion's own pause
+   * length. Optional: an older/absent value falls back to the neutral gap.
+   */
+  onVoiceAudio(cb: (dataUrl: string, gapMs?: number) => void): Unsub
   /** Barge-in signal — the renderer must hard-clear its audio queue + stop the current clip. */
   onVoiceFlush(cb: () => void): Unsub
   /**
@@ -931,6 +1115,12 @@ export interface CodexaApi {
   onChannelHealth(cb: (h: ChannelHealth) => void): Unsub
   /** Current health of every long-lived channel (seed before subscribing). */
   getChannelHealth(): Promise<ChannelHealth[]>
+  /**
+   * Diagnostics: the retained reported-error ring plus the failure counters
+   * (Wave 2.7). Pull-only — call it when a diagnostics surface opens, and
+   * refresh it off the existing `app:error` push rather than polling.
+   */
+  getDiagnostics(): Promise<DiagnosticsSnapshot>
   /** The live per-workspace/channel activity snapshot changed. */
   onActivityChanged(cb: (a: ActivitySnapshot) => void): Unsub
   /** Current live activity per workspace/channel (seed before subscribing). */

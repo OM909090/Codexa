@@ -4,6 +4,7 @@ import { getAssetUrlsByImport } from '@tldraw/assets/imports.vite'
 import type { WorkspaceId, WhiteboardDrawSpec } from '@shared/types'
 import { codexa, hasBridge } from '../lib/api'
 import { registerWhiteboardEditor } from './whiteboardRegistry'
+import { swallow } from '@shared/swallow'
 
 /**
  * tldraw's UI icons/fonts are otherwise fetched from its CDN, which the app's
@@ -43,10 +44,13 @@ const WB_GEOS = new Set([
 function logWb(event: string, fields?: Record<string, unknown>): void {
   try {
     if (hasBridge && typeof codexa.logClient === 'function') {
+      // eslint-disable-next-line no-restricted-syntax -- SILENT-OK: logging the log path recurses
       void codexa.logClient('whiteboard', event, fields).catch(() => undefined)
     }
-  } catch {
-    /* logging must never break drawing */
+  } catch (err) {
+    // SILENT-OK (Wave 2.4): this wraps the log-forwarding call itself, so routing
+    // the failure through swallow() would recurse into the same sink.
+    void err
   }
 }
 
@@ -164,8 +168,8 @@ function applyDrawSpec(editor: Editor, spec: WhiteboardDrawSpec): void {
 
     try {
       editor.zoomToFit()
-    } catch {
-      /* zoom is cosmetic */
+    } catch (err) {
+      swallow(err, 'whiteboard.zoom_failed')
     }
   } catch (err) {
     logWb('draw-crash', { message: err instanceof Error ? err.message : String(err) })
@@ -205,8 +209,11 @@ export default function WhiteboardCanvas({ workspace }: { workspace: WorkspaceId
             loadSnapshot(editor.store, snapshot)
             // Restore the view so a live update doesn't yank the camera around.
             if (cam) editor.setCamera({ x: cam.x, y: cam.y, z: cam.z })
-          } catch {
-            /* malformed board file — leave the current board as-is */
+          } catch (err) {
+            // Leaving the current board alone is right, but the user's SAVED board
+            // then never loads and the canvas just looks empty — silent data loss
+            // from the user's point of view.
+            swallow(err, 'whiteboard.snapshot_parse_failed', { workspace }, 'warn')
           }
         }
 
@@ -220,7 +227,7 @@ export default function WhiteboardCanvas({ workspace }: { workspace: WorkspaceId
               if (editor.getCurrentPageShapeIds().size > 0) return
               applySnapshot(json, false)
             })
-            .catch(() => undefined)
+            .catch((err) => swallow(err, 'whiteboard.doc_load_failed', { workspace, phase: 'init' }, 'warn'))
         }
 
         // Persist the user's edits back to the shared .tldr (debounced).
@@ -228,9 +235,13 @@ export default function WhiteboardCanvas({ workspace }: { workspace: WorkspaceId
           if (!hasBridge) return
           try {
             lastSaveAt = Date.now()
-            void codexa.saveWhiteboardDoc(workspace, JSON.stringify(getSnapshot(editor.store))).catch(() => undefined)
-          } catch {
-            /* snapshot failed — skip this save */
+            void codexa
+              .saveWhiteboardDoc(workspace, JSON.stringify(getSnapshot(editor.store)))
+              .catch((err) => swallow(err, 'whiteboard.doc_save_failed', { workspace }, 'warn'))
+          } catch (err) {
+            // Skipping the save silently DISCARDS the user's edits — the board looks
+            // saved and comes back stale on reopen.
+            swallow(err, 'whiteboard.snapshot_failed', { workspace }, 'warn')
           }
         }
         const unlisten = editor.store.listen(
@@ -253,7 +264,9 @@ export default function WhiteboardCanvas({ workspace }: { workspace: WorkspaceId
                 .then((json) => {
                   if (!disposed && json) applySnapshot(json, true)
                 })
-                .catch(() => undefined)
+                .catch((err) =>
+                  swallow(err, 'whiteboard.doc_load_failed', { workspace, phase: 'reload' }, 'warn')
+                )
             })
           : undefined
 
@@ -280,8 +293,11 @@ export default function WhiteboardCanvas({ workspace }: { workspace: WorkspaceId
                 save() // persist immediately — don't wait on the debounced 'user' listener
               })
               .catch((err) => logWb('draw-pull-failed', { message: err instanceof Error ? err.message : String(err) }))
-          } catch {
-            /* bridge method missing/threw — manual board still works */
+          } catch (err) {
+            // The manual board still works, but the agent's `whiteboard_draw` output
+            // never appears — which is exactly the "draws OK but stays blank" class
+            // of bug this file's own comments warn about.
+            swallow(err, 'whiteboard.draw_pull_unavailable', { workspace }, 'warn')
           }
         }
         drawPending()

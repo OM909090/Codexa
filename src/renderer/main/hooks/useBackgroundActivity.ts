@@ -185,9 +185,16 @@ export function useBackgroundActivity(): void {
   // so no failure is silent regardless of which view the user is on. Severity
   // maps to the toast tone; a suggested action (e.g. "run npm run setup:voice")
   // is appended so the user knows the next step.
+  //
+  // `notify:false` reports are the exception, and the reason the whole reporting
+  // effort is usable: a per-tool-call knowledge capture or a background
+  // extraction pass failing repeatedly must be COUNTED and inspectable, not 40
+  // toasts a minute. Those still reach the log, the metrics registry and the
+  // diagnostics drawer — they just don't interrupt.
   useEffect(() => {
     if (!hasBridge) return
     return codexa.onAppError((err) => {
+      if (err.notify === false) return
       const tone = err.severity === 'warning' ? 'warning' : err.severity === 'info' ? 'info' : 'error'
       const body = err.suggestedAction ? `${err.userMessage}\n${err.suggestedAction}` : err.userMessage
       pushToast(body, tone, err.severity === 'fatal' ? 12_000 : 8_000)

@@ -6,6 +6,7 @@ import crypto from 'node:crypto'
 import { createLogger } from '@shared/logger'
 import { python, voiceEnv } from '../../voice/plugins/pythonRuntime'
 import { PARENT_WATCHDOG } from '../../voice/plugins/workerPrelude'
+import { swallow } from '@shared/swallow'
 
 const log = createLogger('memory:embedder')
 
@@ -125,22 +126,27 @@ export class LocalEmbedder {
   dispose(): void {
     const proc = this.proc
     if (proc) {
+      // Teardown of a worker that is already dying. Counted under ONE context so
+      // a worker that never shuts down cleanly is visible as a number.
       try {
         proc.stdin.write(JSON.stringify({ cmd: 'quit' }) + '\n')
-      } catch {
-        /* ignore */
+      } catch (err) {
+        swallow(err, 'embedder.teardown_failed', { step: 'quit_write' })
       }
       try {
         proc.kill()
-      } catch {
-        /* ignore */
+      } catch (err) {
+        swallow(err, 'embedder.teardown_failed', { step: 'kill' })
       }
     }
     this.proc = null
     this.readyPromise = null
     this.rejectAll()
     if (this.dir) {
-      void rm(this.dir, { recursive: true, force: true }).catch(() => undefined)
+      const dir = this.dir
+      void rm(dir, { recursive: true, force: true }).catch((err) =>
+        swallow(err, 'embedder.tempdir_cleanup_failed', { dir })
+      )
       this.dir = null
     }
   }
@@ -226,8 +232,8 @@ export class LocalEmbedder {
         log.warn('embedder ready timed out; killing worker')
         try {
           proc.kill('SIGKILL')
-        } catch {
-          /* ignore */
+        } catch (err) {
+          swallow(err, 'embedder.teardown_failed', { step: 'ready_timeout_sigkill' })
         }
         // A slow first-run download shouldn't permanently latch: allow retry.
         this.readyPromise = null
@@ -280,13 +286,13 @@ export class LocalEmbedder {
         proc.stdout?.removeAllListeners()
         proc.stderr?.removeAllListeners()
         proc.removeAllListeners()
-      } catch {
-        /* ignore */
+      } catch (err) {
+        swallow(err, 'embedder.teardown_failed', { step: 'listener_cleanup' })
       }
       try {
         proc.kill('SIGKILL')
-      } catch {
-        /* ignore */
+      } catch (err) {
+        swallow(err, 'embedder.teardown_failed', { step: 'reset_sigkill' })
       }
     }
   }

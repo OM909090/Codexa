@@ -5,6 +5,7 @@ import type { ClipInspect } from '@shared/ipc'
 import { codexa, hasBridge } from '../lib/api'
 import { pushToast } from '../components/Toast'
 import { clipBus } from '../lib/clipBus'
+import { swallow } from '@shared/swallow'
 import './BrowserView.css'
 
 interface SelRect { x: number; y: number; w: number; h: number }
@@ -86,7 +87,7 @@ export function BrowserView({ workspace = 'assistant' }: { workspace?: Workspace
       if (!alive) return
       setState(s)
       setInput((prev) => (document.activeElement?.id === 'cdx-url' ? prev : s.url))
-    }).catch(() => undefined)
+    }).catch((err) => swallow(err, 'ui.browser_state_failed', { workspace }))
     const unsub = codexa.onBrowserState((s) => {
       setState(s)
       setInput((prev) => (document.activeElement?.id === 'cdx-url' ? prev : s.url))

@@ -12,6 +12,7 @@ import type {
   KgSourceContact
 } from '../../contracts'
 import type { DatabaseService } from '../../core/DatabaseService'
+import { corruptRow } from './rowGuard'
 import { createLogger } from '@shared/logger'
 
 const log = createLogger('kg:repo')
@@ -232,7 +233,11 @@ export class KnowledgeRepository {
     try {
       this.db.prepare(`SELECT count(*) FROM kg_nodes_fts`).get()
       return true
-    } catch {
+    } catch (err) {
+      // No fts5 → every knowledge search silently degrades to a LIKE scan for
+      // the whole process lifetime. That is a real capability loss and used to
+      // be completely invisible, so it is announced once here at startup.
+      log.warn('kg_nodes_fts unavailable — knowledge search will use the slower LIKE fallback:', err)
       return false
     }
   }
@@ -290,7 +295,11 @@ export class KnowledgeRepository {
         try {
           this.deleteFtsStmt?.run(id)
           this.insertFtsStmt?.run(row.name, row.summary ?? '', id)
-        } catch { /* fts is best-effort */ }
+        } catch (err) {
+          // The node row is authoritative; a stale index entry only degrades
+          // search. Traceable now instead of a search that quietly goes stale.
+          corruptRow('kg_nodes_fts refresh', err, undefined)
+        }
       }
     }
   }
@@ -306,7 +315,9 @@ export class KnowledgeRepository {
     const now = Date.now()
     this.invalidateNodeStmt.run({ now, id })
     if (this.ftsAvailable) {
-      try { this.deleteFtsStmt?.run(id) } catch { /* fts is best-effort */ }
+      // A failed delete leaves a SUPERSEDED fact searchable — the one case where
+      // a stale index row is a correctness problem, not just a performance one.
+      try { this.deleteFtsStmt?.run(id) } catch (err) { corruptRow('kg_nodes_fts delete (invalidate)', err, undefined) }
     }
   }
 
@@ -614,8 +625,11 @@ export class KnowledgeRepository {
         country: r.country ?? undefined,
         lastActiveAt: r.last_active_at ?? undefined
       }))
-    } catch {
-      return []
+    } catch (err) {
+      // The whatsapp_contacts table may legitimately not exist yet (the bridge
+      // has never run). Recorded so a genuine query fault isn't mistaken for
+      // "the user has no contacts", which silently empties the person graph.
+      return corruptRow('whatsapp_contacts projection', err, [])
     }
   }
 
@@ -679,8 +693,10 @@ function parseProps(raw: string | null): Record<string, unknown> | undefined {
   try {
     const parsed = JSON.parse(raw) as unknown
     return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : undefined
-  } catch {
-    return undefined
+  } catch (err) {
+    // `props` carries the natural key, privacy markers and userPattern flags —
+    // losing it silently makes a node un-dedupable and un-classifiable.
+    return corruptRow('kg_nodes.props', err, undefined)
   }
 }
 

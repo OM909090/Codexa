@@ -434,20 +434,6 @@ export function Settings() {
               onChange={(v) => commit({ voice: { enabled: v } })}
             />
             <VoiceStudio voice={settings.voice} commit={commit} />
-            <Field label="Name it answers to" hint="In continuous-listen mode it hears everything but only replies when addressed by this name.">
-              <input
-                className="cdx-input"
-                value={settings.voice.addressName}
-                onChange={(e) => commit({ voice: { addressName: e.target.value } })}
-                placeholder="jarvis"
-              />
-            </Field>
-            <ToggleField
-              label="Continuous listening"
-              hint="Keep listening while active and remember what it hears — but only reply when addressed by name. Off = push-to-talk / wake-word only."
-              checked={settings.voice.continuousListen}
-              onChange={(v) => commit({ voice: { continuousListen: v } })}
-            />
             <ToggleField
               label="Auto-greet on island"
               hint="When you switch to the island, the agent greets you and starts listening automatically — no mic click."
@@ -461,20 +447,8 @@ export function Settings() {
               onChange={(v) => commit({ voice: { wakeWord: v } })}
             />
             <ToggleField
-              label="Narrate agent activity"
-              hint="Speak a live play-by-play (spawning agents, progress, completions) during a voice turn."
-              checked={settings.voice.narrateAgents}
-              onChange={(v) => commit({ voice: { narrateAgents: v } })}
-            />
-            <ToggleField
-              label="Follow-up conversation"
-              hint="After Codexa finishes speaking, keep listening briefly so you can reply hands-free — no wake word needed."
-              checked={settings.voice.followUp}
-              onChange={(v) => commit({ voice: { followUp: v } })}
-            />
-            <ToggleField
               label="Barge-in"
-              hint="Allow speech over Codexa's reply to interrupt playback. Best with OS echo cancellation enabled."
+              hint="Talk over a reply to stop it and take the floor. On by default; three echo-cancellation layers keep the assistant from interrupting itself. Turn off only if your mic still self-triggers."
               checked={settings.voice.bargeIn}
               onChange={(v) => commit({ voice: { bargeIn: v } })}
             />
@@ -484,28 +458,33 @@ export function Settings() {
               checked={settings.voice.earcons}
               onChange={(v) => commit({ voice: { earcons: v } })}
             />
-            <Field label="Personality" hint="Tone of spoken acknowledgements and narration.">
-              <select
-                className="cdx-input"
-                value={settings.voice.personality}
-                onChange={(e) => commit({ voice: { personality: e.target.value as typeof settings.voice.personality } })}
-              >
-                <option value="jarvis">Jarvis — concise, technical</option>
-                <option value="friday">Friday — warm, casual</option>
-                <option value="plain">Plain — no lead-ins</option>
-              </select>
-            </Field>
-            <Field label="STT model" hint="faster-whisper model for speech-to-text (falls back to whisper.cpp).">
+            {/* The `.en` group is a LANGUAGE commitment, not a size choice — same
+                weights class, English only. Grouping them apart is the whole point:
+                picking one silently forces every conversation into English, because
+                the voice takes its language from the script of the text it is given,
+                and an English-only ear can only ever produce English text. */}
+            <Field
+              label="STT model"
+              hint="faster-whisper model for speech-to-text (falls back to whisper.cpp). Multilingual models understand Hindi and English — the .en models understand English ONLY, whatever voice you pick."
+            >
               <select
                 className="cdx-input"
                 value={settings.voice.sttModel}
                 onChange={(e) => commit({ voice: { sttModel: e.target.value } })}
               >
-                <option value="tiny.en">tiny.en — fastest</option>
-                <option value="base.en">base.en — fast (recommended)</option>
-                <option value="small.en">small.en — more accurate</option>
-                <option value="medium.en">medium.en — slower, accurate</option>
-                <option value="large-v3">large-v3 — best, slowest</option>
+                <optgroup label="Multilingual — Hindi + English">
+                  <option value="tiny">tiny — fastest, roughest</option>
+                  <option value="base">base — fast (recommended)</option>
+                  <option value="small">small — more accurate (best for Hindi)</option>
+                  <option value="medium">medium — slower, accurate</option>
+                  <option value="large-v3">large-v3 — best, slowest</option>
+                </optgroup>
+                <optgroup label="English only — cannot transcribe Hindi">
+                  <option value="tiny.en">tiny.en — fastest</option>
+                  <option value="base.en">base.en — fast</option>
+                  <option value="small.en">small.en — more accurate</option>
+                  <option value="medium.en">medium.en — slower, accurate</option>
+                </optgroup>
               </select>
             </Field>
           </Section>

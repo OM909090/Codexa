@@ -51,11 +51,18 @@ function makeMcp(): { mcp: IMcpService; calls: ConnectCall[] } {
 function makeStore(seed: MarketplaceRecord[] = []): MarketplacePersistence {
   const map = new Map(seed.map((r) => [r.id, r]))
   return {
-    list: (): MarketplaceRecord[] => [...map.values()],
+    // `list` mirrors production by stripping `body`: the real repository selects
+    // metadata columns only, because it runs on a per-agent-turn hot path.
+    list: (): MarketplaceRecord[] => [...map.values()].map(({ body: _body, ...meta }) => meta),
     get: (id: string): MarketplaceRecord | undefined => map.get(id),
-    upsert: (rec: MarketplaceRecord): void => { map.set(rec.id, rec) },
+    upsert: (rec: MarketplaceRecord): void => {
+      // Mirror the SQL upsert's COALESCE: a metadata-only write preserves a body.
+      const prev = map.get(rec.id)
+      map.set(rec.id, { ...rec, body: rec.body ?? prev?.body })
+    },
     setEnabled: (id: string, enabled: boolean): void => { const r = map.get(id); if (r) map.set(id, { ...r, enabled }) },
-    remove: (id: string): void => { map.delete(id) }
+    remove: (id: string): void => { map.delete(id) },
+    getBody: (id: string): string | undefined => map.get(id)?.body
   }
 }
 

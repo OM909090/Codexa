@@ -1,5 +1,6 @@
 import type { Statement } from 'better-sqlite3'
 import type { DatabaseService } from '../../core/DatabaseService'
+import { corruptRow } from './rowGuard'
 import { packVector, unpackVector } from '../../memory/embedding/vectorMath'
 
 /** A stored embedding row (vector unpacked). */
@@ -59,8 +60,11 @@ export class EmbeddingRepository {
       for (const r of rows) {
         try {
           out.set(r.key, { vec: unpackVector(r.vec), textHash: r.text_hash })
-        } catch {
-          /* skip a corrupt blob */
+        } catch (err) {
+          // A blob whose byte-length isn't a multiple of 4 (or is otherwise
+          // unreadable) is skipped rather than crashing the batch read — but it
+          // is now traceable instead of making semantic recall quietly degrade.
+          corruptRow('embeddings.vec', err, undefined)
         }
       }
     }

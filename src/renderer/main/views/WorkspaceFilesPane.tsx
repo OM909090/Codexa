@@ -3,6 +3,7 @@ import { ChevronRight, ChevronDown, File as FileIcon, Folder } from 'lucide-reac
 import type { FileNode } from '@shared/ipc'
 import type { WorkspaceId } from '@shared/types'
 import { codexa, hasBridge } from '../lib/api'
+import { swallow } from '@shared/swallow'
 import './WorkspaceFilesPane.css'
 
 /**
@@ -17,7 +18,9 @@ import './WorkspaceFilesPane.css'
 export function WorkspaceFilesPane({ workspace, tree }: { workspace: WorkspaceId; tree: FileNode[] }) {
   const openFile = (path: string): void => {
     if (!hasBridge || typeof codexa.openWorkspaceFile !== 'function') return
-    void codexa.openWorkspaceFile(workspace, path).catch(() => undefined)
+    void codexa
+      .openWorkspaceFile(workspace, path)
+      .catch((err) => swallow(err, 'ui.open_workspace_file_failed', { workspace }, 'warn'))
   }
   if (tree.length === 0) {
     return <p className="cdx-dash__muted">No files yet. Files the agent creates here land in this folder.</p>

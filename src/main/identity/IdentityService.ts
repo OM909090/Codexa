@@ -1,4 +1,6 @@
-import { mkdirSync, readFileSync, writeFileSync, readdirSync, renameSync, chmodSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync, readdirSync, renameSync, chmodSync, rmSync } from 'node:fs'
+import { swallow } from '@shared/swallow'
+import { report } from '../core/ErrorReporter'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
@@ -90,9 +92,31 @@ export class IdentityService implements IIdentityService {
       // upgrade from a version that didn't chmod still gets locked down.
       mkdirSync(this.contactsDir, { recursive: true, mode: 0o700 })
       mkdirSync(this.summariesDir, { recursive: true, mode: 0o700 })
-      try { chmodSync(this.identityDir, 0o700) } catch { /* best-effort */ }
-      try { chmodSync(this.contactsDir, 0o700) } catch { /* best-effort */ }
-      try { chmodSync(this.summariesDir, 0o700) } catch { /* best-effort */ }
+      // These chmods are a SECURITY control, so a failure may not be silent.
+      // All three were previously best-effort with an empty catch, which meant
+      // that on a filesystem unable to represent POSIX modes the owner's memories
+      // stayed world-readable and nothing anywhere said so. Failures are collected
+      // and reported ONCE, so a broken filesystem yields a single honest warning
+      // rather than three separate ones — or silence.
+      const unprotected: string[] = []
+      for (const dir of [this.identityDir, this.contactsDir, this.summariesDir]) {
+        try {
+          chmodSync(dir, 0o700)
+        } catch (err) {
+          unprotected.push(dir)
+          swallow(err, 'identity.chmod_failed', { dir }, 'warn')
+        }
+      }
+      if (unprotected.length > 0) {
+        report({
+          code: 'identity.permissions_not_enforced',
+          source: 'identity',
+          severity: 'warning',
+          userMessage: `Owner-only permissions could not be applied to ${unprotected.length} memory folder(s) — saved profile data may be readable by other users on this machine.`,
+          suggestedAction: `Check the permissions on ${this.identityDir}.`,
+          recoverable: false
+        })
+      }
       this.owner = this.readJson<OwnerProfile>(join(this.identityDir, 'owner.json')) ?? {}
       for (const file of safeReaddir(this.contactsDir)) {
         if (!file.endsWith('.json')) continue
@@ -106,7 +130,19 @@ export class IdentityService implements IIdentityService {
         memories: this.memories.length
       })
     } catch (err) {
-      log.error('identity init failed', err)
+      // Everything the assistant knows about the owner — profile, contacts,
+      // durable memories — failed to load. It will behave as if this is a first
+      // run and can OVERWRITE the files it could not read, so the user has to
+      // know before they keep talking to an amnesiac assistant.
+      report({
+        code: 'identity.init_failed',
+        source: 'identity',
+        severity: 'error',
+        userMessage:
+          'Your saved profile and memories could not be loaded. The assistant will not remember earlier facts this session.',
+        error: err,
+        recoverable: false
+      })
     }
   }
 
@@ -145,9 +181,32 @@ export class IdentityService implements IIdentityService {
     return this.readText(join(this.summariesDir, `${safeName(scope)}.md`))
   }
 
+  /**
+   * Persist a conversation digest. Empty/blank text is IGNORED — use
+   * {@link deleteSummary} to erase one.
+   *
+   * The early return is deliberate (a transient empty digest must not wipe a good
+   * one), but it also meant `MemoryService.reset()` could not clear the digest by
+   * saving `''`: the file survived, so after a restart the previous
+   * conversation's gist re-entered a supposedly fresh session. Erasing is now an
+   * explicit operation rather than a side effect of writing nothing.
+   */
   saveSummary(scope: string, text: string): void {
     if (!text.trim()) return
     this.writeText(join(this.summariesDir, `${safeName(scope)}.md`), text)
+  }
+
+  /** Erase a scope's persisted digest. Missing file = already erased (no throw). */
+  deleteSummary(scope: string): void {
+    const file = join(this.summariesDir, `${safeName(scope)}.md`)
+    try {
+      rmSync(file, { force: true })
+    } catch (err) {
+      // Never fail a reset because the digest file could not be removed — but do
+      // not hide it either: a surviving digest means the next "fresh" session
+      // inherits this conversation's gist.
+      swallow(err, 'identity.summary_delete_failed', { scope }, 'warn')
+    }
   }
 
   // ── durable free-form memory ────────────────────────────────────────────────
@@ -318,7 +377,18 @@ export class IdentityService implements IIdentityService {
         renameSync(path, backup)
         log.error(`identity file corrupt; preserved a backup at ${backup}`, err)
       } catch (mvErr) {
-        log.error('identity file corrupt AND backup failed', path, err, mvErr)
+        // Corrupt AND unbackupable: the caller treats the file as empty and the
+        // next write overwrites it. This is the one path in the layer that loses
+        // user data outright, so it is reported with the path, not just logged.
+        report({
+          code: 'identity.file_unrecoverable',
+          source: 'identity',
+          severity: 'error',
+          userMessage: 'A memory file is corrupt and could not be backed up — its contents may be lost.',
+          suggestedAction: `Copy ${path} aside before continuing.`,
+          error: mvErr,
+          recoverable: false
+        })
       }
       return undefined
     }
@@ -335,9 +405,25 @@ export class IdentityService implements IIdentityService {
     try {
       writeFileSync(tmp, JSON.stringify(value, null, 2), { encoding: 'utf8', mode: 0o600 })
       renameSync(tmp, path)
-      try { chmodSync(path, 0o600) } catch { /* best-effort on pre-existing files */ }
+      // The temp file was created 0600 and rename preserves its mode, so this only
+      // matters for a PRE-EXISTING file whose mode is broader. A failure means
+      // memory content may sit at wider-than-intended permissions.
+      try {
+        chmodSync(path, 0o600)
+      } catch (err) {
+        swallow(err, 'identity.chmod_failed', { path }, 'warn')
+      }
     } catch (err) {
-      log.error('identity write failed', path, err)
+      // The atomic write failed, so whatever the agent just committed to durable
+      // memory is NOT on disk — and the caller has no return value to check.
+      report({
+        code: 'identity.write_failed',
+        source: 'identity',
+        severity: 'error',
+        userMessage: 'A memory could not be saved to disk. The assistant may not recall it later.',
+        error: err,
+        recoverable: false
+      })
     }
   }
 
@@ -352,9 +438,24 @@ export class IdentityService implements IIdentityService {
   private writeText(path: string, text: string): void {
     try {
       writeFileSync(path, text, { encoding: 'utf8', mode: 0o600 })
-      try { chmodSync(path, 0o600) } catch { /* best-effort on pre-existing files */ }
+      try {
+        chmodSync(path, 0o600)
+      } catch (err) {
+        swallow(err, 'identity.chmod_failed', { path }, 'warn')
+      }
     } catch (err) {
-      log.error('summary write failed', path, err)
+      // The conversation digest — the gist carried into the next session. Worth
+      // recording every time, but it is written on each compaction, so it is
+      // reported WITHOUT a toast (counted + in the diagnostics drawer).
+      report({
+        code: 'identity.summary_write_failed',
+        source: 'identity',
+        severity: 'warning',
+        userMessage: 'The conversation summary could not be saved.',
+        error: err,
+        recoverable: false,
+        notify: false
+      })
     }
   }
 }

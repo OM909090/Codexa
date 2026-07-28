@@ -3,6 +3,7 @@ import { createLogger } from '@shared/logger'
 import { makeSessionId, parseSessionWorkspace, type WorkspaceId } from '@shared/types'
 import type { SessionMessage, ChatAttachment } from '@shared/ipc'
 import { prepareChatAttachments } from './AttachmentGateway'
+import { withCorrelation } from '../core/correlation'
 import type {
   IChatService,
   IEventBus,
@@ -158,8 +159,14 @@ export class ChatService implements IChatService {
     this.activeTaskByKey.set(key, taskId)
     this.trackWorkspaceTask(workspace, taskId)
 
-    void this.orchestrator
-      .run({
+    // The turn's correlation scope. Everything the orchestrator reaches —
+    // provider, tools, memory, knowledge, sub-agents — runs inside this async
+    // context, so every structured log line it produces carries `task=` + `ws=`
+    // without a single service having to accept an id parameter. With up to four
+    // sub-agents and three channels interleaving on the same services, this is
+    // what makes a deep failure attributable to the turn that caused it.
+    void withCorrelation({ taskId, workspace }, () =>
+      this.orchestrator.run({
         taskId,
         workspace,
         prompt: content,
@@ -169,6 +176,7 @@ export class ChatService implements IChatService {
         island: opts?.island ?? false,
         ephemeralPrompt: hidden
       })
+    )
       .catch((err: unknown) => {
         log.error('orchestrator run failed', taskId, err)
         if (!controller.signal.aborted) {
@@ -281,9 +289,26 @@ export class ChatService implements IChatService {
     // would silently leave those per-conversation windows intact.
     this.memory.clear(workspace)
     const prefix = `${workspace}#`
+    const cleared: string[] = [workspace]
     for (const key of this.sessionByKey.keys()) {
-      if (key.startsWith(prefix)) this.memory.clear(key)
+      if (key.startsWith(prefix)) {
+        this.memory.clear(key)
+        cleared.push(key)
+      }
     }
+    // Drop the cached key→session bindings for everything just cleared.
+    //
+    // This is called from `onBeforeSwitch` to RECLAIM the window of a workspace
+    // being switched away from — it is not a "forget this conversation" command.
+    // But `start()` only rehydrates the window inside `adoptConversation`, which
+    // it reaches only when `sessionByKey` has no entry for the key. Leaving the
+    // binding in place meant the next turn took the cached-session branch with an
+    // EMPTY window: switching away and back amnesiaed the conversation while its
+    // transcript sat on disk. Forgetting the cache makes the next `start()` fall
+    // through to the durable `sessionForConversation` binding, which re-adopts the
+    // SAME session and replays its messages — so the window is reclaimed now and
+    // rebuilt on demand, which is what the caller actually wanted.
+    for (const key of cleared) this.sessionByKey.delete(key)
   }
 
   /**
@@ -365,15 +390,17 @@ export class ChatService implements IChatService {
   }
 
   /**
-   * A brand-new session was created for a workspace. For the non-isolated
-   * workspaces (assistant/code) this rebinds the active session and clears the
-   * live window so the next turn starts a genuinely fresh conversation. The
-   * internal `create()` inside {@link start} sets the mapping itself afterward,
-   * so this is a no-op there (guarded by the identity check).
+   * A brand-new session was created for a workspace. For the non-isolated,
+   * bare-keyed workspaces (assistant/code/studio, plus the single-owner telegram
+   * bridge) this rebinds the active session and clears the live window so the
+   * next turn starts a genuinely fresh conversation. The internal `create()`
+   * inside {@link start} sets the mapping itself afterward, so this is a no-op
+   * there (guarded by the identity check). WhatsApp is excluded — it is keyed
+   * per-contact (`workspace#<jid>`), so resetting the bare key would be wrong.
    */
   private onSessionCreated(sessionId: string): void {
     const workspace = parseSessionWorkspace(sessionId)
-    if (workspace !== 'assistant' && workspace !== 'code' && workspace !== 'telegram') return
+    if (workspace !== 'assistant' && workspace !== 'code' && workspace !== 'telegram' && workspace !== 'studio') return
     if (this.sessionByKey.get(workspace) === sessionId) return
     this.sessionByKey.set(workspace, sessionId)
     // A genuinely fresh session starts from a clean slate: drop the live window

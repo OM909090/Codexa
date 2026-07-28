@@ -1,7 +1,8 @@
 import type { AgentEvent, ChatMessage, SubAgentStatus, ToolResultPayload, WorkspaceId } from '@shared/types'
 import { createLogger } from '@shared/logger'
 import { redactSecretsInText } from '../security/EnvScrubber'
-import { reportError } from '../core/ErrorReporter'
+import { reportError, report } from '../core/ErrorReporter'
+import { withCorrelation } from '../core/correlation'
 import type {
   ArtifactPersistence,
   IApprovalService,
@@ -14,6 +15,7 @@ import type {
   IToolRegistry,
   ISubAgentService,
   ProviderCallOptions,
+  ProviderUsage,
   SubAgentPersistence,
   SubAgentSpec,
   SubAgentRunResult,
@@ -67,7 +69,9 @@ export interface SubAgentMemory {
 }
 
 interface DestructiveAware {
-  isDestructive(name: string): boolean
+  /** `input` is optional: pass it so a tool whose danger depends on its
+   *  arguments is classified per call rather than by its static default. */
+  isDestructive(name: string, input?: Record<string, unknown>): boolean
   approvalReason?(name: string, input: Record<string, unknown>): string | undefined
 }
 function isDestructiveAware(reg: unknown): reg is DestructiveAware {
@@ -108,6 +112,21 @@ export class SubAgentService implements ISubAgentService {
   private readonly guidance = new Map<string, string[]>()
   /** parentTaskId → total subagents spawned so far (across every batch). */
   private readonly spawnCounts = new Map<string, number>()
+  /**
+   * parentTaskId → the ROOT task's artifact/blackboard scope (Wave 3.6).
+   *
+   * Subagents used to publish artifacts under the bare `workspace`, while the
+   * parent Orchestrator reads and writes under its `memoryKey`. Those are the
+   * same string only when the task runs in the workspace's default lane. In any
+   * other lane — `assistant#voice`, `whatsapp#<jid>`, a session-scoped key — the
+   * parent could NOT read the artifacts its own subagents had just written, so
+   * the hand-off surface silently returned nothing and the work was redone.
+   *
+   * Kept as per-task state rather than threaded through `schedule → runOne →
+   * runOneScoped → executeTool`, matching how `spawnCounts`/`tokenCounts`
+   * already carry per-parent-task facts, and pruned the same way.
+   */
+  private readonly rootScopes = new Map<string, string>()
   /** parentTaskId → cumulative subagent tokens (input+output) spent so far. */
   private readonly tokenCounts = new Map<string, number>()
   /** Structured results of the most recent batch, consumed by spawnBatchDetailed. */
@@ -147,10 +166,14 @@ export class SubAgentService implements ISubAgentService {
     parentTaskId: string,
     workspace: WorkspaceId,
     specs: SubAgentSpec[],
-    signal: AbortSignal
+    signal: AbortSignal,
+    rootScope?: string
   ): Promise<string> {
     const valid = (specs ?? []).filter((s) => s && typeof s.task === 'string' && s.task.trim())
     if (valid.length === 0) return 'No subagents to spawn — provide at least one { role, task }.'
+    // Remember the parent's own scope so this batch's artifacts land where the
+    // parent reads them (Wave 3.6). Recorded before any subagent runs.
+    if (rootScope && rootScope.trim()) this.rootScopes.set(parentTaskId, rootScope.trim())
 
     // Refuse further spawns once the cumulative per-parent-task total is reached.
     const spawnedSoFar = this.spawnCounts.get(parentTaskId) ?? 0
@@ -181,7 +204,10 @@ export class SubAgentService implements ISubAgentService {
     const warnings = supervise(results)
     this.emitSupervisor(parentTaskId, workspace, results, warnings)
 
-    let out = renderAggregate(results, warnings, this.artifacts?.list(workspace, 50) ?? [])
+    // List the artifacts under the SAME scope the subagents just wrote to,
+    // otherwise the aggregate handed back to the parent omits their output.
+    const artifactScope = this.rootScopes.get(parentTaskId) ?? workspace
+    let out = renderAggregate(results, warnings, this.artifacts?.list(artifactScope, 50) ?? [])
     if (truncatedCount > 0) {
       out += `\n\nNOTE: ${truncatedCount} requested subagent(s) were NOT run — this task reached its ` +
         `per-task subagent limit (${MAX_SUBAGENTS_PER_TASK}).`
@@ -200,9 +226,10 @@ export class SubAgentService implements ISubAgentService {
     parentTaskId: string,
     workspace: WorkspaceId,
     specs: SubAgentSpec[],
-    signal: AbortSignal
+    signal: AbortSignal,
+    rootScope?: string
   ): Promise<{ text: string; results: SubAgentRunResult[] }> {
-    const text = await this.spawnBatch(parentTaskId, workspace, specs, signal)
+    const text = await this.spawnBatch(parentTaskId, workspace, specs, signal, rootScope)
     return { text, results: this.lastResults }
   }
 
@@ -230,6 +257,7 @@ export class SubAgentService implements ISubAgentService {
     this.spawnCounts.set(parentTaskId, cur + n)
     pruneCounterMap(this.spawnCounts, MAX_TRACKED_TASKS)
     pruneCounterMap(this.tokenCounts, MAX_TRACKED_TASKS)
+    pruneCounterMap(this.rootScopes, MAX_TRACKED_TASKS)
   }
 
   /**
@@ -423,7 +451,7 @@ export class SubAgentService implements ISubAgentService {
   }
 
   // ── one subagent ────────────────────────────────────────────────────────────
-  private async runOne(
+  private runOne(
     parentTaskId: string,
     workspace: WorkspaceId,
     node: SubAgentNode,
@@ -432,6 +460,27 @@ export class SubAgentService implements ISubAgentService {
     hooks: RunHooks = {}
   ): Promise<SubAgentResult> {
     const subAgentId = `sa_${(++this.idSeq).toString(36)}_${Date.now().toString(36)}`
+    // Refine the parent turn's correlation scope with this sub-agent's id. With
+    // `subAgentMaxParallel` (4 by default) running at once against the same
+    // provider/tool/memory services, their log lines interleave — and this is
+    // the ONLY thing that makes them separable. It is what turns "a sub-agent's
+    // result was lost" into "sub-agent sa_3's result was lost, on task 8f2c1a04".
+    return withCorrelation({ taskId: parentTaskId, workspace, subAgentId }, () =>
+      this.runOneScoped(parentTaskId, workspace, node, parentSignal, upstreamContext, hooks, subAgentId)
+    )
+  }
+
+  /** The sub-agent body. Always entered through {@link runOne}, which owns the
+   *  id and the correlation scope. */
+  private async runOneScoped(
+    parentTaskId: string,
+    workspace: WorkspaceId,
+    node: SubAgentNode,
+    parentSignal: AbortSignal,
+    upstreamContext: string,
+    hooks: RunHooks,
+    subAgentId: string
+  ): Promise<SubAgentResult> {
     const loop = new SubLoopDetector()
     const role = (node.role || 'Assistant').trim()
     const title = deriveTitle(node.task)
@@ -476,8 +525,13 @@ export class SubAgentService implements ISubAgentService {
 
         let turn: { text: string; reasoning: string; toolCalls: PendingCall[]; usage: { input: number; output: number } }
         try {
-          turn = await this.streamTurn(messages, toolDefs, parentSignal, (msg) =>
-            this.emit(parentTaskId, workspace, subAgentId, role, title, 'working', { detail: msg }), modelCtx
+          turn = await this.streamTurn(
+            messages,
+            toolDefs,
+            parentSignal,
+            (msg) => this.emit(parentTaskId, workspace, subAgentId, role, title, 'working', { detail: msg }),
+            modelCtx,
+            (u) => this.emitUsage(parentTaskId, workspace, u)
           )
         } catch (err) {
           errors.push({ tool: '', message: errorMessage(err) })
@@ -514,7 +568,7 @@ export class SubAgentService implements ISubAgentService {
           }
           // Only count a file "touched" for destructive (write/edit) tools —
           // read-only tools taking a `path` would produce bogus conflicts.
-          const isWrite = isDestructiveAware(this.tools) && this.tools.isDestructive(call.name)
+          const isWrite = isDestructiveAware(this.tools) && this.tools.isDestructive(call.name, call.input)
           const path = typeof call.input.path === 'string' ? call.input.path.trim() : ''
           if (isWrite && path && !filesTouched.includes(path)) filesTouched.push(path)
           this.emit(parentTaskId, workspace, subAgentId, role, title, 'working', { toolName: call.name, detail: describeCall(call.name, call.input) })
@@ -548,7 +602,12 @@ export class SubAgentService implements ISubAgentService {
     toolDefs: ToolDefinition[],
     signal: AbortSignal,
     onNotice?: (msg: string) => void,
-    modelCtx?: SubAgentModelContext
+    modelCtx?: SubAgentModelContext,
+    /** Forward each provider usage report so the caller (which knows the parent
+     *  task) can surface it. Subagent spend was previously counted toward the
+     *  budget but never EMITTED, so it was invisible in cost reporting even
+     *  though a swarm is where most tokens go (Wave 3.7). */
+    onUsage?: (usage: ProviderUsage) => void
   ): Promise<{ text: string; reasoning: string; toolCalls: PendingCall[]; usage: { input: number; output: number } }> {
     const pending: PendingCall[] = []
     let text = ''
@@ -563,11 +622,16 @@ export class SubAgentService implements ISubAgentService {
       else if (ev.type === 'reasoning' && ev.text) reasoning += ev.text
       else if (ev.type === 'tool_use') pending.push({ id: ev.toolId ?? `t${pending.length}`, name: ev.toolName ?? '', inputJson: '' })
       else if (ev.type === 'tool_input') {
-        const cur = pending[pending.length - 1]
+        // Route by id like the parent loop does (Wave 3.2) — a sub-agent runs the
+        // same providers, so it had the same parallel-tool-call contamination.
+        const cur = ev.toolId
+          ? (pending.find((p) => p.id === ev.toolId) ?? pending[pending.length - 1])
+          : pending[pending.length - 1]
         if (cur && ev.inputJson) cur.inputJson += ev.inputJson
       } else if (ev.type === 'usage' && ev.usage) {
         usage.input += ev.usage.inputTokens ?? 0
         usage.output += ev.usage.outputTokens ?? 0
+        onUsage?.(ev.usage)
       } else if (ev.type === 'notice') {
         if (ev.message && onNotice) onNotice(ev.message)
       } else if (ev.type === 'error') {
@@ -602,10 +666,19 @@ export class SubAgentService implements ISubAgentService {
     // artifact/identity tools isolate per conversation and attribute writes.
     const modelInput: Record<string, unknown> = {}
     for (const [k, v] of Object.entries(call.input)) if (!k.startsWith('__')) modelInput[k] = v
-    const input = { ...modelInput, __scope: workspace, __workspace: workspace, __subAgentId: subAgentId }
+    // `__scope` is the ROOT task's scope when the caller supplied one, so a
+    // subagent writes artifacts where its parent will actually look for them
+    // (Wave 3.6). Falls back to the workspace, which is correct for the swarm
+    // (its root IS the workspace) and preserves the old behaviour otherwise.
+    const input = {
+      ...modelInput,
+      __scope: this.rootScopes.get(parentTaskId) ?? workspace,
+      __workspace: workspace,
+      __subAgentId: subAgentId
+    }
 
     if (this.approval) {
-      const destructive = isDestructiveAware(this.tools) && this.tools.isDestructive(call.name)
+      const destructive = isDestructiveAware(this.tools) && this.tools.isDestructive(call.name, input)
       const reason = isDestructiveAware(this.tools) ? this.tools.approvalReason?.(call.name, input) : undefined
       const shown: Record<string, unknown> = {}
       for (const [k, v] of Object.entries(input)) if (!k.startsWith('__')) shown[k] = v
@@ -683,12 +756,29 @@ export class SubAgentService implements ISubAgentService {
       try {
         const v = fn()
         if (v) parts.push(v)
-      } catch (err) { log.debug(`${label} context failed`, err) }
+      } catch (err) {
+        // Best-effort by design — but a sub-agent silently running with NO
+        // identity/knowledge/experience context produces plausible, badly-informed
+        // work, which is worse than a visible failure. Counted, not toasted.
+        report({
+          code: 'subagent.context_unavailable',
+          source: 'agent',
+          severity: 'warning',
+          userMessage: `A sub-agent ran without its ${label} context.`,
+          error: err,
+          recoverable: true,
+          notify: false
+        })
+      }
     }
     add('identity', () => this.mem?.identity?.()?.contextFor(workspace, workspace))
     add('knowledge', () => this.mem?.knowledge?.()?.contextFor(workspace, workspace, task))
     add('experience', () => this.mem?.episodes?.()?.experienceFor(workspace, workspace, task))
-    add('skill', () => this.mem?.marketplace?.()?.skillContextFor(workspace))
+    // Pass the subagent's TASK as the relevance prompt, so it gets the skills that
+    // matter for its own work rather than the parent's. Previously this received
+    // no prompt at all and the returned text was subject to NO token budgeting —
+    // now it is a bounded index block by construction.
+    add('skill', () => this.mem?.marketplace?.()?.skillContextFor(workspace, task))
     return parts.join('\n\n')
   }
 
@@ -722,7 +812,15 @@ export class SubAgentService implements ISubAgentService {
         errors: error && errors.length === 0 ? [{ tool: '', message: error }] : errors
       })
     } catch (err) {
-      log.debug('subagent episode record failed', err)
+      report({
+        code: 'subagent.episode_record_failed',
+        source: 'agent',
+        severity: 'warning',
+        userMessage: "A sub-agent's outcome could not be recorded in the experience log.",
+        error: err,
+        recoverable: true,
+        notify: false
+      })
     }
   }
 
@@ -742,7 +840,19 @@ export class SubAgentService implements ISubAgentService {
           ...(r.error !== undefined ? { error: r.error } : {})
         })
       } catch (err) {
-        log.debug('subagent result persist failed', err)
+        // THE named defect: a sub-agent's result is lost, and at debug level the
+        // only trace was a console line nobody saw without CODEXA_DEBUG. The
+        // parent still holds the result in memory, so this is not user-blocking —
+        // but the row the Swarm view and every later join read is gone.
+        report({
+          code: 'subagent.result_persist_failed',
+          source: 'agent',
+          severity: 'warning',
+          userMessage: `The result of sub-agent "${r.title}" could not be saved.`,
+          error: err,
+          recoverable: false,
+          notify: false
+        })
       }
     }
   }
@@ -803,8 +913,57 @@ export class SubAgentService implements ISubAgentService {
     this.bus.emit('agent:event', ev)
   }
 
+  /**
+   * Surface one subagent turn's token usage (Wave 3.7).
+   *
+   * Attributed to the PARENT task, which is the correct ledger: a subagent has no
+   * independent budget or cost view, its spend is the parent's. Mirrors the
+   * orchestrator's own `usage` emit field-for-field — including the
+   * provider-conditional dimensions — so a consumer needs no special case for
+   * subagent spend, which previously counted against the budget but was never
+   * reported at all.
+   */
+  private emitUsage(taskId: string, workspace: WorkspaceId, usage: ProviderUsage): void {
+    const ev: AgentEvent = {
+      type: 'usage',
+      taskId,
+      workspace,
+      inputTokens: usage.inputTokens,
+      outputTokens: usage.outputTokens,
+      ...(typeof usage.costUsd === 'number' ? { costUsd: usage.costUsd } : {}),
+      ...(usage.model ? { model: usage.model } : {}),
+      ...(typeof usage.latencyMs === 'number' ? { latencyMs: usage.latencyMs } : {}),
+      ...(typeof usage.cachedTokens === 'number' ? { cachedTokens: usage.cachedTokens } : {}),
+      ...(typeof usage.reasoningTokens === 'number' ? { reasoningTokens: usage.reasoningTokens } : {})
+    }
+    this.bus.emit('agent:event', ev)
+  }
+
+  /**
+   * The working directory advertised to a sub-agent's system prompt.
+   *
+   * `''` is a deliberate fallback, not a corrupt one: `buildSystemPrompt` OMITS
+   * the WORKING DIRECTORY note entirely when cwd is falsy, so the sub-agent is
+   * left uninformed rather than misinformed (naming a directory its tools do not
+   * actually resolve against would be worse). What was wrong is that the failure
+   * itself vanished into a bindless catch — every sub-agent in the run silently
+   * lost its path guidance with nothing recorded anywhere.
+   */
   private safeCwd(): string {
-    try { return this.getCwd() } catch { return '' }
+    try {
+      return this.getCwd()
+    } catch (err) {
+      report({
+        code: 'subagent.cwd_unavailable',
+        source: 'agent',
+        severity: 'warning',
+        userMessage: 'A sub-agent could not be told its working directory.',
+        error: err,
+        recoverable: true,
+        notify: false
+      })
+      return ''
+    }
   }
 }
 
@@ -861,7 +1020,7 @@ function delay(ms: number): Promise<void> {
 }
 
 /** Bound a counter Map by evicting oldest entries (insertion order) past `max`. */
-function pruneCounterMap(map: Map<string, number>, max: number): void {
+function pruneCounterMap<V>(map: Map<string, V>, max: number): void {
   if (map.size <= max) return
   let excess = map.size - max
   for (const key of map.keys()) {

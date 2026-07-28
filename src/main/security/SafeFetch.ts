@@ -22,8 +22,8 @@ function getUndiciAgent(): (new (opts: unknown) => unknown) | null {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const agent = (nodeRequire('undici') as any).Agent
     undiciAgent = (typeof agent === 'function' ? agent : null) as (new (opts: unknown) => unknown) | null
-  } catch {
-    log.warn('undici unavailable — SafeFetch will FAIL CLOSED on pinned fetches (DNS-rebind guard)')
+  } catch (err) {
+    log.warn('undici unavailable — SafeFetch will FAIL CLOSED on pinned fetches (DNS-rebind guard):', err)
     undiciAgent = null
   }
   return undiciAgent
@@ -191,7 +191,10 @@ function parseHttpUrl(raw: string): URL {
   let url: URL
   try {
     url = new URL(raw)
-  } catch {
+  } catch (err) {
+    // Rethrown as a typed SafeFetchError, so the failure is not lost — the
+    // original parse detail is only useful for tracing.
+    void err
     throw new SafeFetchError(`invalid URL: ${raw}`, 'input')
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
@@ -276,7 +279,10 @@ export async function assertPublicHost(hostname: string, allow: Set<string> = ne
   let addrs: { address: string }[]
   try {
     addrs = await dns.lookup(host, { all: true })
-  } catch {
+  } catch (err) {
+    // Fail CLOSED: a host we cannot resolve cannot be proven public. Log the
+    // errno so an SSRF-guard rejection is distinguishable from a real outage.
+    log.debug(`DNS lookup failed for ${host} — refusing the fetch:`, err)
     throw new SafeFetchError(`DNS resolution failed for ${host}`, 'dns')
   }
   if (addrs.length === 0) throw new SafeFetchError(`no addresses for ${host}`, 'dns')
@@ -402,8 +408,10 @@ async function readCapped(res: Response, maxBytes: number, signal?: AbortSignal)
   } finally {
     try {
       await reader.cancel()
-    } catch {
-      /* ignore */
+    } catch (err) {
+      // Cleanup of an already-failed/closed stream. Absorbed deliberately: the
+      // caller's real error is what matters and must not be masked by this one.
+      void err
     }
   }
   const buf = Buffer.concat(chunks.map((c) => Buffer.from(c)))
@@ -530,8 +538,10 @@ async function readCappedBinary(res: Response, maxBytes: number, signal?: AbortS
   } finally {
     try {
       await reader.cancel()
-    } catch {
-      /* ignore */
+    } catch (err) {
+      // Cleanup of an already-failed/closed stream. Absorbed deliberately: the
+      // caller's real error is what matters and must not be masked by this one.
+      void err
     }
   }
   const buffer = Buffer.concat(chunks.map((c) => Buffer.from(c)))

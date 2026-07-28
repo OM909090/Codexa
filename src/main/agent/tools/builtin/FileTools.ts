@@ -144,7 +144,7 @@ export function createFileTools(
       'when a range is applied); for `paths`, each file under a `=== path ===` header, where a file that ' +
       'fails to read is reported inline as `[error: …]` without failing the rest. Paths are relative to ' +
       'the workspace root (e.g. "src/index.ts").',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp', 'studio'],
     destructive: false,
     parallelSafe: true,
     timeoutMs: 30_000,
@@ -218,7 +218,7 @@ export function createFileTools(
       'writing a file from scratch or replacing all of it. To change PART of an existing file use edit_file ' +
       'instead — it preserves the rest. Missing parent directories are created automatically. RETURNS: the ' +
       'number of bytes written. Path is relative to the workspace root (e.g. "src/new.ts").',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp', 'studio'],
     destructive: true,
     inputSchema: {
       type: 'object',
@@ -231,7 +231,14 @@ export function createFileTools(
     async run(input): Promise<ToolResult> {
       try {
         const target = resolveJailed(input.path, rootFor(input), fullAccessFor(input))
-        const content = typeof input.content === 'string' ? input.content : String(input.content ?? '')
+        // `content` is schema-required, but a malformed model call can omit it.
+        // Coercing `undefined → ''` would silently TRUNCATE an existing file to
+        // empty (data loss), so reject a non-string instead — mirrors the way
+        // edit_file rejects an empty `oldText`. To empty a file, pass "".
+        if (typeof input.content !== 'string') {
+          return { text: 'Provide `content` — the full UTF-8 text to write. To empty a file, pass an empty string explicitly.', isError: true }
+        }
+        const content = input.content
         // Guard against OOM (huge writes) and accidental binary/corrupt writes
         // (a NUL byte means the model handed us non-text content).
         if (content.includes('\0')) {
@@ -257,7 +264,7 @@ export function createFileTools(
       'must occur EXACTLY ONCE; include enough surrounding context (whitespace included) to make it unique. ' +
       'To create a file or replace it entirely, use write_file. RETURNS: the edited path with an approximate ' +
       '+added/-removed line count.',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp', 'studio'],
     destructive: true,
     inputSchema: {
       type: 'object',
@@ -308,7 +315,7 @@ export function createFileTools(
       'names with subdirectories suffixed "/", capped at 500 entries (a "… N more" line indicates more). ' +
       'To find files anywhere in the tree use search_files; to read a file use read_file. Path is relative ' +
       'to the workspace root and defaults to the root.',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp', 'studio'],
     destructive: false,
     parallelSafe: true,
     timeoutMs: 15_000,

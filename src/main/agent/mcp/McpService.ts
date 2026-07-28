@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module'
+import { swallow } from '@shared/swallow'
 import { createLogger } from '@shared/logger'
 import type { McpServerInfo } from '@shared/ipc'
 import type { WorkspaceId } from '@shared/types'
@@ -350,7 +351,9 @@ export class McpService implements IMcpService {
       // in flight — this attempt lost the race. Close what we just opened and
       // stop; don't resurrect a record the user already removed.
       if (!isCurrent()) {
-        try { await client.close() } catch { /* ignore */ }
+        // A close that fails leaks the server's CHILD PROCESS, so it is counted
+        // rather than ignored.
+        try { await client.close() } catch (err) { swallow(err, 'mcp.close_failed', { id, phase: 'handshake_race' }, 'warn') }
         return
       }
 
@@ -359,7 +362,7 @@ export class McpService implements IMcpService {
         new Promise<never>((_, reject) => setTimeout(() => reject(new Error('listTools timed out after 30s')), 30_000))
       ])
       if (!isCurrent()) {
-        try { await client.close() } catch { /* ignore */ }
+        try { await client.close() } catch (err) { swallow(err, 'mcp.close_failed', { id, phase: 'list_tools_race' }, 'warn') }
         return
       }
       const defs: Array<{ name: string; description?: string; inputSchema?: unknown; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } }> =
@@ -418,7 +421,12 @@ export class McpService implements IMcpService {
       try {
         client.onclose = (): void => onGone('connection closed')
         client.onerror = (err: unknown): void => onGone(err instanceof Error ? err.message : 'transport error')
-      } catch { /* older SDK without these hooks — best-effort */ }
+      } catch (err) {
+        // Without these hooks a server that dies is never noticed, so its tools
+        // stay advertised forever. Expected on an older SDK, but counted — a build
+        // where this always fails has silently lost disconnect detection.
+        swallow(err, 'mcp.lifecycle_hooks_unavailable', { id }, 'warn')
+      }
 
       log.info(`connected MCP "${name}" (${id}) — ${cappedDefs.length} tools`)
       this.bus.emit('mcp:tools-changed')
@@ -444,7 +452,7 @@ export class McpService implements IMcpService {
       // while we were failing must not have its state clobbered by this stale
       // attempt reporting failure after the fact.
       if (record.client) {
-        try { await record.client.close() } catch { /* ignore */ }
+        try { await record.client.close() } catch (err) { swallow(err, 'mcp.close_failed', { id, phase: 'connect_failed' }, 'warn') }
       }
       if (isCurrent()) {
         this.tools.unregisterByPrefix(nsPrefix(id))
@@ -463,7 +471,7 @@ export class McpService implements IMcpService {
     const live = this.servers.get(id)
     this.tools.unregisterByPrefix(nsPrefix(id))
     if (live?.client) {
-      try { await live.client.close() } catch { /* ignore */ }
+      try { await live.client.close() } catch (err) { swallow(err, 'mcp.close_failed', { id, phase: 'disconnect' }, 'warn') }
     }
     if (live) { this.servers.delete(id) }
     this.bus.emit('mcp:tools-changed')

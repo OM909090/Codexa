@@ -1,6 +1,7 @@
 import type { Statement } from 'better-sqlite3'
 import type { TodoItem } from '@shared/types'
 import type { DatabaseService } from '../../core/DatabaseService'
+import { corruptRow } from './rowGuard'
 
 /**
  * Prepared-statement wrapper over the `working_memory` table (mirrors the other
@@ -50,8 +51,10 @@ function parsePlan(raw: string): TodoItem[] {
       .filter((x): x is Record<string, unknown> => !!x && typeof x === 'object')
       .map((x) => ({ text: String(x.text ?? '').trim(), status: coerceStatus(x.status) }))
       .filter((t) => t.text.length > 0)
-  } catch {
-    return []
+  } catch (err) {
+    // The agent's persisted plan. An undecodable row silently looked like "no
+    // plan", so the agent would re-plan from scratch after a restart.
+    return corruptRow('working_memory.plan', err, [])
   }
 }
 

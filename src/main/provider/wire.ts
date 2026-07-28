@@ -31,15 +31,30 @@ export function isNativeAnthropic(baseURL: string): boolean {
   return baseURL.toLowerCase().includes('anthropic.com')
 }
 
-/** Choose the wire format: explicit setting, or inferred from the base URL. */
-export function resolveFormat(setting: WireFormat, baseURL: string): 'anthropic' | 'openai' {
+/**
+ * Choose the wire format: explicit setting, or inferred from the base URL and
+ * (for `auto`) the model family.
+ */
+export function resolveFormat(setting: WireFormat, baseURL: string, model?: string): 'anthropic' | 'openai' {
   if (setting === 'anthropic' || setting === 'openai') return setting
   const u = baseURL.toLowerCase()
   // OpenRouter and Anthropic expose the native Anthropic Messages API (which
   // streams the assistant's text before tool_use). A base URL pointing at an
-  // /anthropic path is Anthropic-format too. Everything else is treated as
-  // OpenAI-compatible (/chat/completions) — Minimax /v1, OpenAI, etc.
+  // /anthropic path is Anthropic-format too.
   if (u.includes('anthropic') || u.includes('openrouter.ai')) return 'anthropic'
+  // A native Anthropic Claude model (`claude-*`) reached over a CUSTOM proxy is
+  // almost always ALSO served via the Anthropic Messages API — the kiro/
+  // CodeWhisperer proxy, Bedrock, LiteLLM and one-api all expose `/messages` for
+  // Claude. Routing it there matters for VISION: the OpenAI-compatible path
+  // cannot carry an image INSIDE a tool result, so it relocates the frame into a
+  // SEPARATE trailing user message that these OpenAI→Anthropic proxies drop
+  // during translation — blinding a vision model to every screenshot / rendered
+  // frame (verified against the local kiro proxy: identical request, image seen
+  // via /messages, dropped via /chat/completions). The native wire keeps the
+  // image inside the tool_result block, where it survives. Non-Claude models on
+  // a generic /v1 endpoint stay OpenAI-compatible (Minimax, NVIDIA NIM, etc.).
+  if (model && /claude-/i.test(model)) return 'anthropic'
+  // Everything else is OpenAI-compatible (/chat/completions).
   return 'openai'
 }
 
@@ -66,8 +81,10 @@ export function modelsUrlCandidates(base: string): string[] {
     const origin = new URL(t).origin
     out.add(`${origin}/v1/models`)
     out.add(`${origin}/models`)
-  } catch {
-    /* non-absolute base — skip origin candidates */
+  } catch (err) {
+    // Non-absolute base URL: the relative candidates above are still valid, so
+    // skipping the origin-rooted ones is the intended behaviour, not a failure.
+    void err
   }
   return [...out]
 }
@@ -87,8 +104,8 @@ export function modelDetailUrlCandidates(base: string, id: string): string[] {
     const origin = new URL(t).origin
     out.add(`${origin}/v1/models/${id}`)
     out.add(`${origin}/models/${id}`)
-  } catch {
-    /* non-absolute base — skip origin candidates */
+  } catch (err) {
+    void err // non-absolute base — the relative candidates above still apply
   }
   return [...out]
 }

@@ -113,3 +113,287 @@
 .cdx-mkt__field input:focus { outline: none; border-color: var(--cdx-border-strong); }
 .cdx-mkt__hint { margin: 0; font-size: var(--cdx-text-micro); color: var(--cdx-text-muted); }
 .cdx-mkt__modal-foot { display: flex; justify-content: flex-end; gap: var(--cdx-space-2); margin-top: var(--cdx-space-2); }
+
+/* ── My Skills · local skill library, grouped by category ─────────────────── */
+
+.cdx-mkt__libmeta {
+  margin: 0 0 10px;
+  font-size: 11px;
+  opacity: 0.6;
+}
+
+.cdx-mkt__groups {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cdx-skillgroup {
+  border: 1px solid var(--cdx-border, rgba(255, 255, 255, 0.08));
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--cdx-surface-2, rgba(255, 255, 255, 0.02));
+}
+
+.cdx-skillgroup__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 12px;
+  background: none;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
+.cdx-skillgroup__head:hover {
+  background: var(--cdx-surface-3, rgba(255, 255, 255, 0.04));
+}
+
+/* Rotates to point down when the group is expanded. */
+.cdx-skillgroup__chev {
+  flex: 0 0 auto;
+  transition: transform 140ms ease;
+}
+
+.cdx-skillgroup__chev.open {
+  transform: rotate(90deg);
+}
+
+.cdx-skillgroup__name {
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: capitalize;
+}
+
+.cdx-skillgroup__count {
+  margin-left: auto;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  opacity: 0.7;
+  background: var(--cdx-surface-3, rgba(255, 255, 255, 0.06));
+}
+
+.cdx-skillgroup__list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--cdx-border, rgba(255, 255, 255, 0.06));
+}
+
+.cdx-skillrow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--cdx-border, rgba(255, 255, 255, 0.04));
+}
+
+.cdx-skillrow:last-child {
+  border-bottom: 0;
+}
+
+/* A disabled skill is dimmed but still fully operable (toggle/edit/delete). */
+.cdx-skillrow.disabled {
+  opacity: 0.45;
+}
+
+.cdx-skillrow__main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.cdx-skillrow__name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.cdx-skillrow__src {
+  display: inline-flex;
+  opacity: 0.5;
+}
+
+.cdx-skillrow__summary {
+  font-size: 11px;
+  opacity: 0.65;
+  /* One line: the list is for scanning, the editor is for reading. */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cdx-skillrow__topics {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.cdx-skillrow__actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.cdx-skillrow__ws {
+  font-size: 10px;
+  opacity: 0.5;
+  margin-right: 4px;
+  white-space: nowrap;
+}
+
+/* ── Skill editor modal ───────────────────────────────────────────────────── */
+
+.cdx-skilledit__scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(2px);
+}
+
+.cdx-skilledit {
+  display: flex;
+  flex-direction: column;
+  width: min(760px, 100%);
+  max-height: 100%;
+  border-radius: 12px;
+  border: 1px solid var(--cdx-border, rgba(255, 255, 255, 0.12));
+  background: var(--cdx-surface, #16161c);
+  overflow: hidden;
+}
+
+.cdx-skilledit__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--cdx-border, rgba(255, 255, 255, 0.08));
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.cdx-skilledit__head > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.cdx-skilledit__x {
+  background: none;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+  opacity: 0.6;
+  display: inline-flex;
+}
+
+.cdx-skilledit__x:hover {
+  opacity: 1;
+}
+
+.cdx-skilledit__body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  overflow-y: auto;
+}
+
+.cdx-skilledit__body label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  opacity: 0.85;
+}
+
+.cdx-skilledit__body input,
+.cdx-skilledit__body textarea {
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--cdx-border, rgba(255, 255, 255, 0.12));
+  background: var(--cdx-surface-2, rgba(0, 0, 0, 0.25));
+  color: inherit;
+  font: inherit;
+  font-weight: 400;
+  resize: vertical;
+}
+
+.cdx-skilledit__body small {
+  font-weight: 400;
+  opacity: 0.55;
+  font-size: 10px;
+}
+
+.cdx-skilledit__bodyfield textarea {
+  font-family: var(--cdx-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.cdx-skilledit__ws {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  padding: 9px 11px;
+  border: 1px solid var(--cdx-border, rgba(255, 255, 255, 0.1));
+  border-radius: 8px;
+}
+
+.cdx-skilledit__ws legend {
+  padding: 0 4px;
+  font-size: 11px;
+  font-weight: 600;
+  opacity: 0.85;
+}
+
+.cdx-skilledit__wsopt {
+  display: inline-flex !important;
+  flex-direction: row !important;
+  align-items: center;
+  gap: 5px;
+  font-weight: 400 !important;
+  font-size: 11px;
+}
+
+.cdx-skilledit__ws small {
+  flex: 1 0 100%;
+}
+
+.cdx-skilledit__foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 11px 14px;
+  border-top: 1px solid var(--cdx-border, rgba(255, 255, 255, 0.08));
+}
+
+.cdx-skilledit__path {
+  margin-right: auto;
+  font-size: 10px;
+  opacity: 0.45;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 46%;
+  font-family: var(--cdx-mono, ui-monospace, monospace);
+}

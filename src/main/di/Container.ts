@@ -55,6 +55,10 @@ export class Container {
       try {
         await d.fn()
       } catch (err) {
+        // SILENT-OK (Wave 2.2): log-only ON PURPOSE. This runs during shutdown,
+        // after the renderer windows and the error sink are being torn down, so
+        // there is nothing left to surface a report to — and a disposer failure
+        // must never stop the remaining disposers from running.
         log.error(`disposer '${d.key}' failed:`, err)
       }
     }

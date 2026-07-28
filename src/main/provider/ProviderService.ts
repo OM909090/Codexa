@@ -2,6 +2,7 @@ import type { ChatMessage } from '@shared/types'
 import type { ModelInfo } from '@shared/ipc'
 import { effectiveBaseURL, type ProviderSettings, type ProviderType } from '@shared/settings'
 import { createLogger, logEvent } from '@shared/logger'
+import { swallow } from '@shared/swallow'
 import type { IConfigService, IProviderService, ProviderStreamEvent, ProviderCallOptions } from '../contracts'
 
 import { resolveDefaultModel } from './resolveDefaultModel'
@@ -26,6 +27,7 @@ import {
   sleep
 } from './wire'
 import { hasImages } from './conversation'
+import { usageCostUsd } from './cost'
 import { normalizeImageUrl } from './image'
 import { ProviderGateway, summarizeWireBody, type VisionCapability } from './gateway'
 import { effortsFor } from './reasoning'
@@ -280,6 +282,9 @@ export class ProviderService implements IProviderService {
     // Providers host /models at different paths relative to the chat base URL
     // (OpenRouter: <base>/models; Minimax: <base>/v1/models; some at the origin).
     // Try sensible candidates and use the first that returns a usable list.
+    // Every candidate's failure reason is collected so an all-candidates-failed
+    // outcome is diagnosable instead of an empty picker with no explanation.
+    const discoveryFailures: string[] = []
     for (const url of modelsUrlCandidates(baseURL)) {
       try {
         // Every probe goes through the gateway's single bounded fetch so a hung
@@ -297,9 +302,28 @@ export class ProviderService implements IProviderService {
           .map((raw) => this.toModelInfo(raw, ownerType, ownerIdentity, baseURL))
           .filter((m): m is ModelInfo => m !== null)
         if (models.length > 0) return models
-      } catch {
-        // try the next candidate
+      } catch (err) {
+        // Try the next candidate URL — but RECORD why this one failed. When every
+        // candidate fails the user sees only "no model could be discovered", and
+        // the actual cause (401 bad key, 404 wrong base URL, DNS, TLS) used to be
+        // discarded here, leaving the single most common setup failure in the app
+        // with zero diagnostics.
+        discoveryFailures.push(`${hostOf(url)}: ${err instanceof Error ? err.message : String(err)}`)
       }
+    }
+    // Nothing discovered. This is the app's most common setup failure and it used
+    // to leave no trace at all — the picker was simply empty. Surface the real
+    // reasons (host + message only; never the key, never a path) exactly once per
+    // listing so `grep 'provider.models_discovery_failed'` explains it.
+    if (discoveryFailures.length > 0) {
+      logEvent(
+        'provider',
+        'models_discovery_failed',
+        { attempts: discoveryFailures.length, reasons: discoveryFailures.slice(0, 4).join(' | ') },
+        'warn'
+      )
+    } else {
+      logEvent('provider', 'models_discovery_empty', { host: hostOf(baseURL) }, 'warn')
     }
     return []
   }
@@ -365,8 +389,13 @@ export class ProviderService implements IProviderService {
             ? (body.data as Record<string, unknown>)
             : body
         if (unwrapped && typeof unwrapped === 'object' && !Array.isArray(unwrapped)) return unwrapped
-      } catch {
-        // try the next candidate
+      } catch (err) {
+        // Per-model detail enrichment is optional (the model still works with its
+        // registry defaults), so keep trying candidates and stay at debug — this
+        // runs once per model and would be noisy at a higher level. Counted
+        // (Wave 2.3) so a gateway where EVERY probe fails is visible as a number
+        // instead of a silently degraded model list.
+        swallow(err, 'provider.model_detail_probe_failed', { url })
       }
     }
     return null
@@ -480,7 +509,12 @@ export class ProviderService implements IProviderService {
       model,
       reasoningEffort: opts?.reasoningEffort ?? base.reasoningEffort
     }
-    const { baseURL } = p
+    // Resolve the base URL through the SAME contract every other consumer uses
+    // (providerKey, listModels, resolvedProfile). For pinned provider types
+    // (e.g. nvidia) this ignores a stale stored baseURL and targets the correct
+    // host — so the credential-carrying chat request can never be sent to a
+    // different vendor than model discovery/cooldown are using.
+    const baseURL = effectiveBaseURL(p)
 
     // Bound global stream concurrency (orchestrator + parallel subagents) so a
     // large fan-out can't stampede the provider into rate limits.
@@ -496,7 +530,7 @@ export class ProviderService implements IProviderService {
       const retryBudgetMs = limits.providerRetryBudgetMs
       let retryWaitMs = 0
 
-      const format = resolveFormat(p.wireFormat, baseURL)
+      const format = resolveFormat(p.wireFormat, baseURL, p.model)
       const trimmedBase = trimSlash(baseURL)
       const url =
         format === 'anthropic' ? versionedUrl(trimmedBase, 'messages') : versionedUrl(trimmedBase, 'chat/completions')
@@ -599,7 +633,14 @@ export class ProviderService implements IProviderService {
         format,
         host: hostOf(url),
         messages: convo.length,
-        tools: Array.isArray(tools) ? tools.length : 0
+        tools: Array.isArray(tools) ? tools.length : 0,
+        // Image blocks ACTUALLY present in the outbound body. Without this, a
+        // model claiming it cannot see a screenshot is undiagnosable: there is no
+        // way to tell "the app dropped the image" from "the gateway/proxy in front
+        // of the model stripped it". A non-zero count here means we sent it.
+        images: countBodyImages(safeBody),
+        vision,
+        stripImages
       })
       const requestStartedAt = Date.now()
 
@@ -739,8 +780,15 @@ export class ProviderService implements IProviderService {
       }
 
       // Ensure per-token pricing is cached so usage events carry a real cost.
-      // Fire-and-forget: attaches this turn if it resolves in time, else next.
-      if (!this.profiles.get(model)?.pricing) void this.ensurePricing()
+      // Deliberately not awaited: it attaches to THIS turn if it resolves in
+      // time, otherwise the next one. The rejection handler is what makes it a
+      // safe fire-and-forget — without it a pricing-probe failure escaped as an
+      // unattributable process-level unhandled rejection.
+      if (!this.profiles.get(model)?.pricing) {
+        this.ensurePricing().catch((err) => {
+          log.debug('background pricing refresh failed; cost will be omitted this turn:', err)
+        })
+      }
 
       // Enrich every usage event with the resolved model id, computed cost, and
       // generation latency (measured from body start to the usage event).
@@ -755,7 +803,7 @@ export class ProviderService implements IProviderService {
         }
         if (ev.type === 'usage' && ev.usage) {
           const pr = this.profiles.get(model)?.pricing
-          if (pr) ev.usage.costUsd = ev.usage.inputTokens * pr.prompt + ev.usage.outputTokens * pr.completion
+          if (pr) ev.usage.costUsd = usageCostUsd(ev.usage, pr)
           ev.usage.model = model
           ev.usage.latencyMs = Date.now() - streamStartedAt
         }
@@ -841,12 +889,42 @@ export class ProviderService implements IProviderService {
   }
 }
 
+/**
+ * Count the image blocks in a built wire body, for the outbound request trace.
+ *
+ * Counts STRUCTURALLY (walking content parts) rather than by string-matching the
+ * serialized body, so a base64 payload that happens to contain the marker text
+ * can't inflate it. Covers both wire shapes: OpenAI `{type:'image_url'}` parts
+ * and Anthropic `{type:'image'}` blocks, including those nested inside a
+ * `tool_result`'s content array.
+ */
+function countBodyImages(body: Record<string, unknown>): number {
+  const messages = body.messages
+  if (!Array.isArray(messages)) return 0
+  let n = 0
+  const walk = (content: unknown): void => {
+    if (!Array.isArray(content)) return
+    for (const part of content) {
+      if (!part || typeof part !== 'object') continue
+      const p = part as { type?: unknown; content?: unknown }
+      if (p.type === 'image_url' || p.type === 'image') n++
+      // Anthropic nests image blocks inside tool_result content.
+      else if (p.type === 'tool_result') walk(p.content)
+    }
+  }
+  for (const m of messages) {
+    if (m && typeof m === 'object') walk((m as { content?: unknown }).content)
+  }
+  return n
+}
+
 /** Hostname of a URL for the trace — never the path/query (which can carry ids)
  *  and never credentials. Returns 'unknown' for an unparseable URL. */
 function hostOf(url: string): string {
   try {
     return new URL(url).host
-  } catch {
+  } catch (err) {
+    void err // an unparseable URL has no host to trace; 'unknown' is the answer
     return 'unknown'
   }
 }

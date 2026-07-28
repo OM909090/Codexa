@@ -25,20 +25,30 @@ interface Row {
 export class MarketplaceRepository {
   private readonly listStmt: Statement
   private readonly getStmt: Statement
+  private readonly getBodyStmt: Statement
   private readonly upsertStmt: Statement
   private readonly setEnabledStmt: Statement
   private readonly removeStmt: Statement
 
   constructor(db: DatabaseService) {
-    this.listStmt = db.raw.prepare(`SELECT * FROM marketplace ORDER BY installed_at ASC`)
-    this.getStmt = db.raw.prepare(`SELECT * FROM marketplace WHERE id = ?`)
+    // EXPLICIT column list, not `SELECT *`: the `body` column holds full SKILL.md
+    // markdown and `list()` is a per-agent-turn hot path. Selecting it here would
+    // pull (and then deserialize) every installed skill's entire body on every
+    // turn. Bodies load on demand via `getBody`.
+    const META_COLS = 'id, type, name, description, source, install_json, enabled, installed_at, updated_at'
+    this.listStmt = db.raw.prepare(`SELECT ${META_COLS} FROM marketplace ORDER BY installed_at ASC`)
+    this.getStmt = db.raw.prepare(`SELECT ${META_COLS} FROM marketplace WHERE id = ?`)
+    this.getBodyStmt = db.raw.prepare(`SELECT body FROM marketplace WHERE id = ?`)
     this.upsertStmt = db.raw.prepare(
-      `INSERT INTO marketplace (id, type, name, description, source, install_json, enabled, installed_at, updated_at)
-       VALUES (@id, @type, @name, @description, @source, @installJson, @enabled, @installedAt, @updatedAt)
+      `INSERT INTO marketplace (id, type, name, description, source, install_json, enabled, installed_at, updated_at, body)
+       VALUES (@id, @type, @name, @description, @source, @installJson, @enabled, @installedAt, @updatedAt, @body)
        ON CONFLICT(id) DO UPDATE SET
          type = excluded.type, name = excluded.name, description = excluded.description,
          source = excluded.source, install_json = excluded.install_json,
-         enabled = excluded.enabled, updated_at = excluded.updated_at`
+         enabled = excluded.enabled, updated_at = excluded.updated_at,
+         -- Preserve an existing body when the incoming record carries none, so a
+         -- metadata-only upsert (e.g. an enable/rescan) can never erase a body.
+         body = COALESCE(excluded.body, marketplace.body)`
     )
     this.setEnabledStmt = db.raw.prepare(`UPDATE marketplace SET enabled = @enabled, updated_at = @updatedAt WHERE id = @id`)
     this.removeStmt = db.raw.prepare(`DELETE FROM marketplace WHERE id = ?`)
@@ -63,8 +73,16 @@ export class MarketplaceRepository {
       installJson: JSON.stringify(rec.install ?? {}),
       enabled: rec.enabled ? 1 : 0,
       installedAt: rec.installedAt,
-      updatedAt: rec.updatedAt
+      updatedAt: rec.updatedAt,
+      // null (not '') so the COALESCE in the upsert preserves any stored body.
+      body: typeof rec.body === 'string' && rec.body.length > 0 ? rec.body : null
     })
+  }
+
+  /** Full SKILL.md body for one record, loaded on demand (never by `list`). */
+  getBody(id: string): string | undefined {
+    const row = this.getBodyStmt.get(id) as { body: string | null } | undefined
+    return row?.body ?? undefined
   }
 
   setEnabled(id: string, enabled: boolean): void {

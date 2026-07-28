@@ -2,6 +2,7 @@ import type { Statement } from 'better-sqlite3'
 import type { SessionMessage } from '@shared/ipc'
 import type { ChatRole } from '@shared/types'
 import type { DatabaseService } from '../../core/DatabaseService'
+import { corruptRow } from './rowGuard'
 
 /** Hard cap on a single persisted message's content — mirrors the in-memory
  *  MAX_MESSAGE_CONTENT bound MemoryService applies to its sliding window, so
@@ -100,8 +101,10 @@ function parseMeta(raw: string | null): MessageMeta | undefined {
   try {
     const parsed = JSON.parse(raw) as unknown
     return parsed && typeof parsed === 'object' ? (parsed as MessageMeta) : undefined
-  } catch {
-    return undefined
+  } catch (err) {
+    // `meta` carries the turn's tool trail. Losing it silently is exactly why a
+    // restored session could look like plain narration with its actions missing.
+    return corruptRow('messages.meta', err, undefined)
   }
 }
 

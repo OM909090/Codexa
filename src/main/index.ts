@@ -6,6 +6,7 @@ import { createLogger } from '@shared/logger'
 import { pathToFileURL } from 'node:url'
 import { join } from 'node:path'
 import { initFileLogging, disposeFileLogging } from './core/fileLogger'
+import { installCorrelation } from './core/correlation'
 import { configureTrustedSenderEntries } from './security/IpcSenderGuard'
 import { createBackend, type BackendContext } from './backend/createBackend'
 import { reportError } from './core/ErrorReporter'
@@ -13,6 +14,10 @@ import { reportError } from './core/ErrorReporter'
 // Persist all logs to ~/.config/codexa/logs/codexa.log before anything else, so
 // boot + voice + MCP lines are captured on disk (not just the console).
 const logFile = initFileLogging()
+
+// Stamp every structured log line with the turn/workspace/sub-agent it belongs
+// to. Installed before the backend so even boot-time lines are attributable.
+installCorrelation()
 
 const log = createLogger('main')
 if (logFile) log.info('file logging →', logFile)
@@ -35,8 +40,12 @@ function reportUncaught(code: string, err: unknown): void {
       error: err,
       recoverable: false
     })
-  } catch {
-    /* a crash handler must never throw */
+  } catch (err) {
+    // SILENT-OK (Wave 2.4): a crash handler must never throw. This IS the
+    // reporting path, reached from `uncaughtException`/`unhandledRejection`, so
+    // there is nothing left to report through and a throw here would replace the
+    // original crash with a less useful one.
+    void err
   }
 }
 process.on('uncaughtException', (err) => {
@@ -216,6 +225,9 @@ app.on('before-quit', (e) => {
           new Promise<void>((resolve) => setTimeout(resolve, 5_000))
         ])
       } catch (err) {
+        // SILENT-OK (Wave 2.2): log-only ON PURPOSE. The app is exiting and the
+        // renderer is already gone, so there is no surface left to report to; the
+        // file log is the only place this can usefully land.
         log.error('dispose failed:', err)
       }
       ctx = null
@@ -228,6 +240,10 @@ app.on('before-quit', (e) => {
     try {
       await disposeFileLogging()
     } catch (err) {
+      // SILENT-OK (Wave 2.2): log-only ON PURPOSE — and note the irony that the
+      // sink being torn down here IS the log. Nothing downstream can observe
+      // this; the `finally` below is what actually matters (the exit must happen
+      // regardless).
       log.error('dispose file logging failed:', err)
     } finally {
       app.exit(0)

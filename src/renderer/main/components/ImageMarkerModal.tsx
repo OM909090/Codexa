@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { swallow } from '@shared/swallow'
 import { createPortal } from 'react-dom'
 import { Pencil, Eraser, Undo2, Trash2, X, Check } from 'lucide-react'
 import { MARKER_COLORS, STROKE_DEFAULT, STROKE_MIN, STROKE_MAX, clampStroke, mapToCanvas } from '../lib/imageMarker'
@@ -74,8 +75,10 @@ export function ImageMarkerModal({
     try {
       undoStack.current.push(ctx.getImageData(0, 0, overlay.width, overlay.height))
       if (undoStack.current.length > 40) undoStack.current.shift()
-    } catch {
-      /* getImageData can throw on a tainted canvas — annotations still work */
+    } catch (err) {
+      // getImageData throws on a tainted canvas; annotations still work but UNDO
+      // silently stops recording, so the user's next undo does nothing.
+      swallow(err, 'ui.canvas_snapshot_failed')
     }
     drawing.current = true
     const p = mapToCanvas(overlay.getBoundingClientRect(), overlay.width, overlay.height, e.clientX, e.clientY)

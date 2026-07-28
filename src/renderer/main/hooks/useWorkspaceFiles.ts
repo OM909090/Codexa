@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import type { FileNode } from '@shared/ipc'
 import type { WorkspaceId } from '@shared/types'
 import { codexa, hasBridge } from '../lib/api'
+import { swallow } from '@shared/swallow'
 
 /**
  * Lists the workspace's CENTRAL file store — its dedicated data folder — as a
@@ -19,7 +20,7 @@ export function useWorkspaceFiles(workspace: WorkspaceId): { tree: FileNode[]; r
     void codexa
       .listWorkspaceFiles(workspace)
       .then((nodes) => setTree(Array.isArray(nodes) ? nodes : []))
-      .catch(() => undefined)
+      .catch((err) => swallow(err, 'ui.list_workspace_files_failed', { workspace }))
   }, [workspace])
 
   useEffect(() => {

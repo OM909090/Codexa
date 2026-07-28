@@ -1,4 +1,5 @@
 import { mkdirSync, chmodSync } from 'node:fs'
+import { report } from './ErrorReporter'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import Database from 'better-sqlite3'
@@ -11,6 +12,18 @@ const log = createLogger('db')
  *  depth against future callers passing dynamic input into raw SQL DDL —
  *  identifiers can't be parameterized in better-sqlite3). */
 const SAFE_IDENTIFIER_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/
+
+/**
+ * Report a failed permission tightening on the database or one of its sidecars.
+ * A not-yet-created sidecar (ENOENT) is expected and ignored; anything else
+ * means the file may remain readable by other users on the machine, which is a
+ * genuine exposure and must never be silent — the database persists chat
+ * transcripts, WhatsApp/Telegram history, and knowledge-graph facts.
+ */
+function warnPerms(target: string, err: unknown): void {
+  if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return
+  log.warn(`could not restrict permissions on ${target} — it may be readable by other users`, err)
+}
 
 /**
  * SQLite-backed persistence for the main process, wrapping `better-sqlite3`.
@@ -32,7 +45,10 @@ export class DatabaseService implements IDatabaseService {
     // facts (which can include secrets a user pasted) — it should never be
     // world/group-readable regardless of the process umask.
     mkdirSync(dir, { recursive: true, mode: 0o700 })
-    try { chmodSync(dir, 0o700) } catch { /* best-effort on pre-existing dirs */ }
+    // A failed chmod means the directory holding transcripts, message history
+    // and knowledge-graph facts may stay group/world-readable. That is a real
+    // exposure, so it is never swallowed — even though it must not abort boot.
+    try { chmodSync(dir, 0o700) } catch (err) { warnPerms(dir, err) }
 
     // Opening the handle can fail (corrupt file, WAL lock held by another
     // process, unreadable path). Without a guard the raw better-sqlite3 error
@@ -49,20 +65,23 @@ export class DatabaseService implements IDatabaseService {
     }
     try { chmodSync(this.path, 0o600) } catch (err) { log.warn('could not chmod db file', err) }
     // WAL mode creates -wal/-shm sidecar files that also hold live data.
+    // The WAL/SHM sidecars hold live data too. They may legitimately not exist
+    // yet (ENOENT — WAL mode hasn't created them), which `warnPerms` ignores;
+    // any other failure is a permissions exposure and is reported.
     try {
       chmodSync(`${this.path}-wal`, 0o600)
-    } catch { /* file may not exist yet */ }
+    } catch (err) { warnPerms(`${this.path}-wal`, err) }
     try {
       chmodSync(`${this.path}-shm`, 0o600)
-    } catch { /* file may not exist yet */ }
+    } catch (err) { warnPerms(`${this.path}-shm`, err) }
     // Pragmas: WAL for concurrent reads + durable-enough writes, FK enforcement.
     this.db.pragma('journal_mode = WAL')
     this.db.pragma('foreign_keys = ON')
     this.db.pragma('busy_timeout = 5000')
     // Re-chmod after WAL mode creates the sidecar files (they don't exist
     // until the first write under WAL).
-    try { chmodSync(`${this.path}-wal`, 0o600) } catch { /* may not exist yet */ }
-    try { chmodSync(`${this.path}-shm`, 0o600) } catch { /* may not exist yet */ }
+    try { chmodSync(`${this.path}-wal`, 0o600) } catch (err) { warnPerms(`${this.path}-wal`, err) }
+    try { chmodSync(`${this.path}-shm`, 0o600) } catch (err) { warnPerms(`${this.path}-shm`, err) }
 
     this.migrate()
     log.info('opened database', this.path)
@@ -90,7 +109,7 @@ export class DatabaseService implements IDatabaseService {
    * conversations and contacts survive an app restart/upgrade.
    */
   private migrate(): void {
-    const SCHEMA_VERSION = 24
+    const SCHEMA_VERSION = 25
     const current = this.db.pragma('user_version', { simple: true }) as number
 
     // All schema mutations run in ONE transaction so a mid-migration failure
@@ -529,6 +548,20 @@ export class DatabaseService implements IDatabaseService {
     this.addColumnIfMissing('usage_events', 'cached_tokens', 'INTEGER DEFAULT 0')
     this.addColumnIfMissing('usage_events', 'reasoning_tokens', 'INTEGER DEFAULT 0')
     this.addColumnIfMissing('usage_events', 'latency_ms', 'INTEGER DEFAULT 0')
+
+    // 24 → 25: the FULL SKILL.md body gets its own column, deliberately kept OUT
+    // of `install_json`.
+    //
+    // WHY A SEPARATE COLUMN: skill bodies used to be truncated to 1600 chars at
+    // install time (destroying the skill permanently). Storing them whole is the
+    // fix — but `install_json` is deserialized by `MarketplaceRepository.list()`,
+    // which runs on a PER-TURN hot path. Folding 100+ full markdown bodies into
+    // that blob would mean parsing hundreds of KB of JSON on every agent turn.
+    // A dedicated column lets `list()` select metadata only and load a body
+    // on demand — the storage-layer mirror of the progressive-disclosure the
+    // agent-facing skill tools use. Additive + guarded, so existing installs keep
+    // their registry untouched.
+    this.addColumnIfMissing('marketplace', 'body', 'TEXT')
     // Index the model column for the per-model distribution aggregate. Created
     // AFTER the column is guaranteed to exist (fresh installs via CREATE TABLE;
     // existing installs via the addColumnIfMissing above), so an upgrade never
@@ -709,7 +742,25 @@ export class DatabaseService implements IDatabaseService {
       this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`)
       log.info(`migrated: added ${table}.${column}`)
     } catch (err) {
-      log.error(`failed to add column ${table}.${column}`, err)
+      // A column that did not get added must NOT leave the schema partially
+      // migrated while the version stamp advances: every later query touching it
+      // would fail far from here with no hint of the cause, and — because
+      // user_version now matches — the upgrade would NEVER be retried, which can
+      // strand the app in a permanent boot crash. Rethrow so the enclosing
+      // `migrateTxn` transaction ROLLS BACK: user_version stays at the old value
+      // and the upgrade is retried on the next launch (the documented rollback
+      // invariant). A caught boot failure degrades to no persistence rather than
+      // a half-applied schema.
+      report({
+        code: 'db.migration_column_failed',
+        source: 'database',
+        severity: 'error',
+        userMessage: `A database upgrade step failed (${table}.${column}). Some features may not work correctly.`,
+        suggestedAction: 'Restarting will retry the upgrade; if it persists the database file may need to be reset.',
+        error: err,
+        recoverable: false
+      })
+      throw err
     }
   }
 }

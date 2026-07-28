@@ -79,6 +79,30 @@ class FakeWebContents {
   /** What clickRef()/fillRef()'s injected script "returns" (ref found → truthy). */
   refActionResult: unknown = true
   navigationHistory = { canGoBack: () => false, canGoForward: () => false }
+  /**
+   * Every synthesized input event, in order. `fillRef`/`type`/`click` now drive
+   * the REAL input pipeline (keyDown → char → keyUp per character, arc'd pointer
+   * motion) instead of `insertText`/instant clicks, so the fake records them and
+   * tests can assert the page would observe genuine keystrokes.
+   */
+  readonly inputEvents: Array<Record<string, unknown>> = []
+  destroyed = false
+
+  sendInputEvent(event: Record<string, unknown>): void {
+    this.inputEvents.push(event)
+  }
+
+  isDestroyed(): boolean {
+    return this.destroyed
+  }
+
+  /** Characters actually committed via `char` events, in order. */
+  typedText(): string {
+    return this.inputEvents
+      .filter((e) => e.type === 'char' && typeof e.keyCode === 'string')
+      .map((e) => e.keyCode as string)
+      .join('')
+  }
   /** The window.open firewall handler captured from bindLifecycle (below). */
   private windowOpenHandler: WindowOpenHandler | null = null
 
@@ -424,6 +448,28 @@ describe('browser snapshot + click-by-ref preservation (task 9.4, Property 22)',
     expect(await controller.fillRef(1, 'hello@example.com')).toBe(true)
     wc.refActionResult = false
     expect(await controller.fillRef(999, 'x')).toBe(false)
+  })
+
+  // fillRef used to drive the native `value` setter and dispatch synthetic
+  // input/change events — a filled field with ZERO keystroke history, which both
+  // broke keystroke-guarded forms and was a known automation signature. It now
+  // types for real; assert the page would observe the actual characters.
+  it('fillRef types real per-character key events rather than assigning value', async () => {
+    const { controller, wc } = harness()
+    await controller.fillRef(1, 'ab@c')
+    expect(wc.typedText()).toBe('ab@c')
+    // Every character is a full keyDown → char → keyUp triple.
+    for (const kind of ['keyDown', 'char', 'keyUp']) {
+      const count = wc.inputEvents.filter((e) => e.type === kind && e.keyCode === 'a').length
+      expect(count).toBe(1)
+    }
+  })
+
+  it('fillRef on an unresolved ref emits no input events at all', async () => {
+    const { controller, wc } = harness()
+    wc.refActionResult = false
+    expect(await controller.fillRef(999, 'should-not-type')).toBe(false)
+    expect(wc.inputEvents).toHaveLength(0)
   })
 
   it('inspectAt(nx, ny) returns the parsed inspection augmented with the page URL', async () => {

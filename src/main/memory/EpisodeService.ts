@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { report } from '../core/ErrorReporter'
 import { basename } from 'node:path'
 import { createLogger } from '@shared/logger'
 import type { Episode, EpisodeOutcome } from '@shared/ipc'
@@ -82,7 +83,17 @@ export class EpisodeService implements IEpisodeService {
       this.store.insert(episode)
       this.bus.emit('episode:recorded', episode)
     } catch (err) {
-      log.error('record episode failed', err)
+      // One episode per finished task drives failure-first recall. Losing them
+      // silently degrades every future turn's context with no symptom.
+      report({
+        code: 'memory.episode_record_failed',
+        source: 'memory',
+        severity: 'warning',
+        userMessage: 'This task could not be recorded in the experience log.',
+        error: err,
+        recoverable: true,
+        notify: false
+      })
     }
   }
 

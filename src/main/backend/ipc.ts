@@ -9,17 +9,23 @@ import {
   type IMcpService, type IProviderService, type ISessionService, type ITerminalService, type IVoiceEngine,
   type IWorkspaceService, type IAppIndexer, type IApprovalService, type IKnowledgeService,
   type IEpisodeService, type ISubAgentService, type ArtifactPersistence, type IMarketplaceService,
-  type IOrchestrationService
+  type IOrchestrationService, type IVideoService
 } from '../contracts'
 import type { Container } from '../di/Container'
 import type { CuaDriverService } from '../system/cua/CuaDriverService'
 import type { SecurityGateway } from '../security/SecurityGateway'
 import type { PathValidator } from '../security/PathValidator'
-import { IpcGuard, RateLimiter, assertTrustedIpcSender } from '../security'
+import { IpcGuard, RateLimiter, assertTrustedIpcSender, estimatePayloadBytes } from '../security'
 import { sanitizeVoiceAudioPayload } from '../voice/audioPayload'
 import { sanitizeAttachments } from './attachmentFirewall'
 import { reportError } from '../core/ErrorReporter'
+import { withCorrelation } from '../core/correlation'
 import type { IChannelHealthRegistry } from '../core/channelHealth'
+import {
+  diagnosticsSnapshot,
+  type IErrorLogRegistry,
+  type IMetricsRegistry
+} from '../core/diagnostics'
 import type { DocumentService } from '../documents/DocumentService'
 import type { FileViewer } from '../documents/FileViewer'
 import type { WhiteboardDrawBuffer } from '../documents/WhiteboardDrawBuffer'
@@ -35,6 +41,8 @@ export function registerIpc(c: Container): void {
   const config = c.resolve<IConfigService>(KEYS.config)
   const bus = c.resolve<IEventBus>(KEYS.eventBus)
   const channelHealth = c.resolve<IChannelHealthRegistry>(KEYS.channelHealth)
+  const errorLog = c.resolve<IErrorLogRegistry>(KEYS.errorLog)
+  const metrics = c.resolve<IMetricsRegistry>(KEYS.metrics)
   const security = c.resolve<SecurityGateway>(KEYS.security)
   const paths = c.resolve<PathValidator>(KEYS.pathValidator)
   const chat = c.resolve<IChatService>(KEYS.chat)
@@ -57,23 +65,65 @@ export function registerIpc(c: Container): void {
   const guardRateLimiter = new RateLimiter()
   const guard = new IpcGuard(guardRateLimiter)
 
+  /**
+   * Default per-invoke payload ceiling.
+   *
+   * Deliberately GENEROUS (not IpcGuard's 5 MiB default). Enabling a control that
+   * has never run risks breaking whatever legitimately exceeded it while nobody
+   * was looking, and a wrong rejection here is a broken feature, not a warning.
+   * The channels known to carry bulk data get explicit caps below; everything
+   * else gets a ceiling that no interactive payload plausibly reaches, which is
+   * enough to stop the unbounded case while staying safe to turn on.
+   */
+  const DEFAULT_CHANNEL_PAYLOAD_CAP = 24 * 1024 * 1024
+
+  /**
+   * Channels that legitimately carry bulk data, capped at what their OWN
+   * downstream guard already permits — so the ceiling agrees with the validator
+   * instead of contradicting it:
+   *  - chat:send — the attachment firewall allows MAX_ATTACHMENTS (12) ×
+   *    MAX_FILE_DATA_URL (17 MiB); this is the ~204 MB worst case the audit named.
+   *  - whiteboard writes — both handlers enforce their own 40 MiB limit.
+   *  - file:write — a file body is passed through verbatim (never clamped).
+   *  - voice audio — bounded by `limits.voiceAudioMaxBytes`, checked in-handler.
+   */
+  const PAYLOAD_CAPS: Readonly<Record<string, number>> = {
+    [IPC.chatSend]: 224 * 1024 * 1024,
+    [IPC.chatSendToWorkspace]: 224 * 1024 * 1024,
+    [IPC.whiteboardSave]: 48 * 1024 * 1024,
+    [IPC.whiteboardSaveDoc]: 48 * 1024 * 1024,
+    [IPC.fileWrite]: 64 * 1024 * 1024,
+    [IPC.voiceAudio]: 64 * 1024 * 1024,
+    [IPC.voiceAudioInterim]: 64 * 1024 * 1024
+  }
+
   // Trusted-sender gate + guard + error boundary applied to EVERY channel: each
   // invoke must originate from the main frame of one of our own renderer entry
   // points (never a subframe, never an arbitrary page), pass the lockout/
   // allow-list checks, and any thrown error is logged in full but returned to
   // the renderer as a message only (no stack/internal paths leak).
   const handle: typeof ipcMain.handle = (channel, listener) => {
-    guard.registerChannel(channel)
+    guard.registerChannel(channel, { maxPayloadBytes: PAYLOAD_CAPS[channel] ?? DEFAULT_CHANNEL_PAYLOAD_CAP })
     ipcMain.handle(channel, async (e, ...args) => {
       assertTrustedIpcSender(e, channel)
       guard.checkLockout(e.sender.id)
       guard.checkChannel(e.sender.id, channel)
-      try {
-        return await listener(e, ...args)
-      } catch (err) {
-        log.error(`ipc "${channel}" failed:`, err)
-        throw new Error(err instanceof Error ? err.message : String(err))
-      }
+      // Payload ceiling — previously DEAD (`checkPayloadSize` had zero call
+      // sites, so no invoke was size-bounded at all). Enforced here for every
+      // channel so it cannot be forgotten per handler.
+      guard.checkPayloadSize(e.sender.id, channel, estimatePayloadBytes(args))
+      // Establish the correlation scope for the whole handler: every structured
+      // log line and every `swallow()` reached from this invoke — however many
+      // awaits deep — is stamped `ch=<channel>`, so a failure inside a service
+      // can be traced back to the renderer action that triggered it.
+      return withCorrelation({ channel }, async () => {
+        try {
+          return await listener(e, ...args)
+        } catch (err) {
+          log.error(`ipc "${channel}" failed:`, err)
+          throw new Error(err instanceof Error ? err.message : String(err))
+        }
+      })
     })
   }
 
@@ -159,7 +209,13 @@ export function registerIpc(c: Container): void {
   // every other document write), scoped to the workspace.
   handle(IPC.whiteboardSave, async (_e, w: unknown, dataUrl: unknown) => {
     const workspace = ws(w)
-    const url = str(dataUrl)
+    // `body()`, NOT `str()`: str() clamps to 100 000 chars, which is far smaller
+    // than any real whiteboard PNG. The clamp truncated the data URL mid-base64,
+    // the regex below still matched (the remaining prefix is all valid base64
+    // characters), and the decode produced a short buffer — so every save wrote a
+    // CORRUPT PNG while reporting success. It also made the 40 MB guard below
+    // dead code, since a clamped string can never exceed it.
+    const url = body(dataUrl)
     // Bound the payload before decoding so a runaway data URL can't be inflated.
     if (url.length > 40 * 1024 * 1024) throw new Error('whiteboard image too large')
     const m = /^data:image\/png;base64,([A-Za-z0-9+/=]+)$/.exec(url)
@@ -178,9 +234,13 @@ export function registerIpc(c: Container): void {
   const wbDocs = c.resolve<DocumentService>(KEYS.documents)
   handle(IPC.whiteboardLoadDoc, (_e, w: unknown) => wbDocs.readWhiteboard(ws(w)))
   handle(IPC.whiteboardSaveDoc, (_e, w: unknown, json: unknown) => {
-    const body = str(json)
-    if (body.length > 40 * 1024 * 1024) throw new Error('whiteboard document too large')
-    return wbDocs.writeWhiteboard(body, ws(w))
+    // Same reason as whiteboard:save above — `str()` clamped the .tldr snapshot
+    // to 100 000 chars, writing syntactically invalid JSON OVER the user's saved
+    // board. A truncated document is worse than a rejected one, so take the body
+    // verbatim and let the (now reachable) size guard reject genuinely huge ones.
+    const doc = body(json)
+    if (doc.length > 40 * 1024 * 1024) throw new Error('whiteboard document too large')
+    return wbDocs.writeWhiteboard(doc, ws(w))
   })
   // Drain the workspace's buffered agent draw spec(s) (mount-race safe): the
   // whiteboard_draw tool enqueues here + pokes; the open canvas pulls on mount
@@ -322,6 +382,13 @@ export function registerIpc(c: Container): void {
   // channel:health pushes forwarded by RendererFanout (defect 1.3 / 2.3). The
   // registry is a passive bus-subscriber that cached transitions since boot.
   handle(IPC.channelGetHealth, () => channelHealth.snapshot())
+  // Diagnostics (2.7). Read-only in-memory snapshots — no DB access, so a
+  // diagnostics surface can never corrupt user data. Rate-limited because it is
+  // cheap but not free: the error ring is copied on every call.
+  handle(IPC.diagnosticsSnapshot, (e) => {
+    rl(e, 'diagnostics:snapshot', 120)
+    return diagnosticsSnapshot(errorLog, metrics)
+  })
   // Seeds useAgentComm() with recent inter-agent exchanges before it subscribes
   // to the live agent:comm pushes forwarded by RendererFanout.
   handle(IPC.agentCommList, () => c.resolveOptional<import('../contracts').IAgentCommService>(KEYS.agentComm)?.recent(100) ?? [])
@@ -382,6 +449,30 @@ export function registerIpc(c: Container): void {
       ...(env && Object.keys(env).length ? { env } : {})
     }
   }
+  /**
+   * Clamp + shape a renderer-supplied skill edit. Every field is optional so an
+   * omitted key means "leave unchanged"; only keys actually present are forwarded.
+   * The body cap is generous (a real SKILL.md averages ~6k chars) but bounded so a
+   * runaway paste can't be persisted.
+   */
+  const sanitizeSkillUpdate = (v: unknown): import('@shared/ipc').SkillUpdate => {
+    const s = (typeof v === 'object' && v !== null ? security.sanitize(v) : {}) as Record<string, unknown>
+    const list = (raw: unknown, cap: number, len: number): string[] | undefined =>
+      Array.isArray(raw)
+        ? raw.filter((x): x is string => typeof x === 'string').slice(0, cap).map((x) => security.clamp(x, len))
+        : undefined
+    const topics = list(s.topics, 24, 40)
+    const workspaces = list(s.workspaces, 8, 20) as import('@shared/types').WorkspaceId[] | undefined
+    return {
+      ...(typeof s.name === 'string' ? { name: security.clamp(s.name, 120) } : {}),
+      ...(typeof s.summary === 'string' ? { summary: security.clamp(s.summary, 400) } : {}),
+      ...(typeof s.category === 'string' ? { category: security.clamp(s.category, 60) } : {}),
+      ...(topics ? { topics } : {}),
+      ...(workspaces ? { workspaces } : {}),
+      ...(typeof s.enabled === 'boolean' ? { enabled: s.enabled } : {}),
+      ...(typeof s.body === 'string' ? { body: security.clamp(s.body, 262_144) } : {})
+    }
+  }
   handle(IPC.marketplaceCatalog, () => marketplace.catalog())
   handle(IPC.marketplaceInstall, (e, id: string) => { rl(e, 'mp:install', 30); return marketplace.install(str(id)) })
   handle(IPC.marketplaceUninstall, (_e, id: string) => marketplace.uninstall(str(id)))
@@ -391,7 +482,41 @@ export function registerIpc(c: Container): void {
     rl(e, 'mp:browse', 90)
     return marketplace.browseSkills(security.clamp(str(q), 120), str(sort) || undefined, str(cursor) || undefined)
   })
-  handle(IPC.marketplaceInstallSkill, (e, slug: unknown) => { rl(e, 'mp:install-skill', 30); return marketplace.installSkill(str(slug)) })
+  handle(IPC.marketplaceInstallSkill, (e, slug: unknown) => {
+    rl(e, 'mp:install-skill', 30)
+    // Clamp the slug like the browse query does — this was unbounded.
+    return marketplace.installSkill(security.clamp(str(slug), 200))
+  })
+  // Installing a repo clones over the network, so it is rate-limited harder than
+  // a single-skill install.
+  handle(IPC.marketplaceInstallSkillRepo, (e, ref: unknown) => {
+    rl(e, 'mp:install-skill-repo', 10)
+    return marketplace.installSkillRepo(security.clamp(str(ref), 300))
+  })
+  // Discovery is a read (a single GitHub search) — cheaper than a clone, so a
+  // higher per-window budget than install-skill-repo.
+  handle(IPC.marketplaceDiscoverSkillRepos, (e, q: unknown, limit: unknown) => {
+    rl(e, 'mp:discover-skill-repos', 30)
+    const n = typeof limit === 'number' && Number.isFinite(limit) ? limit : undefined
+    return marketplace.discoverSkillRepos(security.clamp(str(q), 200), n)
+  })
+  handle(IPC.marketplaceSyncLocalSkills, (e) => {
+    rl(e, 'mp:sync-local-skills', 10)
+    return marketplace.syncLocalSkills()
+  })
+  // ── local skills manager (list / edit / delete) ────────────────────────────
+  handle(IPC.marketplaceListSkills, (e) => {
+    rl(e, 'mp:list-skills', 120)
+    return marketplace.listInstalledSkills()
+  })
+  handle(IPC.marketplaceUpdateSkill, (e, id: unknown, patch: unknown) => {
+    rl(e, 'mp:update-skill', 60)
+    return marketplace.updateSkill(str(id), sanitizeSkillUpdate(patch))
+  })
+  handle(IPC.marketplaceDeleteSkill, (e, id: unknown) => {
+    rl(e, 'mp:delete-skill', 60)
+    return marketplace.deleteSkill(str(id))
+  })
 
   // ── models / apps ─────────────────────────────────────────────────────────
   handle(IPC.modelsList, () => provider.listModels())
@@ -530,6 +655,108 @@ export function registerIpc(c: Container): void {
   handle(IPC.whatsappPauseContact, (_e, jid: string, paused: boolean) => whatsapp.setPaused(str(jid), Boolean(paused)))
   handle(IPC.whatsappSetAutoReply, (_e, on: boolean) => whatsapp.setAutoReply(Boolean(on)))
 
+  // ── content studio (timeline-based video) ───────────────────────────────────
+  const video = c.resolve<IVideoService>(KEYS.video)
+  handle(IPC.videoList, (e) => {
+    rl(e, 'video:list', 120)
+    return video.list()
+  })
+  handle(IPC.videoGet, (e, id: unknown) => {
+    rl(e, 'video:get', 200)
+    return video.get(security.clamp(str(id), 80))
+  })
+  handle(IPC.videoCreate, (e, input: unknown) => {
+    rl(e, 'video:create', 30)
+    const o = (typeof input === 'object' && input !== null ? security.sanitize(input) : {}) as Record<string, unknown>
+    return video.create({
+      title: typeof o.title === 'string' ? security.clamp(o.title, 120) : undefined,
+      aspect: o.aspect === '9:16' || o.aspect === '16:9' || o.aspect === '1:1' || o.aspect === '4:5' ? o.aspect : undefined,
+      fps: typeof o.fps === 'number' ? o.fps : undefined
+    })
+  })
+  handle(IPC.videoDelete, (e, id: unknown) => {
+    rl(e, 'video:delete', 30)
+    return video.delete(security.clamp(str(id), 80))
+  })
+  // Rendering shells out to ffmpeg (can be slow) — rate-limited harder.
+  handle(IPC.videoRender, (e, id: unknown, format: unknown) => {
+    rl(e, 'video:render', 20)
+    return video.render(
+      security.clamp(str(id), 80),
+      format === 'mp4' || format === 'mov' || format === 'webm' ? { format } : undefined
+    )
+  })
+  handle(IPC.videoExport, (e, id: unknown, format: unknown, destPath: unknown) => {
+    rl(e, 'video:export', 20)
+    return video.export(security.clamp(str(id), 80), {
+      format: format === 'mp4' || format === 'mov' || format === 'webm' ? format : undefined,
+      destPath: typeof destPath === 'string' && destPath.trim() ? security.clamp(destPath, 1000) : undefined
+    })
+  })
+  // User upload: open a native picker for local media and import the chosen
+  // files into the timeline (copied into the project + added as clips). The
+  // paths come from the OS dialog (user-authorized), so they're passed straight
+  // to the service; it copies them and skips anything that isn't media.
+  handle(IPC.videoImport, async (e, id: unknown) => {
+    rl(e, 'video:import', 20)
+    const tid = security.clamp(str(id), 80)
+    if (!tid) return null
+    // Non-parented dialog: a modal parented to a window hosting a
+    // WebContentsView can hard-crash Electron on Linux (see projectOpen).
+    const res = await dialog.showOpenDialog({
+      title: 'Import media into the timeline',
+      buttonLabel: 'Import',
+      properties: ['openFile', 'multiSelections'],
+      filters: [
+        { name: 'Media', extensions: ['mp4', 'mov', 'webm', 'mkv', 'm4v', 'avi', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac'] },
+        { name: 'Video', extensions: ['mp4', 'mov', 'webm', 'mkv', 'm4v', 'avi'] },
+        { name: 'Image', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'] },
+        { name: 'Audio', extensions: ['mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac'] },
+        { name: 'All files', extensions: ['*'] }
+      ]
+    })
+    if (res.canceled || res.filePaths.length === 0) return null
+    return video.importAsset(tid, res.filePaths.slice(0, 50))
+  })
+  // Inline preview: return the last render as a data URL for the studio player.
+  handle(IPC.videoPreview, (e, id: unknown) => {
+    rl(e, 'video:preview', 40)
+    return video.previewDataUrl(security.clamp(str(id), 80))
+  })
+  // The project's asset ledger — what the studio gathered/produced for this reel.
+  handle(IPC.videoAssets, (e, id: unknown) => {
+    rl(e, 'video:assets', 200)
+    return video.listAssets(security.clamp(str(id), 80))
+  })
+  // Preview one recorded asset inline (the service jails the path to the studio
+  // root AND requires the path to be one this project actually recorded).
+  handle(IPC.videoAssetPreview, (e, id: unknown, p: unknown) => {
+    rl(e, 'video:asset-preview', 60)
+    return video.previewAssetDataUrl(security.clamp(str(id), 80), security.clamp(str(p), 1000))
+  })
+  // Effect-stack mutations from the Inspector. Params are sanitized here
+  // (prototype-pollution firewall) and re-validated against the op spec inside
+  // the service, so a renderer value can never reach ffmpeg unchecked.
+  const opParams = (v: unknown): Record<string, unknown> | undefined =>
+    typeof v === 'object' && v !== null ? (security.sanitize(v) as Record<string, unknown>) : undefined
+  handle(IPC.videoApplyOp, (e, id: unknown, clipId: unknown, op: unknown, params: unknown) => {
+    rl(e, 'video:apply-op', 120)
+    return video.applyOp(security.clamp(str(id), 80), security.clamp(str(clipId), 80), security.clamp(str(op), 60), opParams(params))
+  })
+  handle(IPC.videoUpdateOp, (e, id: unknown, clipId: unknown, opId: unknown, patch: unknown) => {
+    rl(e, 'video:update-op', 300)
+    const p = (typeof patch === 'object' && patch !== null ? security.sanitize(patch) : {}) as Record<string, unknown>
+    return video.updateOp(security.clamp(str(id), 80), security.clamp(str(clipId), 80), security.clamp(str(opId), 80), {
+      ...(p.params ? { params: opParams(p.params) } : {}),
+      ...(typeof p.enabled === 'boolean' ? { enabled: p.enabled } : {})
+    })
+  })
+  handle(IPC.videoRemoveOp, (e, id: unknown, clipId: unknown, opId: unknown) => {
+    rl(e, 'video:remove-op', 120)
+    const oid = security.clamp(str(opId), 80)
+    return video.removeOp(security.clamp(str(id), 80), security.clamp(str(clipId), 80), oid || undefined)
+  })
+
   // ── knowledge graph ─────────────────────────────────────────────────────────
   const knowledge = c.resolve<IKnowledgeService>(KEYS.knowledge)
   // Sanitize (prototype-pollution firewall) then coerce to a bounded filter.
@@ -602,7 +829,14 @@ export function registerIpc(c: Container): void {
   // guard's GC interval doesn't linger.
   c.registerDisposable('ipc-handlers', () => {
     for (const ch of Object.values(IPC)) {
-      try { ipcMain.removeHandler(ch as string) } catch { /* not a handle channel */ }
+      // SILENT-OK (Wave 2.4): IPC contains both invoke and push channel names,
+      // and removeHandler on a push channel is a no-op/throw with nothing to
+      // report — the loop is deliberately indiscriminate.
+      try {
+        ipcMain.removeHandler(ch as string)
+      } catch (err) {
+        void err
+      }
     }
     guardRateLimiter.dispose()
   })

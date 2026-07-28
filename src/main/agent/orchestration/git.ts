@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { swallow } from '@shared/swallow'
 import { promisify } from 'node:util'
 import { normalizeRel } from './scan'
 
@@ -47,6 +48,11 @@ export async function gitChangedFiles(root: string, signal: AbortSignal): Promis
       const p = raw.includes(' -> ') ? raw.split(' -> ').pop()!.trim() : raw
       set.add(normalizeRel(p.replace(/^"|"$/g, '')))
     }
-  } catch { /* not a repo / git error — treat as no info */ }
+  } catch (err) {
+    // An empty set is the same answer as "nothing changed", so a git failure made
+    // the swarm's edit-evidence check silently believe no files were touched —
+    // which is how a no-op fixer got marked as having fixed something.
+    swallow(err, 'orch.git_status_failed', {}, 'warn')
+  }
   return set
 }

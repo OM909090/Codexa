@@ -27,6 +27,7 @@ import type {
 import { ContextAssembler } from './context'
 import { isTrivialTurn, CORE_TOOL_NAMES } from './context/triviality'
 import { isImageContentRejection, isPermanentProviderError } from '../provider/wire'
+import { estimateToolTokens } from '../provider/TokenService'
 
 // The pure system-prompt composer now lives in the context engine
 // (src/main/agent/context/). Re-exported here so existing importers and tests
@@ -266,8 +267,11 @@ function simpleHash(s: string): string {
 }
 
 /**
- * Token budget tracker. Accumulates input + output tokens across the run
- * and reports when the budget is exceeded.
+ * Runaway token-budget tracker. Accumulates FRESH input (cache reads are
+ * EXCLUDED at the charge site in the ReAct loop) + output across a task turn and
+ * reports when the ceiling is exceeded. Counting cache reads here would trip the
+ * ceiling ~10x early on a long, cache-heavy thread that re-sends the same cached
+ * prefix on every step — those tokens cost a fraction of fresh input.
  */
 class TokenBudget {
   private inputTokens = 0
@@ -288,11 +292,13 @@ class TokenBudget {
   }
 
   get exceeded(): boolean {
+    // Infinite ceiling (max === Infinity) is never exceeded: 0 means unlimited.
     return this.total > this.max
   }
 
   get summary(): string {
-    return `input=${this.inputTokens} output=${this.outputTokens} total=${this.total} max=${this.max}`
+    const max = Number.isFinite(this.max) ? String(this.max) : 'unlimited'
+    return `input=${this.inputTokens} output=${this.outputTokens} total=${this.total} max=${max}`
   }
 }
 
@@ -302,7 +308,9 @@ class TokenBudget {
  * structurally and falls back to treating tools as non-destructive.
  */
 interface DestructiveAware {
-  isDestructive(name: string): boolean
+  /** `input` is optional: pass it so a tool whose danger depends on its
+   *  arguments (e.g. `run_swarm` with `fix`/`commit`) is classified correctly. */
+  isDestructive(name: string, input?: Record<string, unknown>): boolean
   /** Optional per-input approval reason. */
   approvalReason?(name: string, input: Record<string, unknown>): string | undefined
 }
@@ -326,6 +334,55 @@ function isParallelSafeAware(reg: unknown): reg is ParallelSafeAware {
     reg !== null &&
     typeof (reg as { isParallelSafe?: unknown }).isParallelSafe === 'function'
   )
+}
+
+/**
+ * The newest image-bearing tool result for one conversation scope, kept IN
+ * MEMORY ONLY so a conversation REBUILD doesn't blind a vision model.
+ *
+ * WHY THIS EXISTS: `compactToolResults` deliberately drops images from the copy
+ * written to durable memory + the transcript (a full-screen PNG is megabytes and
+ * goes stale immediately). But `rebuildMessages()` reconstructs the request FROM
+ * that memory — so every rebuild (a context-exhaustion auto-resume, or a fresh
+ * task continuing an existing scope) produced a history that SAYS "Screen
+ * captured (1920x1080)" while carrying no image at all. The model then insists it
+ * cannot see, captures again, and loops. Verified by building the real provider
+ * body: live path → image present; replayed path → zero image parts.
+ *
+ * Only the LATEST frame per scope is retained, which is exactly what the wire
+ * sends anyway (`pruneOldImages` keeps images on the newest image-bearing turn
+ * only), so this adds no context cost and is bounded by construction.
+ */
+interface RetainedFrame {
+  toolUseId: string
+  images: string[]
+}
+
+/** Max conversation scopes retaining a frame (bounds a long-lived process). */
+const MAX_RETAINED_FRAME_SCOPES = 32
+
+/**
+ * Re-attach a retained frame to a replayed history: find the tool result whose
+ * `toolUseId` matches and restore its images. Returns a shallow-cloned history
+ * (durable memory is never mutated) and leaves it untouched when the frame's
+ * tool result is no longer present — a compaction that dropped that turn should
+ * not resurrect a dangling image.
+ */
+function reattachRetainedFrame(history: ChatMessage[], frame: RetainedFrame | undefined): ChatMessage[] {
+  if (!frame || frame.images.length === 0) return history
+  let attached = false
+  const out = history.map((m) => {
+    if (attached || !m.toolResults?.length) return m
+    if (!m.toolResults.some((r) => r.toolUseId === frame.toolUseId)) return m
+    attached = true
+    return {
+      ...m,
+      toolResults: m.toolResults.map((r) =>
+        r.toolUseId === frame.toolUseId ? { ...r, images: frame.images } : r
+      )
+    }
+  })
+  return attached ? out : history
 }
 
 /** Max characters of a single tool result folded into the LIVE model context
@@ -360,6 +417,13 @@ export class Orchestrator implements IOrchestrator {
    *  per-turn compaction seam. Built in the constructor from the injected
    *  services (the constructor signature the composition root wires is unchanged). */
   private readonly context: ContextAssembler
+  /**
+   * Newest image-bearing tool result per conversation scope — IN MEMORY ONLY,
+   * never persisted. Bridges the gap between the deliberately image-free durable
+   * history and a vision model's need to actually SEE the frame it just captured
+   * after a conversation rebuild. See {@link RetainedFrame}.
+   */
+  private readonly retainedFrames = new Map<string, RetainedFrame>()
 
   constructor(
     private readonly provider: IProviderService,
@@ -384,7 +448,7 @@ export class Orchestrator implements IOrchestrator {
     private readonly persistTurn?: (taskId: string, message: ChatMessage) => void,
     /** Installed marketplace skills' combined playbook for a workspace, pinned
      *  into the system prompt. Optional (no-op when the marketplace is empty). */
-    private readonly getSkillContext?: (workspace: WorkspaceId) => string,
+    private readonly getSkillContext?: (workspace: WorkspaceId, prompt: string) => string,
     /** Live operational limits (runaway ceiling, auto-resume cap, …) from
      *  settings. Optional — falls back to the built-in defaults when absent. */
     private readonly getLimits?: () => {
@@ -395,6 +459,12 @@ export class Orchestrator implements IOrchestrator {
       memoryDigestTokenBudget?: number
       knowledgeContextTokenBudget?: number
       experienceTokenBudget?: number
+      /** Absolute cap (tokens) on the per-turn verbatim history re-sent each
+       *  step — the dominant token drain. 0/absent ⇒ built-in ceiling. */
+      historyTokenBudget?: number
+      /** Runaway ceiling (tokens) for one task turn, counting FRESH
+       *  (non-cache-read) input + output. 0/absent ⇒ built-in default. */
+      taskTokenBudget?: number
     },
     /** Tier-1 working memory — supplies the agent's current-plan block, pinned
      *  right after identity. Optional (no-op when disabled / no database). */
@@ -432,7 +502,10 @@ export class Orchestrator implements IOrchestrator {
         const l = this.getLimits?.()
         if (!l) return 0
         return (l.memoryDigestTokenBudget ?? 0) + (l.knowledgeContextTokenBudget ?? 0) + (l.experienceTokenBudget ?? 0)
-      }
+      },
+      // Cap the per-turn verbatim history so a large model window doesn't re-send
+      // hundreds of thousands of tokens every step (the dominant token drain).
+      getHistoryBudgetCap: () => this.getLimits?.().historyTokenBudget ?? 0
     })
   }
 
@@ -530,6 +603,32 @@ export class Orchestrator implements IOrchestrator {
     const systemMessages = ctx.systemMessages
     const historyBudget = ctx.historyBudget
 
+    // One-shot CONTEXT BREAKDOWN for the UI meter's hover: the fixed prompt-side
+    // overhead re-sent every step — system prompt + memory + skills (from the
+    // assembler) plus the tool schemas and their MCP subset (estimated here).
+    // All local estimates (the provider returns only the grand total). Best-
+    // effort: a breakdown failure must never affect the turn.
+    try {
+      const toolDefs = this.tools.listFor(workspace)
+      const isMcpDef = (d: unknown): boolean => {
+        const n = (d as { function?: { name?: unknown } })?.function?.name
+        return typeof n === 'string' && n.startsWith('mcp__')
+      }
+      this.emit({
+        type: 'context_breakdown',
+        taskId,
+        workspace,
+        systemPrompt: ctx.breakdown.systemPrompt,
+        memory: ctx.breakdown.memory,
+        skills: ctx.breakdown.skills,
+        tools: estimateToolTokens(toolDefs),
+        mcp: estimateToolTokens(toolDefs.filter(isMcpDef)),
+        contextWindow: ctx.contextWindow
+      })
+    } catch (err) {
+      log.warn('context breakdown failed', err)
+    }
+
     // Vision capability of the current model gates screenshot tools in
     // streamTurn (text-only models must not call *_screenshot tools). Read live
     // so switching models mid-conversation updates it immediately.
@@ -554,7 +653,11 @@ export class Orchestrator implements IOrchestrator {
     // compaction lets a resumed attempt run with a smaller, still-coherent
     // context rather than the oversized one that stopped.
     const rebuildMessages = (): ChatMessage[] => {
-      const hist = this.memory?.recall(memKey) ?? []
+      // Durable memory holds the COMPACT results (images stripped, by design), so
+      // restore the newest retained frame before handing the history back — a
+      // rebuild must not leave a vision model with a transcript that says it
+      // captured the screen but carries no image.
+      const hist = reattachRetainedFrame(this.memory?.recall(memKey) ?? [], this.retainedFrames.get(memKey))
       return hist.length > 0
         ? [...systemMessages, ...hist, ...(opts.ephemeralPrompt ? [{ role: 'user' as const, content: prompt }] : [])]
         : [...systemMessages, { role: 'user' as const, content: prompt }]
@@ -598,14 +701,69 @@ export class Orchestrator implements IOrchestrator {
       return this.finish(taskId, workspace, reason)
     }
 
+    // Loop detection and the token ceiling belong to the TASK, not to one attempt
+    // (Wave 3.3). They used to be constructed inside `runReactLoop`, which the
+    // auto-resume driver re-enters up to `autoResumeMax` times — so each resume
+    // handed back a fresh 2M-token allowance and forgot every repetition it had
+    // already seen. The real ceiling was `(maxResume + 1) × DEFAULT_MAX_TOKENS`,
+    // and an agent stuck in a loop was un-stuck only until it resumed. Hoisted
+    // here they mean what their names say: one budget and one memory per task.
+    const loopDetector = new LoopDetector()
+    // 0 = UNLIMITED (no token ceiling). Runaway protection still comes from the
+    // LoopDetector (repeated identical calls) and `limits.maxSteps`; the token
+    // ceiling is a separate, optional safeguard. The old `|| DEFAULT_MAX_TOKENS`
+    // treated a configured 0 as "unset" and silently re-imposed the 2M default,
+    // which cancelled long creative runs (e.g. a full reel) mid-flight. `?? `
+    // keeps the 2M default only when the limit is genuinely absent.
+    const configuredBudget = this.getLimits?.().taskTokenBudget ?? DEFAULT_MAX_TOKENS
+    const tokenBudget = new TokenBudget(
+      configuredBudget === 0 ? Number.POSITIVE_INFINITY : configuredBudget
+    )
+
     // The single-attempt ReAct loop. Returns a terminal DoneReason instead of
     // finalizing, so the auto-resume driver below can re-enter it on a
     // recoverable abnormal stop while preserving progress (durable memory + the
-    // episode accumulators above). Fresh loop-detector + token budget per
-    // attempt — a resume is a clean attempt.
+    // episode accumulators above).
     const runReactLoop = async (): Promise<DoneReason> => {
-      const loopDetector = new LoopDetector()
-      const tokenBudget = new TokenBudget(DEFAULT_MAX_TOKENS)
+      /**
+       * A tool_use turn was persisted and its matching tool_result turn has NOT
+       * been (Wave 3.1). Sealed on every exit path by the `finally` below.
+       *
+       * Without this, three early returns — the pre-execution token-budget stop
+       * and the two abort checks around the tool batch — left DURABLE memory and
+       * the session transcript ending on an assistant turn with `toolUses` and no
+       * results. `normalizeConvo` heals the wire request by DROPPING the unmatched
+       * tool_use, so it no longer 400s, but the model then has no record that it
+       * called the tool at all: it re-plans from scratch and may repeat a
+       * destructive action it already performed. Sealing writes the truth instead.
+       */
+      let unsealed: { calls: Array<{ id: string; name: string }>; note: string } | null = null
+
+      /**
+       * Write the tool_result turn owed by `unsealed`, if any.
+       *
+       * One result per call, marked `isError` so the model treats it as a failed
+       * step rather than a silent success, carrying WHY it never ran. Persisted to
+       * both memory and the transcript, exactly like a real results turn, so the
+       * rehydrated history is balanced.
+       */
+      const sealToolUses = (): void => {
+        const owed = unsealed
+        unsealed = null
+        if (!owed || opts.ephemeralPrompt) return
+        const sealTurn: ChatMessage = {
+          role: 'user',
+          content: '',
+          toolResults: owed.calls.map((c) => ({
+            toolUseId: c.id,
+            content: `Tool ${c.name} did not complete: ${owed.note}`,
+            isError: true
+          }))
+        }
+        this.memory?.remember(memKey, sealTurn)
+        this.persistTurn?.(taskId, sealTurn)
+      }
+
       try {
       const maxSteps = this.getLimits?.().maxSteps ?? DEFAULT_MAX_STEPS
       for (let step = 0; step < maxSteps; step++) {
@@ -644,7 +802,11 @@ export class Orchestrator implements IOrchestrator {
         )
 
         // --- Hardening: accumulate token usage for budget enforcement ---
-        tokenBudget.add(turn.tokenUsage.input, turn.tokenUsage.output)
+        // Charge only FRESH (non-cache-read) input. On a cache-heavy thread the
+        // same prefix is re-sent every step and reported as input, but it costs a
+        // fraction of fresh tokens — counting it full-weight tripped the ceiling
+        // long before real consumption warranted it.
+        tokenBudget.add(Math.max(0, turn.tokenUsage.input - turn.tokenUsage.cached), turn.tokenUsage.output)
 
         if (turn.errored) {
           errors.push({ tool: '', message: turn.errorMessage || 'provider stream error' })
@@ -698,6 +860,11 @@ export class Orchestrator implements IOrchestrator {
           // session transcript so the trail survives a restart (not just the
           // narration). Mirrors what's kept in memory.
           this.persistTurn?.(taskId, assistantTurn)
+          // From here until the results turn is persisted, the durable history is
+          // UNBALANCED. Record what is owed so any exit path can settle it.
+          if (calls.length > 0) {
+            unsealed = { calls: calls.map((c) => ({ id: c.id, name: c.name })), note: 'the run stopped first' }
+          }
         }
 
         // No tool calls -> the model is done.
@@ -719,6 +886,7 @@ export class Orchestrator implements IOrchestrator {
             level: 'warn'
           })
           errors.push({ tool: '', message: `token budget exceeded: ${tokenBudget.summary}` })
+          if (unsealed) unsealed.note = `the token budget was exhausted (${tokenBudget.summary})`
           return 'context_exhausted'
         }
 
@@ -762,6 +930,10 @@ export class Orchestrator implements IOrchestrator {
           if (result.images?.length) {
             const source = call.name.startsWith('browser_') ? 'browser' : 'desktop'
             for (const image of result.images) this.emit({ type: 'frame', taskId, workspace, image, source })
+            // Retain the newest frame for this scope so a later rebuild (auto-resume
+            // after context exhaustion, or a follow-up task on the same scope) can
+            // re-attach it — durable memory intentionally has no images.
+            this.retainFrame(memKey, { toolUseId: call.id, images: result.images })
           }
         }
 
@@ -810,7 +982,10 @@ export class Orchestrator implements IOrchestrator {
           isParallelSafeAware(this.tools) && this.tools.isParallelSafe(calls[idx]!.name)
         let pi = 0
         while (pi < pending.length) {
-          if (signal.aborted) return 'cancelled'
+          if (signal.aborted) {
+            if (unsealed) unsealed.note = 'the turn was cancelled mid-batch'
+            return 'cancelled'
+          }
           const idx = pending[pi]!
           if (canParallel(idx)) {
             const batch: number[] = []
@@ -840,13 +1015,20 @@ export class Orchestrator implements IOrchestrator {
         // If the task was cancelled/superseded while the tool batch ran, do NOT
         // write its results into the shared session memory + transcript — a
         // superseded turn must not corrupt the ordering of the turn that
-        // replaced it.
-        if (signal.aborted) return 'cancelled'
+        // replaced it. The `finally` still seals the tool_use turn with an
+        // "interrupted" result, which is what keeps the history balanced without
+        // writing the superseded turn's actual output.
+        if (signal.aborted) {
+          if (unsealed) unsealed.note = 'the turn was cancelled or superseded'
+          return 'cancelled'
+        }
         // Same exception as the assistant turn above: an ephemeralPrompt run
         // (e.g. the island welcome's `say` tool_result) has no matching user
         // turn in durable memory, so persisting it would leave an orphaned
         // tool_result block that corrupts the next real turn's history shape.
         if (!opts.ephemeralPrompt) {
+          // The debt is settled by the REAL results — nothing left to seal.
+          unsealed = null
           this.memory?.remember(memKey, compact)
           // Mirror the compact results into the session transcript (with the
           // trail in `meta`) so a restart can rehydrate the exact
@@ -865,7 +1047,14 @@ export class Orchestrator implements IOrchestrator {
       // instead of yielding an `error` event) is a crash, not a graceful stop.
       this.emit({ type: 'error', taskId, workspace, message: errorMessage(err) })
       errors.push({ tool: '', message: errorMessage(err) })
+      if (unsealed) unsealed.note = `the run crashed: ${errorMessage(err)}`
       return 'crashed'
+      } finally {
+        // EVERY exit from the loop passes through here, which is the point: the
+        // set of early returns is large and grows, so balancing the history at
+        // each one individually is a guarantee that decays. This makes it
+        // structural.
+        sealToolUses()
       }
     }
 
@@ -880,6 +1069,21 @@ export class Orchestrator implements IOrchestrator {
     let reason = await runReactLoop()
     let resumeAttempt = 0
     while (isRecoverableAbnormalStop(reason) && resumeAttempt < maxResume && !signal.aborted) {
+      // An exhausted TOKEN budget is not recoverable by resuming: the ceiling is
+      // now per-task (3.3), so a resume would re-enter the loop, hit the same
+      // check on its first step and return immediately — burning the whole resume
+      // allowance to accomplish nothing. Compaction shrinks the request, not the
+      // amount already spent. Stop honestly instead.
+      if (tokenBudget.exceeded) {
+        this.emit({
+          type: 'notice',
+          taskId,
+          workspace,
+          text: `Not auto-resuming: the task's token budget is spent (${tokenBudget.summary}).`,
+          level: 'warn'
+        })
+        break
+      }
       resumeAttempt++
       if (reason === 'context_exhausted' && this.memory && typeof this.memory.compactToTokenBudget === 'function') {
         this.memory.compactToTokenBudget(memKey, Math.max(2_000, Math.floor(historyBudget / 2)))
@@ -923,7 +1127,7 @@ export class Orchestrator implements IOrchestrator {
      *  tool set instead of the full catalog — the tool half of the token-bloat
      *  fix. Defaults false so every other turn is unaffected. */
     coreToolsOnly = false
-  ): Promise<{ text: string; reasoning: string; toolCalls: PendingToolCall[]; errored: boolean; errorMessage?: string; tokenUsage: { input: number; output: number } }> {
+  ): Promise<{ text: string; reasoning: string; toolCalls: PendingToolCall[]; errored: boolean; errorMessage?: string; tokenUsage: { input: number; output: number; cached: number } }> {
     let toolDefs = this.tools.listFor(workspace)
     // Hide screenshot tools from models that can't see — they'd only get
     // rejected and stall the loop. Text/DOM tools remain available.
@@ -958,7 +1162,7 @@ export class Orchestrator implements IOrchestrator {
     // classify the stop reason (rate_limited vs model_error). Distinct from the
     // module-level `errorMessage(err)` helper.
     let streamErrorMessage: string | undefined
-    const tokenUsage = { input: 0, output: 0 }
+    const tokenUsage = { input: 0, output: 0, cached: 0 }
 
     // Coalesce streamed text: instead of one IPC broadcast (x every window) +
     // one immutable renderer state rebuild PER token chunk (which is ~quadratic
@@ -1003,7 +1207,13 @@ export class Orchestrator implements IOrchestrator {
           break
         }
         case 'tool_input': {
-          const current = pending[pending.length - 1]
+          // Route by id when the provider names the call (Wave 3.2). Falling back
+          // to the newest pending call keeps an adapter that omits the id working,
+          // but it is exactly the guess that let one parallel call's arguments be
+          // written onto another.
+          const current = event.toolId
+            ? (pending.find((p) => p.id === event.toolId) ?? pending[pending.length - 1])
+            : pending[pending.length - 1]
           if (current && event.inputJson) {
             current.inputJson += event.inputJson
             // Mirror render_document's streamed input to its live dock pane.
@@ -1031,6 +1241,9 @@ export class Orchestrator implements IOrchestrator {
           if (event.usage) {
             tokenUsage.input += event.usage.inputTokens ?? 0
             tokenUsage.output += event.usage.outputTokens ?? 0
+            // Cache-read tokens are a subset of inputTokens; tracked so the
+            // runaway budget can charge FRESH input only (excludes re-sent cache).
+            tokenUsage.cached += event.usage.cachedTokens ?? 0
             // Forward every dimension the provider surfaced. model/latency are
             // always present now; cached/reasoning are provider-conditional and
             // only included when reported (kept optional so consumers degrade
@@ -1133,7 +1346,7 @@ export class Orchestrator implements IOrchestrator {
       return { text, isError: true }
     }
 
-    const destructive = isDestructiveAware(this.tools) && this.tools.isDestructive(call.name)
+    const destructive = isDestructiveAware(this.tools) && this.tools.isDestructive(call.name, input)
     // ALWAYS route through the approval service (when present) and let IT apply
     // the policy. Gating on `destructive` here silently degraded `confirm-all`
     // to `confirm-destructive` (safe tools never prompted). The service returns
@@ -1193,6 +1406,21 @@ export class Orchestrator implements IOrchestrator {
       images: result.images
     })
     return result
+  }
+
+  /**
+   * Retain the newest frame for a conversation scope, most-recently-used last so
+   * the size bound never evicts the scope that is actively capturing. Replaces
+   * any prior frame for the scope — only the latest is ever sent on the wire.
+   */
+  private retainFrame(memKey: string, frame: RetainedFrame): void {
+    this.retainedFrames.delete(memKey)
+    this.retainedFrames.set(memKey, frame)
+    while (this.retainedFrames.size > MAX_RETAINED_FRAME_SCOPES) {
+      const oldest = this.retainedFrames.keys().next().value
+      if (oldest === undefined) break
+      this.retainedFrames.delete(oldest)
+    }
   }
 
   private finish(taskId: string, workspace: WorkspaceId, reason: DoneReason): void {

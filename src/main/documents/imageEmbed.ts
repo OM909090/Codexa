@@ -1,4 +1,5 @@
 import { sniffImageType } from '../provider/image'
+import { swallow } from '@shared/swallow'
 
 /**
  * Image support for the document-creation pipeline. Markdown `![alt](src)` used
@@ -57,8 +58,10 @@ export function imageDimensions(buf: Buffer, mime: string): { width: number; hei
       return { width: buf.readInt32LE(18), height: Math.abs(buf.readInt32LE(22)) }
     }
     if (mime === 'image/jpeg') return jpegSize(buf)
-  } catch {
-    /* malformed header — fall through to null */
+  } catch (err) {
+    // A malformed/truncated header yields null, which the caller renders as "no
+    // dimensions" — indistinguishable from an image format we simply don't parse.
+    swallow(err, 'documents.image_header_unreadable', { mime })
   }
   return null
 }

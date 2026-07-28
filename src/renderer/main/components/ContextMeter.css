@@ -31,3 +31,60 @@
   background: linear-gradient(90deg, var(--cdx-accent-500), var(--cdx-accent-400));
   transition: width var(--cdx-duration-slow) var(--cdx-ease-out);
 }
+
+/* ── Hover/focus breakdown tooltip ─────────────────────────────────────────
+   Reveals WHERE the context tokens go: cumulative session in/out, the fixed
+   per-turn overhead (system prompt, memory, skills, tools + MCP subset), and
+   the last turn's in/out/cached. Anchored ABOVE the meter (it usually sits low
+   in a sidebar). Shown on hover OR keyboard focus for accessibility. */
+.cdx-ctxmeter {
+  position: relative;
+  outline: none;
+}
+.cdx-ctxmeter__tip {
+  display: none;
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  right: 0;
+  z-index: 60;
+  padding: 10px 12px;
+  border-radius: var(--cdx-radius-md, 8px);
+  background: var(--cdx-bg-elevated, #1b1f24);
+  border: 1px solid var(--cdx-border-strong, rgba(255, 255, 255, 0.16));
+  box-shadow: var(--cdx-shadow-lg, 0 8px 24px rgba(0, 0, 0, 0.45));
+  cursor: default;
+}
+.cdx-ctxmeter:hover .cdx-ctxmeter__tip,
+.cdx-ctxmeter:focus-visible .cdx-ctxmeter__tip,
+.cdx-ctxmeter:focus-within .cdx-ctxmeter__tip {
+  display: block;
+}
+.cdx-ctxmeter__tiptitle {
+  color: var(--cdx-text-tertiary, #8b949e);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  font-size: 10px;
+  margin: 9px 0 3px;
+}
+.cdx-ctxmeter__tiptitle:first-child {
+  margin-top: 0;
+}
+.cdx-ctxmeter__row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  line-height: 1.5;
+  color: var(--cdx-text-secondary, #b1bac4);
+}
+.cdx-ctxmeter__rowvalue {
+  color: var(--cdx-text-primary, #e6edf3);
+  font-variant-numeric: tabular-nums;
+}
+.cdx-ctxmeter__row--dim,
+.cdx-ctxmeter__row--dim .cdx-ctxmeter__rowvalue {
+  color: var(--cdx-text-tertiary, #8b949e);
+}
+.cdx-ctxmeter__row--indent .cdx-ctxmeter__rowlabel {
+  padding-left: 10px;
+}

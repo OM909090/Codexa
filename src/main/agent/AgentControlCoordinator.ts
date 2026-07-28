@@ -142,10 +142,18 @@ export class AgentControlCoordinator {
       this.deps.browser.show(true, t.workspace)
       this.emit({ surface: 'browser', active: true, taskId, workspace: t.workspace, prompt: t.prompt })
     } else if (name.startsWith('desktop_') && !t.desktop) {
-      const alreadyActive = this.hasDesktopTask()
       t.desktop = true
-      if (!alreadyActive) this.enterDesktopMode()
-      this.emit({ surface: 'desktop', active: true, taskId, workspace: t.workspace, prompt: t.prompt, mode: this.deps.getDesktopMode?.() })
+      // Only FOREGROUND control takes over the screen — hide the main window to
+      // the Island pill and seize voice. BACKGROUND (cua) co-works WITHOUT
+      // moving the real pointer or stealing focus, so it must NEVER minimize the
+      // window; it only lights the co-work live-tracks panel via the emitted
+      // signal below. `getDesktopMode` is the EFFECTIVE engine, so a background
+      // request that fell back to xdotool (cua unavailable) still counts as
+      // foreground and does take over. enterDesktopMode() self-guards against
+      // double-entry, so this stays correct when several tasks control at once.
+      const mode = this.deps.getDesktopMode?.()
+      if (mode !== 'background') this.enterDesktopMode()
+      this.emit({ surface: 'desktop', active: true, taskId, workspace: t.workspace, prompt: t.prompt, mode })
     } else if (isWhiteboardTool(name) && !t.whiteboard) {
       // First builtin `whiteboard_*` tool in the task → reveal the whiteboard
       // render surface. Mirrors the browser reveal (a right-docked pane, NOT a

@@ -218,7 +218,29 @@ export class PathValidator {
   private toRealPath(absPath: string): string {
     try {
       return realpathSync(absPath)
-    } catch {
+    } catch (err) {
+      // Only "this path does not exist (yet)" may fall through to the ancestor
+      // walk. Anything else — EACCES on a parent, ELOOP from a symlink cycle,
+      // EIO — means we could NOT determine what the path really points at, so
+      // continuing would re-attach the unresolved tail to a higher ancestor and
+      // skip symlink resolution of the very component that failed.
+      //
+      // For `validate()` this is defence in depth: `isDeviceOrSpecial` re-stats
+      // the result and already fails closed on a non-ENOENT errno, so such a path
+      // was rejected — but for the wrong stated reason, and only because a LATER
+      // check happened to re-encounter the same error. Resolving "unknown" into a
+      // concrete-looking path and relying on a downstream check to notice is the
+      // fragile part.
+      //
+      // For `grantRoot()` it was a genuine fail-open with no backstop: an
+      // unresolvable root was stored UNRESOLVED, so every later containment check
+      // compared against a path whose real target was never established —
+      // precisely what this module's docstring promises it does not do ("granted
+      // roots are realpath-resolved so symlink games can't smuggle a path inside
+      // a root that actually points elsewhere").
+      assertResolvable(absPath, err)
+
+      log.debug(`realpath failed for ${absPath}; walking up to the nearest existing ancestor:`, err)
       const parts = absPath.split(sep)
       // Walk up until we find an existing ancestor we can realpath.
       for (let i = parts.length - 1; i > 0; i--) {
@@ -227,11 +249,17 @@ export class PathValidator {
           const realAncestor = realpathSync(ancestor)
           const tail = parts.slice(i)
           return tail.length > 0 ? resolve(realAncestor, ...tail) : realAncestor
-        } catch {
-          // keep walking up
+        } catch (ancestorErr) {
+          // A non-existent ancestor is expected — keep walking up. But the same
+          // fail-open rule applies: an ancestor we cannot resolve for any OTHER
+          // reason must stop the walk, not be stepped over.
+          assertResolvable(ancestor, ancestorErr)
         }
       }
-      return absPath
+      // Unreachable in practice ('/' always resolves). Reaching it would mean we
+      // resolved nothing at all, so refuse rather than hand back an unresolved
+      // path for the root/protected checks to reason about.
+      this.deny(absPath, 'path could not be resolved to a real location')
     }
   }
 
@@ -265,8 +293,18 @@ export class PathValidator {
       if (stat.isCharacterDevice() || stat.isBlockDevice() || stat.isFIFO() || stat.isSocket()) {
         return true
       }
-    } catch {
-      // File doesn't exist yet (being created) — that's fine, it's not a device.
+    } catch (err) {
+      // ENOENT is the legitimate case: the file doesn't exist yet (it's being
+      // created), so it cannot be a device. EVERY OTHER errno — EACCES on the
+      // parent, ELOOP from a symlink cycle, EIO — meant we could not determine
+      // what this path IS, and returning `false` here made an UNDETERMINABLE
+      // path indistinguishable from a proven-safe one: a security check that
+      // FAILED OPEN. Treat "unknown" as unsafe instead.
+      const code = (err as NodeJS.ErrnoException)?.code
+      if (code !== 'ENOENT') {
+        log.warn(`could not determine the file type of ${resolved} (${code ?? 'unknown'}) — treating it as unsafe`)
+        return true
+      }
     }
     return false
   }
@@ -283,4 +321,23 @@ export class PathValidator {
     log.warn('denied', reason, p)
     throw new Error(`PathValidator: ${reason}: ${p}`)
   }
+}
+
+/**
+ * Errnos that mean "this path does not exist as given" — the legitimate case for
+ * a file about to be created:
+ *   • ENOENT  — a component is missing.
+ *   • ENOTDIR — a prefix component exists but is not a directory.
+ *
+ * Every other errno means the resolution FAILED rather than came back empty, so
+ * the path's real target is unknown and it must not be treated as resolvable.
+ */
+const NONEXISTENT_ERRNOS: ReadonlySet<string> = new Set(['ENOENT', 'ENOTDIR'])
+
+/** Rethrow unless `err` merely means the path does not exist yet. */
+function assertResolvable(p: string, err: unknown): void {
+  const code = (err as NodeJS.ErrnoException)?.code
+  if (code !== undefined && NONEXISTENT_ERRNOS.has(code)) return
+  log.warn(`denied: could not resolve ${p} (${code ?? 'unknown error'}) — treating it as unsafe`)
+  throw new Error(`PathValidator: path could not be resolved (${code ?? 'unknown error'}): ${p}`)
 }

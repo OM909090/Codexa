@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { ActivitySnapshot } from '@shared/types'
 import { codexa, hasBridge } from '../lib/api'
+import { swallow } from '@shared/swallow'
 
 /**
  * Live per-workspace/channel activity: which session is active in each
@@ -25,7 +26,7 @@ export function useActivitySnapshot(): ActivitySnapshot[] {
       .then((initial) => {
         if (alive) setSnapshots(initial)
       })
-      .catch(() => undefined)
+      .catch((err) => swallow(err, 'ui.activity_snapshot_failed'))
 
     // Keep it live: replace the changed workspace's entry in place (preserving
     // order), or append it the first time we see that workspace.

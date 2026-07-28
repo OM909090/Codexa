@@ -1,6 +1,7 @@
 import type { Statement, Transaction } from 'better-sqlite3'
 import type { Recipe } from '../../contracts'
 import type { DatabaseService } from '../../core/DatabaseService'
+import { corruptRow } from './rowGuard'
 
 /** Row shape as stored in the `recipes` table. */
 interface RecipeRow {
@@ -118,7 +119,7 @@ function parseArr(raw: string | null): string[] {
   try {
     const v = JSON.parse(raw) as unknown
     return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []
-  } catch {
-    return []
+  } catch (err) {
+    return corruptRow('recipes.steps/tags', err, [])
   }
 }

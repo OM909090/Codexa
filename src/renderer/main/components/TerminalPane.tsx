@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react'
+import { swallow } from '@shared/swallow'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
@@ -32,8 +33,8 @@ export function TerminalPane({ cwd }: { cwd?: string }) {
     term.open(hostRef.current)
     try {
       fit.fit()
-    } catch {
-      /* ignore */
+    } catch (err) {
+      swallow(err, 'ui.terminal_fit_failed', { phase: 'mount' })
     }
 
     // Subscribe BEFORE creating the terminal so no early output is dropped.
@@ -72,8 +73,8 @@ export function TerminalPane({ cwd }: { cwd?: string }) {
     const onResize = () => {
       try {
         fit.fit()
-      } catch {
-        /* ignore */
+      } catch (err) {
+        swallow(err, 'ui.terminal_fit_failed', { phase: 'resize' })
       }
     }
     const ro = new ResizeObserver(onResize)

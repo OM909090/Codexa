@@ -1,4 +1,5 @@
 import { basename } from 'node:path'
+import { report } from '../core/ErrorReporter'
 import { createLogger } from '@shared/logger'
 import type { WorkspaceId } from '@shared/types'
 import { normName } from '../db/repositories/KnowledgeRepository'
@@ -180,7 +181,17 @@ export class KnowledgeExtractor {
       }
       changed = this.flushInterests(interestCounts) || changed
     } catch (err) {
-      log.error('backfill pass failed', err)
+      // Background catch-up over existing sessions. Silent failure meant the
+      // graph simply stayed behind while the app reported recall as 'enabled'.
+      report({
+        code: 'knowledge.backfill_failed',
+        source: 'knowledge',
+        severity: 'warning',
+        userMessage: 'Knowledge-graph catch-up failed — older conversations may not be searchable.',
+        error: err,
+        recoverable: true,
+        notify: false
+      })
     }
     return changed
   }

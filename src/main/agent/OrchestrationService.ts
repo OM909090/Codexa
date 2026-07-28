@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { report } from '../core/ErrorReporter'
 import { promisify } from 'node:util'
 import { randomUUID } from 'node:crypto'
 import type { WorkspaceId } from '@shared/types'
@@ -889,7 +890,17 @@ export class OrchestrationService implements IOrchestrationService {
     try {
       this.artifacts.put({ scope: run.workspace, workspace: run.workspace, name: `swarm-thread:${run.id}`, kind: 'thread', content: body, producer: 'swarm' })
     } catch (err) {
-      log.debug('swarm thread persist failed', err)
+      // The swarm's tried/kept/rejected thread is the run's audit trail; losing
+      // it leaves the Swarm view showing an outcome with no reasoning behind it.
+      report({
+        code: 'swarm.thread_persist_failed',
+        source: 'agent',
+        severity: 'warning',
+        userMessage: 'The swarm reasoning thread could not be saved.',
+        error: err,
+        recoverable: true,
+        notify: false
+      })
     }
   }
 

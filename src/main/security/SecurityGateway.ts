@@ -59,7 +59,24 @@ export class SecurityGateway {
   readonly mcpCommands: McpCommandValidator
 
   private readonly auditRing: SecurityAuditEntry[] = []
-  private auditIndex = 0
+  /**
+   * Ring-buffer write cursor, held in a mutable HOLDER rather than as a plain
+   * number field.
+   *
+   * `seal()` calls `Object.freeze(this)`, which makes every own property of the
+   * gateway non-writable. A bare `private auditIndex = 0` therefore made
+   * `this.auditIndex++` throw a TypeError in strict mode (ES modules always
+   * are) — so sealing the gateway broke `recordAudit`, and with it every call
+   * that records a decision: `validatePath` would throw on success AND turn a
+   * path denial into a TypeError. That is why sealing could never be switched on.
+   *
+   * `Object.freeze` is SHALLOW: the reference to this holder is frozen, the
+   * object behind it is not. That keeps exactly the guarantee the class wants
+   * (no swapping `validatePath` for a no-op stub) while letting the audit trail
+   * advance. `auditRing` already worked for the same reason — array CONTENTS are
+   * unaffected by freezing the field that points at it.
+   */
+  private readonly auditCursor: { index: number } = { index: 0 }
   private sealed = false
 
   constructor(pathValidator: PathValidator) {
@@ -164,7 +181,7 @@ export class SecurityGateway {
    */
   private orderedAudit(): SecurityAuditEntry[] {
     if (this.auditRing.length < MAX_AUDIT_ENTRIES) return this.auditRing.slice()
-    const start = this.auditIndex % MAX_AUDIT_ENTRIES
+    const start = this.auditCursor.index % MAX_AUDIT_ENTRIES
     return [...this.auditRing.slice(start), ...this.auditRing.slice(0, start)]
   }
 
@@ -199,9 +216,9 @@ export class SecurityGateway {
     if (this.auditRing.length < MAX_AUDIT_ENTRIES) {
       this.auditRing.push(entry)
     } else {
-      this.auditRing[this.auditIndex % MAX_AUDIT_ENTRIES] = entry
+      this.auditRing[this.auditCursor.index % MAX_AUDIT_ENTRIES] = entry
     }
-    this.auditIndex++
+    this.auditCursor.index++
 
     // Log denials at warn level for real-time alerting.
     if (!permitted) {

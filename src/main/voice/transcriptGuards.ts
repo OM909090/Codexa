@@ -50,10 +50,23 @@ const ASSISTANT_HALLUCINATION_PATTERNS = [
   /\bready when you\b.*\b(call|need)\b/
 ]
 
+/**
+ * Lowercase, replace punctuation with spaces, collapse whitespace — in ANY script.
+ *
+ * This used to keep only `[a-z0-9' ]`. Every Devanagari character was replaced by
+ * a space, so a Hindi transcript normalised to the empty string and
+ * {@link isNoiseTranscript} rejected it as silence — meaning that once a
+ * multilingual STT model is selected, nothing the user says in Hindi could reach
+ * the agent at all.
+ *
+ * The noise list and hallucination patterns below stay English by nature and
+ * simply won't match other scripts. That is correct: they exist to drop known
+ * English filler, not to decide which languages are allowed through.
+ */
 export function normalizeTranscript(text: string): string {
   return text
     .toLowerCase()
-    .replace(/[^a-z0-9' ]/g, ' ')
+    .replace(/[^\p{L}\p{N}' ]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim()
 }
@@ -62,15 +75,9 @@ export function isNoiseTranscript(text: string): boolean {
   const norm = normalizeTranscript(text)
   if (!norm) return true
   if (STT_NOISE.has(norm)) return true
-  if (norm.length <= 2) return true
+  // Counted in CODE POINTS: a short Devanagari word carries combining marks that
+  // inflate `.length`, so a UTF-16 count would misjudge which words are blips.
+  if ([...norm].length <= 2) return true
   return ASSISTANT_HALLUCINATION_PATTERNS.some((pattern) => pattern.test(norm))
 }
 
-export function shouldQueueIslandTranscript(
-  text: string,
-  opts: { continuousListen: boolean; hasWakeWord: boolean }
-): boolean {
-  if (opts.hasWakeWord) return false
-  if (!opts.continuousListen) return false
-  return !isNoiseTranscript(text)
-}

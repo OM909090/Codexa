@@ -10,6 +10,11 @@
 #
 # Nothing here calls a cloud API. After setup the whole pipeline runs offline.
 #
+# Hindi: Kokoro carries four Hindi voices (hf_alpha, hf_beta, hm_omega, hm_psi)
+# and a single Kokoro voice speaks Hindi AND English — so no extra engine, model
+# or download is needed for bilingual speech. See CODEXA_VOICE_LANGS below for
+# the Japanese/Chinese packs, which DO need extra G2P dependencies.
+#
 # Usage:  bash scripts/setup-voice.sh
 #
 set -euo pipefail
@@ -60,13 +65,16 @@ say "Upgrading pip"
 say "Installing offline voice packages (this can take a few minutes)…"
 # Kokoro (primary neural TTS, 48 voices / 9 languages) + faster-whisper (STT) +
 # openWakeWord (wake) + KittenTTS (tiny fallback). Piper is optional/legacy.
+# librosa = Content Studio beat detection; yt-dlp = Content Studio media download.
 "$PIP" install --quiet \
   "faster-whisper>=1.0" \
   "kokoro>=0.9" \
   "kittentts" \
   "soundfile" \
   "openwakeword>=0.4" \
-  "sounddevice"
+  "sounddevice" \
+  "librosa" \
+  "yt-dlp"
 # Piper is optional — install if available but never fail setup on it.
 "$PIP" install --quiet "piper-tts" >/dev/null 2>&1 && ok "piper-tts (optional) installed" || warn "piper-tts (optional) not installed — Kokoro is the default engine"
 ok "packages installed"
@@ -80,6 +88,20 @@ say "Installing optional offline embedding model (semantic recall)…"
 "$PIP" install --quiet "fastembed" >/dev/null 2>&1 \
   && ok "fastembed (semantic recall) installed" \
   || warn "fastembed (optional) not installed — semantic recall stays off; recall falls back to lexical"
+
+# ── Content Studio image generation (OPTIONAL) — local text-to-image ─────────
+# Powers the studio's `video_generate_image` tool via diffusers (torch is already
+# a voice dep). Free/local; downloads a small model (stabilityai/sd-turbo) on
+# first use and runs on CPU — no GPU required, just slower. Skipped by default
+# (diffusers pulls extra weight); enable with CODEXA_IMAGE_GEN=1.
+if [ "${CODEXA_IMAGE_GEN:-0}" = "1" ]; then
+  say "Installing optional local image generation (diffusers)…"
+  "$PIP" install --quiet "diffusers" "accelerate" >/dev/null 2>&1 \
+    && ok "diffusers (image generation) installed — video_generate_image is ready" \
+    || warn "diffusers (optional) not installed — video_generate_image will report how to enable it"
+else
+  say "Image generation (video_generate_image) not installed — enable with: CODEXA_IMAGE_GEN=1 npm run setup:voice"
+fi
 
 # ── Kokoro language packs (OPTIONAL) ─────────────────────────────────────────
 # English + espeak-backed languages (es/fr/hi/it/pt) work out of the box.
@@ -149,13 +171,22 @@ try:
         print("  ! TTS: Piper installed but no voices downloaded (optional)")
 except Exception:
     print("  ! TTS: Piper not installed (optional)")
-# TTS — KittenTTS (fallback)
+# TTS — KittenTTS (tiny/fastest)
 try:
     from kittentts import KittenTTS
     KittenTTS("KittenML/kitten-tts-nano-0.8")
-    print("  ✓ TTS: KittenTTS (fallback)")
+    print("  ✓ TTS: KittenTTS (tiny, fastest)")
 except Exception as e:
-    print(f"  ! TTS fallback KittenTTS unavailable: {e!r}")
+    print(f"  ! TTS KittenTTS unavailable: {e!r}")
+# TTS — Hindi via Kokoro. Loading the Hindi frontend here proves espeak-ng can
+# actually phonemize Devanagari on this machine, which is the thing that silently
+# fails later and turns Hindi replies into silence.
+try:
+    from kokoro import KPipeline
+    KPipeline(lang_code="h", repo_id="hexgrad/Kokoro-82M")
+    print("  ✓ TTS: Kokoro Hindi frontend (hf_alpha/hf_beta/hm_omega/hm_psi)")
+except Exception as e:
+    print(f"  ! TTS: Kokoro Hindi frontend unavailable — Hindi will not speak: {e!r}")
 # STT (loads/downloads base.en once)
 try:
     from faster_whisper import WhisperModel

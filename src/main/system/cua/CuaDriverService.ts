@@ -1,4 +1,5 @@
 import { execFile, spawn } from 'node:child_process'
+import { swallow } from '@shared/swallow'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -281,8 +282,10 @@ export class CuaDriverService {
           log.info('cua-driver daemon ready — background desktop control enabled')
           return true
         }
-      } catch {
-        /* keep polling */
+      } catch (err) {
+        // Expected while the daemon is still coming up. Counted so a driver that
+        // NEVER answers is distinguishable from one that was merely slow.
+        swallow(err, 'cua.status_poll_failed')
       }
     }
     log.warn('cua-driver daemon did not come up — foreground fallback')

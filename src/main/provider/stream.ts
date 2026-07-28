@@ -55,8 +55,10 @@ async function* readChunks(
       // instead of leaving it half-read and the connection lingering.
       try {
         await reader.cancel()
-      } catch {
-        /* already closed */
+      } catch (err) {
+        // Already closed / errored. Absorbed so it can never mask the real
+        // stream error the caller is about to surface.
+        void err
       }
       reader.releaseLock()
     }
@@ -108,9 +110,10 @@ export async function* parseSSE(
 
       try {
         yield JSON.parse(data)
-      } catch {
+      } catch (err) {
         // Keep consuming the stream, but surface the fact that a fragment was
         // dropped (rate-limited) — silent skips hide real provider/proxy bugs.
+        void err
         noteMalformed(data)
       }
     }
@@ -125,7 +128,8 @@ export async function* parseSSE(
     if (data !== '' && data !== '[DONE]') {
       try {
         yield JSON.parse(data)
-      } catch {
+      } catch (err) {
+        void err
         noteMalformed(data)
       }
     }
