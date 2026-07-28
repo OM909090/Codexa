@@ -1,0 +1,704 @@
+.cdx-studio {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  /* Anchor for the free-floating File dock (absolutely positioned child). */
+  position: relative;
+}
+
+/* ── slim top toolbar (single row, ~44px — reclaims the vertical space the old
+   two-line header wasted) ── */
+.cdx-studio__bar {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  height: 44px;
+  flex-shrink: 0;
+  padding: 0 var(--cdx-space-3);
+  border-bottom: 1px solid var(--cdx-border-subtle);
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.cdx-studio__bar::-webkit-scrollbar { display: none; }
+.cdx-studio__brand {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  color: var(--cdx-ws-studio, #ec4899);
+  font-weight: 700;
+  font-size: var(--cdx-text-body-sm);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.cdx-studio__brand span { color: var(--cdx-text-primary); }
+.cdx-studio__bar-group { display: inline-flex; align-items: center; gap: var(--cdx-space-1-5); flex-shrink: 0; }
+/* Push the control groups to the right of the brand. */
+.cdx-studio__bar-group:first-of-type { margin-left: auto; }
+.cdx-studio__bar-sep { width: 1px; height: 20px; background: var(--cdx-border-subtle); margin: 0 var(--cdx-space-1); flex-shrink: 0; }
+
+.cdx-studio__sel {
+  height: 30px;
+  max-width: 200px;
+  padding: 0 var(--cdx-space-2);
+  background: var(--cdx-bg-elevated, rgba(255, 255, 255, 0.04));
+  border: 1px solid var(--cdx-border-default);
+  border-radius: var(--cdx-radius-md);
+  color: var(--cdx-text-secondary);
+  font-size: var(--cdx-text-body-sm);
+}
+
+/* ── resizable 3-column body: chat | preview | dock, with a drag handle between
+   each. minmax(0,1fr) on the center lets it absorb all slack, so the right dock
+   is never pushed off-screen (the "right side gets cut" bug). ── */
+.cdx-studio__grid {
+  display: grid;
+  grid-template-rows: 1fr;
+  grid-template-areas: 'chat crz preview drz dock';
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* drag-to-resize handles */
+.cdx-studio__rz {
+  position: relative;
+  cursor: col-resize;
+  background: transparent;
+  z-index: 2;
+  touch-action: none;
+}
+.cdx-studio__rz--chat { grid-area: crz; }
+.cdx-studio__rz--dock { grid-area: drz; }
+.cdx-studio__rz::after {
+  content: '';
+  position: absolute;
+  inset: 0 2px;
+  border-radius: var(--cdx-radius-full);
+  background: var(--cdx-border-subtle);
+  transition: background var(--cdx-duration-fast) var(--cdx-ease-out);
+}
+.cdx-studio__rz:hover::after,
+.cdx-studio__rz:active::after { background: var(--cdx-ws-studio, #ec4899); }
+body.cdx-col-resizing { cursor: col-resize; user-select: none; }
+
+/* ── LEFT: studio agent chat (sits next to the app sidebar) ── */
+.cdx-studio__chat {
+  grid-area: chat;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-right: 1px solid var(--cdx-border-subtle);
+}
+.cdx-studio__chat-head {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2-5);
+  padding: var(--cdx-space-3) var(--cdx-space-4);
+  border-bottom: 1px solid var(--cdx-border-subtle);
+  color: var(--cdx-ws-studio, #ec4899);
+  flex-shrink: 0;
+}
+.cdx-studio__chat-head h2 { font-size: var(--cdx-text-body-sm); font-weight: 700; color: var(--cdx-text-primary); }
+.cdx-studio__chat-head p { font-size: var(--cdx-text-micro); color: var(--cdx-text-tertiary); margin-top: 1px; }
+.cdx-studio__chat-stream {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--cdx-space-3) var(--cdx-space-3) 0;
+}
+.cdx-studio__chat-composer {
+  padding: var(--cdx-space-3);
+  border-top: 1px solid var(--cdx-border-subtle);
+  flex-shrink: 0;
+}
+
+/* ── CENTER: single preview panel (slim meta bar + the video player) ── */
+.cdx-studio__preview-panel {
+  grid-area: preview;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  padding: var(--cdx-space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--cdx-space-3);
+}
+.cdx-studio__preview-bar { display: flex; align-items: baseline; gap: var(--cdx-space-3); flex-shrink: 0; min-width: 0; }
+.cdx-studio__preview-title { font-size: var(--cdx-text-body-sm); font-weight: 700; color: var(--cdx-text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cdx-studio__badge { font-size: var(--cdx-text-micro); color: var(--cdx-text-tertiary); white-space: nowrap; }
+
+/* ── RIGHT: render dock (timeline + agent browser/whiteboard/files/artifacts) ── */
+.cdx-studio__dock {
+  grid-area: dock;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--cdx-border-subtle);
+}
+.cdx-studio__dock .cdx-dock { flex: 1; min-height: 0; border-left: none; background: transparent; }
+
+/* ── shared empty states ── */
+.cdx-studio__empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--cdx-space-2);
+  flex: 1;
+  color: var(--cdx-text-muted);
+  text-align: center;
+  padding: var(--cdx-space-6);
+}
+.cdx-studio__empty p { font-size: var(--cdx-text-body-sm); max-width: 34ch; }
+.cdx-studio__empty--tracks { min-height: 120px; }
+.cdx-studio__empty--chat { height: 100%; min-height: 0; }
+
+/* ── preview player ── */
+.cdx-studio__preview {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--cdx-space-3);
+  padding: var(--cdx-space-4);
+  background: #000;
+  border-radius: var(--cdx-radius-md);
+}
+.cdx-studio__preview--empty {
+  background: var(--cdx-bg-base, transparent);
+  color: var(--cdx-text-muted);
+  text-align: center;
+}
+.cdx-studio__preview--empty p { font-size: var(--cdx-text-body-sm); max-width: 34ch; }
+.cdx-studio__player {
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: var(--cdx-radius-sm);
+  background: #000;
+  outline: none;
+}
+
+/* ── timeline tracks (Timeline dock tab) ── */
+.cdx-studio__tracks-wrap { height: 100%; overflow-y: auto; padding: var(--cdx-space-4); }
+.cdx-studio__tracks { display: flex; flex-direction: column; gap: var(--cdx-space-2); }
+.cdx-studio__lane { display: flex; align-items: stretch; gap: var(--cdx-space-2); }
+.cdx-studio__lane-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  width: 74px;
+  flex-shrink: 0;
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-tertiary);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+.cdx-studio__lane-body {
+  position: relative;
+  flex: 1;
+  height: 40px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-md);
+  overflow: hidden;
+}
+.cdx-studio__clip {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  min-width: 10px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px;
+  border-radius: var(--cdx-radius-sm);
+  background: color-mix(in srgb, var(--cdx-ws-studio, #ec4899) 30%, var(--cdx-bg-elevated, #1a1a1a));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--cdx-ws-studio, #ec4899) 45%, transparent);
+  color: var(--cdx-text-primary);
+  font-size: var(--cdx-text-micro);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.cdx-studio__clip span { overflow: hidden; text-overflow: ellipsis; }
+.cdx-studio__clip--audio { background: color-mix(in srgb, var(--cdx-state-info, #38bdf8) 26%, var(--cdx-bg-elevated, #1a1a1a)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--cdx-state-info, #38bdf8) 45%, transparent); }
+.cdx-studio__clip--voice { background: color-mix(in srgb, var(--cdx-state-success, #34d399) 26%, var(--cdx-bg-elevated, #1a1a1a)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--cdx-state-success, #34d399) 45%, transparent); }
+.cdx-studio__clip--caption { background: color-mix(in srgb, var(--cdx-amber-500, #f59e0b) 24%, var(--cdx-bg-elevated, #1a1a1a)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--cdx-amber-500, #f59e0b) 42%, transparent); }
+
+/* ── live gathering strip: what the agent is fetching/making right now ── */
+.cdx-studio__gather {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  padding: var(--cdx-space-1-5) var(--cdx-space-3);
+  font-size: var(--cdx-text-caption);
+  color: var(--cdx-text-secondary);
+  background: var(--cdx-bg-raised, rgba(255, 255, 255, 0.05));
+  border-bottom: 1px solid var(--cdx-border-subtle);
+  flex: none;
+}
+.cdx-studio__gather em {
+  color: var(--cdx-text-tertiary);
+  font-style: normal;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cdx-studio__gather--error { color: var(--cdx-danger, #e5484d); }
+
+/* ── File dock: free-floating, draggable, minimizable drop-down panel ── */
+.cdx-studio__files {
+  position: absolute;
+  top: 52px;
+  right: 16px;
+  z-index: 40;
+  width: 340px;
+  max-width: calc(100% - 32px);
+  display: flex;
+  flex-direction: column;
+  /* Concrete fallbacks on every token: an undefined var made this panel render
+     fully transparent (the "file dock is broken" report) instead of degrading. */
+  background: var(--cdx-bg-elevated, #16181d);
+  border: 1px solid var(--cdx-border-default, rgba(255, 255, 255, 0.14));
+  border-radius: var(--cdx-radius-md, 10px);
+  box-shadow: var(--cdx-shadow-lg, 0 12px 32px rgba(0, 0, 0, 0.45));
+  overflow: hidden;
+}
+.cdx-studio__files-head {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  padding: var(--cdx-space-2) var(--cdx-space-3);
+  border-bottom: 1px solid var(--cdx-border-subtle);
+  background: var(--cdx-bg-raised, rgba(255, 255, 255, 0.05));
+  cursor: grab;
+  user-select: none;
+  flex: none;
+}
+.cdx-studio__files--min .cdx-studio__files-head { border-bottom: none; }
+.cdx-studio__files-head strong { font-size: var(--cdx-text-body-sm); font-weight: 600; }
+.cdx-studio__files-count {
+  font-size: var(--cdx-text-micro);
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--cdx-bg-inset, rgba(255, 255, 255, 0.09));
+  color: var(--cdx-text-secondary);
+}
+.cdx-studio__files-actions { margin-left: auto; display: flex; gap: 2px; }
+.cdx-studio__files-actions button {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: var(--cdx-radius-sm);
+  background: transparent;
+  color: var(--cdx-text-tertiary);
+  cursor: pointer;
+}
+.cdx-studio__files-actions button:hover { background: var(--cdx-bg-inset, rgba(255, 255, 255, 0.09)); color: var(--cdx-text-primary); }
+.cdx-studio__files-body { max-height: 46vh; overflow-y: auto; padding: var(--cdx-space-1); }
+.cdx-studio__files-empty {
+  margin: 0;
+  padding: var(--cdx-space-3);
+  font-size: var(--cdx-text-caption);
+  color: var(--cdx-text-tertiary);
+}
+.cdx-studio__file {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--cdx-space-2);
+  width: 100%;
+  padding: var(--cdx-space-2);
+  border: none;
+  border-radius: var(--cdx-radius-sm);
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.cdx-studio__file:hover { background: var(--cdx-bg-raised, rgba(255, 255, 255, 0.05)); }
+.cdx-studio__file-icon { color: var(--cdx-text-tertiary); padding-top: 2px; flex: none; }
+.cdx-studio__file-main { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.cdx-studio__file-name {
+  font-size: var(--cdx-text-body-sm);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cdx-studio__file-meta { font-size: var(--cdx-text-micro); color: var(--cdx-text-tertiary); }
+.cdx-studio__file-src {
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── clicked-asset preview header ── */
+.cdx-studio__asset-head {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  padding-bottom: var(--cdx-space-2);
+  flex: none;
+}
+.cdx-studio__asset-name {
+  font-size: var(--cdx-text-caption);
+  color: var(--cdx-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cdx-studio__audio { width: 100%; }
+
+/* ── COLUMN-WISE timeline: time runs top→bottom, one column per track, filling
+   the full height of the dock so nothing is squeezed into a few pixels ── */
+.cdx-studio__cols {
+  display: flex;
+  align-items: stretch;
+  gap: var(--cdx-space-2);
+  height: 100%;
+  min-height: 320px;
+}
+.cdx-studio__ruler {
+  position: relative;
+  width: 34px;
+  flex: none;
+  /* Line the ticks up with the column bodies, which sit below their headers. */
+  margin-top: 22px;
+}
+.cdx-studio__tick {
+  position: absolute;
+  right: 4px;
+  transform: translateY(-50%);
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-faint);
+  white-space: nowrap;
+}
+.cdx-studio__col {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-width: 0;
+}
+.cdx-studio__col-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  flex: none;
+  font-size: var(--cdx-text-micro);
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--cdx-text-tertiary);
+}
+.cdx-studio__col-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-sm);
+  background: var(--cdx-bg-raised, rgba(255, 255, 255, 0.05));
+  cursor: crosshair;
+  overflow: hidden;
+}
+.cdx-studio__vclip {
+  position: absolute;
+  left: 2px;
+  right: 2px;
+  min-height: 14px;
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 2px 4px;
+  box-sizing: border-box;
+  border-radius: var(--cdx-radius-sm);
+  background: var(--cdx-accent-soft, rgba(120, 150, 255, 0.22));
+  border: 1px solid var(--cdx-border-default);
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-primary);
+  overflow: hidden;
+  pointer-events: none;
+}
+.cdx-studio__vclip span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cdx-studio__vclip--audio { background: rgba(80, 200, 160, 0.22); }
+.cdx-studio__vclip--voice { background: rgba(255, 190, 90, 0.24); }
+.cdx-studio__vclip--caption { background: rgba(190, 140, 255, 0.22); }
+.cdx-studio__vclip--overlay { background: rgba(255, 130, 180, 0.22); }
+
+/* ── selectable timeline clips (feed the Inspector) ──────────────────────────
+   The base .cdx-studio__vclip is pointer-events:none so a click lands on the
+   column body and seeks. Pickable clips opt back IN so they can be selected. */
+.cdx-studio__vclip--pick {
+  pointer-events: auto;
+  cursor: pointer;
+}
+.cdx-studio__vclip--pick:hover { filter: brightness(1.25); }
+.cdx-studio__vclip.is-selected {
+  outline: 2px solid var(--cdx-ws-studio, #ec4899);
+  outline-offset: -1px;
+  z-index: 2;
+}
+.cdx-studio__fxbadge {
+  margin-left: auto;
+  flex: none;
+  padding: 0 4px;
+  border-radius: 999px;
+  font-style: normal;
+  font-size: var(--cdx-text-micro, 10px);
+  background: var(--cdx-bg-inset, rgba(0, 0, 0, 0.35));
+}
+
+/* ── Inspector (generated from the shared op catalog) ── */
+.cdx-studio__insp {
+  height: 100%;
+  overflow-y: auto;
+  padding: var(--cdx-space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--cdx-space-2);
+}
+.cdx-studio__insp-hint {
+  margin: 0;
+  font-size: var(--cdx-text-caption);
+  color: var(--cdx-text-tertiary);
+}
+.cdx-studio__insp-head {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  padding-bottom: var(--cdx-space-2);
+  border-bottom: 1px solid var(--cdx-border-subtle);
+}
+.cdx-studio__insp-head strong {
+  font-size: var(--cdx-text-body-sm);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cdx-studio__insp-id { font-size: var(--cdx-text-micro); color: var(--cdx-text-faint); }
+.cdx-studio__insp-back,
+.cdx-studio__insp-add,
+.cdx-studio__insp-clear {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-sm, 6px);
+  background: transparent;
+  color: var(--cdx-text-secondary);
+  font-size: var(--cdx-text-caption);
+  cursor: pointer;
+}
+.cdx-studio__insp-add { margin-left: 0; }
+.cdx-studio__insp-back:hover,
+.cdx-studio__insp-add:hover,
+.cdx-studio__insp-clear:hover {
+  background: var(--cdx-bg-raised, rgba(255, 255, 255, 0.06));
+  color: var(--cdx-text-primary);
+}
+.cdx-studio__insp-row { display: flex; align-items: center; gap: var(--cdx-space-2); }
+.cdx-studio__insp-list, .cdx-studio__insp-catalog { display: flex; flex-direction: column; gap: 2px; }
+.cdx-studio__insp-pick, .cdx-studio__insp-op {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  width: 100%;
+  padding: 5px 8px;
+  border: none;
+  border-radius: var(--cdx-radius-sm, 6px);
+  background: transparent;
+  color: var(--cdx-text-secondary);
+  font-size: var(--cdx-text-caption);
+  text-align: left;
+  cursor: pointer;
+}
+.cdx-studio__insp-pick:hover, .cdx-studio__insp-op:hover {
+  background: var(--cdx-bg-raised, rgba(255, 255, 255, 0.06));
+  color: var(--cdx-text-primary);
+}
+.cdx-studio__insp-pick em, .cdx-studio__insp-op em {
+  margin-left: auto;
+  font-style: normal;
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-faint);
+}
+.cdx-studio__insp-catalog details { border-bottom: 1px solid var(--cdx-border-subtle); }
+.cdx-studio__insp-catalog summary {
+  padding: 5px 4px;
+  cursor: pointer;
+  font-size: var(--cdx-text-caption);
+  color: var(--cdx-text-secondary);
+}
+.cdx-studio__insp-catalog summary em {
+  font-style: normal;
+  color: var(--cdx-text-faint);
+  font-size: var(--cdx-text-micro);
+}
+
+/* effect stack */
+.cdx-studio__insp-stack { display: flex; flex-direction: column; gap: var(--cdx-space-2); }
+.cdx-studio__fx {
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-sm, 6px);
+  background: var(--cdx-bg-raised, rgba(255, 255, 255, 0.04));
+  padding: var(--cdx-space-2);
+}
+.cdx-studio__fx.is-off { opacity: 0.45; }
+.cdx-studio__fx > header {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  margin-bottom: var(--cdx-space-2);
+}
+.cdx-studio__fx > header strong {
+  font-size: var(--cdx-text-caption);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cdx-studio__fx-n {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  border-radius: 999px;
+  background: var(--cdx-bg-inset, rgba(255, 255, 255, 0.09));
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-tertiary);
+}
+.cdx-studio__fx > header button {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: var(--cdx-radius-sm, 6px);
+  background: transparent;
+  color: var(--cdx-text-tertiary);
+  cursor: pointer;
+}
+.cdx-studio__fx > header button:first-of-type { margin-left: auto; }
+.cdx-studio__fx > header button:hover { background: var(--cdx-bg-inset, rgba(255, 255, 255, 0.09)); color: var(--cdx-text-primary); }
+
+/* generated parameter controls */
+.cdx-studio__param {
+  display: grid;
+  grid-template-columns: 84px 1fr 44px;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  padding: 2px 0;
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-tertiary);
+}
+.cdx-studio__param > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cdx-studio__param input[type='range'] { width: 100%; }
+.cdx-studio__param select,
+.cdx-studio__param input[type='text'] {
+  grid-column: 2 / span 2;
+  min-width: 0;
+  padding: 2px 6px;
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-sm, 6px);
+  background: var(--cdx-bg-inset, rgba(0, 0, 0, 0.25));
+  color: var(--cdx-text-primary);
+  font-size: var(--cdx-text-micro);
+}
+.cdx-studio__param em {
+  font-style: normal;
+  text-align: right;
+  color: var(--cdx-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.cdx-studio__param--bool { grid-template-columns: auto 1fr; }
+.cdx-studio__param--bool input { justify-self: start; }
+
+/* ── live PLAN pinned to the top of the chat (write_todos checklist) ──
+   Sticks to the top of the scrolling transcript so it stays visible as the
+   conversation grows, and collapses to a one-line summary. */
+.cdx-studio__todos {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  margin-bottom: var(--cdx-space-3);
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-md, 10px);
+  background: var(--cdx-surface-raised, rgba(22, 22, 30, 0.98));
+  backdrop-filter: blur(8px);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+  overflow: hidden;
+}
+.cdx-studio__todos-head {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  width: 100%;
+  padding: var(--cdx-space-2) var(--cdx-space-3);
+  background: none;
+  border: none;
+  cursor: pointer;
+  color: var(--cdx-text-secondary, #c7c7cf);
+  text-align: left;
+}
+.cdx-studio__todos-head:hover { background: var(--cdx-surface-hover, rgba(255, 255, 255, 0.04)); }
+.cdx-studio__todos-title { font-size: var(--cdx-text-body-sm); font-weight: 700; color: var(--cdx-text-primary); }
+.cdx-studio__todos-count {
+  font-size: var(--cdx-text-micro);
+  font-variant-numeric: tabular-nums;
+  color: var(--cdx-ws-studio, #ec4899);
+  font-weight: 700;
+}
+.cdx-studio__todos-now {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cdx-studio__todos-chev { margin-left: auto; color: var(--cdx-text-tertiary); transition: transform 0.15s ease; flex-shrink: 0; }
+.cdx-studio__todos-chev.is-collapsed { transform: rotate(-90deg); }
+.cdx-studio__todos-now + .cdx-studio__todos-chev { margin-left: 0; }
+.cdx-studio__todos-list {
+  list-style: none;
+  margin: 0;
+  padding: 0 var(--cdx-space-3) var(--cdx-space-2);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 40vh;
+  overflow-y: auto;
+}
+.cdx-studio__todo {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--cdx-space-2);
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-secondary, #c7c7cf);
+  line-height: 1.35;
+}
+.cdx-studio__todo-ic { flex-shrink: 0; margin-top: 1px; color: var(--cdx-text-tertiary); }
+.cdx-studio__todo-ic--done { color: var(--cdx-success, #22c55e); }
+.cdx-studio__todo-ic--now { color: var(--cdx-ws-studio, #ec4899); }
+.cdx-studio__todo--completed .cdx-studio__todo-text { color: var(--cdx-text-tertiary); text-decoration: line-through; }
+.cdx-studio__todo--in_progress .cdx-studio__todo-text { color: var(--cdx-text-primary); font-weight: 600; }
+.cdx-studio__todo-text { min-width: 0; word-break: break-word; }
