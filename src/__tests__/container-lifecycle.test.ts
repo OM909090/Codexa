@@ -67,6 +67,37 @@ describe('Container disposal', () => {
     expect(settled).toBe(true)
   })
 
+  it('never overlaps a slow disposer with the next dependency', async () => {
+    vi.useFakeTimers()
+    try {
+      const c = new Container()
+      let releaseSlow!: () => void
+      const slowFinished = new Promise<void>((resolve) => {
+        releaseSlow = resolve
+      })
+      const dependency = vi.fn()
+
+      c.registerDisposable('dependency', dependency)
+      c.registerDisposable('slow-dependent', async () => {
+        await slowFinished
+      })
+
+      const disposing = c.dispose()
+      await vi.advanceTimersByTimeAsync(5_000)
+
+      // A local timeout must never let disposal descend into a dependency while
+      // the disposer that uses it is still running. The process-level deadline
+      // may eventually exit, but the Container itself preserves strict LIFO.
+      expect(dependency).not.toHaveBeenCalled()
+
+      releaseSlow()
+      await disposing
+      expect(dependency).toHaveBeenCalledOnce()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('clears resolvable services after disposal', async () => {
     const c = new Container()
     c.register('svc', { value: 1 })

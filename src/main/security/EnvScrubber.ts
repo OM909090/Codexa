@@ -201,21 +201,67 @@ export function listScrubbed(env: NodeJS.ProcessEnv = process.env): string[] {
  * Kept separate from `SECRET_VALUE_PATTERNS` because a global regex is
  * stateful (`lastIndex`) and must not be shared with the whole-string checks.
  */
-const TEXT_SECRET_PATTERNS: readonly RegExp[] = [
+const REDACTED = '[redacted secret]'
+
+/**
+ * A pattern plus the replacement to substitute for a match. Most patterns match
+ * only the secret itself, so they replace the whole span; the key/value forms
+ * capture the key so it survives (`"apiKey": "[redacted secret]"` is far more
+ * diagnosable than a bare marker, and it keeps a redacted JSON blob parseable).
+ */
+const TEXT_SECRET_PATTERNS: readonly { re: RegExp; with: string }[] = [
   // Known provider token prefixes — highest-confidence, redact unconditionally.
   // Allow dashed segments so modern OpenAI keys (sk-proj-…, sk-svcacct-…) and
   // sk-or-v1-… / sk-ant-… are all caught, not just the pre-dash prefix.
-  /\bsk-(?:proj|svcacct|admin|or-v1|ant)?-?[A-Za-z0-9_-]{16,}\b/g,
-  /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g,
-  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
-  /\bAKIA[0-9A-Z]{16}\b/g,
-  /\bAIza[0-9A-Za-z_-]{20,}\b/g,
+  { re: /\bsk-(?:proj|svcacct|admin|or-v1|ant)?-?[A-Za-z0-9_-]{16,}\b/g, with: REDACTED },
+  { re: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, with: REDACTED },
+  { re: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, with: REDACTED },
+  { re: /\bAKIA[0-9A-Z]{16}\b/g, with: REDACTED },
+  { re: /\bAIza[0-9A-Za-z_-]{20,}\b/g, with: REDACTED },
+  // NVIDIA NIM / build.nvidia.com keys. This app ships an NVIDIA provider, so
+  // its own key shape has to be in the list.
+  { re: /\bnvapi-[A-Za-z0-9_-]{16,}\b/g, with: REDACTED },
+  // Remaining provider families this app can be pointed at, plus the common
+  // hosting/CI tokens a shell tool is most likely to encounter in a repo.
+  // These were missing, so an xAI / Groq / HuggingFace / Supabase key was
+  // written to the log verbatim while an OpenAI key next to it was redacted.
+  { re: /\bxai-[A-Za-z0-9_-]{16,}\b/g, with: REDACTED },
+  { re: /\bgsk_[A-Za-z0-9_-]{20,}\b/g, with: REDACTED },
+  { re: /\bhf_[A-Za-z0-9]{20,}\b/g, with: REDACTED },
+  { re: /\bsbp_[A-Za-z0-9]{20,}\b/g, with: REDACTED },
+  { re: /\br8_[A-Za-z0-9]{20,}\b/g, with: REDACTED },
+  { re: /\bglpat-[A-Za-z0-9_-]{16,}\b/g, with: REDACTED },
+  { re: /\bshp(?:at|ca|ss)_[A-Fa-f0-9]{24,}\b/g, with: REDACTED },
+  { re: /\bdop_v1_[A-Fa-f0-9]{32,}\b/g, with: REDACTED },
+  { re: /\bnpm_[A-Za-z0-9]{30,}\b/g, with: REDACTED },
+  { re: /\bfigd_[A-Za-z0-9_-]{20,}\b/g, with: REDACTED },
+  { re: /\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b/g, with: REDACTED },
+  { re: /\bwhsec_[A-Za-z0-9+/=]{20,}\b/g, with: REDACTED },
+  { re: /\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/g, with: REDACTED },
+  { re: /\bya29\.[A-Za-z0-9_-]{20,}\b/g, with: REDACTED },
+  { re: /\bATATT[A-Za-z0-9_\-=]{20,}\b/g, with: REDACTED },
+  // Telegram bot tokens: "<bot id>:<35-char secret>". This app runs a Telegram
+  // bridge, so this token is genuinely present in its config and logs.
+  { re: /\b\d{8,10}:AA[A-Za-z0-9_-]{30,}\b/g, with: REDACTED },
   // JWTs.
-  /\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g,
+  { re: /\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, with: REDACTED },
   // URLs with embedded credentials.
-  /\b[a-z][a-z0-9+.-]*:\/\/[^\s@/]+:[^\s@/]+@[^\s]+/gi,
-  // "<credential-word> ... = / : <longish value>" on one line.
-  /\b(?:password|passwd|secret|api[_\s-]?key|access[_\s-]?token|bearer|private[_\s-]?key)\b\s*[:=]\s*\S{6,}/gi
+  { re: /\b[a-z][a-z0-9+.-]*:\/\/[^\s@/]+:[^\s@/]+@[^\s]+/gi, with: REDACTED },
+  // QUOTED key → value, i.e. JSON / YAML / JS object literals:
+  //   "apiKey": "nvapi-…"     'api_key' => 'secret'     "token": "…"
+  // This case was previously MISSED entirely: the unquoted pattern below requires
+  // the `:`/`=` to follow the key word immediately, and in JSON the closing quote
+  // sits between them. That made every settings file, API payload and error body
+  // in a log a plaintext credential leak.
+  {
+    re: /(["'](?:password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|token|auth|private[_-]?key|bot[_-]?token)["']\s*[:=]>?\s*)(["'])[^"']{6,}\2/gi,
+    with: `$1$2${REDACTED}$2`
+  },
+  // "<credential-word> ... = / : <longish value>" on one line (unquoted form).
+  {
+    re: /\b(?:password|passwd|secret|api[_\s-]?key|access[_\s-]?token|bearer|private[_\s-]?key)\b\s*[:=]\s*\S{6,}/gi,
+    with: REDACTED
+  }
 ]
 
 /**
@@ -233,8 +279,11 @@ const TEXT_SECRET_PATTERNS: readonly RegExp[] = [
 export function redactSecretsInText(text: string): string {
   if (!text) return text
   let out = text
-  for (const re of TEXT_SECRET_PATTERNS) {
-    out = out.replace(re, '[redacted secret]')
+  for (const { re, with: replacement } of TEXT_SECRET_PATTERNS) {
+    // `re` is global and therefore stateful. `String.replace` with a /g regex
+    // resets `lastIndex` itself, so no manual reset is needed here — but the
+    // patterns must never be shared with a `.test()` caller for that reason.
+    out = out.replace(re, replacement)
   }
   return out
 }

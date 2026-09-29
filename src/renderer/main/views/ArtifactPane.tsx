@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Sparkles, X } from 'lucide-react'
-import ReactMarkdown from 'react-markdown'
-import remarkGfm from 'remark-gfm'
+import DOMPurify from 'dompurify'
+import { SafeMarkdown } from '../components/SafeMarkdown'
 import type { WorkspaceId } from '@shared/types'
 import type { RenderArtifact } from '../hooks/useRenderArtifacts'
 import { codexa } from '../lib/api'
@@ -87,9 +87,10 @@ function ArtifactBody({ artifact }: { artifact: RenderArtifact }) {
     case 'markdown':
     default:
       return (
-        <div className="cdx-fileview__doc">
-          <ReactMarkdown remarkPlugins={[remarkGfm]}>{content}</ReactMarkdown>
-        </div>
+        // Through SafeMarkdown: an artifact is model-authored, so its links and
+        // images need the same scheme allowlist as a chat reply. The bare
+        // <ReactMarkdown> here had no link handling at all.
+        <SafeMarkdown className="cdx-fileview__doc">{content}</SafeMarkdown>
       )
   }
 }
@@ -166,7 +167,7 @@ function MermaidView({ code, done }: { code: string; done: boolean }) {
   // Inject the rendered SVG inline once ready. No-op while the source fallback
   // (<pre>) is shown, since the host div isn't mounted then.
   useEffect(() => {
-    if (hostRef.current) hostRef.current.innerHTML = svg
+    if (hostRef.current && svg) hostRef.current.innerHTML = sanitizeSvg(svg)
   }, [svg])
 
   if (!svg || failed) {
@@ -179,10 +180,29 @@ function MermaidView({ code, done }: { code: string; done: boolean }) {
   return <div ref={hostRef} className="cdx-artifact__mermaid" />
 }
 
-/** Center an SVG in a minimal white document for the sandboxed iframe. */
+/**
+ * Sanitize a mermaid-rendered SVG before it touches the DOM (audit HIGH: raw
+ * `innerHTML = svg`). The diagram source is model-generated, so the rendered
+ * output must never be trusted: strip script handlers, foreign origins and
+ * every non-graphic element while keeping the SVG paint profile mermaid needs.
+ * `<foreignObject>` stays allowed — mermaid labels render text through it —
+ * and its HTML children are sanitized recursively by the same pass. The app
+ * CSP (`script-src 'self'`) already blocks execution as the second layer; this
+ * removes the payload entirely as the first.
+ */
+function sanitizeSvg(svg: string): string {
+  return DOMPurify.sanitize(svg, {
+    USE_PROFILES: { svg: true, svgFilters: true },
+    ADD_TAGS: ['foreignObject']
+  })
+}
+
+/** Center an SVG in a minimal white document for the sandboxed iframe. The
+ *  iframe runs with `sandbox=""` (no scripts) AND the same sanitized SVG —
+ *  defense in depth rather than trusting either layer alone. */
 function svgDoc(svg: string): string {
   return `<!doctype html><html><head><meta charset="utf-8"><style>
     html,body{margin:0;height:100%;display:flex;align-items:center;justify-content:center;background:#fff;}
     svg{max-width:100%;max-height:100%;}
-  </style></head><body>${svg}</body></html>`
+  </style></head><body>${sanitizeSvg(svg)}</body></html>`
 }

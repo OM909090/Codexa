@@ -1,10 +1,16 @@
 import { createLogger } from '@shared/logger'
-import type { VoiceOption, VoiceEngineInfo } from '@shared/types'
+import type { VoiceOption, VoiceEngineInfo, CloudTtsProbe, CloudServerConfigPatch } from '@shared/types'
 import type { TTSPlugin } from '../runtime/types'
 import { python, exec } from './pythonRuntime'
 import { KokoroPlugin, listKokoroVoices } from './KokoroPlugin'
 import { PiperPlugin, listPiperVoices } from './PiperPlugin'
 import { KittenPlugin, KITTEN_VOICES } from './KittenPlugin'
+import {
+  ChatterboxCloudPlugin,
+  CHATTERBOX_CLOUD_ID,
+  CHATTERBOX_CLOUD_LABEL,
+  type CloudConfigGetter
+} from './ChatterboxCloudPlugin'
 
 const log = createLogger('voice:registry')
 
@@ -17,24 +23,31 @@ const log = createLogger('voice:registry')
  * so the Settings page loads fast; the result is cached per session.
  *
  * ── One engine, one row ─────────────────────────────────────────────────────
- * Engines are declared ONCE in {@link ENGINES}. Previously the same engine had
- * to be added in three unrelated places — a factory map, an `if` chain in
- * `listVoices`, and a hand-written block in `describe()` — so a new model meant
+ * Engines are declared ONCE as {@link EngineDescriptor}s. Previously the same
+ * engine had to be added in three unrelated places — a factory map, an `if` chain
+ * in `listVoices`, and a hand-written block in `describe()` — so a new model meant
  * three edits that could silently disagree with each other (an engine that
  * synthesized but showed no voices, or listed voices it could not speak). A
  * single descriptor makes adding a model one file plus one row, which is the
  * property that matters if agents are going to gain voices over time.
+ *
+ * ── Local vs remote availability ────────────────────────────────────────────
+ * A LOCAL engine proves it is installed via a cheap python `probeModule` import
+ * check. A REMOTE engine (Chatterbox-cloud) has no python module — it proves
+ * itself with an async HTTP health check ({@link EngineDescriptor.available}).
+ * `describe()` uses whichever the descriptor declares, so both kinds coexist.
  */
 
 interface EngineDescriptor {
   readonly id: string
   /** Human label for Settings. */
   readonly label: string
-  /** The python module whose presence proves the engine is installed. */
-  readonly probeModule: string
-  /** What to tell the user when that module is missing. */
+  /** The python module whose presence proves a LOCAL engine is installed. Omit
+   *  for engines that self-report availability via {@link available}. */
+  readonly probeModule?: string
+  /** What to tell the user when the engine is unavailable. */
   readonly missing: string
-  /** Construct the plugin (lazy — no process spawns until first use). */
+  /** Construct the plugin (lazy — no process spawns / network hits until first use). */
   readonly create: () => TTSPlugin
   /** Voices to show in Settings, without spawning the model process. */
   readonly voices: () => VoiceOption[]
@@ -42,11 +55,17 @@ interface EngineDescriptor {
   readonly annotate?: (voices: VoiceOption[], probe: EngineProbe) => VoiceOption[]
   /** Extra note surfaced in Settings even when the engine IS available. */
   readonly note?: string
+  /**
+   * Custom async availability check that OVERRIDES the python `probeModule`
+   * lookup (used by the remote engine's HTTP health probe). Resolves true when
+   * the engine can actually synthesize right now. Must never throw.
+   */
+  readonly available?: () => Promise<boolean>
 }
 
 /**
- * Cheap availability probe (no heavy torch import). Reports which engines are
- * importable AND which Kokoro languages can actually synthesize.
+ * Cheap availability probe (no heavy torch import). Reports which LOCAL engines
+ * are importable AND which Kokoro languages can actually synthesize.
  */
 const ENGINE_PROBE_SCRIPT =
   'import importlib.util as u, json\n' +
@@ -86,9 +105,10 @@ function annotateKokoroAvailability(voices: VoiceOption[], probe: EngineProbe): 
 }
 
 /**
- * Every TTS engine the app knows about. Order is the order Settings shows them.
+ * The LOCAL TTS engines the app knows about. Order is the order Settings shows
+ * them; the remote engine (if configured) is appended after these.
  */
-const ENGINES: readonly EngineDescriptor[] = [
+const LOCAL_ENGINES: readonly EngineDescriptor[] = [
   {
     id: 'kokoro',
     label: 'Kokoro — neural, multilingual (Hindi + English)',
@@ -120,20 +140,58 @@ const ENGINES: readonly EngineDescriptor[] = [
   }
 ]
 
-const BY_ID = new Map(ENGINES.map((e) => [e.id, e]))
-
 export class PluginRegistry {
   private readonly plugins = new Map<string, TTSPlugin>()
+  private readonly descriptors: EngineDescriptor[]
+  private readonly byId: Map<string, EngineDescriptor>
   private probeCache: EngineProbe | null = null
+
+  /**
+   * @param cloudConfig Accessor for `settings.voice.cloud`. When provided, the
+   *   remote Chatterbox-cloud engine is registered and driven from it; when
+   *   omitted (e.g. a standalone/one-off use like the speech tools' local
+   *   voiceover), only the local engines exist.
+   */
+  constructor(private readonly cloudConfig?: CloudConfigGetter) {
+    this.descriptors = [...LOCAL_ENGINES]
+    if (cloudConfig) {
+      this.descriptors.push({
+        id: CHATTERBOX_CLOUD_ID,
+        label: CHATTERBOX_CLOUD_LABEL,
+        missing: 'No cloud TTS server configured or reachable (Settings › Voice › Cloud server).',
+        create: () => new ChatterboxCloudPlugin(cloudConfig),
+        // Live voices come from the plugin instance after a probe; the plugin's own
+        // fallback (configured voice + built-in) renders before any probe runs.
+        voices: () => [],
+        // Catalog availability is a CHEAP "is an endpoint configured?" check — never
+        // a network call — so opening Settings never stalls on a remote health probe
+        // when the server is down. The Settings panel's Connect action reports real
+        // reachability, and the plugin's initialize() still does the true health
+        // check when the runtime actually needs to speak. We also touch the (lazy,
+        // network-free) plugin instance so listVoices() delegates to it — that's
+        // where discovered voices (post-probe) and the built-in fallback live.
+        available: async () => {
+          const configured = !!(cloudConfig().endpoint || '').trim()
+          if (configured) this.get(CHATTERBOX_CLOUD_ID)
+          return configured
+        },
+        note:
+          'Remote GPU engine (Kaggle + cloudflared). Selecting it wires ALL voice — ' +
+          'live island and everything else — to the server. Set the endpoint, token, ' +
+          'model, voice, and parameters below, then Connect.'
+      })
+    }
+    this.byId = new Map(this.descriptors.map((e) => [e.id, e]))
+  }
 
   /** Every declared engine id, in Settings order. */
   get engineIds(): readonly string[] {
-    return ENGINES.map((e) => e.id)
+    return this.descriptors.map((e) => e.id)
   }
 
   /** True when `engineId` is an engine this build knows about. */
   knows(engineId: string): boolean {
-    return BY_ID.has(engineId)
+    return this.byId.has(engineId)
   }
 
   /**
@@ -146,7 +204,7 @@ export class PluginRegistry {
    * with no indication anything had gone wrong. The caller reports it instead.
    */
   get(engineId: string): TTSPlugin | null {
-    const descriptor = BY_ID.get(engineId)
+    const descriptor = this.byId.get(engineId)
     if (!descriptor) return null
     let plugin = this.plugins.get(engineId)
     if (!plugin) {
@@ -167,13 +225,14 @@ export class PluginRegistry {
    *
    * Prefers a live plugin when one already exists, because an engine that has
    * run knows its real catalogue (an engine can enumerate the voices in the
-   * checkpoint it actually downloaded); otherwise falls back to the descriptor's
-   * static list so Settings renders instantly on a cold start.
+   * checkpoint it actually downloaded, or the voices a remote server reported);
+   * otherwise falls back to the descriptor's static list so Settings renders
+   * instantly on a cold start.
    */
   listVoices(engineId: string): VoiceOption[] {
     const live = this.plugins.get(engineId)
     if (live) return live.listVoices()
-    return BY_ID.get(engineId)?.voices() ?? []
+    return this.byId.get(engineId)?.voices() ?? []
   }
 
   /** Force the next {@link describe} to re-probe (after an install). */
@@ -183,22 +242,50 @@ export class PluginRegistry {
 
   /**
    * Runtime discovery of installed engines + their real voices — the single
-   * source the Settings UI is built from. Engines the machine lacks report
-   * `available:false`; voices are enumerated from what's actually present.
+   * source the Settings UI is built from. Local engines the machine lacks report
+   * `available:false`; the remote engine reports availability from an HTTP health
+   * check. Voices are enumerated from what's actually present.
    */
   async describe(): Promise<VoiceEngineInfo[]> {
     const probe = await this.probe()
-    return ENGINES.map((e) => {
-      const available = probe.engines[e.probeModule] === true
-      const voices = available ? (e.annotate ? e.annotate(this.listVoices(e.id), probe) : this.listVoices(e.id)) : []
-      return {
-        id: e.id,
-        label: e.label,
-        available,
-        error: available ? e.note : e.missing,
-        voices
-      }
-    })
+    return Promise.all(
+      this.descriptors.map(async (e) => {
+        const available = e.available
+          ? await e.available().catch(() => false)
+          : probe.engines[e.probeModule ?? ''] === true
+        const voices = available ? (e.annotate ? e.annotate(this.listVoices(e.id), probe) : this.listVoices(e.id)) : []
+        return {
+          id: e.id,
+          label: e.label,
+          available,
+          error: available ? e.note : e.missing,
+          voices
+        }
+      })
+    )
+  }
+
+  /**
+   * Live catalog from the remote cloud server (models/voices/defaults) for the
+   * Settings "Connect" action. No-op — `{ ok:false }` — when no cloud engine is
+   * registered. Never throws.
+   */
+  async probeCloud(): Promise<CloudTtsProbe> {
+    if (!this.cloudConfig) {
+      return { ok: false, ready: false, error: 'Cloud engine is not available in this context.', models: [], voices: [] }
+    }
+    return this.cloudPlugin().probe()
+  }
+
+  /**
+   * Push a runtime-defaults change (e.g. switch the active model) to the remote
+   * server and return a fresh catalog. No-op when no cloud engine is registered.
+   */
+  async applyCloud(patch: CloudServerConfigPatch): Promise<CloudTtsProbe> {
+    if (!this.cloudConfig) {
+      return { ok: false, ready: false, error: 'Cloud engine is not available in this context.', models: [], voices: [] }
+    }
+    return this.cloudPlugin().applyServerConfig(patch)
   }
 
   /** Release every spawned model process (shutdown / engine swap). */
@@ -209,6 +296,12 @@ export class PluginRegistry {
       )
     )
     this.plugins.clear()
+  }
+
+  /** The (lazily created) remote plugin instance — only called when a cloud
+   *  config getter was provided, so the cast is safe. */
+  private cloudPlugin(): ChatterboxCloudPlugin {
+    return this.get(CHATTERBOX_CLOUD_ID) as ChatterboxCloudPlugin
   }
 
   private async probe(): Promise<EngineProbe> {

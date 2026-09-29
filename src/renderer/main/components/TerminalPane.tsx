@@ -20,6 +20,8 @@ export function TerminalPane({ cwd }: { cwd?: string }) {
     // Output frames that arrive before createTerminal resolves (the shell
     // prompt fires immediately on spawn); replayed once the id is known.
     const pending: Array<{ id: string; data: string }> = []
+    // Ceiling on that buffer — see the comment in the data handler below.
+    const MAX_PENDING_FRAMES = 200
 
     const term = new Terminal({
       fontFamily: 'JetBrains Mono, monospace',
@@ -37,13 +39,24 @@ export function TerminalPane({ cwd }: { cwd?: string }) {
       swallow(err, 'ui.terminal_fit_failed', { phase: 'mount' })
     }
 
+    // True once we know whether a terminal exists — either we got its id, or
+    // creation failed. Until then output is buffered; after, it is either matched
+    // or discarded, never buffered.
+    let settled = false
+
     // Subscribe BEFORE creating the terminal so no early output is dropped.
     const unsub = codexa.onTerminalData((payload) => {
-      if (termId === null) {
-        pending.push(payload)
-      } else if (payload.id === termId) {
-        term.write(payload.data)
+      if (settled) {
+        if (payload.id === termId) term.write(payload.data)
+        return
       }
+      // BOUNDED, and only while genuinely waiting for the id. `onTerminalData` is
+      // a broadcast carrying frames from EVERY pty (up to 24), so when
+      // createTerminal failed `termId` stayed null forever and this buffer grew
+      // with every frame from every other terminal in the app — unbounded, and
+      // never read. The cap covers the normal case too: only the shell's first
+      // prompt can legitimately arrive in this window.
+      if (pending.length < MAX_PENDING_FRAMES) pending.push(payload)
     })
 
     void codexa
@@ -54,6 +67,7 @@ export function TerminalPane({ cwd }: { cwd?: string }) {
           return
         }
         termId = id
+        settled = true
         // Flush any output that arrived before this promise resolved (the shell
         // prompt is emitted immediately on spawn, before we knew the id).
         for (const p of pending) if (p.id === id) term.write(p.data)
@@ -67,6 +81,10 @@ export function TerminalPane({ cwd }: { cwd?: string }) {
         void codexa.resizeTerminal(id, term.cols, term.rows)
       })
       .catch(() => {
+        // Stop buffering and release what was captured. There will never be a
+        // `termId`, so anything held here can only be another terminal's output.
+        settled = true
+        pending.length = 0
         term.write('\r\n\x1b[31mFailed to start terminal.\x1b[0m\r\n')
       })
 

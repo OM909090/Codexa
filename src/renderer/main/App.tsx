@@ -13,12 +13,14 @@ import {
   Globe,
   Network,
   Blocks,
-  Boxes,
-  Clapperboard
+  MessageCircle,
+  Activity
 } from 'lucide-react'
 import type { SessionEntry } from '@shared/ipc'
 import { codexa, hasBridge } from './lib/api'
-import { viewFromHash, VIEW_TITLE, VIEW_WORKSPACE, WORKSPACE_VIEW, VIEW_EMBEDS_BROWSER, type ViewId } from './lib/routes'
+import { errorText } from './lib/format'
+import { composerSeed } from './lib/composerSeed'
+import { viewFromHash, isViewId, VIEW_TITLE, VIEW_WORKSPACE, WORKSPACE_VIEW, VIEW_EMBEDS_BROWSER, type ViewId } from './lib/routes'
 import { parseSessionWorkspace, type WorkspaceId } from '@shared/types'
 import { useSettings } from './hooks/useSettings'
 import { useVoicePlayback } from './hooks/useVoicePlayback'
@@ -32,6 +34,7 @@ import { ToastContainer, pushToast } from './components/Toast'
 import { CommandPalette, type Command } from './components/CommandPalette'
 import { ApprovalProvider } from './hooks/useApprovals'
 import { ImageViewer } from './components/ImageViewer'
+import { AskModal } from './components/AskModal'
 import { Dashboard } from './views/Dashboard'
 import { Settings } from './views/Settings'
 import { CodeWorkspace } from './views/CodeWorkspace'
@@ -39,25 +42,69 @@ import { BrowserView } from './views/BrowserView'
 import { TelegramView } from './views/TelegramView'
 import { WhatsAppView } from './views/WhatsAppView'
 import { KnowledgeView } from './views/KnowledgeView'
-import { OrchestratorView } from './views/OrchestratorView'
 import { MarketplaceView } from './views/MarketplaceView'
-import { ContentStudioView } from './views/ContentStudioView'
+import { ControlRoomView } from './views/ControlRoomView'
 import { BootOverlay } from './components/BootOverlay'
+import { UpdateBanner } from './components/UpdateBanner'
 import './App.css'
+
+/**
+ * Workspace views kept MOUNTED once visited (visibility toggled, never
+ * unmounted) so their agent stream + running/thinking indicator, embedded
+ * browser, and local view state survive switching away and back —
+ * the agent keeps streaming into a LIVE view instead of one torn down on switch
+ * (which reset the indicator to idle and wiped state). Generalizes the former
+ * code-only latch. Transient views (browser/knowledge/marketplace/settings) are
+ * still mounted on demand — they hold no live agent stream to preserve.
+ */
+const PERSISTENT_VIEWS: readonly ViewId[] = ['dashboard', 'code', 'telegram', 'whatsapp']
+
+/** The default accent, used when the stored value is not a plain hex colour. */
+const DEFAULT_ACCENT = '#EDEDF0'
+
+/**
+ * The accent colour, or {@link DEFAULT_ACCENT} when the stored value is not a
+ * literal hex colour.
+ *
+ * `appearance.accent` is a free-form `z.string()` in the settings schema, and its
+ * value is written into a CSS custom property that every themed rule reads. An
+ * allowlist is the only safe shape here: 3-, 4-, 6- or 8-digit hex covers every
+ * colour the picker can produce, and rejects `url()`, `image-set()`,
+ * `var(--something-else)` and `attr()` — the forms that turn a colour preference
+ * into a network request or a value-substitution trick.
+ */
+function safeAccent(value: unknown): string {
+  return typeof value === 'string' && /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(value.trim())
+    ? value.trim()
+    : DEFAULT_ACCENT
+}
+
+// The view to boot into. An explicit hash (a deep link, or an in-app reload that
+// preserved the URL) always wins; on a COLD boot the URL carries no hash, so we
+// fall back to the last view we persisted — this is what makes a restart resume
+// on the workspace the user left off instead of always landing on the dashboard.
+const LAST_VIEW_KEY = 'cdx.view'
+function initialView(): ViewId {
+  if (typeof window !== 'undefined' && window.location.hash) return viewFromHash()
+  const saved = typeof localStorage !== 'undefined' ? localStorage.getItem(LAST_VIEW_KEY) : null
+  return saved && isViewId(saved) ? saved : 'dashboard'
+}
 
 export function App() {
   // Boot curtain: cover the app on launch until the backend is responsive and
   // the previous sessions have rehydrated from disk (shown across every view).
   const booting = useBootGate()
-  const [view, setView] = useState<ViewId>(viewFromHash)
+  const [view, setView] = useState<ViewId>(initialView)
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem('cdx.sidebar.collapsed') === '1')
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [sessions, setSessions] = useState<SessionEntry[]>([])
   // Tool-approval state now lives in <ApprovalProvider> and renders INLINE in
   // the agent session (MessageList) instead of a screen-covering modal.
-  // Latch: once the Code workspace is opened, keep it mounted for the session so
-  // its state + running agent survive navigating away and back.
-  const [codeMounted, setCodeMounted] = useState(view === 'code')
+  // Keep each PERSISTENT workspace view mounted once visited (see
+  // PERSISTENT_VIEWS): switching away toggles visibility instead of unmounting,
+  // so the running agent, its thinking/working indicator, the embedded
+  // browser, and view state all survive the switch.
+  const [mountedViews, setMountedViews] = useState<Set<ViewId>>(() => new Set<ViewId>([view]))
   const { settings } = useSettings()
   // Which window owns TTS playback. Exactly ONE window plays a clip: the island
   // plays when IT is the active surface (persistent pin, agent desktop-control,
@@ -68,13 +115,11 @@ export function App() {
   useEffect(() => {
     if (!hasBridge) return
     let mode = 'compact'
-    let agentActive = false
     let continuous = false
     let island = false
-    const recompute = (): void => setIslandOwnsAudio(mode === 'persistent' || agentActive || continuous || island)
+    const recompute = (): void => setIslandOwnsAudio(mode === 'persistent' || continuous || island)
     const subs = [
       codexa.onIslandState((s) => { mode = s.mode; recompute() }),
-      codexa.onAgentControl((c) => { if (c.surface === 'desktop') { agentActive = c.active; recompute() } }),
       // The island owns audio for the ENTIRE hands-free session (welcome +
       // thinking + speaking), not just continuous listening — so the minimized
       // main window stays silent and never fights the island for the clip.
@@ -149,9 +194,14 @@ export function App() {
     localStorage.setItem('cdx.sidebar.collapsed', collapsed ? '1' : '0')
   }, [collapsed])
 
-  // Latch the Code workspace as mounted the first time it's shown.
+  // Persist the active view so a cold boot resumes here (see initialView).
   useEffect(() => {
-    if (view === 'code') setCodeMounted(true)
+    localStorage.setItem(LAST_VIEW_KEY, view)
+  }, [view])
+
+  // Latch each persistent view as mounted the first time it's shown.
+  useEffect(() => {
+    setMountedViews((m) => (m.has(view) ? m : new Set(m).add(view)))
   }, [view])
 
   // Persist route/view changes to the main-process trace (closes the
@@ -172,7 +222,14 @@ export function App() {
   useEffect(() => {
     if (!settings) return
     const r = document.documentElement
-    r.style.setProperty('--cdx-accent', settings.appearance.accent)
+    // VALIDATE the accent before it becomes a CSS value. `setProperty` refuses a
+    // value containing `;`, so this is not a stylesheet-injection hole — but the
+    // setting is a free-form `z.string()`, and an unvalidated custom property is
+    // still interpolated into every `var(--cdx-accent)` site. A value like
+    // `url(https://tracker/x)` or an `image-set(...)` would be honoured by the
+    // properties that accept an image, turning a colour preference into an
+    // outbound request. An accent is six hex digits; anything else falls back.
+    r.style.setProperty('--cdx-accent', safeAccent(settings.appearance.accent))
     r.classList.toggle('cdx-reduced-motion', settings.appearance.reducedMotion)
   }, [settings])
 
@@ -182,22 +239,26 @@ export function App() {
     let alive = true
     const refresh = () => codexa.listSessions(50).then((s) => alive && setSessions(s))
     void refresh()
-    const unsub = codexa.onSessionCreated(() => void refresh())
+    const unsubCreated = codexa.onSessionCreated(() => void refresh())
+    // Refresh on ANY deletion (this window, another window, or a backend cascade
+    // like deleting a master that removes its subagent sessions), so the sidebar
+    // never shows a session that no longer exists.
+    const unsubDeleted = codexa.onSessionDeleted(() => void refresh())
     return () => {
       alive = false
-      unsub()
+      unsubCreated()
+      unsubDeleted()
     }
   }, [])
 
   // (Tool-approval subscription + resolution now live in <ApprovalProvider>.)
 
-  // Warn once if optional native tools (ffmpeg/xdotool/wmctrl/imagemagick) that
-  // power voice + desktop control are missing.
+  // Warn once if any probed optional native dependency is missing.
   useEffect(() => {
     if (!hasBridge) return
     return codexa.onDepCheckResult((r) => {
       if (r.missing.length) {
-        pushToast(`Missing tools for voice/desktop: ${r.missing.join(', ')}`, 'error', 8000)
+        pushToast(`Missing optional native tools: ${r.missing.join(', ')}`, 'error', 8000)
       }
     })
   }, [])
@@ -284,12 +345,6 @@ export function App() {
       } else if (mod && e.key === '6') {
         e.preventDefault()
         navigate('knowledge')
-      } else if (mod && e.key === '7') {
-        e.preventDefault()
-        navigate('orchestrator')
-      } else if (mod && e.key === '8') {
-        e.preventDefault()
-        navigate('studio')
       } else if (mod && e.key.toLowerCase() === 'n') {
         e.preventDefault()
         void newTask()
@@ -302,11 +357,16 @@ export function App() {
 
   const restoreSession = useCallback((id: string) => {
     if (!hasBridge) return
-    // Route to the session's workspace view so its history renders there.
+    // Route to the session's workspace view so its history renders there. An id
+    // whose workspace cannot be parsed is NOT assumed to be the owner's
+    // dashboard — we stay on the current view and let the restore surface its
+    // own error, rather than navigating somewhere the session does not belong.
     const ws = parseSessionWorkspace(id)
-    const target: Record<WorkspaceId, ViewId> = { assistant: 'dashboard', code: 'code', studio: 'studio', telegram: 'telegram', whatsapp: 'whatsapp' }
-    navigate(target[ws])
-    void codexa.restoreSession(id)
+    const target: Record<WorkspaceId, ViewId> = { assistant: 'dashboard', code: 'code', telegram: 'telegram', whatsapp: 'whatsapp' }
+    if (ws) navigate(target[ws])
+    codexa
+      .restoreSession(id)
+      .catch((err) => pushToast(`Couldn't open that session: ${errorText(err, 'restore failed')}`, 'error'))
   }, [navigate])
 
   const deleteSession = useCallback((id: string) => {
@@ -323,14 +383,20 @@ export function App() {
       .catch(() => pushToast('Failed to delete session', 'error'))
   }, [])
 
+  // ⌘N held down (key repeat) or a double click used to create one empty
+  // session per event; one request at a time.
+  const newTaskInFlight = useRef(false)
   const newTask = useCallback(async () => {
     navigate('dashboard')
-    if (!hasBridge) return
+    if (!hasBridge || newTaskInFlight.current) return
+    newTaskInFlight.current = true
     const ws = VIEW_WORKSPACE.dashboard ?? 'assistant'
     try {
       await codexa.startNewSession(ws)
-    } catch {
-      pushToast('Failed to start a new session', 'error')
+    } catch (err) {
+      pushToast(`Failed to start a new session: ${errorText(err, 'unknown error')}`, 'error')
+    } finally {
+      newTaskInFlight.current = false
     }
   }, [navigate])
 
@@ -338,11 +404,56 @@ export function App() {
     (text: string) => {
       if (!hasBridge) return
       const ws = VIEW_WORKSPACE[view]
+      // A view with no agent of its own (Settings, Knowledge, …) sends to the
+      // assistant — so go where the answer will appear instead of leaving the
+      // user on a page that never shows it.
+      if (!ws) navigate('dashboard')
       const p = ws ? codexa.sendTaskToWorkspace(ws, text) : codexa.sendTask(text)
-      void p.catch(() => pushToast('Failed to send', 'error'))
+      void p.catch((err) => pushToast(`Failed to send: ${errorText(err, 'unknown error')}`, 'error'))
     },
-    [view]
+    [view, navigate]
   )
+
+  // "Search the web": open a composer with the request STARTED rather than
+  // sending the half-sentence "Search the web for " to the agent as a task.
+  const startWebSearch = useCallback(() => {
+    const ws = VIEW_WORKSPACE[view]
+    // Views whose workspace has a composer; everything else goes to the dashboard.
+    const target: WorkspaceId = ws === 'code' || ws === 'telegram' ? ws : 'assistant'
+    if (target === 'assistant') navigate('dashboard')
+    // After the navigation has rendered, so a freshly mounted composer is
+    // already subscribed when the seed arrives.
+    window.setTimeout(() => composerSeed.emit({ workspace: target, text: 'Search the web for ' }), 0)
+  }, [view, navigate])
+
+  // The session each workspace's view is showing (created there, or restored
+  // into it), so the sidebar can mark the one belonging to the current view.
+  const [shownSessions, setShownSessions] = useState<Partial<Record<WorkspaceId, string>>>({})
+  useEffect(() => {
+    if (!hasBridge) return
+    const show = (id: string): void => {
+      const ws = parseSessionWorkspace(id)
+      if (ws) setShownSessions((prev) => (prev[ws] === id ? prev : { ...prev, [ws]: id }))
+    }
+    const subs = [
+      codexa.onSessionCreated(show),
+      codexa.onSessionHistory((id) => show(id)),
+      codexa.onSessionDeleted((id) =>
+        setShownSessions((prev) => {
+          const ws = (Object.keys(prev) as WorkspaceId[]).find((k) => prev[k] === id)
+          if (!ws) return prev
+          const next = { ...prev }
+          delete next[ws]
+          return next
+        })
+      )
+    ]
+    return () => {
+      for (const u of subs) u()
+    }
+  }, [])
+  const viewWorkspace = VIEW_WORKSPACE[view]
+  const activeSessionId = viewWorkspace ? (shownSessions[viewWorkspace] ?? null) : null
 
   const commands = useMemo<Command[]>(
     () => [
@@ -350,24 +461,27 @@ export function App() {
       { id: 'go-code', label: 'Go to Code', category: 'navigation', icon: Code2, shortcut: '⌘2', action: () => navigate('code') },
       { id: 'go-browser', label: 'Go to Browser', category: 'navigation', icon: Globe, shortcut: '⌘3', action: () => navigate('browser') },
       { id: 'go-telegram', label: 'Go to Telegram', category: 'navigation', icon: Send, shortcut: '⌘4', action: () => navigate('telegram') },
+      { id: 'go-whatsapp', label: 'Go to WhatsApp', category: 'navigation', icon: MessageCircle, shortcut: '⌘5', action: () => navigate('whatsapp') },
       { id: 'go-knowledge', label: 'Go to Knowledge', category: 'navigation', icon: Network, shortcut: '⌘6', action: () => navigate('knowledge') },
-      { id: 'go-orchestrator', label: 'Go to Swarm', category: 'navigation', icon: Boxes, shortcut: '⌘7', action: () => navigate('orchestrator') },
-      { id: 'go-studio', label: 'Go to Content Studio', category: 'navigation', icon: Clapperboard, shortcut: '⌘8', action: () => navigate('studio') },
+      { id: 'go-controlroom', label: 'Go to Control Room', category: 'navigation', icon: Activity, action: () => navigate('controlroom') },
       { id: 'go-marketplace', label: 'Go to Marketplace', category: 'navigation', icon: Blocks, action: () => navigate('marketplace') },
       { id: 'go-settings', label: 'Go to Settings', category: 'navigation', icon: SettingsIcon, shortcut: '⌘,', action: () => navigate('settings') },
       { id: 'new-task', label: 'New Task', category: 'actions', icon: Plus, shortcut: '⌘N', action: () => void newTask() },
       { id: 'island', label: 'Minimize to Island', category: 'actions', icon: PanelTop, action: () => void codexa.windowControl('to-island') },
       { id: 'screenshot', label: 'Take a screenshot', category: 'tools', icon: Camera, keywords: ['capture', 'screen'], action: () => sendFreeText('Take a screenshot of my desktop') },
-      { id: 'websearch', label: 'Search the web', category: 'tools', icon: Globe, keywords: ['browse'], action: () => sendFreeText('Search the web for ') },
+      { id: 'websearch', label: 'Search the web', category: 'tools', icon: Globe, keywords: ['browse'], action: startWebSearch },
       { id: 'find-sessions', label: 'Search sessions', category: 'navigation', icon: SearchIcon, action: () => navigate('dashboard') }
     ],
-    [navigate, newTask, sendFreeText]
+    [navigate, newTask, sendFreeText, startWebSearch]
   )
 
   return (
     <TooltipProvider>
       <ApprovalProvider>
-      <MotionConfig reducedMotion="user">
+      {/* The in-app "Reduced motion" setting forces it for framer-motion too —
+          'user' alone only followed the OS preference, so the toggle stopped
+          CSS animations but every motion.* entrance/transition kept playing. */}
+      <MotionConfig reducedMotion={settings?.appearance.reducedMotion ? 'always' : 'user'}>
       <a className="cdx-skip-link" href="#main">
         Skip to content
       </a>
@@ -377,6 +491,7 @@ export function App() {
           view={view}
           collapsed={collapsed}
           sessions={sessions}
+          activeSessionId={activeSessionId}
           onNavigate={navigate}
           onToggleCollapse={() => setCollapsed((v) => !v)}
           onNewTask={() => void newTask()}
@@ -386,25 +501,34 @@ export function App() {
           onOpenIsland={() => void codexa.windowControl('to-island')}
         />
         <main id="main" className="cdx-app__view">
-          {view === 'dashboard' && <Dashboard />}
-          {/* The Code workspace holds heavy, stateful context (file tree, open
-              editors, terminal, the live agent stream). Unmounting it on every
-              workspace switch destroyed all of that and dropped the running
-              agent's UI. Once visited, keep it MOUNTED and just toggle
-              visibility so switching away and back preserves everything and the
-              agent keeps streaming in the background. */}
-          {codeMounted && (
-            <div className="cdx-view-holder" style={{ display: view === 'code' ? 'contents' : 'none' }} aria-hidden={view !== 'code'}>
-              <CodeWorkspace />
-            </div>
+          {/* Persistent workspace views: mounted once visited, visibility
+              toggled (display:contents when active, none when hidden) so the live
+              agent stream + running/thinking indicator and the embedded
+              browser all survive a workspace switch instead of being
+              torn down (which reset the indicator to idle and wiped state).
+              Their embedded native browsers collapse to 0×0 bounds while hidden
+              via the BrowserView ResizeObserver, exactly as the code view already
+              did. */}
+          {PERSISTENT_VIEWS.map((v) =>
+            mountedViews.has(v) ? (
+              <div
+                key={v}
+                className="cdx-view-holder"
+                style={{ display: view === v ? 'contents' : 'none' }}
+                aria-hidden={view !== v}
+              >
+                {v === 'dashboard' && <Dashboard />}
+                {v === 'code' && <CodeWorkspace />}
+                {v === 'telegram' && <TelegramView />}
+                {v === 'whatsapp' && <WhatsAppView />}
+              </div>
+            ) : null
           )}
-          {view === 'studio' && <ContentStudioView />}
+          {/* Transient views: no live agent stream to preserve, mounted on demand. */}
           {view === 'browser' && <BrowserView />}
-          {view === 'telegram' && <TelegramView />}
-          {view === 'whatsapp' && <WhatsAppView />}
-          {view === 'knowledge' && <KnowledgeView />}
-          {view === 'orchestrator' && <OrchestratorView />}
+          {view === 'knowledge' && <KnowledgeView onRestoreSession={restoreSession} />}
           {view === 'marketplace' && <MarketplaceView />}
+          {view === 'controlroom' && <ControlRoomView />}
           {view === 'settings' && <Settings />}
         </main>
       </div>
@@ -417,6 +541,8 @@ export function App() {
       />
       <ImageViewer />
       <ToastContainer />
+      <AskModal />
+      <UpdateBanner />
       <BootOverlay show={booting} />
       </MotionConfig>
       </ApprovalProvider>

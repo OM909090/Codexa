@@ -1,9 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { FileText, X } from 'lucide-react'
-import ReactMarkdown from 'react-markdown'
-import remarkGfm from 'remark-gfm'
 import type { OpenFile, WorkspaceId } from '@shared/types'
 import { PaneClip } from '../components/PaneClip'
+import { SafeMarkdown } from '../components/SafeMarkdown'
 import './FileViewerPane.css'
 
 /**
@@ -84,9 +83,11 @@ function FileBody({ file }: { file: OpenFile }) {
       return <iframe className="cdx-fileview__frame" sandbox="" srcDoc={wrapDocHtml(file.html ?? '')} title={file.name} />
     case 'markdown':
       return (
-        <div className="cdx-fileview__doc">
-          <ReactMarkdown remarkPlugins={[remarkGfm]}>{file.text ?? ''}</ReactMarkdown>
-        </div>
+        // Hardened renderer: this Markdown is FILE content — it can be a file the
+        // agent just wrote from a web page, or one a contact sent. A bare
+        // <ReactMarkdown> passed `javascript:` hrefs straight through into a page
+        // that holds the IPC bridge.
+        <SafeMarkdown className="cdx-fileview__doc">{file.text ?? ''}</SafeMarkdown>
       )
     default:
       return <pre className="cdx-fileview__text">{file.text ?? '(empty)'}</pre>

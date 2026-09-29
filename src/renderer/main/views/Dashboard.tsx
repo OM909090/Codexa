@@ -16,14 +16,12 @@ import {
   FolderOpen
 } from 'lucide-react'
 import type { Episode, EpisodeOutcome, SessionEntry } from '@shared/ipc'
-import { parseSessionWorkspace, type WorkspaceId, type AgentCommRecord } from '@shared/types'
+import { parseSessionWorkspace, type AgentCommRecord } from '@shared/types'
 import { codexa, hasBridge } from '../lib/api'
 import { useAgentStream } from '../hooks/useAgentStream'
 import { deriveAgentActivity } from '../lib/agentActivity'
 import { useProviderControls } from '../hooks/useProviderControls'
-import { useMicCapture } from '../hooks/useMicCapture'
 import { useAgentControl } from '../hooks/useAgentControl'
-import { useDesktopControl } from '../hooks/useDesktopControl'
 import { useFileTabs } from '../hooks/useFileTabs'
 import { useRenderArtifacts } from '../hooks/useRenderArtifacts'
 import { useEpisodes } from '../hooks/useEpisodes'
@@ -33,6 +31,8 @@ import { Composer, type Suggestion } from '../components/Composer'
 import { RenderDock } from './RenderDock'
 import { WorkspaceFilesPane } from './WorkspaceFilesPane'
 import { MessageList } from '../components/MessageList'
+import { useDrillIn } from '../hooks/useDrillIn'
+import { useRevert } from '../hooks/useRevert'
 import { ArtifactsBar } from '../components/ArtifactsBar'
 import { ActivityPanel } from '../components/ActivityPanel'
 import { formatRelativeTime } from '../lib/format'
@@ -53,8 +53,8 @@ interface DashboardProps {
 
 export function Dashboard({ onSessionActivity }: DashboardProps) {
   const { tasks, clear } = useAgentStream('assistant')
+  const { entries: revertState, revert: onRevert } = useRevert('assistant')
   const provider = useProviderControls()
-  const mic = useMicCapture()
   // Episodic memory across ALL workspaces — the recallable record of completed
   // tasks (goal + outcome + tools/files). Previously persisted but never shown.
   const episodes = useEpisodes(undefined, 8)
@@ -102,10 +102,16 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
         void codexa.listSessions(50).then((s) => alive && setSessions(s))
       }
     })
+    // A session deleted from the sidebar (or by a backend cascade) must leave
+    // this list as well — it stayed here, clickable, until the next remount.
+    const unsubDeleted = codexa.onSessionDeleted(() => {
+      void codexa.listSessions(50).then((s) => alive && setSessions(s))
+    })
     return () => {
       alive = false
       unsubCreated()
       unsubHistory()
+      unsubDeleted()
     }
   }, [])
 
@@ -139,8 +145,13 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
     onSessionActivity?.()
   }
 
-  const cancelWorkspace = (ws: WorkspaceId) => {
-    void codexa.cancelWorkspace(ws).catch(() => pushToast('Failed to stop workspace', 'error'))
+  // Stop what is running in the SHOWN session only. `tasks` is already scoped
+  // to this session by useAgentStream. Stopping the whole workspace also killed
+  // work running in the user's other assistant sessions.
+  const stopShownSession = () => {
+    const running = tasks.filter((t) => t.status === 'running').map((t) => t.taskId)
+    if (running.length === 0) return
+    void Promise.all(running.map((id) => codexa.cancelTask(id))).catch(() => pushToast('Failed to stop the task', 'error'))
   }
 
   const filteredSessions = useMemo(() => {
@@ -158,6 +169,9 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
   const busy = runningTask !== undefined
   // Live phase (Thinking / Searching the web / …) shown near the input.
   const activity = deriveAgentActivity(runningTask)
+  // True while a subagent is drilled into for this workspace — the drill-in owns
+  // the whole chat column, so the master composer/artifacts bar are suppressed.
+  const subOpen = Boolean(useDrillIn('assistant'))
 
   return (
     <div className={`cdx-dash ${browserCtrl.active || whiteboardCtrl.active || fileTabs.files.length > 0 || artifacts.artifacts.length > 0 ? 'cdx-dash--browser' : ''}`}>
@@ -166,35 +180,40 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
           {isEmpty ? (
             <div className="cdx-dash__empty" aria-hidden="true" />
           ) : (
-            <MessageList tasks={tasks} />
+            <MessageList tasks={tasks} revertState={revertState} onRevert={onRevert} />
           )}
         </div>
-        {/* Assistant-scoped shared artifacts (§2.15): surface hand-off artifacts
-            the assistant/subagents produce, not only the code workspace. Renders
-            nothing until an assistant-scope artifact exists. */}
-        <ArtifactsBar scope="assistant" />
-        <div className="cdx-dash__composer">
-          <Composer
-            onSend={(t, ctx, atts) => send(t, ctx, atts)}
-            suggestions={SUGGESTIONS}
-            placeholder="Ask anything, or try a suggestion…"
-            busy={busy}
-            workspace="assistant"
-            onCancel={() => cancelWorkspace('assistant')}
-            onMic={mic.toggle}
-            recording={mic.recording}
-            models={provider.models}
-            activeModel={provider.activeModel}
-            onModelChange={provider.setModel}
-            effort={provider.effort}
-            onEffortChange={provider.setEffort}
-            supportsReasoning={provider.supportsReasoning}
-            efforts={provider.efforts}
-            onBrowser={browserCtrl.open}
-            onWhiteboard={whiteboardCtrl.open}
-            activity={activity}
-          />
-        </div>
+        {/* Hidden while drilled into a subagent: that session renders its OWN
+            transcript + scoped composer in the stream above, so the master
+            composer and artifacts bar would be a second, conflicting input. */}
+        {!subOpen && (
+          <>
+            {/* Assistant-scoped shared artifacts (§2.15): surface hand-off artifacts
+                the assistant/subagents produce, not only the code workspace. Renders
+                nothing until an assistant-scope artifact exists. */}
+            <ArtifactsBar scope="assistant" />
+            <div className="cdx-dash__composer">
+              <Composer
+                onSend={(t, ctx, atts) => send(t, ctx, atts)}
+                suggestions={SUGGESTIONS}
+                placeholder="Ask anything, or try a suggestion…"
+                busy={busy}
+                workspace="assistant"
+                onCancel={stopShownSession}
+                models={provider.models}
+                activeModel={provider.activeModel}
+                onModelChange={provider.setModel}
+                effort={provider.effort}
+                onEffortChange={provider.setEffort}
+                supportsReasoning={provider.supportsReasoning}
+                efforts={provider.efforts}
+                onBrowser={browserCtrl.open}
+                onWhiteboard={whiteboardCtrl.open}
+                activity={activity}
+              />
+            </div>
+          </>
+        )}
       </section>
 
       {/* Right column: the render dock (browser / whiteboard / files / artifacts)
@@ -214,10 +233,6 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
       />
 
       <aside className="cdx-dash__secondary">
-
-        {/* Background desktop-control live tracks — renders only while the agent
-            is driving the desktop (else null), so the rail is unchanged normally. */}
-        <DesktopTracksPanel workspace="assistant" />
 
         {/* Live activity + channel health + the diagnostics drawer (Wave 2.7).
             Self-hiding: renders nothing unless a session is live, a channel has
@@ -384,48 +399,6 @@ function AgentCommPanel({ records }: { records: AgentCommRecord[] }) {
         )
       })}
     </div>
-  )
-}
-
-/**
- * Live tracks for BACKGROUND desktop control (cua-driver): since background mode
- * never moves the user's real cursor, this panel is where the owner watches what
- * the agent is doing — a mode badge, the latest desktop screenshot, and a live
- * log of each desktop action. Renders nothing unless desktop control is active.
- */
-function DesktopTracksPanel({ workspace }: { workspace: WorkspaceId }) {
-  const { active, mode, actions, latestFrame } = useDesktopControl(workspace)
-  if (!active) return null
-  const modeLabel = mode === 'foreground' ? 'Foreground · visible' : 'Background · co-work'
-  const modeColor = mode === 'foreground' ? 'var(--cdx-state-warning-text)' : 'var(--cdx-state-success-text)'
-  return (
-    <Panel title="Desktop control" icon={<Monitor size={14} />}>
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 600, color: modeColor }}>
-          <Loader2 size={11} className="cdx-spin" aria-hidden />
-          {modeLabel}
-        </span>
-        {latestFrame && latestFrame.startsWith('data:') && (
-          <img
-            src={latestFrame}
-            alt="Latest desktop frame"
-            style={{ width: '100%', borderRadius: 6, border: '1px solid var(--cdx-border)', display: 'block' }}
-          />
-        )}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 3, maxHeight: 200, overflowY: 'auto' }}>
-          {actions.length === 0 ? (
-            <p className="cdx-dash__muted" style={{ fontSize: 11.5 }}>Waiting for the agent&apos;s first action…</p>
-          ) : (
-            [...actions].reverse().map((a) => (
-              <div key={a.id} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5 }}>
-                <span style={{ fontFamily: 'var(--cdx-font-mono, monospace)', opacity: 0.9 }}>{a.label}</span>
-                <span className="cdx-dash__muted" style={{ marginLeft: 'auto', fontSize: 10.5 }}>{formatRelativeTime(a.at)}</span>
-              </div>
-            ))
-          )}
-        </div>
-      </div>
-    </Panel>
   )
 }
 

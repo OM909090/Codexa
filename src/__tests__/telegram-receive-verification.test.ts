@@ -45,11 +45,11 @@ class FakeChat implements IChatService {
   }
   cancel(): void {}
   cancelWorkspace(): void {}
+  isTaskActive(): boolean { return false }
   clearSessionMemory(): void {}
   resetConversation(): string {
     return 'reset'
   }
-  openVoiceSession(): void {}
 }
 
 function makeBridge(): { bridge: TelegramBotService; bus: EventBus; appErrors: AppError[]; healths: ChannelHealth[] } {

@@ -29,10 +29,9 @@ const TOOL_PHASE: Record<string, string> = {
   forget: 'Updating memory'
 }
 
-/** Prefix → phase label, for tool families (browser_*, desktop_*, …). */
+/** Prefix → phase label, for tool families (browser_*, whatsapp_*, …). */
 const TOOL_PREFIX_PHASE: Array<[string, string]> = [
   ['browser_', 'Browsing the web'],
-  ['desktop_', 'Controlling the desktop'],
   ['whatsapp_', 'Working in WhatsApp'],
   ['telegram_', 'Working in Telegram'],
   ['knowledge_', 'Consulting its knowledge'],

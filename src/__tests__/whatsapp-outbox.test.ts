@@ -36,9 +36,9 @@ describe('WhatsApp durable outbox', () => {
 
 // ── Corrupted-session quarantine harness (Property 9 / Requirement 2.11) ─────
 //
-// Headless fake-socket/store harness: the bridge is driven through its real
-// inbound entry point (`onMessages`) and the real agent-event bus, with the
-// socket left unpaired (send falls through to the durable outbox) and a
+// Headless fake-runtime/store harness: the bridge is driven through its real
+// inbound entry point (`onInbound`) and the real agent-event bus, with no
+// runtime attached (send falls through to the durable outbox) and a
 // fake `WhatsAppPersistence` carrying the new `quarantined` flag. This
 // exercises the `healthy → suspect → quarantined → recovered` state machine
 // per JID without a live WhatsApp account (that round-trip is deferred to the
@@ -143,12 +143,12 @@ class FakeChat implements IChatService {
     this.cancelled.push(taskId)
   }
   cancelWorkspace(): void {}
+  isTaskActive(): boolean { return false }
   clearSessionMemory(): void {}
   resetConversation(workspace: string, conversationId?: string): string {
     this.resetCalls.push({ workspace, conversationId })
     return `reset-${++this.seq}`
   }
-  openVoiceSession(): void {}
 }
 
 /** Minimal mutable IConfigService over the validated defaults. */
@@ -166,14 +166,32 @@ function makeConfig(): IConfigService {
   }
 }
 
+/** Build a normalized inbound event — the flat shape the Go bridge emits and the
+ *  bridge's `onInbound` consumes (replacing the old Baileys `messages.upsert`). */
+function inbound(jid: string, text: string, id: string): Record<string, unknown> {
+  return {
+    type: 'message',
+    id,
+    chatJid: jid,
+    sender: jid,
+    senderUser: jid.split('@')[0],
+    senderName: 'Test',
+    fromMe: false,
+    isGroup: false,
+    chatName: '',
+    content: text,
+    timestamp: Date.now(),
+    mediaType: '',
+    filename: '',
+    mentions: []
+  }
+}
+
 /** Simulate one inbound message from `jid` and await its per-JID lane. */
 async function deliver(bridge: WhatsAppBridge, jid: string, text = 'hello', id = `m-${Math.random()}`): Promise<void> {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const b = bridge as any
-  b.onMessages({
-    type: 'notify',
-    messages: [{ key: { remoteJid: jid, fromMe: false, id }, message: { conversation: text }, pushName: 'Test' }]
-  })
+  b.onInbound(inbound(jid, text, id))
   const lane = b.lanes.get(jid) as Promise<void> | undefined
   if (lane) await lane
 }
@@ -358,10 +376,7 @@ describe('WhatsApp inbound dead-letter', () => {
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const b = bridge as any
-      b.onMessages({
-        type: 'notify',
-        messages: [{ key: { remoteJid: JID_GOOD, fromMe: false, id: 'm-timeout-1' }, message: { conversation: 'slow one' }, pushName: 'Test' }]
-      })
+      b.onInbound(inbound(JID_GOOD, 'slow one', 'm-timeout-1'))
       const lane = b.lanes.get(JID_GOOD) as Promise<void> | undefined
       // Let process() reach + register the watchdog before advancing the clock.
       for (let i = 0; i < 10; i++) await Promise.resolve()
@@ -492,14 +507,9 @@ function interleave<T>(perKey: Map<string, T[]>, rng: () => number): T[] {
 function injectBatch(bridge: WhatsAppBridge, batch: Array<{ jid: string; text: string }>): void {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const b = bridge as any
-  b.onMessages({
-    type: 'notify',
-    messages: batch.map(({ jid, text }, i) => ({
-      key: { remoteJid: jid, fromMe: false, id: `mb-${i}-${Math.random()}` },
-      message: { conversation: text },
-      pushName: 'Test'
-    }))
-  })
+  // Each message is a separate bridge event (no Baileys-style batch), delivered
+  // back-to-back so per-JID FIFO interleaving is still exercised.
+  batch.forEach(({ jid, text }, i) => b.onInbound(inbound(jid, text, `mb-${i}-${Math.random()}`)))
 }
 
 /** Await every active per-JID lane until they all drain (lanes self-delete when
@@ -514,9 +524,27 @@ async function drainLanes(bridge: WhatsAppBridge): Promise<void> {
   }
 }
 
-/** Turns started for `jid`, in the order they were dispatched. */
+/**
+ * Turns started for `jid`, in the order they were dispatched — with the bridge's
+ * grounding PREAMBLE stripped so only the inbound message text remains.
+ *
+ * `process()` prepends context to a turn (the one-time recent-history seed, and the
+ * measured reply-style profile), separated from the real message by a
+ * `[New message] ` marker. Every assertion built on this helper is about per-JID
+ * FIFO ORDER and exactly-once dispatch — not about prompt composition — so the
+ * message is recovered here. Comparing the raw turn text instead would make an
+ * ordering test fail every time the grounding preamble changes, which is a false
+ * signal about a completely different concern.
+ */
+const NEW_MESSAGE_MARKER = '[New message] '
+
 function startTextsFor(chat: FakeChat, jid: string): string[] {
-  return chat.startCalls.filter((c) => c.jid === jid).map((c) => c.text)
+  return chat.startCalls
+    .filter((c) => c.jid === jid)
+    .map((c) => {
+      const at = c.text.lastIndexOf(NEW_MESSAGE_MARKER)
+      return at >= 0 ? c.text.slice(at + NEW_MESSAGE_MARKER.length) : c.text
+    })
 }
 
 describe('WhatsApp Property 10 preservation — healthy JIDs & transport unchanged', () => {

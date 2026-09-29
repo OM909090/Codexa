@@ -31,10 +31,9 @@ function fakeChat(bus: EventBus, respond: RespondFn): IChatService {
       return { taskId }
     },
     cancel() {},
-    cancelWorkspace() {},
+    cancelWorkspace() {}, isTaskActive() { return false },
     clearSessionMemory() {},
     resetConversation() { return 'reset' },
-    openVoiceSession() {}
   }
   return svc as IChatService
 }
@@ -125,10 +124,13 @@ describe('AgentCommService — inter-agent relay (fire-and-forget)', () => {
     expect(rec?.response).toBeTruthy()
   })
 
-  it('runs a relay in an isolated conversation lane so it cannot cancel the target\'s live task', async () => {
-    // Regression: ChatService is single-flight per conversation key. A relay must
-    // NOT run on the target's bare-workspace key, or it would supersede (cancel)
-    // the owner's live turn / an inbound-message task on that workspace.
+  it('runs a relay to a workspace agent in that workspace\'s MAIN conversation so the round-trip wakes the owner\'s thread', async () => {
+    // A relay to a workspace agent runs in that workspace's MAIN conversation
+    // (bare key), NOT an isolated `relay:*` lane: both the forwarded task and the
+    // async report-back then appear in the owner's actual chat, so the reply WAKES
+    // and CONTINUES the live thread instead of piling up a separate relay session
+    // the owner never sees. (Accepted trade: a relay arriving mid-turn supersedes
+    // it — the same single-flight rule as two back-to-back messages.)
     const bus = new EventBus()
     const starts: Array<{ workspace: WorkspaceId; conversationId?: string; hidden?: boolean }> = []
     const chat: Partial<IChatService> = {
@@ -141,16 +143,26 @@ describe('AgentCommService — inter-agent relay (fire-and-forget)', () => {
         }, 0)
         return { taskId }
       },
-      cancel() {}, cancelWorkspace() {}, clearSessionMemory() {}, resetConversation() { return 'reset' }, openVoiceSession() {}
+      cancel() {}, cancelWorkspace() {}, isTaskActive() { return false }, clearSessionMemory() {}, resetConversation() { return 'reset' }
     }
     const comm = new AgentCommService(chat as IChatService, bus)
     const res = await comm.relay({ fromWorkspace: 'assistant', fromTaskId: 'p', toWorkspace: 'code', intent: 'do x' })
     expect(res.status).toBe('sent')
     await tick()
-    // The ORIGINAL relay ran on the dedicated 'relay' lane, hidden — never the bare "code" key.
-    expect(starts[0]?.conversationId).toBe('relay')
-    expect(starts[0]?.conversationId).not.toBe(undefined)
-    expect(starts[0]?.hidden).toBe(true)
+    // Empty conversationId ⇒ ChatService maps to the bare `code` key (code's main
+    // conversation), so the relay never shows up as a separate `relay:*` session.
+    expect(starts[0]?.conversationId).toBe('')
+    expect(starts[0]?.conversationId).not.toMatch(/^relay/)
+    // …but NOT hidden. `hidden` is ephemeral end-to-end: ChatService skips
+    // `memory.remember`/`session.append` and the Orchestrator then skips
+    // `persistTurn` for every assistant turn and tool result. A relayed task
+    // therefore persisted NOTHING — a delegated job (telegram → studio) showed up
+    // in the session list, consumed real context, and opened COMPLETELY BLANK,
+    // with its progress unrecoverable after a restart. A relay is real work the
+    // owner must be able to watch and resume, and `wrapPrompt` already carries the
+    // "automated relay from <x>" provenance in the text, so the transcript still
+    // reads as a relay rather than as an owner-typed message.
+    expect(starts[0]?.hidden).toBe(false)
   })
 
   it('honours an explicit target conversation instead of the relay lane', async () => {
@@ -163,7 +175,7 @@ describe('AgentCommService — inter-agent relay (fire-and-forget)', () => {
         setTimeout(() => bus.emit('agent:event', ev({ type: 'done', taskId, workspace, reason: 'end_turn' })), 0)
         return { taskId }
       },
-      cancel() {}, cancelWorkspace() {}, clearSessionMemory() {}, resetConversation() { return 'reset' }, openVoiceSession() {}
+      cancel() {}, cancelWorkspace() {}, isTaskActive() { return false }, clearSessionMemory() {}, resetConversation() { return 'reset' }
     }
     const comm = new AgentCommService(chat as IChatService, bus)
     await comm.relay({ fromWorkspace: 'assistant', fromTaskId: 'p', toWorkspace: 'whatsapp', toConversation: '123@s.whatsapp.net', intent: 'hi' })
@@ -209,7 +221,7 @@ describe('AgentCommService — inter-agent relay (fire-and-forget)', () => {
         }, 0)
         return { taskId }
       },
-      cancel() {}, cancelWorkspace() {}, clearSessionMemory() {}, resetConversation() { return 'reset' }, openVoiceSession() {}
+      cancel() {}, cancelWorkspace() {}, isTaskActive() { return false }, clearSessionMemory() {}, resetConversation() { return 'reset' }
     }
     const comm = new AgentCommService(chat as IChatService, bus)
     const seen: AgentCommRecord[] = []
@@ -311,7 +323,7 @@ describe('AgentCommService — relay reply round-trip (async report-back)', () =
         }
         return { taskId }
       },
-      cancel() {}, cancelWorkspace() {}, clearSessionMemory() {}, resetConversation() { return 'reset' }, openVoiceSession() {}
+      cancel() {}, cancelWorkspace() {}, isTaskActive() { return false }, clearSessionMemory() {}, resetConversation() { return 'reset' }
     }
     const comm = new AgentCommService(chat as IChatService, bus)
     const seen: AgentCommRecord[] = []
@@ -343,7 +355,7 @@ describe('AgentCommService — relay reply round-trip (async report-back)', () =
         setTimeout(() => bus.emit('agent:event', ev({ type: 'done', taskId, workspace, reason: 'end_turn' })), 0)
         return { taskId }
       },
-      cancel() {}, cancelWorkspace() {}, clearSessionMemory() {}, resetConversation() { return 'reset' }, openVoiceSession() {}
+      cancel() {}, cancelWorkspace() {}, isTaskActive() { return false }, clearSessionMemory() {}, resetConversation() { return 'reset' }
     }
     const comm = new AgentCommService(chat as IChatService, bus)
     // An unsolicited inbound (no relay was ever sent to this contact).
@@ -372,7 +384,7 @@ describe('AgentCommService — relay reply round-trip (async report-back)', () =
         }
         return { taskId }
       },
-      cancel() {}, cancelWorkspace() {}, clearSessionMemory() {}, resetConversation() { return 'reset' }, openVoiceSession() {}
+      cancel() {}, cancelWorkspace() {}, isTaskActive() { return false }, clearSessionMemory() {}, resetConversation() { return 'reset' }
     }
     const comm = new AgentCommService(chat as IChatService, bus)
     const seen: AgentCommRecord[] = []
@@ -388,5 +400,190 @@ describe('AgentCommService — relay reply round-trip (async report-back)', () =
     expect(starts.some((s) => s.workspace === 'assistant')).toBe(true)
     const report = seen.find((r) => r.fromWorkspace === 'telegram' && r.toWorkspace === 'assistant' && r.intent.includes('got it thanks'))
     expect(report).toBeTruthy()
+  })
+})
+
+describe('AgentCommService — origin-conversation threading (the Telegram round-trip bug)', () => {
+  it("delivers a gateway contact's reply back INTO the originating chat, not the relay lane", async () => {
+    // Repro of the reported bug: owner (Telegram chat C) → telegram agent →
+    // message_agent(whatsapp, "ask Sandy…"). When Sandy replies, the report-back
+    // MUST run on the telegram workspace IN conversation C — otherwise it lands in
+    // the generic 'relay' lane, telegram_send can't resolve a recipient ("No valid
+    // recipient"), and the owner never sees the reply.
+    const bus = new EventBus()
+    const jid = '15551234567@s.whatsapp.net'
+    const chatC = '12345' // the Telegram chat the owner messaged from
+    const starts: Array<{ workspace: WorkspaceId; conversationId?: string }> = []
+    const chat: Partial<IChatService> = {
+      async start(workspace, _text, opts) {
+        const taskId = `t-${starts.length + 1}`
+        starts.push({ workspace, conversationId: opts?.conversationId })
+        setTimeout(() => {
+          // The whatsapp gateway resolves + delivers to Sandy, signalling the JID.
+          if (workspace === 'whatsapp') bus.emit('whatsapp:relay-sent', { taskId, jid })
+          bus.emit('agent:event', ev({ type: 'text_delta', taskId, workspace, text: 'ok' }))
+          bus.emit('agent:event', ev({ type: 'done', taskId, workspace, reason: 'end_turn' }))
+        }, 0)
+        return { taskId }
+      },
+      cancel() {}, cancelWorkspace() {}, isTaskActive() { return false }, clearSessionMemory() {}, resetConversation() { return 'reset' }
+    }
+    const comm = new AgentCommService(chat as IChatService, bus)
+
+    // Forward relay carries the telegram agent's OWN conversation (chat C).
+    const res = await comm.relay({
+      fromWorkspace: 'telegram',
+      fromTaskId: 'p',
+      fromConversation: chatC,
+      toWorkspace: 'whatsapp',
+      intent: 'Message Sandy: share your email'
+    })
+    expect(res.status).toBe('sent')
+    await tick() // let whatsapp:relay-sent pin the reply-origin (carrying chat C)
+
+    // Sandy replies on WhatsApp → the report-back runs on telegram, into chat C.
+    bus.emit('whatsapp:message', { jid, direction: 'inbound', text: 'Yes', createdAt: Date.now() })
+    await tick()
+
+    const back = starts.find((s) => s.workspace === 'telegram')
+    expect(back).toBeTruthy()
+    // The heart of the fix: delivered INTO the originating chat, not the 'relay' lane.
+    expect(back!.conversationId).toBe(chatC)
+    expect(back!.conversationId).not.toBe('relay')
+  })
+
+  it('a report-back into the owner channel chat does NOT pin a reply-origin (no mis-relay of the next message)', async () => {
+    // Latent hazard guarded by the expectReply gate: once the report-back is
+    // delivered into the owner's own Telegram chat, that chat must NOT become a
+    // reply-origin — otherwise the owner's NEXT message would be relayed to the
+    // whatsapp agent as if it were a contact's reply.
+    const bus = new EventBus()
+    const jid = '15551234567@s.whatsapp.net'
+    const chatC = '12345'
+    const starts: WorkspaceId[] = []
+    const chat: Partial<IChatService> = {
+      async start(workspace, _text, opts) {
+        const taskId = `t-${starts.length + 1}`
+        starts.push(workspace)
+        void opts
+        setTimeout(() => {
+          if (workspace === 'whatsapp') bus.emit('whatsapp:relay-sent', { taskId, jid })
+          bus.emit('agent:event', ev({ type: 'done', taskId, workspace, reason: 'end_turn' }))
+        }, 0)
+        return { taskId }
+      },
+      cancel() {}, cancelWorkspace() {}, isTaskActive() { return false }, clearSessionMemory() {}, resetConversation() { return 'reset' }
+    }
+    const comm = new AgentCommService(chat as IChatService, bus)
+
+    await comm.relay({ fromWorkspace: 'telegram', fromTaskId: 'p', fromConversation: chatC, toWorkspace: 'whatsapp', intent: 'Message Sandy' })
+    await tick()
+    bus.emit('whatsapp:message', { jid, direction: 'inbound', text: 'Yes', createdAt: Date.now() })
+    await tick()
+    const afterReportBack = starts.length
+    // The one legitimate telegram→whatsapp relay is the ORIGINAL forward relay.
+    const waRelaysBefore = comm.recent().filter((r) => r.fromWorkspace === 'telegram' && r.toWorkspace === 'whatsapp').length
+
+    // Owner sends a fresh message to the Telegram bot from the SAME chat C.
+    bus.emit('telegram:inbound', { chatId: chatC, text: 'thanks, adding him now' })
+    await tick()
+
+    // It must NOT spawn a NEW relay — the report-back never pinned chat C as an
+    // origin, so the owner's own message is not mis-relayed to the whatsapp agent.
+    expect(starts.length).toBe(afterReportBack)
+    const waRelaysAfter = comm.recent().filter((r) => r.fromWorkspace === 'telegram' && r.toWorkspace === 'whatsapp').length
+    expect(waRelaysAfter).toBe(waRelaysBefore)
+  })
+})
+
+describe('AgentCommService — session routing controller (reuse, isolate, newProject, failure notify)', () => {
+  // Fake chat that records every start's (workspace, conversationId) and emits a
+  // normal completion so the relay settles.
+  function capturingChat(bus: EventBus, starts: Array<{ workspace: WorkspaceId; conversationId?: string }>): IChatService {
+    let n = 0
+    const svc: Partial<IChatService> = {
+      async start(workspace, _text, opts) {
+        const taskId = `t-${++n}`
+        starts.push({ workspace, conversationId: opts?.conversationId })
+        setTimeout(() => {
+          bus.emit('agent:event', ev({ type: 'text_delta', taskId, workspace, text: 'ok' }))
+          bus.emit('agent:event', ev({ type: 'done', taskId, workspace, reason: 'end_turn' }))
+        }, 0)
+        return { taskId }
+      },
+      cancel() {}, cancelWorkspace() {}, isTaskActive() { return false }, clearSessionMemory() {}, resetConversation() { return 'reset' }
+    }
+    return svc as IChatService
+  }
+
+  it('routes repeated forwards to a workspace agent into its ONE main conversation (no session per task)', async () => {
+    const bus = new EventBus()
+    const starts: Array<{ workspace: WorkspaceId; conversationId?: string }> = []
+    const comm = new AgentCommService(capturingChat(bus, starts), bus)
+    await comm.relay({ fromWorkspace: 'assistant', fromTaskId: 'p1', toWorkspace: 'code', intent: 'fix bug 1' })
+    await tick()
+    await comm.relay({ fromWorkspace: 'assistant', fromTaskId: 'p2', toWorkspace: 'code', intent: 'fix bug 2' })
+    await tick()
+    const code = starts.filter((s) => s.workspace === 'code')
+    expect(code.length).toBe(2)
+    expect(code[0]!.conversationId).toBe('') // code's MAIN conversation
+    expect(code[1]!.conversationId).toBe('') // SAME main conversation — not a new session
+  })
+
+  it('routes every workspace forward into the main conversation, and mints a fresh thread ONLY on newProject', async () => {
+    const bus = new EventBus()
+    const starts: Array<{ workspace: WorkspaceId; conversationId?: string }> = []
+    const comm = new AgentCommService(capturingChat(bus, starts), bus)
+    await comm.relay({ fromWorkspace: 'assistant', fromTaskId: 'p', toWorkspace: 'code', intent: 'a' })
+    await comm.relay({ fromWorkspace: 'telegram', fromTaskId: 'p', toWorkspace: 'code', intent: 'b' })
+    await comm.relay({ fromWorkspace: 'assistant', fromTaskId: 'p', toWorkspace: 'code', intent: 'c', newProject: true })
+    await tick()
+    const ids = starts.filter((s) => s.workspace === 'code').map((s) => s.conversationId)
+    expect(ids[0]).toBe('')                  // main conversation regardless of origin
+    expect(ids[1]).toBe('')                  // origin no longer isolates — same main conversation
+    expect(ids[2]).toMatch(/^relay:new:/)    // explicit fresh project → brand-new thread
+  })
+
+  it('routes a channel-origin forward to a workspace into that workspace\'s main conversation', async () => {
+    const bus = new EventBus()
+    const starts: Array<{ workspace: WorkspaceId; conversationId?: string }> = []
+    const comm = new AgentCommService(capturingChat(bus, starts), bus)
+    // A telegram chat relays a job to code: the FORWARD runs in code's main
+    // conversation (the origin channel no longer mints a `relay:*` lane). The
+    // reply back to the telegram chat is routed by `toConversation` — see the
+    // channel round-trip test above.
+    await comm.relay({ fromWorkspace: 'telegram', fromTaskId: 'p', fromConversation: '12345', toWorkspace: 'code', intent: 'fix the build' })
+    await tick()
+    expect(starts.find((s) => s.workspace === 'code')?.conversationId).toBe('')
+  })
+
+  it('notifies the ORIGIN when a relayed task fails (no more silent hang)', async () => {
+    const bus = new EventBus()
+    const starts: WorkspaceId[] = []
+    const chat: Partial<IChatService> = {
+      async start(workspace) {
+        const taskId = `t-${starts.length + 1}`
+        starts.push(workspace)
+        setTimeout(() => {
+          if (workspace === 'code') {
+            bus.emit('agent:event', ev({ type: 'error', taskId, workspace, message: 'compile blew up' }))
+            bus.emit('agent:event', ev({ type: 'done', taskId, workspace, reason: 'error' }))
+          } else {
+            bus.emit('agent:event', ev({ type: 'done', taskId, workspace, reason: 'end_turn' }))
+          }
+        }, 0)
+        return { taskId }
+      },
+      cancel() {}, cancelWorkspace() {}, isTaskActive() { return false }, clearSessionMemory() {}, resetConversation() { return 'reset' }
+    }
+    const comm = new AgentCommService(chat as IChatService, bus)
+    const seen: AgentCommRecord[] = []
+    bus.on('agent:comm', (r) => seen.push(r as AgentCommRecord))
+    await comm.relay({ fromWorkspace: 'assistant', fromTaskId: 'p', toWorkspace: 'code', intent: 'build it' })
+    await tick(60)
+    const report = seen.find((r) => r.fromWorkspace === 'code' && r.toWorkspace === 'assistant' && /could NOT complete/i.test(r.intent))
+    expect(report).toBeTruthy()
+    expect(report!.intent).toContain('compile blew up')
+    expect(starts.includes('assistant')).toBe(true) // the origin was woken to receive the failure notice
   })
 })

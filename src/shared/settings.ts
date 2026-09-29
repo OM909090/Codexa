@@ -60,14 +60,30 @@ export const ProviderSettings = z.object({
   reasoningEffort: ReasoningEffort.default('off'),
   /**
    * Optional cheaper/faster model for SUBAGENTS (mapper/analyzer/fixer/verifier
-   * waves + spawn_subagents). Empty = use the main `model`. Tiering lets the
+   * swarm agents). Empty = use the main `model`. Tiering lets the
    * orchestrator keep a strong model for planning/synthesis while focused,
    * tool-driven subagents run on something faster/cheaper.
    */
   subAgentModel: z.string().default(''),
-  /** Reasoning effort for subagents (mechanical work rarely needs deep thinking).
-   *  Applied only when a subagent model turn runs. */
-  subAgentReasoningEffort: ReasoningEffort.default('low'),
+  /**
+   * Re-enable the task-shape model TIER HEURISTIC for subagents (a cheaper model
+   * for read/summarize work, a stronger one for build work).
+   *
+   * OFF by default: a subagent now INHERITS the master agent's model, because it
+   * is the same assistant doing a delegated piece of the same task. Auto-tiering
+   * meant a subagent silently ran on a different brain — different capabilities,
+   * different vision support, different context window — from the master that
+   * launched it, which is impossible to reason about from the UI. Turn this on
+   * only to trade that uniformity for cost.
+   */
+  subAgentModelAuto: z.boolean().default(false),
+  /**
+   * Reasoning effort for subagents. EMPTY (the default) means INHERIT the master
+   * agent's `reasoningEffort`, so a subagent thinks as hard as the agent that
+   * launched it. Set a value to deliberately override (e.g. 'low' for mechanical
+   * work). Applied only when a subagent model turn runs.
+   */
+  subAgentReasoningEffort: ReasoningEffort.or(z.literal('')).default(''),
   /**
    * Send provider prompt-caching hints (Anthropic `cache_control` on the stable
    * system + tools prefix; OpenAI caches automatically). Cuts input-token cost
@@ -75,6 +91,23 @@ export const ProviderSettings = z.object({
    * schemas are otherwise re-billed every step.
    */
   promptCache: z.boolean().default(true),
+  /**
+   * Lifetime of the Anthropic prompt-cache entries (`cache_control.ttl`).
+   *
+   * `'1h'` (DEFAULT) — cache survives an hour. Writes cost ~2x base input but
+   * reads stay ~0.1x, so it pays for itself after ~3 reuses. This is the right
+   * default for agent work: the compaction hysteresis keeps a LARGE cache-warm
+   * prefix, and with the provider default of 5 minutes any think-pause, tool run,
+   * or user break longer than that forced a full re-write of that whole prefix at
+   * ~1.25x — by far the dominant token cost on long sessions.
+   *
+   * `'5m'` — the provider default. Emits byte-identical requests to omitting the
+   * field, so use it if an endpoint rejects or ignores an explicit `ttl`.
+   *
+   * Ignored when {@link promptCache} is off or on OpenAI-format endpoints (which
+   * cache automatically and expose no TTL control).
+   */
+  promptCacheTtl: z.enum(['5m', '1h']).default('1h'),
   /**
    * Layer 7 — per-model capability OVERRIDES (the user escape hatch). When
    * automatic resolution (provider metadata → curated DB → name/URL heuristics)
@@ -106,14 +139,6 @@ export type ProviderSettings = z.infer<typeof ProviderSettings>
 export function effectiveBaseURL(p: Pick<ProviderSettings, 'type' | 'baseURL'>): string {
   return p.type === 'nvidia' ? NVIDIA_BASE_URL : p.baseURL
 }
-
-/** Per-workspace voice profile — voice is ISOLATED per workspace so the code
- *  workspace and the assistant don't share a brain or speak when they shouldn't. */
-export const VoiceWorkspaceProfile = z.object({
-  /** Whether this workspace's replies are spoken aloud. */
-  speak: z.boolean().default(true)
-})
-export type VoiceWorkspaceProfile = z.infer<typeof VoiceWorkspaceProfile>
 
 export const VoiceSettings = z.object({
   enabled: z.boolean().default(false),
@@ -159,16 +184,69 @@ export const VoiceSettings = z.object({
    * language commitment, not just a size choice.
    */
   sttModel: z.string().default('base'),
+  /**
+   * WHERE speech-to-text runs — chosen INDEPENDENTLY of the TTS engine, so the
+   * user can mix (e.g. local mic transcription + cloud TTS, or cloud STT + local
+   * Kokoro TTS):
+   *  - `local`  the built-in faster-whisper worker (default; offline, private,
+   *             no server needed). `sttModel` above selects its checkpoint.
+   *  - `cloud`  the Kaggle GPU server's `/transcribe` endpoint — high quality,
+   *             low latency on a weak machine. Uses the SAME `cloud` block below
+   *             as cloud TTS (one server does both). If the server is unreachable
+   *             for a clip, that clip falls back to local so voice never dies.
+   */
+  sttSource: z.enum(['local', 'cloud']).default('local'),
   /** Piper prosody variation (noise_scale): 0 = flat/robotic, 1 = expressive.
    *  Piper-specific; ignored by other engines. */
   piperNoise: z.number().min(0).max(1).default(0.667),
-  /** Per-workspace voice isolation (which workspaces speak). */
-  profiles: z
+  /**
+   * Remote TTS engine config — the `chatterbox-cloud` engine.
+   *
+   * Chatterbox is a ~0.5B expressive multilingual model too heavy for the live
+   * island on CPU (~2 s first word), so it runs on a free Kaggle T4 GPU behind a
+   * cloudflared tunnel and Codexa talks to it over HTTP. It is SELECTABLE (set
+   * `engine: 'chatterbox-cloud'`) for expressive / non-realtime / Hindi work;
+   * Kokoro stays the local default for the instant island path. Nothing in this
+   * block affects the local engines (kokoro/piper/kitten).
+   *
+   * `endpoint`/`token` point at the running server (the trycloudflare URL + its
+   * bearer token; both rotate per Kaggle session). `endpoint` is a plain editable
+   * field — the user has to see and paste the tunnel URL, and it is not a
+   * credential. `token` IS a credential and is registered in `SECRET_PATHS`:
+   * encrypted at rest, redacted in the renderer DTO and never written to a log.
+   * It used to be treated as "plain editable, not a redacted secret" like the
+   * endpoint, which leaked a live bearer token to every renderer and to the log
+   * file. `model`/`voice` and the `exaggeration`/
+   * `cfgWeight`/`language` knobs are the server's own synthesis controls,
+   * surfaced 1:1 in Settings and sent on every /synth request. The Settings UI
+   * populates the model/voice choices by probing the live server, never hardcoded.
+   */
+  cloud: z
     .object({
-      assistant: VoiceWorkspaceProfile.default(() => VoiceWorkspaceProfile.parse({})),
-      code: VoiceWorkspaceProfile.default(() => VoiceWorkspaceProfile.parse({}))
+      /** Base URL of the Chatterbox server (cloudflared tunnel); trailing slash trimmed. */
+      endpoint: z.string().default(''),
+      /** Bearer token the server requires (sent as `Authorization: Bearer <token>`). */
+      token: z.string().default(''),
+      /** Server model id to synthesize with (e.g. 'multilingual-v3' or a Hindi pack). */
+      model: z.string().default('multilingual-v3'),
+      /** Selected server voice id ('default' = the model's built-in speaker). */
+      voice: z.string().default('default'),
+      /** Expressiveness 0–1 (Chatterbox `exaggeration`); higher = more emotive. */
+      exaggeration: z.number().min(0).max(1).default(0.5),
+      /** CFG / pace weight 0–1 (Chatterbox `cfg_weight`); lower = faster, looser. */
+      cfgWeight: z.number().min(0).max(1).default(0.5),
+      /** Default synthesis language id; Devanagari text is auto-routed to 'hi'. */
+      language: z.string().default('en')
     })
-    .default(() => ({ assistant: { speak: true }, code: { speak: true } })),
+    .default(() => ({
+      endpoint: '',
+      token: '',
+      model: 'multilingual-v3',
+      voice: 'default',
+      exaggeration: 0.5,
+      cfgWeight: 0.5,
+      language: 'en'
+    })),
   /** WebAudio earcon blips in the island (listen / done / error chimes). */
   earcons: z.boolean().default(true),
   /**
@@ -184,36 +262,29 @@ export const VoiceSettings = z.object({
    */
   bargeIn: z.boolean().default(true),
   /**
-   * Endpointing: how long a run of silence AFTER real speech ends ONE captured
-   * clip (a "phrase"). Kept SHORT and paired with `aggregateMs`: a phrase that
-   * ends on a mid-thought pause is finalized quickly, then stitched back onto
-   * the next phrase by the aggregation window — so short endpointing never cuts
-   * the user off, it just lets the aggregator do the "wait for more" job. The
-   * mic keeps listening indefinitely; only real speech followed by this much
-   * silence finalizes a clip. Range 0.5–5s; default 0.9s.
+   * Endpointing: how long a run of silence AFTER real speech ends one captured
+   * utterance, which is then transcribed and answered at once — there is no
+   * further "wait for more" window. If the owner turns out to still be talking,
+   * the reply is held (never spoken over them) and their next words take it over,
+   * so a short endpoint makes replies fast without cutting anyone off. The mic
+   * keeps listening indefinitely. Range 0.25–5 s; default 0.35 s.
    */
-  // Range 0.25–5 s; default 0.35 s. The previous 0.9 s default was the single
-  // largest unconditional delay in the voice loop — it fired on EVERY turn, after
-  // the user had already stopped speaking. It is safe to be this aggressive
-  // because `aggregateMs` re-stitches a phrase that was cut at a mid-thought
-  // pause, so a short endpoint finalizes fast without ever cutting the user off.
   endpointMs: z.number().int().min(250).max(5000).default(350),
-  /**
-   * Aggregation window (ms) — how long to keep waiting for MORE speech before
-   * answering. The owner's turn-taking model, and the pause the assistant leaves
-   * before it responds.
-   *
-   * This sits ON TOP of `endpointMs` (which ends one clip). Each finalized clip
-   * is transcribed and buffered, and this window (re)starts; while the user keeps
-   * talking in bursts the deadline keeps sliding, so several sentences become ONE
-   * turn. Only after this much continuous silence is the whole buffer dispatched
-   * to the agent (listening → thinking). 0 → floored to 250 ms. Default 2 s.
-   */
-  aggregateMs: z.number().int().min(0).max(10_000).default(2_000),
   /** Hard cap for one renderer VAD utterance clip. Prevents runaway recordings. */
   maxSegmentMs: z.number().int().min(5_000).max(60_000).default(15_000),
   /** Per-utterance STT worker timeout. Larger Whisper models need more time. */
   sttTimeoutMs: z.number().int().min(15_000).max(180_000).default(60_000),
+  /**
+   * After DICTATION into the composer stops, run the raw transcript through the
+   * model once to fix punctuation, filler words and obvious mis-hearings.
+   *
+   * Applies only to composer dictation, never to spoken conversation (the island),
+   * where the agent sees the transcript directly and an extra hop would add
+   * latency to every turn. Costs one small completion per dictation session; turn
+   * it off to keep dictation fully offline. The deterministic noise filter runs
+   * either way, so junk is kept out of the input box regardless.
+   */
+  refineDictation: z.boolean().default(true),
   /**
    * When the app switches to the island, auto-trigger a spoken greeting from the
    * agent and then enter continuous wake-word listening — no manual mic click.
@@ -280,29 +351,136 @@ export const WhatsAppSettings = z.object({
    */
   groupAllowAnyone: z.boolean().default(false),
   /**
-   * How many recent group messages are handed to the agent as context when it
-   * is summoned, so it understands the ongoing conversation instead of replying
-   * cold. 0 disables context seeding.
+   * How many recent group messages SEED the agent's first turn in a group (each
+   * later turn gets everything since its previous reply instead). The complete
+   * history is always in the group's transcript file. 0 disables the seed.
    */
-  groupContextDepth: z.number().int().min(0).max(100).default(25)
+  groupContextDepth: z.number().int().min(0).max(500).default(50),
+  /** Same as {@link groupContextDepth}, for direct chats. */
+  dmContextDepth: z.number().int().min(0).max(500).default(40),
+  /**
+   * Write the FULL synced history of every chat to
+   * `~/.codexa/workspaces/whatsapp/<chat>/chat-history.md` — the folder the
+   * agent's file tools use for that chat — so nothing older than the prompt's
+   * window is out of reach.
+   */
+  syncTranscripts: z.boolean().default(true),
+  /**
+   * Ask the linked phone for OLDER history of recently active chats (one small
+   * on-demand request per chat per app run), so the store — and the transcripts —
+   * keep deepening past the window WhatsApp syncs at link time.
+   */
+  deepHistorySync: z.boolean().default(true),
+  /**
+   * Optional line appended to every reply the AGENT sends, e.g. "— Om's
+   * assistant 🤖", so contacts (and the owner) can tell the assistant's messages
+   * from the owner's own. Empty = no signature.
+   */
+  replySignature: z.string().max(80).default(''),
+  /**
+   * While the agent works on a reply: 'placeholder' posts "💭 Thinking…" and
+   * edits it into the answer; 'none' posts nothing until the answer is ready.
+   */
+  thinkingIndicator: z.enum(['placeholder', 'none']).default('placeholder')
 })
 export type WhatsAppSettings = z.infer<typeof WhatsAppSettings>
 
 /**
  * Free, unlimited web search via a self-hosted SearXNG instance
  * (github.com/vksco/free-web-search — SearXNG wrapped in Docker). No API keys,
- * no rate limits. `endpoint` is the local SearXNG JSON API; `engines` is an
- * optional default comma-list (empty = all 70+ engines). The endpoint host is
- * added to SafeFetch's allow-list so the SSRF firewall permits this one local
- * target while still blocking every other private address.
+ * no rate limits. `endpoint` is the local SearXNG JSON API; `engines` is the
+ * comma-list of engines to query. It defaults to a CURATED set because several
+ * default SearXNG engines (startpage, brave, qwant, mojeek) chronically
+ * CAPTCHA/rate-limit a self-hosted instance — when enough of them fail at once,
+ * an all-engines query collapses to ZERO results intermittently (the "search
+ * returns nothing" symptom). Pinning bing/duckduckgo/google/wikipedia/github/
+ * stackoverflow keeps results consistent (bing is the reliable anchor). Set to
+ * "" to query every engine (NOT recommended for a self-hosted instance). The
+ * endpoint host is added to SafeFetch's allow-list so the SSRF firewall permits
+ * this one local target while still blocking every other private address.
  */
+/**
+ * Is `value` a SearXNG endpoint we are willing to trust by NAME?
+ *
+ * This predicate is a security boundary, not a formatting check.
+ * `WebSearchTools` passes the endpoint's host into `safeFetch`'s `allowHosts`,
+ * which is the documented BYPASS of the SSRF firewall — the host is exempted from
+ * DNS resolution and the private-address check, because a self-hosted SearXNG is
+ * meant to be on localhost.
+ *
+ * With a free-form `z.string()`, saving `endpoint: 'http://169.254.169.254'` (or
+ * any internal hostname) made that host trusted by name, and every subsequent
+ * `web_search` call would fetch it happily. The agent could then read the cloud
+ * metadata service through a tool it is allowed to call without approval.
+ *
+ * The endpoint must therefore be an explicit loopback address. A user running
+ * SearXNG on another machine has to put it behind a loopback proxy — which is the
+ * correct posture anyway, since the firewall exemption is what is being granted.
+ */
+export function isAllowedSearchEndpoint(value: string): boolean {
+  if (!value) return true // empty → the tool treats search as unconfigured
+  let url: URL
+  try {
+    url = new URL(value)
+  } catch {
+    return false
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false
+  if (url.username || url.password) return false
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return true
+  // The whole 127/8 loopback range.
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)
+}
+
 export const SearchSettings = z.object({
   enabled: z.boolean().default(true),
-  endpoint: z.string().default('http://localhost:8888'),
+  /**
+   * SearXNG base URL. LOOPBACK ONLY — see {@link isAllowedSearchEndpoint} for
+   * why this is validated rather than free-form: its host is granted an
+   * exemption from the SSRF firewall.
+   */
+  endpoint: z
+    .string()
+    .default('http://localhost:8888')
+    .refine(isAllowedSearchEndpoint, {
+      message:
+        'The search endpoint must be a loopback URL (http://localhost:8888, http://127.0.0.1:8888). ' +
+        'Its host is exempted from the SSRF firewall, so a non-local address would let web_search reach ' +
+        'internal services. Put a remote SearXNG behind a local proxy instead.'
+    }),
+  /**
+   * Comma-separated SearXNG engine names to pin EVERY query to. Empty (the
+   * default) means the web-search tool queries its verified-working general
+   * set (`bing,yandex,yep` — live-probed; SearXNG's own default routing is
+   * skipped because its mix CAPTCHAs/rate-limits a self-hosted instance and
+   * returns empty for most queries).
+   *
+   * WHY THE DEFAULT IS EMPTY: it used to be
+   * {@link RETIRED_SEARCH_ENGINE_DEFAULT} — a fixed six-engine list that mixed
+   * general-web engines with the `github`/`stackoverflow` IT verticals. Because
+   * `engines=` OVERRIDES SearXNG's category routing, every query was served by
+   * that mix: a current-affairs search spent slots on code verticals, which
+   * return unrelated hits with empty `content` snippets. Leaving it empty lets
+   * the tool use the working set. Setting it is still supported for anyone who
+   * wants a deliberate, narrow engine set (an empty pinned result falls back
+   * to the working set once).
+   */
   engines: z.string().default(''),
   /** Cap on results returned per query (the agent may request fewer). */
   maxResults: z.number().int().min(1).max(50).default(10)
 })
+
+/**
+ * The retired `search.engines` default, kept ONLY so the boot-time settings
+ * migration can recognize it and clear it.
+ *
+ * A zod default applies to an ABSENT field, and this value was materialized into
+ * every existing `settings.json` the first time it was written — so changing the
+ * default alone would have fixed new installs and left every current one pinned
+ * to the bad engine mix. See `ConfigService.load`.
+ */
+export const RETIRED_SEARCH_ENGINE_DEFAULT = 'bing,duckduckgo,google,wikipedia,github,stackoverflow'
 export type SearchSettings = z.infer<typeof SearchSettings>
 
 /**
@@ -312,9 +490,38 @@ export type SearchSettings = z.infer<typeof SearchSettings>
  * the deliberately-raised `commandTimeoutMs` and `treeMaxDepth`) so an untuned
  * install behaves exactly as before. Consumers read via `config.get().limits.*`.
  */
+/**
+ * An integer limit that is CLAMPED into `[min, max]` rather than rejected.
+ *
+ * Rejection is the wrong failure for a limit. `ConfigService.recover()` salvages
+ * an invalid settings file one top-level SECTION at a time, so a single
+ * out-of-range limit reset EVERY limit the owner had tuned back to its default.
+ * Clamping keeps the rest and moves the bad value to the nearest sane one.
+ * Fractions are rounded. A value that is not a number at all still fails, as
+ * before.
+ *
+ * The ceilings also guard timers: `setTimeout` treats any delay above 2^31-1 ms
+ * (~24.8 days) as 1 ms, so an "effectively infinite" timeout became an instant
+ * one.
+ */
+function clampedInt(min: number, max: number, fallback: number) {
+  return z
+    .number()
+    .transform((v) => Math.min(max, Math.max(min, Math.round(v))))
+    .default(fallback)
+}
+
+/** Longest a single timer-backed limit may be (24h; well under setTimeout's 2^31-1 ms). */
+export const MAX_TIMER_LIMIT_MS = 24 * 60 * 60 * 1000
+
 export const OperationalLimits = z.object({
-  /** run_command hard timeout. Raised from the old 20s so real builds finish. */
-  commandTimeoutMs: z.number().int().min(1_000).default(600_000),
+  /**
+   * run_command hard timeout. Raised from the old 20s so real builds finish.
+   * Clamped to [10s, 24h]: below ~10s even `git status` on a cold cache or a
+   * small test run is killed. A stored 1000 (one second) had made nearly every
+   * command fail with "timed out", with no UI left to change it.
+   */
+  commandTimeoutMs: clampedInt(10_000, MAX_TIMER_LIMIT_MS, 600_000),
   /** Captured stdout/stderr cap before truncation (was 128 KiB). */
   commandOutputBytes: z.number().int().min(16 * 1024).default(1024 * 1024),
   /** Largest file read_file will load into memory. */
@@ -323,18 +530,25 @@ export const OperationalLimits = z.object({
   treeMaxDepth: z.number().int().min(1).default(8),
   /** Directory tree total-node cap. */
   treeMaxNodes: z.number().int().min(100).default(4_000),
-  /** Provider retry attempts on transient failures (was fixed 10). */
-  providerMaxRetries: z.number().int().min(0).default(6),
-  /** Cumulative retry-wait ceiling before fast-failing a stuck provider. */
-  providerRetryBudgetMs: z.number().int().min(0).default(90_000),
-  /** Orchestrator runaway-loop ceiling (was MAX_STEPS = 500). */
-  maxSteps: z.number().int().min(1).default(500),
+  /** Provider retry attempts on transient failures (was fixed 10). Clamped to [0, 20]. */
+  providerMaxRetries: clampedInt(0, 20, 6),
+  /**
+   * Wall-clock retry ceiling for one provider request before it fails fast.
+   * Clamped to [0, 10 min]; beyond that a dead endpoint just holds the turn.
+   */
+  providerRetryBudgetMs: clampedInt(0, 10 * 60_000, 90_000),
+  /**
+   * Orchestrator runaway-loop ceiling (was MAX_STEPS = 500). Clamped to
+   * [1, 10 000]. That is still hours of continuous autonomous work, but it keeps
+   * a backstop when the token budget is set to unlimited (0). A stored
+   * 999 999 999 had removed the only bound on a loop the detector cannot see
+   * (e.g. two calls alternating).
+   */
+  maxSteps: clampedInt(1, 10_000, 500),
   /** Concurrent subagents. */
   subAgentMaxParallel: z.number().int().min(1).max(16).default(4),
-  /** ReAct steps allowed per subagent. */
-  subAgentMaxSteps: z.number().int().min(1).default(60),
-  /** How long a blocked subagent waits for human guidance. */
-  subAgentInterventionMs: z.number().int().min(1_000).default(600_000),
+  /** ReAct steps allowed per subagent. Clamped to [1, 2 000] for the same reason as maxSteps. */
+  subAgentMaxSteps: clampedInt(1, 2_000, 60),
   /** Cumulative token budget for one parent task's subagent waves (input+output
    *  across every subagent it spawns). 0 = unbounded. Stops a fan-out of many
    *  subagents burning tokens without a ceiling. */
@@ -343,23 +557,48 @@ export const OperationalLimits = z.object({
    *  + all parallel subagents). Prevents a thundering herd of 429s when many
    *  subagents stream at once. 0 = unbounded. */
   providerMaxConcurrent: z.number().int().min(0).max(64).default(6),
-  /** Live memory window size (turns) before older turns roll into the digest. */
-  memoryWindowSize: z.number().int().min(10).default(400),
-  /** Absolute cap (tokens) on the per-turn VERBATIM conversation history re-sent
-   *  to the model each ReAct step; older turns fold into the rolling digest
-   *  (compressed, not lost). This is the dominant token drain on long tool-heavy
-   *  tasks — on a 1M-window model the old `window * 0.5` reserved ~500k tokens of
-   *  history PER STEP. 0 = fall back to the window-ratio (legacy, unbounded). */
-  historyTokenBudget: z.number().int().min(0).default(64_000),
+  /** Live memory window size (TURNS) before older turns roll into the digest.
+   *  This is a safety valve, not the primary gate: the real governor is the
+   *  token-based compaction hysteresis (fill to 85% of the usable context, then
+   *  compact to the ~10% carryover). It is deliberately generous so the TOKEN
+   *  trigger fires first — at the old 400 a light-turn session (~500 tokens/turn)
+   *  capped the live window near 200k, so on a 1M-window model the token trigger
+   *  could never fire and turns rolled into the digest far earlier than needed. */
+  memoryWindowSize: z.number().int().min(10).default(2_000),
+  /** Size (tokens) of the VERBATIM tail a compaction cycle keeps. Every turn
+   *  re-sends the whole conversation until the calibrated context reaches 85% of
+   *  the usable capacity; the cycle then folds older turns into the session
+   *  summary and keeps this much recent history verbatim. 0 (DEFAULT) = AUTO: 10%
+   *  of the usable capacity. A POSITIVE value overrides that carryover size. */
+  historyTokenBudget: z.number().int().min(0).default(0),
   /** Runaway ceiling (tokens) for ONE task turn, counting FRESH (non-cache-read)
    *  input + output — the real new-token spend, not the re-sent cached prefix.
    *  Stops a pathological loop; not a normal-work budget. 0 = UNLIMITED (no token
    *  ceiling; runaway protection then relies on the loop detector + maxSteps).
-   *  A genuinely absent value falls back to the 2M default. */
-  taskTokenBudget: z.number().int().min(0).default(2_000_000),
+   *  Sized for a LARGE window: cache WRITES count as fresh input (only cache
+   *  reads are excluded), so on a 1M-window model working near the compaction
+   *  trigger a single cache re-creation charges ~900k. At the old 2M ceiling two
+   *  such re-creations (e.g. after the cache TTL lapses mid-task) aborted a
+   *  perfectly healthy long task. 20M still catches a true runaway loop. */
+  taskTokenBudget: z.number().int().min(0).default(20_000_000),
   /** Token budget for the rolling conversation digest pinned into the prompt
-   *  every turn. Larger = more retained context, higher per-turn input cost. */
-  memoryDigestTokenBudget: z.number().int().min(200).default(1_200),
+   *  every turn — the compressed record of everything older than the live window,
+   *  and the part of the post-compaction CARRYOVER that carries continuity.
+   *  0 (DEFAULT) = AUTO: 1.5% of the active model's context window, clamped to
+   *  [2k, 32k] (see `digestBudgetFor`). It is also the digest's RESERVED share of
+   *  the prompt, so the summary is never dropped for lack of room. A positive
+   *  value is a manual override. Larger = better recall of earlier work, higher
+   *  per-turn cost. */
+  memoryDigestTokenBudget: z.number().int().min(0).default(0),
+  /** Use the LLM to WRITE the post-compaction carryover summary instead of the
+   *  deterministic (regex/section) digest. When the calibrated context crosses
+   *  85% of the usable capacity and is compacted to the ~10% carryover, the model
+   *  itself summarizes what was dropped — capturing intent, decisions, and what's
+   *  left far better than the heuristic. The deterministic digest is ALWAYS
+   *  produced first as the always-available fallback. A typed turn waits for the
+   *  summary (bounded, 90 s) so the turn that compacted already carries it; a
+   *  voice turn writes it in the background. ON by default. */
+  llmCompaction: z.boolean().default(true),
   /** Token budget for the cross-session knowledge block pinned into the system
    *  prompt (people/projects/facts/topics). Larger = more recall, higher cost. */
   knowledgeContextTokenBudget: z.number().int().min(0).default(800),
@@ -368,35 +607,263 @@ export const OperationalLimits = z.object({
   experienceTokenBudget: z.number().int().min(0).default(500),
   /** Fully-OFFLINE semantic recall: blend a LOCAL embedding-similarity score
    *  into knowledge-graph retrieval so relevant facts are recalled even when the
-   *  wording differs (lexical FTS misses them). OFF by default — it activates a
-   *  local embedding model (no provider/network, no chat dependency); when off,
-   *  or when the local model isn't installed, retrieval stays purely lexical and
-   *  nothing changes. Never calls the chat provider for embeddings. */
-  semanticRecall: z.boolean().default(false),
+   *  wording differs (lexical FTS misses them). Also powers the hybrid
+   *  `search_knowledge` RAG over the whole graph.
+   *
+   *  ON by default. It activates a LOCAL embedding model — no provider, no
+   *  network, no chat dependency, no cost — and is self-disabling: when the model
+   *  is not installed (`npm run setup:embeddings`) every retrieval path degrades
+   *  to exactly the prior lexical behaviour and reports `embeddings.unavailable`
+   *  once, so enabling it by default cannot break a machine that lacks the model.
+   *  It defaulted to OFF while the local model was optional, which meant the
+   *  embedding layer shipped inert and semantic recall silently never happened.
+   *  Never calls the chat provider for embeddings. */
+  semanticRecall: z.boolean().default(true),
   /** Max decoded mic audio bytes accepted over IPC for one utterance. */
   voiceAudioMaxBytes: z.number().int().min(256 * 1024).max(64 * 1024 * 1024).default(9 * 1024 * 1024)
 })
 export type OperationalLimits = z.infer<typeof OperationalLimits>
 
 /**
- * Desktop-control settings. Two engines coexist:
- *   • BACKGROUND (cua-driver) — the default. Drives apps without moving the
- *     user's real pointer or stealing focus, element-aware (AT-SPI), with a
- *     painted agent cursor + trajectory "live tracks".
- *   • FOREGROUND (xdotool) — the visible takeover, used when the user
- *     explicitly asks for foreground control.
- * The agent uses `defaultMode` unless the user asks for a specific mode. When
- * cua-driver isn't installed/running, background requests transparently fall
- * back to the foreground engine so desktop control never dead-ends.
+ * Update-detection settings. On launch (and, if configured, periodically)
+ * Codexa polls {@link feedUrl} for the latest published version and, when a
+ * newer one exists, surfaces an "update available" banner. It only DETECTS and
+ * notifies — it never downloads or installs.
+ *
+ * `feedUrl` is EMPTY by default, so update detection is a complete NO-OP until
+ * the owner points it at their web endpoint: the app ships inert and never calls
+ * an unconfigured host. The service appends platform/arch/channel/current-version
+ * query params so one endpoint can serve the right build per OS.
  */
-export const DesktopControlSettings = z.object({
-  defaultMode: z.enum(['background', 'foreground']).default('background'),
-  /** Master switch for the cua-driver background engine. Off ⇒ xdotool only. */
-  cuaEnabled: z.boolean().default(true),
-  /** Explicit cua-driver binary path. Empty ⇒ auto-detect (~/.local/bin, PATH). */
-  cuaBinPath: z.string().default('')
+export const UpdateSettings = z.object({
+  /** The update-manifest URL to poll (JSON; see UpdateService). Empty = disabled. */
+  feedUrl: z.string().default(''),
+  /** Check once shortly after each launch (the "every load" detection point). */
+  checkOnLaunch: z.boolean().default(true),
+  /** Release channel requested from the feed. */
+  channel: z.enum(['stable', 'beta']).default('stable'),
+  /** Re-check interval while running, in hours (0 = launch-only). */
+  intervalHours: z.number().int().min(0).max(168).default(6)
 })
-export type DesktopControlSettings = z.infer<typeof DesktopControlSettings>
+export type UpdateSettings = z.infer<typeof UpdateSettings>
+
+/**
+ * Which engine backs the agent-driven browser.
+ *
+ *  • `embedded`  — the in-window Electron WebContentsView (default). Fully
+ *    self-contained, no external dependency. This is the safe fallback the app
+ *    has always shipped.
+ *  • `browseros` — attach to an EXTERNAL BrowserOS Chromium over the DevTools
+ *    Protocol and drive it with playwright-core. Codexa issues every action; the
+ *    BrowserOS built-in agent is never used. Requires BrowserOS to be running
+ *    with remote debugging on `cdpUrl`. Browsing happens in the BrowserOS window
+ *    (not embedded in-app). Reverting is just flipping this back to `embedded`.
+ */
+export const BrowserSettings = z.object({
+  /**
+   * Which browser(s) the agent can drive, and which one mirrors live in the
+   * render area:
+   *  - 'embedded'  → only Codexa's own in-process browser (default; unchanged).
+   *  - 'browseros' → only BrowserOS, driven via its built-in MCP server.
+   *  - 'both'      → both are available and the agent picks per task.
+   * Reverting is just flipping this back to 'embedded'.
+   */
+  engine: z.enum(['embedded', 'browseros', 'both']).default('both'),
+  /**
+   * BrowserOS's built-in MCP server endpoint — the DRIVE path (the agent calls
+   * BrowserOS's own tools: tabs/navigate/snapshot/act/read/screenshot/… plus
+   * `execute_action` for its 40+ app integrations). Loopback, so it bypasses the
+   * https-only MCP guard.
+   *
+   * PORTS ARE OWNED BY BROWSEROS, not by us: it writes
+   * `<user-data-dir>/.browseros/config.json` with `ports.cdp=9100`,
+   * `ports.proxy=9000`, `ports.server=9200`. Hence 9200 here and 9100 below.
+   */
+  browserOsMcpUrl: z.string().default('http://127.0.0.1:9200/mcp'),
+  /** BrowserOS Chromium DevTools endpoint — used ONLY to screencast a live,
+   *  view-only mirror into the render area (no driving happens over CDP).
+   *  This is BrowserOS's own `ports.cdp`. */
+  cdpUrl: z.string().default('http://127.0.0.1:9100'),
+  /**
+   * Executable Codexa launches for BrowserOS. Empty ⇒ use the managed install at
+   * `~/.config/codexa/browseros/squashfs-root/AppRun` (the AppImage is
+   * pre-extracted because this platform may lack FUSE2).
+   *
+   * NEVER pass `--remote-debugging-port` to it: overriding the port breaks the
+   * bundled `browseros_server` (it expects CDP on its configured 9100), which
+   * then crash-loops and the MCP endpoint never comes up.
+   */
+  browserOsPath: z.string().default(''),
+  /** Profile/user-data dir for the BrowserOS instance Codexa launches. Empty ⇒
+   *  `~/.config/codexa/browseros/profile`. */
+  browserOsProfileDir: z.string().default(''),
+  /**
+   * WHICH profile inside that user-data dir to open (Chromium
+   * `--profile-directory`), e.g. `Default`, `Profile 1`, `Profile 2`. This is how
+   * the agent inherits the owner's real signed-in session: point it at the profile
+   * where the owner is logged into Google/etc. and every navigation carries those
+   * cookies, so Google-auth flows complete without re-entering credentials.
+   * Defaults to `Default` — always naming a profile explicitly means BrowserOS
+   * never shows its profile-picker window, which the agent cannot click through.
+   * Keep exactly ONE profile in the user-data dir for the same reason.
+   */
+  browserOsProfileDirectory: z.string().default('Default'),
+  /** Let the agent auto-launch BrowserOS on demand (and close it when done). */
+  autoLaunch: z.boolean().default(true),
+  /** Upper bound (ms) on the initial CDP attach before the mirror gives up. */
+  attachTimeoutMs: z.number().int().min(1_000).max(120_000).default(15_000),
+  /** Upper bound (ms) to wait for a freshly-launched BrowserOS to report healthy
+   *  on `/system/health` before giving up. Cold start is slow (large binary). */
+  launchTimeoutMs: z.number().int().min(5_000).max(300_000).default(90_000)
+})
+export type BrowserSettings = z.infer<typeof BrowserSettings>
+
+/**
+ * Native computer-use settings. The agent controls the REAL desktop (apps,
+ * windows, keyboard, mouse, AT-SPI element reads, screenshots) through the
+ * EXTERNAL Cua Driver MCP server (trycua/cua — `cua-driver mcp`), which drives
+ * apps in the BACKGROUND via AT-SPI + XTEST without stealing focus. Cua Driver
+ * is a native binary installed out-of-band (`curl -fsSL https://cua.ai/driver/
+ * install.sh | bash`); Codexa launches it through a `node` shim. Its tools
+ * register as `mcp__cua-driver__*` (the lazy `computer` group) once the agent
+ * opens it with `computer_use_start`.
+ */
+export const ComputerUseSettings = z.object({
+  /** Master switch. Off ⇒ `computer_use_start` refuses to launch the server. */
+  enabled: z.boolean().default(true),
+  /**
+   * Intent to allow the agent's shell (`shell_execute`) through Cua Driver.
+   * RESERVED: Cua Driver gates shell by its own permission mode/policy and the
+   * engine runs in `standard` mode (no shell); this flag is NOT auto-escalated
+   * to `unrestricted`, so enabling shell is a deliberate, separate Cua Driver
+   * configuration step. OFF by default (highest-blast-radius capability).
+   */
+  enableShell: z.boolean().default(false)
+})
+export type ComputerUseSettings = z.infer<typeof ComputerUseSettings>
+
+/**
+ * Remotion Studio (opt-in) — a bundled Remotion project + stdio MCP server that
+ * renders motion-graphics video (spring entrances, Ken Burns, dissolves, kinetic
+ * word-by-word captions) from the assistant/code workspaces. Other video editing
+ * goes through whichever MCP servers the owner configures. This gate keeps it
+ * completely inert until the owner turns it on; the first `remotion_start`
+ * provisions it (copy + npm install + headless render browser).
+ */
+export const RemotionSettings = z.object({
+  /** Master switch. Off ⇒ `remotion_start` refuses to launch the server. */
+  enabled: z.boolean().default(false)
+})
+export type RemotionSettings = z.infer<typeof RemotionSettings>
+
+/**
+ * Persisted CODE-workspace state so a restart resumes where the user was: the
+ * last-opened project folder (auto-reopened on boot) and a bounded, deduped,
+ * most-recent-first history of opened folders (the click-to-reimport list).
+ * Paths only — never file contents. Empty defaults = "no project opened yet".
+ */
+export const CodeWorkspaceSettings = z.object({
+  /** Absolute path of the most recently opened project folder ('' = none). */
+  lastProjectDir: z.string().default(''),
+  /** Most-recent-first history of opened project folders (deduped, bounded). */
+  recentProjects: z.array(z.string()).default([])
+})
+export type CodeWorkspaceSettings = z.infer<typeof CodeWorkspaceSettings>
+
+/**
+ * KNOWLEDGE FABRIC (LightRAG + Qdrant) — the graph-RAG + hybrid-vector retrieval
+ * layer that sits behind the Knowledge Gateway, alongside the always-present
+ * SQLite knowledge graph.
+ *
+ * OFF by default and SELF-DISABLING, exactly like `limits.semanticRecall`: with
+ * this disabled — or when Qdrant is unreachable / LightRAG is not installed —
+ * every retrieval path degrades to the built-in SQLite knowledge graph and the
+ * fabric reports `knowledge.fabric_unavailable` once. So enabling it by default
+ * could never break a machine that lacks the two out-of-process services; the
+ * owner turns it on after `npm run setup:knowledge-fabric`.
+ *
+ * Both services are LOCAL: Qdrant over loopback (default 127.0.0.1:6333) and the
+ * LightRAG server as a managed Python sidecar (default 127.0.0.1:9621). Neither
+ * key is ever required for a loopback deployment; when set they are redacted +
+ * encrypted like every other secret (see SECRET_KEYS).
+ */
+export const QdrantSettings = z.object({
+  /** Base URL of the local Qdrant instance. Loopback only unless https+public. */
+  url: z.string().default('http://127.0.0.1:6333'),
+  /** Optional API key (blank for a local, auth-less instance). */
+  apiKey: z.string().default(''),
+  /** Collection name for Codexa's knowledge points (dense + sparse per point). */
+  collection: z.string().default('codexa_knowledge')
+})
+export type QdrantSettings = z.infer<typeof QdrantSettings>
+
+export const LightRagSettings = z.object({
+  /** Spawn + supervise the LightRAG server as a local Python sidecar. When
+   *  false, the fabric expects an already-running server at host:port. */
+  autostart: z.boolean().default(true),
+  host: z.string().default('127.0.0.1'),
+  port: z.number().int().min(1).max(65535).default(9621),
+  /** LightRAG working dir (its own graph/kv/vector store). Blank ⇒ a managed
+   *  folder under the Codexa data dir (`<dataDir>/knowledge-fabric/lightrag`). */
+  workingDir: z.string().default(''),
+  /** Optional server API key header (blank for a local, auth-less sidecar). */
+  apiKey: z.string().default(''),
+  /** Retrieval mode LightRAG uses for a query: local | global | hybrid | mix | naive. */
+  mode: z.enum(['local', 'global', 'hybrid', 'mix', 'naive']).default('mix'),
+  /** Max time (ms) to wait for LightRAG's graph SYNTHESIS during a knowledge_query
+   *  before the query returns its structured evidence WITHOUT the synthesis. Kept
+   *  below the ReAct tool timeout so a slow (high-reasoning) model can't time out
+   *  the whole tool — the fast SQLite+Qdrant hits always come back. */
+  queryTimeoutMs: z.number().int().min(1000).max(120000).default(20000),
+  /** Feed conversation CONTENT into LightRAG's graph (entity/relationship
+   *  extraction). This runs on the configured LLM binding — with `codexa` that is
+   *  YOUR connected model, so a large backfill costs real tokens. Qdrant vector
+   *  ingestion (local embeddings, free) is always on regardless; turning this off
+   *  keeps semantic recall working while skipping the costly graph build. */
+  ingest: z.boolean().default(true),
+  /** LLM binding LightRAG uses for graph extraction + query synthesis.
+   *   • `codexa` (DEFAULT) — routes through the loopback bridge to Codexa's OWN
+   *     connected provider/model, so LightRAG uses exactly the LLM you configured
+   *     (no second key, no separate model).
+   *   • `ollama` — a local Ollama at `llmHost` running `llmModel`.
+   *   • `openai` — an OpenAI-compatible endpoint at `llmHost`. */
+  llmBinding: z.string().default('codexa'),
+  /** Model id for `ollama`/`openai` bindings. Empty for `codexa` (the bridge uses
+   *  whatever model Codexa's provider is configured with). */
+  llmModel: z.string().default(''),
+  llmHost: z.string().default('http://127.0.0.1:11434'),
+  /** Embedding binding LightRAG uses for its OWN internal vectors.
+   *   • `codexa` (DEFAULT) — routes through the loopback bridge to Codexa's LOCAL
+   *     embedding model (BAAI/bge-small-en-v1.5, 384-dim), the SAME model that
+   *     feeds Qdrant, so there is exactly one embedding space and no extra model.
+   *   • `ollama` / `openai` — an external embedder at `embeddingHost`. */
+  embeddingBinding: z.string().default('codexa'),
+  embeddingModel: z.string().default('bge-small-en-v1.5'),
+  embeddingHost: z.string().default('http://127.0.0.1:11434'),
+  /** Concurrent LLM calls LightRAG may make for graph extraction. With the
+   *  `codexa` binding these run on YOUR model and compete with your chats, so
+   *  the default is one at a time (LightRAG's own default is 4). */
+  maxAsync: z.number().int().min(1).max(8).catch(1).default(1),
+  /** Backpressure: LightRAG refuses new documents (HTTP 429) once this many are
+   *  queued for extraction, so a slow model cannot accumulate an unbounded
+   *  backlog; the ingestor pauses and resumes when the queue drains. 0 = no cap. */
+  maxPendingDocs: z.number().int().min(0).max(1000).catch(16).default(16)
+})
+export type LightRagSettings = z.infer<typeof LightRagSettings>
+
+export const KnowledgeFabricSettings = z.object({
+  /** Master switch. OFF ⇒ the Knowledge Gateway uses only the SQLite graph
+   *  (current behaviour). ON ⇒ it ALSO ingests into + retrieves from LightRAG and
+   *  Qdrant, fusing all three. Self-disabling when a service is unreachable. */
+  enabled: z.boolean().default(false),
+  /** Dense-vector dimensionality for the Qdrant collection. Must equal the local
+   *  embedder's output (BAAI/bge-small-en-v1.5 ⇒ 384). Changing it requires a
+   *  fresh collection (a re-embed), so it is fixed unless the embedder changes. */
+  embedDim: z.number().int().min(1).max(8192).default(384),
+  qdrant: QdrantSettings.default(() => QdrantSettings.parse({})),
+  lightrag: LightRagSettings.default(() => LightRagSettings.parse({}))
+})
+export type KnowledgeFabricSettings = z.infer<typeof KnowledgeFabricSettings>
 
 export const Settings = z.object({
   provider: ProviderSettings.default(() => ProviderSettings.parse({})),
@@ -406,7 +873,12 @@ export const Settings = z.object({
   telegram: TelegramSettings.default(() => TelegramSettings.parse({})),
   whatsapp: WhatsAppSettings.default(() => WhatsAppSettings.parse({})),
   search: SearchSettings.default(() => SearchSettings.parse({})),
-  desktopControl: DesktopControlSettings.default(() => DesktopControlSettings.parse({})),
+  updates: UpdateSettings.default(() => UpdateSettings.parse({})),
+  browser: BrowserSettings.default(() => BrowserSettings.parse({})),
+  computerUse: ComputerUseSettings.default(() => ComputerUseSettings.parse({})),
+  remotion: RemotionSettings.default(() => RemotionSettings.parse({})),
+  code: CodeWorkspaceSettings.default(() => CodeWorkspaceSettings.parse({})),
+  knowledgeFabric: KnowledgeFabricSettings.default(() => KnowledgeFabricSettings.parse({})),
   limits: OperationalLimits.default(() => OperationalLimits.parse({}))
 })
 export type Settings = z.infer<typeof Settings>
@@ -415,8 +887,38 @@ export function defaultSettings(): Settings {
   return Settings.parse({})
 }
 
-/** Keys whose values must never leave the main process unredacted. */
-export const SECRET_PATHS: readonly string[] = ['provider.apiKey', 'telegram.botToken']
+/**
+ * Keys whose values must never leave the main process unredacted.
+ *
+ * Membership has THREE consequences, which is why this list has to be complete:
+ *  1. the value is encrypted at rest (`enc:v1:` envelope via `safeStorage`);
+ *  2. it is blanked to {@link REDACTED} in the settings DTO the renderer gets,
+ *     and in the `settings:changed` broadcast;
+ *  3. the save→consume diagnostic trace records only that the key changed.
+ *
+ * `voice.cloud.token` was MISSING. It is a bearer credential for the Chatterbox
+ * server, and its own doc comment described it as "plain editable, not a redacted
+ * secret" — so it sat in plaintext in `settings.json`, was shipped to every
+ * renderer on boot and on every change, and its value was written into the
+ * settings diff line in the log file. Anyone with the log or the config file
+ * could take over the voice endpoint. It behaves exactly like `telegram.botToken`
+ * and belongs in the same list.
+ *
+ * The `endpoint` next to it is deliberately NOT secret: the user needs to see and
+ * edit the tunnel URL, and it is not a credential. That asymmetry is the whole
+ * reason the token was overlooked.
+ */
+export const SECRET_PATHS: readonly string[] = [
+  'provider.apiKey',
+  'telegram.botToken',
+  'voice.cloud.token',
+  // Knowledge-fabric service credentials. Blank for the default local/loopback
+  // deployment, but a bearer key for a secured Qdrant / LightRAG server — same
+  // treatment as every other credential (encrypted at rest, redacted in the DTO
+  // and the diagnostics trace).
+  'knowledgeFabric.qdrant.apiKey',
+  'knowledgeFabric.lightrag.apiKey'
+]
 
 /**
  * Redaction marker used in the settings save→consume diagnostic trace (defect
@@ -425,6 +927,21 @@ export const SECRET_PATHS: readonly string[] = ['provider.apiKey', 'telegram.bot
  * reaches a log line or the in-memory {@link SettingsChange}.
  */
 export const REDACTED = '***'
+
+/**
+ * Is a secret CONFIGURED? The renderer only ever holds a redacted copy, so
+ * `Boolean(settings.provider.apiKey)` is not the question — the question is
+ * whether the field is non-empty, where {@link REDACTED} counts as "set".
+ *
+ * The one helper for every "do I have a key?" check in the UI. Those checks used
+ * to be inline truthiness tests against a value that had been blanked to `''`,
+ * so they were all permanently false: Telegram reported its bridge inactive
+ * while it was connected, and the Settings key fields could never show their
+ * "(saved)" placeholder.
+ */
+export function isSecretSet(value: string | undefined | null): boolean {
+  return typeof value === 'string' && value.length > 0
+}
 
 /**
  * One changed leaf in a {@link SettingsChange}. `path` is the dotted key-path

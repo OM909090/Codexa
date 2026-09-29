@@ -10,7 +10,7 @@ import type { ChatMessage, WorkspaceId } from '../shared/types'
  * `memory.compactToTokenBudget` seam (task 4.4) runs, a SINGLE-SESSION channel
  * (voice/island turns + the one continuing Telegram session) whose fitted
  * context STILL exceeds a HARD, registry-derived threshold
- * (`provider.contextWindowFor() * COMPACT_NEW_SESSION_HARD_RATIO`, 0.9) emits a
+ * (90% of the usable capacity derived from `provider.contextWindowFor()`) emits a
  * one-shot `notice` (level 'warn') prompting a fresh session. The actual reset
  * is user-initiated / accept-driven (renderer → chat.resetConversation), so the
  * Orchestrator NEVER auto-resets mid-turn — this suite asserts only the prompt.
@@ -31,9 +31,8 @@ import type { ChatMessage, WorkspaceId } from '../shared/types'
  */
 
 const WINDOW = 128_000
-const HARD_RATIO = 0.9
-// Hard threshold for the default window: 128_000 * 0.9 = 115_200.
-const HARD_THRESHOLD = WINDOW * HARD_RATIO
+// The hard line is 90% of the USABLE capacity (window − output reserve − the 2k
+// safety margin) on the WHOLE calibrated context: 126_000 × 0.9 = 113_400 here.
 
 interface BusEvent {
   event: string
@@ -71,6 +70,13 @@ class FakeMemory {
   remember(): void {}
   recall(): ChatMessage[] {
     return []
+  }
+  /** This scenario's premise is a session ALREADY over the hard threshold, so the
+   *  live window is reported at that size — which puts it over the 90% ceiling and
+   *  makes the assembler run the cycle. (The typed path only compacts at the
+   *  ceiling now; voice/island still compact every turn.) */
+  estimatedTokensFor(): number {
+    return this.estimatedTokens
   }
   digest(): string {
     return ''
@@ -232,9 +238,13 @@ describe('compact → new-session prompt (Task 4.6)', () => {
     expect(newSessionNotice(events)).toBeUndefined()
   })
 
-  it('treats the threshold as strictly-greater-than (exactly at the threshold does not prompt)', async () => {
+  it('does not prompt when the cycle leaves the WHOLE context under the hard line', async () => {
     const events: BusEvent[] = []
-    const mem = new FakeMemory(HARD_THRESHOLD) // exactly 115_200 — not > threshold
+    // The hard line is 90% of USABLE (128_000 − 0 output reserve − 2_000 margin =
+    // 126_000 → 113_400), measured on the whole context (prompt overhead + history),
+    // the same axis as the meter. 100k of history plus the small test prompt is
+    // under it even though a cycle ran.
+    const mem = new FakeMemory(100_000)
     await runTurn(newOrchestrator(makeProvider(), mem, makeBus(events)), {
       taskId: 'voice-boundary',
       voice: true

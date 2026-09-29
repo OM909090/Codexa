@@ -46,11 +46,11 @@ class FakeChat implements IChatService {
   }
   cancel(): void {}
   cancelWorkspace(): void {}
+  isTaskActive(): boolean { return false }
   clearSessionMemory(): void {}
   resetConversation(): string {
     return 'reset'
   }
-  openVoiceSession(): void {}
 }
 
 /** Construct a bridge and wire its REAL `onAgentEvent` to the bus exactly as

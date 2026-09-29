@@ -3,6 +3,7 @@ import { mkdtemp, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createLogger } from '@shared/logger'
+import { applyWindowLockdown } from '../windows/lockdown'
 import type { PdfRenderer } from './DocumentService'
 
 const log = createLogger('pdf-render')
@@ -27,6 +28,13 @@ export function createPdfRenderer(): PdfRenderer {
       height: 1400,
       webPreferences: { javascript: false, sandbox: true, contextIsolation: true, nodeIntegration: false }
     })
+    // This was the ONE BrowserWindow in the app without the navigation lockdown.
+    // The HTML it renders is agent-authored (a `create_pdf` body), so it can carry
+    // arbitrary `<a>`, `<iframe>` and `<img>` targets; `javascript: false` stops
+    // scripts but NOT navigation or a window.open from markup. The lockdown blocks
+    // off-origin navigation, refuses new-window requests, and rejects invalid
+    // certificates — cheap, and it closes the gap uniformly.
+    applyWindowLockdown(win)
     try {
       await writeFile(htmlPath, html, 'utf8')
       await win.loadFile(htmlPath)

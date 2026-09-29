@@ -19,9 +19,10 @@
  * the replayed path emitted zero.
  *
  * The fix retains only the NEWEST frame per conversation scope, in memory, and
- * re-attaches it on rebuild. That matches what the wire sends anyway
- * (`pruneOldImages` keeps images on the newest image-bearing turn only), so it
- * costs no extra context.
+ * re-attaches it on rebuild. That matches what the wire sends for a single
+ * capture; for repeated captures the wire now keeps the 3 most recent
+ * image-bearing turns (`pruneOldImages` keeps a short visual register so a
+ * before/after comparison survives), still bounded.
  *
  * These tests pin the wire-level outcome (does an image block actually reach the
  * body) rather than internal plumbing, because the plumbing was never the problem.
@@ -127,7 +128,7 @@ describe('screenshot reaches the model on the LIVE path', () => {
     expect(Array.isArray(body.messages[4]!.content)).toBe(true)
   })
 
-  it('keeps only the newest frame across repeated captures (bounded context)', () => {
+  it('keeps the recent frames across repeated captures (bounded visual register)', () => {
     const msgs = [
       SYS,
       { role: 'user' as const, content: 'continue' },
@@ -138,8 +139,10 @@ describe('screenshot reaches the model on the LIVE path', () => {
     const carrying = normalizeConvo(msgs.filter((m) => m.role !== 'system')).filter((m) =>
       m.toolResults?.some((r) => r.images?.length)
     )
-    expect(carrying).toHaveLength(1)
-    // Still exactly one image on the wire — never zero.
+    // A short bounded register (3 most recent) so before/after comparisons
+    // survive; older captures beyond the register are still pruned.
+    expect(carrying).toHaveLength(3)
+    // Still image(s) on the wire — never zero.
     expect(countImages(buildOpenAIBody(msgs, [], settings, false, CTX))).toBeGreaterThan(0)
   })
 })

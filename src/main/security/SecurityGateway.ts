@@ -20,7 +20,7 @@
  * The PathValidator is injected (it holds granted-root state owned elsewhere);
  * the remaining stateless/locally-stateful primitives are constructed here.
  */
-import { PathValidator } from './PathValidator'
+import type { PathValidator } from './PathValidator'
 import { InputSanitizer } from './InputSanitizer'
 import { RateLimiter } from './RateLimiter'
 import { McpCommandValidator, type McpValidationResult } from './McpCommandValidator'

@@ -33,7 +33,8 @@
 import type { ChatMessage } from '@shared/types'
 import { hasImages } from './conversation'
 import { ProviderCooldown } from './ProviderCooldown'
-import { ProviderSemaphore } from './semaphore'
+import { ProviderHostBreaker, type BreakerAdmission, type BreakerKeyStatus } from './hostBreaker'
+import { ProviderSemaphore, type SlotPriority } from './semaphore'
 import { HEADER_TIMEOUT_MS, MODELS_TIMEOUT_MS } from './wire'
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -206,17 +207,34 @@ function isScalar(v: unknown): boolean {
 }
 
 /**
- * Collapse a union/composition node into a single plain node. `allOf` merges
- * every object branch's properties/required; `anyOf`/`oneOf` take the first
- * object-like branch (else the first branch). Sibling keys are preserved and
+ * Collapse a union/composition node into a single plain node the model can
+ * fully read. `allOf` merges every object branch's properties/required (an
+ * intersection type: all constraints apply at once). `anyOf`/`oneOf` merge the
+ * SUPERSET of every object branch's properties — the value may take any one of
+ * several shapes, so advertising ONLY the first branch (the old behavior) hid
+ * every OTHER legal field and the model then guessed it. Requiredness for a
+ * union is the INTERSECTION of the branches' `required` (a field mandatory in
+ * only some branches must not become globally required), and a discriminant
+ * that differs per branch (per-branch `const`) is widened to an `enum` of those
+ * values so all legal discriminants are visible. Sibling keys are preserved and
  * win over branch keys, so `{ type:'object', anyOf:[…] }` keeps its type. The
- * union keyword itself is removed. Nested unions inside the merged result are
- * handled by the recursive {@link sanitizeNode} pass that calls this.
+ * union keyword itself is removed (strict backends reject it). Nested unions
+ * inside the merged result are handled by the recursive {@link sanitizeNode}
+ * pass that calls this.
  */
 function flattenUnion(src: Record<string, unknown>): Record<string, unknown> {
   const union = src.allOf ?? src.anyOf ?? src.oneOf
   if (!Array.isArray(union) || union.length === 0) return src
-  const branches = union.filter(isPlainObject)
+  // Resolve each branch FIRST: a branch may itself be a union (real drivers nest
+  // `anyOf:[ {oneOf:[…]}, {type:'null'} ]` for an optional discriminated value),
+  // so flatten it so its object shape surfaces instead of being dropped as a
+  // stray `oneOf` key. A pure `{type:'null'}` branch only marks the value
+  // optional — it carries no fields, so drop it rather than let it shadow the
+  // real object shape.
+  const branches = union
+    .filter(isPlainObject)
+    .map((b) => flattenUnion(b))
+    .filter((b) => b.type !== 'null')
 
   const merged: Record<string, unknown> = {}
   for (const k of Object.keys(src)) {
@@ -235,8 +253,53 @@ function flattenUnion(src: Record<string, unknown>): Record<string, unknown> {
     if (Object.keys(props).length > 0) merged.properties = props
     if (required.size > 0) merged.required = [...required]
   } else {
-    const pick = branches.find((b) => b.type === 'object' || isPlainObject(b.properties)) ?? branches[0]
-    if (pick) for (const k of Object.keys(pick)) if (merged[k] === undefined) merged[k] = pick[k]
+    // anyOf/oneOf: merge the SUPERSET of every object-like branch so no legal
+    // field is hidden. A non-object-only union (e.g. anyOf:[{string},{number}])
+    // has nothing to merge — fall back to the first branch's scalar keys.
+    const objBranches = branches.filter((b) => b.type === 'object' || isPlainObject(b.properties))
+    if (objBranches.length === 0) {
+      const pick = branches[0]
+      if (pick) for (const k of Object.keys(pick)) if (merged[k] === undefined) merged[k] = pick[k]
+    } else {
+      const props: Record<string, unknown> = isPlainObject(merged.properties) ? { ...merged.properties } : {}
+      const constByProp = new Map<string, Set<unknown>>()
+      let requiredIntersection: Set<string> | null = null
+      for (const b of objBranches) {
+        if (b.type && merged.type === undefined) merged.type = b.type
+        if (isPlainObject(b.properties)) {
+          for (const [pk, pv] of Object.entries(b.properties)) {
+            if (isPlainObject(pv) && 'const' in pv) {
+              const set = constByProp.get(pk) ?? new Set<unknown>()
+              set.add((pv as Record<string, unknown>).const)
+              constByProp.set(pk, set)
+            }
+            if (!(pk in props)) props[pk] = pv // first branch wins on a key collision
+          }
+        }
+        const reqList = Array.isArray(b.required) ? (b.required as unknown[]).filter((r): r is string => typeof r === 'string') : []
+        const req = new Set<string>(reqList)
+        if (requiredIntersection === null) {
+          requiredIntersection = req
+        } else {
+          const prev: Set<string> = requiredIntersection
+          requiredIntersection = new Set<string>([...prev].filter((r) => req.has(r)))
+        }
+      }
+      // Widen a per-branch discriminant `const` into an `enum` of its values so
+      // the model sees ALL legal discriminants, not just the first branch's.
+      for (const [pk, vals] of constByProp) {
+        if (vals.size > 1 && isPlainObject(props[pk])) {
+          const p = { ...(props[pk] as Record<string, unknown>) }
+          delete p.const
+          p.enum = [...vals]
+          props[pk] = p
+        }
+      }
+      if (Object.keys(props).length > 0) merged.properties = props
+      if (merged.required === undefined && requiredIntersection && requiredIntersection.size > 0) {
+        merged.required = [...requiredIntersection]
+      }
+    }
   }
   return merged
 }
@@ -469,8 +532,44 @@ export class ProviderGateway {
   /** Global cap on concurrent in-flight streams (orchestrator + subagents). */
   private readonly sem: ProviderSemaphore
 
-  constructor(maxConcurrent: () => number) {
+  /** Endpoint health shared by every stream (see {@link ProviderHostBreaker}). */
+  private readonly breaker: ProviderHostBreaker
+
+  constructor(maxConcurrent: () => number, breaker: ProviderHostBreaker = new ProviderHostBreaker()) {
     this.sem = new ProviderSemaphore(maxConcurrent)
+    this.breaker = breaker
+  }
+
+  // ── shared endpoint breaker ──────────────────────────────────────────────
+
+  /** May a request covered by `keys` go out now? See {@link ProviderHostBreaker.admit}. */
+  admit(keys: readonly string[]): BreakerAdmission {
+    return this.breaker.admit(keys)
+  }
+
+  /** The endpoint answered: close these breaker keys. */
+  recordSuccess(keys: readonly string[]): void {
+    this.breaker.recordSuccess(keys)
+  }
+
+  /** A network error or server failure against `key`. */
+  recordFailure(key: string, reason: string): void {
+    this.breaker.recordFailure(key, reason)
+  }
+
+  /** A probe was cancelled before it produced a verdict. */
+  abandonProbe(keys: readonly string[]): void {
+    this.breaker.abandonProbe(keys)
+  }
+
+  /** Endpoint health for diagnostics. */
+  breakerSnapshot(): BreakerKeyStatus[] {
+    return this.breaker.snapshot()
+  }
+
+  /** Slots held right now (diagnostics and tests). */
+  get inFlight(): number {
+    return this.sem.inFlight
   }
 
   // ── per-model cooldown ────────────────────────────────────────────────────
@@ -504,19 +603,22 @@ export class ProviderGateway {
   }
 
   /**
-   * Clear EVERY model's cooldown. Called when the provider identity changes (the
-   * user switched provider / edited the base URL or API key): the previous
-   * account's lockouts are irrelevant to a freshly-configured one.
+   * Clear EVERY model's cooldown, and the endpoint breaker with it. Called when
+   * the provider identity changes (the user switched provider / edited the base
+   * URL or API key): the previous account's lockouts and failure history are
+   * irrelevant to a freshly-configured one.
    */
   clearCooldowns(): void {
     this.cooldowns.clear()
+    this.breaker.clear()
   }
 
   // ── concurrency ─────────────────────────────────────────────────────────
 
-  /** Acquire a global concurrency slot; returns a release fn (see semaphore). */
-  acquire(signal: AbortSignal): Promise<() => void> {
-    return this.sem.acquire(signal)
+  /** Acquire a global concurrency slot; returns a release fn (see semaphore).
+   *  `background` work only uses spare capacity and never overtakes a turn. */
+  acquire(signal: AbortSignal, priority: SlotPriority = 'interactive'): Promise<() => void> {
+    return this.sem.acquire(signal, priority)
   }
 
   // ── image preflight ───────────────────────────────────────────────────────
@@ -551,11 +653,17 @@ export class ProviderGateway {
    * or the header timeout, exactly like a bare `fetch`, so the caller's retry
    * loop classifies it.
    */
-  fetchChat(url: string, headers: Record<string, string>, bodyJson: string, signal: AbortSignal): Promise<Response> {
+  fetchChat(
+    url: string,
+    headers: Record<string, string>,
+    bodyJson: string,
+    signal: AbortSignal,
+    headerTimeoutMs: number = HEADER_TIMEOUT_MS
+  ): Promise<Response> {
     const timeoutCtl = new AbortController()
     const timer = setTimeout(
-      () => timeoutCtl.abort(new Error(`provider did not respond within ${HEADER_TIMEOUT_MS}ms`)),
-      HEADER_TIMEOUT_MS
+      () => timeoutCtl.abort(new Error(`provider did not respond within ${headerTimeoutMs}ms`)),
+      headerTimeoutMs
     )
     const combined = AbortSignal.any([signal, timeoutCtl.signal])
     return fetch(url, { method: 'POST', headers, body: bodyJson, signal: combined }).finally(() => clearTimeout(timer))
@@ -567,9 +675,24 @@ export class ProviderGateway {
    * discovery. Rejects on error/timeout; the caller tries the next candidate.
    */
   fetchModels(url: string, apiKey: string): Promise<Response> {
+    // Model discovery must ALWAYS reflect the provider's current catalog — the
+    // moment the user adds a model (muse/spark/…) and hits Refresh, it has to
+    // appear. `cache: 'no-store'` + no-cache request headers force every probe
+    // to hit the provider and never be answered from an HTTP cache: Electron/
+    // Chromium's on-disk cache (which survives even an app restart), a corporate
+    // proxy, or any future caching layer. Without this, discovery inherits
+    // default cache semantics and a once-fetched list can go stale — exactly the
+    // "new models don't show after refresh" symptom. `listModels()` itself keeps
+    // NO in-memory copy of the list (it re-fetches on every call), so this closes
+    // the last place staleness could hide.
     return fetch(url, {
       method: 'GET',
-      headers: { Authorization: `Bearer ${apiKey}` },
+      cache: 'no-store',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Cache-Control': 'no-cache',
+        Pragma: 'no-cache'
+      },
       signal: AbortSignal.timeout(MODELS_TIMEOUT_MS)
     })
   }

@@ -1,0 +1,21 @@
+{
+  "name": "codexa-remotion-mcp",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Codexa bundled Remotion reels MCP server — a motion-graphics render backend the agent drives over stdio. Provisioned + installed on first use by RemotionRuntime; never edit the copy under ~/.config/codexa/remotion-mcp (edit the source here in resources/).",
+  "main": "server.mjs",
+  "scripts": {
+    "browser:ensure": "remotion browser ensure",
+    "studio": "remotion studio src/index.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@remotion/bundler": "^4.0.0",
+    "@remotion/cli": "^4.0.0",
+    "@remotion/renderer": "^4.0.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "remotion": "^4.0.0"
+  }
+}

@@ -63,11 +63,27 @@
   color: var(--cdx-text-tertiary);
 }
 .cdx-ctxgauge__bar {
+  position: relative;
   display: block;
   height: 4px;
   border-radius: 999px;
   background: var(--cdx-border-strong, rgba(255, 255, 255, 0.14));
   overflow: hidden;
+}
+/* The compaction line (85% of usable) — on the same axis the bar fills. */
+.cdx-ctxgauge__tick {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--cdx-amber-400, #fbbf24);
+  opacity: 0.9;
+}
+/* Within ~5 points of the compaction line: tint the ring so it reads as "about
+   to compact" at a glance without opening the popover. */
+.cdx-ctxgauge--near .cdx-ctxgauge__fill {
+  stroke: var(--cdx-amber-400, #fbbf24);
 }
 .cdx-ctxgauge__bar-fill {
   display: block;

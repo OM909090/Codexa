@@ -84,6 +84,76 @@ describe('sanitizeWireToolSchema', () => {
     expect(out.allOf).toBeUndefined()
   })
 
+  it('merges anyOf/oneOf object branches into the SUPERSET of their fields (no branch hidden)', () => {
+    // Mirrors the cua-driver `target` param: a discriminated union whose branches
+    // expose DIFFERENT fields. Picking only the first branch (the old behavior)
+    // hid the rest and the model guessed them. The model must instead see EVERY
+    // legal field, the discriminant widened to an enum, and only the field
+    // required by ALL branches kept required.
+    const schema = {
+      type: 'object',
+      properties: {
+        target: {
+          oneOf: [
+            {
+              type: 'object',
+              properties: { kind: { const: 'window', type: 'string' }, pid: { type: 'integer' }, window_id: { type: 'integer' } },
+              required: ['kind', 'pid', 'window_id']
+            },
+            {
+              type: 'object',
+              properties: { kind: { const: 'desktop', type: 'string' }, display_id: { type: 'string' } },
+              required: ['kind', 'display_id']
+            }
+          ]
+        }
+      }
+    }
+    const out = sanitizeWireToolSchema(schema)
+    const target = (out.properties as Record<string, Record<string, unknown>>).target!
+    expect(target.oneOf).toBeUndefined()
+    const tp = target.properties as Record<string, Record<string, unknown>>
+    // Superset: BOTH branches' fields are present so none is hidden from the model.
+    expect(Object.keys(tp).sort()).toEqual(['display_id', 'kind', 'pid', 'window_id'])
+    // The per-branch discriminant `const` is widened to an enum of every value.
+    expect((tp.kind!.enum as unknown[]).slice().sort()).toEqual(['desktop', 'window'])
+    expect(tp.kind!.const).toBeUndefined()
+    // required = intersection: only `kind` (required by BOTH branches) survives,
+    // so a branch-specific field never becomes globally mandatory.
+    expect(target.required).toEqual(['kind'])
+  })
+
+  it('resolves a NESTED union and drops the null (optional) branch', () => {
+    // The exact cua-driver `target` shape: anyOf:[ {oneOf:[window,desktop]}, {null} ].
+    // The nested oneOf must be merged (both variants visible) and the bare-null
+    // branch — which only marks the value optional — must not shadow the object
+    // shape (the bug that left target empty for type_text/press_key/scroll).
+    const schema = {
+      type: 'object',
+      properties: {
+        target: {
+          anyOf: [
+            {
+              oneOf: [
+                { type: 'object', properties: { kind: { const: 'window', type: 'string' }, pid: { type: 'integer' }, window_id: { type: 'integer' } }, required: ['kind', 'pid', 'window_id'] },
+                { type: 'object', properties: { kind: { const: 'desktop', type: 'string' }, display_id: { type: 'string' } }, required: ['kind', 'display_id'] }
+              ]
+            },
+            { type: 'null' }
+          ]
+        }
+      }
+    }
+    const out = sanitizeWireToolSchema(schema)
+    const target = (out.properties as Record<string, Record<string, unknown>>).target!
+    expect(target.anyOf).toBeUndefined()
+    expect(target.oneOf).toBeUndefined()
+    const tp = target.properties as Record<string, Record<string, unknown>>
+    expect(Object.keys(tp).sort()).toEqual(['display_id', 'kind', 'pid', 'window_id'])
+    expect((tp.kind!.enum as unknown[]).slice().sort()).toEqual(['desktop', 'window'])
+    expect(target.required).toEqual(['kind'])
+  })
+
   it('always returns an object root with a properties map, even for junk input', () => {
     expect(sanitizeWireToolSchema(undefined)).toEqual({ type: 'object', properties: {} })
     expect(sanitizeWireToolSchema('nonsense')).toEqual({ type: 'object', properties: {} })

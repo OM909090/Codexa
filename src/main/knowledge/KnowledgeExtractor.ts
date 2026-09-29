@@ -1,9 +1,11 @@
 import { basename } from 'node:path'
 import { report } from '../core/ErrorReporter'
 import { createLogger } from '@shared/logger'
-import type { WorkspaceId } from '@shared/types'
+import { isHardIsolatedWorkspace, type WorkspaceId } from '@shared/types'
 import { normName } from '../db/repositories/KnowledgeRepository'
-import { detectPreferences, detectStyle, detectInterests, interestLabel, STYLE_VALUES, type PreferenceSignal } from './UserSignals'
+import { sourceTierOf } from './evidence'
+import { detectPreferences, detectStyle, detectInterests, interestLabel, type PreferenceSignal } from './UserSignals'
+import { contradictedValues, slotsFor } from './slots'
 import type {
   IIdentityService,
   KgNodeDraft,
@@ -22,6 +24,20 @@ const MAX_MESSAGES_PER_SESSION = 300
 /** Sessions with fewer than this many messages still mirror (structural) but
  *  the corpus linker only runs when there is something to scan. */
 const MIN_NAME_LEN = 3
+/** Contacts processed between cooperative yields in {@link KnowledgeExtractor.mirrorContacts}.
+ *  `listSourceContacts()` is unbounded (a heavy WhatsApp account holds thousands),
+ *  and each mirror is a synchronous SQL upsert. */
+const CONTACT_YIELD_BATCH = 100
+/**
+ * Release the main thread back to the macrotask queue (IPC + rendering) between
+ * chunks of the otherwise-synchronous better-sqlite3 backfill. `backfill()` runs
+ * ~1.5s after the window appears (kg.backfill lifecycle hook); on a large first
+ * pass its synchronous SQL + regex work would monopolize the main thread and
+ * freeze the just-shown window until it finished (the reported boot-freeze).
+ * Yielding turns one long block into short, non-janky chunks — the total work is
+ * unchanged, but the event loop can service the renderer between them.
+ */
+const yieldToEventLoop = (): Promise<void> => new Promise<void>((resolve) => setImmediate(resolve))
 
 interface Deps {
   store: KnowledgePersistence
@@ -65,6 +81,27 @@ export class KnowledgeExtractor {
   }): boolean {
     const { name, input, workspace, sessionId } = opts
     if (!sessionId) return false
+    // ── CROSS-CONTACT LEAK: no structured capture on a third-party surface ────
+    //
+    // `file` and `url` nodes were written with `scope: workspace` — the BARE
+    // workspace string. For `whatsapp` that scope is shared by every contact:
+    // `scopeVisibilityFor('whatsapp')` admits `whatsapp` and any `whatsapp#…`
+    // prefix, so a file path or URL that contact A caused the agent to touch became
+    // readable in contact B's conversation, and appeared in B's injected knowledge
+    // block. Only PERSON nodes were correctly scoped per-JID (`whatsapp#<jid>`).
+    //
+    // The per-contact scope cannot be recovered here: this method receives a
+    // `WorkspaceId` and a session id, and the JID lives in neither (the session id
+    // is `ws:whatsapp-<uuid>`). Writing a session-derived scope would not fix it
+    // either, because the visibility predicate matches the whole `whatsapp#` prefix
+    // family rather than one conversation.
+    //
+    // So the capture is SKIPPED for third-party workspaces rather than written at a
+    // scope that leaks. Nothing of the owner's is lost: these surfaces are already
+    // jailed to a per-JID directory, their file activity is recorded in the session
+    // transcript, and owner recall never wanted a stranger's file paths in it. This
+    // removes the leak completely instead of narrowing it.
+    if (isHardIsolatedWorkspace(workspace)) return false
     let changed = false
 
     const sessionNodeId = this.ensureSessionNodeById(sessionId, workspace)
@@ -160,12 +197,12 @@ export class KnowledgeExtractor {
    * per-scope high-water marks in `kg_extract_state`). Safe to run repeatedly —
    * only new messages are processed. Returns whether anything changed.
    */
-  backfill(): boolean {
+  async backfill(): Promise<boolean> {
     let changed = false
     try {
       changed = this.mirrorOwner() || changed
       changed = this.mirrorMemories() || changed
-      changed = this.mirrorContacts() || changed
+      changed = (await this.mirrorContacts()) || changed
       changed = this.ensureProjectNode() !== null || changed
 
       // Interest counts accumulate across ALL scanned sessions this pass, so a
@@ -178,6 +215,11 @@ export class KnowledgeExtractor {
       const personMatchers = buildPersonMatchers(this.store.personNodes())
       for (const session of sessions) {
         changed = this.mirrorSession(session, personMatchers, interestCounts) || changed
+        // Yield between sessions so a large first pass (up to
+        // MAX_SESSIONS_PER_PASS×MAX_MESSAGES_PER_SESSION messages × matchers +
+        // edge upserts, all synchronous) can't monopolize the main thread and
+        // freeze the freshly-shown window — the boot-freeze fix.
+        await yieldToEventLoop()
       }
       changed = this.flushInterests(interestCounts) || changed
     } catch (err) {
@@ -260,27 +302,55 @@ export class KnowledgeExtractor {
     return changed
   }
 
-  private mirrorContacts(): boolean {
+  private async mirrorContacts(): Promise<boolean> {
     const contacts = this.store.listSourceContacts()
     let changed = false
+    let sinceYield = 0
     for (const c of contacts) {
       const name = (c.name || c.jid).trim()
-      if (!name) continue
+      if (!name) {
+        // Yield accounting still advances on skips so a long run of nameless
+        // contacts can't defer the yield indefinitely.
+        if (++sinceYield >= CONTACT_YIELD_BATCH) { sinceYield = 0; await yieldToEventLoop() }
+        continue
+      }
+      // Fold in what the agent LEARNED about this contact via `remember_contact`
+      // (relation / what to call them / free-form notes). Those live in the
+      // identity PROFILE store, not the whatsapp_contacts table, so without this
+      // they never reach the graph and the owner cannot recall "who is X". The
+      // enriched node is marked owner-private, so it is recallable by the OWNER
+      // (Option B cross-workspace recall) yet never surfaces in a different
+      // contact's own thread.
+      const profile = this.identity.getProfile(`whatsapp#${c.jid}`)
+      const detail = [
+        profile?.relation && `relation: ${profile.relation}`,
+        profile?.callThem && `call them ${profile.callThem}`,
+        profile?.notes && profile.notes
+      ].filter(Boolean) as string[]
+      const baseSummary = c.country ? `WhatsApp contact (${c.country})` : 'WhatsApp contact'
       this.resolveNode(
         {
           type: 'person',
-          name,
-          summary: c.country ? `WhatsApp contact (${c.country})` : 'WhatsApp contact',
+          name: profile?.name?.trim() || name,
+          summary: truncate(detail.length > 0 ? `${baseSummary} — ${detail.join('; ')}` : baseSummary, 200),
           scope: `whatsapp#${c.jid}`,
-          ownerPrivate: false,
+          // Non-private for a bare name/country node (as before); owner-private
+          // once it carries learned profile detail, so only the owner recalls it.
+          ownerPrivate: detail.length > 0,
           confidence: 1.0,
-          props: { jid: c.jid, ...(c.phone ? { phone: c.phone } : {}), ...(c.country ? { country: c.country } : {}) },
+          props: {
+            jid: c.jid,
+            ...(c.phone ? { phone: c.phone } : {}),
+            ...(c.country ? { country: c.country } : {}),
+            ...(profile?.relation ? { relation: profile.relation } : {})
+          },
           validFrom: c.lastActiveAt,
           naturalKey: { field: 'jid', value: c.jid }
         },
         { sourceKind: 'contact', sourceRef: c.jid, workspace: 'whatsapp' }
       )
       changed = true
+      if (++sinceYield >= CONTACT_YIELD_BATCH) { sinceYield = 0; await yieldToEventLoop() }
     }
     return changed
   }
@@ -372,7 +442,10 @@ export class KnowledgeExtractor {
     if (prefs.length === 0 && styles.length === 0) return
     const ownerId = this.ensureOwnerNode()
 
-    const link = (sig: PreferenceSignal): void => {
+    // Returns the resolved fact node id (or undefined when the signal was
+    // skipped), so a single-valued slot can record WHICH node superseded the old
+    // one instead of just deleting the old value and losing the trail.
+    const link = (sig: PreferenceSignal): string | undefined => {
       // Never persist a "preference" that actually contains a secret. The
       // preference/style detectors match on free text, so a line like "always
       // use api key sk-…" would otherwise store the credential verbatim in the
@@ -380,7 +453,7 @@ export class KnowledgeExtractor {
       // deliberate secret storage goes through the explicit `remember` tool.
       if (looksSecret(sig.quote) || looksSecret(sig.label)) {
         log.debug('skipping preference signal that looks like a secret')
-        return
+        return undefined
       }
       // Stable natural key so restating the same preference reinforces ONE node
       // instead of relying on a normalized-name collision (which the previous
@@ -407,6 +480,7 @@ export class KnowledgeExtractor {
           { sourceKind: 'message', sourceRef: String(messageId), sessionId, workspace }
         )
       }
+      return factId
     }
 
     for (const sig of prefs) link(sig)
@@ -415,14 +489,35 @@ export class KnowledgeExtractor {
     // a new statement supersedes the prior one (temporal invalidation) so the
     // JARVIS voice always reflects how the user CURRENTLY wants to be spoken to.
     for (const sig of styles) {
-      if (sig.style) {
-        for (const other of STYLE_VALUES) {
-          if (other === sig.style) continue
-          const prior = this.store.findByProp('fact', 'style', other)
-          if (prior) this.store.invalidateNode(prior.id)
-        }
+      // Resolve the NEW value first so the superseded node can point AT its
+      // replacement (`superseded_by`), turning a bare disappearance into a
+      // traceable "this became that". Safe to reorder: the prior-value lookup
+      // only matches values OTHER than this one, so the node just created can
+      // never be found and invalidated by its own supersession pass.
+      const successorId = link(sig)
+      if (successorId && sig.style) this.supersedeContradicted('fact', { style: sig.style }, successorId)
+    }
+  }
+
+  /**
+   * Invalidate every LIVE node that holds a value contradicting `props` in any
+   * mutually-exclusive slot, pointing each at `successorId`.
+   *
+   * Exclusivity is declared as DATA in {@link SINGLE_VALUED_SLOTS} rather than
+   * hand-written here, which is what makes it extensible: this used to be a loop
+   * over `STYLE_VALUES` inlined in the style branch, so communication style was
+   * the only contradiction the graph could resolve. Every other exclusive fact
+   * was stored as if compatible with its own opposite, and both stayed live and
+   * equally confident.
+   */
+  private supersedeContradicted(type: string, props: Record<string, unknown>, successorId: string): void {
+    for (const slot of slotsFor(type, props)) {
+      for (const other of contradictedValues(slot, props)) {
+        const prior = this.store.findByProp(type, slot.prop, other)
+        // Never let a node supersede itself — that would invalidate the value we
+        // just asserted and bump its own conflict count.
+        if (prior && prior.id !== successorId) this.store.invalidateNode(prior.id, successorId)
       }
-      link(sig)
     }
   }
 
@@ -541,7 +636,31 @@ export class KnowledgeExtractor {
     }
 
     if (match) {
-      this.store.reinforceNode(match.id, { confidence: draft.confidence, summary: draft.summary, props: draft.props })
+      // `ownerPrivate` is forwarded so the store can RATCHET privacy upward.
+      // The natural-key branch above deliberately matches across the privacy
+      // boundary (same jid/path/url IS the same entity, so it must merge rather
+      // than fork) — unlike the name-collision branch, which refuses. That made
+      // the reinforce path the one place privacy could be silently lost: a
+      // WhatsApp contact first mirrored with no profile detail is created
+      // PUBLIC, and when a later pass re-mirrors it WITH private detail the jid
+      // match short-circuits here, so the private draft never reached an
+      // INSERT and the node stayed readable from external surfaces. The store
+      // applies MAX(owner_private, …), so private drafts escalate and public
+      // ones can never downgrade an already-private node.
+      // A DIRECT OBSERVATION re-confirms the fact, so it advances `verified_at`
+      // and adds a unit of corroboration. Anything softer (a passing mention in
+      // chat, a re-mirror of an unchanged entity) does not: if every background
+      // pass counted as verification, nothing would ever read as stale and the
+      // freshness signal would be worthless. `sourceTierOf` decides — tier 0 is
+      // "the agent actually saw it" (a real tool call / project path).
+      const observed = source ? sourceTierOf(source.sourceKind).tier === 0 : false
+      this.store.reinforceNode(match.id, {
+        confidence: draft.confidence,
+        summary: draft.summary,
+        props: draft.props,
+        ownerPrivate: draft.ownerPrivate,
+        ...(observed ? { evidence: 1, verified: true } : {})
+      })
       if (source) this.store.addSource({ ...source, nodeId: match.id })
       return match.id
     }
@@ -554,7 +673,9 @@ export class KnowledgeExtractor {
   private resolveEdge(draft: KgEdgeDraft, source?: Omit<KgSourceDraft, 'nodeId' | 'edgeId'>): string {
     const existing = this.store.findEdge(draft.sourceId, draft.targetId, draft.rel)
     if (existing) {
-      this.store.reinforceEdge(existing.id)
+      // Same rule as nodes: only a direct observation re-verifies a relation.
+      const observed = source ? sourceTierOf(source.sourceKind).tier === 0 : false
+      this.store.reinforceEdge(existing.id, observed ? { evidence: 1, verified: true } : undefined)
       return existing.id
     }
     const id = this.store.insertEdge(draft)

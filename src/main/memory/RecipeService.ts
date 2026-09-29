@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { report } from '../core/ErrorReporter'
 import { createLogger } from '@shared/logger'
-import type { WorkspaceId } from '@shared/types'
+import { isOwnerWorkspace, type WorkspaceId } from '@shared/types'
 import type { IRecipeService, Recipe, RecipeDraft, RecipePersistence, RecipeSummary } from '../contracts'
 import { tokenService } from '../provider/TokenService'
 
@@ -22,10 +22,10 @@ const MAX_LISTED = 10
 export const RECIPE_HEADING = '## Saved procedures you can run (recall full steps with run_recipe)'
 
 /** Owner surfaces that may author/see recipes — procedural automation is the
- *  owner's tool; an external WhatsApp contact never authors/runs automation. */
-function ownerFacing(workspace: WorkspaceId): boolean {
-  return workspace === 'assistant' || workspace === 'code' || workspace === 'telegram'
-}
+ *  owner's tool; an external WhatsApp contact never authors/runs automation.
+ *  Uses the SHARED owner predicate so this gate cannot drift from the knowledge
+ *  ones (it previously omitted `studio`). */
+const ownerFacing = isOwnerWorkspace
 
 /**
  * Tier-4 PROCEDURAL memory: reusable, named PROCEDURES ("recipes") the agent

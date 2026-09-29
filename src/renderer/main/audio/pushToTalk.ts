@@ -1,5 +1,6 @@
 import { createPcmRecorder, openCaptureContext, type PcmRecorder } from './pcmRecorder'
 import { PCM_SAMPLE_RATE, samplesToWavBase64, trimTrailingSilence } from './pcm'
+import { classifyCaptureError, type CaptureFailure } from './captureError'
 import { logClientError } from '../../clientLog'
 
 /**
@@ -17,8 +18,19 @@ import { logClientError } from '../../clientLog'
  * speaking" and "released the button".
  */
 
-/** Why a capture could not start, so callers can keep distinct user-facing copy. */
-export type CaptureStart = 'ok' | 'unavailable' | 'denied'
+/**
+ * Why a capture could not start, so callers can keep distinct user-facing copy.
+ *
+ * The failure kinds come from {@link CaptureFailure}, i.e. from the rejection the
+ * browser actually raised. This used to be `'ok' | 'unavailable' | 'denied'`, and
+ * every `getUserMedia` rejection returned `'denied'` — so a machine with no
+ * capture device at all was reported to the user as a permission problem.
+ *
+ * `'unavailable'` still covers the non-`getUserMedia` cases: no `mediaDevices` in
+ * this window, no `AudioContext`, the worklet would not build, or the caller
+ * stopped during the async gap. Those are not failures of the device.
+ */
+export type CaptureStart = 'ok' | 'unavailable' | CaptureFailure
 
 /** Silence trimmed off the end (the gap before the user let go of the button). */
 const TRIM_THRESHOLD = 0.012
@@ -72,7 +84,8 @@ export function createPushToTalkCapture(): PushToTalkCapture {
       } catch (err) {
         want = false
         logClientError('voice.capture', 'push-to-talk getUserMedia was refused', err)
-        return 'denied'
+        // The real cause, not a blanket "denied" — see CaptureStart above.
+        return classifyCaptureError(err)
       }
       if (!want) {
         granted.getTracks().forEach((t) => t.stop())

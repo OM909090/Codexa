@@ -3,7 +3,7 @@ import { createLogger } from '@shared/logger'
 import { swallow } from '@shared/swallow'
 import type { AddMcpInput, ClawSkillPage, InstalledSkill, MarketplaceItem, SkillRepoCandidate, SkillUpdate } from '@shared/ipc'
 import { MCP_CATALOG } from '@shared/catalog'
-import type { WorkspaceId } from '@shared/types'
+import { isWorkspaceId, type WorkspaceId } from '@shared/types'
 import {
   resolveSkillBody,
   type IEventBus,
@@ -12,6 +12,7 @@ import {
   type MarketplacePersistence,
   type MarketplaceRecord
 } from '../contracts'
+import { reportError } from '../core/ErrorReporter'
 import { ClawHubClient, friendlyError } from './ClawHubClient'
 import { buildSkillSpec, deriveSummary, parseSkillDoc, sanitizeSkillBody } from './skillDoc'
 import {
@@ -52,7 +53,15 @@ export class MarketplaceService implements IMarketplaceService {
   constructor(
     private readonly store: MarketplacePersistence | null,
     private readonly mcp: IMcpService,
-    private readonly bus: IEventBus
+    private readonly bus: IEventBus,
+    /**
+     * Optional veto consulted before an MCP server is (re-)ENABLED. Supplied at the
+     * composition root from the discovery service's persisted health state, so a
+     * quarantined server cannot be re-armed by a toggle. Injected rather than
+     * imported to keep this service free of a discovery dependency; omitted ⇒ no
+     * gate (the pre-existing behaviour).
+     */
+    private readonly canEnableMcp?: (id: string) => { ok: boolean; reason?: string }
   ) {}
 
   // ── catalog (MCP seeds + installed) ─────────────────────────────────────────
@@ -145,6 +154,30 @@ export class MarketplaceService implements IMarketplaceService {
     if (!this.store) return this.catalog()
     const rec = this.store.get(id)
     if (!rec) return this.catalog()
+    // QUARANTINE GATE. Enabling was previously an unconditional re-arm, so a server
+    // that had been quarantined — for failing every health check, for having its
+    // registry entry DELETED, or for changing its tool surface after the owner
+    // approved it — could be brought straight back with a single toggle and no
+    // re-approval. That silently voided "approved artifact = executed artifact":
+    // the thing being re-enabled was no longer the thing that was agreed to.
+    //
+    // The gate is injected (not imported) so the marketplace keeps no dependency on
+    // the discovery service; absent, behaviour is unchanged.
+    if (enabled && rec.type === 'mcp') {
+      const verdict = this.canEnableMcp?.(id)
+      if (verdict && !verdict.ok) {
+        log.warn(`refusing to enable quarantined MCP ${id}: ${verdict.reason ?? 'quarantined'}`)
+        reportError(this.bus, {
+          code: 'mcp.enable_blocked',
+          source: 'mcp',
+          severity: 'warning',
+          userMessage: `"${rec.name}" is quarantined and was not re-enabled: ${verdict.reason ?? 'it failed its safety checks'}`,
+          recoverable: true,
+          suggestedAction: 'Remove it and install it again so its tools are reviewed and approved afresh.'
+        })
+        return this.catalog()
+      }
+    }
     this.store.setEnabled(id, enabled)
     if (rec.type === 'mcp') {
       if (enabled) void this.connectRecord({ ...rec, enabled }).catch((err) => log.warn('connect failed', id, err))
@@ -336,9 +369,9 @@ export class MarketplaceService implements IMarketplaceService {
     const out: SkillEntry[] = []
     for (const r of this.store?.list() ?? []) {
       if (r.type !== 'skill' || !r.enabled || !r.install.skill) continue
-      // Default to assistant-only when a record predates the tightened default.
-      const ws = r.install.skill.workspaces ?? ['assistant']
-      if (!ws.includes(workspace)) continue
+      // Default to assistant-only when a record predates the tightened default;
+      // retired workspace ids (e.g. `studio`) never match a live workspace.
+      if (!liveSkillWorkspaces(r.install.skill.workspaces).includes(workspace)) continue
       out.push({
         id: r.id,
         name: r.name,
@@ -462,9 +495,16 @@ export class MarketplaceService implements IMarketplaceService {
           summary,
           category,
           ...(patch.topics ? { topics: patch.topics.map((t) => t.trim()).filter(Boolean).slice(0, 24) } : {}),
-          // An empty workspace list would silently hide the skill everywhere, so a
-          // patch that clears it falls back to the safe assistant-only default.
-          workspaces: patch.workspaces?.length ? patch.workspaces : (skill.workspaces ?? ['assistant']),
+          // Only live workspace ids are ever written. An empty (or all-invalid)
+          // patch keeps the current live scope; if the skill had none left (it
+          // was scoped to a retired workspace) it falls back to the safe
+          // assistant-only default, so saving never re-persists a dead id.
+          workspaces: ((): WorkspaceId[] => {
+            const requested = liveSkillWorkspaces(patch.workspaces ?? [])
+            if (requested.length > 0) return requested
+            const current = liveSkillWorkspaces(skill.workspaces)
+            return current.length > 0 ? current : ['assistant']
+          })(),
           // Drop any legacy inline body so `resolveSkillBody` reads the column.
           prompt: undefined
         }
@@ -501,7 +541,7 @@ export class MarketplaceService implements IMarketplaceService {
       sourceKind: skill.sourceKind ?? 'clawhub',
       ...(rec.source ? { source: rec.source } : {}),
       ...(skill.dir ? { dir: skill.dir } : {}),
-      workspaces: skill.workspaces ?? ['assistant'],
+      workspaces: liveSkillWorkspaces(skill.workspaces),
       enabled: rec.enabled,
       body: resolveSkillBody({ body: rec.body ?? this.store?.getBody(rec.id), install: rec.install }),
       installedAt: rec.installedAt,
@@ -510,7 +550,20 @@ export class MarketplaceService implements IMarketplaceService {
   }
 
   async initEnabled(): Promise<void> {
-    const records = (this.store?.list() ?? []).filter((r) => r.type === 'mcp' && r.enabled)
+    const records = (this.store?.list() ?? [])
+      .filter((r) => r.type === 'mcp' && r.enabled)
+      // Defense in depth: quarantining already clears `enabled`, so a row that is
+      // BOTH enabled and quarantined means the two writes diverged (a crash between
+      // them, or a hand-edited database). Boot must not be the thing that resurrects
+      // it — the gate is re-applied here rather than trusted to have held.
+      .filter((r) => {
+        const verdict = this.canEnableMcp?.(r.id)
+        if (verdict && !verdict.ok) {
+          log.warn(`skipping quarantined MCP ${r.id} at boot: ${verdict.reason ?? 'quarantined'}`)
+          return false
+        }
+        return true
+      })
     // One server failing to reconnect must not abort the others, so each is
     // isolated — but the failure is now recorded per server instead of being
     // deleted. Previously EVERY boot-time MCP reconnect failure was silent, so a
@@ -567,6 +620,23 @@ export class MarketplaceService implements IMarketplaceService {
 function slugify(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '').slice(0, 40) || 'server'
 }
+/**
+ * A skill's stored workspace scope, restricted to workspaces that still exist.
+ *
+ * Install records persist the scope verbatim, so a skill installed for the
+ * retired Content Studio still carries `studio`. Surfacing that raw value would
+ * show the owner a scope they cannot edit (the editor only offers live
+ * workspaces), and an edit would write the dead id straight back. A record whose
+ * scope names NO live workspace resolves to `[]` — the skill stays dormant
+ * rather than being silently promoted into a workspace it was never written for
+ * (the studio playbooks drive tools that no longer exist). An ABSENT scope keeps
+ * the established assistant-only default.
+ */
+export function liveSkillWorkspaces(stored: readonly string[] | undefined): WorkspaceId[] {
+  if (!stored) return ['assistant']
+  return [...new Set(stored.filter(isWorkspaceId))]
+}
+
 /** Trimmed non-empty string, or undefined — for "only patch what was provided". */
 function clean(v: string | undefined): string | undefined {
   const s = (v ?? '').trim()

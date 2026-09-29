@@ -51,7 +51,7 @@ describe('Domain G preservation — panels stay bound to LIVE sources (Requireme
   const contextMeter = src('../renderer/main/components/ContextMeter.tsx')
   const sidebar = src('../renderer/main/components/Sidebar.tsx')
   const activityPanel = src('../renderer/main/components/ActivityPanel.tsx')
-  const orchestrator = src('../renderer/main/views/OrchestratorView.tsx')
+  const swarmPanel = src('../renderer/main/views/swarm/SwarmPanel.tsx')
 
   it('Dashboard reserves the right side for the agent render dock (usage/fleet/activity panels removed)', () => {
     // The right-side usage-by-workspace / monthly-usage / activity / fleet
@@ -85,6 +85,21 @@ describe('Domain G preservation — panels stay bound to LIVE sources (Requireme
     expect(contextMeter).toMatch(/useContextWindow\s*\(/)
   })
 
+  it('ContextMeter shows the local history vs trigger (what actually trips compaction)', () => {
+    // The compaction decision runs on the LOCAL history estimate, which can
+    // diverge from the provider-reported input the % bar divides by — without
+    // this row a compaction at a low-looking % reads as a stuck gauge.
+    expect(contextMeter).toMatch(/historyTrigger/)
+  })
+
+  it('useCompactionReport drops the previous session reports on a new session', () => {
+    // Otherwise the dropdown seeds a fresh session from the previous
+    // session's compaction cycle (the backend clears its cache on the same
+    // event; this is the live-view half).
+    const report = src('../renderer/main/hooks/useCompactionReport.ts')
+    expect(report).toMatch(/onSessionCreated/)
+  })
+
   it('Sidebar renders the Telegram/WhatsApp status dots from the live useChannelHealth hook', () => {
     expect(sidebar).toMatch(/useChannelHealth\s*\(/)
   })
@@ -94,8 +109,26 @@ describe('Domain G preservation — panels stay bound to LIVE sources (Requireme
     expect(activityPanel).toMatch(/useChannelHealth\s*\(/)
   })
 
-  it('OrchestratorView stays bound to the live useOrchestration state (not static run data)', () => {
-    expect(orchestrator).toMatch(/useOrchestration\s*\(/)
+  it('SwarmPanel stays bound to the live useSwarm state (not static agent data)', () => {
+    expect(swarmPanel).toMatch(/useSwarm\s*\(/)
+  })
+
+  it('the swarm lives inside the Code workspace, bound to the directory it has open', () => {
+    // The swarm operates on the project the Code workspace loaded, so it must be
+    // mounted there and handed that root — not exposed as a standalone page with
+    // no project behind it (which is what the previous top-level Swarm view was).
+    const code = src('../renderer/main/views/CodeWorkspace.tsx')
+    expect(code).toMatch(/<SwarmPanel\s+root=\{root\}/)
+    // And it must NOT be reachable as its own route any more.
+    const routes = src('../renderer/main/lib/routes.ts')
+    expect(routes).not.toMatch(/'orchestrator'/)
+  })
+
+  it("each swarm agent's render area mounts its OWN browser scope, not the shared one", () => {
+    // Per-agent isolation is the point: `code#<agentId>` resolves to a dedicated
+    // WebContentsView in main, so watching one agent never disturbs another.
+    const inspector = src('../renderer/main/views/swarm/AgentInspector.tsx')
+    expect(inspector).toMatch(/code#\$\{agent\.id\}/)
   })
 })
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FileNode } from '@shared/ipc'
 import type { WorkspaceId } from '@shared/types'
 import { codexa, hasBridge } from '../lib/api'
@@ -14,12 +14,23 @@ import { swallow } from '@shared/swallow'
  */
 export function useWorkspaceFiles(workspace: WorkspaceId): { tree: FileNode[]; refresh: () => void } {
   const [tree, setTree] = useState<FileNode[]>([])
+  // Bumped whenever the effect below tears down (unmount, or a workspace switch).
+  // The 6s poll and the file:open handler both resolve ASYNCHRONOUSLY, so without
+  // this an in-flight listing landed after the switch and wrote the PREVIOUS
+  // workspace's tree into the new one — and after unmount it set state on a dead
+  // component. Compared at resolve time rather than using a boolean, so a stale
+  // request from an earlier workspace can never win a race against a newer one.
+  const epoch = useRef(0)
 
   const refresh = useCallback(() => {
     if (!hasBridge || typeof codexa.listWorkspaceFiles !== 'function') return
+    const mine = epoch.current
     void codexa
       .listWorkspaceFiles(workspace)
-      .then((nodes) => setTree(Array.isArray(nodes) ? nodes : []))
+      .then((nodes) => {
+        if (mine !== epoch.current) return
+        setTree(Array.isArray(nodes) ? nodes : [])
+      })
       .catch((err) => swallow(err, 'ui.list_workspace_files_failed', { workspace }))
   }, [workspace])
 
@@ -34,6 +45,8 @@ export function useWorkspaceFiles(workspace: WorkspaceId): { tree: FileNode[]; r
         : undefined
     const id = setInterval(refresh, 6000)
     return () => {
+      // Invalidate every listing still in flight for this workspace.
+      epoch.current++
       offOpen?.()
       clearInterval(id)
     }

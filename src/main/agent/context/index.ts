@@ -6,6 +6,15 @@
 export { composeSystemPrompt, DIGEST_HEADING, type ComposeSystemPromptInput } from './systemPrompt'
 export {
   ContextAssembler,
+  // The context strategy, exported so the meter and the tests compute the SAME
+  // numbers the seam does: fill to 85% of the usable context, compact to 10% of it.
+  compactTriggerFor,
+  compactTargetFor,
+  compactThresholdFor,
+  usableContextFor,
+  historyRoomFor,
+  COMPACT_TRIGGER_RATIO,
+  COMPACT_TARGET_RATIO,
   type AssembledContext,
   type ContextAssemblerDeps,
   type ContextAssemblyInput

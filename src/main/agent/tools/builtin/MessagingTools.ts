@@ -1,6 +1,7 @@
 import path from 'node:path'
 import { swallow } from '@shared/swallow'
 import { existsSync } from 'node:fs'
+import { readFile, stat } from 'node:fs/promises'
 import type { WorkspaceId } from '@shared/types'
 import type { ToolResult } from '../../../contracts'
 import type { Tool } from '../../types'
@@ -9,6 +10,12 @@ import { perUserSubdir } from '../workspaceRoots'
 
 type MediaType = 'image' | 'video' | 'document' | 'audio' | 'sticker'
 const MEDIA_TYPES: MediaType[] = ['image', 'video', 'document', 'audio', 'sticker']
+/** WhatsApp additionally distinguishes a looping GIF and a push-to-talk voice note
+ *  (the bridge converts to MP4 / Ogg-Opus as needed). */
+type WaMediaType = MediaType | 'gif' | 'voice'
+const WA_MEDIA_TYPES: WaMediaType[] = [...MEDIA_TYPES, 'gif', 'voice']
+/** `source` keywords meaning "the newest image a tool returned in this chat". */
+const LAST_CAPTURE_RE = /^last[_ -]?(capture|screenshot|image|shot)$/i
 
 /**
  * Classify a media `source` the same way the bridges do: remote sources
@@ -61,11 +68,23 @@ export interface WhatsAppMediaSender {
   isConnected(): boolean
   sendMedia(
     jid: string,
-    opts: { type: MediaType; source: string; caption?: string; fileName?: string; mimetype?: string }
+    opts: { type: WaMediaType; source: string; caption?: string; fileName?: string; mimetype?: string; replyTo?: string }
   ): Promise<void>
   /** Plain TEXT outbound send. Returns true if delivered now, false if queued
-   *  (socket mid-reconnect) — the message still lands on reconnect. */
-  sendMessage(jid: string, text: string): Promise<boolean>
+   *  (socket mid-reconnect) — the message still lands on reconnect. `replyTo`
+   *  quotes a message (WhatsApp "reply"). */
+  sendMessage(jid: string, text: string, opts?: { replyTo?: string }): Promise<boolean>
+  /** React to a message with an emoji ('' removes it). Defaults to the message
+   *  the current turn is answering. Optional so other senders/tests may omit it. */
+  react?(jid: string, emoji: string, messageId?: string): Promise<{ ok: boolean; message: string; messageId?: string }>
+  /** Download one message's media into the chat's folder, with a vision preview
+   *  for images / stickers / GIF+video frames. */
+  fetchMedia?(
+    jid: string,
+    messageId: string
+  ): Promise<{ path: string; relPath?: string; name: string; kind: string; size: number; preview?: string } | null>
+  /** Newest image a tool returned during this chat's turns, saved to disk. */
+  lastCapturedImage?(jid: string): Promise<string | null>
   findContacts(query: string): Array<{ jid: string; name: string }>
   /** Group roster (subject + count + participants' name/number/admin) so the
    *  agent can see who's in a group and @mention them. Optional so other
@@ -112,7 +131,7 @@ export interface TelegramMediaSender {
  * many match, so the agent is told to disambiguate instead of guessing a wrong
  * recipient (sending a private message to the wrong person is unrecoverable).
  */
-async function resolveWaRecipient(rawTo: string, wa: WhatsAppMediaSender): Promise<{ jid?: string; label?: string; error?: string }> {
+export async function resolveWaRecipient(rawTo: string, wa: WhatsAppMediaSender): Promise<{ jid?: string; label?: string; error?: string }> {
   const to = rawTo.trim()
   if (!to) return { error: 'No recipient — pass `to` (a contact name, phone, or JID), or send from inside a WhatsApp chat.' }
   // Already a JID (…@s.whatsapp.net) → use directly.
@@ -140,28 +159,25 @@ async function resolveWaRecipient(rawTo: string, wa: WhatsAppMediaSender): Promi
 const SOURCE_DESC =
   'What to send. One of: a file you created (a bare/relative name like "diagram.png" resolves in your ' +
   'workspace folder — e.g. a whiteboard you exported or a chart you generated); an absolute LOCAL path; ' +
-  'an http(s) URL; a data: URL; the word "screen" (or "screenshot") to capture the desktop screen right ' +
-  'now; or "browser" (or "page") to capture the embedded browser page. Use this to send screenshots, ' +
-  'photos, videos, documents, audio or stickers.'
+  'an http(s) URL; a data: URL; or the word "screen" (or "screenshot") to capture the desktop screen right ' +
+  'now. Use this to send screenshots, photos, videos, documents, audio or stickers.'
 
-/** Optional server-side capture providers so a media source of "screen"/"browser"
- *  is captured here (returning a data: URL) instead of forcing a huge base64
- *  blob through the model. */
+/** Optional server-side capture provider so a media source of "screen" is
+ *  captured here (returning a data: URL) instead of forcing a huge base64 blob
+ *  through the model. */
 export interface MediaCaptures {
   /** Capture the desktop screen → PNG data URL (or null on failure). */
   screen?: () => Promise<string | null>
-  /** Capture the embedded browser page → PNG data URL (or null on failure). */
-  browser?: () => Promise<string | null>
 }
 
 /** Virtual source keywords that trigger a live server-side capture. */
-const VIRTUAL_SOURCE_RE = /^(screen|screenshot|desktop|browser|page)$/i
+const VIRTUAL_SOURCE_RE = /^(screen|screenshot|desktop)$/i
 
 /**
- * Resolve a virtual `screen`/`browser` source to a concrete data: URL via the
- * capture providers. Returns `{ source }` unchanged for a normal path/URL,
- * `{ source }` with the captured data URL for a virtual keyword, or `{ error }`
- * when capture isn't available/failed.
+ * Resolve a virtual `screen` source to a concrete data: URL via the capture
+ * provider. Returns `{ source }` unchanged for a normal path/URL, `{ source }`
+ * with the captured data URL for a virtual keyword, or `{ error }` when capture
+ * isn't available/failed.
  */
 async function resolveMediaSource(
   raw: string,
@@ -169,9 +185,8 @@ async function resolveMediaSource(
 ): Promise<{ source?: string; error?: ToolResult }> {
   const s = raw.trim()
   if (!VIRTUAL_SOURCE_RE.test(s)) return { source: raw }
-  const wantBrowser = /^(browser|page)$/i.test(s)
-  const cap = wantBrowser ? captures?.browser : captures?.screen
-  const what = wantBrowser ? 'the browser page' : 'the desktop screen'
+  const cap = captures?.screen
+  const what = 'the desktop screen'
   if (!cap) return { error: { text: `Cannot capture ${what} from here.`, isError: true } }
   try {
     const dataUrl = await cap()
@@ -254,23 +269,31 @@ export function createMessagingTools(
   const whatsappSendMedia: Tool = {
     name: 'whatsapp_send_media',
     description:
-      'Send a media attachment over WhatsApp (image, video, document, audio, or ' +
-      'sticker). Inside a WhatsApp chat the current contact is used automatically; ' +
-      'pass `to` (a JID from whatsapp_find_contact) to reach a specific contact. ' +
-      'To send a plain emoji or text, just reply normally — emojis are text.',
+      'Send media over WhatsApp: image, video, gif (looping; a .gif or .mp4 is converted), document (any ' +
+      'file, shown with its name), audio (a music/audio FILE), voice (a push-to-talk voice note — e.g. the file ' +
+      'synthesize_speech made), or sticker (a .webp, or an image that is converted). Inside a WhatsApp chat ' +
+      'the current chat is used; pass `to` for another. `source` "last_capture" sends the newest image a tool ' +
+      'returned in this chat (a browser screenshot, a chart) — the reliable way to send a screenshot you just ' +
+      'took. RETURNS what was sent, with a preview of images so you can verify. To send an emoji, just write it.',
     workspaces: ['whatsapp'],
     destructive: true,
-    // Media uploads (large video/docs) can exceed the registry's 30s default;
-    // give the send headroom so a real transfer isn't killed mid-flight and
-    // reported as a false timeout.
-    timeoutMs: 120_000,
+    // Media uploads (large video/docs) plus a possible ffmpeg conversion can exceed
+    // the registry's 30s default; give the send headroom so a real transfer isn't
+    // killed mid-flight and reported as a false timeout.
+    timeoutMs: 150_000,
     inputSchema: {
       type: 'object',
       properties: {
-        type: { type: 'string', enum: MEDIA_TYPES, description: 'Kind of media.' },
-        source: { type: 'string', description: SOURCE_DESC },
-        caption: { type: 'string', description: 'Optional caption (ignored for stickers/audio).' },
+        type: { type: 'string', enum: WA_MEDIA_TYPES, description: 'How it should appear in the chat.' },
+        source: {
+          type: 'string',
+          description:
+            'A file you created (bare name, resolved in this chat\u2019s folder), an absolute local path, an ' +
+            'http(s) URL, a data: URL, or "last_capture" (the newest image a tool returned in this chat).'
+        },
+        caption: { type: 'string', description: 'Optional caption (ignored for stickers/voice/audio).' },
         fileName: { type: 'string', description: 'Optional file name for documents.' },
+        reply_to: { type: 'string', description: 'Optional message id to quote (WhatsApp "reply").' },
         to: { type: 'string', description: 'Recipient JID. Defaults to the current WhatsApp thread.' }
       },
       required: ['type', 'source']
@@ -279,7 +302,7 @@ export function createMessagingTools(
       const jid = pick(input.to, input.__conversationId) || 'the current chat'
       const rawSrc = String(input.source ?? '')
       if (VIRTUAL_SOURCE_RE.test(rawSrc.trim())) {
-        const what = /^(browser|page)$/i.test(rawSrc.trim()) ? 'a browser-page capture' : 'a desktop screenshot'
+        const what = 'a desktop screenshot'
         return `Captures ${what} and sends it to ${jid} on WhatsApp.`
       }
       const cls = classifyMediaSource(rawSrc, 'wa')
@@ -301,33 +324,72 @@ export function createMessagingTools(
       if (String(input.__workspace ?? '') === 'whatsapp' && VIRTUAL_SOURCE_RE.test(String(input.source ?? '').trim())) {
         return { text: 'Capturing the owner\u2019s screen or browser is not available over WhatsApp — send a file path or an http(s) URL instead.', isError: true }
       }
-      const jid = pick(input.to, input.__conversationId)
-      if (!jid) return { text: 'No recipient — pass `to` (a JID) or call this from inside a WhatsApp chat.', isError: true }
-      const type = mediaType(input.type)
-      if (!type) return { text: `Invalid media type. Use one of: ${MEDIA_TYPES.join(', ')}.`, isError: true }
+      // Resolve the recipient. Inside a WhatsApp chat, __conversationId is already
+      // the JID (used as-is); an explicit `to` may be a contact NAME, a phone
+      // number, or a JID — resolve it exactly like whatsapp_send_message, so
+      // "send it to John" works, not only a bare JID.
+      const rawTo = pick(input.to, input.__conversationId)
+      if (!rawTo) return { text: 'No recipient — pass `to` (a contact name, phone, or JID), or send from inside a WhatsApp chat.', isError: true }
+      let jid = rawTo
+      let who = rawTo
+      if (!rawTo.includes('@')) {
+        const recipient = await resolveWaRecipient(rawTo, wa)
+        if (recipient.error) return { text: recipient.error, isError: true }
+        jid = recipient.jid!
+        who = recipient.label ?? jid
+      }
+      const type = waMediaType(input.type)
+      if (!type) return { text: `Invalid media type. Use one of: ${WA_MEDIA_TYPES.join(', ')}.`, isError: true }
+      let sourceIn = String(input.source ?? '')
+      // "last_capture": the newest image a tool handed back in THIS chat (saved by
+      // the bridge), so a screenshot can be sent without a file path.
+      if (LAST_CAPTURE_RE.test(sourceIn.trim())) {
+        const here = convOf(input) || jid
+        const captured = wa.lastCapturedImage ? await wa.lastCapturedImage(here) : null
+        if (!captured) {
+          return {
+            text:
+              'No image has been captured in this chat yet. Take one first (e.g. a browser screenshot tool), ' +
+              'then send source "last_capture" — or pass the image file\u2019s path.',
+            isError: true
+          }
+        }
+        sourceIn = captured
+      }
       // Resolve a "screen"/"browser" virtual source to a captured data URL first.
-      const resolved = await resolveMediaSource(String(input.source ?? ''), captures)
+      const resolved = await resolveMediaSource(sourceIn, captures)
       if (resolved.error) return resolved.error
-      const rawSource = resolved.source ?? String(input.source ?? '')
+      const rawSource = resolved.source ?? sourceIn
       // Resolve a relative local path against the calling workspace's folder so
       // the agent can send a file it just created (e.g. an exported whiteboard
       // PNG) by bare name; then firewall it before the bridge reads it (§2.1).
       const finalSource = resolveSourcePath(rawSource, 'wa', wsOf(input), convOf(input), resolveMediaRoot)
       const guard = guardMediaSource(finalSource, paths, 'wa')
       if (guard.error) return guard.error
+      // Hand the bridge the firewall-RESOLVED path (for local files) so it reads
+      // EXACTLY what was validated — never a raw string that could diverge from
+      // the approved/validated one (TOCTOU / classification mismatch). Remote/data
+      // sources (incl. captured screenshots) pass through unchanged.
+      const sentSource = guard.resolvedPath ?? finalSource
       try {
         await wa.sendMedia(jid, {
           type,
-          // Hand the bridge the firewall-RESOLVED path (for local files) so it
-          // reads EXACTLY what was validated — never a raw string that could
-          // diverge from the approved/validated one (TOCTOU / classification
-          // mismatch). Remote/data sources (incl. captured screenshots) pass
-          // through unchanged.
-          source: guard.resolvedPath ?? finalSource,
+          source: sentSource,
           caption: opt(input.caption),
-          fileName: opt(input.fileName)
+          fileName: opt(input.fileName),
+          ...(opt(input.reply_to) ? { replyTo: opt(input.reply_to) } : {})
         })
-        return { text: `Sent ${type} to ${jid} on WhatsApp.` }
+        // Verify-after-send: name WHAT was sent, and for an image attach a preview
+        // (read back from the same validated bytes) so the agent SEES exactly what
+        // left the device and can catch a wrong file.
+        const descriptor = opt(input.fileName) || sentDescriptor(sentSource)
+        const preview = await buildPreview(type === 'sticker' ? 'image' : type === 'image' ? 'image' : 'video', sentSource)
+        return {
+          text:
+            `Sent ${type} (${descriptor}) to ${who} on WhatsApp.` +
+            (preview ? ' A preview of EXACTLY what you sent is attached \u2014 confirm it is the right thing.' : ''),
+          ...(preview ? { images: [preview] } : {})
+        }
       } catch (err) {
         return { text: `WhatsApp media send failed: ${msg(err)}`, isError: true }
       }
@@ -418,7 +480,11 @@ export function createMessagingTools(
       type: 'object',
       properties: {
         to: { type: 'string', description: 'Recipient: a contact name, phone number, or JID. Defaults to the current WhatsApp chat.' },
-        message: { type: 'string', description: 'The plain-text message to send.' }
+        message: { type: 'string', description: 'The plain-text message to send.' },
+        reply_to: {
+          type: 'string',
+          description: 'Optional message id to QUOTE (WhatsApp "reply") — e.g. the id of the message you are answering in a busy group.'
+        }
       },
       required: ['message']
     },
@@ -433,8 +499,9 @@ export function createMessagingTools(
       if (recipient.error) return { text: recipient.error, isError: true }
       const jid = recipient.jid!
       const who = recipient.label ?? jid
+      const replyTo = opt(input.reply_to)
       try {
-        const delivered = await wa.sendMessage(jid, message)
+        const delivered = await wa.sendMessage(jid, message, replyTo ? { replyTo } : undefined)
         // If this send is part of an owner relay, pin the recipient so their
         // later reply is reported back to the originating workspace (best-effort).
         // If this pin fails the recipient's later reply is never reported back to
@@ -478,13 +545,14 @@ export function createMessagingTools(
       if (!tg.isConnected()) return { text: 'Telegram bot is not running.', isError: true }
       const message = String(input.message ?? '').trim()
       if (!message) return { text: 'Provide a `message` to send.', isError: true }
-      const raw = pick(input.to, input.__conversationId) || (tg.currentChatId() != null ? String(tg.currentChatId()) : '')
-      // Same strict chat-id validation as telegram_send_media: reject non-integer
-      // / precision-losing ids so a large channel id can't round to the wrong chat.
-      if (!/^-?\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) {
+      // Resolve the recipient. `__conversationId` is honoured ONLY when it is a
+      // real chat id — a relay/report-back turn runs in a lane like "relay", which
+      // used to both fail the id check AND shadow the currentChatId() fallback, so
+      // a relayed reply hit "No valid recipient" and never reached the owner.
+      const chatId = resolveTgChat(input, tg)
+      if (chatId === null) {
         return { text: 'No valid recipient — pass an integer `to` chat id, or send a message to the bot first.', isError: true }
       }
-      const chatId = Number(raw)
       try {
         await tg.sendMessage(chatId, message)
         // If this send is part of an owner relay, pin the recipient so their
@@ -509,7 +577,11 @@ export function createMessagingTools(
       'pass `to` (a numeric chat id) to reach a specific chat.',
     workspaces: ['telegram'],
     destructive: true,
-    timeoutMs: 120_000,
+    // Must BRACKET the bridge's upload retry budget (3 attempts inside a 300s
+    // total deadline). At the old 120s the registry killed the tool mid-retry, so
+    // a send that attempt 2 or 3 would have completed still surfaced as a
+    // timeout — which defeated the retry that fixes the transient-upload failure.
+    timeoutMs: 330_000,
     inputSchema: {
       type: 'object',
       properties: {
@@ -524,7 +596,7 @@ export function createMessagingTools(
       const to = pick(input.to, input.__conversationId) || 'the current chat'
       const rawSrc = String(input.source ?? '')
       if (VIRTUAL_SOURCE_RE.test(rawSrc.trim())) {
-        const what = /^(browser|page)$/i.test(rawSrc.trim()) ? 'a browser-page capture' : 'a desktop screenshot'
+        const what = 'a desktop screenshot'
         return `Captures ${what} and sends it to ${to} on Telegram.`
       }
       const cls = classifyMediaSource(rawSrc, 'tg')
@@ -542,14 +614,14 @@ export function createMessagingTools(
       if (String(input.__workspace ?? '') === 'whatsapp' && VIRTUAL_SOURCE_RE.test(String(input.source ?? '').trim())) {
         return { text: 'Capturing the owner\u2019s screen or browser is not available from a WhatsApp conversation — send a file path or an http(s) URL instead.', isError: true }
       }
-      const raw = pick(input.to, input.__conversationId) || (tg.currentChatId() != null ? String(tg.currentChatId()) : '')
-      // Reject non-integer / precision-losing chat ids: Number() accepts floats
-      // and scientific notation, and large channel ids (-100…) exceed
-      // MAX_SAFE_INTEGER and would silently round to the WRONG chat.
-      if (!/^-?\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) {
+      // Resolve the recipient (see resolveTgChat): explicit `to` when a valid chat
+      // id, else the calling conversation ONLY when it IS a chat id, else the last
+      // chat — so a relay lane ("relay") no longer shadows the fallback and a
+      // relayed media send still reaches the owner.
+      const chatId = resolveTgChat(input, tg)
+      if (chatId === null) {
         return { text: 'No valid recipient — pass an integer `to` chat id, or send a message to the bot first.', isError: true }
       }
-      const chatId = Number(raw)
       const type = mediaType(input.type)
       if (!type) return { text: `Invalid media type. Use one of: ${MEDIA_TYPES.join(', ')}.`, isError: true }
       // Resolve a "screen"/"browser" virtual source to a captured data URL first.
@@ -561,11 +633,90 @@ export function createMessagingTools(
       const finalSource = resolveSourcePath(rawSource, 'tg', wsOf(input), convOf(input), resolveMediaRoot)
       const guard = guardMediaSource(finalSource, paths, 'tg')
       if (guard.error) return guard.error
+      const sentSource = guard.resolvedPath ?? finalSource
       try {
-        await tg.sendMedia(chatId, { type, source: guard.resolvedPath ?? finalSource, caption: opt(input.caption) })
-        return { text: `Sent ${type} to chat ${chatId} on Telegram.` }
+        await tg.sendMedia(chatId, { type, source: sentSource, caption: opt(input.caption) })
+        // Verify-after-send: name WHAT was sent and, for an image, attach a preview
+        // so the agent SEES exactly what left the device.
+        const preview = await buildPreview(type, sentSource)
+        return {
+          text:
+            `Sent ${type} (${sentDescriptor(sentSource)}) to chat ${chatId} on Telegram.` +
+            (preview ? ' A preview of EXACTLY what you sent is attached \u2014 confirm it is the right thing.' : ''),
+          ...(preview ? { images: [preview] } : {})
+        }
       } catch (err) {
         return { text: `Telegram media send failed: ${msg(err)}`, isError: true }
+      }
+    }
+  }
+
+  const whatsappReact: Tool = {
+    name: 'whatsapp_react',
+    description:
+      'React to a WhatsApp message with an emoji (👍 ❤️ 😂 😮 🙏 …), exactly like tapping and holding a message. ' +
+      'WHEN: a reaction is the natural, human-sized answer (an acknowledgement, a joke, "thanks") — often better ' +
+      'than a text reply; then answer the turn with NO_REPLY if nothing else needs saying. Defaults to the ' +
+      'message you are answering; pass `message_id` (from the history lines) for another. An empty `emoji` ' +
+      'removes your reaction.',
+    workspaces: ['whatsapp'],
+    // Visible to the chat like any send, so it is gated like the send tools.
+    destructive: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        emoji: { type: 'string', description: 'One emoji, or "" to remove the reaction.' },
+        message_id: { type: 'string', description: 'Message to react to. Defaults to the one this turn is answering.' }
+      },
+      required: ['emoji']
+    },
+    async run(input): Promise<ToolResult> {
+      if (!wa.isConnected()) return { text: 'WhatsApp is not connected.', isError: true }
+      if (!wa.react) return { text: 'Reactions are not available on this connection.', isError: true }
+      const chat = convOf(input)
+      if (!chat) return { text: 'React from inside a WhatsApp chat.', isError: true }
+      const emoji = String(input.emoji ?? '').trim()
+      if ([...emoji].length > 8) return { text: 'Pass ONE emoji (or "" to remove).', isError: true }
+      const res = await wa.react(chat, emoji, opt(input.message_id))
+      if (!res.ok) return { text: `Reaction failed: ${res.message}`, isError: true }
+      return { text: emoji ? `Reacted ${emoji} to message ${res.messageId}.` : `Removed the reaction on ${res.messageId}.` }
+    }
+  }
+
+  const whatsappGetMedia: Tool = {
+    name: 'whatsapp_get_media',
+    description:
+      'Fetch the photo, sticker, GIF, video, voice note or document of a WhatsApp message in THIS chat and save it ' +
+      'into the chat\u2019s folder, so you can actually look at it or read it. RETURNS the saved path (open ' +
+      'documents with read_document/read_file, voice with transcribe_audio) and, for images, stickers, GIFs and ' +
+      'videos, the picture itself (a still frame for moving media). Use the id shown in the history line ' +
+      '("[photo id=…]"). Prefer this over mcp__whatsapp__download_media, whose path your file tools cannot read.',
+    workspaces: ['whatsapp'],
+    destructive: false,
+    timeoutMs: 90_000,
+    inputSchema: {
+      type: 'object',
+      properties: { message_id: { type: 'string', description: 'The WhatsApp message id.' } },
+      required: ['message_id']
+    },
+    async run(input): Promise<ToolResult> {
+      if (!wa.isConnected()) return { text: 'WhatsApp is not connected.', isError: true }
+      if (!wa.fetchMedia) return { text: 'Media download is not available on this connection.', isError: true }
+      const chat = convOf(input)
+      if (!chat) return { text: 'Fetch media from inside a WhatsApp chat.', isError: true }
+      const id = opt(input.message_id)
+      if (!id) return { text: 'Pass the `message_id` of the media message.', isError: true }
+      try {
+        const got = await wa.fetchMedia(chat, id)
+        if (!got) return { text: `Could not download the media of ${id} (not a media message, or it expired on the sender\u2019s phone).`, isError: true }
+        const where = got.relPath ? `${got.relPath} (in this chat\u2019s folder; absolute: ${got.path})` : got.path
+        return {
+          text: `Saved ${got.kind || 'media'} "${got.name}" (${Math.round(got.size / 1024)} KB) → ${where}.` +
+            (got.preview ? ' It is attached — look at it before you answer.' : ''),
+          ...(got.preview ? { images: [got.preview] } : {})
+        }
+      } catch (err) {
+        return { text: `Media download failed: ${msg(err)}`, isError: true }
       }
     }
   }
@@ -576,6 +727,8 @@ export function createMessagingTools(
     whatsappSendMessage,
     whatsappSendMedia,
     whatsappSendStatus,
+    whatsappReact,
+    whatsappGetMedia,
     telegramSendMessage,
     telegramSendMedia
   ]
@@ -586,6 +739,30 @@ function pick(...vals: unknown[]): string {
     if (typeof v === 'string' && v.trim()) return v.trim()
   }
   return ''
+}
+
+/**
+ * Resolve a Telegram chat id for an outbound send. Precedence:
+ *   1. an explicit `to` — but ONLY when it is itself a valid integer chat id (a
+ *      name / garbage `to` is an error, never a silent fallback elsewhere);
+ *   2. the CALLING conversation (`__conversationId`) — but ONLY when it IS a chat
+ *      id. A relay / report-back turn runs in a lane like "relay", which is NOT a
+ *      chat id; treating it as the recipient is what produced "No valid
+ *      recipient" AND shadowed the fallback below, so a relayed reply never
+ *      reached the owner;
+ *   3. the last chat we heard from (`currentChatId()`).
+ * Returns null when none is usable (the caller surfaces the guidance error).
+ */
+function resolveTgChat(input: Record<string, unknown>, tg: TelegramMediaSender): number | null {
+  const asChatId = (s: string): number | null =>
+    /^-?\d+$/.test(s) && Number.isSafeInteger(Number(s)) ? Number(s) : null
+  const explicit = pick(input.to)
+  if (explicit) return asChatId(explicit)
+  const conv = pick(input.__conversationId)
+  const fromConv = conv ? asChatId(conv) : null
+  if (fromConv !== null) return fromConv
+  const cur = tg.currentChatId()
+  return cur != null ? cur : null
 }
 
 /** The calling workspace (from the injected `__workspace`). */
@@ -651,6 +828,71 @@ function mediaType(v: unknown): MediaType | undefined {
   return MEDIA_TYPES.includes(v as MediaType) ? (v as MediaType) : undefined
 }
 
+function waMediaType(v: unknown): WaMediaType | undefined {
+  return WA_MEDIA_TYPES.includes(v as WaMediaType) ? (v as WaMediaType) : undefined
+}
+
 function msg(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
+}
+
+/** Cap on a preview image we read back and inline into the tool result so the
+ *  agent SEES exactly what it sent. Larger images skip the preview (the send
+ *  still happens); the descriptor still names the file. */
+const PREVIEW_MAX_BYTES = 4 * 1024 * 1024
+const IMAGE_MIME: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp'
+}
+
+/**
+ * Build a data: URL preview of EXACTLY what is being sent, so the agent can SEE
+ * it in the tool result and confirm it is the right file. Images only: an
+ * already-captured image data URL passes through; a local image file is read
+ * back (from the firewall-validated path, size-capped) and inlined. Remote URLs,
+ * Telegram file_ids, and non-image types return null (nothing to preview here).
+ * Never throws — a read failure just yields no preview.
+ */
+async function buildPreview(type: MediaType, source: string): Promise<string | null> {
+  if (type !== 'image') return null
+  const s = source.trim()
+  if (/^data:image\//i.test(s)) return s
+  if (/^(https?:|data:)/i.test(s)) return null
+  if (/^\d+$/.test(s)) return null // Telegram file_id (already on their servers)
+  try {
+    const p = s.startsWith('file://') ? new URL(s).pathname : s
+    const mime = IMAGE_MIME[path.extname(p).toLowerCase()]
+    if (!mime) return null
+    const st = await stat(p)
+    if (!st.isFile() || st.size === 0 || st.size > PREVIEW_MAX_BYTES) return null
+    const bytes = await readFile(p)
+    return `data:${mime};base64,${bytes.toString('base64')}`
+  } catch {
+    return null
+  }
+}
+
+/** A short human descriptor of the source being sent (filename for a local file,
+ *  the URL for a remote one, a note for a capture / file_id) so the confirmation
+ *  names WHAT was sent even when there is no image preview. */
+function sentDescriptor(source: string): string {
+  const s = source.trim()
+  if (/^https?:/i.test(s)) return s
+  if (/^data:image\//i.test(s)) return 'captured image'
+  if (/^data:/i.test(s)) return 'inline data'
+  if (/^\d+$/.test(s)) return `file_id ${s}`
+  const p = s.startsWith('file://')
+    ? (() => {
+        try {
+          return new URL(s).pathname
+        } catch {
+          return s
+        }
+      })()
+    : s
+  return path.basename(p) || p
 }

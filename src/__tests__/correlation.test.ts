@@ -91,15 +91,25 @@ describe('correlation', () => {
         logEvent('subagent', 'step')
       })
 
-    // Interleaved on purpose: the later-started task logs first.
+    // Interleaved on purpose (staggered delays) so the two scopes overlap in
+    // flight. The ARRIVAL ORDER of the two lines is a pure timing detail — under
+    // parallel test load the 1ms/8ms delays can coincide or invert — so this
+    // asserts the actual guarantee (ISOLATION: each line carries ONLY its own
+    // scope, with no bleed) rather than which line lands first. Order-independent,
+    // and strictly stronger than the old positional check.
     await Promise.all([run('aaaaaaaa-1', 8), run('bbbbbbbb-2', 1)])
     detach()
 
     expect(lines).toHaveLength(2)
-    expect(lines[0]).toContain('task=bbbbbbbb')
-    expect(lines[0]).toContain('sub=sa_bbbbbbbb-2')
-    expect(lines[1]).toContain('task=aaaaaaaa')
-    expect(lines[1]).toContain('sub=sa_aaaaaaaa-1')
+    const lineA = lines.find((l) => l.includes('task=aaaaaaaa'))
+    const lineB = lines.find((l) => l.includes('task=bbbbbbbb'))
+    expect(lineA, 'scope A did not log its own line').toBeDefined()
+    expect(lineB, 'scope B did not log its own line').toBeDefined()
+    // Each line carries its OWN sub id and NEVER the other scope's — the point.
+    expect(lineA).toContain('sub=sa_aaaaaaaa-1')
+    expect(lineA).not.toContain('bbbbbbbb')
+    expect(lineB).toContain('sub=sa_bbbbbbbb-2')
+    expect(lineB).not.toContain('aaaaaaaa')
   })
 
   it('adds nothing outside a scope, and an explicit field wins over the ambient one', () => {

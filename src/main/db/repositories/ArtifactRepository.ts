@@ -187,7 +187,7 @@ function toArtifact(row: ArtifactRow): Artifact {
   return {
     id: row.id,
     scope: row.scope,
-    workspace: (isWorkspaceId(row.workspace) ? row.workspace : undefined) as WorkspaceId | undefined,
+    workspace: (isWorkspaceId(row.workspace) ? row.workspace : undefined),
     name: row.name,
     kind: row.kind ?? undefined,
     content: row.content ?? '',

@@ -15,6 +15,11 @@ export class WorkingMemoryRepository {
   private readonly getStmt: Statement
   private readonly upsertStmt: Statement
   private readonly deleteStmt: Statement
+  // The NOTES lane lives in its own table (see the v30 migration): decoupled
+  // from the plan so an emptied-plan clear never drops the scratchpad.
+  private readonly getNotesStmt: Statement
+  private readonly upsertNotesStmt: Statement
+  private readonly deleteNotesStmt: Statement
 
   constructor(db: DatabaseService) {
     this.getStmt = db.raw.prepare('SELECT plan FROM working_memory WHERE scope = ?')
@@ -24,6 +29,13 @@ export class WorkingMemoryRepository {
        ON CONFLICT(scope) DO UPDATE SET plan = @plan, updated_at = @updatedAt`
     )
     this.deleteStmt = db.raw.prepare('DELETE FROM working_memory WHERE scope = ?')
+    this.getNotesStmt = db.raw.prepare('SELECT notes FROM working_notes WHERE scope = ?')
+    this.upsertNotesStmt = db.raw.prepare(
+      `INSERT INTO working_notes (scope, notes, updated_at)
+       VALUES (@scope, @notes, @updatedAt)
+       ON CONFLICT(scope) DO UPDATE SET notes = @notes, updated_at = @updatedAt`
+    )
+    this.deleteNotesStmt = db.raw.prepare('DELETE FROM working_notes WHERE scope = ?')
   }
 
   getPlan(scope: string): TodoItem[] | null {
@@ -38,6 +50,19 @@ export class WorkingMemoryRepository {
 
   clear(scope: string): void {
     this.deleteStmt.run(scope)
+  }
+
+  getNotes(scope: string): string | null {
+    const row = this.getNotesStmt.get(scope) as { notes: string | null } | undefined
+    return row?.notes ?? null
+  }
+
+  setNotes(scope: string, notes: string): void {
+    this.upsertNotesStmt.run({ scope, notes: notes ?? '', updatedAt: Date.now() })
+  }
+
+  clearNotes(scope: string): void {
+    this.deleteNotesStmt.run(scope)
   }
 }
 

@@ -1,27 +1,56 @@
-import { createLogger } from '@shared/logger'
+import { createLogger, logEvent } from '@shared/logger'
 import type { ToolApprovalRequest } from '@shared/ipc'
-import type { WorkspaceId } from '@shared/types'
+import { autonomyFor, type WorkspaceId } from '@shared/types'
 import type { IApprovalService, IEventBus } from '../contracts'
 
 const log = createLogger('chat:approval')
 
 /**
- * Gatekeeper for tool execution. Approval is a UI action, so it is scoped to the
- * workspaces that are actually driven from the application UI — there is no
- * configurable policy any more:
+ * How long a parked approval waits for a human before it resolves DENIED.
  *
- *   - assistant / code    → a DESTRUCTIVE (risky) tool is gated behind an
- *     allow/cancel prompt in the agent box; non-destructive tools run straight
- *     through.
- *   - telegram / whatsapp → driven from a phone/device, NOT the app UI, so there
- *     is no modal to answer; their tools run without prompting (these bridges
- *     are instead gated at the entry point by the owner/contact allowlists).
+ * Without this an unanswered prompt held its tool call — and therefore the whole
+ * turn, its provider stream and its context budget — open indefinitely. That is
+ * reachable without any malice: the approval card renders under the live tool
+ * row, so scrolling away, drilling into a subagent, or closing the window leaves
+ * a modal that no one can see and no one will answer. Denying on timeout is the
+ * safe default: the model is told the call was not approved and can re-request.
+ */
+const PENDING_TIMEOUT_MS = 5 * 60_000
+
+/**
+ * Gatekeeper for tool execution.
+ *
+ * Policy comes from ONE table — {@link WORKSPACE_AUTONOMY} in `shared/types` —
+ * rather than an inline predicate here, because this decision has to agree with
+ * the composer's Ask/Full toggle and with each tool's `workspaces` list, and when
+ * it was inline all three drifted:
+ *
+ *   - `prompt` (assistant / code) → a DESTRUCTIVE tool is gated behind
+ *     an allow/cancel prompt in the agent box; safe tools run straight through.
+ *     `studio` was previously MISSING from this set while still rendering a
+ *     working Ask/Full toggle, so the toggle protected nothing.
+ *   - `owner` (telegram) → the owner's own private channel bound to a single
+ *     authorized chat id, driven from a phone with no modal to answer.
+ *     Destructive calls proceed, and are logged so the trail exists.
+ *   - `deny` (whatsapp) → driven by a THIRD-PARTY contact. A destructive call is
+ *     REFUSED. The previous rule (`!uiDriven → resolve(true)`) inverted this:
+ *     the one workspace whose input is an outsider's message was the one with no
+ *     gate at all, leaving a system-prompt paragraph as the only thing between a
+ *     WhatsApp message and `run_command` on the owner's machine.
+ *
+ * Denial is returned as a normal "not approved", which the orchestrator already
+ * surfaces to the model as a refusal — so the model can explain to the contact
+ * that the owner has to do it from the app, instead of the turn hanging.
  *
  * When a prompt is required we emit `tool:approval-request` on the bus (the
  * RendererFanout forwards it to the UI) and park a Promise in `pending`, keyed
  * by `${taskId}:${toolId}`. The renderer's answer arrives via `respond()`, which
  * resolves the matching Promise. A cancel resolves it `false`, which the
  * orchestrator surfaces to the model as "cancelled by the user".
+ *
+ * A parked prompt is NOT immortal: it expires after {@link PENDING_TIMEOUT_MS}
+ * and resolves denied. An unanswered modal used to hold the tool call — and the
+ * turn — open forever if the window was closed or the card scrolled out of view.
  */
 export class ApprovalService implements IApprovalService {
   private readonly pending = new Map<string, { resolve: (approved: boolean) => void; cleanup: () => void }>()
@@ -35,16 +64,40 @@ export class ApprovalService implements IApprovalService {
   ) {}
 
   request(req: ToolApprovalRequest, signal?: AbortSignal): Promise<boolean> {
-    // Only the UI-driven workspaces can answer an allow/cancel prompt. Prompt
-    // there for destructive tools; everything else (safe tools, or any tool on a
-    // device-driven bridge) runs without prompting. Honor a cancel that landed
-    // before this resolved so an aborted task never still auto-approves.
-    const uiDriven = req.workspace === 'assistant' || req.workspace === 'code'
-    if (!uiDriven || !req.destructive) {
+    // A non-destructive tool never needs a gate anywhere. Honor a cancel that
+    // landed before this resolved so an aborted task never still auto-approves.
+    if (!req.destructive) return Promise.resolve(!signal?.aborted)
+
+    // `autonomyFor` fails closed: an unrecognized or injected `__workspace`
+    // resolves to 'deny' rather than falling through to the permissive branch.
+    const autonomy = autonomyFor(req.workspace)
+
+    if (autonomy === 'deny') {
+      // Third-party-driven surface. Refuse, loudly and traceably — this is a
+      // security event, not routine flow control.
+      log.warn(
+        `refused destructive tool "${req.toolName}" in third-party workspace "${req.workspace}" — no owner is present to approve it`
+      )
+      logEvent(
+        'approval',
+        'denied_third_party',
+        { workspace: req.workspace, tool: req.toolName, taskId: req.taskId },
+        'warn'
+      )
+      return Promise.resolve(false)
+    }
+
+    if (autonomy === 'owner') {
+      // The owner's own bridge, no UI to prompt in. Allowed by design, but
+      // recorded so a destructive action taken with no human in the loop is
+      // never invisible after the fact.
+      logEvent('approval', 'auto_owner_channel', { workspace: req.workspace, tool: req.toolName, taskId: req.taskId })
       return Promise.resolve(!signal?.aborted)
     }
+
     // Full-Access mode (owner opted in via the composer toggle): no prompt —
-    // the agent acts freely in this workspace this session.
+    // the agent acts freely in this workspace this session. Never reachable for
+    // 'deny' workspaces, which returned above regardless of the flag.
     if (this.isFullAccess?.(req.workspace)) {
       return Promise.resolve(!signal?.aborted)
     }
@@ -91,8 +144,15 @@ export class ApprovalService implements IApprovalService {
       // the renderer twice.
       let settled = false
       let onAbort: (() => void) | undefined
+      // Deadline so an unanswerable prompt cannot hold the turn open forever
+      // (closed window, scrolled-away card, drilled-into subagent view).
+      let timer: ReturnType<typeof setTimeout> | undefined
       const cleanup = (): void => {
         if (onAbort && signal) signal.removeEventListener('abort', onAbort)
+        if (timer) {
+          clearTimeout(timer)
+          timer = undefined
+        }
       }
       const settle = (approved: boolean): void => {
         if (settled) return
@@ -100,6 +160,16 @@ export class ApprovalService implements IApprovalService {
         cleanup()
         resolve(approved)
       }
+      timer = setTimeout(() => {
+        if (settled) return
+        if (this.pending.get(key)?.resolve === settle) this.pending.delete(key)
+        log.warn(`approval for "${req.toolName}" expired unanswered after ${Math.round(PENDING_TIMEOUT_MS / 1000)}s — denying`)
+        logEvent('approval', 'expired', { workspace: req.workspace, tool: req.toolName, taskId: req.taskId }, 'warn')
+        settle(false)
+        this.bus.emit('tool:approval-resolved', req.taskId, req.toolId)
+      }, PENDING_TIMEOUT_MS)
+      // Never let the deadline alone keep the process alive at shutdown.
+      if (typeof timer === 'object' && typeof timer.unref === 'function') timer.unref()
       // If the task is cancelled while waiting, resolve(false) so the
       // orchestrator's tool call unblocks instead of hanging forever — and
       // tell the renderer to dismiss the now-orphaned modal (its task is gone,

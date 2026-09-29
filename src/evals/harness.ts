@@ -57,9 +57,34 @@ export async function evaluateOutput(params: EvaluateParams): Promise<EvalReport
   let dimensionScores: DimensionScore[] = params.dimensionScores ?? []
   let judgment: Judgment | undefined
   if (params.judge) {
-    const result = await runJudge(params.judge.fn, params.judge.input)
-    judgment = result.judgment
-    dimensionScores = result.dimensionScores
+    try {
+      const result = await runJudge(params.judge.fn, params.judge.input)
+      judgment = result.judgment
+      dimensionScores = result.dimensionScores
+    } catch (err) {
+      // An unusable judgment is a FAILED evaluation, not a crashed run.
+      //
+      // `runJudge` throws for exactly the right reasons — missing dimensions,
+      // out-of-range scores, evidence-free verdicts, a judge sharing the agent's
+      // model family. But letting that escape `evaluateOutput` means one bad
+      // judgment aborts a whole batch, and the natural fix at the call site is a
+      // `try/catch` that swallows it. Convert it here instead: the case fails, the
+      // reason is recorded as a gate error so it appears in the report, and the
+      // remaining cases still run.
+      const message = err instanceof Error ? err.message : String(err)
+      return {
+        caseId: params.caseId,
+        passed: false,
+        stage: 'rubric',
+        gate,
+        rubric: {
+          passed: false,
+          overall: 0,
+          dimensions: [],
+          failures: [`judge produced an unusable judgment: ${message}`]
+        }
+      }
+    }
   }
 
   const rubric = scoreRubric(params.rubric, dimensionScores, { overallMin: params.overallMin })

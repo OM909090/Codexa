@@ -362,25 +362,41 @@ future activity — no manual reindex needed:
 |---|---|---|
 | Conversations (all workspaces) | `agent:event` `done` → debounced `backfill()` | person / project / topic / decision / fact / preference nodes from the message corpus (incremental via `kg_extract_state` high-water marks) |
 | Tool calls (parent) | `agent:event` `tool_call` | file / url / tool nodes + `TOUCHED`/`VISITED`/`MENTIONS` edges |
-| Task outcomes (incl. **subagents**) | `episode:recorded` | `task` node + `outcome`, `error` (CAUSED by tool), files `TOUCHED`, `NEXT`/`RESOLVED_BY` chains. Subagent runs record their own episodes (`[role] task`), so subagent tools/files/errors/outcomes flow here. |
+| Task outcomes (incl. **swarm agents**) | `episode:recorded` | `task` node + `outcome`, `error` (CAUSED by tool), files `TOUCHED`, `NEXT`/`RESOLVED_BY` chains. Each settled swarm agent records its own episode (`[swarm:<role>] <task>`), so its tools/files/errors/outcome flow here. |
 | Security decisions (all boundaries) | `security:audit` (denials) | `security` node, deduped by `category:action`, reinforced on repeat (learns blocked patterns) |
 | Scheduled self-work | `cron:fired` | `schedule` node, deduped by cron id, linked `OCCURRED_IN` its session |
 | **Shared artifacts** (hand-off surface) | `artifact:written` | `artifact` node (scope+name), the durable output subagents/parent pass between each other |
-| **Swarm findings** | `orchestration:event` `finding` | `finding` node (severity/category/title) linked to the `file` it concerns |
 
-### 14.2 Swarm → graph (the parent transfers the run into memory)
+### 14.2 Swarm and the graph (the swarm reads it; it does not flood it)
+The swarm (`src/main/swarm`, Code workspace only — see §14.4) relates to the
+graph in BOTH directions, but deliberately asymmetrically:
 
-Per the Hive model (§1–§13), workers are stateless and communicate through
-durable state. That same durable state feeds the graph:
+- **Reads.** When an agent settles, `SwarmService` resolves the files it actually
+  read/wrote, plus any `search_knowledge` query it ran, against the EXISTING
+  graph and records a `SwarmKgLink` per hit. The Swarm panel hangs those links off
+  the agent — that is what ties a run to durable memory.
+- **Does not write structural nodes.** A swarm reading 200 files would add 200
+  `file` nodes per run, and `file` is excluded from `CONTEXT_TYPES` (§14.3)
+  precisely because that churn dilutes the prompt. So the swarm links to what the
+  graph already knows rather than inflating it; nothing is invented to make the
+  picture look connected.
+- **Episodes.** Each settled agent DOES record an episode
+  (`[swarm:<role>] <task>`, attributed to the parent task's session), so its
+  tools, files, errors and outcome feed the "relevant past experience" block later
+  runs are given. That is the swarm's learning loop.
 
-- Each **subagent** is dispatched by the parent (Code workspace orchestrator),
-  runs in isolation, and on completion records an **episode** — so its tools,
-  files, errors and outcome become graph structure attributed to the parent
-  task's session. The parent does not just wait: it reads the shared
-  **artifacts** the subagents produce live, and those writes map to the graph.
-- The **swarm run** (`OrchestrationService`) streams `finding`s as slices are
-  analyzed; each maps to a `finding` node, so a repo-wide audit permanently
-  enriches what the graph knows about the codebase.
+### 14.4 The swarm is scoped to ONE directory
+`ISwarmService` operates on `projectRoot.path` — whatever folder the **Code
+workspace** has open — and all five of its tools (`swarm_map`, `swarm_dispatch`,
+`swarm_note`, `swarm_read_doc`, `swarm_handoff`) are registered
+`workspaces: ['code']`. There is no separate orchestration pipeline: the Code
+agent IS the orchestrator. It calls `swarm_map` to see the project as ranked
+scopes, then `swarm_dispatch` to launch agents over a dependency DAG. The agents
+coordinate through the append-only **shared progress document** — revision-numbered,
+with a per-agent cursor, so each is handed exactly the entries it has not seen —
+and each gets an isolated browser view (`code#<agentId>`), its own render area,
+and a tool allowlist resolved from its granted capabilities and enforced by the
+runtime rather than requested in its prompt.
 
 ### 14.3 Prompt-noise discipline
 

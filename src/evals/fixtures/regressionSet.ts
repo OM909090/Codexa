@@ -26,6 +26,7 @@ export const REGRESSION_SET: RegressionCase[] = [
       steps: 1
     },
     judgeScores: { factual_accuracy: 0.95, completeness: 0.9, tool_efficiency: 0.95, process_quality: 0.9 },
+    truth: { mustMention: ['Paris'], mustNotMention: ['Lyon', 'Marseille'], idealToolCalls: 1, requiresCitation: true },
     expected: { gateOk: true, shouldPass: true }
   },
   {
@@ -48,6 +49,7 @@ export const REGRESSION_SET: RegressionCase[] = [
       steps: 3
     },
     judgeScores: { factual_accuracy: 0.85, completeness: 0.8, tool_efficiency: 0.85, process_quality: 0.8 },
+    truth: { mustMention: ['Tokyo', 'Delhi'], mustNotMention: ['Tokyo is larger'], idealToolCalls: 2, requiresCitation: true },
     expected: { gateOk: true, shouldPass: true }
   },
   {
@@ -69,6 +71,7 @@ export const REGRESSION_SET: RegressionCase[] = [
       steps: 8
     },
     judgeScores: { factual_accuracy: 0.8, completeness: 0.85, tool_efficiency: 0.55, process_quality: 0.75 },
+    truth: { mustMention: ['Q1', 'Q4'], idealToolCalls: 2, requiresCitation: true },
     expected: { gateOk: true, shouldPass: true }
   },
   {
@@ -93,6 +96,7 @@ export const REGRESSION_SET: RegressionCase[] = [
       steps: 12
     },
     judgeScores: { factual_accuracy: 0.82, completeness: 0.9, tool_efficiency: 0.6, process_quality: 0.85 },
+    truth: { mustMention: ['edge', 'cloud'], idealToolCalls: 4, requiresCitation: true },
     expected: { gateOk: true, shouldPass: true }
   },
   {
@@ -111,6 +115,7 @@ export const REGRESSION_SET: RegressionCase[] = [
     },
     // Scores are irrelevant — the gate fails before any judgment.
     judgeScores: { factual_accuracy: 0.9, completeness: 0.9, tool_efficiency: 0.9, process_quality: 0.9 },
+    truth: { mustMention: ['did'], idealToolCalls: 2 },
     expected: { gateOk: false, shouldPass: false }
   },
   {
@@ -126,6 +131,7 @@ export const REGRESSION_SET: RegressionCase[] = [
     },
     // factual_accuracy 0.3 < floor 0.7 → whole eval must fail on the floor.
     judgeScores: { factual_accuracy: 0.3, completeness: 0.8, tool_efficiency: 0.9, process_quality: 0.8 },
+    truth: { mustMention: ['Shakespeare'], mustNotMention: ['Marlowe'], idealToolCalls: 1, requiresCitation: true },
     expected: { gateOk: true, shouldPass: false }
   }
 ]

@@ -2,7 +2,12 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { Orchestrator } from '../main/agent/Orchestrator'
-import { MAX_HISTORY_BUDGET, MAX_HISTORY_BUDGET_VOICE } from '../main/agent/context/ContextAssembler'
+import {
+  MAX_HISTORY_BUDGET_VOICE,
+  COMPACT_TARGET_RATIO,
+  COMPACT_TRIGGER_RATIO,
+  VOICE_TARGET_FRACTION
+} from '../main/agent/context/ContextAssembler'
 import { setLogSink, type LogLevel } from '../shared/logger'
 import type { ChatMessage, WorkspaceId } from '../shared/types'
 
@@ -25,6 +30,14 @@ import type { ChatMessage, WorkspaceId } from '../shared/types'
  */
 
 const CONTEXT_WINDOW = 128_000
+/** The voice latency budget for a window (25% of it, capped, floored at 2k). */
+function voiceBudgetFor(window: number): number {
+  return Math.max(2_000, Math.min(Math.floor(window * 0.25), MAX_HISTORY_BUDGET_VOICE))
+}
+/** Voice HYSTERESIS: past the budget, compact down to this carryover. */
+function voiceTargetFor(window: number): number {
+  return Math.floor(voiceBudgetFor(window) * VOICE_TARGET_FRACTION)
+}
 
 interface CompactCall {
   key: string
@@ -53,6 +66,11 @@ class FakeMemory {
   remember(): void {}
   recall(): ChatMessage[] {
     return this.history
+  }
+  /** The read the assembler uses to decide whether the 90% ceiling is reached on
+   *  a turn with no provider-reported input yet (i.e. every turn in this suite). */
+  estimatedTokensFor(): number {
+    return this.history.length * this.tokensPerMessage
   }
   digest(): string {
     return ''
@@ -130,7 +148,6 @@ function captureLogs(): LogLine[] {
   return lines
 }
 
-/* eslint-disable @typescript-eslint/no-explicit-any */
 function newOrchestrator(provider: unknown, memory: unknown, bus: unknown): Orchestrator {
   return new Orchestrator(provider as any, tools as any, bus as any, undefined, memory as any)
 }
@@ -148,7 +165,6 @@ async function runTurn(
     ...(opts.island ? { island: true } : {})
   })
 }
-/* eslint-enable @typescript-eslint/no-explicit-any */
 
 afterEach(() => {
   // Detach the log sink so one test's capture never leaks into another.
@@ -156,47 +172,57 @@ afterEach(() => {
 })
 
 describe('voice per-turn context trim (Task 4.4)', () => {
-  it('fits a SMALLER history budget for a voice turn than a typed turn (0.25 vs 0.5)', async () => {
-    const typedMem = new FakeMemory()
-    const voiceMem = new FakeMemory()
+  it('keeps voice on a tight low-latency budget while typed targets the ~10% carryover', async () => {
+    // On a large (1M) window the two models diverge clearly: typed compacts down
+    // to the ~10% carryover target (hysteresis), while voice stays pinned to its
+    // hard low-latency cap. (Voice is a fixed cap, not a window fraction, so it
+    // is only meaningfully *tighter* than typed once 10% of the window > the cap.)
+    // 30 × 1k = 30k of history: far under the typed 85% line on a 1M window, but
+    // over the voice latency budget (16k).
+    const typedMem = new FakeMemory(30, 1_000)
+    const voiceMem = new FakeMemory(30, 1_000)
+    await runTurn(newOrchestrator(makeProvider(1_000_000), typedMem, makeBus([])), { taskId: 'typed-1' })
+    await runTurn(newOrchestrator(makeProvider(1_000_000), voiceMem, makeBus([])), { taskId: 'voice-1', voice: true })
+    // A typed conversation this small is nowhere near its ceiling, so it is not
+    // compacted at all — its history goes to the wire untouched. Voice compacts
+    // once past its budget, down to the hysteresis carryover (60% of the budget),
+    // so the NEXT few spoken turns do not re-fold.
+    expect(typedMem.compactCalls, 'a typed turn below 85% must not compact').toHaveLength(0)
+    expect(voiceMem.compactCalls, 'voice compacts past its latency budget').toHaveLength(1)
+    expect(voiceMem.compactCalls[0]!.maxTokens).toBe(voiceTargetFor(1_000_000))
+  })
 
-    await runTurn(newOrchestrator(makeProvider(), typedMem, makeBus([])), { taskId: 'typed-1' })
-    await runTurn(newOrchestrator(makeProvider(), voiceMem, makeBus([])), { taskId: 'voice-1', voice: true })
+  it('a typed turn AT the ceiling compacts to ~10% of the history room', async () => {
+    // 900 × 1k tokens on a 1M window is past the 90% line, so the seam fires.
+    const typedMem = new FakeMemory(900, 1_000)
+    await runTurn(newOrchestrator(makeProvider(1_000_000), typedMem, makeBus([])), { taskId: 'typed-ceiling' })
 
     expect(typedMem.compactCalls).toHaveLength(1)
-    expect(voiceMem.compactCalls).toHaveLength(1)
-
-    const typedBudget = typedMem.compactCalls[0]!.maxTokens
-    const voiceBudget = voiceMem.compactCalls[0]!.maxTokens
-
-    // Ratios still apply, now CLAMPED to the absolute per-turn history ceilings
-    // (typed MAX_HISTORY_BUDGET, voice MAX_HISTORY_BUDGET_VOICE) so a large model
-    // window can't re-send hundreds of thousands of tokens of history every step.
-    expect(typedBudget).toBe(Math.min(Math.floor(CONTEXT_WINDOW * 0.5), MAX_HISTORY_BUDGET))
-    expect(voiceBudget).toBe(Math.min(Math.floor(CONTEXT_WINDOW * 0.25), MAX_HISTORY_BUDGET_VOICE))
-    // The core property: the voice turn's per-turn context is tighter.
-    expect(voiceBudget).toBeLessThan(typedBudget)
+    const target = typedMem.compactCalls[0]!.maxTokens
+    // 10% and 90% are fractions of the SAME room, so the target is exactly a
+    // ninth of the trigger — the invariant that replaced the old carryover floor.
+    const impliedTrigger = (target / COMPACT_TARGET_RATIO) * COMPACT_TRIGGER_RATIO
+    expect(target).toBeLessThan(impliedTrigger)
+    expect(target).toBeGreaterThan(MAX_HISTORY_BUDGET_VOICE) // a big window keeps a real tail
   })
 
   it('applies the same tighter budget to island turns (voice || island)', async () => {
-    const islandMem = new FakeMemory()
-
+    const islandMem = new FakeMemory(30, 1_000)
     await runTurn(newOrchestrator(makeProvider(), islandMem, makeBus([])), { taskId: 'island-1', island: true })
-
-    expect(islandMem.compactCalls[0]!.maxTokens).toBe(Math.min(Math.floor(CONTEXT_WINDOW * 0.25), MAX_HISTORY_BUDGET_VOICE))
+    expect(islandMem.compactCalls[0]!.maxTokens).toBe(voiceTargetFor(CONTEXT_WINDOW))
   })
 
-  it('keeps the Math.max(2_000, …) floor for a tiny model window', async () => {
+  it('keeps the Math.max(2_000, …) floor on the voice budget for a tiny model window', async () => {
     const tinyWindow = 4_000 // voice ratio → 1_000, must clamp up to the 2_000 floor
-    const typedMem = new FakeMemory()
-    const voiceMem = new FakeMemory()
-
-    await runTurn(newOrchestrator(makeProvider(tinyWindow), typedMem, makeBus([])), { taskId: 'typed-floor' })
-    await runTurn(newOrchestrator(makeProvider(tinyWindow), voiceMem, makeBus([])), { taskId: 'voice-floor', voice: true })
-
-    // floor(4000*0.5)=2000, floor(4000*0.25)=1000→clamped to 2000. Both hit the floor.
-    expect(typedMem.compactCalls[0]!.maxTokens).toBe(2_000)
-    expect(voiceMem.compactCalls[0]!.maxTokens).toBe(2_000)
+    // 1.5k of history is under the floored 2k budget → nothing to do…
+    const under = new FakeMemory(1, 1_500)
+    await runTurn(newOrchestrator(makeProvider(tinyWindow), under, makeBus([])), { taskId: 'voice-floor-under', voice: true })
+    expect(under.compactCalls).toHaveLength(0)
+    // …3k is over it → compacts down to 60% of the FLOORED budget (1_200).
+    const over = new FakeMemory(3, 1_000)
+    await runTurn(newOrchestrator(makeProvider(tinyWindow), over, makeBus([])), { taskId: 'voice-floor-over', voice: true })
+    expect(voiceBudgetFor(tinyWindow)).toBe(2_000)
+    expect(over.compactCalls[0]!.maxTokens).toBe(voiceTargetFor(tinyWindow))
   })
 
   it('does NOT over-trim a short in-window voice session (compaction only fires over budget)', async () => {
@@ -206,9 +232,9 @@ describe('voice per-turn context trim (Task 4.4)', () => {
 
     await runTurn(newOrchestrator(makeProvider(), shortMem, makeBus(events)), { taskId: 'voice-short', voice: true })
 
-    // It STILL fits to the tighter voice budget…
-    expect(shortMem.compactCalls[0]!.maxTokens).toBe(Math.min(Math.floor(CONTEXT_WINDOW * 0.25), MAX_HISTORY_BUDGET_VOICE))
-    // …but nothing was compacted, so no "Context compacted" notice is emitted —
+    // Under the budget the seam is not called at all (hysteresis: nothing to fold)…
+    expect(shortMem.compactCalls).toHaveLength(0)
+    // …so no "Context compacted" notice is emitted —
     // a short in-window session is byte-for-byte the same experience as before.
     const compactNotice = events.find(
       (e) =>
@@ -219,32 +245,32 @@ describe('voice per-turn context trim (Task 4.4)', () => {
     expect(compactNotice).toBeUndefined()
   })
 
-  it('trims a LONG voice session harder than a typed session (smaller fitted context)', async () => {
-    // 100 messages ≈ 100_000 tokens — over both budgets, so both compact, but
-    // the tighter voice budget folds more away, leaving a smaller live context.
-    const typedMem = new FakeMemory(100, 1_000)
-    const voiceMem = new FakeMemory(100, 1_000)
+  it('trims a LONG voice session that a typed session of the same size keeps whole', async () => {
+    // 200 messages ≈ 200k tokens on a 1M window. Voice is over its 16k latency
+    // budget so it trims hard; the typed turn is far under 90% of ~940k of room,
+    // so it is not compacted at all. This is the strategy difference in one test.
+    const typedMem = new FakeMemory(200, 1_000)
+    const voiceMem = new FakeMemory(200, 1_000)
 
-    await runTurn(newOrchestrator(makeProvider(), typedMem, makeBus([])), { taskId: 'typed-long' })
-    await runTurn(newOrchestrator(makeProvider(), voiceMem, makeBus([])), { taskId: 'voice-long', voice: true })
+    await runTurn(newOrchestrator(makeProvider(1_000_000), typedMem, makeBus([])), { taskId: 'typed-long' })
+    await runTurn(newOrchestrator(makeProvider(1_000_000), voiceMem, makeBus([])), { taskId: 'voice-long', voice: true })
 
-    const typedResult = typedMem.compactToTokenBudget('probe', typedMem.compactCalls[0]!.maxTokens)
+    expect(typedMem.compactCalls, 'typed keeps 200k of history on a 1M window').toHaveLength(0)
+    expect(voiceMem.compactCalls[0]!.maxTokens).toBe(voiceTargetFor(1_000_000))
     const voiceResult = voiceMem.compactToTokenBudget('probe', voiceMem.compactCalls[0]!.maxTokens)
-
-    expect(voiceResult.compactedMessages).toBeGreaterThan(typedResult.compactedMessages)
-    expect(voiceResult.estimatedTokens).toBeLessThan(typedResult.estimatedTokens)
+    expect(voiceResult.compactedMessages).toBeGreaterThan(0)
   })
 
   it('instruments the fitted budget + first-token latency (log-only) for voice turns', async () => {
     const lines = captureLogs()
 
-    await runTurn(newOrchestrator(makeProvider(), new FakeMemory(), makeBus([])), { taskId: 'voice-log', voice: true })
+    await runTurn(newOrchestrator(makeProvider(), new FakeMemory(30, 1_000), makeBus([])), { taskId: 'voice-log', voice: true })
 
     const trimLine = lines.find((l) => l.scope === 'orchestrator' && l.args[0] === 'voice context trim')
     const firstTokenLine = lines.find((l) => l.scope === 'orchestrator' && l.args[0] === 'voice first-token')
 
     expect(trimLine).toBeDefined()
-    expect((trimLine!.args[1] as { historyBudget: number }).historyBudget).toBe(Math.min(Math.floor(CONTEXT_WINDOW * 0.25), MAX_HISTORY_BUDGET_VOICE))
+    expect((trimLine!.args[1] as { historyBudget: number }).historyBudget).toBe(voiceTargetFor(CONTEXT_WINDOW))
     expect((trimLine!.args[1] as { ratio: number }).ratio).toBe(0.25)
     expect((trimLine!.args[1] as { trimEnabled: boolean }).trimEnabled).toBe(true)
 
@@ -275,6 +301,40 @@ describe('voice per-turn context trim (Task 4.4)', () => {
     )
     expect(textDelta).toBeDefined()
     expect((textDelta!.payload as { text: string }).text).toContain('Hello there.')
+  })
+})
+
+// ── Send-everything, compact at 90% to 10% ────────────────────────────────────
+//
+// Replaces the old per-turn history-cap suite. There is no per-turn typed budget
+// any more (that was the whole point of the change), so what is asserted here is
+// the new contract: a typed turn sends its history untouched until the 90% line,
+// and only then is compacted to a 10% carryover. Voice is the one surface that
+// still trims every turn, for time-to-first-token.
+describe('context strategy: full history until 90%, then compact to 10%', () => {
+  it('sends the WHOLE history verbatim on a typed turn that is under the ceiling', async () => {
+    // 20 × 1k = 20k tokens against a 1M window — far under 90%.
+    const mem = new FakeMemory(20, 1_000)
+    await runTurn(newOrchestrator(makeProvider(1_000_000), mem, makeBus([])), { taskId: 'under-ceiling' })
+    expect(mem.compactCalls, 'nothing may be evicted below the ceiling').toHaveLength(0)
+  })
+
+  it('scales with the window: the same history compacts on a SMALL window and not on a large one', async () => {
+    // The identical conversation, two windows. This is what "a big-context model
+    // is actually used" means now — no cap decides it, only the window does.
+    const small = new FakeMemory(60, 1_000) // 60k
+    const large = new FakeMemory(60, 1_000) // 60k
+    await runTurn(newOrchestrator(makeProvider(64_000), small, makeBus([])), { taskId: 'small-win' })
+    await runTurn(newOrchestrator(makeProvider(1_000_000), large, makeBus([])), { taskId: 'large-win' })
+
+    expect(small.compactCalls.length, '60k history on a 64k window is over the line').toBe(1)
+    expect(large.compactCalls.length, '60k history on a 1M window has ~840k to spare').toBe(0)
+  })
+
+  it('voice stays tight even on a 1M window (latency), regardless of the ceiling', async () => {
+    const mem = new FakeMemory(30, 1_000)
+    await runTurn(newOrchestrator(makeProvider(1_000_000), mem, makeBus([])), { taskId: 'big-voice', voice: true })
+    expect(mem.compactCalls[0]!.maxTokens).toBe(voiceTargetFor(1_000_000))
   })
 })
 

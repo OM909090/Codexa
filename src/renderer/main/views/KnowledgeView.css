@@ -92,6 +92,15 @@
   text-align: left;
 }
 .cdx-kg__result:hover { background: var(--cdx-interactive-hover); }
+/* A failed search, not a match: inert, and warn-coloured so it never reads as a result. */
+.cdx-kg__result--error,
+.cdx-kg__result--error:hover {
+  gap: var(--cdx-space-2);
+  cursor: default;
+  background: transparent;
+  color: var(--cdx-state-warning, #f59e0b);
+  font-size: var(--cdx-text-body-sm);
+}
 .cdx-kg__result-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
 .cdx-kg__result-name { flex: 1; font-size: var(--cdx-text-body-sm); color: var(--cdx-text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cdx-kg__result-type { font-size: var(--cdx-text-micro); color: var(--cdx-text-tertiary); text-transform: uppercase; letter-spacing: 0.04em; }

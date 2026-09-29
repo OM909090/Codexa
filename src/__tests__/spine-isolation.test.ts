@@ -240,8 +240,7 @@ const NEW_PUSH_SIGNALS: ReadonlyArray<{ event: BusEventName; ipc: string; payloa
   { event: 'tool:failed', ipc: IPC.toolFailed, payload: toolFailure },
   { event: 'channel:health', ipc: IPC.channelHealth, payload: channelHealth },
   { event: 'activity:changed', ipc: IPC.activityChanged, payload: activity },
-  { event: 'artifact:changed', ipc: IPC.artifactChanged, payload: 'code' },
-  { event: 'browser:clickmap-stale', ipc: IPC.browserClickmapStale, payload: 'did-navigate-in-page' }
+  { event: 'artifact:changed', ipc: IPC.artifactChanged, payload: 'code' }
 ]
 
 /** The extended abnormal-`done` reasons appended by this spec (§3.1). They ride

@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react'
 import { createPcmRecorder, openCaptureContext, type PcmRecorder } from '../audio/pcmRecorder'
 import { PCM_SAMPLE_RATE, samplesToWavBase64, trimTrailingSilence } from '../audio/pcm'
+import { captureErrorMessage } from '../audio/captureError'
 import { logClientError } from '../../clientLog'
 
 /**
@@ -16,12 +17,16 @@ import { logClientError } from '../../clientLog'
  *   • Live captions — while an utterance is in progress it periodically emits the
  *     growing clip via `onInterim` so the island can show words as they're
  *     spoken (best-effort; the engine may defer these).
+ *   • Voice activity — `onSpeechStart` fires the moment a segment begins and
+ *     `onSpeechEnd` when it ends (whether a clip was kept), BEFORE anything is
+ *     transcribed. The live engine uses it to hold a reply that is still being
+ *     generated instead of talking over the owner, and to stop its own voice.
  *   • Barge-in — the mic stays hot even while the assistant is SPEAKING. During
  *     playback a raised energy threshold + a minimum sustained-speech gate mean
- *     only a real interruption (not TTS bleed) starts a segment; when it does,
- *     `onSpeechStart` fires so the engine can cut the reply immediately. The
- *     browser's own echo cancellation removes most of the assistant's voice
- *     from the mic input; this gate + the engine's text echo guard cover the rest.
+ *     only a real interruption (not TTS bleed) starts a segment; its
+ *     `onSpeechStart` carries `duringPlayback`. The browser's own echo
+ *     cancellation removes most of the assistant's voice from the mic input;
+ *     this gate + the engine's text echo guard cover the rest.
  *   • Speech-offset pre-transcription — see {@link OFFSET_SETTLE_MS}.
  *
  * ── Why raw PCM instead of MediaRecorder ────────────────────────────────────
@@ -98,8 +103,16 @@ export interface ContinuousListenOptions {
   onSegment: (base64: string) => void
   /** Partial, mid-utterance clip for live captions (best-effort). */
   onInterim?: (base64: string) => void
-  /** Fired the moment a genuine barge-in segment begins (during playback). */
-  onSpeechStart?: () => void
+  /**
+   * The owner started talking (a segment began). `duringPlayback`: it passed the
+   * barge-in gate while the assistant was speaking.
+   */
+  onSpeechStart?: (duringPlayback: boolean) => void
+  /**
+   * The segment ended. `kept`: a clip was delivered through `onSegment` (sent
+   * just before this) — otherwise it was too short or discarded.
+   */
+  onSpeechEnd?: (kept: boolean) => void
   /**
    * Capture became unavailable (message), or started successfully (null).
    *
@@ -142,7 +155,14 @@ export function useContinuousListen(opts: ContinuousListenOptions): void {
     /** The early, final-shaped clip has already been submitted for this segment. */
     let offsetSubmitted = false
 
-    /** Report capture health upward (message = broken, null = healthy). */
+    /**
+     * Report capture health upward (message = broken, null = healthy).
+     *
+     * CONTRACT: a non-null message always means capture is NOT running. Every
+     * call site below is a startup failure that returns immediately, so the
+     * consumer may treat it as "the session is over" — which is what lets the
+     * composer stop showing a spinner for a session that never opened.
+     */
     const fail = (message: string | null): void => {
       if (disposed && message !== null) return
       ref.current.onError?.(message)
@@ -188,7 +208,7 @@ export function useContinuousListen(opts: ContinuousListenOptions): void {
       segMs = 0
       lastInterimAt = 0
       offsetSubmitted = false
-      if (asBargeIn) ref.current.onSpeechStart?.()
+      ref.current.onSpeechStart?.(asBargeIn)
     }
 
     const stopSegment = (keep: boolean): void => {
@@ -196,7 +216,11 @@ export function useContinuousListen(opts: ContinuousListenOptions): void {
       recording = false
       const wav = keep ? utteranceWav() : null
       recorder?.reset()
-      if (wav && !disposed) ref.current.onSegment(wav)
+      if (disposed) return
+      // The clip first, then the end: the engine must learn a clip is coming
+      // before it hears the owner stopped, or it would release a held reply.
+      if (wav) ref.current.onSegment(wav)
+      ref.current.onSpeechEnd?.(Boolean(wav))
     }
 
     const tick = (): void => {
@@ -292,7 +316,10 @@ export function useContinuousListen(opts: ContinuousListenOptions): void {
         // Was swallowed silently, which hid a dead mic behind a "listening"
         // state. Surface it so the cause of "nothing captured" is visible.
         logClientError('voice.capture', 'island mic getUserMedia failed — nothing can be captured', err)
-        fail('Microphone access denied')
+        // Report the cause the browser actually gave. This used to be a flat
+        // "Microphone access denied", which told users to fix a permission even
+        // when the real rejection was NotFoundError (no capture device at all).
+        fail(captureErrorMessage(err))
         return
       }
       const release = (): void => {
@@ -338,6 +365,9 @@ export function useContinuousListen(opts: ContinuousListenOptions): void {
     })
 
     return () => {
+      // A segment open at teardown still owes its end, or the engine would keep
+      // believing the owner is talking (and hold every reply).
+      if (recording && !disposed) ref.current.onSpeechEnd?.(false)
       disposed = true
       if (poll) clearInterval(poll)
       poll = null

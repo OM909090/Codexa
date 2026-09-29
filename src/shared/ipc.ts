@@ -1,15 +1,6 @@
-import type { AgentEvent, AppError, IslandState, VoiceState, VoiceOption, VoiceEngineInfo, WorkspaceId, PlatformId, Rect, BrowserState, BrowserAction, AgentControl, WhatsAppState, WhatsAppContact, WhatsAppMessage, KgNodeType, KgEdgeType, ToolUseBlock, ToolResultPayload, ChannelHealth, ToolFailure, ActivitySnapshot, AgentCommRecord, OpenFile, ArtifactKind, WhiteboardDrawSpec, DiagnosticsSnapshot } from './types'
+import type { AgentEvent, AppError, IslandState, VoiceState, VoiceOption, VoiceEngineInfo, WorkspaceId, PlatformId, Rect, BrowserFrame, AgentControl, WhatsAppState, WhatsAppContact, WhatsAppMessage, WhatsAppMediaBlob, KgNodeType, KgEdgeType, ToolUseBlock, ToolResultPayload, ChannelHealth, ToolFailure, ActivitySnapshot, AgentCommRecord, OpenFile, ArtifactKind, WhiteboardDrawSpec, DiagnosticsSnapshot, ReportedIssue, CompactionReport, ContextState } from './types'
 import type { Settings, ReasoningEffort } from './settings'
-import type { OrchState, OrchRun, OrchEvent, OrchStartOptions } from './orchestration'
-import type {
-  Timeline,
-  TimelineSummary,
-  RenderResult,
-  AspectRatio,
-  RenderFormat,
-  StudioAsset,
-  StudioGathering
-} from './video'
+import type { SwarmDocEntry, SwarmEvent, SwarmScope, SwarmState, SwarmTraceEntry } from './swarm'
 
 /**
  * The renderer ↔ main IPC contract. Three parts kept in lockstep:
@@ -26,6 +17,9 @@ export const IPC = {
   // app
   appPing: 'app:ping',
   appError: 'app:error',
+  // the MAIN renderer announcing it has subscribed to its push channels, so main
+  // can replay the error reports it queued before any renderer could listen
+  rendererReady: 'renderer:ready',
   // diagnostics: renderer → main structured log (route/view changes, UI faults)
   logClient: 'log:client',
   // whiteboard: persist a rasterized (tldraw) PNG into the workspace's data folder
@@ -58,6 +52,9 @@ export const IPC = {
   chatSendToWorkspace: 'chat:send-to-workspace',
   chatCancel: 'chat:cancel',
   chatCancelWorkspace: 'chat:cancel-workspace',
+  /** Conversation revert: truncate a turn (+ everything after) from the transcript
+   *  and the live LLM window; returns the reverted prompt text for the composer. */
+  chatRevertTo: 'chat:revert-to',
   agentEvent: 'agent:event',
   agentControl: 'agent:control',
   // workspace
@@ -70,20 +67,27 @@ export const IPC = {
   sessionList: 'session:list',
   sessionListState: 'session:list-state',
   sessionMessages: 'session:messages',
+  /** Subagent sessions belonging to one master session (the drill-in list). */
+  sessionChildren: 'session:children',
   sessionNew: 'session:new',
   sessionRestore: 'session:restore',
   sessionRestoreWorkspace: 'session:restore-workspace',
   sessionDelete: 'session:delete',
   sessionCreated: 'session:created',
   sessionHistory: 'session:history',
+  /** A session was permanently deleted — the renderer drops it from lists and
+   *  clears the transcript if it was the one being viewed (real-time). */
+  sessionDeleted: 'session:deleted',
   usageTotal: 'usage:total',
   usageSession: 'usage:session',
   usageLastTurn: 'usage:lastTurn',
+  /** Persisted live-context ledger for a session (context-gauge hydrate). */
+  contextState: 'context:state',
   usageStats: 'usage:stats',
+  /** Latest cached context-compaction report for a workspace (dropdown seed). */
+  compactionReport: 'compaction:report',
   // episodic memory
   episodesList: 'episodes:list',
-  // subagents (assistant/code) — user can steer/unblock a subagent
-  subagentPrompt: 'subagent:prompt',
   // shared artifact store (assistant/code)
   artifactsList: 'artifacts:list',
   // marketplace (MCP servers + ClawHub skills)
@@ -101,29 +105,23 @@ export const IPC = {
   marketplaceUpdateSkill: 'marketplace:update-skill',
   marketplaceDeleteSkill: 'marketplace:delete-skill',
   marketplaceChanged: 'marketplace:changed',
-  // content studio (timeline video)
-  videoList: 'video:list',
-  videoGet: 'video:get',
-  videoCreate: 'video:create',
-  videoDelete: 'video:delete',
-  videoRender: 'video:render',
-  videoExport: 'video:export',
-  videoImport: 'video:import',
-  videoPreview: 'video:preview',
-  videoAssets: 'video:assets',
-  videoAssetPreview: 'video:asset-preview',
-  videoApplyOp: 'video:apply-op',
-  videoUpdateOp: 'video:update-op',
-  videoRemoveOp: 'video:remove-op',
-  studioChanged: 'studio:changed',
-  studioAsset: 'studio:asset',
-  studioGathering: 'studio:gathering',
   // models / provider
   modelsList: 'models:list',
+  /** Authoritative capabilities of the ACTIVE model, as the agent resolves them. */
+  modelsActive: 'models:active',
   // apps
   appsList: 'apps:list',
+  // generation revert / undo
+  /** List revertable agent generations (file-touching runs), for the chat UI. */
+  generationList: 'generation:list',
+  /** Revert (or re-apply) one generation's file changes. */
+  generationRevert: 'generation:revert',
   // files / project
   projectOpen: 'project:open',
+  /** Re-open a KNOWN folder by absolute path (recents click) — no native picker. */
+  projectOpenPath: 'project:open-path',
+  /** The persisted recents history + last-opened folder (boot auto-reopen + UI). */
+  projectRecents: 'project:recents',
   fileRead: 'file:read',
   fileWrite: 'file:write',
   fileTree: 'file:tree',
@@ -145,67 +143,72 @@ export const IPC = {
   voiceState: 'voice:state',
   voiceAudio: 'voice:audio',
   voiceAudioInterim: 'voice:audio-interim',
-  voiceSpeak: 'voice:speak',
+  voiceActivity: 'voice:activity',
   voiceTranscript: 'voice:transcript',
   voiceListVoices: 'voice:list-voices',
   voiceCatalog: 'voice:catalog',
   voicePreview: 'voice:preview',
+  voiceCloudProbe: 'voice:cloud-probe',
+  voiceCloudApply: 'voice:cloud-apply',
   voicePlay: 'voice:play',
   voiceFlush: 'voice:flush',
   voiceNotice: 'voice:notice',
   voicePlaybackIdle: 'voice:playback-idle',
+  // dictation (speech → composer text; NOT a spoken conversation turn)
+  voiceDictate: 'voice:dictate',
+  voiceDictateRefine: 'voice:dictate-refine',
   // mcp
   mcpList: 'mcp:list',
   mcpToolsChanged: 'mcp:tools-changed',
-  // embedded browser (agent-controlled WebContentsView)
-  browserNavigate: 'browser:navigate',
-  browserSetBounds: 'browser:set-bounds',
-  browserShow: 'browser:show',
-  browserBack: 'browser:back',
-  browserForward: 'browser:forward',
-  browserReload: 'browser:reload',
-  browserState: 'browser:state',
-  browserAction: 'browser:action',
-  browserGetState: 'browser:get-state',
-  browserScreenshot: 'browser:screenshot',
-  browserInspectAt: 'browser:inspect-at',
-  // desktop control (cua-driver background engine) — status + user-initiated install
-  desktopCuaStatus: 'desktop:cua-status',
-  desktopCuaInstall: 'desktop:cua-install',
+  // BrowserOS live view-only mirror (external browser streamed into the render area)
+  browserFrame: 'browser:frame',
   // tool approval
   toolApprovalRequest: 'tool:approval-request',
   toolApprovalRespond: 'tool:approval-respond',
   toolApprovalResolved: 'tool:approval-resolved',
+  // ask-questions tool (agent → owner interactive form)
+  askRequest: 'ask:request',
+  askRespond: 'ask:respond',
+  askResolved: 'ask:resolved',
   // whatsapp workspace
   whatsappConnect: 'whatsapp:connect',
   whatsappDisconnect: 'whatsapp:disconnect',
   whatsappGetState: 'whatsapp:get-state',
   whatsappListContacts: 'whatsapp:list-contacts',
   whatsappListMessages: 'whatsapp:list-messages',
+  whatsappDownloadMedia: 'whatsapp:download-media',
   whatsappPauseContact: 'whatsapp:pause-contact',
   whatsappSetAutoReply: 'whatsapp:set-auto-reply',
   whatsappState: 'whatsapp:state',
   whatsappContacts: 'whatsapp:contacts',
   whatsappMessage: 'whatsapp:message',
+  /** Per-conversation context-window fill for the WhatsApp context bar. */
+  whatsappContextUsage: 'whatsapp:context-usage',
   // knowledge graph
   knowledgeGraph: 'knowledge:graph',
   knowledgeNode: 'knowledge:node',
   knowledgeSearch: 'knowledge:search',
   knowledgeReindex: 'knowledge:reindex',
   knowledgeChanged: 'knowledge:changed',
-  // multi-agent orchestration (Swarm)
-  orchestrationStart: 'orchestration:start',
-  orchestrationCancel: 'orchestration:cancel',
-  orchestrationState: 'orchestration:state',
-  orchestrationClear: 'orchestration:clear',
-  orchestrationEvent: 'orchestration:event',
+  /** Health of the RAG stack (embedder, Qdrant, LightRAG, ingest progress). */
+  knowledgeHealth: 'knowledge:health',
+  /** Clear backoffs and re-run the knowledge ingest now. */
+  knowledgeRetryIngest: 'knowledge:retry-ingest',
+  // swarm (multi-agent work on the Code workspace's open project)
+  swarmState: 'swarm:state',
+  swarmMap: 'swarm:map',
+  swarmTrace: 'swarm:trace',
+  swarmSteer: 'swarm:steer',
+  swarmNote: 'swarm:note',
+  swarmCancel: 'swarm:cancel',
+  swarmClear: 'swarm:clear',
+  swarmEvent: 'swarm:event',
   // system-stability spine — renderer-facing push signals (see events.ts / RendererFanout).
   // Each value mirrors its `BusEvents` name and is forwarded 1:1 by RendererFanout.FORWARDS.
   toolFailed: 'tool:failed',
   channelHealth: 'channel:health',
   activityChanged: 'activity:changed',
   artifactChanged: 'artifact:changed',
-  browserClickmapStale: 'browser:clickmap-stale',
   // inter-agent communication (the agent network) — forwarded 1:1 like above.
   agentComm: 'agent:comm',
   // system-stability spine — request/response getters that seed the push signals
@@ -220,10 +223,20 @@ export const IPC = {
    * this adds no push channel and no parallel notification path.
    */
   diagnosticsSnapshot: 'diagnostics:snapshot',
+  /**
+   * Control Room: the retained agent-reported-issue ring (`report_issue`). Pull
+   * getter; the live signal is `issueReported` below, so the Control Room
+   * re-pulls on it rather than polling (same shape as diagnostics + app:error).
+   */
+  reportedIssues: 'controlroom:issues',
+  /** Push: an agent reported an issue about its own operation. */
+  issueReported: 'issue:reported',
   // recent inter-agent communication records (seeds the UI before live pushes).
   agentCommList: 'agent:comm-list',
   // dependency check
-  depCheckResult: 'dep:check-result'
+  depCheckResult: 'dep:check-result',
+  // update availability (a newer version was found on the web feed)
+  updateAvailable: 'update:available'
 } as const
 
 export type IpcChannel = (typeof IPC)[keyof typeof IPC]
@@ -237,12 +250,48 @@ export interface AppEntry {
   categories: string[]
 }
 
+/**
+ * Result of an update-availability check against the configured web feed. The
+ * main process emits this on launch (and on each periodic re-check); the
+ * renderer shows an "update available" banner when `available` is true. It is
+ * DETECTION ONLY — no download/install is implied.
+ */
+export interface UpdateInfo {
+  /** True when the feed advertises a newer version than the running build. */
+  available: boolean
+  /** The currently-running app version. */
+  currentVersion: string
+  /** The latest version the feed advertises (present once a check succeeds). */
+  latestVersion?: string
+  /** Human-readable release notes / changelog snippet. */
+  notes?: string
+  /** Direct download URL for THIS platform's build (the hosted website variant). */
+  downloadUrl?: string
+  /** Release/landing page URL (fallback when there's no direct download URL). */
+  url?: string
+  /** Epoch ms when the check ran. */
+  checkedAt: number
+}
+
 export interface SessionEntry {
   id: string
   title: string
   workspace: WorkspaceId
   platform?: PlatformId
   createdAt: number
+  /**
+   * Set when this session belongs to a SUBAGENT launched by another session.
+   *
+   * A child session is navigated INTO from its parent's transcript rather than
+   * listed alongside it, so every list/restore path filters on this being absent.
+   * That is what keeps "one top-level session per workspace" true while a master
+   * agent runs twenty subagents underneath it.
+   */
+  parentSessionId?: string
+  /** The subagent's id within its swarm run (child sessions only). */
+  agentId?: string
+  /** The subagent's role label, e.g. "Auth reader" (child sessions only). */
+  agentRole?: string
 }
 
 export interface SessionStateEntry {
@@ -257,8 +306,25 @@ export interface SessionMessage {
   role: 'user' | 'assistant' | 'system'
   content: string
   createdAt?: number
+  /**
+   * Durable row id (`messages.id`), when the row has been persisted. Stable for
+   * the life of the row — unlike the array index, which shifts once the bounded
+   * transcript read starts dropping the oldest rows — so it is what anchors the
+   * compaction WATERMARK: a restored conversation replays only the rows after
+   * the last one folded into the session summary.
+   */
+  id?: number
+  /** Origin of the turn when it is not an ordinary typed desktop turn — e.g.
+   *  'voice-island' marks a turn spoken through the hands-free island, so the
+   *  transcript can show which stretch of the conversation was done by voice.
+   *  Absent for normal typed turns (back-compat). */
+  source?: string
   /** User-supplied images preserved in bounded message metadata for restore. */
   images?: string[]
+  /** On-disk refs (see AttachmentStore) for images offloaded out of the capped
+   *  `meta` column so they survive persistence; rehydrated back into `images`
+   *  on read. Present only on the wire between the repository and the store. */
+  imageRefs?: string[]
   /** Assistant reasoning replayed with tool-use history when the provider requires it. */
   reasoning?: string
   /**
@@ -291,6 +357,32 @@ export interface LastTurnUsage {
   reasoningTokens: number
   /** Model id that produced the turn, when the ledger recorded it. */
   model?: string
+  /**
+   * Largest input-token turn this session has EVER had (MAX over the ledger),
+   * so restoring a session can seed the gauge's high-water mark — which is what
+   * makes the "compacted from X%" marker survive a restart instead of collapsing
+   * to the (smaller) last turn. Absent when the ledger has no rows yet.
+   */
+  peakInputTokens?: number
+}
+
+/**
+ * Context-window fill for ONE WhatsApp conversation (a user DM or a group),
+ * for the per-session context bar. `inputTokens` is the most recent turn's
+ * prompt size for that JID's durable session (`whatsapp#<jid>`) — the same
+ * measure the desktop gauge uses — which the UI divides by the active model's
+ * window to show how much of each conversation's context is used vs left.
+ */
+export interface WhatsAppContextUsage {
+  jid: string
+  /** Provider-reported input of the conversation's last request (legacy fill). */
+  inputTokens: number
+  /** Calibrated persistent context from the conversation's ledger (preferred). */
+  contextTokens?: number
+  /** Usable capacity the ledger measured against — the % denominator. */
+  usableContext?: number
+  /** Whether a provider-measured usage calibrated the reading. */
+  calibrated?: boolean
 }
 
 /**
@@ -353,6 +445,17 @@ export interface McpInstallSpec {
    *  Lets a heavy server be scoped so it doesn't inflate every workspace's tool
    *  catalog. */
   workspaces?: WorkspaceId[]
+  /** Extra request headers for a REMOTE (url) server — the only way to reach an
+   *  MCP endpoint behind a bearer token or API key. Ignored for stdio. Header
+   *  names/values are validated before use (no CRLF, bounded length). */
+  headers?: Record<string, string>
+  /** When present, ONLY these tool names are registered from this server. The
+   *  rest of its surface stays unreachable, so a server that offers one wanted
+   *  read tool alongside a dozen destructive ones can be narrowed instead of
+   *  being an all-or-nothing decision. */
+  toolAllow?: string[]
+  /** Tool names never registered from this server. Applied after `toolAllow`. */
+  toolDeny?: string[]
 }
 
 /**
@@ -676,6 +779,61 @@ export interface ChatAttachment {
 }
 
 /**
+ * A revertable agent generation — one `taskId` run that created or modified
+ * project files. Surfaced to the renderer so a generation's chat card can offer
+ * a full undo. Only this light summary crosses IPC; the heavy before/after file
+ * contents stay in the main process (see GenerationSnapshotService).
+ */
+export interface RevertableGeneration {
+  /** The run's stable id — the agent `taskId` (also the timeline task id). */
+  generationId: string
+  workspace: WorkspaceId
+  createdAt: number
+  /** Distinct files this generation created or modified. */
+  fileCount: number
+  /** True once the generation's file changes have been rolled back, so the UI
+   *  shows "Restore again" instead of "Revert". */
+  reverted: boolean
+  /**
+   * The snapshot is KNOWN to be incomplete — a file exceeded the capture budget,
+   * or its pre-image could not be read — so reverting will not restore everything
+   * this run changed. Surfaced BEFORE the user commits, because it was previously
+   * only mentioned in the after-the-fact success message.
+   */
+  incomplete?: boolean
+}
+
+/** One file that blocked a safe revert/restore, with a human reason. */
+export interface RevertConflict {
+  /** Path relative to the workspace root when known, else the absolute path. */
+  path: string
+  reason: string
+}
+
+/**
+ * Outcome of reverting (or restoring) a generation.
+ *
+ * `ok` is true only when the workspace was actually changed to the requested
+ * state. On a `conflict` NOTHING is written — a file changed since the
+ * generation, so a blind rollback would destroy unrelated work; the caller must
+ * resolve or explicitly force. This is the safety contract of the revert system.
+ */
+export interface RevertResult {
+  ok: boolean
+  status: 'reverted' | 'restored' | 'conflict' | 'not-found' | 'empty'
+  /** The generation's reverted-state AFTER this call (drives the UI toggle). */
+  reverted: boolean
+  /** Files restored to their pre-generation content (relative paths). */
+  restored: string[]
+  /** Created files removed to undo the generation (relative paths). */
+  deleted: string[]
+  /** Files that blocked a safe revert — changed after the generation. */
+  conflicts: RevertConflict[]
+  /** Human-readable summary for a toast / inline status. */
+  message: string
+}
+
+/**
  * DevTools-grade info about the element under a normalized [0,1] browser point,
  * used by the visual clip tool to give the agent precise context.
  */
@@ -703,6 +861,68 @@ export interface ToolApprovalRequest {
   toolInput?: Record<string, unknown>
 }
 
+// ── ask_questions tool (agent → owner interactive form) ─────────────────────
+// The agent raises one or more questions with optional choices; the owner
+// answers in a form. Each option may be flagged `recommended`, and if the owner
+// skips or does not answer in time the batch auto-resolves to the recommended
+// options — so the agent never hangs. Scoped to the UI-driven workspaces
+// (assistant/code); telegram/whatsapp have no form to answer.
+
+/** One selectable option in an {@link AskQuestion}. */
+export interface AskOption {
+  /** The value returned to the agent when this option is chosen. */
+  value: string
+  /** Optional display label (defaults to `value`). */
+  label?: string
+  /** The agent's recommended choice — auto-selected if the owner skips or does
+   *  not answer before the timeout. */
+  recommended?: boolean
+}
+
+/** One question the agent asks the owner. */
+export interface AskQuestion {
+  /** Stable id so the answer maps back to the question. */
+  id: string
+  /** The question text. */
+  text: string
+  /** Choices. Empty ⇒ a free-text question. */
+  options: AskOption[]
+  /** Allow selecting more than one option. */
+  multi?: boolean
+  /** Allow a free-text answer in addition to any options. */
+  allowText?: boolean
+}
+
+/** A batch of questions surfaced to the owner (the `ask_questions` tool). */
+export interface AskRequest {
+  /** Correlation id for this batch — the reply and the resolve signal use it. */
+  id: string
+  taskId: string
+  workspace: WorkspaceId
+  /** Optional short intro shown above the questions (why the agent is asking). */
+  title?: string
+  questions: AskQuestion[]
+}
+
+/** The owner's answer to one {@link AskQuestion}. */
+export interface AskAnswer {
+  /** The question id. */
+  id: string
+  /** Selected option value(s) — one for single-select, many for `multi`. */
+  values: string[]
+  /** Free-text answer, when the question allowed one. */
+  text?: string
+}
+
+/** The resolved answers for an {@link AskRequest}. */
+export interface AskResponse {
+  id: string
+  answers: AskAnswer[]
+  /** True when the batch auto-resolved to the recommended options (the owner
+   *  skipped, dismissed, or did not answer before the timeout). */
+  auto?: boolean
+}
+
 // ── Knowledge graph DTOs ────────────────────────────────────────────────────
 /** A typed entity in the cross-session knowledge graph. */
 export interface KgNode {
@@ -719,6 +939,16 @@ export interface KgNode {
   validTo?: number
   createdAt: number
   updatedAt: number
+  /** Last time this fact was CONFIRMED against a source (not merely touched by a
+   *  background re-mirror — that is `updatedAt`). Absent on rows written before
+   *  the evidence migration. */
+  verifiedAt?: number
+  /** Distinct corroborating provenance rows; log-damped into `confidence`. */
+  evidenceCount?: number
+  /** The node that REPLACED this one, when it was superseded. */
+  supersededBy?: string
+  /** How often this single-valued slot has flip-flopped (instability signal). */
+  conflictCount?: number
 }
 
 /** A directed, typed relation between two nodes. */
@@ -758,6 +988,24 @@ export interface KgFilter {
   includePrivate?: boolean
   query?: string
   limit?: number
+  /**
+   * EXACT node scopes the search may read (e.g. `['global','assistant','code']`).
+   *
+   * Omitted ⇒ every scope, which is only correct for an OWNER-trusted caller.
+   * `search()` had no scope concept at all, so an external (whatsapp) surface
+   * calling `search_knowledge` matched the owner's nodes in every workspace —
+   * session titles, the project name and absolute path, source file paths and
+   * visited URLs are all stored NON-private, so `owner_private` alone did not
+   * contain them. Pass this for any caller that is not the owner.
+   */
+  scopes?: string[]
+  /**
+   * Scope PREFIXES the search may additionally read (`'whatsapp#'` matches every
+   * per-contact scope). Needed because per-contact scopes cannot be enumerated
+   * as exact strings. One-directional by construction: only an owner caller ever
+   * passes these.
+   */
+  scopePrefixes?: string[]
 }
 
 /** A node plus its edges, provenance, and immediate neighbors (inspector). */
@@ -775,17 +1023,64 @@ export interface KgStats {
   byType: Record<string, number>
 }
 
-/**
- * Status of the cua-driver background desktop engine. `installed` = the binary
- * is present; `available` = the daemon is confirmed usable right now (so the
- * agent drives the desktop in the background instead of the xdotool foreground
- * fallback); `binPath` = the resolved binary path; `version` best-effort.
- */
-export interface CuaDriverStatus {
-  installed: boolean
-  available: boolean
-  binPath: string
-  version?: string
+// ── Knowledge / RAG health DTOs (the Knowledge view's status strip) ─────────
+/** Health of the local semantic-recall embedder. */
+export interface EmbeddingHealth {
+  /** Semantic recall is switched on (and a store exists). */
+  enabled: boolean
+  state: 'off' | 'idle' | 'starting' | 'ready' | 'cooldown' | 'unavailable' | 'disposed'
+  model: string
+  dim: number
+  queuedTexts: number
+  busy: boolean
+  consecutiveFailures: number
+  restarts: number
+  completedJobs: number
+  failedJobs: number
+  /** Cached vectors on disk (undefined when the store can't count). */
+  cachedVectors?: number
+  lastError?: string
+  /** Epoch ms when a cooldown/unavailability window ends (auto-recovery). */
+  retryAt?: number
+}
+
+/** Health of one external fabric backend (Qdrant / LightRAG). */
+export interface FabricBackendHealth {
+  configured: boolean
+  state: 'off' | 'connecting' | 'ready' | 'unavailable' | 'backoff'
+  detail?: string
+  lastError?: string
+  /** Epoch ms of the next automatic reconnect/restart attempt. */
+  retryAt?: number
+  extra?: Record<string, number | string | boolean>
+}
+
+/** Progress of the conversation → fabric ingestor. */
+export interface FabricIngestHealth {
+  running: boolean
+  lastPassAt?: number
+  lastPassMs?: number
+  /** Sessions that still had un-ingested content at the end of the last pass. */
+  sessionsPending: number
+  vector: { enabled: boolean; indexed: number; pausedUntil?: number; lastError?: string }
+  graph: {
+    enabled: boolean
+    inserted: number
+    duplicates: number
+    rejected: number
+    pausedUntil?: number
+    lastError?: string
+  }
+}
+
+/** Everything the Knowledge view needs to explain the RAG stack's health. */
+export interface KnowledgeHealth {
+  /** The knowledge fabric (Qdrant + LightRAG) master switch. */
+  enabled: boolean
+  qdrant: FabricBackendHealth
+  lightrag: FabricBackendHealth
+  embeddings?: EmbeddingHealth
+  ingest?: FabricIngestHealth
 }
 
 export type WindowControl = 'close' | 'minimize' | 'maximize' | 'to-island' | 'restore'
@@ -804,6 +1099,10 @@ export interface CodexaApi {
   ping(): Promise<PingResult>
   /** Subscribe to the unified error stream (fail-loud contract) — surfaced as toasts. */
   onAppError(cb: (err: AppError) => void): Unsub
+  /** Announce that this renderer has SUBSCRIBED to its push channels. Main replays
+   *  the boot error reports it queued before any renderer could receive them.
+   *  Must be called AFTER `onAppError`, or the replayed reports are lost again. */
+  rendererReady(): Promise<void>
   /** Fire-and-forget structured client log → the main-process trace/file sink.
    *  Closes the "renderer never logs" gap (route/view changes, UI faults). Pass
    *  METADATA only (ids, counts, statuses) — the main handler redacts secret-ish
@@ -861,6 +1160,11 @@ export interface CodexaApi {
   sendTaskToWorkspace(workspace: WorkspaceId, text: string, attachments?: ChatAttachment[]): Promise<{ taskId: string }>
   cancelTask(taskId: string): Promise<void>
   cancelWorkspace(workspace: WorkspaceId): Promise<void>
+  /** Revert a conversation to just before the user's `userTurnIndex`-th prompt:
+   *  removes that prompt and everything after it from the transcript AND the live
+   *  LLM memory window, and returns the reverted prompt text. The renderer seeds
+   *  the composer from its own copy; the returned text is a fallback. */
+  revertConversationTo(workspace: WorkspaceId, conversationId: string | undefined, userTurnIndex: number): Promise<{ text: string }>
   onAgentEvent(cb: (e: AgentEvent) => void): Unsub
   /** Agent-control layout signal (browser split / desktop minimize mode). */
   onAgentControl(cb: (c: AgentControl) => void): Unsub
@@ -874,9 +1178,19 @@ export interface CodexaApi {
   getFullAccess(): Promise<Partial<Record<WorkspaceId, boolean>>>
   setFullAccess(workspace: WorkspaceId, full: boolean): Promise<void>
   // sessions
+  /** TOP-LEVEL sessions only. Subagent sessions are reached through their parent. */
   listSessions(limit?: number): Promise<SessionEntry[]>
   listSessionState(): Promise<SessionStateEntry[]>
   getSessionMessages(sessionId: string): Promise<SessionMessage[]>
+  /**
+   * The SUBAGENT sessions one master session launched, in dispatch order.
+   *
+   * This is what makes a subagent reachable after a restart: the master's restored
+   * timeline is rebuilt from persisted messages, which contain no live
+   * `subagent` events, so without this the agents would exist on disk with no way
+   * to navigate to them.
+   */
+  listSubAgentSessions(parentSessionId: string): Promise<SessionEntry[]>
   startNewSession(workspace: WorkspaceId): Promise<{ sessionId: string }>
   restoreSession(sessionId: string): Promise<void>
   /** Restore a workspace's continuing conversation (the session the backend owns
@@ -893,12 +1207,22 @@ export interface CodexaApi {
   getSessionUsage(sessionId: string): Promise<UsageSummary>
   /** The most recent turn's per-turn token usage for one session (context-gauge fill). */
   getLastTurnUsage(sessionId: string): Promise<LastTurnUsage>
+  /** The latest context-compaction report for a session (preferred) or workspace
+   *  (or null when none has happened yet this run) — seeds the compaction dropdown
+   *  on mount. Pass the session id so a multi-session workspace seeds each session
+   *  from ITS OWN last compaction. Live updates arrive as `compaction_report` agent events. */
+  getCompactionReport(workspace: WorkspaceId, sessionId?: string): Promise<CompactionReport | null>
+  /**
+   * The persisted live-context ledger for a session (see ContextState) — what the
+   * context gauge showed when the session was last used, so a restored or
+   * switched-to session hydrates with the SAME reading instead of re-deriving it
+   * from the last raw input. Null when the session has never run a turn.
+   */
+  getContextState(sessionId: string): Promise<ContextState | null>
   /** Persistent, cross-workspace usage stats: all-time totals + monthly buckets. */
   getUsageStats(): Promise<UsageStats>
   /** Recently recorded task episodes (most-recent-first), optionally by workspace. */
   listEpisodes(workspace?: WorkspaceId, limit?: number): Promise<Episode[]>
-  /** Send guidance to a subagent — to unblock it after a failure or steer it. */
-  promptSubAgent(subAgentId: string, text: string): Promise<boolean>
   /** List shared artifacts for a scope (a workspace, or workspace#conversation). */
   listArtifacts(scope: string): Promise<Artifact[]>
   // marketplace — MCP servers (curated seeds + installed + custom) with live status
@@ -931,54 +1255,44 @@ export interface CodexaApi {
   deleteSkill(id: string): Promise<boolean>
   /** Live refresh signal — catalog/installed/status changed. */
   onMarketplaceChanged(cb: () => void): Unsub
-  // content studio (timeline-based video)
-  /** List all video timelines as lightweight summaries. */
-  listTimelines(): Promise<TimelineSummary[]>
-  /** Fetch one full timeline, or null. */
-  getTimeline(id: string): Promise<Timeline | null>
-  /** Create a new, empty timeline. */
-  createTimeline(input: { title?: string; aspect?: AspectRatio; fps?: number }): Promise<Timeline>
-  /** Delete a timeline and its rendered outputs. */
-  deleteTimeline(id: string): Promise<boolean>
-  /** Render a timeline to a video file via ffmpeg. */
-  renderTimeline(id: string, format?: RenderFormat): Promise<RenderResult>
-  /** Render and save the finished video to a destination path. */
-  exportTimeline(id: string, format?: RenderFormat, destPath?: string): Promise<RenderResult>
-  /** Open a native file picker to import local media (video/image/audio) into a
-   *  timeline: the chosen files are copied into the project and added as clips
-   *  (audio becomes a music bed). Resolves to the updated timeline, or null when
-   *  the picker was cancelled. */
-  importMedia(id: string): Promise<Timeline | null>
-  /** Read the timeline's most recent render as a data URL for the inline studio
-   *  player. Resolves to null when there's no render yet or it's too large to
-   *  inline (the UI then points to the file path). */
-  previewRender(id: string): Promise<{ dataUrl: string; format: RenderFormat; path: string } | null>
-  /** Every file the studio gathered/produced for this project (newest first) —
-   *  powers the live File dock. */
-  listStudioAssets(id: string): Promise<StudioAsset[]>
-  /** Read ONE recorded asset as a data URL so clicking it in the File dock can
-   *  preview it inline. Resolves to null when missing or too large to inline. */
-  previewStudioAsset(id: string, path: string): Promise<{ dataUrl: string; kind: string } | null>
-  /** Apply one catalogued studio operation to a clip's effect stack (Inspector). */
-  applyClipOp(id: string, clipId: string, op: string, params?: Record<string, unknown>): Promise<{ opId: string; label: string; summary: string }>
-  /** Retune or bypass an applied effect. */
-  updateClipOp(id: string, clipId: string, opId: string, patch: { params?: Record<string, unknown>; enabled?: boolean }): Promise<void>
-  /** Remove one effect, or the clip's whole stack when opId is omitted. */
-  removeClipOp(id: string, clipId: string, opId?: string): Promise<{ remaining: number }>
-  /** Live refresh signal — a timeline changed (create/edit/render/delete). */
-  onStudioChanged(cb: (p: { id: string }) => void): Unsub
-  /** Live push — the studio recorded a new asset (download/generate/render). */
-  onStudioAsset(cb: (p: { timelineId: string; asset: StudioAsset }) => void): Unsub
-  /** Live push — the studio started/finished fetching or making something. */
-  onStudioGathering(cb: (p: StudioGathering) => void): Unsub
   onSessionCreated(cb: (sessionId: string) => void): Unsub
   onSessionHistory(cb: (sessionId: string, messages: SessionMessage[]) => void): Unsub
+  /** A session was deleted (this window or elsewhere). Update lists + clear the
+   *  viewed transcript in real time. */
+  onSessionDeleted(cb: (sessionId: string) => void): Unsub
   // models
   listModels(): Promise<ModelInfo[]>
+  /**
+   * The ACTIVE model as the agent itself resolves it — same authority the context
+   * budget is computed from (`contextWindowFor` / `capabilitiesFor`, including any
+   * per-model override). Use this for anything that must AGREE with the agent
+   * (e.g. the context meter) instead of re-deriving from {@link listModels}, which
+   * omits an unreported `contextLength` and so silently falls back to a default.
+   *
+   * Cheap: reads warm caches only, never probes the provider. `contextLength` is
+   * always populated (the documented default when the provider reported nothing).
+   * Returns null when no model is selected or resolvable.
+   */
+  getActiveModel(): Promise<ModelInfo | null>
   // apps
   listApps(query?: string): Promise<AppEntry[]>
+  // generation revert / undo
+  /** Revertable agent generations (file-touching runs) for a workspace, most
+   *  recent first — powers the per-generation Revert control in the chat. */
+  listRevertableGenerations(workspace?: WorkspaceId): Promise<RevertableGeneration[]>
+  /** Revert a generation's file changes to their exact pre-generation state (or,
+   *  if already reverted, re-apply them). Aborts safely on a conflict unless
+   *  `force` is set — see {@link RevertResult}. */
+  revertGeneration(generationId: string, opts?: { force?: boolean }): Promise<RevertResult>
   // files
   openProject(): Promise<string | null>
+  /** Re-open a KNOWN project folder by absolute path (a recents click): grants
+   *  the root + re-points the agent's tools, no picker. Returns the dir, or null
+   *  if it no longer exists / can't be granted (and prunes it from recents). */
+  openProjectPath(dir: string): Promise<string | null>
+  /** Persisted recently-opened project folders (most-recent-first) + the last
+   *  one — powers the recents list and the boot auto-reopen. */
+  getRecentProjects(): Promise<{ recent: string[]; last: string | null }>
   readFile(path: string): Promise<string>
   writeFile(path: string, content: string): Promise<void>
   getFileTree(root: string): Promise<FileNode[]>
@@ -1012,8 +1326,29 @@ export interface CodexaApi {
    * turn. Used to show the words appearing in the island as the user speaks.
    */
   sendVoiceInterim(audioBase64: string): Promise<void>
-  /** Main asks the renderer to speak text via the Web Speech API (fallback). */
-  onVoiceSpeak(cb: (text: string) => void): Unsub
+  /**
+   * DICTATION: transcribe one clip and RETURN the text — no agent turn, no TTS.
+   *
+   * Returns the transcript directly instead of broadcasting `voice:transcript`,
+   * because a broadcast string carries no request id and no workspace: a composer
+   * could not tell its own dictation from an Island caption. Empty string means
+   * "nothing usable was heard" (silence, or noise the guard rejected), which is a
+   * normal outcome and not an error.
+   *
+   * `final` = a committed utterance (may use the cloud model); `false` = a live
+   * partial re-transcribed as the clip grows, kept local-only for latency.
+   */
+  dictate(audioBase64: string, final: boolean): Promise<string>
+  /** Clean a finished dictation once (punctuation, filler, mis-hearings). Always
+   *  resolves usable text — falls back to the input if refinement is unavailable
+   *  or produced something untrustworthy. */
+  refineDictation(text: string): Promise<string>
+  /**
+   * The mic's voice-activity detector saw the owner start / stop talking. Sent
+   * the moment it happens (before any transcription) so the live engine can hold
+   * a reply instead of talking over them, and stop its voice when they cut in.
+   */
+  voiceActivity(activity: import('./types').VoiceActivity): Promise<void>
   /**
    * Main pushes synthesized TTS audio (data-URL) for the renderer to play, along
    * with the silence to leave after this clip (ms) — the emotion's own pause
@@ -1038,37 +1373,30 @@ export interface CodexaApi {
   getVoiceCatalog(): Promise<VoiceEngineInfo[]>
   /** Synthesize a demo line for `voice` → data-URL (or null if unavailable). */
   previewVoice(voice: string): Promise<string | null>
+  /** Probe the remote cloud TTS server (models/voices/defaults) for Settings. */
+  probeCloudVoice(): Promise<import('./types').CloudTtsProbe>
+  /** Apply a change (e.g. switch the active model) to the cloud server → fresh catalog. */
+  applyCloudVoice(patch: import('./types').CloudServerConfigPatch): Promise<import('./types').CloudTtsProbe>
   // mcp
   listMcpServers(): Promise<McpServerInfo[]>
   onMcpToolsChanged(cb: () => void): Unsub
-  // embedded browser (per-workspace: each workspace drives its own view)
-  browserNavigate(url: string, workspace?: WorkspaceId): Promise<void>
-  browserSetBounds(rect: Rect, workspace?: WorkspaceId): Promise<void>
-  browserShow(visible: boolean, workspace?: WorkspaceId): Promise<void>
-  browserBack(workspace?: WorkspaceId): Promise<void>
-  browserForward(workspace?: WorkspaceId): Promise<void>
-  browserReload(workspace?: WorkspaceId): Promise<void>
-  /** Fetch the current browser state for a workspace (to seed the UI on mount). */
-  getBrowserState(workspace?: WorkspaceId): Promise<BrowserState>
-  onBrowserState(cb: (s: BrowserState) => void): Unsub
-  /** A live input action the agent just performed on the browser (for control visuals). */
-  onBrowserAction(cb: (a: BrowserAction) => void): Unsub
-  /** Capture the workspace's embedded page as a PNG data-URL (for the clip overlay). */
-  browserScreenshot(workspace?: WorkspaceId): Promise<string>
-  /** Inspect the element under a normalized [0,1] point (visual clip DOM data). */
-  browserInspectAt(nx: number, ny: number, workspace?: WorkspaceId): Promise<ClipInspect | null>
-  // desktop control (cua-driver background engine)
-  /** Current cua-driver status (installed / available / path / version). */
-  getCuaDriverStatus(): Promise<CuaDriverStatus>
-  /** Install (or update) cua-driver via trycua's official installer, then
-   *  re-probe. USER-INITIATED (Settings button). Resolves with the fresh status. */
-  installCuaDriver(): Promise<CuaDriverStatus>
+  /** Live screencast frames from BrowserOS (the external browser engine), so the
+   *  render area mirrors the agent's browsing read-only without leaving Codexa. */
+  onBrowserFrame(cb: (f: BrowserFrame) => void): Unsub
   // tool approval
   onToolApprovalRequest(cb: (req: ToolApprovalRequest) => void): Unsub
   respondToolApproval(taskId: string, toolId: string, approved: boolean): Promise<void>
   /** A pending approval was resolved server-side without a user click (task
    *  cancelled, or superseded by a duplicate request) — dismiss its modal. */
   onToolApprovalResolved(cb: (taskId: string, toolId: string) => void): Unsub
+  // ask-questions (interactive form the agent raises; the owner answers)
+  /** The agent asked one or more questions — show the form. */
+  onAskRequest(cb: (req: AskRequest) => void): Unsub
+  /** Submit the owner's answers for a request id (or the recommended defaults). */
+  respondAsk(id: string, answers: AskAnswer[]): Promise<void>
+  /** A pending ask was resolved server-side (auto-picked on timeout, or the task
+   *  was cancelled) — dismiss its form. */
+  onAskResolved(cb: (id: string) => void): Unsub
   // whatsapp workspace
   /** Begin (or resume) WhatsApp pairing — surfaces a QR via onWhatsAppState. */
   whatsappConnect(): Promise<void>
@@ -1078,8 +1406,16 @@ export interface CodexaApi {
   whatsappListContacts(): Promise<WhatsAppContact[]>
   /** Persisted message history for one thread (oldest → newest). */
   whatsappListMessages(jid: string): Promise<WhatsAppMessage[]>
+  /** Decrypt + download one message's media for inline display (image/video/
+   *  audio) or a document download. Null when unavailable or too large. */
+  whatsappDownloadMedia(jid: string, waId: string): Promise<WhatsAppMediaBlob | null>
   whatsappPauseContact(jid: string, paused: boolean): Promise<void>
   whatsappSetAutoReply(on: boolean): Promise<void>
+  /** Per-conversation context-window fill (one entry per engaged JID) — powers
+   *  the WhatsApp context bar so the owner sees how much of each user's/group's
+   *  session window is used. Pair `inputTokens` with the active model's window
+   *  (from {@link useContextWindow}) for the percentage. */
+  whatsappContextUsage(): Promise<WhatsAppContextUsage[]>
   onWhatsAppState(cb: (s: WhatsAppState) => void): Unsub
   onWhatsAppContacts(cb: (c: WhatsAppContact[]) => void): Unsub
   onWhatsAppMessage(cb: (m: WhatsAppMessage) => void): Unsub
@@ -1094,17 +1430,29 @@ export interface CodexaApi {
   reindexKnowledge(): Promise<KgStats>
   /** Live refresh signal — the graph changed (extraction/reindex ran). */
   onKnowledgeChanged(cb: () => void): Unsub
-  // multi-agent orchestration (Swarm)
-  /** Kick off a wave-pipeline run over the open project; returns the run header. */
-  startOrchestration(goal: string, opts?: OrchStartOptions): Promise<OrchRun>
-  /** Abort the in-flight orchestration run. */
-  cancelOrchestration(): Promise<void>
-  /** Full snapshot of the active/last run (rehydrated from SQL). */
-  getOrchestrationState(): Promise<OrchState>
-  /** Forget the current run + its persisted knowledge base. */
-  clearOrchestration(): Promise<void>
-  /** Live streaming updates for the Swarm view. */
-  onOrchestrationEvent(cb: (e: OrchEvent) => void): Unsub
+  /** Health of the semantic-recall / RAG stack (embedder, Qdrant, LightRAG, ingest). */
+  getKnowledgeHealth(): Promise<KnowledgeHealth>
+  /** Clear every backoff and run the knowledge ingest now; resolves with fresh health. */
+  retryKnowledgeIngest(): Promise<KnowledgeHealth>
+  // swarm — multi-agent work on the Code workspace's open project. The swarm is
+  // scoped to that ONE directory, so every method here is only meaningful while
+  // the Code workspace has a project open.
+  /** Full snapshot of the live swarm (seeds the panel before it goes live). */
+  getSwarmState(): Promise<SwarmState>
+  /** Rebuild the deterministic repo index; resolves with the ranked scopes. */
+  mapSwarmRepo(): Promise<SwarmScope[]>
+  /** One agent's private transcript (its own chat panel). */
+  getSwarmTrace(agentId: string): Promise<SwarmTraceEntry[]>
+  /** Send guidance to a running agent — unblock or steer it. False when gone. */
+  steerSwarmAgent(agentId: string, text: string): Promise<boolean>
+  /** Write an operator entry into the shared progress document. */
+  addSwarmNote(input: { section: string; title: string; body: string; refs?: string[] }): Promise<SwarmDocEntry | null>
+  /** Abort every in-flight agent. */
+  cancelSwarm(): Promise<void>
+  /** Forget the run entirely. */
+  clearSwarm(): Promise<void>
+  /** Live streaming updates for the Swarm panel. */
+  onSwarmEvent(cb: (e: SwarmEvent) => void): Unsub
   // system-stability spine — renderer-facing consumers for the new signals.
   // Purely additive; every method above is unchanged. `on*` subscribe to the
   // push channels forwarded by RendererFanout; `get*` seed current state via
@@ -1121,6 +1469,13 @@ export interface CodexaApi {
    * refresh it off the existing `app:error` push rather than polling.
    */
   getDiagnostics(): Promise<DiagnosticsSnapshot>
+  /**
+   * Control Room: the retained agent-reported issues (`report_issue`), newest
+   * first. Pull-only — seed on open, then re-pull off {@link onIssueReported}.
+   */
+  getReportedIssues(): Promise<ReportedIssue[]>
+  /** An agent reported an issue about its own operation (Control Room live signal). */
+  onIssueReported(cb: (issue: ReportedIssue) => void): Unsub
   /** The live per-workspace/channel activity snapshot changed. */
   onActivityChanged(cb: (a: ActivitySnapshot) => void): Unsub
   /** Current live activity per workspace/channel (seed before subscribing). */
@@ -1131,10 +1486,11 @@ export interface CodexaApi {
   listAgentComm(): Promise<AgentCommRecord[]>
   /** An artifact was written/overwritten in the given `scope`. */
   onArtifactChanged(cb: (scope: string) => void): Unsub
-  /** A browser nav / in-page DOM change invalidated the last click-map (`reason` says why). */
-  onBrowserClickmapStale(cb: (reason: string) => void): Unsub
   // dependency check
   onDepCheckResult(cb: (r: { missing: string[]; present: string[] }) => void): Unsub
+  /** A newer version was detected on the configured update feed. Fires on launch
+   *  and on each periodic re-check (only when an update is actually available). */
+  onUpdateAvailable(cb: (info: UpdateInfo) => void): Unsub
 }
 
 export interface McpServerInfo {

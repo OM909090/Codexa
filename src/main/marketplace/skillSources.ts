@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import { createLogger } from '@shared/logger'
+import { dataDir } from '../core/paths'
 import type { SkillRepoCandidate } from '@shared/ipc'
 import { safeFetch } from '../security/SafeFetch'
 import { parseSkillDoc, deriveSummary, type ParsedSkillDoc } from './skillDoc'
@@ -33,7 +34,7 @@ const exec = promisify(execFile)
 export function defaultSkillRoots(): string[] {
   const home = os.homedir()
   return [
-    path.join(home, '.config', 'codexa', 'skills'),
+    path.join(dataDir(), 'skills'),
     path.join(home, '.agents', 'skills'),
     path.join(home, '.claude', 'skills')
   ]
@@ -41,7 +42,7 @@ export function defaultSkillRoots(): string[] {
 
 /** Where cloned repositories are materialized. */
 export function skillRepoRoot(): string {
-  return path.join(os.homedir(), '.config', 'codexa', 'skills')
+  return path.join(dataDir(), 'skills')
 }
 
 /** Subdirectories that commonly hold the skill set inside a repository. */

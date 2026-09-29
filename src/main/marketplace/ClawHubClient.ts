@@ -1,5 +1,6 @@
 import { createLogger } from '@shared/logger'
 import type { ClawSkill, ClawSkillPage } from '@shared/ipc'
+import { safeFetch } from '../security/SafeFetch'
 import { swallow } from '@shared/swallow'
 
 const log = createLogger('clawhub')
@@ -180,14 +181,49 @@ export class ClawHubClient {
     if (!res.ok) throw new Error(`ClawHub responded ${res.status}`)
   }
 
+  /**
+   * Max bytes accepted from any ClawHub response.
+   *
+   * There was NO cap. A `SKILL.md` is a few kilobytes of prose; nothing stopped a
+   * compromised or misbehaving origin from answering with 100 MB, which is then
+   * held in memory, written to disk and indexed into the database. A ceiling well
+   * above any legitimate document turns that from a resource exhaustion into a
+   * clear error.
+   */
+  private static readonly MAX_BODY_BYTES = 256 * 1024
+
+  /**
+   * Fetch with a timeout AND a byte cap, using the SSRF-hardened transport.
+   *
+   * This used a bare `fetch`, which is the one request path in the app outside the
+   * firewall: no DNS-resolving private-address check, no socket pinning, no
+   * per-redirect validation, and no size limit. `safeFetch` provides all four; the
+   * only reason the bare call survived was that this client predates it.
+   */
   private async fetchWithTimeout(url: string, init: RequestInit, ms = 12_000): Promise<Response> {
-    const ctrl = new AbortController()
-    const timer = setTimeout(() => ctrl.abort(), ms)
-    try {
-      return await fetch(url, { ...init, signal: ctrl.signal })
-    } finally {
-      clearTimeout(timer)
+    const headers = (init.headers ?? {}) as Record<string, string>
+    const r = await safeFetch(url, {
+      method: typeof init.method === 'string' ? init.method : 'GET',
+      headers,
+      timeoutMs: ms,
+      maxBytes: ClawHubClient.MAX_BODY_BYTES
+    })
+    if (r.truncated) {
+      throw new Error(
+        `ClawHub response exceeded ${Math.floor(ClawHubClient.MAX_BODY_BYTES / 1024)} KiB — refusing to import an oversized document.`
+      )
     }
+    // Adapt to the `Response`-shaped surface the callers already use, so the
+    // classification in `assertOk` and the `.json()`/`.text()` call sites are
+    // unchanged. `safeFetch` has already read and bounded the body.
+    return {
+      status: r.status,
+      ok: r.status >= 200 && r.status < 300,
+      url: r.finalUrl || url,
+      headers: new Headers({ 'content-type': r.contentType }),
+      json: async () => JSON.parse(r.body) as unknown,
+      text: async () => r.body
+    } as unknown as Response
   }
 }
 

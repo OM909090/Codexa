@@ -28,14 +28,31 @@ function makeStore(seed: SessionEntry[], messagesById: Record<string, SessionMes
   const msgs = new Map<string, SessionMessage[]>(Object.entries(messagesById))
   return {
     insertSession(s) {
-      byId.set(s.id, { id: s.id, title: s.title, workspace: s.workspace, createdAt: s.createdAt })
+      byId.set(s.id, {
+        id: s.id,
+        title: s.title,
+        workspace: s.workspace,
+        createdAt: s.createdAt,
+        ...(s.parentSessionId ? { parentSessionId: s.parentSessionId } : {})
+      })
     },
     listRecent(limit) {
-      return [...byId.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, limit)
+      return [...byId.values()]
+        .filter((s) => !s.parentSessionId)
+        .sort((a, b) => b.createdAt - a.createdAt)
+        .slice(0, limit)
+    },
+    listChildren(parentSessionId) {
+      return [...byId.values()]
+        .filter((s) => s.parentSessionId === parentSessionId)
+        .sort((a, b) => a.createdAt - b.createdAt)
+    },
+    childIds(parentSessionId) {
+      return [...byId.values()].filter((s) => s.parentSessionId === parentSessionId).map((s) => s.id)
     },
     latestForWorkspace(workspace: WorkspaceId) {
       return [...byId.values()]
-        .filter((s) => s.workspace === workspace)
+        .filter((s) => s.workspace === workspace && !s.parentSessionId)
         .sort((a, b) => b.createdAt - a.createdAt)[0]?.id
     },
     sessionForConversation() {
@@ -253,6 +270,10 @@ describe('SessionService.activitySnapshot (live per-workspace activity, 2.7)', (
     bus.on('activity:changed', (a) => seen.push(a as ActivitySnapshot))
 
     // status idle → running fires exactly one snapshot for the workspace.
+    // Bound first, exactly as ChatService.bindTask does before every real run —
+    // per-session attribution comes only from the task→session binding, never
+    // from the workspace-active fallback.
+    svc.bindTask('t1', 'ws:assistant-1')
     bus.emit('agent:event', {
       type: 'started',
       taskId: 't1',

@@ -2,7 +2,6 @@ import { describe, it, expect, beforeEach } from 'vitest'
 import { EventBus } from '../main/core/EventBus'
 import { AgentControlCoordinator } from '../main/agent/AgentControlCoordinator'
 import type { AgentControl, AgentEvent } from '@shared/types'
-import type { IBrowserController, IIslandController, IVoiceEngine } from '../main/contracts'
 
 /**
  * Coverage for the whiteboard surface routing. When the agent uses a builtin
@@ -12,17 +11,7 @@ import type { IBrowserController, IIslandController, IVoiceEngine } from '../mai
  * (no tldraw MCP server), so the match is on the `whiteboard_` prefix.
  */
 function makeCoordinator(bus: EventBus): AgentControlCoordinator {
-  const browser = { show: () => undefined } as unknown as IBrowserController
-  const island = { state: () => ({ mode: 'compact' }), setMode: () => undefined } as unknown as IIslandController
-  const voice = { stop: () => undefined } as unknown as IVoiceEngine
-  return new AgentControlCoordinator({
-    bus,
-    browser,
-    island,
-    getMainWindow: () => null,
-    getIslandWindow: () => null,
-    getVoice: () => voice
-  })
+  return new AgentControlCoordinator({ bus })
 }
 
 const started = (taskId: string): AgentEvent =>

@@ -1,7 +1,10 @@
 import crypto from 'node:crypto'
+import path from 'node:path'
+import { readFile, stat } from 'node:fs/promises'
 import { createLogger } from '@shared/logger'
-import { type AgentCommRecord, type AgentEvent, type WhatsAppMessage, type WorkspaceId, WORKSPACE_IDS } from '@shared/types'
+import { type AgentCommRecord, type AgentEvent, type WhatsAppMessage, type WorkspaceId, WORKSPACE_IDS, MULTI_SESSION_WORKSPACES, parseSessionWorkspace } from '@shared/types'
 import { swallow } from '@shared/swallow'
+import type { ChatAttachment } from '@shared/ipc'
 import { isGroupJid, normalizeJid } from '../services/waJid'
 import type {
   AgentCommPersistence,
@@ -9,10 +12,45 @@ import type {
   AgentCommResult,
   IAgentCommService,
   IChatService,
-  IContentGatewayService,
   IEventBus,
-  IKnowledgeService
+  IKnowledgeService,
+  RelayFile
 } from '../contracts'
+
+/**
+ * A relay that has been validated + recorded and is ready to dispatch. Captured
+ * as a value so a relay arriving while its target is busy can be QUEUED and later
+ * dispatched through exactly the same path, instead of being refused.
+ */
+interface RelayJob {
+  base: AgentCommRecord
+  id: string
+  intent: string
+  provenance: string
+  files: RelayFile[]
+  fromWorkspace: WorkspaceId
+  fromTaskId: string
+  /** The conversation the initiator was in — threaded so a report-back is
+   *  delivered into it (see AgentCommRelayInput.fromConversation). */
+  fromConversation?: string
+  toWorkspace: WorkspaceId
+  toConversation?: string
+  /** Explicit target session for a workspace agent (see AgentCommRelayInput.toSession). */
+  toSession?: string
+  expectReply: boolean
+  /** Start a fresh dedicated target session instead of reusing the per-origin
+   *  relay thread (see AgentCommRelayInput.newProject). */
+  newProject?: boolean
+  targetKey: string
+}
+
+/** Human-readable byte size for the relay's file manifest. */
+function formatBytes(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0 B'
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`
+}
 
 const log = createLogger('agent-comm')
 
@@ -22,23 +60,105 @@ const log = createLogger('agent-comm')
 const RELAY_TIMEOUT_MS = 120_000
 /** Fire-and-forget report-back window: how long the BACKGROUND collector keeps
  *  listening for a relayed target's reply before giving up on the report. The
- *  target is NOT cancelled on this timeout — a long job (e.g. a studio render)
+ *  target is NOT cancelled on this timeout — a long job (e.g. a video render)
  *  runs to completion; its reply is simply missed only if it runs past this. */
 const ASYNC_RELAY_TIMEOUT_MS = 15 * 60_000
 /** Global cap on concurrent relays — a runaway loop hits this (then the
  *  per-target guard + timeout) instead of exhausting the process. */
 const MAX_INFLIGHT = 6
+/**
+ * How many relays may WAIT for one busy target before further ones are refused.
+ * Queueing is what makes concurrent multi-side communication reliable (the work
+ * is kept and dispatched in order instead of dropped), but an unbounded backlog
+ * would just hide a runaway loop — so the queue is short and the overflow is
+ * still a loud, recorded refusal.
+ */
+const MAX_QUEUED_PER_TARGET = 5
+/** Max FILES one relay may hand to a target agent (bounds prompt + reads). */
+const MAX_RELAY_FILES = 10
+/** Max size of an image inlined as a vision attachment on a relay. Larger images
+ *  still travel as their explicit absolute path (the target can read/forward it),
+ *  they are just not base64-inlined into its context. */
+const MAX_RELAY_IMAGE_BYTES = 4 * 1024 * 1024
 /** Rolling record cap kept in memory for the UI seed. */
 const RECENT_CAP = 200
 /** Max intent size handed to the target (defensive: an unbounded relay would
  *  bloat the target's context + token spend). */
 const MAX_INTENT_CHARS = 8000
+
+/**
+ * Tool-input keys that name a file a tool WROTE (as opposed to merely read).
+ *
+ * Used to harvest PROOF for the completion report-back: when the target agent
+ * finishes, the requester should receive the artifacts it produced — a rendered
+ * video, an exported document, a screenshot — not just a prose claim that it
+ * finished. Images ride back as real vision attachments (see
+ * {@link AgentCommService.buildImageAttachments}), so the requesting agent can
+ * actually SEE the result.
+ */
+const OUTPUT_ARG_KEYS = ['output', 'outputPath', 'out', 'outPath', 'dest', 'destination', 'savePath', 'saveTo', 'target', 'to', 'file', 'filePath', 'path']
+
+/** Max artifacts attached to one report-back (bounds the proof payload). */
+const MAX_REPORT_ARTIFACTS = 6
+
+/** Extension → (mime, kind) for building a {@link RelayFile} from a bare path. */
+const MEDIA_BY_EXT: Record<string, { mime: string; kind: RelayFile['kind'] }> = {
+  '.png': { mime: 'image/png', kind: 'image' },
+  '.jpg': { mime: 'image/jpeg', kind: 'image' },
+  '.jpeg': { mime: 'image/jpeg', kind: 'image' },
+  '.webp': { mime: 'image/webp', kind: 'image' },
+  '.gif': { mime: 'image/gif', kind: 'image' },
+  '.mp4': { mime: 'video/mp4', kind: 'video' },
+  '.webm': { mime: 'video/webm', kind: 'video' },
+  '.mov': { mime: 'video/quicktime', kind: 'video' },
+  '.mp3': { mime: 'audio/mpeg', kind: 'audio' },
+  '.wav': { mime: 'audio/wav', kind: 'audio' },
+  '.pdf': { mime: 'application/pdf', kind: 'document' },
+  '.docx': { mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', kind: 'document' },
+  '.md': { mime: 'text/markdown', kind: 'document' },
+  '.txt': { mime: 'text/plain', kind: 'document' }
+}
+
+/**
+ * Collect absolute output paths from one tool call's arguments.
+ *
+ * Only ABSOLUTE paths with a known media/document extension are taken: a
+ * relative path cannot be resolved from another workspace (the whole reason
+ * cross-workspace file handoff needs explicit paths), and an unknown extension is
+ * far more likely to be an unrelated string argument than a produced artifact.
+ */
+export function harvestArtifactPaths(input: unknown, into: string[]): void {
+  if (!input || typeof input !== 'object') return
+  const rec = input as Record<string, unknown>
+  const consider = (v: unknown): void => {
+    if (typeof v !== 'string') return
+    const p = v.trim()
+    if (!p || !path.isAbsolute(p)) return
+    if (!MEDIA_BY_EXT[path.extname(p).toLowerCase()]) return
+    if (into.length >= MAX_REPORT_ARTIFACTS) return
+    if (!into.includes(p)) into.push(p)
+  }
+  for (const key of OUTPUT_ARG_KEYS) {
+    const v = rec[key]
+    if (Array.isArray(v)) for (const item of v) consider(item)
+    else consider(v)
+  }
+}
 /** Dedicated conversation lane for relays that don't address a specific target
  *  conversation. ChatService is single-flight PER conversation key, so running a
  *  relay on the target's bare-workspace key would supersede (cancel) the owner's
  *  live turn — or an inbound-message task — on that workspace. Routing relays
  *  through their own lane keeps them isolated from user/inbound traffic. */
 const RELAY_CONVERSATION = 'relay'
+
+/**
+ * Cap on agent events buffered while a relay's taskId is still being created.
+ *
+ * The window is one `chat.start()` resolution, so this only ever holds a handful
+ * of events in practice; the bound exists so a busy app (several workspaces
+ * streaming at once) cannot balloon it if that start is slow.
+ */
+const MAX_EARLY_EVENTS = 200
 /** How long a per-JID relay origin stays eligible for a report-back (a contact
  *  may take a while to reply — but not forever). */
 const RELAY_ORIGIN_TTL_MS = 30 * 60_000
@@ -51,6 +171,11 @@ interface RelayOrigin {
   fromWorkspace: WorkspaceId
   relayId: string
   at: number
+  /** The conversation the initiator was in (Telegram chat id / WhatsApp JID for
+   *  a channel), so the contact's reply is reported back INTO that exact chat
+   *  and stays in its session — not a generic relay lane the send tool can't
+   *  resolve a recipient from. */
+  fromConversation?: string
 }
 
 /**
@@ -72,9 +197,13 @@ interface RelayOrigin {
  */
 export class AgentCommService implements IAgentCommService {
   private readonly records: AgentCommRecord[] = []
-  /** Targets (`workspace#conversation`) currently handling a relay — used to
-   *  refuse a second concurrent relay to the same target (loop/back-pressure). */
+  /** Targets (`workspace#conversation`) currently handling a relay. A second
+   *  relay to the same target is QUEUED behind it (see {@link targetQueue})
+   *  rather than refused, because ChatService is single-flight per lane. */
   private readonly inFlightTargets = new Set<string>()
+  /** Relays waiting for a busy target, in arrival order. Drained automatically
+   *  when that target's in-flight relay releases. */
+  private readonly targetQueue = new Map<string, RelayJob[]>()
   private inFlight = 0
   /** Gateway relay taskId → origin, awaiting the resolved recipient JID from the
    *  `whatsapp:relay-sent` signal. Cleared when the relay settles. */
@@ -91,12 +220,7 @@ export class AgentCommService implements IAgentCommService {
     /** Durable store. When present, every record is persisted and the in-memory
      *  ring is SEEDED from it on startup so the network log survives a restart.
      *  Null/omitted = in-memory only (the previous behaviour). */
-    private readonly persistence?: AgentCommPersistence | null,
-    /** Lazy handle to the Content-workspace MASTER gateway. When a relay targets
-     *  'studio', the intent is auto-deposited here (provenance-tagged) so the
-     *  master always holds a record of what was sent into the content workspace —
-     *  the single stable destination the many content sessions can pull from. */
-    private readonly gateway?: () => IContentGatewayService | null | undefined
+    private readonly persistence?: AgentCommPersistence | null
   ) {
     // Seed the in-memory ring from durable storage. The store returns newest
     // first; reverse to oldest-first so it matches the append order push() uses
@@ -131,7 +255,20 @@ export class AgentCommService implements IAgentCommService {
     const intent = (input.intent ?? '').trim().slice(0, MAX_INTENT_CHARS)
     const toWorkspace = input.toWorkspace
     const toConversation = input.toConversation?.trim() || undefined
+    const fromConversation = input.fromConversation?.trim() || undefined
+    // Explicit target session — honoured ONLY when it is a real session id that
+    // belongs to the target workspace AND that workspace multiplexes sessions.
+    // Anything else (a channel target, a mismatched/garbage id) falls through to
+    // the existing routing rather than trusting a spoofed cross-workspace id.
+    const rawToSession = input.toSession?.trim() || undefined
+    const toSession =
+      rawToSession && MULTI_SESSION_WORKSPACES.has(toWorkspace) && parseSessionWorkspace(rawToSession) === toWorkspace
+        ? rawToSession
+        : undefined
     const provenance = (input.provenance?.trim() || defaultProvenance(input.fromWorkspace, toWorkspace))
+    // Files handed across the network. Bounded so one relay can't attach an
+    // unreasonable number of paths (and, for images, reads).
+    const files = (input.files ?? []).slice(0, MAX_RELAY_FILES)
 
     const base: AgentCommRecord = {
       id,
@@ -145,19 +282,28 @@ export class AgentCommService implements IAgentCommService {
     }
 
     // ── Validation / guards (fail as a recorded 'declined', never throw) ──────
-    if (!intent) return this.settle(base, 'declined', { error: 'Empty message — nothing to relay.' })
+    // A relay carrying FILES is meaningful even with no prose (handing over an
+    // artifact), so only an empty message AND no files is nothing to relay.
+    if (!intent && files.length === 0) {
+      return this.settle(base, 'declined', { error: 'Empty message — nothing to relay.' })
+    }
     if (!WORKSPACE_IDS.includes(toWorkspace)) {
       return this.settle(base, 'declined', { error: `Unknown target workspace "${toWorkspace}".` })
     }
-    const targetKey = `${toWorkspace}#${toConversation ?? ''}`
+    // The concrete conversation this relay will run in — an explicit session wins,
+    // then a channel/JID, else '' (the target workspace's main conversation). Used
+    // BOTH as the ChatService conversationId (via resolveRelayConversation) and as
+    // the in-flight lock key, so the lock is per-SESSION when a session is
+    // addressed: a relay to session A can no longer serialize behind, supersede, or
+    // leak into session B of the same workspace.
+    const targetConversation = toSession ?? toConversation ?? ''
+    const targetKey = `${toWorkspace}#${targetConversation}`
     const sourceKey = `${input.fromWorkspace}#`
-    if (targetKey === sourceKey || (toWorkspace === input.fromWorkspace && !toConversation)) {
+    // Self-relay guard: still block "same workspace, no explicit destination", but
+    // ALLOW an explicit cross-session relay within one workspace (session A → B is
+    // legitimate and lands in B's own scope, not the sender's).
+    if (targetKey === sourceKey || (toWorkspace === input.fromWorkspace && !toConversation && !toSession)) {
       return this.settle(base, 'declined', { error: 'An agent cannot relay to itself.' })
-    }
-    if (this.inFlightTargets.has(targetKey)) {
-      return this.settle(base, 'declined', {
-        error: `${toWorkspace} is already handling a relayed request — try again once it responds.`
-      })
     }
     if (this.inFlight >= MAX_INFLIGHT) {
       return this.settle(base, 'declined', { error: 'The agent network is busy (too many relays in flight).' })
@@ -167,49 +313,183 @@ export class AgentCommService implements IAgentCommService {
     this.push(base)
     this.emit(base)
 
-    // Content gateway: anything relayed INTO the content workspace is ALSO
-    // deposited with the MASTER gateway, provenance-tagged with who sent it, so
-    // the content agents can pull it on referral even though there is no single
-    // well-known content session to address. Best-effort — never blocks or
-    // breaks the relay itself.
-    if (toWorkspace === 'studio') {
-      const gw = this.gateway?.()
-      if (gw) {
-        void gw
-          .deposit({
-            fromWorkspace: input.fromWorkspace,
-            fromTaskId: input.fromTaskId,
-            text: intent,
-            note: `relayed via message_agent${toConversation ? ` (${toConversation})` : ''}`
-          })
-          .catch((err) => swallow(err, 'agent_comm.gateway_deposit_failed', { from: input.fromWorkspace }))
+    const job: RelayJob = {
+      base,
+      id,
+      intent,
+      provenance,
+      files,
+      fromWorkspace: input.fromWorkspace,
+      fromTaskId: input.fromTaskId,
+      ...(fromConversation ? { fromConversation } : {}),
+      toWorkspace,
+      ...(toConversation ? { toConversation } : {}),
+      ...(toSession ? { toSession } : {}),
+      expectReply: input.expectReply !== false,
+      ...(input.newProject ? { newProject: true } : {}),
+      targetKey
+    }
+
+    // MULTI-SIDE RELIABILITY: a target already handling a relay is QUEUED behind
+    // it, not refused.
+    //
+    // The refusal existed for a real reason — ChatService is single-flight per
+    // conversation lane, so dispatching a second relay onto the same lane would
+    // SUPERSEDE (cancel) the first, losing that work. But refusing meant that when
+    // two sides communicated at once, the second message/file was simply DROPPED
+    // and the caller was told to "try again", which nothing ever did. Queueing
+    // keeps the single-flight guarantee AND the work: the relay is recorded and
+    // dispatched automatically the moment the target frees up, in arrival order.
+    if (this.inFlightTargets.has(targetKey)) {
+      const queue = this.targetQueue.get(targetKey) ?? []
+      if (queue.length >= MAX_QUEUED_PER_TARGET) {
+        return this.settle(base, 'declined', {
+          error:
+            `${toWorkspace} already has ${queue.length} relayed request(s) waiting, which is the limit — ` +
+            'let it catch up before sending more.'
+        })
+      }
+      queue.push(job)
+      this.targetQueue.set(targetKey, queue)
+      log.info('relay queued behind a busy target', { to: toWorkspace, position: queue.length })
+      return {
+        id,
+        status: 'sent',
+        response:
+          `The ${toWorkspace} agent is finishing an earlier relayed task, so this is QUEUED (position ` +
+          `${queue.length}) and will run automatically as soon as it frees up. Do NOT resend it; continue your work.`
       }
     }
 
+    return this.dispatch(job)
+  }
+
+  /**
+   * Centralized session-routing policy — the single place that decides which
+   * conversation a relayed turn runs in:
+   *
+   *  • An explicit `toConversation` (a WhatsApp JID / Telegram chat id, or a
+   *    named session) is honoured verbatim. This is how an async report-back is
+   *    delivered into the EXACT conversation that asked — its origin rode along
+   *    as `fromConversation` and is set as `toConversation` on the reply relay.
+   *  • `newProject` mints a FRESH dedicated thread — the ONLY path that
+   *    deliberately creates a new target session, and only when the caller asks
+   *    (e.g. "start a new reel").
+   *  • Any other relay to a WORKSPACE agent (assistant/code) runs in that
+   *    workspace's MAIN conversation — empty string ⇒ ChatService maps it to the
+   *    bare workspace key. Both the forwarded task AND the async report-back then
+   *    land in the owner's ACTUAL chat: the reply WAKES and CONTINUES the live
+   *    thread, and no isolated `relay:*` session piles up in the sidebar that the
+   *    owner never sees but is billed context for. This deliberately accepts that
+   *    a relay arriving mid-turn supersedes that turn (the same single-flight rule
+   *    as sending the workspace two messages back-to-back) — the price of keeping
+   *    the whole exchange in one visible session, which is the intended UX.
+   *  • A channel target (whatsapp/telegram) has no single "main conversation" —
+   *    its unit is the chat/JID — so an unaddressed channel forward uses the
+   *    shared relay lane.
+   */
+  private resolveRelayConversation(job: RelayJob): string {
+    // An explicit target SESSION is the most specific address — deliver there
+    // verbatim so the relayed turn runs in EXACTLY that session (its events are
+    // then stamped with it and isolated by the renderer), never the target's
+    // active/latest session. Validated in `relay()` to belong to `toWorkspace`.
+    if (job.toSession) return job.toSession
+    if (job.toConversation) return job.toConversation
+    if (job.newProject) return `relay:new:${crypto.randomUUID().slice(0, 8)}`
+    const isChannel = job.toWorkspace === 'whatsapp' || job.toWorkspace === 'telegram'
+    // Workspace agents run relays in their MAIN conversation (see doc above) so
+    // the round-trip is visible and continues the owner's live thread. Channels
+    // keep the shared relay lane because they have no single main conversation.
+    return isChannel ? RELAY_CONVERSATION : ''
+  }
+
+  /**
+   * Actually start a relayed turn on the target and wire up its background reply
+   * collection. Split out of {@link relay} so a relay that arrived while the
+   * target was busy can be dispatched LATER from the queue by exactly the same
+   * code path (see {@link drainTarget}).
+   */
+  private async dispatch(job: RelayJob): Promise<AgentCommResult> {
+    const { base, id, intent, provenance, files, toWorkspace, toConversation, targetKey } = job
     this.inFlight++
     this.inFlightTargets.add(targetKey)
+    let released = false
     const release = (): void => {
+      // Guard double-release: the collector's `finally` and an early error path
+      // must not both decrement (which would let the caps drift open).
+      if (released) return
+      released = true
       this.inFlight = Math.max(0, this.inFlight - 1)
       this.inFlightTargets.delete(targetKey)
+      // Hand the lane to whoever was waiting on this target.
+      this.drainTarget(targetKey)
     }
+
+    // Inline IMAGES as vision attachments so the receiving agent can SEE what it
+    // was handed, not merely read a path. Best-effort: an unreadable/oversized
+    // image degrades to its explicit path line in the wrapped prompt.
+    const imageAttachments = await this.buildImageAttachments(files)
+
+    // Subscribe to the target's events BEFORE starting it.
+    //
+    // `Orchestrator.run` emits `started` synchronously and `ChatService.start`
+    // launches the run before it resolves, so collecting only AFTER the await
+    // raced the run: `started` was always missed, and a fast `done` could be too.
+    // Missing `done` left the relay unresolved until the 15-minute timer, which
+    // then reported a TIMEOUT for work the target had actually reached, done, and
+    // finished — leaving the exchange stuck on "sent" with no completion tick.
+    // The collector now takes a PROMISE of the id and buffers until it resolves.
+    let resolveTaskId!: (id: string) => void
+    let rejectTaskId!: (err: unknown) => void
+    const pendingTaskId = new Promise<string>((res, rej) => {
+      resolveTaskId = res
+      rejectTaskId = rej
+    })
+    const collecting = this.collectResponse(pendingTaskId, {
+      timeoutMs: ASYNC_RELAY_TIMEOUT_MS,
+      cancelOnTimeout: false
+    })
 
     let taskId: string
     try {
-      const wrapped = this.wrapPrompt(intent, provenance, input.fromWorkspace)
+      const wrapped = this.wrapPrompt(intent, provenance, job.fromWorkspace, files)
       const started = await this.chat.start(toWorkspace, wrapped, {
-        // Run the relayed turn in a DEDICATED conversation lane, never the
-        // target's bare-workspace key. ChatService is single-flight per key, so a
-        // bare-workspace relay (e.g. assistant→code) would otherwise SUPERSEDE
-        // (cancel) the owner's live turn — or an inbound task — on that workspace.
-        // An explicit target conversation (a specific JID/chat the caller
-        // addressed) is honoured as-is.
-        conversationId: toConversation ?? RELAY_CONVERSATION,
-        // Hidden: this is a system-relayed prompt, not a user turn — it must not
-        // pollute the target's visible transcript as if the owner typed it.
-        hidden: true
+        // Inline IMAGE files as vision attachments so the receiving agent can
+        // actually SEE what it was handed (paths alone are unreadable to a model).
+        // Non-image files ride as the explicit path lines in `wrapped`.
+        ...(imageAttachments.length > 0 ? { attachments: imageAttachments } : {}),
+        // Which session the relayed turn runs in — resolved by the centralized
+        // policy (see resolveRelayConversation): an explicit chat/JID verbatim, a
+        // fresh thread for newProject, the target workspace's MAIN conversation
+        // for a workspace agent (so the round-trip is visible and continues the
+        // owner's live thread instead of piling up an isolated relay session),
+        // else the shared relay lane for a channel.
+        conversationId: this.resolveRelayConversation(job),
+        // NOT hidden. `hidden` means "ephemeral" end-to-end: ChatService skips
+        // `memory.remember` + `session.append`, and the Orchestrator then skips
+        // `persistTurn` for EVERY assistant turn and tool result of the run. Using
+        // it here meant a relayed task wrote NOTHING to its session — so a
+        // delegated job (e.g. telegram → code) created a session row that showed
+        // up in the sidebar, burned real context, and rendered COMPLETELY BLANK
+        // when opened, with no way to see what the agent was doing or to recover
+        // its progress after a restart.
+        //
+        // A relay is not a throwaway cue like the island's spoken welcome — it is
+        // real, long-running work the owner must be able to watch, resume, and
+        // audit. Provenance is already carried IN the prompt text by `wrapPrompt`
+        // ("Automated relay from the <x> agent"), so the transcript reads as a
+        // relay rather than as something the owner typed — which is what `hidden`
+        // was reaching for, without destroying the record to get it.
+        hidden: false
       })
       taskId = started.taskId
+      // Hand the id to the already-subscribed collector, which replays whatever
+      // the run emitted while it was being created.
+      resolveTaskId(taskId)
     } catch (err) {
+      // Settle the collector too, so it does not sit on the timeout for a run
+      // that was never created.
+      rejectTaskId(err)
       release()
       return this.settle(base, 'failed', { error: err instanceof Error ? err.message : String(err) })
     }
@@ -218,8 +498,21 @@ export class AgentCommService implements IAgentCommService {
     // CONTACT's later reply is reported back. If a specific recipient was
     // addressed we know the JID now; otherwise the gateway resolves it and tells
     // us via `*:relay-sent` (keyed by taskId).
-    if (toWorkspace === 'whatsapp' || toWorkspace === 'telegram') {
-      const origin: RelayOrigin = { fromWorkspace: input.fromWorkspace, relayId: id, at: Date.now() }
+    //
+    // Only a FORWARD relay (`expectReply` — the owner asking to message someone
+    // and awaiting their reply) may pin a reply-origin. A report-back
+    // (`expectReply:false`) must NOT: it is itself delivered INTO the owner's own
+    // channel chat, and pinning that chat as an origin would make the owner's
+    // NEXT message get mis-relayed to the other agent as if it were a contact's
+    // reply. `fromConversation` rides along so the reply is reported back into the
+    // exact conversation that asked.
+    if ((toWorkspace === 'whatsapp' || toWorkspace === 'telegram') && job.expectReply) {
+      const origin: RelayOrigin = {
+        fromWorkspace: job.fromWorkspace,
+        relayId: id,
+        at: Date.now(),
+        ...(job.fromConversation ? { fromConversation: job.fromConversation } : {})
+      }
       if (toConversation) this.rememberReplyOrigin(toWorkspace, toConversation, origin)
       else this.relayTaskOrigin.set(taskId, origin)
     }
@@ -232,19 +525,29 @@ export class AgentCommService implements IAgentCommService {
     // notification. The target is NEVER cancelled on the (generous) timeout, so a
     // long job runs to completion and replies whenever it is done.
     const relayTaskId = taskId
-    const wantReplyBack = input.expectReply !== false
+    const wantReplyBack = job.expectReply
     const isChannel = toWorkspace === 'whatsapp' || toWorkspace === 'telegram'
-    void this.collectResponse(relayTaskId, { timeoutMs: ASYNC_RELAY_TIMEOUT_MS, cancelOnTimeout: false })
+    // `collecting` was subscribed BEFORE the run started (see above), so it has
+    // already captured every event this task emitted.
+    void collecting
       .then((outcome) => {
         this.relayTaskOrigin.delete(relayTaskId)
         if (outcome.status === 'responded') {
           this.recordKnowledge(base, outcome.response)
           this.settle(base, 'responded', { response: outcome.response })
           if (wantReplyBack && !isChannel) {
-            this.reportAgentReply(input.fromWorkspace, toWorkspace, outcome.response ?? '')
+            this.reportAgentReply(job.fromWorkspace, toWorkspace, outcome.response ?? '', outcome.artifacts ?? [], job.fromConversation)
           }
         } else {
           this.settle(base, outcome.status, { error: outcome.error })
+          // Tell the ORIGIN the relayed task did NOT succeed, so the sender is not
+          // left waiting forever for a reply that will never arrive. Previously a
+          // failed/timed-out relay notified nobody — the requester just hung. One
+          // report-back is `expectReply:false`, so a failing report-back does not
+          // itself spawn another (no loop).
+          if (wantReplyBack) {
+            this.reportAgentFailure(job.fromWorkspace, toWorkspace, outcome.status, outcome.error, job.fromConversation)
+          }
         }
       })
       .catch((err) => swallow(err, 'agent_comm.background_relay_failed', { to: toWorkspace }, 'warn'))
@@ -261,6 +564,27 @@ export class AgentCommService implements IAgentCommService {
   }
 
   /**
+   * Dispatch the next relay waiting on `targetKey`, if any. Called when a
+   * target's in-flight relay releases, so a queued request runs the moment the
+   * lane is free — in arrival order. Never throws: a dispatch failure settles that
+   * record and drains the next one.
+   */
+  private drainTarget(targetKey: string): void {
+    const queue = this.targetQueue.get(targetKey)
+    if (!queue || queue.length === 0) {
+      this.targetQueue.delete(targetKey)
+      return
+    }
+    const next = queue.shift()
+    if (queue.length === 0) this.targetQueue.delete(targetKey)
+    if (!next) return
+    log.info('dispatching a queued relay', { to: next.toWorkspace, remaining: queue.length })
+    void this.dispatch(next).catch((err) =>
+      swallow(err, 'agent_comm.queued_dispatch_failed', { to: next.toWorkspace }, 'warn')
+    )
+  }
+
+  /**
    * Collect the target agent's streamed reply off the bus, keyed by its taskId
    * (the same technique the bridges use). Resolves on the target's `done`
    * (status 'responded' with the accumulated text), on `error`, on a hard
@@ -268,16 +592,36 @@ export class AgentCommService implements IAgentCommService {
    * non-normal exit so it doesn't keep running headless.
    */
   private collectResponse(
-    taskId: string,
+    taskIdOrPending: string | Promise<string>,
     opts: { signal?: AbortSignal; timeoutMs?: number; cancelOnTimeout?: boolean } = {}
-  ): Promise<{ status: 'responded' | 'timeout' | 'failed'; response?: string; error?: string }> {
+  ): Promise<{ status: 'responded' | 'timeout' | 'failed'; response?: string; error?: string; artifacts?: string[] }> {
     const { signal, timeoutMs = RELAY_TIMEOUT_MS, cancelOnTimeout = true } = opts
     return new Promise((resolve) => {
       let buf = ''
       let errored: string | null = null
       let settled = false
+      /** Absolute paths of artifacts the target produced — the report-back proof. */
+      const artifacts: string[] = []
+      /**
+       * The task being collected, or null while it is still being created.
+       *
+       * A relay used to subscribe only AFTER `await chat.start(...)` returned —
+       * but `Orchestrator.run` emits `started` SYNCHRONOUSLY before its first
+       * await, and `ChatService.start` launches the run before it resolves. So the
+       * collector reliably missed `started`, and could miss a fast `done` (the
+       * early-failure path settles in a microtask). A missed `done` meant the
+       * promise sat unresolved until the 15-minute timer fired, reporting a
+       * TIMEOUT for a target that had actually reached the workspace, done the
+       * work, and finished — and leaving the exchange stuck on "sent" with no
+       * completion tick.
+       *
+       * Subscribing FIRST and buffering until the id is known closes that window.
+       */
+      let taskId: string | null = typeof taskIdOrPending === 'string' ? taskIdOrPending : null
+      /** Events seen before the taskId was known. Bounded — see MAX_EARLY_EVENTS. */
+      const early: AgentEvent[] = []
 
-      const finish = (r: { status: 'responded' | 'timeout' | 'failed'; response?: string; error?: string }): void => {
+      const finish = (r: { status: 'responded' | 'timeout' | 'failed'; response?: string; error?: string; artifacts?: string[] }): void => {
         if (settled) return
         settled = true
         clearTimeout(timer)
@@ -286,10 +630,13 @@ export class AgentCommService implements IAgentCommService {
         resolve(r)
       }
 
-      const unsub = this.bus.on('agent:event', (raw) => {
-        const ev = raw as AgentEvent
-        if (!('taskId' in ev) || ev.taskId !== taskId) return
+      /** Fold one event belonging to the collected task into the outcome. */
+      const handle = (ev: AgentEvent): void => {
         if (ev.type === 'text_delta') buf += ev.text
+        // PROOF: remember the artifacts the target wrote, so the completion
+        // report-back can carry the actual output (a render, an export, a
+        // screenshot) instead of only the agent's prose claim that it finished.
+        else if (ev.type === 'tool_call') harvestArtifactPaths(ev.input, artifacts)
         else if (ev.type === 'error') errored = ev.message || 'the target agent errored'
         else if (ev.type === 'done') {
           const text = buf.trim()
@@ -298,22 +645,59 @@ export class AgentCommService implements IAgentCommService {
           // mis-reported to the caller as a successful response.
           if (ev.reason === 'error') finish({ status: 'failed', error: errored ?? 'the target agent errored' })
           else if (errored && !text) finish({ status: 'failed', error: errored })
-          else finish({ status: 'responded', response: text || '(the agent completed without a textual reply)' })
+          else finish({ status: 'responded', response: text || '(the agent completed without a textual reply)', artifacts: [...artifacts] })
         }
+      }
+
+      const unsub = this.bus.on('agent:event', (raw) => {
+        const ev = raw as AgentEvent
+        if (!('taskId' in ev)) return
+        if (taskId === null) {
+          // Still creating the task: keep the events so none are lost, bounded so
+          // a busy app cannot grow this while we wait for one `start()` to resolve.
+          if (early.length < MAX_EARLY_EVENTS) early.push(ev)
+          return
+        }
+        if (ev.taskId !== taskId) return
+        handle(ev)
       })
+
+      // Adopt the id as soon as it exists, then replay anything that arrived first.
+      if (typeof taskIdOrPending !== 'string') {
+        void taskIdOrPending.then(
+          (id) => {
+            taskId = id
+            const replay = early.filter((ev) => 'taskId' in ev && ev.taskId === id)
+            early.length = 0
+            for (const ev of replay) {
+              if (settled) break
+              handle(ev)
+            }
+          },
+          (err) => {
+            // The task could never be created — settle now instead of waiting out
+            // the full timeout for a run that will never emit anything.
+            finish({ status: 'failed', error: err instanceof Error ? err.message : String(err) })
+          }
+        )
+      }
 
       const timer = setTimeout(() => {
         // Fire-and-forget relays do NOT cancel the target on timeout (a long job
         // like a render should finish on its own); a synchronous caller still
         // cancels so a stuck target isn't left running headless after a timeout.
-        if (cancelOnTimeout) {
+        // `taskId` is null only if the target was never created, in which case
+        // there is nothing to cancel.
+        if (cancelOnTimeout && taskId) {
           try { this.chat.cancel(taskId) } catch (err) { swallow(err, 'agent_comm.cancel_failed', { via: 'timeout' }, 'warn') }
         }
         finish({ status: 'timeout', error: 'The target agent did not respond in time.' })
       }, timeoutMs)
 
       const onAbort = (): void => {
-        try { this.chat.cancel(taskId) } catch (err) { swallow(err, 'agent_comm.cancel_failed', { via: 'abort' }, 'warn') }
+        if (taskId) {
+          try { this.chat.cancel(taskId) } catch (err) { swallow(err, 'agent_comm.cancel_failed', { via: 'abort' }, 'warn') }
+        }
         finish({ status: 'failed', error: 'The relay was cancelled.' })
       }
       if (signal) {
@@ -326,14 +710,50 @@ export class AgentCommService implements IAgentCommService {
   /** Frame the intent with explicit provenance so the target agent knows the
    *  request is the OWNER's, relayed by another agent — not a message the target
    *  should attribute to the contact it's talking to. */
-  private wrapPrompt(intent: string, provenance: string, from: WorkspaceId): string {
+  private wrapPrompt(intent: string, provenance: string, from: WorkspaceId, files: RelayFile[] = []): string {
+    // State each file EXPLICITLY with its absolute path, type and size. The target
+    // agent must never have to parse a path out of prose — that guesswork is what
+    // made cross-workspace file sending unreliable. The path is already
+    // firewall-validated and readable from any workspace, so the target can read
+    // it, forward it with its own send tool, or attach it as-is.
+    const fileBlock =
+      files.length > 0
+        ? '\nFILES HANDED TO YOU (use these EXACT absolute paths — they are readable from your workspace):\n' +
+          files.map((f) => `  • ${f.path}  (${f.kind}, ${f.mime}, ${formatBytes(f.size)})`).join('\n') +
+          '\nWhen you are asked to send/forward one of these, pass that exact path as the media `source`. ' +
+          'Do NOT invent a different name or location.\n'
+        : ''
     return (
       `[AGENT RELAY — from the ${from} agent]\n` +
-      `${provenance}\n\n` +
-      `TASK: ${intent}\n\n` +
+      `${provenance}\n` +
+      fileBlock +
+      `\nTASK: ${intent || '(no message — see the files above)'}\n\n` +
       'Handle this now with your available tools, then reply with a concise result/confirmation ' +
       '(that reply is routed back to the requesting agent, not shown to anyone else).'
     )
+  }
+
+  /**
+   * Read relayed IMAGE files into bounded `data:` attachments so the receiving
+   * agent can SEE them. Non-images are intentionally NOT inlined (a large video
+   * or archive would blow the target's context) — they travel as the explicit
+   * path lines in the wrapped prompt. Never throws: an unreadable or oversized
+   * image is simply omitted, leaving its path line intact.
+   */
+  private async buildImageAttachments(files: RelayFile[]): Promise<ChatAttachment[]> {
+    const out: ChatAttachment[] = []
+    for (const f of files) {
+      if (f.kind !== 'image') continue
+      if (f.size <= 0 || f.size > MAX_RELAY_IMAGE_BYTES) continue
+      try {
+        const bytes = await readFile(f.path)
+        if (bytes.length === 0) continue
+        out.push({ name: f.name, mime: f.mime, kind: 'image', dataUrl: `data:${f.mime};base64,${bytes.toString('base64')}` })
+      } catch (err) {
+        swallow(err, 'agent_comm.relay_image_read_failed', { name: f.name })
+      }
+    }
+    return out
   }
 
   /** Best-effort knowledge-graph catch-up after a completed relay. Never throws.
@@ -355,20 +775,95 @@ export class AgentCommService implements IAgentCommService {
    *  as a one-shot NOTIFICATION (`expectReply:false`) so two agents never
    *  ping-pong. Channels are excluded here: their meaningful async reply is the
    *  CONTACT's, handled by {@link reportContactReply}. */
-  private reportAgentReply(sender: WorkspaceId, target: WorkspaceId, reply: string): void {
+  private reportAgentReply(
+    sender: WorkspaceId,
+    target: WorkspaceId,
+    reply: string,
+    artifacts: string[] = [],
+    /** The conversation the sender was in — deliver the report-back into it so it
+     *  lands in the right session (not a generic relay lane). Absent ⇒ relay lane. */
+    fromConversation?: string
+  ): void {
     const text = (reply ?? '').trim()
-    // Nothing meaningful to hand back (e.g. a bare completion) → skip the wake.
-    if (!text || text === '(the agent completed without a textual reply)') return
+    const bare = !text || text === '(the agent completed without a textual reply)'
+    // A completion with PROOF is worth reporting even when the agent said nothing
+    // useful — the artifact IS the answer. Only a truly empty result is skipped.
+    if (bare && artifacts.length === 0) return
+    void (async () => {
+      const files = await this.buildReportFiles(artifacts)
+      const proof =
+        files.length > 0
+          ? `\n\nIt produced ${files.length} file(s) as proof:\n` +
+            files.map((f) => `  - ${f.name} (${f.kind}, ${f.size} bytes) — ${f.path}`).join('\n') +
+            '\nImages are attached so you can SEE the result; verify it before reporting success onward.'
+          : ''
+      const said = bare ? 'finished the task you sent it.' : `replied:\n"${text.slice(0, MAX_INTENT_CHARS)}"`
+      await this.relay({
+        fromWorkspace: target,
+        fromTaskId: '',
+        toWorkspace: sender,
+        ...(fromConversation ? { toConversation: fromConversation } : {}),
+        intent:
+          `The ${target} agent finished the task you sent it and ${said}${proof}\n\n` +
+          'Use this result as needed (e.g. tell the owner, or continue your work).',
+        ...(files.length > 0 ? { files } : {}),
+        provenance: `Automated report-back: the ${target} agent completed a task you relayed to it.`,
+        expectReply: false
+      })
+    })().catch((err) => swallow(err, 'agent_comm.agent_reply_report_failed', { to: sender }, 'warn'))
+  }
+
+  /**
+   * When a relayed task FAILS or TIMES OUT, tell the ORIGIN so the requester is
+   * not left waiting for a reply that will never come. Delivered into the origin
+   * conversation (channels: the exact chat; workspaces: the relay lane) as a
+   * one-shot notification (`expectReply:false`), so it can never ping-pong. This
+   * closes the gap where a failed/timed-out relay settled silently and the sender
+   * hung forever.
+   */
+  private reportAgentFailure(
+    sender: WorkspaceId,
+    target: WorkspaceId,
+    status: AgentCommRecord['status'],
+    error: string | undefined,
+    fromConversation?: string
+  ): void {
+    const why = (error ?? '').trim() || (status === 'timeout' ? 'it did not respond in time' : 'the task did not complete')
     void this.relay({
       fromWorkspace: target,
       fromTaskId: '',
       toWorkspace: sender,
+      ...(fromConversation ? { toConversation: fromConversation } : {}),
       intent:
-        `The ${target} agent finished the task you sent it and replied:\n"${text.slice(0, MAX_INTENT_CHARS)}"\n\n` +
-        'Use this result as needed (e.g. tell the owner, or continue your work).',
-      provenance: `Automated report-back: the ${target} agent completed a task you relayed to it.`,
+        `The ${target} agent could NOT complete the task you relayed to it (${status}): ${why.slice(0, MAX_INTENT_CHARS)}\n\n` +
+        'Decide how to proceed — retry with a fix, tell the owner, or continue your own work.',
+      provenance: `Automated report-back: a task you relayed to the ${target} agent did not succeed.`,
       expectReply: false
-    }).catch((err) => swallow(err, 'agent_comm.agent_reply_report_failed', { to: sender }, 'warn'))
+    }).catch((err) => swallow(err, 'agent_comm.failure_report_failed', { to: sender }, 'warn'))
+  }
+
+  /**
+   * Turn harvested artifact PATHS into {@link RelayFile}s for the report-back.
+   *
+   * Each path is stat'ed, so a file the target only *planned* to write (or wrote
+   * and then removed) is silently dropped rather than reported as proof that does
+   * not exist. Best-effort per file: one unreadable artifact never costs the whole
+   * report.
+   */
+  private async buildReportFiles(paths: string[]): Promise<RelayFile[]> {
+    const out: RelayFile[] = []
+    for (const p of paths.slice(0, MAX_REPORT_ARTIFACTS)) {
+      const media = MEDIA_BY_EXT[path.extname(p).toLowerCase()]
+      if (!media) continue
+      try {
+        const info = await stat(p)
+        if (!info.isFile() || info.size <= 0) continue
+        out.push({ path: p, name: path.basename(p), mime: media.mime, size: info.size, kind: media.kind })
+      } catch {
+        // Never written / already gone / unreadable → not proof of anything.
+      }
+    }
+    return out
   }
 
   // ── Relay reply round-trip (async report-back) ────────────────────────────
@@ -431,6 +926,13 @@ export class AgentCommService implements IAgentCommService {
       fromWorkspace: channel,
       fromTaskId: '',
       toWorkspace: origin.fromWorkspace,
+      // Deliver the report-back INTO the exact conversation that asked (the
+      // Telegram chat / assistant conversation the owner was in), so the
+      // originating agent's send tool resolves the right recipient AND the reply
+      // lands in that conversation's own session — the owner sees it where they
+      // asked, and a later "did they reply?" has it in context. Absent ⇒ the
+      // dedicated relay lane (prior behaviour).
+      ...(origin.fromConversation ? { toConversation: origin.fromConversation } : {}),
       intent:
         `The ${who} you messaged on the owner's behalf just replied:\n"${reply.slice(0, MAX_INTENT_CHARS)}"\n\n` +
         'Relay this reply back to the owner (who asked you to message them).',

@@ -14,12 +14,13 @@
 import type { ChatMessage } from '@shared/types'
 import type { ProviderSettings } from '@shared/settings'
 import type { ProviderStreamEvent } from '../contracts'
-import { tokenService, estimateToolTokens } from './TokenService'
+import { tokenService, estimateToolTokens, estimateMessageTokens } from './TokenService'
 import { normalizeConvo, fitToContext } from './conversation'
 import { normalizeEffort, thinkingBudget } from './reasoning'
 import { effectiveMaxTokens, isNativeAnthropic } from './wire'
 import { dataUrlToProviderImage } from './image'
 import { parseSSE } from './stream'
+import { streamReadFailureKind } from './errorKind'
 import type { AnthropicStreamEvent, AnthropicContentBlock, AnthropicTool } from './types'
 
 /** Context data the body builder needs from the service's warm caches. */
@@ -63,19 +64,45 @@ export function buildAnthropicBody(
   const reasoningOn = Boolean(reasoningEffort && reasoningEffort !== 'off')
   const nativeAnthropic = isNativeAnthropic(p.baseURL)
 
-  // Native-Anthropic reasoning bumps max_tokens to (thinking budget + reply
-  // headroom). Compute that BUMPED output reservation BEFORE fitting input, so
-  // fitToContext trims history against the REAL reservation — otherwise input +
-  // max_tokens could exceed the model window (HTTP 400) exactly when reasoning
-  // is requested with a small maxTokens.
-  const baseMaxOut = effectiveMaxTokens('anthropic', maxTokens, ctx.rawContextLength)
+  // Output room RESERVED FOR HISTORY-FITTING — deliberately NOT the wire
+  // generation cap (that is computed after fitting, below). Fed the RESOLVED
+  // window, never the provider-RAW length: the raw length is `undefined` for any
+  // model whose window comes from the curated registry (every Claude/GPT family
+  // over a proxy), which pinned this to the 8k floor and truncated long turns
+  // mid-work. Kept modest on purpose so history keeps the lion's share of the
+  // window; a reasoning turn still reserves its thinking budget + reply headroom
+  // BEFORE fitting, so native-Anthropic thinking can't push input past the
+  // window. This reservation carries NO artificial ceiling into generation.
+  const reserveBase = effectiveMaxTokens('anthropic', maxTokens, ctx.contextWindow)
   const thinkBudget = reasoningOn && nativeAnthropic ? Math.max(1024, thinkingBudget(reasoningEffort)) : 0
-  const maxOut = thinkBudget > 0 ? Math.max(baseMaxOut, thinkBudget + 1024) : baseMaxOut
+  const fitReserve = thinkBudget > 0 ? Math.max(reserveBase, thinkBudget + 1024) : reserveBase
 
   const systemTokens = tokenService.countText(fullSystem)
   const toolTokens = estimateToolTokens(tools)
-  const fitted = fitToContext(normalized, ctx.contextWindow, maxOut, systemTokens + toolTokens)
+  const fitted = fitToContext(normalized, ctx.contextWindow, fitReserve, systemTokens + toolTokens)
   const convo = fitted.map((m) => toAnthropicMessage(m, stripImages))
+
+  // Wire `max_tokens`. Anthropic REQUIRES a positive value — it can NOT be
+  // omitted the way the OpenAI-compatible path drops the field to let the model
+  // run to its own ceiling — so "no artificial limit" is expressed as "as much
+  // as the window physically allows after the fitted input", not a fixed number:
+  //   • an explicit user setting (maxTokens > 0) is honored as-is, plus any
+  //     native reasoning headroom (`fitReserve`);
+  //   • on AUTO (0) over a proxy/gateway (non-native), the turn may generate ALL
+  //     the remaining window room, so a long reasoning/agentic turn runs until
+  //     the model itself stops instead of being cut off mid-step. This value is
+  //     derived from the model's own window — there is no hardcoded ceiling.
+  //     Proxies/gateways CLAMP an over-large max_tokens to the model's real
+  //     limit; only native anthropic.com hard-REJECTS one, so on that endpoint
+  //     AUTO keeps the model-safe reservation rather than risking a 400.
+  let maxOut = fitReserve
+  if (maxTokens <= 0 && !nativeAnthropic) {
+    const inputTokens =
+      systemTokens + toolTokens + fitted.reduce((n, m) => n + estimateMessageTokens(m), 0)
+    // Leave a small margin below the window; floor at the reservation so this is
+    // never SMALLER than the old behavior, only larger.
+    maxOut = Math.max(fitReserve, ctx.contextWindow - inputTokens - 1024)
+  }
 
   const body: Record<string, unknown> = {
     model,
@@ -88,10 +115,26 @@ export function buildAnthropicBody(
   // including it, so it goes on the STABLE system block and the LAST tool only.
   // The volatile system block follows, uncached. Gated by the promptCache setting.
   const useCache = p.promptCache !== false
+  // Also cache the conversation TAIL, not just the system+tools prefix. Within a
+  // single task the system + tools + earlier-messages prefix is byte-stable step
+  // to step (fitToContext only rewrites the head once it must TRIM history), so a
+  // breakpoint on the newest message turns the large re-sent conversation from
+  // full-price fresh input into a ~90%-discounted cache READ on every subsequent
+  // ReAct step — the dominant token drain on long, tool-heavy tasks. Anthropic
+  // reads the longest cached prefix ≤ any breakpoint, so marking the newest
+  // message extends the cache incrementally; total breakpoints stay within the
+  // 4-breakpoint limit (stable system + last tool + this = 3). Off ⇒ untouched.
+  // Cache LIFETIME. The provider default is 5 minutes; '1h' trades a higher write
+  // multiplier for a 12x longer life, which wins as soon as the entry is reused a
+  // few times — and with the compaction hysteresis holding a LARGE warm prefix,
+  // any pause longer than 5 minutes otherwise re-writes that whole prefix. '5m'
+  // omits the field entirely, so it is byte-identical to the previous behavior.
+  const cacheControl = cacheControlFor(p.promptCacheTtl)
+  if (useCache) cacheLastMessage(convo, cacheControl)
   if (fullSystem) {
     body.system = useCache
       ? [
-          { type: 'text', text: stableSystem, cache_control: { type: 'ephemeral' } },
+          { type: 'text', text: stableSystem, cache_control: cacheControl },
           ...(volatileSystem ? [{ type: 'text', text: volatileSystem }] : [])
         ]
       : fullSystem
@@ -100,7 +143,7 @@ export function buildAnthropicBody(
     const anthTools = tools.map(toAnthropicTool) as unknown as Record<string, unknown>[]
     if (useCache && anthTools.length > 0) {
       const last = anthTools.length - 1
-      anthTools[last] = { ...anthTools[last], cache_control: { type: 'ephemeral' } }
+      anthTools[last] = { ...anthTools[last], cache_control: cacheControl }
     }
     body.tools = anthTools
   }
@@ -119,6 +162,46 @@ export function buildAnthropicBody(
     body.temperature = temperature
   }
   return body
+}
+
+/** An Anthropic cache breakpoint. `ttl` is omitted for the 5-minute default so
+ *  those requests stay byte-identical to ones that never specified a lifetime. */
+type CacheControl = { type: 'ephemeral'; ttl?: '1h' }
+
+/** Build the `cache_control` value for a configured TTL ('5m' ⇒ no `ttl` field). */
+function cacheControlFor(ttl: ProviderSettings['promptCacheTtl'] | undefined): CacheControl {
+  return ttl === '1h' ? { type: 'ephemeral', ttl: '1h' } : { type: 'ephemeral' }
+}
+
+/**
+ * Add a prompt-cache breakpoint to the LAST conversation message so the growing
+ * message prefix is cached across ReAct steps (see the call site in
+ * {@link buildAnthropicBody}). Anthropic requires the `cache_control` marker on a
+ * content BLOCK, so a bare-string turn (e.g. the live user prompt) is converted
+ * to a single cached text block, and an already-structured turn (tool results /
+ * images) gets the marker on its last block. `cache_control` isn't in the
+ * {@link AnthropicContentBlock} union (it's a wire-only cache hint, exactly like
+ * the tool-schema breakpoint above), so the block is widened through `unknown`.
+ * Mutates the freshly-mapped `convo` in place — never the caller's persisted
+ * history, which `toAnthropicMessage` already cloned away from.
+ */
+function cacheLastMessage(
+  convo: { role: string; content: string | AnthropicContentBlock[] }[],
+  cacheControl: CacheControl
+): void {
+  const last = convo[convo.length - 1]
+  if (!last) return
+  const ephemeral = { cache_control: cacheControl }
+  if (typeof last.content === 'string') {
+    // Don't cache an empty block — it buys nothing and some backends reject it.
+    if (!last.content.trim()) return
+    last.content = [{ type: 'text', text: last.content, ...ephemeral } as unknown as AnthropicContentBlock]
+    return
+  }
+  const blocks = last.content
+  const i = blocks.length - 1
+  if (i < 0) return
+  blocks[i] = { ...blocks[i], ...ephemeral } as unknown as AnthropicContentBlock
 }
 
 /**
@@ -227,12 +310,35 @@ export async function* parseAnthropicStream(
   // Prompt tokens served from Anthropic's prompt cache (cache_read_input_tokens),
   // when caching is active. 0 when the provider reports none (degrades cleanly).
   let cachedTokens = 0
-  /** Tool id of the content block currently streaming, so its `input_json_delta`
-   *  chunks can be attributed explicitly rather than positionally. */
-  let blockToolId: string | null = null
+  /**
+   * Open tool_use content blocks keyed by their wire `index`.
+   *
+   * WHY PER-INDEX AND NOT A SINGLE MUTABLE PAIR: this used to be one scalar
+   * `blockToolId` + one `blockInputComplete`, on the assumption that Anthropic
+   * streams exactly one content block at a time. A translating proxy (an
+   * OpenAI→Anthropic bridge) does NOT honour that: it interleaves parallel blocks,
+   * so `block A start (inline args) → block B start → late input_json_delta for A`
+   * stamped A's tail with B's id. One call then received another's arguments and
+   * BOTH ended up as invalid JSON — the `{"__parseError": true}` /
+   * "arguments were not valid JSON" loop. `ev.index` is the wire's own block
+   * identity, so attributing by it is correct for interleaved and sequential
+   * streams alike. A block with no index falls back to a single shared slot,
+   * which is exactly the old sequential behaviour.
+   */
+  const openBlocks = new Map<number, { toolId: string; inputComplete: boolean }>()
+  /** The most recently opened tool block, used only when a delta carries no index
+   *  (a proxy that omits it) — the sequential-stream assumption, scoped to that case. */
+  let lastBlockIndex: number | null = null
+  const blockKey = (index: number | undefined): number => (typeof index === 'number' ? index : -1)
   /** Anthropic `cache_creation_input_tokens` — declared in the wire types but
    *  never read before Wave 3.7, so cache WRITES were billed as free. */
   let cacheWriteTokens = 0
+  /** The turn's `stop_reason` (arrives on `message_delta`). Kept so a turn that
+   *  ended ABNORMALLY — cut off at the output ceiling (`max_tokens`) or refused
+   *  — can say so, instead of looking identical to a clean `end_turn`. Without
+   *  this a truncated Anthropic turn was a SILENT mid-work stop (the OpenAI path
+   *  has always surfaced its `finish_reason`). */
+  let stopReason: string | null = null
   /**
    * Anthropic reports `input_tokens` EXCLUDING both cache reads and cache
    * writes, while the shared `ProviderUsage` contract defines `inputTokens` as
@@ -263,16 +369,47 @@ export async function* parseAnthropicStream(
             cacheWriteTokens = ev.message.usage.cache_creation_input_tokens
           }
           break
-        case 'content_block_start':
+        case 'content_block_start': {
+          const startKey = blockKey(ev.index)
           if (ev.content_block?.type === 'tool_use') {
-            blockToolId = ev.content_block.id ?? `tool_${ev.index ?? 0}`
-            yield { type: 'tool_use', toolId: blockToolId, toolName: ev.content_block.name ?? '' }
+            const toolId = ev.content_block.id ?? `tool_${ev.index ?? 0}`
+            openBlocks.set(startKey, { toolId, inputComplete: false })
+            lastBlockIndex = startKey
+            yield { type: 'tool_use', toolId, toolName: ev.content_block.name ?? '' }
+            // Canonical Anthropic sends `input: {}` here and streams the real
+            // arguments as `input_json_delta`. But some Anthropic-COMPATIBLE
+            // gateways (a Claude-over-proxy /messages endpoint) deliver a tool's
+            // COMPLETE arguments INLINE on this block-start `input` object and send
+            // NO delta afterward — notably for PARALLEL tool calls. Reading only
+            // the deltas dropped the arguments for those blocks, so batched calls
+            // arrived empty ("Provide `path`") or, when a stray delta did arrive,
+            // as invalid concatenated JSON — while a single (delta-streamed) call
+            // worked. Emit a non-empty inline input as the block's arguments and
+            // mark the block complete so its (redundant) deltas are ignored.
+            const inline = ev.content_block.input
+            if (inline && typeof inline === 'object' && !Array.isArray(inline) && Object.keys(inline).length > 0) {
+              const entry = openBlocks.get(startKey)
+              if (entry) entry.inputComplete = true
+              yield { type: 'tool_input', toolId, inputJson: JSON.stringify(inline) }
+            }
           } else {
-            // A text/thinking block: any input_json_delta that follows would not
-            // belong to the previous tool, so forget it rather than mis-attribute.
-            blockToolId = null
+            // A text/thinking block closes any tool block sharing this index and
+            // clears the no-index fallback, so a later stray delta is dropped
+            // rather than appended to an unrelated tool's arguments.
+            openBlocks.delete(startKey)
+            if (lastBlockIndex === startKey) lastBlockIndex = null
           }
           break
+        }
+        case 'content_block_stop': {
+          // Close the block. Without this the previous implementation kept its
+          // `blockToolId` live after a block ended, so any stray delta was
+          // attributed to a stale tool id.
+          const stopKey = blockKey(ev.index)
+          openBlocks.delete(stopKey)
+          if (lastBlockIndex === stopKey) lastBlockIndex = null
+          break
+        }
         case 'content_block_delta': {
           const d = ev.delta
           if (d?.type === 'text_delta' && d.text) yield { type: 'text', text: d.text }
@@ -280,16 +417,29 @@ export async function* parseAnthropicStream(
           // Anthropic streams one content block at a time, so the delta always
           // belongs to the block that most recently started — but the id is
           // carried anyway (Wave 3.2) so the consumer never has to rely on that.
+          // Skip when the block already delivered its COMPLETE input inline on
+          // content_block_start (see blockInputComplete) — a redundant delta there
+          // would concatenate a second copy into invalid JSON.
           else if (d?.type === 'input_json_delta' && d.partial_json) {
-            yield {
-              type: 'tool_input',
-              inputJson: d.partial_json,
-              ...(blockToolId ? { toolId: blockToolId } : {})
+            // Attribute by the wire's own block index. Only when the event carries
+            // NO index do we fall back to the most recently opened tool block (the
+            // sequential-stream assumption), which is the narrow case the old
+            // single-scalar implementation applied to EVERY delta.
+            const deltaKey = typeof ev.index === 'number' ? ev.index : lastBlockIndex
+            const entry = deltaKey === null ? undefined : openBlocks.get(deltaKey)
+            // A block that already delivered COMPLETE inline arguments must ignore
+            // its (redundant) deltas — appending them would concatenate a second
+            // copy into invalid JSON.
+            if (entry && !entry.inputComplete) {
+              yield { type: 'tool_input', toolId: entry.toolId, inputJson: d.partial_json }
             }
           }
           break
         }
         case 'message_delta':
+          // The stop_reason rides on message_delta. Capture it so message_stop
+          // below can flag an incomplete turn (max_tokens / refusal).
+          if (typeof ev.delta?.stop_reason === 'string') stopReason = ev.delta.stop_reason
           // Accumulate the LATEST usage (Anthropic sends cumulative totals and
           // may emit message_delta more than once) and emit ONE usage event at
           // stop, so downstream cost accrual can't double-count.
@@ -305,10 +455,18 @@ export async function* parseAnthropicStream(
         case 'error':
           yield { type: 'error', message: ev.error?.message ?? 'provider stream error' }
           return
-        case 'message_stop':
+        case 'message_stop': {
+          // A turn that did NOT end normally must say so — otherwise a reply cut
+          // off at the output ceiling looks finished and the ReAct loop treats
+          // it as a clean end_turn (the "auto-stopped mid-work" symptom). Mirror
+          // the OpenAI finish_reason notice; `end_turn`/`tool_use`/`stop_sequence`
+          // are normal and stay silent.
+          const note = noticeForAnthropicStop(stopReason)
+          if (note) yield { type: 'notice', message: note }
           if (inputTokens || outputTokens || cachedTokens || cacheWriteTokens) yield usageEvent()
           yield { type: 'stop' }
           return
+        }
         default:
           break
       }
@@ -322,6 +480,24 @@ export async function* parseAnthropicStream(
       yield { type: 'stop' }
       return
     }
-    yield { type: 'error', message: err instanceof Error ? err.message : String(err) }
+    const kind = streamReadFailureKind(err)
+    yield { type: 'error', message: err instanceof Error ? err.message : String(err), ...(kind ? { kind } : {}) }
+  }
+}
+
+/**
+ * Plain-language notice for an Anthropic `stop_reason` that means the reply is
+ * INCOMPLETE, so a truncated/declined turn is visible in the UI instead of
+ * looking like a finished answer. Mirrors the OpenAI `finish_reason` notice.
+ * Normal endings (`end_turn`, `tool_use`, `stop_sequence`, null) → no notice.
+ */
+function noticeForAnthropicStop(reason: string | null): string | undefined {
+  switch (reason) {
+    case 'max_tokens':
+      return 'The reply reached the output token limit and is incomplete. Ask it to continue, or raise the output limit in Settings.'
+    case 'refusal':
+      return 'The model stopped this reply, so it is incomplete.'
+    default:
+      return undefined
   }
 }

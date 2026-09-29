@@ -1,10 +1,13 @@
 import crypto from 'node:crypto'
 import { createLogger } from '@shared/logger'
-import { makeSessionId, parseSessionWorkspace, type WorkspaceId } from '@shared/types'
-import type { SessionMessage, ChatAttachment } from '@shared/ipc'
+import { MULTI_SESSION_WORKSPACES, parseSessionWorkspace, sessionIdForScopeKey, type ChatMessage, type WorkspaceId } from '@shared/types'
+import type { SessionMessage } from '@shared/ipc'
 import { prepareChatAttachments } from './AttachmentGateway'
 import { withCorrelation } from '../core/correlation'
+import { buildSessionHandoff } from '../agent/context/handoff'
 import type {
+  ChatStartOptions,
+  ChatStartResult,
   IChatService,
   IEventBus,
   IMemoryService,
@@ -14,6 +17,27 @@ import type {
 } from '../contracts'
 
 const log = createLogger('chat:service')
+
+/**
+ * How long a new prompt waits for the turn it supersedes to unwind.
+ *
+ * Short by design. A `longRunning` tool may not observe the abort promptly, and
+ * the user's next message must not be blocked behind it — `isSuperseded` in
+ * RunOptions is the backstop for the late-writer case.
+ */
+const QUIESCE_TIMEOUT_MS = 2_000
+
+/**
+ * How long a cancelled run may take to finish unwinding before the UI is told
+ * it is over anyway.
+ *
+ * A Stop trips the AbortSignal and the run normally emits `done` within a
+ * second. Something that ignores the signal (a tool blocked on I/O, a hung
+ * warm-up) used to leave the task showing "working" forever with no way to
+ * clear it. After this long a synthetic `done: cancelled` is emitted. The run
+ * itself is still tracked until it really settles.
+ */
+const CANCEL_WATCHDOG_MS = 10_000
 
 /**
  * Entry point for user-initiated agent turns. Owns per-task AbortControllers
@@ -29,10 +53,142 @@ const log = createLogger('chat:service')
 export class ChatService implements IChatService {
   private readonly tasks = new Map<string, AbortController>()
   private readonly workspaceTasks = new Map<WorkspaceId, Set<string>>()
+  /**
+   * conversation key → tail of the queue of `start()` calls for it.
+   *
+   * `start()` awaits (attachment prep, then waiting out a superseded run) before
+   * it claims the conversation. Two prompts arriving close together could both
+   * pass the in-flight check during those awaits and then BOTH run, the exact
+   * double loop the single-flight rule exists to prevent. Queuing them in call
+   * order lets each one see its predecessor's claim, so the later prompt
+   * supersedes the earlier one as intended.
+   */
+  private readonly startQueue = new Map<string, Promise<void>>()
+  /** taskId → where its terminal events go (for the cancel watchdog). */
+  private readonly taskMeta = new Map<string, { workspace: WorkspaceId; stamp: { sessionId?: string } }>()
+  /** Tasks whose terminal `done` has already been emitted. */
+  private readonly doneEmitted = new Set<string>()
+  /**
+   * Multi-session workspaces whose open session was just deleted. Their next
+   * prompt starts a FRESH session. The fallback to the most recent session is
+   * for resuming after a restart; after a delete it put the new message into an
+   * unrelated older conversation, with that conversation's context.
+   */
+  private readonly freshSessionNext = new Set<WorkspaceId>()
   /** conversation key → current sessionId. */
   private readonly sessionByKey = new Map<string, string>()
   /** conversation key → in-flight taskId (single-flight per conversation). */
   private readonly activeTaskByKey = new Map<string, string>()
+  /**
+   * conversation key → the most recent taskId, whether still running OR still
+   * unwinding after a cancel.
+   *
+   * Needed because `cancel()` clears {@link activeTaskByKey} synchronously, so a
+   * user Stop followed immediately by a new prompt found NO in-flight task and
+   * therefore skipped `quiesce` entirely — appending the new user message while
+   * the cancelled run was still writing its closing turns. That is precisely the
+   * ordering corruption `quiesce` exists to prevent.
+   */
+  private readonly lastTaskByKey = new Map<string, string>()
+  /**
+   * Tasks whose conversation has MOVED ON — a newer prompt claimed it, or it was
+   * reset. Their closing tool-seal turn must be suppressed, because appending it
+   * now would land AFTER the new user message (or inside a freshly-wiped
+   * context) and `repairToolPairs` would then strip the whole pair.
+   *
+   * CRITICALLY this is NOT the same as "cancelled". `isSuperseded` used to be
+   * derived as `activeTaskByKey.get(key) !== taskId`, and since `cancel()` clears
+   * that map, a plain user Stop looked superseded too — so the seal was skipped
+   * on the one path that has no `quiesce` protection. Durable history then ended
+   * on a dangling `tool_use`, which the wire layer DELETES, so the model had no
+   * record it had run the tool and re-ran it: a duplicated commit, a duplicated
+   * outbound message, a re-run destructive command, each reported as a first
+   * attempt. A user Stop must still seal the truth.
+   */
+  private readonly superseded = new Set<string>()
+  /**
+   * taskId → a promise that settles when the run has fully unwound (including the
+   * history writes it makes on the way out). This is what makes the documented
+   * single-flight guarantee real: `cancel()` only trips the signal, so without
+   * something to await, a superseding prompt interleaves its history writes with
+   * the run it just cancelled. Cleared in the run's own `finally`.
+   */
+  private readonly settling = new Map<string, Promise<void>>()
+  /**
+   * The conversation key currently being ROLLED with a carryover, or null.
+   *
+   * Set only for the duration of the `session.create()` call inside
+   * `resetConversation`, because that call emits `session:created` synchronously
+   * and this service's own listener reacts by wiping the workspace's memory and
+   * todo plan — correct for a genuinely new session, wrong for a roll whose whole
+   * purpose is to carry that state forward.
+   */
+  private rollingOver: string | null = null
+
+  /**
+   * Workspaces where the owner can hold SEVERAL sessions at once, so a
+   * conversation must be scoped to its SESSION rather than to the workspace.
+   *
+   * WHY THIS EXISTS: every desktop send arrives without a `conversationId`, so the
+   * key collapsed to the bare workspace id — one single-flight slot, one memory
+   * window and one orchestrator scope for ALL of a workspace's sessions. Starting
+   * a second session and prompting it therefore SUPERSEDED, cancelled and quiesced
+   * the run in the first one (and its prompt landed in the first session's memory
+   * window). Scoping the key by session id gives each session its own slot, so
+   * concurrent sessions in one workspace run independently.
+   *
+   * The single-session channels are deliberately excluded: `telegram` is one
+   * continuing bridge conversation and `whatsapp` is keyed per contact
+   * (`whatsapp#<jid>`) by its bridge — re-keying either by session id would split
+   * a channel's continuity between the device and the desktop view.
+   *
+   * The set itself now lives in `@shared/types` because the swarm mirror and the
+   * renderer's timeline reducer have to agree with this exact membership; this
+   * alias keeps the existing call sites in this file reading unchanged.
+   */
+  private static readonly MULTI_SESSION_WORKSPACES = MULTI_SESSION_WORKSPACES
+
+  /** The conversation key for a session-scoped conversation. One definition so
+   *  `start`, the reset path and both session listeners can never drift apart. */
+  private sessionScopeKey(workspace: WorkspaceId, sessionId: string): string {
+    return `${workspace}#${sessionId}`
+  }
+
+  /**
+   * The conversation key for a KNOWN session on a given workspace.
+   *
+   * Session-scoped only for the multi-session workspaces, and only when the
+   * session service can report a workspace's active session — otherwise `start`
+   * could not resolve the same key later and the two would drift (a handoff seeded
+   * under one key and read under another). Single-session channels keep their
+   * established keys.
+   */
+  private scopeKeyFor(workspace: WorkspaceId, sessionId: string): string {
+    if (!ChatService.MULTI_SESSION_WORKSPACES.has(workspace)) return workspace
+    if (typeof this.session.activeFor !== 'function') return workspace
+    return this.sessionScopeKey(workspace, sessionId)
+  }
+
+  /**
+   * The conversation key as it stands RIGHT NOW, without creating anything — used
+   * by the reset path so it acts on the conversation the user is looking at. Falls
+   * back to the bare workspace key when the workspace has no session yet.
+   */
+  private currentKeyFor(workspace: WorkspaceId, conversationId?: string): string {
+    if (conversationId) return `${workspace}#${conversationId}`
+    if (!ChatService.MULTI_SESSION_WORKSPACES.has(workspace)) return workspace
+    // Best-effort: a partially-implemented session/store double (or a store that
+    // predates these lookups) must degrade to the bare workspace key rather than
+    // throwing out of a reset the user asked for.
+    let current: string | undefined
+    try {
+      current = this.session.activeFor?.(workspace) ?? this.session.latestForWorkspace(workspace)
+    } catch (err) {
+      log.debug('currentKeyFor: session lookup failed; using the bare workspace key', errMsg(err))
+      current = undefined
+    }
+    return current ? this.scopeKeyFor(workspace, current) : workspace
+  }
 
   constructor(
     private readonly orchestrator: IOrchestrator,
@@ -47,13 +203,20 @@ export class ChatService implements IChatService {
     /** Tier-1 working memory — cleared alongside the rolling digest on a genuine
      *  conversation reset so a fresh conversation doesn't inherit the previous
      *  task's checklist. Optional so tests/other callers work without it. */
-    private readonly workingMemory?: IWorkingMemoryService
+    private readonly workingMemory?: IWorkingMemoryService,
+    /**
+     * The LIVE shared project root. Read ONCE per turn and pinned into the turn's
+     * correlation scope, so every tool call inside one agent run resolves against
+     * the same root even if the owner opens a different folder mid-run. Optional —
+     * absent ⇒ the tools keep reading the live holder per call (prior behaviour).
+     */
+    private readonly getProjectRoot?: () => string
   ) {
     log.debug('chat service ready')
     // When a session is restored, adopt it as the active session for its
     // workspace and reseed short-term memory from its transcript.
     this.bus.on('session:history', (sessionId, messages) => {
-      this.adoptRestored(sessionId as string, messages as SessionMessage[])
+      this.adoptRestored(sessionId, messages)
     })
     // When a NEW session is created (e.g. the user clicks "New Task"), adopt it
     // as the active session for its workspace and clear that workspace's live
@@ -61,7 +224,7 @@ export class ChatService implements IChatService {
     // conversation (memory + transcript bleed) and the per-session usage meter
     // would read 0 forever while tokens accrued to the old session.
     this.bus.on('session:created', (sessionId) => {
-      this.onSessionCreated(sessionId as string)
+      this.onSessionCreated(sessionId)
     })
     // When a session is deleted, forget any conversation→session mapping that
     // pointed at it. The deleted session's DB row (and its cascade-deleted
@@ -70,37 +233,138 @@ export class ChatService implements IChatService {
     // `FOREIGN KEY constraint failed`. Dropping the entry lets the next turn
     // resolve/create a fresh session cleanly (the intended post-delete state).
     this.bus.on('session:deleted', (sessionId) => {
-      this.onSessionDeleted(sessionId as string)
+      this.onSessionDeleted(sessionId)
     })
+    // Note which of OUR tasks already delivered their terminal `done`, so the
+    // cancel watchdog and the throw path never emit a second one.
+    this.bus.on('agent:event', (ev) => {
+      const e = ev as { type?: unknown; taskId?: unknown }
+      if (e.type === 'done' && typeof e.taskId === 'string' && this.taskMeta.has(e.taskId)) {
+        this.doneEmitted.add(e.taskId)
+      }
+    })
+  }
+
+  /** Join the queue of `start()` calls for `key` (see {@link startQueue}). */
+  private enterStartQueue(key: string): { ready: Promise<void>; release: () => void } {
+    const prev = this.startQueue.get(key) ?? Promise.resolve()
+    let release!: () => void
+    const mine = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const tail = prev.then(() => mine)
+    this.startQueue.set(key, tail)
+    void tail.then(() => {
+      if (this.startQueue.get(key) === tail) this.startQueue.delete(key)
+    })
+    return { ready: prev, release }
   }
 
   async start(
     workspace: WorkspaceId,
     text: string,
-    opts?: { conversationId?: string; voice?: boolean; island?: boolean; attachments?: ChatAttachment[]; hidden?: boolean }
-  ): Promise<{ taskId: string }> {
+    opts?: ChatStartOptions
+  ): Promise<ChatStartResult> {
     const conversationId = opts?.conversationId
-    const key = conversationId ? `${workspace}#${conversationId}` : workspace
-    // Validate all untrusted attachment shapes before cancelling an active turn
-    // or creating session state. Invalid input must have zero side effects.
-    const preparedAttachments = await prepareChatAttachments(opts?.attachments ?? [])
+    // ── Stable, session-scoped conversation key ──────────────────────────────
+    // On a multi-session workspace the conversation is scoped to its SESSION, so a
+    // prompt in one session never supersedes/cancels the run in another. The
+    // session must therefore be resolved BEFORE the key is derived: deriving it
+    // from the active session alone made the FIRST turn key on the bare workspace
+    // (no session existed yet) and every later turn key on the session, so two
+    // turns of the SAME conversation landed in different single-flight slots and a
+    // resend could no longer take over its predecessor.
+    let resolvedSessionId: string | undefined
+    if (!conversationId && ChatService.MULTI_SESSION_WORKSPACES.has(workspace) && typeof this.session.activeFor === 'function') {
+      const active = this.session.activeFor(workspace)
+      if (active) resolvedSessionId = active
+      // The open session was deleted: this prompt starts a new conversation
+      // rather than continuing whichever older session happens to be latest.
+      else if (this.freshSessionNext.has(workspace)) resolvedSessionId = this.session.create(workspace).sessionId
+      else resolvedSessionId = this.session.latestForWorkspace(workspace) ?? this.session.create(workspace).sessionId
+      this.freshSessionNext.delete(workspace)
+    }
+    const key = resolvedSessionId
+      ? this.scopeKeyFor(workspace, resolvedSessionId)
+      : conversationId
+        ? `${workspace}#${conversationId}`
+        : workspace
+    // Take a place in this conversation's start queue NOW, in call order, before
+    // any await (see `startQueue`). Attachment prep runs meanwhile; it has no
+    // side effects on the conversation. The no-op catch only stops a fast
+    // rejection being reported as unhandled while we wait our turn; the await
+    // below still throws it.
+    const gate = this.enterStartQueue(key)
+    const attachmentsReady = prepareChatAttachments(opts?.attachments ?? [])
+    attachmentsReady.catch(() => undefined)
+    try {
+      await gate.ready
+      return await this.startQueued(workspace, text, key, resolvedSessionId, await attachmentsReady, opts)
+    } finally {
+      gate.release()
+    }
+  }
+
+  /**
+   * The body of {@link start}, run once this prompt is at the head of its
+   * conversation's start queue. Everything up to the claim below
+   * (`activeTaskByKey.set`) happens before the next queued prompt may look at
+   * the conversation.
+   */
+  private async startQueued(
+    workspace: WorkspaceId,
+    text: string,
+    key: string,
+    resolvedSessionId: string | undefined,
+    preparedAttachments: Awaited<ReturnType<typeof prepareChatAttachments>>,
+    opts?: ChatStartOptions
+  ): Promise<ChatStartResult> {
+    const conversationId = opts?.conversationId
 
     // Single-flight per conversation: a new prompt supersedes any in-flight
     // task for the same conversation so two agent loops never run concurrently.
     // Concurrent loops caused "double working" and let one task's completion
     // hide the shared embedded browser out from under the other's tool calls.
-    const inFlight = this.activeTaskByKey.get(key)
-    if (inFlight) this.cancel(inFlight)
+    // Take over from the previous turn on this conversation — whether it is still
+    // RUNNING or merely still UNWINDING from a user Stop. `lastTaskByKey` is the
+    // fallback because `cancel()` clears `activeTaskByKey` immediately, so a
+    // Stop-then-resend used to bypass the wait below entirely.
+    const inFlight = this.activeTaskByKey.get(key) ?? this.lastTaskByKey.get(key)
+    if (inFlight && this.settling.has(inFlight)) {
+      // Mark it superseded BEFORE cancelling, so the run's own seal (which fires
+      // in a `finally`, i.e. a microtask after the abort) sees the takeover and
+      // suppresses itself rather than appending after the new user message.
+      this.markSuperseded(inFlight)
+      this.cancel(inFlight)
+      // WAIT for it to unwind before touching this conversation's history. The
+      // superseded run still appends its closing turns on the way out, and
+      // appending the new user message first dropped it into the middle of the old
+      // turn's tool_use/tool_result sequence — which `repairToolPairs` then
+      // discards, losing the tool trail and leaving the transcript out of order.
+      //
+      // NOT for a live voice turn. There the new utterance supersedes a turn that
+      // has not spoken yet (the owner kept talking), and waiting up to the quiesce
+      // bound would be dead air before every correction. It is safe to skip: an
+      // aborted run persists nothing after the abort (every write is gated on the
+      // signal) and its seal is suppressed by `isSuperseded` — the only closing
+      // writes the quiesce exists to order.
+      if (opts?.live !== 'main') await this.quiesce(inFlight)
+    }
 
+    // `resolvedSessionId` is set when the key already NAMES a session (the
+    // multi-session path), so the resolution chain below — which would otherwise
+    // fall back to `latestForWorkspace` and could pick a DIFFERENT session than the
+    // key refers to — is skipped entirely.
     let sessionId = this.sessionByKey.get(key)
-    // Voice runs in ONE permanent, resumable conversation (assistant#voice) with
-    // a fixed session id — so the spoken assistant has a single continuous brain
-    // that never spawns throwaway sessions and never forgets across restarts.
-    if (!sessionId && workspace === 'assistant' && conversationId === 'voice') {
-      const voiceId = makeSessionId('assistant', 'voice')
-      this.session.ensure(voiceId, 'assistant')
-      this.adoptConversation(key, voiceId, 'assistant')
-      sessionId = voiceId
+    if (!sessionId && resolvedSessionId) {
+      sessionId = resolvedSessionId
+      // ADOPT it: the resolution chain below is skipped on this path, and adoption
+      // is what REHYDRATES the persisted transcript into this conversation's live
+      // memory window. Without it a resumed session (after a restart, or when the
+      // key is seen for the first time this process) started with an EMPTY window
+      // even though its history was on disk — the agent had no record of the
+      // conversation it was continuing.
+      this.adoptConversation(key, sessionId, workspace)
     }
     if (!sessionId) {
       // First prefer an exact durable conversation binding. This is essential
@@ -136,27 +400,78 @@ export class ChatService implements IChatService {
     // Fold gateway-validated user attachments into the turn: text-like files
     // are inlined into the prompt and images ride as provider-neutral vision
     // blocks. Unsupported binaries were rejected above before session mutation.
-    const { images, textFiles } = preparedAttachments
+    const { images, textFiles, imagePaths } = preparedAttachments
     let content = text
     for (const f of textFiles) {
       content += `\n\n[Attached file: ${f.name}]\n\`\`\`\n${f.text}\n\`\`\``
+    }
+    // Give the agent the image's PATH, not just its pixels. Without this an
+    // uploaded image arrived as vision content only, so the agent could describe it
+    // but could not act on the file — it had nothing to pass to a path-taking tool
+    // and could not answer "where is the image I just sent".
+    if (imagePaths.length > 0) {
+      const list = imagePaths.map((p) => `- ${p}`).join('\n')
+      content +=
+        `\n\n[Uploaded image${imagePaths.length === 1 ? '' : 's'} saved on disk — use ${imagePaths.length === 1 ? 'this path' : 'these paths'} ` +
+        `when a tool needs a file (read_file, video_import, image editing, …):]\n${list}`
     }
     if (!content.trim() && (images.length > 0 || textFiles.length > 0)) {
       content = '(see attached file/image)'
     }
 
+    // LIVE VOICE: the owner talked over a reply that was still being generated.
+    // The superseded run persists nothing after its abort, so without this the
+    // conversation would hold the owner's interruption with no trace of what the
+    // assistant had already said aloud — and the model would say it again.
+    const cutReply = opts?.interruptedReply?.trim()
+    if (cutReply) {
+      const cut: ChatMessage = { role: 'assistant', content: `${cutReply} … (the owner cut in here)` }
+      const cutRef = this.session.append(sessionId, cut, 'voice-interrupted')
+      this.memory.remember(key, cut, cutRef || undefined)
+    }
+
     const userMessage = images.length > 0 ? { role: 'user' as const, content, images } : { role: 'user' as const, content }
     const hidden = opts?.hidden === true
     if (!hidden) {
-      this.memory.remember(key, userMessage)
-      this.session.append(sessionId, userMessage)
+      // Persist FIRST so the live-window entry carries its durable row id — the
+      // anchor a later compaction records as its watermark.
+      const ref = this.session.append(sessionId, userMessage, opts?.island ? 'voice-island' : undefined)
+      this.memory.remember(key, userMessage, ref || undefined)
     }
 
-    const taskId = crypto.randomUUID()
+    // A caller may name the task (the live voice engine does, so it can match the
+    // run's first streamed words to its turn with no window where they are lost).
+    const taskId = opts?.taskId && !this.tasks.has(opts.taskId) ? opts.taskId : crypto.randomUUID()
     this.session.bindTask(taskId, sessionId)
+    // Session stamp for the events THIS service emits directly (the opening
+    // `user_message` and the terminal `error`/`done` on the throw path). Derived
+    // from the same scope-key helper the orchestrator uses, so the two emitters
+    // can never disagree about which session a task belongs to.
+    const eventSessionId = sessionIdForScopeKey(key)
+    const stamp = eventSessionId ? { sessionId: eventSessionId } : {}
+    this.taskMeta.set(taskId, { workspace, stamp })
+    // Surface the opening user message (exact text + any uploaded images) to the
+    // timeline as a REAL message before the run emits `started`, so the prompt and
+    // its images render together instead of the image being lost / the prompt
+    // collapsing to a title. Hidden/ephemeral turns carry no visible user message.
+    if (!hidden) {
+      this.bus.emit('agent:event', {
+        type: 'user_message',
+        taskId,
+        workspace,
+        text,
+        ...stamp,
+        ...(images.length > 0 ? { images } : {})
+      })
+    }
+    // Island (hands-free voice) turns are tagged so the transcript can show which
+    // stretch of a conversation was spoken. Hidden cues (e.g. the spoken welcome)
+    // are not persisted, so they carry no marker.
+    if (opts?.island && !hidden) this.session.markVoiceIslandTask?.(taskId)
     const controller = new AbortController()
     this.tasks.set(taskId, controller)
     this.activeTaskByKey.set(key, taskId)
+    this.lastTaskByKey.set(key, taskId)
     this.trackWorkspaceTask(workspace, taskId)
 
     // The turn's correlation scope. Everything the orchestrator reaches —
@@ -165,32 +480,109 @@ export class ChatService implements IChatService {
     // without a single service having to accept an id parameter. With up to four
     // sub-agents and three channels interleaving on the same services, this is
     // what makes a deep failure attributable to the turn that caused it.
-    void withCorrelation({ taskId, workspace }, () =>
+    // Snapshot the project root for the WHOLE run. `project:open` mutates the
+    // shared holder at any time and the builtin tools re-resolve their root on
+    // every call, so without this a folder switch mid-run silently re-targeted the
+    // next tool call — no error, because the old root stays granted. Pinned here
+    // (rather than inside a tool) so every tool, subagent and shell command in the
+    // turn agrees; the switch then applies from the next turn onward.
+    const pinnedRoot = this.getProjectRoot?.()
+    const settled = withCorrelation({ taskId, workspace, ...(pinnedRoot ? { projectRoot: pinnedRoot } : {}) }, () =>
       this.orchestrator.run({
         taskId,
         workspace,
         prompt: content,
         signal: controller.signal,
         memoryKey: key,
+        sessionId,
         voice: opts?.voice ?? false,
         island: opts?.island ?? false,
-        ephemeralPrompt: hidden
+        ephemeralPrompt: hidden,
+        // The live voice session's MAIN assistant: the orchestrator composes its
+        // character + capability-true prompt + TASKS block and its tool policy.
+        ...(opts?.live === 'main' ? { live: { role: 'main' as const } } : {}),
+        // True once another prompt has CLAIMED this conversation (or it was
+        // reset). The orchestrator uses it to suppress its closing tool-seal
+        // turn, which would otherwise be appended AFTER the superseding user
+        // message. Read from an explicit set, NOT inferred from the absence of an
+        // `activeTaskByKey` entry — `cancel()` clears that map, so the inferred
+        // form reported a plain user Stop as "superseded" and skipped the seal
+        // that keeps the model from repeating a side effect it already performed.
+        isSuperseded: () => this.superseded.has(taskId)
       })
     )
       .catch((err: unknown) => {
         log.error('orchestrator run failed', taskId, err)
+        // A terminal `done` is emitted on EVERY path. The abort branch used to
+        // suppress both events, on the assumption that a cancelled run had already
+        // emitted its own `done` — but that only holds when `run()` RESOLVES. If it
+        // THROWS while the signal is aborted (context assembly failing before the
+        // loop is entered, for instance) it never reached `finish()`, so nothing
+        // terminal was ever emitted and the task sat in the UI as "running"
+        // forever, with no way to clear it. The reason distinguishes the two cases
+        // so a user cancel is not reported as a crash.
         if (!controller.signal.aborted) {
-          this.bus.emit('agent:event', { type: 'error', taskId, workspace, message: errMsg(err) })
-          this.bus.emit('agent:event', { type: 'done', taskId, workspace, reason: 'error' })
+          this.bus.emit('agent:event', { type: 'error', taskId, workspace, message: errMsg(err), ...stamp })
+        }
+        // Unless the cancel watchdog already ended it for the UI.
+        if (!this.doneEmitted.has(taskId)) {
+          this.bus.emit('agent:event', {
+            type: 'done',
+            taskId,
+            workspace,
+            reason: controller.signal.aborted ? 'cancelled' : 'error',
+            ...stamp
+          })
         }
       })
       .finally(() => {
+        this.taskMeta.delete(taskId)
+        this.doneEmitted.delete(taskId)
         this.tasks.delete(taskId)
         this.workspaceTasks.get(workspace)?.delete(taskId)
         if (this.activeTaskByKey.get(key) === taskId) this.activeTaskByKey.delete(key)
+        // Only clear the "last task" pointer if it still names THIS run — a
+        // superseding prompt has already replaced it, and clearing it then would
+        // strand the newer run without a quiesce target.
+        if (this.lastTaskByKey.get(key) === taskId) this.lastTaskByKey.delete(key)
+        this.superseded.delete(taskId)
+        this.settling.delete(taskId)
       })
+    // Retained so a superseding `start()` can WAIT for this run to unwind before
+    // it appends the next user message (see `quiesce`). Without it the two runs'
+    // history writes interleave.
+    this.settling.set(taskId, settled)
 
-    return { taskId }
+    return { taskId, conversationKey: key, sessionId }
+  }
+
+  /**
+   * Wait (briefly) for a cancelled task to finish unwinding.
+   *
+   * `cancel()` only trips the AbortSignal; the run then unwinds asynchronously and
+   * writes its final history entries on the way out. A superseding prompt that
+   * does not wait races those writes, so the new user message can land in the
+   * middle of the previous turn's tool sequence.
+   *
+   * Bounded on purpose: a `longRunning` tool (`run_command`, a browser step) may
+   * not observe the abort for a while, and the user's new prompt must not be held
+   * hostage to it. On timeout we proceed — `RunOptions.isSuperseded` is the
+   * backstop that keeps the late writer from corrupting the order.
+   */
+  private async quiesce(taskId: string, timeoutMs = QUIESCE_TIMEOUT_MS): Promise<void> {
+    const pending = this.settling.get(taskId)
+    if (!pending) return
+    let timer: NodeJS.Timeout | undefined
+    try {
+      await Promise.race([
+        pending,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs)
+        })
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
   }
 
   cancel(taskId: string): void {
@@ -206,24 +598,78 @@ export class ChatService implements IChatService {
     for (const [key, id] of this.activeTaskByKey) {
       if (id === taskId) this.activeTaskByKey.delete(key)
     }
+    this.armCancelWatchdog(taskId)
   }
 
   cancelWorkspace(workspace: WorkspaceId): void {
     const set = this.workspaceTasks.get(workspace)
     if (!set || set.size === 0) return
-    for (const taskId of [...set]) {
-      this.tasks.get(taskId)?.abort()
-      this.tasks.delete(taskId)
-    }
+    // Through `cancel()`, so every task also frees its conversation slot and
+    // gets the watchdog. The inline abort this replaced left `activeTaskByKey`
+    // pointing at the stopped task.
+    for (const taskId of [...set]) this.cancel(taskId)
     set.clear()
   }
 
+  /**
+   * If a cancelled run has not delivered its `done` within
+   * {@link CANCEL_WATCHDOG_MS}, end it for the UI with a synthetic
+   * `done: cancelled`. The run itself stays tracked (`isTaskActive`) until it
+   * really settles.
+   */
+  private armCancelWatchdog(taskId: string): void {
+    const timer = setTimeout(() => {
+      const meta = this.taskMeta.get(taskId)
+      if (!meta || this.doneEmitted.has(taskId) || !this.settling.has(taskId)) return
+      log.warn('cancelled task did not finish unwinding; ending it for the UI', taskId)
+      this.doneEmitted.add(taskId)
+      this.bus.emit('agent:event', { type: 'done', taskId, workspace: meta.workspace, reason: 'cancelled', ...meta.stamp })
+    }, CANCEL_WATCHDOG_MS)
+    // Never keep the process alive just to deliver this.
+    if (typeof timer === 'object' && typeof timer.unref === 'function') timer.unref()
+  }
+
+  /**
+   * Is this run still in flight? True from `start()` until the orchestrator's
+   * promise settles (the `.finally` that clears `tasks` and `settling`), so it
+   * stays true through the unwind after a cancel — which is exactly the window a
+   * revert must not act in.
+   */
+  isTaskActive(taskId: string): boolean {
+    return this.tasks.has(taskId) || this.settling.has(taskId)
+  }
+
+  /** Does the conversation `key` have a run that has not finished unwinding? */
+  private hasRunInFlight(key: string): boolean {
+    const taskId = this.activeTaskByKey.get(key) ?? this.lastTaskByKey.get(key)
+    return taskId !== undefined && this.settling.has(taskId)
+  }
+
+  /**
+   * Declare that `taskId`'s conversation has moved on, so the run must NOT append
+   * its closing tool-seal turn (see {@link superseded}). Used when a newer prompt
+   * takes the conversation over and when it is reset — both replace the history
+   * the seal would be writing into. A plain user Stop deliberately does NOT call
+   * this: there the seal is the only record that a tool already ran.
+   */
+  private markSuperseded(taskId: string): void {
+    this.superseded.add(taskId)
+  }
+
   resetConversation(workspace: WorkspaceId, conversationId?: string, opts?: { fresh?: boolean }): string {
-    const key = conversationId ? `${workspace}#${conversationId}` : workspace
+    // Same session-scoped key derivation as `start`, so a reset cancels and wipes
+    // the conversation the user is actually looking at rather than a shared
+    // workspace-wide scope that no turn uses any more.
+    const key = this.currentKeyFor(workspace, conversationId)
     // Cancel any in-flight turn for this conversation so a superseded loop
-    // can't keep streaming into the freshly-reset context.
-    const inFlight = this.activeTaskByKey.get(key)
-    if (inFlight) this.cancel(inFlight)
+    // can't keep streaming into the freshly-reset context. Marked superseded too:
+    // the reset WIPES this conversation's memory right below, so a closing seal
+    // turn would land inside the fresh context and corrupt it.
+    const inFlight = this.activeTaskByKey.get(key) ?? this.lastTaskByKey.get(key)
+    if (inFlight && this.settling.has(inFlight)) {
+      this.markSuperseded(inFlight)
+      this.cancel(inFlight)
+    }
 
     // Telegram + WhatsApp are single-session channels: telegram is ONE bridge
     // conversation, whatsapp is ONE session per contact. A reset must NOT spawn
@@ -236,28 +682,202 @@ export class ChatService implements IChatService {
       if (!sessionId) sessionId = this.session.create(workspace).sessionId
       this.sessionByKey.set(key, sessionId)
       this.session.bindConversation(key, sessionId, workspace)
+      // Build the handoff BEFORE the wipe (it reads the digest + plan we are about
+      // to delete). Skipped for an owner-initiated `/new`, which means "forget it".
+      const handoff = opts?.fresh ? '' : this.captureHandoff(key, false)
       // Always drop the live window + rolling digest so the agent's working
       // context is genuinely fresh.
       this.memory.reset(key)
-      this.workingMemory?.clear(key)
+      // Fresh scope in every sense: drop the orchestrator's per-conversation
+      // runtime (input high-water, tool-group runs, retained frames) and the
+      // cached compaction report, so the reused session's meter starts at 0%
+      // and its compaction dropdown doesn't show the previous session's cycle.
+      this.orchestrator.forgetScope?.(key)
+      this.memory.clearCompactionReport?.(workspace)
+      // The PLAN is what is still to do, so a context roll must not delete it —
+      // only an explicit `/new` should. Carrying it means the agent resumes its
+      // checklist instead of re-planning from nothing.
+      if (opts?.fresh) this.workingMemory?.clear(key)
+      this.seedHandoff(key, handoff)
       // Owner-initiated `/new` (fresh): map the old transcript into the
       // knowledge graph, THEN wipe the transcript so the reused session starts
       // clean end-to-end. Automatic resets (e.g. WhatsApp quarantine) skip the
       // wipe — a contact's message history is preserved.
       if (opts?.fresh) void this.mapThenClearTranscript(sessionId)
-      log.info('reset conversation (reused session)', { workspace, key, sessionId, fresh: opts?.fresh === true })
+      log.info('reset conversation (reused session)', {
+        workspace,
+        key,
+        sessionId,
+        fresh: opts?.fresh === true,
+        carriedOver: handoff.length > 0
+      })
       return sessionId
     }
 
     // assistant / code are multi-session: a reset opens a genuinely NEW session
     // (the previous one stays persisted + listed), matching the "New Task" model.
-    const { sessionId } = this.session.create(workspace)
-    this.sessionByKey.set(key, sessionId)
-    this.session.bindConversation(key, sessionId, workspace)
-    this.memory.reset(key)
-    this.workingMemory?.clear(key)
-    log.info('reset conversation (new session)', { workspace, key, sessionId })
+    //
+    // Capture the handoff BEFORE `memory.reset` deletes the digest. This is the
+    // path the compaction prompt leads to: the Orchestrator warns that the session
+    // is near the model's window even after compacting, and the roll used to throw
+    // away the digest AND the plan — so the agent was told to start fresh to keep
+    // working, and then lost every trace of what it had been doing. `fresh: true`
+    // (an explicit `/new`) still wipes, because that request means "forget it".
+    // The NEW session gets a new scope, so the agent's notes (keyed by scope) are
+    // carried in the handoff — they would not follow on their own.
+    const handoff = opts?.fresh ? '' : this.captureHandoff(key, true)
+    // `session.create` emits `session:created` SYNCHRONOUSLY, and this service's
+    // own listener wipes the workspace's memory + plan on the assumption that a
+    // new session means a clean slate. During a carryover roll that assumption is
+    // wrong, so announce the roll for the duration of the call. `finally` so an
+    // insert failure can never leave the guard latched and permanently suppress
+    // the wipe for genuinely-new sessions.
+    let sessionId: string
+    this.rollingOver = handoff ? key : null
+    try {
+      sessionId = this.session.create(workspace).sessionId
+    } finally {
+      this.rollingOver = null
+    }
+    // On a multi-session workspace the NEW session owns its OWN conversation key,
+    // so the roll spans TWO scopes: the conversation being rolled AWAY (`key`) and
+    // the one the next turn will use (`newKey`). Both are cleaned — the old one
+    // because the roll is what discards it (the guarantee a reset has always made:
+    // the verbatim window is not carried), the new one because it must not inherit
+    // an input high-water that would force an instant compaction. When the two keys
+    // are the same (the single-key workspaces) this reduces to the previous
+    // single-scope behaviour.
+    const newKey = this.scopeKeyFor(workspace, sessionId)
+    const scopes = newKey === key ? [key] : [key, newKey]
+    this.sessionByKey.set(newKey, sessionId)
+    this.session.bindConversation(newKey, sessionId, workspace)
+    for (const scope of scopes) {
+      this.memory.reset(scope)
+      this.orchestrator.forgetScope?.(scope)
+      // An explicit `/new` means "forget it", so the checklist goes too.
+      if (opts?.fresh) this.workingMemory?.clear(scope)
+    }
+    this.memory.clearCompactionReport?.(workspace)
+    // Seed the carryover into the scope the NEXT turn will read (see `scopeKeyFor`
+    // / `start`), which on a multi-session workspace is the new session's key.
+    this.seedHandoff(newKey, handoff)
+    log.info('reset conversation (new session)', {
+      workspace,
+      key: newKey,
+      sessionId,
+      fresh: opts?.fresh === true,
+      carriedOver: handoff.length > 0
+    })
     return sessionId
+  }
+
+  /**
+   * Revert a conversation to just before the user's `userTurnIndex`-th prompt.
+   *
+   * Removes that prompt and everything after it from BOTH the persisted
+   * transcript and the live LLM memory window — so the model genuinely forgets
+   * what it did for the reverted prompt — cancels any in-flight turn for the
+   * conversation, and returns the reverted prompt text (the caller drops it back
+   * into the composer). `{ text: '' }` when the turn can't be resolved, so the UI
+   * no-ops safely.
+   *
+   * `userTurnIndex` is the ordinal among REAL user prompts (a tool-result turn is
+   * also role 'user' but is not a prompt), which is exactly what the timeline
+   * counts, so the UI can pass a task's position without knowing raw message ids.
+   */
+  revertTo(workspace: WorkspaceId, conversationId: string | undefined, userTurnIndex: number): { text: string } {
+    // Session-scoped, exactly like `start`/`resetConversation`. A bare-workspace
+    // key here (the old `conversationId ? … : workspace`) meant that on a
+    // multi-session workspace — where the desktop send carries no conversationId —
+    // revert cleared/rebuilt a phantom workspace-level memory scope nobody reads,
+    // while the session the user was actually looking at kept the context they
+    // tried to forget. `currentKeyFor` resolves the same session key the run uses.
+    const key = this.currentKeyFor(workspace, conversationId)
+    // Cancel + supersede any in-flight turn: truncating under a running loop would
+    // let its closing writes land in the freshly-truncated transcript.
+    const inFlight = this.activeTaskByKey.get(key) ?? this.lastTaskByKey.get(key)
+    if (inFlight && this.settling.has(inFlight)) {
+      this.markSuperseded(inFlight)
+      this.cancel(inFlight)
+    }
+
+    const sessionId = this.sessionByKey.get(key) ?? this.session.sessionForConversation(key)
+    const idx = Math.floor(userTurnIndex)
+    if (!sessionId || typeof this.session.truncateAfter !== 'function' || !Number.isFinite(idx) || idx < 0) {
+      return { text: '' }
+    }
+
+    const msgs = this.session.messages(sessionId)
+    // Map the user-turn ordinal to a transcript index: the Nth message that is a
+    // real user prompt (role 'user' with NO tool_result blocks).
+    let seen = -1
+    let target = -1
+    for (let i = 0; i < msgs.length; i++) {
+      const m = msgs[i]
+      if (m && m.role === 'user' && !(m.toolResults && m.toolResults.length > 0)) {
+        seen++
+        if (seen === idx) {
+          target = i
+          break
+        }
+      }
+    }
+    if (target < 0) return { text: '' }
+    const text = msgs[target]?.content ?? ''
+
+    // Truncate the durable transcript to the prefix BEFORE the reverted prompt,
+    // then rebuild the live memory window from that surviving prefix (mirrors
+    // adoptRestored) so the model's context forgets the reverted turns.
+    const surviving = this.session.truncateAfter(sessionId, target)
+    // Honour the compaction watermark only when it lies INSIDE the surviving
+    // prefix. A revert to a point before the last compaction means the digest
+    // already summarizes turns that no longer exist; replaying the whole surviving
+    // prefix verbatim (the previous behaviour) is then the truthful choice.
+    const mark = this.memory.watermark?.(key)
+    let maxSurvivingId = 0
+    for (const m of surviving) if (typeof m.id === 'number' && m.id > maxSurvivingId) maxSurvivingId = m.id
+    const markInside = !!mark && mark.sessionId === sessionId && mark.id < maxSurvivingId
+    this.rehydrateWindow(key, sessionId, surviving, markInside)
+    log.info('reverted conversation', { workspace, key, sessionId, userTurnIndex: idx, target, surviving: surviving.length })
+    return { text }
+  }
+
+  /**
+   * Build the session handoff for `key` from state that is about to be discarded.
+   *
+   * Deliberately sourced from the rolling DIGEST and the todo PLAN only. Episode
+   * summaries are NOT included even though they describe finished work: they are
+   * already pinned into every turn by the assembler's "Relevant past experience"
+   * block, so carrying them here would duplicate them in the same prompt.
+   *
+   * Best-effort by construction — a handoff failure must never block a reset the
+   * user asked for, so a throw degrades to the previous (lossy) behaviour rather
+   * than leaving the conversation stuck on an exhausted context.
+   */
+  private captureHandoff(key: string, carryNotes: boolean): string {
+    try {
+      const digestBudget = this.memory.digestTokenBudget?.() ?? 0
+      return buildSessionHandoff({
+        digest: this.memory.digest(key),
+        plan: this.workingMemory?.planFor(key) ?? '',
+        ...(carryNotes ? { notes: this.workingMemory?.notesFor(key) ?? '' } : {}),
+        // Sized to the digest slot it is seeded into (minus framing headroom).
+        ...(digestBudget > 0 ? { budget: Math.floor(digestBudget * 0.9) } : {})
+      })
+    } catch (err) {
+      log.warn('session handoff could not be built; rolling without carryover', errMsg(err))
+      return ''
+    }
+  }
+
+  /** Seed a freshly-reset scope with the handoff, when memory supports it. */
+  private seedHandoff(key: string, handoff: string): void {
+    if (!handoff) return
+    try {
+      this.memory.seedCarryover?.(key, handoff)
+    } catch (err) {
+      log.warn('session handoff could not be seeded', errMsg(err))
+    }
   }
 
   /**
@@ -287,14 +907,19 @@ export class ChatService implements IChatService {
     // under it (`workspace#<conversationId>`) — a WhatsApp/Telegram workspace
     // holds one memory window per contact/chat, and clearing only the bare key
     // would silently leave those per-conversation windows intact.
-    this.memory.clear(workspace)
+    //
+    // A conversation with a run still in flight is SKIPPED. This fires on every
+    // workspace switch, so starting a long task in Code and glancing at the
+    // Assistant used to wipe the running task's live window mid-run. Its next
+    // context rebuild (an auto-resume, a compaction) then started from nothing.
+    // Its window is reclaimed on a later switch, once it has finished.
     const prefix = `${workspace}#`
-    const cleared: string[] = [workspace]
-    for (const key of this.sessionByKey.keys()) {
-      if (key.startsWith(prefix)) {
-        this.memory.clear(key)
-        cleared.push(key)
-      }
+    const cleared: string[] = []
+    const candidates = [workspace, ...[...this.sessionByKey.keys()].filter((key) => key.startsWith(prefix))]
+    for (const key of candidates) {
+      if (this.hasRunInFlight(key)) continue
+      this.memory.clear(key)
+      cleared.push(key)
     }
     // Drop the cached key→session bindings for everything just cleared.
     //
@@ -311,26 +936,6 @@ export class ChatService implements IChatService {
     for (const key of cleared) this.sessionByKey.delete(key)
   }
 
-  /**
-   * Ensure the single permanent voice session exists and OPEN it in the
-   * frontend so island voice reuses + displays ONE session. Without this, the
-   * backend ran voice turns against `assistant#voice` while the assistant page
-   * still showed a fresh/blank session — the conversation happened in the
-   * background, the nav never updated, and the user had to manually open the
-   * voice session first. Entering island voice mode now opens it automatically:
-   * `session.restore()` emits `session:history`, which the Dashboard adopts
-   * (active session + rebuilt timeline + nav refresh) and which reseeds this
-   * conversation's live memory from the persisted transcript.
-   */
-  openVoiceSession(): void {
-    const key = 'assistant#voice'
-    const voiceId = makeSessionId('assistant', 'voice')
-    this.session.ensure(voiceId, 'assistant')
-    this.sessionByKey.set(key, voiceId)
-    this.session.bindConversation(key, voiceId, 'assistant')
-    void this.session.restore(voiceId)
-  }
-
   /** Hydrate one logical conversation without broadcasting `session:history`.
    * Channel conversations resume in the backend without unexpectedly replacing
    * the desktop renderer's currently-open transcript. */
@@ -338,60 +943,104 @@ export class ChatService implements IChatService {
     this.session.ensure(sessionId, workspace)
     this.sessionByKey.set(key, sessionId)
     // Preserve the durable digest while replacing only the live window. Calling
-    // reset() here used to erase the voice session's compacted older context on
-    // every restart.
+    // reset() here used to erase a session's compacted older context on every
+    // restart.
+    this.rehydrateWindow(key, sessionId, this.session.messages(sessionId))
+  }
+
+  /**
+   * Rebuild a scope's live window from its session transcript, honouring the
+   * compaction WATERMARK.
+   *
+   * THE BUG THIS FIXES: every re-adoption (restart, workspace switch, restore,
+   * `clearSessionMemory`) cleared the window and replayed the ENTIRE transcript.
+   * The digest already summarized everything a compaction had folded, so the model
+   * then carried the summary AND every folded row again — measured on a real
+   * session: the context fell 217k → 26k at a compaction, and the next message
+   * after a restart re-sent the full 1,280-row transcript (~216k), compacting
+   * again one turn later. Now only the rows AFTER the watermark are replayed; the
+   * digest covers the rest, exactly as it did before the restart.
+   */
+  private rehydrateWindow(key: string, sessionId: string, messages: SessionMessage[], honourWatermark = true): void {
+    const mark = honourWatermark ? this.memory.watermark?.(key) : undefined
+    let from = 0
+    if (mark && mark.sessionId === sessionId) {
+      // Positional, not "first id above the mark": a row that lacks an id (its
+      // store write failed and the journal repaired it later) must still replay
+      // when it comes after the last folded row.
+      let lastFolded = -1
+      for (let i = 0; i < messages.length; i++) {
+        const id = messages[i]?.id
+        if (typeof id === 'number' && id <= mark.id) lastFolded = i
+      }
+      from = lastFolded + 1
+    }
+    const replay = messages.slice(from)
+    if (typeof this.memory.adoptWindow === 'function') {
+      // The request the retained rows continue: the newest owner prompt among the
+      // folded rows. Used only if the replayed window opens mid tool-chain.
+      let anchor: string | undefined
+      for (let i = from - 1; i >= 0; i--) {
+        const m = messages[i]
+        if (m && m.role === 'user' && !(m.toolResults && m.toolResults.length > 0) && m.content.trim()) {
+          anchor = m.content
+          break
+        }
+      }
+      this.memory.adoptWindow(
+        key,
+        replay.map((m) => ({
+          message: toChatMessage(m),
+          ...(typeof m.id === 'number' ? { ref: { sessionId, id: m.id } } : {})
+        })),
+        anchor ? { anchor } : undefined
+      )
+      if (from > 0) log.debug('re-adopted after watermark', { key, sessionId, skipped: from, replayed: replay.length })
+      return
+    }
     this.memory.clear(key)
-    for (const m of this.session.messages(sessionId)) {
-      this.memory.remember(key, {
-        role: m.role,
-        content: m.content,
-        ...(m.images && m.images.length > 0 ? { images: m.images } : {}),
-        ...(m.reasoning ? { reasoning: m.reasoning } : {}),
-        ...(m.toolUses && m.toolUses.length > 0 ? { toolUses: m.toolUses } : {}),
-        ...(m.toolResults && m.toolResults.length > 0 ? { toolResults: m.toolResults } : {})
-      })
+    for (const m of replay) {
+      this.memory.remember(key, toChatMessage(m), typeof m.id === 'number' ? { sessionId, id: m.id } : undefined)
     }
   }
 
   private adoptRestored(sessionId: string, messages: SessionMessage[]): void {
+    // A SUBAGENT session is restored whenever the user drills into it. Adopting
+    // it here would rebind the workspace's bare conversation key to the child and
+    // clear the master's live memory window — the master would lose its context
+    // because the user LOOKED at one of its helpers. A child session's transcript
+    // belongs to the subagent runtime, not to the workspace conversation.
+    if (this.session.parentOf(sessionId)) return
     const workspace = parseSessionWorkspace(sessionId)
-    // assistant/code key by the bare workspace id; telegram is a single-owner
-    // bridge that also uses the bare 'telegram' key (one continuing session).
-    // WhatsApp keys by `workspace#<jid>` (per-contact) and can't be recovered
-    // from the session id — reseeding it under the bare key would mis-place the
-    // history, so leave it untouched.
+    // Every workspace with its own conversation soundness follows the same rule:
+    // the multi-session desktops (assistant/code, each session on its OWN
+    // scope key) and the single-owner telegram bridge (one continuing session on
+    // the bare key) rehydrate the live window from the persisted transcript, so
+    // a restored session continues with its actions/outcomes intact instead of
+    // behaving like a fresh session. WhatsApp keys per contact
+    // (`workspace#<jid>`) and can't be recovered from the session id — reseeding
+    // it under the bare key would mis-place the history, so leave it untouched.
     if (workspace !== 'assistant' && workspace !== 'code' && workspace !== 'telegram') return
-    // The permanent voice session ('ws:assistant-voice') is keyed by its
-    // conversation ('assistant#voice') so a manual open and island voice turns
-    // share ONE session + memory mapping. Keying it under the bare 'assistant'
-    // key would drift from the voice turns' 'assistant#voice' key — the root of
-    // the "voice session isn't reused / doesn't update in the UI" bug.
-    const key = sessionId === makeSessionId('assistant', 'voice') ? 'assistant#voice' : workspace
+    // A multi-session workspace scopes each session to its OWN key, so a restore
+    // rehydrates into that session's scope instead of overwriting a single shared
+    // workspace window (which is what let opening session B wipe session A's
+    // live context).
+    const key = this.scopeKeyFor(workspace, sessionId)
     this.sessionByKey.set(key, sessionId)
     this.session.bindConversation(key, sessionId, workspace)
-    this.memory.clear(key)
-    for (const m of messages) {
-      // Rehydrate the FULL trail: assistant turns carry the tool_use blocks they
-      // requested, and tool_result turns carry the compact results (from the
-      // persisted `meta`). This restores the agent's ACTIONS + OUTCOMES — not
-      // just narration — so a short "continue" after a restart resumes exactly
-      // where it left off instead of behaving like a fresh session. Rows without
-      // meta load as plain text (back-compat).
-      this.memory.remember(key, {
-        role: m.role,
-        content: m.content,
-        ...(m.images && m.images.length > 0 ? { images: m.images } : {}),
-        ...(m.reasoning ? { reasoning: m.reasoning } : {}),
-        ...(m.toolUses && m.toolUses.length > 0 ? { toolUses: m.toolUses } : {}),
-        ...(m.toolResults && m.toolResults.length > 0 ? { toolResults: m.toolResults } : {})
-      })
-    }
+    // Rehydrate the FULL trail after the compaction watermark: assistant turns
+    // carry the tool_use blocks they requested, and tool_result turns carry the
+    // compact results (from the persisted `meta`). This restores the agent's
+    // ACTIONS + OUTCOMES — not just narration — so a short "continue" after a
+    // restart resumes exactly where it left off instead of behaving like a fresh
+    // session. Rows without meta load as plain text (back-compat).
+    this.rehydrateWindow(key, sessionId, messages)
     log.debug('adopted restored session', sessionId, `(${messages.length} msgs)`)
   }
 
   /**
    * A brand-new session was created for a workspace. For the non-isolated,
-   * bare-keyed workspaces (assistant/code/studio, plus the single-owner telegram
+   * bare-keyed workspaces (assistant/code, plus the single-owner telegram
    * bridge) this rebinds the active session and clears the live window so the
    * next turn starts a genuinely fresh conversation. The internal `create()`
    * inside {@link start} sets the mapping itself afterward, so this is a no-op
@@ -399,15 +1048,50 @@ export class ChatService implements IChatService {
    * per-contact (`workspace#<jid>`), so resetting the bare key would be wrong.
    */
   private onSessionCreated(sessionId: string): void {
+    // Defence in depth: a subagent session is announced on `session:childCreated`
+    // precisely so it never reaches this method, which WIPES the workspace's
+    // memory and todo plan. Re-checked here so a future caller that emits the
+    // wrong event cannot silently destroy a master agent's context mid-task.
+    if (this.session.parentOf(sessionId)) return
     const workspace = parseSessionWorkspace(sessionId)
-    if (workspace !== 'assistant' && workspace !== 'code' && workspace !== 'telegram' && workspace !== 'studio') return
+    if (workspace !== 'assistant' && workspace !== 'code' && workspace !== 'telegram') return
+    // MULTI-SESSION: the new session gets its OWN conversation key, which has no
+    // window, digest, plan or scope yet — so there is nothing to wipe, and wiping
+    // is exactly what must NOT happen here. This listener fires synchronously from
+    // `session.create()`, so with the old shared workspace key merely clicking
+    // "New chat" destroyed the live context (and the todo plan) of whichever
+    // session was still RUNNING, before that run was even cancelled.
+    if (ChatService.MULTI_SESSION_WORKSPACES.has(workspace) && typeof this.session.activeFor === 'function') {
+      const scoped = this.scopeKeyFor(workspace, sessionId)
+      if (this.sessionByKey.get(scoped) === sessionId) return
+      this.sessionByKey.set(scoped, sessionId)
+      log.debug('adopted new session (own scope)', sessionId)
+      return
+    }
     if (this.sessionByKey.get(workspace) === sessionId) return
     this.sessionByKey.set(workspace, sessionId)
+    // A CARRYOVER ROLL is creating this session, so the state below is not stale —
+    // it is exactly what we are about to seed into the new session. This listener
+    // fires SYNCHRONOUSLY from inside `session.create()`, so without the guard it
+    // wiped the todo plan a few statements before `resetConversation` could
+    // preserve it: the handoff text survived (it is seeded afterwards) but the
+    // live checklist — the "what is left" half — silently did not.
+    // `resetConversation` performs its own `memory.reset` immediately after, so
+    // skipping the wipe here loses nothing.
+    if (this.rollingOver !== null) {
+      log.debug('adopted new session (carryover roll — working state preserved)', sessionId)
+      return
+    }
     // A genuinely fresh session starts from a clean slate: drop the live window
     // AND the rolling digest so the previous conversation's gist can't bleed
     // into the new one (the digest is otherwise preserved across clears). The
     // current-plan working memory shares the digest's lifecycle — clear it too.
+    // The orchestrator's per-scope runtime and the cached compaction report are
+    // reset alongside, so the meter starts at 0% and the compaction dropdown
+    // doesn't seed from the previous session's cycle.
     this.memory.reset(workspace)
+    this.orchestrator.forgetScope?.(workspace)
+    this.memory.clearCompactionReport?.(workspace)
     this.workingMemory?.clear(workspace)
     log.debug('adopted new session', sessionId)
   }
@@ -415,18 +1099,39 @@ export class ChatService implements IChatService {
   /**
    * A session was permanently deleted. Drop every conversation→session cache
    * entry that pointed at it (there can be more than one, e.g. a bare workspace
-   * key and its voice conversation key) plus any in-flight task tracking, so the
+   * key and a session-scoped key) plus any in-flight task tracking, so the
    * NEXT turn for those conversations resolves/creates a fresh session instead
    * of binding to the now-missing session row (FK failure). The live memory
    * window is cleared too — its context belonged to the deleted session.
    */
   private onSessionDeleted(sessionId: string): void {
+    // Deleting the OPEN session of a multi-session workspace (SessionService has
+    // already dropped it as active by the time this fires) makes the next prompt
+    // there start fresh; see `freshSessionNext`.
+    const workspace = parseSessionWorkspace(sessionId)
+    if (
+      workspace &&
+      ChatService.MULTI_SESSION_WORKSPACES.has(workspace) &&
+      typeof this.session.activeFor === 'function' &&
+      !this.session.activeFor(workspace)
+    ) {
+      this.freshSessionNext.add(workspace)
+    }
     for (const [key, sid] of [...this.sessionByKey]) {
       if (sid !== sessionId) continue
       this.sessionByKey.delete(key)
       this.memory.clear(key)
-      const inFlight = this.activeTaskByKey.get(key)
-      if (inFlight) this.cancel(inFlight)
+      // The scope's runtime high-water belonged to the deleted session: a reused
+      // conversation key must not force an instant compaction on its next turn.
+      this.orchestrator.forgetScope?.(key)
+      // The session row is GONE, so there is nothing left for a closing seal turn
+      // to be appended to — suppress it rather than letting it try to persist
+      // against a deleted session (an FK failure) or into the cleared window.
+      const inFlight = this.activeTaskByKey.get(key) ?? this.lastTaskByKey.get(key)
+      if (inFlight && this.settling.has(inFlight)) {
+        this.markSuperseded(inFlight)
+        this.cancel(inFlight)
+      }
     }
   }
 
@@ -458,6 +1163,18 @@ export class ChatService implements IChatService {
       this.workspaceTasks.set(workspace, set)
     }
     set.add(taskId)
+  }
+}
+
+/** A persisted transcript row as the live-window turn it was remembered as. */
+function toChatMessage(m: SessionMessage): ChatMessage {
+  return {
+    role: m.role,
+    content: m.content,
+    ...(m.images && m.images.length > 0 ? { images: m.images } : {}),
+    ...(m.reasoning ? { reasoning: m.reasoning } : {}),
+    ...(m.toolUses && m.toolUses.length > 0 ? { toolUses: m.toolUses } : {}),
+    ...(m.toolResults && m.toolResults.length > 0 ? { toolResults: m.toolResults } : {})
   }
 }
 

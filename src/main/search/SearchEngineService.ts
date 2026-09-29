@@ -1,10 +1,10 @@
 import { execFile } from 'node:child_process'
 import { report } from '../core/ErrorReporter'
 import crypto from 'node:crypto'
-import os from 'node:os'
 import path from 'node:path'
 import fs from 'node:fs'
 import { createLogger } from '@shared/logger'
+import { dataDir } from '../core/paths'
 import type { IConfigService } from '../contracts'
 
 const log = createLogger('search-engine')
@@ -40,7 +40,7 @@ export class SearchEngineService {
   private readonly configDir: string
 
   constructor(private readonly config: IConfigService) {
-    this.configDir = path.join(os.homedir(), '.config', 'codexa', 'searxng')
+    this.configDir = path.join(dataDir(), 'searxng')
   }
 
   /** True once the endpoint has answered a probe (best-effort, may lag). */

@@ -1,13 +1,14 @@
 import type { OperationalLimits } from '@shared/settings'
 import type { WorkspaceId } from '@shared/types'
 import type { PathValidator } from '../../security/PathValidator'
+import type { SandboxPolicy } from '../../core/correlation'
 import type { Tool } from '../types'
-import { createFileTools } from './builtin/FileTools'
+import { createFileTools, type FileWriteHook } from './builtin/FileTools'
 import { createShellTools } from './builtin/ShellTools'
 import { createSearchTools } from './builtin/SearchTools'
 
 export { ToolRegistry } from './ToolRegistry'
-export { createFileTools } from './builtin/FileTools'
+export { createFileTools, type FileWriteHook } from './builtin/FileTools'
 export { createShellTools } from './builtin/ShellTools'
 export { createSearchTools } from './builtin/SearchTools'
 
@@ -34,11 +35,17 @@ export function createBuiltinTools(
   getRoot: (ws?: WorkspaceId) => string,
   getLimits: () => OperationalLimits,
   paths?: PathValidator,
-  isFullAccess?: (ws: WorkspaceId) => boolean
+  isFullAccess?: (ws: WorkspaceId) => boolean,
+  /** Pre-write hook for generation-scoped snapshots (revert/undo). Threaded into
+   *  the file tools so every agent write can be rolled back by its run. */
+  onFileWrite?: FileWriteHook,
+  /** The calling run's sandbox (a live background task) — the file, search and
+   *  shell tools jail to it. Read per call (it rides the correlation scope). */
+  getSandbox?: () => SandboxPolicy | undefined
 ): Tool[] {
   return [
-    ...createFileTools(getRoot, paths, isFullAccess),
-    ...createShellTools(getRoot, getLimits, isFullAccess),
-    ...createSearchTools(getRoot, paths, isFullAccess)
+    ...createFileTools(getRoot, paths, isFullAccess, onFileWrite, getSandbox),
+    ...createShellTools(getRoot, getLimits, isFullAccess, getSandbox),
+    ...createSearchTools(getRoot, paths, isFullAccess, getSandbox)
   ]
 }

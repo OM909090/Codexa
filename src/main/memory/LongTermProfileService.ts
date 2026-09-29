@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { report } from '../core/ErrorReporter'
 import { createLogger } from '@shared/logger'
-import type { AgentEvent, WorkspaceId } from '@shared/types'
-import type { IEventBus, IProfileService, ProfilePersistence } from '../contracts'
+import { isOwnerWorkspace, type AgentEvent, type WorkspaceId } from '@shared/types'
+import type { IEventBus, IProfileService, ProfileEntry, ProfileEntryKind, ProfilePersistence } from '../contracts'
 import { redactSecretsInText } from '../security/EnvScrubber'
 import { tokenService } from '../provider/TokenService'
 
@@ -22,10 +22,10 @@ const PROFILE_CONTEXT_TOKEN_BUDGET = 400
 /** Heading the long-term profile block is pinned under (kept stable for tests). */
 export const PROFILE_HEADING = '## Your long-term profile (how you work)'
 
-/** Owner surfaces only — a whatsapp contact never sees the owner's profile. */
-function ownerFacing(workspace: WorkspaceId): boolean {
-  return workspace === 'assistant' || workspace === 'code' || workspace === 'telegram'
-}
+/** Owner surfaces only — a whatsapp contact never sees the owner's profile.
+ *  Uses the SHARED owner predicate so this gate cannot drift from the knowledge
+ *  ones (it previously omitted `studio`). */
+const ownerFacing = isOwnerWorkspace
 
 /**
  * Tier-2 LONG-TERM memory (the "how the owner works" profile). It unifies the
@@ -107,6 +107,29 @@ export class LongTermProfileService implements IProfileService {
         recoverable: true,
         notify: false
       })
+    }
+  }
+
+  /**
+   * Structured, frequency-ranked read for the recall gateway.
+   *
+   * NOTE: no workspace argument and therefore NO owner gate here — the caller
+   * owns that decision, exactly as it does for the raw repositories. The gateway
+   * gates the whole profile store behind `isOwnerWorkspace` before it ever calls
+   * this, mirroring `contextFor`. Kept private-by-construction instead: the
+   * entries themselves are already secret-scrubbed on write (`commandStem`
+   * refuses a line carrying a secret, `addCodingStyle` refuses a note that
+   * redacts), so there is no secret to leak even if a future caller forgets.
+   */
+  entries(kind: ProfileEntryKind, limit: number): ProfileEntry[] {
+    if (!this.store) return []
+    const dbKind = kind === 'command' ? KIND_COMMAND : KIND_CODING_STYLE
+    const n = Math.max(1, Math.min(100, Math.floor(limit) || 1))
+    try {
+      return this.store.topByKind(SCOPE, dbKind, n).map((e) => ({ kind, text: e.text, count: e.count }))
+    } catch (err) {
+      log.warn(`profile entries read failed (${kind})`, err)
+      return []
     }
   }
 

@@ -4,11 +4,13 @@ import type {
   AppError,
   ChannelHealth,
   IslandState,
+  ReportedIssue,
   ToolFailure,
   VoiceState,
   WorkspaceId
 } from './types'
 import type { Settings } from './settings'
+import type { UpdateInfo } from './ipc'
 
 /**
  * The internal main-process event bus contract. Services emit these; the
@@ -20,7 +22,6 @@ export interface BusEvents {
   'agent:control': (control: import('./types').AgentControl) => void
   'island:state': (state: IslandState) => void
   'voice:state': (state: VoiceState) => void
-  'voice:speak': (text: string) => void
   /**
    * Synthesized TTS audio (data:audio/wav;base64,…) for the renderer to play,
    * plus the silence to leave AFTER it in ms.
@@ -35,12 +36,6 @@ export interface BusEvents {
   /** Barge-in: hard-clear the TTS pipeline + renderer audio queue immediately. */
   'voice:flush': () => void
   /**
-   * The agent explicitly chose to speak a line via the `say` tool. Only this
-   * text is synthesized in voice turns — the agent's raw reply text is NOT
-   * auto-spoken — so spoken replies stay short, deliberate, and low-latency.
-   */
-  'voice:say': (text: string) => void
-  /**
    * User-facing notice about the voice pipeline (e.g. KittenTTS unavailable →
    * we're falling back to Web Speech). Emitted by the engine so the renderer
    * can surface a toast/chip instead of the island silently pretending to
@@ -48,6 +43,12 @@ export interface BusEvents {
    * with an ASR result.
    */
   'voice:notice': (notice: import('./types').VoiceNotice) => void
+  /**
+   * The live voice runtime SPOKE a between-turn update (a background task's
+   * news) in a conversation. It is also recorded in that conversation's
+   * transcript as an assistant message; this event is for live display.
+   */
+  'live:narration': (event: { conversationKey: string; workspace: WorkspaceId; sessionId?: string; text: string; at: number }) => void
   'settings:changed': (settings: Settings) => void
   /**
    * The unified error contract. Any subsystem that hits a failure it can't
@@ -56,10 +57,18 @@ export interface BusEvents {
    * the "fail loud" spine — no subsystem may swallow an error without one.
    */
   'app:error': (err: AppError) => void
+  /**
+   * An AGENT reported an issue about its OWN operation via the `report_issue`
+   * tool — it tried something it believed it could do and it broke, in a way the
+   * runtime's own error reporting cannot detect. Distinct from `app:error`
+   * (runtime failures): this is the agent's self-report. The IssueRegistry
+   * retains a bounded ring; the RendererFanout forwards it so the Control Room
+   * re-pulls live. See {@link import('./types').ReportedIssue}.
+   */
+  'issue:reported': (issue: ReportedIssue) => void
   'workspace:active-changed': (workspace: WorkspaceId) => void
   'mcp:tools-changed': () => void
-  'browser:state': (state: import('./types').BrowserState) => void
-  'browser:action': (action: import('./types').BrowserAction) => void
+  'browser:frame': (frame: import('./types').BrowserFrame) => void
   'tool:approval-request': (req: import('./ipc').ToolApprovalRequest) => void
   /**
    * A pending approval was resolved WITHOUT a user response — its task was
@@ -69,9 +78,34 @@ export interface BusEvents {
    * user submits into the void).
    */
   'tool:approval-resolved': (taskId: string, toolId: string) => void
+  /**
+   * The agent raised an interactive question batch (`ask_questions` tool). The
+   * RendererFanout forwards it so the UI shows a form; the owner's answers return
+   * via the `ask:respond` IPC. See {@link import('./ipc').AskRequest}.
+   */
+  'ask:request': (req: import('./ipc').AskRequest) => void
+  /**
+   * A pending ask was resolved WITHOUT a submitted answer — auto-picked to the
+   * recommended options on timeout, or its task was cancelled. The renderer uses
+   * it to dismiss the now-stale form.
+   */
+  'ask:resolved': (id: string) => void
   'terminal:data': (payload: { id: string; data: string }) => void
   'dep:check-result': (payload: { missing: string[]; present: string[] }) => void
+  /** An update-availability check found a newer version on the web feed. The
+   *  RendererFanout forwards it so the UI can show an "update available" banner. */
+  'update:available': (info: UpdateInfo) => void
   'session:created': (sessionId: string) => void
+  /**
+   * A SUBAGENT's nested session was created under `parentSessionId`.
+   *
+   * Deliberately NOT `session:created`. That event means "the user started a new
+   * conversation", and ChatService reacts by rebinding the workspace's active
+   * session and WIPING its live memory window plus its todo plan. A master agent
+   * launching a helper must not detonate its own context, so subagent sessions
+   * are announced here and the destructive adopt path never sees them.
+   */
+  'session:childCreated': (sessionId: string, parentSessionId: string) => void
   'session:history': (sessionId: string, messages: import('./ipc').SessionMessage[]) => void
   /**
    * A session was permanently deleted (transcript removed). ChatService listens
@@ -104,14 +138,13 @@ export interface BusEvents {
   'episode:recorded': (episode: import('./ipc').Episode) => void
   /** The marketplace changed (install/uninstall/enable/status) → renderer refresh. */
   'marketplace:changed': () => void
-  /** A Content Studio timeline changed (create/edit/render/delete) → renderer refresh. */
-  'studio:changed': (payload: { id: string }) => void
-  /** The studio recorded a gathered/generated/rendered asset → File dock refresh. */
-  'studio:asset': (payload: { timelineId: string; asset: import('./video').StudioAsset }) => void
-  /** The studio started/finished fetching or making something → live UI status. */
-  'studio:gathering': (payload: import('./video').StudioGathering) => void
-  /** A multi-agent orchestration (Swarm) run emitted a progress update. */
-  'orchestration:event': (event: import('./orchestration').OrchEvent) => void
+  /**
+   * The swarm (multi-agent work on the Code workspace's open project) emitted a
+   * state change: a run/agent transition, a message between participants, a
+   * shared-document entry, a knowledge-graph link, or one line of an agent's
+   * private trace. The Swarm panel reduces this stream into its whole view.
+   */
+  'swarm:event': (event: import('./swarm').SwarmEvent) => void
   /**
    * A tool result came back with `isError`. Emitted in ADDITION to — never a
    * replacement for — the existing `agent:event` `tool_result { isError }`
@@ -166,12 +199,6 @@ export interface BusEvents {
    * still applied once it mounts (mount-race safe).
    */
   'whiteboard:draw': (payload: { workspace: WorkspaceId }) => void
-  /**
-   * A browser navigation / in-page DOM change invalidated the last `snapshot()`
-   * / `inspectAt()` ref map (`reason` says why), signalling that a fresh
-   * snapshot is needed before acting on a stale `data-codexa-ref`.
-   */
-  'browser:clickmap-stale': (reason: string) => void
 }
 
 export type BusEventName = keyof BusEvents

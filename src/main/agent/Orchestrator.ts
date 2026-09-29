@@ -1,7 +1,8 @@
-import type { AgentEvent, ChatMessage, ToolResultPayload, WorkspaceId } from '@shared/types'
+import { COMPACTION_NOTICE_PREFIX, isHardIsolatedWorkspace, sessionIdForScopeKey, type AgentEvent, type ChatMessage, type CompactionReport, type ContextState, type ToolResultPayload, type WorkspaceId } from '@shared/types'
 import type { EpisodeOutcome, ToolApprovalRequest } from '@shared/ipc'
-import { createLogger } from '@shared/logger'
+import { createLogger, logEvent } from '@shared/logger'
 import { redactSecretsInText } from '../security/EnvScrubber'
+import { reportError } from '../core/ErrorReporter'
 import {
   ARTIFACT_TOOL,
   artifactStreamAdvance,
@@ -16,18 +17,95 @@ import type {
   IEventBus,
   IIdentityService,
   IKnowledgeService,
+  ILiveRunHooks,
   IMemoryService,
   IOrchestrator,
   IProviderService,
+  IResourceLeases,
   IToolRegistry,
   IWorkingMemoryService,
+  ContextStatePersistence,
+  LiveRunRef,
+  MessageRef,
+  ProviderCallOptions,
+  ProviderErrorKind,
   RunOptions,
   ToolResult
 } from '../contracts'
+import { isLiveOnlyTool } from '../live/policy'
+import { resourceLabel } from '../live/ResourceBroker'
 import { ContextAssembler } from './context'
+import type { AssembledContext } from './context/ContextAssembler'
+import { ContextLedger } from './context/contextLedger'
+import { digestBudgetFor, needsCompactPrompt, needsMinimalTools } from './context/volatileBudget'
 import { isTrivialTurn, CORE_TOOL_NAMES } from './context/triviality'
+import { summarizeForCompaction } from './context/compactionSummarizer'
 import { isImageContentRejection, isPermanentProviderError } from '../provider/wire'
-import { estimateToolTokens } from '../provider/TokenService'
+import { estimateMessageTokens, estimateToolTokens } from '../provider/TokenService'
+import { warmModelWithin } from '../provider/warmWithin'
+import { LoopDetector, loopRefusalText, type LoopVerdict } from './loopDetector'
+import {
+  LOAD_TOOLS_NAME,
+  LAZY_GROUPS,
+  MINIMAL_TOOL_NAMES,
+  groupsPresent,
+  loadToolsDefinitionFor,
+  normalizeGroups,
+  toolGroupOf
+} from './tools/toolGroups'
+
+/** Shared empty group set = CORE-tools-only baseline for a typed conversation
+ *  that has not activated any lazy group yet. (A distinct value from `undefined`,
+ *  which means "no gating / full catalog" — used only by subagents and tests.) */
+const NO_TOOL_GROUPS: ReadonlySet<string> = new Set<string>()
+
+/**
+ * Lazy groups a VOICE / island turn starts with.
+ *
+ * Voice used to pass `undefined` here, which means "no gating at all" — so the
+ * two most latency-sensitive surfaces in the app shipped the FULL ~17.7k-token
+ * tool catalog on every step, including the video and swarm tools,
+ * none of which a spoken turn can use. Their own system prompts are only ~1k
+ * tokens, so the schemas were ~94% of the fixed overhead.
+ *
+ * Seeding the browser group preserves part of what voice is FOR (driving things
+ * hands-free) without a `load_tools` round-trip on the common path, and still
+ * lets the agent activate anything else on demand — the union is taken in
+ * {@link Orchestrator.activeGroupsFor}, so a group loaded mid-conversation
+ * persists exactly as it does for typed turns.
+ */
+const VOICE_DEFAULT_GROUPS: ReadonlySet<string> = new Set<string>(['browser', 'computer'])
+
+/**
+ * Tool steps the live MAIN assistant may take in one spoken turn before it is
+ * reminded that real work belongs in a background task. The owner is waiting on
+ * the reply; three quick lookups is a lot of silence already.
+ */
+const MAIN_TOOL_STEP_NUDGE = 3
+
+/** Provider options for every model call of a live WORKER run: background
+ *  patience (see ProviderCallOptions.patience). Main and typed runs send none. */
+const WORKER_CALL_OPTIONS: ProviderCallOptions = Object.freeze({ patience: 'background' })
+
+/**
+ * How many consecutive runs a lazy tool group may go UNUSED before it is
+ * unloaded from a conversation.
+ *
+ * Lazy loading only bounds context if groups can also be UNLOADED. Activation
+ * was permanent for the life of a conversation, which is fine for a short-lived
+ * chat but wrong for a LONG-LIVED one: telegram/whatsapp run a single continuing
+ * conversation, so one `load_tools(['browser'])` to do some research meant every
+ * later message in that channel — forever — re-sent the browser schemas it never
+ * touched again. Groups accumulated until the "lean" catalog was effectively the
+ * full one (the observed ~13k tool overhead on telegram).
+ *
+ * 3 runs is deliberately forgiving: a group stays warm across a follow-up or two
+ * ("now try the other page"), so the common multi-turn flow never pays a
+ * re-`load_tools` round-trip, while a group used once and abandoned decays.
+ * Re-activation is always one cheap `load_tools` call away, so the cost of
+ * expiring too eagerly is bounded and self-correcting.
+ */
+const TOOL_GROUP_IDLE_RUNS = 3
 
 // The pure system-prompt composer now lives in the context engine
 // (src/main/agent/context/). Re-exported here so existing importers and tests
@@ -52,33 +130,6 @@ const DEFAULT_MAX_TOKENS = 2_000_000
 
 /** Maximum size of a single tool input JSON (bytes) before rejection. */
 const MAX_TOOL_INPUT_BYTES = 524_288 // 512 KiB
-
-/**
- * Loop detection: if the same tool+args fingerprint repeats this many times
- * consecutively, the agent is stuck and we break the loop.
- */
-const LOOP_REPEAT_THRESHOLD = 3
-
-/**
- * Tools whose repeated IDENTICAL calls are legitimate — observation / capture /
- * wait actions. During desktop control the agent screenshots, re-reads window
- * state, or waits between actions with the very same arguments, so a repeated
- * fingerprint here is NOT a stuck loop. These are never loop-blocked (the
- * per-task step ceiling still bounds them). Matched by name or by a
- * screenshot/snapshot substring so new capture tools are covered automatically.
- */
-const LOOP_EXEMPT_TOOLS = new Set<string>([
-  'desktop_screenshot',
-  'desktop_snapshot',
-  'desktop_cursor_position',
-  'desktop_list_windows',
-  'desktop_active_window',
-  'desktop_wait',
-  'share_screenshot'
-])
-function isLoopExempt(name: string): boolean {
-  return LOOP_EXEMPT_TOOLS.has(name) || /screenshot|snapshot/i.test(name)
-}
 
 /** Tool-input keys that name a filesystem path, harvested into the episode's
  *  `filesTouched` trail. Covers the built-in file/search/shell tools' schemas. */
@@ -117,10 +168,7 @@ function toEpisodeOutcome(reason: DoneReason): EpisodeOutcome {
 }
 
 /**
-]
-
-
-777* Classify a provider stream `error` message into a terminal stop reason:
+ * Classify a provider stream `error` message into a terminal stop reason:
  *   • HTTP 429 / rate-limit / quota                → `rate_limited` (recoverable);
  *   • a PERMANENT client error (4xx other than 408/425/429) OR a gateway
  *     COOLDOWN replay ("reset after Nm" / REQUEST_BODY_INVALID / "improperly
@@ -129,7 +177,35 @@ function toEpisodeOutcome(reason: DoneReason): EpisodeOutcome {
  *     the loop that made one bad image knock out every workspace for ~2 min);
  *   • anything else (5xx, overloaded, network blip) → `model_error` (recoverable).
  */
-export function classifyProviderError(message?: string): DoneReason {
+export function classifyProviderError(message?: string, kind?: ProviderErrorKind): DoneReason {
+  // Prefer the TYPED kind decided at the provider source (from the real HTTP
+  // status) over substring-matching the prose — the latter is brittle across
+  // providers/proxies/locales. Only the UNAMBIGUOUS kinds are mapped here;
+  // `context_overflow` and `unknown` deliberately fall through to the existing
+  // message logic so those paths behave exactly as before.
+  switch (kind) {
+    case 'rate_limit':
+      return 'rate_limited'
+    // The request exceeded the model window. Not recoverable AS-IS — but it is
+    // exactly what compaction is for, so it maps to the recoverable
+    // `context_exhausted`, whose auto-resume compacts (fold + summary + fresh
+    // prompt) and rebuilds a smaller request. It used to fall through to the
+    // message logic, which read the 400 as permanent and ended the task.
+    case 'context_overflow':
+      return 'context_exhausted'
+    case 'auth':
+    case 'permanent':
+    case 'cooldown':
+    case 'image_rejected':
+    // No local slot: resuming would only queue again behind the same work.
+    case 'busy':
+      return 'error'
+    case 'overloaded':
+    case 'network':
+      return 'model_error'
+    default:
+      break
+  }
   if (isRateLimitError(message)) return 'rate_limited'
   if (isPermanentProviderError(message)) return 'error'
   // An image-CONTENT rejection often arrives mid-stream as a status-less error
@@ -156,10 +232,43 @@ function isRateLimitError(message?: string): boolean {
   )
 }
 
+/**
+ * Fraction of the usable capacity the IN-FLIGHT request may reach before the run
+ * rebuilds it from durable memory (see the mid-run check in the ReAct loop). The
+ * persistent context can be well under the compaction threshold while a run's
+ * live request carries full tool outputs and screenshots; past this point the
+ * next step would not fit, and rebuilding drops only those one-off payloads.
+ */
+const TRANSIENT_REBUILD_RATIO = 0.95
+
 /** Default cap on automatic resume attempts after a recoverable abnormal stop.
  *  Overridable via `getLimits().autoResumeMax`. Bounded so a persistently-
  *  failing task fails fast instead of resuming forever. */
 const DEFAULT_AUTO_RESUME = 2
+
+/**
+ * How many times a single STALLED turn — one that called no tool AND produced
+ * no visible text — is re-requested IN PLACE before the run gives up on it.
+ *
+ * This is the guard for an intermittent EMPTY completion, the most common cause
+ * of a long agentic run "auto-stopping mid-work": the provider/proxy sometimes
+ * returns a turn with no tool_calls, no text, and sometimes no usage at all (an
+ * upstream drop, or a thinking model that emitted only a thinking block). The
+ * loop USED to treat any no-tool turn after step 0 as a clean `end_turn`, so a
+ * single dropped reply silently ended the task. Because these empties are
+ * transient — interleaved with many successful multi-tool turns — re-requesting
+ * the same step a few times (with a short backoff) clears the blip and the agent
+ * keeps going. Reset on every productive turn, so this bounds only a CONSECUTIVE
+ * empty streak; a persistent empty still stops with a clear error rather than
+ * looping forever.
+ */
+const MAX_EMPTY_TURN_RETRIES = 5
+
+/** Backoff between in-place empty-turn retries. Short: an empty completion comes
+ *  back almost instantly (nothing was generated), so this only spaces the
+ *  retries enough not to hammer a hiccuping proxy — the real request latency
+ *  does the rest. */
+const EMPTY_TURN_RETRY_BACKOFF_MS = 400
 
 /** Backoff before an automatic resume attempt. Deliberately short: the provider
  *  layer already applies its own multi-second retry ladder for transient
@@ -217,56 +326,6 @@ interface PendingToolCall {
 }
 
 /**
- * Tracks tool call patterns for loop detection. Detects when the model is
- * stuck calling the same tool with the same arguments in a tight cycle.
- */
-class LoopDetector {
-  // Fixed-capacity ring buffer: avoids the O(n) array shift on every record and
-  // never grows unbounded. `count` tracks how many slots are populated (<= cap).
-  private readonly maxHistory = 20
-  private readonly ring: (string | undefined)[] = new Array(this.maxHistory)
-  private head = 0
-  private count = 0
-
-  /** Record a tool call and return true if a loop is detected. */
-  record(name: string, inputJson: string): boolean {
-    // Fingerprint over the FULL args, not a prefix: two distinct large tool
-    // inputs that share a long common prefix must not collide and trip a false
-    // "loop detected" that kills a legitimate multi-step edit.
-    const fp = `${name}:${simpleHash(inputJson)}`
-    this.ring[this.head] = fp
-    this.head = (this.head + 1) % this.maxHistory
-    if (this.count < this.maxHistory) this.count++
-
-    // Observation/capture/wait tools legitimately repeat with identical args —
-    // never flag them as a loop (history is still recorded above so a genuine
-    // loop of OTHER tools around them is still detected).
-    if (isLoopExempt(name)) return false
-
-    if (this.count < LOOP_REPEAT_THRESHOLD) return false
-    // Walk backwards from the most-recent slot counting identical fingerprints.
-    const mostRecent = (this.head - 1 + this.maxHistory) % this.maxHistory
-    const last = this.ring[mostRecent]
-    let consecutive = 0
-    for (let i = 0; i < this.count; i++) {
-      const idx = (mostRecent - i + this.maxHistory) % this.maxHistory
-      if (this.ring[idx] === last) consecutive++
-      else break
-    }
-    return consecutive >= LOOP_REPEAT_THRESHOLD
-  }
-}
-
-/** Simple string hash for fingerprinting (not cryptographic). */
-function simpleHash(s: string): string {
-  let h = 0
-  for (let i = 0; i < s.length; i++) {
-    h = ((h << 5) - h + s.charCodeAt(i)) | 0
-  }
-  return h.toString(36)
-}
-
-/**
  * Runaway token-budget tracker. Accumulates FRESH input (cache reads are
  * EXCLUDED at the charge site in the ReAct loop) + output across a task turn and
  * reports when the ceiling is exceeded. Counting cache reads here would trip the
@@ -309,7 +368,8 @@ class TokenBudget {
  */
 interface DestructiveAware {
   /** `input` is optional: pass it so a tool whose danger depends on its
-   *  arguments (e.g. `run_swarm` with `fix`/`commit`) is classified correctly. */
+   *  arguments (e.g. `swarm_dispatch` with a `write`-granted agent) is
+   *  classified correctly. */
   isDestructive(name: string, input?: Record<string, unknown>): boolean
   /** Optional per-input approval reason. */
   approvalReason?(name: string, input: Record<string, unknown>): string | undefined
@@ -349,9 +409,9 @@ function isParallelSafeAware(reg: unknown): reg is ParallelSafeAware {
  * cannot see, captures again, and loops. Verified by building the real provider
  * body: live path → image present; replayed path → zero image parts.
  *
- * Only the LATEST frame per scope is retained, which is exactly what the wire
- * sends anyway (`pruneOldImages` keeps images on the newest image-bearing turn
- * only), so this adds no context cost and is bounded by construction.
+ * Only the LATEST frame per scope is retained, which is always within what the
+ * wire sends (`pruneOldImages` keeps the 3 most recent image-bearing turns), so
+ * this adds no context cost and is bounded by construction.
  */
 interface RetainedFrame {
   toolUseId: string
@@ -386,9 +446,14 @@ function reattachRetainedFrame(history: ChatMessage[], frame: RetainedFrame | un
 }
 
 /** Max characters of a single tool result folded into the LIVE model context
- *  (the compact persisted copy is capped separately). Bounds context growth
- *  from one huge read/command output. */
-const MAX_LIVE_RESULT_CHARS = 100_000
+ *  (the compact persisted copy is capped separately). Raised 100k → 400k for
+ *  Strategy-1: the live turn must see the tool's FULL output — a web search, a
+ *  file read, an accessibility tree — because truncating it here drops tokens
+ *  the very turn that needs them, and the model then re-runs the same tool or
+ *  hallucinates the missing part. The wire's fitToContext + the 85% compaction
+ *  seam remain the real budget enforcers; this is only a pathological backstop
+ *  (multi-megabyte dumps), not a context knob. */
+const MAX_LIVE_RESULT_CHARS = 400_000
 function capLiveResult(text: string): string {
   if (!text || text.length <= MAX_LIVE_RESULT_CHARS) return text
   return (
@@ -425,6 +490,75 @@ export class Orchestrator implements IOrchestrator {
    */
   private readonly retainedFrames = new Map<string, RetainedFrame>()
 
+  /**
+   * Lazy tool-group activation per conversation scope (memKey). Absent/empty ⇒
+   * only CORE tools are offered each step; the agent activates a heavy group
+   * (one of LAZY_GROUPS) on demand with the `load_tools` meta-tool, which the run
+   * loop intercepts to update this set. A group stays active while it is used and
+   * ages out after {@link TOOL_GROUP_IDLE_RUNS} idle runs (see beginToolRun).
+   * This is the lever that took the per-turn tool schema from ~22k
+   * tokens (full catalog every step) down to the small core set.
+   */
+  private readonly toolGroups = new Map<string, Map<string, number>>()
+
+  /**
+   * Per-conversation run counter, used to AGE OUT tool groups (see
+   * {@link TOOL_GROUP_IDLE_RUNS}). Incremented once per {@link run}, not per
+   * ReAct step, so a group activated mid-task stays available for the rest of
+   * that task.
+   */
+  private readonly toolRuns = new Map<string, number>()
+
+  /**
+   * The provider's REAL input-token count of the most recent REQUEST per
+   * conversation scope (memKey). Threaded into {@link ContextAssembler.assemble}
+   * as the overflow BACKSTOP only — it includes one-off payloads the persistent
+   * context rightly excludes. The ledger below also records it (persisted), so
+   * this map is just the hot copy for the current process.
+   */
+  private readonly lastInputByKey = new Map<string, number>()
+
+  /**
+   * The live-context ledger (see `context/contextLedger.ts`): per-scope
+   * calibration of the local estimate against real provider usage, the latest
+   * reading, peak and compaction count. It is the single source for the meter,
+   * the compaction trigger and the post-compaction baseline, and it persists
+   * through {@link ContextStatePersistence} so a restored session shows the
+   * reading it last had.
+   */
+  private readonly ledger: ContextLedger
+
+  /**
+   * taskId → the SESSION the run belongs to, for the duration of that run.
+   *
+   * Every event this orchestrator emits is stamped from here (see {@link emit})
+   * so a consumer showing ONE session's transcript can drop the events belonging
+   * to another. Registered at the top of {@link run} (before the first emit) and
+   * released in {@link finish}.
+   *
+   * Session-scoped conversation keys AND the permanent voice conversation get an
+   * entry (via {@link sessionIdForScopeKey} — the voice scope names its fixed
+   * session rather than parsing one); the bare/channel keys stay unstamped, so
+   * this stays empty on the single-session surfaces and their events keep
+   * flowing unstamped.
+   */
+  private readonly sessionByTask = new Map<string, string>()
+
+  /**
+   * The live runtime (voice main assistant + delegated background tasks), when
+   * attached. A run with `opts.live` set is composed, gated and steered through
+   * it; every other run ignores it.
+   */
+  private liveHooks?: ILiveRunHooks
+
+  /**
+   * Leases on the process-wide engines (browser, desktop driver, video studio)
+   * and MCP servers. EVERY run goes through it — a typed turn and a background
+   * task must not drive the same browser at once — so it is separate from the
+   * live hooks. Absent ⇒ no leasing (tests, lightweight wiring).
+   */
+  private leases?: IResourceLeases
+
   constructor(
     private readonly provider: IProviderService,
     private readonly tools: IToolRegistry,
@@ -445,7 +579,7 @@ export class Orchestrator implements IOrchestrator {
     /** Persists each remembered turn (assistant tool_use turn + compact
      *  tool_result turn) to the active session's transcript WITH its tool trail,
      *  so the agent's actions/results survive a restart. Optional. */
-    private readonly persistTurn?: (taskId: string, message: ChatMessage) => void,
+    private readonly persistTurn?: (taskId: string, message: ChatMessage) => MessageRef | undefined | void,
     /** Installed marketplace skills' combined playbook for a workspace, pinned
      *  into the system prompt. Optional (no-op when the marketplace is empty). */
     private readonly getSkillContext?: (workspace: WorkspaceId, prompt: string) => string,
@@ -465,6 +599,9 @@ export class Orchestrator implements IOrchestrator {
       /** Runaway ceiling (tokens) for one task turn, counting FRESH
        *  (non-cache-read) input + output. 0/absent ⇒ built-in default. */
       taskTokenBudget?: number
+      /** Write the post-compaction carryover with the LLM instead of the
+       *  deterministic digest. Absent ⇒ enabled (the default). */
+      llmCompaction?: boolean
     },
     /** Tier-1 working memory — supplies the agent's current-plan block, pinned
      *  right after identity. Optional (no-op when disabled / no database). */
@@ -483,8 +620,12 @@ export class Orchestrator implements IOrchestrator {
      *  mode). When true, the loop guard NEVER hard-blocks a repeated tool call —
      *  the owner is in control, so nothing is off-limits (it's still logged for
      *  observability). Optional — absent ⇒ the guard behaves normally. */
-    private readonly isFullAccess?: (workspace: WorkspaceId) => boolean
+    private readonly isFullAccess?: (workspace: WorkspaceId) => boolean,
+    /** Durable home of the live-context ledger + compaction watermark (the
+     *  `context_state` table). Optional — absent ⇒ the ledger is in-memory only. */
+    contextStore?: ContextStatePersistence | null
   ) {
+    this.ledger = new ContextLedger(contextStore ?? null)
     this.context = new ContextAssembler(this.provider, {
       memory: this.memory,
       workingMemory: this.workingMemory,
@@ -501,17 +642,76 @@ export class Orchestrator implements IOrchestrator {
       getVolatileBlockBudgetSum: () => {
         const l = this.getLimits?.()
         if (!l) return 0
-        return (l.memoryDigestTokenBudget ?? 0) + (l.knowledgeContextTokenBudget ?? 0) + (l.experienceTokenBudget ?? 0)
+        // Use the RESOLVED digest budget (window-scaled when unset), not the raw
+        // setting. MemoryService renders the digest to this same resolved size, so
+        // if the ceiling were computed from the raw 0/`auto` value instead, a
+        // window-scaled digest would exceed the shared volatile budget and be
+        // dropped whole — silently removing session continuity from the prompt.
+        const window = typeof this.provider.contextWindowFor === 'function' ? this.provider.contextWindowFor() : 0
+        const digest = digestBudgetFor(window, l.memoryDigestTokenBudget ?? 0)
+        return digest + (l.knowledgeContextTokenBudget ?? 0) + (l.experienceTokenBudget ?? 0)
       },
       // Cap the per-turn verbatim history so a large model window doesn't re-send
       // hundreds of thousands of tokens every step (the dominant token drain).
-      getHistoryBudgetCap: () => this.getLimits?.().historyTokenBudget ?? 0
+      getHistoryBudgetCap: () => this.getLimits?.().historyTokenBudget ?? 0,
+      // The SAME resolver MemoryService renders the digest with, so the summary is
+      // asked to fit exactly the share of the prompt reserved for it.
+      getDigestTokenBudget: () => {
+        const window = typeof this.provider.contextWindowFor === 'function' ? this.provider.contextWindowFor() : 0
+        return digestBudgetFor(window, this.getLimits?.().memoryDigestTokenBudget ?? 0)
+      }
     })
+  }
+
+  /** Attach the live runtime and/or the engine lease broker (composition root). */
+  attachLive(live: { hooks?: ILiveRunHooks; leases?: IResourceLeases }): void {
+    if (live.hooks) this.liveHooks = live.hooks
+    if (live.leases) this.leases = live.leases
+  }
+
+  /**
+   * The tool gate for one run. Ordinary runs never see the live-only tools (task
+   * controls, report_progress, ask_parent); a live run sees exactly what its role
+   * allows. Applied to the offered catalog AND to execution.
+   */
+  private toolGateFor(live: LiveRunRef | undefined): (name: string) => boolean {
+    const hooks = this.liveHooks
+    if (!live || !hooks) return (name) => !isLiveOnlyTool(name)
+    return (name) => name === LOAD_TOOLS_NAME ? live.role === 'worker' : hooks.allows(live, name)
+  }
+
+  /** The latest live-context reading for a session (IPC: the gauge's hydrate). */
+  contextStateForSession(sessionId: string): ContextState | null {
+    return sessionId ? this.ledger.latestForSession(sessionId) : null
+  }
+
+  /** The latest live-context reading for one memory scope (e.g. `whatsapp#<jid>`). */
+  contextStateForScope(scope: string): ContextState | null {
+    return scope ? this.ledger.latest(scope) : null
   }
 
   async run(opts: RunOptions): Promise<void> {
     const { taskId, workspace, prompt, signal } = opts
     const memKey = opts.memoryKey ?? workspace
+    // LIVE RUNTIME role (the voice session's main assistant, or a delegated
+    // background task). Honoured only when the live runtime is attached — without
+    // it the run is an ordinary turn, never a half-configured live one.
+    const live: LiveRunRef | undefined = opts.live && this.liveHooks ? opts.live : undefined
+    if (opts.live && !live) log.warn('live run requested but no live runtime is attached — running as a normal turn', { taskId })
+    const toolAllowed = this.toolGateFor(live)
+
+    // Bind this run to its SESSION before anything is emitted, so even the first
+    // `started` event carries it. The voice scope maps to its permanent session
+    // (not undefined): an unstamped spoken turn fails open in the reducer and
+    // renders into whichever TYPED session is on screen. Bare/channel scope keys
+    // stay unstamped — those surfaces are single-session and stay unstamped.
+    const runSessionId = sessionIdForScopeKey(memKey)
+    if (runSessionId) this.sessionByTask.set(taskId, runSessionId)
+
+    // Advance this conversation's run counter and unload tool groups it has
+    // stopped using. Must run BEFORE the context assembly below, because the
+    // context breakdown reports the tool cost of the very set this decides.
+    this.beginToolRun(memKey)
 
     // Voice/island turns fit a tighter per-turn history budget (inside the
     // context engine) to lower time-to-first-token, and log first-token latency.
@@ -549,15 +749,54 @@ export class Orchestrator implements IOrchestrator {
     // volatile-block cap + the history-fit); the Orchestrator keeps the bus +
     // logger, so notices/logs keep their existing shape and scope.
     const island = !!opts.island
-    const ctx = await this.context.assemble({
-      workspace,
-      memKey,
-      prompt,
-      voice: !!opts.voice,
-      island,
-      voiceTurn,
-      signal
-    })
+    // Measure the TOOL SCHEMAS this turn will send, BEFORE assembling. Two
+    // consumers need the same number and it must be the same number:
+    //   • the compaction trigger (the wire bills tool schemas against the window,
+    //     so a trigger that ignores them lands above the wire's fitting ceiling —
+    //     see `compactTriggerFor`);
+    //   • the meter's context breakdown further down.
+    // Computed once here and reused, so this is not extra work: the breakdown
+    // already built exactly this list, just later.
+    //
+    // Warm the model registry FIRST so the reserve is sized against the REAL
+    // window. `measureTurnTools` reads `contextWindowFor()` synchronously, and on
+    // a cold start (or right after a provider switch flushes the caches) that
+    // answers with the 200K default for a 1M-window model — the trigger then
+    // fired at ~5x the intended rate for exactly one turn. The assembler's own
+    // warm below becomes a no-op once this has run. Bounded: a provider that
+    // hangs on `/models` must not hold the turn before it has even started.
+    await warmModelWithin(this.provider)
+    const turnTools = this.measureTurnTools(workspace, memKey, voiceTurn, live, toolAllowed)
+    // One assembly input for the turn start AND for any forced re-assembly later
+    // in the run (mid-run compaction, provider overflow) — the only differences are
+    // `force` and the calibration/backstop readings, which are re-read each time.
+    const assemble = (force?: 'mid_run' | 'context_exhausted'): Promise<AssembledContext> =>
+      this.context.assemble({
+        workspace,
+        memKey,
+        prompt,
+        voice: !!opts.voice,
+        island,
+        voiceTurn,
+        toolReserve: turnTools.reserve,
+        // Every local estimate the decision uses is scaled by this conversation's
+        // measured real/estimate ratio — the same number the meter applies.
+        calibration: this.ledger.calibrationFor(memKey).ratio,
+        // Backstop only: the provider's REAL last input (includes one-off payloads).
+        lastInputTokens: this.lastInputByKey.get(memKey),
+        // Let the seam AWAIT the LLM summary when it compacts, so this turn's context
+        // already carries it instead of running on the mechanical digest while the
+        // summary lands later (the compaction race).
+        llmCompaction: this.getLimits?.().llmCompaction !== false,
+        ...(force ? { force, anchor: prompt } : {}),
+        // A live run's role prompt replaces the workspace's typed/voice base. Read
+        // fresh on every assembly: the main assistant's TASKS block changes as
+        // background tasks report.
+        ...(live && this.liveHooks ? { live: { role: live.role, ...this.liveHooks.promptFor(live, { workspace, memKey, taskId }) } } : {}),
+        signal
+      })
+    let ctx = await assemble()
+
 
     if (voiceTurn) {
       // Log-only latency instrumentation: the fitted budget this voice turn ran
@@ -574,13 +813,7 @@ export class Orchestrator implements IOrchestrator {
       })
     }
     if (ctx.compaction && ctx.compaction.compactedMessages > 0) {
-      this.emit({
-        type: 'notice',
-        taskId,
-        workspace,
-        text: `Context compacted: ${ctx.compaction.compactedMessages} older message(s) moved into the durable session summary.`,
-        level: 'info'
-      })
+      this.announceCompaction(taskId, workspace, memKey, ctx, opts.sessionId)
     }
     // A single-session channel (voice/island + the one continuing Telegram
     // session) still over the hard, registry-derived threshold AFTER compaction
@@ -600,34 +833,72 @@ export class Orchestrator implements IOrchestrator {
       })
     }
 
-    const systemMessages = ctx.systemMessages
-    const historyBudget = ctx.historyBudget
+    // Mutable: a mid-run compaction re-assembles the prompt (the digest changed),
+    // and the rebuilt request must carry the NEW system messages — the old
+    // context_exhausted resume rebuilt the history from compacted memory but kept
+    // the stale system prompt, so the turns it had just folded were in neither.
+    let systemMessages = ctx.systemMessages
 
-    // One-shot CONTEXT BREAKDOWN for the UI meter's hover: the fixed prompt-side
-    // overhead re-sent every step — system prompt + memory + skills (from the
-    // assembler) plus the tool schemas and their MCP subset (estimated here).
-    // All local estimates (the provider returns only the grand total). Best-
-    // effort: a breakdown failure must never affect the turn.
-    try {
-      const toolDefs = this.tools.listFor(workspace)
-      const isMcpDef = (d: unknown): boolean => {
-        const n = (d as { function?: { name?: unknown } })?.function?.name
-        return typeof n === 'string' && n.startsWith('mcp__')
+    // CONTEXT BREAKDOWN for the UI meter's hover: the fixed prompt-side overhead
+    // re-sent every step — system prompt + memory + skills (from the assembler)
+    // plus the tool schemas and their MCP subset (estimated here). All local
+    // estimates (the provider returns only the grand total). Re-emitted after a
+    // mid-run compaction. Best-effort: a breakdown failure must never affect the turn.
+    const emitBreakdown = (): void => {
+      try {
+        // Reuse the very set measured for the compaction trigger above, so the meter
+        // charges for exactly what the request pays for AND the two numbers can
+        // never drift apart.
+        const isMcpDef = (d: unknown): boolean => {
+          const n = (d as { function?: { name?: unknown } })?.function?.name
+          return typeof n === 'string' && n.startsWith('mcp__')
+        }
+        this.emit({
+          type: 'context_breakdown',
+          taskId,
+          workspace,
+          systemPrompt: ctx.breakdown.systemPrompt,
+          memory: ctx.breakdown.memory,
+          skills: ctx.breakdown.skills,
+          tools: turnTools.reserve,
+          mcp: estimateToolTokens(turnTools.defs.filter(isMcpDef)),
+          contextWindow: ctx.contextWindow,
+          compactionThreshold: ctx.compactionThreshold,
+          historyTokens: ctx.historyTokens,
+          historyTrigger: ctx.historyTrigger,
+          // The effective capacity the live-context bar fills toward (window −
+          // reserved output − safety margin). Emitted so the renderer divides by
+          // the same number the 85% trigger is a fraction of.
+          usableContext: ctx.usableContext
+        })
+      } catch (err) {
+        log.warn('context breakdown failed', err)
       }
-      this.emit({
-        type: 'context_breakdown',
-        taskId,
-        workspace,
-        systemPrompt: ctx.breakdown.systemPrompt,
-        memory: ctx.breakdown.memory,
-        skills: ctx.breakdown.skills,
-        tools: estimateToolTokens(toolDefs),
-        mcp: estimateToolTokens(toolDefs.filter(isMcpDef)),
-        contextWindow: ctx.contextWindow
-      })
-    } catch (err) {
-      log.warn('context breakdown failed', err)
     }
+    emitBreakdown()
+
+    // THE LIVE-CONTEXT READING, re-measured whenever it can have changed: now
+    // (the post-assembly / post-compaction baseline), after every step's memory
+    // writes, and after a mid-run compaction. `toolTokens` is the schema cost the
+    // last step actually sent (a `load_tools` mid-run widens it).
+    let stepToolTokens = turnTools.reserve
+    const measureContext = (): ContextState => {
+      const state = this.ledger.measure(
+        memKey,
+        {
+          workspace,
+          overheadTokens: ctx.systemTokens + stepToolTokens,
+          historyTokens: this.memory?.estimatedTokensFor?.(memKey) ?? ctx.historyTokens,
+          usableContext: ctx.usableContext,
+          contextWindow: ctx.contextWindow,
+          compactionThreshold: ctx.compactionThreshold
+        },
+        opts.sessionId
+      )
+      this.emit({ type: 'context_state', taskId, ...state })
+      return state
+    }
+    measureContext()
 
     // Vision capability of the current model gates screenshot tools in
     // streamTurn (text-only models must not call *_screenshot tools). Read live
@@ -664,6 +935,30 @@ export class Orchestrator implements IOrchestrator {
     }
     let messages: ChatMessage[] = rebuildMessages()
 
+    // FORCED COMPACTION — mid-run (the context crossed the threshold between two
+    // steps) or after a provider overflow. The same pipeline as the turn-start
+    // seam; afterwards the request is rebuilt on the fresh system prompt and the
+    // compacted memory. If a forced cycle could not shed anything (the window is
+    // already at its floor), `midRunFloor` stops the next step from retrying
+    // until the context has grown by another 5% of usable — no fold loop.
+    let midRunFloor = 0
+    const recompact = async (force: 'mid_run' | 'context_exhausted'): Promise<void> => {
+      try {
+        const next = await assemble(force)
+        ctx = next
+        systemMessages = next.systemMessages
+        if (next.compaction && next.compaction.compactedMessages > 0) {
+          this.announceCompaction(taskId, workspace, memKey, next, opts.sessionId)
+        }
+        emitBreakdown()
+      } catch (err) {
+        log.warn('forced compaction failed; continuing on the current context', { taskId, force, err })
+      }
+      messages = rebuildMessages()
+      const after = measureContext()
+      midRunFloor = after.contextTokens + Math.floor(ctx.usableContext * 0.05)
+    }
+
     // Episode accumulators: assembled deterministically as the task runs and
     // recorded on the finish path (off the ReAct loop). Captures the tools it
     // used, files it touched, errors it hit, and how many steps it took.
@@ -697,7 +992,17 @@ export class Orchestrator implements IOrchestrator {
         filesTouched,
         errors
       }
-      this.episodes?.record(draft)
+      // The episode log is bookkeeping. A throw from it must never cost the
+      // run its terminal `done`, which is what ends the task in the UI and
+      // carries the real stop reason.
+      try {
+        this.episodes?.record(draft)
+      } catch (err) {
+        log.warn('episode record failed; finishing the run anyway', taskId, err)
+      }
+      // Write the ledger through ONCE per run (not per step): the reading a
+      // restored session's gauge hydrates from is the one it ended the run on.
+      this.ledger.persist(memKey, opts.sessionId)
       return this.finish(taskId, workspace, reason)
     }
 
@@ -720,11 +1025,17 @@ export class Orchestrator implements IOrchestrator {
       configuredBudget === 0 ? Number.POSITIVE_INFINITY : configuredBudget
     )
 
+    // Set when the attempt that just stopped did so because the provider had
+    // already retried its request and given up. Reset at the start of every
+    // attempt, so it always describes the most recent stop.
+    let providerRetriesExhausted = false
+
     // The single-attempt ReAct loop. Returns a terminal DoneReason instead of
     // finalizing, so the auto-resume driver below can re-enter it on a
     // recoverable abnormal stop while preserving progress (durable memory + the
     // episode accumulators above).
     const runReactLoop = async (): Promise<DoneReason> => {
+      providerRetriesExhausted = false
       /**
        * A tool_use turn was persisted and its matching tool_result turn has NOT
        * been (Wave 3.1). Sealed on every exit path by the `finally` below.
@@ -737,35 +1048,97 @@ export class Orchestrator implements IOrchestrator {
        * called the tool at all: it re-plans from scratch and may repeat a
        * destructive action it already performed. Sealing writes the truth instead.
        */
-      let unsealed: { calls: Array<{ id: string; name: string }>; note: string } | null = null
+      let unsealed: {
+        calls: Array<{ id: string; name: string }>
+        note: string
+        /**
+         * The LIVE, in-progress result slots of the batch these calls belong to
+         * (same array `execCall` writes into, index-aligned with `calls`), or null
+         * before the batch starts. A slot is `undefined` while its call has not
+         * produced a result yet.
+         *
+         * WHY: the seal below used to stamp EVERY owed call "did not complete",
+         * including calls that had ALREADY RUN — and the batch aborts check
+         * `signal.aborted` AFTER awaiting the tools, so the common case is that
+         * some (often all) of them finished. Durable memory then told the model a
+         * `write_file` / `send_message` / `run_command` never happened, so the next
+         * attempt re-ran it: a real side effect executed twice and reported as a
+         * first attempt. Keeping the produced results lets the seal write the
+         * truth per call instead of one blanket falsehood.
+         */
+        results: Array<ToolResultPayload | undefined> | null
+      } | null = null
 
       /**
        * Write the tool_result turn owed by `unsealed`, if any.
        *
-       * One result per call, marked `isError` so the model treats it as a failed
-       * step rather than a silent success, carrying WHY it never ran. Persisted to
-       * both memory and the transcript, exactly like a real results turn, so the
-       * rehydrated history is balanced.
+       * One result per call. A call that never produced a result is marked
+       * `isError` so the model treats it as a failed step rather than a silent
+       * success, carrying WHY it never ran; a call that DID complete keeps its real
+       * result (prefixed with why the run stopped, so the model knows not to repeat
+       * it). Persisted to both memory and the transcript, exactly like a real
+       * results turn, so the rehydrated history is balanced.
        */
       const sealToolUses = (): void => {
         const owed = unsealed
         unsealed = null
         if (!owed || opts.ephemeralPrompt) return
+        // Do NOT seal a conversation another task has already taken over. This
+        // runs in a `finally`, i.e. a microtask after the abort, by which point a
+        // superseding `start()` may already have appended the user's new message.
+        // Appending the seal then puts a tool_result turn AFTER an unrelated user
+        // turn: `repairToolPairs` sees the pair split and strips both sides, so
+        // the tool trail is lost and the transcript is permanently out of order.
+        // Leaving the tool_use unpaired is strictly better — the repair pass
+        // handles it on read, in place, without reordering anything.
+        if (opts.isSuperseded?.()) {
+          log.warn('skipping tool-use seal: conversation superseded', { taskId })
+          return
+        }
         const sealTurn: ChatMessage = {
           role: 'user',
           content: '',
-          toolResults: owed.calls.map((c) => ({
-            toolUseId: c.id,
-            content: `Tool ${c.name} did not complete: ${owed.note}`,
-            isError: true
-          }))
+          toolResults: owed.calls.map((c, i) => {
+            const done = owed.results?.[i]
+            // A result already exists for this call: record what it actually
+            // returned. The note still rides along (the model must know the run was
+            // interrupted here, so a follow-up continues from AFTER this effect),
+            // but the outcome is no longer misreported as "never ran". `isError`
+            // mirrors the real result so a successful mutation is not read as a
+            // failure and repeated.
+            if (done) {
+              return {
+                toolUseId: c.id,
+                content:
+                  `Tool ${c.name} already produced this result, then the run stopped before it ` +
+                  `could continue (${owed.note}). Do NOT repeat this call to "retry" it:\n${done.content}`,
+                isError: done.isError
+              }
+            }
+            return {
+              toolUseId: c.id,
+              content: `Tool ${c.name} did not complete: ${owed.note}`,
+              isError: true
+            }
+          })
         }
-        this.memory?.remember(memKey, sealTurn)
-        this.persistTurn?.(taskId, sealTurn)
+        // Cap the preserved text (and drop nothing else) exactly like the normal
+        // results path does — a sealed turn must not be the one place a 2 MB read
+        // lands in durable memory verbatim.
+        const compactSeal = compactToolResults(sealTurn)
+        // Persist FIRST so the memory entry carries its transcript row id (the
+        // compaction watermark's anchor). Same order at every durable write below.
+        const sealRef = this.persistTurn?.(taskId, compactSeal)
+        this.memory?.remember(memKey, compactSeal, sealRef || undefined)
       }
 
       try {
       const maxSteps = this.getLimits?.().maxSteps ?? DEFAULT_MAX_STEPS
+      // Consecutive stalled/empty turns re-requested in place during THIS
+      // attempt. Reset on any productive turn; bounds an intermittent empty-
+      // completion streak so it never silently ends the run (see
+      // MAX_EMPTY_TURN_RETRIES). A fresh attempt (auto-resume) starts it at 0.
+      let emptyTurnRetries = 0
       for (let step = 0; step < maxSteps; step++) {
         if (signal.aborted) return 'cancelled'
 
@@ -788,6 +1161,33 @@ export class Orchestrator implements IOrchestrator {
 
         steps++
 
+        // LIVE: instructions that arrived while this run was working (a background
+        // task steered by the voice assistant) join the conversation as a user
+        // turn before the next model step. The durable history is balanced here
+        // (the previous step's results turn has landed), so a worker's steer is
+        // persisted like any other user turn and survives a rebuild.
+        if (live && this.liveHooks) {
+          for (const note of this.liveHooks.takeGuidance(live)) {
+            const steer: ChatMessage = { role: 'user', content: note }
+            messages.push(steer)
+            if (!opts.ephemeralPrompt) {
+              const ref = this.persistTurn?.(taskId, steer)
+              this.memory?.remember(memKey, steer, ref || undefined)
+            }
+          }
+          // The MAIN assistant holds a spoken conversation: a turn that keeps
+          // calling tools keeps the owner waiting. After a few tool steps it is
+          // reminded — once, in this run only — that work belongs in a task.
+          if (live.role === 'main' && steps === MAIN_TOOL_STEP_NUDGE + 1) {
+            messages.push({
+              role: 'user',
+              content:
+                '[runtime note, not from the owner] You have spent several steps on tools in this turn while the owner ' +
+                'waits. If more work is needed, delegate_task it now and answer the owner in a sentence.'
+            })
+          }
+        }
+
         const turn = await this.streamTurn(
           taskId,
           workspace,
@@ -798,7 +1198,30 @@ export class Orchestrator implements IOrchestrator {
           // Core-tools-only applies to the FIRST step of a trivial fresh turn.
           // After step 0 (a tool ran, or the model kept going) the full catalog
           // is offered again.
-          trivialFresh && step === 0
+          //
+          // It ALSO applies for the whole run on a small-window model
+          // (`ctx.compactPrompt`): there the trimmed prompt alone is not enough,
+          // because the lean tool schemas are larger than the prompt itself. On an
+          // 8K window the full prompt + lean catalog came to ~11k tokens — more
+          // than the entire window — so no request could be built at all.
+          //
+          // NOT for live runs: their catalog is already narrowed by role (the main
+          // assistant's is a short allowlist), and the tier would drop exactly the
+          // tools the role exists for — delegate_task, report_progress, ask_parent.
+          !live && (ctx.compactPrompt || (trivialFresh && step === 0)),
+          // Tighter still on a very small window: even the core set's ~3.4k of
+          // schema competes with the conversation there, so cut to the minimal
+          // files/shell/search set. `load_tools` stays in, so this bounds cost
+          // rather than ability.
+          !live && ctx.minimalTools,
+          // Lazy tool groups active for this conversation. Read FRESH each step so
+          // a `load_tools` call mid-task widens the very next step's catalog.
+          // Typed turns start CORE-only; voice/island start from browser+desktop.
+          this.activeGroupsFor(memKey, voiceTurn, live),
+          toolAllowed,
+          // A background task can wait on a slow model; nobody is waiting on this
+          // one request, and giving up throws the task's progress away.
+          live?.role === 'worker' ? WORKER_CALL_OPTIONS : undefined
         )
 
         // --- Hardening: accumulate token usage for budget enforcement ---
@@ -807,6 +1230,23 @@ export class Orchestrator implements IOrchestrator {
         // fraction of fresh tokens — counting it full-weight tripped the ceiling
         // long before real consumption warranted it.
         tokenBudget.add(Math.max(0, turn.tokenUsage.input - turn.tokenUsage.cached), turn.tokenUsage.output)
+        // Record the wire's REAL input of the LAST request this step made (not the
+        // per-step sum: a provider-side retry can report twice) — the overflow
+        // backstop's reading — and feed the ledger's calibration with it against
+        // the local estimate of exactly what that request carried. A locally
+        // ESTIMATED usage, or a request carrying images, never moves the ratio.
+        // Only a real, positive reading counts; an errored step leaves both intact.
+        if (turn.lastCallInput > 0) {
+          this.lastInputByKey.set(memKey, turn.lastCallInput)
+          this.ledger.observe(memKey, {
+            realInput: turn.lastCallInput,
+            estimatedSent: turn.sentTokens,
+            ...(turn.model ? { model: turn.model } : {}),
+            estimated: turn.usageEstimated,
+            hasImages: turn.sentImages
+          })
+        }
+        stepToolTokens = turn.toolTokens
 
         if (turn.errored) {
           errors.push({ tool: '', message: turn.errorMessage || 'provider stream error' })
@@ -818,7 +1258,8 @@ export class Orchestrator implements IOrchestrator {
           // toast/timeline row and mislabeled config errors as network faults, so
           // it's intentionally omitted. Classify the error for the terminal
           // reason: a rate-limit/quota message → `rate_limited`; else `model_error`.
-          return classifyProviderError(turn.errorMessage)
+          providerRetriesExhausted = turn.errorRetriesExhausted === true
+          return classifyProviderError(turn.errorMessage, turn.errorKind)
         }
         if (signal.aborted) return 'cancelled'
 
@@ -855,22 +1296,96 @@ export class Orchestrator implements IOrchestrator {
         // cycle. Keep the reply in THIS run's `messages` (so the rest of the
         // ReAct loop still sees it) but never write it durably.
         if (!opts.ephemeralPrompt && (turn.text.trim() || (assistantTurn.toolUses?.length ?? 0) > 0)) {
-          this.memory?.remember(memKey, assistantTurn)
           // Persist the assistant turn — with its tool_use blocks — to the
           // session transcript so the trail survives a restart (not just the
-          // narration). Mirrors what's kept in memory.
-          this.persistTurn?.(taskId, assistantTurn)
+          // narration), then mirror it into memory carrying its row id.
+          const assistantRef = this.persistTurn?.(taskId, assistantTurn)
+          this.memory?.remember(memKey, assistantTurn, assistantRef || undefined)
+          // The persistent context just grew by this turn — re-measure.
+          measureContext()
           // From here until the results turn is persisted, the durable history is
           // UNBALANCED. Record what is owed so any exit path can settle it.
           if (calls.length > 0) {
-            unsealed = { calls: calls.map((c) => ({ id: c.id, name: c.name })), note: 'the run stopped first' }
+            unsealed = {
+              calls: calls.map((c) => ({ id: c.id, name: c.name })),
+              note: 'the run stopped first',
+              // No batch yet — nothing has run, so every seal row would (correctly)
+              // read "did not complete" until the slots below are attached.
+              results: null
+            }
           }
         }
 
-        // No tool calls -> the model is done.
+        // No tool calls -> the model is either DONE or STALLED.
         if (calls.length === 0) {
+          // The discriminator is VISIBLE TEXT, not the step index. A genuine
+          // completion always carries a final answer (`turn.text`). A turn that
+          // called no tool AND produced no visible text is NOT a completion — it
+          // is a stalled/empty generation:
+          //   • an intermittent empty completion from the provider/proxy (seen
+          //     in the trace as toolCalls=0, textChars=0, sometimes no usage), or
+          //   • a thinking model that emitted only a thinking block and stopped.
+          // The old guard only caught this on step 0, so every LATER empty turn
+          // fell through to `end_turn` and silently ended the task mid-work —
+          // the recurring "auto-stopped mid-work" symptom. Because these empties
+          // are transient (interleaved with many successful tool turns), we
+          // re-request the SAME step in place a bounded number of times; the blip
+          // clears and the run continues. Only a PERSISTENT empty escalates.
+          const producedVisibleAnswer = turn.text.trim().length > 0
+          if (!producedVisibleAnswer && !turn.errored) {
+            // Undo the empty assistant turn we just appended so the retry (and
+            // any downstream rebuild) re-sends a CLEAN history. It was never
+            // written to durable memory — that write is gated on text/tools — so
+            // only this run's in-memory array holds it.
+            if (messages[messages.length - 1] === assistantTurn) messages.pop()
+
+            if (emptyTurnRetries < MAX_EMPTY_TURN_RETRIES) {
+              emptyTurnRetries++
+              log.warn('empty/stalled model turn — retrying in place', {
+                taskId,
+                workspace,
+                step,
+                attempt: emptyTurnRetries,
+                of: MAX_EMPTY_TURN_RETRIES
+              })
+              this.emit({
+                type: 'notice',
+                taskId,
+                workspace,
+                text: `The model returned an empty response — retrying (${emptyTurnRetries}/${MAX_EMPTY_TURN_RETRIES})…`,
+                level: 'warn'
+              })
+              // Short, cancellable backoff. A no-op turn must not consume a step
+              // from the runaway ceiling, so step back one before `continue`.
+              if (!(await orchestratorSleep(EMPTY_TURN_RETRY_BACKOFF_MS, signal))) return 'cancelled'
+              step--
+              continue
+            }
+
+            // Still empty after the in-place retries — the provider/proxy is
+            // PERSISTENTLY dropping the reply (or hard-rejecting the request
+            // shape). Stop with a clear, actionable error instead of reporting a
+            // false completion (`end_turn`) or spinning further: the retries
+            // already gave a transient blip ample chance to clear.
+            this.emit({
+              type: 'error',
+              taskId,
+              workspace,
+              message:
+                `The model returned an empty response ${MAX_EMPTY_TURN_RETRIES + 1} times in a row — ` +
+                'no text and no tool call. The provider or proxy is dropping the reply or rejecting the ' +
+                'request. Try again or switch model in Settings.'
+            })
+            errors.push({ tool: '', message: 'empty model response' })
+            return 'error'
+          }
+          // A real final answer (visible text) with no further tools — done.
           return 'end_turn'
         }
+
+        // A productive turn (tool calls) clears the empty-streak guard, so the
+        // in-place retry budget always applies to CONSECUTIVE stalls only.
+        emptyTurnRetries = 0
 
         // This turn's usage has now landed. If it blew the cap, stop BEFORE
         // executing the turn's tools (which may be expensive/destructive) —
@@ -897,6 +1412,13 @@ export class Orchestrator implements IOrchestrator {
         // never reorder across a non-parallel call, so a read after a write
         // still observes the write.
         const toolResults: ToolResultPayload[] = new Array<ToolResultPayload>(calls.length)
+        // Hand the seal the LIVE slots (same array, filled in place by `execCall`)
+        // so an abort/crash between here and the results persist can report each
+        // call's REAL outcome instead of claiming the whole batch never ran.
+        if (unsealed) unsealed.results = toolResults
+        // The loop guard's verdict for each call, so its RESULT can be reported
+        // back once it has run (see LoopDetector: repetition is judged by progress).
+        const loopVerdicts: (LoopVerdict | undefined)[] = new Array<LoopVerdict | undefined>(calls.length)
 
         // Per-call executor — runs the tool, records episode telemetry, redacts
         // + size-caps the result, emits frames, and writes its ordered slot.
@@ -910,10 +1432,11 @@ export class Orchestrator implements IOrchestrator {
           }
           let result: ToolResult
           try {
-            result = await this.handleToolCall(taskId, workspace, call, signal, memKey)
+            result = await this.handleToolCall(taskId, workspace, call, signal, memKey, live, toolAllowed)
           } catch (err) {
             result = { text: `Tool ${call.name} threw: ${errorMessage(err)}`, isError: true }
           }
+          loopVerdicts[idx]?.settle(result.text, result.isError === true)
           if (result.isError) {
             errors.push({ tool: call.name, message: truncateErr(result.text) })
             // Surface this failure globally too, in addition to the inline
@@ -921,18 +1444,21 @@ export class Orchestrator implements IOrchestrator {
             // single dispatch point for the common cases (unknown-tool /
             // malformed-JSON / denied / aborted / execute-returned-error / thrown
             // tool), so exactly one `tool:failed` is emitted per surfaced failure.
-            this.emitToolFailed(taskId, workspace, call.id, call.name, result.text)
+            // A BACKGROUND task's failures stay in its own event log: the owner is
+            // not looking at the worker, and a toast per failed step is noise.
+            if (live?.role !== 'worker') this.emitToolFailed(taskId, workspace, call.id, call.name, result.text)
           }
           // Redact secret-shaped substrings, then cap the size that enters the
           // LIVE context so one huge read can't bloat every subsequent turn.
           const safeText = capLiveResult(redactSecretsInText(result.text))
           toolResults[idx] = { toolUseId: call.id, content: safeText, isError: result.isError, images: result.images }
           if (result.images?.length) {
-            const source = call.name.startsWith('browser_') ? 'browser' : 'desktop'
-            for (const image of result.images) this.emit({ type: 'frame', taskId, workspace, image, source })
             // Retain the newest frame for this scope so a later rebuild (auto-resume
             // after context exhaustion, or a follow-up task on the same scope) can
-            // re-attach it — durable memory intentionally has no images.
+            // re-attach it — durable memory intentionally has no images. BrowserOS
+            // paints its OWN live mirror via `browser:frame`, and MCP computer-use
+            // screenshots ride in the tool_result, so no `agent:event` frame is
+            // emitted from here.
             this.retainFrame(memKey, { toolUseId: call.id, images: result.images })
           }
         }
@@ -943,6 +1469,9 @@ export class Orchestrator implements IOrchestrator {
         for (let i = 0; i < calls.length; i++) {
           const call = calls[i]!
           toolsUsed.add(call.name)
+          // Keep an actively-used group warm so idle-expiry never unloads a
+          // capability the agent is still working with.
+          this.noteToolGroupUse(memKey, call.name)
           const inputJson = JSON.stringify(call.input)
           if (Buffer.byteLength(inputJson, 'utf8') > MAX_TOOL_INPUT_BYTES) {
             const text = `Tool ${call.name}: input exceeds maximum size (${MAX_TOOL_INPUT_BYTES} bytes). Provide smaller arguments.`
@@ -955,16 +1484,42 @@ export class Orchestrator implements IOrchestrator {
             this.emitToolFailed(taskId, workspace, call.id, call.name, text)
             continue
           }
-          const looped = loopDetector.record(call.name, inputJson)
-          const fullAccess = this.isFullAccess?.(workspace) ?? false
+          const verdict = loopDetector.check(call.name, inputJson)
+          loopVerdicts[i] = verdict
+          const looped = verdict.looped
+          // A HARD-ISOLATED workspace never gets the Full-Access loop bypass: it
+          // is driven by a third party, so "the owner is driving in unrestricted
+          // mode" is false by construction. This site trusted the predicate,
+          // which used to return true for whatsapp — meaning an external contact
+          // could keep a repeating tool call running against only the step
+          // ceiling. Defense in depth alongside the predicate's own exclusion.
+          // MALFORMED ARGUMENTS ARE NEVER "the owner driving". The Full-Access
+          // bypass below exists so an owner working in unrestricted mode is not
+          // blocked for legitimately repeating a call — but a call whose argument
+          // JSON did not even parse cannot be legitimate, and exempting it turned a
+          // parse-error retry into an UNBOUNDED loop (the step ceiling is the only
+          // other bound, and it is configurable up to hundreds of millions). The
+          // loop guard therefore always applies to a malformed call.
+          const malformedArgs = call.input[PARSE_ERROR_KEY] === true
+          const fullAccess =
+            !malformedArgs && !isHardIsolatedWorkspace(workspace) && (this.isFullAccess?.(workspace) ?? false)
           if (looped && fullAccess) {
             // Full Access = the owner is driving in unrestricted mode. Never
             // block — just log for observability and let the call run. The
             // per-task step ceiling still bounds a genuinely runaway loop.
             log.warn(`loop detected but Full Access is on — not blocking ${call.name} (ws=${workspace})`)
           } else if (looped) {
-            const text = `Tool ${call.name}: detected repetitive loop (same call repeated ${LOOP_REPEAT_THRESHOLD}+ times). Breaking loop — try a different approach.`
-            this.emit({ type: 'notice', taskId, workspace, text: `Loop detected: ${call.name} called repeatedly with same args`, level: 'warn' })
+            const text = loopRefusalText(call.name, verdict)
+            this.emit({
+              type: 'notice',
+              taskId,
+              workspace,
+              text:
+                verdict.reason === 'no_progress'
+                  ? `Loop guard: ${call.name} kept returning the same result — asked the agent to wait or change approach`
+                  : `Loop detected: ${call.name} called repeatedly with same args`,
+              level: 'warn'
+            })
             this.emit({ type: 'tool_result', taskId, workspace, toolId: call.id, result: text, isError: true })
             toolResults[i] = { toolUseId: call.id, content: text, isError: true }
             errors.push({ tool: call.name, message: 'loop detected' })
@@ -1029,18 +1584,72 @@ export class Orchestrator implements IOrchestrator {
         if (!opts.ephemeralPrompt) {
           // The debt is settled by the REAL results — nothing left to seal.
           unsealed = null
-          this.memory?.remember(memKey, compact)
           // Mirror the compact results into the session transcript (with the
           // trail in `meta`) so a restart can rehydrate the exact
           // tool_use/tool_result sequence and the agent can truly continue
-          // where it left off.
-          this.persistTurn?.(taskId, compact)
+          // where it left off — then into memory, carrying the row id.
+          const resultsRef = this.persistTurn?.(taskId, compact)
+          this.memory?.remember(memKey, compact, resultsRef || undefined)
+
+          // ── MID-RUN COMPACTION ─────────────────────────────────────────────
+          // The threshold used to be checked ONLY at the start of a turn, so one
+          // long run (hundreds of tool steps on a single prompt) sailed past 85%
+          // and on toward the window, until the wire started trimming silently or
+          // the provider rejected the request. The durable history is balanced
+          // right here (the results turn just landed), so this is the one safe
+          // point to fold: same pipeline as a turn-start compaction — fold, await
+          // the LLM summary, re-compose the system prompt with the new digest —
+          // then the request is rebuilt from the compacted memory.
+          const state = measureContext()
+          if (
+            !voiceTurn &&
+            this.memory &&
+            state.contextTokens >= Math.max(state.compactionThreshold, midRunFloor)
+          ) {
+            await recompact('mid_run')
+            if (signal.aborted) return 'cancelled'
+          } else if (
+            this.memory &&
+            turn.lastCallInput > 0 &&
+            ctx.usableContext > 0 &&
+            turn.lastCallInput >= ctx.usableContext * TRANSIENT_REBUILD_RATIO
+          ) {
+            // The PERSISTENT context is fine, but this run's in-flight request is
+            // carrying so much one-off payload (full tool outputs, screenshots)
+            // that the next step would not fit. Rebuilding from durable memory
+            // drops exactly those transients (memory holds the compact copies) —
+            // no history is folded, nothing is lost that a restart would keep.
+            log.info('in-flight request near capacity — rebuilding from durable memory', {
+              taskId,
+              workspace,
+              lastInput: turn.lastCallInput,
+              usable: ctx.usableContext
+            })
+            messages = rebuildMessages()
+          }
         }
       }
 
       // Genuine step-count runaway limit (the loop ran its full budget without
       // the model finishing) — this stays `max_steps`, distinct from the
       // token/context-budget stops above.
+      //
+      // SAY SO. Hitting the ceiling means the run was CUT OFF mid-task, but it
+      // emitted nothing at all — the transcript simply stopped, indistinguishable
+      // from the agent deciding it was finished. The reason reaches the done event,
+      // but nothing in the timeline told the user their task is incomplete or that
+      // the limit is theirs to raise.
+      this.emit({
+        type: 'notice',
+        taskId,
+        workspace,
+        text:
+          `Stopped after the maximum of ${maxSteps} steps — the task is INCOMPLETE. ` +
+          // There is no step-limit control in the Settings UI any more (the
+          // Limits tab was removed), so name the actual key.
+          'Ask the agent to continue, or raise limits.maxSteps in settings.json (up to 10000).',
+        level: 'warn'
+      })
       return 'max_steps'
     } catch (err) {
       // An unexpected throw in the run loop (e.g. the provider stream threw
@@ -1069,6 +1678,23 @@ export class Orchestrator implements IOrchestrator {
     let reason = await runReactLoop()
     let resumeAttempt = 0
     while (isRecoverableAbnormalStop(reason) && resumeAttempt < maxResume && !signal.aborted) {
+      // The provider layer already retried this failure with backoff until its
+      // attempts or budget ran out. Resuming would send the same request into
+      // the same failing endpoint and run that whole ladder again. Before this
+      // check, a dead endpoint took (autoResumeMax + 1) full retry budgets to
+      // surface as a failure.
+      // (Not for a context overflow: the retried request was the SAME oversized
+      // one; the resume below compacts first, so it sends a different request.)
+      if (providerRetriesExhausted && reason !== 'context_exhausted') {
+        this.emit({
+          type: 'notice',
+          taskId,
+          workspace,
+          text: 'Not auto-resuming: the provider was already retried and is still failing. Send the message again once it is reachable.',
+          level: 'warn'
+        })
+        break
+      }
       // An exhausted TOKEN budget is not recoverable by resuming: the ceiling is
       // now per-task (3.3), so a resume would re-enter the loop, hit the same
       // check on its first step and return immediately — burning the whole resume
@@ -1085,9 +1711,29 @@ export class Orchestrator implements IOrchestrator {
         break
       }
       resumeAttempt++
-      if (reason === 'context_exhausted' && this.memory && typeof this.memory.compactToTokenBudget === 'function') {
-        this.memory.compactToTokenBudget(memKey, Math.max(2_000, Math.floor(historyBudget / 2)))
-        messages = rebuildMessages()
+      // Re-derive the request from durable memory before every recoverable
+      // resume — not just context-exhaustion. Two distinct reasons:
+      //   • context_exhausted additionally COMPACTS the durable window first, so
+      //     the resumed request is smaller and actually fits.
+      //   • ANY abnormal stop can leave the in-memory `messages` UNBALANCED: the
+      //     loop's `finally` seals an owed tool_result into durable memory but not
+      //     into this closure array, so a crash mid-tool-batch leaves `messages`
+      //     ending on a dangling assistant tool_use. Reusing it would let
+      //     `normalizeConvo` drop that tool_use, and the model — with no record it
+      //     ran the tool — could repeat a side-effecting call (write_file /
+      //     run_command / send_message). The seal already wrote the truth to
+      //     memory; rebuilding from it is what carries that truth into the resume.
+      // Guarded on `this.memory`: without it `rebuildMessages()` collapses to just
+      // the prompt (memory holds the progress), so a memory-less run keeps reusing
+      // `messages` — its only record — exactly as before.
+      if (this.memory) {
+        // A context overflow goes through the SAME compaction pipeline as every
+        // other cycle (fold + LLM summary + notice + report + fresh system prompt +
+        // ledger), with a halved carryover. It used to compact to half the budget
+        // with no summary, no notice and the STALE system prompt — the turns it
+        // folded ended up in neither the request nor the model's view of the digest.
+        if (reason === 'context_exhausted') await recompact('context_exhausted')
+        else messages = rebuildMessages()
       }
       this.emit({
         type: 'notice',
@@ -1126,26 +1772,63 @@ export class Orchestrator implements IOrchestrator {
     /** When true (a trivial fresh first turn), offer ONLY the lightweight core
      *  tool set instead of the full catalog — the tool half of the token-bloat
      *  fix. Defaults false so every other turn is unaffected. */
-    coreToolsOnly = false
-  ): Promise<{ text: string; reasoning: string; toolCalls: PendingToolCall[]; errored: boolean; errorMessage?: string; tokenUsage: { input: number; output: number; cached: number } }> {
-    let toolDefs = this.tools.listFor(workspace)
-    // Hide screenshot tools from models that can't see — they'd only get
-    // rejected and stall the loop. Text/DOM tools remain available.
-    if (noVision) {
-      toolDefs = toolDefs.filter((d) => !toolName(d).endsWith('_screenshot'))
-    }
-    // `say` is DISABLED (still registered, but never offered to the model). Voice
-    // turns speak the NORMAL streamed reply instead of a deliberate `say` line.
-    toolDefs = toolDefs.filter((d) => toolName(d) !== 'say')
-    // Trivial fresh greeting: ship only the small core tool set (a greeting
-    // needs no tools; this cuts ~8k tokens of schemas from the request). The
-    // full catalog is restored on the next step / any substantive turn.
-    if (coreToolsOnly) {
-      const fullCount = toolDefs.length
-      toolDefs = toolDefs.filter((d) => CORE_TOOL_NAMES.has(toolName(d)))
-      log.debug('trivial turn — core tools only', { taskId, workspace, tools: toolDefs.length, of: fullCount })
+    coreToolsOnly = false,
+    /** When true (a very small model window), narrow further than `coreToolsOnly`
+     *  to {@link MINIMAL_TOOL_NAMES} — files, shell, search, and `load_tools`. */
+    minimalTools = false,
+    /** Lazy tool groups activated for this conversation. Undefined ⇒ full catalog
+     *  (subagents/tests); a set ⇒ CORE tools plus only the activated groups. */
+    activeGroups?: ReadonlySet<string>,
+    /** The run's tool gate (live role policy; hides live-only tools elsewhere). */
+    toolAllowed?: (name: string) => boolean,
+    /** Per-call provider options (a background task's `patience`). Omitted ⇒ defaults. */
+    callOpts?: ProviderCallOptions
+  ): Promise<{
+    text: string
+    reasoning: string
+    toolCalls: PendingToolCall[]
+    errored: boolean
+    errorMessage?: string
+    errorKind?: ProviderErrorKind
+    errorRetriesExhausted?: boolean
+    tokenUsage: { input: number; output: number; cached: number }
+    /** Input tokens of the LAST usage report this step (the latest request). */
+    lastCallInput: number
+    /** That report was a local fallback estimate, not a provider measurement. */
+    usageEstimated: boolean
+    /** Model the provider reported for the latest request. */
+    model?: string
+    /** Local estimate of exactly what this step sent (messages + tool schemas). */
+    sentTokens: number
+    /** The request carried image content (calibration skips such calls). */
+    sentImages: boolean
+    /** Local estimate of the tool schemas this step sent. */
+    toolTokens: number
+  }> {
+    // The step's catalog, through the same projection the pre-assembly reserve
+    // used (see offeredToolDefs). Tier: a very small window narrows harder than a
+    // trivial fresh greeting does, so it is checked first and wins when both
+    // apply; either way any explicitly-activated group survives (applyToolTier).
+    const tier = minimalTools ? MINIMAL_TOOL_NAMES : coreToolsOnly ? CORE_TOOL_NAMES : null
+    const toolDefs = this.offeredToolDefs(workspace, activeGroups, { noVision, tier, allow: toolAllowed })
+    if (tier) {
+      log.debug(minimalTools ? 'small model window — minimal tools (+ any active group)' : 'trivial/compact turn — core tools (+ any active group)', {
+        taskId,
+        workspace,
+        tools: toolDefs.length
+      })
     }
     const pending: PendingToolCall[] = []
+    /**
+     * Set when a `tool_input` delta arrived that could NOT be attributed to a
+     * specific pending call (no `toolId`, and more than one call open).
+     *
+     * Recorded rather than guessed at: attributing it to the newest pending call is
+     * how one parallel call's arguments used to end up on another. The turn reports
+     * the condition once, so a provider adapter that omits ids under parallel tool
+     * use is diagnosable instead of producing intermittently wrong tool calls.
+     */
+    let ambiguousToolInput = false
     // Live-artifact cursors keyed by tool-call id: when the model calls the
     // `render_document` tool, its streamed input is mirrored to a dedicated dock
     // pane AS IT IS TYPED (Canvas-style). Contained entirely to that one tool —
@@ -1162,7 +1845,25 @@ export class Orchestrator implements IOrchestrator {
     // classify the stop reason (rate_limited vs model_error). Distinct from the
     // module-level `errorMessage(err)` helper.
     let streamErrorMessage: string | undefined
+    // Typed classification of the first stream error, decided at the provider
+    // source from the real HTTP status — the reliable signal the run loop uses to
+    // pick the stop reason (falls back to message parsing when absent).
+    let streamErrorKind: ProviderErrorKind | undefined
+    // The provider already retried the failed request and gave up (see
+    // ProviderStreamEvent.retriesExhausted). Decides whether auto-resume may
+    // run the retry ladder again.
+    let streamErrorExhausted = false
     const tokenUsage = { input: 0, output: 0, cached: 0 }
+    // What THIS request carries, by the same local estimator the ledger uses —
+    // the denominator of the calibration sample this step yields.
+    const toolTokens = estimateToolTokens(toolDefs)
+    const sentTokens = messages.reduce((n, m) => n + estimateMessageTokens(m), 0) + toolTokens
+    const sentImages = messages.some(
+      (m) => (m.images?.length ?? 0) > 0 || Boolean(m.toolResults?.some((r) => (r.images?.length ?? 0) > 0))
+    )
+    let lastCallInput = 0
+    let usageEstimated = false
+    let usageModel: string | undefined
 
     // Coalesce streamed text: instead of one IPC broadcast (x every window) +
     // one immutable renderer state rebuild PER token chunk (which is ~quadratic
@@ -1176,7 +1877,10 @@ export class Orchestrator implements IOrchestrator {
       textBuf = ''
     }
 
-    for await (const event of this.provider.stream(messages, toolDefs, signal)) {
+    const stream = callOpts
+      ? this.provider.stream(messages, toolDefs, signal, callOpts)
+      : this.provider.stream(messages, toolDefs, signal)
+    for await (const event of stream) {
       if (signal.aborted) break
 
       switch (event.type) {
@@ -1202,18 +1906,57 @@ export class Orchestrator implements IOrchestrator {
         }
         case 'tool_use': {
           const id = event.toolId ?? `tool_${pending.length}`
-          pending.push({ id, name: event.toolName ?? '', inputJson: '' })
+          // DEDUPE by id. A repeated `content_block_start` for the same tool id
+          // (seen from translating proxies) used to push a SECOND pending entry
+          // sharing one id — and because attribution looks the id up with `find`,
+          // every delta landed on the FIRST entry while the second stayed empty.
+          // The result was one call with doubled JSON (`{...}{...}` → parse error)
+          // and one with no arguments at all ("Provide `path`…"), i.e. exactly the
+          // two symptoms of the malformed-tool-call loop — plus two tool_use blocks
+          // sharing a tool_use_id, which the API forbids. Restart the accumulator
+          // instead: the newest start wins and the arguments stay on one call.
+          const existing = pending.find((p) => p.id === id)
+          if (existing) {
+            existing.name = event.toolName ?? existing.name
+            existing.inputJson = ''
+            logEvent('orchestrator', 'tool_use_restarted', { taskId, workspace, toolId: id }, 'warn')
+          } else {
+            pending.push({ id, name: event.toolName ?? '', inputJson: '' })
+          }
           if ((event.toolName ?? '') === ARTIFACT_TOOL) artifactStates.set(id, newArtifactStreamState())
           break
         }
         case 'tool_input': {
-          // Route by id when the provider names the call (Wave 3.2). Falling back
-          // to the newest pending call keeps an adapter that omits the id working,
-          // but it is exactly the guess that let one parallel call's arguments be
-          // written onto another.
-          const current = event.toolId
-            ? (pending.find((p) => p.id === event.toolId) ?? pending[pending.length - 1])
-            : pending[pending.length - 1]
+          // Route by id when the provider names the call. The fallback to "the
+          // newest pending call" is kept ONLY while there is exactly one candidate.
+          //
+          // With two or more calls open, that fallback is a guess between them, and
+          // a wrong guess writes one call's arguments onto another — silently, and
+          // with security consequences: the approval prompt shows the arguments the
+          // user is asked about, so a cross-wire can execute a path/command the user
+          // never saw. The previous code acknowledged this in a comment and kept
+          // guessing anyway.
+          //
+          // When it is genuinely ambiguous we now attribute nothing and record the
+          // drop; the turn then fails loudly below (`ambiguousToolInput`) with an
+          // explicit "retry one tool at a time" message instead of executing a call
+          // with another call's arguments. (An earlier version of this comment
+          // claimed `repairToolPairs` synthesizes an error result for a call with
+          // unusable arguments — it does not; it only drops unpaired blocks.)
+          let current = event.toolId ? pending.find((p) => p.id === event.toolId) : undefined
+          if (!current) {
+            if (pending.length === 1) {
+              current = pending[0]
+            } else if (pending.length > 1) {
+              ambiguousToolInput = true
+              logEvent(
+                'orchestrator',
+                'tool_input_unattributable',
+                { taskId, workspace, pending: pending.length, hasId: Boolean(event.toolId) },
+                'warn'
+              )
+            }
+          }
           if (current && event.inputJson) {
             current.inputJson += event.inputJson
             // Mirror render_document's streamed input to its live dock pane.
@@ -1244,6 +1987,11 @@ export class Orchestrator implements IOrchestrator {
             // Cache-read tokens are a subset of inputTokens; tracked so the
             // runaway budget can charge FRESH input only (excludes re-sent cache).
             tokenUsage.cached += event.usage.cachedTokens ?? 0
+            if ((event.usage.inputTokens ?? 0) > 0) {
+              lastCallInput = event.usage.inputTokens ?? 0
+              usageEstimated = event.usage.estimated === true
+            }
+            if (event.usage.model) usageModel = event.usage.model
             // Forward every dimension the provider surfaced. model/latency are
             // always present now; cached/reasoning are provider-conditional and
             // only included when reported (kept optional so consumers degrade
@@ -1258,7 +2006,8 @@ export class Orchestrator implements IOrchestrator {
               ...(event.usage.model ? { model: event.usage.model } : {}),
               ...(typeof event.usage.latencyMs === 'number' ? { latencyMs: event.usage.latencyMs } : {}),
               ...(typeof event.usage.cachedTokens === 'number' ? { cachedTokens: event.usage.cachedTokens } : {}),
-              ...(typeof event.usage.reasoningTokens === 'number' ? { reasoningTokens: event.usage.reasoningTokens } : {})
+              ...(typeof event.usage.reasoningTokens === 'number' ? { reasoningTokens: event.usage.reasoningTokens } : {}),
+              ...(event.usage.estimated ? { estimated: true } : {})
             })
           }
           break
@@ -1274,13 +2023,36 @@ export class Orchestrator implements IOrchestrator {
         }
         case 'error': {
           errored = true
-          if (!streamErrorMessage) streamErrorMessage = event.message ?? 'provider stream error'
+          const message = event.message ?? 'provider stream error'
+          if (!streamErrorMessage) streamErrorMessage = message
+          if (!streamErrorKind) streamErrorKind = event.kind
+          if (event.retriesExhausted) streamErrorExhausted = true
           flushText()
-          this.emit({
-            type: 'error',
-            taskId,
-            workspace,
-            message: event.message ?? 'provider stream error'
+          this.emit({ type: 'error', taskId, workspace, message })
+          // Fail-loud spine (F2). A provider failure — bad/absent key, a model
+          // cooldown, a 429, a dead proxy, or a mid-stream error event — is the
+          // single most common real failure, yet it only ever surfaced INLINE
+          // (the agent:event above → the chat's error row) and never reached
+          // diagnostics. Record it on the spine so it is COUNTED (MetricsRegistry:
+          // `provider.rate_limited ×N`) and RETAINED (ErrorLogRegistry) — the
+          // provider layer holds no bus of its own, and this is the ONE point
+          // every provider error (terminal OR mid-stream) funnels through.
+          // `notify:false`: it is already shown inline, so a global toast would
+          // double-surface it — but it must still be counted/retained (see
+          // ErrorReporter's ambient-sink doc, which names ProviderService). The
+          // classified reason gives the metric its granularity.
+          const classified = classifyProviderError(message, event.kind)
+          reportError(this.bus, {
+            code:
+              classified === 'rate_limited'
+                ? 'provider.rate_limited'
+                : classified === 'model_error'
+                  ? 'provider.model_error'
+                  : 'provider.error',
+            source: 'provider',
+            userMessage: message,
+            notify: false,
+            recoverable: classified !== 'error'
           })
           break
         }
@@ -1299,7 +2071,247 @@ export class Orchestrator implements IOrchestrator {
       if (st.opened) this.emit({ type: 'artifact_close', taskId, workspace, artifactId })
     }
 
-    return { text, reasoning, toolCalls: pending, errored, errorMessage: streamErrorMessage, tokenUsage }
+    // An unattributable `tool_input` delta means at least one of this turn's
+    // parallel calls is missing arguments it was sent. Surface it as a stream
+    // ERROR rather than executing the calls: half of them would run with
+    // incomplete input, and — because the approval prompt renders the arguments
+    // the user is asked to approve — a cross-wired call can execute a path or
+    // command the user never saw. The model gets a clear reason and retries.
+    if (ambiguousToolInput) {
+      const detail =
+        'The model streamed tool arguments that could not be matched to a specific tool call ' +
+        `(${pending.length} calls were open and the provider did not label the arguments). ` +
+        'No tool was run. Retry with ONE tool call at a time.'
+      log.warn(`tool arguments were unattributable across ${pending.length} parallel calls — refusing to execute`)
+      return {
+        text,
+        reasoning,
+        toolCalls: [],
+        errored: true,
+        errorMessage: detail,
+        tokenUsage,
+        // The request DID happen and its usage is real — keep the ledger fed.
+        lastCallInput,
+        usageEstimated,
+        ...(usageModel ? { model: usageModel } : {}),
+        sentTokens,
+        sentImages,
+        toolTokens
+      }
+    }
+
+    return {
+      text,
+      reasoning,
+      toolCalls: pending,
+      errored,
+      errorMessage: streamErrorMessage,
+      errorKind: streamErrorKind,
+      errorRetriesExhausted: streamErrorExhausted,
+      tokenUsage,
+      lastCallInput,
+      usageEstimated,
+      ...(usageModel ? { model: usageModel } : {}),
+      sentTokens,
+      sentImages,
+      toolTokens
+    }
+  }
+
+  /**
+   * The lazy tool groups to offer this turn.
+   *
+   * Typed turns start CORE-only and widen through `load_tools`. Voice/island
+   * start from {@link VOICE_DEFAULT_GROUPS} (browser + desktop) UNIONED with
+   * whatever the conversation has since activated — so a spoken turn keeps its
+   * device-control tools without a load round-trip, but no longer pays for the
+   * video/swarm/document/MCP catalogs it can never use.
+   *
+   * Never returns `undefined`: that value disables gating entirely and is now
+   * reserved for subagents (which hold their own allowlist) and tests.
+   */
+  /**
+   * The tool schemas this turn will send, plus their token cost.
+   *
+   * Goes through {@link offeredToolDefs} — the same projection {@link streamTurn}
+   * sends — so the compaction trigger reserves exactly the request's schemas. The
+   * tier is derived here from the window rather than read off the assembled
+   * context, because this runs BEFORE assembly — the compaction trigger needs the
+   * number in order to reserve it. Both are pure functions of the same window, so
+   * they agree.
+   *
+   * Not identical to the final request in one documented case: a trivial fresh
+   * greeting drops to CORE on its first step. That only ever SHRINKS the set, so
+   * reserving this is conservative in the right direction (the trigger fires
+   * slightly early, never late).
+   */
+  private measureTurnTools(
+    workspace: WorkspaceId,
+    memKey: string,
+    voiceTurn: boolean,
+    live?: LiveRunRef,
+    toolAllowed?: (name: string) => boolean
+  ): { defs: unknown[]; reserve: number } {
+    try {
+      const window = typeof this.provider.contextWindowFor === 'function' ? this.provider.contextWindowFor() : 0
+      const groups = this.activeGroupsFor(memKey, voiceTurn, live)
+      const tier = live
+        ? null
+        : needsMinimalTools(window)
+          ? MINIMAL_TOOL_NAMES
+          : needsCompactPrompt(window)
+            ? CORE_TOOL_NAMES
+            : null
+      const noVision = typeof this.provider.modelVision === 'function' && this.provider.modelVision() === 'no'
+      const defs = this.offeredToolDefs(workspace, groups, { noVision, tier, allow: toolAllowed })
+      return { defs, reserve: estimateToolTokens(defs) }
+    } catch (err) {
+      // Best-effort: a measurement failure must not fail the turn. A 0 reserve only
+      // makes the compaction trigger later (the wire still fits the request).
+      log.warn('tool reserve measurement failed', err)
+      return { defs: [], reserve: 0 }
+    }
+  }
+
+  /**
+   * The tool catalog one step offers — the ONE projection both the pre-assembly
+   * reserve ({@link measureTurnTools}) and the request itself ({@link streamTurn})
+   * go through, so what the compaction trigger reserves is what is sent:
+   *
+   *  1. this workspace's CORE tools plus the conversation's active lazy groups
+   *     (`activeGroups === undefined` ⇒ no gating: subagents/tests);
+   *  2. minus the `*_screenshot` tools on a text-only model (they would only be
+   *     rejected and stall the loop);
+   *  3. `load_tools` rebuilt for THIS workspace: its menu and enum name only the
+   *     groups that hold tools here. The registered definition lists every group,
+   *     so a workspace was offered — and paid menu lines on every step for —
+   *     groups that load nothing for it. With no lazy group at all there is
+   *     nothing to load, so the loader is dropped (an empty enum is not a valid
+   *     schema for every provider);
+   *  4. narrowed by the small-window / trivial-turn `tier`, keeping any active
+   *     group ({@link applyToolTier}).
+   *
+   * The run's tool gate (live role policy; live-only tools hidden elsewhere) is
+   * applied first, so no step ever offers a tool the run may not call.
+   */
+  private offeredToolDefs(
+    workspace: WorkspaceId,
+    activeGroups: ReadonlySet<string> | undefined,
+    opts: { noVision: boolean; tier: ReadonlySet<string> | null; allow?: (name: string) => boolean }
+  ): unknown[] {
+    // The run's gate first (live role policy / live-only tools hidden), so every
+    // later step — including the load_tools menu below — only ever sees tools this
+    // run may actually call.
+    const allow = opts.allow ?? ((name: string) => !isLiveOnlyTool(name))
+    const gated = this.tools.listFor(workspace, activeGroups).filter((d) => allow(toolName(d)))
+    let defs = gated.filter((d) => !(opts.noVision && toolName(d).endsWith('_screenshot')))
+    if (defs.some((d) => toolName(d) === LOAD_TOOLS_NAME)) {
+      // Presence is judged on the workspace's WHOLE catalog, not the gated view:
+      // a group is worth offering exactly when loading it would add something.
+      const catalog = activeGroups === undefined ? gated : this.tools.listFor(workspace).filter((d) => allow(toolName(d)))
+      const present = groupsPresent(catalog.map(toolName))
+      const loader = present.length > 0 ? loadToolsDefinitionFor(present) : null
+      defs = loader
+        ? defs.map((d) => (toolName(d) === LOAD_TOOLS_NAME ? loader : d))
+        : defs.filter((d) => toolName(d) !== LOAD_TOOLS_NAME)
+    }
+    return applyToolTier(defs, opts.tier)
+  }
+
+  private activeGroupsFor(memKey: string, voiceTurn: boolean, liveRun?: LiveRunRef): ReadonlySet<string> | undefined {
+    // The live MAIN assistant has a fixed allowlist (its memory tools live in the
+    // `extras` group, and it must never load a device group), so its catalog is
+    // ungated here and narrowed entirely by the tool gate.
+    if (liveRun?.role === 'main') return undefined
+    const activated = this.toolGroups.get(memKey)
+    const live: ReadonlySet<string> = activated && activated.size > 0 ? new Set(activated.keys()) : NO_TOOL_GROUPS
+    if (!voiceTurn || liveRun) return live
+    if (live.size === 0) return VOICE_DEFAULT_GROUPS
+    return new Set<string>([...VOICE_DEFAULT_GROUPS, ...live])
+  }
+
+  /**
+   * Open a new run for `memKey`: advance its run counter and UNLOAD any tool
+   * group that has gone unused for {@link TOOL_GROUP_IDLE_RUNS} runs.
+   *
+   * This is the "unload" half of lazy tool loading. Without it, activation was
+   * permanent per conversation and a long-lived channel conversation
+   * (telegram/whatsapp are one continuing session) monotonically accumulated
+   * groups until it was paying for the whole catalog on every message.
+   */
+  private beginToolRun(memKey: string): void {
+    const run = (this.toolRuns.get(memKey) ?? 0) + 1
+    this.toolRuns.set(memKey, run)
+    const groups = this.toolGroups.get(memKey)
+    if (!groups || groups.size === 0) return
+    const expired: string[] = []
+    for (const [group, lastUsedRun] of groups) {
+      if (run - lastUsedRun > TOOL_GROUP_IDLE_RUNS) expired.push(group)
+    }
+    for (const group of expired) groups.delete(group)
+    if (groups.size === 0) this.toolGroups.delete(memKey)
+    if (expired.length > 0) {
+      log.debug('unloaded idle tool group(s)', { memKey, expired, run, idleAfter: TOOL_GROUP_IDLE_RUNS })
+    }
+  }
+
+  /**
+   * Mark the group owning `toolName` as USED in the current run, so actively-used
+   * capabilities never expire out from under a working agent. Ungrouped (core)
+   * tools have no group and are always available, so they are ignored.
+   */
+  private noteToolGroupUse(memKey: string, toolName: string): void {
+    const group = toolGroupOf(toolName)
+    if (!group) return
+    const groups = this.toolGroups.get(memKey)
+    if (!groups?.has(group)) return
+    groups.set(group, this.toolRuns.get(memKey) ?? 0)
+  }
+
+  /**
+   * Handle the `load_tools` meta-tool: activate the requested lazy groups for
+   * this conversation so the NEXT step's catalog includes them. Emits the usual
+   * tool_call/tool_result pair for UI visibility; never touches the registry or
+   * approval (it changes no external state).
+   */
+  private handleLoadTools(
+    taskId: string,
+    workspace: WorkspaceId,
+    call: { id: string; name: string; input: Record<string, unknown> },
+    memoryKey: string
+  ): ToolResult {
+    this.emit({ type: 'tool_call', taskId, workspace, toolId: call.id, name: call.name, input: call.input })
+    const requested = normalizeGroups((call.input as { groups?: unknown }).groups)
+    let result: ToolResult
+    if (requested.length === 0) {
+      result = {
+        text: `No known tool group named. Valid groups: ${LAZY_GROUPS.map((g) => g.id).join(', ')}.`,
+        isError: true
+      }
+    } else {
+      const set = this.toolGroups.get(memoryKey) ?? new Map<string, number>()
+      const already = requested.filter((g) => set.has(g))
+      // Stamp each group with the CURRENT run so the idle-expiry clock starts now.
+      const run = this.toolRuns.get(memoryKey) ?? 0
+      for (const g of requested) set.set(g, run)
+      this.toolGroups.set(memoryKey, set)
+      // Count how many tools each requested group actually contributes in THIS
+      // workspace, so the model learns immediately if a group is empty here
+      // (e.g. `video` in the code workspace) instead of assuming it loaded.
+      const nowVisible = this.tools.listFor(workspace, new Set(set.keys())) as Array<{ function?: { name?: string } }>
+      const countFor = (g: string): number =>
+        nowVisible.filter((d) => toolGroupOf(d.function?.name ?? '') === g).length
+      const empties = requested.filter((g) => countFor(g) === 0)
+      const parts = requested.map((g) => `${g} (${countFor(g)})`)
+      let text =
+        `Loaded tool group(s): ${parts.join(', ')}. Those tools are now in your catalog — call them ` +
+        'directly from your next step onward.'
+      if (empties.length > 0) text += ` NOTE: ${empties.join(', ')} has no tools in the ${workspace} workspace.`
+      if (already.length > 0) text += ` (${already.join(', ')} was already active.)`
+      result = { text }
+    }
+    this.emit({ type: 'tool_result', taskId, workspace, toolId: call.id, result: result.text, isError: result.isError })
+    return result
   }
 
   /** Emit the tool_call event, gate on approval, execute, emit tool_result. */
@@ -1308,8 +2320,29 @@ export class Orchestrator implements IOrchestrator {
     workspace: WorkspaceId,
     call: { id: string; name: string; input: Record<string, unknown> },
     signal: AbortSignal,
-    memoryKey: string
+    memoryKey: string,
+    live?: LiveRunRef,
+    toolAllowed: (name: string) => boolean = (name) => !isLiveOnlyTool(name)
   ): Promise<ToolResult> {
+    // Lazy tool-group loader: intercepted HERE rather than dispatched to the
+    // registry, because activation is per-conversation state the Orchestrator
+    // owns (keyed by memKey). It widens the very next step's tool catalog.
+    if (call.name === LOAD_TOOLS_NAME && toolAllowed(LOAD_TOOLS_NAME)) {
+      return this.handleLoadTools(taskId, workspace, call, memoryKey)
+    }
+    // Repair a mangled tool name BEFORE anything keys off it. A model commonly
+    // reproduces an MCP tool name from memory (`mcp__cua-driver__get_window_state`
+    // is taught only as prose in the skill/prompt) and normalizes the doubled
+    // underscores to single ones — `mcp_cua-driver_get_window_state` — which then
+    // misses the verbatim `has()` check below and is lost as "Unknown tool" even
+    // though the tool is registered. Resolve it to the canonical name (unique
+    // match only; ambiguous never guessed) so the call lands. Falls through
+    // unchanged when nothing resolves, so a genuinely-absent tool still errors.
+    const canonical = this.tools.resolve?.(call.name)
+    if (canonical && canonical !== call.name) {
+      log.debug('repaired mangled tool name', { from: call.name, to: canonical })
+      call = { ...call, name: canonical }
+    }
     // Inject the conversation scope so scope-aware tools (identity recall,
     // WhatsApp/Telegram media replies) can act on the right thread without the
     // model having to know the underlying JID/chat id. These are stripped from
@@ -1331,8 +2364,26 @@ export class Orchestrator implements IOrchestrator {
       input: call.input
     })
 
+    // The run's tool gate, enforced at EXECUTION as well as in the offered catalog:
+    // a model can name a tool it was never offered (from memory, from a tool
+    // description, or because a prompt injection supplied it verbatim).
+    if (!toolAllowed(call.name)) {
+      const text =
+        live?.role === 'worker'
+          ? `Tool ${call.name} is not available to a background task. Do the work with your own tools, or say in your report what is missing.`
+          : live?.role === 'main'
+            ? `Tool ${call.name} is not yours to call — delegate_task the work instead, and answer the owner meanwhile.`
+            : `Tool ${call.name} is only available in a live voice session.`
+      this.emit({ type: 'tool_result', taskId, workspace, toolId: call.id, result: text, isError: true })
+      return { text, isError: true }
+    }
+
     if (!this.tools.has(call.name)) {
-      const text = `Unknown tool: ${call.name}`
+      // Not a bare "Unknown tool" — give the model the recovery path. The usual
+      // cause is calling a lazy/MCP tool before its group is loaded and its
+      // engine started, so the real tool (with its exact name + schema) was
+      // never in this turn's catalog and the model typed the name from memory.
+      const text = unknownToolHelp(call.name)
       this.emit({ type: 'tool_result', taskId, workspace, toolId: call.id, result: text, isError: true })
       return { text, isError: true }
     }
@@ -1351,7 +2402,15 @@ export class Orchestrator implements IOrchestrator {
     // the policy. Gating on `destructive` here silently degraded `confirm-all`
     // to `confirm-destructive` (safe tools never prompted). The service returns
     // true immediately for tools the current policy doesn't require prompting.
-    if (this.approval) {
+    //
+    // LIVE runs are AUTOPILOT: nobody is at the keyboard to click Approve during a
+    // spoken conversation, and a background task must never stall on a prompt the
+    // owner cannot see. Their safety comes from elsewhere — the main assistant's
+    // allowlist holds no device/file-write tools, and a worker runs in a filesystem
+    // + OS sandbox. Every autopilot call is still logged for the audit trail.
+    if (live) {
+      logEvent('live', 'autopilot_tool', { role: live.role, tool: call.name, destructive })
+    } else if (this.approval) {
       // Informed consent: let the tool contribute a specific reason (e.g. "sends
       // a LOCAL FILE off-device") to the approval prompt.
       const reason = isDestructiveAware(this.tools)
@@ -1385,11 +2444,47 @@ export class Orchestrator implements IOrchestrator {
 
     // Re-check abort AFTER approval resolves: a task cancelled during the
     // tool_call emit / approval wait must not still execute a (possibly
-    // destructive) tool in the gap. (SubAgentService already does this.)
+    // destructive) tool in the gap. (The swarm's AgentRunner already does this.)
     if (signal.aborted) {
       const text = `Tool ${call.name} aborted.`
       this.emit({ type: 'tool_result', taskId, workspace, toolId: call.id, result: text, isError: true })
       return { text, isError: true }
+    }
+
+    // SHARED ENGINES: the browser, the desktop driver and the video studio are
+    // process-wide singletons, so a run takes a lease before driving one and keeps
+    // it until the run ends (the state it builds — an open page, a focused window —
+    // spans calls). A busy engine makes this call WAIT its turn rather than corrupt
+    // another run's session; a request that would deadlock is refused.
+    if (this.leases) {
+      const hooks = this.liveHooks
+      const holder = { id: taskId, label: hooks ? hooks.holderLabel(live, taskId, workspace) : `your ${workspace} chat` }
+      let waited: string | null = null
+      const lease = await this.leases.acquireForTool(holder, call.name, signal, (resource, heldBy) => {
+        waited = resource
+        hooks?.noteResourceWait(live, resource, heldBy.label)
+        if (!live || live.role === 'main') {
+          this.emit({
+            type: 'notice',
+            taskId,
+            workspace,
+            text: `Waiting for ${resourceLabel(resource)} — ${heldBy.label} is using it.`,
+            level: 'info'
+          })
+        }
+      })
+      if (waited) hooks?.noteResourceAcquired(live, waited)
+      if (!lease.ok) {
+        const text =
+          lease.reason === 'cancelled' ? `Tool ${call.name} aborted.` : `Tool ${call.name} could not run: ${lease.reason}`
+        this.emit({ type: 'tool_result', taskId, workspace, toolId: call.id, result: text, isError: true })
+        return { text, isError: true }
+      }
+      if (signal.aborted) {
+        const text = `Tool ${call.name} aborted.`
+        this.emit({ type: 'tool_result', taskId, workspace, toolId: call.id, result: text, isError: true })
+        return { text, isError: true }
+      }
     }
 
     const result = await this.tools.execute(call.name, input, signal)
@@ -1424,13 +2519,239 @@ export class Orchestrator implements IOrchestrator {
   }
 
   private finish(taskId: string, workspace: WorkspaceId, reason: DoneReason): void {
+    // Engine leases are held for the whole run; release them before `done` so a
+    // task queued behind this run starts the moment it is over.
+    this.leases?.releaseAll(taskId)
     this.emit({ type: 'done', taskId, workspace, reason })
+    // AFTER the emit, so `done` is still attributed to its session. `doneWith`
+    // funnels every stop through here exactly once (it is idempotency-guarded),
+    // so this is the single release point for the run's session binding.
+    this.sessionByTask.delete(taskId)
   }
 
+  /**
+   * Emit onto the shared agent stream, stamping the event with the SESSION its
+   * task belongs to.
+   *
+   * Done here — the one funnel every orchestrator event passes through — rather
+   * than at the ~40 `this.emit` call sites, so a new event type cannot ship
+   * unattributed. `session_status` is the only member without a `taskId` (it is
+   * workspace-level by design), hence the `in` guard rather than a cast.
+   */
   private emit(event: AgentEvent): void {
-    this.bus.emit('agent:event', event)
+    const sessionId = 'taskId' in event ? this.sessionByTask.get(event.taskId) : undefined
+    this.bus.emit('agent:event', sessionId ? { ...event, sessionId } : event)
   }
 
+  /**
+   * Drop per-conversation runtime state for a memory scope: the provider-input
+   * high-water that grounds the compaction trigger, the tool-group run counters,
+   * and any retained vision frame. Called when a conversation is reset so the
+   * next session starts clean — and so the maps cannot grow without bound on a
+   * long-lived process that opens many conversations.
+   */
+  forgetScope(memKey: string): void {
+    if (!memKey) return
+    this.lastInputByKey.delete(memKey)
+    // The ledger too (calibration, peak, compactions, persisted reading): a fresh
+    // conversation's gauge must start from its own first measurement.
+    this.ledger.forget(memKey)
+    this.toolRuns.delete(memKey)
+    this.toolGroups.delete(memKey)
+    this.retainedFrames.delete(memKey)
+  }
+
+  /**
+   * Announce a compaction cycle that just ran: the inline notice, the ledger
+   * record (calibrated before/after — the "compacted from X%" note and the
+   * post-compaction baseline), the structured report, and the summarizer's own
+   * spend. One funnel for every trigger (turn start, mid-run, provider overflow,
+   * voice), so no path can skip a step — the old overflow resume skipped them all.
+   */
+  private announceCompaction(
+    taskId: string,
+    workspace: WorkspaceId,
+    memKey: string,
+    ctx: AssembledContext,
+    sessionId?: string
+  ): void {
+    const c = ctx.compaction
+    if (!c || c.compactedMessages <= 0) return
+    this.emit({
+      type: 'notice',
+      taskId,
+      workspace,
+      // The prefix is shared with the renderer, which ABSORBS this notice into
+      // the richer compaction checkpoint row (one marker per cycle) — while the
+      // notice itself is what persists to the session journal, so a restored
+      // transcript still shows the marker. See COMPACTION_NOTICE_PREFIX.
+      text: `${COMPACTION_NOTICE_PREFIX} ${c.compactedMessages} older message(s) moved into the durable session summary.`,
+      level: 'info'
+    })
+    this.ledger.recordCompaction(memKey, ctx.contextBefore, ctx.contextAfter, c.reason)
+    this.ledger.persist(memKey, sessionId)
+    log.info('context compacted', {
+      taskId,
+      workspace,
+      reason: c.reason,
+      folded: c.compactedMessages,
+      before: ctx.contextBefore,
+      after: ctx.contextAfter,
+      usable: ctx.usableContext,
+      calibration: ctx.calibration,
+      llm: Boolean(c.llmSummary)
+    })
+    if (c.summaryUsage) this.emitSummaryUsage(taskId, workspace, c.summaryUsage, c.llmSummaryModel)
+    this.reportCompaction(taskId, workspace, memKey, ctx, sessionId)
+  }
+
+  /**
+   * The compaction SUMMARIZER's own provider call, as a `usage` event tagged
+   * `purpose: 'compaction'`: real spend (it lands in every cumulative total) that
+   * must never read as the conversation's last turn or context size. `sessionId`
+   * is passed explicitly for a detached summary that can land after the run ended
+   * (SessionService attributes it by that stamp once the task is unbound).
+   */
+  private emitSummaryUsage(
+    taskId: string,
+    workspace: WorkspaceId,
+    usage: { inputTokens: number; outputTokens: number; reasoningTokens?: number; cachedTokens?: number; costUsd?: number },
+    model?: string,
+    sessionId?: string
+  ): void {
+    if (!(usage.inputTokens > 0 || usage.outputTokens > 0)) return
+    this.emit({
+      type: 'usage',
+      taskId,
+      workspace,
+      inputTokens: usage.inputTokens,
+      outputTokens: usage.outputTokens,
+      ...(typeof usage.costUsd === 'number' ? { costUsd: usage.costUsd } : {}),
+      ...(model ? { model } : {}),
+      ...(typeof usage.cachedTokens === 'number' ? { cachedTokens: usage.cachedTokens } : {}),
+      ...(typeof usage.reasoningTokens === 'number' ? { reasoningTokens: usage.reasoningTokens } : {}),
+      purpose: 'compaction',
+      ...(sessionId ? { sessionId } : {})
+    })
+  }
+
+  /**
+   * Build, cache, and emit the compaction report for a just-run cycle.
+   *
+   * A typed turn already awaited its LLM summary inside the seam, so the report
+   * is emitted ONCE, settled: with the summary, or with the reason it did not land
+   * (the deterministic digest is in place either way). A voice turn defers the
+   * summary for latency: the report opens "summarizing…", the summary runs
+   * detached, and it is applied ONLY if the digest has not moved on since (the
+   * generation guard — a later fold or a reset makes it stale) before the
+   * upgraded report is emitted.
+   */
+  private reportCompaction(
+    taskId: string,
+    workspace: WorkspaceId,
+    memKey: string,
+    ctx: AssembledContext,
+    sessionId?: string
+  ): void {
+    const c = ctx.compaction
+    if (!c) return
+    const stampedSession = sessionIdForScopeKey(memKey)
+    const base = {
+      workspace,
+      // Session-scope the report so the UI dropdown's MOUNT SEED cache is keyed
+      // per session (the live event is already isolated). Derived from the run's
+      // memory key exactly like the event stamp, so the two never disagree.
+      ...(stampedSession ? { sessionId: stampedSession } : {}),
+      at: Date.now(),
+      compactedMessages: c.compactedMessages,
+      tokensAfter: c.estimatedTokens,
+      contextWindow: ctx.contextWindow,
+      reason: c.reason,
+      usableContext: ctx.usableContext,
+      contextBefore: ctx.contextBefore,
+      contextAfter: ctx.contextAfter
+    }
+    const publish = (r: CompactionReport): void => {
+      this.memory?.recordCompactionReport?.(r)
+      this.emit({ type: 'compaction_report', taskId, ...r })
+    }
+
+    const readySummary = (c.llmSummary ?? '').trim()
+    if (readySummary) {
+      publish({
+        ...base,
+        llm: true,
+        pending: false,
+        summary: readySummary,
+        ...(c.llmSummaryModel ? { model: c.llmSummaryModel } : {})
+      })
+      return
+    }
+    const evicted = c.evicted ?? []
+    const canRefine = c.summaryDeferred === true && evicted.length > 0 && typeof this.memory?.applyLlmDigest === 'function'
+    if (!canRefine) {
+      // LLM-ONLY SUMMARY: no heuristic prose is substituted. A cycle whose summary
+      // did not land says why, so a broken summary path is visible.
+      publish({ ...base, llm: false, pending: false, summary: '', ...(c.summarySkipReason ? { skipReason: c.summarySkipReason } : {}) })
+      return
+    }
+
+    const report: CompactionReport = { ...base, llm: false, pending: true, summary: '' }
+    publish(report)
+    // Detached from the turn's AbortSignal on purpose: the refinement runs
+    // concurrently with the (voice) turn it belongs to, which ends quickly — tying
+    // the two together aborted the summary almost every time. It owns a
+    // short-lived controller + timeout instead, and never holds the process open.
+    const summaryCtl = new AbortController()
+    const summaryTimer = setTimeout(() => summaryCtl.abort(), 120_000)
+    if (typeof (summaryTimer as unknown as { unref?: () => void }).unref === 'function') {
+      ;(summaryTimer as unknown as { unref: () => void }).unref()
+    }
+    const usageSession = sessionId ?? stampedSession
+    void (async () => {
+      const settle = (skipReason: string): void => {
+        log.warn('compaction summary did not land — no LLM summary for this cycle', { reason: skipReason })
+        publish({ ...report, pending: false, skipReason })
+      }
+      try {
+        const window = typeof this.provider.contextWindowFor === 'function' ? this.provider.contextWindowFor() : ctx.contextWindow
+        const targetTokens = digestBudgetFor(window, this.getLimits?.().memoryDigestTokenBudget ?? 0)
+        const result = await summarizeForCompaction(
+          this.provider,
+          { priorDigest: c.priorDigest ?? '', evicted, targetTokens, contextWindow: ctx.contextWindow },
+          summaryCtl.signal
+        )
+        if (result.ok && result.usage) this.emitSummaryUsage(taskId, workspace, result.usage, result.model, usageSession)
+        if (!result.ok || summaryCtl.signal.aborted) {
+          settle(summaryCtl.signal.aborted ? 'the summary timed out or was cancelled' : result.ok ? 'no summary' : result.reason)
+          return
+        }
+        const applied = this.memory?.applyLlmDigest?.(memKey, result.summary, c.generation)
+        if (applied === false) {
+          // The digest moved on (a later fold, a handoff, a reset) while this was
+          // being written; applying it now would drop newer content.
+          settle('the conversation moved on before the summary landed')
+          return
+        }
+        publish({
+          ...base,
+          llm: true,
+          pending: false,
+          summary: result.summary,
+          ...(result.model ? { model: result.model } : {})
+        })
+      } catch (err) {
+        log.warn('compaction summary refinement failed', err)
+        try {
+          settle(`the summary crashed: ${err instanceof Error ? err.message : String(err)}`)
+        } catch {
+          // Best-effort: the turn already has its deterministic digest.
+        }
+      } finally {
+        clearTimeout(summaryTimer)
+      }
+    })()
+  }
   /**
    * Emit a distinct, globally-surfaceable `tool:failed` signal (payload shape =
    * `ToolFailure`) for a failed tool call. This is emitted IN ADDITION to the
@@ -1454,6 +2775,45 @@ export class Orchestrator implements IOrchestrator {
 /** Sentinel key marking a tool-call whose argument JSON failed to parse, so the
  *  dispatcher returns an error to the model instead of running with empty args. */
 const PARSE_ERROR_KEY = '__parseError'
+
+/**
+ * Turn an "unknown tool" miss into an ACTIONABLE recovery instruction instead of
+ * a dead end. The dominant cause is the model reaching for a lazy/MCP tool whose
+ * group isn't loaded and whose engine isn't started — so the real tool (with its
+ * exact name and schema) was never offered this turn and the model reconstructed
+ * the name from memory (and usually mangled it). Name-mangling is already
+ * repaired upstream via `IToolRegistry.resolve`; this message handles the case
+ * where the tool genuinely isn't loaded yet, telling the model the precise
+ * sequence and to call the tool AS LISTED rather than typing it from memory.
+ */
+function unknownToolHelp(name: string): string {
+  const base = `Unknown tool: ${name}.`
+  if (/computer[_-]?use|cua[_-]?driver/i.test(name)) {
+    return (
+      base +
+      ' The computer-control tools are not in your catalog yet. Do this in order:' +
+      ' (1) load_tools with groups ["computer"]; (2) computer_use_start.' +
+      ' The mcp__cua-driver__* tools (get_window_state, click, type_text, press_key, …) then' +
+      ' appear in your tool list from the next step — call them EXACTLY as listed there, do not' +
+      ' type the name from memory.'
+    )
+  }
+  if (/browseros|browser[_-]?engine/i.test(name)) {
+    return (
+      base +
+      ' The browser tools are not in your catalog yet: (1) load_tools with groups ["browser"];' +
+      ' (2) browser_engine_start. The mcp__browseros__* tools then appear — call them exactly as listed.'
+    )
+  }
+  if (name.startsWith('mcp')) {
+    return (
+      base +
+      ' An MCP tool is only callable after you load its group with load_tools and start its server;' +
+      ' then call it exactly as it appears in your catalog rather than reconstructing the name.'
+    )
+  }
+  return base + ' Call a tool exactly as it appears in your current tool list.'
+}
 
 function parseInput(json: string): Record<string, unknown> {
   if (!json.trim()) return {}
@@ -1481,13 +2841,48 @@ function publicInput(input: Record<string, unknown>): Record<string, unknown> {
 }
 
 /**
+ * Per-result character cap for the DURABLE copy of a tool result (~48k tokens).
+ *
+ * WHY IT IS THIS LARGE. This is the only place content is removed from the
+ * conversation OUTSIDE the compaction seam, and it is asymmetric: the live turn
+ * sends the tool's FULL output, while the copy that carries forward is truncated
+ * here. At the old 2,000 chars that made every substantial tool result — a web
+ * search, a file read, an accessibility tree, a long command output — evaporate
+ * one turn after it was produced. Two visible symptoms, both reported:
+ *
+ *   • the agent "forgot" research it had just done and re-ran the same tool; and
+ *   • the context meter DROPPED between turns (e.g. 24% → 23%) even though the
+ *     conversation only grew, because the numerator is the real request size and
+ *     the request genuinely shrank when the previous turn's results were cut to
+ *     2k. A meter that falls while nothing was compacted is the honest signal
+ *     that carry-forward lost content.
+ *
+ * Raised 48k → 192k chars (~48k tokens) for Strategy-1 send-everything: a
+ * typical large tool result (a long file read, a search page, a test log) is
+ * 10-80k chars and must now survive VERBATIM into the next turns, so Turn 501
+ * still sees what Turn 12's `read_file` returned. Only a genuinely pathological
+ * result (multi-hundred-KB dumps) is still cut — and its truncation marker
+ * tells the model exactly how to re-read the missing slice instead of guessing.
+ *
+ * Under the send-everything strategy the token budget is enforced in ONE place —
+ * the compaction seam at 85% of usable, which folds evicted turns into the durable summary
+ * — so this cap exists only to stop a single pathological result (a multi-megabyte
+ * read, a full-page DOM dump) from being written to memory verbatim. It is not a
+ * context-budget knob and must never be tuned as one. Removing it entirely was
+ * rejected: an unbounded result can blow the request past the provider's limit
+ * before compaction gets a chance to run.
+ */
+const DURABLE_TOOL_RESULT_CAP = 192_000
+
+/**
  * A memory-friendly copy of a tool-results turn: each result's text is capped
- * and images are dropped (stale + huge). Preserves tool_use_id pairing + error
- * flags so the recalled trail stays a valid tool_use/tool_result sequence.
+ * (see {@link DURABLE_TOOL_RESULT_CAP}) and images are dropped (stale + huge).
+ * Preserves tool_use_id pairing + error flags so the recalled trail stays a valid
+ * tool_use/tool_result sequence.
  */
 function compactToolResults(m: ChatMessage): ChatMessage {
   if (!m.toolResults || m.toolResults.length === 0) return m
-  const MAX = 2000
+  const MAX = DURABLE_TOOL_RESULT_CAP
   return {
     role: 'user',
     content: m.content ?? '',
@@ -1522,6 +2917,32 @@ function deriveTitle(prompt: string): string {
 function toolName(def: unknown): string {
   const d = def as { function?: { name?: string }; name?: string }
   return d.function?.name ?? d.name ?? ''
+}
+
+/**
+ * Apply the small-window tool tier (minimal/core) as a FLOOR, while still
+ * honouring any lazy group the conversation has explicitly activated.
+ *
+ * `defs` is already the group-gated projection (`listFor(workspace, activeGroups)`),
+ * so it contains exactly the CORE tools plus the tools of the ACTIVE groups. The
+ * small-window set (MINIMAL/CORE) trims the CORE baseline down to what a tiny
+ * model window can afford — but a tool the agent reached via `load_tools` (or a
+ * voice/island default group) must survive that trim, or `load_tools` becomes a
+ * silent no-op below the 32k threshold: the model is told the group loaded, the
+ * tools never appear, and it loops until the loop-guard hard-blocks it.
+ *
+ * A tool can only be present in `defs` with a non-null {@link toolGroupOf} when
+ * its group is active, so "keep everything the small set names OR that carries a
+ * group" preserves the lean baseline on a plain turn (no groups ⇒ identical to
+ * the old `smallSet.has(name)` filter) while making an activated group reachable.
+ * `null` set ⇒ no small-window tier in effect ⇒ pass through unchanged.
+ */
+function applyToolTier<T>(defs: T[], smallSet: ReadonlySet<string> | null): T[] {
+  if (!smallSet) return defs
+  return defs.filter((d) => {
+    const name = toolName(d)
+    return smallSet.has(name) || toolGroupOf(name) !== null
+  })
 }
 
 function errorMessage(err: unknown): string {

@@ -18,7 +18,7 @@
  */
 import type { WorkspaceId } from '@shared/types'
 import { createLogger } from '@shared/logger'
-import { RateLimiter } from './RateLimiter'
+import type { RateLimiter } from './RateLimiter'
 
 const log = createLogger('security')
 

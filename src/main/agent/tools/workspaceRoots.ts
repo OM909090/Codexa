@@ -17,9 +17,29 @@ import { WORKSPACE_IDS, type WorkspaceId } from '@shared/types'
  * workspace, and code before a project is opened, uses its dedicated folder.
  */
 
+/**
+ * The ONE base directory under which every per-workspace tree lives.
+ *
+ * Both the interactive file tools + the right-hand Files dock (via
+ * {@link workspaceRootDirs}) AND the agent-data layout — the `sessions/<id>/`,
+ * `agents/`, `shared/` and `MANIFEST.jsonl` folders in `agentWorkspace.ts` —
+ * derive their base from HERE, so they can never point at different roots.
+ *
+ * It is deliberately `~/.codexa/workspaces`, NOT `~/.config/codexa/workspaces`.
+ * `~/.config/codexa` is the app's OWN data dir, which the PathValidator blocks
+ * as a credential store; anything written under it is therefore (a) un-writable
+ * by the jailed file tools and (b) never listed by the Files dock. When the
+ * agent-data layout used that dir instead of this one, an agent's shared project
+ * records and their `MANIFEST.jsonl` were written where neither the owner nor a
+ * later agent could see them — the whole reason this is now a single shared base.
+ */
+export function workspacesRoot(home: string): string {
+  return join(home, '.codexa', 'workspaces')
+}
+
 /** Absolute per-workspace data-root directory for every workspace id. */
 export function workspaceRootDirs(home: string): Record<WorkspaceId, string> {
-  const base = join(home, '.codexa', 'workspaces')
+  const base = workspacesRoot(home)
   const out = {} as Record<WorkspaceId, string>
   for (const w of WORKSPACE_IDS) out[w] = join(base, w)
   return out

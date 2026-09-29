@@ -27,7 +27,11 @@ describe('voice regressions', () => {
     const settings = defaultSettings()
 
     expect(settings.voice.maxSegmentMs).toBe(15_000)
-    expect(settings.voice.aggregateMs).toBe(2_000)
+    // No "wait for more speech" window any more: an utterance is answered the
+    // moment it is transcribed (the live engine holds the reply if the owner
+    // keeps talking). The endpoint is the only turn-taking wait, and it is short.
+    expect('aggregateMs' in settings.voice).toBe(false)
+    expect(settings.voice.endpointMs).toBe(350)
     expect(settings.voice.sttTimeoutMs).toBe(60_000)
     expect(settings.limits.voiceAudioMaxBytes).toBe(9 * 1024 * 1024)
   })

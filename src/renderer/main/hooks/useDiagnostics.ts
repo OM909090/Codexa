@@ -17,18 +17,29 @@ import { codexa, hasBridge } from '../lib/api'
  */
 export function useDiagnostics(enabled = true): {
   data: DiagnosticsSnapshot | null
+  /**
+   * The latest fetch failed. `data` (if any) is then an older snapshot, and a
+   * missing one means "could not check" — never render either as an all-clear.
+   */
+  failed: boolean
   refresh: () => void
 } {
   const [data, setData] = useState<DiagnosticsSnapshot | null>(null)
+  const [failed, setFailed] = useState(false)
 
   const load = useCallback((alive: () => boolean): void => {
     if (!hasBridge) return
     void codexa
       .getDiagnostics()
       .then((snap) => {
-        if (alive()) setData(snap)
+        if (!alive()) return
+        setData(snap)
+        setFailed(false)
       })
-      .catch((err) => swallow(err, 'ui.diagnostics_load_failed', {}, 'warn'))
+      .catch((err) => {
+        swallow(err, 'ui.diagnostics_load_failed', {}, 'warn')
+        if (alive()) setFailed(true)
+      })
   }, [])
 
   useEffect(() => {
@@ -56,5 +67,5 @@ export function useDiagnostics(enabled = true): {
   }, [enabled, load])
 
   const refresh = useCallback(() => load(() => true), [load])
-  return { data, refresh }
+  return { data, failed, refresh }
 }

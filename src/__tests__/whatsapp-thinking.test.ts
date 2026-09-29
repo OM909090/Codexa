@@ -2,9 +2,13 @@
  * WhatsApp thinking→response swap. On an auto-reply turn the bridge posts a
  * "💭 Thinking…" placeholder and, when the turn completes, EDITS that same
  * message into the final reply (one message that turns from thinking into the
- * answer). If editing fails it deletes the placeholder and sends normally; an
- * empty reply removes the placeholder. Driven headlessly via the real inbound
- * entry point + a fake CONNECTED socket capturing send/edit/delete.
+ * answer). If editing fails it sends the reply normally; an empty reply leaves
+ * the placeholder untouched.
+ *
+ * Driven headlessly via the real inbound entry point (`onInbound`) + a FAKE
+ * whatsapp-mcp runtime capturing every send (with its optional `editId`). The
+ * transport is now the Go bridge's REST `/api/send` (which returns the sent id
+ * and accepts an `edit_id`), not a Baileys socket — so the fake models that.
  */
 import { describe, it, expect } from 'vitest'
 import { EventBus } from '../main/core/EventBus'
@@ -59,39 +63,56 @@ class FakeChat implements IChatService {
   }
   cancel(): void {}
   cancelWorkspace(): void {}
+  isTaskActive(): boolean { return false }
   clearSessionMemory(): void {}
   resetConversation(): string { return 'r' }
-  openVoiceSession(): void {}
 }
 
-interface SentCall { jid: string; content: Record<string, unknown> }
-function makeFakeSock(opts?: { failEdit?: boolean }): { calls: SentCall[]; sock: unknown } {
-  const calls: SentCall[] = []
+interface SendCall { recipient: string; message?: string; mediaPath?: string; editId?: string }
+
+/** A fake whatsapp-mcp runtime that records every send. `failEdit` makes any
+ *  edit (a send carrying `editId`) fail, so the bridge falls back to a plain send. */
+function makeFakeRuntime(opts?: { failEdit?: boolean }): { calls: SendCall[]; runtime: unknown } {
+  const calls: SendCall[] = []
   let n = 0
-  return {
-    calls,
-    sock: {
-      async sendMessage(jid: string, content: Record<string, unknown>) {
-        calls.push({ jid, content })
-        if (opts?.failEdit && content.edit) throw new Error('edit unsupported')
-        return { key: { id: `k${++n}`, remoteJid: jid, fromMe: true } }
-      },
-      async sendPresenceUpdate() {}
-    }
+  const runtime = {
+    isRunning: () => true,
+    messagesDbPath: '/tmp/none.db',
+    serverDir: '/tmp',
+    apiBaseUrl: 'http://127.0.0.1:0/api',
+    async start() { return { ok: true } },
+    async stop() {},
+    async wipe() {},
+    async send(o: SendCall) {
+      calls.push({ ...o })
+      if (opts?.failEdit && o.editId) return { ok: false, message: 'edit unsupported' }
+      return { ok: true, id: `k${++n}`, message: 'ok' }
+    },
+    async download() { return null },
+    async groupInfo() { return null }
   }
+  return { calls, runtime }
 }
 
-/** Wire a fake socket into the bridge as if it were paired + connected. */
-function connect(bridge: WhatsAppBridge, sock: unknown): void {
-  const b = bridge as unknown as { sock: unknown; statusValue: string; me: { jid: string; name: string } }
-  b.sock = sock
+/** Wire a fake runtime into the bridge as if it were paired + connected. */
+function connect(bridge: WhatsAppBridge, runtime: unknown): void {
+  const b = bridge as unknown as { runtime: unknown; statusValue: string; me: { jid: string; name: string } }
+  b.runtime = runtime
   b.statusValue = 'connected'
   b.me = { jid: 'me@s.whatsapp.net', name: 'Me' }
 }
 
+function inbound(jid: string, text: string): Record<string, unknown> {
+  return {
+    type: 'message', id: `m${Math.random()}`, chatJid: jid, sender: jid, senderUser: jid.split('@')[0],
+    senderName: 'T', fromMe: false, isGroup: false, chatName: '', content: text, timestamp: Date.now(),
+    mediaType: '', filename: '', mentions: []
+  }
+}
+
 async function deliver(bridge: WhatsAppBridge, jid: string, text = 'hi'): Promise<void> {
-  const b = bridge as unknown as { onMessages: (u: unknown) => void; lanes: Map<string, Promise<void>> }
-  b.onMessages({ type: 'notify', messages: [{ key: { remoteJid: jid, fromMe: false, id: `m${Math.random()}` }, message: { conversation: text }, pushName: 'T' }] })
+  const b = bridge as unknown as { onInbound: (u: unknown) => void; lanes: Map<string, Promise<void>> }
+  b.onInbound(inbound(jid, text))
   const lane = b.lanes.get(jid)
   if (lane) await lane
 }
@@ -100,54 +121,52 @@ async function waitFor(pred: () => boolean, tries = 80): Promise<void> {
   for (let i = 0; i < tries && !pred(); i++) await new Promise((r) => setTimeout(r, 20))
 }
 
-const txt = (c: SentCall): unknown => c.content.text
-
 describe('WhatsApp thinking → response', () => {
   it('posts a placeholder then EDITS it into the final reply (exactly one final message)', async () => {
     const bus = new EventBus()
-    const { calls, sock } = makeFakeSock()
+    const { calls, runtime } = makeFakeRuntime()
     const bridge = new WhatsAppBridge(makeConfig(), new FakeChat(bus, () => 'Hello world') as unknown as IChatService, bus, new FakeStore())
     await bridge.start()
-    connect(bridge, sock)
+    connect(bridge, runtime)
 
     await deliver(bridge, JID)
-    await waitFor(() => calls.some((c) => c.content.edit))
+    await waitFor(() => calls.some((c) => c.editId))
 
-    expect(txt(calls[0]!)).toBe('💭 Thinking…') // placeholder first
-    const edit = calls.find((c) => c.content.edit)
-    expect(edit?.content.text).toBe('Hello world') // reply edits the placeholder
-    expect(calls.filter((c) => txt(c) === 'Hello world').length).toBe(1) // no duplicate send
+    expect(calls[0]?.message).toBe('💭 Thinking…') // placeholder first
+    const edit = calls.find((c) => c.editId)
+    expect(edit?.message).toBe('Hello world') // reply edits the placeholder
+    expect(calls.filter((c) => c.message === 'Hello world').length).toBe(1) // no duplicate send
     await bridge.stop()
   })
 
-  it('falls back to delete + plain send when editing fails', async () => {
+  it('falls back to a plain send when editing fails', async () => {
     const bus = new EventBus()
-    const { calls, sock } = makeFakeSock({ failEdit: true })
+    const { calls, runtime } = makeFakeRuntime({ failEdit: true })
     const bridge = new WhatsAppBridge(makeConfig(), new FakeChat(bus, () => 'Answer') as unknown as IChatService, bus, new FakeStore())
     await bridge.start()
-    connect(bridge, sock)
+    connect(bridge, runtime)
 
     await deliver(bridge, JID)
-    await waitFor(() => calls.some((c) => c.content.delete) && calls.some((c) => txt(c) === 'Answer' && !c.content.edit))
+    await waitFor(() => calls.some((c) => c.message === 'Answer' && !c.editId))
 
-    expect(calls.some((c) => c.content.delete)).toBe(true) // placeholder removed
-    expect(calls.some((c) => txt(c) === 'Answer' && !c.content.edit)).toBe(true) // sent normally
+    expect(calls.some((c) => c.editId)).toBe(true) // an edit was attempted
+    expect(calls.some((c) => c.message === 'Answer' && !c.editId)).toBe(true) // then sent normally
     await bridge.stop()
   })
 
-  it('deletes the placeholder when the turn produces no text', async () => {
+  it('leaves only the placeholder when the turn produces no text', async () => {
     const bus = new EventBus()
-    const { calls, sock } = makeFakeSock()
+    const { calls, runtime } = makeFakeRuntime()
     const bridge = new WhatsAppBridge(makeConfig(), new FakeChat(bus, () => '') as unknown as IChatService, bus, new FakeStore())
     await bridge.start()
-    connect(bridge, sock)
+    connect(bridge, runtime)
 
     await deliver(bridge, JID)
-    await waitFor(() => calls.some((c) => c.content.delete))
+    await new Promise((r) => setTimeout(r, 100))
 
-    expect(txt(calls[0]!)).toBe('💭 Thinking…')
-    expect(calls.some((c) => c.content.delete)).toBe(true)
-    expect(calls.some((c) => typeof txt(c) === 'string' && txt(c) !== '💭 Thinking…')).toBe(false)
+    expect(calls[0]?.message).toBe('💭 Thinking…')
+    expect(calls.some((c) => c.editId)).toBe(false) // no edit issued
+    expect(calls.filter((c) => c.message && c.message !== '💭 Thinking…').length).toBe(0) // no reply text sent
     await bridge.stop()
   })
 })

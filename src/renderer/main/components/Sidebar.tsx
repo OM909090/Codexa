@@ -15,8 +15,7 @@ import {
   Globe,
   Network,
   Blocks,
-  Boxes,
-  Clapperboard,
+  Activity,
   Trash2
 } from 'lucide-react'
 import type { SessionEntry } from '@shared/ipc'
@@ -46,7 +45,6 @@ interface SidebarProps {
 const WORKSPACE_LABEL: Record<WorkspaceId, string> = {
   assistant: 'Assistant',
   code: 'Code',
-  studio: 'Studio',
   telegram: 'Telegram',
   whatsapp: 'WhatsApp'
 }
@@ -62,8 +60,7 @@ interface WsTab {
 /** Primary agent workspaces (each is a full agent surface with its own chat). */
 const PRIMARY_WORKSPACES: WsTab[] = [
   { id: 'dashboard', icon: Sparkles, label: 'Assistant', accent: WORKSPACE_ACCENT.assistant, shortcut: '⌘1' },
-  { id: 'code', icon: Code2, label: 'Code', accent: WORKSPACE_ACCENT.code, shortcut: '⌘2' },
-  { id: 'studio', icon: Clapperboard, label: 'Content Studio', accent: WORKSPACE_ACCENT.studio, shortcut: '⌘8' }
+  { id: 'code', icon: Code2, label: 'Code', accent: WORKSPACE_ACCENT.code, shortcut: '⌘2' }
 ]
 
 /** Messaging-channel workspaces (carry a live connection-health dot). */
@@ -269,19 +266,18 @@ export function Sidebar({
           <kbd className="cdx-sidebar__kbd">⌘6</kbd>
         </button>
         <button
-          className={`cdx-nav-row ${view === 'orchestrator' ? 'selected' : ''}`}
-          onClick={() => onNavigate('orchestrator')}
-        >
-          <Boxes size={14} />
-          <span className="cdx-sidebar__label">Swarm</span>
-          <kbd className="cdx-sidebar__kbd">⌘7</kbd>
-        </button>
-        <button
           className={`cdx-nav-row ${view === 'marketplace' ? 'selected' : ''}`}
           onClick={() => onNavigate('marketplace')}
         >
           <Blocks size={14} />
           <span className="cdx-sidebar__label">Marketplace</span>
+        </button>
+        <button
+          className={`cdx-nav-row ${view === 'controlroom' ? 'selected' : ''}`}
+          onClick={() => onNavigate('controlroom')}
+        >
+          <Activity size={14} />
+          <span className="cdx-sidebar__label">Control Room</span>
         </button>
         <button className="cdx-nav-row" onClick={onOpenIsland}>
           <PanelTop size={14} />

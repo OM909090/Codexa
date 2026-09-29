@@ -23,33 +23,41 @@ import {
   Brain,
   Sparkles
 } from 'lucide-react'
-import type { ModelInfo, DeepPartial, CuaDriverStatus } from '@shared/ipc'
-import type { VoiceOption, VoiceEngineInfo } from '@shared/types'
-import type { Settings as SettingsType } from '@shared/settings'
+import type { ModelInfo, DeepPartial } from '@shared/ipc'
+import type { VoiceOption, VoiceEngineInfo, CloudTtsProbe } from '@shared/types'
+import { isSecretSet, type Settings as SettingsType } from '@shared/settings'
 import { codexa, hasBridge } from '../lib/api'
+import { errorText } from '../lib/format'
 import { useSettings } from '../hooks/useSettings'
 import { pushToast } from '../components/Toast'
 import { Toggle } from '../components/Toggle'
 import './Settings.css'
 
+// Bounded self-heal backoff (ms) for model discovery. A custom/local provider is
+// frequently unreachable at the instant this view loads — the inference server is
+// still starting, or the Base URL was just corrected — so rather than stranding
+// the picker on a one-shot empty result, discovery is retried a few times and the
+// list fills itself in once the endpoint answers.
+const MODEL_RETRY_MS = [2000, 4000, 8000, 15000]
+
 type TabId =
   | 'provider'
   | 'voice'
-  | 'desktop'
   | 'appearance'
   | 'telegram'
   | 'whatsapp'
   | 'search'
+  | 'computer'
   | 'about'
 
 const TABS: { id: TabId; label: string; icon: typeof Key }[] = [
   { id: 'provider', label: 'Provider', icon: Key },
   { id: 'voice', label: 'Voice', icon: Mic },
-  { id: 'desktop', label: 'Desktop', icon: Cpu },
   { id: 'appearance', label: 'Appearance', icon: Palette },
   { id: 'telegram', label: 'Telegram', icon: Send },
   { id: 'whatsapp', label: 'WhatsApp', icon: MessageCircle },
   { id: 'search', label: 'Search', icon: Search },
+  { id: 'computer', label: 'Computer', icon: Cpu },
   { id: 'about', label: 'About', icon: Info }
 ]
 
@@ -62,52 +70,151 @@ function isNimBase(url: string): boolean {
   return url.toLowerCase().includes('integrate.api.nvidia.com')
 }
 
+/**
+ * Slider state that tracks every intermediate position but SAVES only once, when
+ * the drag ends.
+ *
+ * A range input emits `change` on every step, so wiring `onChange` straight to a
+ * save meant one drag of the 0–65536 / step-1024 "max output" slider wrote
+ * settings to disk — and broadcast `settings:changed` — up to 65 times.
+ *
+ * `value` is the committed value; `draft` is what the thumb and label should
+ * show. While dragging, `draft` is local (60fps, no I/O); `commitNow()` returns
+ * the value to save, or null when nothing changed, so dragging back to where you
+ * started saves nothing at all. A null internal draft means "not dragging", which
+ * lets a change made elsewhere show through immediately.
+ *
+ * Declared at module scope and called unconditionally from the component body:
+ * calling it inside the tab-conditional JSX would be a rules-of-hooks violation.
+ */
+function useSliderDraft(value: number): { draft: number; onChange: (v: number) => void; commitNow: () => number | null } {
+  const [draft, setDraft] = useState<number | null>(null)
+  return {
+    draft: draft ?? value,
+    onChange: setDraft,
+    commitNow: () => {
+      const v = draft
+      setDraft(null)
+      return v !== null && v !== value ? v : null
+    }
+  }
+}
+
 export function Settings() {
-  const { settings, loading, save } = useSettings()
+  const { settings, loading, error: settingsError, retry: retrySettings, save } = useSettings()
   const [tab, setTab] = useState<TabId>('provider')
   const [models, setModels] = useState<ModelInfo[]>([])
   const [modelsLoading, setModelsLoading] = useState(false)
   const [modelsError, setModelsError] = useState<string | null>(null)
-  const [showKey, setShowKey] = useState(false)
   const [saving, setSaving] = useState(false)
   const [savedAt, setSavedAt] = useState(0)
-  // Secret fields use local drafts so the redacted persisted value (blanked to
-  // '') can't snap the controlled input back to empty mid-typing/paste.
-  const [apiKeyDraft, setApiKeyDraft] = useState('')
-  const [tokenDraft, setTokenDraft] = useState('')
+  // (Secret fields keep their own drafts — see SecretField.)
   // baseURL commits on blur (not per keystroke) so we don't refetch models on
   // every character; seeded from settings once loaded.
   const [baseUrlDraft, setBaseUrlDraft] = useState('')
   const providerBaseURL = settings?.provider.baseURL
+  // The model picker is a SEARCHABLE combobox (text input + <datalist>), not a
+  // plain <select>: a gateway/aggregator can serve hundreds of models (this
+  // provider returns 634), and in a bare dropdown a specific id is unfindable —
+  // the user has to scroll past hundreds of entries. Typing filters the list
+  // natively, and any id can still be entered by hand. Draft-then-commit so a
+  // half-typed id is never saved as the active model.
+  const modelListId = useId()
+  const [modelDraft, setModelDraft] = useState('')
+  const providerModel = settings?.provider.model
   // The chat/subagent model dropdowns list CHAT models only — a provider like
   // NVIDIA NIM returns embedding/image/rerank models in the same /models list.
   const chatModels = models.filter((m) => (m.kind ?? 'chat') === 'chat')
 
-  const loadModels = useCallback(async () => {
-    if (!hasBridge) return
-    setModelsLoading(true)
-    setModelsError(null)
-    try {
-      const list = await codexa.listModels()
-      setModels(list)
-      if (list.length === 0) setModelsError('No models returned — check the Base URL and API key.')
-    } catch {
-      setModelsError('Could not reach the provider — check the Base URL and API key.')
-    } finally {
-      setModelsLoading(false)
+  // Retry budget for discovery self-heal (see MODEL_RETRY_MS). Kept in a ref so
+  // scheduling a retry never re-renders and the pending timer can be cancelled.
+  const modelRetry = useRef<{ timer: number | null; attempts: number }>({ timer: null, attempts: 0 })
+  const clearModelRetry = useCallback(() => {
+    if (modelRetry.current.timer !== null) {
+      window.clearTimeout(modelRetry.current.timer)
+      modelRetry.current.timer = null
     }
   }, [])
 
+  const loadModels = useCallback(
+    async (isRetry = false): Promise<void> => {
+      if (!hasBridge) return
+      // A fresh load (mount, settings change, focus, manual Refresh) restarts the
+      // retry budget so the self-heal always gets its full window; a scheduled
+      // retry keeps counting down the existing budget.
+      if (!isRetry) {
+        clearModelRetry()
+        modelRetry.current.attempts = 0
+      }
+      setModelsLoading(true)
+      setModelsError(null)
+      let ok = false
+      try {
+        const list = await codexa.listModels()
+        setModels(list)
+        if (list.length === 0) setModelsError('No models returned — check the Base URL and API key.')
+        else ok = true
+      } catch {
+        setModelsError('Could not reach the provider — check the Base URL and API key.')
+      } finally {
+        setModelsLoading(false)
+      }
+      if (ok) {
+        modelRetry.current.attempts = 0
+        return
+      }
+      // Empty/failed: schedule the next bounded retry so a provider that comes up
+      // shortly after load populates the picker without a manual refresh.
+      const i = modelRetry.current.attempts
+      if (i < MODEL_RETRY_MS.length) {
+        modelRetry.current.attempts = i + 1
+        clearModelRetry()
+        modelRetry.current.timer = window.setTimeout(() => void loadModels(true), MODEL_RETRY_MS[i] ?? 8000)
+      }
+    },
+    [clearModelRetry]
+  )
+
   useEffect(() => {
     void loadModels()
-  }, [loadModels])
+    return () => clearModelRetry()
+  }, [loadModels, clearModelRetry])
 
-  // Re-fetch the model list whenever the provider config changes (key/baseURL
-  // committed), so the dropdown reflects the current provider automatically.
+  // Re-fetch the model list when the provider CONNECTION changes (type, base URL,
+  // or whether a key is set) — not on every settings change.
+  //
+  // This listener used to call `loadModels()` unconditionally, so ANY save
+  // triggered a `/models` HTTP request. Combined with sliders that commit on
+  // every `onChange` tick, one drag of the 0–65536/step-1024 "max tokens" slider
+  // fired up to 65 saves AND 65 model fetches — for a value that has nothing to
+  // do with the model list. Comparing a connection signature makes the refetch
+  // fire exactly when the answer could actually differ.
+  // Called unconditionally, BEFORE the loading/error early returns below, so the
+  // hook order is stable. The `?? ` fallbacks cover the pre-load render.
+  const maxTokensSlider = useSliderDraft(settings?.provider.maxTokens ?? 0)
+  const temperatureSlider = useSliderDraft(settings?.provider.temperature ?? 0)
+
+  const connSig = useRef<string | null>(null)
   useEffect(() => {
     if (!hasBridge) return
-    const unsub = codexa.onSettingsChanged(() => void loadModels())
+    const unsub = codexa.onSettingsChanged((s) => {
+      // `isSecretSet`, not the value: the renderer only sees a redacted copy, and
+      // "a key is now present" is the part that changes what /models returns.
+      const sig = `${s.provider.type}\u0000${s.provider.baseURL}\u0000${isSecretSet(s.provider.apiKey)}`
+      if (connSig.current === sig) return
+      connSig.current = sig
+      void loadModels()
+    })
     return () => unsub()
+  }, [loadModels])
+
+  // Re-fetch when the window regains focus — the natural moment after the user
+  // starts or fixes the provider server in a terminal and returns to Codexa.
+  useEffect(() => {
+    if (!hasBridge) return
+    const onFocus = (): void => void loadModels()
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
   }, [loadModels])
 
   // Seed the baseURL draft from settings (and after each committed change).
@@ -115,13 +222,25 @@ export function Settings() {
     if (providerBaseURL != null) setBaseUrlDraft(providerBaseURL)
   }, [providerBaseURL])
 
-  const commit = async (patch: Parameters<typeof save>[0]) => {
+  // Seed the model draft from settings, so the box shows the ACTIVE model and
+  // re-syncs whenever it changes elsewhere (a provider switch resets it to '').
+  useEffect(() => {
+    if (providerModel != null) setModelDraft(providerModel)
+  }, [providerModel])
+
+  // Resolves whether the save landed, so a field can put its draft back when it
+  // did not (otherwise the box keeps showing a value that was never stored).
+  const commit = async (patch: Parameters<typeof save>[0]): Promise<boolean> => {
     setSaving(true)
     try {
       await save(patch)
       setSavedAt(Date.now())
-    } catch {
-      pushToast('Failed to save settings', 'error')
+      return true
+    } catch (err) {
+      // The real reason (a validation message, a locked keyring) — one generic
+      // "Failed to save" gave the user nothing to act on.
+      pushToast(`Couldn't save settings: ${errorText(err, 'unknown error')}`, 'error')
+      return false
     } finally {
       setSaving(false)
     }
@@ -134,6 +253,23 @@ export function Settings() {
     return () => window.clearTimeout(t)
   }, [savedAt])
 
+  // A FAILED load is its own state. This used to fall into the branch below and
+  // show "Loading settings…" forever, which is indistinguishable from a slow load
+  // and offers the user nothing to do about it.
+  if (!loading && !settings) {
+    return (
+      <div className="cdx-settings__loading" role="alert">
+        <AlertTriangle size={20} />
+        <div>
+          <div>Could not load settings.</div>
+          {settingsError && <div className="cdx-settings__loadErr">{settingsError}</div>}
+        </div>
+        <button className="cdx-btn" onClick={retrySettings}>
+          Retry
+        </button>
+      </div>
+    )
+  }
   if (loading || !settings) {
     return (
       <div className="cdx-settings__loading">
@@ -274,30 +410,14 @@ export function Settings() {
                 </button>
               </div>
             )}
-            <Field label="API Key" hint="Stored locally. Leave blank to keep the saved key; redacted after save.">
-              <div className="cdx-input-wrap">
-                <input
-                  className="cdx-input"
-                  type={showKey ? 'text' : 'password'}
-                  value={apiKeyDraft}
-                  placeholder={settings.provider.apiKey ? '•••••••• (saved)' : 'sk-or-…'}
-                  autoComplete="off"
-                  spellCheck={false}
-                  onChange={(e) => setApiKeyDraft(e.target.value)}
-                  onBlur={() => {
-                    const v = apiKeyDraft.trim()
-                    if (v) void commit({ provider: { apiKey: v } })
-                  }}
-                />
-                <button
-                  className="cdx-input-icon"
-                  onClick={() => setShowKey((v) => !v)}
-                  aria-label={showKey ? 'Hide key' : 'Show key'}
-                >
-                  {showKey ? <EyeOff size={15} /> : <Eye size={15} />}
-                </button>
-              </div>
-            </Field>
+            <SecretField
+              label="API Key"
+              hint="Stored locally and encrypted. Leave blank to keep the saved key; the box empties once a new key is saved."
+              saved={isSecretSet(settings.provider.apiKey)}
+              placeholder="sk-or-…"
+              revealable
+              onCommit={(v) => commit({ provider: { apiKey: v } })}
+            />
             <Field
               label="Base URL"
               hint={
@@ -315,11 +435,21 @@ export function Settings() {
                 onChange={(e) => setBaseUrlDraft(e.target.value)}
                 onBlur={() => {
                   if (nimActive) return
+                  const saved = settings.provider.baseURL
                   const v = baseUrlDraft.trim()
+                  // Clearing the box is not "no endpoint" (nothing is saved for
+                  // an empty value) — put the saved URL back rather than leaving
+                  // an empty box that looks like the setting was wiped.
+                  if (!v) {
+                    setBaseUrlDraft(saved)
+                    return
+                  }
                   // A new endpoint has its own models — reset the stored model +
                   // subagent model to auto so a stale id isn't sent to it.
-                  if (v && v !== settings.provider.baseURL) {
-                    void commit({ provider: { baseURL: v, model: '', subAgentModel: '' } })
+                  if (v !== saved) {
+                    void commit({ provider: { baseURL: v, model: '', subAgentModel: '' } }).then((ok) => {
+                      if (!ok) setBaseUrlDraft(saved)
+                    })
                   }
                 }}
               />
@@ -329,35 +459,55 @@ export function Settings() {
               hint={
                 modelsError
                   ? modelsError
-                  : 'Auto-fetched from your provider. Pick one from the list.'
+                  : chatModels.length > 0
+                    ? `${chatModels.length} models available — start typing to search (or paste any id). Refresh re-fetches the provider's current list.`
+                    : 'Auto-fetched from your provider. Refresh to load the list, or type a model id.'
               }
             >
               <div className="cdx-model-row">
-                {chatModels.length > 0 ? (
-                  <select
-                    className="cdx-input"
-                    value={settings.provider.model}
-                    onChange={(e) => commit({ provider: { model: e.target.value } })}
-                  >
-                    {chatModels.some((m) => m.id === settings.provider.model) ? null : (
-                      <option value={settings.provider.model}>{settings.provider.model || 'Select a model…'}</option>
-                    )}
-                    {chatModels.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.name}
-                        {m.contextLength ? ` · ${Math.round(m.contextLength / 1000)}k` : ''}
-                        {m.vision ? ' · vision' : ''}
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <input
-                    className="cdx-input"
-                    value={settings.provider.model}
-                    placeholder="Set API key + Base URL, then Refresh"
-                    onChange={(e) => commit({ provider: { model: e.target.value } })}
-                  />
-                )}
+                {/* Searchable combobox: type to filter hundreds of models, or
+                    paste an id the provider hasn't listed. Picking a suggestion
+                    (an exact id match) commits immediately; free text commits on
+                    blur / Enter so a partial id is never saved. */}
+                <input
+                  className="cdx-input"
+                  list={modelListId}
+                  value={modelDraft}
+                  spellCheck={false}
+                  autoComplete="off"
+                  placeholder={
+                    chatModels.length > 0
+                      ? `Type to search ${chatModels.length} models (e.g. muse)…`
+                      : 'Set API key + Base URL, then Refresh'
+                  }
+                  onChange={(e) => {
+                    const v = e.target.value
+                    setModelDraft(v)
+                    // An exact id match means the user chose a suggestion.
+                    if (chatModels.some((m) => m.id === v) && v !== settings.provider.model) {
+                      void commit({ provider: { model: v } })
+                    }
+                  }}
+                  onBlur={() => {
+                    const saved = settings.provider.model
+                    const v = modelDraft.trim()
+                    if (v !== saved)
+                      void commit({ provider: { model: v } }).then((ok) => {
+                        if (!ok) setModelDraft(saved)
+                      })
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') (e.currentTarget as HTMLInputElement).blur()
+                  }}
+                />
+                <datalist id={modelListId}>
+                  {chatModels.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.contextLength ? `${Math.round(m.contextLength / 1000)}k` : ''}
+                      {m.vision ? ' · vision' : ''}
+                    </option>
+                  ))}
+                </datalist>
                 <button
                   className="cdx-model-refresh"
                   onClick={() => void loadModels()}
@@ -381,7 +531,9 @@ export function Settings() {
               </select>
             </Field>
             <Field
-              label={`Max output tokens — ${settings.provider.maxTokens === 0 ? 'Auto (model decides)' : settings.provider.maxTokens}`}
+              // Reads the DRAFT so the number tracks the thumb while dragging —
+              // the committed value only updates once, on release.
+              label={`Max output tokens — ${maxTokensSlider.draft === 0 ? 'Auto (model decides)' : maxTokensSlider.draft}`}
               hint="Auto lets the agent/model use its full output budget. Set a number to cap it."
             >
               <div className="cdx-model-row">
@@ -391,8 +543,22 @@ export function Settings() {
                   min={0}
                   max={65536}
                   step={1024}
-                  value={settings.provider.maxTokens}
-                  onChange={(e) => commit({ provider: { maxTokens: Number(e.target.value) } })}
+                  value={maxTokensSlider.draft}
+                  onChange={(e) => maxTokensSlider.onChange(Number(e.target.value))}
+                  // One save per DRAG, not per step. Pointer-up covers the mouse /
+                  // touch drag, key-up the arrow keys, blur the tab-away.
+                  onPointerUp={() => {
+                    const v = maxTokensSlider.commitNow()
+                    if (v !== null) void commit({ provider: { maxTokens: v } })
+                  }}
+                  onKeyUp={() => {
+                    const v = maxTokensSlider.commitNow()
+                    if (v !== null) void commit({ provider: { maxTokens: v } })
+                  }}
+                  onBlur={() => {
+                    const v = maxTokensSlider.commitNow()
+                    if (v !== null) void commit({ provider: { maxTokens: v } })
+                  }}
                 />
                 <button
                   className="cdx-model-refresh"
@@ -404,16 +570,47 @@ export function Settings() {
                 </button>
               </div>
             </Field>
-            <Field label={`Temperature — ${settings.provider.temperature.toFixed(2)}`}>
+            <Field label={`Temperature — ${temperatureSlider.draft.toFixed(2)}`}>
               <input
                 className="cdx-range"
                 type="range"
                 min={0}
                 max={2}
                 step={0.05}
-                value={settings.provider.temperature}
-                onChange={(e) => commit({ provider: { temperature: Number(e.target.value) } })}
+                value={temperatureSlider.draft}
+                onChange={(e) => temperatureSlider.onChange(Number(e.target.value))}
+                onPointerUp={() => {
+                  const v = temperatureSlider.commitNow()
+                  if (v !== null) void commit({ provider: { temperature: v } })
+                }}
+                onKeyUp={() => {
+                  const v = temperatureSlider.commitNow()
+                  if (v !== null) void commit({ provider: { temperature: v } })
+                }}
+                onBlur={() => {
+                  const v = temperatureSlider.commitNow()
+                  if (v !== null) void commit({ provider: { temperature: v } })
+                }}
               />
+            </Field>
+            <ToggleField
+              label="Prompt caching"
+              hint="Send provider prompt-cache hints so the large system prompt + tool schemas aren't re-billed every step — cuts input-token cost dramatically on long runs (Anthropic cache_control; OpenAI-compatible endpoints cache automatically)."
+              checked={settings.provider.promptCache}
+              onChange={(v) => commit({ provider: { promptCache: v } })}
+            />
+            <Field
+              label="Prompt cache lifetime"
+              hint="Anthropic cache TTL. 1h keeps the cache warm across think-pauses and tool runs (writes ~2×, reads ~0.1×, so it pays off after ~3 reuses); 5m is the provider default. Ignored when caching is off or on OpenAI-compatible endpoints."
+            >
+              <select
+                className="cdx-input"
+                value={settings.provider.promptCacheTtl}
+                onChange={(e) => commit({ provider: { promptCacheTtl: e.target.value as '5m' | '1h' } })}
+              >
+                <option value="1h">1 hour (recommended)</option>
+                <option value="5m">5 minutes (provider default)</option>
+              </select>
             </Field>
             {nimActive && (
               <NimCapabilityPanel
@@ -426,7 +623,7 @@ export function Settings() {
         )}
 
         {tab === 'voice' && (
-          <Section title="Voice" subtitle="100% offline & local — speech-to-text, text-to-speech, and wake word. No cloud, no API keys, no limits.">
+          <Section title="Voice" subtitle="Local by default — everything runs offline. You can independently send speech-to-text and/or the voice (TTS) to your own Chatterbox GPU server (Kaggle): pick the STT source and the TTS engine below — they share one server connection.">
             <ToggleField
               label="Enable voice"
               hint="Master switch. When off, the island mic, wake word, and spoken replies are all disabled."
@@ -458,14 +655,27 @@ export function Settings() {
               checked={settings.voice.earcons}
               onChange={(v) => commit({ voice: { earcons: v } })}
             />
+            <Field
+              label="Speech-to-text source"
+              hint="Where your speech is transcribed — chosen INDEPENDENTLY of the TTS engine above. Local runs offline on your CPU. Cloud uses your Chatterbox GPU server (set the endpoint in the engine panel above) for faster, higher-quality transcription, and falls back to local automatically if the server is unreachable."
+            >
+              <select
+                className="cdx-input"
+                value={settings.voice.sttSource}
+                onChange={(e) => commit({ voice: { sttSource: e.target.value === 'cloud' ? 'cloud' : 'local' } })}
+              >
+                <option value="local">Local — offline Whisper (default)</option>
+                <option value="cloud">Cloud — Chatterbox GPU server (falls back to local)</option>
+              </select>
+            </Field>
             {/* The `.en` group is a LANGUAGE commitment, not a size choice — same
                 weights class, English only. Grouping them apart is the whole point:
                 picking one silently forces every conversation into English, because
                 the voice takes its language from the script of the text it is given,
                 and an English-only ear can only ever produce English text. */}
             <Field
-              label="STT model"
-              hint="faster-whisper model for speech-to-text (falls back to whisper.cpp). Multilingual models understand Hindi and English — the .en models understand English ONLY, whatever voice you pick."
+              label="STT model (local source)"
+              hint="The LOCAL faster-whisper model — used when Speech-to-text source is Local (falls back to whisper.cpp). Multilingual models understand Hindi and English — the .en models understand English ONLY, whatever voice you pick. Cloud STT uses the model configured on the server instead."
             >
               <select
                 className="cdx-input"
@@ -487,62 +697,36 @@ export function Settings() {
                 </optgroup>
               </select>
             </Field>
-          </Section>
-        )}
-
-        {tab === 'desktop' && (
-          <Section
-            title="Desktop control"
-            subtitle="How the agent drives your machine. Background (cua-driver) acts without moving your cursor or stealing focus; foreground (xdotool) is the visible takeover."
-          >
-            <ToggleField
-              label="Background engine (cua-driver)"
-              hint="When on AND installed, the agent clicks/types/scrolls in the BACKGROUND — your cursor and focus stay put. When off or not installed, it uses the visible foreground engine (xdotool). Either way desktop control works."
-              checked={settings.desktopControl.cuaEnabled}
-              onChange={(v) => commit({ desktopControl: { cuaEnabled: v } })}
+            <NumberField
+              label="Endpoint silence (ms)"
+              hint="Silence after you stop talking before your words are sent. Shorter = snappier replies. If you were only pausing, keep talking: the reply waits and your next words take it over, so a short value never cuts you off. 250–5000."
+              value={settings.voice.endpointMs}
+              min={250}
+              max={5000}
+              onCommit={(n) => commit({ voice: { endpointMs: n } })}
             />
-            <Field
-              label="Default mode"
-              hint="Which engine the agent uses unless it explicitly switches. Background falls back to foreground automatically when cua-driver isn't available."
-            >
-              <select
-                className="cdx-input"
-                value={settings.desktopControl.defaultMode}
-                onChange={(e) => commit({ desktopControl: { defaultMode: e.target.value as 'background' | 'foreground' } })}
-              >
-                <option value="background">Background — cua-driver (no cursor/focus steal)</option>
-                <option value="foreground">Foreground — xdotool (visible takeover)</option>
-              </select>
-            </Field>
-            <CuaDriverField />
-            <TextField
-              label="cua binary path (optional)"
-              hint="Leave blank to auto-detect (~/.local/bin, PATH). Set only if you installed cua-driver somewhere custom."
-              value={settings.desktopControl.cuaBinPath}
-              placeholder="~/.local/bin/cua-driver"
-              onCommit={(v) => commit({ desktopControl: { cuaBinPath: v.trim() } })}
+            <NumberField
+              label="Max clip length (ms)"
+              hint="Hard cap on one recorded utterance so a stuck mic can't record forever. 5000–60000."
+              value={settings.voice.maxSegmentMs}
+              min={5000}
+              max={60000}
+              onCommit={(n) => commit({ voice: { maxSegmentMs: n } })}
+            />
+            <NumberField
+              label="STT timeout (ms)"
+              hint="Per-utterance transcription timeout. Larger Whisper models need more time. 15000–180000."
+              value={settings.voice.sttTimeoutMs}
+              min={15000}
+              max={180000}
+              onCommit={(n) => commit({ voice: { sttTimeoutMs: n } })}
             />
           </Section>
         )}
 
         {tab === 'appearance' && (
           <Section title="Appearance" subtitle="Accent color and motion preferences.">
-            <Field label="Accent color">
-              <div className="cdx-accent-row">
-                <input
-                  className="cdx-color"
-                  type="color"
-                  value={settings.appearance.accent}
-                  onChange={(e) => commit({ appearance: { accent: e.target.value } })}
-                  aria-label="Accent color"
-                />
-                <input
-                  className="cdx-input"
-                  value={settings.appearance.accent}
-                  onChange={(e) => commit({ appearance: { accent: e.target.value } })}
-                />
-              </div>
-            </Field>
+            <AccentField value={settings.appearance.accent} onCommit={(v) => commit({ appearance: { accent: v } })} />
             <ToggleField
               label="Reduced motion"
               hint="Minimize animations across the app."
@@ -555,7 +739,10 @@ export function Settings() {
                 value={settings.island.mode}
                 onChange={(e) => {
                   const mode = e.target.value as typeof settings.island.mode
-                  void codexa.setIslandMode(mode)
+                  // Applies the mode to the island window (and persists it).
+                  codexa
+                    .setIslandMode(mode)
+                    .catch((err) => pushToast(`Couldn't switch the island: ${errorText(err, 'unknown error')}`, 'error'))
                   void commit({ island: { mode } })
                 }}
               >
@@ -574,26 +761,20 @@ export function Settings() {
               checked={settings.telegram.enabled}
               onChange={(v) => commit({ telegram: { enabled: v } })}
             />
-            <Field label="Bot token" hint="Stored locally. Leave blank to keep the saved token; redacted after save.">
-              <input
-                className="cdx-input"
-                type="password"
-                value={tokenDraft}
-                placeholder={settings.telegram.botToken ? '•••••••• (saved)' : '123456:ABC-…'}
-                autoComplete="off"
-                spellCheck={false}
-                onChange={(e) => setTokenDraft(e.target.value)}
-                onBlur={() => {
-                  const v = tokenDraft.trim()
-                  if (v) void commit({ telegram: { botToken: v } })
-                }}
-              />
-            </Field>
-            <ToggleField
+            <SecretField
+              label="Bot token"
+              hint="Stored locally and encrypted. Leave blank to keep the saved token; the box empties once a new token is saved."
+              saved={isSecretSet(settings.telegram.botToken)}
+              placeholder="123456:ABC-…"
+              onCommit={(v) => commit({ telegram: { botToken: v } })}
+            />
+            <DangerousToggleField
               label="Answer everyone (disable allowlist)"
-              hint="DANGEROUS: serves every Telegram user who finds the bot. Leave off and add owner chat ids below."
+              confirmLabel="CONFIRM: answer EVERY Telegram user?"
+              hint="DANGEROUS: serves every Telegram user who finds the bot. Leave off and add owner chat ids below. Requires a second confirming click."
               checked={settings.telegram.allowAll}
               onChange={(v) => commit({ telegram: { allowAll: v } })}
+              onConfirmed={() => pushToast('Allowlist disabled — anyone can now drive this agent', 'error')}
             />
             <ListField
               label="Allowed chat ids"
@@ -631,11 +812,13 @@ export function Settings() {
               checked={settings.whatsapp.autoReply}
               onChange={(v) => commit({ whatsapp: { autoReply: v } })}
             />
-            <ToggleField
+            <DangerousToggleField
               label="Answer everyone (disable allowlist)"
-              hint="DANGEROUS: auto-answers every contact who messages you. Leave off and add JIDs below."
+              confirmLabel="CONFIRM: answer EVERY WhatsApp contact?"
+              hint="DANGEROUS: auto-answers every contact who messages you. Leave off and add JIDs below. Requires a second confirming click."
               checked={settings.whatsapp.allowAll}
               onChange={(v) => commit({ whatsapp: { allowAll: v } })}
+              onConfirmed={() => pushToast('Allowlist disabled — anyone can now drive this agent', 'error')}
             />
             <ListField
               label="Allowed contacts (JIDs)"
@@ -664,15 +847,13 @@ export function Settings() {
               checked={settings.whatsapp.groupAllowAnyone}
               onChange={(v) => commit({ whatsapp: { groupAllowAnyone: v } })}
             />
-            <TextField
+            <NumberField
               label="Group context depth"
               hint="How many recent group messages the agent is given as context when summoned (0–100)."
-              value={String(settings.whatsapp.groupContextDepth)}
-              placeholder="25"
-              onCommit={(v) => {
-                const n = Number.parseInt(v, 10)
-                if (Number.isFinite(n)) commit({ whatsapp: { groupContextDepth: Math.max(0, Math.min(100, n)) } })
-              }}
+              value={settings.whatsapp.groupContextDepth}
+              min={0}
+              max={100}
+              onCommit={(n) => commit({ whatsapp: { groupContextDepth: n } })}
             />
           </Section>
         )}
@@ -710,6 +891,30 @@ export function Settings() {
           </Section>
         )}
 
+        {tab === 'computer' && (
+          <Section
+            title="Computer control"
+            subtitle="How the agent controls your machine. Native desktop control (apps, windows, mouse, keyboard, screenshots, AT-SPI element reads) runs through the external Cua Driver MCP server — the agent opens it on demand with computer_use_start."
+          >
+            <ToggleField
+              label="Enable computer control"
+              hint="Master switch. When on, the agent can start Cua Driver and drive the desktop with its mcp__cua-driver__* tools. It works in the background (AT-SPI + XTEST), without taking over your cursor or keyboard focus. When off, computer_use_start refuses to launch it."
+              checked={settings.computerUse.enabled}
+              onChange={(v) => commit({ computerUse: { enabled: v } })}
+            />
+            {/* No shell toggle: Cua Driver runs in its standard mode, which has no
+                shell, and the old "Allow shell commands" switch was not wired to
+                anything — flipping it changed nothing while claiming to grant the
+                highest-risk capability. The agent's own shell is run_command. */}
+            <p className="cdx-field__hint">
+              Requires a Linux desktop session and the <code>cua-driver</code> binary, installed once with{' '}
+              <code>curl -fsSL https://cua.ai/driver/install.sh | bash</code>. If it is missing, computer_use_start
+              replies with that command; <code>cua-driver doctor</code> checks the daemon and display. Ask the
+              assistant to control your computer and it opens the driver automatically.
+            </p>
+          </Section>
+        )}
+
         {tab === 'about' && (
           <Section title="About Codexa" subtitle="Personal AI desktop assistant.">
             <p className="cdx-about__text">
@@ -717,9 +922,41 @@ export function Settings() {
               backend exclusively through a typed bridge.
             </p>
             <div className="cdx-about__grid">
-              <AboutCard title="Provider" value={settings.provider.model} />
+              {/* An empty model id means "let the provider pick" — say so instead of a blank card. */}
+              <AboutCard title="Provider" value={settings.provider.model || 'Auto (provider default)'} />
               <AboutCard title="Island" value={settings.island.mode} />
             </div>
+            <ToggleField
+              label="Check for updates on launch"
+              hint="Poll the configured feed shortly after each launch and show a banner when a newer version exists. Detection only — nothing is ever downloaded or installed. Off (or an empty feed URL) means the app never contacts the feed."
+              checked={settings.updates.checkOnLaunch}
+              onChange={(v) => commit({ updates: { checkOnLaunch: v } })}
+            />
+            <Field label="Update channel" hint="Which release track to check against.">
+              <select
+                className="cdx-input"
+                value={settings.updates.channel}
+                onChange={(e) => commit({ updates: { channel: e.target.value as 'stable' | 'beta' } })}
+              >
+                <option value="stable">Stable</option>
+                <option value="beta">Beta</option>
+              </select>
+            </Field>
+            <NumberField
+              label="Re-check interval (hours)"
+              hint="Also re-check every N hours while running. 0 = check only on launch. Max 168 (weekly)."
+              value={settings.updates.intervalHours}
+              min={0}
+              max={168}
+              onCommit={(n) => commit({ updates: { intervalHours: n } })}
+            />
+            <TextField
+              label="Update feed URL"
+              hint="JSON manifest endpoint to poll. Empty (default) disables update checks entirely — the app never calls an unconfigured host."
+              value={settings.updates.feedUrl}
+              placeholder="https://your-endpoint.example/latest.json"
+              onCommit={(v) => commit({ updates: { feedUrl: v.trim() } })}
+            />
           </Section>
         )}
       </div>
@@ -779,119 +1016,69 @@ function ToggleField({
   )
 }
 
+/**
+ * A toggle whose ON state is dangerous (audit MEDIUM: `telegram/whatsapp.allowAll`
+ * flipped to "serve EVERYONE" with a single click). Turning it ON requires TWO
+ * deliberate clicks: the first ARMS the field (label swaps to an explicit
+ * confirmation, auto-disarms after 10s so a stray tap can't linger armed), the
+ * second commits. Turning OFF is always one click — making the system SAFER must
+ * never be harder. No dialog/modal, so nothing can overlap or trap focus.
+ */
+function DangerousToggleField({
+  label,
+  confirmLabel,
+  hint,
+  checked,
+  onChange,
+  onConfirmed
+}: {
+  label: string
+  confirmLabel: string
+  hint?: string
+  checked: boolean
+  onChange: (v: boolean) => void
+  onConfirmed?: () => void
+}) {
+  const [armed, setArmed] = useState(false)
+  useEffect(() => {
+    if (!armed) return
+    const timer = setTimeout(() => setArmed(false), 10_000)
+    return () => clearTimeout(timer)
+  }, [armed])
+  // Disarm whenever the setting flips under us (e.g. saved by another surface).
+  useEffect(() => {
+    if (checked) return
+    setArmed(false)
+  }, [checked])
+  const handle = (next: boolean): void => {
+    if (!next) {
+      setArmed(false)
+      onChange(false)
+      return
+    }
+    if (!armed) {
+      setArmed(true)
+      return
+    }
+    setArmed(false)
+    onChange(true)
+    onConfirmed?.()
+  }
+  return (
+    <ToggleField
+      label={armed ? confirmLabel : label}
+      hint={hint}
+      checked={checked}
+      onChange={handle}
+    />
+  )
+}
+
 function AboutCard({ title, value }: { title: string; value: string }) {
   return (
     <div className="cdx-about__card">
       <span className="cdx-about__card-title">{title}</span>
       <span className="cdx-about__card-value">{value}</span>
-    </div>
-  )
-}
-
-/**
- * cua-driver status + install/update control. Reads live status on mount; the
- * Install button runs trycua's official open-source installer (USER-INITIATED)
- * and reflects the fresh result. When it reports available, the agent switches
- * to the background engine automatically — no app restart. When unavailable,
- * the visible foreground (xdotool) engine keeps desktop control working.
- */
-function CuaDriverField() {
-  const [status, setStatus] = useState<CuaDriverStatus | null>(null)
-  const [installing, setInstalling] = useState(false)
-
-  const refresh = useCallback(() => {
-    if (!hasBridge) return
-    void codexa.getCuaDriverStatus().then(setStatus).catch(() => setStatus(null))
-  }, [])
-  useEffect(() => {
-    refresh()
-  }, [refresh])
-
-  const install = async (): Promise<void> => {
-    if (!hasBridge || installing) return
-    setInstalling(true)
-    try {
-      const s = await codexa.installCuaDriver()
-      setStatus(s)
-      pushToast(
-        s.available
-          ? 'cua-driver installed — background desktop control is ready.'
-          : s.installed
-            ? 'cua-driver installed. The daemon will start on demand.'
-            : 'cua-driver install did not complete — check your connection and the logs.',
-        s.available || s.installed ? 'info' : 'error'
-      )
-    } catch {
-      pushToast('cua-driver install failed — check your connection and try again.', 'error')
-    } finally {
-      setInstalling(false)
-    }
-  }
-
-  const state: 'ready' | 'installed' | 'missing' | 'unknown' = !status
-    ? 'unknown'
-    : status.available
-      ? 'ready'
-      : status.installed
-        ? 'installed'
-        : 'missing'
-  const label =
-    state === 'ready'
-      ? 'Background engine ready'
-      : state === 'installed'
-        ? 'Installed — daemon starts on demand'
-        : state === 'missing'
-          ? 'Not installed — using foreground (xdotool) fallback'
-          : 'Checking…'
-
-  return (
-    <div className="cdx-field">
-      <label className="cdx-field__label">cua-driver</label>
-      <div className="cdx-list-editor" style={{ alignItems: 'center', gap: 8 }}>
-        {state === 'ready' ? (
-          <Check size={15} />
-        ) : state === 'missing' ? (
-          <AlertTriangle size={15} />
-        ) : (
-          <Loader2 size={15} className={state === 'unknown' ? 'cdx-spin' : ''} />
-        )}
-        <span>{label}</span>
-        {status?.version ? <span className="cdx-list-chip">{status.version}</span> : null}
-      </div>
-      <div className="cdx-list-add">
-        <button
-          className="cdx-model-refresh"
-          style={{ width: 'auto', padding: '0 12px', fontSize: 12 }}
-          type="button"
-          onClick={() => void install()}
-          disabled={installing}
-        >
-          {installing ? (
-            <>
-              <Loader2 size={13} className="cdx-spin" /> Installing…
-            </>
-          ) : (
-            <>
-              <Download size={13} /> {state === 'missing' || state === 'unknown' ? 'Install cua-driver' : 'Update'}
-            </>
-          )}
-        </button>
-        <button
-          className="cdx-model-refresh"
-          style={{ width: 'auto', padding: '0 12px', fontSize: 12 }}
-          type="button"
-          onClick={refresh}
-          disabled={installing}
-          title="Re-check status"
-          aria-label="Re-check cua-driver status"
-        >
-          <RefreshCw size={13} />
-        </button>
-      </div>
-      <p className="cdx-field__hint">
-        Runs trycua&apos;s official open-source installer into a user path (no admin needed), or run{' '}
-        <code>npm run setup:cua</code>.{status ? ` · ${status.binPath}` : ''}
-      </p>
     </div>
   )
 }
@@ -915,14 +1102,17 @@ function NumberField({
   value: number
   min?: number
   max?: number
-  onCommit: (n: number) => void
+  /** May resolve `false` when the save was rejected — the draft then reverts. */
+  onCommit: (n: number) => void | Promise<boolean>
 }) {
   const [draft, setDraft] = useState(String(value))
   useEffect(() => {
     setDraft(String(value))
   }, [value])
   const flush = (): void => {
-    const n = Number(draft)
+    // An emptied box is "no value", not zero: `Number('')` is 0, so clearing a
+    // field used to save its MINIMUM (e.g. "Max results" → 1).
+    const n = draft.trim() === '' ? Number.NaN : Number(draft)
     if (!Number.isFinite(n)) {
       setDraft(String(value))
       return
@@ -931,7 +1121,13 @@ function NumberField({
     if (min != null) next = Math.max(min, next)
     if (max != null) next = Math.min(max, next)
     setDraft(String(next))
-    if (next !== value) onCommit(next)
+    if (next === value) return
+    const saved = onCommit(next)
+    if (saved instanceof Promise) {
+      void saved.then((ok) => {
+        if (!ok) setDraft(String(value))
+      })
+    }
   }
   return (
     <Field label={label} hint={hint}>
@@ -1114,7 +1310,8 @@ function TextField({
   hint?: string
   value: string
   placeholder?: string
-  onCommit: (v: string) => void
+  /** May resolve `false` when the save was rejected — the draft then reverts. */
+  onCommit: (v: string) => void | Promise<boolean>
 }) {
   const [draft, setDraft] = useState(value)
   useEffect(() => {
@@ -1128,8 +1325,198 @@ function TextField({
         placeholder={placeholder}
         onChange={(e) => setDraft(e.target.value)}
         onBlur={() => {
-          if (draft !== value) onCommit(draft)
+          if (draft === value) return
+          const saved = onCommit(draft)
+          // A rejected save left the box showing text that was never stored.
+          if (saved instanceof Promise) {
+            void saved.then((ok) => {
+              if (!ok) setDraft(value)
+            })
+          }
         }}
+      />
+    </Field>
+  )
+}
+
+/**
+ * A credential input. The renderer only ever holds the REDACTED value, so the
+ * box starts empty with a "(saved)" placeholder, keeps what is typed in a local
+ * draft, saves on blur, and empties once the save lands — the placeholder then
+ * confirms it, and the typed secret does not linger on screen or in state. A
+ * rejected save keeps the draft so nothing typed is lost.
+ *
+ * Why not TextField: fed the redacted value, it SHOWED `***` as if it were the
+ * token, and editing that text saved `***abc` as the new credential.
+ */
+function SecretField({
+  label,
+  hint,
+  saved,
+  placeholder,
+  revealable,
+  onCommit
+}: {
+  label: string
+  hint?: string
+  /** A value is stored (the redacted copy is non-empty). */
+  saved: boolean
+  placeholder: string
+  /** Offer a show/hide toggle. */
+  revealable?: boolean
+  onCommit: (v: string) => Promise<boolean>
+}) {
+  const [draft, setDraft] = useState('')
+  const [show, setShow] = useState(false)
+  const flush = (): void => {
+    const v = draft.trim()
+    if (!v) return
+    void onCommit(v).then((ok) => {
+      // Only clear if nothing new was typed while the save was in flight.
+      if (ok) setDraft((d) => (d.trim() === v ? '' : d))
+    })
+  }
+  const input = (
+    <input
+      className="cdx-input"
+      type={revealable && show ? 'text' : 'password'}
+      value={draft}
+      placeholder={saved ? '•••••••• (saved)' : placeholder}
+      autoComplete="off"
+      spellCheck={false}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={flush}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') (e.currentTarget as HTMLInputElement).blur()
+      }}
+    />
+  )
+  return (
+    <Field label={label} hint={hint}>
+      {revealable ? (
+        <div className="cdx-input-wrap">
+          {input}
+          <button
+            type="button"
+            className="cdx-input-icon"
+            // Keep focus in the input: a blur here would save (and clear) the
+            // draft the user is trying to look at.
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => setShow((v) => !v)}
+            aria-label={show ? 'Hide key' : 'Show key'}
+          >
+            {show ? <EyeOff size={15} /> : <Eye size={15} />}
+          </button>
+        </div>
+      ) : (
+        input
+      )}
+    </Field>
+  )
+}
+
+/** `#rgb` / `#rrggbb` — what the accent box accepts (App renders the same shapes). */
+const HEX_COLOR_RE = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i
+const HEX6_RE = /^#[0-9a-f]{6}$/i
+
+/**
+ * Accent colour: live draft while picking or typing, ONE save once the value
+ * settles. The colour picker streams an input event per pixel dragged and the
+ * text box saved per keystroke — each one a disk write plus a settings broadcast,
+ * and a half-typed `#1` was saved as the accent along the way.
+ */
+function AccentField({ value, onCommit }: { value: string; onCommit: (v: string) => void | Promise<boolean> }) {
+  const [draft, setDraft] = useState(value)
+  const timer = useRef<number | null>(null)
+  useEffect(() => {
+    setDraft(value)
+  }, [value])
+  useEffect(
+    () => () => {
+      if (timer.current !== null) window.clearTimeout(timer.current)
+    },
+    []
+  )
+  const change = (raw: string): void => {
+    const v = raw.trim()
+    setDraft(v)
+    if (timer.current !== null) window.clearTimeout(timer.current)
+    timer.current = null
+    if (!HEX_COLOR_RE.test(v) || v.toLowerCase() === value.toLowerCase()) return
+    timer.current = window.setTimeout(() => {
+      timer.current = null
+      void onCommit(v)
+    }, 350)
+  }
+  return (
+    <Field label="Accent color" hint="A hex colour (#rgb or #rrggbb). Saved a moment after you stop picking or typing.">
+      <div className="cdx-accent-row">
+        <input
+          className="cdx-color"
+          type="color"
+          // A colour input only takes #rrggbb; show the saved colour while the
+          // box holds anything else (a 3-digit or half-typed value).
+          value={HEX6_RE.test(draft) ? draft : HEX6_RE.test(value) ? value : '#000000'}
+          onChange={(e) => change(e.target.value)}
+          aria-label="Accent color"
+        />
+        <input
+          className="cdx-input"
+          value={draft}
+          spellCheck={false}
+          onChange={(e) => change(e.target.value)}
+          // Leaving an invalid value shows the saved colour again.
+          onBlur={() => {
+            if (!HEX_COLOR_RE.test(draft)) setDraft(value)
+          }}
+          aria-label="Accent color hex value"
+        />
+      </div>
+    </Field>
+  )
+}
+
+/**
+ * A range setting that SAVES once per drag (see {@link useSliderDraft}) — the
+ * rate / expressiveness sliders used to save on every step, i.e. up to ~40
+ * writes and settings broadcasts per drag.
+ */
+function RangeField({
+  label,
+  hint,
+  value,
+  min,
+  max,
+  step,
+  onCommit
+}: {
+  /** Label for the current (draft) value, so it tracks the thumb. */
+  label: (v: number) => string
+  hint?: string
+  value: number
+  min: number
+  max: number
+  step: number
+  onCommit: (v: number) => void
+}) {
+  const slider = useSliderDraft(value)
+  const done = (): void => {
+    const v = slider.commitNow()
+    if (v !== null) onCommit(v)
+  }
+  return (
+    <Field label={label(slider.draft)} hint={hint}>
+      <input
+        className="cdx-range"
+        type="range"
+        min={min}
+        max={max}
+        step={step}
+        value={slider.draft}
+        onChange={(e) => slider.onChange(Number(e.target.value))}
+        onPointerUp={done}
+        onKeyUp={done}
+        onBlur={done}
       />
     </Field>
   )
@@ -1206,6 +1593,9 @@ function ListField({
   )
 }
 
+/** The remote engine id — kept in one place so the cloud panel + gating agree. */
+const CLOUD_ENGINE_ID = 'chatterbox-cloud'
+
 /**
  * VoiceStudio — the engine + voice control, built ENTIRELY from runtime
  * discovery (`getVoiceCatalog`). It lists the engines actually installed on this
@@ -1213,8 +1603,11 @@ function ListField({
  * and downloaded badges, a search filter, live preview, and a rate control.
  * Nothing is hardcoded — a new local model shows up here automatically.
  */
-function VoiceStudio({ voice, commit }: { voice: SettingsType['voice']; commit: (patch: DeepPartial<SettingsType>) => void }) {
+function VoiceStudio({ voice, commit }: { voice: SettingsType['voice']; commit: (patch: DeepPartial<SettingsType>) => Promise<boolean> }) {
   const [catalog, setCatalog] = useState<VoiceEngineInfo[] | null>(null)
+  // A failed discovery is reported as such; it used to become an empty catalog,
+  // which rendered as "no engines installed" with no way to retry.
+  const [catalogError, setCatalogError] = useState<string | null>(null)
   const [playing, setPlaying] = useState<string | null>(null)
   const [query, setQuery] = useState('')
   const audioRef = useRef<HTMLAudioElement | null>(null)
@@ -1222,7 +1615,14 @@ function VoiceStudio({ voice, commit }: { voice: SettingsType['voice']; commit: 
 
   const loadCatalog = useCallback(() => {
     if (!hasBridge) return
-    void codexa.getVoiceCatalog().then(setCatalog).catch(() => setCatalog([]))
+    setCatalogError(null)
+    void codexa
+      .getVoiceCatalog()
+      .then(setCatalog)
+      .catch((err) => {
+        setCatalog((prev) => prev ?? [])
+        setCatalogError(errorText(err, 'discovery failed'))
+      })
   }, [])
 
   useEffect(() => {
@@ -1236,7 +1636,14 @@ function VoiceStudio({ voice, commit }: { voice: SettingsType['voice']; commit: 
   const engines = catalog ?? []
   const active = engines.find((e) => e.id === voice.engine)
   const allVoices = active?.voices ?? []
-  const selected = voice.voices[voice.engine] || allVoices[0]?.id || ''
+  // The cloud engine keeps its selected voice in its own config block; local
+  // engines keep it in the per-engine map. The voices the server DISCOVERS flow
+  // through the SAME grid + preview as local voices, so it feels identical — the
+  // panel below adds only the connection + model + parameter controls.
+  const isCloud = voice.engine === CLOUD_ENGINE_ID
+  const selected = isCloud
+    ? voice.cloud.voice || allVoices[0]?.id || ''
+    : voice.voices[voice.engine] || allVoices[0]?.id || ''
 
   const q = query.trim().toLowerCase()
   const filtered = q
@@ -1251,7 +1658,7 @@ function VoiceStudio({ voice, commit }: { voice: SettingsType['voice']; commit: 
   }
   const orderedGroups = [...groups.entries()].sort((a, b) => b[1].length - a[1].length)
 
-  const setEngine = (id: string): void => commit({ voice: { engine: id } })
+  const setEngine = (id: string): void => void commit({ voice: { engine: id } })
 
   const speakDemoFallback = (id: string): boolean => {
     if (typeof window === 'undefined' || !window.speechSynthesis) return false
@@ -1297,7 +1704,8 @@ function VoiceStudio({ voice, commit }: { voice: SettingsType['voice']; commit: 
       pushToast(`${v.label} (${v.lang ?? 'this language'}) needs a language pack — ${v.install ?? 'run npm run setup:voice'}`, 'info')
       return
     }
-    commit({ voice: { voices: { ...voice.voices, [voice.engine]: v.id } } })
+    if (isCloud) commit({ voice: { cloud: { voice: v.id } } })
+    else commit({ voice: { voices: { ...voice.voices, [voice.engine]: v.id } } })
     void preview(v.id)
   }
 
@@ -1305,19 +1713,32 @@ function VoiceStudio({ voice, commit }: { voice: SettingsType['voice']; commit: 
     <div className="cdx-vstudio">
       <Field label="TTS engine" hint="Discovered from your machine. Unavailable engines need install (npm run setup:voice).">
         <div className="cdx-vengines">
-          {catalog === null ? (
+          {catalogError && engines.length === 0 ? (
+            <span className="cdx-voice-empty">
+              <AlertTriangle size={14} /> Couldn’t discover voice engines: {catalogError}{' '}
+              <button type="button" className="cdx-model-refresh" style={{ width: 'auto', padding: '0 10px', fontSize: 12 }} onClick={loadCatalog}>
+                Retry
+              </button>
+            </span>
+          ) : catalog === null ? (
             <span className="cdx-voice-empty"><Loader2 size={14} className="cdx-spin" /> Discovering engines…</span>
           ) : (
             engines.map((e) => {
               const isActive = e.id === voice.engine
+              // The cloud engine earns availability by CONNECTING (below), not by a
+              // terminal install — so it must stay selectable even while unavailable,
+              // otherwise its connect panel could never be reached. Local engines that
+              // need `npm run setup:voice` stay disabled until installed.
+              const isCloudEngine = e.id === CLOUD_ENGINE_ID
+              const selectable = e.available || isCloudEngine
               return (
                 <button
                   key={e.id}
                   type="button"
-                  className={`cdx-vengine ${isActive ? 'active' : ''} ${e.available ? '' : 'disabled'}`}
-                  onClick={() => e.available && setEngine(e.id)}
-                  disabled={!e.available}
-                  title={e.available ? `${e.voices.length} voices` : e.error}
+                  className={`cdx-vengine ${isActive ? 'active' : ''} ${selectable ? '' : 'disabled'}`}
+                  onClick={() => selectable && setEngine(e.id)}
+                  disabled={!selectable}
+                  title={e.available ? `${e.voices.length} voices` : isCloudEngine ? 'Configure and connect below' : e.error}
                   aria-pressed={isActive}
                 >
                   {isActive && !reduce && (
@@ -1325,7 +1746,13 @@ function VoiceStudio({ voice, commit }: { voice: SettingsType['voice']; commit: 
                   )}
                   <span className="cdx-vengine-label">{e.label}</span>
                   <span className="cdx-vengine-meta">
-                    {e.available ? `${e.voices.length} voices` : <><AlertTriangle size={11} /> not installed</>}
+                    {e.available ? (
+                      `${e.voices.length} voices`
+                    ) : isCloudEngine ? (
+                      'configure below'
+                    ) : (
+                      <><AlertTriangle size={11} /> not installed</>
+                    )}
                   </span>
                 </button>
               )
@@ -1334,8 +1761,12 @@ function VoiceStudio({ voice, commit }: { voice: SettingsType['voice']; commit: 
         </div>
       </Field>
 
-      {active && !active.available && (
+      {active && !active.available && !isCloud && (
         <p className="cdx-field__hint cdx-vwarn">{active.error}</p>
+      )}
+
+      {(isCloud || voice.sttSource === 'cloud') && (
+        <CloudServerPanel cloud={voice.cloud} commit={commit} onConnected={loadCatalog} ttsCloud={isCloud} />
       )}
 
       {allVoices.length > 6 && (
@@ -1352,7 +1783,11 @@ function VoiceStudio({ voice, commit }: { voice: SettingsType['voice']; commit: 
 
       <div className="cdx-vgroups">
         {orderedGroups.length === 0 ? (
-          <span className="cdx-voice-empty">No voices — select an installed engine or run setup.</span>
+          <span className="cdx-voice-empty">
+            {isCloud
+              ? 'Connect to your server above to load its voice profiles.'
+              : 'No voices — select an installed engine or run setup.'}
+          </span>
         ) : (
           orderedGroups.map(([lang, vs]) => (
             <div key={lang} className="cdx-vgroup">
@@ -1396,29 +1831,200 @@ function VoiceStudio({ voice, commit }: { voice: SettingsType['voice']; commit: 
         )}
       </div>
 
-      <Field label={`Speaking rate — ${voice.rate.toFixed(2)}×`} hint="Higher = faster speech.">
-        <input
-          className="cdx-range"
-          type="range"
-          min={0.5}
-          max={2}
-          step={0.05}
-          value={voice.rate}
-          onChange={(e) => commit({ voice: { rate: Number(e.target.value) } })}
-        />
-      </Field>
+      <RangeField
+        label={(v) => `Speaking rate — ${v.toFixed(2)}×`}
+        hint={isCloud ? 'Applies to local engines. Chatterbox pace is set by cfg weight below.' : 'Higher = faster speech.'}
+        value={voice.rate}
+        min={0.5}
+        max={2}
+        step={0.05}
+        onCommit={(v) => void commit({ voice: { rate: v } })}
+      />
       {voice.engine === 'piper' && (
-        <Field label={`Expressiveness — ${voice.piperNoise.toFixed(2)}`} hint="Piper only. 0 = flat/robotic, 1 = varied/expressive.">
-          <input
-            className="cdx-range"
-            type="range"
-            min={0}
-            max={1}
-            step={0.05}
-            value={voice.piperNoise}
-            onChange={(e) => commit({ voice: { piperNoise: Number(e.target.value) } })}
-          />
+        <RangeField
+          label={(v) => `Expressiveness — ${v.toFixed(2)}`}
+          hint="Piper only. 0 = flat/robotic, 1 = varied/expressive."
+          value={voice.piperNoise}
+          min={0}
+          max={1}
+          step={0.05}
+          onCommit={(v) => void commit({ voice: { piperNoise: v } })}
+        />
+      )}
+    </div>
+  )
+}
+
+/**
+ * CloudServerPanel — every control for the remote Chatterbox-cloud engine.
+ *
+ * Connection details (endpoint + token) plus a Connect action that PROBES the
+ * live server and renders the model/voice pickers and defaults ENTIRELY from
+ * what the server reports — nothing hardcoded. Switching the model tells the
+ * server to load it (a bare synth against an unloaded model fails), and the
+ * expressiveness / cfg-weight sliders map to Chatterbox's own `exaggeration` /
+ * `cfg_weight`. The agent's inline (…) numeric directives still override
+ * expressiveness per sentence on the server, so these are the defaults.
+ */
+function CloudServerPanel({
+  cloud,
+  commit,
+  onConnected,
+  ttsCloud
+}: {
+  cloud: SettingsType['voice']['cloud']
+  commit: (patch: DeepPartial<SettingsType>) => Promise<boolean>
+  onConnected: () => void
+  /** True when the CLOUD engine is the selected TTS voice. When false the panel
+   *  is shown only because STT is set to cloud, so the TTS-only parameter
+   *  controls (model/language/expressiveness) are hidden as irrelevant. */
+  ttsCloud: boolean
+}) {
+  const [probe, setProbe] = useState<CloudTtsProbe | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  const connect = useCallback(async () => {
+    if (!hasBridge) return
+    setBusy(true)
+    try {
+      const res = await codexa.probeCloudVoice()
+      setProbe(res)
+      if (res.ok) {
+        pushToast(res.ready ? 'Connected — server ready.' : 'Server reachable; a model is still loading.', res.ready ? 'success' : 'warning')
+        onConnected() // refresh the engine catalog so the cloud engine flips to available
+      } else {
+        pushToast(res.error || 'Could not connect to the cloud server.', 'error')
+      }
+    } catch {
+      pushToast('Could not reach the cloud server.', 'error')
+    } finally {
+      setBusy(false)
+    }
+  }, [onConnected])
+
+  // Auto-connect when the panel opens with an endpoint already saved, so the
+  // model list and voice profiles are fetched and shown without a manual click.
+  useEffect(() => {
+    if (hasBridge && cloud.endpoint.trim()) void connect()
+    // once on open — connect() reads the latest config each time it runs
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  const switchModel = async (model: string): Promise<void> => {
+    commit({ voice: { cloud: { model } } })
+    if (!hasBridge) return
+    setBusy(true)
+    try {
+      const res = await codexa.applyCloudVoice({ model })
+      setProbe(res)
+      if (res.ok) onConnected() // refresh the voice grid for the newly loaded model
+      else pushToast(res.error || 'Could not switch the server model.', 'error')
+    } catch {
+      pushToast('Could not switch the server model.', 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const models = probe?.models ?? []
+  const languages = probe?.languages ?? {}
+  const langCodes = Object.keys(languages)
+
+  return (
+    <div className="cdx-cloud-panel">
+      <p className="cdx-field__hint">
+        Connect a self-hosted Chatterbox server on your Kaggle/cloud GPU. ONE connection powers both cloud
+        speech-to-text and cloud voice (TTS) — whichever you selected above. On connect it discovers the server's
+        TTS models and voice profiles dynamically (nothing is hardcoded); the STT model is configured on the server.
+      </p>
+      <TextField
+        label="API endpoint (base URL)"
+        hint="The cloudflared tunnel URL from your Kaggle notebook (trailing slash trimmed)."
+        value={cloud.endpoint}
+        placeholder="https://xxxx.trycloudflare.com"
+        onCommit={(v) => commit({ voice: { cloud: { endpoint: v.trim().replace(/\/+$/, '') } } })}
+      />
+      <SecretField
+        label="Bearer token (API key)"
+        hint="The token printed by the notebook, sent as Authorization: Bearer. It rotates each session — paste the new one here."
+        saved={isSecretSet(cloud.token)}
+        placeholder="paste the server token"
+        onCommit={(v) => commit({ voice: { cloud: { token: v } } })}
+      />
+
+      <div className="cdx-cloud-actions">
+        <button
+          className="cdx-model-refresh"
+          style={{ width: 'auto', padding: '0 12px', fontSize: 12 }}
+          type="button"
+          onClick={connect}
+          disabled={busy || !cloud.endpoint.trim()}
+        >
+          {busy ? <Loader2 size={13} className="cdx-spin" /> : <RefreshCw size={13} />} Connect &amp; fetch
+        </button>
+        {probe && (
+          <span className={`cdx-cloud-status ${probe.ok ? (probe.ready ? 'ok' : 'warn') : 'err'}`}>
+            {probe.ok && probe.ready ? <Check size={13} /> : <AlertTriangle size={13} />}
+            {probe.ok ? probe.detail || (probe.ready ? 'Ready' : 'Loading…') : probe.error}
+          </span>
+        )}
+      </div>
+
+      {!ttsCloud && (
+        <p className="cdx-field__hint">
+          This server also powers cloud <strong>speech-to-text</strong>. Voice (TTS) parameters — model, language,
+          expressiveness — appear here when you also pick the Chatterbox cloud engine as your voice above.
+        </p>
+      )}
+
+      {ttsCloud && models.length > 0 && (
+        <Field label="Model" hint="Fetched live from the server. Switching loads it on the GPU.">
+          <select className="cdx-input" value={cloud.model} onChange={(e) => switchModel(e.target.value)} disabled={busy}>
+            {models.some((m) => m.id === cloud.model) ? null : <option value={cloud.model}>{cloud.model}</option>}
+            {models.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.label}
+                {m.loaded ? '' : ' (not loaded)'}
+                {m.languages.length ? ` — ${m.languages.join(', ')}` : ''}
+              </option>
+            ))}
+          </select>
         </Field>
+      )}
+
+      {ttsCloud && langCodes.length > 0 && (
+        <Field label="Default language" hint="Devanagari text is auto-routed to Hindi regardless of this.">
+          <select className="cdx-input" value={cloud.language} onChange={(e) => commit({ voice: { cloud: { language: e.target.value } } })}>
+            {langCodes.some((c) => c === cloud.language) ? null : <option value={cloud.language}>{cloud.language}</option>}
+            {langCodes.map((code) => (
+              <option key={code} value={code}>{languages[code]} ({code})</option>
+            ))}
+          </select>
+        </Field>
+      )}
+
+      {ttsCloud && (
+        <RangeField
+          label={(v) => `Expressiveness — ${v.toFixed(2)}`}
+          hint="Chatterbox exaggeration; higher = more emotive. The agent's inline (…) directives still override this per sentence."
+          value={cloud.exaggeration}
+          min={0}
+          max={1}
+          step={0.05}
+          onCommit={(v) => void commit({ voice: { cloud: { exaggeration: v } } })}
+        />
+      )}
+
+      {ttsCloud && (
+        <RangeField
+          label={(v) => `CFG weight — ${v.toFixed(2)}`}
+          hint="Lower = looser, faster pacing; higher = tighter adherence."
+          value={cloud.cfgWeight}
+          min={0}
+          max={1}
+          step={0.05}
+          onCommit={(v) => void commit({ voice: { cloud: { cfgWeight: v } } })}
+        />
       )}
     </div>
   )

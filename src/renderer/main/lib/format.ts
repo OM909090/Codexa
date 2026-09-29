@@ -15,6 +15,24 @@ export function formatCost(usd: number | undefined): string {
   return `$${usd.toFixed(2)}`
 }
 
+/**
+ * Format a cost that may be UNKNOWN rather than zero.
+ *
+ * Only OpenRouter reports per-token pricing through `/models`; for every other
+ * provider (all local servers, most hosted APIs) the cost of a call cannot be
+ * computed and is recorded as 0. Rendering that as `$0.00` states, falsely, that
+ * the run was free.
+ *
+ * `tokens > 0 && usd === 0` is the discriminator: a call that consumed tokens has
+ * a real price, so a zero there means "not priced", not "free". A genuinely free
+ * local model reads `—` too, which is accurate — it has no per-token price.
+ */
+export function formatCostOrUnknown(usd: number | undefined, tokens: number): string {
+  const cost = usd == null || !Number.isFinite(usd) ? 0 : usd
+  if (cost <= 0 && tokens > 0) return '—'
+  return formatCost(cost)
+}
+
 /** Relative time: `now`, `2m`, `1h`, `3d`, else short date. */
 export function formatRelativeTime(createdAt: number): string {
   const diff = Date.now() - createdAt
@@ -40,6 +58,21 @@ export function timeGroup(createdAt: number): 'Today' | 'Yesterday' | 'Last 7 da
   if (createdAt >= startOfWeek) return 'Last 7 days'
   void d
   return 'Older'
+}
+
+/**
+ * Render an IPC error for a toast.
+ *
+ * Electron wraps a main-process throw as
+ * `Error invoking remote method 'x': Error: <real message>`, so the useful part
+ * is stripped out of that envelope. Falls back to `fallback` when there is no
+ * message to show.
+ */
+export function errorText(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : ''
+  if (!raw) return fallback
+  const unwrapped = raw.replace(/^Error invoking remote method '[^']*':\s*/, '').replace(/^Error:\s*/, '').trim()
+  return unwrapped || fallback
 }
 
 /** Truncate a string to `max` chars with an ellipsis. */
@@ -80,35 +113,55 @@ export function describeTool(
   const path = s(inp.path) || s(inp.file) || s(inp.filename)
   const cmd = s(inp.command) || s(inp.cmd)
   const query = s(inp.query) || s(inp.q) || s(inp.pattern)
-  const url = s(inp.url)
   const text = s(inp.text)
 
   const file = path ? basename(path) : ''
+
+  // `read_file` is polymorphic: ONE file (optionally a 1-based offset/limit line
+  // range) or MANY at once via `paths`. Surface which — a line range reads as
+  // "file (lines a–b)"; a batch reads as "N files" (the names are listed in the
+  // expanded card) — instead of a bare "Read".
+  if (name === 'read_file') {
+    const paths = Array.isArray(inp.paths) ? (inp.paths as unknown[]).filter((p): p is string => typeof p === 'string') : []
+    if (paths.length > 1) return { verb: 'Read', target: `${paths.length} files` }
+    const only = paths[0] ?? path
+    const f = only ? basename(only) : 'file'
+    const offset = typeof inp.offset === 'number' && inp.offset > 0 ? Math.floor(inp.offset) : 0
+    const limit = typeof inp.limit === 'number' && inp.limit > 0 ? Math.floor(inp.limit) : 0
+    if (offset || limit) {
+      const start = offset || 1
+      return { verb: 'Read', target: limit ? `${f} (lines ${start}–${start + limit - 1})` : `${f} (from line ${start})` }
+    }
+    return { verb: 'Read', target: f }
+  }
+
   const map: Record<string, { verb: string; target: string }> = {
-    read_file: { verb: 'Read', target: file },
-    write_file: { verb: 'Edited', target: file },
+    write_file: { verb: 'Wrote', target: file },
+    edit_file: { verb: 'Edited', target: file },
+    create_file: { verb: 'Created', target: file },
+    apply_patch: { verb: 'Patched', target: file },
+    list_files: { verb: 'Listed', target: file || 'directory' },
+    search_workspace: { verb: 'Searched', target: truncate(query, 52) },
+    search_knowledge: { verb: 'Recalled', target: truncate(query, 52) },
+    knowledge_neighbors: { verb: 'Explored', target: 'knowledge graph' },
+    recall: { verb: 'Recalled', target: truncate(query, 52) },
+    // `name`/`capability` come from the tool INPUT here, not the tool's own name.
+    discover_mcp_servers: { verb: 'Searched', target: truncate(s(inp.capability), 44) || 'the MCP registry' },
+    inspect_mcp_server: { verb: 'Inspected', target: truncate(s(inp.name), 44) || 'an MCP server' },
+    install_mcp_server: { verb: 'Installed', target: truncate(s(inp.name), 44) || 'an MCP server' },
+    write_todos: { verb: 'Updated', target: 'the plan' },
+    load_tools: { verb: 'Loaded', target: 'more tools' },
+    transcribe_audio: { verb: 'Transcribed', target: file || 'audio' },
+    synthesize_speech: { verb: 'Spoke', target: truncate(text, 40) || 'a line' },
+    report_issue: { verb: 'Reported', target: 'an issue' },
+    ask_questions: { verb: 'Asked', target: 'you a question' },
+    message_agent: { verb: 'Messaged', target: `the ${truncate(s(inp.to), 24) || 'agent'}` },
+    send_file: { verb: 'Sent', target: truncate(s(inp.source) || s(inp.to), 40) || 'a file' },
     list_dir: { verb: 'Listed', target: file || 'directory' },
     run_command: { verb: 'Ran', target: truncate(cmd, 52) },
     search_files: { verb: 'Searched', target: truncate(query, 52) },
-    browser_navigate: { verb: 'Opened', target: shortUrl(url) },
-    browser_extract_text: { verb: 'Read', target: 'page text' },
-    browser_snapshot: { verb: 'Mapped', target: 'page' },
-    browser_screenshot: { verb: 'Captured', target: 'screenshot' },
-    browser_click_ref: { verb: 'Clicked', target: `#${s(inp.ref) || String((inp as { ref?: unknown }).ref ?? '')}` },
-    browser_click: { verb: 'Clicked', target: 'page' },
-    browser_fill: { verb: 'Filled', target: truncate(text, 40) || 'input' },
-    browser_type: { verb: 'Typed', target: truncate(text, 40) },
-    browser_key: { verb: 'Pressed', target: s(inp.combo) || s(inp.key) || 'key' },
-    browser_scroll: { verb: 'Scrolled', target: 'page' },
-    browser_back: { verb: 'Went', target: 'back' },
-    browser_close: { verb: 'Closed', target: 'browser' },
-    desktop_screenshot: { verb: 'Captured', target: 'screen' },
-    desktop_click: { verb: 'Clicked', target: 'screen' },
-    desktop_type: { verb: 'Typed', target: truncate(text, 40) },
-    desktop_key: { verb: 'Pressed', target: s(inp.combo) || s(inp.key) || 'key' },
-    desktop_list_windows: { verb: 'Listed', target: 'windows' },
-    desktop_focus_window: { verb: 'Focused', target: truncate(s(inp.query), 40) || 'window' },
-    desktop_active_window: { verb: 'Checked', target: 'active window' },
+    browser_engine_start: { verb: 'Opened', target: 'browser' },
+    browser_engine_stop: { verb: 'Closed', target: 'browser' },
     remember: { verb: 'Remembered', target: truncate(text, 48) },
     remember_owner: { verb: 'Remembered', target: 'owner detail' },
     remember_contact: { verb: 'Remembered', target: 'contact detail' },
@@ -127,12 +180,3 @@ export function describeTool(
   return { verb, target: words.slice(1).join(' ') }
 }
 
-function shortUrl(url: string): string {
-  if (!url) return ''
-  try {
-    const u = new URL(url)
-    return truncate(u.hostname + (u.pathname !== '/' ? u.pathname : ''), 46)
-  } catch {
-    return truncate(url, 46)
-  }
-}

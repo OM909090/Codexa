@@ -267,3 +267,95 @@
 /* ── Agent-changes diff tab ───────────────────────────────────────────────── */
 .cdx-code__tab--diff.active { box-shadow: inset 0 2px 0 var(--cdx-state-success, #4ade80); }
 .cdx-code__tab--diff .cdx-code__tab-name { color: var(--cdx-state-success-text, #4ade80); }
+
+/* ── Recents: directory history / click-to-reimport ──────────────────────── */
+.cdx-code__sidebar-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-1);
+}
+.cdx-code__recents-wrap {
+  position: relative;
+  display: inline-flex;
+}
+/* Full-viewport transparent catcher so a click anywhere closes the menu. Sits
+   below the menu (overlay 500 < popover 1500) but above the rest of the UI. */
+.cdx-code__recents-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--cdx-z-overlay);
+}
+.cdx-code__recents-menu {
+  position: absolute;
+  top: calc(100% + var(--cdx-space-1));
+  right: 0;
+  z-index: var(--cdx-z-popover);
+  display: flex;
+  flex-direction: column;
+  gap: var(--cdx-space-1);
+  min-width: 240px;
+  max-width: 340px;
+  max-height: 360px;
+  overflow-y: auto;
+  padding: var(--cdx-space-2);
+  background: var(--cdx-bg-base);
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-md);
+  box-shadow: var(--cdx-shadow-xl);
+}
+.cdx-code__recents-empty {
+  width: 100%;
+  margin-top: var(--cdx-space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--cdx-space-1);
+  text-align: left;
+}
+.cdx-code__recents-label {
+  padding: 0 var(--cdx-space-1);
+  font-size: var(--cdx-text-overline);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--cdx-text-tertiary);
+}
+.cdx-code__recents-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.cdx-code__recent {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  width: 100%;
+  padding: var(--cdx-space-1-5) var(--cdx-space-2);
+  border: 0;
+  border-radius: var(--cdx-radius-sm);
+  background: transparent;
+  color: var(--cdx-text-secondary);
+  font-size: var(--cdx-text-body-sm);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--cdx-duration-fast) var(--cdx-ease-out);
+}
+.cdx-code__recent:hover { background: var(--cdx-interactive-hover); color: var(--cdx-text-primary); }
+.cdx-code__recent.active { background: var(--cdx-interactive-selected); color: var(--cdx-text-primary); }
+.cdx-code__recent-ic { flex-shrink: 0; color: var(--cdx-text-muted); }
+.cdx-code__recent-name {
+  flex-shrink: 0;
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cdx-code__recent-dir {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--cdx-text-muted);
+}

@@ -25,65 +25,73 @@
  */
 import type { IpcMainInvokeEvent, WebContents } from 'electron'
 import { createLogger } from '@shared/logger'
+import { isExactTrustedRendererUrl, rendererEntryUrlsForDev } from './RendererEntryTrust'
 
 const log = createLogger('security:ipc-sender')
 
-/** Renderer entry points shipped with the app (relative-path suffixes). Used
- *  as a FALLBACK only when the exact packaged entry hrefs haven't been pinned
- *  via {@link configureTrustedSenderEntries}. */
-const APP_ENTRY_SUFFIXES: readonly string[] = ['/renderer/index.html', '/renderer/island.html']
-
 /**
  * Exact packaged renderer entry file URLs, pinned at boot from the real app
- * directory. When set, the `file:` trust check requires an EXACT href match —
- * so a crafted local page like `file:///tmp/evil/renderer/index.html` (which
- * satisfies the suffix fallback) is rejected. Left null in unit tests (which
- * can't compute an app path), where the suffix fallback applies.
+ * directory (prod only; dev derives its pair from ELECTRON_RENDERER_URL).
+ *
+ * There is no suffix fallback any more. The old fallback matched any local file
+ * whose path merely ENDED in an entry name, so `file:///tmp/evil/renderer/
+ * index.html` was trusted whenever the pinning step had not run — which is every
+ * unit test, and would be any packaged build where the pin failed. Trust now
+ * requires an exact (query/fragment-insensitive) match against a configured
+ * entry, and an empty configuration trusts nothing.
+ *
+ * `overlay.html` is GONE from this list: the overlay window's source and its HTML
+ * entry were deleted, so pinning it kept a trust grant alive for a document the
+ * app can no longer legitimately load.
  */
-let trustedFileHrefs: Set<string> | null = null
+let trustedEntryUrls: readonly string[] = []
 
 /** Pin the exact packaged entry file URLs (call once at boot, prod only). */
 export function configureTrustedSenderEntries(hrefs: string[]): void {
-  trustedFileHrefs = new Set(hrefs)
+  trustedEntryUrls = [...hrefs]
 }
 
 /** Maximum number of unique sender violations before escalating. */
 const MAX_VIOLATION_LOG = 50
 const recentViolations: { url: string; channel: string; timestamp: number }[] = []
 
-function devOrigin(): string | null {
+/**
+ * The dev-server renderer entries, derived from ELECTRON_RENDERER_URL.
+ *
+ * Read per call rather than cached: the variable is set by electron-vite before
+ * the main process starts, but tests (and a dev restart) change it, and a cached
+ * value would then authorize the wrong origin.
+ */
+function devEntryUrls(): readonly string[] {
   const raw = process.env.ELECTRON_RENDERER_URL
-  if (!raw) return null
-  try {
-    return new URL(raw).origin
-  } catch (err) {
-    // A malformed ELECTRON_RENDERER_URL means the dev-origin check can never
-    // match, so every dev-server invoke would be rejected as untrusted. Say why.
-    log.warn('ELECTRON_RENDERER_URL is not a valid URL; dev-origin IPC trust is disabled:', err)
-    return null
+  if (!raw) return []
+  const entries = rendererEntryUrlsForDev(raw)
+  if (entries.length === 0) {
+    // A malformed ELECTRON_RENDERER_URL means dev trust can never match, so every
+    // dev-server invoke would be rejected as untrusted. Say why.
+    log.warn(`ELECTRON_RENDERER_URL is not a valid URL ("${raw}"); dev IPC trust is disabled`)
   }
+  return entries
 }
 
-/** True when `url` is one of our own renderer entry points. */
+/**
+ * True when `url` is one of our own renderer entry points.
+ *
+ * ONE predicate, shared by the IPC sender gate (`assertTrustedIpcSender`), the
+ * top-level navigation lockdown (`applyWindowLockdown`) and the permission
+ * handlers. They used to each carry their own version of this rule and had
+ * already drifted apart — the navigation gate was still suffix-matching, i.e.
+ * still accepting `file:///tmp/evil/renderer/index.html`.
+ */
 export function isTrustedSenderUrl(url: string): boolean {
-  let parsed: URL
-  try {
-    parsed = new URL(url)
-  } catch (err) {
-    // Unparseable sender URL → untrusted (fail-closed, correct). Bound so the
-    // rejection reason is recoverable when debugging a blocked sender.
-    void err
-    return false
-  }
-  if (parsed.protocol === 'file:') {
-    // Prefer an EXACT match against the pinned packaged entry hrefs; a suffix
-    // check alone would trust ANY local file ending in the entry name.
-    if (trustedFileHrefs) return trustedFileHrefs.has(parsed.href)
-    return APP_ENTRY_SUFFIXES.some((s) => parsed.pathname.endsWith(s))
-  }
-  // Dev renderer served by electron-vite — exact origin match only.
-  const origin = devOrigin()
-  return origin !== null && parsed.origin === origin
+  const entries = trustedEntryUrls.length > 0 ? trustedEntryUrls : devEntryUrls()
+  if (entries.length === 0) return false
+  return isExactTrustedRendererUrl(url, entries)
+}
+
+/** The currently trusted renderer entry URLs (diagnostics / audit surface). */
+export function trustedRendererEntries(): readonly string[] {
+  return trustedEntryUrls.length > 0 ? trustedEntryUrls : devEntryUrls()
 }
 
 /**

@@ -7,6 +7,7 @@ import { codexa, hasBridge } from '../main/lib/api'
 import { useVoicePlayback } from '../main/hooks/useVoicePlayback'
 import { useContinuousListen } from '../main/hooks/useContinuousListen'
 import { createPushToTalkCapture, type PushToTalkCapture } from '../main/audio/pushToTalk'
+import { captureFailureMessage } from '../main/audio/captureError'
 import { logClientError } from '../clientLog'
 import { playEarcon } from './earcons'
 import './island.css'
@@ -44,33 +45,16 @@ const VOICE_LABEL: Record<VoiceStatus, string> = {
 
 const DEFAULT_STATE: IslandState = { status: 'idle', mode: 'compact', accent: '#ededf0' }
 
-/** A tiny hint of a tool's key argument for the island activity line. */
-function toolHint(input: Record<string, unknown>): string {
-  const k = ['url', 'name', 'query', 'text', 'key', 'ref'].find((key) => input[key] != null)
-  if (!k) return ''
-  return ` ${shorten(String(input[k]), 36)}`
-}
-
-/** Keep only the readable tail of a streaming text snippet. */
-function tailText(s: string): string {
-  const clean = s.replace(/\s+/g, ' ').trimStart()
-  return clean.length > 90 ? `…${clean.slice(clean.length - 90)}` : clean
-}
-
-function shorten(s: string, max = 60): string {
-  const clean = (s ?? '').replace(/\s+/g, ' ').trim()
-  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean
-}
-
 export function IslandView() {
   const [state, setState] = useState<IslandState>(DEFAULT_STATE)
   const [voice, setVoice] = useState<VoiceState>({ status: 'idle' })
-  const [agent, setAgent] = useState<{ active: boolean; prompt: string }>({ active: false, prompt: '' })
-  // Rolling, single-line feed of the agent's latest action during desktop
-  // control, so the minimized island shows live work (then it's replaced by the
-  // next action — keeping the footprint tiny).
-  const [activity, setActivity] = useState('')
-  const agentTaskRef = useRef<string | null>(null)
+  // Vestigial after in-app desktop control was removed: no agent surface now
+  // minimizes to the island (native desktop control runs via the external
+  // computer-use-linux MCP server with NO window takeover), so this pill's
+  // agent state stays inert. Kept only because the pill's existing render paths
+  // still read it; it is always the default.
+  const [agent] = useState<{ active: boolean; prompt: string }>({ active: false, prompt: '' })
+  const [activity] = useState('')
   const [active, setActive] = useState(false)
   const [micError, setMicError] = useState<string | null>(null)
   const [earconsEnabled, setEarconsEnabled] = useState(true)
@@ -121,7 +105,10 @@ export function IslandView() {
     setMicError(null)
     const result = await capture().start()
     if (result !== 'ok') {
-      setMicError(result === 'denied' ? 'Microphone access denied' : 'Microphone unavailable')
+      // Was a two-way guess: 'denied' → "access denied", everything else →
+      // "unavailable". So a missing capture device (NotFoundError) reported as a
+      // permission problem. `start()` now returns the browser's actual reason.
+      setMicError(result === 'unavailable' ? 'Microphone unavailable' : captureFailureMessage(result))
     }
   }, [capture])
 
@@ -132,42 +119,12 @@ export function IslandView() {
       codexa.onIslandState(setState),
       codexa.onVoiceState((v) => setVoice(v)),
       codexa.onVoiceTranscript((t) => setVoice((prev) => ({ ...prev, transcript: t }))),
-      codexa.onAgentControl((c) => {
-        if (c.surface !== 'desktop') return
-        // The island is the FOREGROUND takeover surface (main window hides to
-        // this pill). BACKGROUND (cua) control is co-work — it's shown by the
-        // main window's live-tracks panel, NOT here — so the island must not
-        // treat it as "controlling": no forced-show, no "Agent controlling
-        // desktop" label, no island playback. Gate on the effective mode.
-        const foreground = c.mode !== 'background'
-        setAgent({ active: c.active && foreground, prompt: c.prompt ?? '' })
-        if (c.active) {
-          agentTaskRef.current = c.taskId
-          setActivity('')
-        } else if (agentTaskRef.current === c.taskId) {
-          agentTaskRef.current = null
-          setActivity('')
-        }
-      }),
       // Voice-pipeline errors (STT/TTS/turn failures). The main window toasts
       // these, but it is usually hidden during island mode — so surface hard
       // errors on the pill itself, where the user can actually see them.
       codexa.onVoiceNotice((n) => {
         if (n.level === 'error') setMicError(n.message)
       }),
-      // Live work feed: surface the agent's latest action for the desktop task.
-      codexa.onAgentEvent((e) => {
-        if (!('taskId' in e) || e.taskId !== agentTaskRef.current) return
-        if (e.type === 'tool_call') {
-          setActivity(`↗ ${e.name}${toolHint(e.input)}`)
-        } else if (e.type === 'text_delta') {
-          setActivity((prev) => tailText(prev.startsWith('↗') ? e.text : prev + e.text))
-        } else if (e.type === 'tool_result') {
-          setActivity((prev) => (e.isError ? `⚠ ${shorten(e.result)}` : prev))
-        } else if (e.type === 'done') {
-          setActivity('✓ Done')
-        }
-      })
     ]
     return () => {
       for (const unsub of subs) unsub()
@@ -215,10 +172,14 @@ export function IslandView() {
   const sendInterim = useCallback((base64: string) => {
     if (hasBridge) void codexa.sendVoiceInterim(base64)
   }, [])
-  // A genuine barge-in began mid-reply → tell the engine to cut the reply and
-  // capture the user's incoming words as the next input.
-  const onSpeechStart = useCallback(() => {
-    if (hasBridge) void codexa.voiceControl('bargein')
+  // The owner started / stopped talking. Sent before any transcription, so the
+  // engine can hold a reply that is still being generated (never talking over
+  // them) and stop its voice at once when they cut in during playback.
+  const onSpeechStart = useCallback((duringPlayback: boolean) => {
+    if (hasBridge) void codexa.voiceActivity({ phase: 'start', duringPlayback })
+  }, [])
+  const onSpeechEnd = useCallback((kept: boolean) => {
+    if (hasBridge) void codexa.voiceActivity({ phase: 'end', kept })
   }, [])
   // Continuous capture failing used to be invisible: the engine had already been
   // put into continuous listening, so the pill said "Listening…" while no
@@ -234,6 +195,7 @@ export function IslandView() {
     onSegment: sendSegment,
     onInterim: sendInterim,
     onSpeechStart,
+    onSpeechEnd,
     onError: onCaptureError
   })
 
@@ -301,9 +263,6 @@ export function IslandView() {
       // to an engine whose window is going away.
       captureRef.current?.abort()
       captureRef.current = null
-      if (typeof window !== 'undefined' && window.speechSynthesis) {
-        window.speechSynthesis.cancel()
-      }
     }
   }, [])
 
@@ -337,11 +296,9 @@ export function IslandView() {
   // to be uninterruptible from the island, with no visible way to abandon a
   // request the user had already changed their mind about.
   const showStop = !isError && !agent.active && voiceEngaged && (voice.status === 'speaking' || isThinking)
-  // Hands-free follow-up window → hint the user they can just keep talking.
-  const inFollowUp = voice.status === 'listening' && Boolean(voice.followUp)
-  // Continuous wake-word listening → show it's queueing, with the pending count.
+  // Hands-free listening; background tasks still working are counted on the pill.
   const continuousListening = voice.status === 'listening' && Boolean(voice.continuous)
-  const queued = voice.queued ?? 0
+  const tasks = voice.tasks ?? 0
   const color = agent.active ? '#ededf0' : STATE_COLOR[status]
   const label = isError
     ? micError ?? 'Microphone error'
@@ -351,12 +308,10 @@ export function IslandView() {
         ? isThinking
           ? 'Thinking…'
           : continuousListening
-            ? queued > 0
-              ? `Listening · ${queued} queued`
+            ? tasks > 0
+              ? `Listening · ${tasks} task${tasks === 1 ? '' : 's'} working`
               : 'Listening…'
-            : inFollowUp
-              ? 'Listening for follow-up…'
-              : VOICE_LABEL[voice.status]
+            : VOICE_LABEL[voice.status]
         : state.label || STATE_LABEL[state.status]
   const caption = agent.active ? activity || agent.prompt : voice.transcript
   const showTranscript =
@@ -378,8 +333,8 @@ export function IslandView() {
     }
   }
 
-  // Barge-in: interrupt the current spoken reply. The engine flushes the TTS
-  // pipeline (renderer audio stops via `voice:flush`) and returns to idle.
+  // Stop: silence the reply (renderer audio stops via `voice:flush`) and drop the
+  // turn. Background tasks keep running.
   const bargeIn = () => {
     if (!hasBridge) return
     setActive(false)
@@ -410,7 +365,7 @@ export function IslandView() {
             ))}
           </div>
 
-          <span className={`island-label ${inFollowUp ? 'island-label--followup' : ''}`} role="status" aria-live="polite">
+          <span className="island-label" role="status" aria-live="polite">
             {label}
           </span>
 

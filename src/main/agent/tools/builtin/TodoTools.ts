@@ -1,5 +1,5 @@
 import { createLogger } from '@shared/logger'
-import { isWorkspaceId, type TodoItem, type WorkspaceId } from '@shared/types'
+import { isWorkspaceId, sessionIdForScopeKey, type TodoItem, type WorkspaceId } from '@shared/types'
 import type { IEventBus, IWorkingMemoryService, ToolResult } from '../../../contracts'
 import type { Tool } from '../../types'
 
@@ -10,7 +10,7 @@ const MAX_TODOS = 30
 
 /**
  * `write_todos` — the agent's live plan/checklist for the current task
- * (assistant, code, and the content studio). The model passes the FULL list
+ * (assistant and code). The model passes the FULL list
  * each call (overwrite semantics), marking items pending → in_progress →
  * completed as it works. The list is broadcast as a `todos` agent event so the
  * UI renders a ticking checklist. The parent's taskId/workspace are injected by
@@ -25,7 +25,7 @@ export function createTodoTools(bus: IEventBus, workingMemory?: IWorkingMemorySe
       'step you are on as "in_progress" and finished steps as "completed". Always pass the COMPLETE ' +
       'list (it replaces the previous one). Keep items short and action-oriented. Skip it for trivial ' +
       'one-step requests.',
-    workspaces: ['assistant', 'code', 'studio', 'telegram', 'whatsapp'],
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
     destructive: false,
     inputSchema: {
       type: 'object',
@@ -50,13 +50,19 @@ export function createTodoTools(bus: IEventBus, workingMemory?: IWorkingMemorySe
       const taskId = typeof input.__taskId === 'string' ? input.__taskId : ''
       const { items, truncated, coerced } = normalizeTodos(input.todos)
       if (items.length === 0) return { text: 'Provide `todos` as a non-empty array of { text, status }.', isError: true }
-      bus.emit('agent:event', { type: 'todos', taskId, workspace, items })
-      // Persist the plan into Tier-1 working memory, keyed by the SAME scope the
-      // ContextAssembler reads (the orchestrator injects __scope = memKey). This
-      // is what re-pins the checklist into the next turn's prompt and lets it
+      // The scope the ContextAssembler reads (the orchestrator injects
+      // __scope = memKey). Resolved BEFORE the emit because the event is stamped
+      // with the session that scope names — a `todos` event is a timeline row, so
+      // an unattributed one would render into whichever session is on screen.
+      // The voice scope maps to its permanent session (not unstamped) for the
+      // same reason the orchestrator stamps voice runs.
+      const scope = typeof input.__scope === 'string' && input.__scope ? input.__scope : workspace
+      const sessionId = sessionIdForScopeKey(scope)
+      bus.emit('agent:event', { type: 'todos', taskId, workspace, items, ...(sessionId ? { sessionId } : {}) })
+      // Persist the plan into Tier-1 working memory, keyed by that same scope.
+      // This is what re-pins the checklist into the next turn's prompt and lets it
       // survive a context compaction / app restart, instead of only streaming
       // to the UI and evaporating.
-      const scope = typeof input.__scope === 'string' && input.__scope ? input.__scope : workspace
       workingMemory?.setPlan(scope, items)
       const done = items.filter((t) => t.status === 'completed').length
       const current = items.find((t) => t.status === 'in_progress')

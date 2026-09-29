@@ -325,6 +325,51 @@
 }
 .cdx-wa__msg-text { white-space: pre-wrap; word-break: break-word; }
 .cdx-wa__msg-time { font-size: var(--cdx-text-micro); color: var(--cdx-text-faint); align-self: flex-end; }
+
+/* ── inline media ─────────────────────────────────────────────────────────── */
+.cdx-wa__media-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  padding: var(--cdx-space-2) var(--cdx-space-3);
+  border: 1px solid var(--cdx-border-subtle, rgba(255, 255, 255, 0.12));
+  border-radius: var(--cdx-radius-sm);
+  background: color-mix(in srgb, var(--cdx-ws-whatsapp) 10%, transparent);
+  color: var(--cdx-text-primary);
+  cursor: pointer;
+  max-width: 100%;
+  text-align: left;
+  transition: background 0.15s ease;
+}
+.cdx-wa__media-btn:hover { background: color-mix(in srgb, var(--cdx-ws-whatsapp) 18%, transparent); }
+.cdx-wa__media-btn:disabled { cursor: default; opacity: 0.75; }
+.cdx-wa__media-btn--error { border-color: var(--cdx-state-error, #ef4444); color: var(--cdx-state-error, #ef4444); }
+.cdx-wa__media-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 200px; }
+.cdx-wa__media-cta { margin-left: auto; font-size: var(--cdx-text-micro); color: var(--cdx-text-muted); }
+.cdx-wa__media-img {
+  max-width: min(320px, 100%);
+  max-height: 340px;
+  border-radius: var(--cdx-radius-sm);
+  object-fit: cover;
+  display: block;
+  cursor: zoom-in;
+}
+.cdx-wa__media-video { max-width: min(360px, 100%); max-height: 340px; border-radius: var(--cdx-radius-sm); display: block; }
+.cdx-wa__media-audio { width: min(300px, 100%); }
+.cdx-wa__media-doc {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  padding: var(--cdx-space-2) var(--cdx-space-3);
+  border: 1px solid var(--cdx-border-subtle, rgba(255, 255, 255, 0.12));
+  border-radius: var(--cdx-radius-sm);
+  background: var(--cdx-bg-surface);
+  color: var(--cdx-text-primary);
+  text-decoration: none;
+  max-width: 100%;
+}
+.cdx-wa__media-doc:hover { background: color-mix(in srgb, var(--cdx-ws-whatsapp) 12%, var(--cdx-bg-surface)); }
+.cdx-wa__media-doc-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; }
 .cdx-wa__convo-foot {
   display: flex;
   align-items: center;
@@ -390,4 +435,39 @@
 .cdx-wa__agent--working {
   background: rgba(255, 255, 255, 0.04);
   color: var(--cdx-text-muted, #9aa0aa);
+}
+
+/* Per-conversation context-window bar (how much of each user's/group's session
+   window is used vs left). Sits under the contact's name/bucket line. */
+.cdx-wa__ctx {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+.cdx-wa__ctx-track {
+  flex: 1;
+  min-width: 40px;
+  max-width: 120px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--cdx-surface-3, rgba(255, 255, 255, 0.08));
+  overflow: hidden;
+}
+.cdx-wa__ctx-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--cdx-ws-whatsapp, #25d366);
+  transition: width 0.3s ease;
+}
+.cdx-wa__ctx-fill--hot {
+  background: var(--cdx-state-warning, #f59e0b);
+}
+.cdx-wa__ctx-pct {
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  color: var(--cdx-text-tertiary, var(--cdx-text-muted));
+  min-width: 26px;
+  text-align: right;
 }

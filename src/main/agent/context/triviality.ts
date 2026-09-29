@@ -99,8 +99,14 @@ export const CORE_TOOL_NAMES: ReadonlySet<string> = new Set([
   'run_command',
   // web
   'parallel_web_search', 'web_extract',
-  // durable memory (recall + save)
-  'search_knowledge', 'knowledge_neighbors', 'remember', 'remember_owner', 'forget',
+  // durable memory (recall + save). The EXTENDED ops (remember_owner, forget,
+  // knowledge_neighbors) are the lazy `extras` group per toolGroupOf — the single
+  // source of truth — reachable via load_tools, so they are deliberately NOT
+  // listed here (listing them made CORE and toolGroupOf disagree; F5).
+  'search_knowledge', 'remember',
   // lightweight planning
-  'write_todos'
+  'write_todos',
+  // the lazy tool-group loader is always available (never hide the way to reach
+  // the heavier capabilities)
+  'load_tools'
 ])

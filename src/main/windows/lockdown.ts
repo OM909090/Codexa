@@ -1,10 +1,9 @@
-import { shell, session, type BrowserWindow, type Session } from 'electron'
+import { shell, type BrowserWindow, type Session } from 'electron'
+import { sanitizeHref } from '@shared/href'
 import { createLogger } from '@shared/logger'
+import { isTrustedSenderUrl } from '../security/IpcSenderGuard'
 
 const log = createLogger('windows:lockdown')
-
-/** Renderer entry points shipped with the app (path suffixes of file:// URLs). */
-const APP_ENTRY_SUFFIXES: readonly string[] = ['/renderer/index.html', '/renderer/island.html']
 
 /**
  * Content Security Policy for the renderer windows. Restricts what sources of
@@ -46,33 +45,15 @@ const CSP_POLICY = [
 ].join('; ')
 
 /**
- * Permissions that the renderer is explicitly DENIED. These are capabilities
- * the app has no legitimate need for and should never be granted.
+ * The permission allow/deny reference lists now live in `security/PermissionPolicy`
+ * alongside the decision function that consumes them, so the policy and the data
+ * it reads cannot drift. They are re-exported here because this module is the
+ * documented home of window/session lockdown and existing importers expect them.
+ *
+ * `PermissionPolicy` is kept free of any `electron` import so the decision can be
+ * unit-tested directly; that is why the list moved rather than the function.
  */
-const DENIED_PERMISSIONS: ReadonlySet<string> = new Set([
-  'geolocation',
-  'notifications',
-  'midi',
-  'midiSysex',
-  'pointerLock',
-  'fullscreen',
-  'openExternal',
-  'serial',
-  'hid',
-  'usb',
-  'bluetooth',
-  'idle-detection',
-  'clipboard-sanitized-write',
-  'window-management',
-  'local-fonts',
-  'display-capture'
-])
-
-/** Permissions the app legitimately needs. */
-const ALLOWED_PERMISSIONS: ReadonlySet<string> = new Set([
-  'media',              // Microphone for voice
-  'clipboard-read'     // Paste support
-])
+export { ALLOWED_PERMISSIONS, DENIED_PERMISSIONS } from '../security/PermissionPolicy'
 
 /**
  * Navigation + embedding lockdown shared by every window that hosts the
@@ -94,38 +75,35 @@ const ALLOWED_PERMISSIONS: ReadonlySet<string> = new Set([
  */
 export function applyWindowLockdown(win: BrowserWindow): void {
   const devUrl = process.env.ELECTRON_RENDERER_URL
-  const devOrigin = (() => {
-    try {
-      return devUrl ? new URL(devUrl).origin : null
-    } catch {
-      return null
-    }
-  })()
 
-  const isAppUrl = (url: string): boolean => {
-    try {
-      const u = new URL(url)
-      // Packaged renderer: only our own entry files, not any local file —
-      // a bare `file://` prefix check would let a crafted local page load
-      // with the bridge attached.
-      if (u.protocol === 'file:') return APP_ENTRY_SUFFIXES.some((s) => u.pathname.endsWith(s))
-      if (devOrigin) return u.origin === devOrigin
-      return false
-    } catch {
-      return false
-    }
-  }
+  // ONE trusted-entry predicate, shared with the IPC sender gate and the
+  // permission handlers. This function used to carry its own copy that suffix-
+  // matched `file:` paths and accepted the whole dev ORIGIN — so a crafted local
+  // page whose path merely ended in `/renderer/index.html`, or any path served by
+  // the dev server, passed the top-level navigation allow-list and would have
+  // loaded WITH the privileged preload attached. The two copies had also drifted:
+  // the IPC side was tightened to exact pinned entries and this one never was.
+  const isAppUrl = (url: string): boolean => isTrustedSenderUrl(url)
 
   // --- Navigation lockdown ---
+  // Both handoffs to the OS go through `sanitizeHref`, the SAME predicate the
+  // renderer uses before rendering a link. The inline `/^https?:\/\//i` test was
+  // correct about the scheme but not about the rest: it accepted embedded
+  // credentials, control characters inside the scheme, and `http:/\evil.com`
+  // spellings that a URL parser normalizes differently from a regex. One shared
+  // gate means main and renderer cannot disagree about what is safe to open, and
+  // `sanitizeHref` returns the string only when it is unambiguously http(s).
   win.webContents.on('will-navigate', (event, url) => {
     if (isAppUrl(url)) return
     event.preventDefault()
     log.warn('blocked navigation to', url)
-    if (/^https?:\/\//i.test(url)) void shell.openExternal(url)
+    const safe = sanitizeHref(url)
+    if (safe && /^https?:/i.test(safe)) void shell.openExternal(safe)
   })
 
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:\/\//i.test(url)) void shell.openExternal(url)
+    const safe = sanitizeHref(url)
+    if (safe && /^https?:/i.test(safe)) void shell.openExternal(safe)
     return { action: 'deny' }
   })
 
@@ -179,62 +157,28 @@ export function applyCspHeaders(ses: Session): void {
   log.info('CSP headers applied to app session')
 }
 
-/**
- * Apply session-level security policies (CSP headers, permissions, etc.)
- * This should be called once during app initialization to apply to all
- * renderer windows sharing the default session.
+/*
+ * `applySessionLockdown` was REMOVED here after the security audit.
+ *
+ * It had zero call sites, and wiring it up would have been a net REGRESSION
+ * rather than a fix:
+ *
+ *   ??? Its permission handlers call `session.defaultSession.setPermission*Handler`,
+ *     which REPLACES (not augments) the handlers `src/main/index.ts` installs.
+ *     Those are strictly tighter: they grant `media` only when the requesting
+ *     webContents is one of our own trusted entry points. This function granted
+ *     `media` to anything in the default session, unconditionally.
+ *   ??? Its CSP block duplicated {@link applyCspHeaders}, which IS wired (see
+ *     `createBackend`). Two `onHeadersReceived` subscribers on one session both
+ *     fire and the last write wins ??? an ambiguity with no upside.
+ *   ??? Its `interceptFileProtocol` allow-list matched on substrings
+ *     (`url.includes('/renderer/')`), which is the same weak test the audit
+ *     flagged elsewhere, and intercepting `file:` wholesale risks breaking the
+ *     app's own preload/asset loads.
+ *
+ * The permission DECISION that actually runs is `decideAppPermission`
+ * (`security/PermissionPolicy`), installed on the default session by `index.ts`
+ * for the app windows; `BrowserController` keeps its own policy for the embedded
+ * browser's partition. The allow/deny reference lists re-exported above are the
+ * single list both are kept in sync with.
  */
-export function applySessionLockdown(): void {
-  const ses = session.defaultSession
-
-  // --- CSP via response headers ---
-  ses.webRequest.onHeadersReceived((details, callback) => {
-    callback({
-      responseHeaders: {
-        ...details.responseHeaders,
-        'Content-Security-Policy': [CSP_POLICY],
-        'X-Content-Type-Options': ['nosniff'],
-        'X-Frame-Options': ['DENY'],
-        'X-XSS-Protection': ['1; mode=block'],
-        'Referrer-Policy': ['strict-origin-when-cross-origin']
-      }
-    })
-  })
-
-  // --- Permission handler: deny everything except what's explicitly allowed ---
-  ses.setPermissionRequestHandler((_webContents, permission, callback) => {
-    if (ALLOWED_PERMISSIONS.has(permission)) {
-      callback(true)
-      return
-    }
-    if (DENIED_PERMISSIONS.has(permission)) {
-      log.debug('denied permission request:', permission)
-      callback(false)
-      return
-    }
-    // Unknown permissions: deny by default (fail-closed).
-    log.warn('denied unknown permission request:', permission)
-    callback(false)
-  })
-
-  // --- Permission check handler (synchronous checks) ---
-  ses.setPermissionCheckHandler((_webContents, permission) => {
-    if (ALLOWED_PERMISSIONS.has(permission)) return true
-    return false
-  })
-
-  // --- Disable navigation to non-standard protocols ---
-  ses.protocol.interceptFileProtocol('file', (request, callback) => {
-    // Only allow loading app files (renderer entries).
-    const url = request.url
-    const allowed = APP_ENTRY_SUFFIXES.some((s) => url.includes(s)) ||
-      url.includes('/renderer/') || url.includes('/preload/')
-    if (allowed) {
-      // Let it through by not intercepting (re-register if needed).
-      callback({ path: new URL(url).pathname })
-    } else {
-      log.warn('blocked file:// protocol access:', url)
-      callback({ error: -10 }) // NET::ERR_ACCESS_DENIED
-    }
-  })
-}

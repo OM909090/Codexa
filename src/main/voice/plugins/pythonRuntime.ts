@@ -4,6 +4,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createLogger } from '@shared/logger'
 import { scrubSecretEnv } from '../../security/EnvScrubber'
+import { venvPython, systemPythonCandidates, augmentedPath } from '../../core/paths'
 
 const log = createLogger('voice:python')
 
@@ -27,10 +28,10 @@ let pythonCmd: string | null | undefined // undefined = unprobed, null = none
 export async function python(): Promise<string | null> {
   if (pythonCmd !== undefined) return pythonCmd
   const candidates: string[] = []
-  const venvPy = join(homedir(), '.config', 'codexa', 'venv', 'bin', 'python')
+  const venvPy = venvPython()
   if (existsSync(venvPy)) candidates.push(venvPy)
   if (process.env.CODEXA_PYTHON) candidates.push(process.env.CODEXA_PYTHON)
-  candidates.push('python3', 'python')
+  candidates.push(...systemPythonCandidates())
   for (const cmd of candidates) {
     try {
       await exec(cmd, ['--version'], 5_000)
@@ -52,8 +53,8 @@ export async function python(): Promise<string | null> {
  * the noisy HuggingFace hub telemetry/token warnings.
  */
 export function voiceEnv(): NodeJS.ProcessEnv {
-  const extra = ['/usr/local/bin', '/opt/homebrew/bin', `${process.env.HOME ?? ''}/.local/bin`]
-  const merged = [process.env.PATH ?? '', ...extra].filter(Boolean).join(':')
+  const extra = ['/usr/local/bin', '/opt/homebrew/bin', join(homedir(), '.local', 'bin')]
+  const merged = augmentedPath(extra)
   // Scrub secret-shaped vars (API keys, tokens, cloud credentials) from the
   // parent env before handing it to a Python worker. These workers load
   // third-party pip packages (torch, kokoro, sounddevice, faster-whisper, …) —

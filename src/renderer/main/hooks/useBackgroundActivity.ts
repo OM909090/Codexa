@@ -1,6 +1,7 @@
 import { useEffect } from 'react'
 import type { AgentEvent } from '@shared/types'
-import { ORCH_PHASE_LABEL, type OrchEvent } from '@shared/orchestration'
+import type { SwarmEvent } from '@shared/swarm'
+import { swallow } from '@shared/swallow'
 import { codexa, hasBridge } from '../lib/api'
 import { pushToast } from '../components/Toast'
 
@@ -34,39 +35,27 @@ const STOP_TOAST: Partial<Record<DoneReason, string>> = {
  * so background chatter never spams the notification region.
  */
 export function useBackgroundActivity(): void {
-  // Multi-agent orchestration (Swarm): runs edit + commit code with zero
-  // feedback unless the Swarm view happens to be open. Toast the milestones.
+  // The swarm works the Code workspace's project in the background, and its
+  // agents can EDIT files. Toast only the milestones that change something or
+  // need attention — a run starting, an agent that can write finishing, and hard
+  // errors. Per-agent progress belongs in the Swarm panel, not the toast region.
   useEffect(() => {
     if (!hasBridge) return
-    return codexa.onOrchestrationEvent((e: OrchEvent) => {
-      switch (e.type) {
-        case 'run':
-          pushToast(`Swarm run started: ${e.run.goal}`, 'info', 5000)
-          break
-        case 'phase':
-          // Entering a code-mutating wave is worth flagging explicitly.
-          if (e.phase === 'fixing') pushToast('Swarm is editing code…', 'warning', 6000)
-          else if (e.phase === 'verifying') pushToast('Swarm is verifying changes…', 'info', 5000)
-          break
-        case 'done': {
-          const done = e.phase === 'done'
-          pushToast(
-            done ? 'Swarm run complete' : `Swarm run ${ORCH_PHASE_LABEL[e.phase].toLowerCase()}`,
-            done ? 'success' : e.phase === 'error' ? 'error' : 'warning',
-            6000
-          )
-          break
-        }
-        case 'log':
-          // Only surface commits (durable, code-changing) and hard errors.
-          if (e.entry.level === 'error') pushToast(e.entry.message, 'error', 7000)
-          else if (e.entry.level === 'success' && /commit/i.test(e.entry.message)) {
-            pushToast(e.entry.message, 'info', 5000)
-          }
-          break
-        default:
-          break
+    return codexa.onSwarmEvent((e: SwarmEvent) => {
+      if (e.type === 'run') {
+        if (e.run.status === 'mapping') pushToast(`Swarm started on ${shortPath(e.run.root)}`, 'info', 5000)
+        else if (e.run.status === 'done') pushToast('Swarm finished', 'success', 5000)
+        else if (e.run.status === 'failed') pushToast('Swarm finished with failures', 'warning', 6000)
+        return
       }
+      if (e.type === 'agent') {
+        const canWrite = e.agent.capabilities.includes('write') || e.agent.capabilities.includes('shell')
+        if (e.agent.status === 'running' && canWrite) {
+          pushToast(`Swarm agent "${e.agent.role}" may edit ${e.agent.scope}`, 'warning', 6000)
+        }
+        return
+      }
+      if (e.type === 'log' && e.entry.level === 'error') pushToast(e.entry.text, 'error', 7000)
     })
   }, [])
 
@@ -193,11 +182,29 @@ export function useBackgroundActivity(): void {
   // diagnostics drawer — they just don't interrupt.
   useEffect(() => {
     if (!hasBridge) return
-    return codexa.onAppError((err) => {
+    // SUBSCRIBE FIRST, then announce readiness. Main queues every error reported
+    // during boot (the database going unavailable being the important one) because
+    // no renderer existed to receive it, and replays that queue on `rendererReady`.
+    // If the announcement raced ahead of this listener the replayed reports would
+    // be dropped a second time — which is exactly what the old pre-window flush in
+    // `createBackend` did — so the ordering here is load-bearing, not stylistic.
+    const unsubscribe = codexa.onAppError((err) => {
       if (err.notify === false) return
       const tone = err.severity === 'warning' ? 'warning' : err.severity === 'info' ? 'info' : 'error'
       const body = err.suggestedAction ? `${err.userMessage}\n${err.suggestedAction}` : err.userMessage
       pushToast(body, tone, err.severity === 'fatal' ? 12_000 : 8_000)
     })
+    // Fire-and-forget: a failed announcement costs the boot-error toasts, never
+    // the listener (which stays subscribed for every LIVE error). Counted rather
+    // than discarded — losing the replay means the user silently never learns the
+    // app booted degraded, which is the exact failure this channel exists to fix.
+    codexa.rendererReady().catch((err) => swallow(err, 'ui.renderer_ready_failed', {}, 'warn'))
+    return unsubscribe
   }, [])
+}
+
+/** Last two path segments — enough to identify a project without the full path. */
+function shortPath(p: string): string {
+  const parts = (p || '').split(/[\\/]/).filter(Boolean)
+  return parts.slice(-2).join('/') || p
 }

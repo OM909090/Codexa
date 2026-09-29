@@ -50,6 +50,14 @@ export function Modal({ open, onClose, title, description, children, footer, siz
                 animate={{ opacity: 1, scale: 1, y: 0 }}
                 exit={{ opacity: 0, scale: 0.96, y: 12 }}
                 transition={SPRING_SNAPPY}
+                // The modal is centered with CSS `translate(-50%, -50%)`, but
+                // framer-motion animates `scale`/`y` by writing an inline
+                // `transform` that OVERRIDES that centering — which dropped the
+                // modal's top-left corner at the viewport centre so it spilled
+                // off the bottom-right. Compose the centering INTO every animated
+                // frame so the card stays centred (and internally scrolls via
+                // `max-height` + `.cdx-modal__body { overflow-y: auto }`).
+                transformTemplate={(_, generated) => `translate(-50%, -50%) ${generated}`}
               >
                 {/* Radix requires a Dialog.Title for the dialog to be named for
                     assistive tech (and warns if it's missing). When no visible

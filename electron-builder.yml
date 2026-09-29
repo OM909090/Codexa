@@ -6,12 +6,144 @@ directories:
 files:
   - out/**/*
   - package.json
+# Vendored lharries/whatsapp-mcp source (Go bridge + Python MCP server), copied
+# to <app>/resources/whatsapp-mcp and resolved at runtime by WhatsAppMcpRuntime,
+# which builds the Go binary + provisions the Python server on first use. The
+# huge example image, any local build output, and Python caches are excluded.
+# (Per-platform extraResources REPLACES this top-level list, so the win block
+# below repeats the whatsapp-mcp entry to keep it in the Windows package too.)
+extraResources:
+  - from: resources/whatsapp-mcp
+    to: whatsapp-mcp
+    filter:
+      - '**/*'
+      - '!**/*.png'
+      - '!**/store/**'
+      - '!**/.venv/**'
+      - '!**/__pycache__/**'
+      - '!whatsapp-bridge/whatsapp-bridge'
+  # Vendored Remotion reels MCP (bundled project + stdio server.mjs), copied to
+  # <app>/resources/remotion-mcp and resolved at runtime by RemotionRuntime, which
+  # `npm install`s + provisions the render browser into the writable data dir on
+  # first use. The runtime install output + renders are excluded (built per-user).
+  - from: resources/remotion-mcp
+    to: remotion-mcp
+    filter:
+      - '**/*'
+      - '!node_modules/**'
+      - '!out/**'
+      - '!.codexa-remotion-version'
 linux:
   target:
     - AppImage
     - deb
   category: Utility
-  icon: resources/icon.png
+  # NOTE: no explicit `icon:` here on purpose. It used to read
+  # `icon: resources/icon.png`, but that file does not exist in the repo
+  # (`resources/` is untracked entirely), so the reference pointed at nothing.
+  # electron-builder auto-detects an icon from `directories.buildResources`
+  # (= resources/) and falls back to the Electron default when there is none —
+  # which is what was actually happening, just without the misleading config line.
+  # TO ADD BRANDING: drop a 512x512 `resources/icon.png` in and commit it; it is
+  # picked up automatically by both the linux and win targets, no config change.
   synopsis: Personal AI desktop assistant
   description: Codexa is a personal AI desktop assistant powered by large language models. It can control your browser, desktop, files, and terminal — all from a single interface.
+  # The .deb target REQUIRES a maintainer (electron-builder errors otherwise
+  # because package.json `author` has no email). This is packaging-scoped so it
+  # doesn't alter the npm `author` identity. REPLACE with your real contact
+  # before publishing — example.com marks it as a placeholder. The AppImage
+  # target ignores this field.
+  maintainer: OM PRAKASH <om.prakash@example.com>
+
+# ── Windows x64 distribution ──────────────────────────────────────────────────
+# Additive and fully isolated from the `linux` block above: `electron-builder
+# --linux` never reads any of this, so the Linux AppImage/deb output is
+# unchanged. The Windows installer must be built ON a Windows runner — the native
+# ABI for better-sqlite3 (and later node-pty) cannot be cross-compiled from Linux.
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  # Icon is auto-detected from resources/icon.png (buildResources), same as linux.
+  # Drop a 512x512 resources/icon.png (or an .ico) in for branding; without one
+  # the build still succeeds using Electron's default icon.
+  extraResources:
+    # Bundled Windows native helper binaries (ffmpeg.exe, ffprobe.exe, yt-dlp.exe,
+    # tesseract.exe, cua-driver.exe, …) live under resources/win/bin and are copied
+    # to <app>/resources/bin, discovered at runtime by paths.bundledBinDirs().
+    #
+    # HEADS UP: `resources/` is NOT tracked in git, so on a clean checkout this
+    # directory is empty (or absent) and `<app>/resources/bin` ships with nothing
+    # in it. The app still runs — every consumer of `bundledBinDirs()` falls back
+    # to PATH — but the "bundled binaries" promise is unmet on Windows until the
+    # executables are actually placed here and committed (or fetched by CI before
+    # packaging). `resources/win/bin/.gitkeep` is committed so the path exists and
+    # this copy step cannot fail the build.
+    - from: resources/win/bin
+      to: bin
+      filter:
+        - '**/*'
+    # Repeated from the top-level extraResources (per-platform REPLACES it).
+    - from: resources/whatsapp-mcp
+      to: whatsapp-mcp
+      filter:
+        - '**/*'
+        - '!**/*.png'
+        - '!**/store/**'
+        - '!**/.venv/**'
+        - '!**/__pycache__/**'
+        - '!whatsapp-bridge/whatsapp-bridge.exe'
+    # Repeated from the top-level extraResources (per-platform REPLACES it).
+    - from: resources/remotion-mcp
+      to: remotion-mcp
+      filter:
+        - '**/*'
+        - '!node_modules/**'
+        - '!out/**'
+        - '!.codexa-remotion-version'
+
+# Per-user assisted installer (no UAC), like VS Code / Slack: installs to
+# %LOCALAPPDATA%\Programs\Codexa so auto-update needs no elevation, and user data
+# under %APPDATA%\Codexa is preserved on uninstall.
+nsis:
+  oneClick: false
+  perMachine: false
+  allowElevation: true
+  allowToChangeInstallationDirectory: true
+  deleteAppDataOnUninstall: false
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Codexa
+  artifactName: ${productName}-${version}-${arch}-Setup.${ext}
+
+# Single-file portable variant (no install; run from anywhere).
+portable:
+  artifactName: ${productName}-${version}-${arch}-Portable.${ext}
+
+# Native addons (better-sqlite3, and later node-pty) must sit OUTSIDE the asar so
+# they can be dlopen'd at runtime. `**/*.node` matches exactly what
+# electron-builder's smartUnpack already extracts, so the Linux artifact is
+# unaffected by making it explicit.
+asarUnpack:
+  - '**/*.node'
+
+# ── Update feed (both platforms) ──────────────────────────────────────────────
+# The SHIPPING update mechanism is the in-app DETECTOR: on every launch the app
+# checks `settings.updates.feedUrl` (a small JSON manifest) and shows an "update
+# available" banner when a newer version is published — see src/main/services/
+# UpdateService.ts. That endpoint is pluggable (empty by default) and served by
+# your website; it needs nothing from electron-builder.
+#
+# To ALSO adopt electron-updater's background download/install later, uncomment
+# `publish` and point it at the hosted feed; electron-builder will then emit
+# latest.yml (win) / latest-linux.yml alongside the nsis/AppImage artifacts. It
+# only uploads when a build runs with `--publish`, so this stays inert otherwise.
+# publish:
+#   provider: generic
+#   url: https://REPLACE_WITH_YOUR_DOWNLOADS_HOST/updates/${channel}
+
 npmRebuild: true

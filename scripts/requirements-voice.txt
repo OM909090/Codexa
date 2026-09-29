@@ -1,0 +1,49 @@
+# ============================================================================
+# Pinned Python dependencies for the offline voice runtime.
+#
+# WHY PINNED AT ALL
+# -----------------
+# `setup-voice.sh` used to install open ranges:
+#
+#     faster-whisper>=1.0  kokoro>=0.9  kittentts  soundfile
+#     openwakeword>=0.4    sounddevice  librosa    yt-dlp
+#
+# plus `pip install --upgrade pip`. Every one of those resolves to "whatever is
+# newest at install time", so two machines set up a week apart get different
+# code, a bad upstream release breaks setup with no way to roll back, and a
+# compromised release is installed silently. These packages are not incidental:
+# they load ML model weights and run in-process with the app's user, so their
+# supply chain is part of this app's attack surface.
+#
+# EXACT versions here, and `--require-hashes` is deliberately NOT used because
+# hashes must be regenerated per platform/Python-version pair and this project
+# supports several. Exact pins remove the "silently different every install"
+# problem; add hashes with `pip-compile --generate-hashes` when the supported
+# matrix is narrowed to one.
+#
+# TO UPDATE: change a version here, run the setup script, confirm
+# `voice-venv-check.py` still passes, and commit the change as its own commit so
+# a regression bisects cleanly.
+# ============================================================================
+
+# ── Speech-to-text ──────────────────────────────────────────────────────────
+# CTranslate2-backed Whisper, CPU int8. The checkpoint NAMES the app accepts are
+# separately allow-listed in src/main/voice/stt/SpeechToText.ts, because a model
+# name is a Hugging Face repo id and loading an arbitrary repo executes code.
+faster-whisper==1.1.1
+
+# ── Text-to-speech ──────────────────────────────────────────────────────────
+# Primary neural TTS (48 voices / 9 languages).
+kokoro==0.9.4
+# Tiny fallback engine.
+kittentts==0.1.0
+
+# ── Audio I/O ───────────────────────────────────────────────────────────────
+soundfile==0.13.1
+sounddevice==0.5.1
+
+# ── Wake word ───────────────────────────────────────────────────────────────
+openwakeword==0.6.0
+
+# (The Content Studio's librosa + yt-dlp were removed with the studio itself;
+#  video editing now goes through a configured MCP server.)

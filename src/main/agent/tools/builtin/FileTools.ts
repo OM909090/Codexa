@@ -1,7 +1,8 @@
-import { promises as fs } from 'node:fs'
+import { promises as fs, realpathSync } from 'node:fs'
 import path from 'node:path'
-import type { WorkspaceId } from '@shared/types'
+import { isHardIsolatedWorkspace, type WorkspaceId } from '@shared/types'
 import type { ToolResult } from '../../../contracts'
+import type { SandboxPolicy } from '../../../core/correlation'
 import type { PathValidator } from '../../../security/PathValidator'
 import type { Tool } from '../../types'
 import { sanitizeSegment } from '../workspaceRoots'
@@ -33,14 +34,32 @@ const MAX_BATCH_TOTAL_BYTES = 5 * 1024 * 1024
  *      ~/.config/codexa, …) so credential stores are never read/written even
  *      when the workspace root is the home directory.
  */
+/**
+ * Called right BEFORE write_file/edit_file writes, so a generation-scoped
+ * snapshot of the pre-write file state can be captured (keyed by the run's
+ * `__taskId`). Best-effort — an implementation must never throw into the write.
+ */
+export type FileWriteHook = (info: {
+  generationId?: string
+  workspace?: WorkspaceId
+  absPath: string
+  rel?: string
+  newContent: string
+}) => void | Promise<void>
+
 export function createFileTools(
   getRoot: (ws?: WorkspaceId) => string,
   paths?: PathValidator,
-  isFullAccess?: (ws: WorkspaceId) => boolean
+  isFullAccess?: (ws: WorkspaceId) => boolean,
+  onFileWrite?: FileWriteHook,
+  /** The calling run's sandbox (a live background task), if any. */
+  getSandbox?: () => SandboxPolicy | undefined
 ): Tool[] {
   /** Whether the calling workspace is in Full-Access mode (composer toggle). The
    *  orchestrator injects `__workspace` into every tool input. */
   function fullAccessFor(input: Record<string, unknown>): boolean {
+    // A sandboxed run never has Full Access, whatever the workspace toggle says.
+    if (getSandbox?.()) return false
     const ws = input.__workspace
     // WhatsApp is HARD-ISOLATED per user: its file tools are ALWAYS jailed to
     // the sender's own per-user folder (see rootFor), so one contact's agent
@@ -48,7 +67,7 @@ export function createFileTools(
     // system — regardless of the global full-access flag. Every OTHER workspace
     // still honors the composer's Full-Access toggle (telegram = owner, full
     // system reach; assistant/code = opt-in).
-    if (ws === 'whatsapp') return false
+    if (isHardIsolatedWorkspace(ws)) return false
     return typeof ws === 'string' && isFullAccess ? isFullAccess(ws as WorkspaceId) : false
   }
 
@@ -80,9 +99,33 @@ export function createFileTools(
    * Full-Access still lets the owner reach absolute paths outside it.
    */
   function rootFor(input: Record<string, unknown>): string {
+    // A sandboxed run resolves relative paths in its own working folder.
+    const sandbox = getSandbox?.()
+    if (sandbox) return sandbox.root
     const base = getRoot(workspaceOf(input))
     const key = userKeyOf(input)
     return key ? path.join(base, key) : base
+  }
+
+  /**
+   * Hand the about-to-be-written file to the generation-snapshot hook BEFORE the
+   * write lands (so it reads the pre-write content). Keyed by the run's injected
+   * `__taskId` so the change can later be reverted as one generation. Best-effort
+   * and fully swallowed — snapshotting must never break the agent's real write.
+   */
+  async function captureBeforeWrite(target: string, newContent: string, input: Record<string, unknown>): Promise<void> {
+    if (!onFileWrite) return
+    try {
+      await onFileWrite({
+        generationId: typeof input.__taskId === 'string' ? input.__taskId : undefined,
+        workspace: workspaceOf(input),
+        absPath: target,
+        rel: typeof input.path === 'string' ? input.path : target,
+        newContent
+      })
+    } catch {
+      /* snapshot is best-effort — never block or fail the write */
+    }
   }
 
   /**
@@ -91,12 +134,31 @@ export function createFileTools(
    * Full-Access mode (`full`) both are lifted, so the agent can reach any path
    * the owner allowed by toggling Full access in the composer.
    */
-  function resolveJailed(rel: unknown, baseDir: string, full = false): string {
+  function resolveJailed(rel: unknown, baseDir: string, full = false, mode: 'read' | 'write' = 'read'): string {
     if (typeof rel !== 'string' || rel.length === 0) {
       throw new Error('path must be a non-empty string, e.g. "src/index.ts" (an absolute path is allowed in Full-Access mode).')
     }
     const base = path.resolve(baseDir)
     const resolved = path.resolve(base, rel)
+    // SANDBOXED RUN (a live background task): the jail is the sandbox's roots, not
+    // the workspace root — writes only inside the writable folders, reads also in
+    // the extra readable ones — checked on the lexical path AND on its realpath, so
+    // a symlink planted inside the sandbox cannot point a write outside it.
+    const sandbox = getSandbox?.()
+    if (sandbox) {
+      const roots = mode === 'write' ? sandbox.writeRoots : [...sandbox.writeRoots, ...sandbox.readRoots]
+      const inside = (p: string): boolean => roots.some((r) => isInsideRoot(r, p))
+      if (!inside(resolved)) {
+        throw new Error(
+          mode === 'write'
+            ? `path "${rel}" is outside the folders this task may write (${sandbox.writeRoots.join(', ')}). Write inside your working folder.`
+            : `path "${rel}" is outside the folders this task may read (${roots.join(', ')}).`
+        )
+      }
+      const real = paths ? paths.validate(resolved) : resolved
+      if (!inside(real)) throw new Error(`path "${rel}" resolves outside this task's folders (through a link).`)
+      return real
+    }
     // Full-Access: no workspace jail, no protected-path firewall.
     if (full) return resolved
     const relToBase = path.relative(base, resolved)
@@ -144,7 +206,7 @@ export function createFileTools(
       'when a range is applied); for `paths`, each file under a `=== path ===` header, where a file that ' +
       'fails to read is reported inline as `[error: …]` without failing the rest. Paths are relative to ' +
       'the workspace root (e.g. "src/index.ts").',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp', 'studio'],
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
     destructive: false,
     parallelSafe: true,
     timeoutMs: 30_000,
@@ -159,7 +221,12 @@ export function createFileTools(
         },
         offset: { type: 'number', description: 'Single-file only: 1-based first line to read (for slicing a large file).' },
         limit: { type: 'number', description: 'Single-file only: maximum number of lines to read starting at `offset`.' }
-      }
+      },
+      // Exactly one of `path` / `paths` is required. Without this an EMPTY `{}`
+      // was schema-VALID, so a dropped/empty argument payload reached the tool and
+      // surfaced only as a runtime "Provide `path`…" string — indistinguishable
+      // from a model mistake, and a shape the model would then retry verbatim.
+      anyOf: [{ required: ['path'] }, { required: ['paths'] }]
     },
     async run(input): Promise<ToolResult> {
       // Batch mode wins when `paths` is a non-empty array; otherwise single `path`.
@@ -218,7 +285,12 @@ export function createFileTools(
       'writing a file from scratch or replacing all of it. To change PART of an existing file use edit_file ' +
       'instead — it preserves the rest. Missing parent directories are created automatically. RETURNS: the ' +
       'number of bytes written. Path is relative to the workspace root (e.g. "src/new.ts").',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp', 'studio'],
+    // WHATSAPP REMOVED. `read_file`/`list_dir`/`search_files` stay (they are
+    // non-destructive and jailed to the contact's own per-JID subdirectory), but
+    // WRITING is a different capability: the content is authored by a third-party
+    // contact, and a write is the first half of every "drop a script then run it"
+    // chain. The owner surfaces and the owner's own Telegram bridge keep it.
+    workspaces: ['assistant', 'code', 'telegram'],
     destructive: true,
     inputSchema: {
       type: 'object',
@@ -230,7 +302,7 @@ export function createFileTools(
     },
     async run(input): Promise<ToolResult> {
       try {
-        const target = resolveJailed(input.path, rootFor(input), fullAccessFor(input))
+        const target = resolveJailed(input.path, rootFor(input), fullAccessFor(input), 'write')
         // `content` is schema-required, but a malformed model call can omit it.
         // Coercing `undefined → ''` would silently TRUNCATE an existing file to
         // empty (data loss), so reject a non-string instead — mirrors the way
@@ -247,6 +319,7 @@ export function createFileTools(
         if (Buffer.byteLength(content, 'utf8') > MAX_WRITE_BYTES) {
           return { text: `content is too large (${Buffer.byteLength(content, 'utf8')} bytes, max ${MAX_WRITE_BYTES}). Write a smaller file or split it across files.`, isError: true }
         }
+        await captureBeforeWrite(target, content, input)
         await fs.mkdir(path.dirname(target), { recursive: true })
         await fs.writeFile(target, content, 'utf8')
         return { text: `Wrote ${Buffer.byteLength(content, 'utf8')} bytes to ${input.path}` }
@@ -264,7 +337,8 @@ export function createFileTools(
       'must occur EXACTLY ONCE; include enough surrounding context (whitespace included) to make it unique. ' +
       'To create a file or replace it entirely, use write_file. RETURNS: the edited path with an approximate ' +
       '+added/-removed line count.',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp', 'studio'],
+    // WHATSAPP REMOVED — see `write_file` above. Editing is writing.
+    workspaces: ['assistant', 'code', 'telegram'],
     destructive: true,
     inputSchema: {
       type: 'object',
@@ -277,7 +351,7 @@ export function createFileTools(
     },
     async run(input): Promise<ToolResult> {
       try {
-        const target = resolveJailed(input.path, rootFor(input), fullAccessFor(input))
+        const target = resolveJailed(input.path, rootFor(input), fullAccessFor(input), 'write')
         const oldText = typeof input.oldText === 'string' ? input.oldText : ''
         const newText = typeof input.newText === 'string' ? input.newText : ''
         if (!oldText) return { text: 'oldText must be a non-empty snippet to replace (copy the exact text to change, including its indentation).', isError: true }
@@ -297,6 +371,7 @@ export function createFileTools(
           return { text: `oldText matches ${occurrences} places in ${input.path}. Add surrounding context so it is unique.`, isError: true }
         }
         const updated = content.replace(oldText, newText)
+        await captureBeforeWrite(target, updated, input)
         await fs.writeFile(target, updated, 'utf8')
         const added = newText ? newText.split('\n').length : 0
         const removed = oldText.split('\n').length
@@ -315,7 +390,7 @@ export function createFileTools(
       'names with subdirectories suffixed "/", capped at 500 entries (a "… N more" line indicates more). ' +
       'To find files anywhere in the tree use search_files; to read a file use read_file. Path is relative ' +
       'to the workspace root and defaults to the root.',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp', 'studio'],
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
     destructive: false,
     parallelSafe: true,
     timeoutMs: 15_000,
@@ -352,6 +427,22 @@ export function createFileTools(
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
+}
+
+/** `candidate` is `root` or inside it — compared on both the lexical and the real
+ *  root (a root reached through a symlinked home must still match its realpath). */
+export function isInsideRoot(root: string, candidate: string): boolean {
+  const within = (r: string): boolean => {
+    const rel = path.relative(r, path.resolve(candidate))
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))
+  }
+  const lexical = path.resolve(root)
+  if (within(lexical)) return true
+  try {
+    return within(realpathSync(lexical))
+  } catch {
+    return false
+  }
 }
 
 /** Reduce an arbitrary id (e.g. a WhatsApp JID) to ONE safe path segment for a

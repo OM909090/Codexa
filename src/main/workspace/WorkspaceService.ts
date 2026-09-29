@@ -1,24 +1,27 @@
-import type { WorkspaceId } from '@shared/types'
+import { WORKSPACE_IDS, type WorkspaceId } from '@shared/types'
 import type { IEventBus, IWorkspaceService } from '../contracts'
 import { createLogger } from '@shared/logger'
 
 const log = createLogger('workspace')
 
-/** Valid workspace identifiers — reject anything outside this set. */
-const VALID_WORKSPACES: ReadonlySet<WorkspaceId> = new Set([
-  'assistant',
-  'code',
-  'studio',
-  'telegram',
-  'whatsapp'
-])
+/** Valid workspace identifiers — reject anything outside this set. Derived from
+ *  the single shared list so the two can never drift apart again. */
+const VALID_WORKSPACES: ReadonlySet<WorkspaceId> = new Set(WORKSPACE_IDS)
 
-/** Minimum interval between workspace switches (ms) to prevent thrashing. */
+/**
+ * Minimum interval between APPLIED workspace switches (ms). Requests that
+ * arrive faster are coalesced: the latest one is applied once the interval has
+ * passed.
+ *
+ * The old throttle DROPPED a switch that came within this interval, and threw
+ * once ten had happened in a minute (the renderer swallowed the error). Either
+ * way the UI showed one workspace while the backend believed another. That
+ * mismatch sent island voice to the wrong workspace and reclaimed the wrong
+ * conversation's memory. Ordinary sidebar clicking hit it. A switch only flushes
+ * memory and emits an event, so coalescing to at most one per interval is all
+ * the protection thrashing needs.
+ */
 const MIN_SWITCH_INTERVAL_MS = 500
-
-/** Maximum switches within a window before throttling. */
-const MAX_SWITCHES_PER_WINDOW = 10
-const SWITCH_WINDOW_MS = 60_000
 
 /**
  * Tool families available per workspace. Tools not in a workspace's allow-set
@@ -34,23 +37,25 @@ export const WORKSPACE_TOOL_POLICIES: Record<WorkspaceId, { allowed: ReadonlySet
     allowed: new Set(['*']), // Engineer: all tools available
     denied: new Set([])
   },
-  // Content Studio: the autonomous video-production workspace. Full tool access
-  // (owner surface) so it can research (web/browser), generate/collect assets,
-  // write files, run subagents for the production pipeline, and drive the Video
-  // Service timeline tools.
-  studio: {
-    allowed: new Set(['*']),
-    denied: new Set([])
-  },
-  // Messaging workspaces are granted FULL tool access (owner configuration) —
-  // same as assistant/code. The chat bridges are authorization-gated at their
-  // entry points (Telegram allow-listed chat ids; WhatsApp per-contact pause +
-  // auto-reply switch), which is where access control lives. Kept in sync with
-  // the authoritative gate in ToolRegistry.visibleIn.
+  // Telegram is the OWNER's own bridge, verified against a single authorized
+  // chat id, so it keeps full tool access by design (see WORKSPACE_AUTONOMY =
+  // 'owner'). Access control for it lives at the entry point: the allow-listed
+  // chat id list, which fails closed on an empty list.
   telegram: {
     allowed: new Set(['*']),
     denied: new Set([])
   },
+  // OWNER OPT-IN: WhatsApp now runs as a FULL autonomous agent with the same
+  // capability set as `assistant` (see ToolRegistry.visibleIn + WORKSPACE_AUTONOMY
+  // = 'owner'). The owner deliberately removed the per-family deny-list so the
+  // WhatsApp agent can execute commands, write files, drive the browser, and use
+  // every MCP. Containment moved to the entry gate (the CONTACT ALLOWLIST — who
+  // may talk to the agent at all) plus the retained credential scan + path jail
+  // (HARD_ISOLATED_WORKSPACES), which stop secret exfiltration and root escape
+  // even in this mode.
+  //
+  // NOTE: this map is a documentation/test-tripwire layer; the authoritative
+  // RUNTIME gate is `ToolRegistry.visibleIn`. Keep the two consistent.
   whatsapp: {
     allowed: new Set(['*']),
     denied: new Set([])
@@ -64,16 +69,20 @@ export const WORKSPACE_TOOL_POLICIES: Record<WorkspaceId, { allowed: ReadonlySet
  *
  * Hardening:
  *   - Validates workspace IDs against the known set.
- *   - Rate-limits switches to prevent UI thrashing and abuse.
+ *   - Coalesces rapid switches (latest wins) so thrashing is bounded without
+ *     ever dropping the one the user ended on.
  *   - Tracks switch history for audit purposes.
  *   - Enforces per-workspace tool policies.
- *   - Prevents concurrent switch operations.
+ *   - Defers a switch requested while another is being applied.
  */
 export class WorkspaceService implements IWorkspaceService {
   private current: WorkspaceId = 'assistant'
   private lastSwitchAt = 0
   private switchHistory: { from: WorkspaceId; to: WorkspaceId; at: number }[] = []
   private switching = false
+  /** The latest switch requested too soon to apply yet (see MIN_SWITCH_INTERVAL_MS). */
+  private pending: WorkspaceId | null = null
+  private pendingTimer: ReturnType<typeof setTimeout> | null = null
   onBeforeSwitch?: (old: WorkspaceId) => void
 
   constructor(private readonly bus: IEventBus) {}
@@ -89,28 +98,30 @@ export class WorkspaceService implements IWorkspaceService {
       throw new Error(`WorkspaceService: invalid workspace "${workspace}"`)
     }
 
-    if (workspace === this.current) return
-
-    // --- Concurrency guard ---
-    if (this.switching) {
-      log.warn('switch already in progress, ignoring', workspace)
+    // A request for the workspace that is already active also cancels any
+    // switch still waiting to apply: the newest request wins.
+    if (workspace === this.current) {
+      this.pending = null
       return
     }
 
-    // --- Rate limiting ---
+    // --- Coalescing (too soon, or re-entered mid-switch) ---
     const now = Date.now()
-    if (now - this.lastSwitchAt < MIN_SWITCH_INTERVAL_MS) {
-      log.warn('switch throttled (too rapid)', workspace)
+    const waitMs = this.lastSwitchAt + MIN_SWITCH_INTERVAL_MS - now
+    if (this.switching || waitMs > 0) {
+      this.pending = workspace
+      if (!this.pendingTimer) {
+        this.pendingTimer = setTimeout(() => {
+          this.pendingTimer = null
+          const next = this.pending
+          this.pending = null
+          if (next) this.switch(next)
+        }, Math.max(0, waitMs))
+        // Never keep the process alive just to apply a UI switch.
+        if (typeof this.pendingTimer === 'object' && typeof this.pendingTimer.unref === 'function') this.pendingTimer.unref()
+      }
+      log.debug('switch coalesced', workspace)
       return
-    }
-
-    // Check window-based rate limit.
-    const recentSwitches = this.switchHistory.filter(
-      (h) => now - h.at < SWITCH_WINDOW_MS
-    ).length
-    if (recentSwitches >= MAX_SWITCHES_PER_WINDOW) {
-      log.warn('switch rate limit exceeded', `${recentSwitches} switches in window`)
-      throw new Error('WorkspaceService: too many workspace switches — please wait')
     }
 
     // --- Execute switch ---

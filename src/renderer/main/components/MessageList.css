@@ -297,10 +297,43 @@
 .cdx-row__fileicon { color: var(--cdx-text-accent); flex-shrink: 0; }
 
 /* ── Task checklist (write_todos) ─────────────────────────────────────────── */
+/*
+ * The agent's live task checklist.
+ *
+ * STICKY at the top of the scrolling transcript: the plan is the one block you
+ * need visible WHILE reading the work it produced, and inline it scrolled away
+ * the moment the agent started streaming — so on any long task the checklist was
+ * effectively invisible exactly when it mattered. Sticking it mirrors the Content
+ * Studio session header.
+ *
+ * Because `MessageList` is the shared transcript component, this applies to EVERY
+ * workspace (assistant, code, telegram, whatsapp) from one rule — no
+ * per-view duplication to drift.
+ *
+ * `overflow: hidden` is deliberately NOT set here: an ancestor (or self) with a
+ * non-visible overflow silently disables `position: sticky`, which is the usual
+ * reason a sticky element "just doesn't work". The rounded corners are preserved
+ * by clipping the inner list instead.
+ */
 .cdx-todos {
+  position: sticky;
+  top: 0;
+  z-index: 3;
   border: 1px solid var(--cdx-border-subtle);
   border-radius: var(--cdx-radius-md);
+  /* Opaque (not translucent) so streamed text scrolling underneath cannot show
+     through and make the checklist unreadable. */
   background: var(--cdx-bg-surface);
+  /* Lifts it off the content passing beneath. */
+  box-shadow: 0 2px 8px rgb(0 0 0 / 28%);
+}
+.cdx-todos__head {
+  border-top-left-radius: var(--cdx-radius-md);
+  border-top-right-radius: var(--cdx-radius-md);
+}
+.cdx-todos__list {
+  border-bottom-left-radius: var(--cdx-radius-md);
+  border-bottom-right-radius: var(--cdx-radius-md);
   overflow: hidden;
 }
 .cdx-todos__head {
@@ -457,3 +490,479 @@
   border-color: transparent;
 }
 .cdx-approve-inline__allow:hover { filter: brightness(0.94); }
+
+/*
+ * Subagent DIRECTORY-STYLE IDENTITY — `<workspace>/main/<subagentId>`.
+ *
+ * With several subagents running at once, a bare "Subagent · Reviewer" row does
+ * not say WHICH agent it is, and nothing ties it to what that agent wrote. This
+ * path mirrors the on-disk agent data layout (workspace → session → agents → id),
+ * so the label doubles as a pointer to that agent's private folder and its shared
+ * MANIFEST entries — a run stays traceable from the transcript to its files.
+ *
+ * Monospace + dimmed separators so it reads as a path rather than prose, and
+ * `min-width: 0` on the segment lets the id ellipsize instead of pushing the
+ * role/title/status off the row.
+ */
+.cdx-sa__path {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 2px;
+  flex-shrink: 0;
+  max-width: 42%;
+  font-family: var(--cdx-font-mono, ui-monospace, monospace);
+  font-size: var(--cdx-text-tiny, 11px);
+  color: var(--cdx-text-tertiary);
+  white-space: nowrap;
+}
+.cdx-sa__path-seg {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+/* The agent itself is the meaningful part of the path — lift it out of the dim. */
+.cdx-sa__path-seg--self {
+  color: var(--cdx-text-secondary);
+  font-weight: 500;
+}
+.cdx-sa__path-sep {
+  color: var(--cdx-border-subtle);
+}
+
+/*
+ * The subagent path is a BUTTON (it navigates into that agent's own session), so
+ * it needs the usual control reset — otherwise the browser's default background,
+ * border and padding break the single-line row it sits in.
+ */
+button.cdx-sa__path {
+  appearance: none;
+  background: none;
+  border: none;
+  padding: 0 2px;
+  margin: 0;
+  font: inherit;
+  font-family: var(--cdx-font-mono, ui-monospace, monospace);
+  font-size: var(--cdx-text-tiny, 11px);
+  line-height: inherit;
+  cursor: pointer;
+  border-radius: 4px;
+  text-align: left;
+}
+button.cdx-sa__path:disabled {
+  cursor: default;
+}
+/* Affordance only when it actually navigates. */
+button.cdx-sa__path:not(:disabled):hover {
+  background: var(--cdx-bg-hover, rgb(255 255 255 / 6%));
+}
+button.cdx-sa__path:not(:disabled):hover .cdx-sa__path-seg--self {
+  color: var(--cdx-accent, #6ea8fe);
+}
+button.cdx-sa__path:focus-visible {
+  outline: 1px solid var(--cdx-accent, #6ea8fe);
+  outline-offset: 1px;
+}
+
+/*
+ * Drilled into a subagent: the transcript column becomes a full-height container
+ * so SubAgentSession's own header / scrolling trace / composer layout works. The
+ * default `gap` is dropped because the child manages its own spacing.
+ */
+.cdx-msglist--subagent {
+  height: 100%;
+  min-height: 0;
+  gap: 0;
+}
+
+/*
+ * SUBAGENT ROSTER — the durable list of a session's subagents.
+ *
+ * Shown only for agents that are NOT already present as live rows in the
+ * timeline below, which in practice means "after a restart". A restored timeline
+ * is rebuilt from persisted chat messages and therefore contains no agent events,
+ * so without this the agents' sessions and transcripts existed on disk with
+ * nothing to navigate to them. Styled as a quiet index rather than a feature
+ * panel: it is a way back in, not something to look at.
+ */
+.cdx-subroster {
+  display: flex;
+  flex-direction: column;
+  gap: var(--cdx-space-2);
+  padding: var(--cdx-space-2) var(--cdx-space-3);
+  background: var(--cdx-bg-surface);
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-md);
+}
+.cdx-subroster__head {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  font-size: var(--cdx-text-micro);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--cdx-text-tertiary);
+}
+.cdx-subroster__count {
+  padding: 0 6px;
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-tertiary);
+  background: var(--cdx-bg-base);
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-full);
+}
+.cdx-subroster__list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.cdx-subroster__item {
+  display: flex;
+  align-items: baseline;
+  gap: var(--cdx-space-2);
+  width: 100%;
+  /* Control reset: this is a button acting as a list row. */
+  appearance: none;
+  background: none;
+  border: none;
+  padding: var(--cdx-space-1) var(--cdx-space-2);
+  border-radius: var(--cdx-radius-sm);
+  text-align: left;
+  cursor: pointer;
+  color: inherit;
+}
+.cdx-subroster__item:hover {
+  background: var(--cdx-bg-base);
+}
+.cdx-subroster__item:focus-visible {
+  outline: 1px solid var(--cdx-border-strong, var(--cdx-border-subtle));
+  outline-offset: -1px;
+}
+.cdx-subroster__path {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 2px;
+  flex-shrink: 0;
+  font-family: var(--cdx-font-mono, ui-monospace, monospace);
+  font-size: var(--cdx-text-tiny, 11px);
+  color: var(--cdx-text-tertiary);
+  white-space: nowrap;
+}
+.cdx-subroster__sep {
+  color: var(--cdx-border-subtle);
+}
+.cdx-subroster__self {
+  color: var(--cdx-text-secondary);
+  font-weight: 500;
+}
+.cdx-subroster__role {
+  flex-shrink: 0;
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-secondary);
+}
+.cdx-subroster__title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-tertiary);
+}
+
+/* Voice-island turn marker — a small pill on tasks that were spoken through the
+   hands-free island (task.source === 'voice-island'). Theme-neutral: uses
+   currentColor + opacity so it fits any accent without a hardcoded palette. */
+.cdx-task__source {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: 8px;
+  padding: 1px 7px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  opacity: 0.6;
+}
+
+/* Diff glyph on a write/edit tool row — a subtle accent so an edit stands out
+   from a plain read, paired with the +N/−M counts the row already shows. */
+.cdx-row__difficon { color: var(--cdx-text-accent); flex-shrink: 0; }
+
+/* Multi-file read (`read_file` with a `paths` array): the expanded card lists
+   EVERY filename (name + dimmed directory) instead of a raw JSON blob. */
+.cdx-row__files {
+  list-style: none;
+  margin: 0;
+  padding: var(--cdx-space-2);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  background: var(--cdx-bg-base);
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-sm);
+  max-height: 280px;
+  overflow: auto;
+}
+.cdx-row__file {
+  display: flex;
+  align-items: baseline;
+  gap: var(--cdx-space-2);
+  font-family: var(--cdx-font-mono);
+  font-size: var(--cdx-text-code);
+  padding: 2px 4px;
+  border-radius: 4px;
+  min-width: 0;
+}
+.cdx-row__file-ic { color: var(--cdx-text-accent); flex-shrink: 0; align-self: center; }
+.cdx-row__file-name { color: var(--cdx-text-secondary); flex-shrink: 0; }
+.cdx-row__file-dir {
+  color: var(--cdx-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  font-size: var(--cdx-text-micro);
+}
+
+/* ── Per-generation revert control (task footer) ─────────────────────────── */
+.cdx-task__revert {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--cdx-space-2);
+  margin-top: var(--cdx-space-2);
+  font-size: var(--cdx-text-body-sm);
+  color: var(--cdx-text-muted);
+}
+.cdx-task__revert-note {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--cdx-space-1);
+  color: var(--cdx-text-tertiary);
+}
+/* Pre-commit warning that the snapshot is incomplete, so the user learns the
+   undo will be partial BEFORE running it — not from the result message. */
+.cdx-task__revert-note--warn {
+  color: var(--cdx-warn, #e0b341);
+}
+.cdx-task__revert-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--cdx-space-1);
+  padding: var(--cdx-space-1) var(--cdx-space-2);
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-sm);
+  background: transparent;
+  color: var(--cdx-text-secondary);
+  font-size: var(--cdx-text-body-sm);
+  cursor: pointer;
+  transition:
+    background var(--cdx-duration-fast) var(--cdx-ease-out),
+    color var(--cdx-duration-fast) var(--cdx-ease-out),
+    border-color var(--cdx-duration-fast) var(--cdx-ease-out);
+}
+.cdx-task__revert-btn:hover {
+  background: var(--cdx-interactive-hover);
+  color: var(--cdx-text-primary);
+  border-color: var(--cdx-border-interactive);
+}
+.cdx-task__revert-btn:focus-visible {
+  outline: 2px solid var(--cdx-border-interactive);
+  outline-offset: 1px;
+}
+
+/* ── User message block (opening prompt + its attachments) ─────────────────
+   A real, lifted card — the earlier version pointed `background` at an
+   UNDEFINED `--cdx-bg-subtle`, so it fell through to `--cdx-bg-base` and read as
+   a flat rectangle the same colour as the page (the "beginner" look). Now: a
+   raised surface with a hairline highlight, a soft shadow for depth, a rounded
+   12px card, and a workspace-tinted accent hairline down the left edge. The
+   speaker header (avatar + "You") names who is talking, the way a modern chat
+   transcript does, instead of relying on a bare bordered box. */
+/* Wraps the bubble + its action row so the controls sit UNDER the card and
+   reveal on hover/focus of the whole unit. */
+.cdx-usermsg-wrap {
+  position: relative;
+  margin: var(--cdx-space-1) 0 var(--cdx-space-3);
+}
+.cdx-usermsg {
+  --cdx-usermsg-accent: var(--cdx-accent-secondary);
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: var(--cdx-space-2);
+  margin: 0;
+  padding: var(--cdx-space-2-5) var(--cdx-space-3-5);
+  border: 1px solid var(--cdx-border-default);
+  border-radius: var(--cdx-radius-lg);
+  background:
+    linear-gradient(
+      180deg,
+      color-mix(in srgb, var(--cdx-usermsg-accent) 7%, var(--cdx-bg-raised)),
+      var(--cdx-bg-raised) 64%
+    );
+  box-shadow: var(--cdx-shadow-sm), var(--cdx-inset-highlight);
+}
+/* The accent edge: a soft vertical wash keyed to the workspace, inset so it
+   follows the card's rounded corners instead of the hard 2px rail from before. */
+.cdx-usermsg::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: var(--cdx-space-2);
+  bottom: var(--cdx-space-2);
+  width: 3px;
+  border-radius: var(--cdx-radius-full);
+  background: linear-gradient(
+    180deg,
+    var(--cdx-usermsg-accent),
+    color-mix(in srgb, var(--cdx-usermsg-accent) 35%, transparent)
+  );
+  opacity: 0.75;
+}
+/* Speaker header — a small tinted avatar + "You", so the message is attributed
+   the way a professional chat UI does. */
+.cdx-usermsg__head {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+}
+.cdx-usermsg__avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: var(--cdx-radius-full);
+  color: var(--cdx-usermsg-accent);
+  background: color-mix(in srgb, var(--cdx-usermsg-accent) 18%, transparent);
+  flex-shrink: 0;
+}
+.cdx-usermsg__who {
+  font-size: var(--cdx-text-caption);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--cdx-text-secondary);
+}
+.cdx-usermsg__text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere; /* a long unbroken paste/URL can't overflow horizontally */
+  /* Matches the assistant reply size (`.cdx-msg__text`) so the two read as one
+     conversation rather than two different type systems. */
+  font-size: var(--cdx-text-body);
+  line-height: 1.6;
+  color: var(--cdx-text-primary);
+  max-height: 16em; /* clamp a huge prompt so it can't dominate the transcript */
+  overflow-y: auto;
+}
+.cdx-usermsg__images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--cdx-space-2);
+}
+.cdx-usermsg__thumb {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-sm);
+  background: var(--cdx-bg-void);
+  cursor: pointer;
+  overflow: hidden;
+  max-width: 160px;
+  max-height: 160px;
+}
+.cdx-usermsg__thumb img {
+  display: block;
+  max-width: 160px;
+  max-height: 160px;
+  width: auto;
+  height: auto;
+  object-fit: contain; /* preserve aspect ratio */
+}
+.cdx-usermsg__thumb:hover {
+  border-color: var(--cdx-border-interactive);
+}
+.cdx-usermsg__thumb:focus-visible {
+  outline: 2px solid var(--cdx-border-interactive);
+  outline-offset: 1px;
+}
+.cdx-usermsg__thumb--err {
+  width: 64px;
+  height: 64px;
+  color: var(--cdx-text-muted);
+  cursor: default;
+}
+
+/* ── User message action row (Copy / Copy image / Edit) ────────────────────
+   Revealed on hover / keyboard focus rather than always painted, so a resting
+   transcript is clean prose and the controls surface only when the card is the
+   thing you're working with — the pattern modern chat UIs use. `focus-within`
+   keeps them fully keyboard-reachable (they never leave the DOM). */
+.cdx-usermsg__actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-top: 3px;
+  padding-left: var(--cdx-space-1);
+  opacity: 0;
+  transform: translateY(-2px);
+  transition:
+    opacity var(--cdx-duration-normal) var(--cdx-ease-out),
+    transform var(--cdx-duration-normal) var(--cdx-ease-out);
+}
+.cdx-usermsg-wrap:hover .cdx-usermsg__actions,
+.cdx-usermsg-wrap:focus-within .cdx-usermsg__actions {
+  opacity: 1;
+  transform: none;
+}
+/* Square icon buttons (no text labels). */
+.cdx-usermsg__action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--cdx-radius-sm);
+  background: transparent;
+  color: var(--cdx-text-muted);
+  cursor: pointer;
+  transition:
+    background var(--cdx-duration-fast) var(--cdx-ease-out),
+    color var(--cdx-duration-fast) var(--cdx-ease-out),
+    border-color var(--cdx-duration-fast) var(--cdx-ease-out);
+}
+.cdx-usermsg__action:hover {
+  background: var(--cdx-interactive-hover);
+  color: var(--cdx-text-primary);
+}
+.cdx-usermsg__action:focus-visible {
+  outline: 2px solid var(--cdx-border-interactive);
+  outline-offset: 1px;
+}
+.cdx-usermsg__action:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+/* Revert deletes messages (it's destructive), so it warms to a danger tint on
+   hover to set it apart from the reversible Copy / Edit. */
+.cdx-usermsg__action--revert:hover {
+  background: color-mix(in srgb, var(--cdx-danger-500, #e5484d) 16%, transparent);
+  color: var(--cdx-danger-300, #ff9592);
+}
+/* Touch / no-hover pointers can't reveal-on-hover, so keep the actions visible
+   there (they simply don't get the fade-in flourish). */
+@media (hover: none) {
+  .cdx-usermsg__actions {
+    opacity: 1;
+    transform: none;
+  }
+}

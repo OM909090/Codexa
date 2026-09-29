@@ -1,5 +1,5 @@
 import { createLogger } from '@shared/logger'
-import type { AgentControl, OpenFile, WorkspaceId } from '@shared/types'
+import { isHardIsolatedWorkspace, type AgentControl, type OpenFile, type WorkspaceId } from '@shared/types'
 import type { IEventBus } from '../contracts'
 import type { DocumentService } from './DocumentService'
 
@@ -30,7 +30,12 @@ export class FileViewer {
   async open(rel: string, workspace?: WorkspaceId): Promise<void> {
     const ws: WorkspaceId = workspace ?? 'assistant'
     try {
-      const full = this.deps.isFullAccess?.(ws) ?? false
+      // Same hard-isolation rule DocumentService.fullFor applies. This call site
+      // had no carve-out, so on the one surface a third party can drive it read
+      // OUTSIDE the workspace jail — the doc tools run on whatsapp too and pass
+      // their `openInViewer` straight through here. Belt-and-braces with the
+      // predicate itself now excluding isolated workspaces.
+      const full = isHardIsolatedWorkspace(ws) ? false : (this.deps.isFullAccess?.(ws) ?? false)
       const payload = await this.deps.documents.buildViewPayload(rel, full, ws)
       const open: OpenFile = { ...payload, workspace: ws }
       this.latest.set(ws, open)

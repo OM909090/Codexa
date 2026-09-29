@@ -1,17 +1,33 @@
-import { execFile, type ExecFileOptionsWithStringEncoding } from 'node:child_process'
+import { spawn, type SpawnOptions } from 'node:child_process'
 import { swallow } from '@shared/swallow'
+import os from 'node:os'
 import path from 'node:path'
 import type { OperationalLimits } from '@shared/settings'
-import type { WorkspaceId } from '@shared/types'
+import { isHardIsolatedWorkspace, type WorkspaceId } from '@shared/types'
 import type { ToolResult } from '../../../contracts'
 import type { Tool } from '../../types'
 import { scrubSecretEnv } from '../../../security/EnvScrubber'
-
-/** Node's error code when captured output exceeds `maxBuffer`. */
-const MAXBUFFER_CODE = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
+import { buildSandboxedCommand, sandboxAvailable } from '../../../security/commandSandbox'
+import type { SandboxPolicy } from '../../../core/correlation'
 
 /** Grace period between SIGTERM and SIGKILL when tearing down a command tree. */
 const KILL_GRACE_MS = 2_000
+
+/**
+ * After the shell PROCESS itself exits, how long to wait for its stdout/stderr
+ * pipes to reach EOF before settling with the output captured so far and
+ * reaping the process group.
+ *
+ * WHY THIS EXISTS: a command that backgrounds a long-lived child
+ * (`npx vite … & sleep 2 && curl …`) leaves that child holding the inherited
+ * stdout pipe open, so the pipe never reaches EOF even though the FOREGROUND
+ * work is done and a normal terminal has already returned to its prompt.
+ * Waiting on pipe EOF (as the old `execFile` runner did) hangs forever. Once
+ * the shell is gone we instead reap the orphan and return. A normal command's
+ * pipes reach EOF within this window (via the `close` event) and this timer is
+ * cleared before it fires, so there is no added latency for ordinary commands.
+ */
+const EXIT_REAP_GRACE_MS = 250
 
 /**
  * Defense-in-depth deny-scan: `run_command` runs an arbitrary model-chosen
@@ -38,8 +54,189 @@ const CREDENTIAL_PATTERNS: readonly RegExp[] = [
   /\.pgpass\b/i,
   /\.kube\/config\b/i,
   /\bkubeconfig\b/i,
-  /\.docker\/config\.json\b/i
+  /\.docker\/config\.json\b/i,
+  // The app's own settings file, named directly rather than via its directory.
+  /\bsettings\.json\b/i,
+  /\.env(?:\.[A-Za-z0-9_.-]+)?\b/i,
+  /\.(?:pem|p12|pfx|jks|keystore)\b/i,
+  /\bnetrc\b/i,
+  /\.npmrc\b/i
 ]
+
+/**
+ * Interpreters that take a program on the command line, turning a single shell
+ * token into arbitrary code the deny-scan cannot see.
+ *
+ * `python -c "open(os.environ['HOME']+'/.ssh/id_rsa').read()"` contains none of
+ * the patterns above in a form a regex will catch reliably, and
+ * `base64 -d <<< …` hides the string entirely. Rather than pretend to parse
+ * embedded programs, the inline-program FORM is refused in jailed mode — the
+ * same command written as a script file goes through the file tools, which have a
+ * real path jail.
+ */
+const INLINE_PROGRAM_RE =
+  // Flags: -c (python/sh), -e (perl/ruby/node), -r (php/node preload), -E (perl),
+  // -p (perl loop), --eval / --command long forms.
+  /\b(?:python[0-9.]*|perl|ruby|node|deno|bun|php|lua|Rscript|osascript|pwsh|powershell)\b[^|;&\n]*\s(?:-[cerEp]\b|--(?:eval|command)\b)/i
+
+/**
+ * The SAME "code we can't scan" form, delivered through a HEREDOC or stdin
+ * instead of a `-c`/`-e` flag: `python3 - <<'PY' … PY`, `ruby <<END`, `node <<EOF`.
+ * `INLINE_PROGRAM_RE` requires a flag, so a heredoc-fed interpreter slipped past
+ * it — and once the GUI scan stopped reading heredoc bodies (see
+ * {@link stripHeredocBodies}) nothing else refused it. This closes that door in
+ * jailed mode: an interpreter immediately followed (before any shell separator)
+ * by a `<<` heredoc opener. Shell interpreters are intentionally excluded — a
+ * `bash <<EOF` heredoc is refused elsewhere only when its content trips a scan,
+ * and the policy target here is non-shell interpreters whose body bypasses the
+ * protected-path patterns entirely.
+ */
+const HEREDOC_PROGRAM_RE =
+  /\b(?:python[0-9.]*|perl|ruby|node|deno|bun|php|lua|Rscript|osascript|pwsh|powershell)\b[^|;&\n]*<<-?\s*\\?['"]?[A-Za-z_]/i
+
+/** `base64`/`xxd`/`uudecode` piped into a shell — an opaque payload. */
+const OPAQUE_DECODE_RE = /\b(?:base64|base32|xxd|uudecode|openssl\s+enc)\b[^|;&\n]*\|[^|;&\n]*\b(?:sh|bash|zsh|dash|python[0-9.]*|node|perl)\b/i
+
+/** `curl`/`wget` piped straight into an interpreter — remote code execution. */
+const PIPE_TO_SHELL_RE = /\b(?:curl|wget|fetch)\b[^|;&\n]*\|[^|;&\n]*\b(?:sh|bash|zsh|dash|python[0-9.]*|node|perl|ruby)\b/i
+
+/**
+ * Normalize a command string BEFORE deny-scanning it, so the scan matches what
+ * the shell will actually resolve rather than the literal characters the model
+ * happened to type.
+ *
+ * Every one of these was a working bypass of the raw-string scan:
+ *   • `$HOME/.ssh/id_rsa`, `${HOME}/…`, `~/…`   → the pattern needs a literal path
+ *   • `cat ~/.ss''h/id_rsa`, `"i"d_rsa`         → quote splitting breaks `\b.ssh\b`
+ *   • `cat  ~/.ssh//id_rsa`, `~/./.ssh/`        → separator noise
+ *   • `${IFS}` in place of a space
+ *   • backslash line-continuations mid-token
+ *
+ * Expanding `$HOME`/`~` to the real home directory also makes the ABSOLUTE form
+ * of every pattern match, which is what closes `cat /home/user/.ssh/id_rsa`.
+ */
+function normalizeForScan(command: string, home: string): string {
+  let s = command
+  // Join backslash-newline continuations, then collapse `${IFS}` and friends.
+  s = s.replace(/\\\r?\n/g, '')
+  s = s.replace(/\$\{IFS\}|\$IFS/g, ' ')
+  // Home expansion in all three spellings.
+  s = s.replace(/\$\{HOME\}|\$HOME\b/g, home)
+  s = s.replace(/(^|[\s=:"'(])~(?=\/|$|[\s"'):])/g, `$1${home}`)
+  // Drop quote characters and escaping backslashes so split-token evasion
+  // (`.ss''h`, `"i"d_rsa`, `id\_rsa`) collapses back to the plain name.
+  s = s.replace(/['"`]/g, '')
+  s = s.replace(/\\(.)/g, '$1')
+  // Collapse duplicate and same-directory separators.
+  s = s.replace(/\/{2,}/g, '/')
+  s = s.replace(/\/\.\//g, '/')
+  return s
+}
+
+/**
+ * GUI-automation / screen-capture binaries the agent must NOT drive the desktop
+ * with from the shell. Native desktop control is the Cua Driver MCP
+ * server (mcp__cua-driver__*) — it is more precise and is the path that
+ * actually works on this host. Shelling out to these to click, type, move a
+ * window, or grab the screen was exactly the "uses commands instead of the
+ * computer tools" failure the owner reported. The list is kept to tools whose
+ * only real purpose here is synthesizing input, controlling windows, or
+ * capturing the screen, so ordinary builds / installs / tests are unaffected.
+ */
+const GUI_CONTROL_BINARIES: ReadonlySet<string> = new Set([
+  // synthetic input + window control (no legitimate non-GUI use from the agent)
+  'xdotool', 'ydotool', 'wmctrl', 'xte', 'wtype', 'dotool', 'wlrctl', 'xnee', 'cnee',
+  // screen capture (the agent must screenshot via computer-use, not the shell)
+  'scrot', 'maim', 'grim', 'spectacle', 'gnome-screenshot', 'xfce4-screenshooter', 'flameshot', 'import', 'xwd'
+])
+
+/** Command wrappers that precede the real program (skipped when locating the bin). */
+const COMMAND_WRAPPERS: ReadonlySet<string> = new Set([
+  'sudo', 'doas', 'env', 'nohup', 'nice', 'setsid', 'stdbuf', 'time', 'exec', 'command', 'busybox'
+])
+
+/**
+ * The assistant-like OWNER surfaces that actually HAVE computer-use tools —
+ * COMPUTER_USE_MCP_WORKSPACES ('assistant','code','telegram') MINUS
+ * 'code'. Only these get the GUI-shell → computer-use redirect: `code` is
+ * excluded because a coding session may legitimately invoke a screenshot /
+ * automation CLI while building or testing software, and `whatsapp` is excluded
+ * because it has no computer-use tools to redirect toward.
+ */
+const DESKTOP_CONTROL_WORKSPACES: ReadonlySet<string> = new Set(['assistant', 'telegram'])
+
+/**
+ * Remove HEREDOC BODIES from a command before command-segment scanning.
+ *
+ * WHY: the segment scan below splits on `\n`, so the body of a heredoc
+ * (`python3 - <<'PY' … PY`) became a set of phantom "segments". A Python line
+ * like `import os, subprocess` then read as an invocation of ImageMagick's
+ * `import` screen-capture binary, and a legitimate Python heredoc was refused
+ * with a "you're driving the GUI from the shell" message. A heredoc body is
+ * DATA / another language's source, never a shell command, so it must not be
+ * scanned as one. The launching line (which holds the real command) is kept; the
+ * body up to its terminator is dropped, as is the bare terminator (heredoc
+ * syntax, not a command). An unterminated heredoc drops to end-of-string — the
+ * shell would reject it anyway, so nothing real is hidden past it.
+ */
+function stripHeredocBodies(command: string): string {
+  if (!command.includes('<<')) return command
+  const lines = command.split('\n')
+  const out: string[] = []
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    if (line === undefined) break
+    out.push(line)
+    // Every heredoc opened on this line, in order: `<<TAG`, `<< TAG`, `<<-TAG`,
+    // `<<'TAG'`, `<<"TAG"`, `<<\TAG`. Multiple openers on one line stack.
+    const openers = [...line.matchAll(/<<-?\s*\\?(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1/g)]
+    if (openers.length === 0) continue
+    for (const op of openers) {
+      const dash = /^<<-/.test(op[0])
+      const tag = op[2]
+      while (i + 1 < lines.length) {
+        i++
+        const body = lines[i] ?? ''
+        // `<<-` lets the terminator be indented with TABS.
+        const term = dash ? body.replace(/^\t+/, '') : body
+        if (term === tag) break // terminator consumed, not emitted
+        // body line dropped
+      }
+    }
+  }
+  return out.join('\n')
+}
+
+/**
+ * The GUI-control binary a command would actually run, or null. Splits the
+ * command on shell separators and, per segment, skips leading `VAR=val`
+ * assignments and known wrappers (sudo/env/…) before matching the BASENAME of
+ * the first real token. So `xdotool …`, `/usr/bin/xdotool …`, `sudo ydotool …`
+ * and `foo && gnome-screenshot …` all match, while a mere substring inside an
+ * unrelated argument (e.g. a path that contains "import") does not.
+ *
+ * Heredoc bodies are stripped FIRST (see {@link stripHeredocBodies}) so a
+ * language keyword inside an embedded script — most notably a Python `import` —
+ * is never mistaken for the ImageMagick `import` binary.
+ */
+function guiControlBinary(command: string): string | null {
+  const segments = stripHeredocBodies(command).split(/(?:\|\||&&|[;\n|&])+/)
+  for (const seg of segments) {
+    const tokens = seg.trim().split(/\s+/).filter(Boolean)
+    let i = 0
+    for (; i < tokens.length; i++) {
+      const t = tokens[i]
+      if (t === undefined) break
+      // Skip leading `VAR=val` env-assignments and known command wrappers.
+      if (!/^[A-Za-z_][A-Za-z0-9_]*=/.test(t) && !COMMAND_WRAPPERS.has(t)) break
+    }
+    const tok = tokens[i]
+    if (!tok) continue
+    const base = (tok.split('/').pop() ?? tok).toLowerCase()
+    if (GUI_CONTROL_BINARIES.has(base)) return base
+  }
+  return null
+}
 
 /**
  * Shell execution tool jailed to `root` as its working directory. Uses
@@ -55,7 +252,9 @@ const CREDENTIAL_PATTERNS: readonly RegExp[] = [
 export function createShellTools(
   getRoot: (ws?: WorkspaceId) => string,
   getLimits: () => OperationalLimits,
-  isFullAccess?: (ws: WorkspaceId) => boolean
+  isFullAccess?: (ws: WorkspaceId) => boolean,
+  /** The calling run's sandbox (a live background task), if any. */
+  getSandbox?: () => SandboxPolicy | undefined
 ): Tool[] {
   const runCommand: Tool = {
     name: 'run_command',
@@ -66,7 +265,20 @@ export function createShellTools(
       'the size limit is TRUNCATED (not discarded), and a non-zero exit is reported with its code rather than ' +
       'throwing. RETURNS: the captured output, with a "[stderr]" section when there is any and an "[error] …" ' +
       'line describing a non-zero exit / timeout / abort. Runs relative to the workspace root.',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp', 'studio'],
+    // WHATSAPP REMOVED. A shell is a general-purpose execution primitive, and on
+    // this surface its `command` string is authored by whatever a third-party
+    // contact typed into a chat. Every mitigation stacked in front of it — the
+    // credential deny-scan, the GUI-binary redirect, the workspace cwd — is
+    // string matching against an attacker-chosen command line, and the audit
+    // demonstrated bypasses for each (`$HOME`, `${HOME}`, quote splitting,
+    // `python -c`, `base64 -d | sh`, `env`-indirection). There is no version of
+    // "run arbitrary commands, but safely, on behalf of a stranger", so the tool
+    // is not offered here at all.
+    //
+    // Defense in depth, not just this list: `ApprovalService` now DENIES any
+    // destructive tool in a 'deny'-autonomy workspace, so a subagent or MCP path
+    // that reintroduced the scope would still be refused at execution time.
+    workspaces: ['assistant', 'code', 'telegram'],
     destructive: true,
     longRunning: true,
     inputSchema: {
@@ -84,139 +296,299 @@ export function createShellTools(
       // Credential deny-scan applies in the default (jailed) mode only; in
       // Full-Access mode the command runs unrestricted.
       //
-      // Note that Full Access is NOT only the composer toggle: `isFullAccess` in
-      // createBackend also returns true unconditionally for the telegram and
-      // whatsapp workspaces, so this scan is permanently off on the two remote
-      // surfaces. That is the documented intent there ("no path/credential
-      // firewall … by design"), but it means the deny-scan protects the two
-      // LOCAL workspaces and not the two REMOTE ones — the reverse of what
-      // "defense in depth" above implies. Revisit together, not one side alone.
+      // Full Access is NOT only the composer toggle: `isFullAccess` in
+      // createBackend also returns true unconditionally for `telegram` and
+      // `whatsapp`. For telegram that is the documented intent — it is the
+      // OWNER's own bridge, verified against a single chat id, and full system
+      // reach is the point.
+      //
+      // WhatsApp is different: it is MULTI-USER, gated only by a contact
+      // allowlist, so an allowlisted contact is not the owner. FileTools already
+      // hard-isolates it for exactly this reason (`fullAccessFor` returns false
+      // for `whatsapp` regardless of the flag); this mirrors that carve-out so
+      // the deny-scan is not silently off on the one remote surface that other
+      // people can reach. Without it, `cat ~/.config/codexa/settings.json` or
+      // `cat ~/.ssh/id_rsa` from an allowlisted contact returned the owner's
+      // provider keys.
+      //
+      // A shell can still name absolute paths, so this is a deny-scan, not a
+      // jail — it stops the known credential targets, not every conceivable read.
       const ws = input.__workspace
-      const full = typeof ws === 'string' && isFullAccess ? isFullAccess(ws as WorkspaceId) : false
-      if (!full && CREDENTIAL_PATTERNS.some((re) => re.test(command))) {
+      // Desktop control goes through the computer-use tools, NOT the shell. On
+      // the assistant-like surfaces that hold those tools, refuse a command
+      // whose job is to synthesize input, control windows, or grab the screen,
+      // and point the model at mcp__cua-driver__* instead. This is the
+      // enforcement behind the DEVICE_GUIDANCE prompt rule — a smaller model
+      // that ignores the instruction still cannot drive the GUI via the shell.
+      if (typeof ws === 'string' && DESKTOP_CONTROL_WORKSPACES.has(ws)) {
+        const guiBin = guiControlBinary(command)
+        if (guiBin) {
+          return Promise.resolve({
+            text:
+              `Refused: "${guiBin}" drives the GUI from the shell, which is unreliable here and not how you ` +
+              'control this machine. Use the computer-use tools instead — they are more precise and actually ' +
+              'work: load them once with load_tools(groups:["computer"]), open with computer_use_start, then ' +
+              'use mcp__cua-driver__* — get_window_state to read the screen via AT-SPI, press_key / type_text ' +
+              'for the keyboard, get_desktop_state / zoom to capture, click by element_index to act. The shell is for the ' +
+              'filesystem, builds, git and CLI, never for clicking, typing, window control, or screenshots.',
+            isError: true
+          })
+        }
+      }
+      // A sandboxed run (a live background task) never has Full Access, and its
+      // shell only runs inside the OS sandbox: with no working bubblewrap there is
+      // no kernel-enforced boundary, and an autopilot task must not get an
+      // unconfined shell in its place — so it FAILS CLOSED.
+      const sandbox = getSandbox?.()
+      if (sandbox && !sandboxAvailable()) {
         return Promise.resolve({
-          text: 'Refused: this command references a protected credential path (ssh keys, cloud credentials, or Codexa config/auth). Turn on "Full access" in the composer to allow it, or handle secrets directly.',
+          text:
+            'run_command is unavailable to background tasks on this machine: the OS sandbox (bubblewrap) is not working, ' +
+            'and a task never gets an unconfined shell. Use the file tools, or say in your report that a shell was needed.',
           isError: true
         })
+      }
+      const full = sandbox || isHardIsolatedWorkspace(ws) ? false : typeof ws === 'string' && isFullAccess ? isFullAccess(ws as WorkspaceId) : false
+      if (!full) {
+        // Scan the NORMALIZED command, not the raw one. Matching the literal
+        // string let `$HOME/.ssh/id_rsa`, `~/.ss''h/id_rsa` and
+        // `cat /home/me/.ssh/id_rsa` all sail past patterns that only ever
+        // matched the `~`-less, quote-free, relative spelling.
+        const scanned = normalizeForScan(command, os.homedir())
+        if (CREDENTIAL_PATTERNS.some((re) => re.test(scanned))) {
+          return Promise.resolve({
+            text: 'Refused: this command references a protected credential path (ssh keys, cloud credentials, .env/PEM files, or Codexa config/auth). Turn on "Full access" in the composer to allow it, or handle secrets directly.',
+            isError: true
+          })
+        }
+        // An inline program or an opaque decode pipeline defeats the scan above
+        // by construction, so the FORM is refused rather than its contents
+        // guessed at. Writing the same logic to a file goes through the file
+        // tools, which enforce a real path jail.
+        if (INLINE_PROGRAM_RE.test(scanned) || HEREDOC_PROGRAM_RE.test(scanned)) {
+          return Promise.resolve({
+            text:
+              'Refused: inline interpreter programs (`python -c`, `node -e`, `perl -e`, or a `python3 <<EOF` heredoc, …) ' +
+              'are not allowed in jailed mode — the code they carry cannot be checked against the protected-path rules. ' +
+              'Write the script with write_file and run that file instead, or turn on "Full access" in the composer.',
+            isError: true
+          })
+        }
+        if (OPAQUE_DECODE_RE.test(scanned) || PIPE_TO_SHELL_RE.test(scanned)) {
+          return Promise.resolve({
+            text:
+              'Refused: piping decoded or downloaded content straight into a shell hides what will actually run. ' +
+              'Fetch or decode to a file first, show it, then run it — or turn on "Full access" in the composer.',
+            isError: true
+          })
+        }
       }
 
       const limits = getLimits()
       // Resolved fresh each call, scoped to the CALLING workspace's data root
       // (or the open project for code), so each workspace's commands run in its
       // own folder — not the process's original home and not another workspace's.
-      const cwd = path.resolve(getRoot(typeof ws === 'string' ? (ws as WorkspaceId) : undefined))
+      const cwd = path.resolve(sandbox ? sandbox.root : getRoot(typeof ws === 'string' ? (ws as WorkspaceId) : undefined))
       const shell = process.platform === 'win32' ? 'cmd.exe' : '/bin/sh'
       const args = process.platform === 'win32' ? ['/c', command] : ['-c', command]
 
       return new Promise<ToolResult>((resolve) => {
-        // Spawn in its own process group (detached) so a timeout/abort can kill
-        // the ENTIRE tree (`sh -c` plus every child it spawned — e.g. a build
-        // that forks compilers). Node's built-in `timeout`/AbortSignal only
-        // signal the direct child, orphaning grandchildren that keep running.
+        // Spawn the shell in its OWN process group (`detached`) so a
+        // timeout/abort can tear down the ENTIRE tree — `sh -c` plus every
+        // child it forks (a build's compilers, a backgrounded dev server, …).
+        //
+        // This uses `spawn`, NOT `execFile`, on purpose:
+        //  • `execFile` did NOT actually honor `detached` here — the shell
+        //    stayed in the PARENT's process group, so the old
+        //    `process.kill(-pid, …)` hit ESRCH and Stop silently did nothing.
+        //    With `spawn` the child is a real group leader (pgid === pid), so
+        //    `kill(-pid)` reaches the whole group and Stop works.
+        //  • `execFile`'s callback only fires once stdio reaches EOF, which a
+        //    backgrounded child keeps open forever → permanent hang. Here we
+        //    settle on the shell's own `close`/`exit` and reap any orphan,
+        //    matching how a one-shot terminal command behaves.
         const detached = process.platform !== 'win32'
+        const cap = Math.max(1, limits.commandOutputBytes)
+
+        // OS-LEVEL SANDBOX (defense-in-depth over the string deny-scan above).
+        // In jailed mode only, wrap the shell in a bubblewrap sandbox that hides
+        // credential stores (and, in strict mode, confines writes to the
+        // workspace) — a kernel-enforced backstop the regex bypasses can't defeat.
+        // Returns null under Full Access, on non-Linux, when bubblewrap is
+        // unavailable, or when disabled via CODEXA_DISABLE_SANDBOX — in every such
+        // case the raw shell is spawned exactly as before (no regression).
+        // A background task's shell always gets the STRICT profile: the filesystem is
+        // read-only except its writable folders (and /tmp + build caches).
+        const sandboxed = full
+          ? null
+          : buildSandboxedCommand({
+              shell,
+              args,
+              cwd,
+              ...(sandbox ? { strict: true, writable: sandbox.writeRoots } : {})
+            })
+        const spawnCommand = sandboxed?.command ?? shell
+        const spawnArgs = sandboxed?.args ?? args
+
         let settled = false
         let timedOut = false
+        let exitCode: number | null = null
+        let exitOsSignal: NodeJS.Signals | null = null
         let killTimer: NodeJS.Timeout | null = null
+        let reapTimer: NodeJS.Timeout | null = null
 
-        const child = execFile(
-          shell,
-          args,
-          // `detached` passes through to the underlying spawn (for the process
-          // group) but isn't in execFile's option typings — cast to include it.
-          {
-            cwd,
-            encoding: 'utf8',
-            maxBuffer: limits.commandOutputBytes,
-            windowsHide: true,
-            detached,
-            // Scrub secret-shaped vars (API keys, tokens, cloud creds) from the
-            // child's environment. `run_command` runs arbitrary model-chosen
-            // commands, so — like the MCP stdio, desktop, and voice children —
-            // it must not inherit the parent's exported secrets, or a
-            // prompt-injected model could exfiltrate them with a bare `env` /
-            // `printenv`. Non-secret vars (PATH, HOME, locale, toolchain
-            // config) pass through so builds/installs/tests keep working.
-            env: scrubSecretEnv(process.env)
-          } as ExecFileOptionsWithStringEncoding,
-          (err, stdout, stderr) => {
-            if (killTimer) { clearTimeout(killTimer); killTimer = null }
-            if (settled) return
-            settled = true
-            const out = String(stdout ?? '')
-            const errOut = String(stderr ?? '')
-            const parts: string[] = []
-            if (out) parts.push(out.trimEnd())
-            if (errOut) parts.push(`[stderr]\n${errOut.trimEnd()}`)
+        const child = spawn(spawnCommand, spawnArgs, {
+          cwd,
+          windowsHide: true,
+          detached,
+          // stdin from /dev/null: a non-interactive runner must never block
+          // waiting for input a command tries to read from the keyboard.
+          stdio: ['ignore', 'pipe', 'pipe'],
+          // Scrub secret-shaped vars (API keys, tokens, cloud creds) from the
+          // child's environment. `run_command` runs arbitrary model-chosen
+          // commands, so — like the MCP stdio, desktop, and voice children — it
+          // must not inherit the parent's exported secrets, or a prompt-injected
+          // model could exfiltrate them with a bare `env` / `printenv`.
+          // Non-secret vars (PATH, HOME, locale, toolchain config) pass through
+          // so builds/installs/tests keep working.
+          env: scrubSecretEnv(process.env)
+        } as SpawnOptions)
 
-            if (err) {
-              // Output overflow is NOT a command failure: return what we
-              // captured with a clear marker instead of discarding it.
-              const code = (err as NodeJS.ErrnoException).code
-              if (code === MAXBUFFER_CODE) {
-                parts.push('[output truncated]')
-                resolve({ text: parts.join('\n\n') || '[output truncated]' })
-                return
-              }
-
-              const rawCode = (err as NodeJS.ErrnoException).code
-              const exitCode = typeof rawCode === 'number' ? rawCode : undefined
-              const reason = timedOut
-                ? `command timed out after ${limits.commandTimeoutMs}ms (process tree killed)`
-                : signal?.aborted
-                  ? 'command aborted (process tree killed)'
-                  : `command exited${exitCode !== undefined ? ` with code ${exitCode}` : ''}: ${err.message}`
-              parts.push(`[error] ${reason}`)
-              resolve({ text: parts.join('\n\n') || reason, isError: true })
-              return
-            }
-
-            resolve({ text: parts.join('\n\n') || '(no output)' })
+        // Bounded capture: keep at most `cap` bytes per stream (the configurable
+        // output limit) and mark truncation instead of failing an otherwise
+        // successful command or letting a runaway command exhaust memory.
+        const makeSink = (): { push: (b: Buffer) => void; text: () => string; cut: () => boolean } => {
+          const parts: string[] = []
+          let len = 0
+          let cut = false
+          return {
+            push(b) {
+              if (cut) return
+              const room = cap - len
+              if (room <= 0) { cut = true; return }
+              if (b.length > room) { parts.push(b.toString('utf8', 0, room)); len = cap; cut = true }
+              else { parts.push(b.toString('utf8')); len += b.length }
+            },
+            text: () => parts.join(''),
+            cut: () => cut
           }
-        )
+        }
+        const stdoutSink = makeSink()
+        const stderrSink = makeSink()
+        child.stdout?.on('data', (b: Buffer) => stdoutSink.push(b))
+        child.stderr?.on('data', (b: Buffer) => stderrSink.push(b))
 
-        // Kill the whole process group (negative pid) with a SIGTERM→SIGKILL
-        // grace window; on Windows fall back to killing the child directly.
-        const killTree = (): void => {
+        const buildResult = (): ToolResult => {
+          const out = stdoutSink.text()
+          const errOut = stderrSink.text()
+          const parts: string[] = []
+          if (out) parts.push(out.trimEnd())
+          if (errOut) parts.push(`[stderr]\n${errOut.trimEnd()}`)
+          if (stdoutSink.cut() || stderrSink.cut()) parts.push('[output truncated]')
+
+          // Order matters: a timeout/abort kills the child (code=null,
+          // signal=SIGTERM), so those flags MUST be checked before the raw
+          // exit signal, or a Stop would be mislabeled as a signal crash.
+          if (timedOut) {
+            const reason = `command timed out after ${limits.commandTimeoutMs}ms (process tree killed)`
+            parts.push(`[error] ${reason}`)
+            return { text: parts.join('\n\n') || `[error] ${reason}`, isError: true }
+          }
+          if (signal?.aborted) {
+            const reason = 'command aborted (process tree killed)'
+            parts.push(`[error] ${reason}`)
+            return { text: parts.join('\n\n') || `[error] ${reason}`, isError: true }
+          }
+          if (typeof exitCode === 'number' && exitCode !== 0) {
+            const reason = `command exited with code ${exitCode}`
+            parts.push(`[error] ${reason}`)
+            return { text: parts.join('\n\n') || `[error] ${reason}`, isError: true }
+          }
+          if (exitCode === null && exitOsSignal) {
+            const reason = `command terminated by signal ${exitOsSignal}`
+            parts.push(`[error] ${reason}`)
+            return { text: parts.join('\n\n') || `[error] ${reason}`, isError: true }
+          }
+          return { text: parts.join('\n\n') || '(no output)' }
+        }
+
+        // Best-effort group kill (negative pid = whole process group); on
+        // Windows fall back to the direct child. ESRCH ("already gone") is the
+        // normal, expected case and is swallowed.
+        const killGroup = (sig: NodeJS.Signals): void => {
           const pid = child.pid
           if (pid === undefined) return
           try {
-            if (detached) process.kill(-pid, 'SIGTERM')
-            else child.kill('SIGTERM')
+            if (detached) process.kill(-pid, sig)
+            else child.kill(sig)
           } catch (err) {
-            // ESRCH ("already gone") is the expected case. Any other errno means
-            // the process group survived the kill, which is how a runaway shell
-            // outlives its tool call.
-            swallow(err, 'shell.kill_failed', { signal: 'SIGTERM' })
+            swallow(err, 'shell.kill_failed', { signal: sig })
           }
-          killTimer = setTimeout(() => {
-            try {
-              if (detached) process.kill(-pid, 'SIGKILL')
-              else child.kill('SIGKILL')
-            } catch (err) {
-              swallow(err, 'shell.kill_failed', { signal: 'SIGKILL' })
-            }
-          }, KILL_GRACE_MS)
         }
 
-        const timer = setTimeout(() => { timedOut = true; killTree() }, limits.commandTimeoutMs)
-        const onAbort = (): void => killTree()
+        // Hard teardown for timeout/abort (Stop): SIGTERM the group, then
+        // escalate to SIGKILL after a grace window. `unref` so the escalation
+        // timer can't by itself keep the event loop (or a test worker) alive.
+        const terminate = (): void => {
+          killGroup('SIGTERM')
+          if (killTimer) return
+          killTimer = setTimeout(() => killGroup('SIGKILL'), KILL_GRACE_MS)
+          killTimer.unref?.()
+        }
+
+        const cleanup = (): void => {
+          clearTimeout(timer)
+          if (reapTimer) { clearTimeout(reapTimer); reapTimer = null }
+          signal?.removeEventListener('abort', onAbort)
+        }
+
+        const settle = (): void => {
+          if (settled) return
+          settled = true
+          cleanup()
+          resolve(buildResult())
+        }
+
+        // Timeout and abort stay armed until the promise actually SETTLES — they
+        // are NEVER disarmed on the shell's bare `exit`. (The previous runner
+        // cleared them on `exit`, which is exactly why Stop became a no-op the
+        // instant a short foreground finished while a backgrounded child kept
+        // the tool pending.)
+        const timer = setTimeout(() => { timedOut = true; terminate() }, limits.commandTimeoutMs)
+        timer.unref?.()
+        const onAbort = (): void => terminate()
         if (signal) {
-          if (signal.aborted) killTree()
+          if (signal.aborted) terminate()
           else signal.addEventListener('abort', onAbort, { once: true })
         }
-        child.on('exit', () => {
-          clearTimeout(timer)
-          signal?.removeEventListener('abort', onAbort)
+
+        // `close` = both stdio streams reached EOF → the captured output is
+        // COMPLETE. This is the normal, fast path for ordinary commands.
+        child.on('close', (code, osSignal) => {
+          exitCode = code
+          exitOsSignal = osSignal
+          settle()
+        })
+
+        // `exit` = the shell process itself is gone, but a backgrounded child
+        // may still hold the stdout pipe open so `close` won't fire. After a
+        // short flush grace, reap the orphaned group and settle with the
+        // captured foreground output rather than hanging on a pipe EOF that may
+        // never come. Any command whose foreground work is done has already
+        // written its output by this point.
+        child.on('exit', (code, osSignal) => {
+          exitCode = code
+          exitOsSignal = osSignal
+          if (settled || reapTimer) return
+          reapTimer = setTimeout(() => { killGroup('SIGTERM'); settle() }, EXIT_REAP_GRACE_MS)
+          reapTimer.unref?.()
         })
 
         child.on('error', (err) => {
           if (settled) return
           settled = true
-          clearTimeout(timer)
-          if (killTimer) { clearTimeout(killTimer); killTimer = null }
-          // 'exit' won't fire on a spawn failure (ENOENT), so remove the abort
-          // listener here too — otherwise it leaks on the task's AbortSignal.
-          signal?.removeEventListener('abort', onAbort)
+          cleanup()
+          // A spawn failure (e.g. ENOENT) fires here instead of `exit`.
           resolve({ text: `failed to spawn command: ${err.message}`, isError: true })
         })
       })

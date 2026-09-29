@@ -3,6 +3,7 @@ import { motion } from 'framer-motion'
 import { Send, Power, MessageSquare, Bot, Activity, Wifi, WifiOff, Loader2, Users, ShieldAlert, FolderOpen } from 'lucide-react'
 import type { SessionEntry } from '@shared/ipc'
 import type { ChannelHealth } from '@shared/types'
+import { isSecretSet } from '@shared/settings'
 import { codexa, hasBridge } from '../lib/api'
 import { useSettings } from '../hooks/useSettings'
 import { useAgentStream } from '../hooks/useAgentStream'
@@ -16,6 +17,7 @@ import { useWorkspaceFiles } from '../hooks/useWorkspaceFiles'
 import { Toggle } from '../components/Toggle'
 import { Composer } from '../components/Composer'
 import { MessageList } from '../components/MessageList'
+import { useDrillIn } from '../hooks/useDrillIn'
 import { RenderDock } from './RenderDock'
 import { WorkspaceFilesPane } from './WorkspaceFilesPane'
 import { pushToast } from '../components/Toast'
@@ -47,12 +49,19 @@ export function TelegramView() {
   useEffect(() => {
     if (!hasBridge) return
     let alive = true
-    const load = () => void codexa.listSessions(50).then((s) => alive && setSessions(s))
+    const load = () =>
+      void codexa
+        .listSessions(50)
+        .then((s) => alive && setSessions(s))
+        .catch((err) => swallow(err, 'ui.sessions_list_failed', { workspace: 'telegram' }, 'warn'))
     load()
-    const off = codexa.onSessionCreated(() => load())
+    const offCreated = codexa.onSessionCreated(() => load())
+    // A deleted conversation must leave the list too, not linger until remount.
+    const offDeleted = codexa.onSessionDeleted(() => load())
     return () => {
       alive = false
-      off()
+      offCreated()
+      offDeleted()
     }
   }, [])
 
@@ -80,10 +89,25 @@ export function TelegramView() {
 
   const tgTasks = tasks.filter((t) => t.workspace === 'telegram')
   const streamRef = useStickToBottom(tgTasks)
-  const activity = deriveAgentActivity(tgTasks.find((t) => t.status === 'running'))
+  const runningTask = tgTasks.find((t) => t.status === 'running')
+  const activity = deriveAgentActivity(runningTask)
+  // Stop only what this view shows as running — the same per-task cancel the
+  // other workspaces use, so the composer has a working Stop button here too.
+  const stopRunning = () => {
+    const running = tgTasks.filter((t) => t.status === 'running').map((t) => t.taskId)
+    if (running.length === 0) return
+    void Promise.all(running.map((id) => codexa.cancelTask(id))).catch(() => pushToast('Failed to stop the task', 'error'))
+  }
+  // True while a subagent is drilled into — its session owns the chat column.
+  const subOpen = Boolean(useDrillIn('telegram'))
   const status = statuses['telegram']?.status ?? 'idle'
   const enabled = settings?.telegram.enabled ?? false
-  const hasToken = Boolean(settings?.telegram.botToken)
+  // The renderer only ever receives a REDACTED copy of settings, so this is a
+  // PRESENCE test, not a value test. It used to be `Boolean(botToken)`, which was
+  // permanently false because the token was blanked to '' — making `inactive`
+  // permanently true (the page claimed the bridge was not running even while it
+  // was connected) and the health chip below unreachable dead code.
+  const hasToken = isSecretSet(settings?.telegram.botToken)
   // Live bridge connection health (connected / reconnecting / disconnected),
   // distinct from the agent-run status. Owner allowlist gates who may drive the
   // agent's tools over Telegram — the most security-relevant fact for this bot.
@@ -131,9 +155,22 @@ export function TelegramView() {
           )}
         </div>
 
-        <div className="cdx-tg__composer">
-          <Composer workspace="telegram" onSend={(t, _ctx, atts) => send(t, atts)} onBrowser={browserCtrl.open} onWhiteboard={whiteboardCtrl.open} placeholder="Send a message through the Telegram workspace…" activity={activity} />
-        </div>
+        {/* Hidden while drilled into a subagent — the drill-in supplies the
+            scoped composer, so the telegram composer would be a second input. */}
+        {!subOpen && (
+          <div className="cdx-tg__composer">
+            <Composer
+              workspace="telegram"
+              onSend={(t, _ctx, atts) => send(t, atts)}
+              onBrowser={browserCtrl.open}
+              onWhiteboard={whiteboardCtrl.open}
+              placeholder="Send a message through the Telegram workspace…"
+              activity={activity}
+              busy={runningTask !== undefined}
+              onCancel={stopRunning}
+            />
+          </div>
+        )}
       </section>
 
       <aside className="cdx-tg__side">

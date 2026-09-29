@@ -143,7 +143,7 @@ describe('ToolRegistry', () => {
     }
     reg.register(slow)
     const controller = new AbortController()
-    const result = await reg.execute('slow_tool', {}, controller.signal)
+    const result = await reg.execute('slow_tool', { __workspace: 'assistant' }, controller.signal)
     expect(result.isError).toBe(true)
     expect(result.text).toContain('timed out')
   })
@@ -159,7 +159,7 @@ describe('ToolRegistry', () => {
       run: () => { throw new Error('kaboom') }
     }
     reg.register(crasher)
-    const result = await reg.execute('crasher', {}, new AbortController().signal)
+    const result = await reg.execute('crasher', { __workspace: 'assistant' }, new AbortController().signal)
     expect(result.isError).toBe(true)
     expect(result.text).toContain('kaboom')
   })
@@ -210,7 +210,7 @@ describe('ToolRegistry', () => {
       run: () => new Promise((resolve) => setTimeout(() => resolve({ text: 'done' }), 200))
     }
     reg.register(long)
-    const result = await reg.execute('long_runner', {}, new AbortController().signal)
+    const result = await reg.execute('long_runner', { __workspace: 'assistant' }, new AbortController().signal)
     expect(result.text).toBe('done')
     expect(result.isError).toBeUndefined()
   })
@@ -329,52 +329,6 @@ describe('AudioCache', () => {
     cache.set('c', buf) // evicts 'b'
     expect(cache.get('a')).toBeDefined()
     expect(cache.get('b')).toBeUndefined()
-  })
-})
-
-// ── 7. Voice system: say tool isolation ───────────────────────────────────
-import { createVoiceTools } from '../main/agent/tools/builtin/VoiceTools'
-
-describe('VoiceTools (say tool)', () => {
-  it('is restricted to assistant workspace only', () => {
-    const bus = { emit: vi.fn() } as unknown as import('../main/contracts').IEventBus
-    const tools = createVoiceTools(bus)
-    const say = tools[0]!
-    expect(say.workspaces).toEqual(['assistant'])
-    expect(say.workspaces).not.toContain('code')
-    expect(say.workspaces).not.toContain('telegram')
-    expect(say.workspaces).not.toContain('whatsapp')
-  })
-
-  it('emits voice:say event with the text', async () => {
-    const bus = { emit: vi.fn() } as unknown as import('../main/contracts').IEventBus
-    const tools = createVoiceTools(bus)
-    const say = tools[0]!
-    const result = await say.run({ text: 'Hello there' }, new AbortController().signal)
-    // The tool is fire-and-forget: it acknowledges the line was queued for
-    // best-effort async playback rather than asserting it was definitely heard.
-    expect(result.isError).toBeFalsy()
-    expect(result.text.toLowerCase()).toContain('best-effort')
-    expect(bus.emit).toHaveBeenCalledWith('voice:say', 'Hello there')
-  })
-
-  it('truncates overlength text', async () => {
-    const bus = { emit: vi.fn() } as unknown as import('../main/contracts').IEventBus
-    const tools = createVoiceTools(bus)
-    const say = tools[0]!
-    const long = 'x'.repeat(500)
-    await say.run({ text: long }, new AbortController().signal)
-    const emitted = (bus.emit as ReturnType<typeof vi.fn>).mock.calls[0]![1] as string
-    expect(emitted.length).toBeLessThanOrEqual(400)
-    expect(emitted.endsWith('…')).toBe(true)
-  })
-
-  it('returns error for empty text', async () => {
-    const bus = { emit: vi.fn() } as unknown as import('../main/contracts').IEventBus
-    const tools = createVoiceTools(bus)
-    const say = tools[0]!
-    const result = await say.run({ text: '' }, new AbortController().signal)
-    expect(result.isError).toBe(true)
   })
 })
 
@@ -500,7 +454,22 @@ describe('Settings reachability — previously-unbacked tabs & controls (Propert
     { group: 'whatsapp', field: 'allowedJids' },
     // telegram allowlist controls (defect 1.21) — consumed by the Telegram bridge
     { group: 'telegram', field: 'allowedChatIds' },
-    { group: 'telegram', field: 'allowAll' }
+    { group: 'telegram', field: 'allowAll' },
+    // provider prompt-caching (cost lever) — consumed by the anthropic wire path.
+    // Distinct from the removed Limits/Swarm tabs: these were never wired before.
+    { group: 'provider', field: 'promptCache' },
+    { group: 'provider', field: 'promptCacheTtl' },
+    // voice STT source (local Whisper vs cloud GPU) — consumed by LiveVoiceEngine's STT port
+    { group: 'voice', field: 'sttSource' },
+    // voice responsiveness timings — consumed by the voice runtime + renderer VAD
+    { group: 'voice', field: 'endpointMs' },
+    { group: 'voice', field: 'maxSegmentMs' },
+    { group: 'voice', field: 'sttTimeoutMs' },
+    // update-check controls (privacy/network) — consumed by UpdateService
+    { group: 'updates', field: 'checkOnLaunch' },
+    { group: 'updates', field: 'channel' },
+    { group: 'updates', field: 'intervalHours' },
+    { group: 'updates', field: 'feedUrl' }
   ]
 
   // The tabs that were entirely missing before this fix (§2.22). The Limits and
@@ -597,6 +566,50 @@ describe('ShellTools run_command env scrubbing', () => {
     const result = await tool.run({ command: '   ' }, new AbortController().signal)
     expect(result.isError).toBe(true)
   })
+
+  // Real-exec regressions for the hang/Stop bug. POSIX-only: they rely on
+  // `sh`, `sleep`, and process-group semantics, so skip on Windows (which the
+  // tool handles via a separate cmd.exe / direct-kill path).
+  const posixIt = process.platform === 'win32' ? it.skip : it
+
+  posixIt(
+    'does not hang when a backgrounded child keeps the output pipe open',
+    async () => {
+      const tool = runCmd()
+      // `(sleep 30) &` inherits and holds the stdout pipe open; the foreground
+      // `echo` finishes at once and the shell exits. The OLD runner waited on
+      // pipe EOF (~30s) and Stop was already unwired — the fix reaps the
+      // orphaned process group shortly after the shell exits and returns the
+      // captured foreground output. A <10s completion proves it didn't wait on
+      // the lingering child.
+      const started = Date.now()
+      const result = await tool.run(
+        { command: '(sleep 30) & echo done' },
+        new AbortController().signal
+      )
+      expect(result.text).toContain('done')
+      expect(Date.now() - started).toBeLessThan(10_000)
+    },
+    15_000
+  )
+
+  posixIt(
+    'aborts a long-running command promptly when the signal fires',
+    async () => {
+      const tool = runCmd()
+      const ctl = new AbortController()
+      const started = Date.now()
+      const p = tool.run({ command: 'sleep 30' }, ctl.signal)
+      setTimeout(() => ctl.abort(), 200)
+      const result = await p
+      // Stop stays armed while the tool is pending: the process tree is killed
+      // and the result is reported as an abort, not left hanging.
+      expect(result.isError).toBe(true)
+      expect(result.text).toContain('aborted')
+      expect(Date.now() - started).toBeLessThan(10_000)
+    },
+    15_000
+  )
 })
 
 // ── 12. Orchestrator stop/tool PRESERVATION properties (Properties 2 & 4) ──

@@ -2,8 +2,19 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { WorkspaceId } from '@shared/types'
 import { swallow } from '@shared/swallow'
 import { codexa, hasBridge } from '../lib/api'
+import { errorText } from '../lib/format'
+import { pushToast } from '../components/Toast'
 
 const lsKey = (ws: WorkspaceId): string => `cdx.fullAccess.${ws}`
+
+/** Persist the choice; a storage failure is logged, never thrown. */
+function persist(workspace: WorkspaceId, full: boolean): void {
+  try {
+    localStorage.setItem(lsKey(workspace), full ? '1' : '0')
+  } catch (err) {
+    swallow(err, 'ui.full_access_persist_failed', { op: 'write' }, 'warn')
+  }
+}
 
 /**
  * The composer's per-workspace Ask/Full-access toggle. "Full" tells the backend
@@ -37,19 +48,34 @@ export function useFullAccess(workspace?: WorkspaceId): { full: boolean; toggle:
     setFull(saved)
     // Re-assert to the backend on mount — its map is runtime-only, so this is
     // what re-applies the persisted choice after an app restart.
-    if (hasBridge) void codexa.setFullAccess(workspace, saved).catch(() => undefined)
+    if (hasBridge)
+      void codexa.setFullAccess(workspace, saved).catch((err) => {
+        swallow(err, 'ui.full_access_reassert_failed', { workspace }, 'warn')
+        // The backend stayed on "ask". Show that, rather than a "Full" toggle
+        // the agent is not honouring. The stored choice is kept, so the next
+        // launch tries again.
+        if (saved) {
+          setFull(false)
+          pushToast('Full access could not be re-applied — the agent will ask for approval.', 'error')
+        }
+      })
   }, [workspace])
 
   const toggle = useCallback(() => {
     if (!workspace) return
     const next = !fullRef.current
     setFull(next)
-    try {
-      localStorage.setItem(lsKey(workspace), next ? '1' : '0')
-    } catch (err) {
-      swallow(err, 'ui.full_access_persist_failed', { op: 'write' }, 'warn')
-    }
-    if (hasBridge) void codexa.setFullAccess(workspace, next).catch(() => undefined)
+    persist(workspace, next)
+    if (hasBridge)
+      void codexa.setFullAccess(workspace, next).catch((err) => {
+        swallow(err, 'ui.full_access_set_failed', { workspace }, 'warn')
+        // The backend never took the change: a security toggle must not keep
+        // claiming it did. Revert — unless the user already flipped it again.
+        if (fullRef.current !== next) return
+        setFull(!next)
+        persist(workspace, !next)
+        pushToast(`Couldn't ${next ? 'enable' : 'disable'} full access: ${errorText(err, 'the backend refused')}`, 'error')
+      })
   }, [workspace])
 
   return { full, toggle }

@@ -25,11 +25,11 @@ class NoopChat implements IChatService {
   }
   cancel(): void {}
   cancelWorkspace(): void {}
+  isTaskActive(): boolean { return false }
   clearSessionMemory(): void {}
   resetConversation(): string {
     return 'noop'
   }
-  openVoiceSession(): void {}
 }
 
 /** Config with WhatsApp auto-reply OFF: process() reaches the takeover-eviction
@@ -53,9 +53,21 @@ function makeConfig(): IConfigService {
 async function deliver(bridge: WhatsAppBridge, jid: string): Promise<void> {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const b = bridge as any
-  b.onMessages({
-    type: 'notify',
-    messages: [{ key: { remoteJid: jid, fromMe: false, id: `m-${Math.random()}` }, message: { conversation: 'hi' }, pushName: 'T' }]
+  b.onInbound({
+    type: 'message',
+    id: `m-${Math.random()}`,
+    chatJid: jid,
+    sender: jid,
+    senderUser: jid.split('@')[0],
+    senderName: 'T',
+    fromMe: false,
+    isGroup: false,
+    chatName: '',
+    content: 'hi',
+    timestamp: Date.now(),
+    mediaType: '',
+    filename: '',
+    mentions: []
   })
   const lane = b.lanes.get(jid) as Promise<void> | undefined
   if (lane) await lane

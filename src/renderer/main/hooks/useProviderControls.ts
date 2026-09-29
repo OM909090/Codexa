@@ -41,7 +41,17 @@ export function useProviderControls(): ProviderControls {
     // unrelated change we keep the last non-empty list so a transient empty /
     // timeout response doesn't blank the picker.
     let prevKey: string | null = null
-    const apply = async () => {
+    // Bounded self-heal: a custom/local provider is often unreachable at mount
+    // (server still starting, base URL just fixed). Retry a few times so the
+    // picker fills itself in once discovery succeeds, instead of sitting empty.
+    let retryAttempts = 0
+    let retryTimer: number | null = null
+    const RETRY_MS = [2000, 4000, 8000, 15000]
+    const clearRetry = (): void => {
+      if (retryTimer !== null) { window.clearTimeout(retryTimer); retryTimer = null }
+    }
+    const apply = async (isRetry = false) => {
+      if (!isRetry) { clearRetry(); retryAttempts = 0 }
       const [settings, list] = await Promise.all([codexa.getSettings(), codexa.listModels()])
       if (!alive) return
       setActiveModel(settings.provider.model)
@@ -51,12 +61,28 @@ export function useProviderControls(): ProviderControls {
       const initial = prevKey === null
       prevKey = key
       if (initial || providerChanged || list.length > 0) setModels(list)
+      if (list.length > 0) {
+        retryAttempts = 0
+      } else if (retryAttempts < RETRY_MS.length) {
+        const d = RETRY_MS[retryAttempts] ?? 8000
+        retryAttempts += 1
+        clearRetry()
+        retryTimer = window.setTimeout(
+          () => void apply(true).catch((err) => swallow(err, 'ui.provider_models_failed', { via: 'retry' }, 'warn')),
+          d
+        )
+      }
     }
     void apply().catch((err) => swallow(err, 'ui.provider_models_failed', { via: 'mount' }, 'warn'))
     const unsub = codexa.onSettingsChanged(
       () => void apply().catch((err) => swallow(err, 'ui.provider_models_failed', { via: 'settings' }, 'warn'))
     )
-    return () => { alive = false; unsub() }
+    // Returning to the window is the natural moment after the user starts/fixes
+    // the provider server in a terminal — re-probe so the picker refreshes.
+    const onFocus = (): void =>
+      void apply().catch((err) => swallow(err, 'ui.provider_models_failed', { via: 'focus' }, 'warn'))
+    window.addEventListener('focus', onFocus)
+    return () => { alive = false; clearRetry(); window.removeEventListener('focus', onFocus); unsub() }
   }, [])
 
   // Memoized + bridge-guarded so the identities are stable (no needless

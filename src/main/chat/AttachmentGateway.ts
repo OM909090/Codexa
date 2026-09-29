@@ -1,5 +1,9 @@
 import { PDFParse } from 'pdf-parse'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { extname, join } from 'node:path'
 import type { ChatAttachment } from '@shared/ipc'
+import { dataSubdir } from '../core/paths'
 
 const MAX_FILE_BYTES = 12 * 1024 * 1024
 const MAX_EXTRACTED_TEXT_CHARS = 200_000
@@ -17,6 +21,47 @@ export class AttachmentInputError extends Error {
 export interface PreparedChatAttachments {
   images: string[]
   textFiles: Array<{ name: string; text: string }>
+  /**
+   * Absolute on-disk paths of the uploaded IMAGES, in the same order as
+   * {@link images}.
+   *
+   * WHY: an uploaded image used to reach the model ONLY as inline vision content,
+   * so the agent could SEE the picture but had no file to act on — it could not
+   * hand it to `video_import`, re-read it, crop it, or pass it to any tool that
+   * takes a path, and asking it for "the path of the image I just sent" was
+   * unanswerable. Every upload is now also written to the uploads directory and its
+   * path surfaced alongside the image.
+   */
+  imagePaths: string[]
+}
+
+/** Where uploaded images are persisted so the agent has a real path to work with. */
+export const uploadsDir = (): string => dataSubdir('uploads')
+
+/**
+ * Persist one uploaded image and return its absolute path (null on failure —
+ * an upload must never fail the turn just because the copy could not be written;
+ * the inline vision content still reaches the model).
+ */
+function saveUploadedImage(dataUrl: string, name: string): string | null {
+  try {
+    const m = /^data:([^;,]+);base64,(.*)$/s.exec(dataUrl ?? '')
+    if (!m) return null
+    const bytes = Buffer.from(m[2] ?? '', 'base64')
+    if (bytes.length === 0) return null
+    const dir = uploadsDir()
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    // Content-addressed, so re-sending the same image reuses one file, with the
+    // original name preserved for readability.
+    const sha = createHash('sha256').update(bytes).digest('hex').slice(0, 16)
+    const ext = (extname(name || '') || `.${(m[1] ?? 'image/png').split('/')[1] || 'png'}`).toLowerCase()
+    const safe = (name || 'image').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 60).replace(/\.[^.]*$/, '')
+    const file = join(dir, `${safe || 'image'}-${sha}${ext}`)
+    if (!existsSync(file)) writeFileSync(file, bytes, { mode: 0o600 })
+    return file
+  } catch {
+    return null
+  }
 }
 
 const normalizedMime = (mime: string): string => mime.trim().toLowerCase().split(';', 1)[0] ?? ''
@@ -123,6 +168,7 @@ export const prepareChatAttachments = async (
   attachments: readonly ChatAttachment[]
 ): Promise<PreparedChatAttachments> => {
   const images: string[] = []
+  const imagePaths: string[] = []
   const textFiles: Array<{ name: string; text: string }> = []
   const problems: string[] = []
 
@@ -133,6 +179,9 @@ export const prepareChatAttachments = async (
           throw new AttachmentInputError(`Image attachment "${attachment.name}" has no readable data.`)
         }
         images.push(attachment.dataUrl)
+        // Also persist it so the agent has a real path, not just the pixels.
+        const saved = saveUploadedImage(attachment.dataUrl, attachment.name)
+        if (saved) imagePaths.push(saved)
         continue
       }
 
@@ -157,6 +206,8 @@ export const prepareChatAttachments = async (
         if (mime.startsWith('image/')) {
           decodeFileDataUrl(attachment) // validates base64 + size + mime match
           images.push(attachment.dataUrl ?? '')
+          const savedFile = saveUploadedImage(attachment.dataUrl ?? '', attachment.name)
+          if (savedFile) imagePaths.push(savedFile)
           continue
         }
         // A text/code/config document → inline its decoded text.
@@ -193,5 +244,5 @@ export const prepareChatAttachments = async (
     )
   }
 
-  return { images, textFiles }
+  return { images, textFiles, imagePaths }
 }

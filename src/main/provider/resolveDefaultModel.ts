@@ -40,12 +40,23 @@ function isValid(m: ModelInfo | undefined | null): m is ModelInfo {
 export function resolveDefaultModel(models: ModelInfo[], fallback: string): string {
   if (!Array.isArray(models) || models.length === 0) return fallback
 
-  const valid = models.filter(isValid)
-  if (valid.length === 0) return fallback
+  const usable = models.filter(isValid)
+  if (usable.length === 0) return fallback
+
+  // CHAT models only. `kind` is absent for chat models and set for the others, so
+  // an embedding / rerank / image entry was previously a legitimate candidate —
+  // and since ranking is by descending context window, a long-context embedding
+  // model would WIN and be auto-selected as the chat model. Every turn then failed
+  // against an endpoint that cannot do chat completions at all.
+  const chat = usable.filter((m) => m.kind === undefined || m.kind === 'chat')
+  // If a registry somehow reports no chat models, fall back rather than
+  // deliberately choosing a non-chat one.
+  if (chat.length === 0) return fallback
+  const valid = chat
 
   // Prefer fully-described models (a known positive context window); if none
   // report one, rank the whole valid pool by id so we still resolve in-registry.
-  const known = valid.filter((m) => typeof m.contextLength === 'number' && (m.contextLength as number) > 0)
+  const known = valid.filter((m) => typeof m.contextLength === 'number' && (m.contextLength) > 0)
   const pool = known.length > 0 ? known : valid
 
   const sorted = [...pool].sort((a, b) => {

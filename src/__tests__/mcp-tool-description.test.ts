@@ -6,6 +6,7 @@
  */
 import { describe, it, expect } from 'vitest'
 import { boundMcpToolDescription, resolveMcpWorkspaces } from '../main/agent/mcp/McpService'
+import { WORKSPACE_IDS } from '@shared/types'
 
 describe('boundMcpToolDescription', () => {
   it('prefixes the server tag and keeps a short description', () => {
@@ -29,9 +30,14 @@ describe('boundMcpToolDescription', () => {
 })
 
 describe('resolveMcpWorkspaces', () => {
-  it('defaults to all four tool-bearing workspaces when unset/empty', () => {
-    expect(resolveMcpWorkspaces(undefined).sort()).toEqual(['assistant', 'code', 'telegram', 'whatsapp'])
-    expect(resolveMcpWorkspaces([]).sort()).toEqual(['assistant', 'code', 'telegram', 'whatsapp'])
+  it('defaults to EVERY tool-bearing workspace when unset/empty', () => {
+    // Must stay in lockstep with WORKSPACE_IDS. A hand-written list once went
+    // stale by omitting a workspace, which left BrowserOS launchable but
+    // undrivable there (its mcp__browseros__* tools were never registered).
+    const all = [...WORKSPACE_IDS].sort()
+    expect(resolveMcpWorkspaces(undefined).sort()).toEqual(all)
+    expect(resolveMcpWorkspaces([]).sort()).toEqual(all)
+    expect(resolveMcpWorkspaces(undefined)).toContain('telegram')
   })
 
   it('narrows to a configured valid subset (so a heavy server can be scoped)', () => {
@@ -41,7 +47,7 @@ describe('resolveMcpWorkspaces', () => {
   it('drops invalid entries and falls back to all if nothing valid remains', () => {
     // @ts-expect-error — exercise runtime filtering of an invalid workspace id
     expect(resolveMcpWorkspaces(['assistant', 'bogus'])).toEqual(['assistant'])
-    // @ts-expect-error — all-invalid → default to all four
-    expect(resolveMcpWorkspaces(['nope']).sort()).toEqual(['assistant', 'code', 'telegram', 'whatsapp'])
+    // @ts-expect-error — all-invalid → default to every workspace
+    expect(resolveMcpWorkspaces(['nope']).sort()).toEqual([...WORKSPACE_IDS].sort())
   })
 })

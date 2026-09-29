@@ -10,6 +10,9 @@ interface SessionRow {
   workspace: string | null
   platform: string | null
   created_at: number | null
+  parent_session_id: string | null
+  agent_id: string | null
+  agent_role: string | null
 }
 
 export interface NewSession {
@@ -18,7 +21,14 @@ export interface NewSession {
   workspace: WorkspaceId
   platform?: PlatformId
   createdAt?: number
+  /** Parent session id — set only for a subagent's nested session. */
+  parentSessionId?: string
+  agentId?: string
+  agentRole?: string
 }
+
+/** Columns every read returns, so `toEntry` always has what it needs. */
+const COLUMNS = 'id, title, workspace, platform, created_at, parent_session_id, agent_id, agent_role'
 
 /**
  * Thin prepared-statement wrapper over the `sessions` table. All statements are
@@ -32,28 +42,47 @@ export class SessionRepository {
   private readonly sessionForConversationStmt: Statement
   private readonly bindConversationStmt: Statement
   private readonly deleteStmt: Statement
+  private readonly listChildrenStmt: Statement
+  private readonly childIdsStmt: Statement
 
   constructor(db: DatabaseService) {
     this.insertStmt = db.raw.prepare(
-      `INSERT INTO sessions (id, title, workspace, platform, created_at)
-       VALUES (@id, @title, @workspace, @platform, @createdAt)
+      `INSERT INTO sessions (id, title, workspace, platform, created_at, parent_session_id, agent_id, agent_role)
+       VALUES (@id, @title, @workspace, @platform, @createdAt, @parentSessionId, @agentId, @agentRole)
        ON CONFLICT(id) DO UPDATE SET
          title = excluded.title,
          workspace = excluded.workspace,
          -- Don't clobber a stored platform with NULL: callers that only update
          -- the title (SessionService.append) pass platform=null, which would
          -- otherwise wipe a previously-tagged session's platform.
-         platform = COALESCE(excluded.platform, sessions.platform)`
+         platform = COALESCE(excluded.platform, sessions.platform),
+         -- Same reasoning for the parent link and agent identity: a title-only
+         -- re-insert must not orphan a child session from its master.
+         parent_session_id = COALESCE(excluded.parent_session_id, sessions.parent_session_id),
+         agent_id = COALESCE(excluded.agent_id, sessions.agent_id),
+         agent_role = COALESCE(excluded.agent_role, sessions.agent_role)`
     )
+    // TOP-LEVEL ONLY. Subagent sessions are reached by drilling into the master
+    // that launched them; listing them here would put twenty helper rows in the
+    // sidebar for one piece of work and bury the conversation the user started.
     this.listRecentStmt = db.raw.prepare(
-      `SELECT id, title, workspace, platform, created_at
+      `SELECT ${COLUMNS}
        FROM sessions
+       WHERE parent_session_id IS NULL
        ORDER BY created_at DESC
        LIMIT ?`
     )
-    this.getStmt = db.raw.prepare(
-      `SELECT id, title, workspace, platform, created_at FROM sessions WHERE id = ?`
+    this.getStmt = db.raw.prepare(`SELECT ${COLUMNS} FROM sessions WHERE id = ?`)
+    // A master's subagents, oldest first — this is dispatch order, which is the
+    // order the master reasoned about them in.
+    this.listChildrenStmt = db.raw.prepare(
+      `SELECT ${COLUMNS}
+       FROM sessions
+       WHERE parent_session_id = ?
+       ORDER BY created_at ASC
+       LIMIT ?`
     )
+    this.childIdsStmt = db.raw.prepare(`SELECT id FROM sessions WHERE parent_session_id = ?`)
     // "Most recently ACTIVE session in this workspace" — ordered by the latest
     // message time (falling back to created_at for an empty session), NOT by
     // created_at alone. A permanent session (e.g. the voice session) is created
@@ -61,10 +90,16 @@ export class SessionRepository {
     // wrongly buried it beneath newer-but-idle sessions, so the workspace
     // resumed the wrong session after restart. Activity-based ordering makes the
     // session the user was actually last working in the one that resumes.
+    //
+    // Restricted to top-level sessions. A subagent typically writes far more
+    // turns, far faster, than the master supervising it, so without the
+    // `parent_session_id IS NULL` guard the activity ordering would hand the
+    // workspace's "resume this" slot to a helper agent — the user would reopen
+    // the app inside a subagent's transcript instead of their own conversation.
     this.latestForWorkspaceStmt = db.raw.prepare(
       `SELECT s.id AS id
        FROM sessions s
-       WHERE s.workspace = ?
+       WHERE s.workspace = ? AND s.parent_session_id IS NULL
        ORDER BY COALESCE((SELECT MAX(m.created_at) FROM messages m WHERE m.session_id = s.id), s.created_at) DESC
        LIMIT 1`
     )
@@ -90,13 +125,28 @@ export class SessionRepository {
       title: session.title,
       workspace: session.workspace,
       platform: session.platform ?? null,
-      createdAt: session.createdAt ?? Date.now()
+      createdAt: session.createdAt ?? Date.now(),
+      parentSessionId: session.parentSessionId ?? null,
+      agentId: session.agentId ?? null,
+      agentRole: session.agentRole ?? null
     })
   }
 
+  /** Top-level sessions only — subagent sessions are reached through their parent. */
   listRecent(limit = 50): SessionEntry[] {
     const rows = this.listRecentStmt.all(limit) as SessionRow[]
     return rows.map(toEntry)
+  }
+
+  /** The subagent sessions launched by one master session, in dispatch order. */
+  listChildren(parentSessionId: string, limit = 64): SessionEntry[] {
+    const rows = this.listChildrenStmt.all(parentSessionId, limit) as SessionRow[]
+    return rows.map(toEntry)
+  }
+
+  /** Ids of every child session, for cascading a parent's deletion. */
+  childIds(parentSessionId: string): string[] {
+    return (this.childIdsStmt.all(parentSessionId) as Array<{ id: string }>).map((r) => r.id)
   }
 
   get(id: string): SessionEntry | undefined {
@@ -131,6 +181,9 @@ function toEntry(row: SessionRow): SessionEntry {
     title: row.title ?? '',
     workspace: isWorkspaceId(row.workspace) ? row.workspace : 'assistant',
     platform: (row.platform as PlatformId | null) ?? undefined,
-    createdAt: row.created_at ?? 0
+    createdAt: row.created_at ?? 0,
+    ...(row.parent_session_id ? { parentSessionId: row.parent_session_id } : {}),
+    ...(row.agent_id ? { agentId: row.agent_id } : {}),
+    ...(row.agent_role ? { agentRole: row.agent_role } : {})
   }
 }

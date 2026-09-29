@@ -19,11 +19,22 @@ function makeStore(): SessionPersistence & { sessionCount(): number } {
       sessions.set(s.id, { ...s })
     },
     listRecent(limit) {
-      return [...sessions.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, limit)
+      return [...sessions.values()]
+        .filter((session) => !session.parentSessionId)
+        .sort((a, b) => b.createdAt - a.createdAt)
+        .slice(0, limit)
+    },
+    listChildren(parentSessionId) {
+      return [...sessions.values()]
+        .filter((session) => session.parentSessionId === parentSessionId)
+        .sort((a, b) => a.createdAt - b.createdAt)
+    },
+    childIds(parentSessionId) {
+      return [...sessions.values()].filter((s) => s.parentSessionId === parentSessionId).map((s) => s.id)
     },
     latestForWorkspace(workspace: WorkspaceId) {
       return [...sessions.values()]
-        .filter((session) => session.workspace === workspace)
+        .filter((session) => session.workspace === workspace && !session.parentSessionId)
         .sort((a, b) => b.createdAt - a.createdAt)[0]?.id
     },
     getSession(id) {
@@ -120,8 +131,12 @@ describe('durable conversation session binding', () => {
       attachments: [{ name: 'screen.png', mime: 'image/png', kind: 'image', dataUrl: image }]
     })
 
-    const sessionId = store.sessionForConversation('assistant')
+    // The conversation is bound under its SESSION-scoped key on a multi-session
+    // workspace (`assistant#<sessionId>`), so resolve the session from the store
+    // rather than from the bare workspace key. See ChatService.scopeKeyFor.
+    const sessionId = store.listRecent(10)[0]?.id
     expect(sessionId).toBeTruthy()
+    expect(store.sessionForConversation(`assistant#${sessionId}`)).toBe(sessionId)
     const persisted = store.listMessages(sessionId!)[0]
     expect(persisted?.images).toEqual([image])
   })
@@ -133,10 +148,15 @@ describe('durable conversation session binding', () => {
       attachments: [{ name: 'screen.png', mime: 'image/png', kind: 'image', dataUrl: image }]
     })
 
+    const sessionId = store.listRecent(10)[0]?.id
+    expect(sessionId).toBeTruthy()
+
     const restarted = makeChatHarness(store)
     await restarted.chat.start('assistant', 'Continue')
 
-    expect(restarted.memory.recall('assistant')[0]?.images).toEqual([image])
+    // Rehydrated into the session's own conversation scope (multi-session
+    // workspaces key per session), which is the scope the resumed turn reads.
+    expect(restarted.memory.recall(`assistant#${sessionId}`)[0]?.images).toEqual([image])
   })
 
   it('persists assistant reasoning on orchestrator-produced tool-use turns', () => {

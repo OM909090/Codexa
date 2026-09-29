@@ -49,17 +49,20 @@ export function summarizeToolCall(name: string, input: Record<string, unknown> =
       return 'Sending WhatsApp media'
     case 'telegram_send_message':
       return 'Sending a Telegram message'
-    case 'run_swarm':
-      return 'Orchestrating a multi-agent task'
-    case 'spawn_subagent':
-    case 'run_subagents':
-      return 'Delegating to subagents'
+    case 'swarm_map':
+      return 'Mapping the project'
+    case 'swarm_dispatch':
+      return 'Putting a swarm of agents on the project'
+    case 'swarm_note':
+    case 'swarm_handoff':
+      return 'Coordinating with the swarm'
+    case 'swarm_read_doc':
+      return 'Reading the swarm progress document'
     case 'remember':
     case 'write_artifact':
       return 'Saving a note'
     default:
       if (name.startsWith('browser_')) return `Browser: ${name.slice(8).replace(/_/g, ' ')}`
-      if (name.startsWith('desktop_')) return `Desktop: ${name.slice(8).replace(/_/g, ' ')}`
       if (name.startsWith('knowledge_')) return `Knowledge: ${name.slice(10).replace(/_/g, ' ')}`
       return name.replace(/_/g, ' ')
   }

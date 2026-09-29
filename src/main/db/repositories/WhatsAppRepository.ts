@@ -24,6 +24,7 @@ interface MessageRow {
   direction: string | null
   text: string | null
   created_at: number | null
+  wa_id?: string | null
 }
 
 interface OutboundRow {
@@ -113,8 +114,19 @@ export class WhatsAppRepository {
          phone = excluded.phone,
          country = excluded.country,
          flag = excluded.flag,
-         paused = excluded.paused,
-         quarantined = excluded.quarantined,
+         -- USER DECISIONS, not synced facts. "paused" is stop-the-agent-replying
+         -- for one chat and "quarantined" is a safety hold; neither exists in
+         -- WhatsApp own roster data, so nothing upstream can reconstruct them.
+         --
+         -- COALESCE (the pattern SessionRepository uses for the same class of
+         -- column) means an upsert that OMITS the flag preserves it, instead of
+         -- writing 0 and silently un-pausing a chat the user muted. Today every
+         -- caller supplies the live value from the bridge rehydrated paused /
+         -- quarantined sets, so this is not a behaviour change - it removes the
+         -- requirement that they all keep remembering to. An explicit false binds
+         -- 0 rather than NULL, so un-pausing still works.
+         paused = COALESCE(excluded.paused, whatsapp_contacts.paused),
+         quarantined = COALESCE(excluded.quarantined, whatsapp_contacts.quarantined),
          last_active_at = excluded.last_active_at,
          updated_at = excluded.updated_at,
          kind = excluded.kind,
@@ -132,12 +144,22 @@ export class WhatsAppRepository {
        VALUES (@jid, @direction, @text, @createdAt, @waId)
        ON CONFLICT(jid, wa_id) DO NOTHING`
     )
+    // NEWEST rows, re-ordered ascending — so the result is the RECENT tail in
+    // chronological order, which is what every caller wants.
+    //
+    // `ORDER BY id ASC LIMIT ?` returned the OLDEST N instead. Both callers then
+    // apply `.slice(-depth)` expecting recent history, so on a thread longer than
+    // the limit they were handed the tail of the ARCHIVE: `buildGroupContext` fed
+    // the model messages from the start of the conversation as if they were the
+    // latest, and the UI's thread view showed the oldest page.
     this.listMessagesStmt = db.raw.prepare(
-      `SELECT jid, direction, text, created_at
-       FROM whatsapp_messages
-       WHERE jid = ?
-       ORDER BY id ASC
-       LIMIT ?`
+      `SELECT jid, direction, text, created_at, wa_id FROM (
+         SELECT jid, direction, text, created_at, wa_id, id
+         FROM whatsapp_messages
+         WHERE jid = ?
+         ORDER BY id DESC
+         LIMIT ?
+       ) ORDER BY id ASC`
     )
     // Oldest wa_id'd message per thread + that thread's depth, ordered by the
     // thread's most recent activity. One statement: the inner aggregate picks
@@ -232,8 +254,13 @@ export class WhatsAppRepository {
       phone: c.phone ?? null,
       country: c.country ?? null,
       flag: c.flag ?? null,
-      paused: c.paused ? 1 : 0,
-      quarantined: c.quarantined ? 1 : 0,
+      // `undefined` binds to NULL, which the COALESCE in the ON CONFLICT clause
+      // reads as "leave the stored value alone". `c.paused ? 1 : 0` collapsed
+      // undefined to 0, so a caller that simply did not know the flag CLEARED it.
+      // An explicit `false` still binds 0 and still un-pauses (COALESCE only
+      // skips NULL), so `setPaused(jid, false)` is unaffected.
+      paused: c.paused === undefined ? null : c.paused ? 1 : 0,
+      quarantined: c.quarantined === undefined ? null : c.quarantined ? 1 : 0,
       lastActiveAt: c.lastActiveAt ?? null,
       updatedAt: Date.now(),
       kind: c.kind ?? 'dm',
@@ -299,7 +326,8 @@ export class WhatsAppRepository {
       jid: r.jid,
       direction: r.direction === 'outbound' ? 'outbound' : 'inbound',
       text: r.text ?? '',
-      createdAt: r.created_at ?? 0
+      createdAt: r.created_at ?? 0,
+      ...(r.wa_id ? { waId: r.wa_id } : {})
     }))
   }
 

@@ -19,16 +19,28 @@ export function useArtifacts(scope: string): { artifacts: Artifact[]; refresh: (
   // were a write_artifact call (from the preceding tool_call) so the result
   // can be recognized without a name field on the result event itself.
   const artifactCallsRef = useRef<Set<string>>(new Set())
+  // Bumped on scope change and unmount, so a listing for the PREVIOUS scope that
+  // resolves late cannot overwrite the current one (or set state after unmount).
+  const epoch = useRef(0)
 
   const refresh = useCallback(() => {
     if (!hasBridge) return
+    const mine = epoch.current
     void codexa
       .listArtifacts(scope)
-      .then(setArtifacts)
+      .then((rows) => {
+        if (mine !== epoch.current) return
+        setArtifacts(rows)
+      })
       .catch((err) => swallow(err, 'ui.list_artifacts_failed', { scope }))
   }, [scope])
 
-  useEffect(() => { refresh() }, [refresh])
+  useEffect(() => {
+    refresh()
+    return () => {
+      epoch.current++
+    }
+  }, [refresh])
 
   useEffect(() => {
     if (!hasBridge) return

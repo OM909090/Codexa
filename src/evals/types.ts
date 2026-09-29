@@ -119,15 +119,32 @@ export interface JudgeInput {
   task: string
   /** The agent output under test (typically `AgentOutput.answer`). */
   output: string
+  /**
+   * The FULL structured artifact, when the caller has it.
+   *
+   * `output` above is just the answer text, which is all a prose judge needs — but
+   * dimensions like `tool_efficiency` and citation discipline are properties of the
+   * artifact, not of the prose. Without this, any judge scoring those dimensions
+   * had to be handed the numbers out of band, which is precisely how the fixture
+   * judge ended up echoing a hand-written score table instead of measuring
+   * anything.
+   */
+  artifact?: AgentOutput
   /** Ground truth, when available. */
   groundTruth?: string
   /** Dimensions the judge must score. */
   dimensions: RubricDimension[]
   /**
-   * Optional: the model family that produced the output. Used only for
-   * bias-awareness / logging — see {@link JudgeFn} on self-enhancement bias.
+   * The model family that produced the output, and the one doing the judging.
+   *
+   * Both are enforced by `runJudge` when supplied: a model systematically rates its
+   * own output higher (self-enhancement bias), so scoring GPT output with GPT is a
+   * measurement error, not a stylistic preference. `assertDifferentModelFamily`
+   * existed for this and had no call site, which made it documentation rather than
+   * a control.
    */
   agentModelFamily?: string
+  judgeModelFamily?: string
 }
 
 /** A judge's verdict on one dimension — evidence is listed BEFORE the score. */
@@ -183,8 +200,24 @@ export interface RegressionCase {
   input: string
   /** The agent output artifact to evaluate. */
   output: AgentOutput
-  /** Per-dimension scores a correct judge should assign (offline fixture data). */
+  /**
+   * Per-dimension scores a correct judge should assign (offline fixture data).
+   *
+   * Kept for the DETERMINISTIC arithmetic tests — verifying that a known score
+   * vector produces a known weighted overall is a legitimate thing to assert. It
+   * is NOT the basis of the pass/fail expectation any more: a case whose verdict
+   * comes from its own score table cannot demonstrate that the pipeline detects
+   * anything, because the table and the expectation were written together.
+   * See `truth` below and `fixtures/contentJudge.ts`.
+   */
   judgeScores: Record<string, number>
+  /**
+   * Declared ground truth, so a CONTENT-derived judge can reach the expected
+   * verdict from the artifact itself. When present, the adversarial suite scores
+   * this case with `makeContentJudge(truth)` and requires the same outcome — which
+   * is what makes the negative cases real.
+   */
+  truth?: import('./fixtures/contentJudge').GroundTruth
   expected: {
     /** Whether the deterministic gate should pass. */
     gateOk: boolean

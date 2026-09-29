@@ -93,13 +93,26 @@ export interface ChatCompletionUsage {
 export interface ChatCompletionChunk {
   choices?: ChatCompletionChoice[]
   usage?: ChatCompletionUsage | null
+  /**
+   * MID-STREAM error. OpenAI-compatible gateways (OpenRouter and friends) report
+   * an upstream failure that happens AFTER the 200 response by emitting a normal
+   * SSE data frame carrying this object instead of a `choices` delta — often with
+   * no `[DONE]` afterwards.
+   *
+   * It was not modelled here, so the reader ignored it and then yielded a plain
+   * `stop`: a failed generation was reported to the orchestrator as a SUCCESSFUL
+   * turn, keeping whatever partial text had streamed and discarding the reason.
+   * `AnthropicStreamEvent` has always had this field and its reader has always
+   * handled it — the OpenAI path was the asymmetric one.
+   */
+  error?: { message?: string; type?: string; code?: string | number } | null
 }
 
 // ── Anthropic Messages streaming (OpenRouter /v1/messages) ───────────────────
 export interface AnthropicStreamEvent {
   type: string
   index?: number
-  content_block?: { type?: string; id?: string; name?: string }
+  content_block?: { type?: string; id?: string; name?: string; input?: Record<string, unknown> }
   delta?: { type?: string; text?: string; thinking?: string; partial_json?: string; stop_reason?: string }
   usage?: AnthropicUsage
   message?: { usage?: AnthropicUsage }

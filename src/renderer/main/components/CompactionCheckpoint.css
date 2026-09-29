@@ -1,0 +1,172 @@
+/* Inline context-compaction checkpoint (own `cdx-ckpt` prefix).
+   Sits in the chat transcript at the compaction seam: a centred marker rule, a
+   one-line explanation, the carryover metrics, and a collapsed dropdown holding
+   the summary that now seeds the session. Deliberately quieter than a message
+   block — it is a boundary in the conversation, not a turn in it. */
+.cdx-ckpt {
+  margin: 14px 0;
+  font-size: var(--cdx-text-caption);
+  color: var(--cdx-text-tertiary, #8b949e);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── Marker: rule — label — rule ──────────────────────────────────────────── */
+.cdx-ckpt__marker {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.cdx-ckpt__rule {
+  flex: 1 1 auto;
+  height: 1px;
+  background: var(--cdx-border, rgba(255, 255, 255, 0.12));
+}
+.cdx-ckpt__mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  color: var(--cdx-text-secondary, #b1bac4);
+}
+.cdx-ckpt__marktext {
+  letter-spacing: 0.01em;
+}
+.cdx-ckpt__spin {
+  animation: cdx-ckpt-spin 1s linear infinite;
+}
+@keyframes cdx-ckpt-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+/* Honour the reduced-motion preference the app exposes as a setting. */
+@media (prefers-reduced-motion: reduce) {
+  .cdx-ckpt__spin {
+    animation: none;
+  }
+}
+
+.cdx-ckpt__badge {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 1px 6px;
+  border-radius: var(--cdx-radius-full, 999px);
+  background: var(--cdx-bg-base, rgba(255, 255, 255, 0.08));
+  color: var(--cdx-text-tertiary, #8b949e);
+  white-space: nowrap;
+}
+.cdx-ckpt__badge--llm {
+  background: color-mix(in srgb, var(--cdx-accent-500, #4c8dff) 22%, transparent);
+  color: var(--cdx-accent-300, #9cc0ff);
+}
+.cdx-ckpt__badge--pending {
+  background: color-mix(in srgb, var(--cdx-warn-500, #d29922) 22%, transparent);
+  color: var(--cdx-warn-300, #e3b341);
+  text-transform: none;
+}
+
+/* ── Explanation + metrics ────────────────────────────────────────────────── */
+.cdx-ckpt__why {
+  margin: 6px 0 0;
+  line-height: 1.5;
+  max-width: 68ch;
+}
+.cdx-ckpt__why strong {
+  color: var(--cdx-text-secondary, #b1bac4);
+  font-weight: 600;
+}
+.cdx-ckpt__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+.cdx-ckpt__model {
+  font-family: var(--cdx-font-mono, ui-monospace, monospace);
+  font-size: 10px;
+  opacity: 0.85;
+}
+.cdx-ckpt__skip {
+  margin-top: 4px;
+  color: var(--cdx-warn, #d29922);
+  line-height: 1.4;
+  word-break: break-word;
+  max-width: 68ch;
+}
+
+/* ── Collapsible summary ──────────────────────────────────────────────────── */
+.cdx-ckpt__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 3px 0;
+  background: none;
+  border: none;
+  cursor: pointer;
+  color: var(--cdx-text-secondary, #b1bac4);
+  font: inherit;
+}
+.cdx-ckpt__toggle:hover {
+  color: var(--cdx-text-primary, #e6edf3);
+}
+.cdx-ckpt__chev {
+  display: inline-block;
+  font-size: 9px;
+  opacity: 0.7;
+  transition: transform var(--cdx-duration-fast, 120ms) var(--cdx-ease-out, ease);
+}
+.cdx-ckpt--open .cdx-ckpt__chev {
+  transform: rotate(90deg);
+}
+
+.cdx-ckpt__body {
+  margin-top: 4px;
+  padding: 10px 12px;
+  border-radius: var(--cdx-radius-md, 8px);
+  background: var(--cdx-bg-elevated, #1b1f24);
+  border: 1px solid var(--cdx-border, rgba(255, 255, 255, 0.1));
+}
+.cdx-ckpt__empty {
+  margin: 0;
+  line-height: 1.5;
+}
+/* The summary is markdown (the summarizer emits bolded section headings), so it
+   renders through SafeMarkdown rather than as preformatted text. Height-capped so
+   a dense carryover can never push the conversation off screen. */
+.cdx-ckpt__summary {
+  color: var(--cdx-text-primary, #e6edf3);
+  line-height: 1.55;
+  max-height: 340px;
+  overflow-y: auto;
+  word-break: break-word;
+}
+.cdx-ckpt__summary > :first-child {
+  margin-top: 0;
+}
+.cdx-ckpt__summary > :last-child {
+  margin-bottom: 0;
+}
+.cdx-ckpt__summary p,
+.cdx-ckpt__summary ul,
+.cdx-ckpt__summary ol {
+  margin: 4px 0 8px;
+}
+.cdx-ckpt__summary ul,
+.cdx-ckpt__summary ol {
+  padding-left: 18px;
+}
+.cdx-ckpt__summary li {
+  margin: 2px 0;
+}
+.cdx-ckpt__summary strong {
+  color: var(--cdx-text-primary, #e6edf3);
+}
+.cdx-ckpt__summary code {
+  font-family: var(--cdx-font-mono, ui-monospace, monospace);
+  font-size: 0.92em;
+  padding: 1px 4px;
+  border-radius: var(--cdx-radius-sm, 4px);
+  background: var(--cdx-bg-base, rgba(255, 255, 255, 0.06));
+}

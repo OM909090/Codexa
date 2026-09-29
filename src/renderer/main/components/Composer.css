@@ -120,14 +120,57 @@
   color: var(--cdx-text-accent);
   border-color: var(--cdx-border-accent);
 }
-.cdx-composer__tool.recording {
-  background: var(--cdx-state-error-soft, rgba(239, 68, 68, 0.16));
-  color: var(--cdx-state-error, #ef4444);
-  animation: cdx-mic-pulse 1.2s ease-in-out infinite;
+/* ── dictation mic ────────────────────────────────────────────────────────────
+   Icon-only, and the SAME 32px box as `.cdx-composer__tool` — the mic is one of
+   the toolbar's tool buttons and must look like one. An earlier revision grew a
+   "Listening" text label inside the button, which shoved every neighbouring
+   control sideways the moment the mic opened. The state WORD now rides the
+   textarea placeholder instead (the same channel the agent's
+   working/thinking/responding readout uses), so the box never reflows. */
+.cdx-composer__mic {
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--cdx-radius-md);
+  color: var(--cdx-text-tertiary);
+  cursor: pointer;
+  transition: all var(--cdx-duration-normal) var(--cdx-ease-default);
 }
-@keyframes cdx-mic-pulse {
-  0%, 100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.45); }
-  50% { box-shadow: 0 0 0 5px rgba(239, 68, 68, 0); }
+.cdx-composer__mic:hover:not(:disabled) {
+  background: var(--cdx-interactive-hover);
+  color: var(--cdx-text-primary);
+}
+/* Deliberately NOT `.cdx-composer__tool:disabled`'s dimming: the only time this
+   button is disabled is while refining, which is busy, not unavailable. Fading it
+   out would contradict the spinner running inside it. */
+.cdx-composer__mic:disabled { cursor: default; }
+.cdx-composer__mic:focus-visible { box-shadow: var(--cdx-focus-ring); }
+/* ACTIVE (listening or refining) — the accent tint of `.cdx-composer__tool.active`,
+   because an engaged mic is an engaged tool, not a fault. Red is reserved for
+   `.cdx-composer__mic-error`, where something has actually gone wrong. */
+.cdx-composer__mic.listening,
+.cdx-composer__mic.refining {
+  background: var(--cdx-interactive-selected);
+  border-color: var(--cdx-border-accent);
+  color: var(--cdx-text-accent);
+}
+/* The busy indicator itself is the shared <Spokes> component (its own 16px box +
+   `cdx-spin`), so the mic button only owns the active TINT here. Spinning is the
+   whole "busy" signal, so under reduced motion — where Spokes stops — fall back
+   to an opacity pulse on the button so the active state stays visible. */
+@media (prefers-reduced-motion: reduce) {
+  .cdx-composer__mic.listening,
+  .cdx-composer__mic.refining { animation: cdx-pulse 1.4s ease-in-out infinite; }
+}
+.cdx-composer__mic-error {
+  margin: var(--cdx-space-1, 4px) var(--cdx-space-2, 8px) 0;
+  font-size: var(--cdx-text-caption, 11.5px);
+  color: var(--cdx-state-error);
 }
 
 /* ── Compact variant (narrow code agent panel) ────────────────────────────── */
@@ -155,7 +198,8 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.cdx-composer--compact .cdx-composer__tool {
+.cdx-composer--compact .cdx-composer__tool,
+.cdx-composer--compact .cdx-composer__mic {
   width: 28px;
   height: 28px;
   flex-shrink: 0;
@@ -680,4 +724,119 @@
   border-color: var(--cdx-accent, #6e8bff);
   background: var(--cdx-accent-soft, rgba(110, 139, 255, 0.18));
   color: var(--cdx-text-primary, #e6edf3);
+}
+
+/* ── Pasted-text attachment card + preview overlay ───────────────────────── */
+.cdx-composer__paste-card {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  padding: var(--cdx-space-2);
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-md);
+  background: var(--cdx-bg-subtle, var(--cdx-bg-base));
+  max-width: 320px;
+}
+.cdx-composer__paste-glyph {
+  flex-shrink: 0;
+  color: var(--cdx-text-muted);
+}
+.cdx-composer__paste-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+.cdx-composer__paste-title {
+  font-size: var(--cdx-text-body-sm);
+  color: var(--cdx-text-primary);
+  white-space: nowrap;
+}
+.cdx-composer__paste-meta {
+  font-size: var(--cdx-text-caption, var(--cdx-text-body-sm));
+  color: var(--cdx-text-muted);
+}
+.cdx-composer__paste-preview {
+  flex-shrink: 0;
+  padding: 2px var(--cdx-space-2);
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-sm);
+  background: transparent;
+  color: var(--cdx-text-secondary);
+  font-size: var(--cdx-text-body-sm);
+  cursor: pointer;
+}
+.cdx-composer__paste-preview:hover {
+  background: var(--cdx-interactive-hover);
+  color: var(--cdx-text-primary);
+}
+.cdx-composer__paste-preview:focus-visible {
+  outline: 2px solid var(--cdx-border-interactive);
+  outline-offset: 1px;
+}
+
+.cdx-paste-preview {
+  position: fixed;
+  inset: 0;
+  z-index: var(--cdx-z-modal);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.5);
+}
+.cdx-paste-preview__panel {
+  display: flex;
+  flex-direction: column;
+  width: min(820px, 92vw);
+  max-height: 82vh;
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-lg);
+  background: var(--cdx-bg-base);
+  box-shadow: var(--cdx-shadow-xl);
+  overflow: hidden;
+}
+.cdx-paste-preview__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--cdx-space-3);
+  padding: var(--cdx-space-3) var(--cdx-space-4);
+  border-bottom: 1px solid var(--cdx-border-subtle);
+}
+.cdx-paste-preview__title {
+  font-size: var(--cdx-text-body-sm);
+  color: var(--cdx-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cdx-paste-preview__actions {
+  display: flex;
+  gap: var(--cdx-space-2);
+  flex-shrink: 0;
+}
+.cdx-paste-preview__btn {
+  padding: var(--cdx-space-1) var(--cdx-space-3);
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-sm);
+  background: transparent;
+  color: var(--cdx-text-secondary);
+  font-size: var(--cdx-text-body-sm);
+  cursor: pointer;
+}
+.cdx-paste-preview__btn:hover {
+  background: var(--cdx-interactive-hover);
+  color: var(--cdx-text-primary);
+}
+.cdx-paste-preview__body {
+  margin: 0;
+  padding: var(--cdx-space-4);
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--cdx-font-mono);
+  font-size: var(--cdx-text-body-sm);
+  line-height: 1.5;
+  color: var(--cdx-text-primary);
 }

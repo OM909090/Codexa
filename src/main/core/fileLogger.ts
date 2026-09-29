@@ -1,7 +1,7 @@
 import { createWriteStream, mkdirSync, statSync, renameSync, type WriteStream } from 'node:fs'
 import { join } from 'node:path'
-import { homedir } from 'node:os'
 import { setLogSink, type LogLevel } from '@shared/logger'
+import { logsDir } from './paths'
 import { redactSecretsInText } from '../security/EnvScrubber'
 
 /**
@@ -36,7 +36,7 @@ function transportWarn(what: string, err: unknown): void {
 
 export function initFileLogging(): string | null {
   try {
-    const dir = join(homedir(), '.config', 'codexa', 'logs')
+    const dir = logsDir()
     mkdirSync(dir, { recursive: true })
     const file = join(dir, 'codexa.log')
 
@@ -168,12 +168,35 @@ function rotateFiles(file: string): void {
   }
 }
 
+/**
+ * JSON replacer that renders an Error NESTED inside a logged object.
+ *
+ * `JSON.stringify` serializes an Error as `{}` (its fields are non-enumerable),
+ * so every `log.x('failed', { id, err })` call wrote `"err":{}` — the failure's
+ * cause silently vanished from the persisted log. That is exactly why the
+ * knowledge-fabric ingest failures read `fabric ingest failed … "err":{}` for
+ * thousands of lines with no way to tell they were LightRAG 409 conflicts.
+ */
+function errorAwareReplacer(_key: string, value: unknown): unknown {
+  if (value instanceof Error) {
+    const code = (value as NodeJS.ErrnoException).code
+    const cause = (value as { cause?: unknown }).cause
+    return {
+      name: value.name,
+      message: value.message,
+      ...(code ? { code } : {}),
+      ...(cause instanceof Error ? { cause: `${cause.name}: ${cause.message}` } : {})
+    }
+  }
+  return value
+}
+
 /** Render a log argument to a compact, safe string (Errors → message + stack). */
 function fmtArg(a: unknown): string {
   if (typeof a === 'string') return a
   if (a instanceof Error) return a.stack || `${a.name}: ${a.message}`
   try {
-    return JSON.stringify(a) ?? String(a)
+    return JSON.stringify(a, errorAwareReplacer) ?? String(a)
   } catch (err) {
     // Circular/unserializable value. Warning here would fire once per offending
     // log line, so the failure is absorbed deliberately — String() below still

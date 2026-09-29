@@ -251,6 +251,11 @@
   margin-right: 4px;
   white-space: nowrap;
 }
+/* Dormant skill: scoped only to a retired workspace — say so instead of an empty label. */
+.cdx-skillrow__ws--none {
+  opacity: 0.8;
+  font-style: italic;
+}
 
 /* ── Skill editor modal ───────────────────────────────────────────────────── */
 

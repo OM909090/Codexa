@@ -3,7 +3,7 @@ import { ContextMeter } from './ContextMeter'
 import { useUsageStats, currentMonthFor } from '../hooks/useUsageStats'
 import { useContextWindow } from '../hooks/useContextWindow'
 import { useWorkspaceUsage } from '../hooks/useWorkspaceUsage'
-import { formatCost, formatTokens } from '../lib/format'
+import { formatCostOrUnknown, formatTokens } from '../lib/format'
 import './WorkspaceUsage.css'
 
 /**
@@ -50,7 +50,18 @@ export function WorkspaceUsage({ workspace }: { workspace: WorkspaceId }) {
       <div className="cdx-wsu__usage">
         <div className="cdx-wsu__head">
           <span className="cdx-wsu__label">Usage this month</span>
-          <span className="cdx-wsu__cost">{formatCost(mine.costUsd)}</span>
+          {/* `—` when tokens were spent but the provider does not publish
+              per-token pricing. Showing `$0.00` there claimed the month was free. */}
+          <span
+            className="cdx-wsu__cost"
+            title={
+              mine.costUsd <= 0 && monthTotal > 0
+                ? 'This provider does not report per-token pricing, so cost cannot be calculated.'
+                : undefined
+            }
+          >
+            {formatCostOrUnknown(mine.costUsd, monthTotal)}
+          </span>
         </div>
         <div className="cdx-wsu__row">
           <span className="cdx-wsu__tokens">{formatTokens(monthTotal)} tokens</span>

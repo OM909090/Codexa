@@ -141,3 +141,88 @@ describe('parallel tool-call argument routing', () => {
     expect(calls[0]?.inputJson).toBe('{"ok":true}')
   })
 })
+
+
+/**
+ * OpenAI-COMPATIBLE servers that send each tool call COMPLETE in one fragment
+ * (id + name + full arguments) with NO `index` field — e.g. a Gemini bridge.
+ *
+ * The parser used to default an absent index to 0, so two parallel calls in the
+ * SAME chunk collided on key 0: the second overwrote the first's id, only one
+ * `tool_use` was emitted, and the two argument JSON blobs were concatenated into
+ * one invalid string. Result: the agent could never call tools in parallel on
+ * these providers (confirmed live against a local gemini bridge at :8081).
+ */
+describe('index-less tool calls (Gemini-style bridges)', () => {
+  it('keeps two parallel calls in ONE chunk separate when neither has an index', async () => {
+    const events = await collect(
+      parseOpenAIStream(
+        streamOf([
+          'data: {"choices":[{"delta":{"role":"assistant","content":null,"tool_calls":[' +
+            '{"id":"call_a","type":"function","function":{"name":"read_file","arguments":"{\\"path\\":\\"src/a.ts\\"}"}},' +
+            '{"id":"call_b","type":"function","function":{"name":"read_file","arguments":"{\\"path\\":\\"src/b.ts\\"}"}}' +
+            ']},"finish_reason":"tool_calls"}]}\n',
+          'data: [DONE]\n'
+        ])
+      )
+    )
+    // BOTH calls must be announced, each with its own id.
+    const uses = events.filter((e) => e.type === 'tool_use')
+    expect(uses.map((u) => u.toolId)).toEqual(['call_a', 'call_b'])
+
+    const calls = reassemble(events)
+    expect(calls.map((c) => [c.id, c.name, c.inputJson])).toEqual([
+      ['call_a', 'read_file', '{"path":"src/a.ts"}'],
+      ['call_b', 'read_file', '{"path":"src/b.ts"}']
+    ])
+    // Neither argument blob may be corrupted by the other (the old concatenation
+    // produced unparseable JSON).
+    for (const c of calls) expect(() => JSON.parse(c.inputJson)).not.toThrow()
+  })
+
+  it('parses a single index-less call complete in one chunk', async () => {
+    const events = await collect(
+      parseOpenAIStream(
+        streamOf([
+          'data: {"choices":[{"delta":{"tool_calls":[{"id":"call_x","type":"function","function":{"name":"list_dir","arguments":"{\\"path\\":\\"src\\"}"}}]}}]}\n',
+          'data: [DONE]\n'
+        ])
+      )
+    )
+    const calls = reassemble(events)
+    expect(calls).toEqual([{ id: 'call_x', name: 'list_dir', inputJson: '{"path":"src"}' }])
+  })
+
+  it('still handles canonical indexed streaming where args arrive after the name', async () => {
+    // Guard against a regression: the classic OpenAI shape (index present, args
+    // streamed across fragments) must keep working with the new keying.
+    const events = await collect(
+      parseOpenAIStream(
+        streamOf([
+          'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c0","function":{"name":"read_file"}}]}}]}\n',
+          'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\\"path\\":"}}]}}]}\n',
+          'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"x.ts\\"}"}}]}}]}\n',
+          'data: [DONE]\n'
+        ])
+      )
+    )
+    const calls = reassemble(events)
+    expect(calls).toEqual([{ id: 'c0', name: 'read_file', inputJson: '{"path":"x.ts"}' }])
+  })
+
+  it('attributes an id-only continuation back to the call an index started', async () => {
+    // A provider may open a call with index+id, then stream arg fragments that
+    // carry only the id (no index). The id→key alias must route them home.
+    const events = await collect(
+      parseOpenAIStream(
+        streamOf([
+          'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c9","function":{"name":"read_file","arguments":"{\\"p\\":"}}]}}]}\n',
+          'data: {"choices":[{"delta":{"tool_calls":[{"id":"c9","function":{"arguments":"1}"}}]}}]}\n',
+          'data: [DONE]\n'
+        ])
+      )
+    )
+    const calls = reassemble(events)
+    expect(calls).toEqual([{ id: 'c9', name: 'read_file', inputJson: '{"p":1}' }])
+  })
+})

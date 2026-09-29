@@ -1,0 +1,322 @@
+import type { Tool, ToolDefinition } from '../types'
+import type { ToolResult } from '../../contracts'
+
+/**
+ * Lazy tool-group disclosure — the token lever that matters.
+ *
+ * WHY: the full tool catalog (built-ins + MCP) is ~20k+ tokens of JSON schema,
+ * and it was re-sent on EVERY ReAct step. That single fact dominated the
+ * per-turn context (far more than the system prompt or memory). Most turns use a
+ * handful of tools, so shipping all ~60–130 of them every step is pure waste.
+ *
+ * FIX: keep a small CORE set always available (files, shell, search, web,
+ * memory-recall, planning, skills discovery, cross-agent messaging, and the
+ * channel send tools), and put the heavy, situational capabilities behind LAZY
+ * GROUPS the agent activates on demand with the `load_tools` meta-tool. Once a
+ * group is activated for a conversation it stays active for that conversation.
+ *
+ * This is the same progressive-disclosure idea the skills system already uses:
+ * advertise the menu cheaply, load the detail only when it is actually needed.
+ *
+ * SAFE BY DEFAULT: {@link toolGroupOf} returns a lazy group ONLY for KNOWN heavy
+ * patterns; every unrecognized tool is treated as CORE and therefore always
+ * offered. A mis-tag can never make a core tool silently vanish — the failure
+ * direction is "kept", never "lost".
+ */
+
+/** The lazy group ids, in the order the `load_tools` menu presents them. */
+export type LazyGroupId =
+  | 'browser'
+  | 'computer'
+  | 'video'
+  | 'swarm'
+  | 'documents'
+  | 'extras'
+  | 'skills'
+  | 'mcp'
+
+/**
+ * The lazy groups, in menu order.
+ *  • `label`   — a few words naming what the group is FOR; the system prompt lists
+ *                every group by id + label (generated from here, so it cannot drift);
+ *  • `summary` — the one-line `load_tools` menu entry: what it holds and how to start
+ *                it. Kept short on purpose — the menu ships in the core catalog on
+ *                every step, and the group's own tools carry the details once loaded.
+ */
+export const LAZY_GROUPS: ReadonlyArray<{ id: LazyGroupId; label: string; summary: string }> = [
+  { id: 'browser', label: 'web pages behind JS or a login', summary: 'BrowserOS with the owner\u2019s real Chrome logins — browser_engine_start, then mcp__browseros__*' },
+  { id: 'computer', label: 'desktop apps', summary: 'native desktop control in the background (Cua Driver) — computer_use_start, then mcp__cua-driver__*' },
+  { id: 'video', label: 'Remotion renders', summary: 'Remotion motion-graphics renders — remotion_start, then mcp__remotion-studio__*' },
+  { id: 'swarm', label: 'subagents', summary: 'subagents that work in their own context — swarm_dispatch (+ swarm_map for a codebase)' },
+  { id: 'documents', label: 'PDF/DOCX, whiteboard, artifacts', summary: 'create/read PDF and DOCX, the whiteboard, shared artifacts' },
+  { id: 'extras', label: 'scheduling, recipes, owner memory, knowledge upkeep, issue reports', summary: 'schedule_wake, recipes, remember_owner/contact, forget, knowledge_neighbors, verify_knowledge, report_issue' },
+  { id: 'skills', label: 'skill marketplace', summary: 'install NEW skills — search_skill_marketplace, install_marketplace_skill, discover_skill_repos, install_skill_repo' },
+  { id: 'mcp', label: 'MCP servers', summary: 'configured MCP server tools, and discover/inspect/install_mcp_server' }
+]
+
+const LAZY_GROUP_IDS: ReadonlySet<string> = new Set(LAZY_GROUPS.map((g) => g.id))
+
+/** Explicit membership for lazy tools that are NOT identified by a name prefix. */
+const DOCUMENTS_TOOLS: ReadonlySet<string> = new Set([
+  'create_pdf',
+  'create_docx',
+  'read_document',
+  'open_file',
+  'write_artifact',
+  'read_artifact',
+  'list_artifacts',
+  'whiteboard_draw',
+  'whiteboard_read'
+])
+
+/**
+ * MCP capability-discovery tools. Grouped with `mcp` rather than left always-on:
+ * they are three tools with long descriptions that matter only when the agent has
+ * hit a genuine capability gap, so making them lazy keeps the per-turn catalog
+ * cost at zero for every other turn. The system prompt tells the agent to
+ * `load_tools(["mcp"])` at exactly that moment, so they stay reachable.
+ *
+ * They do NOT match the `mcp__` prefix rule below (that one is for a server's own
+ * namespaced tools), which is why they need naming here.
+ */
+const MCP_DISCOVERY_TOOLS: ReadonlySet<string> = new Set([
+  'discover_mcp_servers',
+  'inspect_mcp_server',
+  'install_mcp_server'
+])
+
+/**
+ * Skill GROWTH tools — acquiring a NEW playbook, as opposed to using an installed
+ * one.
+ *
+ * Lazy for the same reason as {@link MCP_DISCOVERY_TOOLS}: four tools with long
+ * descriptions (~500 tokens of schema) that matter only at the moment the agent
+ * has established a genuine skill gap. Shipping them on every ReAct step of every
+ * turn taxed the whole session to pay for a rare escalation.
+ *
+ * `find_skills` and `load_skill` deliberately stay CORE — they are the everyday
+ * path over the library the agent already has, and are consulted before most
+ * non-trivial work. Only the ACQUISITION half is deferred, and the system prompt
+ * names `load_tools(groups:["skills"])` at exactly the point the agent needs it.
+ */
+const SKILL_GROWTH_TOOLS: ReadonlySet<string> = new Set([
+  'search_skill_marketplace',
+  'install_marketplace_skill',
+  'discover_skill_repos',
+  'install_skill_repo'
+])
+
+/**
+ * `extras` — situational tools, lazy so they cost nothing on the steps that do not
+ * use them. `verify_knowledge` and `report_issue` joined when a catalog audit found
+ * them in the CORE set at ~700 tokens of schema between them, re-sent on every
+ * step of every turn for actions a run takes rarely. Each is disclosed just in
+ * time instead: search_knowledge / recall name verify_knowledge exactly when a
+ * result is stale, and the owner prompts' `<issue_reporting>` line names
+ * report_issue. (A registered tool still runs if called before its group is
+ * loaded — the Orchestrator gates on registration, not on the offered catalog.)
+ */
+const EXTRAS_TOOLS: ReadonlySet<string> = new Set([
+  'remember_owner',
+  'remember_contact',
+  'remember_coding_style',
+  'forget',
+  'knowledge_neighbors',
+  'verify_knowledge',
+  'report_issue',
+  'list_recipes',
+  'run_recipe',
+  'save_recipe',
+  'schedule_wake'
+])
+
+/**
+ * The lazy group a tool belongs to, or `null` when the tool is CORE (always
+ * offered). Prefix-matched groups first (the big, unmistakable families), then
+ * the explicit name sets. Unknown ⇒ CORE.
+ */
+export function toolGroupOf(name: string): LazyGroupId | null {
+  // BrowserOS's own MCP tools are BROWSER tools — group them with the built-in
+  // browser so activating 'browser' surfaces BOTH engines at once and the agent
+  // picks one. Checked before the generic mcp__ rule.
+  if (name.startsWith('mcp__browseros__')) return 'browser'
+  // Cua Driver's own MCP tools are COMPUTER-control tools — group them with the
+  // lifecycle tools so `load_tools(["computer"])` surfaces both.
+  if (name.startsWith('mcp__cua-driver__')) return 'computer'
+  // Remotion Studio's own MCP tools are VIDEO tools — group them with the
+  // remotion_* lifecycle tools so `load_tools(["video"])` surfaces both at once.
+  // Checked before the generic mcp__ rule.
+  if (name.startsWith('mcp__remotion-studio__')) return 'video'
+  if (name.startsWith('mcp__')) return 'mcp'
+  // Covers browser_* AND the engine lifecycle tools (browser_engine_start/stop,
+  // browser_engines) — all one capability the agent loads once.
+  if (name.startsWith('browser_')) return 'browser'
+  if (name === 'browser_engines') return 'browser'
+  if (name.startsWith('computer_use_')) return 'computer'
+  if (name.startsWith('remotion_')) return 'video'
+  if (name.startsWith('swarm_')) return 'swarm'
+  if (MCP_DISCOVERY_TOOLS.has(name)) return 'mcp'
+  if (DOCUMENTS_TOOLS.has(name)) return 'documents'
+  if (EXTRAS_TOOLS.has(name)) return 'extras'
+  if (SKILL_GROWTH_TOOLS.has(name)) return 'skills'
+  return null
+}
+
+/** True when the tool is always offered (not behind a lazy group). */
+export function isCoreTool(name: string): boolean {
+  // `load_tools` itself is core — it is how every other group is reached.
+  return name === LOAD_TOOLS_NAME || toolGroupOf(name) === null
+}
+
+/**
+ * Tools that are CORE on one specific workspace although they sit in a lazy group
+ * everywhere else.
+ *
+ * WhatsApp: the whatsapp MCP read tools (`mcp__whatsapp__*` — search the chat,
+ * look a contact up, get older messages) and `remember_contact` are what EVERY
+ * WhatsApp turn needs to ground itself and to learn who it is talking to. Behind
+ * the lazy `mcp` / `extras` groups the model never saw them: the prompt taught
+ * them by name, the schemas were absent, and the agent concluded it had no way to
+ * look anything up. On the assistant workspace they stay lazy (rarely needed there).
+ */
+export function isWorkspaceCoreTool(name: string, workspace: string | undefined): boolean {
+  if (workspace === 'whatsapp') return name.startsWith('mcp__whatsapp__') || name === 'remember_contact'
+  return false
+}
+
+/**
+ * Whether a tool definition should be offered this turn, given the set of lazy
+ * groups activated for the conversation. `activeGroups === undefined` means "no
+ * gating" (the full catalog) — used by subagents/tests and any caller that has
+ * not opted into lazy loading.
+ */
+export function toolVisibleForGroups(
+  name: string,
+  activeGroups: ReadonlySet<string> | undefined,
+  workspace?: string
+): boolean {
+  if (activeGroups === undefined) return true
+  if (isWorkspaceCoreTool(name, workspace)) return true
+  const group = toolGroupOf(name)
+  return group === null || activeGroups.has(group)
+}
+
+/** Normalize a caller-supplied list into the set of KNOWN lazy group ids. */
+export function normalizeGroups(input: unknown): LazyGroupId[] {
+  const raw = Array.isArray(input) ? input : typeof input === 'string' ? [input] : []
+  const seen = new Set<LazyGroupId>()
+  for (const g of raw) {
+    const s = String(g).trim().toLowerCase()
+    if (LAZY_GROUP_IDS.has(s)) seen.add(s as LazyGroupId)
+  }
+  return [...seen]
+}
+
+export const LOAD_TOOLS_NAME = 'load_tools'
+
+/** The lazy groups that have at least one tool among `toolNames` (menu order). */
+export function groupsPresent(toolNames: Iterable<string>): LazyGroupId[] {
+  const present = new Set<LazyGroupId>()
+  for (const name of toolNames) {
+    const g = toolGroupOf(name)
+    if (g) present.add(g)
+  }
+  return LAZY_GROUPS.map((g) => g.id).filter((id) => present.has(id))
+}
+
+/** The `load_tools` description for a menu of `groups` (all groups by default). */
+function loadToolsDescription(groups: readonly LazyGroupId[]): string {
+  const menu = LAZY_GROUPS.filter((g) => groups.includes(g.id))
+    .map((g) => `• ${g.id} — ${g.summary}`)
+    .join('\n')
+  return (
+    'Activate tool groups for this conversation. Core tools (files, shell, search, web, memory, planning, ' +
+    'skills, messaging) are always present; these load on demand and appear on your next step:\n' +
+    menu
+  )
+}
+
+/**
+ * The `load_tools` definition for ONE workspace's turn: the menu and the enum list
+ * only the groups that actually hold tools there. The static definition lists every
+ * group, so a workspace was offered groups that load nothing for it (and paid for
+ * their menu lines on every step). Built by the Orchestrator per turn.
+ */
+export function loadToolsDefinitionFor(groups: readonly LazyGroupId[]): ToolDefinition {
+  return {
+    type: 'function',
+    function: {
+      name: LOAD_TOOLS_NAME,
+      description: loadToolsDescription(groups),
+      parameters: loadToolsSchema(groups)
+    }
+  }
+}
+
+function loadToolsSchema(groups: readonly LazyGroupId[]): Record<string, unknown> {
+  return {
+    type: 'object',
+    properties: {
+      groups: {
+        type: 'array',
+        items: { type: 'string', enum: [...groups] },
+        description: 'Group ids to activate, e.g. ["browser"].'
+      }
+    },
+    required: ['groups']
+  }
+}
+/**
+ * The smallest working tool set: read/write/inspect files, search, run a command,
+ * and reach everything else through `load_tools`.
+ *
+ * Offered ONLY when the model's window is too small to afford even the core set
+ * (see `needsMinimalTools`). The core set is ~3.4k tokens of JSON schema, which on
+ * an 8K window competes directly with the conversation; this set is ~1.6k.
+ *
+ * Chosen as the set an agent cannot do useful work without — every other
+ * capability is reachable in one `load_tools` call, so this constrains cost, not
+ * ability. `load_tools` is included for exactly that reason: without it the small
+ * window would be a hard capability ceiling instead of a lazy-loading trade.
+ */
+export const MINIMAL_TOOL_NAMES: ReadonlySet<string> = new Set<string>([
+  'read_file',
+  'write_file',
+  'edit_file',
+  'list_dir',
+  'search_files',
+  'run_command',
+  LOAD_TOOLS_NAME
+])
+
+/**
+ * The `load_tools` meta-tool. In the main agent the Orchestrator INTERCEPTS this
+ * call (it owns the per-conversation active-group state), so this `run` is only
+ * a fallback for contexts without interception — subagents, which already hold
+ * the full catalog, so activating a group there is a no-op.
+ */
+export function createToolLoaderTools(): Tool[] {
+  const all = LAZY_GROUPS.map((g) => g.id)
+  const menu = LAZY_GROUPS.map((g) => `• ${g.id} — ${g.summary}`).join('\n')
+  const load: Tool = {
+    name: LOAD_TOOLS_NAME,
+    description: loadToolsDescription(all),
+    workspaces: 'all',
+    destructive: false,
+    parallelSafe: true,
+    inputSchema: loadToolsSchema(all),
+    run: async (input): Promise<ToolResult> => {
+      const groups = normalizeGroups((input as { groups?: unknown }).groups)
+      if (groups.length === 0) {
+        return { text: `No known group named. Available groups:\n${menu}`, isError: true }
+      }
+      return { text: `Tool group(s) already available here: ${groups.join(', ')}.` }
+    }
+  }
+  return [load]
+}
+
+/** Tool name off a definition (mirrors the Orchestrator helper). */
+export function defName(d: ToolDefinition): string {
+  return d.function?.name ?? ''
+}

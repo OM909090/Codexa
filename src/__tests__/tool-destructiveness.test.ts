@@ -1,63 +1,96 @@
 import { describe, expect, it } from 'vitest'
 import { ToolRegistry } from '../main/agent/tools/ToolRegistry'
-import { createOrchestrationTools } from '../main/agent/tools/builtin/OrchestrationTools'
-import type { IOrchestrationService } from '../main/contracts'
+import { createSwarmTools } from '../main/agent/tools/builtin/SwarmTools'
+import type { ISwarmService } from '../main/contracts'
 import type { Tool } from '../main/agent/types'
 
 /**
- * Wave 3.5 — `run_swarm` under-declared its danger.
+ * `swarm_dispatch` must declare its danger from its INPUT, not statically.
  *
  * `destructive` drives the approval prompt under the `confirm-destructive`
- * policy. `run_swarm` declared `destructive: false` while `fix:true` lets its
- * subagents EDIT files across the whole project and `commit:true` commits each
- * change to git. So the highest-blast-radius tool in the catalog ran with no
- * prompt, while a single-file `write_file` prompted — the gate was inverted
- * exactly where it mattered most.
- *
- * Marking it destructive outright would prompt for harmless read-only audits, so
- * destructiveness is answered from the concrete input via `destructiveFor`.
+ * policy. A swarm whose agents are all read-only changes nothing, but one agent
+ * granted `write` will edit files across the project and one granted `shell` will
+ * run its commands — so a blanket `destructive: false` would let the
+ * highest-blast-radius tool in the catalog run unprompted while a single-file
+ * `write_file` prompted. Marking it destructive outright would instead prompt for
+ * harmless read-only audits. The honest answer is per-input, via `destructiveFor`.
  */
 
-function registryWithSwarm(): ToolRegistry {
-  const orchestration = {
-    orchestrate: async () => 'report'
-  } as unknown as IOrchestrationService
+function registry(): ToolRegistry {
+  const swarm = {
+    map: async () => [],
+    repoMap: () => 'map',
+    dispatch: async () => 'report'
+  } as unknown as ISwarmService
   const reg = new ToolRegistry()
-  reg.registerAll(createOrchestrationTools(orchestration))
+  reg.registerAll(createSwarmTools(swarm))
   return reg
 }
 
-describe('run_swarm destructiveness (Wave 3.5)', () => {
-  it('is NOT destructive for a read-only audit', () => {
-    const reg = registryWithSwarm()
-    expect(reg.isDestructive('run_swarm', { goal: 'audit the codebase' })).toBe(false)
-    expect(reg.isDestructive('run_swarm', { goal: 'audit', deep: true })).toBe(false)
+const readOnly = [{ role: 'Reader', task: 'read it', capabilities: ['read', 'search'] }]
+const writing = [{ role: 'Reader', task: 'read it' }, { role: 'Fixer', task: 'fix it', capabilities: ['read', 'write'] }]
+const shelling = [{ role: 'Tester', task: 'run tests', capabilities: ['read', 'shell'] }]
+
+describe('swarm_dispatch destructiveness', () => {
+  it('is NOT destructive when every agent is read-only', () => {
+    const reg = registry()
+    expect(reg.isDestructive('swarm_dispatch', { agents: readOnly })).toBe(false)
+    expect(reg.isDestructive('swarm_dispatch', { agents: [{ role: 'R', task: 't' }] })).toBe(false)
   })
 
-  it('IS destructive when fix lets subagents edit code', () => {
-    const reg = registryWithSwarm()
-    expect(reg.isDestructive('run_swarm', { goal: 'fix everything', fix: true })).toBe(true)
+  it('IS destructive when any agent is granted write', () => {
+    expect(registry().isDestructive('swarm_dispatch', { agents: writing })).toBe(true)
   })
 
-  it('IS destructive when commit writes to git', () => {
-    const reg = registryWithSwarm()
-    expect(reg.isDestructive('run_swarm', { goal: 'fix', commit: true })).toBe(true)
+  it('IS destructive when any agent is granted shell', () => {
+    expect(registry().isDestructive('swarm_dispatch', { agents: shelling })).toBe(true)
   })
 
-  it('explains the consequence in the approval prompt, escalating for commit', () => {
-    const reg = registryWithSwarm()
-    expect(reg.approvalReason('run_swarm', { goal: 'g' })).toBeUndefined()
-    expect(reg.approvalReason('run_swarm', { goal: 'g', fix: true })).toMatch(/EDIT files/)
-    const committing = reg.approvalReason('run_swarm', { goal: 'g', commit: true })
-    expect(committing).toMatch(/EDIT files/)
-    expect(committing).toMatch(/COMMIT/)
+  it('explains the consequence in the approval prompt only when it mutates', () => {
+    const reg = registry()
+    expect(reg.approvalReason('swarm_dispatch', { agents: readOnly })).toBeUndefined()
+    expect(reg.approvalReason('swarm_dispatch', { agents: writing })).toMatch(/EDIT files/)
   })
 
   it('falls back to the static flag when no input is supplied', () => {
     // Catalog-level checks call `isDestructive(name)` with no arguments; that must
     // keep working and report the safe default rather than throwing.
-    const reg = registryWithSwarm()
-    expect(reg.isDestructive('run_swarm')).toBe(false)
+    expect(registry().isDestructive('swarm_dispatch')).toBe(false)
+  })
+
+  it('never marks the coordination tools destructive', () => {
+    const reg = registry()
+    for (const name of ['swarm_map', 'swarm_note', 'swarm_read_doc', 'swarm_handoff']) {
+      expect(reg.isDestructive(name, { anything: true })).toBe(false)
+    }
+  })
+
+  it('scopes the codebase-specific swarm MAP to the code workspace, but SUBAGENTS to every owner surface', () => {
+    // `swarm_map` ranks a CODEBASE into directory scopes, so it only makes sense
+    // where a project is open. Dispatch + coordination are workspace-agnostic:
+    // launching subagents is how any master agent protects its own context, and
+    // with no project the run is rooted in that workspace's agent data area.
+    const reg = registry()
+    const subagent = ['swarm_dispatch', 'swarm_note', 'swarm_read_doc', 'swarm_handoff']
+    const names = ['swarm_map', ...subagent]
+    const visibleIn = (ws: 'assistant' | 'code' | 'telegram' | 'whatsapp'): string[] =>
+      reg.listFor(ws).map((d) => (d as { function: { name: string } }).function.name)
+
+    // code keeps everything, including the map.
+    for (const name of names) expect(visibleIn('code')).toContain(name)
+
+    for (const ws of ['assistant', 'telegram'] as const) {
+      const vis = visibleIn(ws)
+      expect(vis, `swarm_map must stay code-only (${ws})`).not.toContain('swarm_map')
+      for (const name of subagent) expect(vis, `${name} in ${ws}`).toContain(name)
+    }
+
+    // OWNER OPT-IN: whatsapp now inherits the assistant toolset, so it gets the
+    // SUBAGENT tools too — but swarm_map stays code-only (the assistant lacks it,
+    // so the whatsapp→assistant inheritance never grants it).
+    const wa = visibleIn('whatsapp')
+    expect(wa, 'swarm_map must stay code-only (whatsapp)').not.toContain('swarm_map')
+    for (const name of subagent) expect(wa, `${name} in whatsapp`).toContain(name)
   })
 
   it('leaves tools without destructiveFor answering from their static flag', () => {
@@ -78,6 +111,6 @@ describe('run_swarm destructiveness (Wave 3.5)', () => {
   })
 
   it('treats an unknown tool as non-destructive', () => {
-    expect(new ToolRegistry().isDestructive('nope', { fix: true })).toBe(false)
+    expect(new ToolRegistry().isDestructive('nope', { agents: writing })).toBe(false)
   })
 })

@@ -14,19 +14,6 @@ const log = createLogger('voice:runtime')
 /** How many upcoming units may synthesize in parallel while one plays. */
 const LOOKAHEAD = 2
 
-/**
- * Short lines pre-synthesized during {@link VoiceRuntime.warm} so they replay
- * from cache with ZERO inference latency.
- *
- * The cache was previously never pre-populated, so its own promise ("a repeated
- * line replays instantly") could only pay off the SECOND time a phrase occurred
- * in one session — which for conversational openers is almost never. These are
- * the lines the engine emits on its own initiative (acknowledgement + the
- * thinking backchannel), so they are exactly the ones that must never wait on a
- * model: they exist to cover latency, and would otherwise add some.
- */
-const WARM_PHRASES = ['One moment.', 'Let me check.', 'Got it.', 'Working on it.'] as const
-
 /** One queued speakable unit and its in-flight synthesis. */
 interface Item {
   text: string
@@ -89,6 +76,11 @@ export class VoiceRuntime {
     if (!this.pumping) void this.pump()
   }
 
+  /** Something is queued or being synthesized — it will play unless interrupted. */
+  busy(): boolean {
+    return this.pumping || this.queue.length > 0
+  }
+
   /**
    * Barge-in: flush the queue, cancel every in-flight synth, and tell the
    * renderer to hard-stop + clear its audio queue. One atomic interrupt.
@@ -128,10 +120,9 @@ export class VoiceRuntime {
    * existed), which is the natural moment: the user is about to speak, so there
    * are seconds of genuinely free time.
    *
-   * Two effects: the active engine is fully inference-ready, and {@link WARM_PHRASES}
-   * are synthesized into the cache so the acknowledgement/backchannel lines are
-   * instant. Fully best-effort — every failure degrades to the previous
-   * lazy-load behaviour and is logged, never thrown.
+   * The active engine becomes fully inference-ready. Fully best-effort — every
+   * failure degrades to the previous lazy-load behaviour and is logged, never
+   * thrown.
    */
   async warm(opts: SpeakOptions): Promise<void> {
     const signal = this.ac.signal
@@ -148,46 +139,12 @@ export class VoiceRuntime {
       // Force the heavy graph to exist. Engines without a lazy graph implement
       // this as a no-op-cheap synth, so it is safe to always call.
       if (plugin.warmup) await plugin.warmup(signal)
-      if (signal.aborted) return
-
-      // Pre-seed the cache with the lines the engine says on its own initiative.
-      // Sequential on purpose: these run on a just-loaded model and parallel
-      // inference would compete with the user's first real sentence.
-      const engine = plugin.id
-      for (const phrase of WARM_PHRASES) {
-        if (signal.aborted) return
-        const params = buildSynthParams(phrase, { ...opts, engine })
-        const key = AudioCache.key(engine, params.voice, params.speed, params.noise, params.emotion, phrase)
-        // A previous run already synthesized this line → load it from disk into
-        // memory instead of paying inference again. This is why the FIRST turn
-        // after a cold start can have an instant backchannel.
-        if (await this.cache.load(key)) continue
-        const wav = await this.synthWith(engine, phrase, params, signal)
-        if (wav) this.cache.set(key, wav)
-      }
     } catch (err) {
       // Not user-facing: the fallback (lazy load on first speech) is correct, just
       // slower. But warm-up failing EVERY time is exactly the 3–15 s first-turn
       // cliff this method exists to remove, so it is counted rather than only logged.
       swallow(err, 'voice.tts_warmup_failed', {}, 'warn')
     }
-  }
-
-  /**
-   * Speak a short line ONLY if it is already cached — used for the thinking
-   * backchannel, where the whole point is to cover latency. Returns false when
-   * it is not cached, so the caller stays silent rather than making the user
-   * wait on a model to tell them it is thinking. Never enqueues synthesis.
-   */
-  speakIfCached(text: string, opts: SpeakOptions): boolean {
-    const params = buildSynthParams(text, opts)
-    const key = AudioCache.key(opts.engine, params.voice, params.speed, params.noise, params.emotion, text)
-    const wav = this.cache.get(key)
-    if (!wav) return false
-    this.hooks.onClipEmitted?.(wavDurationMs(wav) + params.prosody.gapMs)
-    this.hooks.onPlaybackEmitted?.()
-    this.bus.emit('voice:audio', this.toDataUrl(wav), params.prosody.gapMs)
-    return true
   }
 
   /** Release every model process (shutdown / engine swap). */

@@ -204,7 +204,17 @@ export function renderSkillIndex(entries: readonly SkillEntry[], prompt: string)
 /** Render `find_skills` results for a tool response. */
 export function renderSearchResults(hits: readonly RankedSkill[], query: string): string {
   if (hits.length === 0) {
-    return `No installed skill matches "${query}". Skills are reference playbooks; proceed without one.`
+    // The highest-signal place to name the escalation path: it fires at the exact
+    // moment the library came up empty, and costs nothing on the turns it does
+    // not. Before this, a miss read as a dead end ("proceed without one") even
+    // though the skill often exists one marketplace search away.
+    return (
+      `No installed skill matches "${query}". Next step: \`load_tools(groups:["skills"])\`, then ` +
+      `\`search_skill_marketplace("${query}")\` to check the live catalog, and ` +
+      '`install_marketplace_skill("<slug>")` if a good one comes back (or `discover_skill_repos` for a ' +
+      'whole library). If the catalog has nothing either, skills are only reference playbooks — proceed ' +
+      'without one and say you looked.'
+    )
   }
   const lines = hits.map(
     (h) => `- ${h.entry.name} [${h.entry.category}]${h.entry.summary ? ` — ${h.entry.summary}` : ''}`

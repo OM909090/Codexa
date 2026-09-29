@@ -34,7 +34,9 @@
  * (unreadable bytes vs unsupported format vs remote-fetch failure).
  */
 
+import net from 'node:net'
 import { createLogger } from '@shared/logger'
+import { isPrivateAddress, safeFetchBinary } from '../security/SafeFetch'
 
 const log = createLogger('provider:image')
 
@@ -473,6 +475,9 @@ export async function cropPngNative(
 /** Ceiling on bytes downloaded for a remote image before giving up (pre-decode,
  *  so above the decoded {@link MAX_BYTES} to allow for compressed formats). */
 const MAX_REMOTE_FETCH_BYTES = 8_000_000
+/** Byte cap handed to `safeFetchBinary`, so the stream is bounded as it is read
+ *  rather than after a whole body has already been buffered in memory. */
+const MAX_REMOTE_IMAGE_BYTES = MAX_REMOTE_FETCH_BYTES
 /** Header+body deadline for a remote image fetch. */
 const REMOTE_FETCH_TIMEOUT_MS = 8_000
 
@@ -483,23 +488,80 @@ const REMOTE_FETCH_TIMEOUT_MS = 8_000
  * the desktop threat model (URLs originate from the user's own agent/history, not
  * arbitrary external input) this blocks the obvious targets.
  */
-function isBlockedImageHost(hostname: string): boolean {
+export function isBlockedImageHost(hostname: string): boolean {
   const h = hostname.toLowerCase().replace(/^\[|\]$/g, '')
   if (!h) return true
   if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) return true
   if (h === '0.0.0.0' || h === '::1' || h === '::') return true
-  if (h === '169.254.169.254' || h === 'metadata.google.internal') return true // cloud metadata endpoints
-  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h)
-  if (v4) {
-    const a = Number(v4[1])
-    const b = Number(v4[2])
+  if (h === 'metadata.google.internal') return true // cloud metadata endpoint by name
+  // Normalise EVERY legal IPv4 spelling to its 32-bit value before deciding.
+  //
+  // The check used to match only dotted-quad, so `http://127.1/`, `http://2130706433/`,
+  // `http://0x7f000001/` and `http://[::ffff:169.254.169.254]/` all sailed past it
+  // — and those forms are exactly what an SSRF probe reaches for. `inet_aton`
+  // semantics (which is what the OS resolver and curl implement) accept 1-, 2-, 3-
+  // and 4-part addresses in decimal, octal or hex, so the guard has to as well.
+  const v4 = parseIPv4Any(h) ?? parseIPv4Any(ipv4MappedPart(h) ?? '')
+  if (v4 !== null) {
+    const a = (v4 >>> 24) & 0xff
+    const b = (v4 >>> 16) & 0xff
     if (a === 127 || a === 10 || a === 0) return true // loopback / private / "this host"
-    if (a === 169 && b === 254) return true // link-local
+    if (a === 169 && b === 254) return true // link-local, incl. 169.254.169.254 metadata
     if (a === 192 && b === 168) return true // private
     if (a === 172 && b >= 16 && b <= 31) return true // private
+    if (a >= 224) return true // multicast / reserved
   }
-  if (h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80')) return true // IPv6 ULA / link-local
+  // IPv6: delegate to the ONE numeric decoder in SafeFetch rather than matching
+  // string prefixes here. The prefix test this replaces (`fc`/`fd`/`fe80`) plus
+  // the dotted-only `ipv4MappedPart` above missed every other spelling —
+  // `[0:0:0:0:0:0:0:1]` (loopback), `[::ffff:a9fe:a9fe]` (the cloud metadata
+  // endpoint in hex), NAT64 and 6to4 all resolved to "not blocked" here even
+  // after the same bug was fixed in SafeFetch. Two guards, one rule.
+  if (net.isIP(h) !== 0) return isPrivateAddress(h)
   return false
+}
+
+/** The embedded IPv4 of an IPv4-mapped/compatible IPv6 literal, e.g. `::ffff:127.0.0.1`. */
+function ipv4MappedPart(h: string): string | null {
+  const m = /^::(?:ffff:)?((?:\d{1,3}\.){3}\d{1,3})$/.exec(h)
+  return m?.[1] ?? null
+}
+
+/**
+ * Parse any `inet_aton`-style IPv4 spelling into a 32-bit host-order number, or
+ * null when the string is not an IPv4 address at all.
+ *
+ * Accepts 1–4 dot-separated parts, each decimal, octal (`0…`) or hex (`0x…`):
+ *   `127.0.0.1` · `127.1` · `2130706433` · `0x7f000001` · `017700000001`
+ * The final part absorbs the remaining low-order bytes, which is what makes
+ * `127.1` mean 127.0.0.1.
+ */
+function parseIPv4Any(h: string): number | null {
+  if (!h || !/^[0-9a-fx.]+$/i.test(h)) return null
+  const parts = h.split('.')
+  if (parts.length === 0 || parts.length > 4) return null
+  const nums: number[] = []
+  for (const raw of parts) {
+    if (raw === '') return null
+    let n: number
+    if (/^0[xX][0-9a-fA-F]+$/.test(raw)) n = parseInt(raw.slice(2), 16)
+    else if (/^0[0-7]+$/.test(raw)) n = parseInt(raw.slice(1), 8)
+    else if (/^\d+$/.test(raw)) n = parseInt(raw, 10)
+    else return null
+    if (!Number.isSafeInteger(n) || n < 0) return null
+    nums.push(n)
+  }
+  const last = nums[nums.length - 1]
+  if (last === undefined) return null
+  // Leading parts are single bytes; the last absorbs the rest of the 32 bits.
+  const leading = nums.slice(0, -1)
+  if (leading.some((n) => n > 0xff)) return null
+  const maxLast = 2 ** (8 * (4 - leading.length))
+  if (last >= maxLast) return null
+  let value = 0
+  for (const n of leading) value = (value << 8) | n
+  value = value * maxLast + last
+  return value >>> 0
 }
 
 /**
@@ -520,45 +582,67 @@ async function normalizeRemoteImage(url: string): Promise<string | null> {
     log.warn('remote image dropped: unparseable URL')
     return null
   }
+  // Cheap name-based pre-check first: it rejects the obvious literals without a
+  // DNS round-trip and gives a precise log line.
   if (isBlockedImageHost(hostname)) {
     log.warn(`remote image dropped: host ${hostname} blocked by the SSRF guard`)
     return null
   }
   try {
-    const res = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(REMOTE_FETCH_TIMEOUT_MS) })
-    if (!res.ok) {
+    // Through `safeFetchBinary`, NOT a bare `fetch`.
+    //
+    // `isBlockedImageHost` is a STRING check on the hostname — its own doc comment
+    // says a full resolve-and-check is "out of scope" — so `http://evil.test/x.png`
+    // whose A record points at 169.254.169.254 passed it. The bare fetch then used
+    // `redirect: 'follow'`, so the redirect chain was followed by undici with only
+    // a post-hoc re-check of the FINAL url, and the bytes were handed to the LLM.
+    // That last part is what makes this more than a probe: the response body is
+    // re-encoded into the prompt, so an internal endpoint's contents are exfiltrated
+    // to the model.
+    //
+    // `safeFetchBinary` resolves DNS, rejects any non-public address, PINS the
+    // socket to the vetted IP (closing the rebinding window), validates EVERY
+    // redirect hop rather than just the last, and enforces a byte cap.
+    const res = await safeFetchBinary(url, {
+      timeoutMs: REMOTE_FETCH_TIMEOUT_MS,
+      maxBytes: MAX_REMOTE_IMAGE_BYTES
+    })
+    if (res.status < 200 || res.status >= 300) {
       log.warn(`remote image dropped: HTTP ${res.status} fetching ${hostname}`)
       return null
     }
-    // A redirect could have landed on an internal host (the pre-fetch guard only
-    // saw the ORIGINAL url). Re-validate the FINAL url's host to close a
-    // redirect-to-metadata blind SSRF.
-    if (res.url) {
+    // Belt-and-braces on the FINAL url. `safeFetchBinary` already validated every
+    // hop with a DNS resolve, so this is now a second, cheaper check rather than
+    // the only one — which is what it used to be.
+    if (res.finalUrl) {
       try {
-        if (isBlockedImageHost(new URL(res.url).hostname)) {
+        if (isBlockedImageHost(new URL(res.finalUrl).hostname)) {
           log.warn('remote image dropped: redirected to a host blocked by the SSRF guard')
           return null
         }
       } catch (err) {
-        // An unparseable final URL means the redirect target can't be re-checked
-        // against the SSRF blocklist. The content-type + magic-byte checks below
-        // still apply, so this is a degraded — not skipped — verification.
+        // An unparseable final URL cannot be re-checked by NAME here; the per-hop
+        // DNS validation inside safeFetchBinary already applied, and the
+        // content-type + magic-byte checks below still do.
         log.warn('remote image: could not re-check the redirect target host:', err)
       }
     }
     // Reject obvious non-images early via the declared content type (HTML/JSON/…),
     // but never TRUST it — the magic-byte sniff below is authoritative.
-    const ctype = (res.headers.get('content-type') ?? '').toLowerCase().trim()
+    const ctype = res.contentType.toLowerCase().trim()
     if (ctype && !ctype.startsWith('image/')) {
       log.warn(`remote image dropped: non-image content-type "${ctype}" from ${hostname}`)
       return null
     }
-    const ab = await res.arrayBuffer()
-    if (ab.byteLength === 0 || ab.byteLength > MAX_REMOTE_FETCH_BYTES) {
-      log.warn(`remote image dropped: body ${ab.byteLength} bytes is empty or over the ${MAX_REMOTE_FETCH_BYTES}-byte fetch cap`)
+    if (res.truncated) {
+      log.warn(`remote image dropped: body exceeded the ${MAX_REMOTE_IMAGE_BYTES}-byte cap`)
       return null
     }
-    const buf = Buffer.from(ab)
+    const buf = res.buffer
+    if (buf.byteLength === 0 || buf.byteLength > MAX_REMOTE_FETCH_BYTES) {
+      log.warn(`remote image dropped: body ${buf.byteLength} bytes is empty or over the ${MAX_REMOTE_FETCH_BYTES}-byte fetch cap`)
+      return null
+    }
     const sniffed = sniffImageType(buf)
     if (!sniffed) {
       log.warn(`remote image dropped: ${buf.length} bytes from ${hostname} are not a recognized image`)

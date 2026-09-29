@@ -29,21 +29,38 @@ export function useKnowledge(filter: KgFilter) {
   const filterKey = JSON.stringify(filter)
   const filterRef = useRef(filter)
   filterRef.current = filter
+  // Bumped on every filter change and on unmount. The graph query is slow (it runs
+  // a correlated degree subquery), so two loads are routinely in flight at once —
+  // and with no guard the SLOWER one wrote last, leaving the view showing results
+  // for a filter the user had already moved off. It also set state after unmount.
+  const epoch = useRef(0)
 
   const load = useCallback(() => {
     if (!hasBridge) {
       setState((s) => ({ ...s, loading: false }))
       return
     }
+    const mine = epoch.current
     void codexa
       .getKnowledgeGraph(filterRef.current)
-      .then(({ graph, stats }) => setState((s) => ({ ...s, graph, stats, loading: false })))
-      .catch(() => setState((s) => ({ ...s, loading: false })))
+      .then(({ graph, stats }) => {
+        if (mine !== epoch.current) return
+        setState((s) => ({ ...s, graph, stats, loading: false }))
+      })
+      .catch(() => {
+        if (mine !== epoch.current) return
+        setState((s) => ({ ...s, loading: false }))
+      })
   }, [])
 
   useEffect(() => {
+    // Invalidate anything still in flight for the PREVIOUS filter.
+    epoch.current++
     setState((s) => ({ ...s, loading: true }))
     load()
+    return () => {
+      epoch.current++
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filterKey])
 
@@ -61,17 +78,31 @@ export function useKnowledge(filter: KgFilter) {
     }
   }, [load])
 
-  const reindex = useCallback(async () => {
-    if (!hasBridge) return
+  /**
+   * Manual reindex. Resolves TRUE on success and FALSE on failure — it does not
+   * reject, so no caller has to guard against an unhandled rejection, but a
+   * failure is still reportable.
+   *
+   * It used to resolve `undefined` in BOTH cases, which made the caller's
+   * `.catch(() => pushToast('Reindex failed'))` unreachable: every failed reindex
+   * showed the green "Knowledge graph reindexed" toast. The user explicitly asked
+   * for this action, so it has to be able to say it did not happen.
+   */
+  const reindex = useCallback(async (): Promise<boolean> => {
+    // No bridge = the action genuinely did not run, so report it as a failure
+    // rather than as a silent success.
+    if (!hasBridge) return false
     setState((s) => ({ ...s, reindexing: true }))
     try {
       await codexa.reindexKnowledge()
       load()
+      return true
     } catch (err) {
       // A failed reindex must not become an unhandled rejection, and the `finally`
       // still clears the spinner — but the user EXPLICITLY asked for this, so
       // "nothing happened" is now recorded and counted instead of erased.
       swallow(err, 'ui.knowledge_reindex_failed', {}, 'warn')
+      return false
     } finally {
       setState((s) => ({ ...s, reindexing: false }))
     }

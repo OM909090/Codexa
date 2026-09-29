@@ -7,6 +7,7 @@ import { tmpdir, homedir } from 'node:os'
 import { join } from 'node:path'
 import { createLogger } from '@shared/logger'
 import { scrubSecretEnv } from '../security/EnvScrubber'
+import { venvPython, augmentedPath } from '../core/paths'
 
 const log = createLogger('voice:wake')
 
@@ -34,7 +35,7 @@ export interface WakeWordHandlers {
 }
 
 const WORKER_SCRIPT = String.raw`
-import sys, os, json, time, tempfile, queue, threading
+import sys, os, json, time, tempfile, uuid, queue, threading
 def emit(o):
     sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
 def err(msg):
@@ -174,8 +175,19 @@ while True:
             emit({"event": "cancelled"})
             continue
         try:
-            path = os.path.join(tempfile.gettempdir(), "codexa-wake-%d.wav" % int(time.time() * 1000))
+            # The captured utterance is a RECORDING OF THE USER. It used to be
+            # written to the shared temp dir under a predictable, time-derived name
+            # with the default umask (world-readable 0644), so any local account
+            # could both guess the path and read the audio. Write it into the
+            # engine's own mkdtemp directory (0700) under a random name, and chmod
+            # 0600, so only this user can read it.
+            out_dir = os.environ.get("CODEXA_WAKE_DIR") or tempfile.gettempdir()
+            path = os.path.join(out_dir, "utt-%s.wav" % uuid.uuid4().hex)
             sf.write(path, audio, SR)
+            try:
+                os.chmod(path, 0o600)
+            except Exception:
+                pass
             emit({"event": "utterance", "wav": path})
         except Exception as e:
             err("write-failed: " + repr(e))
@@ -259,7 +271,13 @@ export class WakeWordEngine {
   }
 
   private spawnWorker(py: string, scriptPath: string): void {
-    const proc = spawn(py, ['-u', scriptPath], { env: voiceEnv() })
+    // `CODEXA_WAKE_DIR` points the worker at our own mkdtemp directory (mode 0700)
+    // so captured utterances are not written into the world-readable shared temp
+    // dir. `stop()`/`dispose()` removes this directory, which also sweeps any clip
+    // the consumer did not get to delete.
+    const proc = spawn(py, ['-u', scriptPath], {
+      env: { ...voiceEnv(), ...(this.workDir ? { CODEXA_WAKE_DIR: this.workDir } : {}) }
+    })
     this.proc = proc
 
     proc.stdout.setEncoding('utf8')
@@ -379,7 +397,7 @@ export class WakeWordEngine {
   private cachedPython: string | null | undefined
   private async python(): Promise<string | null> {
     if (this.cachedPython !== undefined) return this.cachedPython
-    const venvPy = join(homedir(), '.config', 'codexa', 'venv', 'bin', 'python')
+    const venvPy = venvPython()
     const candidates = [venvPy, process.env.CODEXA_PYTHON].filter(Boolean) as string[]
     for (const cmd of candidates) {
       if (cmd === venvPy && !existsSync(venvPy)) continue
@@ -409,8 +427,8 @@ function probe(cmd: string): Promise<void> {
  *  sounddevice + any of their transitive deps) — same rationale as
  *  `pythonRuntime.ts`'s `voiceEnv`, duplicated here for that reason. */
 function voiceEnv(): NodeJS.ProcessEnv {
-  const extra = ['/usr/local/bin', '/opt/homebrew/bin', `${process.env.HOME ?? ''}/.local/bin`]
-  const merged = [process.env.PATH ?? '', ...extra].filter(Boolean).join(':')
+  const extra = ['/usr/local/bin', '/opt/homebrew/bin', join(homedir(), '.local', 'bin')]
+  const merged = augmentedPath(extra)
   return {
     ...scrubSecretEnv(process.env),
     PATH: merged,

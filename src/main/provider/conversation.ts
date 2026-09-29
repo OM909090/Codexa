@@ -105,17 +105,24 @@ function repairToolPairs(msgs: ChatMessage[]): ChatMessage[] {
   )
 }
 
-/** Strip image content from every image-bearing turn except the most recent. */
+/** Strip image content from every image-bearing turn except the most recent few. */
 function pruneOldImages(msgs: ChatMessage[]): void {
-  let seenLatest = false
+  // Keep the 3 most recent image-bearing turns, not just 1. A vision agent
+  // driving browser/desktop compares BEFORE/AFTER screenshots across steps
+  // ("did the click land?"), and keeping only the newest blinds every such
+  // comparison the moment a second capture arrives — the model then re-captures
+  // in a loop insisting it cannot see. 3 frames is still bounded (each is a flat
+  // ~1.4k-token reservation) while preserving the working visual register.
+  const KEEP_RECENT_IMAGES = 3
+  let kept = 0
   for (let i = msgs.length - 1; i >= 0; i--) {
     const m = msgs[i]
     if (!m) continue
     const here =
       (m.images?.length ?? 0) > 0 || Boolean(m.toolResults?.some((r) => r.images && r.images.length > 0))
     if (!here) continue
-    if (!seenLatest) {
-      seenLatest = true
+    if (kept < KEEP_RECENT_IMAGES) {
+      kept++
       continue
     }
     if (m.images) m.images = undefined
@@ -125,6 +132,98 @@ function pruneOldImages(msgs: ChatMessage[]): void {
 
 /** Marker appended to any field trimmed by the context-fitting safety net. */
 const TRUNCATION_MARKER = '\n\n…[truncated to fit the model context window]'
+
+/**
+ * In-band notice prefixed onto the OLDEST retained turn whenever older turns were
+ * dropped to fit the window.
+ *
+ * WHY THIS EXISTS: the trim used to be completely SILENT — the model received a
+ * conversation that simply began mid-task with no indication anything was missing.
+ * A model that does not know it lost information CONFABULATES the gap (it "recalls"
+ * decisions and file contents that are no longer in front of it) instead of
+ * re-reading. Stating the loss plainly converts a hallucination into a tool call.
+ * This is prompt-side only: it is applied to a CLONE, so persisted session history
+ * is never mutated, and it is re-derived on every request build (it can never
+ * accumulate).
+ *
+ * LOSSLESS-ENOUGH FORM: the notice now carries a MANIFEST of what was dropped —
+ * how many turns, which tools ran, which files they touched, and the opening
+ * user intents verbatim (bounded) — so the model knows exactly what it can no
+ * longer see and, critically, HOW to get it back (re-read the listed file, rerun
+ * the listed search). A generic "some turns were trimmed" still invites guessing;
+ * "12 turns dropped incl. read_file package.json + run_command npm test" invites
+ * a tool call. Built from the dropped slice the caller hands over (see
+ * {@link fitToContext}); when absent, degrades to the generic wording.
+ */
+const TRIM_NOTICE_PREFIX = '[CONTEXT NOTICE:'
+const TRIM_NOTICE_GENERIC =
+  `${TRIM_NOTICE_PREFIX} earlier turns of this conversation were trimmed to fit the model context window, so ` +
+  'you are NOT seeing the full history. Do NOT guess or claim to recall specifics from the missing part. If you ' +
+  'need something from earlier — a file, a value, a decision — re-read it with a tool (read_file / ' +
+  'search_workspace / search_knowledge) or ask. Any session summary above covers only the gist.]'
+
+/** Max manifest chars appended to the trim notice (bounded so the notice itself
+ *  can't blow the budget it exists to enforce). */
+const TRIM_MANIFEST_CHARS = 2_000
+
+/**
+ * Build the lossless-enough manifest for `dropped` (oldest → newest): turn
+ * count, distinct tool names, file-ish tool args, and the first user intents.
+ * Pure + cheap (string scans only) so it stays safe on the wire hot path.
+ */
+function describeDropped(dropped: ChatMessage[]): string {
+  if (dropped.length === 0) return ''
+  const tools: string[] = []
+  const files: string[] = []
+  const intents: string[] = []
+  const PATH_KEYS = ['path', 'file', 'filePath', 'filename', 'source', 'src', 'dir', 'directory']
+  for (const m of dropped) {
+    for (const t of m.toolUses ?? []) {
+      if (t.name && !tools.includes(t.name)) {
+        tools.push(t.name)
+        if (tools.length >= 20) break
+      }
+      const input = t.input ?? {}
+      for (const k of PATH_KEYS) {
+        const v = input[k]
+        if (typeof v === 'string' && v.trim() && !files.includes(v.trim())) {
+          files.push(v.trim())
+          if (files.length >= 20) break
+        }
+      }
+    }
+    if (m.role === 'user' && !(m.toolResults?.length) && m.content?.trim() && intents.length < 3) {
+      // Strip our own older trim notice: a re-fit of an already-noticed tail
+      // would otherwise nest '[CONTEXT NOTICE:' inside the new manifest's
+      // quoted intents, breaking the no-stack invariant (and looking absurd).
+      let raw = m.content.trim().replace(/\s+/g, ' ')
+      if (raw.startsWith(TRIM_NOTICE_PREFIX)) {
+        // Slice after the notice's CLOSING bracket (its last `]`, since quoted
+        // intents inside may contain their own): slicing at the first would
+        // present mid-notice boilerplate as the user's "earliest request".
+        // Over-trimming when the original itself holds `]` only drops quote
+        // text — never fabricates it.
+        const end = raw.lastIndexOf(']')
+        raw = (end >= 0 ? raw.slice(end + 1) : '').trim()
+        if (!raw || raw.startsWith(TRIM_NOTICE_PREFIX)) continue
+      }
+      intents.push(raw.length > 240 ? `${raw.slice(0, 239)}…` : raw)
+    }
+  }
+  const parts: string[] = [`${dropped.length} earlier turn(s) trimmed to fit the window`]
+  if (tools.length > 0) parts.push(`tools dropped: ${tools.join(', ')}`)
+  if (files.length > 0) parts.push(`files touched in dropped turns: ${files.join(', ')}`)
+  if (intents.length > 0) parts.push(`earliest requests: ${intents.map((s) => `"${s}"`).join(' | ')}`)
+  parts.push(
+    'You are NOT seeing the full history. Do NOT guess or claim to recall specifics from the missing part — ' +
+      're-read anything you need with a tool (read_file / search_workspace / search_knowledge) or ask.'
+  )
+  let out = `${TRIM_NOTICE_PREFIX} ${parts.join('. ')}]`
+  if (out.length > TRIM_NOTICE_PREFIX.length + TRIM_MANIFEST_CHARS + 2) {
+    out = `${out.slice(0, TRIM_NOTICE_PREFIX.length + TRIM_MANIFEST_CHARS)}…]`
+  }
+  return out
+}
 
 /** Coarse chars-per-token expansion used ONLY to convert a token budget into a
  *  character ceiling for the truncation safety net. The fit DECISION itself is
@@ -148,7 +247,23 @@ export function fitToContext(
   maxTokens: number,
   reservedTokens: number
 ): ChatMessage[] {
-  const budget = Math.max(2_000, contextLength - maxTokens - reservedTokens - 2_000)
+  // Room left for history after the output reservation, the system prompt + tool
+  // schemas, and a 2k safety margin.
+  const available = contextLength - maxTokens - reservedTokens - 2_000
+  // The 2k FLOOR must not exceed what the window can actually hold.
+  //
+  // It used to be unconditional (`Math.max(2_000, available)`), which is right
+  // when the window is merely tight but wrong when the fixed overhead genuinely
+  // does not leave 2k: on a small local window `available` went NEGATIVE and the
+  // floor then forced 2,000 tokens of history into a request that was already
+  // full, producing a request larger than the window and a hard provider 400.
+  // Forcing a floor cannot create room that does not exist.
+  //
+  // When the floor does not fit, fall back to the real remainder (dropping the
+  // safety margin, which exists to absorb estimator error, not to be mandatory)
+  // and clamp at 0. Zero history is degraded but VALID — and `TRIM_NOTICE` below
+  // tells the model its history was trimmed, so it re-reads instead of inventing.
+  const budget = available >= 2_000 ? available : Math.max(0, contextLength - maxTokens - reservedTokens)
 
   // Walk newest → oldest, keeping messages until the budget is exhausted.
   let total = 0
@@ -208,16 +323,106 @@ export function fitToContext(
         : [{ role: 'user', content: CONTINUATION }]
   }
 
+  // TELL THE MODEL the history was trimmed — WITH a manifest of what left.
+  // Older turns were dropped for budget (`start > 0`), and staying silent about
+  // it is what let the model confabulate the missing part instead of re-reading
+  // it (see describeDropped). Applied to a CLONE of the oldest retained turn —
+  // which the cleaning above guarantees is a plain `user` turn — so message
+  // count, roles, and tool pairing are unchanged and durable history is never
+  // mutated. The manifest names the dropped tools/files/intents so the model can
+  // re-fetch them instead of inventing them.
+  //
+  // `noticeLen` is the exact length of the notice just prepended (0 when the
+  // head already carried one from a previous fit): the token-space enforcement
+  // below must preserve the notice byte-for-byte and may only shrink the
+  // original content after it.
+  let noticeLen = 0
+  if (start > 0 && tail.length > 0) {
+    const head = tail[0]
+    if (head && head.role === 'user' && !(head.content ?? '').startsWith(TRIM_NOTICE_PREFIX)) {
+      const notice = describeDropped(messages.slice(0, start)) || TRIM_NOTICE_GENERIC
+      const merged = head.content ? `${notice}\n\n${head.content}` : notice
+      noticeLen = notice.length
+      tail = [{ ...head, content: merged }, ...tail.slice(1)]
+    }
+  }
+
   // Safety net: the newest turn is ALWAYS retained (the loop above never trims
   // index length-1), so a single oversized final turn — a huge pasted file, a
   // giant tool_result — could still overflow the window and earn a hard 400. If
   // the retained tail alone exceeds the budget, truncate the text-bearing fields
   // of its largest message so the request fits instead of failing outright.
-  const tailTokens = tail.reduce((n, m) => n + estimateMessageTokens(m), 0)
+  //
+  // NOTE the notice above is part of the fitted cost: the manifest makes the
+  // oldest retained turn larger than the walk measured, so on a tight window the
+  // merge alone can push ~tens of tokens over budget. The char-space truncator
+  // below is deliberately generous (4 chars/token upper bound) and can pass a
+  // tail that is still over in TOKEN space when the notice is punctuation-dense
+  // (it estimates at ~3.1 chars/token). The token-space enforcement after it
+  // closes that gap while keeping the notice itself intact — the notice is the
+  // anti-hallucination part and must never be the thing that gets cut.
+  let tailTokens = tail.reduce((n, m) => n + estimateMessageTokens(m), 0)
   if (tailTokens > budget && tail.length > 0) {
     tail = truncateTailToBudget(tail, budget)
+    tailTokens = tail.reduce((n, m) => n + estimateMessageTokens(m), 0)
+  }
+  if (tailTokens > budget && tail.length > 0) {
+    tail = enforceTokenFit(tail, budget, noticeLen)
   }
   return tail
+}
+
+/**
+ * Token-space enforcement for the fitted tail: shrink from the END of the
+ * oldest retained turn's original content (never the leading trim notice) until
+ * the tail fits `budget`. The char-space truncator above can leave a small
+ * token-space overflow when punctuation-dense text (like the trim manifest)
+ * estimates below 4 chars/token; this closes it deterministically so
+ * `historyTokens + reserved + output <= window` always holds.
+ *
+ * `knownNoticeLen` is the exact length of a notice prepended by this same call
+ * (0 when the head already carried one from a previous fit): the notice is
+ * preserved byte-for-byte and only the original content after it may shrink.
+ */
+function enforceTokenFit(tail: ChatMessage[], budget: number, knownNoticeLen = 0): ChatMessage[] {
+  // Degenerate window (budget 0): no history can fit, and the single synthetic
+  // boundary (or lone newest turn) is already the minimal VALID request.
+  // Trimming it further would break the provider's non-empty requirement to
+  // satisfy an unsatisfiable budget — strictly worse. Leave it as-is.
+  if (budget <= 0) return tail
+  if (tail.length === 1 && (tail[0]?.content ?? '').includes('Continuing the task')) return tail
+  const out = tail.map((m) => ({ ...m }))
+  for (let guard = 0; guard < 8; guard++) {
+    const total = out.reduce((n, m) => n + estimateMessageTokens(m), 0)
+    const overflow = total - budget
+    if (overflow <= 0) break
+    const head = out[0]
+    if (!head || head.role !== 'user' || !(head.content ?? '')) break
+    const content = head.content ?? ''
+    // Preserve the notice byte-for-byte: prefer the EXACT length when this call
+    // prepended it (truncateTailToBudget above only ever cuts field ENDS, so a
+    // surviving prefix is still the notice verbatim). Otherwise — a re-fit of an
+    // already-noticed tail — fall back to the closing bracket (last, so quoted
+    // `]` inside can't truncate the guard short). Only the original content
+    // after the notice may shrink.
+    let keepPrefix = content.length
+    if (knownNoticeLen > 0 && content.startsWith(TRIM_NOTICE_PREFIX)) {
+      keepPrefix = Math.min(knownNoticeLen, content.length)
+    } else if (content.startsWith(TRIM_NOTICE_PREFIX)) {
+      const end = content.lastIndexOf(']')
+      keepPrefix = end >= 0 ? end + 1 : TRIM_NOTICE_PREFIX.length
+    } else {
+      keepPrefix = 0
+    }
+    const minLen = keepPrefix + (content.length > keepPrefix + 2 ? 2 : 0)
+    // Cut enough chars for the token overflow plus margin for estimator
+    // nonlinearity (punctuation-dense slices estimate under 4 chars/token).
+    const cutChars = Math.ceil(overflow * 4) + 64
+    const targetLen = Math.max(minLen, content.length - cutChars)
+    if (targetLen >= content.length) break
+    head.content = content.slice(0, targetLen) + (targetLen > keepPrefix ? TRUNCATION_MARKER : '')
+  }
+  return out
 }
 
 /**

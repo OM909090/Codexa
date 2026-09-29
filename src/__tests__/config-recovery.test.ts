@@ -12,6 +12,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { ConfigService } from '../main/core/ConfigService'
+import { RETIRED_SEARCH_ENGINE_DEFAULT } from '../shared/settings'
 
 describe('ConfigService — corrupt/forward-version settings recovery', () => {
   let dir: string
@@ -73,5 +74,68 @@ describe('ConfigService — corrupt/forward-version settings recovery', () => {
     expect(cfg.get().provider.temperature).toBe(0.5)
     const backups = fs.readdirSync(dir).filter((f) => f.startsWith('settings.json.corrupt-'))
     expect(backups.length).toBe(0)
+  })
+})
+
+/**
+ * Boot-time migration of the retired `search.engines` default.
+ *
+ * THE BUG: `search.engines` defaulted to a fixed six-engine list that mixed
+ * general-web engines with the `github`/`stackoverflow` IT verticals, and the
+ * web-search tool pins it onto EVERY query (`engines=` overrides SearXNG's own
+ * category routing). A current-affairs search therefore spent result slots on code
+ * verticals, which return unrelated hits with empty snippets — and the tool does
+ * no relevance re-ranking, so whatever came back was what the model read.
+ *
+ * WHY A MIGRATION AND NOT JUST A NEW DEFAULT: a zod default only applies to an
+ * ABSENT field. This value was materialized into every settings.json the first
+ * time it was written, so changing the default would have fixed new installs and
+ * left every existing one pinned to the bad mix.
+ */
+describe('ConfigService — retired search.engines default', () => {
+  let dir: string
+  const file = (): string => path.join(dir, 'settings.json')
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codexa-cfg-engines-'))
+  })
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('clears the retired list on load so SearXNG selects engines per query', () => {
+    fs.writeFileSync(file(), JSON.stringify({ search: { engines: RETIRED_SEARCH_ENGINE_DEFAULT } }))
+    expect(new ConfigService(dir).get().search.engines).toBe('')
+  })
+
+  it('persists the cleared value, so it does not have to be re-migrated every boot', () => {
+    fs.writeFileSync(file(), JSON.stringify({ search: { engines: RETIRED_SEARCH_ENGINE_DEFAULT } }))
+    new ConfigService(dir)
+    expect(JSON.parse(fs.readFileSync(file(), 'utf8')).search.engines).toBe('')
+  })
+
+  it('leaves a USER-CHOSEN engine list alone', () => {
+    // Only the exact retired string is touched — a deliberate narrow engine set is
+    // a legitimate preference and must survive.
+    fs.writeFileSync(file(), JSON.stringify({ search: { engines: 'duckduckgo' } }))
+    expect(new ConfigService(dir).get().search.engines).toBe('duckduckgo')
+  })
+
+  it('leaves the rest of the search section untouched while migrating', () => {
+    fs.writeFileSync(
+      file(),
+      JSON.stringify({
+        search: { enabled: false, endpoint: 'http://127.0.0.1:8888', engines: RETIRED_SEARCH_ENGINE_DEFAULT, maxResults: 25 }
+      })
+    )
+    const s = new ConfigService(dir).get().search
+    expect(s.engines).toBe('')
+    expect(s.enabled).toBe(false)
+    expect(s.endpoint).toBe('http://127.0.0.1:8888')
+    expect(s.maxResults).toBe(25)
+  })
+
+  it('defaults a FRESH install to empty (no engine pinning)', () => {
+    expect(new ConfigService(dir).get().search.engines).toBe('')
   })
 })

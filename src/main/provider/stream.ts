@@ -36,6 +36,63 @@ function noteMalformed(data: string): void {
   malformedSinceLastLog = 0
 }
 
+/**
+ * How long the stream may go with NO bytes arriving before it is treated as dead.
+ *
+ * Deliberately an IDLE deadline, not a total one. `ProviderGateway.fetchChat`
+ * bounds only header acquisition (time-to-first-byte) on purpose, so that a
+ * legitimately long generation is never truncated — but that left the BODY
+ * unbounded, so a provider or proxy that sent headers and then stalled forever
+ * produced a turn that hung indefinitely: no text, no error, and one of the
+ * global provider-concurrency permits held for the whole time
+ * (`ProviderSemaphore` only releases on completion or abort). An idle timer keeps
+ * the long-generation guarantee — every delta resets it — while still bounding a
+ * stream that has genuinely stopped producing.
+ *
+ * 90s is far above any normal inter-token gap, including a slow reasoning model's
+ * pause before its first visible token, which the header timeout does not cover.
+ */
+const STREAM_IDLE_TIMEOUT_MS = 90_000
+
+/**
+ * Longest a stream may keep delivering bytes WITHOUT a single `data:` event.
+ *
+ * SSE comment lines (`: keep-alive`, `: OPENROUTER PROCESSING`) arrive as bytes
+ * and reset the idle deadline above. A relay whose upstream had died but whose
+ * keep-alive loop kept running therefore held the turn, and its concurrency
+ * slot, forever. This bounds that case. It is generous on purpose: some
+ * reasoning models think for minutes before their first token while a relay
+ * keeps the connection warm.
+ */
+export const STREAM_NO_DATA_TIMEOUT_MS = 10 * 60_000
+
+/**
+ * A provider stream stopped producing. Typed so the adapters can report it as a
+ * NETWORK failure (a resumable transport problem) instead of an unclassified
+ * error string.
+ */
+export class ProviderStreamStallError extends Error {
+  readonly code = 'STREAM_STALLED'
+  constructor(message: string) {
+    super(message)
+    this.name = 'ProviderStreamStallError'
+  }
+}
+
+/** Reject if `p` does not settle within `ms`; the timer is always cleared. */
+function withIdleDeadline<T>(p: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(
+      () => reject(new ProviderStreamStallError(`provider stream stalled — no data for ${Math.round(ms / 1000)}s`)),
+      ms
+    )
+  })
+  return Promise.race([p, deadline]).finally(() => {
+    if (timer) clearTimeout(timer)
+  })
+}
+
 /** Pull successive Uint8Array chunks from either a web ReadableStream or a Node Readable. */
 async function* readChunks(
   body: ReadableStream<Uint8Array> | NodeJS.ReadableStream
@@ -45,7 +102,12 @@ async function* readChunks(
     const reader = (body as ReadableStream<Uint8Array>).getReader()
     try {
       for (;;) {
-        const { done, value } = await reader.read()
+        // Each individual read is bounded, so the clock resets on every chunk:
+        // a stream that keeps producing is never interrupted, one that stops is.
+        // A throw here propagates to the caller's catch, which turns it into a
+        // visible `{type:'error'}` — and the `finally` below cancels the reader,
+        // tearing down the socket and releasing the concurrency permit.
+        const { done, value } = await withIdleDeadline(reader.read(), STREAM_IDLE_TIMEOUT_MS)
         if (done) break
         if (value) yield value
       }
@@ -70,7 +132,7 @@ async function* readChunks(
     if (typeof chunk === 'string') {
       yield new TextEncoder().encode(chunk)
     } else {
-      yield chunk as Uint8Array
+      yield chunk
     }
   }
 }
@@ -84,6 +146,8 @@ export async function* parseSSE(
 ): AsyncGenerator<unknown> {
   const decoder = new TextDecoder()
   let buffer = ''
+  // Last time a `data:` line arrived. Comments and blank lines do not count.
+  let lastDataAt = Date.now()
 
   for await (const chunk of readChunks(body)) {
     buffer += decoder.decode(chunk, { stream: true })
@@ -103,6 +167,7 @@ export async function* parseSSE(
 
       const line = rawLine.replace(/\r$/, '').trim()
       if (line === '' || !line.startsWith('data:')) continue
+      lastDataAt = Date.now()
 
       const data = line.slice('data:'.length).trim()
       if (data === '[DONE]') return
@@ -116,6 +181,14 @@ export async function* parseSSE(
         void err
         noteMalformed(data)
       }
+    }
+
+    // Bytes are still arriving (so the idle deadline keeps resetting), but only
+    // keep-alive comments: the upstream behind the relay may be gone.
+    if (Date.now() - lastDataAt > STREAM_NO_DATA_TIMEOUT_MS) {
+      throw new ProviderStreamStallError(
+        `provider stream stalled — only keep-alives, no data for ${Math.round(STREAM_NO_DATA_TIMEOUT_MS / 60_000)} min`
+      )
     }
   }
 

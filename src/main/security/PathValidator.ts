@@ -17,6 +17,7 @@ import { realpathSync, statSync } from 'node:fs'
 import { isAbsolute, resolve, sep, normalize } from 'node:path'
 import { homedir } from 'node:os'
 import { createLogger } from '@shared/logger'
+import { dataDir } from '../core/paths'
 
 const log = createLogger('security:path')
 
@@ -26,8 +27,8 @@ const MAX_PATH_LENGTH = 4096
 /** Maximum number of granted roots to prevent resource exhaustion. */
 const MAX_ROOTS = 32
 
-/** Absolute system locations no operation may ever touch. */
-const PROTECTED_ABSOLUTE: readonly string[] = [
+/** Absolute POSIX system locations no operation may ever touch. */
+const PROTECTED_ABSOLUTE_POSIX: readonly string[] = [
   '/etc',
   '/sys',
   '/proc',
@@ -40,17 +41,37 @@ const PROTECTED_ABSOLUTE: readonly string[] = [
 ]
 
 /**
+ * Absolute system locations no operation may ever touch, resolved for the
+ * current platform. On Windows these are the OS + program-install roots (from
+ * the standard environment variables, with hardcoded fallbacks); on posix, the
+ * fixed list above. A resolved path on one platform never matches the other's
+ * roots (a Windows `C:\…` path never starts with `/etc`), so this fork is about
+ * correctness on Windows, not just noise reduction.
+ */
+function protectedAbsolute(): string[] {
+  if (process.platform !== 'win32') return [...PROTECTED_ABSOLUTE_POSIX]
+  const sysRoot = process.env.SystemRoot || process.env.windir || 'C:\\Windows'
+  const programFiles = process.env.ProgramFiles || 'C:\\Program Files'
+  const programFilesX86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)'
+  const programData = process.env.ProgramData || 'C:\\ProgramData'
+  return [sysRoot, programFiles, programFilesX86, programData]
+}
+
+/**
  * Protected locations relative to the user's home directory. These are
  * credential / key / secret stores that an AI file tool has no legitimate
  * reason to read or write — blocking them prevents secret exfiltration and
  * persistence even though the home directory is a granted root for normal work.
+ *
+ * NOTE: the app's OWN data directory is intentionally NOT listed here — it is a
+ * different absolute path per platform (`~/.config/codexa` vs `%APPDATA%\Codexa`)
+ * and is added in the constructor via its RESOLVED location {@link dataDir}.
  */
 const PROTECTED_HOME_RELATIVE: readonly string[] = [
   '.ssh',
   '.gnupg',
   '.gpg',
   '.aws',
-  '.config/codexa',
   '.config/gcloud',
   '.config/gh',
   '.config/op',          // 1Password CLI
@@ -113,7 +134,13 @@ export class PathValidator {
   constructor() {
     const home = homedir()
     this.protectedPaths = [
-      ...PROTECTED_ABSOLUTE,
+      ...protectedAbsolute(),
+      // The app's OWN data dir is a credential store (settings.json holds
+      // provider.apiKey / telegram.botToken; it also contains whatsapp-auth and
+      // identity/memories). It resolves to ~/.config/codexa on posix and
+      // %APPDATA%\Codexa on Windows — block its RESOLVED location, never a
+      // hardcoded posix path.
+      dataDir(),
       ...PROTECTED_HOME_RELATIVE.map((rel) => resolve(home, rel))
     ]
   }

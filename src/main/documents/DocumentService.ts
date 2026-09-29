@@ -4,7 +4,7 @@ import path from 'node:path'
 import { PDFParse } from 'pdf-parse'
 import * as mammoth from 'mammoth'
 import { createLogger } from '@shared/logger'
-import type { WorkspaceId, OpenFile, FileViewKind } from '@shared/types'
+import { isHardIsolatedWorkspace, type WorkspaceId, type OpenFile, type FileViewKind } from '@shared/types'
 import type { PathValidator } from '../security/PathValidator'
 import { htmlDocument, markdownToHtml } from './markdown'
 import { markdownToDocxBuffer } from './docxBuild'
@@ -75,16 +75,36 @@ export class DocumentService {
 
   fullAccessFor(input: Record<string, unknown>): boolean {
     const ws = input.__workspace
+    // WhatsApp is HARD-ISOLATED, exactly as in FileTools.fullAccessFor.
+    //
+    // `isFullAccess` returns true unconditionally for `whatsapp`, and this service
+    // is the app's ONLY sanctioned binary-write path — so without this carve-out an
+    // allowlisted contact could write arbitrary bytes to any path on the owner's
+    // disk (and read any file back through `read`). FileTools already refuses this;
+    // this is the same rule applied to the document tools.
+    if (isHardIsolatedWorkspace(ws)) return false
     return typeof ws === 'string' && this.deps.isFullAccess ? this.deps.isFullAccess(ws as WorkspaceId) : false
+  }
+
+  /**
+   * The base directory for a call: the workspace root plus, for MULTI-USER
+   * workspaces, the caller's own sub-folder. Mirrors `FileTools.rootFor`, which
+   * this service previously did not — so every WhatsApp contact shared one
+   * document root and could read and overwrite each other's documents by name.
+   */
+  private baseFor(ws?: WorkspaceId, conversationId?: string): string {
+    const root = path.resolve(this.deps.getRoot(ws))
+    const sub = perUserSubdir(ws, conversationId)
+    return sub ? path.join(root, sub) : root
   }
 
   /** Resolve a user path inside the workspace root (+ firewall), or anywhere in
    *  Full-Access mode. Mirrors FileTools.resolveJailed. */
-  resolveJailed(rel: unknown, full = false, ws?: WorkspaceId): string {
+  resolveJailed(rel: unknown, full = false, ws?: WorkspaceId, conversationId?: string): string {
     if (typeof rel !== 'string' || rel.length === 0) {
       throw new Error('path must be a non-empty string, e.g. "report.pdf".')
     }
-    const base = path.resolve(this.deps.getRoot(ws))
+    const base = this.baseFor(ws, conversationId)
     const resolved = path.resolve(base, rel)
     if (full) return resolved
     const relToBase = path.relative(base, resolved)
@@ -97,11 +117,11 @@ export class DocumentService {
   }
 
   /** Write raw bytes to a jailed path (creates parent dirs). Binary by design. */
-  async writeBinary(rel: string, buf: Buffer, full = false, ws?: WorkspaceId): Promise<WrittenDoc> {
+  async writeBinary(rel: string, buf: Buffer, full = false, ws?: WorkspaceId, conversationId?: string): Promise<WrittenDoc> {
     if (buf.length > MAX_DOC_WRITE_BYTES) {
       throw new Error(`document too large (${buf.length} bytes, max ${MAX_DOC_WRITE_BYTES}).`)
     }
-    const target = this.resolveJailed(rel, full, ws)
+    const target = this.resolveJailed(rel, full, ws, conversationId)
     await fs.mkdir(path.dirname(target), { recursive: true })
     // ATOMIC replace: write to a sibling temp file, then rename over the target.
     // `fs.writeFile` truncates the destination BEFORE writing, so a crash (or a
@@ -127,14 +147,14 @@ export class DocumentService {
     const md = await this.embedImages(String(markdown ?? ''), opts)
     const html = htmlDocument(markdownToHtml(md), opts?.title)
     const buf = await this.deps.renderPdf(html)
-    return this.writeBinary(rel, buf, opts?.full, opts?.ws)
+    return this.writeBinary(rel, buf, opts?.full, opts?.ws, opts?.conversationId)
   }
 
   /** Create a .docx from Markdown-ish content. */
   async createDocx(rel: string, content: string, opts?: { title?: string; full?: boolean; ws?: WorkspaceId; conversationId?: string }): Promise<WrittenDoc> {
     const md = await this.embedImages(String(content ?? ''), opts)
     const buf = await markdownToDocxBuffer(md, opts?.title)
-    return this.writeBinary(rel, buf, opts?.full, opts?.ws)
+    return this.writeBinary(rel, buf, opts?.full, opts?.ws, opts?.conversationId)
   }
 
   /**
@@ -242,8 +262,8 @@ export class DocumentService {
 
   /** Extract the text of one document (PDF/DOCX/text). Never throws for an
    *  unreadable binary — returns a clear note instead. */
-  async readDocument(rel: string, full = false, ws?: WorkspaceId): Promise<string> {
-    const target = this.resolveJailed(rel, full, ws)
+  async readDocument(rel: string, full = false, ws?: WorkspaceId, conversationId?: string): Promise<string> {
+    const target = this.resolveJailed(rel, full, ws, conversationId)
     const info = await fs.stat(target)
     if (!info.isFile()) throw new Error(`"${rel}" is not a file.`)
     if (info.size > MAX_DOC_READ_BYTES) {
@@ -273,7 +293,7 @@ export class DocumentService {
 
   /** Batch-read documents (bounded concurrency + total-text budget), each under
    *  a `=== path ===` header; a file that fails is reported inline. */
-  async readDocuments(paths: string[], full = false, ws?: WorkspaceId): Promise<string> {
+  async readDocuments(paths: string[], full = false, ws?: WorkspaceId, conversationId?: string): Promise<string> {
     const capped = paths.slice(0, MAX_BATCH)
     const parts: string[] = []
     let total = 0
@@ -287,7 +307,7 @@ export class DocumentService {
       const results = await Promise.all(
         wave.map(async (p) => {
           try {
-            return `=== ${p} ===\n${await this.readDocument(p, full, ws)}`
+            return `=== ${p} ===\n${await this.readDocument(p, full, ws, conversationId)}`
           } catch (err) {
             return `=== ${p} ===\n[error: ${err instanceof Error ? err.message : String(err)}]`
           }

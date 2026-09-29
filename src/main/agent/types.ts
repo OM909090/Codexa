@@ -23,8 +23,8 @@ export interface Tool {
    *
    * This is the STATIC answer. A tool whose destructiveness depends on its
    * arguments must also implement `destructiveFor` and set this to the value for
-   * the safe default (see `run_swarm`, harmless to run read-only but able to edit
-   * and commit when asked).
+   * the safe default (see `swarm_dispatch`, harmless when its agents are
+   * read-only but able to edit the project when one is granted `write`).
    */
   readonly destructive: boolean
   /**

@@ -130,6 +130,17 @@ function cachingSettings(): ProviderSettings {
   }
 }
 
+/**
+ * The `cache_control` value {@link cachingSettings} should produce. Derived from
+ * the configured TTL rather than hardcoded, so these tests assert the PROPERTY
+ * (exactly one cached stable block / one cached last tool) and keep passing when
+ * the default lifetime changes. A '1h' TTL adds `ttl`; '5m' omits it, which is
+ * byte-identical to never having specified a lifetime.
+ */
+function expectedCacheControl(p: ProviderSettings = cachingSettings()): { type: 'ephemeral'; ttl?: '1h' } {
+  return p.promptCacheTtl === '1h' ? { type: 'ephemeral', ttl: '1h' } : { type: 'ephemeral' }
+}
+
 type BuildBody = (
   messages: ChatMessage[],
   tools: unknown[],
@@ -198,7 +209,7 @@ describe('ProviderService.buildBody system-prefix unit behavior (Properties 2, 1
       {
         type: 'text',
         text: 'STABLE-ONLY',
-        cache_control: { type: 'ephemeral' }
+        cache_control: expectedCacheControl()
       }
     ])
   })
@@ -221,7 +232,7 @@ describe('ProviderService.buildBody system-prefix unit behavior (Properties 2, 1
     expect(blocks[0]).toEqual({
       type: 'text',
       text: 'STABLE',
-      cache_control: { type: 'ephemeral' }
+      cache_control: expectedCacheControl()
     })
     expect(blocks[1]).toEqual({ type: 'text', text: 'VOLATILE' })
     expect(blocks[1]!.cache_control).toBeUndefined()
@@ -290,7 +301,15 @@ describe('ProviderService.buildBody system-prefix unit behavior (Properties 2, 1
     expect(stableOnly.messages as unknown[]).toHaveLength(3)
     expect(stableAndVolatile.messages as unknown[]).toHaveLength(1)
     expect(JSON.stringify(stableAndVolatile.messages)).toContain('LATEST_USER_SENTINEL')
-    expect(JSON.stringify(stableAndVolatile.messages)).not.toContain('OLD_USER_SENTINEL')
+    // The old ASSISTANT body is dropped outright (assistant turns are never
+    // quoted in the trim manifest, so its absence proves the eviction). The old
+    // USER intent may be NAMED inside the lossless-enough trim manifest's
+    // `earliest requests` quote — that is the anti-hallucination manifest, not
+    // the retained history — so assert the full old body is gone rather than
+    // the sentinel string itself.
+    expect(JSON.stringify(stableAndVolatile.messages)).not.toContain('OLD_ASSISTANT_SENTINEL')
+    expect(JSON.stringify(stableAndVolatile.messages)).toContain('[CONTEXT NOTICE:')
+    expect(JSON.stringify(stableAndVolatile.messages)).not.toContain('u'.repeat(1_000))
   })
 })
 
@@ -553,7 +572,7 @@ describe('Preservation baseline (Property 11 — wire formats, caching, tool-pai
       const tools = body.tools as AnthropicToolBlock[]
       expect(tools).toHaveLength(2)
       expect(tools[0]!.cache_control).toBeUndefined()
-      expect(tools[tools.length - 1]!.cache_control).toEqual({ type: 'ephemeral' })
+      expect(tools[tools.length - 1]!.cache_control).toEqual(expectedCacheControl())
     })
 
     it('omits caching entirely when promptCache is off', () => {

@@ -81,7 +81,7 @@ def main():
                     kw["vad_filter"] = True
                     kw["vad_parameters"] = dict(min_silence_duration_ms=500)
                 return m.transcribe(req["wav"], **kw)
-            # Segment-level transcription (Content Studio auto-captions): return
+            # Segment-level transcription (timed captions): return
             # each speech segment with its start/end so callers can build timed
             # caption cues. faster-whisper decodes any media (mp4/mp3/wav) itself.
             if req.get("cmd") == "segments":
@@ -131,6 +131,64 @@ if __name__ == "__main__":
  */
 export const DEFAULT_STT_MODEL = 'base'
 
+/**
+ * The ONLY checkpoint names permitted to reach the Python worker.
+ *
+ * `WhisperModel(name)` in faster-whisper accepts either a bundled size alias
+ * (`base`, `small.en`, …) OR a Hugging Face repository id, which it resolves with
+ * `snapshot_download`. That second behaviour is the vulnerability: the model name
+ * was threaded all the way from `video_auto_caption`'s `model` argument — an
+ * AGENT-controlled tool input — down into `WhisperModel(...)`, with no
+ * validation anywhere on the path.
+ *
+ * A model repository is not passive data. Loading one deserializes tensors, and a
+ * repo containing a legacy `.bin` (torch pickle) or a custom `modeling_*.py`
+ * executes code in the worker process during load. So a prompt-injected agent
+ * calling `video_auto_caption(model: "attacker/whisper-base")` was arbitrary code
+ * execution reached through a captioning tool.
+ *
+ * An allow-list is the right shape here because the legitimate value space is
+ * tiny and fixed — these are the checkpoints the setup script actually installs.
+ */
+const ALLOWED_STT_MODELS: ReadonlySet<string> = new Set([
+  'tiny',
+  'tiny.en',
+  'base',
+  'base.en',
+  'small',
+  'small.en',
+  'medium',
+  'medium.en',
+  'large-v2',
+  'large-v3',
+  'distil-small.en',
+  'distil-medium.en',
+  'distil-large-v3'
+])
+
+/** Every allowed checkpoint name, for the settings UI and for error messages. */
+export const STT_MODEL_CHOICES: readonly string[] = [...ALLOWED_STT_MODELS]
+
+/**
+ * Resolve an untrusted model name to an allow-listed checkpoint.
+ *
+ * Falls back to {@link DEFAULT_STT_MODEL} for anything unrecognized rather than
+ * throwing: captioning is a best-effort convenience, and failing the whole render
+ * because a model name was wrong is worse than transcribing with the default.
+ * The substitution is LOGGED so it is never silent.
+ */
+export function resolveSttModel(raw: unknown): string {
+  const name = typeof raw === 'string' ? raw.trim() : ''
+  if (!name) return DEFAULT_STT_MODEL
+  if (ALLOWED_STT_MODELS.has(name)) return name
+  log.warn(
+    `ignoring speech-to-text model "${name.slice(0, 64)}": not one of ${STT_MODEL_CHOICES.join(', ')} — ` +
+      `using "${DEFAULT_STT_MODEL}". A model name is a Hugging Face repo id to faster-whisper, and loading an ` +
+      'arbitrary repo executes code, so only the known checkpoints are accepted.'
+  )
+  return DEFAULT_STT_MODEL
+}
+
 /** True for Whisper's English-only checkpoints (`base.en`, `small.en`, …). */
 export function isEnglishOnlyModel(model: string): boolean {
   return /\.en$/.test((model || DEFAULT_STT_MODEL).trim())
@@ -158,6 +216,158 @@ export function sttLanguageMismatch(model: string, voiceLang: string | undefined
   )
 }
 
+/** Remote (Kaggle) STT server config — the SAME server block cloud TTS uses. */
+export interface CloudSttConfig {
+  endpoint: string
+  token: string
+}
+
+/**
+ * Transcribe one clip on the remote GPU server's `/transcribe` endpoint.
+ *
+ * This is the cloud counterpart of {@link transcribe}, used when the user picks
+ * `voice.sttSource: 'cloud'`. It mirrors the cloud TTS plugin's transport
+ * contract: the endpoint's trailing slash is trimmed, the bearer token is sent,
+ * and the request is hard-capped with an AbortSignal so a dead tunnel can never
+ * wedge the voice loop.
+ *
+ * Returns the transcript on success, or `null` on ANY failure (unset endpoint,
+ * network error, non-200, malformed body) — the caller falls back to the local
+ * Whisper worker for that clip, so a flaky server degrades latency/quality
+ * without ever killing the conversation. Language is intentionally NOT pinned
+ * (the server auto-detects per clip, matching the local worker) so a speaker who
+ * switches language mid-conversation is transcribed correctly.
+ */
+export async function transcribeCloud(
+  audioBase64: string,
+  cfg: CloudSttConfig,
+  opts?: { timeoutMs?: number; language?: string }
+): Promise<string | null> {
+  const endpoint = (cfg.endpoint ?? '').trim().replace(/\/+$/, '')
+  if (!endpoint || !audioBase64) return null
+  const token = (cfg.token ?? '').trim()
+  const timeoutMs = opts?.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : 30_000
+  // Only PIN a language when the caller asks; the default (omitted) lets the
+  // server auto-detect per clip, which is the only thing that works for a
+  // speaker who switches language mid-conversation. The server accepts it, so
+  // forwarding it is free when a caller does want a pin.
+  const language = opts?.language?.trim()
+  try {
+    const res = await fetch(`${endpoint}/transcribe`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {})
+      },
+      body: JSON.stringify({ audio_base64: audioBase64, ...(language ? { language } : {}) }),
+      signal: AbortSignal.timeout(timeoutMs)
+    })
+    if (!res.ok) {
+      const reason = await res.text().catch(() => '')
+      log.warn(`cloud STT failed: HTTP ${res.status}${reason ? ` — ${reason.slice(0, 200)}` : ''}`)
+      return null
+    }
+    const body = (await res.json().catch(() => null)) as { text?: unknown } | null
+    return body && typeof body.text === 'string' ? body.text : null
+  } catch (err) {
+    // An abort (timeout) is expected when the tunnel is slow/dead — stay quiet.
+    if ((err as Error).name !== 'AbortError') {
+      log.warn('cloud STT request error:', (err as Error).message)
+    }
+    return null
+  }
+}
+
+// ─── STT source dispatch — the "adapt to any possibilities" seam ─────────────
+//
+// The source choice (local vs cloud) plus the "the remote fell over, use local
+// for THIS clip" fallback used to be written out by hand, IDENTICALLY, in both
+// VoiceEngine.transcribeClip and DictationService.finalTranscribe. Adding a
+// third source (OpenAI, Deepgram, a self-hosted server) meant editing every
+// caller. This registry inverts that: a provider registers once here, every
+// caller reaches it through `transcribeWithSource`, and `local` is always the
+// guaranteed floor beneath whatever a provider can't do.
+
+/** Everything a provider needs to transcribe one clip. */
+export interface SttCallOptions {
+  /** faster-whisper checkpoint id for the local path (and any model-aware provider). */
+  model: string
+  /** Per-clip timeout. */
+  timeoutMs: number
+  /** Remote server config, when the chosen provider is a remote one. */
+  cloud?: CloudSttConfig
+  /** Pin the spoken language (ISO code); omitted = auto-detect per clip. */
+  language?: string
+}
+
+/**
+ * A pluggable speech-to-text source.
+ *
+ * Returns the transcript, or `null` to mean "I could not handle this clip —
+ * fall back to local". Only the built-in local worker is the true floor (it
+ * THROWS on hard failure so a caller can surface a real "STT unavailable"
+ * notice); every remote provider returns `null` instead, so a dead endpoint
+ * degrades to local rather than killing the voice loop.
+ */
+export type SttProvider = (audioBase64: string, opts: SttCallOptions) => Promise<string | null>
+
+const sttProviders = new Map<string, SttProvider>()
+
+/** Register (or replace) a remote STT provider under a `voice.sttSource` id.
+ *  `local` is implicit and cannot be overridden — it is the fallback floor. */
+export function registerSttProvider(id: string, provider: SttProvider): void {
+  if (id === 'local') {
+    log.warn('refusing to override the built-in local STT provider')
+    return
+  }
+  sttProviders.set(id, provider)
+}
+
+/** Source ids that currently resolve to a provider (`local` is always present). */
+export function sttProviderIds(): string[] {
+  return ['local', ...sttProviders.keys()]
+}
+
+// Built-in remote provider: the shared Kaggle `/transcribe` server. Registered
+// at module load so `cloud` works out of the box; a null (unconfigured or
+// unreachable) result makes `transcribeWithSource` fall back to local.
+registerSttProvider('cloud', (audioBase64, opts) =>
+  transcribeCloud(
+    audioBase64,
+    { endpoint: opts.cloud?.endpoint ?? '', token: opts.cloud?.token ?? '' },
+    { timeoutMs: opts.timeoutMs, ...(opts.language ? { language: opts.language } : {}) }
+  )
+)
+
+/**
+ * Transcribe one clip via the user's chosen source, with a guaranteed local
+ * fallback.
+ *
+ * `local` (and any unknown/unregistered source, fail-safe) goes straight to the
+ * in-process worker. A registered remote provider is tried first; if it returns
+ * `null` the SAME clip falls back to local, so a flaky remote costs latency, not
+ * the turn. This is the single dispatch both VoiceEngine and DictationService
+ * call, so their STT behaviour can never drift apart again.
+ */
+export async function transcribeWithSource(
+  source: string,
+  audioBase64: string,
+  opts: SttCallOptions
+): Promise<string> {
+  if (!audioBase64) return ''
+  const provider = source && source !== 'local' ? sttProviders.get(source) : undefined
+  if (provider) {
+    const viaProvider = await provider(audioBase64, opts)
+    if (viaProvider !== null) return viaProvider
+    log.warn(`STT source "${source}" unavailable — falling back to local for this clip`)
+  } else if (source && source !== 'local') {
+    // A configured-but-unregistered source is a misconfiguration, not a reason
+    // to go silent: name it once and transcribe locally so voice still works.
+    log.warn(`unknown STT source "${source}" — using the local worker`)
+  }
+  return transcribe(audioBase64, resolveSttModel(opts.model), opts.timeoutMs)
+}
+
 /** Persistent faster-whisper worker: loads the model once, transcribes on demand. */
 class WhisperWorker {
   private proc: ChildProcessWithoutNullStreams | null = null
@@ -177,7 +387,7 @@ class WhisperWorker {
     if (this.unavailable) return null
     if (!(await this.ensureReady()) || !this.proc) return null
     const id = crypto.randomUUID()
-    const payload = JSON.stringify({ id, wav, model: model || DEFAULT_STT_MODEL }) + '\n'
+    const payload = JSON.stringify({ id, wav, model: resolveSttModel(model) }) + '\n'
     return new Promise<string | null>((resolve) => {
       const timer = setTimeout(() => {
         this.pending.delete(id)
@@ -207,7 +417,7 @@ class WhisperWorker {
     if (this.unavailable) return null
     if (!(await this.ensureReady()) || !this.proc) return null
     const id = crypto.randomUUID()
-    const payload = JSON.stringify({ id, cmd: 'segments', wav: media, model: model || DEFAULT_STT_MODEL }) + '\n'
+    const payload = JSON.stringify({ id, cmd: 'segments', wav: media, model: resolveSttModel(model) }) + '\n'
     return new Promise<Array<{ start: number; end: number; text: string }> | null>((resolve) => {
       const timer = setTimeout(() => {
         this.segPending.delete(id)
@@ -234,7 +444,7 @@ class WhisperWorker {
     if (this.unavailable) return false
     if (!(await this.ensureReady()) || !this.proc) return false
     const id = crypto.randomUUID()
-    const payload = JSON.stringify({ id, cmd: 'warmup', model: model || DEFAULT_STT_MODEL }) + '\n'
+    const payload = JSON.stringify({ id, cmd: 'warmup', model: resolveSttModel(model) }) + '\n'
     const result = await new Promise<string | null>((resolve) => {
       const timer = setTimeout(() => {
         this.pending.delete(id)
@@ -293,6 +503,11 @@ class WhisperWorker {
       if (!this.dir) this.dir = await mkdtemp(join(tmpdir(), 'codexa-whisper-'))
       const scriptPath = join(this.dir, 'stt_worker.py')
       await writeFile(scriptPath, STT_WORKER_SCRIPT, 'utf8')
+      // RESET the shared line buffer (same bug as PythonWorkerPlugin): a partial
+      // line from a worker killed mid-write got prepended to the new worker's
+      // first output, corrupting its `ready` line — so speech recognition sat dead
+      // through the whole ready timeout for the sake of a few stale bytes.
+      this.stdoutBuf = ''
       const proc = spawn(py, ['-u', scriptPath], { env: voiceEnv() })
       this.proc = proc
       return await this.awaitReady(proc)
@@ -435,6 +650,9 @@ class WhisperWorker {
     const proc = this.proc
     this.proc = null
     this.readyPromise = null
+    // Discard the dying worker's partial line so it cannot corrupt the next
+    // worker's `ready` handshake.
+    this.stdoutBuf = ''
     this.rejectAll()
     if (proc) {
       // Detach listeners BEFORE killing so the old worker's async exit/error
@@ -517,7 +735,7 @@ export function transcribe(audioBase64: string, model: string, timeoutMs = 60_00
   const bytes = Buffer.from(audioBase64, 'base64')
   // Key on the audio + model: the same clip under a different model is a
   // different transcription.
-  const key = `${model || DEFAULT_STT_MODEL}|${crypto.createHash('sha256').update(bytes).digest('base64')}`
+  const key = `${resolveSttModel(model)}|${crypto.createHash('sha256').update(bytes).digest('base64')}`
   const cached = transcriptCache.get(key)
   if (cached !== undefined) return Promise.resolve(cached)
   const running = inFlight.get(key)
@@ -583,7 +801,7 @@ export async function warmupStt(model: string, timeoutMs = 90_000): Promise<bool
 
 /**
  * Transcribe a media file → segment cues `[{start,end,text}]` via the local
- * Whisper worker (Content Studio auto-captions). Returns null when the worker is
+ * Whisper worker (timed captions). Returns null when the worker is
  * unavailable — there is no CLI fallback because segment timings need
  * faster-whisper's structured output, and the callers degrade to a clear notice.
  */
@@ -610,7 +828,7 @@ async function transcribeWavIn(wav: string, dir: string, outStem: string, model:
 
 /** whisper.cpp (`whisper-cli`) / OpenAI (`whisper`) CLI fallback — one attempt. */
 async function cliFallback(wav: string, dir: string, outStem: string, model: string, timeoutMs: number): Promise<string> {
-  const m = model || DEFAULT_STT_MODEL
+  const m = resolveSttModel(model)
   const candidates: Array<{ cmd: string; args: string[] }> = [
     { cmd: 'whisper-cli', args: ['-m', m, '-f', wav, '-nt', '-otxt', '-of', join(dir, outStem)] },
     { cmd: 'whisper', args: [wav, '--model', m, '--output_format', 'txt', '--output_dir', dir, '--fp16', 'False'] }

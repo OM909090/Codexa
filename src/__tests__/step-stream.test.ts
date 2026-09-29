@@ -14,9 +14,9 @@ describe('summarizeToolCall', () => {
     expect(summarizeToolCall('create_pdf', { path: 'report.pdf' })).toBe('Creating PDF report.pdf')
   })
 
-  it('prefixes browser/desktop/knowledge tool families and clips long args', () => {
+  it('prefixes browser/knowledge tool families and clips long args', () => {
     expect(summarizeToolCall('browser_click', {})).toBe('Browser: click')
-    expect(summarizeToolCall('desktop_screenshot', {})).toBe('Desktop: screenshot')
+    expect(summarizeToolCall('knowledge_search', {})).toBe('Knowledge: search')
     const long = summarizeToolCall('run_command', { command: 'x'.repeat(100) })
     expect(long.length).toBeLessThan(70)
     expect(long.endsWith('…')).toBe(true)

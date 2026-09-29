@@ -58,23 +58,24 @@ else
 fi
 
 PIP="$VENV/bin/pip"
-say "Upgrading pip"
-"$PIP" install --quiet --upgrade pip >/dev/null 2>&1 || warn "pip upgrade skipped"
+# pip itself is PINNED, not `--upgrade`d to whatever is newest. `pip install
+# --upgrade pip` is an unversioned fetch of the tool that installs everything
+# else, which is the least appropriate place in the whole script to accept
+# "latest".
+say "Ensuring a known pip version"
+"$PIP" install --quiet "pip==25.2" >/dev/null 2>&1 || warn "pip pin skipped (continuing with the existing pip)"
 
 # ── Python packages (all CPU, all offline at runtime) ────────────────────────
+# EXACT versions come from scripts/requirements-voice.txt. They used to be inline
+# open ranges (`faster-whisper>=1.0`, `kokoro>=0.9`, bare `kittentts` …), so every
+# install resolved to whatever was newest — different code on every machine, no
+# way to roll back a bad upstream release, and a compromised release installed
+# without a trace. These packages load ML weights and run in-process, so their
+# supply chain is part of this app's attack surface.
 say "Installing offline voice packages (this can take a few minutes)…"
-# Kokoro (primary neural TTS, 48 voices / 9 languages) + faster-whisper (STT) +
-# openWakeWord (wake) + KittenTTS (tiny fallback). Piper is optional/legacy.
-# librosa = Content Studio beat detection; yt-dlp = Content Studio media download.
-"$PIP" install --quiet \
-  "faster-whisper>=1.0" \
-  "kokoro>=0.9" \
-  "kittentts" \
-  "soundfile" \
-  "openwakeword>=0.4" \
-  "sounddevice" \
-  "librosa" \
-  "yt-dlp"
+REQ_VOICE="$(dirname "$0")/requirements-voice.txt"
+[ -f "$REQ_VOICE" ] || die "missing $REQ_VOICE — the pinned dependency list is part of the repo"
+"$PIP" install --quiet -r "$REQ_VOICE"
 # Piper is optional — install if available but never fail setup on it.
 "$PIP" install --quiet "piper-tts" >/dev/null 2>&1 && ok "piper-tts (optional) installed" || warn "piper-tts (optional) not installed — Kokoro is the default engine"
 ok "packages installed"
@@ -85,23 +86,10 @@ ok "packages installed"
 # ONCE (~130 MB) then runs fully offline. Enable "semantic recall" in Settings
 # after this installs; until then (or if it's skipped) recall stays lexical.
 say "Installing optional offline embedding model (semantic recall)…"
-"$PIP" install --quiet "fastembed" >/dev/null 2>&1 \
+REQ_EMB="$(dirname "$0")/requirements-embeddings.txt"
+"$PIP" install --quiet -r "$REQ_EMB" >/dev/null 2>&1 \
   && ok "fastembed (semantic recall) installed" \
   || warn "fastembed (optional) not installed — semantic recall stays off; recall falls back to lexical"
-
-# ── Content Studio image generation (OPTIONAL) — local text-to-image ─────────
-# Powers the studio's `video_generate_image` tool via diffusers (torch is already
-# a voice dep). Free/local; downloads a small model (stabilityai/sd-turbo) on
-# first use and runs on CPU — no GPU required, just slower. Skipped by default
-# (diffusers pulls extra weight); enable with CODEXA_IMAGE_GEN=1.
-if [ "${CODEXA_IMAGE_GEN:-0}" = "1" ]; then
-  say "Installing optional local image generation (diffusers)…"
-  "$PIP" install --quiet "diffusers" "accelerate" >/dev/null 2>&1 \
-    && ok "diffusers (image generation) installed — video_generate_image is ready" \
-    || warn "diffusers (optional) not installed — video_generate_image will report how to enable it"
-else
-  say "Image generation (video_generate_image) not installed — enable with: CODEXA_IMAGE_GEN=1 npm run setup:voice"
-fi
 
 # ── Kokoro language packs (OPTIONAL) ─────────────────────────────────────────
 # English + espeak-backed languages (es/fr/hi/it/pt) work out of the box.

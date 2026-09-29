@@ -136,6 +136,14 @@ export function validateJudgment(judgment: unknown, dimensions: readonly RubricD
  * adapter.
  */
 export async function runJudge(judge: JudgeFn, input: JudgeInput): Promise<RunJudgeResult> {
+  // ENFORCED here, not merely offered as a helper. `assertDifferentModelFamily`
+  // had zero call sites, so the bias guard the module documents as mandatory was
+  // never applied to an actual run — a pipeline could score Claude output with
+  // Claude and the harness would report the inflated numbers as measurements.
+  // Only enforced when BOTH families are known; an unlabelled run is unchanged.
+  if (input.agentModelFamily && input.judgeModelFamily) {
+    assertDifferentModelFamily(input.agentModelFamily, input.judgeModelFamily)
+  }
   const prompt = buildJudgePrompt(input)
   const raw = await judge(prompt, input)
   const judgment = validateJudgment(raw, input.dimensions)

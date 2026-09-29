@@ -3,7 +3,7 @@ import type { ModelInfo } from '@shared/ipc'
 import { effectiveBaseURL, type ProviderSettings, type ProviderType } from '@shared/settings'
 import { createLogger, logEvent } from '@shared/logger'
 import { swallow } from '@shared/swallow'
-import type { IConfigService, IProviderService, ProviderStreamEvent, ProviderCallOptions } from '../contracts'
+import type { IConfigService, IProviderService, ProviderStreamEvent, ProviderCallOptions, ProviderUsage } from '../contracts'
 
 import { resolveDefaultModel } from './resolveDefaultModel'
 import type { OpenAIModel } from './types'
@@ -13,30 +13,54 @@ import { buildProfile } from './resolve'
 import {
   trimSlash,
   resolveFormat,
+  effectiveMaxTokens,
   versionedUrl,
   modelsUrlCandidates,
   modelDetailUrlCandidates,
   isNativeAnthropic,
   retryDelayMs,
   isTransient,
+  isServerFailure,
+  parseRetryAfter,
+  serverDirectedDelayMs,
   isImageInputError,
   isCooldownError,
   parseResetHintMs,
   failMessage,
   errorMessage,
-  sleep
+  describeFetchError,
+  sleep,
+  HEADER_TIMEOUT_MS,
+  BACKGROUND_HEADER_TIMEOUT_MS,
+  BACKGROUND_RETRY_BUDGET_MS
 } from './wire'
+import { ProviderBusyError } from './semaphore'
 import { hasImages } from './conversation'
+import { classifyProviderStatus } from './errorKind'
+import { estimateMessageTokens, estimateToolTokens } from './TokenService'
+import {
+  adaptiveWindows,
+  isContextOverflowError,
+  parseOverflowTokens
+} from './adaptiveWindow'
 import { usageCostUsd } from './cost'
 import { normalizeImageUrl } from './image'
 import { ProviderGateway, summarizeWireBody, type VisionCapability } from './gateway'
-import { effortsFor } from './reasoning'
+import { effortsFor, thinkingBudget } from './reasoning'
 import { buildAnthropicBody, parseAnthropicStream } from './anthropic'
 import { buildOpenAIBody as buildOpenAIWireBody, parseOpenAIStream } from './openai'
 
 export type { ModelCapabilities }
 
 const log = createLogger('provider')
+
+/**
+ * Minimum gap between {@link ProviderService.warmModel} discovery attempts for the
+ * same provider+model. Bounds the cost when an endpoint does not list the active
+ * model (common with proxies and single-model gateways) while still recovering
+ * from a transient `/models` failure within a minute.
+ */
+const WARM_RETRY_MS = 60_000
 
 /**
  * OpenAI-compatible / Anthropic-Messages provider. Talks to any `${baseURL}`
@@ -61,6 +85,23 @@ export class ProviderService implements IProviderService {
   private readonly profiles = new Map<string, ModelProfile>()
   /** In-flight lazy pricing fetch so we only probe /models once at a time. */
   private pricingFetch: Promise<void> | null = null
+  /**
+   * `providerIdentity\0model` for every model whose pricing has already been
+   * probed — INCLUDING the ones that came back without any. Without this negative
+   * cache, a provider that never reports pricing triggered a full model-list
+   * refresh on every stream call. Cleared with the profile cache on a provider
+   * switch, since a different account may well report pricing.
+   */
+  private readonly pricingProbed = new Set<string>()
+  /**
+   * `providerIdentity\0model` → last {@link warmModel} attempt (epoch ms). Rate-
+   * limits capability discovery so a provider that never lists the active model
+   * costs one probe per {@link WARM_RETRY_MS}, not one per turn — while still
+   * RETRYING (unlike {@link pricingProbed}, which latches permanently), because a
+   * missing context window is a discovery failure that would otherwise pin the
+   * model to the 200K default for the whole process.
+   */
+  private readonly warmAttempts = new Map<string, number>()
   /** Provider identity the in-flight {@link pricingFetch} belongs to. A switch
    *  mid-fetch must start a FRESH fetch for the new provider rather than reuse
    *  the old one (which is warming the previous provider's /models). */
@@ -117,6 +158,12 @@ export class ProviderService implements IProviderService {
     if (identity !== this.providerIdentity) {
       this.providerIdentity = identity
       this.profiles.clear()
+      // The negative pricing cache is per-provider: a different account/base URL
+      // may report pricing where the previous one did not.
+      this.pricingProbed.clear()
+      // Capability discovery must be re-attempted immediately for the NEW provider
+      // rather than waiting out the previous one's retry window.
+      this.warmAttempts.clear()
       // Cooldowns belong to the PREVIOUS provider account. Switching provider /
       // editing the base URL or API key means those lockouts are irrelevant to
       // the freshly-configured one, so stale cooldowns must never block it.
@@ -186,11 +233,190 @@ export class ProviderService implements IProviderService {
    * (defined in ./wire). The single source of truth for context-size decisions
    * (fitting + compaction).
    */
+  /**
+   * Tokens the WIRE will reserve for the response BEFORE it fits history — i.e.
+   * the `maxTokens` argument `fitToContext` receives on the next request. Mirrors
+   * the two wire builders exactly: the OpenAI path omits the cap (0, the model
+   * decides), the Anthropic path must send one and derives it from the window.
+   *
+   * The context engine sizes its compaction trigger from this, so compaction
+   * fires BEFORE `fitToContext` starts silently dropping turns. A reasoning turn's
+   * extra `thinkBudget` headroom (native Anthropic only) is deliberately NOT added
+   * here — it only ever RAISES the wire reserve, and reserving less makes the
+   * trigger later, so it is folded in by the caller's safety margin instead of
+   * duplicating the wire's effort-dependent arithmetic.
+   */
+  outputReserveFor(model?: string): number {
+    const p = this.provider()
+    const m = this.resolveModel(model)
+    // Same inputs the stream path uses: the EFFECTIVE base URL (not the raw
+    // setting) decides the wire format, and the resolved window sizes the cap.
+    const format = resolveFormat(p.wireFormat, effectiveBaseURL(p), m)
+    return effectiveMaxTokens(format, p.maxTokens, this.contextWindowFor(m))
+  }
+
   contextWindowFor(model?: string): number {
     const m = this.resolveModel(model)
     const ov = this.overrideFor(m)
+    // Layer 7 (user override) stays absolute: an explicit assertion is never
+    // second-guessed by evidence.
     if (ov?.contextWindow !== undefined) return ov.contextWindow
-    return this.resolvedProfile(m).contextWindow.value
+    // Otherwise refine the STATIC guess with what this endpoint has actually
+    // proven it accepts/rejects. Provider-agnostic: a gateway that under-reports
+    // gets raised, a small local server that overflows gets capped, and a correct
+    // provider value passes through untouched. See ./adaptiveWindow.
+    const resolved = this.resolvedProfile(m).contextWindow
+    return adaptiveWindows.adapt(this.windowKey(m), resolved.value, resolved.source)
+  }
+
+  /**
+   * The EXACT history-fitting reserve the wire builders use on the next request
+   * — i.e. the `maxTokens` argument `fitToContext` receives — mirroring both
+   * paths so the compaction trigger is always sized against the room history
+   * really has:
+   *   • Anthropic: the output cap (+ native thinking headroom, exactly as
+   *     `buildAnthropicBody` computes `fitReserve`);
+   *   • OpenAI-compatible: `maxOut || 8192` (the builder's own fallback when the
+   *     cap is omitted on auto — `outputReserveFor` returns 0 there, which left
+   *     the trigger ~8k ABOVE the wire's fitting ceiling so the wire silently
+   *     trimmed turns below it with no digest fold).
+   */
+  fitReserveFor(model?: string): number {
+    const p = this.provider()
+    const m = this.resolveModel(model)
+    const baseURL = effectiveBaseURL(p)
+    const format = resolveFormat(p.wireFormat, baseURL, m)
+    const window = this.contextWindowFor(m)
+    if (format === 'anthropic') {
+      const reserveBase = effectiveMaxTokens('anthropic', p.maxTokens, window)
+      const reasoningOn = Boolean(p.reasoningEffort && p.reasoningEffort !== 'off')
+      const thinkBudget =
+        reasoningOn && isNativeAnthropic(baseURL) ? Math.max(1024, thinkingBudget(p.reasoningEffort)) : 0
+      return thinkBudget > 0 ? Math.max(reserveBase, thinkBudget + 1024) : reserveBase
+    }
+    const raw = this.rawContextLength(m)
+    const maxOut = effectiveMaxTokens('openai', p.maxTokens, raw)
+    return maxOut || 8192
+  }
+
+  /**
+   * Evidence key for the adaptive window store: provider identity + model.
+   *
+   * Scoped by identity (type · base URL · key) on purpose — the SAME model id
+   * served by a 4K local llama and a 1M cloud router must never teach each other.
+   * Read fresh from config so a provider switch re-scopes immediately.
+   */
+  private windowKey(model: string): string {
+    return `${this.providerKey(this.config.get().provider)}\u0000${model}`
+  }
+
+  /**
+   * Record a CONTEXT-OVERFLOW rejection for `model`, if that is what `message`
+   * describes.
+   *
+   * The bound is taken from the provider's own message when it states the
+   * requested size ("…you requested 12500 tokens…"), because that is the figure
+   * the provider actually measured. Otherwise it falls back to a local estimate
+   * of what this request carried, which is the best available proxy.
+   *
+   * Best-effort and never throwing: failing to learn only means the next request
+   * repeats the same mistake, whereas throwing here would break the error path
+   * that is already reporting a failure.
+   */
+  private noteOverflow(
+    model: string,
+    message: string | undefined,
+    convo: ChatMessage[],
+    tools: unknown[]
+  ): void {
+    try {
+      if (!isContextOverflowError(message)) return
+      const stated = parseOverflowTokens(message)
+      const estimated =
+        convo.reduce((n, m) => n + estimateMessageTokens(m), 0) + estimateToolTokens(tools)
+      const bound = stated ?? estimated
+      if (!(bound > 0)) return
+      adaptiveWindows.observeOverflow(this.windowKey(model), bound)
+      log.warn('context overflow — learned a tighter window bound', {
+        model,
+        bound,
+        source: stated !== undefined ? 'provider-reported' : 'estimated'
+      })
+    } catch (err) {
+      // SILENT-OK: diagnostics only. This runs inside an error path; a failure to
+      // record evidence must not mask the provider error being reported.
+      log.debug('could not record overflow evidence', err)
+    }
+  }
+
+  /**
+   * The ACTIVE model projected onto {@link ModelInfo}, resolved through the SAME
+   * authority the agent budgets against ({@link capabilitiesFor} / {@link
+   * contextWindowFor}, overrides included).
+   *
+   * Exists so the UI cannot disagree with the agent. `listModels()` deliberately
+   * OMITS `contextLength` when its provenance is `default` (so the picker shows
+   * nothing rather than a misleading guess), and the renderer then substituted its
+   * own fallback — which is how the meter could read 200K while the agent used the
+   * real window (or vice versa). Here `contextLength` is ALWAYS populated with the
+   * number actually in force, so a caller that wants agreement gets it.
+   *
+   * Reads warm caches only — no network probe. Null when nothing is selected.
+   */
+  activeModelInfo(): ModelInfo | null {
+    const id = this.resolveModel()
+    if (!id) return null
+    const caps = this.capabilitiesFor(id)
+    const p = this.resolvedProfile(id)
+    return {
+      id,
+      name: p.name?.trim() || id,
+      ...(p.description ? { description: p.description } : {}),
+      contextLength: caps.contextLength,
+      vision: caps.vision,
+      ...(caps.audio !== undefined ? { audio: caps.audio } : {}),
+      ...(caps.video !== undefined ? { video: caps.video } : {}),
+      reasoning: (caps.efforts?.length ?? 0) > 1,
+      // Provenance so the UI can distinguish a REPORTED window from an inferred
+      // one. `!== 'provider'` — the SAME rule `toModelInfoFromProfile` applies.
+      // They used to disagree (`default|heuristic` here vs `registry|heuristic`
+      // there), so a curated-registry window rendered `~200K` in the model picker
+      // and a bare `200K` in the context meter for one and the same model.
+      ...(p.contextWindow.source !== 'provider' ? { contextInferred: true } : {})
+    }
+  }
+
+  /**
+   * Warm `/models` for `model` so the SYNCHRONOUS capability getters stop
+   * answering from the id-only synthetic profile. See {@link IProviderService.warmModel}
+   * for why this must be awaited before any context budget is computed.
+   *
+   * Cheap to call per turn:
+   *   • no-op once the model has a real cached profile;
+   *   • no-op when the user pinned an explicit contextWindow override (nothing
+   *     left to discover for the number that actually drives budgeting);
+   *   • de-duplicates through {@link ensurePricing}'s in-flight promise;
+   *   • rate-limits to one attempt per {@link WARM_RETRY_MS} per provider+model,
+   *     so an endpoint that never lists the model (or is down) costs at most one
+   *     probe a minute instead of one per turn;
+   *   • never throws — `ensurePricing` already swallows and traces failures.
+   *
+   * Unlike the pricing probe this does NOT use a permanent negative cache: pricing
+   * is legitimately absent on many providers, but a missing context window is
+   * always a discovery failure worth retrying, and latching it would pin the model
+   * to the 200K default for the rest of the process.
+   */
+  async warmModel(model?: string): Promise<void> {
+    const m = this.resolveModel(model)
+    // An explicit per-model override already decides the window; and a model we
+    // have real metadata for needs nothing.
+    if (m && (this.profiles.has(m) || this.overrideFor(m)?.contextWindow !== undefined)) return
+    const key = `${this.providerKey(this.config.get().provider)}\u0000${m}`
+    const last = this.warmAttempts.get(key) ?? 0
+    const now = Date.now()
+    if (now - last < WARM_RETRY_MS) return
+    this.warmAttempts.set(key, now)
+    await this.ensurePricing()
   }
 
   /**
@@ -438,9 +664,9 @@ export class ProviderService implements IProviderService {
       ...(p.contextWindow.source !== 'default' ? { contextLength: p.contextWindow.value } : {}),
       // Mark the value as inferred unless the provider itself reported it, so the
       // picker can render `~200K` for a registry/heuristic guess vs an exact size.
-      ...(p.contextWindow.source === 'registry' || p.contextWindow.source === 'heuristic'
-        ? { contextInferred: true }
-        : {}),
+      // `default` cannot reach here (contextLength is omitted above), but the rule
+      // is written as `!== 'provider'` to match `activeModelInfo` exactly.
+      ...(p.contextWindow.source !== 'provider' ? { contextInferred: true } : {}),
       ...(p.vision.source !== 'default' ? { vision: p.vision.value } : {}),
       ...(p.audio ? { audio: p.audio.value } : {}),
       ...(p.video ? { video: p.video.value } : {}),
@@ -462,7 +688,7 @@ export class ProviderService implements IProviderService {
     // First-run UX: with no API key, an empty Bearer just earns a raw 401.
     // Short-circuit with an actionable message and skip the doomed round-trip.
     if (apiKey.trim() === '') {
-      yield { type: 'error', message: 'No provider API key — add one in Settings (Provider ▸ API key).' }
+      yield { type: 'error', message: 'No provider API key — add one in Settings (Provider ▸ API key).', kind: 'auth' }
       return
     }
 
@@ -499,7 +725,7 @@ export class ProviderService implements IProviderService {
     // lock out the models that still work (a GPT route on the same account).
     // This is what stops one bad model from breaking every workspace.
     if (this.gateway.cooldownActive(model)) {
-      yield { type: 'error', message: this.gateway.cooldownMessage(model) }
+      yield { type: 'error', message: this.gateway.cooldownMessage(model), kind: 'cooldown' }
       return
     }
 
@@ -518,17 +744,63 @@ export class ProviderService implements IProviderService {
 
     // Bound global stream concurrency (orchestrator + parallel subagents) so a
     // large fan-out can't stampede the provider into rate limits.
-    const releaseSlot = await this.gateway.acquire(signal)
+    //
+    // ACQUIRED LATE — see the acquire call further down, after the image
+    // preflight. It used to be taken HERE, which meant a slot was held for the
+    // whole of `ensurePricing()` (up to 4s) plus every remote image fetch (up to
+    // 8s each, sequentially). With only ~6 slots app-wide, one turn carrying four
+    // images could hold a slot for half a minute doing nothing but downloading —
+    // starving every other workspace, subagent and channel behind a queue that
+    // was supposed to be bounding PROVIDER concurrency, not network I/O.
+    //
+    // `release` is null until a slot is held; the `finally` releases only if one
+    // is. It lives in an object because the helper closures below take and give
+    // back the slot, which a plain `let` would hide from control-flow typing.
+    const slot: { release: (() => void) | null } = { release: null }
     if (signal.aborted) {
-      releaseSlot()
       yield { type: 'stop' }
       return
+    }
+    const priority = opts?.priority ?? 'interactive'
+    /**
+     * Take a concurrency slot. Returns null once held, or the reason no slot
+     * could be had. A full queue or an expired wait used to throw straight out
+     * of this generator, and the Orchestrator then saw a "crash" and
+     * auto-resumed into the same queue.
+     */
+    const takeSlot = async (): Promise<string | null> => {
+      try {
+        slot.release = await this.gateway.acquire(signal, priority)
+        return null
+      } catch (err) {
+        if (err instanceof ProviderBusyError) return err.message
+        throw err
+      }
+    }
+    /**
+     * Wait `ms` WITHOUT holding a slot, then take one again. The slot used to be
+     * held through every backoff sleep, so one failing request could keep a
+     * slot for its whole retry budget and starve every other workspace, even
+     * ones on a healthy model.
+     */
+    const pauseOutsideSlot = async (ms: number): Promise<'ok' | 'aborted' | { busy: string }> => {
+      slot.release?.()
+      slot.release = null
+      if (!(await sleep(ms, signal))) return 'aborted'
+      const busy = await takeSlot()
+      if (busy) return { busy }
+      return signal.aborted ? 'aborted' : 'ok'
     }
     try {
       const limits = this.config.get().limits
       const maxRetries = limits.providerMaxRetries
-      const retryBudgetMs = limits.providerRetryBudgetMs
-      let retryWaitMs = 0
+      // Background work (a delegated task) waits longer on a slow provider — see
+      // ProviderCallOptions.patience. Interactive calls keep the configured budget.
+      const patient = opts?.patience === 'background'
+      const retryBudgetMs = patient
+        ? Math.max(limits.providerRetryBudgetMs, BACKGROUND_RETRY_BUDGET_MS)
+        : limits.providerRetryBudgetMs
+      const headerTimeoutMs = patient ? BACKGROUND_HEADER_TIMEOUT_MS : HEADER_TIMEOUT_MS
 
       const format = resolveFormat(p.wireFormat, baseURL, p.model)
       const trimmedBase = trimSlash(baseURL)
@@ -585,6 +857,24 @@ export class ProviderService implements IProviderService {
         { messages, vision },
         { normalizeImage: (u) => normalizeImageUrl(u) }
       )
+      // ── Concurrency slot: taken HERE, not at the top of stream() ───────────
+      // Everything above is local computation plus network I/O that is NOT a
+      // provider request (the /models warm-up and remote image fetches). Holding
+      // a provider slot through it converted a limiter on PROVIDER concurrency
+      // into a limiter on unrelated downloads, and an image-heavy turn could
+      // occupy one of ~6 app-wide slots for tens of seconds while making no
+      // provider request at all. It also polluted the retry/cooldown accounting,
+      // which assumes a held slot means a request is in flight.
+      const busy = await takeSlot()
+      if (busy) {
+        logEvent('provider', 'error', { model, kind: 'busy' }, 'warn')
+        yield { type: 'error', message: `Provider is busy — ${busy}`, kind: 'busy' }
+        return
+      }
+      if (signal.aborted) {
+        yield { type: 'stop' }
+        return
+      }
       // The image policy is decided ONCE, up front. There is deliberately no
       // runtime strip-and-retry fallback: `stripImages` is fixed for the whole
       // request (true only for a model KNOWN to lack vision).
@@ -632,7 +922,17 @@ export class ProviderService implements IProviderService {
         model,
         format,
         host: hostOf(url),
+        // Messages HANDED to the wire builder (post image-verification, PRE-fit).
         messages: convo.length,
+        // Messages ACTUALLY in the outbound body — i.e. what survived
+        // `fitToContext` inside the wire builder. THE TWO CAN DIFFER, and until
+        // now only the first was traced: the fit runs after this point, so a
+        // request that handed over 1,100 turns and sent 40 logged as "1100" and
+        // the loss was invisible. Any `sent` < `messages` means history was
+        // dropped for budget on THIS request — the one number that distinguishes
+        // "the model was given the conversation" from "the model was given a
+        // stub", which is otherwise only inferable by diffing consecutive lines.
+        sent: countBodyMessages(safeBody),
         tools: Array.isArray(tools) ? tools.length : 0,
         // Image blocks ACTUALLY present in the outbound body. Without this, a
         // model claiming it cannot see a screenshot is undiagnosable: there is no
@@ -647,19 +947,72 @@ export class ProviderService implements IProviderService {
       // Every chat POST goes through the gateway's single bounded fetch (a header
       // timeout composed with the caller's signal) — the ONE place a provider
       // chat request leaves the app.
-      const request = (): Promise<Response> => this.gateway.fetchChat(url, headers, bodyJson, signal)
+      const request = (): Promise<Response> => this.gateway.fetchChat(url, headers, bodyJson, signal, headerTimeoutMs)
 
       // Acquire a streaming response with retry. Transient failures (429, 5xx,
       // network) back off with escalating delay up to the attempt/budget caps;
       // permanent client errors fail fast. A genuine image rejection is a
       // permanent client error too: it surfaces with a clear, actionable hint
       // (see below) — images are NEVER silently stripped and re-sent.
+      //
+      // The budget is WALL-CLOCK: a retry is only scheduled if it can start
+      // before `retryDeadline`. Counting only the sleeps let slow failures
+      // (a 502 that takes 20s to come back, a 60s header timeout) stretch one
+      // request to many minutes.
+      //
+      // Every attempt is also gated by the breaker SHARED across all streams:
+      // network failures are recorded against the host, server failures against
+      // host|model. Once an endpoint is known to be down, other streams wait for
+      // one probe instead of each running its own ladder into it.
+      const host = hostOf(url)
+      const routeKey = `${host}|${model}`
+      const breakerKeys = [host, routeKey]
+      const retryDeadline = Date.now() + retryBudgetMs
+      let lastBreakerNotice = 0
       let resBody: ReadableStream<Uint8Array> | NodeJS.ReadableStream
       let attempt = 0
       for (;;) {
         if (signal.aborted) {
           yield { type: 'stop' }
           return
+        }
+
+        // ── Shared breaker gate (nothing is sent while the endpoint is down) ──
+        const gate = this.gateway.admit(breakerKeys)
+        if (!gate.ok) {
+          const failingHost = gate.key === host
+          if (Date.now() + gate.waitMs > retryDeadline) {
+            logEvent('provider', 'error', { model, kind: 'breaker_open', key: gate.key, failures: gate.failures, attempts: attempt }, 'warn')
+            yield {
+              type: 'error',
+              message:
+                `The provider at ${host} is not responding (${gate.failures} failed request(s) in a row` +
+                `${gate.reason ? `: ${gate.reason}` : ''}). Requests to it are paused so it can recover — ` +
+                'check that the server is running, then try again.',
+              kind: failingHost ? 'network' : 'overloaded',
+              retriesExhausted: true
+            }
+            return
+          }
+          if (!gate.probing && gate.openUntil !== lastBreakerNotice) {
+            lastBreakerNotice = gate.openUntil
+            yield {
+              type: 'notice',
+              message:
+                `The provider at ${host} is failing (${gate.failures} failed request(s) in a row` +
+                `${gate.reason ? `: ${gate.reason}` : ''}) — holding requests, next try in ${Math.ceil(gate.waitMs / 1000)}s…`
+            }
+          }
+          const paused = await pauseOutsideSlot(gate.waitMs)
+          if (paused === 'aborted') {
+            yield { type: 'stop' }
+            return
+          }
+          if (paused !== 'ok') {
+            yield { type: 'error', message: `Provider is busy — ${paused.busy}`, kind: 'busy' }
+            return
+          }
+          continue
         }
 
         let res: Response
@@ -669,25 +1022,45 @@ export class ProviderService implements IProviderService {
           // A user Stop aborts the shared signal and rejects the in-flight fetch —
           // a clean cancellation, not a network failure.
           if (signal.aborted) {
+            if (gate.probe) this.gateway.abandonProbe(breakerKeys)
             yield { type: 'stop' }
             return
           }
+          // Undici's bare "fetch failed" hides errno one level deep in
+          // err.cause; describe it ONCE so "proxy down vs offline vs DNS"
+          // is readable straight from this log line instead of opaque.
+          const why = describeFetchError(err, host)
+          this.gateway.recordFailure(host, why)
           const delay = retryDelayMs(attempt)
-          if (attempt < maxRetries && retryWaitMs + delay <= retryBudgetMs) {
-            retryWaitMs += delay
-            log.warn(`network error, retry ${attempt + 1}/${maxRetries} in ${delay / 1000}s:`, errorMessage(err))
-            yield { type: 'notice', message: `Network issue — retrying (${attempt + 1}/${maxRetries}) in ${delay / 1000}s…` }
-            if (!(await sleep(delay, signal))) {
+          if (attempt < maxRetries && Date.now() + delay <= retryDeadline) {
+            log.warn(`network error, retry ${attempt + 1}/${maxRetries} in ${delay / 1000}s:`, why)
+            yield { type: 'notice', message: `Network issue (${why}) — retrying (${attempt + 1}/${maxRetries}) in ${delay / 1000}s…` }
+            const paused = await pauseOutsideSlot(delay)
+            if (paused === 'aborted') {
               yield { type: 'stop' }
+              return
+            }
+            if (paused !== 'ok') {
+              yield { type: 'error', message: `Provider is busy — ${paused.busy}`, kind: 'busy' }
               return
             }
             attempt++
             continue
           }
           logEvent('provider', 'error', { model, kind: 'network', attempts: attempt + 1 }, 'warn')
-          yield { type: 'error', message: `${errorMessage(err)} (gave up after ${attempt + 1} attempt(s))` }
+          yield {
+            type: 'error',
+            message: `${why}. Gave up after ${attempt + 1} attempt(s) — check the provider base URL/API key and your connection.`,
+            kind: 'network',
+            retriesExhausted: attempt > 0
+          }
           return
         }
+
+        // The endpoint answered. Only a server failure (5xx/408/425) counts
+        // against its route; anything else, a 4xx included, proves it is up.
+        if (isServerFailure(res.status)) this.gateway.recordFailure(routeKey, `${res.status} ${res.statusText}`.trim())
+        else this.gateway.recordSuccess(breakerKeys)
 
         if (res.ok) {
           if (!res.body) {
@@ -726,26 +1099,35 @@ export class ProviderService implements IProviderService {
         // a vision-capable model).
         const imageError = isImageInputError(res.status, detail)
 
-        // Transient error → back off and retry within the attempt + wait budget.
-        // Honor a 429 Retry-After (seconds, capped) so a hostile header can't
-        // stall the turn for minutes; otherwise use the backoff ladder.
-        const retryAfter = Number(res.headers.get('retry-after'))
-        const delay =
-          res.status === 429 && Number.isFinite(retryAfter) && retryAfter > 0
-            ? Math.min(retryAfter * 1000, 60_000)
-            : retryDelayMs(attempt)
-        if (!cooldown && isTransient(res.status) && attempt < maxRetries && retryWaitMs + delay <= retryBudgetMs) {
-          retryWaitMs += delay
-          log.warn(`provider ${res.status}, retry ${attempt + 1}/${maxRetries} in ${delay / 1000}s`)
+        // Transient error → back off and retry within the attempt + wall-clock
+        // budget. A 429 or 503 that says when to come back (Retry-After, seconds
+        // or HTTP-date) is honored, capped and jittered upward; otherwise the
+        // backoff ladder applies.
+        const retryAfterMs =
+          res.status === 429 || res.status === 503 ? parseRetryAfter(res.headers.get('retry-after')) : undefined
+        const delay = retryAfterMs !== undefined ? serverDirectedDelayMs(retryAfterMs) : retryDelayMs(attempt)
+        const transient = !cooldown && isTransient(res.status)
+        if (transient && attempt < maxRetries && Date.now() + delay <= retryDeadline) {
+          const secs = (delay / 1000).toFixed(delay % 1000 === 0 ? 0 : 1)
+          log.warn(`provider ${res.status}, retry ${attempt + 1}/${maxRetries} in ${secs}s`)
           const reason = res.status === 429 ? 'rate limited' : `provider error ${res.status}`
-          yield { type: 'notice', message: `${reason} — retrying (${attempt + 1}/${maxRetries}) in ${delay / 1000}s…` }
-          if (!(await sleep(delay, signal))) {
+          yield { type: 'notice', message: `${reason} — retrying (${attempt + 1}/${maxRetries}) in ${secs}s…` }
+          const paused = await pauseOutsideSlot(delay)
+          if (paused === 'aborted') {
             yield { type: 'stop' }
+            return
+          }
+          if (paused !== 'ok') {
+            yield { type: 'error', message: `Provider is busy — ${paused.busy}`, kind: 'busy' }
             return
           }
           attempt++
           continue
         }
+        // A transient failure that is terminal only because the attempts or the
+        // budget ran out: the ladder already ran, so the Orchestrator must not
+        // run it again by auto-resuming.
+        const exhausted = transient && attempt > 0
 
         // Permanent error (or retries/budget exhausted) → surface it with an
         // actionable hint. When an image we sent was the cause, say so plainly
@@ -768,14 +1150,37 @@ export class ProviderService implements IProviderService {
             ? ` This model rejected the attached image — it can\u2019t process images. Remove the image (or switch to a vision-capable model), then ${wait}.`
             : ` The provider is in a cooldown after a rejected request — ${wait}.`
           logEvent('provider', 'error', { model, status: res.status, kind: 'cooldown' }, 'warn')
-          yield { type: 'error', message: failMessage(res, detail) + hint }
+          yield {
+            type: 'error',
+            message: failMessage(res, detail) + hint,
+            kind: imageWasRejected ? 'image_rejected' : 'cooldown',
+            status: res.status
+          }
           return
         }
         const imageHint = imageWasRejected
           ? ' This model rejected the attached image \u2014 it likely can\u2019t process images. Remove the image or switch to a vision-capable model.'
           : ''
-        logEvent('provider', 'error', { model, status: res.status, kind: 'permanent' }, 'warn')
-        yield { type: 'error', message: failMessage(res, detail) + imageHint }
+        logEvent(
+          'provider',
+          'error',
+          { model, status: res.status, kind: exhausted ? 'retries_exhausted' : 'permanent', attempts: attempt + 1 },
+          'warn'
+        )
+        // OVERFLOW EVIDENCE: a context-length rejection is hard proof the window
+        // is smaller than we assumed — record it so the NEXT request is budgeted
+        // below the failure point instead of repeating it.
+        this.noteOverflow(model, detail, convo, tools)
+        yield {
+          type: 'error',
+          message:
+            failMessage(res, detail) +
+            imageHint +
+            (exhausted ? ` Gave up after ${attempt + 1} attempt(s).` : ''),
+          kind: imageWasRejected ? 'image_rejected' : classifyProviderStatus(res.status, detail),
+          status: res.status,
+          ...(exhausted ? { retriesExhausted: true } : {})
+        }
         return
       }
 
@@ -784,7 +1189,15 @@ export class ProviderService implements IProviderService {
       // time, otherwise the next one. The rejection handler is what makes it a
       // safe fire-and-forget — without it a pricing-probe failure escaped as an
       // unattributable process-level unhandled rejection.
-      if (!this.profiles.get(model)?.pricing) {
+      // Probe ONCE per (provider, model). Many providers — every OpenAI-compatible
+      // local server, and most hosted ones that are not OpenRouter — never report
+      // pricing at all, so `pricing` stays undefined no matter how often we look.
+      // Re-probing on that condition alone re-ran a FULL `listModels()` (which can
+      // issue a per-model GET for context enrichment) on every single ReAct step.
+      // The negative result is cached so the storm cannot happen.
+      const probeKey = `${this.providerKey(this.config.get().provider)}\u0000${model}`
+      if (!this.profiles.get(model)?.pricing && !this.pricingProbed.has(probeKey)) {
+        this.pricingProbed.add(probeKey)
         this.ensurePricing().catch((err) => {
           log.debug('background pricing refresh failed; cost will be omitted this turn:', err)
         })
@@ -795,24 +1208,279 @@ export class ProviderService implements IProviderService {
       const streamStartedAt = Date.now()
       const source =
         format === 'anthropic' ? parseAnthropicStream(resBody, signal) : parseOpenAIStream(resBody, signal)
+      // Track whether the provider reported usage, and roughly how much text it
+      // streamed. Many OpenAI-compatible / proxied servers (e.g. a local Gemini
+      // bridge) never send a usage chunk at all — so without a fallback the
+      // context meter can never move off 0% and the adaptive window gets no
+      // acceptance evidence. We synthesize an ESTIMATE from local token counts
+      // when, and only when, the provider gave us nothing.
+      let sawUsage = false
+      let streamedText = 0
+      let cleanEnd = false
+      // Count the tool calls actually PARSED from the response, and how much text
+      // came back. Logged at stream end so the trace answers "did the model call
+      // tools?" — the exact question that was invisible before (a request showing
+      // `tools=19, status=200` told us nothing about whether any call was parsed).
+      let toolUses = 0
+      let sawError = false
+      // Escalation/cleanup gating, computed up front so the parse loop knows
+      // whether to stream events live or hold them back.
+      const lastTurn = [...messages].reverse().find((m) => m.role !== 'system')
+      const freshUserTurn =
+        !!lastTurn && lastTurn.role === 'user' && !(lastTurn.toolResults && lastTurn.toolResults.length > 0)
+      // A bare, user-defined OpenAI endpoint (`type: 'custom'`) is the only kind
+      // that emulates tool calls via prompt injection and may need the forced
+      // retry below. For those, on a FRESH user turn, BUFFER the model's
+      // text/reasoning instead of streaming it: if the turn turns out to be a
+      // no-tool "deferral" we escalate and DROP that confused prose (showing the
+      // forced action instead); otherwise we flush it unchanged. Buffering costs
+      // nothing here (these bridges deliver the whole turn as one end-of-stream
+      // chunk) and NEVER applies to a named provider, so real providers keep
+      // streaming live, untouched.
+      const bufferForEscalation =
+        format === 'openai' && p.type === 'custom' && Array.isArray(tools) && tools.length > 0 && freshUserTurn
+      const buffered: ProviderStreamEvent[] = []
       for await (const ev of source) {
         // A user cancel mid-body must end the turn cleanly, not keep draining.
         if (signal.aborted) {
+          for (const b of buffered) yield b
           yield { type: 'stop' }
           return
         }
+        // Defer the terminal `stop`: on a tool-emulating endpoint a turn that
+        // parsed NO tool call may get ONE forced-tool retry below, whose tool
+        // events must arrive BEFORE stop. `break` (not fall-through) so stop is
+        // never yielded from inside the loop — exactly one stop is emitted at the
+        // end (every consumer treats stop as terminal, so it must be last).
+        if (ev.type === 'stop') {
+          cleanEnd = true
+          break
+        }
+        if (ev.type === 'text' && typeof ev.text === 'string') streamedText += ev.text.length
+        if (ev.type === 'tool_use') toolUses++
+        if (ev.type === 'error') sawError = true
         if (ev.type === 'usage' && ev.usage) {
+          sawUsage = true
           const pr = this.profiles.get(model)?.pricing
           if (pr) ev.usage.costUsd = usageCostUsd(ev.usage, pr)
           ev.usage.model = model
           ev.usage.latencyMs = Date.now() - streamStartedAt
+          // ACCEPTANCE EVIDENCE: this prompt size was actually served, so the real
+          // window is at least this large. Both wire adapters normalize
+          // `inputTokens` to the FULL prompt (cache reads included), which is
+          // exactly the figure that must fit. This is what lifts a wrongly-small
+          // inferred window (e.g. a loopback gateway fronting a big model) back up
+          // to reality instead of permanently trimming the conversation.
+          const prompt = ev.usage.inputTokens
+          if (typeof prompt === 'number' && prompt > 0) {
+            adaptiveWindows.observeAccepted(this.windowKey(model), prompt)
+          }
         }
-        yield ev
+        // OVERFLOW EVIDENCE from a mid-stream error (some providers report the
+        // context rejection inside the stream rather than as an HTTP status).
+        if (ev.type === 'error') this.noteOverflow(model, ev.message, convo, tools)
+        // On a bare endpoint's fresh turn, hold back text/reasoning/tool events so
+        // we can drop-or-flush them once we know whether to escalate; usage/error
+        // still stream live. On every other path this buffers nothing.
+        if (
+          bufferForEscalation &&
+          (ev.type === 'text' || ev.type === 'reasoning' || ev.type === 'tool_use' || ev.type === 'tool_input')
+        ) {
+          buffered.push(ev)
+        } else {
+          yield ev
+        }
       }
+      // ── TOOL-CHOICE ESCALATION (bare / tool-emulating OpenAI endpoints) ────
+      // Some OpenAI-compatible endpoints have NO native function calling: they
+      // INJECT a "call tools like this: ```tool_call{…}```" instruction into the
+      // prompt and re-parse the model's TEXT for it (e.g. a Gemini-web bridge).
+      // On a large first request such a model frequently narrates its plan in
+      // prose and never emits the tool-call block, so zero tools are parsed and
+      // the turn dies as text — the "this workspace only talks, never acts"
+      // symptom. Real providers (OpenAI/Anthropic/OpenRouter/…) do native tool
+      // calling AND stream a usage chunk; these bridges do neither. So when the
+      // turn ended cleanly with NO tool call, the endpoint reported NO usage, and
+      // this was the model's FIRST reply to a fresh user message (carrying a
+      // substantial prose blob), retry the SAME request ONCE with
+      // `tool_choice:"required"` — which these bridges turn into a hard "you MUST
+      // call a tool" instruction — and forward ONLY the forced attempt's tool
+      // events (the narration already streamed). "Narrate → stop" becomes
+      // "narrate → act", which is the working behavior other workspaces already get.
+      //
+      // Why this cannot regress a healthy provider or loop:
+      //   • sawUsage gate → any provider that reports usage (every native one) is
+      //     skipped entirely, so real providers are a strict no-op;
+      //   • toolUses===0 gate → a turn that already called a tool is never redone;
+      //   • fresh-user-turn gate → only the FIRST reply to a user message can be
+      //     escalated, never a post-tool "final answer" step, so it can never force
+      //     a tool onto a turn that is legitimately concluding → no escalation loop;
+      //   • single, best-effort shot → one forced retry; any failure keeps the
+      //     original text-only result exactly as it was.
+      const willEscalate =
+        format === 'openai' &&
+        // `p.type === 'custom'` — the SAME condition the buffering gate above
+        // (line ~1032) requires. Without it the two gates disagreed, and the
+        // disagreement was not theoretical: escalation fires when a stream ends
+        // with no tool call and NO `usage` block, and plenty of OpenAI-compatible
+        // servers (Ollama, vLLM, llama.cpp) simply omit `usage`. Any long text
+        // reply from one of those looked like the "confused deferral" this recovery
+        // exists for, so it was silently re-run with `tool_choice: 'required'` plus
+        // an injected user message — double generation, double billing, and a
+        // forced tool call on a turn that was legitimately answering in prose.
+        //
+        // The recovery is for tool-EMULATING bridges, which are configured as
+        // `custom` providers. Scoping it there restores the intended blast radius.
+        p.type === 'custom' &&
+        Array.isArray(tools) &&
+        tools.length > 0 &&
+        cleanEnd &&
+        !sawError &&
+        toolUses === 0 &&
+        !sawUsage &&
+        freshUserTurn &&
+        streamedText >= 400 &&
+        !signal.aborted
+      if (willEscalate) {
+        // Any buffered attempt-1 text is the model's confused "here are my tools,
+        // tell me what to do" deferral — DROPPED here; the forced retry's clean
+        // action replaces it. (No buffered tool events exist: toolUses===0.)
+        logEvent('provider', 'escalate', { model, host: hostOf(url), tools: tools.length, reason: 'no_tool_no_usage' })
+        let recovered = false
+        try {
+          // Harden the retry two ways, because a tool-emulating bridge injects
+          // its tool protocol at the TOP of the prompt — thousands of tokens
+          // BEFORE the user's request — so `tool_choice:"required"` alone (which
+          // the bridge appends up there too) has weak pull on a small model. We
+          // ALSO append a short directive as the FINAL message, so a "call a tool
+          // now" instruction lands right at the generation point (recency), which
+          // is what actually moves a weak model from prose to a tool call. This
+          // extra message is EPHEMERAL — built only for this forced retry, never
+          // persisted — and this whole branch is unreachable for a healthy
+          // provider (it reported usage), so real providers never see either.
+          const escalatedMessages = Array.isArray(safeBody.messages)
+            ? [
+                ...(safeBody.messages as unknown[]),
+                {
+                  role: 'user',
+                  content:
+                    'Use one of the available tools now to act on the request above. ' +
+                    'Respond with the tool call only — no prose.'
+                }
+              ]
+            : safeBody.messages
+          const escalatedJson = JSON.stringify({
+            ...safeBody,
+            messages: escalatedMessages,
+            tool_choice: 'required'
+          })
+          const escRes = await this.gateway.fetchChat(url, headers, escalatedJson, signal, headerTimeoutMs)
+          if (escRes.ok && escRes.body) {
+            for await (const ev of parseOpenAIStream(escRes.body, signal)) {
+              if (signal.aborted) break
+              // Forward the forced attempt's OWN output — its (brief, directed)
+              // narration plus the tool call — so the turn reads "act", replacing
+              // the dropped deferral. Its `stop`/`error` are dropped; the single
+              // terminal stop is emitted below.
+              if (ev.type === 'text') {
+                if (typeof ev.text === 'string') streamedText += ev.text.length
+                yield ev
+              } else if (ev.type === 'reasoning') {
+                yield ev
+              } else if (ev.type === 'tool_use') {
+                toolUses++
+                yield ev
+              } else if (ev.type === 'tool_input') {
+                yield ev
+              } else if (ev.type === 'usage' && ev.usage) {
+                sawUsage = true
+                const pr = this.profiles.get(model)?.pricing
+                if (pr) ev.usage.costUsd = usageCostUsd(ev.usage, pr)
+                ev.usage.model = model
+                ev.usage.latencyMs = Date.now() - streamStartedAt
+                const prompt = ev.usage.inputTokens
+                if (typeof prompt === 'number' && prompt > 0) {
+                  adaptiveWindows.observeAccepted(this.windowKey(model), prompt)
+                }
+                yield ev
+              }
+            }
+            recovered = toolUses > 0
+            if (recovered) logEvent('provider', 'escalate_recovered', { model, toolCalls: toolUses })
+          }
+        } catch (err) {
+          // Best-effort enhancement — on ANY failure (network, abort, non-OK)
+          // fall back to the original output below.
+          log.debug('tool-choice escalation retry failed; keeping original response', err)
+        }
+        // If the forced retry produced no tool call, don't leave the turn empty:
+        // surface the original buffered output we had held back.
+        if (!recovered) {
+          for (const b of buffered) yield b
+        }
+      } else if (bufferForEscalation) {
+        // Not escalating — the turn already called a tool, reported usage, or the
+        // reply was short. Flush what we held back, in original order.
+        for (const b of buffered) yield b
+      }
+
+      // FALLBACK USAGE: the turn ended cleanly but the provider reported no
+      // usage (many OpenAI-compatible bridges never send a usage chunk). Estimate
+      // input from the prompt we actually sent and output from the streamed text
+      // (~4 chars/token) so the context METER still reflects real growth. Marked
+      // `estimated` so consumers can distinguish it from a provider-measured
+      // figure. Emitted just before the terminal `stop`.
+      //
+      // Deliberately does NOT feed the adaptive window (see ./adaptiveWindow):
+      // ACCEPTANCE evidence must be a size the PROVIDER MEASURED, never a local
+      // estimate. `estimateMessageTokens` is content-shape based and can OVER-count
+      // (e.g. it still prices images on a vision-stripped turn where they were not
+      // sent), so recording it as "accepted" would ratchet the learned window
+      // ABOVE the real limit — the blind upward probe that module explicitly
+      // rejects — and overflow the very next request until an overflow rejection
+      // walks it back. Only the two provider-reported `usage` branches above call
+      // `observeAccepted`; overflow rejections still lower the window on hard proof.
+      if (cleanEnd && !sawUsage) {
+        const inputTokens = convo.reduce((n, m) => n + estimateMessageTokens(m), 0) + estimateToolTokens(tools)
+        const outputTokens = Math.ceil(streamedText / 4)
+        if (inputTokens > 0) {
+          const usage: ProviderUsage = {
+            inputTokens,
+            outputTokens,
+            cachedTokens: 0,
+            reasoningTokens: 0,
+            model,
+            latencyMs: Date.now() - streamStartedAt,
+            estimated: true
+          }
+          const pr = this.profiles.get(model)?.pricing
+          if (pr) usage.costUsd = usageCostUsd(usage, pr)
+          yield { type: 'usage', usage }
+        }
+      }
+      // The "what did the model actually produce" half of the provider trace.
+      // `toolCalls` is the parsed count — 0 here with a non-trivial `tools=` on
+      // the request means the MODEL chose text (a prompt/model issue), whereas a
+      // non-zero count that the agent then ignores would point downstream. This
+      // is the line that turns "tools don't work" from a guess into a fact.
+      logEvent('provider', 'parsed', {
+        model,
+        toolCalls: toolUses,
+        textChars: streamedText,
+        sawUsage,
+        errored: sawError,
+        ttfbMs: Date.now() - streamStartedAt
+      })
+      // The single terminal stop, deferred from the parse loop so any escalated
+      // tool events precede it. Only on a clean end — an errored stream already
+      // surfaced its error event and, as before, ends without a stop.
+      if (cleanEnd) yield { type: 'stop' }
     } finally {
       // Release the concurrency slot on ANY exit path — completion, early return
       // (abort/error), or the consumer stopping iteration (which runs .return()).
-      releaseSlot()
+      // `?.` because the slot is now acquired AFTER the image preflight, so an
+      // abort or a preflight rejection can exit before one was ever taken.
+      slot.release?.()
     }
   }
 
@@ -887,6 +1555,20 @@ export class ProviderService implements IProviderService {
     const p = this.resolvedProfile(this.resolveModel(model))
     return p.contextWindow.source === 'provider' ? p.contextWindow.value : undefined
   }
+}
+
+/**
+ * Count the messages in a built wire body — what the request ACTUALLY carries,
+ * after the wire builder's `fitToContext` pass.
+ *
+ * Paired with the pre-fit count in the request trace so a budget-driven history
+ * drop is visible on the line itself. `fitToContext` is silent by design (it only
+ * prefixes an in-band notice for the model), so without this the app could send a
+ * single synthetic "(Continuing the task…)" turn in place of a thousand-message
+ * conversation and nothing in the log would say so.
+ */
+function countBodyMessages(body: Record<string, unknown>): number {
+  return Array.isArray(body.messages) ? body.messages.length : 0
 }
 
 /**

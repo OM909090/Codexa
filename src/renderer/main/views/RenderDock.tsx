@@ -26,7 +26,7 @@ interface TabDesc {
 
 /**
  * A permanent, workspace-provided tab shown BEFORE the agent's dynamic surfaces
- * (e.g. the Content Studio's "Preview" and "Timeline"). Unlike browser/file/
+ * (e.g. a "Preview" pane). Unlike browser/file/
  * artifact tabs, a leading tab is never closable and is always present — it's
  * the workspace's own primary content sharing the same tabbed render area.
  */
@@ -73,7 +73,7 @@ export function RenderDock({
   onCloseFile: (path: string) => void
   artifacts: RenderArtifact[]
   onCloseArtifact: (id: string) => void
-  /** Permanent, non-closable tabs shown first (e.g. studio Preview + Timeline). */
+  /** Permanent, non-closable tabs shown first (e.g. a Preview pane). */
   leadingTabs?: DockLeadingTab[]
 }) {
   const tabs = useMemo<TabDesc[]>(() => {

@@ -7,7 +7,30 @@ export { InputSanitizer } from './InputSanitizer'
 export { RateLimiter } from './RateLimiter'
 export { McpCommandValidator, type McpValidationResult } from './McpCommandValidator'
 export { IpcGuard, estimatePayloadBytes } from './IpcGuard'
-export { assertTrustedIpcSender, isTrustedSenderUrl } from './IpcSenderGuard'
+export {
+  assertTrustedIpcSender,
+  configureTrustedSenderEntries,
+  isTrustedSenderUrl,
+  trustedRendererEntries
+} from './IpcSenderGuard'
+export {
+  canonicalEntryUrl,
+  isExactTrustedRendererUrl,
+  rendererEntryUrlsForDev
+} from './RendererEntryTrust'
+export {
+  ISLAND_INVOKE_CHANNELS,
+  assertIpcWindowAuthorized,
+  resolveIpcWindowRole,
+  type IpcWindowRole,
+  type RegisteredWindows
+} from './IpcWindowPolicy'
+export {
+  ALLOWED_PERMISSIONS,
+  DENIED_PERMISSIONS,
+  decideAppPermission,
+  type PermissionDecisionInput
+} from './PermissionPolicy'
 export { scrubSecretEnv, isSecretEnvKey, redactSecretsInText } from './EnvScrubber'
 export { SecurityGateway } from './SecurityGateway'
 export {

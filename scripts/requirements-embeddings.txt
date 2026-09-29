@@ -1,0 +1,10 @@
+# ============================================================================
+# Pinned Python dependencies for offline semantic recall.
+#
+# `fastembed` runs an ONNX model locally (no torch, no network at inference).
+# It was installed as a bare `pip install fastembed` — an unpinned range — so the
+# semantic-recall path silently changed implementation between installs. See
+# requirements-voice.txt for the full reasoning on pinning.
+# ============================================================================
+
+fastembed==0.7.1

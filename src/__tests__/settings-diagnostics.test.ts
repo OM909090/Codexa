@@ -106,10 +106,24 @@ describe('ConfigService.save diagnostic trace (§2.24 / Property 20)', () => {
 
   it('PRESERVATION: the diagnostic never alters what is saved and never clobbers/leaks a stored secret (Property 20)', () => {
     const config = freshConfig()
-    // Store a real secret. get() keeps it; redacted() blanks it (unchanged behavior).
+    // Store a real secret. get() keeps it; redacted() replaces it with a marker.
     config.save({ provider: { apiKey: API_KEY_NEW } })
     expect(config.get().provider.apiKey).toBe(API_KEY_NEW)
-    expect(config.redacted().provider.apiKey).toBe('')
+    // The guarantee is that the REAL VALUE never reaches the renderer — asserted
+    // directly, rather than by pinning one particular placeholder.
+    expect(config.redacted().provider.apiKey).not.toBe(API_KEY_NEW)
+    expect(JSON.stringify(config.redacted())).not.toContain(API_KEY_NEW)
+    // The marker is a fixed non-secret sentinel (NOT '') so the renderer can
+    // still tell "set but hidden" from "not set" — TelegramView's hasToken and
+    // the Settings "(saved)" placeholders depend on that distinction.
+    expect(config.redacted().provider.apiKey).toBe(REDACTED)
+    // …and an UNSET secret stays empty, so the two states remain distinguishable.
+    const fresh = freshConfig()
+    expect(fresh.redacted().provider.apiKey).toBe('')
+
+    // Saving the redacted copy back must NOT persist the marker over the real key.
+    config.save({ provider: { apiKey: REDACTED } })
+    expect(config.get().provider.apiKey).toBe(API_KEY_NEW)
 
     // A later normal-key save must return the correctly-merged settings AND keep
     // the stored secret intact (the diff observed the change, it did not touch it).

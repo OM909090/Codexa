@@ -14,6 +14,7 @@ import { normalizeEffort } from './reasoning'
 import { effectiveMaxTokens, isOpenRouter } from './wire'
 import { providerImageUrlSync } from './image'
 import { parseSSE } from './stream'
+import { streamReadFailureKind } from './errorKind'
 import type { ChatCompletionChunk } from './types'
 
 /** Context data the body builder needs from the service's warm caches. */
@@ -199,7 +200,40 @@ export async function* parseOpenAIStream(
     /** The id actually announced on `tool_use`, so argument deltas can name it. */
     emittedId?: string
   }
-  const tools = new Map<number, ToolAcc>()
+  // Accumulators keyed by a CANONICAL string, not the raw numeric index.
+  //
+  // WHY NOT the numeric index: canonical OpenAI streams give every tool-call
+  // fragment an `index` (0,1,…) and stream arguments across many fragments. But
+  // some OpenAI-COMPATIBLE servers (e.g. a Gemini bridge) send each call complete
+  // in ONE fragment carrying only `id` + `name` + full `arguments` and NO
+  // `index`. Defaulting an absent index to 0 made every such call collide on key
+  // 0: with two parallel calls in one chunk, the second overwrote the first's id,
+  // only one `tool_use` was emitted, and the two argument blobs were concatenated
+  // into invalid JSON — so parallel tool calls (which agentic turns constantly
+  // make) silently failed. Keying by index WHEN PRESENT and otherwise by `id`
+  // keeps both worlds correct, and an `id → key` alias lets a later id-only
+  // continuation of an index-started call still find its accumulator.
+  const tools = new Map<string, ToolAcc>()
+  const idAlias = new Map<string, string>()
+  let lastKey: string | undefined
+  const keyFor = (tc: { index?: number; id?: string }): string => {
+    if (typeof tc.index === 'number') {
+      const k = `i${tc.index}`
+      if (tc.id) idAlias.set(tc.id, k)
+      lastKey = k
+      return k
+    }
+    if (tc.id) {
+      const aliased = idAlias.get(tc.id)
+      const k = aliased ?? `id:${tc.id}`
+      if (!aliased) idAlias.set(tc.id, k)
+      lastKey = k
+      return k
+    }
+    // A pure argument continuation with neither index nor id belongs to the most
+    // recently touched call.
+    return lastKey ?? (lastKey = 'i0')
+  }
   // Buffer the latest usage and emit ONE usage event at stop: some providers
   // send usage on multiple chunks (or cumulatively), which the incremental-add
   // consumer would otherwise double-count.
@@ -210,12 +244,15 @@ export async function* parseOpenAIStream(
   let usageCached = 0
   let usageReasoning = 0
   let sawUsage = false
+  /** Last `finish_reason` seen. Kept so a turn that did NOT end normally can say
+   *  so instead of looking identical to one that did — see the notice at `stop`. */
+  let finishReason: string | null = null
 
-  function* flush(idx: number, acc: ToolAcc): Generator<ProviderStreamEvent> {
+  function* flush(key: string, acc: ToolAcc): Generator<ProviderStreamEvent> {
     if (acc.emitted || !acc.name) return
     acc.emitted = true
-    const toolId = acc.id ?? `tool_${idx}`
-    // Remember the id we ANNOUNCED, so every later delta for this index is
+    const toolId = acc.id ?? `tool_${key}`
+    // Remember the id we ANNOUNCED, so every later delta for this call is
     // attributed to the same call even if `acc.id` was absent (Wave 3.2).
     acc.emittedId = toolId
     yield { type: 'tool_use', toolId, toolName: acc.name }
@@ -228,7 +265,22 @@ export async function* parseOpenAIStream(
   try {
     for await (const parsed of parseSSE(body)) {
       const chunk = parsed as ChatCompletionChunk
+      // MID-STREAM FAILURE, checked BEFORE anything else in the frame.
+      //
+      // A gateway that loses its upstream after committing a 200 reports it as a
+      // data frame carrying `error`, then usually just closes without `[DONE]`.
+      // This was not inspected at all, so the loop fell out of the bottom and
+      // yielded `stop` — the orchestrator saw a clean end_turn and treated a
+      // failed generation as a successful one. Mirrors the Anthropic reader's
+      // `case 'error'`, which has always done this correctly.
+      if (chunk.error) {
+        const msg = chunk.error.message?.trim()
+        const code = chunk.error.code !== undefined ? ` (${chunk.error.code})` : ''
+        yield { type: 'error', message: msg ? `${msg}${code}` : `provider stream error${code}` }
+        return // terminal: do NOT fall through to `stop`
+      }
       const choice = chunk.choices?.[0]
+      if (typeof choice?.finish_reason === 'string' && choice.finish_reason) finishReason = choice.finish_reason
       const delta = choice?.delta
       if (delta) {
         if (typeof delta.content === 'string' && delta.content) yield { type: 'text', text: delta.content }
@@ -236,22 +288,21 @@ export async function* parseOpenAIStream(
         if (typeof reasoning === 'string' && reasoning) yield { type: 'reasoning', text: reasoning }
         if (Array.isArray(delta.tool_calls)) {
           for (const tc of delta.tool_calls) {
-            const idx = typeof tc.index === 'number' ? tc.index : 0
-            let acc = tools.get(idx)
+            const key = keyFor(tc)
+            let acc = tools.get(key)
             if (!acc) {
               acc = { emitted: false, argBuf: '' }
-              tools.set(idx, acc)
+              tools.set(key, acc)
             }
             if (tc.id) acc.id = tc.id
             if (tc.function?.name) acc.name = tc.function.name
             // Emit tool_use as soon as we know the name.
-            yield* flush(idx, acc)
+            yield* flush(key, acc)
             const args = tc.function?.arguments
             if (args) {
-              // THE interleaving case: `tc.index` identifies which parallel call
-              // this fragment belongs to, and providers freely alternate between
-              // indices. Naming the call is what stops these deltas landing on
-              // whichever tool happened to start most recently (Wave 3.2).
+              // THE interleaving case: the call's identity (index or id) tells us
+              // which parallel call this fragment belongs to, so alternating
+              // fragments never land on whichever tool started most recently.
               if (acc.emitted) yield { type: 'tool_input', toolId: acc.emittedId ?? acc.id, inputJson: args }
               else acc.argBuf += args
             }
@@ -268,10 +319,10 @@ export async function* parseOpenAIStream(
     }
     // Emit any tool that never received a name (fallback) so its args aren't
     // silently dropped — the orchestrator can still surface an unknown-tool error.
-    for (const [idx, acc] of tools) {
+    for (const [key, acc] of tools) {
       if (acc.emitted) continue
       if (acc.id || acc.argBuf) {
-        const toolId = acc.id ?? `tool_${idx}`
+        const toolId = acc.id ?? `tool_${key}`
         yield { type: 'tool_use', toolId, toolName: acc.name ?? '' }
         if (acc.argBuf) yield { type: 'tool_input', toolId, inputJson: acc.argBuf }
       }
@@ -282,12 +333,35 @@ export async function* parseOpenAIStream(
         usage: { inputTokens: usageInput, outputTokens: usageOutput, cachedTokens: usageCached, reasoningTokens: usageReasoning }
       }
     }
+    // A turn that did not end NORMALLY must say so. `stop` and `tool_calls` are
+    // the normal endings; anything else means the output the user is looking at
+    // is not what the model would have produced:
+    //   • `length`         — cut off at the token ceiling, mid-sentence
+    //   • `content_filter` — suppressed by the provider's filter
+    // Both previously ended in an unqualified `stop`, indistinguishable from a
+    // complete answer, so a truncated reply looked finished.
+    if (finishReason && finishReason !== 'stop' && finishReason !== 'tool_calls') {
+      yield { type: 'notice', message: noticeForFinishReason(finishReason) }
+    }
     yield { type: 'stop' }
   } catch (err) {
     if (signal?.aborted || (err as Error)?.name === 'AbortError') {
       yield { type: 'stop' }
       return
     }
-    yield { type: 'error', message: err instanceof Error ? err.message : String(err) }
+    const kind = streamReadFailureKind(err)
+    yield { type: 'error', message: err instanceof Error ? err.message : String(err), ...(kind ? { kind } : {}) }
+  }
+}
+
+/** Plain-language explanation of an abnormal `finish_reason`, for the user. */
+function noticeForFinishReason(reason: string): string {
+  switch (reason) {
+    case 'length':
+      return 'The reply was cut off because it reached the output token limit — it is incomplete. Ask to continue, or raise the output limit in Settings.'
+    case 'content_filter':
+      return "The provider's content filter stopped this reply, so it is incomplete."
+    default:
+      return `The reply ended unexpectedly (reason: ${reason}) and may be incomplete.`
   }
 }

@@ -87,3 +87,32 @@ describe('budgetVolatileBlocks', () => {
     expect(admitted.has('digest')).toBe(false)
   })
 })
+
+
+describe('budgetVolatileBlocks — durable memory (identity) is GUARANTEED', () => {
+  // The identity block carries the owner profile + the `remember` notes. Dropping
+  // it for budget is exactly the "I told it to remember but it never remembers"
+  // bug — so it must be admitted even when the budget is tight.
+  it('admits identity even when it alone exceeds the budget', () => {
+    const blocks: VolatileBlock[] = [{ kind: 'identity', text: 'x'.repeat(5_000) }]
+    const admitted = budgetVolatileBlocks(blocks, 1_000, fakeTokens)
+    expect(admitted.has('identity')).toBe(true)
+  })
+
+  it('keeps identity while dropping lower-priority blocks that no longer fit', () => {
+    const blocks: VolatileBlock[] = [
+      { kind: 'identity', text: 'i'.repeat(900) },
+      { kind: 'digest', text: 'd'.repeat(900) },
+      { kind: 'knowledge', text: 'k'.repeat(900) }
+    ]
+    const admitted = budgetVolatileBlocks(blocks, 1_000, fakeTokens)
+    expect(admitted.has('identity')).toBe(true) // guaranteed
+    expect(admitted.has('digest')).toBe(false) // 900 + 900 > 1000
+    expect(admitted.has('knowledge')).toBe(false)
+  })
+
+  it('still does NOT admit an EMPTY identity block (nothing to inject)', () => {
+    const admitted = budgetVolatileBlocks([{ kind: 'identity', text: '   ' }], 1_000, fakeTokens)
+    expect(admitted.has('identity')).toBe(false)
+  })
+})

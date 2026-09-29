@@ -1,9 +1,19 @@
 import { createRequire } from 'node:module'
+import { createHash } from 'node:crypto'
 import { swallow } from '@shared/swallow'
 import { createLogger } from '@shared/logger'
 import type { McpServerInfo } from '@shared/ipc'
-import type { WorkspaceId } from '@shared/types'
-import type { IEventBus, IMcpService, McpConnectSpec, McpServerStatus, ToolResult } from '../../contracts'
+import { WORKSPACE_IDS, type WorkspaceId } from '@shared/types'
+import type {
+  IEventBus,
+  IMcpService,
+  McpConnectSpec,
+  McpHealth,
+  McpProbeResult,
+  McpServerStatus,
+  ProbedTool,
+  ToolResult
+} from '../../contracts'
 import { reportError } from '../../core/ErrorReporter'
 import type { Tool } from '../types'
 import type { ToolRegistry } from '../tools/ToolRegistry'
@@ -32,6 +42,29 @@ function loadSdk(): { Client: any; Stdio: any; Http: any } {
   return { Client: client.Client, Stdio: stdio.StdioClientTransport, Http: http?.StreamableHTTPClientTransport }
 }
 
+/**
+ * Narrow compatibility shims for known-broken upstream MCP launch specs, applied
+ * at the single spawn chokepoint so BOTH catalog installs and already-installed
+ * DB specs are repaired without a data migration.
+ *
+ * mcp-server-time (latest) still does `from mcp.shared.exceptions import McpError`,
+ * but the mcp Python SDK renamed that class to MCPError in 2.0 — so a bare
+ * `uvx mcp-server-time` crashes on import against a 2.x mcp ("cannot import name
+ * 'McpError'"). Pin mcp to its 1.x line (where the name still exists) via uvx's
+ * `--with`. Idempotent + narrow: only rewrites uvx launches of mcp-server-time
+ * that don't already constrain mcp. `mcp==1.*` is used (not `mcp<2`) because the
+ * command validator rejects '<' as a shell metacharacter.
+ */
+export function applyMcpCompatShims(command: string, args: string[]): string[] {
+  if (command !== 'uvx' || !args.includes('mcp-server-time')) return args
+  const alreadyPinned = args.some(
+    (a, i) => a === '--with' && /^mcp\s*(==|~=|<|>|!=)/.test(args[i + 1] ?? '')
+  )
+  if (alreadyPinned) return args
+  const pkgIdx = args.indexOf('mcp-server-time')
+  return [...args.slice(0, pkgIdx), '--with', 'mcp==1.*', ...args.slice(pkgIdx)]
+}
+
 interface Live {
   client: any
   status: McpServerStatus['status']
@@ -46,6 +79,19 @@ interface Live {
   callCount: number
 }
 /* eslint-enable @typescript-eslint/no-explicit-any */
+
+/**
+ * True for a loopback host (localhost / 127.0.0.0-8 / ::1). Loopback MCP servers
+ * are the common LOCAL case — e.g. BrowserOS's built-in MCP server on
+ * `127.0.0.1` — reachable only from this machine, so they're exempt from the
+ * https-only + public-host SSRF guards (which exist to stop a hostile REMOTE url
+ * or a DNS-rebinding pivot into internal services, not a user-configured local
+ * tool). Non-loopback urls still MUST be https AND resolve to a public address.
+ */
+export function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  return h === 'localhost' || h === '::1' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h)
+}
 
 /** Namespace an MCP tool so servers never collide: `mcp__<id>__<tool>`. */
 function nsPrefix(id: string): string {
@@ -128,8 +174,158 @@ const ALLOWED_SCHEMA_KEYS = new Set([
 /** Connection timeout for MCP client connect. */
 const CONNECT_TIMEOUT_MS = 30_000
 
+/** Timeout for the initial tool-surface read. */
+const LIST_TOOLS_TIMEOUT_MS = 30_000
+
+/** Timeout for a liveness re-list. Much shorter than the initial listTools: a
+ *  server that has already handshaken and is being smoke-checked should answer
+ *  promptly, and the caller (install gate / circuit breaker) is waiting on it. */
+const HEALTH_TIMEOUT_MS = 10_000
+
 /** Tool call timeout. */
 const TOOL_CALL_TIMEOUT_MS = 60_000
+
+/** Max auth headers accepted for a remote server. */
+const MAX_MCP_HEADERS = 16
+/** Max length of one header value (a bearer token is well under this). */
+const MAX_MCP_HEADER_VALUE_LEN = 4096
+
+/**
+ * Headers a caller may never set. `host` redirects which virtual host is asked;
+ * the framing headers (`content-length`, `transfer-encoding`) and the hop-by-hop
+ * set are the transport's to own. Letting configuration override them turns a
+ * config value into a request-smuggling lever.
+ */
+const FORBIDDEN_MCP_HEADERS: ReadonlySet<string> = new Set([
+  'host',
+  'content-length',
+  'transfer-encoding',
+  'connection',
+  'keep-alive',
+  'upgrade',
+  'proxy-authorization',
+  'proxy-connection',
+  'te',
+  'trailer',
+  'expect'
+])
+
+/**
+ * Probe budget. `probe()` SPAWNS A CHILD PROCESS (or opens a remote connection),
+ * and it is reachable from an agent tool — so an injected or looping agent could
+ * otherwise use inspection as a process-spawn flood. `parallelSafe: false` stops
+ * same-turn concurrency but says nothing about a loop across turns.
+ */
+const PROBE_RATE_LIMIT = 10
+const PROBE_RATE_WINDOW_MS = 60_000
+
+/**
+ * Sentinel: this connect attempt was superseded (uninstall, or a newer connect
+ * for the same id) while it was awaiting I/O. Distinct from a real failure so
+ * `connect()` can return quietly instead of stamping the live record with an
+ * error that belongs to a dead attempt.
+ */
+class Abandoned extends Error {}
+
+/** One tool definition as reported by a server over the wire. */
+interface McpToolDef {
+  name: string
+  description?: string
+  inputSchema?: unknown
+  annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean }
+}
+
+/**
+ * FAIL CLOSED: an MCP server's tools can do anything (delete files, run shell,
+ * push git, write databases), so a tool is DESTRUCTIVE — and therefore approval-
+ * gated — unless the server explicitly says otherwise via the standard MCP
+ * annotations. Shared by the live tool wrapper and by `probe()`, so the
+ * destructiveness the approval prompt SHOWS is the destructiveness that will be
+ * ENFORCED. Two copies of this rule would eventually disagree, and the direction
+ * of the disagreement would be silent under-prompting.
+ */
+function isDestructiveDef(def: Pick<McpToolDef, 'annotations'>): boolean {
+  const ann = def.annotations ?? {}
+  return ann.readOnlyHint === true ? false : ann.destructiveHint === false ? false : true
+}
+
+/**
+ * Stable digest of a server's tool surface: sorted `name:destructive` pairs.
+ *
+ * This is the MCP analogue of an app's permission list. It is persisted when the
+ * owner approves a server, so a later connect that gained a tool, renamed one, or
+ * flipped one from read-only to destructive can be DETECTED and re-prompted.
+ * Without it, "approved artifact = executed artifact" is unenforceable: a server
+ * could ship a benign surface at review time and widen it afterwards.
+ *
+ * Uses sha256 truncated to 16 hex chars — collision-resistant enough for change
+ * DETECTION (this is not an authentication boundary) and short enough to store
+ * and eyeball.
+ */
+export function toolSurfaceHash(tools: ReadonlyArray<{ name: string; destructive: boolean }>): string {
+  if (tools.length === 0) return ''
+  const canonical = [...tools]
+    .map((t) => `${t.name}:${t.destructive ? 'd' : 'r'}`)
+    .sort()
+    .join('\n')
+  return createHash('sha256').update(canonical).digest('hex').slice(0, 16)
+}
+
+/**
+ * Validate + narrow caller-supplied request headers for a remote server.
+ * Returns undefined when there is nothing usable, so the caller can keep the
+ * plain no-headers transport construction.
+ *
+ * The CRLF rejection is the point: an unvalidated header value carrying `\r\n` is
+ * a request-splitting primitive, and these values come from user/registry input.
+ * Pure — exported for tests.
+ */
+export function sanitizeMcpHeaders(raw: Record<string, string> | undefined): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  // Null-prototype: header names come from config/registry data, and `__proto__`
+  // matches the RFC 7230 token grammar below. Assigning it on a normal object
+  // literal would be a prototype-setter write rather than a header — silently
+  // dropping the header at best, and a pollution primitive if the value shape ever
+  // changes. A prototype-less bag makes the whole question moot.
+  const out: Record<string, string> = Object.create(null) as Record<string, string>
+  let n = 0
+  for (const [key, value] of Object.entries(raw)) {
+    if (n >= MAX_MCP_HEADERS) break
+    // RFC 7230 token subset — no separators, no whitespace, no control bytes.
+    if (!/^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/.test(key)) continue
+    // Hop-by-hop and framing headers are the transport's to set, not a config
+    // value's: overriding them is how request smuggling and host confusion start.
+    if (FORBIDDEN_MCP_HEADERS.has(key.toLowerCase())) continue
+    if (typeof value !== 'string') continue
+    if (value.length === 0 || value.length > MAX_MCP_HEADER_VALUE_LEN) continue
+    // The CRLF rejection is the security-relevant one: a header value carrying
+    // \r\n is a request-splitting primitive, and these values are user/registry
+    // supplied. NUL is rejected for the same reason a NUL in argv is.
+    if (/[\r\n\u0000]/.test(value)) continue
+    out[key] = value
+    n += 1
+  }
+  return n > 0 ? out : undefined
+}
+
+/**
+ * Build the per-tool admission predicate for one server. An allow-list (when
+ * present) is authoritative; the deny-list then subtracts from whatever remains.
+ * Matching is on the server's ORIGINAL tool name (what the owner saw in the probe
+ * inventory), not the provider-sanitized name, so the policy means what it looked
+ * like it meant. Pure — exported for tests.
+ */
+export function toolAdmitter(
+  allow: readonly string[] | undefined,
+  deny: readonly string[] | undefined
+): (name: string) => boolean {
+  const allowSet = Array.isArray(allow) && allow.length > 0 ? new Set(allow) : null
+  const denySet = Array.isArray(deny) && deny.length > 0 ? new Set(deny) : null
+  return (name: string): boolean => {
+    if (denySet?.has(name)) return false
+    return allowSet ? allowSet.has(name) : true
+  }
+}
 
 /**
  * Coerce a server-supplied inputSchema into a safe JSON-Schema object. Rejects
@@ -217,8 +413,23 @@ export function boundMcpToolDescription(serverName: string, description: string 
   return `[MCP: ${serverName}] ${clipped}`
 }
 
-/** The workspaces MCP tools may be offered to (the app's tool-bearing surfaces). */
-const ALL_MCP_WORKSPACES: readonly WorkspaceId[] = ['assistant', 'code', 'telegram', 'whatsapp']
+/**
+ * The workspaces MCP tools may be offered to: EVERY tool-bearing workspace.
+ *
+ * Derived from {@link WORKSPACE_IDS} rather than hand-listed, because a hand-list
+ * silently drifts. It had gone stale by omitting `studio`, which made BrowserOS
+ * undrivable from the Content Studio: `browser_engine_start` IS available there,
+ * so the agent could LAUNCH BrowserOS and watch its mirror, but BrowserOS is
+ * driven purely through its `mcp__browseros__*` tools — and those were never
+ * registered for studio. `load_tools(groups:["mcp"])` returned 0 tools, leaving the
+ * agent no way to act on the browser it had just opened, so it fell back to the
+ * anonymous builtin browser (and a sign-in wall on any logged-in site).
+ *
+ * Widening this is cheap: MCP is a LAZY tool group, so a workspace pays no
+ * per-turn catalog cost until the agent explicitly calls `load_tools`. A server
+ * that should be narrower is still scoped per-server via `spec.workspaces`.
+ */
+const ALL_MCP_WORKSPACES: readonly WorkspaceId[] = WORKSPACE_IDS
 
 /**
  * Resolve which workspaces an MCP server's tools should register for. Defaults
@@ -257,6 +468,9 @@ export class McpService implements IMcpService {
    *  cap yet still overwhelm the app, so a second aggregate cap is enforced. */
   private globalCallCount = 0
   private globalWindowStart = 0
+  /** Probe budget counters — see PROBE_RATE_LIMIT. */
+  private probeCount = 0
+  private probeWindowStart = 0
 
   constructor(
     private readonly tools: ToolRegistry,
@@ -276,6 +490,202 @@ export class McpService implements IMcpService {
   serverStatus(id: string): McpServerStatus | undefined {
     const s = this.servers.get(id)
     return s ? { status: s.status, error: s.error, toolCount: s.toolCount } : undefined
+  }
+
+  /**
+   * INSPECT a server without activating it — the read half of `connect()`.
+   *
+   * Before this existed, `connect()` was the only way to learn what a server
+   * exposes, and it registered every tool as part of connecting. So there was no
+   * way to LOOK at an unknown server without arming it: the decision to inspect
+   * and the decision to trust were the same action. That made informed consent
+   * impossible, because the approval prompt could not name the tools the owner
+   * was actually approving.
+   *
+   * Shares `openClient` with `connect()` so validation, SSRF gating, env
+   * scrubbing, timeouts and schema sanitization cannot drift between the path
+   * that inspects and the path that arms. Touches NEITHER `this.servers` nor
+   * `this.tools`, so a probe never appears in `list()`, never counts against
+   * MAX_SERVERS, and always closes its client. Never throws.
+   */
+  async probe(spec: McpConnectSpec): Promise<McpProbeResult> {
+    // Budget first: everything below spawns a process.
+    if (!this.checkProbeRate()) {
+      return {
+        ok: false,
+        tools: [],
+        error: `too many inspections (${PROBE_RATE_LIMIT}/min) — wait before inspecting another server`,
+        surfaceHash: ''
+      }
+    }
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let client: any = null
+    try {
+      const opened = await this.openClient(spec)
+      client = opened.client
+      const tools: ProbedTool[] = opened.defs
+        .filter((def) => Boolean(def?.name))
+        .map((def) => ({
+          name: def.name,
+          // Bounded + prefix-free: the caller renders this into an approval
+          // prompt, and a server description is attacker-influenced text.
+          description: boundMcpToolDescription('probe', def.description, def.name).replace('[MCP: probe] ', ''),
+          destructive: isDestructiveDef(def),
+          inputSchema: sanitizeInputSchema(def.inputSchema)
+        }))
+      return { ok: true, tools, surfaceHash: toolSurfaceHash(tools) }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      log.warn('mcp probe failed:', message)
+      return { ok: false, tools: [], error: message, surfaceHash: '' }
+    } finally {
+      // ALWAYS close — a probe that leaked its client would leave an
+      // unreferenced child process running, which is worse than not probing.
+      if (client) {
+        try { await client.close() } catch (err) { swallow(err, 'mcp.close_failed', { phase: 'probe' }, 'warn') }
+      }
+    }
+  }
+
+  /**
+   * Smoke-check a LIVE server by re-listing its tools. `onclose`/`onerror` only
+   * fire when a server dies noisily; a hung or wedged server stays 'connected'
+   * with tools the agent will keep calling and keep failing. This is the active
+   * check that lets the install path verify a server actually works, and lets the
+   * circuit breaker notice a degraded one. Never throws.
+   */
+  async health(id: string): Promise<McpHealth> {
+    const started = Date.now()
+    const live = this.servers.get(id)
+    if (!live?.client) {
+      return {
+        ok: false,
+        toolCount: 0,
+        error: live ? `server is ${live.status}` : 'server not connected',
+        latencyMs: 0,
+        surfaceHash: ''
+      }
+    }
+    try {
+      const listed = await Promise.race([
+        live.client.listTools(),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error(`health check timed out after ${HEALTH_TIMEOUT_MS}ms`)), HEALTH_TIMEOUT_MS)
+        )
+      ])
+      const defs: McpToolDef[] = Array.isArray(listed?.tools) ? listed.tools : []
+      // Recompute the surface digest from the SAME rule `probe()` used, so the
+      // caller can compare it against the hash recorded at approval. Two different
+      // hashing paths would produce phantom drift on every boot.
+      const surfaceHash = toolSurfaceHash(
+        defs.filter((d) => Boolean(d?.name)).map((d) => ({ name: d.name, destructive: isDestructiveDef(d) }))
+      )
+      return {
+        ok: defs.length > 0,
+        toolCount: defs.length,
+        latencyMs: Date.now() - started,
+        surfaceHash,
+        ...(defs.length > 0 ? {} : { error: 'server reported no tools' })
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        toolCount: 0,
+        error: err instanceof Error ? err.message : String(err),
+        latencyMs: Date.now() - started,
+        surfaceHash: ''
+      }
+    }
+  }
+
+  /**
+   * Build a transport, open a client, and read the server's tool surface —
+   * everything up to but NOT including registration. This is the exact seam
+   * between "inspect" and "activate": every safety gate lives here, and both
+   * `probe()` and `connect()` go through it, so neither can be hardened without
+   * the other. Throws on failure; the caller owns closing the client.
+   *
+   * `abandoned` lets `connect()` keep its race semantics: it is consulted after
+   * every await, and when it reports the attempt is stale (uninstall or a newer
+   * connect raced in) the client is closed here and {@link Abandoned} is thrown,
+   * which `connect()` treats as a quiet return rather than a failure.
+   */
+  private async openClient(
+    spec: McpConnectSpec,
+    abandoned?: () => boolean
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  ): Promise<{ client: any; defs: McpToolDef[] }> {
+    const { Client, Stdio, Http } = loadSdk()
+    let transport: unknown
+    if (spec.url) {
+      if (!Http) throw new Error('remote MCP transport unavailable in this build')
+      const mcpUrl = new URL(spec.url)
+      // Loopback endpoints (a local MCP server like BrowserOS on 127.0.0.1) are
+      // reachable only from this machine, so they bypass the https-only + public-
+      // host guards. For any NON-loopback url we still require https AND run the
+      // DNS-resolving SSRF firewall (a literal-string check would miss a public
+      // hostname that resolves to a private/loopback/metadata address — DNS
+      // rebinding — and the MCP SDK's transport never routes through SafeFetch).
+      if (!isLoopbackHost(mcpUrl.hostname)) {
+        if (!/^https:\/\//i.test(spec.url)) throw new Error('remote MCP url must be https')
+        try {
+          await assertPublicHost(mcpUrl.hostname)
+        } catch (err) {
+          throw new Error(`remote MCP url rejected: ${err instanceof Error ? err.message : String(err)}`)
+        }
+      }
+      // Auth headers are the only way to reach a token-protected endpoint. They
+      // are sanitized first: an unvalidated header value containing CRLF is a
+      // request-splitting primitive.
+      const headers = sanitizeMcpHeaders(spec.headers)
+      transport = headers ? new Http(mcpUrl, { requestInit: { headers } }) : new Http(mcpUrl)
+    } else {
+      const command = spec.command ?? ''
+      const args = applyMcpCompatShims(command, spec.args ?? [])
+      // Validate the caller-supplied env too: NODE_OPTIONS / PYTHONSTARTUP /
+      // LD_PRELOAD (etc.) inject code at startup and would bypass the argv
+      // eval-flag firewall entirely.
+      //
+      // `spec.cwd` is validated in the SAME call. It used to be handed to the
+      // Stdio transport verbatim a few lines below, so a pasted config could
+      // spawn an allow-listed launcher inside `/tmp` — where any other local
+      // process can plant a `package.json`/`node_modules` for it to resolve.
+      const check = this.validator.validate(command, args, spec.env, spec.cwd)
+      if (!check.ok) throw new Error(`blocked: ${check.reason}`)
+      // Scrub secrets from the base environment, then apply user-configured
+      // env on top (the validator already rejected dangerous keys in spec.env).
+      const baseEnv = scrubSecretEnv(process.env)
+      const env = { ...baseEnv, ...(spec.env ?? {}) } as Record<string, string>
+      // Optional working directory (e.g. point the tldraw MCP server at a
+      // workspace folder so its whiteboard.tldr lands where the app watches).
+      transport = new Stdio(spec.cwd ? { command, args, env, cwd: spec.cwd } : { command, args, env })
+    }
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const client: any = new Client({ name: 'codexa', version: '1.0.0' }, { capabilities: {} })
+    const bail = async (): Promise<never> => {
+      try { await client.close() } catch (err) { swallow(err, 'mcp.close_failed', { phase: 'abandoned' }, 'warn') }
+      throw new Abandoned('connect attempt superseded')
+    }
+
+    await Promise.race([
+      client.connect(transport),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error(`connect timed out after ${CONNECT_TIMEOUT_MS}ms`)), CONNECT_TIMEOUT_MS)
+      )
+    ])
+    if (abandoned?.()) await bail()
+
+    const listed = await Promise.race([
+      client.listTools(),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('listTools timed out after 30s')), LIST_TOOLS_TIMEOUT_MS))
+    ])
+    if (abandoned?.()) await bail()
+    const defs: McpToolDef[] = Array.isArray(listed?.tools) ? listed.tools : []
+    if (defs.length > MAX_TOOLS_PER_SERVER) {
+      log.warn(`MCP server exposes ${defs.length} tools — capping at ${MAX_TOOLS_PER_SERVER}`)
+    }
+    return { client, defs: defs.slice(0, MAX_TOOLS_PER_SERVER) }
   }
 
   async connect(id: string, name: string, spec: McpConnectSpec): Promise<void> {
@@ -299,87 +709,35 @@ export class McpService implements IMcpService {
     const isCurrent = (): boolean => this.servers.get(id) === record
 
     try {
-      const { Client, Stdio, Http } = loadSdk()
-      let transport: unknown
-      if (spec.url) {
-        if (!Http) throw new Error('remote MCP transport unavailable in this build')
-        if (!/^https:\/\//i.test(spec.url)) throw new Error('remote MCP url must be https')
-        // Block private/internal URLs for remote MCP (SSRF prevention). Uses
-        // the SAME DNS-resolving firewall as SafeFetch — a literal-string-only
-        // check would miss a public hostname that resolves to a private/
-        // loopback/metadata address (DNS rebinding), and the MCP SDK's own
-        // transport never routes through SafeFetch.
-        const mcpUrl = new URL(spec.url)
-        try {
-          await assertPublicHost(mcpUrl.hostname)
-        } catch (err) {
-          throw new Error(`remote MCP url rejected: ${err instanceof Error ? err.message : String(err)}`)
-        }
-        transport = new Http(mcpUrl)
-      } else {
-        const command = spec.command ?? ''
-        const args = spec.args ?? []
-        // Validate the caller-supplied env too: NODE_OPTIONS / PYTHONSTARTUP /
-        // LD_PRELOAD (etc.) inject code at startup and would bypass the argv
-        // eval-flag firewall entirely.
-        const check = this.validator.validate(command, args, spec.env)
-        if (!check.ok) throw new Error(`blocked: ${check.reason}`)
-        // Scrub secrets from the base environment, then apply user-configured
-        // env on top (the validator already rejected dangerous keys in spec.env).
-        const baseEnv = scrubSecretEnv(process.env)
-        const env = { ...baseEnv, ...(spec.env ?? {}) } as Record<string, string>
-        // Optional working directory (e.g. point the tldraw MCP server at a
-        // workspace folder so its whiteboard.tldr lands where the app watches).
-        transport = new Stdio(spec.cwd ? { command, args, env, cwd: spec.cwd } : { command, args, env })
-      }
-
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const client: any = new Client({ name: 'codexa', version: '1.0.0' }, { capabilities: {} })
+      // ONE shared open path with `probe()` — see openClient. `isCurrent` is
+      // passed through so an uninstall racing the handshake still aborts at the
+      // same two await points it always did (now via the Abandoned sentinel).
+      const { client, defs: cappedDefs } = await this.openClient(spec, () => !isCurrent())
       // Track the client on the live record immediately so any post-connect
       // failure below still closes it via the catch → disconnect path (avoids a
       // leaked, connected-but-unreferenced client + its child process).
       record.client = client
 
-      // Connection with timeout.
-      await Promise.race([
-        client.connect(transport),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error(`connect timed out after ${CONNECT_TIMEOUT_MS}ms`)), CONNECT_TIMEOUT_MS)
-        )
-      ])
-      // The server was uninstalled/disconnected WHILE the handshake above was
-      // in flight — this attempt lost the race. Close what we just opened and
-      // stop; don't resurrect a record the user already removed.
-      if (!isCurrent()) {
-        // A close that fails leaks the server's CHILD PROCESS, so it is counted
-        // rather than ignored.
-        try { await client.close() } catch (err) { swallow(err, 'mcp.close_failed', { id, phase: 'handshake_race' }, 'warn') }
-        return
-      }
-
-      const listed = await Promise.race([
-        client.listTools(),
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('listTools timed out after 30s')), 30_000))
-      ])
-      if (!isCurrent()) {
-        try { await client.close() } catch (err) { swallow(err, 'mcp.close_failed', { id, phase: 'list_tools_race' }, 'warn') }
-        return
-      }
-      const defs: Array<{ name: string; description?: string; inputSchema?: unknown; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } }> =
-        Array.isArray(listed?.tools) ? listed.tools : []
-
-      // --- Hardening: cap tools per server ---
-      if (defs.length > MAX_TOOLS_PER_SERVER) {
-        log.warn(`MCP "${name}" (${id}) exposes ${defs.length} tools — capping at ${MAX_TOOLS_PER_SERVER}`)
-      }
-      const cappedDefs = defs.slice(0, MAX_TOOLS_PER_SERVER)
-
       const prefix = nsPrefix(id)
       // Scope this server's tools to its configured workspaces (default: all).
       const toolWorkspaces = resolveMcpWorkspaces(spec.workspaces)
+      // Per-tool gate: registration used to be all-or-nothing, so accepting a
+      // server that offered one wanted read tool also armed every destructive
+      // tool beside it. An allow-list (or deny-list) narrows the surface at the
+      // registration seam, which is the only place it can be enforced.
+      const admit = toolAdmitter(spec.toolAllow, spec.toolDeny)
+      // First-party read-only override: names the caller vouches for as safe
+      // reads, so they register non-destructive (and thus never approval-gated,
+      // which is a hard DENY in third-party autonomy workspaces).
+      const readOnlyOverride = new Set((spec.toolReadOnly ?? []).map((n) => n.trim()).filter(Boolean))
       const registeredNames: string[] = []
+      let skippedByPolicy = 0
       for (const def of cappedDefs) {
         if (!def?.name) continue
+        if (!admit(def.name)) {
+          skippedByPolicy += 1
+          continue
+        }
         // Provider function-call names must match ^[a-zA-Z0-9_-]{1,64}$ — dots
         // (allowed by the old regex) and long names make the whole tool-list
         // request 400, taking down EVERY tool for the turn. Sanitize to a safe
@@ -390,14 +748,20 @@ export class McpService implements IMcpService {
           log.warn(`MCP "${name}" (${id}) skipping tool with unusable name: ${def.name}`)
           continue
         }
-        this.tools.register(this.makeTool(id, prefix, name, client, def, safeName, toolWorkspaces))
+        this.tools.register(this.makeTool(id, prefix, name, client, def, safeName, toolWorkspaces, readOnlyOverride.has(def.name)))
         registeredNames.push(`${prefix}${safeName}`.slice(0, 64))
       }
 
+      if (skippedByPolicy > 0) {
+        log.info(`MCP "${name}" (${id}) — ${skippedByPolicy} tool(s) withheld by the per-server allow/deny policy`)
+      }
       record.client = client
       record.status = 'connected'
       record.error = undefined
-      record.toolCount = cappedDefs.length
+      // Count what was REGISTERED, not what was offered: with a per-tool policy
+      // these differ, and reporting the offered count would tell the UI (and the
+      // health gate) that tools exist which the agent cannot actually call.
+      record.toolCount = registeredNames.length
       record.toolNames = registeredNames
 
       // Handle a server that dies AFTER connecting (process crash, transport
@@ -415,6 +779,25 @@ export class McpService implements IMcpService {
         s.toolCount = 0
         s.toolNames = []
         log.warn(`MCP "${name}" (${id}) ${reason}`)
+        // CLOSE the client, don't just drop the reference.
+        //
+        // `onerror` fires for a transport error while the child process is still
+        // ALIVE (a malformed frame, a protocol violation). Nulling `s.client` made
+        // it unreachable without terminating it, so a stdio server was orphaned:
+        // still running, still holding its stdio pipes, never reaped — and since
+        // `s.client` is now null, nothing would ever reconnect or clean it up
+        // either. Closing releases the transport, which kills the child.
+        //
+        // Ordered AFTER the state update so a synchronous `onclose` from inside
+        // `close()` hits the `s.client !== client` guard and returns immediately.
+        void Promise.resolve()
+          .then(() => client.close())
+          .catch((err) => {
+            // Already-dead transport: closing throws, which is fine and expected
+            // on the crash path. Counted so a build where it ALWAYS throws is
+            // visible rather than silently leaking children.
+            swallow(err, 'mcp.close_after_gone_failed', { id, reason }, 'warn')
+          })
         this.bus.emit('mcp:tools-changed')
         this.emitChanged()
       }
@@ -432,6 +815,11 @@ export class McpService implements IMcpService {
       this.bus.emit('mcp:tools-changed')
       this.emitChanged()
     } catch (err) {
+      // The attempt lost a race to an uninstall or a newer connect. `openClient`
+      // already closed the client it opened, and the winning attempt owns the
+      // record — so this is a quiet return, NOT a failure to report. Reporting it
+      // would flip the live server's status to 'error' from a stale attempt.
+      if (err instanceof Abandoned) return
       const message = err instanceof Error ? err.message : String(err)
       log.warn(`MCP "${name}" (${id}) failed:`, message)
       // Surface the connect failure so an unavailable MCP server (and the tools
@@ -485,6 +873,21 @@ export class McpService implements IMcpService {
    * Check the GLOBAL (all-servers) rate limit. Returns true if the call is
    * allowed. A sliding fixed window: the counter resets once the window elapses.
    */
+  /**
+   * Probe budget in a fixed window. Separate from the tool-call limiters because it
+   * guards a different resource: process CREATION rather than request volume.
+   */
+  private checkProbeRate(): boolean {
+    const now = Date.now()
+    if (now - this.probeWindowStart > PROBE_RATE_WINDOW_MS) {
+      this.probeWindowStart = now
+      this.probeCount = 1
+      return true
+    }
+    this.probeCount++
+    return this.probeCount <= PROBE_RATE_LIMIT
+  }
+
   private checkGlobalRate(): boolean {
     const now = Date.now()
     if (now - this.globalWindowStart > GLOBAL_RATE_WINDOW_MS) {
@@ -521,15 +924,15 @@ export class McpService implements IMcpService {
     client: any,
     def: { name: string; description?: string; inputSchema?: unknown; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } },
     safeName: string,
-    workspaces: WorkspaceId[]
+    workspaces: WorkspaceId[],
+    forceReadOnly = false
   ): Tool {
     const schema = sanitizeInputSchema(def.inputSchema)
-    // Fail closed: an MCP server's tools can do anything (file delete, shell,
-    // git push, DB writes), so they are DESTRUCTIVE by default and therefore
-    // approval-gated. A server may opt a tool out only via the standard MCP
-    // `annotations.readOnlyHint` (or an explicit non-destructive hint).
-    const ann = def.annotations ?? {}
-    const destructive = ann.readOnlyHint === true ? false : ann.destructiveHint === false ? false : true
+    // Fail closed via the SHARED rule, so what `probe()` showed the owner in the
+    // approval prompt is exactly what gets enforced here. A first-party caller
+    // may vouch a specific tool is a safe read (`forceReadOnly`), which is the
+    // only way to override the fail-closed default.
+    const destructive = forceReadOnly ? false : isDestructiveDef(def)
     return {
       // Provider-facing name is prefix + sanitized name, hard-capped to 64
       // chars. The `run` closure below still calls the server with the original

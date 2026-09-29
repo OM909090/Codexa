@@ -25,6 +25,50 @@ export function setLogSink(fn: LogSink | null): void {
   sink = fn
 }
 
+/**
+ * Whether log lines are still mirrored to the console.
+ *
+ * The main process turns this off once its stdout/stderr is gone, for example
+ * when the terminal Codexa was launched from is closed. From then on every
+ * console write fails with EIO/EPIPE. Before this switch existed, each failure
+ * became an `uncaughtException`, whose handler logged it to the same dead
+ * console, which failed again. That loop is what filled codexa.log with
+ * thousands of `write EIO` lines. With the console off, lines still reach the
+ * file sink.
+ */
+let consoleOn = true
+
+/** Stop (or resume) console output. Lines keep going to the file sink either way. */
+export function setConsoleEnabled(enabled: boolean): void {
+  consoleOn = enabled
+}
+
+export function isConsoleEnabled(): boolean {
+  return consoleOn
+}
+
+/** Error codes that mean the console's underlying stream is gone for good. */
+const DEAD_CONSOLE_CODES: ReadonlySet<string> = new Set(['EIO', 'EPIPE', 'EBADF', 'ERR_STREAM_DESTROYED', 'ERR_STREAM_WRITE_AFTER_END'])
+
+/** True when a console write failure means the console will never work again. */
+export function isDeadConsoleCode(code: unknown): boolean {
+  return typeof code === 'string' && DEAD_CONSOLE_CODES.has(code)
+}
+
+type ConsoleMethod = 'log' | 'warn' | 'error' | 'debug'
+
+function toConsole(method: ConsoleMethod, tag: string, args: unknown[]): void {
+  if (!consoleOn) return
+  try {
+    console[method](tag, ...args)
+  } catch (err) {
+    // SILENT-OK: a synchronous write failure must never reach the code that was
+    // only trying to log. A dead stream turns the console off; the file sink
+    // still records the line.
+    if (isDeadConsoleCode((err as { code?: unknown } | null)?.code)) consoleOn = false
+  }
+}
+
 function emit(level: LogLevel, scope: string, args: unknown[]): void {
   if (!sink) return
   try {
@@ -45,19 +89,19 @@ export function createLogger(scope: string): Logger {
   const tag = fmt(scope)
   return {
     info: (...a) => {
-      console.log(tag, ...a)
+      toConsole('log', tag, a)
       emit('info', scope, a)
     },
     warn: (...a) => {
-      console.warn(tag, ...a)
+      toConsole('warn', tag, a)
       emit('warn', scope, a)
     },
     error: (...a) => {
-      console.error(tag, ...a)
+      toConsole('error', tag, a)
       emit('error', scope, a)
     },
     debug: (...a) => {
-      if (process.env.CODEXA_DEBUG) console.debug(tag, ...a)
+      if (process.env.CODEXA_DEBUG) toConsole('debug', tag, a)
       // Debug always goes to the file sink (kept out of the console unless
       // CODEXA_DEBUG) so the persisted log is complete for diagnosis.
       emit('debug', scope, a)

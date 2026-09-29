@@ -1,0 +1,339 @@
+/**
+ * Pure builders for what a WhatsApp agent turn is TOLD about its situation.
+ *
+ * The agent runs from the OWNER's own WhatsApp account. WhatsApp marks the
+ * owner's phone-typed messages and the agent's replies identically ("from me"),
+ * so without explicit attribution the model cannot tell who said what — which is
+ * how it ended up answering "who am I?" with "I don't know" and confusing the
+ * owner's words with its own. Everything here exists to state, per turn:
+ *
+ *   • on whose behalf it is replying (the owner) and who just wrote (a contact,
+ *     a group participant, or the owner himself);
+ *   • which chat this is (its JID — the tools' `chat_jid`) and where its files
+ *     and full transcript live;
+ *   • what happened in the chat since its last reply, with every line
+ *     attributed as contact / owner / agent;
+ *   • how the OWNER writes, so the reply sounds like him.
+ *
+ * Pure — no Electron, no I/O — so the bridge, the tests and any future surface
+ * render identical text.
+ */
+import type { WaAuthor } from './waStore'
+
+/** A message as the context builders need it (a subset of `WaStoreMessage`). */
+export interface WaContextMessage {
+  id: string
+  /** Epoch ms. */
+  timestamp: number
+  content: string
+  mediaType: string
+  filename?: string
+  author: WaAuthor
+  /** Display name of the speaker for a `contact` line (group participant or DM contact). */
+  speaker: string
+}
+
+/** Placeholder the bridge posts while a turn runs — never part of the conversation. */
+export const WA_THINKING_TEXT = '💭 Thinking…'
+
+/** The exact token an agent answers with to stay silent in a chat. */
+export const NO_REPLY_TOKEN = 'NO_REPLY'
+
+/** True when a finished turn's text means "send nothing". */
+export function isNoReply(text: string): boolean {
+  const t = (text ?? '').trim()
+  if (!t) return true
+  return /^\[?\s*no[_ -]?reply\s*\]?[.!]?$/i.test(t)
+}
+
+/** Compact local timestamp: "14:05" today, "Sep 27 14:05" this year, else with the year. */
+export function formatWaStamp(ms: number, nowMs: number = Date.now()): string {
+  if (!Number.isFinite(ms) || ms <= 0) return ''
+  const d = new Date(ms)
+  const now = new Date(nowMs)
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mm = String(d.getMinutes()).padStart(2, '0')
+  const time = `${hh}:${mm}`
+  const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()
+  if (sameDay) return time
+  const mon = d.toLocaleString('en-US', { month: 'short' })
+  if (d.getFullYear() === now.getFullYear()) return `${mon} ${d.getDate()} ${time}`
+  return `${d.getFullYear()} ${mon} ${d.getDate()} ${time}`
+}
+
+/** Human label for a media kind as it appears in a context line. */
+export function mediaLabel(mediaType: string): string {
+  switch ((mediaType || '').toLowerCase()) {
+    case 'image':
+      return 'photo'
+    case 'video':
+      return 'video'
+    case 'gif':
+      return 'GIF'
+    case 'audio':
+    case 'ptt':
+      return 'voice/audio'
+    case 'sticker':
+      return 'sticker'
+    case 'document':
+      return 'document'
+    default:
+      return mediaType || 'attachment'
+  }
+}
+
+/** Speaker labels for the three authors, given the owner's name. */
+export function speakerLabel(author: WaAuthor, speaker: string, ownerName: string): string {
+  if (author === 'agent') return `You [for ${ownerName}]`
+  if (author === 'owner') return `${ownerName} [owner]`
+  return speaker || 'Them'
+}
+
+/**
+ * One attributed context line: `[14:05] Alice: text`. Media lines carry the
+ * message id so the agent can fetch, react to or quote them.
+ */
+export function renderContextLine(m: WaContextMessage, ownerName: string, nowMs?: number): string {
+  const stamp = formatWaStamp(m.timestamp, nowMs)
+  const who = speakerLabel(m.author, m.speaker, ownerName)
+  const text = (m.content ?? '').replace(/\s+/g, ' ').trim()
+  const clipped = text.length > 600 ? `${text.slice(0, 600)}…` : text
+  const media = m.mediaType
+    ? `[${mediaLabel(m.mediaType)}${m.filename && m.mediaType === 'document' ? ` "${m.filename}"` : ''} id=${m.id}]`
+    : ''
+  const body = [media, clipped].filter(Boolean).join(' ')
+  return `${stamp ? `[${stamp}] ` : ''}${who}: ${body}`
+}
+
+/** A usable conversation line (drops the thinking placeholder and empty rows). */
+function isConversational(m: WaContextMessage): boolean {
+  if (m.content?.trim() === WA_THINKING_TEXT) return false
+  return Boolean(m.content?.trim() || m.mediaType)
+}
+
+export interface ContextSelection {
+  mode: 'seed' | 'delta' | 'none'
+  lines: WaContextMessage[]
+  /** Conversational messages that qualified but were cut by the cap. */
+  omitted: number
+  /** Newest timestamp considered — the next turn's `lastSeen`. */
+  newestTs: number
+}
+
+/**
+ * Choose which stored messages this turn is shown.
+ *
+ *   • First turn for the chat this run (`lastSeen` undefined) → a SEED of the
+ *     last `seedDepth` messages, all authors, so the agent starts grounded.
+ *   • Later turns → the DELTA: every message after `lastSeen`, EXCEPT the
+ *     agent's own replies (already in its session). This is what carries the
+ *     owner's own messages and anything that arrived while the agent was held,
+ *     paused or on cooldown — context the session otherwise never sees.
+ *
+ * The triggering message is always excluded (it is presented separately).
+ */
+export function selectContextLines(
+  rows: readonly WaContextMessage[],
+  opts: { currentId?: string; lastSeen?: number; seedDepth: number; maxDelta: number }
+): ContextSelection {
+  const usable = rows.filter((m) => m.id !== opts.currentId && isConversational(m))
+  const newestTs = rows.reduce((acc, m) => (m.timestamp > acc ? m.timestamp : acc), opts.lastSeen ?? 0)
+  if (opts.lastSeen === undefined) {
+    if (opts.seedDepth <= 0 || usable.length === 0) return { mode: 'none', lines: [], omitted: 0, newestTs }
+    const lines = usable.slice(-opts.seedDepth)
+    return { mode: 'seed', lines, omitted: usable.length - lines.length, newestTs }
+  }
+  const since = opts.lastSeen
+  const fresh = usable.filter((m) => m.timestamp > since && m.author !== 'agent')
+  if (fresh.length === 0) return { mode: 'none', lines: [], omitted: 0, newestTs }
+  const cap = Math.max(1, opts.maxDelta)
+  const lines = fresh.slice(-cap)
+  return { mode: 'delta', lines, omitted: fresh.length - lines.length, newestTs }
+}
+
+/** Who wrote the message a turn is answering. */
+export interface WaTurnSender {
+  name: string
+  jid: string
+  /** E.164 digits when the sender is addressable by phone. */
+  phone?: string
+  /** True when the OWNER wrote it (from his own phone). */
+  isOwner: boolean
+  /** Short "known about them" summary from the identity store, when any. */
+  known?: string
+}
+
+export interface WaTurnPromptInput {
+  kind: 'dm' | 'group'
+  ownerName: string
+  /** The owner's own WhatsApp number (digits), when known. */
+  ownerPhone?: string
+  chatJid: string
+  /** DM contact name, or the group subject. */
+  chatName: string
+  memberCount?: number
+  sender: WaTurnSender
+  messageId?: string
+  /** The message's text (already transcribed for a voice note). */
+  text: string
+  /** Epoch ms of the new message. */
+  timestamp?: number
+  /** Media note for the new message (what was attached and how to read it). */
+  mediaNote?: string
+  /** The quoted message, when the new message is a reply. */
+  quoted?: { id: string; text: string }
+  /** Group: how the agent got engaged. */
+  engagement?: 'mentioned' | 'ambient' | 'owner-instruction'
+  /** This chat's folder (file tools' working directory) and transcript file name. */
+  chatDir?: string
+  transcriptFile?: string
+  totalMessages?: number
+  context: ContextSelection
+  /** Pre-rendered blocks (roster, style, owner voice), each may be ''. */
+  roster?: string
+  contactStyle?: string
+  ownerVoice?: string
+  nowMs?: number
+}
+
+/**
+ * The per-turn envelope handed to the agent as its user message. Order matters:
+ * situation → attribution legend → calibration → history → the new message, so
+ * the new message is the last thing read before the reply.
+ */
+export function buildWhatsAppTurnPrompt(input: WaTurnPromptInput): string {
+  const owner = input.ownerName || 'your owner'
+  const s = input.sender
+  const phone = (p?: string): string => (p ? ` (+${p})` : '')
+  const head: string[] = []
+
+  if (input.kind === 'dm') {
+    head.push(
+      `[WhatsApp · direct chat] You are Codexa, ${owner}'s assistant, replying FROM ${owner}'s own WhatsApp ` +
+        `account${input.ownerPhone ? ` (+${input.ownerPhone})` : ''} on his behalf.`
+    )
+    if (s.isOwner) {
+      head.push(`• Chat: with ${input.chatName} · chat_jid ${input.chatJid}.`)
+      head.push(
+        `• The new message was typed by ${owner} HIMSELF (your owner) from his phone, inside this chat — it is an ` +
+          `instruction to you. ${input.chatName} can see messages in this chat, so act on it and reply to ` +
+          `${input.chatName} as ${owner} asked (or answer ${owner} briefly if it was a question for you).`
+      )
+    } else {
+      head.push(`• Chat: with ${s.name}${phone(s.phone)} · chat_jid ${input.chatJid}.`)
+      head.push(
+        `• The new message is from ${s.name} — a CONTACT, not ${owner}. If they ask who they are, they are ` +
+          `${s.name}${s.phone ? ` (+${s.phone})` : ''}${s.known ? `; you know: ${s.known}` : ''}. You work for ${owner}.`
+      )
+    }
+  } else {
+    head.push(
+      `[WhatsApp · GROUP "${input.chatName}"${input.memberCount ? `, ${input.memberCount} members` : ''}] You are ` +
+        `Codexa, ${owner}'s assistant, taking part FROM ${owner}'s own account on his behalf · chat_jid ${input.chatJid}.`
+    )
+    if (s.isOwner) {
+      head.push(`• The new message is from ${owner} HIMSELF — your owner — typing from his own phone.`)
+    } else {
+      head.push(
+        `• The new message is from ${s.name}${phone(s.phone)} (participant jid ${s.jid}) — a group member, not ` +
+          `${owner}.${s.known ? ` You know: ${s.known}.` : ''}`
+      )
+    }
+    if (input.engagement === 'ambient') {
+      head.push(
+        `• You were NOT addressed — you are active in this group and see every message. Reply only if it is ` +
+          `clearly meant for you or ${owner}, or you can add something genuinely useful; otherwise answer with ` +
+          `exactly ${NO_REPLY_TOKEN} and nothing will be sent. A reaction (whatsapp_react) is often the right, ` +
+          `human-sized response.`
+      )
+    } else if (input.engagement === 'mentioned') {
+      head.push(`• ${s.isOwner ? owner : s.name} @-mentioned you — answer them, to the whole group.`)
+    }
+  }
+
+  const legend =
+    `• Attribution in the history: "${owner} [owner]" = ${owner} typed it himself; "You [for ${owner}]" = a reply ` +
+    `YOU sent earlier; any other name = that person. Never mistake ${owner}'s words for yours or theirs.`
+  head.push(legend)
+
+  if (input.chatDir) {
+    const tf = input.transcriptFile ?? 'chat-history.md'
+    head.push(
+      `• This chat's folder (your file tools work here): ${input.chatDir}. The COMPLETE synced history` +
+        `${input.totalMessages ? ` (${input.totalMessages} messages)` : ''} is in ${tf} — search_files/read_file it ` +
+        `for anything older than what is shown below.`
+    )
+  }
+  if (input.messageId) {
+    head.push(
+      `• New message id: ${input.messageId}${input.kind === 'group' && !s.isOwner ? ` (sender ${s.jid})` : ''} — ` +
+        `use it for whatsapp_react or reply_to.`
+    )
+  }
+
+  const parts: string[] = [head.join('\n')]
+  if (input.roster) parts.push(input.roster)
+  if (input.ownerVoice) parts.push(input.ownerVoice)
+  if (input.contactStyle) parts.push(input.contactStyle)
+
+  const ctx = input.context
+  if (ctx.mode !== 'none' && ctx.lines.length > 0) {
+    const title =
+      ctx.mode === 'seed'
+        ? `Recent history of this chat (oldest → newest${ctx.omitted > 0 ? `; ${ctx.omitted} older not shown — see the transcript` : ''}):`
+        : `Since your last reply (oldest → newest${ctx.omitted > 0 ? `; ${ctx.omitted} more not shown — see the transcript` : ''}):`
+    parts.push([title, ...ctx.lines.map((m) => renderContextLine(m, owner, input.nowMs))].join('\n'))
+  }
+
+  const stamp = input.timestamp ? formatWaStamp(input.timestamp, input.nowMs) : ''
+  const from = s.isOwner ? `${owner} [owner]` : s.name
+  const quote = input.quoted?.id
+    ? `\n(replying to ${input.quoted.id}: "${clip(input.quoted.text || '[message]', 200)}")`
+    : ''
+  const media = input.mediaNote ? `\n${input.mediaNote}` : ''
+  const body = input.text.trim() || (input.mediaNote ? '' : '(no text)')
+  parts.push(`[New message from ${from}${stamp ? ` · ${stamp}` : ''}]${quote}${body ? `\n${body}` : ''}${media}`)
+
+  return parts.join('\n\n')
+}
+
+function clip(s: string, n: number): string {
+  const t = s.replace(/\s+/g, ' ').trim()
+  return t.length > n ? `${t.slice(0, n)}…` : t
+}
+
+/**
+ * The OWNER-VOICE block: how the owner himself writes in this chat, measured
+ * from his OWN phone-typed messages (never the agent's), with a few verbatim
+ * examples. This is what lets the agent sound like him rather than like a
+ * generic assistant. Returns '' when there are too few samples to be honest.
+ */
+export function renderOwnerVoiceBlock(
+  ownerName: string,
+  samples: readonly string[],
+  scope: 'this chat' | 'his chats',
+  opts: { maxExamples?: number; minSamples?: number } = {}
+): string {
+  const clean = samples
+    .map((s) => (s ?? '').replace(/\s+/g, ' ').trim())
+    .filter((s) => s && s !== WA_THINKING_TEXT && !/^\[[^\]]*\]$/.test(s) && s.length <= 280)
+  if (clean.length < (opts.minSamples ?? 4)) return ''
+  const words = clean.map((s) => s.split(/\s+/).length).sort((a, b) => a - b)
+  const median = words[Math.floor(words.length / 2)] ?? 0
+  const lower = clean.filter((s) => /[a-z]/.test(s) && !/[A-Z]/.test(s)).length / clean.length
+  const emoji = clean.filter((s) => /\p{Extended_Pictographic}/u.test(s)).length / clean.length
+  const hinglish = clean.filter((s) => /\b(hai|nahi|kya|haan|acha|accha|bhai|yaar|kar|kr|toh|bhi|mein|hu|ho)\b/i.test(s)).length / clean.length
+  const traits: string[] = [`typically ~${median} word${median === 1 ? '' : 's'}`]
+  if (lower >= 0.6) traits.push('mostly lowercase')
+  if (emoji >= 0.3) traits.push('uses emoji')
+  else if (emoji <= 0.05) traits.push('rarely uses emoji')
+  if (hinglish >= 0.25) traits.push('often Hinglish')
+  const examples = clean.slice(-(opts.maxExamples ?? 6)).map((s) => `  "${clip(s, 140)}"`)
+  return [
+    `HOW ${ownerName.toUpperCase()} WRITES (${scope}, from his own messages — you reply AS his stand-in, so sound like him): ` +
+      `${traits.join('; ')}.`,
+    'Recent examples of his own words:',
+    ...examples,
+    'Match his register and length; do not copy these lines, and never invent facts, promises or plans on his behalf.'
+  ].join('\n')
+}

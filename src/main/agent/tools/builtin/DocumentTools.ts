@@ -12,8 +12,8 @@ import type { WrittenDoc } from '../../../documents/DocumentService'
 export interface DocumentTooling {
   createPdf(rel: string, markdown: string, opts?: { title?: string; full?: boolean; ws?: WorkspaceId; conversationId?: string }): Promise<WrittenDoc>
   createDocx(rel: string, content: string, opts?: { title?: string; full?: boolean; ws?: WorkspaceId; conversationId?: string }): Promise<WrittenDoc>
-  readDocument(rel: string, full?: boolean, ws?: WorkspaceId): Promise<string>
-  readDocuments(paths: string[], full?: boolean, ws?: WorkspaceId): Promise<string>
+  readDocument(rel: string, full?: boolean, ws?: WorkspaceId, conversationId?: string): Promise<string>
+  readDocuments(paths: string[], full?: boolean, ws?: WorkspaceId, conversationId?: string): Promise<string>
   fullAccessFor(input: Record<string, unknown>): boolean
 }
 
@@ -171,12 +171,16 @@ export function createDocumentTools(documents: DocumentTooling, deps: DocumentTo
       }
       try {
         const ws = workspaceOf(input)
+        // `convOf` is what jails a multi-user workspace (whatsapp) to the caller's
+        // own folder. Omitting it here meant reads resolved against the SHARED
+        // workspace root, so one contact could read another's documents by name.
+        const conv = convOf(input)
         if (many.length > 0) {
-          const text = await documents.readDocuments(many.slice(0, MAX_BATCH), full, ws)
+          const text = await documents.readDocuments(many.slice(0, MAX_BATCH), full, ws, conv)
           const extra = many.length > MAX_BATCH ? `\n\n… ${many.length - MAX_BATCH} more omitted (max ${MAX_BATCH}).` : ''
           return { text: text + extra }
         }
-        return { text: await documents.readDocument(one, full, ws) }
+        return { text: await documents.readDocument(one, full, ws, conv) }
       } catch (err) {
         return { text: errorMessage(err), isError: true }
       }

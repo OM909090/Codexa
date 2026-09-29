@@ -1,0 +1,94 @@
+/* Knowledge / RAG health strip — tokens only. */
+.cdx-kh {
+  display: flex;
+  flex-direction: column;
+  gap: var(--cdx-space-1-5);
+}
+.cdx-kh__row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--cdx-space-1-5);
+}
+.cdx-kh__spacer { flex: 1; }
+.cdx-kh__pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--cdx-space-1-5);
+  max-width: 100%;
+  padding: 3px var(--cdx-space-2-5);
+  border-radius: var(--cdx-radius-md);
+  border: 1px solid var(--cdx-border-subtle);
+  background: var(--cdx-bg-base);
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.cdx-kh__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--cdx-text-muted);
+}
+.cdx-kh__title { color: var(--cdx-text-primary); font-weight: 500; }
+.cdx-kh__label { color: var(--cdx-text-secondary); }
+.cdx-kh__detail {
+  color: var(--cdx-text-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cdx-kh__pill--ok .cdx-kh__dot { background: var(--cdx-state-success); }
+.cdx-kh__pill--busy .cdx-kh__dot { background: var(--cdx-state-info); animation: cdx-kh-pulse 1.4s ease-in-out infinite; }
+.cdx-kh__pill--warn { border-color: var(--cdx-state-warning-muted); }
+.cdx-kh__pill--warn .cdx-kh__dot { background: var(--cdx-state-warning); }
+.cdx-kh__pill--warn .cdx-kh__label { color: var(--cdx-state-warning-text); }
+.cdx-kh__pill--error { border-color: var(--cdx-state-error-muted); }
+.cdx-kh__pill--error .cdx-kh__dot { background: var(--cdx-state-error); }
+.cdx-kh__pill--error .cdx-kh__label { color: var(--cdx-state-error-text); }
+.cdx-kh__pill--off { opacity: 0.75; }
+
+.cdx-kh__btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--cdx-space-1);
+  height: 24px;
+  padding: 0 var(--cdx-space-2-5);
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-button);
+  background: var(--cdx-bg-base);
+  color: var(--cdx-text-secondary);
+  font-size: var(--cdx-text-micro);
+  font-weight: 500;
+  cursor: pointer;
+}
+.cdx-kh__btn:hover:not(:disabled) { background: var(--cdx-interactive-hover); color: var(--cdx-text-primary); }
+.cdx-kh__btn:disabled { opacity: var(--cdx-interactive-disabled); cursor: default; }
+.cdx-kh__btn:focus-visible { box-shadow: var(--cdx-focus-ring); outline: none; }
+.cdx-kh__btn--ghost { border-color: transparent; background: transparent; }
+.cdx-kh__btn .spin { animation: cdx-spin 0.9s linear infinite; }
+
+.cdx-kh__details {
+  margin: 0;
+  padding: var(--cdx-space-2) var(--cdx-space-3);
+  list-style: none;
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-md);
+  background: var(--cdx-bg-base);
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: var(--cdx-space-1);
+  word-break: break-word;
+}
+.cdx-kh__details strong { color: var(--cdx-text-primary); font-weight: 500; }
+
+@keyframes cdx-kh-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cdx-kh__pill--busy .cdx-kh__dot { animation: none; }
+}

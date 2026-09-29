@@ -10,7 +10,13 @@ import { ARTIFACT_TOOL, isArtifactKind } from '../../artifactStream'
  * driven by the streamed tool input, not by this write).
  */
 export interface RenderDocumentPersist {
-  writeBinary(rel: string, buf: Buffer, full?: boolean, ws?: WorkspaceId): Promise<{ path: string; bytes: number }>
+  writeBinary(
+    rel: string,
+    buf: Buffer,
+    full?: boolean,
+    ws?: WorkspaceId,
+    conversationId?: string
+  ): Promise<{ path: string; bytes: number }>
   fullAccessFor(input: Record<string, unknown>): boolean
 }
 
@@ -63,8 +69,18 @@ export function createRenderDocumentTools(deps: RenderDocumentToolsDeps = {}): T
       'labels the tab; `content` is the body (Markdown for markdown, a full HTML doc for html, `<svg>…</svg>` ' +
       'for svg, Mermaid source for mermaid, source code for code). The content streams to the pane as it is ' +
       'written and is saved to the workspace on completion. RETURNS: confirmation + saved path.',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
-    destructive: false,
+    // WHATSAPP REMOVED and `destructive: true`.
+    //
+    // This tool WRITES A FILE — model-authored content into `artifacts/*.html` —
+    // while declaring `destructive: false`, so it was the one write path that never
+    // reached the approval gate. On a third-party surface that made "have the agent
+    // put arbitrary HTML on the owner's disk" a no-prompt operation, and the file is
+    // then rendered in a pane.
+    //
+    // Marking it destructive puts it behind the same gate as `write_file`; removing
+    // whatsapp matches the decision made for `write_file`/`edit_file`.
+    workspaces: ['assistant', 'code', 'telegram'],
+    destructive: true,
     inputSchema: {
       type: 'object',
       properties: {
@@ -93,7 +109,9 @@ export function createRenderDocumentTools(deps: RenderDocumentToolsDeps = {}): T
           rel,
           Buffer.from(content, 'utf8'),
           deps.persist.fullAccessFor(input),
-          workspaceOf(input)
+          workspaceOf(input),
+          // Jails a multi-user workspace (whatsapp) to the caller's own folder.
+          typeof input.__conversationId === 'string' ? input.__conversationId : undefined
         )
         return { text: `Rendered ${kind} artifact${label} live in the viewer and saved ${res.path} (${res.bytes} bytes).` }
       } catch (err) {

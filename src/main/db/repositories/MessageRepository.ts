@@ -15,12 +15,25 @@ const MAX_MESSAGE_CONTENT_BYTES = 512 * 1024 // 512 KiB
  *  though `content` is capped — the cap was just moved to another column. */
 const MAX_META_BYTES = 256 * 1024 // 256 KiB
 
+/**
+ * Ceiling on rows returned for one session.
+ *
+ * `messages` has no retention policy and some sessions are permanent (the
+ * Telegram bridge and the voice assistant each keep ONE session for the life of
+ * the install), so an unbounded `listBySession` grew without limit — reading and
+ * deserializing every turn ever sent on every restore. Generous enough that a
+ * normal conversation is returned whole; the oldest turns of a very long one are
+ * dropped, and their gist is already carried by the conversation digest.
+ */
+export const MAX_TRANSCRIPT_ROWS = 2_000
+
 /** Row shape as stored in the `messages` table. */
 interface MessageRow {
   role: string | null
   content: string | null
   meta: string | null
   created_at: number | null
+  id?: number | null
 }
 
 export interface NewMessage {
@@ -39,19 +52,42 @@ export class MessageRepository {
   private readonly insertStmt: Statement
   private readonly listBySessionStmt: Statement
   private readonly deleteBySessionStmt: Statement
+  private readonly deleteFromEndStmt: Statement
 
   constructor(db: DatabaseService) {
     this.insertStmt = db.raw.prepare(
       `INSERT INTO messages (session_id, role, content, meta, created_at)
        VALUES (@sessionId, @role, @content, @meta, @createdAt)`
     )
+    // BOUNDED. There is no retention policy on `messages`, so a long-lived
+    // conversation (the Telegram bridge and the voice session each run ONE session
+    // forever) grows without limit — and this was an unbounded read of every row,
+    // each deserializing its tool trail, into memory. It is called on session
+    // restore and on every history request.
+    //
+    // Reads the NEWEST `limit` rows and re-orders them ascending, so the caller
+    // still gets a chronological transcript; the oldest turns are the ones dropped,
+    // and their gist already lives in the conversation digest.
     this.listBySessionStmt = db.raw.prepare(
-      `SELECT role, content, meta, created_at
-       FROM messages
-       WHERE session_id = ?
-       ORDER BY id ASC`
+      `SELECT * FROM (
+         SELECT role, content, meta, created_at, id
+         FROM messages
+         WHERE session_id = ?
+         ORDER BY id DESC
+         LIMIT ?
+       ) ORDER BY id ASC`
     )
     this.deleteBySessionStmt = db.raw.prepare(`DELETE FROM messages WHERE session_id = ?`)
+    // Remove the NEWEST `count` rows of a session — the durable half of a
+    // conversation REVERT (truncate a turn and everything after it). Selects the
+    // top `count` ids in descending order and deletes exactly those, so the older
+    // prefix is untouched. Deleting by id (insertion order) matches the ascending
+    // order `listBySession` returns, so "newest N" here == "the tail" there.
+    this.deleteFromEndStmt = db.raw.prepare(
+      `DELETE FROM messages WHERE id IN (
+         SELECT id FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT ?
+       )`
+    )
   }
 
   /** Delete every message belonging to a session (used on session delete). */
@@ -59,31 +95,50 @@ export class MessageRepository {
     this.deleteBySessionStmt.run(sessionId)
   }
 
-  insert(message: NewMessage): void {
-    this.insertStmt.run({
+  /**
+   * Delete the newest `count` messages of a session (conversation revert). A
+   * `count` ≤ 0 is a no-op. Used to truncate a session's transcript back to a
+   * chosen prefix without disturbing the older rows.
+   */
+  deleteFromEnd(sessionId: string, count: number): void {
+    const n = Math.floor(count)
+    if (!Number.isFinite(n) || n <= 0) return
+    this.deleteFromEndStmt.run(sessionId, n)
+  }
+
+  /** Insert one row and return its `messages.id` (the compaction-watermark anchor). */
+  insert(message: NewMessage): number {
+    const info = this.insertStmt.run({
       sessionId: message.sessionId,
       role: message.role,
       content: clampContent(message.content),
       meta: clampMeta(message.meta),
       createdAt: message.createdAt ?? Date.now()
-    })
+    }) as { lastInsertRowid?: number | bigint } | undefined
+    // 0 = unknown (a driver/double that reports no rowid): the caller then simply
+    // has no watermark anchor for this row, which is safe (never skips a row).
+    const id = Number(info?.lastInsertRowid)
+    return Number.isFinite(id) && id > 0 ? id : 0
   }
 
-  listBySession(sessionId: string): SessionMessage[] {
-    const rows = this.listBySessionStmt.all(sessionId) as MessageRow[]
+  listBySession(sessionId: string, limit = MAX_TRANSCRIPT_ROWS): SessionMessage[] {
+    const rows = this.listBySessionStmt.all(sessionId, Math.max(1, Math.floor(limit))) as MessageRow[]
     return rows.map((row) => {
       const msg: SessionMessage = {
         role: normalizeRole(row.role),
         content: row.content ?? ''
       }
+      if (typeof row.id === 'number' && Number.isFinite(row.id)) msg.id = row.id
       if (row.created_at != null) msg.createdAt = row.created_at
       // Rehydrate the tool trail from meta when present. Malformed/absent meta
       // silently degrades to a plain-text turn (back-compat).
       const trail = parseMeta(row.meta)
       if (trail?.images?.length) msg.images = trail.images
+      if (trail?.imageRefs?.length) msg.imageRefs = trail.imageRefs
       if (trail?.reasoning) msg.reasoning = trail.reasoning
       if (trail?.toolUses?.length) msg.toolUses = trail.toolUses
       if (trail?.toolResults?.length) msg.toolResults = trail.toolResults
+      if (typeof trail?.source === 'string') msg.source = trail.source
       return msg
     })
   }
@@ -91,16 +146,18 @@ export class MessageRepository {
 
 interface MessageMeta {
   images?: SessionMessage['images']
+  imageRefs?: SessionMessage['imageRefs']
   reasoning?: SessionMessage['reasoning']
   toolUses?: SessionMessage['toolUses']
   toolResults?: SessionMessage['toolResults']
+  source?: string
 }
 
 function parseMeta(raw: string | null): MessageMeta | undefined {
   if (!raw) return undefined
   try {
     const parsed = JSON.parse(raw) as unknown
-    return parsed && typeof parsed === 'object' ? (parsed as MessageMeta) : undefined
+    return parsed && typeof parsed === 'object' ? (parsed) : undefined
   } catch (err) {
     // `meta` carries the turn's tool trail. Losing it silently is exactly why a
     // restored session could look like plain narration with its actions missing.
@@ -125,7 +182,11 @@ function normalizeRole(role: string | null): ChatRole {
 function clampContent(content: string): string {
   if (Buffer.byteLength(content, 'utf8') <= MAX_MESSAGE_CONTENT_BYTES) return content
   let buf = Buffer.from(content, 'utf8').subarray(0, MAX_MESSAGE_CONTENT_BYTES)
-  // Avoid splitting a multi-byte UTF-8 sequence at the boundary.
-  while (buf.length > 0 && (buf[buf.length - 1]! & 0xc0) === 0x80) buf = buf.subarray(0, buf.length - 1)
+  // Avoid splitting a multi-byte UTF-8 sequence at the boundary. `?? 0` rather
+  // than a non-null assertion: the loop condition already guarantees the index is
+  // in range, so the assertion was only silencing the checker — and `0` fails the
+  // continuation-byte test, which is the correct behaviour if it ever were out of
+  // range.
+  while (buf.length > 0 && ((buf[buf.length - 1] ?? 0) & 0xc0) === 0x80) buf = buf.subarray(0, buf.length - 1)
   return `${buf.toString('utf8')}\n… [truncated]`
 }

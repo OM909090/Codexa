@@ -64,6 +64,8 @@ export interface UsageEvent extends UsageDelta {
   reasoningTokens?: number
   /** Response generation latency in milliseconds. */
   latencyMs?: number
+  /** `compaction` tags the compaction summarizer's own call. */
+  purpose?: 'compaction' | 'narration'
 }
 
 /** How long a raw usage-event ledger row is kept before pruning (~2 years) —
@@ -86,6 +88,7 @@ export class UsageRepository {
   private readonly monthMetricsStmt: Statement
   private readonly pruneEventsStmt: Statement
   private readonly lastTurnStmt: Statement
+  private readonly peakInputStmt: Statement
 
   constructor(db: DatabaseService) {
     this.upsertStmt = db.raw.prepare(
@@ -110,18 +113,37 @@ export class UsageRepository {
     // Most recent ledger row for a session — the per-turn token counts that
     // approximate the live context-window fill (the cumulative `usage` table
     // would wrongly peg the gauge near 100% on a long conversation).
+    // `id DESC` breaks ties on created_at. Several provider calls inside one ReAct
+    // step can land in the same millisecond, and with created_at alone SQLite was
+    // free to return ANY of them — so the gauge could hydrate a restored session
+    // from an earlier, smaller turn. `id` is the AUTOINCREMENT insertion order, so
+    // it is the exact "most recent" the doc claims.
+    //
+    // AUXILIARY rows (any `purpose`) are skipped. The compaction summarizer sends
+    // the EVICTED transcript, so its input is neither the conversation's context
+    // nor a turn — seeding the gauge from it would show a restored session at the
+    // size of the history it just compacted away; a voice narration line is a
+    // small side prompt, which would show it nearly empty.
     this.lastTurnStmt = db.raw.prepare(
       `SELECT input_tokens, output_tokens, cached_tokens, reasoning_tokens, model
          FROM usage_events
-        WHERE session_id = ?
-        ORDER BY created_at DESC
+        WHERE session_id = ? AND purpose IS NULL
+        ORDER BY created_at DESC, id DESC
         LIMIT 1`
+    )
+    // The largest single-turn prompt this session has ever sent. Restored as the
+    // gauge's high-water mark so the "compacted from X%" marker survives a
+    // restart — the last-turn row alone only knows the CURRENT (post-compaction)
+    // fill, so seeding the peak from it would erase the pre-compaction level.
+    this.peakInputStmt = db.raw.prepare(
+      `SELECT COALESCE(MAX(input_tokens), 0) AS peak FROM usage_events
+        WHERE session_id = ? AND purpose IS NULL`
     )
     this.insertEventStmt = db.raw.prepare(
       `INSERT INTO usage_events
-         (session_id, workspace, input_tokens, output_tokens, cost_usd, model, cached_tokens, reasoning_tokens, latency_ms, created_at)
+         (session_id, workspace, input_tokens, output_tokens, cost_usd, model, cached_tokens, reasoning_tokens, latency_ms, purpose, created_at)
        VALUES
-         (@sessionId, @workspace, @inputTokens, @outputTokens, @costUsd, @model, @cachedTokens, @reasoningTokens, @latencyMs, @createdAt)`
+         (@sessionId, @workspace, @inputTokens, @outputTokens, @costUsd, @model, @cachedTokens, @reasoningTokens, @latencyMs, @purpose, @createdAt)`
     )
     // Per-workspace totals for a single local `YYYY-MM` bucket. created_at is
     // stored in epoch-millis, so divide by 1000 for the unixepoch modifier.
@@ -217,6 +239,7 @@ export class UsageRepository {
       cachedTokens: safeTokens(ev.cachedTokens),
       reasoningTokens: safeTokens(ev.reasoningTokens),
       latencyMs: safeTokens(ev.latencyMs),
+      purpose: ev.purpose ?? null,
       createdAt: ev.createdAt ?? Date.now()
     })
   }
@@ -240,12 +263,17 @@ export class UsageRepository {
    */
   lastTurn(sessionId: string): LastTurnUsage {
     const row = this.lastTurnStmt.get(sessionId) as LastTurnRow | undefined
+    // Peak is a separate aggregate over the whole session, not a field of the
+    // last row — the last turn is usually SMALLER than the peak (that is the
+    // point of compaction). One extra cheap indexed read, on restore only.
+    const peak = (this.peakInputStmt.get(sessionId) as { peak: number | null } | undefined)?.peak ?? 0
     return {
       inputTokens: row?.input_tokens ?? 0,
       outputTokens: row?.output_tokens ?? 0,
       cachedTokens: row?.cached_tokens ?? 0,
       reasoningTokens: row?.reasoning_tokens ?? 0,
-      ...(row?.model ? { model: row.model } : {})
+      ...(row?.model ? { model: row.model } : {}),
+      peakInputTokens: peak > 0 ? peak : (row?.input_tokens ?? 0)
     }
   }
 

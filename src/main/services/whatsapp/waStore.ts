@@ -1,0 +1,240 @@
+import Database from 'better-sqlite3'
+import { existsSync } from 'node:fs'
+import { createLogger } from '@shared/logger'
+
+const log = createLogger('whatsapp:store-reader')
+
+export interface WaStoreChat {
+  jid: string
+  name: string
+  /** Epoch ms (0 when unparseable). */
+  lastMessageTime: number
+}
+
+export interface WaStoreMessage {
+  id: string
+  sender: string
+  content: string
+  fromMe: boolean
+  /** Epoch ms (0 when unparseable). */
+  timestamp: number
+  mediaType: string
+  /** Original filename for a media/document message (empty when none). */
+  filename: string
+  /**
+   * Who produced a message THIS device sent: 'agent' (the Codexa auto-reply
+   * agent, on the owner's behalf) or 'owner' (the owner typing in the desktop
+   * app). '' for inbound messages AND for messages the owner typed on his own
+   * phone — so `fromMe && origin !== 'agent'` is "the owner's own words".
+   */
+  origin: string
+}
+
+/**
+ * Who a stored message is from, from the agent's point of view. WhatsApp marks
+ * both the owner's own phone messages and the agent's replies as "from me", so
+ * this is the one place the two are told apart (via the bridge's `origin`).
+ */
+export type WaAuthor = 'agent' | 'owner' | 'contact'
+
+export function authorOf(m: Pick<WaStoreMessage, 'fromMe' | 'origin'>): WaAuthor {
+  if (!m.fromMe) return 'contact'
+  return m.origin === 'agent' ? 'agent' : 'owner'
+}
+
+type MessageRow = {
+  id: string
+  sender: string | null
+  content: string | null
+  is_from_me: unknown
+  timestamp: unknown
+  media_type: string | null
+  filename: string | null
+  origin?: string | null
+}
+
+function mapRow(r: MessageRow): WaStoreMessage {
+  return {
+    id: r.id,
+    sender: r.sender ?? '',
+    content: r.content ?? '',
+    fromMe: r.is_from_me === 1 || r.is_from_me === true || r.is_from_me === '1',
+    timestamp: parseGoTime(r.timestamp),
+    mediaType: r.media_type ?? '',
+    filename: r.filename ?? '',
+    origin: r.origin ?? ''
+  }
+}
+
+/**
+ * Lenient parse of a go-sqlite3 TIMESTAMP value → epoch ms.
+ *
+ * go-sqlite3 serialises `time.Time` as a string like
+ * "2026-01-02 15:04:05.999999999+00:00" (space-separated, nanosecond fraction).
+ * JS `Date.parse` wants a 'T' separator and at most millisecond precision, so we
+ * normalise before parsing. Returns 0 on any failure (callers order by row id
+ * as a fallback), so a timestamp quirk never throws.
+ */
+export function parseGoTime(v: unknown): number {
+  if (typeof v === 'number') return v
+  if (typeof v !== 'string' || !v.trim()) return 0
+  let s = v.trim().replace(' ', 'T')
+  s = s.replace(/(\.\d{3})\d+/, '$1')
+  const t = Date.parse(s)
+  return Number.isFinite(t) ? t : 0
+}
+
+/**
+ * Read-only view over the Go bridge's `messages.db` (chats + messages tables).
+ *
+ * This is the SOURCE OF TRUTH for the synced address book + history that the Go
+ * bridge (whatsmeow) writes. The desktop workspace reads it to build the contact
+ * list and to backfill per-JID history into its own tables. Opened read-only per
+ * call (reads are infrequent — connect, periodic contact refresh, backfill) so a
+ * stale handle can never outlive an unlink that deletes the file, and a write by
+ * the Go process is never blocked by us.
+ */
+export class WhatsAppStoreReader {
+  constructor(private readonly dbPath: string) {}
+
+  private open(): Database.Database | null {
+    if (!existsSync(this.dbPath)) return null
+    try {
+      return new Database(this.dbPath, { readonly: true, fileMustExist: true, timeout: 4_000 })
+    } catch (err) {
+      log.warn('open messages.db failed', err)
+      return null
+    }
+  }
+
+  /**
+   * Chats (DMs and groups), most-recently-active first.
+   *
+   * With `withMessagesOnly` the result is restricted to chats that actually hold
+   * at least one message. whatsmeow's HistorySync writes a `chats` row for many
+   * threads it has only *metadata* for (status feeds, never-opened contacts,
+   * privacy-`@lid` aliases), so the raw table is far larger than the owner's
+   * real conversations — the "hundreds of random numbers" the contact list was
+   * showing. Filtering to chats with real history yields the actual address book.
+   */
+  listChats(opts?: { withMessagesOnly?: boolean }): WaStoreChat[] {
+    const db = this.open()
+    if (!db) return []
+    try {
+      const sql = opts?.withMessagesOnly
+        ? `SELECT c.jid AS jid, c.name AS name, c.last_message_time AS last_message_time
+             FROM chats c
+             WHERE EXISTS (SELECT 1 FROM messages m WHERE m.chat_jid = c.jid)
+             ORDER BY c.last_message_time DESC`
+        : 'SELECT jid, name, last_message_time FROM chats ORDER BY last_message_time DESC'
+      const rows = db.prepare(sql).all() as Array<{ jid: string; name: string | null; last_message_time: unknown }>
+      return rows.map((r) => ({
+        jid: r.jid,
+        name: (r.name ?? '').trim(),
+        lastMessageTime: parseGoTime(r.last_message_time)
+      }))
+    } catch (err) {
+      log.warn('listChats failed', err)
+      return []
+    } finally {
+      try {
+        db.close()
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  /** The select list, with `origin` only when this store has the column (a store
+   *  written by a pre-origin bridge build does not). */
+  private columns(db: Database.Database): string {
+    let hasOrigin = false
+    try {
+      hasOrigin = (db.prepare('PRAGMA table_info(messages)').all() as Array<{ name: string }>).some((c) => c.name === 'origin')
+    } catch {
+      hasOrigin = false
+    }
+    return `id, sender, content, is_from_me, timestamp, media_type, filename${hasOrigin ? ', origin' : ''}`
+  }
+
+  private withDb<T>(fallback: T, label: string, fn: (db: Database.Database) => T): T {
+    const db = this.open()
+    if (!db) return fallback
+    try {
+      return fn(db)
+    } catch (err) {
+      log.warn(`${label} failed`, err)
+      return fallback
+    } finally {
+      try {
+        db.close()
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  /** Recent messages for one chat, oldest → newest (chronological). */
+  listMessages(chatJid: string, limit = 200): WaStoreMessage[] {
+    return this.withDb([], 'listMessages', (db) => {
+      const rows = db
+        .prepare(`SELECT ${this.columns(db)} FROM messages WHERE chat_jid = ? ORDER BY timestamp DESC LIMIT ?`)
+        .all(chatJid, limit) as MessageRow[]
+      return rows.map(mapRow).reverse()
+    })
+  }
+
+  /**
+   * EVERY stored message of one chat, oldest → newest, streamed in pages so a
+   * very long thread never needs one giant result set. Used to write the full
+   * per-chat transcript into the chat's workspace folder.
+   */
+  listAllMessages(chatJid: string, pageSize = 2_000): WaStoreMessage[] {
+    return this.withDb([], 'listAllMessages', (db) => {
+      const stmt = db.prepare(
+        `SELECT ${this.columns(db)} FROM messages WHERE chat_jid = ? ORDER BY timestamp ASC LIMIT ? OFFSET ?`
+      )
+      const out: WaStoreMessage[] = []
+      for (let offset = 0; ; offset += pageSize) {
+        const rows = stmt.all(chatJid, pageSize, offset) as MessageRow[]
+        for (const r of rows) out.push(mapRow(r))
+        if (rows.length < pageSize) break
+      }
+      return out
+    })
+  }
+
+  /**
+   * The OWNER's own typed text messages (from his phone or the desktop app —
+   * never the agent's), newest-last. Scoped to one chat, or across all chats
+   * when `chatJid` is omitted. This is the sample the agent learns his voice from.
+   */
+  listOwnerMessages(limit: number, chatJid?: string): WaStoreMessage[] {
+    return this.withDb([], 'listOwnerMessages', (db) => {
+      const cols = this.columns(db)
+      const notAgent = cols.includes('origin') ? "AND COALESCE(origin, '') != 'agent'" : ''
+      const where = `is_from_me = 1 AND COALESCE(content, '') != '' ${notAgent}${chatJid ? ' AND chat_jid = ?' : ''}`
+      const stmt = db.prepare(`SELECT ${cols} FROM messages WHERE ${where} ORDER BY timestamp DESC LIMIT ?`)
+      const rows = (chatJid ? stmt.all(chatJid, limit) : stmt.all(limit)) as MessageRow[]
+      return rows.map(mapRow).reverse()
+    })
+  }
+
+  /** How many messages the store holds for one chat. */
+  countMessages(chatJid: string): number {
+    return this.withDb(0, 'countMessages', (db) => {
+      const row = db.prepare('SELECT COUNT(*) AS n FROM messages WHERE chat_jid = ?').get(chatJid) as { n?: number } | undefined
+      return Number(row?.n ?? 0)
+    })
+  }
+
+  /** One message by id, or null. */
+  getMessage(chatJid: string, id: string): WaStoreMessage | null {
+    return this.withDb(null as WaStoreMessage | null, 'getMessage', (db) => {
+      const row = db.prepare(`SELECT ${this.columns(db)} FROM messages WHERE chat_jid = ? AND id = ?`).get(chatJid, id) as
+        | MessageRow
+        | undefined
+      return row ? mapRow(row) : null
+    })
+  }
+}

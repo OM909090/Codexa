@@ -35,9 +35,9 @@ vi.mock('@shared/logger', () => ({
   })
 }))
 
-function makeConfig(allowAll: boolean): IConfigService {
+function makeConfig(allowAll: boolean, allowedChatIds: number[] = []): IConfigService {
   const settings = defaultSettings()
-  settings.telegram = { enabled: false, botToken: '', allowedChatIds: [], allowAll }
+  settings.telegram = { enabled: false, botToken: '', allowedChatIds: [...allowedChatIds], allowAll }
   return {
     get: () => settings,
     redacted: () => settings,
@@ -55,14 +55,14 @@ class FakeChat implements IChatService {
   }
   cancel(): void {}
   cancelWorkspace(): void {}
+  isTaskActive(): boolean { return false }
   clearSessionMemory(): void {}
   resetConversation(): string {
     return 'reset'
   }
-  openVoiceSession(): void {}
 }
 
-function makeBridge(allowAll = false): {
+function makeBridge(allowAll = false, allowedChatIds: number[] = []): {
   bridge: TelegramBotService
   bus: EventBus
   appErrors: AppError[]
@@ -70,7 +70,7 @@ function makeBridge(allowAll = false): {
   const bus = new EventBus()
   const appErrors: AppError[] = []
   bus.on('app:error', (e) => appErrors.push(e as AppError))
-  const bridge = new TelegramBotService(makeConfig(allowAll), new FakeChat(), bus)
+  const bridge = new TelegramBotService(makeConfig(allowAll, allowedChatIds), new FakeChat(), bus)
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   bus.on('agent:event', (ev) => (bridge as any).onAgentEvent(ev))
   return { bridge, bus, appErrors }
@@ -110,15 +110,54 @@ describe('Telegram bridge hardening fixes', () => {
     expect(warnSpy).toHaveBeenCalledTimes(1)
   })
 
-  it('fail-closed: without allowAll and an empty allowlist, first sender is paired then others rejected', () => {
+  it('fail-closed: an empty allowlist authorises NOBODY (no trust-on-first-use)', () => {
+    // BEHAVIOUR CHANGE (security audit). This used to assert that the FIRST sender
+    // was auto-paired as the owner. A bot's @username is discoverable and the
+    // `telegram` workspace runs with full access (shell/desktop/browser, no jail,
+    // no approval), so on a fresh install the first stranger to find the bot got
+    // persistent remote code execution on the owner's machine. Pairing now requires
+    // `/pair <code>`, where the code is generated in-process and printed to the log
+    // — possessing it proves local access to the machine.
     const { bridge } = makeBridge(false)
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const b = bridge as any
-    expect(b.authorize(CHAT_ID)).toBe(true) // pairs owner
-    expect(b.authorize(CHAT_ID)).toBe(true) // owner recognized
-    expect(b.authorize(9999)).toBe(false) // stranger rejected
+    expect(b.authorize(CHAT_ID)).toBe(false)
+    expect(b.authorize(CHAT_ID)).toBe(false) // still not paired by repeating
+    expect(b.authorize(9999)).toBe(false)
     // No allowAll → no SECURITY warning path.
     expect(warnSpy).not.toHaveBeenCalled()
+  })
+
+  it('/pair with the issued code pairs the chat; a wrong code does not', () => {
+    const { bridge } = makeBridge(false)
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const b = bridge as any
+    b.ensurePairingCode()
+    const code = b.pairingCode as string
+    expect(code).toMatch(/^\d{6}$/)
+
+    // Wrong code → refused, and the real code is NOT consumed.
+    expect(b.tryPair(CHAT_ID, '/pair 000000')).toContain('not paired')
+    expect(b.authorize(CHAT_ID)).toBe(false)
+    expect(b.pairingCode).toBe(code)
+
+    // Correct code → paired.
+    expect(b.tryPair(CHAT_ID, `/pair ${code}`)).toContain('Paired')
+    expect(b.authorize(CHAT_ID)).toBe(true)
+
+    // SINGLE USE: the code is burned, so nobody else can pair with it.
+    expect(b.pairingCode).toBeNull()
+    expect(b.tryPair(9999, `/pair ${code}`)).toContain('not paired')
+    expect(b.authorize(9999)).toBe(false)
+  })
+
+  it('issues no pairing code once a chat is already authorised', () => {
+    const { bridge } = makeBridge(false, [CHAT_ID])
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const b = bridge as any
+    b.ensurePairingCode()
+    expect(b.pairingCode).toBeNull()
+    expect(b.authorize(CHAT_ID)).toBe(true)
   })
 
   it('bounds per-task reply buffer growth and marks the reply truncated', () => {

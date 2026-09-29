@@ -6,8 +6,9 @@ import {
   Pencil, Save, RefreshCw, HardDrive, GitBranch, Cloud
 } from 'lucide-react'
 import type { MarketplaceItem, ClawSkill, AddMcpInput, InstalledSkill, SkillSourceKind, SkillRepoCandidate } from '@shared/ipc'
-import type { WorkspaceId } from '@shared/types'
+import { WORKSPACE_IDS, isWorkspaceId, type WorkspaceId } from '@shared/types'
 import { codexa, hasBridge } from '../lib/api'
+import { errorText } from '../lib/format'
 import { pushToast } from '../components/Toast'
 import { Button } from '../components/Button'
 import './MarketplaceView.css'
@@ -47,13 +48,29 @@ export function MarketplaceView() {
 function McpTab() {
   const [items, setItems] = useState<MarketplaceItem[]>([])
   const [adding, setAdding] = useState(false)
+  // A failed read is its own state: showing "No MCP servers available" for it
+  // claimed the list was empty when it had never been fetched.
+  const [loaded, setLoaded] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  // Cards with an install / toggle / uninstall in flight. The ref is the guard
+  // (a double-click lands before the re-render); the state drives the buttons.
+  const busyRef = useRef<Set<string>>(new Set())
+  const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(new Set())
 
   const refresh = useCallback(() => {
     if (!hasBridge) return
     void codexa
       .getMarketplaceCatalog()
-      .then((c) => setItems(c.filter((i) => i.type === 'mcp')))
-      .catch((err) => swallow(err, 'ui.marketplace_catalog_failed', {}, 'warn'))
+      .then((c) => {
+        setItems(c.filter((i) => i.type === 'mcp'))
+        setLoaded(true)
+        setLoadError(null)
+      })
+      .catch((err) => {
+        swallow(err, 'ui.marketplace_catalog_failed', {}, 'warn')
+        // A background refresh that fails keeps the list already on screen.
+        setLoadError(errorText(err, 'The catalog could not be read'))
+      })
   }, [])
 
   useEffect(() => { refresh() }, [refresh])
@@ -62,37 +79,71 @@ function McpTab() {
     return codexa.onMarketplaceChanged(refresh)
   }, [refresh])
 
-  const act = async (fn: () => Promise<MarketplaceItem[]>): Promise<void> => {
+  const act = async (id: string, fn: () => Promise<MarketplaceItem[]>): Promise<void> => {
+    if (busyRef.current.has(id)) return
+    busyRef.current.add(id)
+    setBusyIds(new Set(busyRef.current))
     try {
       const c = await fn()
       setItems(c.filter((i) => i.type === 'mcp'))
+      setLoaded(true)
     } catch (err) {
       // Show the REAL reason, like the install path below — one generic message
       // made a permission error, an offline registry and a bad payload identical.
       pushToast(errorText(err, 'Action failed'), 'error')
+    } finally {
+      busyRef.current.delete(id)
+      setBusyIds(new Set(busyRef.current))
     }
   }
 
   return (
     <div className="cdx-mkt__body">
       <div className="cdx-mkt__bar">
-        <span className="cdx-mkt__count">{items.filter((i) => i.installed).length} installed · {items.length} available</span>
+        <span className="cdx-mkt__count">
+          {loaded ? `${items.filter((i) => i.installed).length} installed · ${items.length} available` : ''}
+        </span>
         <Button size="sm" variant="outline" leading={<Plus size={14} />} onClick={() => setAdding(true)}>Add server</Button>
       </div>
-      {items.length === 0 ? (
+      {!loaded && loadError ? (
+        <div className="cdx-mkt__loading">
+          <AlertTriangle size={22} />
+          <p>Couldn’t load MCP servers: {loadError}</p>
+          <Button size="sm" variant="outline" leading={<RefreshCw size={14} />} onClick={refresh}>Retry</Button>
+        </div>
+      ) : !loaded ? (
+        <div className="cdx-mkt__loading"><Loader2 size={22} className="cdx-spin" /><p>Loading MCP servers…</p></div>
+      ) : items.length === 0 ? (
         <div className="cdx-mkt__loading"><Server size={22} /><p>No MCP servers available. Click “Add server” to connect one.</p></div>
       ) : (
         <div className="cdx-mkt__grid">
-          {items.map((it) => <McpCard key={it.id} item={it} onAct={act} />)}
+          {items.map((it) => (
+            <McpCard key={it.id} item={it} busy={busyIds.has(it.id)} onAct={(fn) => void act(it.id, fn)} />
+          ))}
         </div>
       )}
-      {adding && <AddMcpModal onClose={() => setAdding(false)} onAdded={(c) => { setItems(c.filter((i) => i.type === 'mcp')); setAdding(false) }} />}
+      {adding && <AddMcpModal onClose={() => setAdding(false)} onAdded={(c) => { setItems(c.filter((i) => i.type === 'mcp')); setLoaded(true); setAdding(false) }} />}
     </div>
   )
 }
 
-function McpCard({ item, onAct }: { item: MarketplaceItem; onAct: (fn: () => Promise<MarketplaceItem[]>) => void }) {
+function McpCard({
+  item,
+  busy,
+  onAct
+}: {
+  item: MarketplaceItem
+  /** An action on this card is in flight — its buttons wait for the result. */
+  busy: boolean
+  onAct: (fn: () => Promise<MarketplaceItem[]>) => void
+}) {
   const remote = Boolean(item.mcp?.url)
+  const uninstall = (): void => {
+    // Uninstalling drops the server's config (and any keys typed into it), so
+    // a stray click on the trash icon must not do it on its own.
+    if (!window.confirm(`Uninstall “${item.name}”? Its tools are removed from every workspace.`)) return
+    onAct(() => codexa.uninstallMarketplaceItem(item.id))
+  }
   return (
     <div className={`cdx-card ${item.installed ? 'installed' : ''}`}>
       <div className="cdx-card__head">
@@ -114,15 +165,17 @@ function McpCard({ item, onAct }: { item: MarketplaceItem; onAct: (fn: () => Pro
         )}
         <span className="cdx-card__actions">
           {!item.installed ? (
-            <Button size="xs" variant="solid" leading={<Download size={13} />} onClick={() => onAct(() => codexa.installMarketplaceItem(item.id))}>Install</Button>
+            <Button size="xs" variant="solid" disabled={busy}
+              leading={busy ? <Loader2 size={13} className="cdx-spin" /> : <Download size={13} />}
+              onClick={() => onAct(() => codexa.installMarketplaceItem(item.id))}>{busy ? 'Installing…' : 'Install'}</Button>
           ) : (
             <>
-              <Button size="xs" variant="ghost" iconOnly aria-label={item.enabled ? 'Disable' : 'Enable'} title={item.enabled ? 'Disable' : 'Enable'}
+              {busy && <Loader2 size={13} className="cdx-spin" aria-label="Working" />}
+              <Button size="xs" variant="ghost" iconOnly disabled={busy} aria-label={item.enabled ? 'Disable' : 'Enable'} title={item.enabled ? 'Disable' : 'Enable'}
                 onClick={() => onAct(() => codexa.setMarketplaceItemEnabled(item.id, !item.enabled))}>
                 <Power size={13} className={item.enabled ? 'cdx-on' : ''} />
               </Button>
-              <Button size="xs" variant="ghost" iconOnly aria-label="Uninstall" title="Uninstall"
-                onClick={() => onAct(() => codexa.uninstallMarketplaceItem(item.id))}>
+              <Button size="xs" variant="ghost" iconOnly disabled={busy} aria-label="Uninstall" title="Uninstall" onClick={uninstall}>
                 <Trash2 size={13} />
               </Button>
             </>
@@ -255,16 +308,24 @@ function SkillsTab() {
   const debounce = useRef<ReturnType<typeof setTimeout> | null>(null)
   // Guards against setState after unmount when a ClawHub fetch resolves late.
   const alive = useRef(true)
+  // Latest search wins: responses can come back out of order, and an older,
+  // slower one used to overwrite the results for what is now in the box.
+  const loadSeq = useRef(0)
 
   const load = useCallback((q: string) => {
     if (!hasBridge) return
+    const seq = ++loadSeq.current
     setLoading(true)
     void codexa.browseClawHubSkills(q).then((page) => {
-      if (!alive.current) return
+      if (!alive.current || seq !== loadSeq.current) return
       setItems(page.items)
       setError(page.error)
       setLoading(false)
-    }).catch(() => { if (alive.current) { setError('Failed to reach ClawHub'); setLoading(false) } })
+    }).catch((err) => {
+      if (!alive.current || seq !== loadSeq.current) return
+      setError(errorText(err, 'Failed to reach ClawHub'))
+      setLoading(false)
+    })
   }, [])
 
   useEffect(() => { load('') }, [load])
@@ -325,7 +386,7 @@ function SkillsTab() {
     const q = discoverQuery.trim()
     setDiscovering(true)
     try {
-      const repos = await codexa.discoverSkillRepos(q || 'content creation', 15)
+      const repos = await codexa.discoverSkillRepos(q || 'agent skills', 15)
       setDiscovered(repos)
       if (repos.length === 0) pushToast('No skill repos found — try broader terms', 'info')
     } catch (err) {
@@ -379,7 +440,7 @@ function SkillsTab() {
           value={discoverQuery}
           onChange={(e) => setDiscoverQuery(e.target.value)}
           onKeyDown={(e) => { if (e.key === 'Enter' && !discovering) void discover() }}
-          placeholder="Discover high-star skill repos on GitHub… (e.g. content creation)"
+          placeholder="Discover high-star skill repos on GitHub… (e.g. devops, research, frontend)"
         />
         <Button size="xs" variant="solid" disabled={discovering}
           leading={discovering ? <Loader2 size={13} className="cdx-spin" /> : <Star size={13} />}
@@ -484,21 +545,32 @@ function SkillLibraryTab() {
   const [editing, setEditing] = useState<InstalledSkill | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [syncing, setSyncing] = useState(false)
+  // Set when the FIRST read fails, so an unreadable library is not presented as
+  // an empty one ("No skills installed yet").
+  const [loadError, setLoadError] = useState<string | null>(null)
   const alive = useRef(true)
+  const loadedRef = useRef(false)
 
   const load = useCallback(() => {
     if (!hasBridge) return
-    setLoading(true)
+    // Spinner only for the first read. Every install/uninstall anywhere in the
+    // app triggers a re-read, and blanking the list for each one threw away the
+    // scroll position and flashed the whole tab.
+    if (!loadedRef.current) setLoading(true)
     void codexa
       .listInstalledSkills()
       .then((list) => {
         if (!alive.current) return
+        loadedRef.current = true
         setSkills(list)
+        setLoadError(null)
         setLoading(false)
       })
       .catch((err) => {
         if (!alive.current) return
-        pushToast(errorText(err, 'Could not read the skill library'), 'error')
+        const msg = errorText(err, 'Could not read the skill library')
+        if (loadedRef.current) pushToast(msg, 'error')
+        else setLoadError(msg)
         setLoading(false)
       })
   }, [])
@@ -582,6 +654,12 @@ function SkillLibraryTab() {
 
       {loading ? (
         <div className="cdx-mkt__loading"><Loader2 size={22} className="cdx-spin" /><p>Reading your skill library…</p></div>
+      ) : loadError && skills.length === 0 ? (
+        <div className="cdx-mkt__loading">
+          <AlertTriangle size={22} />
+          <p>Couldn’t read your skill library: {loadError}</p>
+          <Button size="sm" variant="outline" leading={<RefreshCw size={14} />} onClick={load}>Retry</Button>
+        </div>
       ) : skills.length === 0 ? (
         <div className="cdx-mkt__loading">
           <FolderTree size={22} />
@@ -624,7 +702,14 @@ function SkillLibraryTab() {
                             )}
                           </div>
                           <div className="cdx-skillrow__actions">
-                            <span className="cdx-skillrow__ws" title="Workspaces this skill is offered to">{s.workspaces.join(', ')}</span>
+                            {s.workspaces.length > 0 ? (
+                              <span className="cdx-skillrow__ws" title="Workspaces this skill is offered to">{s.workspaces.join(', ')}</span>
+                            ) : (
+                              <span className="cdx-skillrow__ws cdx-skillrow__ws--none"
+                                title="Not offered to any workspace (it was scoped to a workspace that no longer exists). Use Edit to choose one.">
+                                no workspace
+                              </span>
+                            )}
                             <Button size="xs" variant="ghost" disabled={busy === s.id}
                               title={s.enabled ? 'Disable' : 'Enable'}
                               leading={<Power size={13} />} onClick={() => void toggle(s)}>
@@ -675,10 +760,12 @@ function SkillEditor({
   const [category, setCategory] = useState(skill.category)
   const [topics, setTopics] = useState(skill.topics.join(', '))
   const [body, setBody] = useState(skill.body)
-  const [workspaces, setWorkspaces] = useState<WorkspaceId[]>(skill.workspaces)
+  // Only live workspace ids can be edited; the backend already strips retired
+  // ones, this keeps a stale payload from ever round-tripping one.
+  const [workspaces, setWorkspaces] = useState<WorkspaceId[]>(() => skill.workspaces.filter(isWorkspaceId))
   const [saving, setSaving] = useState(false)
 
-  const ALL_WS: WorkspaceId[] = ['assistant', 'code', 'telegram', 'whatsapp']
+  const ALL_WS: readonly WorkspaceId[] = WORKSPACE_IDS
 
   const save = async (): Promise<void> => {
     setSaving(true)
@@ -758,19 +845,4 @@ function SkillEditor({
       </div>
     </div>
   )
-}
-
-/**
- * Render an IPC error for a toast.
- *
- * Electron wraps a main-process throw as
- * `Error invoking remote method 'x': Error: <real message>`, so the useful part
- * is stripped out of that envelope. Falls back to `fallback` when there is no
- * message to show — which is all the UI used to do, for every failure.
- */
-function errorText(err: unknown, fallback: string): string {
-  const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : ''
-  if (!raw) return fallback
-  const unwrapped = raw.replace(/^Error invoking remote method '[^']*':\s*/, '').replace(/^Error:\s*/, '').trim()
-  return unwrapped || fallback
 }

@@ -10,6 +10,20 @@ import type { WireFormat } from '@shared/settings'
  *  the request as hung (the streaming body afterward is not bounded by this). */
 export const HEADER_TIMEOUT_MS = 60_000
 
+/**
+ * First-byte patience for `patience: 'background'` calls (a delegated task).
+ *
+ * Measured on a slow OpenAI-compatible proxy: a background task's requests (large
+ * tool catalogs) regularly took 60–115s to first byte. At 60s every one of them
+ * was aborted and re-sent — and the re-send is what then answered, so the abort
+ * only doubled the provider's load and turned each step into two minutes.
+ */
+export const BACKGROUND_HEADER_TIMEOUT_MS = 180_000
+
+/** Minimum wall-clock retry budget for `patience: 'background'` calls. A larger
+ *  configured `providerRetryBudgetMs` still wins. */
+export const BACKGROUND_RETRY_BUDGET_MS = 6 * 60_000
+
 /** Bound on each `/models` probe so a provider that accepts the connection but
  *  never responds can't hang the Settings model picker or the pricing warmup
  *  forever. A timeout just moves on to the next candidate URL. */
@@ -18,6 +32,18 @@ export const MODELS_TIMEOUT_MS = 15_000
 /** Conservative context window assumed when the provider hasn't reported one.
  *  Single source of truth for the fallback. */
 export const DEFAULT_CONTEXT_WINDOW = 200_000
+
+/**
+ * Fallback for a LOCAL / self-hosted server that reports no window and matches no
+ * known vendor family.
+ *
+ * Much smaller than {@link DEFAULT_CONTEXT_WINDOW} on purpose. llama.cpp defaults
+ * to 4096 and Ollama to 4096–8192, so assuming 200K there made the context fitter
+ * pack ~190K tokens into a 4K model — every request failed. Being under-sized
+ * costs history; being over-sized costs the request. The user can always set an
+ * exact window in provider settings.
+ */
+export const LOCAL_CONTEXT_WINDOW = 8_192
 
 export function trimSlash(url: string): string {
   return url.replace(/\/+$/, '')
@@ -122,20 +148,43 @@ export function effectiveMaxTokens(
 ): number {
   if (setting > 0) return setting
   if (format === 'openai') return 0 // omit → model decides
+  // A quarter of the window is the generous default output share.
   const byContext = contextLength ? Math.floor(contextLength / 4) : 8192
-  return Math.max(4096, Math.min(byContext, 32_000))
+  const capped = Math.min(byContext, 32_000)
+  // The 4096 FLOOR must not apply when we know the window is small.
+  //
+  // It used to be unconditional, so an 8,192-token model (llama.cpp/Ollama
+  // territory) reserved 4,096 tokens for output — half its entire window — and
+  // `fitToContext` then computed `8192 - 4096 - systemPrompt - tools - 2000`,
+  // went negative, and fell to its 2,000-token floor. The model was left with
+  // almost no room for history while half the window sat reserved for a reply it
+  // would never produce. Above ~16K the quarter-share already exceeds 4096, so
+  // this only ever changed the range where the floor was actively harmful.
+  //
+  // 1024 is the replacement floor for a KNOWN window: small enough not to crowd
+  // the input, large enough for a real answer, and non-zero (the Anthropic wire
+  // requires a positive max_tokens, which `validateWireBody` enforces).
+  if (contextLength) return Math.max(1024, capped)
+  // Window unknown: keep the historical floor rather than guessing small.
+  return Math.max(4096, capped)
 }
 
 /**
  * Escalating backoff (ms) for transient provider failures (rate limits, 5xx,
- * network blips): 3s, 10s, 15s, then +5s each. Attempt count and cumulative
+ * network blips): ~3s, 10s, 15s, then +5s each. Attempt count and cumulative
  * wait are bounded by config at the call site so a persistently-failing
  * provider fails fast instead of hanging the task for minutes.
+ *
+ * JITTERED (±20%). The orchestrator plus a swarm fan-out share one endpoint, so
+ * several streams routinely hit the same 429 in the same instant. With a purely
+ * deterministic delay they all slept for exactly 3s and retried together,
+ * re-triggering the rate limit in lockstep — a self-inflicted thundering herd
+ * that turned one transient 429 into a run-ending cascade.
  */
 export function retryDelayMs(attempt: number): number {
-  if (attempt <= 0) return 3_000
-  if (attempt === 1) return 10_000
-  return Math.min(50_000, 15_000 + (attempt - 2) * 5_000)
+  const base = attempt <= 0 ? 3_000 : attempt === 1 ? 10_000 : Math.min(50_000, 15_000 + (attempt - 2) * 5_000)
+  const jitter = base * 0.2 * (Math.random() * 2 - 1)
+  return Math.max(500, Math.round(base + jitter))
 }
 
 /** Whether an HTTP status is a transient failure worth retrying (rate limits,
@@ -143,6 +192,44 @@ export function retryDelayMs(attempt: number): number {
  *  (400/401/403/404 …) are NOT retried. */
 export function isTransient(status: number): boolean {
   return status === 408 || status === 425 || status === 429 || status >= 500
+}
+
+/**
+ * Whether a transient status means the endpoint itself is failing, as opposed
+ * to metering us. A 429 is the server working as intended and saying "slower",
+ * and Retry-After already governs it, so it does not count toward the shared
+ * breaker.
+ */
+export function isServerFailure(status: number): boolean {
+  return status !== 429 && isTransient(status)
+}
+
+/**
+ * Parse an HTTP `Retry-After` value: delay-seconds or an HTTP-date (RFC 9110
+ * §10.2.3). Returns milliseconds from `now`, never negative, or `undefined` when
+ * the header is missing or unparseable. Callers apply their own ceiling.
+ */
+export function parseRetryAfter(header: string | null | undefined, now: number = Date.now()): number | undefined {
+  if (header === null || header === undefined) return undefined
+  const trimmed = header.trim()
+  if (trimmed === '') return undefined
+  if (/^\d+(\.\d+)?$/.test(trimmed)) return Math.round(Number(trimmed) * 1000)
+  const at = Date.parse(trimmed)
+  return Number.isFinite(at) ? Math.max(0, at - now) : undefined
+}
+
+/** Longest a server-directed Retry-After may hold one chat request. */
+export const MAX_RETRY_AFTER_MS = 60_000
+
+/**
+ * The delay to honor for a server-directed retry: at least what the server
+ * asked (floored at 500 ms, capped at {@link MAX_RETRY_AFTER_MS}), plus up to
+ * 20% extra. The jitter only ever goes up. Streams that got the same 429/503 at
+ * the same instant would otherwise all come back together and trip it again.
+ */
+export function serverDirectedDelayMs(retryAfterMs: number): number {
+  const base = Math.min(MAX_RETRY_AFTER_MS, Math.max(500, retryAfterMs))
+  return Math.round(base + base * 0.2 * Math.random())
 }
 
 /** Heuristic: does this provider error mean "this model can't accept images"
@@ -210,13 +297,28 @@ export function httpStatusFromMessage(message?: string): number | undefined {
  *  for EVERY request (even valid text) until it expires. Retrying or resuming
  *  into that window is futile and can EXTEND it, so callers must treat these as
  *  terminal rather than transient. */
+/**
+ * The exact phrase {@link ProviderCooldown.message} uses, shared so the producer
+ * and the classifier below cannot drift apart.
+ *
+ * They HAD drifted: our own fast-fail message matched none of the upstream
+ * phrases, so `isPermanentProviderError` said "recoverable", and auto-resume
+ * re-entered the loop — which fast-failed on the same active cooldown in
+ * microseconds, burning the entire resume allowance in about 1.5 seconds and
+ * reporting a hard failure to the user instead of waiting out the lockout.
+ */
+export const COOLDOWN_PHRASE = 'briefly cooling down'
+
 export function isCooldownError(message?: string): boolean {
   if (!message) return false
   const m = message.toLowerCase()
   return (
     m.includes('reset after') ||
     m.includes('request_body_invalid') ||
-    m.includes('improperly formed request')
+    m.includes('improperly formed request') ||
+    // Our OWN cooldown replay. Retrying it cannot help — the cooldown is
+    // enforced locally and nothing was even sent.
+    m.includes(COOLDOWN_PHRASE)
   )
 }
 
@@ -249,6 +351,51 @@ export function failMessage(res: Response, detail: string): string {
 export function errorMessage(err: unknown): string {
   if (err instanceof Error) return err.message
   return String(err)
+}
+
+/**
+ * Describe a network-layer fetch failure USEFULLY instead of "fetch failed".
+ *
+ * Node/undici rejects a failed fetch with a bare `TypeError: fetch failed`
+ * and hides the actual reason (refused, DNS, timeout, TLS…) one level deeper
+ * in `err.cause`. The stream loop therefore logged an opaque "fetch failed"
+ * on every retry, leaving the most common setup failure (the local proxy not
+ * running / offline / wrong port) undiagnosable from the log alone. Walks the
+ * bounded cause chain and translates known errno codes into one actionable
+ * sentence. Pure, so it is directly unit-testable.
+ */
+export function describeFetchError(err: unknown, host?: string): string {
+  const codes: string[] = []
+  let cur: unknown = err
+  // Bounded walk: a pathological/self-referential cause chain must not hang the caller.
+  for (let depth = 0; depth < 5; depth++) {
+    if (!(cur instanceof Error)) break
+    const code = (cur as NodeJS.ErrnoException).code
+    if (code && !codes.includes(code)) codes.push(code)
+    cur = (cur as { cause?: unknown }).cause
+  }
+  const at = host ? ` while contacting ${host}` : ''
+  const base = err instanceof Error ? err.message : String(err)
+  if (codes.includes('ECONNREFUSED')) {
+    return `nothing answered${at} — the server/proxy at that address is not running (or the port is wrong)`
+  }
+  if (codes.includes('ENOTFOUND') || codes.includes('EAI_AGAIN')) {
+    return `hostname could not be resolved${at} — check the base URL spelling and your DNS/network`
+  }
+  if (codes.includes('ETIMEDOUT') || codes.includes('UND_ERR_CONNECT_TIMEOUT')) {
+    return `connection timed out${at} — a firewall/VPN may be blocking it`
+  }
+  if (codes.includes('ECONNRESET') || codes.includes('EPIPE')) {
+    return `the connection was reset mid-handshake${at} — the server dropped us`
+  }
+  if (
+    codes.includes('CERT_HAS_EXPIRED') ||
+    codes.includes('DEPTH_ZERO_SELF_SIGNED_CERT') ||
+    codes.some((c) => typeof c === 'string' && c.startsWith('ERR_TLS'))
+  ) {
+    return `TLS certificate problem${at} — the endpoint's certificate is invalid or self-signed`
+  }
+  return codes.length > 0 ? `${base} (${codes.join(', ')})${at}` : `${base}${at}`
 }
 
 /** Sleep for `ms`, resolving false if the signal aborts (so callers can stop

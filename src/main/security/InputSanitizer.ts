@@ -127,7 +127,7 @@ export class InputSanitizer {
     const out: Record<string, unknown> = Object.create(null)
     seen.set(value, out)
     // Object.keys returns only own enumerable string keys (never symbols).
-    for (const key of Object.keys(value as Record<string, unknown>)) {
+    for (const key of Object.keys(value)) {
       if (FORBIDDEN_KEYS.has(key)) {
         continue
       }

@@ -1,5 +1,5 @@
 import type { SkillSourceKind, SkillInstallSpec } from '@shared/ipc'
-import { WORKSPACE_IDS, type WorkspaceId } from '@shared/types'
+import { RETIRED_WORKSPACE_IDS, WORKSPACE_IDS, type WorkspaceId } from '@shared/types'
 
 /**
  * SKILL.md parsing for the Agent Skills convention (`SKILL.md` + YAML
@@ -231,16 +231,22 @@ export function buildSkillSpec(input: {
 }): SkillInstallSpec {
   const { doc, sourceKind, fallbackSummary, fallbackCategory, dir, workspaces } = input
   // An explicit frontmatter `workspaces:` list (validated to real workspace ids)
-  // wins — this is how a skill opts into a specific surface (e.g. the Content
-  // Studio playbook declaring `[assistant, studio]`). Absent/invalid falls back
+  // wins — this is how a skill opts into a specific surface (e.g. a playbook
+  // declaring `[assistant, code]`). Absent/invalid falls back
   // to the caller's value, then the safe ASSISTANT-only default: third-party
   // skill text reaches the system prompt, so a fresh install is never scoped to
   // `code` (whose shell/file tools would turn a prompt-injected playbook into an
   // execution path) unless the user opts in.
-  const declared = (doc.workspaces ?? [])
-    .map((w) => w.toLowerCase().trim())
-    .filter((w): w is WorkspaceId => (WORKSPACE_IDS as readonly string[]).includes(w))
-  const resolvedWorkspaces = declared.length > 0 ? [...new Set(declared)] : (workspaces ?? ['assistant'])
+  const raw = (doc.workspaces ?? []).map((w) => w.toLowerCase().trim())
+  const declared = raw.filter((w): w is WorkspaceId => (WORKSPACE_IDS as readonly string[]).includes(w))
+  // A playbook written ONLY for a retired workspace (the Content Studio's
+  // `[studio]` skills drive tools that no longer exist) stays DORMANT — scoped
+  // to nothing — instead of falling through to the assistant default, where it
+  // would steer the agent at missing tools. The owner can re-scope it.
+  const onlyRetired = declared.length === 0 && raw.some((w) => RETIRED_WORKSPACE_IDS.has(w))
+  const resolvedWorkspaces: WorkspaceId[] = declared.length > 0
+    ? [...new Set(declared)]
+    : onlyRetired ? [] : (workspaces ?? ['assistant'])
   return {
     summary: deriveSummary(doc, fallbackSummary),
     category: doc.category ?? fallbackCategory ?? 'Uncategorized',

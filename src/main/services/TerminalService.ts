@@ -76,6 +76,22 @@ interface TermMeta {
   outputWindowStart: number
   /** True while output is being dropped this window (flood protection). */
   throttled: boolean
+  /**
+   * `webContents.id` of the window that CREATED this terminal.
+   *
+   * Terminals had no owner. `terminal:input` took an id and wrote to whatever PTY
+   * it named, and `terminal:data` was BROADCAST to every window — so any window,
+   * or any script running inside one, could both drive and read every other
+   * window's shell. These shells intentionally inherit the user's full
+   * environment (they belong to the human, so `scrubSecretEnv` is deliberately
+   * NOT applied), which makes an unowned `terminal:input` a direct path from a
+   * renderer-side scripting bug to arbitrary command execution with the user's
+   * credentials.
+   *
+   * `undefined` marks a terminal created outside an IPC call (none today), which
+   * is treated as owned by nobody and therefore driveable by nobody.
+   */
+  ownerId: number | undefined
 }
 
 /**
@@ -104,13 +120,42 @@ export class TerminalService implements ITerminalService {
     if (this.idleTimer.unref) this.idleTimer.unref()
   }
 
-  create(cwd?: string): { id: string } {
+  /**
+   * `webContents.id` of the window that owns `id`, or undefined.
+   *
+   * Read by the renderer fanout to deliver `terminal:data` POINT-TO-POINT instead
+   * of broadcasting a live shell's output to every window.
+   */
+  ownerOf(id: string): number | undefined {
+    return this.procs.get(id)?.ownerId
+  }
+
+  /**
+   * True when `ownerId` may drive terminal `id`.
+   *
+   * Fails CLOSED: an unknown terminal, an ownerless terminal, or a caller with no
+   * identity is refused. Denials are logged — a mismatch is not a routine
+   * condition, it means a window asked for a PTY that is not its own.
+   */
+  private mayControl(id: string, ownerId: number | undefined, op: string): boolean {
+    const meta = this.procs.get(id)
+    if (!meta) return false
+    if (meta.ownerId === undefined || ownerId === undefined || meta.ownerId !== ownerId) {
+      log.warn(`refused terminal:${op} — window ${String(ownerId)} does not own terminal ${id}`)
+      return false
+    }
+    return true
+  }
+
+  create(cwd?: string, ownerId?: number): { id: string } {
     // Cap concurrent PTYs so a runaway renderer can't spawn unbounded shells.
     if (this.procs.size >= MAX_TERMINALS) {
       log.warn(`terminal cap reached (${MAX_TERMINALS}); refusing new PTY`)
-      const id = randomUUID()
-      this.bus.emit(IPC.terminalData, { id, data: `\r\n[terminal limit reached: max ${MAX_TERMINALS} sessions]\r\n` })
-      return { id }
+      // Report the refusal as an ERROR rather than emitting data for a fabricated
+      // id: the previous shape returned a live-looking terminal id with a notice
+      // written into it, so the renderer opened a tab bound to a PTY that does not
+      // exist and every later input silently vanished.
+      throw new Error(`Cannot open another terminal: the limit of ${MAX_TERMINALS} concurrent sessions is reached. Close one first.`)
     }
     const id = randomUUID()
     const shell = pickShell()
@@ -151,7 +196,8 @@ export class TerminalService implements ITerminalService {
       inputWindowStart: now,
       outputBytes: 0,
       outputWindowStart: now,
-      throttled: false
+      throttled: false,
+      ownerId
     }
 
     if (nodePty) {
@@ -261,7 +307,8 @@ export class TerminalService implements ITerminalService {
     return { id }
   }
 
-  input(id: string, data: string): void {
+  input(id: string, data: string, ownerId?: number): void {
+    if (!this.mayControl(id, ownerId, 'input')) return
     const meta = this.procs.get(id)
     if (!meta) return
 
@@ -287,7 +334,8 @@ export class TerminalService implements ITerminalService {
     meta.term.write(data)
   }
 
-  resize(id: string, cols: number, rows: number): void {
+  resize(id: string, cols: number, rows: number, ownerId?: number): void {
+    if (!this.mayControl(id, ownerId, 'resize')) return
     if (!Number.isFinite(cols) || !Number.isFinite(rows) || cols <= 0 || rows <= 0) return
     // Bound dimensions to reasonable values.
     const safeCols = Math.min(Math.floor(cols), 500)
@@ -299,12 +347,32 @@ export class TerminalService implements ITerminalService {
     }
   }
 
-  kill(id: string): void {
+  kill(id: string, ownerId?: number): void {
+    if (!this.mayControl(id, ownerId, 'kill')) return
     const meta = this.procs.get(id)
     if (!meta) return
     meta.term.kill()
     this.procs.delete(id)
     log.info('killed terminal', id)
+  }
+
+  /**
+   * Kill every terminal owned by one window. Called when that window goes away:
+   * an owned PTY whose owner is gone can never be driven or read again, so leaving
+   * it running is a leaked shell process holding the user's environment until the
+   * 30-minute idle sweep notices.
+   */
+  killOwnedBy(ownerId: number): void {
+    for (const [id, meta] of [...this.procs]) {
+      if (meta.ownerId !== ownerId) continue
+      try {
+        meta.term.kill()
+      } catch (err) {
+        swallow(err, 'terminal.kill_failed', { id, reason: 'owner_gone' }, 'warn')
+      }
+      this.procs.delete(id)
+      log.info('killed terminal (owner window closed)', id)
+    }
   }
 
   killAll(): void {

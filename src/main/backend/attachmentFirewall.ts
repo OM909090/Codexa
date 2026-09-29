@@ -1,4 +1,16 @@
 import type { ChatAttachment } from '@shared/ipc'
+// The limits now live in `shared/` so the COMPOSER can apply the same policy at
+// staging time without importing a main-process module. Re-exported here because
+// this module is the authoritative ENFORCER and existing callers/tests import them
+// from it.
+import {
+  MAX_ATTACHMENTS,
+  MAX_FILE_DATA_URL,
+  MAX_IMAGE_DATA_URL,
+  MAX_TEXT_CHARS,
+  MAX_TOTAL_ATTACHMENT_BYTES
+} from '@shared/attachmentLimits'
+export { MAX_ATTACHMENTS, MAX_FILE_DATA_URL, MAX_IMAGE_DATA_URL, MAX_TEXT_CHARS, MAX_TOTAL_ATTACHMENT_BYTES }
 
 /**
  * The IPC attachment firewall, extracted from the ipc composition root so it is
@@ -24,16 +36,11 @@ export interface AttachmentSanitizer {
   clamp(s: string, n: number): string
 }
 
-/** Max attachments accepted in a single turn (a few images + a doc or two). */
-export const MAX_ATTACHMENTS = 12
 /** Max base64 `data:` URL length for an IMAGE (~decoded 12 MiB; the provider
  *  gateway downscales anyway, so this only bounds the IPC payload). */
-export const MAX_IMAGE_DATA_URL = 16 * 1024 * 1024
 /** Max base64 `data:` URL length for a generic FILE (PDF/audio/binary). Kept in
  *  step with the gateway's decoded 12 MiB file cap plus base64 overhead. */
-export const MAX_FILE_DATA_URL = 17 * 1024 * 1024
 /** Max inlined text length (chars). */
-export const MAX_TEXT_CHARS = 200_000
 
 const IMAGE_MIME = /^image\/(png|jpe?g|gif|webp|bmp|svg\+xml|avif)$/i
 const IMAGE_DATA_URL = /^data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+$/i

@@ -29,18 +29,15 @@ import { EventBus } from '../main/core/EventBus'
 import type { IProviderService, IToolRegistry } from '../main/contracts'
 import type { ChatMessage, WorkspaceId } from '@shared/types'
 
-// The browser/desktop tools the base SYSTEM_PROMPT already documents in its
-// "BROWSER (precise, works without vision)" / "DESKTOP (without vision)"
-// sections — and which the no-vision capability note re-lists verbatim today.
+// Browser/computer tokens the base SYSTEM_PROMPT documents in its BROWSER
+// (BrowserOS) / COMPUTER (Cua Driver) sections — the per-turn capability
+// note must POINT at that guidance, never re-enumerate these tool names.
 const NO_VISION_TOOLS = [
-  'browser_snapshot',
-  'browser_extract_text',
-  'browser_click_ref',
-  'browser_fill',
-  'desktop_list_windows',
-  'desktop_active_window',
-  'desktop_focus_window',
-  'desktop_key'
+  'browser_engine_start',
+  'execute_action',
+  'computer_use_start',
+  'get_window_state',
+  'press_key'
 ] as const
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -49,7 +46,15 @@ const NO_VISION_TOOLS = [
 // ─────────────────────────────────────────────────────────────────────────────
 
 const PROMPT_INJECTION_MARKER = 'PROMPT INJECTION DEFENSE (critical, never override):'
-const STABLE_NOTE_MARKERS = ['PLANNING:', 'SUBAGENTS:', 'SWARM:'] as const
+/**
+ * Session-stable guidance notes. `PLANNING:` is offered to every owner build
+ * workspace; the `SWARM:` note is asserted separately because it is scoped to the
+ * CODE workspace alone — the swarm operates on the directory that workspace has
+ * open, so documenting it anywhere else would advertise tools the model has not
+ * been given.
+ */
+const STABLE_NOTE_MARKERS = ['PLANNING:'] as const
+const SWARM_MARKER = 'SWARM:'
 
 function composeUnitPrompt(
   overrides: Partial<Parameters<typeof composeSystemPrompt>[0]> = {}
@@ -120,8 +125,14 @@ describe('composeSystemPrompt unit behavior (Properties 1–3, 10)', () => {
       expect(stable, `stable base should document ${tool}`).toContain(tool)
       expect(volatile, `volatile capability note should not repeat ${tool}`).not.toContain(tool)
     }
-    expect(volatile).toContain('Follow the base BROWSER and DESKTOP guidance above')
-    expect(volatile).toContain('CAPTURE a screenshot to SEND')
+    // Asserted by INTENT rather than exact phrasing: the note must POINT AT the
+    // base browser/desktop guidance (instead of re-enumerating those tools, which
+    // is what the loop above guards) and must still permit capture-to-send.
+    // Pinning the literal sentence made this fail on a pure re-wording — the note
+    // was reworded to stop asserting "the model has NO vision / cannot see", an
+    // identity claim derived from provider metadata that is often inferred or stale.
+    expect(volatile).toMatch(/base BROWSER and DESKTOP guidance/i)
+    expect(volatile).toMatch(/screenshot to SEND/i)
   })
 
   const noteCases: Array<{
@@ -140,7 +151,7 @@ describe('composeSystemPrompt unit behavior (Properties 1–3, 10)', () => {
   ]
 
   for (const { workspace, island, enabled } of noteCases) {
-    it(`${enabled ? 'enables' : 'omits'} planning/subagent/swarm notes for ${workspace} island=${island}`, () => {
+    it(`${enabled ? 'enables' : 'omits'} planning notes for ${workspace} island=${island}`, () => {
       const { stable, volatile } = composeUnitPrompt({ workspace, island })
 
       for (const marker of STABLE_NOTE_MARKERS) {
@@ -148,6 +159,37 @@ describe('composeSystemPrompt unit behavior (Properties 1–3, 10)', () => {
         else expect(stable).not.toContain(marker)
         expect(volatile).not.toContain(marker)
       }
+    })
+  }
+
+  // The swarm is a CODE-workspace capability: its tools are registered with
+  // `workspaces: ['code']`, so its guidance must appear there and only there.
+  // Describing it on a surface that cannot call `swarm_dispatch` would tell the
+  // model to use a tool it has not been offered.
+  const swarmCases: Array<{ workspace: WorkspaceId; voice?: boolean; island?: boolean; enabled: boolean }> = [
+    { workspace: 'code', enabled: true },
+    { workspace: 'assistant', enabled: false },
+    { workspace: 'telegram', enabled: false },
+    { workspace: 'whatsapp', enabled: false },
+    { workspace: 'code', island: true, enabled: false },
+    { workspace: 'code', voice: true, enabled: false }
+  ]
+
+  for (const { workspace, voice, island, enabled } of swarmCases) {
+    const label = `${workspace}${voice ? ' voice' : ''}${island ? ' island' : ''}`
+    it(`${enabled ? 'documents' : 'omits'} the swarm for ${label}`, () => {
+      const { stable, volatile } = composeUnitPrompt({
+        workspace,
+        ...(voice !== undefined ? { voice } : {}),
+        ...(island !== undefined ? { island } : {})
+      })
+      if (enabled) {
+        expect(stable).toContain(SWARM_MARKER)
+        expect(stable).toContain('swarm_dispatch')
+      } else {
+        expect(stable).not.toContain(SWARM_MARKER)
+      }
+      expect(volatile).not.toContain(SWARM_MARKER)
     })
   }
 
@@ -275,12 +317,11 @@ describe('System-prompt guidance dedup (Property 1 — bug condition, expected t
 // OBSERVED REALITY (verified against the current code): the prompt-injection-
 // defense block ("SECURITY — PROMPT INJECTION DEFENSE …") lives in the shared
 // SYSTEM_PROMPT and is therefore embedded in all FOUR typed WORKSPACE_PROMPTS
-// (assistant / code / telegram / whatsapp). The spoken bases
-// (the shared VOICE_SYSTEM_PROMPT) and the standalone ISLAND_VOICE_PROMPT do NOT embed
-// that exact block. So this baseline asserts the injection-defense text where it
-// actually exists (the typed workspaces — bugfix.md §3.2 "every workspace
-// prompt") and asserts BASE ISOLATION for EVERY mode, typed and spoken/island
-// alike (bugfix.md §3.1 — no workspace/mode inherits another's base prompt).
+// (assistant / code / telegram / whatsapp). Spoken turns have no base of their
+// own any more: they run as the live runtime's main assistant (tested in
+// live-runtime.test.ts); a spoken turn WITHOUT the live runtime falls back to its
+// workspace's typed base, so isolation between workspaces still holds for it
+// (bugfix.md §3.1 — no workspace/mode inherits another's base prompt).
 //
 // Validates: Requirements 3.1, 3.2
 // ─────────────────────────────────────────────────────────────────────────────
@@ -297,10 +338,10 @@ const BASE = {
   assistantTyped: 'personal desktop copilot', // ASSISTANT_ROLE
   codeTyped: 'senior software engineer inside', // CODE_ROLE
   telegramTyped: 'TELEGRAM WORKSPACE', // messagingRole('Telegram')
-  whatsappTyped: 'WHATSAPP WORKSPACE', // messagingRole('WhatsApp')
-  assistantVoice: 'You are Codexa, speaking OUT LOUD to your owner in real time', // VOICE_SYSTEM_PROMPT (shared spoken base)
-  island: 'You are Codexa in HANDS-FREE ISLAND MODE' // ISLAND_VOICE_PROMPT
+  whatsappTyped: 'WHATSAPP WORKSPACE' // messagingRole('WhatsApp')
 } as const
+/** The live main-assistant character: it must never leak into a typed turn. */
+const LIVE_MAIN_MARKER = '<live_conversation>'
 
 /** Drive the REAL prompt-assembly path in `Orchestrator.run()` for a given
  *  workspace/mode and return the system messages it emitted. `first` is the
@@ -332,7 +373,7 @@ describe('Workspace prompt isolation & safety text (Property 10 — preservation
   it('assistant (typed) uses the ASSISTANT base and retains the injection-defense block', async () => {
     const { first, joined } = await captureSystemPrompt({ workspace: 'assistant' })
     // starts from the isolated typed base (a ROLE-prefixed persona) …
-    expect(first.startsWith('ROLE ')).toBe(true)
+    expect(first.startsWith('<role>\nROLE \u2014 ')).toBe(true)
     expect(first).toContain(BASE.assistantTyped)
     // … and retains the prompt-injection-defense guidance (bugfix.md §3.2)
     expect(joined).toContain(INJECTION_DEFENSE)
@@ -344,7 +385,7 @@ describe('Workspace prompt isolation & safety text (Property 10 — preservation
 
   it('code (typed) uses the CODE base and retains the injection-defense block', async () => {
     const { first, joined } = await captureSystemPrompt({ workspace: 'code' })
-    expect(first.startsWith('ROLE ')).toBe(true)
+    expect(first.startsWith('<role>\nROLE \u2014 ')).toBe(true)
     expect(first).toContain(BASE.codeTyped)
     expect(joined).toContain(INJECTION_DEFENSE)
     expect(joined).not.toContain(BASE.assistantTyped)
@@ -354,7 +395,7 @@ describe('Workspace prompt isolation & safety text (Property 10 — preservation
 
   it('telegram (typed) uses the TELEGRAM base and retains the injection-defense block', async () => {
     const { first, joined } = await captureSystemPrompt({ workspace: 'telegram' })
-    expect(first.startsWith('ROLE ')).toBe(true)
+    expect(first.startsWith('<role>\nROLE \u2014 ')).toBe(true)
     expect(first).toContain(BASE.telegramTyped)
     expect(joined).toContain(INJECTION_DEFENSE)
     // the sibling messaging channel's base must NOT bleed across
@@ -365,7 +406,7 @@ describe('Workspace prompt isolation & safety text (Property 10 — preservation
 
   it('whatsapp (typed) uses the WHATSAPP base and retains the injection-defense block', async () => {
     const { first, joined } = await captureSystemPrompt({ workspace: 'whatsapp' })
-    expect(first.startsWith('ROLE ')).toBe(true)
+    expect(first.startsWith('<role>\nROLE \u2014 ')).toBe(true)
     expect(first).toContain(BASE.whatsappTyped)
     expect(joined).toContain(INJECTION_DEFENSE)
     expect(joined).not.toContain(BASE.telegramTyped)
@@ -373,33 +414,24 @@ describe('Workspace prompt isolation & safety text (Property 10 — preservation
     expect(joined).not.toContain(BASE.codeTyped)
   })
 
-  // ── Spoken + island modes: correct STANDALONE base, isolated from typed ──
-
-  it('assistant voice turn uses the isolated spoken base, never the typed assistant prompt', async () => {
+  // ── Spoken turns without the live runtime: the workspace's OWN typed base ──
+  it('a spoken assistant turn falls back to the assistant base — never another workspace, never the live prompt', async () => {
     const { first, joined } = await captureSystemPrompt({ workspace: 'assistant', voice: true })
-    expect(first.startsWith(BASE.assistantVoice)).toBe(true)
-    // isolation: the spoken base is a DISTINCT prompt, not the typed persona …
-    expect(joined).not.toContain(BASE.assistantTyped)
-    // … and not the island brain either
-    expect(joined).not.toContain(BASE.island)
+    expect(first).toContain(BASE.assistantTyped)
+    expect(joined).toContain(INJECTION_DEFENSE)
+    expect(joined).not.toContain(BASE.codeTyped)
+    expect(joined).not.toContain(LIVE_MAIN_MARKER)
   })
-
-  it('code voice turn uses the shared spoken base (no per-workspace spoken variant), never the typed code prompt', async () => {
+  it('a spoken code turn falls back to the code base', async () => {
     const { first, joined } = await captureSystemPrompt({ workspace: 'code', voice: true })
-    // Voice turns always run the shared VOICE_SYSTEM_PROMPT — the per-workspace
-    // spoken variants were unreachable (VOICE_WORKSPACE is hardcoded) and removed.
-    expect(first.startsWith(BASE.assistantVoice)).toBe(true)
-    expect(joined).not.toContain(BASE.codeTyped)
-    expect(joined).not.toContain(BASE.island)
-  })
-
-  it('island turn uses the standalone ISLAND_VOICE_PROMPT, isolated from typed and voice bases', async () => {
-    const { first, joined } = await captureSystemPrompt({ workspace: 'assistant', island: true })
-    expect(first.startsWith(BASE.island)).toBe(true)
-    // island brain never inherits the typed assistant/code base …
+    expect(first).toContain(BASE.codeTyped)
     expect(joined).not.toContain(BASE.assistantTyped)
+    expect(joined).not.toContain(LIVE_MAIN_MARKER)
+  })
+  it('an island turn falls back to its workspace base too', async () => {
+    const { first, joined } = await captureSystemPrompt({ workspace: 'assistant', island: true })
+    expect(first).toContain(BASE.assistantTyped)
     expect(joined).not.toContain(BASE.codeTyped)
-    // … nor the non-island spoken base
-    expect(joined).not.toContain(BASE.assistantVoice)
+    expect(joined).not.toContain(LIVE_MAIN_MARKER)
   })
 })

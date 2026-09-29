@@ -3,12 +3,14 @@
  *
  * The endpoint is a capability signal of LAST resort: an unmatched model served
  * from a known cloud host gets that family's context floor instead of the
- * generic default; a bare local server keeps the safe default (no risky guess).
- * A provider-reported window and a curated-DB match still win over the floor.
+ * generic default; a bare LOCAL server gets the conservative small window, since
+ * self-hosted runtimes typically serve 4K-8K and over-estimating breaks the whole
+ * request. A provider-reported window and a curated-DB match still win over both.
  */
 import { describe, it, expect } from 'vitest'
 import { detectProviderFamily, familyContextFloor } from '../main/provider/modelRegistry'
 import { resolveContextWindow } from '../main/provider/resolve'
+import { LOCAL_CONTEXT_WINDOW } from '../main/provider/wire'
 
 describe('detectProviderFamily', () => {
   it('maps well-known cloud + local hosts', () => {
@@ -49,12 +51,20 @@ describe('resolveContextWindow — URL floor precedence (Layer 5)', () => {
     expect(goog).toEqual({ value: 1_000_000, source: 'heuristic' })
   })
 
-  it('a bare LOCAL server keeps the safe default (no window guess)', () => {
+  it('a bare LOCAL server gets the CONSERVATIVE window, not the cloud default', () => {
+    // This assertion used to expect the 200K cloud default and called it "safe".
+    // It is the opposite of safe here: Ollama and llama.cpp commonly serve 4K–8K
+    // contexts, so the fitter packed ~190K tokens into a 4K model and every
+    // request failed outright. Under-estimating costs some history; over-estimating
+    // costs the whole request — so an unreported LOCAL server gets the floor.
     const ollama = resolveContextWindow({ id: 'some-local-model' }, 'custom', 'http://localhost:11434/v1')
-    expect(ollama).toEqual({ value: DEFAULT, source: 'default' })
+    expect(ollama).toEqual({ value: LOCAL_CONTEXT_WINDOW, source: 'default' })
+    expect(LOCAL_CONTEXT_WINDOW).toBeLessThan(DEFAULT)
   })
 
-  it('an UNKNOWN host keeps the safe default', () => {
+  it('an UNKNOWN REMOTE host keeps the cloud default', () => {
+    // Not local: a hosted proxy is far more likely to front a large-context model,
+    // and we have no evidence either way, so the general default stands.
     const unknown = resolveContextWindow({ id: 'mystery' }, 'custom', 'https://my-proxy.test/v1')
     expect(unknown).toEqual({ value: DEFAULT, source: 'default' })
   })

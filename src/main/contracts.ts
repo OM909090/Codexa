@@ -17,13 +17,14 @@ import type {
   VoiceState,
   WorkspaceId,
   ChatMessage,
-  Rect,
-  BrowserState,
+  CompactionReport,
+  ContextState,
   AgentCommRecord,
   AgentCommStatus,
   TodoItem
 } from '@shared/types'
 import type { Settings, DeepPartialSettings, ReasoningEffort, SettingsChange } from '@shared/settings'
+import type { BusEvents } from '@shared/events'
 import type {
   AppEntry,
   SessionEntry,
@@ -35,9 +36,11 @@ import type {
   ModelInfo,
   FileNode,
   ToolApprovalRequest,
+  AskRequest,
+  AskAnswer,
+  AskResponse,
   McpServerInfo,
   ChatAttachment,
-  ClipInspect,
   KgNode,
   KgEdge,
   KgSource,
@@ -45,6 +48,10 @@ import type {
   KgFilter,
   KgNodeDetail,
   KgStats,
+  EmbeddingHealth,
+  FabricBackendHealth,
+  FabricIngestHealth,
+  KnowledgeHealth,
   Episode,
   Artifact,
   ArtifactVersion,
@@ -54,7 +61,16 @@ import type {
   AddMcpInput,
   ClawSkillPage
 } from '@shared/ipc'
-import type { OrchState, OrchRun, OrchStartOptions } from '@shared/orchestration'
+import type {
+  SwarmAgent,
+  SwarmAgentSpec,
+  SwarmDocEntry,
+  SwarmMessage,
+  SwarmRun,
+  SwarmScope,
+  SwarmState,
+  SwarmTraceEntry
+} from '@shared/swarm'
 
 // ── Container keys (typed registry of every service) ────────────────────────
 export const KEYS = {
@@ -67,6 +83,8 @@ export const KEYS = {
   errorLog: 'core.errorLog',
   /** Counters over the failure events already on the bus (Wave 2.7). */
   metrics: 'core.metrics',
+  /** Bounded ring of agent-reported issues (`report_issue` → Control Room). */
+  issues: 'core.issues',
   database: 'core.database',
   security: 'security.gateway',
   pathValidator: 'security.pathValidator',
@@ -76,11 +94,12 @@ export const KEYS = {
   access: 'security.access-mode',
   toolRegistry: 'agent.toolRegistry',
   orchestrator: 'agent.orchestrator',
-  subAgents: 'agent.subAgents',
-  orchestration: 'agent.orchestration',
+  swarm: 'agent.swarm',
   artifacts: 'agent.artifacts',
   provider: 'agent.provider',
   mcp: 'agent.mcp',
+  /** Generation-scoped file snapshots for full revert/undo of an agent run. */
+  generationSnapshots: 'agent.generationSnapshots',
   memory: 'memory.service',
   workingMemory: 'memory.working',
   recipes: 'memory.recipes',
@@ -88,35 +107,58 @@ export const KEYS = {
   identity: 'identity.service',
   chat: 'chat.service',
   approval: 'chat.approval',
+  /** Interactive agent→owner question batches (the `ask_questions` tool). */
+  ask: 'chat.ask',
   session: 'chat.session',
   episodes: 'memory.episodes',
   embeddings: 'memory.embeddings',
   workspace: 'workspace.service',
+  /** The MUTABLE `{ path }` holder the builtin tools read on every call.
+   *  `project:open` re-points `.path`. Distinct from `workspaceRootResolver`
+   *  below — registering both under one key silently replaced this holder with
+   *  the resolver function, so `project:open` set `.path` on a function and the
+   *  agent's tools stayed pinned to the home directory. */
   projectRoot: 'workspace.root',
+  /** `(ws?: WorkspaceId) => string` — resolves a workspace's absolute data root
+   *  (project folder for `code`, dedicated store for everything else). */
+  workspaceRootResolver: 'workspace.rootResolver',
   searchEngine: 'search.engine',
   island: 'island.controller',
   voice: 'voice.engine',
-  desktop: 'system.desktop',
-  cuaDriver: 'system.cuaDriver',
-  browser: 'system.browser',
   file: 'services.file',
   documents: 'services.documents',
-  video: 'services.video',
   fileViewer: 'services.fileViewer',
   terminal: 'services.terminal',
   telegram: 'services.telegram',
   whatsapp: 'services.whatsapp',
   knowledge: 'knowledge.service',
+  /** ONE retrieval door over the knowledge graph + episodes + recipes + profile. */
+  knowledgeGateway: 'knowledge.gateway',
+  /** Knowledge FABRIC: the LightRAG + Qdrant retrieval layer behind the gateway
+   *  (graph-RAG + hybrid vectors), alongside the always-present SQLite graph. */
+  knowledgeFabric: 'knowledge.fabric',
+  /** Local Qdrant hybrid-vector backend (dense + sparse). */
+  qdrant: 'knowledge.qdrant',
+  /** LightRAG graph-RAG backend (managed Python sidecar over local REST). */
+  lightrag: 'knowledge.lightrag',
+  /** Loopback OpenAI-compatible bridge exposing Codexa's own LLM + local embedder
+   *  to the LightRAG sidecar. */
+  knowledgeFabricBridge: 'knowledge.fabric.bridge',
+  /** Conversation → fabric ingestor (status + "retry now" for the Knowledge view). */
+  knowledgeFabricIngestor: 'knowledge.fabric.ingestor',
   marketplace: 'agent.marketplace',
+  /** MCP capability discovery (registry mirror + probe + gated install). */
+  mcpDiscovery: 'agent.mcpDiscovery',
   appIndexer: 'system.appIndexer',
+  /** Live runtime: the event-sourced background-task store. */
+  liveTasks: 'live.tasks',
+  /** Live runtime: runs background tasks; the Orchestrator's live hooks. */
+  liveSupervisor: 'live.supervisor',
+  /** Leases on the shared engines / MCP servers (every run goes through it). */
+  resourceBroker: 'live.broker',
   agentComm: 'agent.comm',
-  /** The master Content-workspace gateway: accepts + stores (provenance-tagged)
-   *  all data other workspaces send into the content workspace, and serves it
-   *  back on referral. Also the safe harbour for a deleted project's folder. */
-  contentGateway: 'agent.contentGateway',
   windowMain: 'windows.main',
-  windowIsland: 'windows.island',
-  windowOverlay: 'windows.overlay'
+  windowIsland: 'windows.island'
 } as const
 
 // ── Core ────────────────────────────────────────────────────────────────────
@@ -132,12 +174,47 @@ export interface IConfigService {
    * made them react.
    */
   lastChange(): SettingsChange | null
+  /**
+   * Dotted `SECRET_PATHS` entries that are present (sealed) on disk but could not
+   * be decrypted in this session. The UI uses this to say "stored credential is
+   * locked on this machine" instead of showing an empty field that reads as
+   * "never configured" — and it is the observable half of the guarantee that a
+   * keyring-less session preserves rather than destroys stored secrets.
+   *
+   * OPTIONAL so existing test doubles keep type-checking.
+   */
+  lockedSecretPaths?(): string[]
 }
 
+/**
+ * The main-process event bus.
+ *
+ * TYPED against {@link BusEvents}. It previously declared `emit<K extends string>`
+ * with `...args: unknown[]`, which type-checks *any* channel name with *any*
+ * payload — so `bus.emit('agent:event', {})` (missing every required field) and
+ * `bus.emit('agnet:event', …)` (a typo, therefore a silently dead emit) both
+ * compiled. The `BusEvents` map existed and was simply not referenced, so the
+ * one contract that the renderer fanout, the island, and every service agree on
+ * had no enforcement behind it.
+ *
+ * `keyof BusEvents` + `Parameters<>` makes the channel name and the payload
+ * shape checked at every call site, which is what turns the map into the frozen
+ * spine it is documented to be.
+ */
 export interface IEventBus {
-  emit<K extends string>(event: K, ...args: unknown[]): void
-  on<K extends string>(event: K, fn: (...args: unknown[]) => void): () => void
+  emit<K extends keyof BusEvents>(event: K, ...args: Parameters<BusEvents[K]>): void
+  on<K extends keyof BusEvents>(event: K, fn: BusEvents[K]): () => void
   removeAllListeners(): void
+  /**
+   * How many subscribers an event currently has.
+   *
+   * OPTIONAL so existing test doubles keep type-checking. Used by the error
+   * reporter to detect a report emitted BEFORE its sinks were wired (which is
+   * unavoidable: the database is constructed near the top of composition and can
+   * fail there, while the `app:error` subscribers are registered much later) and
+   * hold it for replay instead of dropping it.
+   */
+  listenerCount?<K extends keyof BusEvents>(event: K): number
 }
 
 export type LifecyclePhase = 'pre-init' | 'init' | 'post-init'
@@ -173,10 +250,60 @@ export interface IDatabaseService {
 }
 
 // ── Provider ──────────────────────────────────────────────────────────────
+/**
+ * Typed classification of a provider `error` event, decided AT THE SOURCE where
+ * the HTTP status is actually known (see `provider/errorKind.ts`). Downstream
+ * consumers (the Orchestrator's stop-reason logic) branch on this instead of
+ * re-parsing the human-readable message with substring matching, which is
+ * brittle across providers, proxies, and locales.
+ *
+ *   • rate_limit       — 429 / quota; recoverable after a backoff
+ *   • overloaded       — 5xx / transient upstream failure; recoverable
+ *   • network          — transport failure before/around the response; recoverable
+ *   • auth             — 401/403 bad or missing key; NOT recoverable by resending
+ *   • context_overflow — request exceeded the model window; NOT recoverable as-is
+ *   • image_rejected   — a vision input was rejected; resending the same is futile
+ *   • cooldown         — the model/account is in a rejection cooldown; do NOT resend
+ *   • permanent        — other 4xx client error; NOT recoverable
+ *   • busy             — no local concurrency slot (queue full or wait timed
+ *                        out); nothing was sent. NOT auto-resumed, since that
+ *                        would just queue again behind the same work
+ *   • unknown          — could not be classified; treated as recoverable model_error
+ */
+export type ProviderErrorKind =
+  | 'rate_limit'
+  | 'overloaded'
+  | 'network'
+  | 'auth'
+  | 'context_overflow'
+  | 'image_rejected'
+  | 'cooldown'
+  | 'permanent'
+  | 'busy'
+  | 'unknown'
+
 export interface ProviderStreamEvent {
   type: 'text' | 'reasoning' | 'tool_use' | 'tool_input' | 'stop' | 'usage' | 'error' | 'notice'
   text?: string
   toolName?: string
+  /**
+   * Typed classification for an `error` event, set at the emission site when the
+   * HTTP status (or a known local failure) is available. Optional so an adapter
+   * that cannot classify still emits a plain error (consumers fall back to
+   * message-based classification, preserving the prior behaviour).
+   */
+  kind?: ProviderErrorKind
+  /** HTTP status code for an `error` event, when the failure carried one. */
+  status?: number
+  /**
+   * Set on an `error` event when the provider layer already retried this
+   * request with backoff and gave up (or the shared endpoint breaker kept it
+   * from being sent until its retry budget ran out). The Orchestrator does not
+   * auto-resume such a stop. Resuming would run the whole retry ladder again
+   * against the same failing endpoint, and before this flag that is exactly
+   * what tripled the time to a visible failure.
+   */
+  retriesExhausted?: boolean
   /**
    * Which tool call this event belongs to.
    *
@@ -237,6 +364,12 @@ export interface ProviderUsage {
   cacheWriteTokens?: number
   /** Reasoning/thinking tokens spent, when the provider reports them. */
   reasoningTokens?: number
+  /**
+   * True when this usage was ESTIMATED locally because the provider reported no
+   * usage at all (many OpenAI-compatible / proxied servers omit it). Lets the UI
+   * mark the figure approximate rather than presenting a guess as measured.
+   */
+  estimated?: boolean
 }
 
 /**
@@ -250,6 +383,25 @@ export interface ProviderCallOptions {
   model?: string
   /** Override reasoning effort for this call. */
   reasoningEffort?: ReasoningEffort
+  /**
+   * `interactive` (default) — a user-facing turn. `background` — housekeeping
+   * that must never delay one (LightRAG graph extraction through the knowledge
+   * bridge). A background call only takes a concurrency slot while at least one
+   * other slot is free AND no interactive caller is waiting, so a backfill can
+   * never occupy the whole provider.
+   */
+  priority?: 'interactive' | 'background'
+  /**
+   * How long this caller can wait on a slow provider. `interactive` (default):
+   * someone is waiting on the answer — the standard first-byte timeout and the
+   * configured retry budget. `background`: nobody waits on this one request (a
+   * delegated live task, whose supervisor tells the owner if it stalls). It waits
+   * longer for the first byte, because aborting a slow generation that was about
+   * to answer and re-sending it only doubles the load on a slow provider, and it
+   * keeps retrying longer, because giving up throws the task's progress away.
+   * Independent of `priority`: a background TASK is still the owner's work.
+   */
+  patience?: 'interactive' | 'background'
 }
 
 export interface IProviderService {
@@ -258,6 +410,65 @@ export interface IProviderService {
   modelVision(): 'yes' | 'no' | 'unknown'
   /** Context capacity for the active or specified model. */
   contextWindowFor(model?: string): number
+  /**
+   * Ensure the model registry is warm for `model` (default: the active one) so the
+   * SYNCHRONOUS capability getters — {@link contextWindowFor}, {@link modelVision}
+   * — return PROVIDER-REPORTED values instead of the synthetic id-only fallbacks
+   * (a 200K default window, `vision: 'unknown'`).
+   *
+   * Must be awaited before anything sizes a budget from the context window. The
+   * per-turn context assembly does exactly that: without it the FIRST turn after
+   * a cold start (or after a provider/endpoint/key change flushes the caches)
+   * budgeted a 1M-window model as if it were 200K, so compaction fired at ~5x the
+   * intended rate and the meter disagreed with the agent.
+   *
+   * Cheap and safe to call every turn: it no-ops once warm, de-duplicates
+   * concurrent calls, rate-limits retries after a failure, and never throws
+   * (a provider that cannot be listed just leaves the defaults in place).
+   * Optional so lightweight provider doubles remain valid.
+   */
+  warmModel?(model?: string): Promise<void>
+  /**
+   * The ACTIVE model resolved through the same authority the agent budgets
+   * against (context window + modalities + overrides), for callers that must
+   * AGREE with the agent rather than re-deriving from `listModels()`.
+   * Optional so lightweight provider doubles remain valid.
+   */
+  activeModelInfo?(): ModelInfo | null
+  /**
+   * Tokens the WIRE will hold back for the response before it fits history into
+   * the window — i.e. the `maxTokens` argument `fitToContext` is called with on
+   * the next request, computed from the same wire format + `maxTokens` setting.
+   *
+   * Exists so the context engine can size compaction against the room history
+   * ACTUALLY gets. Without it the compaction trigger was a flat fraction of the
+   * RAW window while the wire fitted against `window − output − prompt − tools`,
+   * so on the Anthropic wire (which reserves up to 32k for output) `fitToContext`
+   * silently dropped the oldest turns — with no digest fold — for many turns
+   * before compaction ever fired. See `compactTriggerFor`.
+   *
+   * Optional so lightweight provider doubles remain valid (0 ⇒ no reservation).
+   */
+  outputReserveFor?(model?: string): number
+  /**
+   * Tokens the wire will hold back for the response (plus any reasoning
+   * headroom) before it fits history — i.e. the EXACT `maxTokens` argument
+   * `fitToContext` receives on the next request, mirroring both wire builders:
+   * the Anthropic path's output cap (+ native thinking headroom) and the
+   * OpenAI path's `maxOut || 8192` fallback.
+   *
+   * Exists so the compaction trigger is sized against the room history REALLY
+   * has. `outputReserveFor` alone was not enough: the OpenAI wire fits with an
+   * 8192 fallback when the cap is omitted (auto), and the Anthropic wire adds a
+   * thinking-budget headroom for native reasoning turns — both larger than the
+   * plain output reserve, so on those paths `fitToContext` silently trimmed
+   * turns (no digest fold) below the compaction trigger. Sizing the trigger
+   * from this closes that gap on every path.
+   *
+   * Optional so lightweight provider doubles remain valid (absent ⇒ callers
+   * fall back to `outputReserveFor`).
+   */
+  fitReserveFor?(model?: string): number
   stream(
     messages: ChatMessage[],
     tools: unknown[],
@@ -283,9 +494,17 @@ export interface ToolResult {
 }
 
 export interface IToolRegistry {
-  listFor(workspace: WorkspaceId): unknown[]
+  /** Project visible tools for a workspace. `activeGroups` (optional) gates the
+   *  heavy lazy tool groups: omitted ⇒ full catalog; provided ⇒ CORE tools plus
+   *  only the tools whose lazy group is in the set. */
+  listFor(workspace: WorkspaceId, activeGroups?: ReadonlySet<string>): unknown[]
   execute(name: string, input: Record<string, unknown>, signal: AbortSignal): Promise<ToolResult>
   has(name: string): boolean
+  /** Resolve a possibly-mangled tool name (e.g. a model that wrote
+   *  `mcp_x_y` for the registered `mcp__x__y`) to the exact registered name,
+   *  or `undefined` when it can't be resolved unambiguously. Optional: callers
+   *  consult it structurally and fall back to verbatim matching when absent. */
+  resolve?(name: string): string | undefined
 }
 
 export interface RunOptions {
@@ -296,18 +515,107 @@ export interface RunOptions {
   /** Memory/conversation scope (defaults to the workspace). Telegram passes a
    *  per-chat key so chats don't share context. */
   memoryKey?: string
-  /** Voice mode → terse, spoken-style replies. */
+  /**
+   * The durable session this run's conversation is bound to. Recorded with the
+   * live-context ledger so a restored session's gauge can be hydrated by session
+   * id — including the bare-key channels whose events carry no session stamp.
+   */
+  sessionId?: string
+  /** A spoken turn: a tighter per-turn history budget (time-to-first-token) and
+   *  first-token latency logging. The spoken PROMPT comes from `live`. */
   voice?: boolean
-  /** Island (hands-free) voice turn → use the fully-isolated island voice
-   *  system prompt (act-and-respond via the `say` tool), not the assistant one. */
+  /** Spoken through the hands-free island (a transcript marker only). */
   island?: boolean
   /** The prompt was not appended to memory/session history by ChatService
    *  because it is an internal cue; Orchestrator must append it for this run
    *  only so the model still sees it. */
   ephemeralPrompt?: boolean
+  /**
+   * True once ANOTHER task has taken over this conversation (the user sent a new
+   * prompt, superseding this run).
+   *
+   * The orchestrator consults this before writing its closing "tool did not
+   * complete" seal turn. `cancel()` is synchronous, so a superseding `start()`
+   * can append the new user message before this run's `finally` gets to run — and
+   * a seal written after that message lands out of order, which makes
+   * `repairToolPairs` drop the tool_use AND its results. When superseded, the
+   * seal is skipped: the unpaired tool_use is repaired on the next read, and the
+   * transcript stays chronological.
+   */
+  isSuperseded?: () => boolean
+  /**
+   * LIVE RUNTIME role of this run. `main` = the voice session's main assistant
+   * (holds the conversation, delegates work); `worker` = a delegated background
+   * task (sandboxed, autopilot). Absent for every ordinary typed turn. See
+   * `src/main/live/`.
+   */
+  live?: LiveRunRef
+}
+
+/** Which live-runtime role a run plays. */
+export interface LiveRunRef {
+  role: 'main' | 'worker'
+  /** The live task a worker run belongs to. */
+  liveTaskId?: string
+}
+
+/** A live run's system prompt: the role base (stable) and a per-turn block. */
+export interface LivePromptParts {
+  base: string
+  volatile: string
+}
+
+/**
+ * What the Orchestrator needs from the live runtime during a live run. The
+ * TaskSupervisor implements it; the Orchestrator never imports the supervisor.
+ */
+export interface ILiveRunHooks {
+  /** The role prompt for this run (main: character + capability manifest + TASKS;
+   *  worker: its sandbox and reporting contract). */
+  promptFor(run: LiveRunRef, ctx: { workspace: WorkspaceId; memKey: string; taskId: string }): LivePromptParts
+  /** May this live run call `toolName`? Enforced when offering AND executing. */
+  allows(run: LiveRunRef, toolName: string): boolean
+  /** Instructions queued for the run's next model step (steering), drained. */
+  takeGuidance(run: LiveRunRef): string[]
+  /** Owner-recognizable label for a run holding or waiting on a shared engine. */
+  holderLabel(run: LiveRunRef | undefined, taskId: string, workspace: WorkspaceId): string
+  /** A worker is waiting for (or just got) a shared engine another run held. */
+  noteResourceWait(run: LiveRunRef | undefined, resource: string, holder: string): void
+  noteResourceAcquired(run: LiveRunRef | undefined, resource: string): void
+}
+
+/** Leases on shared engines / MCP servers (see live/ResourceBroker). */
+export interface IResourceLeases {
+  acquireForTool(
+    holder: { id: string; label: string },
+    toolName: string,
+    signal: AbortSignal,
+    onWait?: (resource: string, heldBy: { id: string; label: string }) => void
+  ): Promise<{ ok: true } | { ok: false; reason: string }>
+  releaseAll(holderId: string): void
 }
 export interface IOrchestrator {
   run(opts: RunOptions): Promise<void>
+  /**
+   * Drop per-conversation runtime state (token high-water, tool-group runs,
+   * retained frames) for a memory scope. Called when a conversation is reset
+   * so a fresh session starts clean and the maps cannot grow without bound.
+   * Optional so lightweight orchestrator doubles remain valid.
+   */
+  forgetScope?(memKey: string): void
+  /**
+   * The latest live-context reading for a session (in-memory ledger first, then
+   * the persisted snapshot). Optional so lightweight orchestrator doubles remain
+   * valid; the IPC handler returns null when absent.
+   */
+  contextStateForSession?(sessionId: string): ContextState | null
+  /** The latest live-context reading for one memory scope (e.g. `whatsapp#<jid>`). */
+  contextStateForScope?(scope: string): ContextState | null
+  /**
+   * Attach the live runtime (voice main assistant + background tasks) and the
+   * shared-engine lease broker. Optional so lightweight doubles remain valid.
+   */
+  attachLive?(live: { hooks?: ILiveRunHooks; leases?: IResourceLeases }): void
 }
 
 // ── Shared artifact store (subagent hand-off surface) ────────────────────────
@@ -330,149 +638,103 @@ export interface ArtifactPersistence {
   getVersion(scope: string, name: string, version: number): ArtifactVersion | undefined
 }
 
-// ── Subagents (parent-orchestrated parallel work — assistant/code only) ──────
+// ── Swarm (multi-agent work on the Code workspace's open project) ────────────
 
-/** A task package handed to one subagent. Deliberately minimal (no parent
- *  history): the subagent gets only what it needs to do its focused job. */
-export interface SubAgentSpec {
-  /** Optional stable id used to declare dependencies between subagents. */
-  id?: string
-  /** The subagent's role/persona, e.g. "Backend Engineer". */
-  role: string
-  /** The concrete task to accomplish. */
-  task: string
-  /** Optional higher-level goal for context. */
-  goal?: string
-  /** Optional hard constraints (stack, conventions, files to avoid, …). */
-  constraints?: string[]
-  /** Optional extra context (a spec snippet, an API contract, …). */
-  context?: string
-  /** Ids of subagents that must finish before this one starts (a DAG edge).
-   *  Dependents receive their upstreams' summaries + produced artifacts. */
-  dependsOn?: string[]
-}
-
-/** Per-subagent outcome from a batch, correlated back by the spec's `id`. */
-export interface SubAgentRunResult {
-  /** The spec id (echoed) so callers can map results back to their request. */
-  id: string
-  status: 'completed' | 'failed'
-  summary: string
-  /** Files the subagent actually WROTE/edited (destructive tools only). */
-  filesTouched: string[]
-  error?: string
+/** Context the swarm tool passes through when the Code agent dispatches. */
+export interface SwarmDispatchContext {
+  /** The parent chat task id, so swarm events bind to a real transcript. */
+  taskId: string
+  /** One sentence stating what the swarm is for. */
+  goal: string
+  /** Any agent asked for the `write` capability — the ceiling for the whole run. */
+  allowWrite?: boolean
+  /** Any agent asked for the `shell` capability — the ceiling for the whole run. */
+  allowShell?: boolean
+  /**
+   * Calling workspace + conversation key.
+   *
+   * Used ONLY to pick a fallback root when no project folder is open, so a
+   * SUBAGENT dispatch works in every workspace instead of being refused. The
+   * fallback is that workspace's own agent data area — where agent files belong
+   * anyway — never a code project.
+   */
+  workspace?: WorkspaceId
+  sessionKey?: string
 }
 
 /**
- * A persisted per-subagent result row (the read shape of {@link SubAgentPersistence}).
- * Keyed by `parentTaskId` so a completed batch's individual outcomes survive
- * beyond the aggregate summary string — parent↔swarm coordination + later audit
- * (§2.18). `subAgentId` is the runtime subagent id; `filesTouched` is decoded
- * from the stored JSON column.
+ * Persistence seam for the swarm (built over `SwarmRepository` at the
+ * composition root). Null = no database ⇒ the swarm runs fully in memory and
+ * simply does not survive a restart.
  */
-export interface SubAgentResultRecord {
-  id: string
-  parentTaskId: string
-  subAgentId: string
-  role: string
-  title: string
-  status: 'completed' | 'failed'
-  summary: string
-  filesTouched: string[]
-  error?: string
-  createdAt: number
+export interface SwarmPersistence {
+  saveRun(run: SwarmRun): void
+  saveAgent(agent: SwarmAgent): void
+  appendEntry(entry: SwarmDocEntry): void
+  saveMessage(message: SwarmMessage): void
+  latestRun(): SwarmRun | null
+  agentsFor(runId: string): SwarmAgent[]
+  entriesFor(runId: string, limit: number): SwarmDocEntry[]
+  messagesFor(runId: string, limit: number): SwarmMessage[]
+  /** Append one line of an agent's own transcript (survives a restart). */
+  appendTrace(runId: string, agentId: string, entry: SwarmTraceEntry): void
+  /** One agent's persisted transcript, oldest first. */
+  traceFor(agentId: string, limit: number): SwarmTraceEntry[]
+  clearAll(): void
 }
 
 /**
- * Persistence seam for per-subagent results (mirrors {@link ArtifactPersistence}
- * / {@link SessionPersistence}). The composition root builds an adapter over
- * `SubAgentResultsRepository` and injects it into {@link SubAgentService}, which
- * persists EACH final `SubAgentRunResult` after a batch settles — keyed by the
- * parent task id — so the batch's individual outcomes are recoverable (§2.18).
- * Additive to the aggregate summary + `spawnBatchDetailed` results; never
- * replaces them. Null = no database → the service degrades to a no-op (persists
- * nothing; the batch still runs and returns its aggregate exactly as before).
+ * The swarm: a multi-agent runtime bound to ONE directory — whatever project the
+ * Code workspace has open. The Code agent is the orchestrator; this service owns
+ * the repo index, the shared progress document, per-agent tool isolation, the
+ * message log the UI animates, and the knowledge-graph links.
+ *
+ * Nothing here throws to a caller. A structural error fails the affected agent
+ * loudly (via the error contract) and the rest of the run continues.
  */
-export interface SubAgentPersistence {
-  /** Persist ONE subagent's final result, keyed by the parent task id. */
-  insert(result: {
-    parentTaskId: string
-    subAgentId: string
-    role: string
+export interface ISwarmService {
+  // ── orchestrator surface (the `code` agent's tools) ────────────────────
+  /** Rebuild the deterministic repo index; returns the ranked scope table. */
+  map(): Promise<SwarmScope[]>
+  /** The ranked scope table as text, for the orchestrator's tool result. */
+  repoMap(): string
+  /** Launch a batch of agents over a dependency DAG; resolves with the report. */
+  dispatch(specs: SwarmAgentSpec[], signal: AbortSignal, ctx: SwarmDispatchContext): Promise<string>
+
+  // ── agent surface (coordination tools every agent has) ───────────────
+  /** Append to the shared progress document. Null when no swarm is active. */
+  writeDoc(input: {
+    author: string
+    section: string
     title: string
-    status: 'completed' | 'failed'
-    summary: string
-    filesTouched: string[]
-    error?: string
-  }): void
-  /** All persisted per-subagent results for a parent task (oldest → newest). */
-  listByParent(parentTaskId: string): SubAgentResultRecord[]
-}
+    body: string
+    refs?: string[]
+  }): SwarmDocEntry | null
+  /** The shared document as text, optionally one section. */
+  readDoc(section?: string, limit?: number): string
+  /** Hand work to a named peer. False when that agent id does not exist. */
+  handoff(from: string, to: string, text: string): boolean
 
-export interface ISubAgentService {
-  /**
-   * Spawn a batch of subagents for a parent task, each in an isolated context
-   * with a restricted tool set, running with bounded parallelism and full
-   * error recovery. Streams `subagent` events for the UI and returns a compact
-   * aggregated result for the parent's tool_result. Never throws.
-   */
-  spawnBatch(
-    parentTaskId: string,
-    workspace: WorkspaceId,
-    specs: SubAgentSpec[],
-    signal: AbortSignal,
-    /**
-     * The parent task's artifact/blackboard scope (its memory key). Subagents
-     * publish artifacts under THIS scope so the parent can read what they wrote;
-     * omitting it falls back to the workspace, which is the correct root for the
-     * swarm and preserves the previous behaviour. See Wave 3.6.
-     */
-    rootScope?: string
-  ): Promise<string>
-  /**
-   * Like {@link spawnBatch} but also returns the structured per-subagent
-   * outcomes (status + filesTouched), so an orchestrator can tell whether a
-   * fixer actually changed anything rather than trusting the narration.
-   */
-  spawnBatchDetailed(
-    parentTaskId: string,
-    workspace: WorkspaceId,
-    specs: SubAgentSpec[],
-    signal: AbortSignal,
-    /** See {@link ISubAgentService.spawnBatch}. */
-    rootScope?: string
-  ): Promise<{ text: string; results: SubAgentRunResult[] }>
-  /**
-   * Inject user guidance into a subagent — to unblock it after a failure, or to
-   * steer it while it works. Returns true if the subagent was found.
-   */
-  prompt(subAgentId: string, text: string): boolean
-}
-
-// ── Orchestration (large-codebase multi-agent waves) ─────────────────────────
-export interface IOrchestrationService {
-  /**
-   * Kick off a wave-pipeline run over the live project root: a deterministic
-   * Phase-0 scan (files → slices → dependency edges → heuristic findings),
-   * then — when `deep` — LLM mapping/analysis waves delegated to isolated
-   * subagents. Supersedes any in-flight run. Streams `orchestration:event`
-   * updates and returns the created run header. Never throws.
-   */
-  start(goal: string, opts?: OrchStartOptions): Promise<OrchRun>
-  /**
-   * Run the full wave pipeline to completion under the caller's abort signal
-   * and resolve with the compiled report. This is what the Code workspace
-   * agent invokes via the `run_swarm` tool: the parent agent becomes the
-   * orchestrator, delegating the whole codebase job to the swarm and getting
-   * a single summary back. Streams the same `orchestration:event`s as `start`.
-   */
-  orchestrate(goal: string, opts: OrchStartOptions | undefined, signal: AbortSignal, parentTaskId?: string): Promise<string>
-  /** Abort the in-flight run (if any). */
+  // ── renderer surface (the Swarm panel) ──────────────────────────
+  /** Full snapshot for a panel that just mounted. */
+  state(): SwarmState
+  /** One agent's private transcript. */
+  trace(agentId: string): SwarmTraceEntry[]
+  /** Queue operator guidance for a running agent. False when it is gone. */
+  steer(agentId: string, text: string): boolean
+  /** An operator note written straight into the shared document. */
+  note(section: string, title: string, body: string, refs?: string[]): SwarmDocEntry | null
+  /** Abort every in-flight agent without waiting (renderer/UI control path). */
   cancel(): void
-  /** Full snapshot of the active or most-recent run (rehydrated from SQL). */
-  state(): OrchState
-  /** Forget the current run + its persisted knowledge base. */
+  /**
+   * Permanently stop accepting work, abort the run, and resolve only after every
+   * active execution has unwound (process-shutdown path).
+   */
+  cancelAndDrain(): Promise<void>
+  /** Forget the run entirely. */
   clear(): void
+  /** True while a run exists and has not been cancelled. */
+  hasActiveRun(): boolean
 }
 
 // ── MCP ─────────────────────────────────────────────────────────────────────
@@ -492,12 +754,64 @@ export interface McpConnectSpec {
    *  tools don't load in every workspace (WhatsApp/Telegram), cutting per-turn
    *  tool-catalog tokens. */
   workspaces?: WorkspaceId[]
+  /** Extra request headers for a REMOTE (url) server (bearer token / API key).
+   *  Ignored for stdio. Validated before use — see `sanitizeMcpHeaders`. */
+  headers?: Record<string, string>
+  /** Allow-list of tool names to register from this server (omitted = all). */
+  toolAllow?: string[]
+  /** Deny-list of tool names, applied after `toolAllow`. */
+  toolDeny?: string[]
+  /** Tool names to treat as READ-ONLY (non-destructive) regardless of their MCP
+   *  annotations. MCP tools fail closed to "destructive" (approval-gated), which
+   *  in a third-party autonomy workspace (e.g. `whatsapp`, driven by an outside
+   *  contact with no owner present to approve) means they are auto-DENIED. For a
+   *  FIRST-PARTY, vendored server whose read tools are known-safe (they only read
+   *  the owner's own synced data), this override lets the reactive agent call
+   *  them to gather context before replying. Use ONLY for audited read tools —
+   *  never for anything that sends, writes, or executes. */
+  toolReadOnly?: string[]
 }
 /** Live status of one connected (or failed) MCP server. */
 export interface McpServerStatus {
   status: 'connected' | 'connecting' | 'error' | 'disconnected'
   error?: string
   toolCount: number
+}
+/** One tool as reported by a server during a {@link IMcpService.probe}. */
+export interface ProbedTool {
+  name: string
+  description: string
+  /** Fail-closed destructiveness, from MCP annotations (same rule as live tools). */
+  destructive: boolean
+  /** Env/argument surface, already run through the schema sanitizer. */
+  inputSchema: Record<string, unknown>
+}
+/** The result of inspecting a server WITHOUT activating it. */
+export interface McpProbeResult {
+  ok: boolean
+  tools: ProbedTool[]
+  error?: string
+  /**
+   * Stable digest of the tool surface (names + destructive flags). Persisted at
+   * approval so a later connect that GAINS or renames tools can be detected and
+   * re-prompted, instead of silently widening what the owner agreed to.
+   */
+  surfaceHash: string
+}
+/** Liveness of an already-connected server. */
+export interface McpHealth {
+  ok: boolean
+  toolCount: number
+  error?: string
+  /** Round-trip time of the health probe, in ms. */
+  latencyMs: number
+  /**
+   * Digest of the tool surface the server is reporting RIGHT NOW. Compared against
+   * the hash recorded at approval to detect a server that gained, renamed, or
+   * re-classified tools after being trusted — the MCP analogue of an app silently
+   * expanding its permissions. Empty when the surface could not be read.
+   */
+  surfaceHash: string
 }
 export interface IMcpService {
   list(): McpServerInfo[]
@@ -510,6 +824,148 @@ export interface IMcpService {
   disconnectAll(): Promise<void>
   /** Live status for one server id (undefined if never connected). */
   serverStatus(id: string): McpServerStatus | undefined
+  /**
+   * INSPECT a server without activating it: connect in a throwaway client, list
+   * its tools, then always close. Registers nothing and does not appear in
+   * {@link list}. This is what makes informed consent possible — the approval
+   * prompt can show the real tool surface BEFORE anything is armed.
+   * Optional so a pre-existing double still satisfies the contract.
+   */
+  probe?(spec: McpConnectSpec): Promise<McpProbeResult>
+  /** Re-list tools on a LIVE server as a smoke check (never throws). */
+  health?(id: string): Promise<McpHealth>
+}
+
+// ── MCP capability discovery ─────────────────────────────────────────────────
+/** Health of one installed MCP server, PERSISTED across restarts. */
+export type McpHealthState = 'ok' | 'degraded' | 'quarantined'
+export interface McpHealthRecord {
+  id: string
+  state: McpHealthState
+  lastOkAt?: number
+  lastError?: string
+  /** CONSECUTIVE failures — the circuit-breaker counter. */
+  errorCount: number
+  callCount: number
+  latencyMs?: number
+  /** Tool surface the owner APPROVED; drift means re-approval is required. */
+  toolSurfaceHash?: string
+  riskScore?: number
+  riskBand?: string
+  pinnedVersion?: string
+}
+
+/** Persistence seam for the registry mirror + per-install health. */
+export interface McpDiscoveryPersistence {
+  upsertMany(servers: readonly RegistryServerLike[], syncedAt?: number): number
+  get(name: string): RegistryServerLike | undefined
+  list(limit?: number): RegistryServerLike[]
+  names(): string[]
+  count(): number
+  syncState(): { lastSyncedAt?: number; highWaterAt?: number; lastError?: string; serverCount: number }
+  recordSync(opts: { highWaterAt?: number; error?: string; serverCount: number }): void
+  health(id: string): McpHealthRecord | undefined
+  setHealth(
+    id: string,
+    patch: { state: McpHealthState; lastOkAt?: number; lastError?: string; errorCount: number; latencyMs?: number }
+  ): void
+  setApproval(
+    id: string,
+    approval: { surfaceHash: string; riskScore: number; riskBand: string; pinnedVersion?: string }
+  ): void
+}
+
+/**
+ * Structural stand-in for `RegistryServer` (defined in the marketplace layer).
+ * Declared here so `contracts.ts` — which every layer imports — does not depend
+ * on the marketplace module and create a cycle.
+ */
+export interface RegistryServerLike {
+  name: string
+  description: string
+  version: string
+  status: string
+  publisher: string
+  repositoryUrl?: string
+  websiteUrl?: string
+  packages: Array<{
+    registryType: string
+    identifier: string
+    version: string
+    runtimeArguments?: string[]
+    packageArguments?: string[]
+    envKeys: string[]
+    transport?: string
+  }>
+  remotes: Array<{ type: string; url: string; headerKeys: string[] }>
+  updatedAt?: number
+}
+
+/** One ranked discovery candidate, relevance and risk kept SEPARATE. */
+export interface McpCandidate {
+  name: string
+  description: string
+  version: string
+  status: string
+  publisher: string
+  repositoryUrl?: string
+  /** Lexical match against the requested capability. */
+  relevance: number
+  /** [0,1], HIGHER IS SAFER. */
+  riskScore: number
+  riskBand: 'trusted' | 'caution' | 'untrusted'
+  /** Why the risk score is not 1.0 — shown to the owner verbatim. */
+  riskReasons: string[]
+  /** Present ⇒ disqualified from agent-initiated install entirely. */
+  blocked?: string
+  /** The concrete pinned launch spec, when one could be derived. */
+  spec?: McpInstallSpec
+  /** Why no spec could be derived. */
+  specProblem?: string
+  /** Env/header names the server declares it needs (names only, never values). */
+  envKeys: string[]
+  /** True when this server is already installed locally. */
+  installed: boolean
+}
+
+export interface McpInspection {
+  name: string
+  ok: boolean
+  error?: string
+  tools: ProbedTool[]
+  surfaceHash: string
+  candidate?: McpCandidate
+}
+
+export interface McpInstallOutcome {
+  ok: boolean
+  /** Local marketplace record id, when one was created. */
+  id?: string
+  message: string
+  /** Tools registered after a successful health check. */
+  toolNames: string[]
+}
+
+/**
+ * Capability discovery for MCP servers: search the official registry (cached
+ * locally), inspect a candidate's real tool surface without activating it, and
+ * install one through a gated pipeline that always ends in a health check.
+ */
+export interface IMcpDiscoveryService {
+  /** Ranked candidates for a capability. Cache-first; refreshes in background. */
+  discover(capability: string, opts?: { limit?: number; signal?: AbortSignal }): Promise<McpCandidate[]>
+  /** Probe one server's real tool surface. Registers nothing. */
+  inspect(name: string, opts?: { signal?: AbortSignal }): Promise<McpInspection>
+  /**
+   * Install ONE server: verify → persist DISABLED → connect → health check →
+   * enable, or quarantine + roll back. Approval is the caller's responsibility
+   * (the tool layer is `destructive`, so the Orchestrator gates it).
+   */
+  install(name: string, opts?: { version?: string; toolAllow?: string[] }): Promise<McpInstallOutcome>
+  /** Background refresh of the local registry mirror. Never throws. */
+  sync(opts?: { force?: boolean; signal?: AbortSignal }): Promise<{ count: number; error?: string }>
+  /** Re-check health of every installed server; quarantine the persistently bad. */
+  auditInstalled(): Promise<void>
 }
 
 // ── Marketplace (MCP servers + skills) ───────────────────────────────────────
@@ -616,8 +1072,66 @@ export interface IMarketplaceService {
 }
 
 // ── Memory ──────────────────────────────────────────────────────────────────
+
+/**
+ * A durable reference to one transcript row: its session and `messages.id`.
+ * Carried alongside a remembered turn so compaction can record exactly which
+ * rows the session summary covers (the compaction WATERMARK).
+ */
+export interface MessageRef {
+  sessionId: string
+  id: number
+}
+
+/** One transcript row being re-adopted into a live window (see `adoptWindow`). */
+export interface WindowSeed {
+  message: ChatMessage
+  ref?: MessageRef
+}
+
+/**
+ * Persistence for the compaction watermark (backed by the `context_state` table).
+ * Optional seam: without it compaction still works, it just does not survive a
+ * restart (the whole transcript is replayed, as before).
+ */
+export interface WatermarkStore {
+  getWatermark(scope: string): MessageRef | null
+  setWatermark(scope: string, ref: MessageRef): void
+  clearWatermark(scope: string): void
+}
+
+/** The persisted half of the live-context ledger for one scope. */
+export interface PersistedContextLedger {
+  /** Real ÷ estimated input ratio (EWMA). */
+  calibration: number
+  /** Whether a provider-measured usage has set the ratio. */
+  calibrated: boolean
+  /** Number of accepted calibration samples. */
+  samples: number
+  /** Model the ratio was measured on. */
+  model?: string
+  peakContextTokens: number
+  compactions: number
+  lastCompaction?: ContextState['lastCompaction']
+}
+
+/** Persistence for the live-context ledger (backed by the `context_state` table). */
+export interface ContextStatePersistence extends WatermarkStore {
+  getLedger(scope: string): PersistedContextLedger | null
+  saveLedger(scope: string, sessionId: string | undefined, ledger: PersistedContextLedger, snapshot: ContextState | null): void
+  snapshotForSession(sessionId: string): ContextState | null
+  snapshotForScope(scope: string): ContextState | null
+  deleteScope(scope: string): void
+  deleteBySession(sessionId: string): void
+}
+
 export interface IMemoryService {
-  remember(key: string, message: ChatMessage): void
+  /**
+   * Append a turn to a scope's live window. `ref` names the transcript row the
+   * turn was persisted as, when it was — it is what lets a compaction record
+   * which rows the summary now covers.
+   */
+  remember(key: string, message: ChatMessage, ref?: MessageRef): void
   recall(key: string): ChatMessage[]
   /** Rolling, pinned summary of turns that scrolled out of the live window. */
   digest(key: string): string
@@ -625,9 +1139,101 @@ export interface IMemoryService {
   clear(key: string): void
   /** Full reset: clear the live window AND the rolling digest (fresh session). */
   reset(key: string): void
-  /** Fold oldest turns into the durable digest until the live history fits the
-   * supplied approximate token budget. */
-  compactToTokenBudget(key: string, maxTokens: number): { compactedMessages: number; estimatedTokens: number }
+  /**
+   * Local token estimate for a scope's live window. A pure READ — it never
+   * evicts. Optional so lightweight memory doubles stay valid; the context seam
+   * degrades to the provider-reported input alone when absent.
+   */
+  estimatedTokensFor?(key: string): number
+  /**
+   * Fold oldest turns into the durable digest until the live history fits the
+   * supplied approximate token budget (`maxTokens` = the post-compaction TARGET).
+   *
+   * CALL IT ONLY WHEN YOU MEAN IT. The compact-or-not decision belongs to the
+   * caller (`ContextAssembler`, which compares the provider's REPORTED input
+   * against the 85% threshold); this method unconditionally compacts down to
+   * `maxTokens`. `triggerTokens` is the legacy in-method hysteresis and is
+   * retained only for callers that have no real token reading — passing it makes
+   * the window a no-op until its LOCAL estimate reaches that mark, which is the
+   * behaviour the assembler deliberately moved out.
+   */
+  compactToTokenBudget(
+    key: string,
+    maxTokens: number,
+    triggerTokens?: number,
+    opts?: {
+      /**
+       * The request the conversation is continuing (normally the current run's
+       * prompt). When the cut leaves the window starting mid tool-chain — no clean
+       * user turn to land on — a short synthetic user turn quoting this is placed
+       * at the front, so the provider receives a valid conversation that still
+       * states the task instead of stripping the whole verbatim tail.
+       */
+      anchor?: string
+    }
+  ): {
+    compactedMessages: number
+    estimatedTokens: number
+    /** The raw turns evicted THIS cycle, so a caller can feed them to an LLM
+     *  summarizer. Present only when compaction actually ran. */
+    evicted?: ChatMessage[]
+    /** The rolling digest as it stood BEFORE this cycle folded the evicted turns
+     *  in — the base the LLM summary should build on. */
+    priorDigest?: string
+    /** Digest generation right after this fold — pass it to {@link applyLlmDigest}
+     *  so a summary that lands after a LATER fold (or a reset) is discarded
+     *  instead of overwriting the newer digest. */
+    generation?: number
+  }
+  /**
+   * The compaction watermark for a scope: the last transcript row already folded
+   * into the digest, or undefined when nothing has been folded (or the scope has
+   * no persisted rows). A conversation re-adopted from its transcript replays only
+   * the rows AFTER it. Optional so lightweight memory doubles remain valid.
+   */
+  watermark?(key: string): MessageRef | undefined
+  /**
+   * Replace a scope's live window with rows re-adopted from its transcript (a
+   * restart, a workspace switch, a restore). Applies the window cap, and — when the
+   * first row is not a clean user turn — the same `anchor` continuation turn
+   * compaction uses. Optional; callers fall back to `clear` + `remember`.
+   */
+  adoptWindow?(key: string, seeds: WindowSeed[], opts?: { anchor?: string }): void
+  /** Monotonic digest generation for a scope (bumped by every fold/seed/reset). */
+  digestGeneration?(key: string): number
+  /** The resolved token budget the digest is rendered to (window-scaled unless configured). */
+  digestTokenBudget?(): number
+  /**
+   * Seed a freshly-{@link reset} scope's digest with a pre-built session HANDOFF
+   * (see `agent/context/handoff.ts`), so rolling a context-exhausted conversation
+   * into a new session carries what was done / decided / left instead of wiping
+   * it. Optional so lightweight memory doubles remain valid; the reset path skips
+   * the carryover when absent (the prior, lossy behaviour).
+   */
+  seedCarryover?(key: string, text: string): void
+  /**
+   * Replace a scope's rolling digest with an LLM-written summary (the async
+   * refinement of a just-run compaction). Semantically identical to
+   * {@link seedCarryover} — it re-seeds the structured state so subsequent
+   * evictions append to the new summary — but named for the in-session refinement
+   * path. Optional so lightweight memory doubles remain valid.
+   *
+   * `expectedGeneration` (from the compaction result) makes the apply CONDITIONAL:
+   * when the digest has moved on since — another fold, a handoff seed, a reset —
+   * the summary describes a state that no longer exists and is discarded. Returns
+   * whether it was applied. */
+  applyLlmDigest?(key: string, text: string, expectedGeneration?: number): boolean | void
+  /** Cache the latest compaction report for a workspace so a late-mounting UI
+   *  dropdown can seed itself (live updates ride the `compaction_report` event). */
+  recordCompactionReport?(report: CompactionReport): void
+  /** The latest cached compaction report for a session (preferred) or workspace,
+   *  or null. Passing the session id seeds a multi-session workspace's dropdown
+   *  from ITS OWN last compaction rather than a sibling session's. */
+  getCompactionReport?(workspace: WorkspaceId, sessionId?: string): CompactionReport | null
+  /** Drop the cached compaction report for a session (preferred) or workspace
+   *  (fresh session starts with no stale "last compaction" seed). Optional;
+   *  absent ⇒ the cache is left in place (prior behaviour). */
+  clearCompactionReport?(workspace: WorkspaceId, sessionId?: string): void
 }
 
 /**
@@ -642,7 +1248,21 @@ export interface IWorkingMemoryService {
   setPlan(scope: string, items: TodoItem[]): void
   /** Rendered, status-marked "Current plan" block for the prompt, or '' when none. */
   planFor(scope: string): string
-  /** Drop a scope's plan (in memory + durable store) — used by the reset path. */
+  /**
+   * Tier-1 working memory, NOTES lane: append to the agent's durable free-form
+   * scratchpad for a scope (its `update_notes` memory-file). Returns the total
+   * character length AFTER the write so the tool can report growth/trimming.
+   */
+  appendNote(scope: string, text: string): number
+  /** Overwrite a scope's notes wholesale (empty = clear). Returns the new length. */
+  setNotes(scope: string, text: string): number
+  /** Raw notes text for a scope ('' when none) — the `read_notes` tool's source. */
+  notesFor(scope: string): string
+  /** Rendered "Session notes" block for the prompt, or '' when none. */
+  notesBlockFor(scope: string): string
+  /** Drop a scope's notes (in memory + durable store). */
+  clearNotes(scope: string): void
+  /** Drop a scope's plan AND notes (in memory + durable store) — the reset path. */
   clear(scope: string): void
 }
 
@@ -656,6 +1276,12 @@ export interface WorkingMemoryPersistence {
   getPlan(scope: string): TodoItem[] | null
   setPlan(scope: string, items: TodoItem[]): void
   clear(scope: string): void
+  /** NOTES lane (separate `working_notes` table): raw notes text or null. */
+  getNotes(scope: string): string | null
+  /** Overwrite a scope's notes ('' clears the text but keeps the row). */
+  setNotes(scope: string, notes: string): void
+  /** Drop a scope's notes row entirely. */
+  clearNotes(scope: string): void
 }
 
 // ── Procedural memory (reusable recipes / workflows) ─────────────────────────
@@ -730,6 +1356,23 @@ export interface IProfileService {
   addCodingStyle(note: string): void
   /** Bounded long-term-profile block for the prompt — owner workspaces only. */
   contextFor(workspace: WorkspaceId): string
+  /**
+   * STRUCTURED read of the profile — frequency-ranked entries of one kind, for
+   * the recall gateway to score against a query. `contextFor` only ever emitted
+   * a rendered string, which made the profile the one memory tier that could be
+   * INJECTED but never SEARCHED. Optional so a pre-existing double still
+   * satisfies the contract.
+   */
+  entries?(kind: ProfileEntryKind, limit: number): ProfileEntry[]
+}
+/** The two long-term dimensions the profile tracks. */
+export type ProfileEntryKind = 'command' | 'coding_style'
+/** One frequency-counted profile entry. */
+export interface ProfileEntry {
+  kind: ProfileEntryKind
+  text: string
+  /** Times this entry was observed (ranks it). */
+  count: number
 }
 /**
  * Persistence seam for {@link IProfileService}, backed by the ProfileRepository
@@ -785,14 +1428,54 @@ export interface IIdentityService {
 }
 
 // ── Chat / approval / session ────────────────────────────────────────────────
+export interface ChatStartOptions {
+  conversationId?: string
+  /** A spoken turn (tighter history budget for time-to-first-token). */
+  voice?: boolean
+  /** Spoken through the hands-free island (its transcript rows are marked so). */
+  island?: boolean
+  attachments?: ChatAttachment[]
+  hidden?: boolean
+  /** Run the turn as the live voice session's MAIN assistant (see RunOptions.live). */
+  live?: 'main'
+  /** Name the task (unique). Lets a caller match the run's events from its very
+   *  first one; ignored when that id is already running. */
+  taskId?: string
+  /**
+   * LIVE VOICE: the owner talked over a reply that was still being generated.
+   * This is what they actually heard of it; it is recorded (as the assistant's
+   * cut-off turn) before their new words, because the superseded run persists
+   * nothing after its abort.
+   */
+  interruptedReply?: string
+}
+
+/** What `IChatService.start` hands back: the run, and the conversation it joined. */
+export interface ChatStartResult {
+  taskId: string
+  /** The conversation (memory) key the run belongs to. */
+  conversationKey?: string
+  /** The durable session the conversation is bound to. */
+  sessionId?: string
+}
+
 export interface IChatService {
   start(
     workspace: WorkspaceId,
     text: string,
-    opts?: { conversationId?: string; voice?: boolean; island?: boolean; attachments?: ChatAttachment[]; hidden?: boolean }
-  ): Promise<{ taskId: string }>
+    opts?: ChatStartOptions
+  ): Promise<ChatStartResult>
   cancel(taskId: string): void
   cancelWorkspace(workspace: WorkspaceId): void
+  /**
+   * Is `taskId` a run that is still in flight?
+   *
+   * Exists so operations that would race a live run can refuse instead of
+   * corrupting it — specifically generation revert, which plans against a
+   * snapshot of the run's file set and would both miss its later writes and
+   * poison the baseline those writes are captured against.
+   */
+  isTaskActive(taskId: string): boolean
   clearSessionMemory(workspace: WorkspaceId): void
   /**
    * Start a genuinely fresh conversation for a workspace (optionally a specific
@@ -817,13 +1500,15 @@ export interface IChatService {
    */
   resetConversation(workspace: WorkspaceId, conversationId?: string, opts?: { fresh?: boolean }): string
   /**
-   * Ensure the single permanent voice session exists and OPEN it in the
-   * frontend (emit `session:history`), so island voice reuses + displays ONE
-   * session — the assistant page shows its conversation, the nav updates, and
-   * turns are stored to it — instead of running only in the background against
-   * a session the UI never opened. Called when entering island voice mode.
+   * Revert a conversation to just before the user's `userTurnIndex`-th prompt:
+   * cancel any in-flight turn, remove that prompt and every message after it from
+   * BOTH the persisted transcript and the live LLM memory window (so the model
+   * forgets what it did for the reverted prompt), and return the reverted prompt
+   * text so the caller can drop it back into the composer. A no-op returning
+   * `{ text: '' }` when the turn can't be resolved. Optional so lightweight chat
+   * doubles remain valid.
    */
-  openVoiceSession(): void
+  revertTo?(workspace: WorkspaceId, conversationId: string | undefined, userTurnIndex: number): { text: string }
 }
 
 export interface IApprovalService {
@@ -831,14 +1516,70 @@ export interface IApprovalService {
   respond(taskId: string, toolId: string, approved: boolean): void
 }
 
+/**
+ * Interactive agent→owner questions (the `ask_questions` tool). `ask` emits the
+ * batch to the UI and parks a promise keyed by the request id; the renderer's
+ * answers arrive via {@link respond}. If the owner never answers (timeout) or
+ * the task is cancelled, the batch auto-resolves to the RECOMMENDED options so
+ * the agent never hangs.
+ */
+export interface IAskService {
+  ask(req: AskRequest, signal?: AbortSignal): Promise<AskResponse>
+  respond(id: string, answers: AskAnswer[]): void
+}
+
+/**
+ * One FILE carried by a relay. Deliberately metadata + an ABSOLUTE PATH rather
+ * than bytes: a relayed video can be hundreds of megabytes, and base64-inlining
+ * it into the target's prompt would blow the context window. The target agent
+ * reads or forwards the path directly (it is already firewall-validated by
+ * {@link FileTransferService}); IMAGES are ALSO inlined as a vision attachment
+ * so the receiving agent can actually SEE what it was handed.
+ */
+export interface RelayFile {
+  /** Absolute, firewall-validated path readable from any workspace. */
+  path: string
+  name: string
+  mime: string
+  size: number
+  kind: 'image' | 'video' | 'audio' | 'document'
+}
+
 /** One directed agent→agent relay request (the agent network). */
 export interface AgentCommRelayInput {
   fromWorkspace: WorkspaceId
   fromTaskId: string
+  /**
+   * The conversation the INITIATING agent is in (a Telegram chat id / WhatsApp
+   * JID for a channel, or a workspace conversation key otherwise). Threaded so a
+   * later report-back can be delivered INTO that same conversation rather than a
+   * generic relay lane — which is what lets a gateway contact's reply reach the
+   * ORIGINATING chat (and stay in its session) instead of vanishing. Optional:
+   * omitted ⇒ the report-back falls back to the dedicated relay lane (prior
+   * behaviour).
+   */
+  fromConversation?: string
   toWorkspace: WorkspaceId
   /** Per-conversation target: a WhatsApp JID / Telegram chat id. */
   toConversation?: string
+  /**
+   * Explicit target SESSION (`ws:<workspace>-<uuid>`) for a multi-session
+   * workspace agent (assistant/code). When set, the relay is delivered
+   * into EXACTLY that session and its cross-session in-flight lock is keyed to it
+   * — so a relay can never land in, or supersede, an unrelated session the owner
+   * happens to have open. Must belong to `toWorkspace` (validated at the tool
+   * boundary) or it is ignored. Absent ⇒ the workspace's main-conversation
+   * routing (prior behaviour). Ignored for channel targets, which are addressed
+   * by `toConversation` (JID/chat id).
+   */
+  toSession?: string
   intent: string
+  /**
+   * Files handed to the target agent. Stated EXPLICITLY in the wrapped prompt
+   * (absolute path + type + size) so the target never has to parse a path out of
+   * prose — which is what made cross-workspace file sending unreliable.
+   */
+  files?: RelayFile[]
   /** Optional caller-supplied provenance; the service supplies a default. */
   provenance?: string
   /** When false, this relay is a one-shot NOTIFICATION (e.g. a target's reply
@@ -846,6 +1587,16 @@ export interface AgentCommRelayInput {
    *  back, so two agents can never ping-pong. Defaults to true (a request that
    *  gets an async reply-back). */
   expectReply?: boolean
+  /**
+   * Start a FRESH dedicated session on the target instead of reusing the ongoing
+   * per-origin relay thread. This is the ONLY path that deliberately creates a
+   * new target session (e.g. "start a new reel project"), and only when the
+   * caller asks. Default (false/undefined) REUSES one stable thread per origin,
+   * so repeated relays never spawn a session per task. Ignored for a channel
+   * target (telegram/whatsapp), which is addressed by an existing chat, not a
+   * new session.
+   */
+  newProject?: boolean
 }
 
 export interface AgentCommResult {
@@ -867,107 +1618,6 @@ export interface IAgentCommService {
   recent(limit?: number): AgentCommRecord[]
 }
 
-// ── Content workspace gateway (the master inbox for cross-workspace data) ────
-// The content workspace runs many sessions on different reels at once, so there
-// is no single well-known session another workspace can address. The gateway is
-// that single, stable destination: ONE master that accepts everything sent INTO
-// the content workspace, stores it tagged with WHO sent it, and serves it on
-// referral to the content agents (recording WHO retrieved it). It is also where
-// a deleted project's folder is moved so nothing is lost on delete.
-
-/** One retrieval of a gateway item — WHO pulled it and WHEN (provenance OUT). */
-export interface ContentGatewayRetrieval {
-  byWorkspace: WorkspaceId
-  at: number
-}
-
-/** A file carried by a gateway item, COPIED into the gateway's own store. */
-export interface ContentGatewayFile {
-  name: string
-  /** Absolute path INSIDE the gateway store (the master's copy). */
-  path: string
-  bytes?: number
-  /** Where it was copied FROM (the file's provenance). */
-  sourcePath?: string
-}
-
-/** A provenance-tagged item deposited into the content workspace's master
- *  gateway: WHO sent it, WHAT it is, the files it carried, and who has since
- *  retrieved it. */
-export interface ContentGatewayItem {
-  id: string
-  /** The workspace that sent this data into the content gateway (provenance IN). */
-  fromWorkspace: WorkspaceId
-  /** Originating task id, for correlation with the agent-network log. */
-  fromTaskId?: string
-  /** Free-text payload / instruction that came with the data. */
-  text?: string
-  /** Short human label/category for the item. */
-  note?: string
-  /** Files copied into the gateway's own store. */
-  files: ContentGatewayFile[]
-  createdAt: number
-  /** Every retrieval so far — who pulled this item and when. */
-  retrievals: ContentGatewayRetrieval[]
-}
-
-/** Compact listing view (provenance IN + provenance OUT) for the overview. */
-export interface ContentGatewayItemSummary {
-  id: string
-  fromWorkspace: WorkspaceId
-  note?: string
-  /** Truncated preview of the text payload. */
-  preview?: string
-  fileCount: number
-  createdAt: number
-  /** Who has retrieved it so far (newest first). */
-  retrievedBy: ContentGatewayRetrieval[]
-}
-
-/** What {@link IContentGatewayService.deposit} accepts. */
-export interface ContentGatewayDepositInput {
-  fromWorkspace: WorkspaceId
-  fromTaskId?: string
-  text?: string
-  note?: string
-  /** Absolute source file paths to COPY into the gateway store. */
-  files?: string[]
-}
-
-/** What {@link IContentGatewayService.retrieve} accepts (referral-based pull). */
-export interface ContentGatewayRetrieveInput {
-  /** The content-workspace agent asking for the data (recorded as the retriever). */
-  byWorkspace: WorkspaceId
-  /** Only items sent by this workspace (e.g. 'whatsapp'). */
-  from?: WorkspaceId
-  /** A specific item id. */
-  id?: string
-  /** Free-text filter over note/text. */
-  query?: string
-  limit?: number
-}
-
-/**
- * The MASTER Content-workspace gateway — the single service that ACCEPTS all
- * data other workspaces send into the content workspace, stores it
- * provenance-tagged (who sent what), and SERVES it on referral to the content
- * workspace's own agents (recording who retrieved what). Also the safe harbour
- * for a deleted session/project's folder, so nothing is lost on delete.
- */
-export interface IContentGatewayService {
-  /** Accept + store one provenance-tagged item from another workspace. */
-  deposit(input: ContentGatewayDepositInput): Promise<ContentGatewayItem>
-  /** Provenance overview: who sent what, and who retrieved it (newest first). */
-  list(limit?: number): Promise<ContentGatewayItemSummary[]>
-  /** Serve matching items to a content agent, RECORDING the retrieval. */
-  retrieve(input: ContentGatewayRetrieveInput): Promise<ContentGatewayItem[]>
-  /** Drop an item + its files (purge rarely-used data). */
-  purge(id: string): Promise<boolean>
-  /** Move a folder (a deleted session/project's data) into the gateway's
-   *  archive under a name derived from `label`, so delete never loses data. */
-  archiveFolder(input: { label: string; dir: string }): Promise<{ archivedTo: string } | null>
-}
-
 export interface ISessionService {
   list(limit: number): SessionEntry[]
   listState(): SessionStateEntry[]
@@ -987,13 +1637,33 @@ export interface ISessionService {
   restoreActiveSessions(): void
   /** Most recent session id for a workspace (resume the single Telegram session). */
   latestForWorkspace(workspace: WorkspaceId): string | undefined
+  /**
+   * The session CURRENTLY attached to a workspace (the one the UI is showing), or
+   * undefined when the workspace has none yet.
+   *
+   * Distinct from {@link latestForWorkspace}, which is a persisted-recency query:
+   * this is the live in-memory attachment that `session:created` and a restore
+   * both update. ChatService uses it to scope a conversation to the session the
+   * user is actually looking at, so two sessions in one workspace do not share a
+   * single-flight slot (which made a prompt in a new session cancel the run in the
+   * old one). Optional so lightweight session doubles remain valid.
+   */
+  activeFor?(workspace: WorkspaceId): string | undefined
   /** Persisted session assigned to a logical conversation key such as
    * `whatsapp#<jid>`. This is what preserves per-contact identity on restart. */
   sessionForConversation(key: string): string | undefined
   /** Assign a logical conversation key to one durable session. */
   bindConversation(key: string, sessionId: string, workspace: WorkspaceId): void
   messages(sessionId: string): SessionMessage[]
-  create(workspace: WorkspaceId): { sessionId: string }
+  create(workspace: WorkspaceId, opts?: NewSessionOptions): { sessionId: string }
+  /** The subagent sessions launched by one master session, in dispatch order. */
+  listChildren(parentSessionId: string, limit?: number): SessionEntry[]
+  /**
+   * The master session a SUBAGENT session belongs to, or undefined for a
+   * top-level session. Callers use this to refuse the master-only side effects
+   * (adopting a workspace's active session, wiping its live memory) for a child.
+   */
+  parentOf(sessionId: string): string | undefined
   /**
    * Ensure a session with a FIXED id exists (create if missing, hydrate from
    * the store if present) and mark it active. Used for permanent, resumable
@@ -1003,17 +1673,24 @@ export interface ISessionService {
   ensure(sessionId: string, workspace: WorkspaceId): void
   /** Bind a running task to the session that should record its output. */
   bindTask(taskId: string, sessionId: string): void
+  /** Mark a running task as originating from the hands-free voice island, so the
+   *  assistant turns it persists carry a 'voice-island' source marker. Optional
+   *  so it doubles as a feature-detect for services/mocks that predate it. */
+  markVoiceIslandTask?(taskId: string): void
   /** The session a running task is bound to (undefined once the task ends). */
   sessionForTask(taskId: string): string | undefined
-  /** Append a message to a session (persisted when a store is wired). */
-  append(sessionId: string, message: ChatMessage): void
+  /** Append a message to a session (persisted when a store is wired). `source`
+   *  tags the turn's origin (e.g. 'voice-island') in its persisted meta.
+   *  Returns the durable row reference when the row was written. */
+  append(sessionId: string, message: ChatMessage, source?: string): MessageRef | undefined | void
   /**
    * Append a turn produced by the orchestrator for a running task, keyed by
    * taskId. Persists the FULL tool trail (assistant `toolUses`, compact
    * `toolResults`) into `messages.meta` so it survives a restart and reseeds
-   * memory on restore. No-op when the task has no bound session.
+   * memory on restore. No-op when the task has no bound session. Returns the
+   * durable row reference when the row was written.
    */
-  appendForTask(taskId: string, message: ChatMessage): void
+  appendForTask(taskId: string, message: ChatMessage): MessageRef | undefined | void
   restore(sessionId: string): Promise<void>
   /**
    * Restore a workspace's CONTINUING conversation (its attached active session,
@@ -1034,6 +1711,14 @@ export interface ISessionService {
    *  and its conversation binding. Used to roll a reused single-session channel
    *  (Telegram) to a fresh conversation without spawning a new session id. */
   clearTranscript(sessionId: string): void
+  /**
+   * Truncate a session's transcript to the first `index` messages — removing the
+   * message at `index` and everything after it — keeping the session row and its
+   * binding. Emits `session:history` with the surviving prefix and returns it.
+   * The durable half of a conversation revert. Optional so lightweight session
+   * doubles remain valid.
+   */
+  truncateAfter?(sessionId: string, index: number): SessionMessage[]
   usageTotal(): UsageSummary
   /** Cumulative token usage for a single session (persisted across restarts). */
   usageForSession(sessionId: string): UsageSummary
@@ -1048,9 +1733,41 @@ export interface ISessionService {
  * the SQLite repositories and injects it into SessionService, keeping the chat
  * domain decoupled from concrete repository classes. Null = in-memory only.
  */
+/**
+ * Options for {@link ISessionService.create}.
+ *
+ * Passing `parentSessionId` makes the new session a SUBAGENT session: it is
+ * excluded from the sidebar list, from `latestForWorkspace`, and from the
+ * workspace's single "active session" slot, and its creation is announced on
+ * `session:childCreated` rather than the context-wiping `session:created`.
+ */
+export interface NewSessionOptions {
+  parentSessionId?: string
+  /** The subagent's id within its swarm run. */
+  agentId?: string
+  /** The subagent's role label, shown in the drill-in breadcrumb. */
+  agentRole?: string
+  /** Initial title. Defaults to 'New session'. */
+  title?: string
+}
+
 export interface SessionPersistence {
-  insertSession(s: { id: string; title: string; workspace: WorkspaceId; createdAt: number }): void
+  insertSession(s: {
+    id: string
+    title: string
+    workspace: WorkspaceId
+    createdAt: number
+    /** Set only for a subagent's nested session (see SessionEntry.parentSessionId). */
+    parentSessionId?: string
+    agentId?: string
+    agentRole?: string
+  }): void
+  /** TOP-LEVEL sessions only — child (subagent) sessions are excluded. */
   listRecent(limit: number): SessionEntry[]
+  /** The subagent sessions launched by one master session, in dispatch order. */
+  listChildren(parentSessionId: string, limit?: number): SessionEntry[]
+  /** Ids of every child session, so deleting a master can cascade. */
+  childIds(parentSessionId: string): string[]
   /** Most recent session id for a workspace (targeted query, or undefined). */
   latestForWorkspace(workspace: WorkspaceId): string | undefined
   /** Durable logical-conversation lookup (for per-contact/channel continuity). */
@@ -1058,13 +1775,18 @@ export interface SessionPersistence {
   /** Atomically create or replace a logical-conversation binding. */
   bindConversation(key: string, sessionId: string, workspace: WorkspaceId): void
   getSession(id: string): SessionEntry | undefined
-  insertMessage(m: { sessionId: string; role: 'user' | 'assistant' | 'system'; content: string; meta?: string }): void
+  /** Persist one transcript row. Returns its `messages.id` when the store knows it. */
+  insertMessage(m: { sessionId: string; role: 'user' | 'assistant' | 'system'; content: string; meta?: string }): number | void
   listMessages(sessionId: string): SessionMessage[]
   /** Delete a session and all its messages. */
   deleteSession(id: string): void
   /** Delete all messages for a session but KEEP the session row (fresh
    *  transcript for a reused single-session channel). */
   clearMessages(sessionId: string): void
+  /** Delete the newest `count` messages of a session (conversation revert),
+   *  keeping the older prefix + the session row. Optional so simpler store
+   *  doubles remain valid. */
+  deleteMessagesFromEnd?(sessionId: string, count: number): void
   upsertUsage(d: { sessionId: string; inputTokens: number; outputTokens: number; costUsd?: number }): void
   /** Append a usage delta to the ledger, stamped with workspace + time (and,
    *  when known, the model + provider-conditional cached/reasoning tokens +
@@ -1081,6 +1803,8 @@ export interface SessionPersistence {
     cachedTokens?: number
     reasoningTokens?: number
     latencyMs?: number
+    /** `compaction` tags the summarizer's own call (excluded from last-turn reads). */
+    purpose?: 'compaction' | 'narration'
   }): void
   sumUsage(): UsageSummary
   /** Cumulative usage for one session. */
@@ -1117,18 +1841,23 @@ export interface IVoiceEngine {
    */
   ingestInterim(audioBase64: string): Promise<void>
   /**
-   * Island barge-in: the user started speaking while the assistant was talking.
-   * Cut the current spoken reply + its agent turn and return to listening so the
-   * incoming utterance becomes the next input. No-op unless currently speaking.
+   * The explicit Stop: silence the voice and drop the current spoken turn (and a
+   * between-turn update in progress). Background tasks keep running.
    */
   bargeIn(): void
+  /**
+   * The renderer's voice-activity detector: the owner started / stopped talking.
+   * Arrives before the utterance is transcribed, so a reply can be held rather
+   * than spoken over them, and the assistant's own voice stops when they cut in.
+   */
+  activity(event: import('@shared/types').VoiceActivity): void
   /**
    * The app switched to the island. Auto-greet (a real spoken agent turn) and
    * then enter wake-word listening. By default, ambient non-wake utterances are
    * dropped; when continuousListen is enabled, real non-wake utterances may be
    * queued silently and only sent when the wake word is heard.
    */
-  enterIslandMode(): void
+  enterIslandMode(originWorkspace?: WorkspaceId): void
   /**
    * The renderer reports that TTS playback has fully drained (bot is silent).
    * Gates hands-free follow-up mic capture so it never opens while the bot's
@@ -1142,6 +1871,10 @@ export interface IVoiceEngine {
   catalog(): Promise<import('@shared/types').VoiceEngineInfo[]>
   /** Synthesize a demo line for a voice → data-URL, or null if unavailable. */
   preview(voice: string): Promise<string | null>
+  /** Probe the remote cloud TTS server (models/voices/defaults) for Settings. */
+  probeCloud(): Promise<import('@shared/types').CloudTtsProbe>
+  /** Apply a runtime change (e.g. switch the active model) to the remote server. */
+  applyCloud(patch: import('@shared/types').CloudServerConfigPatch): Promise<import('@shared/types').CloudTtsProbe>
 }
 
 /** Telegram bot bridge lifecycle. */
@@ -1152,9 +1885,10 @@ export interface ITelegramService {
 }
 
 /**
- * WhatsApp workspace connector (Baileys). Owns device pairing, contact sync,
- * per-JID isolated sessions routed through the shared Agent Core, and the live
- * UI state (status / QR / contacts) pushed over the bus.
+ * WhatsApp workspace connector (backed by the supervised whatsapp-mcp Go bridge
+ * / whatsmeow). Owns device pairing, contact sync, per-JID isolated sessions
+ * routed through the shared Agent Core, and the live UI state (status / QR /
+ * contacts) pushed over the bus.
  */
 export interface IWhatsAppService {
   start(): Promise<void>
@@ -1168,6 +1902,9 @@ export interface IWhatsAppService {
   contacts(): import('@shared/types').WhatsAppContact[]
   /** Persisted message history for a single thread (oldest → newest). */
   messages(jid: string): import('@shared/types').WhatsAppMessage[]
+  /** Decrypt + download one message's media for inline viewing in the workspace;
+   *  null when unavailable (not connected, too large, or no such media). */
+  downloadMedia(jid: string, waId: string): Promise<import('@shared/types').WhatsAppMediaBlob | null>
   setPaused(jid: string, paused: boolean): void
   setAutoReply(on: boolean): void
 }
@@ -1298,14 +2035,35 @@ export interface KgSourceContact {
 export interface KnowledgePersistence {
   // writes + entity resolution
   insertNode(draft: KgNodeDraft): string
-  reinforceNode(id: string, opts?: { confidence?: number; summary?: string; props?: Record<string, unknown> }): void
-  /** Temporal supersession — mark a live node invalidated (kept for history). */
-  invalidateNode(id: string): void
+  /**
+   * Reinforce an existing node. `ownerPrivate: true` RATCHETS the node private;
+   * `false`/omitted leaves the stored privacy untouched. Privacy is monotonic —
+   * reinforcement can never make a private node public.
+   */
+  reinforceNode(
+    id: string,
+    opts?: {
+      confidence?: number
+      summary?: string
+      props?: Record<string, unknown>
+      ownerPrivate?: boolean
+      /** Distinct new sources this reinforcement adds (drives corroboration). */
+      evidence?: number
+      /** True only when this reinforcement CONFIRMED the fact against a source —
+       *  the sole thing that advances `verified_at`. A no-op re-mirror passes
+       *  false, which is what keeps staleness meaningful. */
+      verified?: boolean
+    }
+  ): void
+  /** Temporal supersession — mark a live node invalidated (kept for history).
+   *  `supersededBy` records WHICH node replaced it, so the successor stays
+   *  discoverable instead of the old fact simply vanishing from every query. */
+  invalidateNode(id: string, supersededBy?: string): void
   findByProp(type: string, field: string, value: string): KgNode | undefined
   findByNormName(type: string, norm: string, scope?: string): KgNode | undefined
   getNode(id: string): KgNode | undefined
   insertEdge(draft: KgEdgeDraft): string
-  reinforceEdge(id: string): void
+  reinforceEdge(id: string, opts?: { confidence?: number; evidence?: number; verified?: boolean }): void
   findEdge(sourceId: string, targetId: string, rel: string): KgEdge | undefined
   addSource(draft: KgSourceDraft): void
   // reads for the UI
@@ -1317,7 +2075,7 @@ export interface KnowledgePersistence {
   search(query: string, filter: KgFilter): KgNode[]
   stats(): KgStats
   // retrieval for the agent context block
-  retrieve(scopes: string[], allowPrivate: boolean, limit: number, types?: string[]): KgNode[]
+  retrieve(scopes: string[], allowPrivate: boolean, limit: number, types?: string[], scopePrefixes?: string[]): KgNode[]
   // person names already known (seeds the message-corpus linker)
   personNodes(): KgNode[]
   // recent `task` nodes for the given scopes (episode enrichment / RESOLVED_BY)
@@ -1331,13 +2089,109 @@ export interface KnowledgePersistence {
   listSourceContacts(): KgSourceContact[]
 }
 
+/**
+ * One search hit with the query-relevance the ranker computed for it.
+ *
+ * `relevance` is the node's similarity to the QUERY in [0,1] — the greater of
+ * its lexical token overlap and (when a vector exists) its cosine similarity —
+ * NOT the fused salience/recency score. It is the signal a cross-store ranker
+ * (the gateway) needs to compare a graph hit against a recipe or a profile row
+ * on one scale; every node returned has already cleared the relevance floor, so
+ * `relevance` is always > 0.
+ */
+export interface KgSearchHit {
+  node: KgNode
+  relevance: number
+}
+
+/** Options for {@link IKnowledgeService.searchSemantic}. */
+export interface KnowledgeSearchOptions {
+  /** Max nodes to return (clamped by the implementation). */
+  limit?: number
+  /** Restrict to these node types (person/project/decision/fact/…). */
+  types?: string[]
+  /** Owner surface — may read owner-private nodes. Defaults to false (external). */
+  allowPrivate?: boolean
+  /** The calling workspace, used to scope retrieval when not cross-workspace. */
+  workspace?: WorkspaceId
+  /**
+   * The calling CONVERSATION scope (`whatsapp#<jid>`, `code#<sessionId>`, …).
+   * Only consulted for an EXTERNAL surface, where it is the one extra scope that
+   * surface may read besides its own workspace — so a contact recalls its own
+   * thread without gaining a `whatsapp#` prefix match over every OTHER contact.
+   */
+  scope?: string
+  /**
+   * Search every OWNER workspace rather than just `workspace`. Defaults to
+   * `allowPrivate`, i.e. on by default for owner surfaces and never for an
+   * external contact surface (which must not see other workspaces at all).
+   */
+  crossWorkspace?: boolean
+}
+
+/** Options for the direct-id read {@link IKnowledgeService.node}. */
+export interface KnowledgeReadOptions {
+  /**
+   * The calling workspace. Supply it for any UNTRUSTED caller (an agent tool):
+   * an EXTERNAL surface is then confined to its own scopes, matching the SQL
+   * boundary `searchSemantic` enforces, so a direct-id lookup can't be used to
+   * step around scope gating. Omit ONLY for owner-side callers (the Knowledge
+   * inspector over IPC), which read the graph unrestricted.
+   */
+  workspace?: WorkspaceId
+}
+
 export interface IKnowledgeService {
   /** Filtered slice of the graph + aggregate stats (for the Knowledge page). */
   graph(filter: KgFilter): { graph: KgGraph; stats: KgStats }
-  /** One node with edges, provenance and neighbors (inspector panel). */
-  node(id: string): KgNodeDetail | null
+  /**
+   * One node with edges, provenance and neighbors (inspector panel).
+   *
+   * Returns null when the node does not exist OR is not visible to
+   * `opts.workspace` — indistinguishable on purpose, so an external surface
+   * cannot probe for the existence of the owner's nodes by id.
+   */
+  node(id: string, opts?: KnowledgeReadOptions): KgNodeDetail | null
   /** FTS/LIKE node search. */
   search(query: string, filter?: KgFilter): KgNode[]
+  /**
+   * HYBRID (lexical + LOCAL-semantic) retrieval over the whole graph — the
+   * agent-facing RAG entry point behind `search_knowledge`.
+   *
+   * Differs from {@link search} in three ways that matter for recall:
+   *   1. it re-ranks with a LOCAL embedding of `query`, so a node worded
+   *      differently from the question still surfaces (FTS alone misses it);
+   *   2. it searches ACROSS WORKSPACES by default on owner surfaces, so "what
+   *      have I done about X" spans assistant/code/telegram rather than
+   *      only the current one; and
+   *   3. it opportunistically fills the local vector cache for what it read, so
+   *      the index builds itself from real queries.
+   *
+   * Async because embedding the query is async. Degrades to pure lexical when
+   * semantic recall is disabled or the local model is unavailable — never throws.
+   */
+  searchSemantic(query: string, opts?: KnowledgeSearchOptions): Promise<KgNode[]>
+  /**
+   * As {@link searchSemantic}, but each hit carries its query-relevance so a
+   * cross-store caller (the gateway) can rank graph nodes against other tiers by
+   * actual relevance instead of falling back to frequency. Same pipeline, same
+   * floor, same order — it just does not discard the score. Optional so a
+   * store/double that predates it still satisfies the contract (callers feature-
+   * detect and fall back to `searchSemantic`).
+   */
+  searchSemanticScored?(query: string, opts?: KnowledgeSearchOptions): Promise<KgSearchHit[]>
+  /**
+   * Re-verify or refute ONE fact — the write half of evidence-grounded recall.
+   * `confirmed` resets its decay clock and records the check as provenance;
+   * `refuted` supersedes it (kept as history, dropped from live recall).
+   * OWNER surfaces only — a contact must never be able to poison owner memory.
+   * Optional so a store/double that predates it still satisfies the contract.
+   */
+  verify?(
+    id: string,
+    outcome: 'confirmed' | 'refuted',
+    opts?: { workspace?: WorkspaceId; note?: string; supersededBy?: string }
+  ): { ok: boolean; detail: string }
   /** Rebuild from existing corpus (manual "Reindex"); returns fresh stats. */
   reindex(): Promise<KgStats>
   /** Bounded catch-up run if extraction cursors are behind (boot lifecycle). */
@@ -1356,6 +2210,286 @@ export interface IKnowledgeService {
   contextFor(scope: string, workspace: WorkspaceId, query: string, queryVector?: Float32Array): string
 }
 
+// ── Knowledge gateway (ONE door over every memory store) ─────────────────────
+/** The memory stores the gateway can recall from. */
+export type RecallStore = 'knowledge' | 'experience' | 'recipe' | 'profile'
+
+/** One recalled item, normalized across stores and decorated with evidence. */
+export interface RecallItem {
+  store: RecallStore
+  /** Stable handle: KG node id, episode id, recipe name, or profile stem. */
+  ref: string
+  name: string
+  summary?: string
+  /**
+   * Sub-classification within the store — the graph node type (`tool`, `person`,
+   * `decision`, …), or the profile dimension (`command` / `coding_style`). Absent
+   * where the store has only one kind of thing.
+   */
+  kind?: string
+  /** Fused relevance in [0,1] — COMPARABLE across stores (see fuse.ts). */
+  score: number
+  /** Rendered evidence suffix, e.g. `(id: n1 · conf 0.60 · stale 18d · ×3)`. */
+  evidence: string
+  /** True when `knowledge_neighbors(ref)` can expand this item (KG nodes only). */
+  followable: boolean
+  /** Other stores that held the SAME item, collapsed into this one by dedup. */
+  alsoIn?: RecallStore[]
+}
+
+export interface RecallOptions {
+  /** Calling surface. Decides owner-vs-external scoping. Absent ⇒ fails CLOSED. */
+  workspace?: WorkspaceId
+  /** Calling conversation scope (`whatsapp#<jid>`) — the extra scope an EXTERNAL
+   *  surface may read besides its own workspace. */
+  scope?: string
+  /** Max items returned (default 8, max 20). */
+  limit?: number
+  /** Restrict the knowledge-graph leg to these node types. */
+  types?: string[]
+  /** Restrict the fan-out to these stores (default: all available). */
+  stores?: RecallStore[]
+}
+
+export interface RecallResult {
+  query: string
+  items: RecallItem[]
+  /** Stores that were queried and legitimately held nothing relevant. */
+  emptyStores: RecallStore[]
+  /**
+   * Stores that could NOT be consulted — not wired, no database, or not readable
+   * by this surface. Reported separately from `emptyStores` because "I looked and
+   * found nothing" and "I could not look" must never be conflated: the first is
+   * evidence of absence, the second is absence of evidence.
+   */
+  unavailableStores: RecallStore[]
+}
+
+/**
+ * The ONE retrieval door over every memory tier — knowledge graph, episodic
+ * experience, procedural recipes and the long-term profile — fused into a single
+ * ranked, evidence-decorated result set.
+ */
+export interface IKnowledgeGateway {
+  recall(query: string, opts?: RecallOptions): Promise<RecallResult>
+}
+
+// ── Knowledge fabric (LightRAG + Qdrant behind the gateway) ──────────────────
+
+/**
+ * A Qdrant sparse vector (parallel dims + weights). Inlined here — structurally
+ * identical to `SparseVector` in knowledge/fabric/sparse.ts — so this root
+ * contract file stays free of a dependency on a concrete impl module.
+ */
+export interface FabricSparseVector {
+  indices: number[]
+  values: number[]
+}
+
+/**
+ * ONE document ingested into the fabric (mirrored to Qdrant + LightRAG, alongside
+ * the SQLite graph). Carries the temporal + session + workspace + provenance
+ * structure that makes a later retrieval MEANINGFUL and auditable rather than a
+ * bare string match — which is the whole point of "structure the data so recall
+ * is useful".
+ */
+export interface IngestDoc {
+  /** Stable upsert key (a KG node id, `msg:<id>`, `doc:<path>`, …). */
+  id: string
+  /** The text that is embedded (dense), hashed (sparse) and graph-extracted. */
+  text: string
+  /** Short human label rendered in results. */
+  title?: string
+  /** Entity/node type when this mirrors a KG node (person/decision/file/…). */
+  type?: string
+  /** Owner surface + conversation scope — the retrieval scope gate keys on these. */
+  workspace?: WorkspaceId
+  scope?: string
+  /** Session/conversation of origin (the session link). */
+  sessionId?: string
+  /** When it happened / was learned (ms) and when last confirmed (ms). */
+  createdAt?: number
+  verifiedAt?: number
+  /** Owner-private ⇒ never returned to an external surface. */
+  ownerPrivate?: boolean
+  /** Compact provenance (source kind/ref) for the audit line. */
+  provenance?: string
+  /**
+   * The document's identity inside LightRAG (its `file_source`). LightRAG dedups
+   * on the BASENAME of this value and answers 409 for a name it already holds,
+   * so it must be unique per document and filename-safe. Derived from `id` when
+   * absent (see `lightRagFileSource`).
+   */
+  fileSource?: string
+}
+
+/** Result of one graph (LightRAG) insert — a classification, never a throw, so
+ *  the ingestor can advance, skip, or back off precisely. */
+export type GraphInsertOutcome =
+  /** Accepted into LightRAG's pipeline. */
+  | { status: 'inserted' }
+  /** LightRAG already holds this document — idempotent success. */
+  | { status: 'duplicate' }
+  /** Permanently refused (bad payload / unsafe source): skip it, never retry. */
+  | { status: 'rejected'; reason: string }
+  /** Backpressure (pipeline busy / queue full): retry later, do not advance. */
+  | { status: 'busy'; reason: string; retryAfterMs?: number }
+  /** Server down / unreachable / erroring: back off, do not advance. */
+  | { status: 'unavailable'; reason: string }
+  /** Graph ingestion is switched off or not configured. */
+  | { status: 'disabled' }
+
+/** Result of one vector-leg (embed + Qdrant upsert) batch. */
+export type VectorIndexOutcome =
+  | { status: 'indexed'; count: number }
+  /** Nothing to do / leg not configured (semantic recall off, no Qdrant). */
+  | { status: 'disabled' }
+  /** Embedder or Qdrant not usable right now: back off, do not advance. */
+  | { status: 'unavailable'; reason: string }
+
+/** Health of one external fabric backend (Knowledge UI + diagnostics). */
+export type FabricBackendStatus = FabricBackendHealth
+
+/** Progress of the conversation → fabric ingestor. */
+export type FabricIngestStatus = FabricIngestHealth
+
+/** Everything the Knowledge view needs to explain the RAG stack's health. */
+export type KnowledgeFabricStatus = KnowledgeHealth
+
+/** Which backend surfaced a hit — carried on the hit so the fabric never has to
+ *  widen the gateway's `RecallStore` union. */
+export type FabricBackend = 'graphrag' | 'vector' | 'sqlite'
+
+/** One fused retrieval hit, normalized across all three backends. */
+export interface FabricHit {
+  id: string
+  title: string
+  snippet?: string
+  backend: FabricBackend
+  /** Fused relevance in [0,1] (RRF / normalized). */
+  score: number
+  type?: string
+  workspace?: WorkspaceId
+  scope?: string
+  sessionId?: string
+  /** When the underlying fact was learned/updated (ms). */
+  when?: number
+  provenance?: string
+}
+
+export interface FabricRetrieveOptions {
+  workspace?: WorkspaceId
+  scope?: string
+  limit?: number
+  types?: string[]
+  /** Owner surface ⇒ may read owner-private + span workspaces. Fails CLOSED. */
+  allowPrivate?: boolean
+}
+
+export interface FabricRetrieveResult {
+  query: string
+  hits: FabricHit[]
+  /** LightRAG's synthesized graph-aware answer (empty when unavailable). */
+  answer?: string
+  /** Backends consulted vs. not-reachable this call (never conflated). */
+  consulted: FabricBackend[]
+  unavailable: FabricBackend[]
+}
+
+/**
+ * Local Qdrant hybrid-vector backend (dense + sparse, RRF fusion). Every method
+ * degrades to a no-op/empty when Qdrant is disabled or unreachable, so a missing
+ * server never breaks retrieval — it falls back to the SQLite graph.
+ */
+export interface IQdrantBackend {
+  /** Ready + reachable per the last probe (cheap cached flag). */
+  available(): boolean
+  /** Connect + ensure the collection exists. Idempotent; false when unavailable. */
+  ensureReady(): Promise<boolean>
+  /** Upsert points (batched). Resolves `{ok:false}` — never throws — so the
+   *  caller knows whether the content actually landed. */
+  upsert(points: Array<{ doc: IngestDoc; dense: Float32Array; sparse: FabricSparseVector }>): Promise<{ ok: boolean; reason?: string } | void>
+  search(opts: {
+    dense?: Float32Array
+    sparse?: FabricSparseVector
+    limit: number
+    scopes?: string[]
+    scopePrefixes?: string[]
+    types?: string[]
+    allowPrivate?: boolean
+  }): Promise<FabricHit[]>
+  delete(ids: string[]): Promise<void>
+  /** Health snapshot (optional so test doubles need not implement it). */
+  status?(): FabricBackendStatus
+  dispose(): void
+}
+
+/**
+ * LightRAG graph-RAG backend (a managed Python sidecar over local REST). Degrades
+ * to a no-op/empty when the server is not installed or not reachable.
+ */
+export interface ILightRagBackend {
+  available(): boolean
+  ensureReady(): Promise<boolean>
+  /** Insert one document. Classifies the result instead of throwing (a legacy
+   *  implementation resolving `void` is treated as `inserted`). */
+  insert(doc: IngestDoc): Promise<GraphInsertOutcome | void>
+  query(text: string, opts?: { mode?: string; onlyContext?: boolean }): Promise<{ answer: string; hits: FabricHit[] }>
+  /** Health snapshot (optional so test doubles need not implement it). */
+  status?(): FabricBackendStatus
+  dispose(): void
+}
+
+/**
+ * THE KNOWLEDGE FABRIC — triple-write ingest + fused hybrid retrieval over
+ * LightRAG (graph relationships) + Qdrant (dense+sparse vectors) + the SQLite
+ * knowledge graph (durable evidence/provenance + offline fallback). This is the
+ * engine the Knowledge Gateway's `knowledge_query` door drives.
+ *
+ * `enabled()` is the owner's switch; `retrieve` answers from whichever backends
+ * are reachable (always at least the SQLite graph) so the door never dead-ends.
+ * Ingest is split into two independent LEGS (vector / graph) with classified
+ * outcomes, so the ingestor can advance, skip, or back off each one separately.
+ */
+export interface IKnowledgeFabric {
+  enabled(): boolean
+  /** The vector leg can run (fabric on + Qdrant configured + semantic recall on). */
+  vectorIngestEnabled(): boolean
+  /** The graph leg can run (fabric on + LightRAG configured + `lightrag.ingest`). */
+  graphIngestEnabled(): boolean
+  /** Vector leg: embed (background priority) + upsert into Qdrant. Never throws. */
+  indexVectors(docs: IngestDoc[]): Promise<VectorIndexOutcome>
+  /** Graph leg: one LightRAG insert, classified. Never throws. */
+  insertGraph(doc: IngestDoc): Promise<GraphInsertOutcome>
+  /** Fused hybrid retrieval with datetime/session/workspace/provenance per hit. */
+  retrieve(query: string, opts?: FabricRetrieveOptions): Promise<FabricRetrieveResult>
+  /** Health of the whole stack (optional so test doubles need not implement it). */
+  status?(): KnowledgeFabricStatus
+  dispose(): void
+}
+
+/** The conversation → fabric ingestor, as seen by IPC/diagnostics. */
+export interface IKnowledgeFabricIngestor {
+  status(): FabricIngestStatus
+  /** Clear any backoff and run a pass now (the Knowledge view's "Retry now"). */
+  retryNow(): Promise<void>
+}
+
+/**
+ * Loopback OpenAI-compatible bridge that exposes Codexa's OWN connected LLM
+ * (`/v1/chat/completions` → ProviderService) and LOCAL embedding model
+ * (`/v1/embeddings` → EmbeddingService) to the LightRAG sidecar — so LightRAG's
+ * graph extraction + query synthesis run on Codexa's provider and its vectors on
+ * Codexa's local embedder, instead of a separate Ollama/OpenAI. Bound to
+ * 127.0.0.1 and gated by a per-session bearer token handed only to the sidecar.
+ */
+export interface IKnowledgeFabricBridge {
+  /** Start the loopback server (idempotent). Returns its base URL + bearer token,
+   *  or null when it cannot start or there is no usable provider. */
+  ensureStarted(): Promise<{ baseUrl: string; token: string } | null>
+  dispose(): void
+}
+
 /**
  * Fully-OFFLINE semantic-recall service (Tier 3). Owns a LOCAL embedding model
  * (zero provider/chat dependency) + a SQLite vector cache. Inert unless enabled
@@ -1368,14 +2502,49 @@ export interface IEmbeddingService {
   /** Semantic recall is active (store present + user-enabled in settings). */
   enabled(): boolean
   /** Embed texts → one Float32 vector each; null when unavailable/failed. */
-  embed(texts: string[]): Promise<Float32Array[] | null>
+  embed(texts: string[], opts?: EmbedOptions): Promise<Float32Array[] | null>
   /** SYNC lookup of cached vectors by key ("<kind>:<id>"); missing keys absent. */
   getVectors(keys: string[]): Map<string, Float32Array>
+  /**
+   * SCOPE-GATED scan of cached vectors — the vector-FIRST retrieval branch.
+   * Lets a semantically-matching item be FOUND rather than merely re-ranked,
+   * which is what embeddings are for. Returns an empty map when semantic recall
+   * is off, or when the caller supplies no scope (fails closed).
+   * Optional so an older implementation still satisfies the interface.
+   */
+  scopedVectors?(
+    scopes: readonly string[],
+    prefixes?: readonly string[],
+    limit?: number,
+    /** Restrict the scan to one kind of vector (e.g. `kg:`) so other kinds
+     *  sharing the table cannot crowd it out of the scan window. */
+    keyPrefix?: string
+  ): Map<string, Float32Array>
   /** Embed + persist vectors for uncached/changed items (bounded; background). */
   cacheVectors(items: Array<{ key: string; scope: string; text: string }>): Promise<void>
+  /** Current health (optional so test doubles need not implement it). */
+  status?(): EmbeddingStatus
+  /** Start the local model ahead of the first query (best-effort). */
+  warm?(): void
   /** Tear down the local model worker. */
   dispose(): void
 }
+
+/** Who is waiting on an embedding (see LocalEmbedder): a user turn
+ *  (`interactive`, always served first) or indexing (`background`). */
+export type EmbedPriority = 'interactive' | 'background'
+
+export interface EmbedOptions {
+  /** Defaults to `background`. Query-time embeddings must pass `interactive`. */
+  priority?: EmbedPriority
+  /** Abort a request that has not produced vectors yet (a queued request is
+   *  dropped before it ever reaches the worker). */
+  signal?: AbortSignal
+}
+
+/** Health of the local semantic-recall stack (diagnostics + Knowledge UI).
+ *  The DTO lives in `@shared/ipc` so the renderer and main cannot drift. */
+export type EmbeddingStatus = EmbeddingHealth
 
 /**
  * Persistence seam for the embedding vector cache (built over
@@ -1385,6 +2554,19 @@ export interface IEmbeddingService {
 export interface EmbeddingPersistence {
   getMany(keys: string[], model: string): Map<string, { vec: Float32Array; textHash: string | null }>
   upsert(entry: { key: string; scope: string; model: string; vec: Float32Array; textHash: string }): void
+  /** Batched write in one transaction (optional; callers fall back to `upsert`). */
+  upsertMany?(entries: Array<{ key: string; scope: string; model: string; vec: Float32Array; textHash: string }>): void
+  /** Row count for diagnostics (optional). */
+  count?(): number
+  /** SCOPE-GATED vector scan for the vector-first retrieval branch. Optional so
+   *  a store/double predating it still satisfies the contract. */
+  allForScopes?(
+    model: string,
+    scopes: readonly string[],
+    prefixes?: readonly string[],
+    limit?: number,
+    keyPrefix?: string
+  ): Map<string, { vec: Float32Array; textHash: string | null }>
 }
 
 // ── Episodic memory (procedural recall across sessions/workspaces) ───────────
@@ -1435,144 +2617,6 @@ export interface IEpisodeService {
   dispose(): void
 }
 
-// ── Desktop control (computer-use, X11) ─────────────────────────────────────
-export interface DesktopShot {
-  /** PNG data-URL of the current screen. */
-  dataUrl: string
-  width: number
-  height: number
-}
-
-/**
- * One enumerated on-screen UI element from the desktop accessibility / element
- * tree (§2.32) — the non-vision analogue of a `browser_snapshot` row. A stable
- * `ref` + role/label + a normalized center the agent can target WITHOUT a
- * screenshot, so a text-only model can orient on the desktop. `bounds`
- * (normalized) is optional extra context.
- */
-export interface DesktopElement {
-  /** Stable index the model targets (analogous to the browser `data-codexa-ref`). */
-  ref: number
-  /** Accessibility role (e.g. 'button', 'text', 'menu item', 'window'). */
-  role: string
-  /** Human-readable name/label ('' when the element is unlabeled). */
-  label: string
-  /** Normalized [0,1] center point for pointer targeting. */
-  center: { x: number; y: number }
-  /** Optional normalized [0,1] bounds of the element. */
-  bounds?: { x: number; y: number; width: number; height: number }
-}
-
-/**
- * Result of a desktop element-tree read. `available` is false whenever the
- * accessibility bridge is absent (no AT-SPI, no display — the headless/CI
- * condition) OR the read failed; in that case `elements` is empty and the read
- * NEVER throws. When `available` is true, this is the non-vision
- * "element-coordinate source" that relaxes the requires-vision pointer guard
- * (§2.31/§2.32) — a text-only model can target the listed elements.
- */
-export interface DesktopElementTree {
-  available: boolean
-  elements: DesktopElement[]
-  /** Optional human-readable reason (e.g. why the read is unavailable). */
-  detail?: string
-}
-
-/** Coordinates are normalized [0,1] (UI-TARS style) and scaled to screen size. */
-export interface IDesktopController {
-  screenshot(): Promise<DesktopShot>
-  /**
-   * Optional: capture a SPECIFIC window matched by a title/app substring, rather
-   * than the whole screen — for "show me that application" requests. Returns
-   * null when the engine can't target windows or nothing matches (the caller
-   * then falls back to a full-screen capture). Implemented by both the cua
-   * (get_window_state) and xdotool (`import -window`) engines.
-   */
-  screenshotTarget?(query: string): Promise<DesktopShot | null>
-  click(nx: number, ny: number, opts?: { button?: 'left' | 'right' | 'middle'; double?: boolean }): Promise<void>
-  move(nx: number, ny: number): Promise<void>
-  /** Press-hold-drag from one normalized point to another (selections, drag-drop). */
-  drag(fromNx: number, fromNy: number, toNx: number, toNy: number, opts?: { button?: 'left' | 'right' | 'middle' }): Promise<void>
-  /** Press a mouse button down at the current pointer (for manual drag sequences). */
-  mouseDown(button?: 'left' | 'right' | 'middle'): Promise<void>
-  /** Release a held mouse button. */
-  mouseUp(button?: 'left' | 'right' | 'middle'): Promise<void>
-  /** Current pointer position in normalized [0,1] coordinates. */
-  cursorPosition(): Promise<{ x: number; y: number }>
-  type(text: string): Promise<void>
-  key(combo: string): Promise<void>
-  scroll(nx: number, ny: number, amount: number): Promise<void>
-  /** Pause for `ms` so the UI can settle between actions (bounded). */
-  wait(ms: number): Promise<void>
-  /** Non-visual orientation: list of open windows (id + title). */
-  listWindows(): Promise<string>
-  /** Focus/raise a window whose title contains `query`. Returns success. */
-  focusWindow(query: string): Promise<boolean>
-  /** Title of the currently focused window. */
-  activeWindow(): Promise<string>
-  /**
-   * Whether the non-vision element/accessibility read is usable right now (a
-   * bridge is present + a display). Synchronous, cheap, and NEVER throws so the
-   * desktop tools can consult it as `hasElementCoordinateSource` on every call.
-   * When true, a no-vision model's coordinate pointer tools are no longer gated
-   * because {@link elementTree} gives it a way to target elements (§2.32).
-   */
-  elementSourceAvailable(): boolean
-  /**
-   * Read the desktop accessibility / element tree as coordinate-bearing
-   * elements so a text-only model can orient WITHOUT a screenshot (the
-   * `desktop_snapshot` tool, analogous to `browser_snapshot`). GUARDED: returns
-   * `{ available: false, elements: [] }` when no bridge/display is present — it
-   * never assumes a live X session and never throws (headless/CI-safe). The
-   * LIVE AT-SPI/window-tree enumeration on a real X session is deferred to
-   * Task 11 (Requirement 3.17).
-   */
-  elementTree(): Promise<DesktopElementTree>
-}
-
-// ── Embedded browser control (agent-driven WebContentsView) ──────────────────
-
-export interface IBrowserController {
-  // Every method is scoped to a workspace (default 'assistant') so each
-  // workspace drives its OWN embedded browser view with no cross-workspace bleed.
-  navigate(url: string, workspace?: WorkspaceId): Promise<void>
-  setBounds(rect: Rect, workspace?: WorkspaceId): void
-  show(visible: boolean, workspace?: WorkspaceId): void
-  goBack(workspace?: WorkspaceId): void
-  goForward(workspace?: WorkspaceId): void
-  reload(workspace?: WorkspaceId): void
-  /** Click at normalized [0,1] coordinates within the browser viewport. */
-  click(nx: number, ny: number, workspace?: WorkspaceId): Promise<void>
-  type(text: string, workspace?: WorkspaceId, opts?: { signal?: AbortSignal }): Promise<void>
-  key(combo: string, workspace?: WorkspaceId): Promise<void>
-  scroll(nx: number, ny: number, dy: number, workspace?: WorkspaceId): Promise<void>
-  /** PNG data-URL of the current page. */
-  screenshot(workspace?: WorkspaceId): Promise<string>
-  extractText(workspace?: WorkspaceId): Promise<string>
-  /** Vision-free DOM map: numbered interactive elements (links/buttons/inputs). */
-  snapshot(workspace?: WorkspaceId): Promise<string>
-  /** Click an element by its snapshot ref number. Returns success. */
-  clickRef(ref: number, workspace?: WorkspaceId): Promise<boolean>
-  /** Type `text` into an input element by its snapshot ref. Returns success. */
-  fillRef(ref: number, text: string, workspace?: WorkspaceId): Promise<boolean>
-  /** DevTools-grade inspection of the element at a normalized [0,1] point. */
-  inspectAt(nx: number, ny: number, workspace?: WorkspaceId): Promise<ClipInspect | null>
-  state(workspace?: WorkspaceId): BrowserState
-  /**
-   * Browser profile (isolated cookie jar / storage partition) active for a
-   * workspace. Distinct profiles keep separate logins genuinely separate — a
-   * single shared partition made every logged-in account linkable, which is the
-   * signal platforms cluster on when banning.
-   */
-  profileFor(workspace?: WorkspaceId): string
-  /**
-   * Switch a workspace to another browser profile. Destroys the current view so
-   * the next use is created against the new partition (cookies cannot be
-   * reassigned on a live session). Returns the sanitized profile name applied.
-   */
-  setProfile(workspace?: WorkspaceId, profile?: string): string
-}
-
 // ── Files / terminal / apps ──────────────────────────────────────────────────
 export interface IFileService {
   read(path: string): Promise<string>
@@ -1580,12 +2624,27 @@ export interface IFileService {
   tree(root: string): Promise<FileNode[]>
 }
 
+/**
+ * Terminal sessions backed by a real PTY.
+ *
+ * Every method that DRIVES a terminal takes the `webContents.id` of the calling
+ * window. A PTY belongs to the window that created it: these shells intentionally
+ * inherit the user's full environment (they are the human's shell, so
+ * `scrubSecretEnv` is deliberately not applied), and without an owner check
+ * `terminal:input` let any window — or any script running in one — execute
+ * commands in another window's shell, while `terminal:data` broadcast that
+ * shell's output to all of them.
+ */
 export interface ITerminalService {
-  create(cwd?: string): { id: string }
-  input(id: string, data: string): void
-  resize(id: string, cols: number, rows: number): void
-  kill(id: string): void
+  create(cwd?: string, ownerId?: number): { id: string }
+  input(id: string, data: string, ownerId?: number): void
+  resize(id: string, cols: number, rows: number, ownerId?: number): void
+  kill(id: string, ownerId?: number): void
   killAll(): void
+  /** `webContents.id` of the owning window, for point-to-point output routing. */
+  ownerOf?(id: string): number | undefined
+  /** Kill every terminal owned by a window that has gone away. */
+  killOwnedBy?(ownerId: number): void
 }
 
 export interface IAppIndexer {
@@ -1595,248 +2654,3 @@ export interface IAppIndexer {
 
 // re-export AgentEvent for convenience to domains that emit it
 export type { AgentEvent }
-
-
-// ── Content Studio (timeline-based video production) ─────────────────────────
-/** Options for adding a visual clip (video segment or held image) to a timeline. */
-export interface AddClipInput {
-  /** Absolute path or http(s) URL of the source media. */
-  source: string
-  /** 'video' (default) or 'image' (held for `durationSec`). */
-  kind?: 'video' | 'image'
-  /** Duration on the timeline in seconds. Video: auto-probed when omitted; image: required. */
-  durationSec?: number
-  /** Compositing layer (0 = base). */
-  layer?: number
-  /** In/out trim within the source media (seconds, video only). */
-  inPoint?: number
-  outPoint?: number
-  /** On-screen label burned over the clip. */
-  label?: string
-  /** Transition INTO this clip from the previous one. */
-  transition?: { kind: import('@shared/video').TransitionKind; durationSec: number }
-}
-
-/** Tier-0 visual adjustments applied to a clip (all free ffmpeg filters). */
-export interface ClipStyleInput {
-  crop?: import('@shared/video').CropRegion
-  rotate?: 0 | 90 | 180 | 270
-  flipH?: boolean
-  flipV?: boolean
-  color?: import('@shared/video').ColorGrade
-  blur?: number
-  vignette?: boolean
-  grain?: number
-  kenBurns?: import('@shared/video').KenBurns
-}
-
-/** Add a TEXT overlay (hook/title/CTA) placed anywhere on the frame. */
-export interface OverlayTextInput {
-  text: string
-  startSec: number
-  endSec: number
-  /** Normalized anchor position 0..1 (default centre 0.5, 0.5). */
-  x?: number
-  y?: number
-  anchor?: import('@shared/video').OverlayAnchor
-  fontSize?: number
-  color?: string
-  /** Background box colour (draws a box behind the text when set). */
-  bg?: string
-  bgOpacity?: number
-  opacity?: number
-  animation?: import('@shared/video').OverlayAnimation
-  animationDurationSec?: number
-  fontFile?: string
-}
-
-/** Add an IMAGE overlay (logo/sticker/still) placed anywhere on the frame. */
-export interface OverlayImageInput {
-  source: string
-  startSec: number
-  endSec: number
-  x?: number
-  y?: number
-  anchor?: import('@shared/video').OverlayAnchor
-  /** Width as a fraction of the frame width, 0..1 (default 0.3). */
-  scale?: number
-  opacity?: number
-  rotate?: number
-  animation?: import('@shared/video').OverlayAnimation
-  animationDurationSec?: number
-}
-
-/** Patch fields for an existing overlay (only provided fields change). */
-export interface OverlayPatch {
-  text?: string
-  startSec?: number
-  endSec?: number
-  x?: number
-  y?: number
-  anchor?: import('@shared/video').OverlayAnchor
-  fontSize?: number
-  color?: string
-  bg?: string
-  bgOpacity?: number
-  opacity?: number
-  scale?: number
-  rotate?: number
-  animation?: import('@shared/video').OverlayAnimation
-  animationDurationSec?: number
-  source?: string
-}
-
-/**
- * The Content Studio engine: owns timelines (the single source of truth) and
- * turns them into rendered video via ffmpeg. The agent drives this ENTIRELY
- * through the video_* tools; it never edits pixels. Degrades to a safe no-op
- * store when there is no writable directory.
- */
-export interface IVideoService {
-  /** Create a new, empty timeline. */
-  create(input: { title?: string; aspect?: import('@shared/video').AspectRatio; fps?: number }): import('@shared/video').Timeline
-  /** Fetch one timeline (full), or null. */
-  get(id: string): import('@shared/video').Timeline | null
-  /** List all timelines as lightweight summaries. */
-  list(): import('@shared/video').TimelineSummary[]
-  /** Delete a timeline and its rendered outputs. */
-  delete(id: string): boolean
-  /** Append/insert a visual clip (auto-probes duration for video when omitted). */
-  addClip(id: string, input: AddClipInput): Promise<import('@shared/video').Timeline>
-  /** Adjust a clip's in/out trim or timeline duration. */
-  trimClip(id: string, clipId: string, input: { inPoint?: number; outPoint?: number; durationSec?: number }): import('@shared/video').Timeline
-  /** Split a clip into two at a timeline offset (seconds from the clip start). */
-  splitClip(id: string, clipId: string, atSec: number): import('@shared/video').Timeline
-  /** Set the transition INTO a clip. */
-  setTransition(id: string, clipId: string, kind: import('@shared/video').TransitionKind, durationSec: number): import('@shared/video').Timeline
-  /** Set a clip's playback speed multiplier (0.1–10; 1 = normal). */
-  setSpeed(id: string, clipId: string, speed: number): import('@shared/video').Timeline
-  /** Play a clip backwards (video only). */
-  setReverse(id: string, clipId: string, reverse: boolean): import('@shared/video').Timeline
-  /** Add a burned caption cue. */
-  addSubtitle(id: string, input: { text: string; startSec: number; endSec: number; style?: import('@shared/video').SubtitleCue['style'] }): import('@shared/video').Timeline
-  /** Remove ONE caption cue by id. */
-  removeSubtitle(id: string, cueId: string): import('@shared/video').Timeline
-  /** Remove EVERY caption cue. */
-  clearSubtitles(id: string): import('@shared/video').Timeline
-  /** Edit one caption cue in place (text / timing / style) without stacking a new one. */
-  updateSubtitle(
-    id: string,
-    cueId: string,
-    patch: { text?: string; startSec?: number; endSec?: number; style?: import('@shared/video').SubtitleCue['style'] }
-  ): import('@shared/video').Timeline
-  /** Add a free-floating TEXT overlay (hook/title/CTA) placed anywhere on the frame. */
-  addTextOverlay(id: string, input: OverlayTextInput): import('@shared/video').Timeline
-  /** Add a free-floating IMAGE overlay (logo/sticker/still) placed anywhere on the frame. */
-  addImageOverlay(id: string, input: OverlayImageInput): import('@shared/video').Timeline
-  /** Edit an existing overlay in place (position/size/text/animation/…). */
-  updateOverlay(id: string, overlayId: string, patch: OverlayPatch): import('@shared/video').Timeline
-  /** Remove ONE overlay by id. */
-  removeOverlay(id: string, overlayId: string): import('@shared/video').Timeline
-  /** Remove EVERY overlay. */
-  clearOverlays(id: string): import('@shared/video').Timeline
-  /** Append one catalogued operation (see `@shared/studio/ops`) to a clip's effect stack. */
-  applyOp(id: string, clipId: string, op: string, params?: Record<string, unknown>): { opId: string; label: string; summary: string }
-  /** Retune or bypass an applied operation. */
-  updateOp(id: string, clipId: string, opId: string, patch: { params?: Record<string, unknown>; enabled?: boolean }): void
-  /** Remove one operation from a clip, or its whole stack when opId is omitted. */
-  removeOp(id: string, clipId: string, opId?: string): { remaining: number }
-  /** Add a voiceover audio clip. */
-  addVoiceover(id: string, input: { source: string; startSec?: number; gainDb?: number }): import('@shared/video').Timeline
-  /** Add a background music audio clip. */
-  addMusic(id: string, input: { source: string; startSec?: number; gainDb?: number; fadeIn?: number; fadeOut?: number }): import('@shared/video').Timeline
-  /** Generate a voiceover from text with the local, free Kokoro TTS engine and add it as a voice clip. */
-  synthesizeVoiceover(
-    id: string,
-    input: { text: string; voice?: string; speed?: number; startSec?: number; gainDb?: number }
-  ): Promise<{ timeline: import('@shared/video').Timeline; path: string; message: string }>
-  /** Move a clip to a new timeline start. */
-  moveClip(id: string, clipId: string, startSec: number): import('@shared/video').Timeline
-  /** Remove a clip (video or audio) by id. */
-  removeClip(id: string, clipId: string): import('@shared/video').Timeline
-  /** Apply free visual adjustments (crop/rotate/flip/colour/blur/vignette/grain/Ken Burns) to a clip. */
-  styleClip(id: string, clipId: string, style: ClipStyleInput): import('@shared/video').Timeline
-  /** Toggle free audio cleanup (loudness-normalize / denoise) on one or all audio clips, and music ducking. */
-  cleanupAudio(id: string, input: { clipId?: string; normalize?: boolean; denoise?: boolean; duckMusic?: boolean }): import('@shared/video').Timeline
-  /** Detect silent ranges in a media file (free `silencedetect`) so gaps can be trimmed. */
-  findSilence(input: { source: string; thresholdDb?: number; minSilenceSec?: number }): Promise<{ source: string; ranges: Array<{ start: number; end: number }>; message: string }>
-  /** Import local media (already-picked absolute paths): copy each into the project's assets folder and add it — video/image as a visual clip, audio as a music bed. */
-  importAsset(id: string, sources: string[]): Promise<import('@shared/video').Timeline>
-  /** Auto-generate caption cues by transcribing a media source with the local, free Whisper engine (segment-level timings). */
-  autoCaption(
-    id: string,
-    input: { source: string; offsetSec?: number; maxCues?: number; style?: import('@shared/video').SubtitleCue['style']; model?: string }
-  ): Promise<{ timeline: import('@shared/video').Timeline; added: number; message: string }>
-  /** Detect scene-cut timestamps in a media file (free ffmpeg scene detection). */
-  detectScenes(input: { source: string; threshold?: number }): Promise<{ source: string; cuts: number[]; message: string }>
-  /** Detect tempo (BPM) + beat grid for cut-on-beat editing (free; needs librosa). */
-  detectBeats(input: { source: string }): Promise<{ source: string; bpm?: number; beats: number[]; message: string }>
-  /** Download a media file by URL. With `timelineId` it lands in that project's own
-   *  downloads/ folder and is recorded in its asset ledger (free; needs yt-dlp). */
-  downloadMedia(input: { url: string; timelineId?: string }): Promise<{ path?: string; message: string }>
-  /** Every file gathered/produced for a project (newest first) — the File dock feed. */
-  listAssets(id: string): Promise<import('@shared/video').StudioAsset[]>
-  /** Read ONE recorded asset as a data URL for inline preview (jailed + size-capped). */
-  previewAssetDataUrl(id: string, file: string): Promise<{ dataUrl: string; kind: string } | null>
-  /** Grab a still frame from a media source into the project's assets/ (free ffmpeg); also returns it as a data URL for vision. */
-  extractThumbnail(id: string, input: { source: string; atSec?: number; width?: number }): Promise<{ path: string; dataUrl?: string; message: string }>
-  /** Sample evenly-spaced frames from a media source as data URLs so a vision agent can SEE the content. */
-  sampleFrames(input: { source: string; count?: number; width?: number }): Promise<{
-    source: string
-    frames: Array<{ atSec: number; dataUrl: string }>
-    message: string
-  }>
-  /** Inspect a media file's structure (duration/dimensions/fps/codecs/audio) via ffprobe. */
-  probe(input: { source: string }): Promise<{
-    source: string
-    info: { durationSec?: number; width?: number; height?: number; fps?: number; hasAudio: boolean; videoCodec?: string; audioCodec?: string; sizeBytes?: number } | null
-    message: string
-  }>
-  /** Read the timeline's most recent render as a data URL for the inline studio player (null when none/too large). */
-  previewDataUrl(id: string): Promise<{ dataUrl: string; format: import('@shared/video').RenderFormat; path: string } | null>
-  /** Analyse a reference video into an editing fingerprint (cut rhythm, loudness, speech) and persist it to the pattern store. */
-  analyzeReference(input: { source: string; sceneThreshold?: number; transcribe?: boolean }): Promise<{
-    source: string
-    fingerprint: import('@shared/video').EditingFingerprint
-    savedTo?: string
-    message: string
-  }>
-  /** QC the last render against Instagram/short-form specs (and optionally match a reference fingerprint). */
-  qcCheck(
-    id: string,
-    input?: { referenceSource?: string; targetLufs?: number }
-  ): Promise<{ ok: boolean; checks: Array<{ name: string; pass: boolean; detail: string }>; summary: string }>
-  /** List saved editing-fingerprint patterns (persisted by analyzeReference). */
-  listPatterns(): Promise<Array<{ id: string; source?: string; aspect?: string; durationSec?: number; cutsPerMin?: number; avgShotSec?: number; loudnessLufs?: number; wpm?: number; hook?: string }>>
-  /** Recall one saved fingerprint by its id (filename stem) or source path/URL. */
-  recallPattern(idOrSource: string): Promise<{ id: string; fingerprint: import('@shared/video').EditingFingerprint } | null>
-  /** Re-time the video clips onto a music beat grid (cut on the beat). */
-  syncCutsToBeats(id: string, input?: { source?: string; beats?: number[] }): Promise<{ timeline: import('@shared/video').Timeline; adjusted: number; bpm?: number; message: string }>
-  /** One-call assembly line: assets → optional voiceover/captions/music/beat-sync/polish → render + QC. */
-  autoProduce(input: {
-    title?: string
-    aspect?: import('@shared/video').AspectRatio
-    sources: string[]
-    perClipSec?: number
-    voiceoverText?: string
-    captions?: Array<{ text: string; startSec?: number; endSec?: number }>
-    musicSource?: string
-    syncToBeats?: boolean
-    normalizeAudio?: boolean
-    render?: boolean
-  }): Promise<{ timelineId: string; timeline: import('@shared/video').Timeline; render?: import('@shared/video').RenderResult; qc?: { ok: boolean; summary: string }; message: string }>
-  /** Generate an image from a text prompt with a local, free model (degrades when unavailable). */
-  generateImage(
-    id: string,
-    input: { prompt: string; negativePrompt?: string; width?: number; height?: number; steps?: number; seed?: number; model?: string }
-  ): Promise<{ path?: string; dataUrl?: string; message: string }>
-  /** Rasterize agent-authored SVG markup into a PNG scene in the project (free/local: headless Chromium, cairosvg fallback). */
-  generateSvg(
-    id: string,
-    input: { svg: string; width?: number; height?: number }
-  ): Promise<{ path?: string; dataUrl?: string; message: string }>
-  /** Render the timeline to a video file via ffmpeg. */
-  render(id: string, input?: { format?: import('@shared/video').RenderFormat }): Promise<import('@shared/video').RenderResult>
-  /** Render (if needed) and finalize/copy to a destination path. */
-  export(id: string, input?: { format?: import('@shared/video').RenderFormat; destPath?: string }): Promise<import('@shared/video').RenderResult>
-}

@@ -54,6 +54,9 @@ export class EventBus implements IEventBus {
       this.emitter.off(event, fn)
     }
   }
+  listenerCount<K extends string>(event: K): number {
+    return this.emitter.listenerCount(event)
+  }
 
   removeAllListeners(): void {
     this.emitter.removeAllListeners()

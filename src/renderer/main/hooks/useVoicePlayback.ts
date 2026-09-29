@@ -22,9 +22,8 @@ import { codexa, hasBridge } from '../lib/api'
  * ── Why the drain notice is unconditional ────────────────────────────────────
  * Main arms an 8 s safety timer (`PLAYBACK_DRAIN_SAFETY_MS`) and only re-opens
  * the mic when this hook reports idle. Previously the report was gated on audio
- * having ACTUALLY played, so a clip that failed to decode — or a Web Speech
- * fallback with no installed voices — reported nothing, and the conversation
- * stalled for the full 8 s of silence with no error anywhere. The drain notice is
+ * having ACTUALLY played, so a clip that failed to decode reported nothing, and
+ * the conversation stalled for the full 8 s of silence with no error anywhere. The drain notice is
  * now owed as soon as a clip is ACCEPTED and is always paid, whether the audio
  * played, failed, or was never decodable.
  */
@@ -201,13 +200,21 @@ export function useVoicePlayback(enabled: boolean = true): void {
         const clip = pending.shift()
         if (clip === undefined) break
         decoding++
+        // The epoch this clip belongs to. `stopAll` (barge-in / flush) bumps
+        // `speechEpoch`, so a decode already in flight when the user interrupted
+        // must NOT be scheduled afterwards. It previously checked only `disposed`,
+        // so a clip that finished decoding just after a barge-in was still queued —
+        // and because `stopAll` also resets `nextStart` to 0, it played IMMEDIATELY:
+        // the assistant carried on speaking a sentence from the reply the user had
+        // just interrupted.
+        const epoch = speechEpoch
         void (async () => {
           // try/finally, not a bare decrement: if scheduling throws, the decode
           // slot must still be released or the queue wedges and main sits out its
           // full 8 s drain timeout waiting for a clip that will never arrive.
           try {
             const buf = await decodeUrl(clip.url)
-            if (disposed) return
+            if (disposed || epoch !== speechEpoch) return
             if (buf) schedule(buf, clip.gapS)
           } finally {
             decoding--
@@ -239,11 +246,6 @@ export function useVoicePlayback(enabled: boolean = true): void {
       // A barge-in means main is no longer waiting on a natural drain (it drove
       // the interrupt), so the debt is cleared rather than paid.
       drainOwed = false
-      try {
-        window.speechSynthesis?.cancel()
-      } catch (err) {
-        void err // no speechSynthesis in this window
-      }
     }
 
     const unsub = codexa.onVoiceAudio((dataUrl, gapMs) => {
@@ -260,47 +262,6 @@ export function useVoicePlayback(enabled: boolean = true): void {
       pumpDecode()
     })
 
-    const unsubSpeak = codexa.onVoiceSpeak((text) => {
-      if (!text || disposed || typeof window === 'undefined' || !window.speechSynthesis) {
-        // Main fell back to Web Speech but this window cannot speak at all. Report
-        // idle immediately: waiting would stall the turn for the full safety window.
-        if (!disposed && text) {
-          logClientError('voice.playback', 'Web Speech fallback unavailable in this window — reply will be silent')
-          drainOwed = true
-          maybeIdle()
-        }
-        return
-      }
-      const epoch = ++speechEpoch
-      drainOwed = true
-      const settle = (): void => {
-        if (disposed || epoch !== speechEpoch) return
-        maybeIdle()
-      }
-      try {
-        window.speechSynthesis.cancel()
-        // With ZERO installed voices, `speak()` fires NEITHER onend NOR onerror,
-        // so the turn used to hang until main's 8 s safety timer — per sentence.
-        // Detect it up front and settle immediately instead.
-        const voices = window.speechSynthesis.getVoices()
-        if (voices.length === 0) {
-          logClientError('voice.playback', 'Web Speech has no installed voices — reply will be silent')
-          settle()
-          return
-        }
-        const utterance = new SpeechSynthesisUtterance(text)
-        utterance.onend = settle
-        utterance.onerror = (e) => {
-          logClientError('voice.playback', `Web Speech failed: ${e.error ?? 'unknown'}`)
-          settle()
-        }
-        window.speechSynthesis.speak(utterance)
-      } catch (err) {
-        logClientError('voice.playback', 'Web Speech threw while speaking', err)
-        settle()
-      }
-    })
-
     // Barge-in: hard-clear the queue + stop every scheduled source immediately.
     const unsubFlush = codexa.onVoiceFlush(() => {
       stopAll()
@@ -309,7 +270,6 @@ export function useVoicePlayback(enabled: boolean = true): void {
     return () => {
       disposed = true
       unsub()
-      unsubSpeak()
       unsubFlush()
       stopAll()
       ctx.close().catch((err) => logClientError('voice.playback', 'AudioContext close failed', err))

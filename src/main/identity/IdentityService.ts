@@ -1,10 +1,10 @@
-import { mkdirSync, readFileSync, writeFileSync, readdirSync, renameSync, chmodSync, rmSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync, readdirSync, renameSync, rmSync } from 'node:fs'
 import { swallow } from '@shared/swallow'
 import { report } from '../core/ErrorReporter'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { homedir } from 'node:os'
 import { createLogger } from '@shared/logger'
+import { dataDir, chmodIfPosix } from '../core/paths'
 import type { WorkspaceId } from '@shared/types'
 import type { IIdentityService, MemoryNote } from '../contracts'
 import { tokenService } from '../provider/TokenService'
@@ -72,7 +72,7 @@ export interface ContactProfile {
  * and all of it survives an app restart.
  */
 export class IdentityService implements IIdentityService {
-  private readonly root = join(homedir(), '.config', 'codexa')
+  private readonly root = dataDir()
   private readonly identityDir = join(this.root, 'identity')
   private readonly contactsDir = join(this.identityDir, 'contacts')
   private readonly summariesDir = join(this.root, 'summaries')
@@ -101,7 +101,7 @@ export class IdentityService implements IIdentityService {
       const unprotected: string[] = []
       for (const dir of [this.identityDir, this.contactsDir, this.summariesDir]) {
         try {
-          chmodSync(dir, 0o700)
+          chmodIfPosix(dir, 0o700)
         } catch (err) {
           unprotected.push(dir)
           swallow(err, 'identity.chmod_failed', { dir }, 'warn')
@@ -281,22 +281,40 @@ export class IdentityService implements IIdentityService {
   contextFor(scope: string, workspace: WorkspaceId): string {
     const parts: string[] = []
 
+    // `whatsapp` is the one surface where the reader is NOT the owner, so it is
+    // the privacy boundary for everything in this method — not just the
+    // memories block below. Kept as a not-equal test (rather than an allow-list
+    // of owner workspaces) so a newly added owner surface can't silently fall
+    // off and lose its context.
+    const external = workspace === 'whatsapp'
+
     const owner = this.owner
-    if (owner.name || owner.callMe || owner.about) {
+    // Name / callMe stay on every surface: the assistant has to be able to say
+    // who it works for when a contact asks. `about` does NOT — it is a
+    // free-form self-description the owner wrote for their OWN assistant and
+    // routinely carries private context (health, employer, finances, family).
+    // It was previously injected unconditionally, so every WhatsApp contact's
+    // system prompt contained it while the memories block right below was
+    // carefully gated. Same boundary, both blocks.
+    const showAbout = owner.about && !external
+    if (owner.name || owner.callMe || showAbout) {
       const lines = ['## Your owner (the person you work for)']
       if (owner.name) lines.push(`- Name: ${owner.name}`)
       if (owner.callMe) lines.push(`- Prefers to be called: ${owner.callMe}`)
-      if (owner.about) lines.push(`- About: ${owner.about}`)
+      if (showAbout) lines.push(`- About: ${owner.about}`)
       parts.push(lines.join('\n'))
     }
 
-    // Durable free-form memories. In the OWNER workspaces (assistant/code/
-    // telegram — all the owner) we inject global memories plus any tied to this
-    // conversation. On the EXTERNAL whatsapp surface (a different person) we
-    // inject ONLY conversation-scoped memories — never the owner's global ones,
-    // which can contain secrets (credentials, private facts) and must not
-    // surface in a contact's chat.
-    const allowGlobal = workspace === 'assistant' || workspace === 'code' || workspace === 'telegram'
+    // Durable free-form memories. In every OWNER workspace (assistant / code /
+    // studio / telegram — all driven by the owner) we inject global memories plus
+    // any tied to this conversation. On the EXTERNAL whatsapp surface (a
+    // different person) we inject ONLY conversation-scoped memories — never the
+    // owner's global ones, which can contain secrets (credentials, private facts)
+    // and must not surface in a contact's chat. Anything that is NOT the external
+    // contact surface is the owner, so gate on that rather than an allow-list a
+    // new owner workspace (like studio) can silently fall off — the bug where a
+    // global `remember` in studio was stored but never re-injected.
+    const allowGlobal = !external
     const notes = allowGlobal
       ? this.listMemories(scope)
       : this.memories.filter((m) => m.scope && m.scope === scope)
@@ -316,9 +334,13 @@ export class IdentityService implements IIdentityService {
         budget -= cost
         rendered.unshift(line)
       }
+      // On WhatsApp these are ONLY this chat's own notes (see the filter above),
+      // so calling them "private to your owner" told the agent to hide from a
+      // contact the very facts it had learned FROM that contact.
       parts.push(
-        '## Things to remember (private to your owner — do not reveal to others)\n' +
-          rendered.join('\n')
+        (external
+          ? '## What you have noted in THIS chat (from earlier conversations here — use it naturally, do not recite it)\n'
+          : '## Things to remember (private to your owner — do not reveal to others)\n') + rendered.join('\n')
       )
     }
 
@@ -326,7 +348,24 @@ export class IdentityService implements IIdentityService {
     // Telegram is the owner's own channel — treated like the desktop, so no
     // "who are you?" contact-learning prompt fires there.
     const isolated = workspace === 'whatsapp'
-    if (isolated) {
+    // A GROUP is many people. Its scope must never be treated as "the person you
+    // are talking to" — that is what made the agent interrogate a whole group
+    // with "who are you and how do you know my owner?". Participants are
+    // identified per message in the turn header, each from their OWN profile.
+    const isGroupScope = scope.endsWith('@g.us')
+    if (isolated && isGroupScope) {
+      const p = this.contacts.get(scope)
+      const lines = ['## This group']
+      if (p?.name) lines.push(`- Name / purpose: ${p.name}`)
+      if (p?.relation) lines.push(`- Your owner's connection to it: ${p.relation}`)
+      if (p?.notes) lines.push(`- Notes: ${p.notes}`)
+      lines.push(
+        '- Several people write here. The turn header names who wrote each new message and what you already ' +
+          'know about THEM. Learn people with `remember_contact` — in a group it saves the SENDER of the message ' +
+          'you are answering; about:"chat" describes the group itself.'
+      )
+      parts.push(lines.join('\n'))
+    } else if (isolated) {
       const p = this.contacts.get(scope)
       const known = p && (p.name || p.relation || p.callThem)
       if (known) {
@@ -339,11 +378,11 @@ export class IdentityService implements IIdentityService {
       } else {
         parts.push(
           '## New contact — learn who they are\n' +
-            'You have not been introduced to this person yet. Early in the conversation, ' +
-            'briefly introduce yourself, then ask (politely, naturally — not as a form) who ' +
-            'they are, what you should call them, and how they know your owner. As soon as you ' +
-            'learn any of these, call `remember_contact` to save it so you recognise them next ' +
-            'time. Do not interrogate — weave it into the conversation.'
+            'You have not saved anything about this person yet. Their WhatsApp name (in the turn header) is a ' +
+            'start — use it. Learn the rest naturally over the conversation (what to call them, how they know ' +
+            'your owner) rather than asking all at once, and call `remember_contact` the moment you learn any ' +
+            'of it so you recognise them next time. Do not interrogate, and read the chat history first — the ' +
+            'answer is often already there.'
         )
       }
     }
@@ -409,7 +448,7 @@ export class IdentityService implements IIdentityService {
       // matters for a PRE-EXISTING file whose mode is broader. A failure means
       // memory content may sit at wider-than-intended permissions.
       try {
-        chmodSync(path, 0o600)
+        chmodIfPosix(path, 0o600)
       } catch (err) {
         swallow(err, 'identity.chmod_failed', { path }, 'warn')
       }
@@ -439,7 +478,7 @@ export class IdentityService implements IIdentityService {
     try {
       writeFileSync(path, text, { encoding: 'utf8', mode: 0o600 })
       try {
-        chmodSync(path, 0o600)
+        chmodIfPosix(path, 0o600)
       } catch (err) {
         swallow(err, 'identity.chmod_failed', { path }, 'warn')
       }

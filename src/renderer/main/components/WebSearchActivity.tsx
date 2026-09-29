@@ -1,5 +1,6 @@
 import { memo, useEffect, useState } from 'react'
 import { Globe, Search, Check, AlertTriangle, ChevronDown, FileText } from 'lucide-react'
+import { sanitizeHref } from '@shared/href'
 import type { TimelineItem } from '../hooks/useAgentStream'
 import {
   webSearchQueries,
@@ -13,6 +14,20 @@ import {
 import './WebSearchActivity.css'
 
 type ToolItem = Extract<TimelineItem, { kind: 'tool' }>
+
+/**
+ * A search-result URL that is safe to put in an `href`, or null.
+ *
+ * These URLs arrive in a THIRD-PARTY search engine's response body and were
+ * previously rendered verbatim. In Electron a `javascript:` href executes inside
+ * the page that owns the `window.codexa` bridge, so a poisoned or compromised
+ * search backend could reach the IPC surface through a result the user clicks.
+ * `title` keeps the original string visible either way, so a stripped link is
+ * diagnosable rather than mysterious.
+ */
+function safeHitHref(url: string | undefined): string | null {
+  return url ? sanitizeHref(url) : null
+}
 
 /** Ephemeral status lines cycled while the tool runs (motion, not fake data —
  *  the real queries/URLs are listed alongside). */
@@ -64,8 +79,18 @@ function SearchResults({ blocks }: { blocks: WebQueryResult[] }) {
             <ul className="cdx-websearch__hits">
               {b.hits.slice(0, 4).map((h, j) => (
                 <li key={j} className="cdx-websearch__hit">
-                  {h.url ? (
-                    <a href={h.url} rel="noreferrer noopener" title={h.url} className="cdx-websearch__hit-link">
+                  {/* `h.url` comes from a third-party search engine's response,
+                      so the scheme is not ours to trust. `safeHitHref` returns
+                      null for anything outside http/https/mailto and the row
+                      renders as plain text instead of a link. */}
+                  {safeHitHref(h.url) ? (
+                    <a
+                      href={safeHitHref(h.url) as string}
+                      rel="noreferrer noopener"
+                      target="_blank"
+                      title={h.url}
+                      className="cdx-websearch__hit-link"
+                    >
                       <span className="cdx-websearch__hit-title">{h.title || urlHost(h.url)}</span>
                       <span className="cdx-websearch__hit-host">{urlHost(h.url)}</span>
                     </a>
@@ -89,9 +114,19 @@ function ExtractResults({ pages }: { pages: WebExtractPage[] }) {
       {pages.map((p, i) => (
         <li key={`${p.url}-${i}`} className={`cdx-websearch__page ${p.error ? 'cdx-websearch__page--err' : ''}`}>
           <FileText size={11} className="cdx-websearch__page-icon" />
-          <a href={p.url} rel="noreferrer noopener" title={p.url} className="cdx-websearch__page-host">
-            {urlHost(p.url)}
-          </a>
+          {safeHitHref(p.url) ? (
+            <a
+              href={safeHitHref(p.url) as string}
+              rel="noreferrer noopener"
+              target="_blank"
+              title={p.url}
+              className="cdx-websearch__page-host"
+            >
+              {urlHost(p.url)}
+            </a>
+          ) : (
+            <span className="cdx-websearch__page-host">{urlHost(p.url)}</span>
+          )}
           {p.error ? (
             <span className="cdx-websearch__page-status cdx-websearch__page-status--err">error</span>
           ) : (

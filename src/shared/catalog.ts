@@ -89,7 +89,9 @@ export const MCP_CATALOG: MarketplaceItem[] = [
     category: 'Utility',
     capabilities: ['time', 'timezone'],
     requires: ['uvx'],
-    mcp: { command: 'uvx', args: ['mcp-server-time'] }
+    // Pin mcp to 1.x: mcp-server-time still imports `McpError`, which the mcp
+    // SDK renamed to `MCPError` in 2.0, so a bare launch crashes on import.
+    mcp: { command: 'uvx', args: ['--with', 'mcp==1.*', 'mcp-server-time'] }
   },
   {
     id: 'mcp.puppeteer',

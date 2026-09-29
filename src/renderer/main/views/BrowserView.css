@@ -136,6 +136,42 @@
   }
 }
 
+/* Live view-only mirror of an external browser (BrowserOS) the agent drives.
+   Fills the viewport, purely presentational (no pointer interaction) — the user
+   watches; the agent drives via MCP tools, not by clicking here. */
+.cdx-browser__mirror {
+  position: absolute;
+  inset: 0;
+  z-index: var(--cdx-z-overlay, 500);
+  background: #000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+.cdx-browser__mirror-img {
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  display: block;
+  -webkit-user-drag: none;
+}
+.cdx-browser__mirror-badge {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  padding: 4px 10px;
+  border-radius: var(--cdx-radius-full, 999px);
+  background: rgba(18, 18, 24, 0.82);
+  color: #fff;
+  font-size: var(--cdx-text-caption, 11.5px);
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  box-shadow: var(--cdx-shadow-md, 0 2px 8px rgba(0, 0, 0, 0.4));
+}
+
 .cdx-browser__placeholder {
   position: absolute;
   inset: 0;

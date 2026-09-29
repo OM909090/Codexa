@@ -197,6 +197,108 @@ describe('tool-protocol integrity in durable memory (Wave 3.1)', () => {
   })
 })
 
+describe('auto-resume rebuilds a balanced request from sealed memory (resume-side of Wave 3.1)', () => {
+  /**
+   * The seal (above) balances DURABLE memory on every exit. But the auto-resume
+   * driver reused the in-memory `messages` closure for non-context_exhausted
+   * stops — and that array is NOT sealed. So a crash mid-tool-batch left the
+   * resumed request ending on a dangling assistant `tool_use`; `normalizeConvo`
+   * then dropped it and the model, with no record it ran the tool, could repeat a
+   * side-effecting call. The fix rebuilds `messages` from the (sealed, balanced)
+   * memory on every recoverable resume.
+   */
+
+  /** Memory whose `recall` returns the real written history (so a rebuild
+   *  reconstructs the sealed, balanced conversation — the point of the fix). */
+  function replayMemory(): { memory: IMemoryService; written: ChatMessage[] } {
+    const written: ChatMessage[] = []
+    const memory: IMemoryService = {
+      remember: (_k, m) => { written.push(m) },
+      recall: () => written,
+      digest: () => '',
+      clear: () => undefined,
+      reset: () => undefined,
+      compactToTokenBudget: () => ({ compactedMessages: 0, estimatedTokens: 0 })
+    }
+    return { memory, written }
+  }
+
+  it('a crash mid-tool-batch resumes with the sealed tool_result, not a dangling tool_use', async () => {
+    const { memory } = replayMemory()
+    // Snapshot the message array handed to the provider on each call.
+    const seen: ChatMessage[][] = []
+    let call = 0
+    const provider: IProviderService = {
+      listModels: async () => [],
+      modelVision: () => 'no' as const,
+      contextWindowFor: () => 128_000,
+      stream: async function* (messages: ChatMessage[]) {
+        seen.push(messages.map((m) => ({ ...m })))
+        const n = call++
+        if (n === 0) {
+          // A side-effecting tool call; the batch crashes before it can complete.
+          yield { type: 'tool_use', toolId: 'call_1', toolName: 'write_file' }
+          yield { type: 'tool_input', toolId: 'call_1', inputJson: '{"path":"a.ts","content":"x"}' }
+          yield { type: 'stop' }
+        } else {
+          yield { type: 'text', text: 'recovered' }
+          yield { type: 'stop' }
+        }
+      }
+    } as unknown as IProviderService
+
+    // `isParallelSafe` throws → the crash lands INSIDE the tool batch, i.e. AFTER
+    // the assistant tool_use turn is pushed/persisted but BEFORE the results turn:
+    // the exact window that leaves the in-memory `messages` unbalanced.
+    const tools = {
+      listFor: () => [],
+      has: () => true,
+      execute: async () => ({ text: 'must not run' }),
+      isParallelSafe: () => { throw new Error('boom: crash inside the tool batch') }
+    } as unknown as IToolRegistry
+
+    const orch = new Orchestrator(provider, tools, new EventBus(), undefined, memory)
+    await orch.run({ taskId: 'r1', workspace: 'assistant', prompt: 'edit a.ts', signal: new AbortController().signal })
+
+    // Turn 1 (the crash) + one resume attempt.
+    expect(seen.length).toBeGreaterThanOrEqual(2)
+    const resumeReq = seen[seen.length - 1]!
+    // The whole point: the resumed request is BALANCED — the seal was carried in.
+    assertBalanced(resumeReq)
+    const assistant = resumeReq.find((m) => m.role === 'assistant' && m.toolUses?.some((t) => t.id === 'call_1'))
+    expect(assistant, 'resume must still know it called the tool').toBeDefined()
+    const sealed = resumeReq.find((m) => m.role === 'user' && m.toolResults?.some((r) => r.toolUseId === 'call_1'))
+    expect(sealed, 'resume must carry the sealed tool_result, not a dangling tool_use').toBeDefined()
+    // Before the fix the resume reused the unbalanced closure, so the request
+    // ENDED on the assistant tool_use with no answer — assertBalanced would throw.
+    const last = resumeReq[resumeReq.length - 1]!
+    expect(last.role === 'assistant' && (last.toolUses?.length ?? 0) > 0).toBe(false)
+  })
+
+  it('a memory-less run is unaffected (keeps reusing its only record)', async () => {
+    // With no memory service, `rebuildMessages()` would collapse to just the
+    // prompt, so the fix is guarded off — the run must still complete normally.
+    const seen: ChatMessage[][] = []
+    let call = 0
+    const provider: IProviderService = {
+      listModels: async () => [],
+      modelVision: () => 'no' as const,
+      contextWindowFor: () => 128_000,
+      stream: async function* (messages: ChatMessage[]) {
+        seen.push(messages.map((m) => ({ ...m })))
+        const n = call++
+        if (n === 0) { yield { type: 'text', text: '' }; yield { type: 'error', message: '503 upstream, temporarily unavailable' } }
+        else { yield { type: 'text', text: 'ok' }; yield { type: 'stop' } }
+      }
+    } as unknown as IProviderService
+    const orch = new Orchestrator(provider, noTools(), new EventBus())
+    await orch.run({ taskId: 'r2', workspace: 'assistant', prompt: 'go', signal: new AbortController().signal })
+    // It recovered (model_error is recoverable) and produced a second call without
+    // a memory service to rebuild from — i.e. the guard held and nothing threw.
+    expect(seen.length).toBeGreaterThanOrEqual(2)
+  })
+})
+
 describe('per-task loop + token ceilings (Wave 3.3)', () => {
   it('does not grant a fresh token budget on auto-resume', async () => {
     // Every turn blows the 2M budget, so the run stops with `context_exhausted`,

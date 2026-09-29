@@ -2,8 +2,9 @@ import crypto from 'node:crypto'
 import { createLogger } from '@shared/logger'
 import type { LastTurnUsage, SessionEntry, SessionMessage, SessionStateEntry, UsageStats, UsageSummary } from '@shared/ipc'
 import { makeSessionId, WORKSPACE_IDS, type ActivitySnapshot, type AgentEvent, type ChatMessage, type WorkspaceId } from '@shared/types'
-import type { IDatabaseService, IEventBus, ISessionService, SessionPersistence } from '../contracts'
+import type { IDatabaseService, IEventBus, ISessionService, MessageRef, NewSessionOptions, SessionPersistence } from '../contracts'
 import { reportError } from '../core/ErrorReporter'
+import type { SessionJournal } from './SessionJournal'
 
 const log = createLogger('chat:session')
 
@@ -39,6 +40,10 @@ export class SessionService implements ISessionService {
   private readonly records = new Map<string, SessionRecord>()
   private readonly activeByWorkspace = new Map<WorkspaceId, string>()
   private readonly taskSession = new Map<string, string>()
+  /** Task ids that originated from the hands-free voice island. `appendForTask`
+   *  stamps their persisted assistant turns with `source: 'voice-island'` so the
+   *  transcript can show which stretch of a conversation was spoken. */
+  private readonly islandTasks = new Set<string>()
   private usage: UsageSummary = { inputTokens: 0, outputTokens: 0, costUsd: 0 }
   /**
    * Latest human-readable activity per workspace (e.g. the tool the session is
@@ -70,10 +75,19 @@ export class SessionService implements ISessionService {
   constructor(
     private readonly db: IDatabaseService | null,
     private readonly bus: IEventBus,
-    private readonly store: SessionPersistence | null = null
+    private readonly store: SessionPersistence | null = null,
+    /**
+     * Crash-safe append-only history journal. When wired, every persisted
+     * message is FIRST written here (durable regardless of the SQLite write), so
+     * a swallowed store failure is recoverable: {@link checkDivergence} re-drives
+     * the missing tail from the journal into the store instead of only warning.
+     * Optional — absent ⇒ the previous detect-only behaviour, so in-memory tests
+     * are unaffected and never touch the filesystem.
+     */
+    private readonly journal: SessionJournal | null = null
   ) {
     if (!this.db) log.warn('no database; sessions are in-memory only')
-    this.bus.on('agent:event', (ev) => this.record(ev as AgentEvent))
+    this.bus.on('agent:event', (ev) => this.record(ev))
   }
 
   list(limit: number): SessionEntry[] {
@@ -96,6 +110,15 @@ export class SessionService implements ISessionService {
     return Array.from(this.records.values(), (r) => r.entry)
       .sort((a, b) => b.createdAt - a.createdAt)
       .find((s) => s.workspace === workspace)?.id
+  }
+
+  /**
+   * The session currently attached to a workspace (what the UI is showing), or
+   * undefined. Live in-memory state — updated by `create()`, `ensure()` and every
+   * restore — as opposed to {@link latestForWorkspace}'s persisted-recency query.
+   */
+  activeFor(workspace: WorkspaceId): string | undefined {
+    return this.activeByWorkspace.get(workspace)
   }
 
   sessionForConversation(key: string): string | undefined {
@@ -193,15 +216,74 @@ export class SessionService implements ISessionService {
     return this.store ? this.store.listMessages(sessionId) : []
   }
 
-  create(workspace: WorkspaceId): { sessionId: string } {
+  create(workspace: WorkspaceId, opts?: NewSessionOptions): { sessionId: string } {
     const sessionId = makeSessionId(workspace, crypto.randomUUID())
-    const entry: SessionEntry = { id: sessionId, title: 'New session', workspace, createdAt: Date.now() }
+    const parentSessionId = opts?.parentSessionId
+    const child = Boolean(parentSessionId)
+    const entry: SessionEntry = {
+      id: sessionId,
+      title: opts?.title?.trim() || 'New session',
+      workspace,
+      createdAt: Date.now(),
+      ...(parentSessionId ? { parentSessionId } : {}),
+      ...(opts?.agentId ? { agentId: opts.agentId } : {}),
+      ...(opts?.agentRole ? { agentRole: opts.agentRole } : {})
+    }
     this.records.set(sessionId, { entry, messages: [], status: 'idle', toolCount: 0, usage: zeroUsage() })
     this.expectedPersisted.set(sessionId, 0)
-    this.activeByWorkspace.set(workspace, sessionId)
-    this.store?.insertSession({ id: sessionId, title: entry.title, workspace, createdAt: entry.createdAt })
-    this.bus.emit('session:created', sessionId)
+    // A CHILD session must not become the workspace's active session. That slot
+    // drives status, live activity, `listState()` and the usage attribution
+    // fallback in `record()` — handing it to a subagent would make the master's
+    // own turn report against its helper, and the dashboard would show the
+    // workspace running whatever the last-launched subagent was doing.
+    if (!child) this.activeByWorkspace.set(workspace, sessionId)
+    this.store?.insertSession({
+      id: sessionId,
+      title: entry.title,
+      workspace,
+      createdAt: entry.createdAt,
+      ...(parentSessionId ? { parentSessionId } : {}),
+      ...(opts?.agentId ? { agentId: opts.agentId } : {}),
+      ...(opts?.agentRole ? { agentRole: opts.agentRole } : {})
+    })
+    // `session:created` means "the user started a new conversation" to every
+    // listener (ChatService rebinds the workspace and WIPES its memory + todo
+    // plan). A subagent's session is not that, so it is announced on its own
+    // channel instead — the master's live context must survive its own dispatch.
+    if (parentSessionId) this.bus.emit('session:childCreated', sessionId, parentSessionId)
+    else this.bus.emit('session:created', sessionId)
     return { sessionId }
+  }
+
+  /** The subagent sessions launched by one master session, in dispatch order. */
+  listChildren(parentSessionId: string, limit = 64): SessionEntry[] {
+    if (this.store) return this.store.listChildren(parentSessionId, limit)
+    return Array.from(this.records.values(), (r) => r.entry)
+      .filter((e) => e.parentSessionId === parentSessionId)
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .slice(0, limit)
+  }
+
+  /**
+   * The master session a subagent session belongs to, or undefined at top level.
+   *
+   * Checks the in-memory record first so a just-created child is recognised
+   * without a store round-trip, then falls back to the store for a session that
+   * existed before this process started.
+   */
+  parentOf(sessionId: string): string | undefined {
+    const cached = this.records.get(sessionId)?.entry.parentSessionId
+    if (cached) return cached
+    return this.store?.getSession(sessionId)?.parentSessionId
+  }
+
+  /** Child session ids from the store, unioned with any not yet persisted. */
+  private childSessionIds(parentSessionId: string): string[] {
+    const ids = new Set<string>(this.store?.childIds(parentSessionId) ?? [])
+    for (const rec of this.records.values()) {
+      if (rec.entry.parentSessionId === parentSessionId) ids.add(rec.entry.id)
+    }
+    return [...ids]
   }
 
   ensure(sessionId: string, workspace: WorkspaceId): void {
@@ -251,6 +333,12 @@ export class SessionService implements ISessionService {
     return this.taskSession.get(taskId)
   }
 
+  /** Mark a task as a voice-island turn so {@link appendForTask} stamps its
+   *  persisted assistant messages with `source: 'voice-island'`. */
+  markVoiceIslandTask(taskId: string): void {
+    this.islandTasks.add(taskId)
+  }
+
   /**
    * Persist an orchestrator-produced turn (assistant tool_use turn OR compact
    * tool_result turn) for a running task, including its tool trail in
@@ -259,29 +347,36 @@ export class SessionService implements ISessionService {
    * left off. Always updates the in-memory transcript; persists to the store
    * when one is wired. No-op if the task has no bound session.
    */
-  appendForTask(taskId: string, message: ChatMessage): void {
+  appendForTask(taskId: string, message: ChatMessage): MessageRef | undefined {
     const sid = this.taskSession.get(taskId)
-    if (!sid) return
+    if (!sid) return undefined
+    const source = this.islandTasks.has(taskId) ? 'voice-island' : undefined
     const rec = this.records.get(sid)
     const sm: SessionMessage = { role: message.role, content: message.content, createdAt: Date.now() }
     if (message.images && message.images.length > 0) sm.images = message.images
     if (message.reasoning) sm.reasoning = message.reasoning
     if (message.toolUses && message.toolUses.length > 0) sm.toolUses = message.toolUses
     if (message.toolResults && message.toolResults.length > 0) sm.toolResults = message.toolResults
+    if (source) sm.source = source
     if (rec) rec.messages.push(sm)
-    const meta = buildMeta(message)
-    this.persistMessage({
+    const meta = buildMeta(message, source)
+    const id = this.persistMessage({
       sessionId: sid,
       role: message.role,
       content: message.content,
       ...(meta ? { meta } : {})
     })
+    // The row id rides on the in-memory transcript too, so a re-adoption from
+    // the live record (not just from the store) can honour the watermark.
+    if (id !== undefined) sm.id = id
+    return id !== undefined ? { sessionId: sid, id } : undefined
   }
 
-  append(sessionId: string, message: ChatMessage): void {
+  append(sessionId: string, message: ChatMessage, source?: string): MessageRef | undefined {
     const rec = this.records.get(sessionId)
     const msg: SessionMessage = { role: message.role, content: message.content, createdAt: Date.now() }
     if (message.images && message.images.length > 0) msg.images = message.images
+    if (source) msg.source = source
     if (rec) {
       rec.messages.push(msg)
       // First user line becomes the session title.
@@ -295,13 +390,15 @@ export class SessionService implements ISessionService {
         })
       }
     }
-    const meta = buildMeta(message)
-    this.persistMessage({
+    const meta = buildMeta(message, source)
+    const id = this.persistMessage({
       sessionId,
       role: message.role,
       content: message.content,
       ...(meta ? { meta } : {})
     })
+    if (id !== undefined) msg.id = id
+    return id !== undefined ? { sessionId, id } : undefined
   }
 
   /**
@@ -311,6 +408,17 @@ export class SessionService implements ISessionService {
    * learned is lost with the transcript.
    */
   deleteSession(sessionId: string): void {
+    // CASCADE to subagent sessions. `sessions.parent_session_id` could not be
+    // declared as a real FK (SQLite cannot ALTER a table to add a constraint
+    // without rebuilding it, and rebuilding `sessions` would copy every user's
+    // chat history for a nullable pointer), so the cascade lives here — the one
+    // place that already owns multi-table session cleanup. Without it, deleting a
+    // master would leave its helpers' rows behind, unreachable from any list.
+    const children = this.childSessionIds(sessionId)
+    for (const child of children) {
+      if (child === sessionId) continue // paranoia: never recurse into self
+      this.deleteSession(child)
+    }
     this.records.delete(sessionId)
     this.expectedPersisted.delete(sessionId)
     this.divergenceReported.delete(sessionId)
@@ -321,6 +429,9 @@ export class SessionService implements ISessionService {
       if (sid === sessionId) this.taskSession.delete(taskId)
     }
     this.store?.deleteSession(sessionId)
+    // Drop the durable journal too — the session is gone, so its recovery log
+    // should not linger (and its disk space is reclaimed).
+    this.journal?.clear(sessionId)
     // Tell the rest of the app the session is gone so anything caching its id
     // (ChatService's conversation→session map) can drop it. Without this, a
     // channel bridge (telegram/whatsapp) whose active session was deleted would
@@ -349,7 +460,49 @@ export class SessionService implements ISessionService {
     } catch (err) {
       log.warn('clearTranscript store write failed', sessionId, err)
     }
+    // The transcript is authoritatively empty now; reset the journal so it
+    // rebuilds from fresh appends and its count stays aligned with the store.
+    this.journal?.clear(sessionId)
     log.info('cleared session transcript', sessionId)
+  }
+
+  /**
+   * Truncate a session's transcript to its first `index` messages — dropping the
+   * message at `index` and everything after it — while KEEPING the session row
+   * and its binding. The durable half of a conversation REVERT.
+   *
+   * Mirrors {@link clearTranscript}'s divergence bookkeeping (the persisted count
+   * is reset to the surviving length in lockstep with the store delete), removes
+   * the newest N rows from the store, then re-emits `session:history` with the
+   * surviving prefix so every open view rebuilds to it. Returns the surviving
+   * prefix so the caller (ChatService) can rebuild the live memory window from it.
+   */
+  truncateAfter(sessionId: string, index: number): SessionMessage[] {
+    const rec = this.records.get(sessionId)
+    const current = rec ? rec.messages : (this.store?.listMessages(sessionId) ?? [])
+    const keep = Math.max(0, Math.min(Math.floor(index), current.length))
+    const removeCount = current.length - keep
+    const surviving = current.slice(0, keep)
+    if (removeCount <= 0) return surviving
+    if (rec) rec.messages = surviving
+    // Persisted count is now the surviving length — keep the divergence detector
+    // in sync so this truncation never trips a false `session.divergence`.
+    this.expectedPersisted.set(sessionId, surviving.length)
+    this.divergenceReported.delete(sessionId)
+    try {
+      this.store?.deleteMessagesFromEnd?.(sessionId, removeCount)
+    } catch (err) {
+      log.warn('truncateAfter store write failed', sessionId, err)
+    }
+    // The store is now authoritatively truncated to the surviving prefix. Reset
+    // the journal so its recovery log doesn't still describe the reverted turns
+    // (the surviving prefix remains safely persisted in the store).
+    this.journal?.clear(sessionId)
+    // Rebuild every open timeline to the surviving prefix (same event the manual
+    // restore + boot hydrate use).
+    this.bus.emit('session:history', sessionId, [...surviving])
+    log.info('truncated session transcript', { sessionId, keep, removed: removeCount })
+    return surviving
   }
 
   async restore(sessionId: string): Promise<void> {
@@ -434,16 +587,38 @@ export class SessionService implements ISessionService {
    * detect + report ONLY: the message is neither retried nor dropped from memory
    * (defect 1.8 is `harden + repro` — no guess-repair of an unknown divergence).
    */
-  private persistMessage(row: { sessionId: string; role: 'user' | 'assistant' | 'system'; content: string; meta?: string }): void {
-    if (!this.store) return
+  private persistMessage(row: { sessionId: string; role: 'user' | 'assistant' | 'system'; content: string; meta?: string }): number | undefined {
+    // DURABILITY FIRST: append to the crash-safe journal BEFORE the store write.
+    // This does not depend on SQLite succeeding, so even if every store attempt
+    // below fails, the message survives a restart and can be re-driven into the
+    // store by `checkDivergence`. No-op when no journal is wired (tests).
+    this.journal?.append(row)
+
+    if (!this.store) return undefined
+    let persisted = false
+    let id: number | undefined
+    const rowId = (v: number | void): number | undefined =>
+      typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : undefined
     try {
-      this.store.insertMessage(row)
-      this.expectedPersisted.set(row.sessionId, (this.expectedPersisted.get(row.sessionId) ?? 0) + 1)
+      id = rowId(this.store.insertMessage(row))
+      persisted = true
     } catch (err) {
-      // Swallow (do not cascade); the check below surfaces the resulting skew.
-      log.warn('session store write failed', row.sessionId, err)
+      // Do not cascade into the running turn. Try ONCE more — the dominant real
+      // failure is a transient SQLite busy/lock, which a single retry clears —
+      // before falling back to the journal-backed self-heal in checkDivergence.
+      log.warn('session store write failed; retrying once', row.sessionId, err)
+      try {
+        id = rowId(this.store.insertMessage(row))
+        persisted = true
+      } catch (err2) {
+        log.warn('session store write failed after retry', row.sessionId, err2)
+      }
+    }
+    if (persisted) {
+      this.expectedPersisted.set(row.sessionId, (this.expectedPersisted.get(row.sessionId) ?? 0) + 1)
     }
     this.checkDivergence(row.sessionId)
+    return id
   }
 
   /**
@@ -469,6 +644,14 @@ export class SessionService implements ISessionService {
     const inMemoryCount = rec.messages.length
     const expected = this.expectedPersisted.get(sessionId) ?? inMemoryCount
     if (inMemoryCount - expected <= DIVERGENCE_TOLERANCE) return // in sync (within slack)
+
+    // SELF-HEAL before warning: the durable journal holds every message in order,
+    // so re-drive the store's missing suffix from it. This turns "detect + warn"
+    // into "detect + repair", which is the whole point of the journal — a
+    // swallowed store write is no longer permanent data loss. Only if the repair
+    // cannot bring the store back in sync do we fall through to the diagnostic.
+    if (this.repairFromJournal(sessionId)) return
+
     this.divergenceReported.add(sessionId)
     // Enrich the diagnostic with the store's ACTUAL count (one-time, off the hot
     // path). Never let this read cascade either.
@@ -493,6 +676,61 @@ export class SessionService implements ISessionService {
         (storeCount >= 0 ? ` storeCount=${storeCount}` : ''),
       recoverable: true
     })
+  }
+
+  /**
+   * Self-heal a store that has fallen behind the in-memory transcript by
+   * re-driving its MISSING SUFFIX from the durable journal.
+   *
+   * Aligns by COUNT against the store's real row count (not the believed-expected
+   * counter): the journal is the full ordered log, so `journal[storeCount..]` is
+   * exactly the suffix the store is missing. Re-inserting it is duplicate-free
+   * for the realistic failure (a contiguous tail of writes that threw) and, in
+   * every case, resyncs `expectedPersisted` to the store's true count so the
+   * detector reflects reality afterward. Returns true when the store is brought
+   * back within tolerance. No-op (false) without a journal, so the previous
+   * detect-only path is preserved when none is wired.
+   */
+  private repairFromJournal(sessionId: string): boolean {
+    if (!this.store || !this.journal) return false
+    const rec = this.records.get(sessionId)
+    if (!rec) return false
+    let storeCount: number
+    try {
+      storeCount = this.store.listMessages(sessionId).length
+    } catch (err) {
+      log.warn('divergence repair: store read failed', sessionId, err)
+      return false
+    }
+    const target = rec.messages.length
+    const journalRows = this.journal.readAll(sessionId)
+
+    // The journal has the missing suffix — re-insert everything past the store's
+    // current count. If the journal is not actually ahead of the store (e.g. it
+    // was cleared by a revert), there is nothing to replay; just resync the
+    // counter so a stale `expectedPersisted` stops tripping the detector.
+    let inserted = 0
+    if (journalRows.length > storeCount) {
+      for (const jr of journalRows.slice(storeCount)) {
+        try {
+          this.store.insertMessage({ sessionId, role: jr.role, content: jr.content, ...(jr.meta ? { meta: jr.meta } : {}) })
+          inserted++
+        } catch (err) {
+          log.warn('divergence repair: re-insert failed', sessionId, err)
+          break
+        }
+      }
+    }
+    const newCount = storeCount + inserted
+    this.expectedPersisted.set(sessionId, newCount)
+    const ok = newCount >= target - DIVERGENCE_TOLERANCE
+    if (ok) {
+      this.divergenceReported.delete(sessionId)
+      if (inserted > 0) {
+        log.info('session persistence self-healed from journal', { sessionId, storeCount, inserted, target })
+      }
+    }
+    return ok
   }
 
   usageTotal(): UsageSummary {
@@ -537,7 +775,16 @@ export class SessionService implements ISessionService {
   // ── live recording from the agent event stream ─────────────────────────────
   private record(ev: AgentEvent): void {
     if (ev.type === 'session_status') return
-    const sid = this.taskSession.get(ev.taskId) ?? this.activeByWorkspace.get(ev.workspace)
+    // Per-session attribution comes ONLY from the task→session binding made at
+    // turn start (ChatService.bindTask + the `started` handler below) — NEVER
+    // from the workspace-active session. The active session is workspace-global
+    // while assistant/code multiplex several sessions, so falling back to
+    // it attributed one session's tool counts, titles and error states to
+    // whichever session happened to be active: a background run in session A
+    // incremented session B's toolCount and flipped B's status. An event for an
+    // unknown task still drives the workspace-level liveness below (activity +
+    // status emit), it just never mutates a session it cannot name.
+    const sid = this.taskSession.get(ev.taskId)
 
     switch (ev.type) {
       case 'started':
@@ -565,7 +812,12 @@ export class SessionService implements ISessionService {
         // (e.g. arriving after `done` unbound the task) would otherwise be
         // charged to whatever session is currently active for the workspace,
         // corrupting per-session + monthly figures.
-        const boundSid = this.taskSession.get(ev.taskId)
+        // One exception: the compaction SUMMARIZER of a voice turn runs detached
+        // and can land after `done` unbound the task. Its event carries the
+        // session it was captured for explicitly, so it is still charged to that
+        // session (never to a guessed active one).
+        const boundSid =
+          this.taskSession.get(ev.taskId) ?? (ev.purpose && ev.sessionId ? ev.sessionId : undefined)
         if (boundSid) {
           const rec = this.records.get(boundSid)
           if (rec) {
@@ -591,7 +843,8 @@ export class SessionService implements ISessionService {
             ...(ev.model ? { model: ev.model } : {}),
             ...(typeof ev.cachedTokens === 'number' ? { cachedTokens: ev.cachedTokens } : {}),
             ...(typeof ev.reasoningTokens === 'number' ? { reasoningTokens: ev.reasoningTokens } : {}),
-            ...(typeof ev.latencyMs === 'number' ? { latencyMs: ev.latencyMs } : {})
+            ...(typeof ev.latencyMs === 'number' ? { latencyMs: ev.latencyMs } : {}),
+            ...(ev.purpose ? { purpose: ev.purpose } : {})
           })
         }
         break
@@ -605,7 +858,17 @@ export class SessionService implements ISessionService {
         // BEFORE the status emit so the pushed snapshot reflects idle, not a
         // stale tool name.
         this.activityByWorkspace.delete(ev.workspace)
-        this.setStatus(ev.workspace, sid, ev.reason === 'error' ? 'error' : 'idle')
+        // EVERY abnormal stop is an error, not just the one literally named
+        // 'error'. Checking `reason === 'error'` alone reported
+        // `context_exhausted`, `rate_limited`, `tool_failure`, `model_error` and
+        // `crashed` as a clean `idle` — so a turn that died because it ran out of
+        // context or the provider rejected it looked, in the session list, exactly
+        // like one that finished successfully.
+        //
+        // `cancelled` and `max_steps` stay idle on purpose: the user stopped it, or
+        // it hit its own configured ceiling. Neither is a failure of the system.
+        const failed = ev.reason !== 'end_turn' && ev.reason !== 'cancelled' && ev.reason !== 'max_steps'
+        this.setStatus(ev.workspace, sid, failed ? 'error' : 'idle')
         break
       }
       default:
@@ -671,18 +934,22 @@ function zeroUsage(): UsageSummary {
  * `toolUses` it requested; a user turn carries the compact `toolResults`.
  * Returns undefined for plain-text turns (stored as NULL meta → back-compat).
  */
-function buildMeta(message: ChatMessage): string | undefined {
+function buildMeta(message: ChatMessage, source?: string): string | undefined {
   const meta: {
     images?: ChatMessage['images']
     reasoning?: ChatMessage['reasoning']
     toolUses?: ChatMessage['toolUses']
     toolResults?: ChatMessage['toolResults']
+    source?: string
   } = {}
   if (message.images && message.images.length > 0) meta.images = message.images
   if (message.reasoning) meta.reasoning = message.reasoning
   if (message.toolUses && message.toolUses.length > 0) meta.toolUses = message.toolUses
   if (message.toolResults && message.toolResults.length > 0) meta.toolResults = message.toolResults
-  return meta.images || meta.reasoning || meta.toolUses || meta.toolResults ? JSON.stringify(meta) : undefined
+  if (source) meta.source = source
+  return meta.images || meta.reasoning || meta.toolUses || meta.toolResults || meta.source
+    ? JSON.stringify(meta)
+    : undefined
 }
 
 /** Local `YYYY-MM` key for a timestamp (used only for the empty-store fallback). */

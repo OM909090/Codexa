@@ -1,24 +1,49 @@
-import { join } from 'node:path'
+import { readFile, writeFile, mkdir, copyFile, stat } from 'node:fs/promises'
+import { join, basename } from 'node:path'
 import { homedir } from 'node:os'
-import { rm, readFile } from 'node:fs/promises'
-import { createRequire } from 'node:module'
+import { execFile } from 'node:child_process'
 import QRCode from 'qrcode'
 import { createLogger, logEvent } from '@shared/logger'
 import type {
   AgentEvent,
   WhatsAppContact,
+  WhatsAppMediaBlob,
+  WhatsAppMediaKind,
   WhatsAppMessage,
   WhatsAppState,
-  WhatsAppStatus
+  WhatsAppStatus,
+  WorkspaceId
 } from '@shared/types'
 import type {
   IChatService,
   IConfigService,
   IEventBus,
+  IIdentityService,
+  IMcpService,
+  IProviderService,
   IWhatsAppService,
   WhatsAppPersistence
 } from '../contracts'
+import { perUserSubdir, workspaceRootDirs } from '../agent/tools/workspaceRoots'
+import {
+  buildWhatsAppTurnPrompt,
+  isNoReply,
+  renderOwnerVoiceBlock,
+  selectContextLines,
+  type WaContextMessage,
+  type WaTurnSender
+} from './whatsapp/waContext'
+import { TRANSCRIPT_FILE, WaTranscriptWriter } from './whatsapp/waTranscripts'
+import {
+  handleModelCommand,
+  isChatCommand,
+  parseChatCommand,
+  renderContextReport,
+  type ContextSnapshot
+} from './messaging/chatCommands'
 import type { ChatAttachment } from '@shared/ipc'
+import { dataSubdir } from '../core/paths'
+import { transcribe, DEFAULT_STT_MODEL } from '../voice/stt/SpeechToText'
 import { jidMeta } from './phoneCountry'
 import {
   normalizeJid,
@@ -28,699 +53,361 @@ import {
   isPhoneJid,
   phoneDigits,
   displayJid,
+  jidUser,
   parseAgentDirective
 } from './waJid'
-import { installSignalLogFilter } from './signalLogFilter'
 import type { PathValidator } from '../security/PathValidator'
 import { reportError } from '../core/ErrorReporter'
+import { isEmptyAllowlist, isJidAllowed } from './whatsappGates'
 import { emitChannelHealth, whatsAppStatusToHealth } from '../core/channelHealth'
-import { changedUnder } from '../core/settingsDiagnostics'
 import { CONTACT_ERROR_MESSAGE, contactStopNotice } from './contactMessages'
-import { extractMentionJids, formatGroupRoster, type RosterMember } from './messaging/waMentions'
+import { swallow } from '@shared/swallow'
+import { deriveReplyStyle, renderReplyStyleBlock } from '@shared/replyStyle'
+import { extractMentionJids, formatGroupRoster } from './messaging/waMentions'
+import type { WhatsAppMcpRuntime, WaRuntimeEvent, WaRuntimeMessage, WaSendMediaType } from './whatsapp/waRuntime'
+import { authorOf, type WaAuthor, type WhatsAppStoreReader, type WaStoreMessage } from './whatsapp/waStore'
 
 const log = createLogger('whatsapp')
 
-/**
- * Baileys ships as a `type: module` package whose CJS build exports the socket
- * factory as `.default`. The bundler's default-import interop mangles that
- * (yielding the namespace, not the function), so we load it via a runtime
- * require and pick the function off `.default` explicitly.
- */
-const nodeRequire = createRequire(__filename)
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-const baileys: any = nodeRequire('@whiskeysockets/baileys')
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-const makeWASocket: (opts: any) => any = baileys.default ?? baileys.makeWASocket ?? baileys
-// Media downloader for inbound images. Resolved off the same require (it lives
-// on the namespace OR its `.default`, mirroring makeWASocket's interop dance).
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-const downloadMediaMessage: ((...args: any[]) => Promise<Buffer>) | undefined =
-  baileys.downloadMediaMessage ?? baileys.default?.downloadMediaMessage
-// Aliased away from a `use*` name so the React hooks lint rule doesn't mistake
-// this Baileys helper for a React hook when it's called inside a class method.
-const initAuthState = baileys.useMultiFileAuthState
-const DisconnectReason = baileys.DisconnectReason
-const Browsers = baileys.Browsers
-const fetchLatestBaileysVersion = baileys.fetchLatestBaileysVersion
-
+/** Max UTF-16 code units per outbound WhatsApp message chunk. */
 const WA_MAX = 4000
-
-/** The placeholder posted while the agent works; it is EDITED in place into the
- *  final reply when the turn completes (so the contact sees one message that
- *  turns from "thinking" into the answer), or deleted if there's nothing to say. */
+/** Placeholder posted while the agent works; EDITED into the final reply on done. */
 const THINKING_TEXT = '💭 Thinking…'
 /** After the owner replies to a thread themselves, pause auto-reply this long. */
 const TAKEOVER_COOLDOWN_MS = 5 * 60_000
-/** Upper bound on inbound message text handed to the agent. Inbound bridge
- *  messages bypass IPC's security.clamp (they call chat.start directly), so a
- *  hostile/huge WhatsApp message (up to ~64KB) would otherwise bloat the agent
- *  context + token spend unchecked. Clamp defensively before it enters a turn. */
+/** Upper bound on inbound text handed to a turn (inbound bypasses IPC clamp). */
 const MAX_INBOUND_CHARS = 8000
-/** Cap on an inbound IMAGE we will download + forward to the vision model.
- *  Larger media is skipped (the agent still gets the `[sent a photo]` text
- *  label). The provider normalizer downscales anyway — this only bounds the
- *  download itself so a huge blob can't be pulled just to be dropped. */
-const MAX_INBOUND_IMAGE_BYTES = 16 * 1024 * 1024
+/** Cap on an inbound image/doc we download + forward to the model. */
+const MAX_INBOUND_MEDIA_BYTES = 16 * 1024 * 1024
+/** Cap on media downloaded for INLINE VIEWING in the workspace (as a data URL).
+ *  Larger than the model cap — the owner explicitly asked to see it — but still
+ *  bounded so a huge video can't be base64'd into the renderer. */
+const MAX_VIEW_MEDIA_BYTES = 48 * 1024 * 1024
+/** Cap on an inbound voice note / audio clip we download + transcribe. */
+const MAX_INBOUND_AUDIO_BYTES = 25 * 1024 * 1024
+/** Idle (not hard) per-task watchdog: fires only when a turn goes fully silent. */
+const LANE_WATCHDOG_MS = 5 * 60_000
+/** Consecutive turn failures that mark a JID suspect / quarantine it. */
+const SUSPECT_STREAK = 2
+const QUARANTINE_STREAK = 3
+/** Sliding-window auto-reply rate cap per JID (loop / flood guard). */
+const MAX_REPLIES_PER_WINDOW = 8
+const RATE_WINDOW_MS = 60_000
+/** Durable per-JID outbox cap. */
+const MAX_QUEUED_PER_JID = 20
+/** Streamed-reply buffer cap per task. */
+const MAX_TASK_BUF_CHARS = 64_000
+/** Backfill cooldown so repeated connects can't re-scan the whole store. */
+const BACKFILL_COOLDOWN_MS = 30_000
+/** How many recent messages the reply-style profile is measured over. */
+const STYLE_SAMPLE_DEPTH = 60
+/** How long a derived style profile is reused before being re-measured. A chat's
+ *  register barely moves inside a single sitting, and re-deriving it opens the
+ *  synced store on every single turn for no new information. */
+const STYLE_CACHE_TTL_MS = 5 * 60_000
+/** Bound on cached style profiles (a 24/7 bridge sees many threads). */
+const MAX_STYLE_CACHE = 500
+/** Most messages a "since your last reply" delta carries before pointing at the transcript. */
+const MAX_DELTA_LINES = 60
+/** Owner-voice sampling: his own messages in this chat, then across all chats. */
+const OWNER_VOICE_CHAT_SAMPLES = 40
+const OWNER_VOICE_GLOBAL_SAMPLES = 120
+/** Minimum spacing between full transcript sweeps (history syncs arrive in bursts). */
+const TRANSCRIPT_SWEEP_COOLDOWN_MS = 60_000
+/** On-demand older-history requests per app run, their spacing and batch size. */
+const DEEP_HISTORY_MAX_CHATS = 40
+const DEEP_HISTORY_SPACING_MS = 3_000
+const DEEP_HISTORY_BATCH = 100
+/** Bound on remembered inbound message → sender JID (for reactions / quotes). */
+const MAX_RECENT_SENDERS = 4_000
+/** Workspaces the whatsapp MCP server's tools are offered to: the owner's
+ *  `assistant` AND the reactive `whatsapp` agent itself — so, when a contact
+ *  messages, the agent can pull proper context (recent messages, last
+ *  interaction, who the contact is) BEFORE replying. */
+const MCP_WORKSPACES: WorkspaceId[] = ['assistant', 'whatsapp']
+/** whatsapp-mcp SEND tools are withheld from the agent: an auto-reply already
+ *  goes out through the bridge, and any explicit outbound uses the curated
+ *  builtin `whatsapp_send_*` tools (which also close the agent-comm relay
+ *  round-trip). Exposing only the READ/context tools gives the agent everything
+ *  it needs to ground a reply without a second, competing send path. */
+const MCP_TOOL_DENY = ['send_message', 'send_file', 'send_audio_message']
+/** whatsapp-mcp READ tools the reactive agent may call WITHOUT an approval
+ *  prompt. A contact-driven WhatsApp turn has NO owner present to approve, and
+ *  MCP tools fail closed to "destructive" → in this third-party workspace that
+ *  is an automatic DENY (the "refused destructive tool … no owner is present"
+ *  log). These are all pure reads of the owner's OWN synced WhatsApp store, so
+ *  the agent can ground a reply (who is this, what did we last say, fetch a
+ *  referenced attachment) before answering. Send/write tools are NOT listed —
+ *  they remain denied (MCP_TOOL_DENY) and the builtin whatsapp_send_* path,
+ *  which is the real send surface, stays approval-gated as before. */
+const MCP_TOOL_READONLY = [
+  'search_contacts',
+  'list_messages',
+  'list_chats',
+  'get_chat',
+  'get_direct_chat_by_contact',
+  'get_contact_chats',
+  'get_last_interaction',
+  'get_message_context',
+  'download_media'
+]
 
-/** After a history sync (which fires in chunks), wait this long with no further
- *  batch before deciding catch-up replies — so an answer in a later chunk is
- *  seen before we'd reply to a message it already answered. */
-const HISTORY_SETTLE_MS = 3_000
-/** Only reply to a missed inbound message this recent — older ones are stored
- *  for display but not answered (replying to a 3-day-old "hi" is worse than silence). */
-const CATCHUP_WINDOW_MS = 24 * 60 * 60_000
-/** Cap catch-up replies per sync so a long absence can't trigger a reply storm. */
-const MAX_CATCHUP_CHATS = 5
+/** The subset of the runtime constructor deps the bridge needs (kept optional so
+ *  the durable-outbox / quarantine unit tests can construct the bridge with no
+ *  transport at all — no process is ever spawned unless the workspace connects). */
+export interface WhatsAppBridgeDeps {
+  mcp?: IMcpService
+  /** Model registry + context-window authority, backing the owner-only `/model`
+   *  and `/context` chat commands. Optional: without it those commands answer
+   *  "not available" instead of throwing. */
+  provider?: IProviderService
+  /** Owner + per-person profiles, so each turn can say who the owner is and what
+   *  is already known about the person writing (per person, not per chat). */
+  identity?: IIdentityService
+  /** A chat's workspace folder (the file tools' per-chat working directory).
+   *  When provided, the bridge also WRITES there: full transcripts, inbound
+   *  media, and captured screenshots. Omitted in tests → nothing is written. */
+  chatDir?: (jid: string) => string
+}
 
-/** WhatsApp's status ("story") pseudo-recipient. */
-const STATUS_BROADCAST_JID = 'status@broadcast'
-/** Max recipients a single status post is addressed to. A status is delivered
- *  per-recipient, so an unbounded audience means a huge fan-out (slow + a real
- *  spam/ban risk). Bounded to the most recently active contacts. */
-const MAX_STATUS_AUDIENCE = 200
+/** What the bridge knows about the turn currently running in a chat. Tools read
+ *  it to act on "the message I am answering" and "the person who wrote it". */
+export interface WhatsAppTurnInfo {
+  chatJid: string
+  messageId?: string
+  senderJid: string
+  senderName: string
+  isOwner: boolean
+  isGroup: boolean
+}
 
 /**
- * Boot history backfill (on-demand history sync).
+ * WhatsApp workspace connector — now backed by the lharries/whatsapp-mcp Go
+ * bridge (whatsmeow) instead of Baileys.
  *
- * WhatsApp pushes its bulk history bundle exactly ONCE — when a device is newly
- * linked — as a HISTORY_SYNC_NOTIFICATION that Baileys turns into
- * `messaging-history.set`. On a normal restart with saved credentials that
- * notification never arrives, so nothing back-fills and the workspace looks
- * frozen until the user relinks. The protocol does, however, support REQUESTING
- * older messages per chat (`fetchMessageHistory` → ON_DEMAND sync), whose result
- * comes back through the same `messaging-history.set` handler. So on connect we
- * ask for a shallow window of history for the threads that matter, bounded hard
- * so a large account can't hammer the server (which risks a ban).
- */
-/** Messages requested per thread — deep enough for the agent to understand a
- *  group conversation, shallow enough to stay cheap. */
-const BACKFILL_TARGET_MESSAGES = 20
-/** Max threads back-filled per run. */
-const MAX_BACKFILL_THREADS = 8
-/** Spacing between on-demand requests (never burst the server). */
-const BACKFILL_SPACING_MS = 1_500
-/** Let the socket settle (and the offline queue drain) before requesting. */
-const BACKFILL_START_DELAY_MS = 8_000
-/** `connection: open` fires on every reconnect — on a flaky link that is
- *  hundreds of times per session. Never re-run the backfill more often than this. */
-const BACKFILL_COOLDOWN_MS = 30 * 60_000
-
-/**
- * True when a "name" is really just a phone number / jid placeholder (e.g.
- * "+919348433703", "919348433703@s.whatsapp.net", "WhatsApp user"). Used so a
- * real name always wins over a numeric stand-in, and so we never persist a
- * number as if it were a name.
- */
-function isNumericName(name: string): boolean {
-  const s = name.trim()
-  if (!s) return true
-  if (s.includes('@')) return true
-  if (/^whatsapp user$/i.test(s)) return true
-  return /^[+\d][\d\s()-]*$/.test(s)
-}
-
-/** Await a fixed delay (unref'd so a pending wait never holds the app open). */
-function delayMs(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    const t = setTimeout(resolve, ms)
-    t.unref?.()
-  })
-}
-
-/** Baileys message timestamp → epoch ms (handles number / Long / string). */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function waTs(m: any): number {
-  const raw = m?.messageTimestamp
-  let sec = 0
-  if (typeof raw === 'number') sec = raw
-  else if (raw && typeof raw.toNumber === 'function') { try { sec = raw.toNumber() } catch { sec = 0 } }
-  else if (raw != null) sec = Number(raw) || 0
-  return sec > 0 ? sec * 1000 : Date.now()
-}
-
-/** Documents the attachment gateway can turn into model-readable input (PDF →
- *  extracted text; text/code/config → inlined). Other document binaries
- *  (audio/video/archives) are NOT downloaded — they stay a text label. */
-const FORWARDABLE_DOC_MIME =
-  /^(application\/pdf|text\/|application\/(json|xml|javascript|typescript|x-yaml|yaml|x-sh)|application\/[a-z0-9.+-]*\+(json|xml))/i
-function isForwardableWhatsAppDoc(mime: string, name: string): boolean {
-  const m = mime.split(';')[0]?.trim().toLowerCase() ?? ''
-  if (m) return FORWARDABLE_DOC_MIME.test(m)
-  return /\.(pdf|txt|md|markdown|json|xml|csv|tsv|log|ya?ml|toml|ini|cfg|conf|ts|tsx|js|jsx|py|rb|go|rs|java|c|h|cpp|cs|php|sh|sql|html?|css)$/i.test(
-    name
-  )
-}
-
-/** A no-op logger satisfying Baileys' (pino-shaped) logger interface. */
-const noop = (): void => undefined
-const silentLogger = {
-  level: 'silent',
-  trace: noop, debug: noop, info: noop, warn: noop, error: noop, fatal: noop,
-  child() { return silentLogger }
-}
-
-type Sock = ReturnType<typeof makeWASocket>
-
-/**
- * WhatsApp workspace connector built on Baileys (multi-device, no headless
- * browser). It pairs the owner's number via QR, syncs contacts, and routes each
- * inbound message through the SHARED Agent Core — scoped per JID so every human
- * gets an isolated conversation. Different JIDs run in parallel; messages from
- * the same JID are serialized (FIFO lane) so the agent never reasons over a
- * half-updated context. Live status/QR/contacts are pushed to the renderer over
- * the bus for an end-to-end UI.
+ * The transport (device pairing, message store, media, sending) lives in a
+ * supervised Go process ({@link WhatsAppMcpRuntime}); its Python MCP server is
+ * registered with {@link IMcpService} so all `mcp__whatsapp__*` tools are
+ * available to the owner. This class keeps the ENTIRE reactive workspace on top:
+ * per-JID FIFO sessions routed through the shared Agent Core, the owner
+ * allowlist, group `@mention` activation, corrupted-session quarantine, the
+ * durable outbox + dead-letters, streamed replies, and the live UI state pushed
+ * on the bus — so the desktop behaviour is preserved while the wire protocol
+ * changes underneath.
  */
 export class WhatsAppBridge implements IWhatsAppService {
-  private sock: Sock | null = null
-  private readonly authDir = join(homedir(), '.config', 'codexa', 'whatsapp-auth')
-
   private statusValue: WhatsAppStatus = 'disconnected'
   private qr: string | undefined
   private me: { jid: string; name: string } | undefined
+  /** The linked account's privacy id (LID-addressed groups mention it by this). */
+  private meLid: string | undefined
+
+  private runtime: WhatsAppMcpRuntime | null = null
+  private reader: WhatsAppStoreReader | null = null
   private connecting = false
-  /** In-flight {@link disconnect} promise. A relink ({@link connect}) awaits it
-   *  so a fresh pairing never races a still-running unlink (which would read the
-   *  half-wiped/stale auth dir and silently reconnect the old session instead of
-   *  showing a QR). Null when no disconnect is running. */
-  private disconnecting: Promise<void> | null = null
-  /** Monotonic connection generation. {@link openSocket} captures it after its
-   *  guard and, once its `await`s (auth load + version fetch) resolve, bails if
-   *  the value moved — meaning a {@link teardownAndWipe}/{@link stop} ran while
-   *  it was suspended. Without this, a resuming openSocket would re-assign
-   *  `this.sock` and re-attach `saveCreds`, RESURRECTING a socket the user just
-   *  unlinked and RE-CREATING the auth dir we just wiped. */
-  private connGen = 0
-  private reconnectTimer: ReturnType<typeof setTimeout> | null = null
-  private backoff = 2000
-  private reconnectAttempts = 0
-  /** Liveness watchdog. Baileys only flips status to disconnected on an EXPLICIT
-   *  `connection: 'close'`; a silently-dead link (machine sleep / network drop
-   *  with no close frame) otherwise leaves status stuck 'connected' with no
-   *  inbound — the "false connected" zombie. This timer checks the real
-   *  WebSocket state and forces a reconnect when it's dead. */
-  private livenessTimer: ReturnType<typeof setInterval> | null = null
-  private static readonly LIVENESS_INTERVAL_MS = 30_000
-  /** Timestamp of the last inbound signal from the server (message, receipt,
-   *  presence, contact/chat/group sync, or connection update). On a live link
-   *  the server pushes ambient traffic constantly, so prolonged silence here is
-   *  the tell-tale of the "open socket, dead read-path" zombie that Baileys' own
-   *  keepalive CAN'T see: its ping/pong keeps Baileys' internal lastDateRecv
-   *  fresh even after WhatsApp has silently stopped delivering messages, so it
-   *  never fires connectionLost and the status stays stuck 'connected'. */
-  private lastInboundAt = Date.now()
-  /** Total inbound silence that triggers an ACTIVE liveness probe — NOT an
-   *  immediate reconnect. A quiet account is normal, so we verify with a real
-   *  round-trip before acting (no reconnect storms on idle links). */
-  private static readonly INBOUND_STALE_MS = 60_000
-  /** Upper bound on the active probe round-trip before it's deemed failed. */
-  private static readonly PROBE_TIMEOUT_MS = 10_000
-  /** Guards against overlapping probes from successive watchdog ticks. */
-  private probing = false
+  private mcpRegistered = false
 
   private readonly contactMap = new Map<string, WhatsAppContact>()
-  /** Group roster: jid → participants (name + phone + admin), so the agent can
-   *  be told who's in a group and @mention them by number. Populated from group
-   *  sync + group-metadata events; discarded knowledge before this. */
-  private readonly groupParticipants = new Map<string, Array<{ jid: string } & RosterMember>>()
-  /**
-   * LID (`@lid`) → phone JID (`@s.whatsapp.net`) mapping, learned from contact
-   * records that carry BOTH forms. WhatsApp's privacy addressing means the same
-   * person can arrive as a LID in one event and a phone number in another; this
-   * map lets {@link resolveJid} collapse both to ONE canonical identity/session
-   * so a contact never fragments into two threads (and the workspace shows the
-   * real number, not the opaque LID that looked like a wrong-country number). */
-  private readonly lidToPhone = new Map<string, string>()
-  /** Trailing-debounce handle for coalesced `whatsapp:contacts` emits. */
+  private readonly groupInfoCache = new Map<
+    string,
+    { jid: string; subject: string; count: number; participants: Array<{ jid: string; user: string; name: string; isAdmin: boolean }> }
+  >()
   private contactsEmitTimer: ReturnType<typeof setTimeout> | null = null
   private readonly paused = new Set<string>()
   private readonly takeoverUntil = new Map<string, number>()
-  /**
-   * Corrupted-session quarantine state machine (Requirement 2.11 / Property 9),
-   * tracked per JID alongside `paused`/`takeoverUntil`:
-   *
-   *   healthy ──(SUSPECT_STREAK consecutive turn failures)──▶ suspect
-   *   suspect ──(one more failure → QUARANTINE_STREAK)──▶ quarantined
-   *   quarantined ──(successful turn OR owner unpause)──▶ recovered → healthy
-   *
-   * `failStreak` is the consecutive-failure counter (a SUCCESS resets it to 0);
-   * `quarantined` holds the JIDs whose auto-reply is suspended. The flag is
-   * persisted on the contact record so the hold survives a restart. Isolated
-   * per JID — quarantining one contact never affects another (Property 10).
-   */
   private readonly failStreak = new Map<string, number>()
   private readonly quarantined = new Set<string>()
-  /** Consecutive turn failures that mark a JID as `suspect` (logged only). */
-  private static readonly SUSPECT_STREAK = 2
-  /** Consecutive turn failures that quarantine a JID (stop auto-reply + reset). */
-  private static readonly QUARANTINE_STREAK = 3
-  /** Timestamps of recent auto-replies per JID, for the sliding-window rate
-   *  limit + bot-to-bot loop guard. A contact (or another bot) that fires
-   *  rapid-fire messages can otherwise drive an unbounded reply storm — cost
-   *  burn and a WhatsApp ban risk. When the window fills, the JID is auto-paused. */
   private readonly replyTimes = new Map<string, number[]>()
-  /** Max auto-replies to one JID within RATE_WINDOW_MS before auto-pausing it. */
-  private static readonly MAX_REPLIES_PER_WINDOW = 8
-  private static readonly RATE_WINDOW_MS = 60_000
-  /** Message ids WE sent, so their `fromMe` echoes aren't mistaken for the
-   *  owner taking over the thread (which would pause auto-reply + double-post). */
   private readonly sentMessageIds = new Set<string>()
-  /** Per-DM catch-up accumulator, built from history-sync batches: the latest
-   *  owner-reply timestamp (to tell if a message was already answered) and the
-   *  latest NEW unanswered inbound message (the one we may reply to on wake). */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private readonly historyAccum = new Map<string, { lastFromMeTs: number; latest?: { text: string; ts: number; m: any } }>()
-  /** Single-flight + cooldown guards for the boot history backfill. */
-  private backfilling = false
-  private lastBackfillAt = 0
-  /** Debounce handle for {@link runCatchup} — fires once the history sync settles. */
-  private catchupTimer: ReturnType<typeof setTimeout> | null = null
 
   // Per-JID serialization lanes + in-flight task bookkeeping.
   private readonly lanes = new Map<string, Promise<void>>()
   private readonly taskChat = new Map<string, string>()
   private readonly taskBuf = new Map<string, string>()
   private readonly taskResolve = new Map<string, () => void>()
-  /** Per-task "thinking" placeholder message key, edited into the final reply on
-   *  done. Absent when the socket was offline at turn start (falls back to the
-   *  durable-outbox send path). */
-  private readonly taskThinking = new Map<string, { key: unknown; jid: string }>()
-  /** Per-task lane watchdog timers (cleared when the task finishes normally). */
+  private readonly taskThinking = new Map<string, { id: string; jid: string }>()
   private readonly laneWatchdogs = new Map<string, ReturnType<typeof setTimeout>>()
-  /** How long a JID lane waits for a task's done/error before force-releasing. */
-  private static readonly LANE_WATCHDOG_MS = 5 * 60_000
+  private readonly taskOriginal = new Map<string, string>()
 
-  /** Replies produced while the socket wasn't sendable (mid-reconnect), queued
-   *  per-JID and flushed on the next 'open' so a reply is never silently
-   *  dropped (bugfix.md §2.15). Bounded so a long outage can't grow it forever. */
   private readonly outboundQueue = new Map<string, string[]>()
-  private static readonly MAX_QUEUED_PER_JID = 20
-  /** Persistence failures are surfaced once per operation code to avoid a
-   * broken database flooding the renderer on every incoming message. */
   private readonly reportedPersistenceErrors = new Map<string, number>()
 
   private unsubBus: (() => void) | null = null
   private activeEnabled = false
-  /** Set when we deliberately stop (connection replaced / retries exhausted).
-   *  Blocks AUTO reconnects so we never storm the server; a manual connect
-   *  (user action) or re-enabling the workspace clears it. */
-  private giveUp = false
+  private warnedEmptyAllowlist = false
+  private lastHealthKey = ''
+  private backfilling = false
+  private lastBackfillAt = 0
+  /** Per-JID measured reply-style profile (see `@shared/replyStyle`), cached for
+   *  {@link STYLE_CACHE_TTL_MS}. This is what calibrates reply LENGTH to the chat
+   *  instead of leaving "be brief" to the model's imagination. */
+  private readonly styleCache = new Map<string, { at: number; block: string }>()
+  /** Latest `context_breakdown` per JID, for the `/context` command. Kept per CHAT
+   *  rather than per task because the command is typed between turns, once the task
+   *  that produced the reading has already been cleaned up. */
+  private readonly contextByJid = new Map<string, ContextSnapshot>()
+  /** Newest store timestamp already shown to the agent per chat this run — the
+   *  cut line for the next turn's "since your last reply" delta. Absent ⇒ the
+   *  next turn gets a history SEED instead. */
+  private readonly lastSeen = new Map<string, number>()
+  /** The turn currently (or most recently) running in each chat. */
+  private readonly turnInfo = new Map<string, WhatsAppTurnInfo>()
+  /** Newest tool-returned image per chat, saved to disk so it can be SENT. */
+  private readonly lastCapture = new Map<string, string>()
+  private readonly capturePending = new Map<string, Promise<void>>()
+  /** Inbound message id → full sender JID (WhatsApp needs it to react/quote in groups). */
+  private readonly recentSenders = new Map<string, string>()
+  /** Per-chat owner-voice blocks (cached like the style profile). */
+  private readonly voiceCache = new Map<string, { at: number; block: string }>()
+  private globalVoice: { at: number; samples: string[] } | null = null
+  /** Chats already asked for older history this run. */
+  private readonly historyRequested = new Set<string>()
+  private deepHistoryRunning = false
+  private lastTranscriptSweep = 0
+  private transcripts: WaTranscriptWriter | null = null
 
   constructor(
     private readonly config: IConfigService,
     private readonly chat: IChatService,
     private readonly bus: IEventBus,
     private readonly store: WhatsAppPersistence | null = null,
-    private readonly paths?: PathValidator
+    private readonly paths?: PathValidator,
+    private readonly deps: WhatsAppBridgeDeps = {}
   ) {}
+
+  private get mcp(): IMcpService | undefined {
+    return this.deps.mcp
+  }
+
+  private get provider(): IProviderService | undefined {
+    return this.deps.provider
+  }
+
+  private get identity(): IIdentityService | undefined {
+    return this.deps.identity
+  }
+
+  /** A chat's workspace folder — the per-chat directory the agent's file tools
+   *  use (same derivation as `perUserSubdir`), where transcripts and media live. */
+  chatFolder(jid: string): string {
+    const resolved = normalizeJid(jid)
+    return this.deps.chatDir
+      ? this.deps.chatDir(resolved)
+      : join(workspaceRootDirs(homedir()).whatsapp, perUserSubdir('whatsapp', resolved))
+  }
+
+  /** The owner's name as the agent should use it: his saved profile first, then
+   *  his WhatsApp push name. */
+  ownerName(): string {
+    const o = this.identity?.getOwner()
+    const saved = o?.callMe?.trim() || o?.name?.trim()
+    if (saved) return saved
+    const push = this.me?.name?.trim()
+    return push && push !== 'WhatsApp' ? push : 'your owner'
+  }
+
+  private ownerPhone(): string | undefined {
+    const jid = this.me?.jid
+    return jid && isPhoneJid(jid) ? phoneDigits(jid) || undefined : undefined
+  }
+
+  /** The running (or last) turn of a chat: which message is being answered and
+   *  who wrote it. Tools use this for reactions, quotes and per-person memory. */
+  currentTurn(chatJid: string): WhatsAppTurnInfo | undefined {
+    return this.turnInfo.get(normalizeJid(chatJid))
+  }
 
   // ── lifecycle ──────────────────────────────────────────────────────────────
   async start(): Promise<void> {
-    // Quiet libsignal's hardcoded, benign decrypt chatter (Bad MAC etc.) which
-    // bypasses Baileys' silent logger and would otherwise flood the console.
-    installSignalLogFilter()
     this.activeEnabled = this.config.get().whatsapp.enabled
-    // Guard against zombie "connected" sockets for the whole bridge lifetime
-    // (the check is a no-op unless status is 'connected' AND the WS is dead).
-    this.startLiveness()
-    // Rehydrate the contact registry from disk so the workspace shows the full
-    // contact list immediately — without waiting for a fresh history sync (or a
-    // relink) just to repopulate it.
     this.loadPersistedContacts()
     this.loadPersistedOutbound()
+    if (this.deps.chatDir && !this.transcripts) {
+      this.transcripts = new WaTranscriptWriter({
+        dirFor: (jid) => this.chatFolder(jid),
+        listAll: (jid) => this.reader?.listAllMessages(jid) ?? [],
+        describe: (jid) => this.describeForTranscript(jid)
+      })
+    }
+    this.transcripts?.resume()
     if (!this.unsubBus) this.unsubBus = this.bus.on('agent:event', (ev) => this.onAgentEvent(ev as AgentEvent))
-    // Auto-resume if the workspace is enabled and we already have credentials.
-    if (this.activeEnabled) await this.autoConnect().catch((err) => log.error('auto-connect failed', err))
-  }
-
-  private loadPersistedContacts(): void {
-    if (!this.store || this.contactMap.size > 0) return
-    try {
-      for (const c of this.store.listContacts()) {
-        // Rehydrate the paused set so per-contact "pause agent" survives a
-        // restart (otherwise the agent would resume replying to paused chats).
-        if (c.paused) this.paused.add(c.jid)
-        // Rehydrate the quarantine hold too, so a poisoned contact stays
-        // isolated across a restart instead of immediately replaying (§2.11/§6).
-        if (c.quarantined) this.quarantined.add(c.jid)
-        this.contactMap.set(c.jid, {
-          ...c,
-          paused: this.paused.has(c.jid),
-          quarantined: this.quarantined.has(c.jid)
-        })
-      }
-      if (this.contactMap.size > 0) {
-        log.info('restored', this.contactMap.size, 'whatsapp contacts from disk')
-        this.emitContacts()
-      }
-    } catch (err) {
-      log.error('failed to restore whatsapp contacts', err)
-      this.reportPersistenceError('restore_contacts', 'WhatsApp contacts could not be restored from local storage.', err)
-    }
-  }
-
-  private loadPersistedOutbound(): void {
-    if (!this.store || this.outboundQueue.size > 0) return
-    try {
-      for (const { jid, texts } of this.store.listOutbound()) {
-        if (texts.length > 0) this.outboundQueue.set(jid, texts.slice(0, WhatsAppBridge.MAX_QUEUED_PER_JID))
-      }
-    } catch (err) {
-      log.error('failed to restore whatsapp outbox', err)
-      this.reportPersistenceError('restore_outbox', 'Pending WhatsApp replies could not be restored.', err)
-    }
-  }
-
-  /** Persist a contact, swallowing any DB error so a write failure can NEVER
-   *  abort a contact sync or stop the list from rendering. */
-  private persistContact(c: WhatsAppContact): void {
-    try { this.store?.upsertContact(c) } catch (err) {
-      log.error('contact persist failed', err)
-      this.reportPersistenceError('persist_contact', 'A WhatsApp contact update could not be saved.', err)
-    }
-  }
-
-  /** Persist a message, swallowing any DB error (best-effort history). Returns
-   *  true when a NEW row was written (or there's no store) — false when `waId`
-   *  deduped it against an already-stored message. Callers use this to emit /
-   *  reply only for genuinely-new messages. */
-  private persistMessage(m: WhatsAppMessage, waId?: string): boolean {
-    try {
-      return this.store?.insertMessage(m, waId ?? null) ?? true
-    } catch (err) {
-      log.error('message persist failed', err)
-      this.reportPersistenceError('persist_message', 'A WhatsApp message could not be saved to history.', err)
-      return true // fail-open: still show it
-    }
-  }
-
-  // ── JID identity resolution (LID ↔ phone) ─────────────────────────────────
-  /** Remember that a LID and a phone JID are the SAME person, from a contact
-   *  record that carries both. Only records real (@lid ↔ @s.whatsapp.net) pairs. */
-  private rememberLid(lid?: string | null, phoneJid?: string | null): void {
-    if (!lid || !phoneJid) return
-    const l = normalizeJid(lid)
-    const p = normalizeJid(phoneJid)
-    if (isLidJid(l) && isPhoneJid(p)) this.lidToPhone.set(l, p)
-  }
-
-  /** Handle the server's LID→phone reveal (`chats.phoneNumberShare`): learn the
-   *  mapping AND backfill the resolved number/country/flag onto the existing LID
-   *  contact so it stops rendering as a numberless "WhatsApp user" (the reported
-   *  "names fetched but number shows unknown country" bug). Best-effort + guarded
-   *  so a malformed payload can never throw out of the socket event handler. */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private onPhoneNumberShare(p: any): void {
-    try {
-      const lidRaw = typeof p?.lid === 'string' ? p.lid : undefined
-      const phoneRaw =
-        typeof p?.jid === 'string' && isPhoneJid(p.jid) ? p.jid
-        : typeof p?.phoneNumber === 'string' ? p.phoneNumber
-        : undefined
-      if (!lidRaw || !phoneRaw) return
-      const lid = normalizeJid(lidRaw)
-      const phone = normalizeJid(phoneRaw)
-      if (!isLidJid(lid) || !isPhoneJid(phone)) return
-      this.rememberLid(lid, phone)
-      const existing = this.contactMap.get(lid)
-      if (!existing) return
-      const meta = jidMeta(phone)
-      const updated: WhatsAppContact = { ...existing, phone: meta.phone, country: meta.country, flag: meta.flag, lid }
-      this.contactMap.set(lid, updated)
-      this.persistContact(updated)
-      this.emitContacts()
-    } catch (err) {
-      log.warn('onPhoneNumberShare failed', err)
-    }
-  }
-
-  /**
-   * The canonical, STABLE routing JID for any incoming jid: normalize it, and
-   * if it's a LID we've mapped to a real phone number, return the PHONE jid so a
-   * LID-addressed event and the phone contact collapse to ONE session/identity.
-   * A LID with no known phone stays a LID (still a stable id) — never a fake
-   * phone number. Groups/broadcast are returned normalized, unchanged.
-   */
-  private resolveJid(jid: string): string {
-    const norm = normalizeJid(jid)
-    if (isLidJid(norm)) return this.lidToPhone.get(norm) ?? norm
-    return norm
-  }
-
-  /**
-   * Human-facing identifier for a thread, resolved from its canonical jid +
-   * best-known name. For a phone contact this is `+<number>`; for a group it's
-   * the subject; for a LID with no phone mapping it's a neutral label — NEVER a
-   * `+<lid>` (which rendered as a random wrong-country number). Falls back to the
-   * name when nothing better exists.
-   */
-  private computeDisplay(jid: string, name?: string): string {
-    if (isGroupJid(jid)) return name?.trim() || 'Group chat'
-    if (isPhoneJid(jid)) {
-      const digits = phoneDigits(jid)
-      return digits ? `+${digits}` : (name?.trim() || displayJid(jid))
-    }
-    // LID or unknown: a real number isn't derivable — prefer the name, else a
-    // neutral label. Never emit `+<opaque-id>`.
-    return name?.trim() || displayJid(jid)
+    if (this.activeEnabled) await this.connect().catch((err) => log.error('whatsapp auto-connect failed', err))
   }
 
   async stop(): Promise<void> {
-    this.stopLiveness()
-    this.stopCatchup()
-    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null }
-    if (this.contactsEmitTimer) { clearTimeout(this.contactsEmitTimer); this.contactsEmitTimer = null }
-    // Invalidate any in-flight openSocket() so a suspended connect can't resurrect
-    // the socket we're stopping (see connGen).
-    this.connGen++
-    this.unsubBus?.()
-    this.unsubBus = null
-    try { this.sock?.end(undefined) } catch { /* ignore */ }
-    this.sock = null
+    if (this.unsubBus) {
+      this.unsubBus()
+      this.unsubBus = null
+    }
+    if (this.contactsEmitTimer) {
+      clearTimeout(this.contactsEmitTimer)
+      this.contactsEmitTimer = null
+    }
     this.cancelTrackedTasks()
+    this.transcripts?.stop()
+    if (this.runtime) await this.runtime.stop().catch(() => undefined)
+    // The channel is going down — surface the transition on the health spine.
     this.setStatus('disconnected')
   }
 
   async reconfigure(): Promise<void> {
-    // Settings diagnostics (§2.24): record which whatsapp key made this consumer
-    // react, so the save→consume trace attributes the reconfigure to a real
-    // whatsapp change (a whatsapp control that fires nothing here = unwired).
-    const reacted = changedUnder(this.config.lastChange(), 'whatsapp')
-    if (reacted.length > 0) log.info('reconfigure reacting to settings change:', reacted.join(', '))
     const enabled = this.config.get().whatsapp.enabled
     if (enabled === this.activeEnabled) return
     this.activeEnabled = enabled
-    if (enabled) await this.connect()
-    else await this.stop()
+    if (enabled) await this.connect().catch((err) => log.error('whatsapp reconfigure connect failed', err))
+    else {
+      if (this.runtime) await this.runtime.stop().catch(() => undefined)
+      this.setStatus('disconnected')
+    }
   }
 
-  // ── pairing / connection ─────────────────────────────────────────────────
-  /** Manual connect (user "Generate QR"/reconnect, or re-enabling the
-   *  workspace). Clears any prior give-up so the user can always retry. */
   async connect(): Promise<void> {
-    // A relink must NOT race an in-flight unlink: if a disconnect is still
-    // running (its bounded logout can take a few seconds), wait for it to fully
-    // finish — including wiping the auth dir — so this connect pairs FRESH (new
-    // QR) instead of `initAuthState` reading the old creds and silently resuming
-    // the previous session in the background.
-    if (this.disconnecting) { try { await this.disconnecting } catch { /* proceed to fresh connect */ } }
-    this.giveUp = false
-    this.reconnectAttempts = 0
-    this.backoff = 2000
-    await this.openSocket()
-  }
-
-  /** Auto connect (boot resume / scheduled reconnect). Suppressed after a
-   *  deliberate stop so we never fight another client or storm the server. */
-  private async autoConnect(): Promise<void> {
-    if (this.giveUp) return
-    await this.openSocket()
-  }
-
-  private async openSocket(): Promise<void> {
-    if (this.sock || this.connecting) return
+    if (this.connecting) return
     this.connecting = true
-    // Capture this attempt's generation AFTER the single-flight guard. If a
-    // teardown/stop bumps connGen while we're awaiting below, we abort instead
-    // of resurrecting a socket the user just unlinked.
-    const gen = ++this.connGen
-    this.setStatus('connecting')
+    this.activeEnabled = true
     try {
-      const { state, saveCreds } = await initAuthState(this.authDir)
-      // Use the current WhatsApp Web version — a stale version makes the server
-      // close the socket immediately, which would otherwise cause an endless
-      // connect→close→new-QR loop.
-      let version: [number, number, number] | undefined
-      try {
-        const v = await fetchLatestBaileysVersion()
-        version = v?.version
-      } catch { /* fall back to the bundled version */ }
-
-      const sock = makeWASocket({
-        version,
-        auth: state,
-        printQRInTerminal: false,
-        browser: Browsers.ubuntu('Chrome'),
-        // Full-history sync so a fresh link populates the WHOLE address book +
-        // chat list + groups — otherwise the workspace shows "no users" until
-        // someone messages, which is exactly the reported relink regression.
-        // The cost is a one-time replay of old envelopes that can't be decrypted
-        // against the current ratchet (libsignal's benign "Bad MAC" chatter);
-        // that noise is already quieted by installSignalLogFilter() above, so the
-        // amplifier is handled without sacrificing the sync we actually need.
-        syncFullHistory: true,
-        markOnlineOnConnect: false,
-        qrTimeout: 60_000,
-        connectTimeoutMs: 60_000,
-        // Ping more often than the 30s default so a genuine transport drop is
-        // detected and closed (→ our reconnect) in ~25s instead of ~35s. This
-        // is the first line of defense; the app-level probe below handles the
-        // nastier half-dead case Baileys' keepalive can't see.
-        keepAliveIntervalMs: 20_000,
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        logger: silentLogger as any
-      })
-      if (gen !== this.connGen) {
-        // A disconnect()/stop() ran while initAuthState/fetchLatestBaileysVersion
-        // was awaiting: this attempt is stale. Drop the freshly-created socket
-        // WITHOUT attaching listeners, so nothing re-writes the wiped auth dir or
-        // resurrects the unlinked session (mirror of connect() awaiting disconnect).
-        try { sock.end(undefined) } catch { /* ignore */ }
+      this.setStatus('connecting')
+      const rt = await this.ensureRuntime()
+      if (!rt) {
+        this.setStatus('disconnected')
         return
       }
-      this.sock = sock
-      if (!this.unsubBus) this.unsubBus = this.bus.on('agent:event', (ev) => this.onAgentEvent(ev as AgentEvent))
-
-      sock.ev.on('creds.update', saveCreds)
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      sock.ev.on('connection.update', (u: any) => void this.onConnectionUpdate(u))
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      sock.ev.on('contacts.upsert', (cs: any[]) => this.ingestContacts(cs))
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      sock.ev.on('contacts.update', (cs: any[]) => this.ingestContacts(cs))
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      sock.ev.on('messaging-history.set', (h: any) => {
-        // Log the ARRIVAL itself, before any ingestion. WhatsApp only pushes this
-        // bundle on a fresh link (or in response to our on-demand request), so
-        // seeing whether it fires at all — and with how much — is the difference
-        // between "the server sent nothing" and "we dropped it".
-        logEvent(
-          'whatsapp',
-          'history.set',
-          {
-            contacts: Array.isArray(h?.contacts) ? h.contacts.length : 0,
-            chats: Array.isArray(h?.chats) ? h.chats.length : 0,
-            messages: Array.isArray(h?.messages) ? h.messages.length : 0,
-            isLatest: h?.isLatest,
-            onDemand: h?.peerDataRequestSessionId ? true : undefined
-          },
-          'info'
-        )
-        if (Array.isArray(h?.contacts)) this.ingestContacts(h.contacts)
-        if (Array.isArray(h?.chats)) this.ingestChats(h.chats)
-        // Messages that arrived while the app was OFF / the socket was down are
-        // delivered here (never via the live messages.upsert path) — store them
-        // so the workspace shows recent conversations, and reply to the ones we
-        // missed. Without this the chat looked frozen and offline senders never
-        // got a reply.
-        if (Array.isArray(h?.messages)) this.ingestHistoryMessages(h.messages)
-      })
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      sock.ev.on('chats.upsert', (cs: any[]) => this.ingestChats(cs))
-      // LID→phone reveal (WhatsApp privacy addressing): when the server shares a
-      // contact's real phone number for a @lid, learn it so the contact stops
-      // showing as a numberless "WhatsApp user" with an unknown country.
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      sock.ev.on('chats.phoneNumberShare', (p: any) => this.onPhoneNumberShare(p))
-      // Group metadata (subject/participants) — folds each group into the
-      // workspace as a `group` thread so it's visible + targetable.
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      sock.ev.on('groups.upsert', (gs: any[]) => this.ingestGroups(gs))
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      sock.ev.on('groups.update', (gs: any[]) => this.ingestGroups(gs))
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      sock.ev.on('messages.upsert', (m: any) => this.onMessages(m))
-      // Ambient liveness taps: presence + receipts fire constantly on a live
-      // link but carry no state we otherwise need — they only refresh the
-      // inbound heartbeat so the watchdog can distinguish a healthy-but-quiet
-      // link from a dead read-path (see checkLiveness/probeConnection).
-      sock.ev.on('presence.update', () => this.markInbound())
-      sock.ev.on('message-receipt.update', () => this.markInbound())
-    } catch (err) {
-      log.error('connect failed', err)
-      this.sock = null
-      this.setStatus('disconnected')
-      reportError(this.bus, {
-        code: 'whatsapp.connect_failed',
-        source: 'whatsapp',
-        severity: 'warning',
-        userMessage: 'WhatsApp could not connect and will retry automatically.',
-        error: err,
-        recoverable: true
-      })
-      if (this.activeEnabled && !this.giveUp) {
-        this.reconnectAttempts += 1
-        if (this.reconnectAttempts <= 10) this.scheduleReconnect()
-        else this.giveUp = true
+      const ready = await rt.start()
+      if (!ready.ok) {
+        reportError(this.bus, {
+          code: 'whatsapp.connect_failed',
+          source: 'whatsapp',
+          severity: 'warning',
+          userMessage: `WhatsApp could not start its bridge: ${ready.reason ?? 'unknown error'}.`,
+          recoverable: true
+        })
+        this.setStatus('disconnected')
+        return
       }
+      // The REST port is known now — register the MCP server so mcp__whatsapp__*
+      // tools become available to the owner's agent.
+      this.registerMcp()
     } finally {
       this.connecting = false
     }
   }
 
+  /** Unlink: stop + wipe the local session/message store and all local state. */
   async disconnect(): Promise<void> {
-    // Serialize + make idempotent: a second disconnect — or a relink's awaited
-    // wait (see connect()) — joins the SAME in-flight teardown instead of racing
-    // a second one. `connect()` awaits this promise so a fresh pairing can never
-    // overlap an unlink.
-    if (this.disconnecting) return this.disconnecting
-    this.disconnecting = this.teardownAndWipe()
-    try {
-      await this.disconnecting
-    } finally {
-      this.disconnecting = null
-    }
-  }
-
-  /**
-   * The actual unlink. Order matters for the "relink resumes the old session
-   * instead of showing a QR" bug:
-   *   1. detach ALL socket listeners (so no final `creds.update` from
-   *      logout/close can RE-WRITE the auth dir via `saveCreds`);
-   *   2. WIPE THE AUTH DIR IMMEDIATELY — before the bounded, possibly-slow
-   *      logout — so a relink that races this teardown reads an EMPTY dir and
-   *      pairs fresh, instead of `initAuthState` loading stale creds and
-   *      silently reconnecting in the background;
-   *   3. best-effort server-side logout (the socket holds its creds in memory,
-   *      so wiping the dir first doesn't break it);
-   *   4. clear all in-memory + persisted state and go to `logged_out`.
-   */
-  private async teardownAndWipe(): Promise<void> {
-    // Block auto-reconnect BEFORE tearing down: a connection.update handler
-    // firing mid-teardown could otherwise schedule a reconnect that resurrects
-    // the socket we're deliberately dropping.
-    this.giveUp = true
-    // Invalidate any in-flight openSocket() (suspended at initAuthState/version
-    // fetch) so it can't resume and resurrect the socket we're wiping.
-    this.connGen++
-    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null }
-    if (this.contactsEmitTimer) { clearTimeout(this.contactsEmitTimer); this.contactsEmitTimer = null }
-      this.stopCatchup()
-    const sock = this.sock
-    this.sock = null
-    this.connecting = false
-    try { sock?.ev?.removeAllListeners?.() } catch { /* best-effort */ }
-    // Wipe auth NOW (listeners are detached, so nothing can recreate it). Doing
-    // it BEFORE the logout race is what closes the relink window. Surface a wipe
-    // failure — it would break the next pairing — instead of swallowing it.
-    await rm(this.authDir, { recursive: true, force: true }).catch((err) => log.error('failed to wipe whatsapp auth dir', err))
-    // Best-effort server-side logout, BOUNDED — a dead network must never hang
-    // the unlink. If it doesn't settle within 3s we proceed anyway.
-    try { await Promise.race([Promise.resolve(sock?.logout?.()), delay(3000)]) } catch { /* ignore */ }
-    try { sock?.end?.(undefined) } catch { /* ignore */ }
+    this.activeEnabled = false
+    if (this.runtime) await this.runtime.wipe().catch(() => undefined)
     this.me = undefined
     this.qr = undefined
+    // The store file is being wiped; drop the reader so nothing reads a deleted db.
+    this.reader = null
+    this.lastSeen.clear()
+    this.turnInfo.clear()
+    this.recentSenders.clear()
+    this.voiceCache.clear()
+    this.globalVoice = null
+    this.historyRequested.clear()
     this.contactMap.clear()
-    this.lidToPhone.clear()
+    this.groupInfoCache.clear()
     this.paused.clear()
     this.takeoverUntil.clear()
     this.replyTimes.clear()
@@ -728,605 +415,459 @@ export class WhatsAppBridge implements IWhatsAppService {
     this.failStreak.clear()
     this.cancelTrackedTasks()
     this.outboundQueue.clear()
-    // Wipe persisted contacts + message history so an unlinked account's data
-    // doesn't reappear on next launch (privacy).
-    try { this.store?.clearAll() } catch (err) { log.error('failed to clear whatsapp store', err) }
+    try {
+      this.store?.clearAll()
+    } catch (err) {
+      log.error('failed to clear whatsapp store', err)
+    }
+    if (this.mcp) {
+      try {
+        await this.mcp.disconnect('whatsapp')
+      } catch {
+        /* best-effort */
+      }
+    }
+    this.mcpRegistered = false
     this.setStatus('logged_out')
     this.emitContacts()
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private async onConnectionUpdate(u: any): Promise<void> {
-    this.markInbound()
-    if (u.qr) {
-      // A fresh QR means the link channel is healthy — treat it as progress and
-      // reset the reconnect backoff so QR refreshes don't count as failures.
-      this.reconnectAttempts = 0
-      this.backoff = 2000
-      try { this.qr = await QRCode.toDataURL(u.qr) } catch { this.qr = undefined }
-      this.setStatus('qr')
+  private async ensureRuntime(): Promise<WhatsAppMcpRuntime | null> {
+    if (this.runtime) return this.runtime
+    try {
+      const mod = await import('./whatsapp/waRuntime')
+      this.runtime = new mod.WhatsAppMcpRuntime((e) => this.onRuntimeEvent(e))
+      return this.runtime
+    } catch (err) {
+      log.error('failed to initialize whatsapp runtime', err)
+      return null
     }
-    if (u.connection === 'open') {
-      this.qr = undefined
-      this.backoff = 2000
-      this.reconnectAttempts = 0
-      this.lastInboundAt = Date.now()
-      const user = this.sock?.user
-      this.me = { jid: user?.id ?? '', name: user?.name ?? user?.verifiedName ?? 'WhatsApp' }
-      // Only announce/emit on a real transition to avoid log spam when Baileys
-      // emits multiple `open` updates for one connection.
-      if (this.statusValue !== 'connected') {
-        this.setStatus('connected')
-        log.info('whatsapp connected as', this.me.name)
-      }
-      logEvent('whatsapp', 'conn.open', { me: this.me.name, receivedPending: Boolean(u.receivedPendingNotifications) }, 'info')
-      // Deliver anything that was queued while the socket was down (§2.15).
-      void this.flushOutbound()
-      // Actively pull the full group list on link (the history sync alone can
-      // miss groups the account hasn't recently touched). Best-effort + bounded
-      // so a fetch failure never blocks the connection.
-      void this.syncGroups()
-      // Back-fill older messages for the active threads. Required because the
-      // push-based history sync only fires on a FRESH link, which is why a plain
-      // restart used to sync nothing at all. Bounded + cooldown-guarded, so the
-      // repeated `open` updates of a flaky link can't turn this into a flood.
-      void this.backfillHistory()
-      // Pull the owner's saved contact names so the agent knows WHO people are
-      // (and whom to @mention) instead of seeing bare phone numbers.
-      void this.resyncContacts()
-    }
-    if (u.connection === 'close') {
-      const code = u.lastDisconnect?.error?.output?.statusCode
-      logEvent(
-        'whatsapp',
-        'conn.close',
-        { code: code ?? 'n/a', reason: u.lastDisconnect?.error?.message, attempts: this.reconnectAttempts },
-        'info'
-      )
-      // Fully tear down the old socket so its listeners can't fire again and
-      // spawn overlapping reconnects.
-      try { this.sock?.end(undefined) } catch { /* ignore */ }
-      this.sock = null
+  }
 
-      if (code === DisconnectReason.loggedOut) {
-        await rm(this.authDir, { recursive: true, force: true }).catch(() => undefined)
+  private async ensureReader(): Promise<WhatsAppStoreReader | null> {
+    if (!this.runtime) return null
+    if (!this.reader) {
+      try {
+        const mod = await import('./whatsapp/waStore')
+        this.reader = new mod.WhatsAppStoreReader(this.runtime.messagesDbPath)
+      } catch (err) {
+        log.error('failed to initialize whatsapp store reader', err)
+        return null
+      }
+    }
+    return this.reader
+  }
+
+  private registerMcp(): void {
+    if (this.mcpRegistered || !this.mcp || !this.runtime) return
+    this.mcpRegistered = true
+    const spec = {
+      command: 'uv',
+      args: ['--directory', this.runtime.serverDir, 'run', 'main.py'],
+      env: {
+        WHATSAPP_API_BASE_URL: this.runtime.apiBaseUrl,
+        WHATSAPP_MESSAGES_DB: this.runtime.messagesDbPath
+      },
+      workspaces: MCP_WORKSPACES,
+      toolDeny: MCP_TOOL_DENY,
+      toolReadOnly: MCP_TOOL_READONLY
+    }
+    void this.mcp.connect('whatsapp', 'WhatsApp', spec).catch((err) => {
+      this.mcpRegistered = false
+      log.warn('whatsapp MCP server connect failed', err)
+    })
+  }
+
+  // ── runtime events ─────────────────────────────────────────────────────────
+  private onRuntimeEvent(e: WaRuntimeEvent): void {
+    switch (e.type) {
+      case 'qr':
+        void QRCode.toDataURL(e.code)
+          .then((url) => {
+            this.qr = url
+            this.setStatus('qr')
+          })
+          .catch(() => {
+            this.qr = undefined
+            this.setStatus('qr')
+          })
+        break
+      case 'connected':
+        this.qr = undefined
+        this.me = { jid: normalizeJid(e.jid), name: e.pushName?.trim() || 'WhatsApp' }
+        this.meLid = e.lid ? normalizeJid(e.lid) : undefined
+        if (this.statusValue !== 'connected') {
+          this.setStatus('connected')
+          log.info('whatsapp connected as', this.me.name)
+        }
+        void this.onConnected()
+        break
+      case 'logged_out':
+        this.me = undefined
+        this.qr = undefined
         this.setStatus('logged_out')
-        log.warn('whatsapp logged out — re-pairing required')
-        return
-      }
-
-      if (code === DisconnectReason.connectionReplaced) {
-        // Another client took over THIS session (usually a second instance of
-        // the app still running, or WhatsApp Web open elsewhere). Reconnecting
-        // just starts an endless fight where both clients keep kicking each
-        // other, which shows up as connect→connected→connect flapping. Stop for
-        // good (until a manual reconnect) and let the other client hold it.
-        if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null }
-        this.giveUp = true
-        this.qr = undefined
+        break
+      case 'qr_timeout':
         this.setStatus('disconnected')
-        log.warn('whatsapp: connection replaced by another client — stopped. ' +
-          'Close any other running instance, then reconnect from the panel.')
-        return
-      }
-
-      if (!this.activeEnabled) {
-        this.setStatus('disconnected')
-        return
-      }
-
-      if (code === DisconnectReason.restartRequired) {
-        // Normal immediately after pairing — reconnect at once (no backoff).
-        this.reconnectAttempts = 0
-        this.backoff = 2000
-        if (!this.qr) this.setStatus('connecting')
-        this.scheduleReconnect()
-        return
-      }
-
-      if (this.reconnectAttempts < 10) {
-        this.reconnectAttempts += 1
-        // Keep showing the last QR while we re-establish, so the panel doesn't
-        // flicker back to a bare "connecting" state on every QR refresh.
-        if (!this.qr) this.setStatus('connecting')
-        log.info(`whatsapp connection closed (code ${code ?? 'n/a'}), reconnecting (${this.reconnectAttempts}/10)`)
-        this.scheduleReconnect()
-      } else {
-        log.error('whatsapp: giving up after repeated connection failures')
-        this.giveUp = true
-        this.qr = undefined
-        this.setStatus('disconnected')
-      }
+        break
+      case 'disconnected':
+        if (this.statusValue === 'connected') this.setStatus('connecting')
+        break
+      case 'process_exit':
+        if (this.activeEnabled && this.statusValue === 'connected') this.setStatus('connecting')
+        break
+      case 'history_synced':
+        void this.syncContactsFromStore()
+        void this.backfillHistory()
+        void this.sweepTranscripts()
+        break
+      case 'message':
+        this.onInbound(e)
+        break
+      case 'message_edit':
+      case 'message_revoke':
+        this.transcripts?.schedule(normalizeJid(e.chatJid))
+        break
+      case 'reaction':
+        // An emoji tap is not a message: never a turn, but it IS signal. Remember
+        // who reacted so a later turn's history reads naturally.
+        if (e.emoji && !e.fromMe) {
+          logEvent('whatsapp', 'inbound.reaction', { jid: redactJid(normalizeJid(e.chatJid)) }, 'debug')
+        }
+        break
+      default:
+        break
     }
   }
 
-  private scheduleReconnect(): void {
-    if (this.reconnectTimer || this.giveUp) return
-    const delay = Math.min(this.backoff, 30_000)
-    this.backoff = Math.min(this.backoff * 2, 30_000)
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null
-      void this.autoConnect()
-    }, delay)
-  }
-
-  // ── liveness watchdog (zombie-connection recovery) ─────────────────────────
-  private startLiveness(): void {
-    if (this.livenessTimer) return
-    this.livenessTimer = setInterval(() => void this.checkLiveness(), WhatsAppBridge.LIVENESS_INTERVAL_MS)
-    // Never let this timer alone keep the process alive at quit time.
-    this.livenessTimer.unref?.()
-  }
-
-  private stopLiveness(): void {
-    if (this.livenessTimer) { clearInterval(this.livenessTimer); this.livenessTimer = null }
-  }
-
-  /** Cancel a pending history catch-up and drop its accumulator (on stop/unlink). */
-  private stopCatchup(): void {
-    if (this.catchupTimer) { clearTimeout(this.catchupTimer); this.catchupTimer = null }
-    this.historyAccum.clear()
-  }
-
-  /** Refresh the inbound-liveness heartbeat: the server just pushed us something
-   *  (message / receipt / presence / sync / connection update), so the read path
-   *  is provably alive right now. */
-  private markInbound(): void {
-    this.lastInboundAt = Date.now()
-  }
-
-  /** True when the underlying Baileys WebSocket is provably CLOSED. Conservative:
-   *  an unknown state is treated as ALIVE, so a healthy socket is never killed on
-   *  a false signal (which would cause a reconnect storm). */
-  private wsClosed(): boolean {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const ws = (this.sock as any)?.ws
-    if (!ws) return true
-    if (typeof ws.isClosed === 'boolean') return ws.isClosed
-    if (typeof ws.isOpen === 'boolean') return !ws.isOpen
-    return false
+  private async onConnected(): Promise<void> {
+    this.flushOutbound()
+    await this.syncContactsFromStore()
+    await this.backfillHistory()
+    await this.sweepTranscripts(true)
+    void this.deepHistorySync()
   }
 
   /**
-   * Zombie recovery: correct the stuck 'connected' status and force a fresh
-   * reconnect. Because stored creds are intact, `openSocket` re-pairs WITHOUT a
-   * QR — so the user gets auto-recovery instead of the manual relink they've
-   * been forced into. A no-op-safe teardown of the dead socket first so its
-   * listeners can't fire again.
+   * Write the full transcript of every chat into its workspace folder (see
+   * {@link WaTranscriptWriter}). Throttled — history syncs arrive in bursts —
+   * and incremental: unchanged chats are skipped.
    */
-  private forceZombieReconnect(reason: string): void {
-    log.warn(`whatsapp liveness watchdog: ${reason} — forcing reconnect`)
-    reportError(this.bus, {
-      code: 'whatsapp.zombie_connection',
-      source: 'whatsapp',
-      severity: 'warning',
-      userMessage: 'WhatsApp looked connected but the link had died; reconnecting now.',
-      recoverable: true
-    })
-    try { this.sock?.end(undefined) } catch { /* ignore */ }
-    this.sock = null
-    if (this.activeEnabled && !this.giveUp) {
-      if (!this.qr) this.setStatus('connecting')
-      this.scheduleReconnect()
-    } else {
-      this.setStatus('disconnected')
-    }
-  }
-
-  /**
-   * Detect + recover the "false connected" zombie in TWO ways:
-   *  1. the WebSocket is provably CLOSED (machine slept / drop with no close
-   *     frame) — Baileys never emitted 'close', so status is stuck 'connected';
-   *  2. the socket is OPEN but the server has silently stopped delivering — the
-   *     nastier half-dead case where Baileys' keepalive ping/pong still
-   *     round-trips (so it never fires connectionLost) yet real message
-   *     notifications have stopped. We catch this via prolonged inbound silence
-   *     CONFIRMED by an active round-trip probe: a quiet account alone never
-   *     reconnects (the probe must actually fail), so there is no reconnect
-   *     storm. A no-op while genuinely healthy or mid-reconnect.
-   */
-  private async checkLiveness(): Promise<void> {
-    if (this.statusValue !== 'connected') return
-    if (this.wsClosed()) {
-      this.forceZombieReconnect('status was connected but the WebSocket is dead')
+  private async sweepTranscripts(force = false): Promise<void> {
+    const writer = this.transcripts
+    if (!writer || this.config.get().whatsapp.syncTranscripts === false) return
+    const now = Date.now()
+    if (!force && now - this.lastTranscriptSweep < TRANSCRIPT_SWEEP_COOLDOWN_MS) {
+      // Coalesce: one more sweep once the cooldown passes.
+      const wait = TRANSCRIPT_SWEEP_COOLDOWN_MS - (now - this.lastTranscriptSweep)
+      setTimeout(() => void this.sweepTranscripts(true), wait).unref?.()
       return
     }
-    // Open socket: only investigate after a stretch of TOTAL inbound silence.
-    if (Date.now() - this.lastInboundAt < WhatsAppBridge.INBOUND_STALE_MS) return
-    if (this.probing) return
-    this.probing = true
-    let alive: boolean
+    this.lastTranscriptSweep = now
+    const reader = await this.ensureReader()
+    if (!reader) return
     try {
-      alive = await this.probeConnection()
-    } finally {
-      this.probing = false
-    }
-    // A teardown/reconnect may have run while we awaited the probe.
-    if (this.statusValue !== 'connected' || !this.sock) return
-    if (alive) {
-      this.markInbound()
-      return
-    }
-    this.forceZombieReconnect('open socket but the liveness probe got no response (dead read-path)')
-  }
-
-  /**
-   * Active liveness probe: a real authenticated round-trip (`onWhatsApp` on the
-   * linked account's OWN number) bounded by {@link WhatsAppBridge.PROBE_TIMEOUT_MS}.
-   * Resolves true only if the server actually answered — the definitive test
-   * that the SESSION (not merely the TCP socket) is alive. Conservative: if we
-   * can't probe (no socket / number / api) we assume alive, so a missing probe
-   * capability never triggers a reconnect on a false signal.
-   */
-  private async probeConnection(): Promise<boolean> {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const sock = this.sock as any
-    if (!sock || typeof sock.onWhatsApp !== 'function') return true
-    const digits = this.me?.jid ? phoneDigits(normalizeJid(this.me.jid)) : ''
-    if (!digits) return true
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error('probe timeout')), WhatsAppBridge.PROBE_TIMEOUT_MS)
-    })
-    try {
-      const res = await Promise.race([sock.onWhatsApp(`${digits}@s.whatsapp.net`), timeout])
-      return Array.isArray(res)
+      const jids = reader
+        .listChats({ withMessagesOnly: true })
+        .map((c) => normalizeJid(c.jid))
+        .filter((j) => j && !isBroadcastJid(j))
+      const written = await writer.writeAll([...new Set(jids)])
+      if (written > 0) logEvent('whatsapp', 'transcripts.written', { chats: written }, 'info')
     } catch (err) {
-      log.warn('whatsapp liveness probe failed', err)
-      return false
-    } finally {
-      if (timer) clearTimeout(timer)
+      log.warn('whatsapp transcript sweep failed', err)
     }
   }
 
-  // ── contacts ─────────────────────────────────────────────────────────────
-  /**
-   * Derive the CANONICAL contact jid from a Baileys contact record (which may
-   * carry `id` [phone OR lid], `jid` [phone form], and `lid` [lid form]),
-   * recording any LID↔phone pairing along the way. Prefers the phone identity so
-   * the same person never fragments into a LID thread + a phone thread.
-   */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private canonicalContactJid(c: any): string | undefined {
-    const idNorm = typeof c?.id === 'string' ? normalizeJid(c.id) : undefined
-    const phoneField = typeof c?.jid === 'string' && isPhoneJid(c.jid) ? normalizeJid(c.jid) : undefined
-    const lidField = typeof c?.lid === 'string' && isLidJid(c.lid) ? normalizeJid(c.lid) : undefined
-    const phone = phoneField ?? (idNorm && isPhoneJid(idNorm) ? idNorm : undefined)
-    const lid = lidField ?? (idNorm && isLidJid(idNorm) ? idNorm : undefined)
-    this.rememberLid(lid, phone)
-    return phone ?? lid ?? idNorm
+  private scheduleTranscript(jid: string): void {
+    if (this.config.get().whatsapp.syncTranscripts === false) return
+    this.transcripts?.schedule(normalizeJid(jid))
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private ingestContacts(list: any[]): void {
-    if (!Array.isArray(list)) return
-    let changed = false
-    for (const c of list) {
-      const jid = this.canonicalContactJid(c)
-      // Skip groups/broadcast here — groups arrive via groups.upsert/chats and
-      // are tracked as their own `group` threads.
-      if (!jid || isGroupJid(jid) || isBroadcastJid(jid)) continue
-      const meta = jidMeta(jid)
-      // Prefer a real saved/business name, then the contact's push name, then the
-      // resolved display. Never downgrade a known name to a bare number.
-      const realName = c.name || c.verifiedName || c.notify
-      const existing = this.contactMap.get(jid)
-      const name = realName || existing?.name || this.computeDisplay(jid, meta.isLid ? undefined : meta.display)
-      const contact: WhatsAppContact = {
-        jid,
-        name,
-        status: existing?.status ?? 'known_unchatted',
-        lastActiveAt: existing?.lastActiveAt,
-        paused: this.paused.has(jid),
-        quarantined: this.quarantined.has(jid),
-        unread: existing?.unread ?? 0,
-        phone: meta.phone,
-        country: meta.country,
-        flag: meta.flag,
-        kind: 'dm',
-        lid: isLidJid(jid) ? jid : existing?.lid,
-        display: this.computeDisplay(jid, name)
-      }
-      this.contactMap.set(jid, contact)
-      this.persistContact(contact)
-      changed = true
-    }
-    if (changed) this.emitContacts()
-  }
-
-  /** Mark a 1:1 contact engaged (they messaged, or we messaged them). `jid` is
-   *  expected already-resolved by the caller; re-resolving is idempotent. */
-  private markEngaged(jid?: string, name?: string): void {
-    if (!jid) return
-    const resolved = this.resolveJid(jid)
-    if (isGroupJid(resolved) || isBroadcastJid(resolved)) return
-    const meta = jidMeta(resolved)
-    const existing = this.contactMap.get(resolved)
-    const keptName = existing?.name && existing.name !== meta.display ? existing.name : undefined
-    const finalName = name || keptName || this.computeDisplay(resolved, meta.isLid ? undefined : meta.display)
-    const contact: WhatsAppContact = {
-      jid: resolved,
-      name: finalName,
-      status: 'engaged',
-      lastActiveAt: Date.now(),
-      paused: this.paused.has(resolved),
-      quarantined: this.quarantined.has(resolved),
-      unread: existing?.unread ?? 0,
-      phone: meta.phone,
-      country: meta.country,
-      flag: meta.flag,
-      kind: 'dm',
-      lid: isLidJid(resolved) ? resolved : existing?.lid,
-      display: this.computeDisplay(resolved, finalName)
-    }
-    this.contactMap.set(resolved, contact)
-    this.persistContact(contact)
-    this.emitContacts()
-  }
-
-  /** Fold the synced chat list into engaged threads. A chat may be a 1:1 OR a
-   *  group; group chats are tracked as `group` threads (subject = chat name). */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private ingestChats(list: any[]): void {
-    if (!Array.isArray(list)) return
-    let changed = false
-    for (const c of list) {
-      const rawJid = typeof c?.id === 'string' ? c.id : undefined
-      if (!rawJid || isBroadcastJid(rawJid)) continue
-      const lastActive = c.conversationTimestamp ? Number(c.conversationTimestamp) * 1000 : undefined
-      if (isGroupJid(rawJid)) {
-        // A group chat entry: track it as a group thread using the chat name as
-        // the subject (groups.upsert/groupFetchAllParticipating fill richer data).
-        if (this.upsertGroupContact(normalizeJid(rawJid), c.name, undefined, lastActive)) changed = true
-        continue
-      }
-      const jid = this.resolveJid(rawJid)
-      const meta = jidMeta(jid)
-      const existing = this.contactMap.get(jid)
-      const chatName = c.name || c.notify
-      const keptName = existing?.name && existing.name !== meta.display ? existing.name : undefined
-      const name = chatName || keptName || this.computeDisplay(jid, meta.isLid ? undefined : meta.display)
-      const contact: WhatsAppContact = {
-        jid,
-        name,
-        status: 'engaged',
-        lastActiveAt: lastActive ?? existing?.lastActiveAt ?? Date.now(),
-        paused: this.paused.has(jid),
-        quarantined: this.quarantined.has(jid),
-        unread: existing?.unread ?? 0,
-        phone: meta.phone,
-        country: meta.country,
-        flag: meta.flag,
-        kind: 'dm',
-        lid: isLidJid(jid) ? jid : existing?.lid,
-        display: this.computeDisplay(jid, name)
-      }
-      this.contactMap.set(jid, contact)
-      this.persistContact(contact)
-      changed = true
-    }
-    if (changed) this.emitContacts()
-  }
-
-  // ── groups ───────────────────────────────────────────────────────────────
-  /** Upsert a group thread into the contact registry. Returns true if changed.
-   *  Keeps the richest known subject (never downgrades a real name to a label). */
-  private upsertGroupContact(
-    groupJid: string,
-    subject?: string,
-    participantCount?: number,
-    lastActiveAt?: number
-  ): boolean {
-    if (!isGroupJid(groupJid)) return false
-    const existing = this.contactMap.get(groupJid)
-    // A group is INACTIVE (held) by default — the agent must be @-tagged to
-    // join, so it never auto-replies in a group it was merely added to. For a
-    // group we reuse the `paused` flag INVERTED: paused ⇔ not active. A NEW group
-    // is added to `paused` on first sight so the default is silent. (A persisted
-    // group reloads its paused/active state from disk via loadPersistedContacts.)
-    if (!existing && !this.paused.has(groupJid)) this.paused.add(groupJid)
-    const name = subject?.trim() || existing?.name || 'Group chat'
-    const contact: WhatsAppContact = {
-      jid: groupJid,
-      name,
-      status: 'engaged',
-      lastActiveAt: lastActiveAt ?? existing?.lastActiveAt ?? Date.now(),
-      paused: this.paused.has(groupJid),
-      quarantined: this.quarantined.has(groupJid),
-      unread: existing?.unread ?? 0,
-      kind: 'group',
-      participantCount: participantCount ?? existing?.participantCount,
-      display: participantCount ? `${participantCount} members` : (existing?.display ?? 'Group')
-    }
-    this.contactMap.set(groupJid, contact)
-    this.persistContact(contact)
-    return true
-  }
-
-  /** Ingest a batch of Baileys group metadata objects (groups.upsert/update). */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private ingestGroups(list: any[]): void {
-    if (!Array.isArray(list)) return
-    let changed = false
-    for (const g of list) {
-      const jid = typeof g?.id === 'string' ? normalizeJid(g.id) : undefined
-      if (!jid || !isGroupJid(jid)) continue
-      const size = typeof g?.size === 'number' ? g.size : Array.isArray(g?.participants) ? g.participants.length : undefined
-      if (this.upsertGroupContact(jid, g.subject, size)) changed = true
-      // Keep the participant roster (name + number + admin) so the agent can be
-      // told who's present and @mention them — this was previously discarded.
-      if (Array.isArray(g?.participants)) this.captureParticipants(jid, g.participants)
-    }
-    if (changed) this.emitContacts()
-  }
-
-  /** Map + store a group's raw Baileys participant list as roster members
-   *  (jid + resolved name + phone digits + admin). */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private captureParticipants(groupJid: string, raw: any[]): void {
-    const members: Array<{ jid: string } & RosterMember> = []
-    for (const p of raw) {
-      const rawId = typeof p?.id === 'string' ? p.id : typeof p?.jid === 'string' ? p.jid : ''
-      if (!rawId) continue
-      const jid = normalizeJid(rawId)
-      // Prefer the phone form (a LID participant resolves to its phone jid when known).
-      const phoneJid = isPhoneJid(jid) ? jid : this.resolveJid(jid)
-      const phone = isPhoneJid(phoneJid) ? phoneDigits(phoneJid) : undefined
-      const admin = p?.admin === 'admin' || p?.admin === 'superadmin' || p?.isAdmin === true || p?.isSuperAdmin === true
-      // NOTE: the name is resolved LAZILY in groupInfo(), not frozen here. Group
-      // metadata arrives at connect — before any pushName has been learned — so
-      // snapshotting the name here permanently pinned every member to their bare
-      // number even after we later learned who they are.
-      members.push({ jid, name: '', phone, admin })
-    }
-    if (members.length > 0) this.groupParticipants.set(groupJid, members)
-  }
-
-  /**
-   * Group session info for the agent: subject, participant count, and the roster
-   * (each member's name, phone number, jid, admin flag) so it knows who is in
-   * the group and can @mention them. Returns null for a non-group / unknown jid.
-   */
-  groupInfo(jid: string): { jid: string; subject: string; count: number; participants: Array<{ jid: string } & RosterMember> } | null {
-    const gjid = normalizeJid(jid)
-    if (!isGroupJid(gjid)) return null
-    const contact = this.contactMap.get(gjid)
-    const roster = this.groupParticipants.get(gjid) ?? []
-    if (!contact && roster.length === 0) return null
-    // Resolve each member's name AT READ TIME so names learned since the group
-    // metadata arrived (address-book sync, or a pushName from any message they
-    // sent) are reflected — that is what lets the agent tag people by name.
-    const participants = roster.map((m) => ({ ...m, name: m.name?.trim() || this.senderName(m.jid) }))
+  /** What a transcript needs to label a chat's rows. */
+  private describeForTranscript(jid: string): {
+    jid: string
+    title: string
+    kind: 'dm' | 'group'
+    ownerName: string
+    speakerOf: (m: WaStoreMessage) => string
+    authorOf: (m: WaStoreMessage) => WaAuthor
+  } | null {
+    const group = isGroupJid(jid)
+    const contact = this.contactMap.get(jid)
+    const title = contact?.name || (group ? 'Group chat' : this.computeDisplay(jid))
+    const legacy = this.legacyAgentTexts(jid)
     return {
-      jid: gjid,
-      subject: contact?.name ?? 'Group chat',
-      count: contact?.participantCount ?? participants.length,
-      participants
-    }
-  }
-
-  /** Actively fetch every group the account participates in. Best-effort +
-   *  bounded: a failure is logged (and retried once) but never blocks connect. */
-  private async syncGroups(retry = true): Promise<void> {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const sock = this.sock as any
-    if (!sock || typeof sock.groupFetchAllParticipating !== 'function') return
-    try {
-      const all = (await sock.groupFetchAllParticipating()) as Record<string, { id?: string; subject?: string; size?: number; participants?: unknown[] }>
-      const groups = Object.values(all ?? {})
-      if (groups.length > 0) this.ingestGroups(groups)
-      log.info('synced', groups.length, 'whatsapp groups')
-    } catch (err) {
-      log.warn('group sync failed', err)
-      // Self-recovery: one delayed retry (the socket may still be settling on a
-      // fresh link). Never surface to the user — groups also arrive via events.
-      if (retry) setTimeout(() => { void this.syncGroups(false) }, 5_000)
-    }
-  }
-
-  /** Best-known display name for a group participant. */
-  private senderName(participantJid: string | undefined, pushName?: string): string {
-    if (!participantJid) return pushName?.trim() || 'Someone'
-    const resolved = this.resolveJid(participantJid)
-    const known = this.contactMap.get(resolved)?.name
-    // A stored "name" that is really just the number is NOT a name: prefer the
-    // live pushName over it, so the agent says "Ravi" instead of "+9193…".
-    if (known && !isNumericName(known)) return known
-    return pushName?.trim() || known || this.computeDisplay(resolved)
-  }
-
-  /**
-   * LEARN a person's display name from a message's `pushName` (the name they set
-   * on their own WhatsApp) and persist it.
-   *
-   * Why this matters: the owner's ADDRESS-BOOK names live on the phone and only
-   * reach us through app-state sync, which can be absent or incomplete — leaving
-   * the agent staring at bare numbers, unable to say who sent what or whom to
-   * @mention. Every inbound message, however, carries `pushName`. Capturing it
-   * gives every active participant a real name within one message, with no
-   * dependency on the address book at all.
-   *
-   * Never DOWNGRADES: a real stored name (address book) is kept over a pushName,
-   * and a numeric placeholder is always replaced by a real name.
-   */
-  private learnPushName(participantJid: string | undefined, pushName?: string): void {
-    const clean = pushName?.trim()
-    if (!participantJid || !clean || isNumericName(clean)) return
-    const jid = this.resolveJid(participantJid)
-    if (isGroupJid(jid) || isBroadcastJid(jid)) return
-    const existing = this.contactMap.get(jid)
-    // Keep an already-known REAL name (the address book wins over a pushName).
-    if (existing?.name && !isNumericName(existing.name)) return
-    const meta = jidMeta(jid)
-    const contact: WhatsAppContact = {
-      ...(existing ?? {
-        status: 'known_unchatted' as const,
-        paused: this.paused.has(jid),
-        quarantined: this.quarantined.has(jid),
-        unread: 0,
-        kind: 'dm' as const
-      }),
       jid,
-      name: clean,
-      phone: meta.phone,
-      country: meta.country,
-      flag: meta.flag,
-      lid: isLidJid(jid) ? jid : existing?.lid,
-      display: clean
+      title,
+      kind: group ? 'group' : 'dm',
+      ownerName: this.ownerName(),
+      speakerOf: (m) => (group ? this.senderName(this.senderJidOf(m, jid)) : title),
+      authorOf: (m) => this.authorOfRow(m, legacy)
     }
-    this.contactMap.set(jid, contact)
-    this.persistContact(contact)
-    logEvent('whatsapp', 'contact.name_learned', { jid: redactJid(jid), source: 'pushName' })
-    this.emitContacts()
   }
 
   /**
-   * Handle one inbound GROUP message:
-   *  1. attribute the sender and store it in the group thread (readable
-   *     multi-party history + context to seed from);
-   *  2. detect an agent directive (`@tag` mention, native @-mention, `_hold`,
-   *     `_resume`) — see {@link parseAgentDirective};
-   *  3. an authorized mention ACTIVATES the group (agent joins) and answers; a
-   *     `_hold` deactivates it; while ACTIVE the agent replies to participants'
-   *     messages too (but never talks over the owner's own untagged messages).
-   *
-   * A group is INACTIVE by default (reuses the `paused` flag inverted), so the
-   * agent stays silent in every group until the owner (or, when
-   * `groupAllowAnyone`, any participant) summons it.
+   * Pull OLDER history for the most active chats, one on-demand request per chat
+   * per run, spaced out. WhatsApp only pushes a bounded window at link time; this
+   * is how older messages reach the store (and so the transcripts) afterwards.
    */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private onGroupMessage(m: any, groupJid: string): void {
-    const text = extractText(m.message)
-    if (!text) return
-    const gjid = normalizeJid(groupJid)
-    const fromMe = Boolean(m.key?.fromMe)
+  private async deepHistorySync(): Promise<void> {
+    const wa = this.config.get().whatsapp
+    if (wa.deepHistorySync === false || this.deepHistoryRunning || !this.runtime) return
+    const reader = await this.ensureReader()
+    if (!reader) return
+    this.deepHistoryRunning = true
+    try {
+      const chats = reader
+        .listChats({ withMessagesOnly: true })
+        .map((c) => c.jid)
+        .filter((j) => j && !isBroadcastJid(j) && !this.historyRequested.has(j))
+        .slice(0, DEEP_HISTORY_MAX_CHATS)
+      for (const jid of chats) {
+        if (!this.isConnected() || !this.runtime) break
+        this.historyRequested.add(jid)
+        const res = await this.runtime.requestHistory(jid, DEEP_HISTORY_BATCH)
+        if (!res.ok) logEvent('whatsapp', 'history.request_failed', { jid: redactJid(jid), reason: res.message }, 'debug')
+        await new Promise((r) => setTimeout(r, DEEP_HISTORY_SPACING_MS))
+      }
+    } catch (err) {
+      log.warn('whatsapp deep history sync failed', err)
+    } finally {
+      this.deepHistoryRunning = false
+    }
+  }
 
-    // Skip echoes of the agent's OWN sends (tracked ids) — not owner input.
-    if (fromMe) {
-      const id: string | undefined = m.key?.id
-      if (id && this.sentMessageIds.has(id)) { this.sentMessageIds.delete(id); return }
+  /** Build the contact/chat list from the Go bridge's synced store. */
+  private async syncContactsFromStore(): Promise<void> {
+    const reader = await this.ensureReader()
+    if (!reader) return
+    try {
+      let changed = false
+      // Only chats with REAL history become contacts. whatsmeow syncs a `chats`
+      // row for far more than the owner's conversations (status feeds, contacts
+      // never messaged, privacy `@lid` aliases); mapping every row is what filled
+      // the list with hundreds of nameless numbers. Message-backed chats are the
+      // actual address book.
+      for (const chat of reader.listChats({ withMessagesOnly: true })) {
+        const jid = normalizeJid(chat.jid)
+        if (!jid || isBroadcastJid(jid)) continue
+        // Skip privacy-`@lid` aliases in the bulk sync: they render as opaque
+        // "WhatsApp user" duplicates of a real phone contact and are the bulk of
+        // the noise. A live message from a LID still creates its contact on the
+        // fly (onInbound → markEngaged), and identity collapses via `contact.lid`.
+        if (isLidJid(jid)) continue
+        if (isGroupJid(jid)) {
+          if (this.upsertGroupContact(jid, chat.name || undefined, undefined, chat.lastMessageTime || undefined)) changed = true
+          continue
+        }
+        const meta = jidMeta(jid)
+        const existing = this.contactMap.get(jid)
+        const keptName = existing?.name && !isNumericName(existing.name) ? existing.name : undefined
+        const name = chat.name || keptName || this.computeDisplay(jid, meta.isLid ? undefined : meta.display)
+        const contact: WhatsAppContact = {
+          jid,
+          name,
+          status: 'engaged',
+          lastActiveAt: chat.lastMessageTime || existing?.lastActiveAt || Date.now(),
+          paused: this.paused.has(jid),
+          quarantined: this.quarantined.has(jid),
+          phone: meta.phone,
+          country: meta.country,
+          flag: meta.flag,
+          kind: 'dm',
+          lid: isLidJid(jid) ? jid : existing?.lid,
+          display: this.computeDisplay(jid, name)
+        }
+        this.contactMap.set(jid, contact)
+        this.persistContact(contact)
+        changed = true
+      }
+      if (changed) this.emitContacts()
+    } catch (err) {
+      log.warn('whatsapp contact sync failed', err)
+    }
+  }
+
+  /** Backfill recent per-thread history into our tables (persist-only, no bus
+   *  flood) so the conversation panes + group context have history to show. */
+  private async backfillHistory(): Promise<void> {
+    if (this.backfilling) return
+    const now = Date.now()
+    if (now - this.lastBackfillAt < BACKFILL_COOLDOWN_MS) return
+    this.backfilling = true
+    this.lastBackfillAt = now
+    try {
+      const reader = await this.ensureReader()
+      if (!reader) return
+      // Every chat, not just the 40 most recent: the local table backs the
+      // workspace panes and the pre-reader fallback for EVERY conversation.
+      for (const chat of reader.listChats({ withMessagesOnly: true })) {
+        const jid = normalizeJid(chat.jid)
+        if (!jid || isBroadcastJid(jid)) continue
+        const group = isGroupJid(jid)
+        for (const m of reader.listMessages(chat.jid, 100)) {
+          const body = m.content || (m.mediaType ? `[${m.mediaType}]` : '')
+          if (!body || body === THINKING_TEXT) continue
+          let text = body
+          if (group) {
+            text = `${this.groupSpeakerLabel(m, jid)}: ${body}`
+          }
+          this.persistMessage(
+            { jid, direction: m.fromMe ? 'outbound' : 'inbound', text, createdAt: m.timestamp || Date.now() },
+            m.id
+          )
+        }
+        // Yield between chats: this runs on the main process and a large account
+        // has hundreds of them.
+        await new Promise<void>((r) => setImmediate(r))
+      }
+    } catch (err) {
+      log.warn('whatsapp history backfill failed', err)
+    } finally {
+      this.backfilling = false
+    }
+  }
+
+  // ── inbound ─────────────────────────────────────────────────────────────────
+  /** Entry point for one inbound message from the Go bridge. */
+  onInbound(evt: WaRuntimeMessage): void {
+    const rawJid = evt.chatJid
+    if (!rawJid || isBroadcastJid(rawJid)) return
+    if (evt.isGroup || isGroupJid(rawJid)) {
+      this.onGroupMessage(evt)
+      return
+    }
+    const jid = normalizeJid(rawJid)
+    const text = evt.content
+    this.rememberSender(evt)
+    this.scheduleTranscript(jid)
+
+    if (evt.fromMe) {
+      // Skip echoes of our own sends (tracked ids), else treat as owner takeover.
+      if (evt.id && this.sentMessageIds.has(evt.id)) {
+        this.sentMessageIds.delete(evt.id)
+        return
+      }
+      // OWNER CONTROL COMMANDS (`/model`, `/context`). `fromMe` is set by the
+      // authenticated device, so this is the one signal on WhatsApp that proves the
+      // OWNER wrote the message — which is why commands are gated on it and not on
+      // the allowlist. A contact cannot forge it, so they can never reach a command
+      // that changes app-wide settings.
+      //
+      // Returning here also keeps the command from being misread as an owner
+      // TAKEOVER: the owner was talking to Codexa, not stepping into the
+      // conversation, so auto-reply must not go on cooldown.
+      if (text && this.tryOwnerCommand(jid, text)) return
+      // OWNER INSTRUCTION: the owner tagging the agent inside a DM ("@jarvis tell
+      // her the price is 400") — or in his own "Message yourself" chat — is him
+      // talking TO the agent, not taking the conversation over. Run a turn that
+      // knows the words are the owner's, instead of going silent for 5 minutes.
+      const wa = this.config.get().whatsapp
+      const directive = text ? parseAgentDirective(text, (wa.agentTag ?? '').trim(), false) : null
+      if (directive?.mentioned && !directive.hold && wa.enabled && wa.autoReply && !this.quarantined.has(jid)) {
+        this.emitMessage({ jid, direction: 'outbound', text, createdAt: evt.timestamp || Date.now() }, evt.id)
+        this.takeoverUntil.delete(jid)
+        const request = directive.cleaned || text
+        this.runOnLane(jid, () => this.process(jid, request, evt, { ownerInstruction: true }), text)
+        return
+      }
+      if (text) {
+        this.takeoverUntil.set(jid, Date.now() + TAKEOVER_COOLDOWN_MS)
+        this.emitMessage({ jid, direction: 'outbound', text, createdAt: evt.timestamp || Date.now() }, evt.id)
+      }
+      return
     }
 
-    // Learn who this participant is FIRST, so the attribution below (and the
-    // group roster the agent reads to @mention people) uses their real name.
-    if (!fromMe) this.learnPushName(m.key?.participant, m.pushName)
-    const who = fromMe ? (this.me?.name?.trim() || 'You') : this.senderName(m.key?.participant, m.pushName)
+    // MEDIA THE AGENT CAN ACTUALLY FETCH.
+    //
+    // Two bugs lived here. (1) Only `image` and `audio` produced a prompt at all,
+    // so a VIDEO, DOCUMENT, sticker or any other attachment fell through to the
+    // "no_text" skip and the agent never ran — the contact got silence. (2) Even
+    // for an image the agent was handed the bare label `[sent a photo]`, which
+    // carries NO handle: `download_media` needs the message id + chat jid, so the
+    // agent had a read tool it could not aim and reported that it could not read
+    // the file. Both are fixed by naming the media AND passing the identifiers plus
+    // an explicit fetch instruction.
+    const mediaNote = this.inboundMediaNote(evt)
+    // A caption keeps the text AND the fetch hint, so the agent can use both.
+    const promptText = text ? (mediaNote ? `${text}\n\n${mediaNote}` : text) : mediaNote
+    if (!promptText) {
+      logEvent('whatsapp', 'inbound.skipped', { jid: redactJid(jid), reason: 'no_text' }, 'info')
+      return
+    }
+    this.markEngaged(jid, evt.senderName)
+    const media = mapMediaKind(evt.mediaType)
+    const fresh = this.emitMessage(
+      {
+        jid,
+        direction: 'inbound',
+        // A media caption stays as the text; a captionless attachment keeps a
+        // bracketed label so the (rare) media-unaware fallback view still reads,
+        // while the media-aware UI hides the label and renders the attachment.
+        text: text || (media ? `[${media}]` : ''),
+        createdAt: evt.timestamp || Date.now(),
+        ...(evt.id ? { waId: evt.id } : {}),
+        ...(media ? { media } : {}),
+        ...(evt.filename ? { mediaFilename: evt.filename } : {})
+      },
+      evt.id
+    )
+    if (!fresh) {
+      logEvent('whatsapp', 'inbound.skipped', { jid: redactJid(jid), reason: 'duplicate' }, 'info')
+      return
+    }
+    // The raw text goes to the turn (the envelope renders the media note itself);
+    // the combined text is what a dead letter keeps.
+    this.runOnLane(jid, () => this.process(jid, text ?? '', evt), promptText)
+  }
+
+  private onGroupMessage(evt: WaRuntimeMessage): void {
+    const text = evt.content ?? ''
+    const media = mapMediaKind(evt.mediaType)
+    // A captionless photo / voice note / sticker is still a message: it used to be
+    // dropped here outright (`if (!text) return`), so it never reached the
+    // history, the transcript, or an active agent.
+    if (!text && !media) return
+    const gjid = normalizeJid(evt.chatJid)
+    const fromMe = evt.fromMe
+    this.rememberSender(evt)
+
+    if (fromMe && evt.id && this.sentMessageIds.has(evt.id)) {
+      this.sentMessageIds.delete(evt.id)
+      return
+    }
+    this.scheduleTranscript(gjid)
+
+    // Owner control commands work in groups too (same `fromMe` proof of identity),
+    // and must never be forwarded to the group as conversation.
+    if (fromMe && text && this.tryOwnerCommand(gjid, text)) return
+
+    if (!fromMe) this.learnPushName(evt.sender, evt.senderName)
+    const who = fromMe ? this.ownerName() : this.senderName(evt.sender, evt.senderName)
     logEvent('whatsapp', 'inbound.message', { jid: redactJid(gjid), kind: 'group', fromMe, chars: text.length })
-    this.upsertGroupContact(gjid, undefined, undefined, Date.now())
-    this.emitMessage({ jid: gjid, direction: fromMe ? 'outbound' : 'inbound', text: `${who}: ${text}`, createdAt: Date.now() }, m.key?.id)
+    this.upsertGroupContact(gjid, evt.chatName || undefined, undefined, evt.timestamp || Date.now())
+    this.emitMessage(
+      {
+        jid: gjid,
+        direction: fromMe ? 'outbound' : 'inbound',
+        text: `${who}: ${text || (media ? `[${media}]` : '')}`,
+        createdAt: evt.timestamp || Date.now(),
+        ...(evt.id ? { waId: evt.id } : {}),
+        ...(media ? { media } : {}),
+        ...(evt.filename ? { mediaFilename: evt.filename } : {})
+      },
+      evt.id
+    )
 
     const wa = this.config.get().whatsapp
     if (!wa.enabled || !wa.autoReply) return
-    // A quarantined group is held like `paused`: logged, never replayed (§2.11).
     if (this.quarantined.has(gjid)) return
 
     const tag = (wa.agentTag ?? '').trim()
-    const dir = parseAgentDirective(text, tag, this.isSelfMentioned(m))
-    const active = !this.paused.has(gjid) // group active ⇔ not held
+    const dir = parseAgentDirective(text, tag, this.isSelfMentioned(evt))
+    const active = !this.paused.has(gjid)
 
     if (dir.mentioned) {
-      // Authorization: the owner (fromMe) may always summon; a participant only
-      // when the owner opted into groupAllowAnyone. Fail-closed otherwise.
       if (!fromMe && !wa.groupAllowAnyone) {
         log.info('whatsapp group mention from non-owner ignored (owner-only)', redactJid(gjid))
         return
@@ -1338,455 +879,89 @@ export class WhatsAppBridge implements IWhatsAppService {
         }
         return
       }
-      // Plain mention or `_resume` → ACTIVATE the group and answer.
       if (!active) this.setPaused(gjid, false)
-      const request = dir.cleaned || (dir.resume ? "I'm back — how can I help?" : 'Hi — how can I help the group?')
-      this.enqueueGroup(gjid, request, who, text, m)
+      // A bare tag carries no request; say so plainly rather than inventing one
+      // in the sender's mouth (it used to read "Hi — how can I help the group?").
+      const request =
+        dir.cleaned ||
+        (dir.resume
+          ? '(they tagged you with _resume — you are active in this group again; acknowledge briefly)'
+          : '(they tagged you without a message — greet briefly and ask what they need)')
+      void this.refreshGroupInfo(gjid)
+      this.enqueueGroup(gjid, request, who, text || request, evt, 'mentioned')
       return
     }
 
-    // Not addressed to the agent. Participate ONLY while active, and never reply
-    // to the owner's own untagged messages (they're steering the conversation).
     if (!active || fromMe) return
-    this.enqueueGroup(gjid, text, who, text, m)
+    void this.refreshGroupInfo(gjid)
+    this.enqueueGroup(gjid, text, who, text || `[${media ?? 'message'}]`, evt, 'ambient')
   }
 
   /**
-   * Download an inbound WhatsApp IMAGE into a bounded `data:` URL so it reaches
-   * the vision model through the SAME normalized path as a desktop/browser
-   * screenshot: ChatService attachment → live memory → Orchestrator →
-   * the ProviderService.stream() preflight gateway (media-type sniff + downscale/transcode) →
-   * provider. ONLY images are forwarded — video/audio/documents stay
-   * text-described (the model can't view them). Best-effort: returns null on a
-   * non-image message, an oversized file, a missing downloader, or ANY download
-   * error, so the caller cleanly falls back to the existing `[sent a photo]`
-   * text label (no regression, never a thrown lane).
+   * Intercept an OWNER control command (`/model`, `/context`) typed into any of the
+   * owner's own WhatsApp chats. Returns true when the text was a command and has
+   * been handled — the caller must then stop processing it as conversation.
+   *
+   * Deliberately handled here, on the inbound path, rather than as an agent tool:
+   * a command must not cost an agent turn (asking a model to change the model is
+   * absurd and burns tokens), must work while another task is mid-flight, and must
+   * be impossible for a contact to reach. Dispatch is fire-and-forget so the
+   * synchronous inbound handler is never blocked by a send.
    */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private async downloadInboundMedia(m: any): Promise<ChatAttachment | null> {
-    if (typeof downloadMediaMessage !== 'function') return null
-    const img = m?.message?.imageMessage
-    const doc = m?.message?.documentMessage
-    const isImg = Boolean(img)
-    const media = img ?? doc
-    if (!media) return null
-    // A document rides through only when the gateway can turn it into model
-    // input (PDF/text). Audio/video/archives sent as a document are left as the
-    // existing `[sent a document]` text label, so a channel never forwards media
-    // that would earn a guaranteed provider rejection.
-    if (!isImg) {
-      const dmime = typeof doc.mimetype === 'string' ? doc.mimetype : ''
-      const dname = typeof doc.fileName === 'string' ? doc.fileName : 'whatsapp-file'
-      if (!isForwardableWhatsAppDoc(dmime, dname)) return null
-    }
-    // Skip an already-too-large blob up front (fileLength is advisory) so we
-    // never pull a huge file just to drop it after the fact.
-    const advertised = Number(media.fileLength ?? 0)
-    if (advertised && advertised > MAX_INBOUND_IMAGE_BYTES) return null
+  private tryOwnerCommand(jid: string, text: string): boolean {
+    const cmd = parseChatCommand(text)
+    if (!cmd || !isChatCommand(cmd.name)) return false
+    void this.runOwnerCommand(jid, cmd.name, cmd.arg)
+    return true
+  }
+
+  private async runOwnerCommand(jid: string, name: string, arg: string): Promise<void> {
     try {
-      const buf = (await downloadMediaMessage(
-        m,
-        'buffer',
-        {},
-        // reuploadRequest lets Baileys re-fetch media whose keys rotated; bound
-        // to the live socket so an expired file can still be pulled.
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        { logger: silentLogger as any, reuploadRequest: this.sock?.updateMediaMessage?.bind(this.sock) }
-      )) as Buffer
-      if (!buf || buf.length === 0 || buf.length > MAX_INBOUND_IMAGE_BYTES) return null
-      if (isImg) {
-        const mime =
-          typeof img.mimetype === 'string' && /^image\//i.test(img.mimetype)
-            ? img.mimetype.split(';')[0]!.trim()
-            : 'image/jpeg'
-        return { name: 'whatsapp-image', mime, kind: 'image', dataUrl: `data:${mime};base64,${buf.toString('base64')}` }
-      }
-      const mime = (typeof doc.mimetype === 'string' ? doc.mimetype.split(';')[0]?.trim() : '') || 'application/octet-stream'
-      const name = typeof doc.fileName === 'string' && doc.fileName ? doc.fileName : 'whatsapp-file'
-      return { name, mime, kind: 'file', dataUrl: `data:${mime};base64,${buf.toString('base64')}` }
-    } catch (err) {
-      log.warn('inbound whatsapp media download failed', err)
-      return null
-    }
-  }
-
-  // ── offline / history sync (messages received while we were away) ───────────
-  /**
-   * Ingest a Baileys history-sync batch (`messaging-history.set` h.messages):
-   * the messages that arrived while the app was OFF or the socket was down,
-   * which the live `messages.upsert` path never sees. Each is persisted (deduped
-   * by wa_id, so repeated syncs never duplicate the chat log), so the workspace
-   * shows recent conversations; NEW inbound DMs are accumulated so a bounded,
-   * debounced catch-up can reply to the ones we missed. History arrives in
-   * chunks — we accumulate across them and decide catch-up once it settles
-   * ({@link scheduleCatchup}), so an answer in a later chunk is seen first.
-   */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private ingestHistoryMessages(messages: any[], opts: { emit?: boolean; source?: string } = {}): void {
-    if (!Array.isArray(messages)) return
-    const source = opts.source ?? 'history'
-    let stored = 0
-    let seen = 0
-    for (const m of messages) {
-      const rawJid: string | undefined = m?.key?.remoteJid
-      const waId: string | undefined = m?.key?.id
-      if (!rawJid || !waId || isBroadcastJid(rawJid)) continue
-      seen++
-      const fromMe = Boolean(m.key?.fromMe)
-      const text = extractText(m.message)
-      const ts = waTs(m)
-      const isGroup = isGroupJid(rawJid)
-      const jid = isGroup ? normalizeJid(rawJid) : this.resolveJid(rawJid)
-
-      // Persist for display, deduped by wa_id. A BULK history replay does not
-      // emit (the view loads persisted history on open, and emitting thousands
-      // of rows would flood IPC); an OFFLINE batch — the handful of messages the
-      // server queued while we were away — DOES emit (`opts.emit`) so the open
-      // workspace conversation updates the moment we reconnect.
-      let isNew = false
-      if (text) {
-        // Offline/history messages are just as good a source of names as live
-        // ones — learn the sender before attributing the line.
-        if (!fromMe) this.learnPushName(isGroup ? m.key?.participant : jid, m.pushName)
-        const displayText = isGroup
-          ? `${fromMe ? (this.me?.name?.trim() || 'You') : this.senderName(m.key?.participant, m.pushName)}: ${text}`
-          : text
-        const row: WhatsAppMessage = { jid, direction: fromMe ? 'outbound' : 'inbound', text: displayText, createdAt: ts }
-        isNew = opts.emit ? this.emitMessage(row, waId) : this.persistMessage(row, waId)
-        if (isNew) {
-          stored++
-          if (isGroup) this.upsertGroupContact(jid, undefined, undefined, ts)
-          else this.markEngaged(jid, m.pushName)
-        }
-        logEvent('whatsapp', 'inbound.stored', {
-          source,
-          jid: redactJid(jid),
-          kind: isGroup ? 'group' : 'dm',
-          dir: fromMe ? 'out' : 'in',
-          chars: text.length,
-          ts,
-          fresh: isNew
-        })
-      }
-
-      // Catch-up accumulation (DMs only — groups require a live @-tag, never a
-      // stale one from history). Track the latest owner reply (from ANY fromMe,
-      // even a previously-seen one) and the latest NEW unanswered inbound.
-      if (!isGroup) {
-        const acc = this.historyAccum.get(jid) ?? { lastFromMeTs: 0 }
-        if (fromMe) acc.lastFromMeTs = Math.max(acc.lastFromMeTs, ts)
-        else if (text && isNew && (!acc.latest || ts > acc.latest.ts)) acc.latest = { text, ts, m }
-        this.historyAccum.set(jid, acc)
-      }
-    }
-    // ALWAYS log the outcome — including "0 new", which is the signal that a
-    // sync ran but the server sent nothing we didn't already have. The old code
-    // only logged when stored > 0, so a sync that delivered nothing looked
-    // identical to a sync that never happened at all.
-    log.info(`whatsapp ${source} sync: ${stored} new message(s) stored (${seen} in batch)`)
-    logEvent('whatsapp', 'sync.batch', { source, batch: messages.length, usable: seen, stored }, 'info')
-    this.scheduleCatchup()
-  }
-
-  /**
-   * Pull the owner's ADDRESS BOOK (saved contact names) from WhatsApp's app-state
-   * store on connect.
-   *
-   * The saved names the owner sees in WhatsApp live on the PHONE and reach a
-   * companion device only through app-state sync — they are NOT part of the
-   * message stream. Without this the contact registry fills with `+91…`
-   * placeholders (the observed state: 289 of 299 contacts had no name), so the
-   * agent could not say who sent what, and had no names to @mention in a group.
-   *
-   * `resyncAppState` re-fetches those collections and emits `contacts.upsert`,
-   * which {@link ingestContacts} already turns into named contacts. Best-effort:
-   * an unsupported build or a failed patch just logs and leaves the pushName-based
-   * naming (see {@link learnPushName}) as the fallback.
-   */
-  private async resyncContacts(): Promise<void> {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const sock = this.sock as any
-    if (!sock || typeof sock.resyncAppState !== 'function') {
-      logEvent('whatsapp', 'contacts.resync.skipped', { reason: sock ? 'unsupported' : 'no_socket' }, 'info')
-      return
-    }
-    // `critical_unblock_low` carries the contact list; the `regular*` collections
-    // carry chat/contact mutations that also name people.
-    const collections = ['critical_unblock_low', 'regular_high', 'regular_low']
-    for (const name of collections) {
-      if (!this.sock || !this.activeEnabled) return
-      try {
-        await sock.resyncAppState([name], false)
-        logEvent('whatsapp', 'contacts.resync', { collection: name }, 'info')
-      } catch (err) {
-        // A single collection can fail (missing app-state key) without harming
-        // the others — never let it break the connection.
-        log.warn(`whatsapp contact resync failed for ${name}:`, (err as Error)?.message)
-        logEvent('whatsapp', 'contacts.resync.failed', { collection: name, error: (err as Error)?.message }, 'info')
-      }
-    }
-    const named = [...this.contactMap.values()].filter((c) => c.kind !== 'group' && c.name && !isNumericName(c.name)).length
-    log.info(`whatsapp address book: ${named} of ${this.contactMap.size} contacts have a real name`)
-    logEvent('whatsapp', 'contacts.resync.done', { named, total: this.contactMap.size }, 'info')
-  }
-
-  /**
-   * Ask WhatsApp for a shallow window of older history for the threads that
-   * matter, so RESTARTING the app back-fills context instead of requiring a
-   * relink (see the {@link BACKFILL_TARGET_MESSAGES} block comment for why the
-   * push-based history sync alone is not enough).
-   *
-   * Results arrive asynchronously through `messaging-history.set` →
-   * {@link ingestHistoryMessages}, which persists them deduped by wa_id, so this
-   * method only issues requests. Every failure mode is non-fatal: no store, no
-   * socket, an older Baileys without the API, or a rejected request all just log
-   * and leave the existing behavior untouched.
-   *
-   * LIMITATION worth knowing: a request must be ANCHORED on a message we already
-   * hold (WhatsApp fetches what came *before* a known message), so a thread with
-   * no stored messages cannot be back-filled — there is no protocol call that
-   * says "give me this chat from scratch" outside the one-time link bundle.
-   */
-  private async backfillHistory(): Promise<void> {
-    if (this.backfilling) return
-    const sock = this.sock
-    if (!this.store || !sock || !this.activeEnabled) {
-      logEvent('whatsapp', 'backfill.skipped', { reason: !this.store ? 'no_store' : !sock ? 'no_socket' : 'disabled' }, 'info')
-      return
-    }
-    if (typeof sock.fetchMessageHistory !== 'function') {
-      // Older Baileys build without on-demand history sync.
-      logEvent('whatsapp', 'backfill.skipped', { reason: 'unsupported' }, 'info')
-      return
-    }
-    const since = Date.now() - this.lastBackfillAt
-    if (this.lastBackfillAt > 0 && since < BACKFILL_COOLDOWN_MS) {
-      logEvent('whatsapp', 'backfill.skipped', { reason: 'cooldown', sinceMs: since })
-      return
-    }
-    this.backfilling = true
-    this.lastBackfillAt = Date.now()
-    try {
-      // Let the connection settle first: the offline queue lands right after
-      // `open`, and those messages may already cover what we'd request.
-      await delayMs(BACKFILL_START_DELAY_MS)
-      if (this.sock !== sock || !this.activeEnabled) {
-        logEvent('whatsapp', 'backfill.skipped', { reason: 'socket_changed' }, 'info')
+      if (name === 'context') {
+        await this.send(jid, renderContextReport(this.contextByJid.get(jid), this.config.get().provider.model.trim()))
         return
       }
-      let anchors: Array<{ jid: string; waId: string; fromMe: boolean; createdAt: number; count: number }>
-      try {
-        anchors = this.store.historyAnchors(MAX_BACKFILL_THREADS * 4)
-      } catch (err) {
-        log.warn('whatsapp backfill: could not read history anchors', err)
+      if (!this.provider) {
+        await this.send(jid, 'Model switching is not available on this build.')
         return
       }
-      // Only threads that are actually SHALLOW need topping up; a thread that
-      // already holds the target depth is left alone (keeps the run cheap).
-      const targets = anchors.filter((a) => a.waId && a.count < BACKFILL_TARGET_MESSAGES).slice(0, MAX_BACKFILL_THREADS)
-      log.info(
-        `whatsapp history backfill: requesting ${BACKFILL_TARGET_MESSAGES} older message(s) for ${targets.length} thread(s)` +
-          ` (${anchors.length} candidate thread(s))`
-      )
-      logEvent(
-        'whatsapp',
-        'backfill.start',
-        { candidates: anchors.length, requesting: targets.length, perThread: BACKFILL_TARGET_MESSAGES },
-        'info'
-      )
-      for (const a of targets) {
-        if (this.sock !== sock || !this.activeEnabled) return
-        try {
-          await sock.fetchMessageHistory(
-            BACKFILL_TARGET_MESSAGES,
-            { remoteJid: a.jid, id: a.waId, fromMe: a.fromMe },
-            a.createdAt
-          )
-          logEvent('whatsapp', 'backfill.request', { jid: redactJid(a.jid), held: a.count, want: BACKFILL_TARGET_MESSAGES }, 'info')
-        } catch (err) {
-          // A single rejected request must not abort the rest.
-          log.warn('whatsapp backfill request failed', redactJid(a.jid), err)
-          logEvent('whatsapp', 'backfill.failed', { jid: redactJid(a.jid), error: (err as Error)?.message }, 'info')
-        }
-        await delayMs(BACKFILL_SPACING_MS)
-      }
-      logEvent('whatsapp', 'backfill.done', { requested: targets.length }, 'info')
+      await this.send(jid, await handleModelCommand({ provider: this.provider, config: this.config }, arg))
     } catch (err) {
-      log.warn('whatsapp history backfill failed', err)
-    } finally {
-      this.backfilling = false
-    }
-  }
-
-  private scheduleCatchup(): void {
-    if (this.catchupTimer) clearTimeout(this.catchupTimer)
-    this.catchupTimer = setTimeout(() => { this.catchupTimer = null; this.runCatchup() }, HISTORY_SETTLE_MS)
-    this.catchupTimer.unref?.()
-  }
-
-  /**
-   * Once the history sync settles, reply to the messages that arrived while we
-   * were away: the latest NEW, UNANSWERED, RECENT inbound per DM — bounded to
-   * {@link MAX_CATCHUP_CHATS} so a long absence can't trigger a reply storm.
-   * Each runs through the normal per-JID lane + all reply gates (autoReply /
-   * allowlist / paused / quarantine / rate-limit) via {@link enqueue}, so
-   * nothing here bypasses them.
-   */
-  private runCatchup(): void {
-    const now = Date.now()
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const candidates: Array<{ jid: string; text: string; ts: number; m: any }> = []
-    for (const [jid, acc] of this.historyAccum) {
-      const li = acc.latest
-      if (!li) continue
-      if (li.ts <= acc.lastFromMeTs) continue // already answered (by owner or agent)
-      if (now - li.ts > CATCHUP_WINDOW_MS) continue // too old to reply now
-      candidates.push({ jid, text: li.text, ts: li.ts, m: li.m })
-    }
-    const considered = this.historyAccum.size
-    this.historyAccum.clear()
-    if (candidates.length === 0) {
-      // Why nothing was answered: every accumulated thread was already answered,
-      // or its newest missed message was older than the catch-up window.
-      logEvent('whatsapp', 'catchup.none', { threads: considered, windowMs: CATCHUP_WINDOW_MS }, 'info')
-      return
-    }
-    candidates.sort((a, b) => b.ts - a.ts) // newest missed first
-    const chosen = candidates.slice(0, MAX_CATCHUP_CHATS)
-    const skipped = candidates.length - chosen.length
-    log.info('whatsapp catch-up: replying to', chosen.length, 'missed conversation(s)', skipped > 0 ? `(${skipped} older skipped)` : '')
-    logEvent('whatsapp', 'catchup.run', { threads: considered, candidates: candidates.length, replying: chosen.length, skipped }, 'info')
-    for (const c of chosen) {
-      logEvent('whatsapp', 'catchup.reply', { jid: redactJid(c.jid), ageMs: Date.now() - c.ts, chars: c.text.length }, 'info')
-      this.enqueue(c.jid, c.text, c.m)
-    }
-  }
-
-  // ── inbound messages ───────────────────────────────────────────────────────
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private onMessages(payload: any): void {
-    // Any messages.upsert — even a non-'notify' batch — proves the server is
-    // still pushing to us: refresh the heartbeat before any filtering below.
-    this.markInbound()
-    const type = typeof payload?.type === 'string' ? payload.type : 'unknown'
-    if (!Array.isArray(payload?.messages)) {
-      logEvent('whatsapp', 'inbound.batch.empty', { type })
-      return
-    }
-    const count = payload.messages.length
-
-    // ── THE OFFLINE-DELIVERY FIX ────────────────────────────────────────────
-    // Baileys labels a batch 'notify' for a LIVE message and 'append' for one
-    // the server had QUEUED because we were offline
-    // (messages-recv: `upsertMessage(msg, node.attrs.offline ? 'append' :
-    // 'notify')`). This handler used to `return` on anything that wasn't
-    // 'notify', so EVERY message that arrived while the app was closed or the
-    // socket was down was silently discarded — the workspace never updated on
-    // boot, and people who messaged while we were away never got a reply. Worse,
-    // the log line sat BELOW that early return, so the drop left no trace at all.
-    //
-    // Offline batches now go through the history/catch-up path, which persists
-    // (deduped by wa_id), emits to the open conversation, and lets the bounded,
-    // debounced catch-up decide which missed DMs to answer — through the SAME
-    // reply gates as a live message, so nothing here bypasses them.
-    if (type === 'append') {
-      log.info(`whatsapp offline delivery: ${count} queued message(s) received`)
-      logEvent('whatsapp', 'inbound.batch', { type, count, offline: true }, 'info')
-      this.ingestHistoryMessages(payload.messages, { emit: true, source: 'offline' })
-      return
-    }
-
-    if (type !== 'notify') {
-      // Any other batch kind is not a deliverable message (Baileys internal
-      // append/replace flows). Logged — never silently dropped again.
-      logEvent('whatsapp', 'inbound.batch.ignored', { type, count }, 'info')
-      return
-    }
-
-    // Visibility: log every real-time inbound batch so "not receiving messages"
-    // is diagnosable from the logs — no log line here for a message you sent
-    // means the socket isn't actually delivering (a dead/zombie link), not a
-    // downstream filter.
-    log.info('whatsapp inbound:', count, 'message(s) received')
-    logEvent('whatsapp', 'inbound.batch', { type, count, offline: false }, 'info')
-    for (const m of payload.messages) {
-      const rawJid: string | undefined = m?.key?.remoteJid
-      if (!rawJid || isBroadcastJid(rawJid)) {
-        logEvent('whatsapp', 'inbound.skipped', { reason: rawJid ? 'broadcast' : 'no_jid' })
-        continue
+      log.error('whatsapp owner command failed', name, err)
+      // The apology send is the last chance to tell the owner anything, so its own
+      // failure is reported rather than dropped — otherwise a broken command and a
+      // broken transport look identical (total silence).
+      try {
+        await this.send(jid, 'Sorry — that command failed.')
+      } catch (sendErr) {
+        swallow(sendErr, 'whatsapp.command_apology_failed', { command: name }, 'warn')
       }
-      if (isGroupJid(rawJid)) { this.onGroupMessage(m, rawJid); continue }
-      const jid = this.resolveJid(rawJid)
-      const text = extractText(m.message)
-      logEvent('whatsapp', 'inbound.message', {
-        jid: redactJid(jid),
-        kind: 'dm',
-        fromMe: Boolean(m.key?.fromMe),
-        chars: text ? text.length : 0,
-        media: !text && m?.message ? Object.keys(m.message)[0] : undefined
-      })
-
-      if (m.key.fromMe) {
-        // Skip echoes of messages WE sent (Baileys re-delivers our own sends as
-        // fromMe). Otherwise every agent reply would look like the owner taking
-        // over the thread — pausing auto-reply for 5 min and double-posting.
-        const id: string | undefined = m.key?.id
-        if (id && this.sentMessageIds.has(id)) {
-          this.sentMessageIds.delete(id)
-          continue
-        }
-        // A genuine owner reply from their own phone → take over this thread
-        // briefly so the agent doesn't talk over the owner.
-        if (text) {
-          this.takeoverUntil.set(jid, Date.now() + TAKEOVER_COOLDOWN_MS)
-          this.emitMessage({ jid, direction: 'outbound', text, createdAt: Date.now() }, m.key?.id)
-        }
-        continue
-      }
-
-      if (!text) {
-        // A media-only message with no caption carries no prompt for the agent.
-        logEvent('whatsapp', 'inbound.skipped', { jid: redactJid(jid), reason: 'no_text' }, 'info')
-        continue
-      }
-      this.markEngaged(jid, m.pushName)
-      // Pass the WhatsApp message id so a later history re-sync of this same
-      // message dedups (no duplicate row / re-reply).
-      const fresh = this.emitMessage({ jid, direction: 'inbound', text, createdAt: Date.now() }, m.key?.id)
-      if (!fresh) {
-        // Already stored (the server re-delivered it) — logged, not re-answered.
-        logEvent('whatsapp', 'inbound.skipped', { jid: redactJid(jid), reason: 'duplicate' }, 'info')
-        continue
-      }
-      // Pass the raw message node so the lane can download any inbound image and
-      // forward it to the vision model (best-effort — see downloadInboundImage).
-      this.enqueue(jid, text, m)
     }
   }
 
-  /** Per-JID FIFO lane: same contact serializes, different contacts parallelize.
-   *  `m` is the raw Baileys message node (carried so the lane can download an
-   *  inbound image after the auth/active gates pass). */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private enqueue(jid: string, text: string, m?: any): void {
-    this.runOnLane(jid, () => this.process(jid, text, m), text)
+  private isSelfMentioned(evt: WaRuntimeMessage): boolean {
+    if (!Array.isArray(evt.mentions) || evt.mentions.length === 0 || !this.me?.jid) return false
+    const meNorm = normalizeJid(this.me.jid)
+    const meUser = jidUser(meNorm)
+    const lidUser = this.meLid ? jidUser(this.meLid) : ''
+    return evt.mentions.some((j) => {
+      const n = normalizeJid(j)
+      return n === meNorm || jidUser(n) === meUser || (lidUser !== '' && jidUser(n) === lidUser)
+    })
   }
 
-  /** Enqueue a GROUP turn on the same per-JID FIFO lane as DMs. `request` is the
-   *  cleaned prompt (tag stripped); `original` is kept for dead-lettering; `m` is
-   *  the raw Baileys node carried so the lane can forward an inbound image. */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private enqueueGroup(groupJid: string, request: string, sender: string, original: string, m?: any): void {
-    this.runOnLane(groupJid, () => this.processGroup(groupJid, request, sender, m), original)
+  private enqueueGroup(
+    groupJid: string,
+    request: string,
+    sender: string,
+    original: string,
+    evt: WaRuntimeMessage | undefined,
+    engagement: 'mentioned' | 'ambient'
+  ): void {
+    this.runOnLane(groupJid, () => this.processGroup(groupJid, request, sender, evt, engagement), original)
   }
 
-  /**
-   * Run one agent turn on the per-JID serialization lane, with the shared
-   * failure handling: record the failure (quarantine streak), report it over the
-   * error contract, send the contact/group a generic apology, and dead-letter
-   * the original inbound so it's recoverable. Same-JID turns serialize; different
-   * JIDs run in parallel.
-   */
+  /** Per-JID FIFO lane: same contact serializes, different contacts parallelize. */
   private runOnLane(jid: string, task: () => Promise<void>, original: string): void {
     const prev = this.lanes.get(jid) ?? Promise.resolve()
     const next = prev
@@ -1803,42 +978,35 @@ export class WhatsAppBridge implements IWhatsAppService {
           recoverable: true
         })
         await this.send(jid, 'Sorry — I could not process that message. Please try again.')
-        // §2.12: after the Phase-1 apology + report, dead-letter the crashed
-        // inbound message (bounded retry) so it is recoverable, not dropped.
         this.deadLetter(jid, original, err instanceof Error ? err.message : typeof err === 'string' ? err : 'turn crashed')
       })
       .finally(() => {
-        // Keep only active lanes. Retaining every resolved promise forever made
-        // a 24/7 bridge grow with every contact it had ever seen.
         if (this.lanes.get(jid) === next) this.lanes.delete(jid)
       })
     this.lanes.set(jid, next)
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private async process(jid: string, text: string, m?: any): Promise<void> {
+  private async process(
+    jid: string,
+    text: string,
+    evt?: WaRuntimeMessage,
+    opts: { ownerInstruction?: boolean } = {}
+  ): Promise<void> {
     const wa = this.config.get().whatsapp
     const autoReply = wa.autoReply
+    const ownerTurn = opts.ownerInstruction === true
     const takeoverExpiry = this.takeoverUntil.get(jid) ?? 0
     const onCooldown = takeoverExpiry > Date.now()
-    // Evict this JID's takeover hold once it lapses. Without this, every JID the
-    // owner ever replied to accumulated a dead entry that only cleared on a full
-    // disconnect — a slow unbounded leak on a 24/7 bridge. If the map has grown,
-    // opportunistically sweep every other expired hold too (lazy GC, no timer).
     if (takeoverExpiry !== 0 && !onCooldown) {
       this.takeoverUntil.delete(jid)
       if (this.takeoverUntil.size > 256) {
         const now = Date.now()
-        for (const [k, until] of this.takeoverUntil) {
-          if (until <= now) this.takeoverUntil.delete(k)
-        }
+        for (const [k, until] of this.takeoverUntil) if (until <= now) this.takeoverUntil.delete(k)
       }
     }
-    // A quarantined JID (corrupted/poisoned context) is held like `paused`: the
-    // message is still logged, but the bad context is NOT replayed (§2.11).
-    if (!autoReply || this.paused.has(jid) || this.quarantined.has(jid) || onCooldown) {
-      // Visibility for the "it received my message but never answered" case: name
-      // the EXACT gate that held the reply back instead of returning silently.
+    // The owner's own instruction is not held by the per-contact pause, the
+    // takeover cooldown or the allowlist — those exist to control CONTACTS.
+    if (!autoReply || this.quarantined.has(jid) || (!ownerTurn && (this.paused.has(jid) || onCooldown))) {
       const reason = !autoReply
         ? 'autoreply_off'
         : this.paused.has(jid)
@@ -1846,36 +1014,31 @@ export class WhatsAppBridge implements IWhatsAppService {
           : this.quarantined.has(jid)
             ? 'quarantined'
             : 'owner_takeover'
-      log.info('whatsapp reply held:', reason, redactJid(jid))
       logEvent('whatsapp', 'reply.held', { jid: redactJid(jid), reason }, 'info')
-      return // logged, not answered
+      return
     }
-    // Sender authorization (fail-closed). The `whatsapp` workspace can drive the
-    // autonomous agent + its tools, so only allow-listed contacts are answered.
-    // Unlike Telegram there is no first-contact pairing here — on WhatsApp the
-    // owner is the phone account and inbound senders are arbitrary contacts, so
-    // auto-pairing a stranger would be wrong. Empty list + allowAll off = answer
-    // no one (still logged above). Set whatsapp.allowAll to restore open replies.
-    if (!wa.allowAll && !wa.allowedJids.includes(jid)) {
-      log.info('whatsapp contact not in allowlist; logging without auto-reply', redactJid(jid))
+    if (!isEmptyAllowlist(wa)) this.warnedEmptyAllowlist = false
+    if (!ownerTurn && !isJidAllowed(wa, jid)) {
+      if (isEmptyAllowlist(wa) && !this.warnedEmptyAllowlist) {
+        this.warnedEmptyAllowlist = true
+        reportError(this.bus, {
+          code: 'whatsapp.allowlist_empty',
+          source: 'whatsapp',
+          severity: 'warning',
+          userMessage:
+            'WhatsApp is connected but is not replying to anyone: no contacts are allow-listed. Add contacts to the WhatsApp allowlist (or turn on “reply to all”) in Settings to let the assistant respond.',
+          recoverable: true
+        })
+      }
       logEvent('whatsapp', 'reply.held', { jid: redactJid(jid), reason: 'not_allowlisted', allowed: wa.allowedJids.length }, 'info')
       return
     }
 
-    // Rate limit + bot-to-bot loop guard: if this JID has hit the reply cap
-    // within the sliding window, auto-pause it (the owner can un-pause in the
-    // UI) instead of feeding a runaway back-and-forth. Prevents cost burn and
-    // the WhatsApp ban risk of a machine-gun reply loop.
     const now = Date.now()
-    const recent = (this.replyTimes.get(jid) ?? []).filter((t) => now - t < WhatsAppBridge.RATE_WINDOW_MS)
-    if (recent.length >= WhatsAppBridge.MAX_REPLIES_PER_WINDOW) {
+    const recent = (this.replyTimes.get(jid) ?? []).filter((t) => now - t < RATE_WINDOW_MS)
+    if (recent.length >= MAX_REPLIES_PER_WINDOW) {
       log.warn('whatsapp auto-reply rate cap hit; auto-pausing', redactJid(jid))
-      logEvent(
-        'whatsapp',
-        'reply.held',
-        { jid: redactJid(jid), reason: 'rate_capped', replies: recent.length, windowMs: WhatsAppBridge.RATE_WINDOW_MS },
-        'warn'
-      )
+      logEvent('whatsapp', 'reply.held', { jid: redactJid(jid), reason: 'rate_capped', replies: recent.length }, 'warn')
       this.paused.add(jid)
       this.replyTimes.delete(jid)
       return
@@ -1883,83 +1046,147 @@ export class WhatsAppBridge implements IWhatsAppService {
     recent.push(now)
     this.replyTimes.set(jid, recent)
 
-    try {
-      await this.sock?.sendPresenceUpdate('composing', jid)
-    } catch { /* presence is best-effort */ }
-
-    // Clamp before the turn: inbound text bypasses IPC's security.clamp, so an
-    // oversized message would otherwise enter the agent context unbounded.
-    const clamped = text.length > MAX_INBOUND_CHARS ? text.slice(0, MAX_INBOUND_CHARS) : text
-    // If the inbound message carried an image, download it (bounded, best-effort)
-    // and forward it as a vision attachment. It rides the SAME normalized path
-    // to the provider as any screenshot; a download failure falls back to the
-    // text label alone (the `[sent a photo]` clamp above), never breaking the turn.
-    const media = m ? await this.downloadInboundMedia(m) : null
-    const { taskId } = await this.chat.start('whatsapp', clamped, {
+    const spoken = evt ? await this.transcribeInboundVoice(evt) : null
+    const forAgent = spoken ? `[voice message, transcribed] ${spoken}` : text
+    const clamped = forAgent.length > MAX_INBOUND_CHARS ? forAgent.slice(0, MAX_INBOUND_CHARS) : forAgent
+    const contactName = this.contactMap.get(jid)?.name?.trim() || evt?.senderName?.trim() || this.computeDisplay(jid)
+    const ownerName = this.ownerName()
+    const sender: WaTurnSender = ownerTurn
+      ? { name: ownerName, jid: this.me?.jid ?? jid, phone: this.ownerPhone(), isOwner: true }
+      : {
+          name: contactName,
+          jid,
+          phone: isPhoneJid(jid) ? phoneDigits(jid) || undefined : undefined,
+          isOwner: false
+        }
+    this.turnInfo.set(jid, {
+      chatJid: jid,
+      messageId: evt?.id || undefined,
+      senderJid: sender.jid,
+      senderName: sender.name,
+      isOwner: sender.isOwner,
+      isGroup: false
+    })
+    const media = evt ? await this.prepareInboundMedia(evt, jid) : { attachment: null, note: '' }
+    const prompt = this.buildTurnPrompt({
+      kind: 'dm',
+      jid,
+      chatName: contactName,
+      sender,
+      text: clamped,
+      evt,
+      mediaNote: spoken ? '' : media.note,
+      // EVERY turn: the measured register of this chat (the contact's) and how the
+      // OWNER himself writes here. Without these the model has no calibration for
+      // "short" or for "sounds like Om".
+      contactStyle: ownerTurn ? '' : this.replyStyleBlock(jid, contactName),
+      depth: wa.dmContextDepth ?? 40,
+      ...(ownerTurn ? { engagement: 'owner-instruction' as const } : {})
+    })
+    const { taskId } = await this.chat.start('whatsapp', prompt, {
       conversationId: jid,
-      ...(media ? { attachments: [media] } : {})
+      ...(media.attachment ? { attachments: [media.attachment] } : {})
     })
     this.taskChat.set(taskId, jid)
     this.taskBuf.set(taskId, '')
-    // Post a "thinking" placeholder we'll edit into the reply on done.
-    await this.sendThinkingPlaceholder(jid, taskId)
+    if (wa.thinkingIndicator !== 'none') await this.sendThinkingPlaceholder(jid, taskId)
     await this.awaitTaskWithWatchdog(taskId, jid, text)
   }
 
   /**
-   * Hold a lane until the agent turn `taskId` completes, keeping same-JID order,
-   * with a watchdog: if the agent never emits done/error (crash, dropped event),
-   * cancel the task, notify the recipient, dead-letter the input, and release the
-   * lane so the JID isn't wedged forever. Shared by DM ({@link process}) and
-   * group ({@link processGroup}) turns.
+   * Assemble one turn's user message: situation + attribution legend, the
+   * owner-voice and contact-style calibration, the history the agent has not
+   * seen yet, and the new message. See {@link buildWhatsAppTurnPrompt}.
    */
-  private awaitTaskWithWatchdog(taskId: string, jid: string, original: string): Promise<void> {
-    return new Promise<void>((resolve) => {
-      this.taskResolve.set(taskId, resolve)
-      const watchdog = setTimeout(() => {
-        if (this.taskResolve.has(taskId)) {
-          log.warn('whatsapp task watchdog fired; cancelling + releasing lane', redactJid(jid))
-          // 24/7 unattended: a stalled turn must be recoverable AND visible.
-          // Report it through the error contract and tell the contact instead of
-          // dropping their message silently (S3).
-          reportError(this.bus, {
-            code: 'whatsapp.turn_timeout',
-            source: 'whatsapp',
-            severity: 'warning',
-            userMessage: 'A WhatsApp conversation turn timed out and was cancelled.',
-            recoverable: true
-          })
-          this.recordTurnFailure(jid, 'turn timed out')
-          try { this.chat.cancel(taskId) } catch { /* best-effort */ }
-          void this.send(jid, 'Sorry — that took too long to process and was cancelled. Please try again.')
-          // §2.12: after the Phase-1 apology + report, dead-letter the timed-out
-          // inbound message (bounded retry) so it is recoverable, not dropped.
-          this.deadLetter(jid, original, 'turn timed out')
-          this.finishTask(taskId)
-        }
-      }, WhatsAppBridge.LANE_WATCHDOG_MS)
-      this.laneWatchdogs.set(taskId, watchdog)
+  private buildTurnPrompt(input: {
+    kind: 'dm' | 'group'
+    jid: string
+    chatName: string
+    sender: WaTurnSender
+    text: string
+    evt?: WaRuntimeMessage
+    mediaNote: string
+    contactStyle: string
+    depth: number
+    roster?: string
+    memberCount?: number
+    engagement?: 'mentioned' | 'ambient' | 'owner-instruction'
+  }): string {
+    const { jid, evt } = input
+    const ownerName = this.ownerName()
+    const rows = this.readStoreMessages(jid, Math.max(input.depth, MAX_DELTA_LINES) + 40) ?? []
+    const legacy = this.legacyAgentTexts(jid)
+    const group = input.kind === 'group'
+    const ctxRows: WaContextMessage[] = rows.map((m) => ({
+      id: m.id,
+      timestamp: m.timestamp,
+      content: m.content,
+      mediaType: m.mediaType,
+      filename: m.filename,
+      author: this.authorOfRow(m, legacy),
+      speaker: group ? this.senderName(this.senderJidOf(m, jid)) : input.chatName
+    }))
+    // No store yet (first seconds after linking): fall back to the local table
+    // so the first reply is still grounded.
+    if (ctxRows.length === 0) ctxRows.push(...this.localContextRows(jid, input.chatName))
+    const selection = selectContextLines(ctxRows, {
+      currentId: evt?.id,
+      lastSeen: this.lastSeen.get(jid),
+      seedDepth: input.depth,
+      maxDelta: MAX_DELTA_LINES
+    })
+    const newest = Math.max(selection.newestTs, evt?.timestamp ?? 0)
+    if (newest > 0) this.lastSeen.set(jid, newest)
+    if (this.lastSeen.size > 4000) {
+      const oldest = this.lastSeen.keys().next().value
+      if (oldest !== undefined) this.lastSeen.delete(oldest)
+    }
+
+    let known: string | undefined
+    if (group && !input.sender.isOwner) known = this.knownAbout(input.sender.jid)
+    const sender = known ? { ...input.sender, known } : input.sender
+    const chatDir = this.chatFolder(jid)
+    const quoted = evt?.quotedId ? { id: evt.quotedId, text: evt.quotedText ?? '' } : undefined
+
+    return buildWhatsAppTurnPrompt({
+      kind: input.kind,
+      ownerName,
+      ownerPhone: this.ownerPhone(),
+      chatJid: jid,
+      chatName: input.chatName,
+      memberCount: input.memberCount,
+      sender,
+      messageId: evt?.id || undefined,
+      text: input.text,
+      timestamp: evt?.timestamp,
+      mediaNote: input.mediaNote,
+      quoted,
+      engagement: input.engagement,
+      chatDir,
+      transcriptFile: this.config.get().whatsapp.syncTranscripts === false ? undefined : TRANSCRIPT_FILE,
+      totalMessages: this.reader?.countMessages(jid) || undefined,
+      context: selection,
+      roster: input.roster,
+      contactStyle: input.contactStyle,
+      ownerVoice: this.ownerVoiceBlock(jid, ownerName)
     })
   }
 
-  /**
-   * Run one GROUP turn: apply the same rate-limit/loop guard as DMs (auto-HOLD
-   * the group on a flood), seed the agent with recent group context so it
-   * understands the ongoing multi-party conversation, then run the turn on the
-   * lane. The reply streams out through {@link onAgentEvent} to the group jid.
-   */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private async processGroup(groupJid: string, request: string, sender: string, m?: any): Promise<void> {
+  private async processGroup(
+    groupJid: string,
+    request: string,
+    sender: string,
+    evt: WaRuntimeMessage | undefined,
+    engagement: 'mentioned' | 'ambient'
+  ): Promise<void> {
     const wa = this.config.get().whatsapp
-    // A hold placed AFTER the enqueue (e.g. an owner `_hold` that raced the lane)
-    // or a quarantine must suppress the reply.
     if (!wa.autoReply || this.paused.has(groupJid) || this.quarantined.has(groupJid)) return
 
     const now = Date.now()
-    const recent = (this.replyTimes.get(groupJid) ?? []).filter((t) => now - t < WhatsAppBridge.RATE_WINDOW_MS)
-    if (recent.length >= WhatsAppBridge.MAX_REPLIES_PER_WINDOW) {
+    const recent = (this.replyTimes.get(groupJid) ?? []).filter((t) => now - t < RATE_WINDOW_MS)
+    if (recent.length >= MAX_REPLIES_PER_WINDOW) {
       log.warn('whatsapp group reply rate cap hit; auto-holding', redactJid(groupJid))
-      this.setPaused(groupJid, true) // hold the group (owner can @-tag to resume)
+      this.setPaused(groupJid, true)
       this.replyTimes.delete(groupJid)
       void this.send(groupJid, "I'll step back for a moment — mention me again when you need me.")
       return
@@ -1967,65 +1194,371 @@ export class WhatsAppBridge implements IWhatsAppService {
     recent.push(now)
     this.replyTimes.set(groupJid, recent)
 
-    try { await this.sock?.sendPresenceUpdate('composing', groupJid) } catch { /* best-effort */ }
-
     const subject = this.contactMap.get(groupJid)?.name ?? 'this group'
-    const context = this.buildGroupContext(groupJid, wa.groupContextDepth ?? 25)
-    // Session awareness: tell the agent who is in the group (names + numbers) so
-    // it can @mention participants correctly.
     const info = this.groupInfo(groupJid)
     const roster = info ? formatGroupRoster(info.subject, info.count, info.participants) : ''
-    const clampedReq = request.length > MAX_INBOUND_CHARS ? request.slice(0, MAX_INBOUND_CHARS) : request
-    const prompt = [
-      `You are a participant in the WhatsApp GROUP "${subject}". Several people are talking; each context line is "Sender: message". Reply to the WHOLE group (everyone sees it) — concise, helpful, and do NOT prefix your reply with your own name.`,
-      roster ? `\n${roster}` : '',
-      context ? `\nRecent conversation:\n${context}` : '',
-      `\n${sender} is addressing you: ${clampedReq}`
-    ].join('\n')
+    const spokenReq = evt ? await this.transcribeInboundVoice(evt) : null
+    const effectiveReq = spokenReq ? `[voice message, transcribed] ${spokenReq}` : request
+    const clampedReq = effectiveReq.length > MAX_INBOUND_CHARS ? effectiveReq.slice(0, MAX_INBOUND_CHARS) : effectiveReq
+    const fromOwner = evt?.fromMe === true
+    const senderJid = fromOwner ? (this.me?.jid ?? '') : normalizeJid(evt?.sender || '')
+    const turnSender: WaTurnSender = {
+      name: fromOwner ? this.ownerName() : sender,
+      jid: senderJid,
+      phone: fromOwner ? this.ownerPhone() : isPhoneJid(senderJid) ? phoneDigits(senderJid) || undefined : undefined,
+      isOwner: fromOwner
+    }
+    this.turnInfo.set(groupJid, {
+      chatJid: groupJid,
+      messageId: evt?.id || undefined,
+      senderJid: evt?.sender || senderJid,
+      senderName: turnSender.name,
+      isOwner: fromOwner,
+      isGroup: true
+    })
+    const media = evt ? await this.prepareInboundMedia(evt, groupJid) : { attachment: null, note: '' }
+    const prompt = this.buildTurnPrompt({
+      kind: 'group',
+      jid: groupJid,
+      chatName: subject,
+      memberCount: info?.count,
+      sender: turnSender,
+      text: clampedReq,
+      evt,
+      mediaNote: spokenReq ? '' : media.note,
+      contactStyle: this.replyStyleBlock(groupJid, 'this group'),
+      depth: wa.groupContextDepth ?? 50,
+      roster,
+      engagement
+    })
 
-    // Forward an inbound group image/document to the model too (best-effort).
-    const media = m ? await this.downloadInboundMedia(m) : null
     const { taskId } = await this.chat.start('whatsapp', prompt, {
       conversationId: groupJid,
-      ...(media ? { attachments: [media] } : {})
+      ...(media.attachment ? { attachments: [media.attachment] } : {})
     })
     this.taskChat.set(taskId, groupJid)
     this.taskBuf.set(taskId, '')
-    await this.sendThinkingPlaceholder(groupJid, taskId)
+    // Ambient participation must not flash a "Thinking…" bubble at the whole group
+    // for a message the agent will most likely decide to leave alone.
+    if (engagement === 'mentioned' && wa.thinkingIndicator !== 'none') await this.sendThinkingPlaceholder(groupJid, taskId)
     await this.awaitTaskWithWatchdog(taskId, groupJid, request)
   }
 
+  // ── attribution ─────────────────────────────────────────────────────────────
   /**
-   * Build a compact, sender-attributed recent-history block for a group from the
-   * persisted thread log. Lines are already attributed at store time — inbound
-   * as "Sender: text", the owner's own messages as "You: text" — so we render
-   * them as-is (an agent reply is the unprefixed line). Empty when nothing
-   * (or depth 0). Bounded by `depth`.
+   * Who a stored row is from. The Go bridge tags this device's sends with an
+   * `origin`; rows from before that existed fall back to the local table, where
+   * the agent's own sends were recorded WITHOUT a WhatsApp id (the owner's
+   * phone-typed messages always carry one).
    */
-  private buildGroupContext(groupJid: string, depth: number): string {
-    if (depth <= 0) return ''
-    let msgs: WhatsAppMessage[]
-    try { msgs = this.store?.listMessages(groupJid) ?? [] } catch { return '' }
-    return msgs
-      .slice(-depth)
-      .map((m) => m.text)
-      .filter((t) => t.trim().length > 0)
-      .join('\n')
+  private authorOfRow(m: WaStoreMessage, legacyAgent: ReadonlySet<string>): WaAuthor {
+    const a = authorOf(m)
+    if (a !== 'owner' || m.origin) return a
+    const body = (m.content ?? '').trim()
+    if (body === THINKING_TEXT) return 'agent'
+    return body && legacyAgent.has(body) ? 'agent' : 'owner'
   }
 
-  /** Whether the linked account is @-mentioned in a message via WhatsApp's
-   *  native mention metadata (someone tapped the @-autocomplete for our number). */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private isSelfMentioned(m: any): boolean {
-    const mentioned = m?.message?.extendedTextMessage?.contextInfo?.mentionedJid
-    if (!Array.isArray(mentioned) || !this.me?.jid) return false
-    const meNorm = normalizeJid(this.me.jid)
-    const mePhone = this.resolveJid(this.me.jid)
-    return mentioned.some((j: unknown) => {
-      if (typeof j !== 'string') return false
-      const n = normalizeJid(j)
-      return n === meNorm || n === mePhone || this.resolveJid(j) === mePhone
-    })
+  private legacyAgentCache = new Map<string, { at: number; texts: Set<string> }>()
+
+  /** Texts the agent sent in a chat before sends were origin-tagged. */
+  private legacyAgentTexts(jid: string): ReadonlySet<string> {
+    const hit = this.legacyAgentCache.get(jid)
+    if (hit && Date.now() - hit.at < STYLE_CACHE_TTL_MS) return hit.texts
+    const texts = new Set<string>()
+    try {
+      for (const m of this.store?.listMessages(jid) ?? []) {
+        if (m.direction !== 'outbound' || m.waId) continue
+        const t = m.text.trim()
+        if (t) texts.add(t)
+      }
+    } catch {
+      /* a read failure only weakens attribution of very old rows */
+    }
+    if (this.legacyAgentCache.size >= MAX_STYLE_CACHE) this.legacyAgentCache.clear()
+    this.legacyAgentCache.set(jid, { at: Date.now(), texts })
+    return texts
+  }
+
+  /** Full sender JID of a stored row (the store keeps only the user part for
+   *  live group messages). */
+  private senderJidOf(m: WaStoreMessage, chatJid: string): string {
+    if (m.fromMe) return this.me?.jid ?? ''
+    const known = this.recentSenders.get(m.id)
+    if (known) return normalizeJid(known)
+    const raw = (m.sender ?? '').trim()
+    if (!raw) return isGroupJid(chatJid) ? '' : chatJid
+    if (raw.includes('@')) return normalizeJid(raw)
+    const phone = `${raw}@s.whatsapp.net`
+    if (this.contactMap.has(phone)) return phone
+    const lid = `${raw}@lid`
+    if (this.contactMap.has(lid)) return lid
+    return phone
+  }
+
+  /** Speaker label for a group row in the local table / UI. */
+  private groupSpeakerLabel(m: WaStoreMessage, chatJid: string): string {
+    const author = this.authorOfRow(m, this.legacyAgentTexts(chatJid))
+    if (author === 'agent') return `${this.ownerName()} (assistant)`
+    if (author === 'owner') return this.ownerName()
+    return this.senderName(this.senderJidOf(m, chatJid))
+  }
+
+  private rememberSender(evt: WaRuntimeMessage): void {
+    if (!evt.id || !evt.sender) return
+    this.recentSenders.set(evt.id, evt.sender)
+    if (this.recentSenders.size > MAX_RECENT_SENDERS) {
+      const oldest = this.recentSenders.keys().next().value
+      if (oldest !== undefined) this.recentSenders.delete(oldest)
+    }
+  }
+
+  /** Context rows from the local table, for before the synced store is readable. */
+  private localContextRows(jid: string, chatName: string): WaContextMessage[] {
+    try {
+      const group = isGroupJid(jid)
+      return (this.store?.listMessages(jid) ?? []).slice(-60).map((m, i) => {
+        const speakerMatch = group ? /^([^:\n]{1,40}):\s(.*)$/s.exec(m.text) : null
+        return {
+          id: m.waId ?? `local-${i}`,
+          timestamp: m.createdAt,
+          content: speakerMatch ? (speakerMatch[2] ?? '') : m.text,
+          mediaType: '',
+          author: m.direction === 'inbound' ? 'contact' : m.waId ? 'owner' : 'agent',
+          speaker: speakerMatch ? (speakerMatch[1] ?? chatName) : chatName
+        }
+      })
+    } catch {
+      return []
+    }
+  }
+
+  /** One-line "what we know about this person" from their own profile scope, so
+   *  a participant is recognised in a group the same way as in their DM. */
+  private knownAbout(personJid: string): string | undefined {
+    if (!personJid || !this.identity) return undefined
+    const p = this.identity.getProfile(`whatsapp#${normalizeJid(personJid)}`)
+    if (!p) return undefined
+    const bits = [
+      p.name && `name ${p.name}`,
+      p.callThem && `call them ${p.callThem}`,
+      p.relation && `relation to ${this.ownerName()}: ${p.relation}`,
+      p.notes && `notes: ${p.notes}`
+    ].filter(Boolean)
+    return bits.length > 0 ? bits.join('; ').slice(0, 400) : undefined
+  }
+
+  /**
+   * How the OWNER writes — measured from his own messages in this chat (never
+   * the agent's), falling back to his messages across all chats when this chat
+   * has too few. Cached like the style block.
+   */
+  private ownerVoiceBlock(jid: string, ownerName: string): string {
+    if (!this.reader) return ''
+    const cached = this.voiceCache.get(jid)
+    if (cached && Date.now() - cached.at < STYLE_CACHE_TTL_MS) return cached.block
+    const legacy = this.legacyAgentTexts(jid)
+    const own = (rows: WaStoreMessage[]): string[] =>
+      rows.filter((m) => this.authorOfRow(m, legacy) === 'owner').map((m) => m.content)
+    let block = renderOwnerVoiceBlock(ownerName, own(this.reader.listOwnerMessages(OWNER_VOICE_CHAT_SAMPLES, jid)), 'this chat')
+    if (!block) {
+      if (!this.globalVoice || Date.now() - this.globalVoice.at > 30 * 60_000) {
+        this.globalVoice = {
+          at: Date.now(),
+          samples: this.reader
+            .listOwnerMessages(OWNER_VOICE_GLOBAL_SAMPLES)
+            .filter((m) => (m.content ?? '').trim() !== THINKING_TEXT)
+            .map((m) => m.content)
+        }
+      }
+      block = renderOwnerVoiceBlock(ownerName, this.globalVoice.samples, 'his chats', { minSamples: 8 })
+    }
+    if (this.voiceCache.size >= MAX_STYLE_CACHE) this.voiceCache.clear()
+    this.voiceCache.set(jid, { at: Date.now(), block })
+    return block
+  }
+
+  /**
+   * The measured "write like this" block for a thread, or '' when there is not
+   * enough history to measure honestly.
+   *
+   * Injected on EVERY turn, because it is calibration rather than context: the
+   * history answers "what were we talking about", whereas this answers "how long
+   * and in what register should this reply be" — a question every single turn
+   * gets wrong by default. It is a few
+   * short lines, and it is cached so the cost is one store read per thread per
+   * five minutes.
+   */
+  private replyStyleBlock(jid: string, who: string): string {
+    const cached = this.styleCache.get(jid)
+    if (cached && Date.now() - cached.at < STYLE_CACHE_TTL_MS) return cached.block
+    const style = deriveReplyStyle(this.inboundStyleSamples(jid, STYLE_SAMPLE_DEPTH))
+    const block = style ? renderReplyStyleBlock(style, who) : ''
+    if (this.styleCache.size >= MAX_STYLE_CACHE) {
+      // Drop the oldest half (insertion order) rather than clearing outright, so
+      // the busiest recent threads keep their profile.
+      for (const key of [...this.styleCache.keys()].slice(0, Math.floor(MAX_STYLE_CACHE / 2))) {
+        this.styleCache.delete(key)
+      }
+    }
+    this.styleCache.set(jid, { at: Date.now(), block })
+    return block
+  }
+
+  /**
+   * Recent INBOUND message bodies for a thread, newest-last.
+   *
+   * Inbound only — deliberately. The outbound half of a WhatsApp thread contains
+   * the agent's OWN previous replies, so measuring it would feed the agent's
+   * verbosity back into its own length target and compound it every turn. See the
+   * module docblock in `@shared/replyStyle`.
+   */
+  private inboundStyleSamples(jid: string, depth: number): string[] {
+    const rows = this.readStoreMessages(jid, depth)
+    if (rows && rows.length > 0) {
+      return rows.filter((m) => !m.fromMe).map((m) => m.content ?? '')
+    }
+    // Fallback to the local table before the synced reader is up. Group rows are
+    // speaker-prefixed there ("Alice: hey"); `deriveReplyStyle` strips that.
+    try {
+      return (this.store?.listMessages(jid) ?? [])
+        .filter((m) => m.direction === 'inbound')
+        .slice(-depth)
+        .map((m) => m.text)
+    } catch {
+      return []
+    }
+  }
+
+  /** Download + locally transcribe an inbound voice note (best-effort → text). */
+  private async transcribeInboundVoice(evt: WaRuntimeMessage): Promise<string | null> {
+    if (!this.runtime || evt.mediaType !== 'audio' || !evt.id) return null
+    try {
+      const path = await this.runtime.download(evt.id, evt.chatJid)
+      if (!path) return null
+      const buf = await readFile(path)
+      if (!buf.length || buf.length > MAX_INBOUND_AUDIO_BYTES) return null
+      const text = await transcribe(buf.toString('base64'), DEFAULT_STT_MODEL)
+      return text?.trim() || null
+    } catch (err) {
+      log.warn('inbound voice transcription failed', err)
+      return null
+    }
+  }
+
+  /** A short label for an inbound attachment (used where no download happens). */
+  private inboundMediaNote(evt: WaRuntimeMessage): string {
+    const kind = (evt.mediaType || '').toLowerCase()
+    if (!kind) return ''
+    return `[sent ${mediaArticle(kind)}${evt.filename && kind === 'document' ? ` "${evt.filename}"` : ''}${evt.id ? ` · id ${evt.id}` : ''}]`
+  }
+
+  /**
+   * Make an inbound attachment ACTUALLY readable by the agent before it replies:
+   * download it, keep a copy in the chat's own folder (the bridge's cache lives
+   * under the app data dir, which the file tools are not allowed to read — the
+   * reason "download_media then read it" never worked), and attach what a vision
+   * model can look at: the photo, a sticker, or a still frame of a GIF/video.
+   * Returns the attachment (if any) plus a note naming the file and next steps.
+   */
+  private async prepareInboundMedia(
+    evt: WaRuntimeMessage,
+    chatJid: string
+  ): Promise<{ attachment: ChatAttachment | null; note: string }> {
+    const kind = (evt.mediaType || '').toLowerCase()
+    if (!kind || !evt.id) return { attachment: null, note: '' }
+    const who = evt.fromMe ? this.ownerName() : 'they'
+    const label = `${who} sent ${mediaArticle(kind)}${evt.filename && kind === 'document' ? ` "${evt.filename}"` : ''}`
+    const fetchHint = `fetch it with whatsapp_get_media (message_id "${evt.id}") if you need it`
+    // Voice notes are transcribed separately; big videos are only fetched on demand.
+    const eager = kind === 'image' || kind === 'sticker' || kind === 'gif' || (kind === 'document' && isForwardableWhatsAppDoc('', evt.filename))
+    if (!eager || !this.runtime) {
+      return { attachment: null, note: `[${label} · id ${evt.id} — ${fetchHint}]` }
+    }
+    try {
+      const got = await this.fetchMedia(chatJid, evt.id, { kind, filename: evt.filename })
+      if (!got) return { attachment: null, note: `[${label} · id ${evt.id} — download failed; ${fetchHint}]` }
+      const saved = got.relPath ? ` — saved in this chat's folder as ${got.relPath}` : ''
+      if (got.preview) {
+        const what = kind === 'gif' ? 'a still frame of the GIF is attached' : kind === 'sticker' ? 'the sticker is attached' : 'it is attached'
+        return {
+          attachment: { name: got.name, mime: got.previewMime ?? 'image/png', kind: 'image', dataUrl: got.preview },
+          note: `[${label}${saved}; ${what} — LOOK at it before replying, never guess what it shows]`
+        }
+      }
+      if (kind === 'document' && got.size <= MAX_INBOUND_MEDIA_BYTES) {
+        const buf = await readFile(got.path)
+        const mime = guessMime(got.name, false)
+        return {
+          attachment: { name: got.name, mime, kind: 'file', dataUrl: `data:${mime};base64,${buf.toString('base64')}` },
+          note: `[${label}${saved}; its content is attached — read it before replying]`
+        }
+      }
+      return { attachment: null, note: `[${label}${saved} — open it with read_document/read_file before answering about it]` }
+    } catch (err) {
+      log.warn('inbound media preparation failed', err)
+      return { attachment: null, note: `[${label} · id ${evt.id} — ${fetchHint}]` }
+    }
+  }
+
+  /**
+   * Download one message's media, copy it into the chat's folder (when this
+   * bridge owns workspace folders) and build a vision preview for images,
+   * stickers and GIF/video frames. Backs both inbound preparation and the
+   * `whatsapp_get_media` tool.
+   */
+  async fetchMedia(
+    chatJid: string,
+    messageId: string,
+    hint: { kind?: string; filename?: string } = {}
+  ): Promise<{
+    path: string
+    relPath?: string
+    name: string
+    kind: string
+    size: number
+    preview?: string
+    previewMime?: string
+  } | null> {
+    if (!this.runtime || !messageId) return null
+    const jid = normalizeJid(chatJid)
+    const row = hint.kind ? null : (this.reader?.getMessage(jid, messageId) ?? null)
+    const kind = (hint.kind || row?.mediaType || '').toLowerCase()
+    const src = await this.runtime.download(messageId, jid)
+    if (!src) return null
+    const name = basename(hint.filename || row?.filename || src)
+    let path = src
+    let relPath: string | undefined
+    if (this.deps.chatDir) {
+      const dir = join(this.chatFolder(jid), 'media')
+      await mkdir(dir, { recursive: true })
+      const target = join(dir, `${messageId.replace(/[^\w-]/g, '_')}_${name.replace(/[^\w.-]/g, '_')}`)
+      await copyFile(src, target).catch(() => undefined)
+      if (await stat(target).then((s) => s.size > 0, () => false)) {
+        path = target
+        relPath = `media/${basename(target)}`
+      }
+    }
+    const size = await stat(path).then((s) => s.size, () => 0)
+    let preview: string | undefined
+    let previewMime: string | undefined
+    if (size > 0 && size <= MAX_INBOUND_MEDIA_BYTES) {
+      if (kind === 'image') {
+        const mime = guessMime(name, true)
+        preview = `data:${mime};base64,${(await readFile(path)).toString('base64')}`
+        previewMime = mime
+      } else if (kind === 'sticker' || kind === 'gif' || kind === 'video') {
+        const still = await extractStillFrame(path)
+        if (still) {
+          preview = `data:image/png;base64,${still.toString('base64')}`
+          previewMime = 'image/png'
+        } else if (kind === 'sticker') {
+          preview = `data:image/webp;base64,${(await readFile(path)).toString('base64')}`
+          previewMime = 'image/webp'
+        }
+      }
+    }
+    return { path, ...(relPath ? { relPath } : {}), name, kind, size, ...(preview ? { preview, previewMime } : {}) }
   }
 
   // ── agent reply → outbound ─────────────────────────────────────────────────
@@ -2034,28 +1567,61 @@ export class WhatsAppBridge implements IWhatsAppService {
     const jid = this.taskChat.get(ev.taskId)
     if (jid === undefined) return
 
+    if (ev.type !== 'done' && ev.type !== 'error') this.bumpWatchdog(ev.taskId)
+
+    // Keep the turn's token budget so `/context` can answer between turns — this is
+    // the only place the figures the agent actually budgets against cross the bus.
+    if (ev.type === 'context_breakdown') {
+      this.contextByJid.set(jid, {
+        contextWindow: ev.contextWindow,
+        compactionThreshold: ev.compactionThreshold,
+        historyTokens: ev.historyTokens ?? 0,
+        historyTrigger: ev.historyTrigger ?? 0,
+        systemPrompt: ev.systemPrompt,
+        memory: ev.memory,
+        skills: ev.skills,
+        tools: ev.tools,
+        mcp: ev.mcp,
+        at: Date.now()
+      })
+      if (this.contextByJid.size > MAX_STYLE_CACHE) {
+        const oldest = this.contextByJid.keys().next().value
+        if (oldest !== undefined) this.contextByJid.delete(oldest)
+      }
+      return
+    }
+
+    // Any image a tool hands back during a WhatsApp turn (a browser screenshot,
+    // a rendered chart, a generated picture) is kept as this chat's "last
+    // capture", so the agent can send exactly what it just looked at with
+    // whatsapp_send_media source "last_capture" — instead of having no file to send.
+    if (ev.type === 'tool_result' && !ev.isError && Array.isArray(ev.images) && ev.images.length > 0) {
+      const img = ev.images[ev.images.length - 1]
+      if (img) {
+        const key = normalizeJid(jid)
+        const pending = this.saveCapture(key, img).finally(() => {
+          if (this.capturePending.get(key) === pending) this.capturePending.delete(key)
+        })
+        this.capturePending.set(key, pending)
+      }
+      return
+    }
+
     if (ev.type === 'text_delta') {
-      this.taskBuf.set(ev.taskId, (this.taskBuf.get(ev.taskId) ?? '') + ev.text)
+      const prevBuf = this.taskBuf.get(ev.taskId) ?? ''
+      if (prevBuf.length < MAX_TASK_BUF_CHARS) {
+        const nextBuf = prevBuf + ev.text
+        this.taskBuf.set(
+          ev.taskId,
+          nextBuf.length > MAX_TASK_BUF_CHARS ? `${nextBuf.slice(0, MAX_TASK_BUF_CHARS)}\n… [reply truncated]` : nextBuf
+        )
+      }
     } else if (ev.type === 'done') {
-      // Prefer the streamed reply; on an abnormal stop with nothing streamed,
-      // give the contact a short reason. Editing the placeholder into this final
-      // text (or deleting it when empty) is handled by deliverReply.
       const buffered = (this.taskBuf.get(ev.taskId) ?? '').trim()
       const finalText = buffered || contactStopNotice(ev.reason) || ''
-      // A completed turn is a healthy turn: reset the failure streak and lift
-      // any quarantine hold for this JID (recovered → healthy).
       this.recordTurnSuccess(jid)
-      // Release the per-JID lane ONLY after the reply is fully on the wire.
-      // Finishing before delivery let the next queued same-JID turn start and
-      // interleave its messages with this reply's still-streaming chunks — which
-      // defeated the whole point of the FIFO lane. The 5-min lane watchdog stays
-      // a safety net if delivery ever hangs.
       void this.deliverReply(ev.taskId, jid, finalText).finally(() => this.finishTask(ev.taskId))
     } else if (ev.type === 'error') {
-      // The OPERATOR sees the real actionable message (in-app timeline + toast)
-      // and the failure is recorded for quarantine below; the external contact
-      // gets a GENERIC message (edited into the placeholder) so owner-oriented
-      // setup text never leaks to them.
       this.recordTurnFailure(jid, ev.message)
       void this.deliverReply(ev.taskId, jid, CONTACT_ERROR_MESSAGE).finally(() => this.finishTask(ev.taskId))
     }
@@ -2065,82 +1631,152 @@ export class WhatsAppBridge implements IWhatsAppService {
     this.taskChat.delete(taskId)
     this.taskBuf.delete(taskId)
     this.taskThinking.delete(taskId)
+    this.taskOriginal.delete(taskId)
     const watchdog = this.laneWatchdogs.get(taskId)
-    if (watchdog) { clearTimeout(watchdog); this.laneWatchdogs.delete(taskId) }
+    if (watchdog) {
+      clearTimeout(watchdog)
+      this.laneWatchdogs.delete(taskId)
+    }
     const resolve = this.taskResolve.get(taskId)
-    if (resolve) { this.taskResolve.delete(taskId); resolve() }
+    if (resolve) {
+      this.taskResolve.delete(taskId)
+      resolve()
+    }
   }
 
-  /**
-   * Post the "thinking" placeholder for a turn (best-effort). Only when the
-   * socket is live — offline, we skip it and the reply rides the durable outbox
-   * on `done` exactly as before. The key is remembered so {@link deliverReply}
-   * can edit this same message into the final answer.
-   */
+  private awaitTaskWithWatchdog(taskId: string, jid: string, original: string): Promise<void> {
+    return new Promise<void>((resolve) => {
+      this.taskResolve.set(taskId, resolve)
+      this.taskOriginal.set(taskId, original)
+      this.armWatchdog(taskId, jid)
+    })
+  }
+
+  private armWatchdog(taskId: string, jid: string): void {
+    const watchdog = setTimeout(() => {
+      if (!this.taskResolve.has(taskId)) return
+      log.warn('whatsapp task watchdog fired (idle); cancelling + releasing lane', redactJid(jid))
+      reportError(this.bus, {
+        code: 'whatsapp.turn_timeout',
+        source: 'whatsapp',
+        severity: 'warning',
+        userMessage: 'A WhatsApp conversation turn stalled with no progress and was cancelled.',
+        recoverable: true
+      })
+      this.recordTurnFailure(jid, 'turn stalled (no progress)')
+      try {
+        this.chat.cancel(taskId)
+      } catch {
+        /* best-effort */
+      }
+      void this.send(jid, 'Sorry — that took too long to process and was cancelled. Please try again.')
+      this.deadLetter(jid, this.taskOriginal.get(taskId) ?? '', 'turn stalled')
+      this.finishTask(taskId)
+    }, LANE_WATCHDOG_MS)
+    this.laneWatchdogs.set(taskId, watchdog)
+  }
+
+  private bumpWatchdog(taskId: string): void {
+    if (!this.laneWatchdogs.has(taskId)) return
+    const jid = this.taskChat.get(taskId)
+    if (jid === undefined) return
+    const existing = this.laneWatchdogs.get(taskId)
+    if (existing) clearTimeout(existing)
+    this.laneWatchdogs.delete(taskId)
+    this.armWatchdog(taskId, jid)
+  }
+
   private async sendThinkingPlaceholder(jid: string, taskId: string): Promise<void> {
-    if (!this.isConnected() || !this.sock) return
+    if (!this.isConnected() || !this.runtime) return
     try {
-      const sent = await this.sock.sendMessage(jid, { text: THINKING_TEXT })
-      this.trackSent(sent)
-      if (sent?.key) this.taskThinking.set(taskId, { key: sent.key, jid })
+      const res = await this.runtime.send({ recipient: jid, message: THINKING_TEXT })
+      if (res.ok && res.id) {
+        this.taskThinking.set(taskId, { id: res.id, jid })
+        this.trackSent(res.id)
+      }
     } catch (err) {
       log.warn('whatsapp thinking placeholder send failed', err)
     }
   }
 
-  /**
-   * Deliver a turn's final reply. When a "thinking" placeholder is live, EDIT it
-   * in place into the reply (one message that turns from "thinking" into the
-   * answer); a rare multi-chunk reply edits the first chunk and sends the rest
-   * over the normal reliable path. Empty reply → the placeholder is removed. If
-   * editing is unsupported/fails, the placeholder is deleted and the reply is
-   * sent normally — so the contact ALWAYS gets exactly one final message and
-   * never a stuck "thinking". With no placeholder (offline start) it falls back
-   * to the normal chunked/outbox `send`.
-   */
   private async deliverReply(taskId: string, jid: string, text: string): Promise<void> {
     const ph = this.taskThinking.get(taskId)
     this.taskThinking.delete(taskId)
-    const body = text.trim()
-    if (!ph || !this.isConnected() || !this.sock) {
-      if (body) await this.send(jid, body)
+    // NO_REPLY (or an empty turn — e.g. the agent answered with a reaction or a
+    // media send) means "send nothing". The "Thinking…" placeholder is then
+    // withdrawn: it used to stay in the chat forever.
+    if (isNoReply(text)) {
+      if (ph && this.isConnected() && this.runtime && typeof this.runtime.revoke === 'function') {
+        const res = await this.runtime.revoke(ph.jid, ph.id).catch(() => ({ ok: false, message: 'revoke failed' }))
+        if (!res.ok) log.warn('whatsapp placeholder revoke failed', redactJid(jid), res.message)
+      }
+      logEvent('whatsapp', 'reply.silent', { jid: redactJid(jid) }, 'info')
       return
     }
-    if (!body) {
-      try {
-        await this.sock.sendMessage(jid, { delete: ph.key })
-      } catch (err) {
-        log.warn('whatsapp placeholder delete failed', err)
-      }
+    const body = this.withSignature(text.trim())
+    if (!ph || !this.isConnected() || !this.runtime) {
+      await this.send(jid, body)
       return
     }
     const chunks = chunkByCodepoints(body, WA_MAX)
     const first = chunks[0] ?? body
-    try {
-      const mentions = extractMentionJids(first)
-      await this.sock.sendMessage(jid, mentions.length ? { text: first, edit: ph.key, mentions } : { text: first, edit: ph.key })
-      this.emitMessage({ jid, direction: 'outbound', text: first, createdAt: Date.now() })
+    const res = await this.runtime.send({ recipient: jid, message: first, editId: ph.id, origin: 'agent' })
+    if (res.ok) {
+      // The edit keeps the PLACEHOLDER's id — that is the message the chat shows.
+      this.trackSent(ph.id)
+      if (res.id) this.trackSent(res.id)
+      this.emitMessage({ jid, direction: 'outbound', text: first, createdAt: Date.now(), byAgent: true, waId: ph.id }, ph.id)
       for (let i = 1; i < chunks.length; i++) {
         const c = chunks[i]
         if (c) await this.send(jid, c)
       }
-    } catch (err) {
-      log.warn('whatsapp thinking edit failed; deleting placeholder + sending', err)
-      try {
-        await this.sock.sendMessage(jid, { delete: ph.key })
-      } catch {
-        /* best-effort */
-      }
+    } else {
       await this.send(jid, body)
     }
   }
 
-  /** Cancel and release every tracked agent turn before a socket/service
-   * teardown. Clearing only watchdog timers left their lane promises unresolved,
-   * so the same JID stayed blocked forever after reconfigure/reconnect. */
+  /** Append the owner's configured signature (Settings → WhatsApp) to an agent
+   *  reply, so people — and the owner himself — can tell the assistant's
+   *  messages from his own. Empty by default. */
+  private withSignature(text: string): string {
+    const sig = (this.config.get().whatsapp.replySignature ?? '').trim()
+    if (!sig || !text || text.endsWith(sig)) return text
+    return `${text}\n${sig}`
+  }
+
+  /** Persist the newest tool-returned image of a chat's turn as its last capture. */
+  private async saveCapture(jid: string, dataUrl: string): Promise<void> {
+    const m = /^data:(image\/[a-z0-9.+-]+);base64,(.+)$/is.exec(dataUrl)
+    if (!m) return
+    const ext = m[1]?.includes('png') ? '.png' : m[1]?.includes('webp') ? '.webp' : m[1]?.includes('gif') ? '.gif' : '.jpg'
+    const buf = Buffer.from(m[2] ?? '', 'base64')
+    if (!buf.length || buf.length > MAX_INBOUND_MEDIA_BYTES) return
+    try {
+      const dir = this.deps.chatDir ? join(this.chatFolder(jid), 'captures') : dataSubdir('whatsapp-tmp')
+      await mkdir(dir, { recursive: true })
+      const path = join(dir, `capture-${new Date().toISOString().replace(/[:.]/g, '-')}${ext}`)
+      await writeFile(path, buf)
+      this.lastCapture.set(normalizeJid(jid), path)
+    } catch (err) {
+      log.warn('whatsapp capture save failed', err)
+    }
+  }
+
+  /** The newest image a tool returned during this chat's turns (see {@link saveCapture}).
+   *  Waits for a save still in flight, so "screenshot, then send it" never races. */
+  async lastCapturedImage(jid: string): Promise<string | null> {
+    const key = normalizeJid(jid)
+    await this.capturePending.get(key)?.catch(() => undefined)
+    return this.lastCapture.get(key) ?? null
+  }
+
   private cancelTrackedTasks(): void {
     for (const taskId of [...this.taskChat.keys()]) {
-      try { this.chat.cancel(taskId) } catch { /* best-effort */ }
+      try {
+        this.chat.cancel(taskId)
+      } catch {
+        /* best-effort */
+      }
       this.finishTask(taskId)
     }
     for (const timer of this.laneWatchdogs.values()) clearTimeout(timer)
@@ -2148,48 +1784,31 @@ export class WhatsAppBridge implements IWhatsAppService {
     this.taskChat.clear()
     this.taskBuf.clear()
     this.taskThinking.clear()
+    this.taskOriginal.clear()
     for (const resolve of this.taskResolve.values()) resolve()
     this.taskResolve.clear()
     this.lanes.clear()
   }
 
-  // ── corrupted-session quarantine (Requirement 2.11 / Property 9) ───────────
-  /**
-   * Record a FAILED inbound turn for `jid` (agent error, watchdog timeout, or a
-   * thrown lane). Advances the per-JID consecutive-failure streak and, once it
-   * crosses {@link WhatsAppBridge.QUARANTINE_STREAK}, quarantines the JID. Only
-   * CONSECUTIVE failures count — a successful turn resets the streak — so a
-   * transient blip never quarantines a healthy contact (Property 10).
-   */
+  // ── corrupted-session quarantine ───────────────────────────────────────────
   private recordTurnFailure(jid: string, reason?: unknown): void {
-    if (this.quarantined.has(jid)) return // already held; nothing to escalate
+    if (this.quarantined.has(jid)) return
     const streak = (this.failStreak.get(jid) ?? 0) + 1
     this.failStreak.set(jid, streak)
-    if (streak === WhatsAppBridge.SUSPECT_STREAK) {
+    if (streak === SUSPECT_STREAK) {
       log.warn('whatsapp jid entered suspect state', redactJid(jid), `(${streak} consecutive failures)`)
     }
-    if (streak >= WhatsAppBridge.QUARANTINE_STREAK) this.quarantine(jid, reason)
+    if (streak >= QUARANTINE_STREAK) this.quarantine(jid, reason)
   }
 
-  /**
-   * Record a SUCCESSFUL inbound turn for `jid`: reset the failure streak to
-   * healthy and lift any quarantine hold (recovered → healthy).
-   */
   private recordTurnSuccess(jid: string): void {
     this.failStreak.delete(jid)
     if (this.quarantined.has(jid)) this.clearQuarantine(jid)
   }
 
-  /**
-   * Move a JID into the `quarantined` state: suspend its auto-reply (parallel to
-   * `paused`), mark + persist the contact, report the quarantine loudly over the
-   * error contract, and reset the poisoned agent context so it is not replayed.
-   * Other JIDs are completely unaffected (per-JID state — Property 10).
-   */
   private quarantine(jid: string, reason?: unknown): void {
     if (this.quarantined.has(jid)) return
     this.quarantined.add(jid)
-    // The streak has done its job; the JID is now held by the quarantine flag.
     this.failStreak.delete(jid)
     this.markQuarantined(jid, true)
     const detail = reason instanceof Error ? reason.message : typeof reason === 'string' ? reason : undefined
@@ -2201,9 +1820,6 @@ export class WhatsAppBridge implements IWhatsAppService {
       error: `${redactJid(jid)}${detail ? `: ${detail}` : ''}`,
       recoverable: true
     })
-    // Drop the poisoned conversation context so a later turn (after the owner
-    // clears the hold, or a successful turn) starts from a clean slate rather
-    // than replaying the corruption that caused the failures.
     try {
       this.chat.resetConversation('whatsapp', jid)
     } catch (err) {
@@ -2212,7 +1828,6 @@ export class WhatsAppBridge implements IWhatsAppService {
     log.warn('whatsapp jid quarantined', redactJid(jid))
   }
 
-  /** Lift a quarantine hold for `jid` (recovered/owner-cleared → healthy). */
   private clearQuarantine(jid: string): void {
     if (!this.quarantined.delete(jid)) return
     this.failStreak.delete(jid)
@@ -2220,8 +1835,6 @@ export class WhatsAppBridge implements IWhatsAppService {
     log.info('whatsapp jid quarantine cleared', redactJid(jid))
   }
 
-  /** Reflect the quarantine flag onto the in-memory + persisted contact record
-   *  and push the refreshed contact list to the renderer. */
   private markQuarantined(jid: string, quarantined: boolean): void {
     const c = this.contactMap.get(jid)
     if (c) {
@@ -2232,171 +1845,86 @@ export class WhatsAppBridge implements IWhatsAppService {
     this.emitContacts()
   }
 
-  private async send(jid: string, text: string, fromOutbox = false): Promise<boolean> {
-    // Gate on the SENDABLE state, not just a non-null socket: mid-reconnect the
-    // socket can exist but not be open, and sendMessage would throw (caught +
-    // logged), silently dropping the reply. Queue it for flush on reconnect.
-    if (!this.isConnected() || !this.sock) {
-      logEvent(
-        'whatsapp',
-        'outbound.deferred',
-        { jid: redactJid(jid), chars: text.length, status: this.statusValue, fromOutbox },
-        'info'
-      )
-      if (!fromOutbox) this.queueOutbound(jid, text)
+  private deadLetter(jid: string, text: string, reason: string): void {
+    if (!text) return
+    try {
+      this.store?.insertDeadLetter({ jid, text, reason, attempts: 1 })
+      log.warn('whatsapp inbound turn dead-lettered', redactJid(jid), `(${reason})`)
+    } catch (err) {
+      log.error('dead-letter persist failed', redactJid(jid), err)
+      this.reportPersistenceError('dead_letter', 'A failed WhatsApp message could not be saved to the dead-letter store.', err)
+    }
+  }
+
+  // ── outbound transport ──────────────────────────────────────────────────────
+  private async send(
+    jid: string,
+    text: string,
+    opts: { replyTo?: string; replyToSender?: string } = {}
+  ): Promise<boolean> {
+    const body = text.trim()
+    if (!body) return false
+    if (!this.isConnected() || !this.runtime) {
+      this.queueOutbound(jid, body)
+      logEvent('whatsapp', 'outbound.deferred', { jid: redactJid(jid), chars: body.length, status: this.statusValue }, 'info')
       return false
     }
-    const chunks = chunkByCodepoints(text, WA_MAX)
-    logEvent('whatsapp', 'outbound.send', { jid: redactJid(jid), chars: text.length, chunks: chunks.length, fromOutbox })
-    const delivered: string[] = []
-    for (let i = 0; i < chunks.length; i++) {
-      const chunk = chunks[i]
-      if (!chunk) continue
-      try {
-        // Turn any @<number> tokens into real WhatsApp mentions (notifies them,
-        // and renders as a tappable @name in a group).
-        const mentions = extractMentionJids(chunk)
-        const sent = await this.sock.sendMessage(jid, mentions.length ? { text: chunk, mentions } : { text: chunk })
-        this.trackSent(sent)
-        delivered.push(chunk)
-        await delay(400 + Math.random() * 500) // human-ish pacing
-      } catch (err) {
-        // Queue ONLY the unsent suffix. Re-queuing the whole reply after chunk
-        // 1/3 succeeded duplicated already-delivered text on reconnect.
-        const remainder = chunks.slice(i).join('')
-        if (delivered.length > 0) {
-          this.emitMessage({ jid, direction: 'outbound', text: delivered.join(''), createdAt: Date.now() })
-        }
-        log.error('whatsapp send failed; queuing remainder for reconnect', err)
-        logEvent(
-          'whatsapp',
-          'outbound.failed',
-          {
-            jid: redactJid(jid),
-            chunk: i + 1,
-            of: chunks.length,
-            deliveredChars: delivered.join('').length,
-            requeuedChars: remainder.length,
-            error: (err as Error)?.message
-          },
-          'error'
-        )
-        reportError(this.bus, {
-          code: 'whatsapp.send_failed',
-          source: 'whatsapp',
-          severity: 'warning',
-          userMessage: 'A WhatsApp reply could not be sent; its unsent remainder is queued for reconnect.',
-          error: err,
-          recoverable: true
-        })
-        if (remainder) {
-          if (fromOutbox) this.replaceOutboundHead(jid, text, remainder)
-          else this.queueOutbound(jid, remainder)
-        }
-        return false
+    const chunks = chunkByCodepoints(body, WA_MAX)
+    let allOk = true
+    for (const [i, c] of chunks.entries()) {
+      const mentions = extractMentionJids(c)
+      const res = await this.runtime.send({
+        recipient: jid,
+        message: c,
+        origin: 'agent',
+        // Only the first chunk quotes; the rest follow it.
+        ...(i === 0 && opts.replyTo ? { replyTo: opts.replyTo, ...(opts.replyToSender ? { replyToSender: opts.replyToSender } : {}) } : {})
+      })
+      if (!res.ok) {
+        this.queueOutbound(jid, c)
+        allOk = false
+        continue
       }
+      if (res.id) this.trackSent(res.id)
+      // The Go bridge turns "@<number>" tokens into real, notifying mentions.
+      if (mentions.length > 0) logEvent('whatsapp', 'outbound.mentions', { jid: redactJid(jid), count: mentions.length }, 'debug')
+      this.emitMessage(
+        { jid, direction: 'outbound', text: c, createdAt: Date.now(), byAgent: true, ...(res.id ? { waId: res.id } : {}) },
+        res.id
+      )
     }
-    if (delivered.length > 0) {
-      this.emitMessage({ jid, direction: 'outbound', text: delivered.join(''), createdAt: Date.now() })
-    }
-    logEvent('whatsapp', 'outbound.sent', { jid: redactJid(jid), chars: delivered.join('').length, chunks: chunks.length }, 'info')
-    try {
-      await this.sock.sendPresenceUpdate('paused', jid).catch(() => undefined)
-    } catch { /* presence is best-effort */ }
-    return true
+    return allOk
   }
 
-  /** Append a reply to the bounded per-JID outbound queue and notify the UI. */
   private queueOutbound(jid: string, text: string): void {
     const q = this.outboundQueue.get(jid) ?? []
+    if (q.length >= MAX_QUEUED_PER_JID) q.shift()
     q.push(text)
-    let dropped = false
-    while (q.length > WhatsAppBridge.MAX_QUEUED_PER_JID) {
-      q.shift()
-      dropped = true
-    }
     this.outboundQueue.set(jid, q)
     this.persistOutbound(jid)
-    if (dropped) {
-      reportError(this.bus, {
-        code: 'whatsapp.outbox_overflow',
-        source: 'whatsapp',
-        severity: 'error',
-        userMessage: 'The WhatsApp outbox reached its safety limit; the oldest pending reply was dropped.',
-        recoverable: false
-      })
-    }
-    log.warn(`whatsapp not connected — queued reply for ${jid} (${q.length} pending)`)
-    logEvent('whatsapp', 'outbox.queued', { jid: redactJid(jid), pending: q.length, chars: text.length, dropped }, 'info')
-    this.emitMessage({
-      jid,
-      direction: 'outbound',
-      text: '⏳ Reply queued — will send when WhatsApp reconnects.',
-      createdAt: Date.now()
-    })
   }
 
-  /** Re-entrancy guard: Baileys emits multiple `connection: open` updates per
-   *  connection, and flushOutbound is `await`-heavy, so two invocations would
-   *  otherwise interleave over the SAME shared per-JID arrays — double-sending
-   *  the head and shift()-dropping a second, un-sent reply. */
-  private flushing = false
-
-  /** Flush every queued reply once the socket is open again. */
-  private async flushOutbound(): Promise<void> {
+  private flushOutbound(): void {
     if (!this.isConnected()) return
-    if (this.flushing) return
-    this.flushing = true
-    const pendingThreads = this.outboundQueue.size
-    const pendingMsgs = [...this.outboundQueue.values()].reduce((n, t) => n + t.length, 0)
-    if (pendingMsgs > 0) logEvent('whatsapp', 'outbox.flush', { threads: pendingThreads, pending: pendingMsgs }, 'info')
-    try {
-      for (const [jid, texts] of [...this.outboundQueue.entries()]) {
-        while (texts.length > 0 && this.isConnected()) {
-          const text = texts[0]
-          if (!text) {
-            texts.shift()
-            this.persistOutbound(jid)
-            continue
-          }
-          // Keep the head persisted until the entire remote send succeeds. This
-          // gives the unattended bridge at-least-once semantics across crashes.
-          const delivered = await this.send(jid, text, true)
-          if (!delivered) break
-          texts.shift()
-          if (texts.length === 0) this.outboundQueue.delete(jid)
-          this.persistOutbound(jid)
-        }
-      }
-    } finally {
-      this.flushing = false
-      const left = [...this.outboundQueue.values()].reduce((n, t) => n + t.length, 0)
-      if (pendingMsgs > 0) {
-        logEvent('whatsapp', 'outbox.flushed', { sent: Math.max(0, pendingMsgs - left), stillPending: left }, 'info')
-      }
+    for (const [jid, texts] of [...this.outboundQueue]) {
+      this.outboundQueue.delete(jid)
+      this.persistOutbound(jid)
+      for (const t of texts) void this.send(jid, t)
     }
   }
 
-  private replaceOutboundHead(jid: string, expected: string, remainder: string): void {
-    const q = this.outboundQueue.get(jid)
-    if (!q || q[0] !== expected) return
-    q[0] = remainder
-    this.persistOutbound(jid)
-  }
-
-  /** Remember an outgoing message id so its fromMe echo is ignored. Bounded. */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private trackSent(sent: any): void {
-    const id: string | undefined = sent?.key?.id
+  private trackSent(id: string): void {
     if (!id) return
     this.sentMessageIds.add(id)
-    if (this.sentMessageIds.size > 500) {
-      const first = this.sentMessageIds.values().next().value
-      if (first) this.sentMessageIds.delete(first)
+    if (this.sentMessageIds.size > 2000) {
+      // Bounded: drop the oldest half (insertion order) so a 24/7 bridge can't grow it forever.
+      const keep = [...this.sentMessageIds].slice(-1000)
+      this.sentMessageIds.clear()
+      for (const k of keep) this.sentMessageIds.add(k)
     }
   }
 
-  // ── public state / controls ─────────────────────────────────────────────────
+  // ── IWhatsAppService / media-sender surface ──────────────────────────────────
   state(): WhatsAppState {
     return {
       status: this.statusValue,
@@ -2407,9 +1935,6 @@ export class WhatsAppBridge implements IWhatsAppService {
     }
   }
 
-  /** Signal that a RELAYED message was delivered to `jid` during agent task
-   *  `taskId` (called by whatsapp_send_message). Emitted so the agent-comm layer
-   *  can report the contact's later reply back to the originating workspace. */
   noteRelaySend(taskId: string, jid: string): void {
     if (!taskId || !jid) return
     this.bus.emit('whatsapp:relay-sent', { taskId, jid: normalizeJid(jid) })
@@ -2419,171 +1944,248 @@ export class WhatsAppBridge implements IWhatsAppService {
     return [...this.contactMap.values()].sort((a, b) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0))
   }
 
-  /** Persisted history for one thread (oldest → newest). */
   messages(jid: string): WhatsAppMessage[] {
-    try { return this.store?.listMessages(jid) ?? [] } catch (err) {
+    // The Go bridge's synced `messages.db` is the SOURCE OF TRUTH for history —
+    // it holds every chat WhatsApp streamed, not just the bounded set our
+    // backfill copied locally. Read it directly so reopening ANY conversation
+    // shows the real thread (and its media), fixing "sync doesn't update the
+    // previous chats". Fall back to the local table when the reader isn't up yet
+    // (pre-connect) or the chat has nothing there.
+    const resolved = normalizeJid(jid)
+    const fromStore = this.readThreadFromStore(resolved, 300)
+    if (fromStore && fromStore.length > 0) return fromStore
+    if (!this.reader) void this.ensureReader() // prewarm so the next open is authoritative
+    try {
+      return this.store?.listMessages(resolved) ?? []
+    } catch (err) {
       this.reportPersistenceError('read_messages', 'WhatsApp history could not be read from local storage.', err)
       return []
     }
   }
 
-  /** True once paired and the socket is open (used by media tools). */
-  isConnected(): boolean {
-    return this.statusValue === 'connected' && this.sock !== null
+  /** Map the bridge store's rows for one thread into UI messages, carrying media
+   *  handles + group sender prefixes. Synchronous (better-sqlite3); returns null
+   *  when the reader isn't available. */
+  private readThreadFromStore(jid: string, limit: number): WhatsAppMessage[] | null {
+    const rows = this.readStoreMessages(jid, limit)
+    if (rows === null) return null
+    const group = isGroupJid(jid)
+    const legacy = this.legacyAgentTexts(jid)
+    return rows.filter((m) => (m.content ?? '').trim() !== THINKING_TEXT).map((m) => {
+      const media = mapMediaKind(m.mediaType)
+      const caption = m.content || ''
+      const byAgent = m.fromMe && this.authorOfRow(m, legacy) === 'agent'
+      let text = caption
+      if (group) {
+        const who = this.groupSpeakerLabel(m, jid)
+        // Prefix the speaker even for a media-only line so the group transcript
+        // stays attributable; a bare media message shows "Name:" + the chip.
+        text = caption ? `${who}: ${caption}` : media ? `${who}:` : ''
+      }
+      return {
+        jid,
+        direction: m.fromMe ? ('outbound' as const) : ('inbound' as const),
+        text,
+        createdAt: m.timestamp || Date.now(),
+        ...(byAgent ? { byAgent: true } : {}),
+        ...(m.id ? { waId: m.id } : {}),
+        ...(media ? { media } : {}),
+        ...(m.filename ? { mediaFilename: m.filename } : {})
+      }
+    })
+  }
+
+  /** Low-level, synchronous read from the authoritative bridge store (or null
+   *  when the reader isn't initialized). */
+  private readStoreMessages(jid: string, limit: number): WaStoreMessage[] | null {
+    if (!this.reader) return null
+    try {
+      return this.reader.listMessages(jid, limit)
+    } catch (err) {
+      log.warn('whatsapp store read failed', err)
+      return null
+    }
   }
 
   /**
-   * Agent-initiated OUTBOUND text send. Delivers a plain message to `jid` over
-   * the SAME reliable path as auto-replies: chunked, echoed into the thread log,
-   * and — if the socket is mid-reconnect — queued to the durable outbox and
-   * flushed on reconnect. Returns true if delivered now, false if queued.
-   * This is what lets the assistant/gateway send a message the owner composed
-   * (outbound was previously impossible — only inbound auto-replies existed).
+   * Fetch (decrypt + download) one message's media on demand for inline viewing
+   * in the workspace, returning a bounded `data:` URL. This is what turns a
+   * `[photo]` / `[pdf]` label into the actual image/video/audio/document —
+   * WhatsApp media is end-to-end encrypted and is only pulled from its servers
+   * when asked for, so this runs lazily when the owner opens an attachment.
    */
-  async sendMessage(jid: string, text: string): Promise<boolean> {
+  async downloadMedia(jid: string, waId: string): Promise<WhatsAppMediaBlob | null> {
+    if (!waId || !this.isConnected() || !this.runtime) return null
+    const resolved = normalizeJid(jid)
+    // Best-effort row lookup for the true media kind + original filename.
+    const row = this.readStoreMessages(resolved, 500)?.find((r) => r.id === waId)
+    try {
+      const path = await this.runtime.download(waId, resolved)
+      if (!path) return null
+      const buf = await readFile(path)
+      if (!buf.length || buf.length > MAX_VIEW_MEDIA_BYTES) return null
+      const name = row?.filename?.trim() || basename(path)
+      const mime = guessMediaMime(name, mapMediaKind(row?.mediaType ?? ''))
+      const kind = mapMediaKind(row?.mediaType ?? '') ?? kindFromMime(mime)
+      return {
+        kind,
+        mime,
+        dataUrl: `data:${mime};base64,${buf.toString('base64')}`,
+        ...(row?.filename?.trim() ? { name: row.filename.trim() } : {})
+      }
+    } catch (err) {
+      log.warn('whatsapp media view download failed', err)
+      return null
+    }
+  }
+
+  isConnected(): boolean {
+    return this.statusValue === 'connected' && this.runtime !== null && this.runtime.isRunning()
+  }
+
+  async sendMessage(jid: string, text: string, opts: { replyTo?: string } = {}): Promise<boolean> {
     const body = text.trim()
     if (!body) return false
-    return this.send(jid, body)
+    const resolved = normalizeJid(jid)
+    const replyToSender = opts.replyTo ? this.recentSenders.get(opts.replyTo) : undefined
+    return this.send(resolved, this.withSignature(body), {
+      ...(opts.replyTo ? { replyTo: opts.replyTo, ...(replyToSender ? { replyToSender } : {}) } : {})
+    })
   }
 
   /**
-   * Search the contact registry by name or number so the gateway can resolve
-   * "send X to <name>" to a real JID. EXACT matches (a name that equals the
-   * query, or a phone number that equals its digits) win OUTRIGHT — so "Om"
-   * resolves to the contact named "Om" instead of colliding with "Omkar"/"Tom"
-   * and forcing a disambiguation. Only when there's no exact hit do we fall back
-   * to substring matching.
+   * React to a message with an emoji — the human-sized answer to a lot of chat
+   * messages ("👍", "😂", "❤️"). Defaults to the message the current turn is
+   * answering. An empty emoji removes the reaction.
    */
+  async react(jid: string, emoji: string, messageId?: string): Promise<{ ok: boolean; message: string; messageId?: string }> {
+    if (!this.isConnected() || !this.runtime) return { ok: false, message: 'WhatsApp is not connected' }
+    const chat = normalizeJid(jid)
+    const turn = this.turnInfo.get(chat)
+    const target = messageId?.trim() || turn?.messageId
+    if (!target) return { ok: false, message: 'No message to react to — pass message_id.' }
+    const row = this.reader?.getMessage(chat, target) ?? null
+    const fromMe = row ? row.fromMe : target === turn?.messageId ? turn.isOwner : false
+    const senderJid = this.recentSenders.get(target) ?? (target === turn?.messageId && !fromMe ? turn.senderJid : undefined)
+    const res = await this.runtime.react({ chatJid: chat, messageId: target, emoji, ...(senderJid ? { senderJid } : {}), fromMe })
+    if (res.ok && res.id) this.trackSent(res.id)
+    return { ok: res.ok, message: res.message, messageId: target }
+  }
+
   findContacts(query: string): Array<{ jid: string; name: string }> {
     const raw = query.trim()
     const q = raw.toLowerCase()
     const digits = raw.replace(/\D/g, '')
     const all = this.contacts()
     if (!q) return all.slice(0, 20).map((c) => ({ jid: c.jid, name: c.name }))
-    // Exact matches (unambiguous) win outright.
     const exact = all.filter(
-      (c) =>
-        c.name.trim().toLowerCase() === q ||
-        (digits.length >= 5 && (c.phone === digits || phoneDigits(c.jid) === digits))
+      (c) => c.name.trim().toLowerCase() === q || (digits.length >= 5 && (c.phone === digits || phoneDigits(c.jid) === digits))
     )
-    const pool = exact.length > 0 ? exact : all.filter(
-      (c) =>
-        c.name.toLowerCase().includes(q) ||
-        c.jid.toLowerCase().includes(q) ||
-        (digits.length >= 3 && (c.phone ?? '').includes(digits))
-    )
+    const pool =
+      exact.length > 0
+        ? exact
+        : all.filter(
+            (c) =>
+              c.name.toLowerCase().includes(q) ||
+              c.jid.toLowerCase().includes(q) ||
+              (digits.length >= 3 && (c.phone ?? '').includes(digits))
+          )
     return pool.slice(0, 20).map((c) => ({ jid: c.jid, name: c.name }))
   }
 
-  /**
-   * Verify a raw phone number is registered on WhatsApp and return its canonical
-   * JID, or null when it isn't reachable / can't be checked. Lets the gateway
-   * text a number the owner typed that isn't a synced contact yet — without
-   * blindly sending to an unregistered number (which silently black-holes).
-   */
   async resolveNumber(number: string): Promise<string | null> {
     const digits = number.replace(/\D/g, '')
     if (digits.length < 5) return null
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const sock = this.sock as any
-    if (!sock || typeof sock.onWhatsApp !== 'function') return null
-    try {
-      const res = await sock.onWhatsApp(`${digits}@s.whatsapp.net`)
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const hit = Array.isArray(res) ? res.find((r: any) => r?.exists && typeof r?.jid === 'string') : undefined
-      return hit?.jid ? normalizeJid(hit.jid) : null
-    } catch (err) {
-      log.warn('onWhatsApp number resolve failed', err)
-      return null
+    for (const c of this.contactMap.values()) {
+      if (c.phone === digits || phoneDigits(c.jid) === digits) return c.jid
     }
+    // Best-effort: hand the bridge a bare-number JID (whatsmeow resolves it on send).
+    return `${digits}@s.whatsapp.net`
   }
 
-  /**
-   * Send a media attachment (image / video / document / audio / sticker) to a
-   * thread. `source` is a local file path or an http(s) URL. Echoed into the
-   * thread log so the conversation pane reflects what was sent.
-   */
   async sendMedia(
     jid: string,
-    opts: { type: 'image' | 'video' | 'document' | 'audio' | 'sticker'; source: string; caption?: string; fileName?: string; mimetype?: string }
+    opts: {
+      type: 'image' | 'video' | 'document' | 'audio' | 'sticker' | 'gif' | 'voice'
+      source: string
+      caption?: string
+      fileName?: string
+      mimetype?: string
+      replyTo?: string
+    }
   ): Promise<void> {
-    if (!this.sock) throw new Error('WhatsApp is not connected')
-    const media = await loadMedia(opts.source, this.paths)
-    const caption = opts.caption?.trim() || undefined
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    let content: any
-    switch (opts.type) {
-      case 'image': content = { image: media, caption }; break
-      case 'video': content = { video: media, caption }; break
-      case 'audio': content = { audio: media, mimetype: opts.mimetype ?? 'audio/mp4' }; break
-      case 'sticker': content = { sticker: media }; break
-      case 'document':
-      default:
-        content = { document: media, mimetype: opts.mimetype ?? 'application/octet-stream', fileName: opts.fileName ?? 'file', caption }
-        break
-    }
-    const sent = await this.sock.sendMessage(jid, content)
-    this.trackSent(sent)
-    this.emitMessage({ jid, direction: 'outbound', text: caption ? `[${opts.type}] ${caption}` : `[${opts.type} sent]`, createdAt: Date.now() })
+    if (!this.isConnected() || !this.runtime) throw new Error('WhatsApp is not connected')
+    const resolved = normalizeJid(jid)
+    const path = await this.materializeMedia(opts.source, opts.fileName)
+    // The TYPE is honoured now: it used to be dropped and the bridge guessed from
+    // the extension, so a sticker went out as a photo and a GIF as a still image.
+    const mediaType: WaSendMediaType = opts.type
+    const caption = opts.type === 'sticker' || opts.type === 'voice' || opts.type === 'audio' ? '' : opts.caption?.trim() || ''
+    const replyToSender = opts.replyTo ? this.recentSenders.get(opts.replyTo) : undefined
+    const res = await this.runtime.send({
+      recipient: resolved,
+      message: caption,
+      mediaPath: path,
+      mediaType,
+      origin: 'agent',
+      ...(opts.fileName ? { fileName: opts.fileName } : {}),
+      ...(opts.replyTo ? { replyTo: opts.replyTo, ...(replyToSender ? { replyToSender } : {}) } : {})
+    })
+    if (!res.ok) throw new Error(`WhatsApp media send failed: ${res.message}`)
+    if (res.id) this.trackSent(res.id)
+    const media = mapMediaKind(opts.type === 'voice' ? 'audio' : opts.type)
+    this.emitMessage(
+      {
+        jid: resolved,
+        direction: 'outbound',
+        text: caption || `[${opts.type}]`,
+        createdAt: Date.now(),
+        byAgent: true,
+        ...(res.id ? { waId: res.id } : {}),
+        ...(media ? { media } : {}),
+        ...(opts.fileName ? { mediaFilename: opts.fileName } : {})
+      },
+      res.id
+    )
   }
 
-  /**
-   * Post a WhatsApp STATUS update (the 24-hour "story" surface) as text, image,
-   * or video with an optional caption.
-   *
-   * WhatsApp requires an explicit AUDIENCE: a status is delivered to the jids
-   * listed in `statusJidList`, not broadcast blindly. We default that audience to
-   * the owner's engaged 1:1 contacts (bounded by {@link MAX_STATUS_AUDIENCE}),
-   * which mirrors "My contacts"; an explicit `audience` overrides it. Groups and
-   * LID-only identities are excluded — neither can receive a status.
-   */
-  async sendStatus(opts: {
-    type: 'text' | 'image' | 'video'
-    text?: string
-    source?: string
-    caption?: string
-    audience?: string[]
-    backgroundColor?: string
-    font?: number
-  }): Promise<{ recipients: number }> {
-    if (!this.sock) throw new Error('WhatsApp is not connected')
-    const audience = (opts.audience?.length ? opts.audience.map((j) => normalizeJid(j)) : this.statusAudience())
-      .filter((j) => isPhoneJid(j))
-      .slice(0, MAX_STATUS_AUDIENCE)
-    if (audience.length === 0) {
-      throw new Error('No status audience — no saved 1:1 contacts to deliver the status to.')
+  /** Group session info for the agent (subject + participant roster). */
+  groupInfo(
+    jid: string
+  ): { jid: string; subject: string; count: number; participants: Array<{ jid: string; name: string; phone?: string; admin?: boolean }> } | null {
+    const gjid = normalizeJid(jid)
+    if (!isGroupJid(gjid)) return null
+    const cached = this.groupInfoCache.get(gjid)
+    const contact = this.contactMap.get(gjid)
+    if (!cached && !contact) return null
+    const participants = (cached?.participants ?? []).map((p) => {
+      const pjid = normalizeJid(p.jid)
+      return {
+        jid: pjid,
+        name: p.name?.trim() || this.senderName(pjid),
+        phone: p.user || (isPhoneJid(pjid) ? phoneDigits(pjid) : undefined) || undefined,
+        admin: p.isAdmin
+      }
+    })
+    return {
+      jid: gjid,
+      subject: cached?.subject ?? contact?.name ?? 'Group chat',
+      count: cached?.count ?? contact?.participantCount ?? participants.length,
+      participants
     }
-    const caption = opts.caption?.trim() || undefined
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    let content: any
-    if (opts.type === 'text') {
-      const body = opts.text?.trim()
-      if (!body) throw new Error('A text status needs `text`.')
-      content = { text: body }
-    } else {
-      if (!opts.source) throw new Error(`A ${opts.type} status needs \`source\`.`)
-      const media = await loadMedia(opts.source, this.paths)
-      content = opts.type === 'image' ? { image: media, caption } : { video: media, caption }
-    }
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const options: any = { statusJidList: audience }
-    if (opts.type === 'text') {
-      options.backgroundColor = opts.backgroundColor ?? '#0B141A'
-      options.font = typeof opts.font === 'number' ? opts.font : 0
-    }
-    const sent = await this.sock.sendMessage(STATUS_BROADCAST_JID, content, options)
-    this.trackSent(sent)
-    log.info(`whatsapp status posted (${opts.type}) to ${audience.length} recipient(s)`)
-    logEvent('whatsapp', 'status.posted', { kind: opts.type, recipients: audience.length, hasCaption: Boolean(caption) }, 'info')
-    return { recipients: audience.length }
   }
 
-  /** Default status audience: engaged 1:1 contacts, most recently active first. */
-  private statusAudience(): string[] {
-    return [...this.contactMap.values()]
-      .filter((c) => c.kind !== 'group' && isPhoneJid(c.jid))
-      .sort((a, b) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0))
-      .map((c) => c.jid)
+  private async refreshGroupInfo(gjid: string): Promise<void> {
+    if (!this.runtime) return
+    try {
+      const info = await this.runtime.groupInfo(gjid)
+      if (!info) return
+      this.groupInfoCache.set(gjid, info)
+      this.upsertGroupContact(gjid, info.subject, info.count)
+      this.emitContacts()
+    } catch (err) {
+      log.warn('group info refresh failed', err)
+    }
   }
 
   setPaused(jid: string, paused: boolean): void {
@@ -2591,8 +2193,6 @@ export class WhatsAppBridge implements IWhatsAppService {
       this.paused.add(jid)
     } else {
       this.paused.delete(jid)
-      // Unpausing is an explicit owner override: also lift any quarantine hold
-      // and reset the failure streak so the contact starts fresh (§2.11 recovery).
       this.quarantined.delete(jid)
       this.failStreak.delete(jid)
     }
@@ -2608,45 +2208,148 @@ export class WhatsAppBridge implements IWhatsAppService {
   setAutoReply(on: boolean): void {
     this.config.save({ whatsapp: { autoReply: on } })
     this.bus.emit('whatsapp:state', this.state())
-    // Also broadcast a settings change so the Settings view stays in sync.
     this.bus.emit('settings:changed', this.config.redacted())
   }
 
-  // ── bus emits ────────────────────────────────────────────────────────────
-  private setStatus(s: WhatsAppStatus): void {
-    this.statusValue = s
-    this.bus.emit('whatsapp:state', this.state())
-    // Additive: surface the same transition as a typed channel-health signal on
-    // the shared spine so the frontend can render live liveness. Never replaces
-    // the `whatsapp:state` emit above.
-    emitChannelHealth(this.bus, { channel: 'whatsapp', status: whatsAppStatusToHealth(s), detail: s })
+  // ── contact registry helpers ─────────────────────────────────────────────────
+  private loadPersistedContacts(): void {
+    if (!this.store || this.contactMap.size > 0) return
+    try {
+      for (const c of this.store.listContacts()) {
+        if (c.paused) this.paused.add(c.jid)
+        if (c.quarantined) this.quarantined.add(c.jid)
+        this.contactMap.set(c.jid, { ...c, paused: this.paused.has(c.jid), quarantined: this.quarantined.has(c.jid) })
+      }
+      if (this.contactMap.size > 0) this.emitContacts()
+    } catch (err) {
+      log.error('failed to restore whatsapp contacts', err)
+      this.reportPersistenceError('restore_contacts', 'WhatsApp contacts could not be restored from local storage.', err)
+    }
   }
 
-  /**
-   * Broadcast the contact list, COALESCED. A full-history sync fires
-   * ingestContacts/ingestChats/ingestGroups in many rapid batches; emitting the
-   * whole (potentially large) list per batch would flood IPC + the renderer.
-   * Debouncing to a trailing flush emits the settled list once. Reads live state
-   * at flush time, so the latest snapshot is always what ships.
-   */
-  private emitContacts(): void {
-    if (this.contactsEmitTimer) return
-    this.contactsEmitTimer = setTimeout(() => {
-      this.contactsEmitTimer = null
-      this.bus.emit('whatsapp:contacts', this.contacts())
-    }, 250)
+  private loadPersistedOutbound(): void {
+    if (!this.store || this.outboundQueue.size > 0) return
+    try {
+      for (const { jid, texts } of this.store.listOutbound()) {
+        if (texts.length > 0) this.outboundQueue.set(jid, texts.slice(0, MAX_QUEUED_PER_JID))
+      }
+    } catch (err) {
+      log.error('failed to restore whatsapp outbox', err)
+      this.reportPersistenceError('restore_outbox', 'Pending WhatsApp replies could not be restored.', err)
+    }
   }
 
-  /** Persist + broadcast one message. Returns true when the row was genuinely
-   *  NEW (false when `waId` deduped it against an already-stored message), so
-   *  offline/history callers can decide whether to count or reply to it. */
-  private emitMessage(m: WhatsAppMessage, waId?: string): boolean {
-    // Only broadcast to the renderer when the row is genuinely new — so an
-    // offline/history re-sync that re-delivers a message we already stored can't
-    // duplicate it in the live conversation view.
-    const isNew = this.persistMessage(m, waId)
-    if (isNew) this.bus.emit('whatsapp:message', m)
-    return isNew
+  private markEngaged(jid?: string, name?: string): void {
+    if (!jid) return
+    const resolved = normalizeJid(jid)
+    if (isGroupJid(resolved) || isBroadcastJid(resolved)) return
+    const meta = jidMeta(resolved)
+    const existing = this.contactMap.get(resolved)
+    const keptName = existing?.name && !isNumericName(existing.name) ? existing.name : undefined
+    const cleanName = name && !isNumericName(name) ? name : undefined
+    const finalName = cleanName || keptName || this.computeDisplay(resolved, meta.isLid ? undefined : meta.display)
+    const contact: WhatsAppContact = {
+      jid: resolved,
+      name: finalName,
+      status: 'engaged',
+      lastActiveAt: Date.now(),
+      paused: this.paused.has(resolved),
+      quarantined: this.quarantined.has(resolved),
+      phone: meta.phone,
+      country: meta.country,
+      flag: meta.flag,
+      kind: 'dm',
+      lid: isLidJid(resolved) ? resolved : existing?.lid,
+      display: this.computeDisplay(resolved, finalName)
+    }
+    this.contactMap.set(resolved, contact)
+    this.persistContact(contact)
+    this.emitContacts()
+  }
+
+  private upsertGroupContact(groupJid: string, subject?: string, participantCount?: number, lastActiveAt?: number): boolean {
+    if (!isGroupJid(groupJid)) return false
+    const existing = this.contactMap.get(groupJid)
+    // A group is INACTIVE (held) by default (paused ⇔ not active) so the agent
+    // stays silent until summoned. A NEW group starts held.
+    if (!existing && !this.paused.has(groupJid)) this.paused.add(groupJid)
+    const name = subject?.trim() || existing?.name || 'Group chat'
+    const contact: WhatsAppContact = {
+      jid: groupJid,
+      name,
+      status: 'engaged',
+      lastActiveAt: lastActiveAt ?? existing?.lastActiveAt ?? Date.now(),
+      paused: this.paused.has(groupJid),
+      quarantined: this.quarantined.has(groupJid),
+      kind: 'group',
+      participantCount: participantCount ?? existing?.participantCount,
+      display: participantCount ? `${participantCount} members` : existing?.display ?? 'Group'
+    }
+    this.contactMap.set(groupJid, contact)
+    this.persistContact(contact)
+    return true
+  }
+
+  private senderName(participantJid: string | undefined, pushName?: string): string {
+    if (!participantJid) return pushName?.trim() || 'Someone'
+    const resolved = normalizeJid(participantJid)
+    const known = this.contactMap.get(resolved)?.name
+    if (known && !isNumericName(known)) return known
+    return pushName?.trim() || known || this.computeDisplay(resolved)
+  }
+
+  private learnPushName(participantJid: string | undefined, pushName?: string): void {
+    const clean = pushName?.trim()
+    if (!participantJid || !clean || isNumericName(clean)) return
+    const jid = normalizeJid(participantJid)
+    if (isGroupJid(jid) || isBroadcastJid(jid)) return
+    const existing = this.contactMap.get(jid)
+    if (existing?.name && !isNumericName(existing.name)) return
+    const meta = jidMeta(jid)
+    const contact: WhatsAppContact = {
+      ...(existing ?? {
+        status: 'known_unchatted' as const,
+        paused: this.paused.has(jid),
+        quarantined: this.quarantined.has(jid),
+        kind: 'dm' as const
+      }),
+      jid,
+      name: clean,
+      phone: meta.phone,
+      country: meta.country,
+      flag: meta.flag,
+      lid: isLidJid(jid) ? jid : existing?.lid,
+      display: clean
+    }
+    this.contactMap.set(jid, contact)
+    this.persistContact(contact)
+    this.emitContacts()
+  }
+
+  private computeDisplay(jid: string, name?: string): string {
+    const n = name?.trim()
+    if (n && !isNumericName(n)) return n
+    return displayJid(jid)
+  }
+
+  // ── persistence + bus emits ──────────────────────────────────────────────────
+  private persistContact(c: WhatsAppContact): void {
+    try {
+      this.store?.upsertContact(c)
+    } catch (err) {
+      log.error('contact persist failed', err)
+      this.reportPersistenceError('persist_contact', 'A WhatsApp contact update could not be saved.', err)
+    }
+  }
+
+  private persistMessage(m: WhatsAppMessage, waId?: string): boolean {
+    try {
+      return this.store?.insertMessage(m, waId ?? null) ?? true
+    } catch (err) {
+      log.error('message persist failed', err)
+      this.reportPersistenceError('persist_message', 'A WhatsApp message could not be saved to local history.', err)
+      return false
+    }
   }
 
   private persistOutbound(jid: string): void {
@@ -2658,32 +2361,35 @@ export class WhatsAppBridge implements IWhatsAppService {
     }
   }
 
-  /**
-   * Dead-letter an inbound turn that crashed or timed out before producing a
-   * reply (Requirement 2.12 / Property 11). Persists the failed inbound message
-   * to the durable dead-letter store with a bounded `attempts` counter so no
-   * inbound message is silently lost and a later retry can be capped — this is
-   * a recovery surface, NOT an auto-redelivery loop. Strictly ADDITIVE to the
-   * Phase-1 apology + `turn_failed`/`turn_timeout` report; a store write failure
-   * is swallowed via the existing `reportPersistenceError` pattern so
-   * dead-lettering can never cascade a new failure back into the lane.
-   */
-  private deadLetter(jid: string, text: string, reason: string): void {
-    if (!text) return
-    try {
-      this.store?.insertDeadLetter({ jid, text, reason, attempts: 1 })
-      log.warn('whatsapp inbound turn dead-lettered', redactJid(jid), `(${reason})`)
-    } catch (err) {
-      log.error('dead-letter persist failed', redactJid(jid), err)
-      this.reportPersistenceError('dead_letter', 'A failed WhatsApp message could not be saved to the dead-letter store.', err)
-    }
+  private setStatus(s: WhatsAppStatus): void {
+    this.statusValue = s
+    this.bus.emit('whatsapp:state', this.state())
+    this.publishHealth()
+  }
+
+  private publishHealth(): void {
+    const status = whatsAppStatusToHealth(this.statusValue)
+    const key = `${status}|${this.statusValue}`
+    if (key === this.lastHealthKey) return
+    this.lastHealthKey = key
+    emitChannelHealth(this.bus, { channel: 'whatsapp', status, detail: this.statusValue })
+  }
+
+  private emitContacts(): void {
+    if (this.contactsEmitTimer) return
+    this.contactsEmitTimer = setTimeout(() => {
+      this.contactsEmitTimer = null
+      this.bus.emit('whatsapp:contacts', this.contacts())
+    }, 250)
+  }
+
+  private emitMessage(m: WhatsAppMessage, waId?: string): boolean {
+    const isNew = this.persistMessage(m, waId)
+    if (isNew) this.bus.emit('whatsapp:message', m)
+    return isNew
   }
 
   private reportPersistenceError(code: string, userMessage: string, error: unknown): void {
-    // Re-surface a recurring persistence failure at most once per 5 min PER code
-    // — the previous Set reported each code once EVER, so a single transient DB
-    // error permanently silenced all later failures of that kind (incl. a real
-    // later corruption). A time window keeps the signal without flooding.
     const WINDOW_MS = 5 * 60_000
     const now = Date.now()
     const last = this.reportedPersistenceErrors.get(code)
@@ -2698,31 +2404,215 @@ export class WhatsAppBridge implements IWhatsAppService {
       recoverable: true
     })
   }
+
+  /** Materialize a media `source` (path / http(s) / data: URL) into a local file
+   *  path the Go bridge can read + upload. */
+  private async materializeMedia(source: string, fileName?: string): Promise<string> {
+    const s = source.trim()
+    if (/^https?:/i.test(s)) {
+      const { safeFetchBinary, SafeFetchError } = await import('../security/SafeFetch')
+      try {
+        const res = await safeFetchBinary(s, { maxBytes: MAX_INBOUND_MEDIA_BYTES, timeoutMs: 20_000 })
+        return this.writeTemp(res.buffer, fileName || 'download.bin')
+      } catch (err) {
+        const reason = err instanceof SafeFetchError ? `${err.code}: ${err.message}` : err instanceof Error ? err.message : String(err)
+        throw new Error(`refused to fetch media URL: ${reason}`)
+      }
+    }
+    if (/^data:/i.test(s)) {
+      const match = /^data:[^;,]*(?:;charset=[^;,]+)?(;base64)?,(.*)$/is.exec(s)
+      if (!match) throw new Error('invalid data: URL for media source')
+      const [, isBase64, payload] = match
+      const buf = isBase64 ? Buffer.from(payload ?? '', 'base64') : Buffer.from(decodeURIComponent(payload ?? ''), 'utf8')
+      return this.writeTemp(buf, fileName || 'attachment.bin')
+    }
+    const path = s.startsWith('file://') ? new URL(s).pathname : s
+    // A local file is read off-device → it MUST clear the PathValidator firewall.
+    return this.paths ? this.paths.validate(path) : path
+  }
+
+  private async writeTemp(buf: Buffer, fileName: string): Promise<string> {
+    const dir = dataSubdir('whatsapp-tmp')
+    await mkdir(dir, { recursive: true })
+    const safeName = fileName.replace(/[^\w.-]/g, '_').slice(-80) || 'file.bin'
+    const path = join(dir, `${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${safeName}`)
+    await writeFile(path, buf)
+    return path
+  }
 }
 
-// ── helpers ──────────────────────────────────────────────────────────────────
-/** Mask the phone-number portion of a JID for logs (PII hygiene): keep the last
- *  3 digits + the server suffix so lines stay correlatable without exposing the
- *  full number. e.g. "15551234567@s.whatsapp.net" → "***567@s.whatsapp.net". */
+// ── module-level helpers ───────────────────────────────────────────────────────
+/** Mask the phone-number portion of a JID for logs (PII hygiene). */
 function redactJid(jid: string): string {
   const at = jid.indexOf('@')
   if (at <= 0) return jid
   const user = jid.slice(0, at)
-  const suffix = jid.slice(at)
-  const tail = user.length > 3 ? user.slice(-3) : user
-  return `***${tail}${suffix}`
+  const host = jid.slice(at)
+  return `***${user.slice(-3)}${host}`
 }
 
-function delay(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms))
+/** Normalize the bridge's `media_type` string into our display kind (or
+ *  undefined for a plain-text message). */
+function mapMediaKind(mediaType: string): WhatsAppMediaKind | undefined {
+  switch ((mediaType || '').toLowerCase()) {
+    case 'image':
+      return 'image'
+    case 'video':
+    case 'gif':
+      return 'video'
+    case 'audio':
+    case 'ptt':
+    case 'voice':
+      return 'audio'
+    case 'document':
+      return 'document'
+    case 'sticker':
+      return 'sticker'
+    default:
+      return undefined
+  }
+}
+
+/** "a photo", "a voice note", "a GIF", … for a bridge media type. */
+function mediaArticle(kind: string): string {
+  switch (kind) {
+    case 'image':
+      return 'a photo'
+    case 'audio':
+    case 'ptt':
+      return 'a voice note'
+    case 'gif':
+      return 'a GIF'
+    case 'sticker':
+      return 'a sticker'
+    case 'video':
+      return 'a video'
+    case 'document':
+      return 'a document'
+    default:
+      return `a ${kind}`
+  }
 }
 
 /**
- * Split `text` into chunks of at most `max` UTF-16 code units WITHOUT splitting
- * a surrogate pair (emoji, astral chars) across a boundary — a naive
- * `slice(i, i+max)` can cut a multi-unit code point in half, producing a broken
- * character at the chunk edge. Iterating by code point keeps each intact.
+ * One still frame (PNG) of a video, GIF or (animated) sticker, via ffmpeg, so a
+ * vision model can SEE what was sent. Null when ffmpeg is missing or fails —
+ * callers then fall back to describing the attachment.
  */
+function extractStillFrame(input: string): Promise<Buffer | null> {
+  return new Promise((resolve) => {
+    const out = `${input}.still.png`
+    execFile(
+      'ffmpeg',
+      ['-y', '-loglevel', 'error', '-i', input, '-frames:v', '1', '-vf', 'scale=min(1024\\,iw):-2', out],
+      { timeout: 20_000 },
+      (err) => {
+        if (err) {
+          resolve(null)
+          return
+        }
+        readFile(out).then(
+          (b) => resolve(b.length > 0 ? b : null),
+          () => resolve(null)
+        )
+      }
+    )
+  })
+}
+
+/** True when a "name" is really just a phone number / digits, not a real name. */
+function isNumericName(name: string): boolean {
+  const s = (name ?? '').trim()
+  if (!s) return true
+  return /^[+\d\s().-]+$/.test(s)
+}
+
+const FORWARDABLE_DOC_MIME =
+  /^(application\/pdf|text\/|application\/(json|xml|javascript|typescript|x-yaml|yaml|x-sh)|application\/[a-z0-9.+-]*\+(json|xml))/i
+
+/** Whether a document should be forwarded to the model (PDF/text-like only). */
+function isForwardableWhatsAppDoc(mime: string, name: string): boolean {
+  const m = mime.split(';')[0]?.trim().toLowerCase() ?? ''
+  if (m) return FORWARDABLE_DOC_MIME.test(m)
+  return /\.(pdf|txt|md|csv|json|xml|ya?ml|log|tsv)$/i.test(name || '')
+}
+
+/** Guess a mime type for VIEWING a downloaded attachment — covers image, video,
+ *  audio and common document types, falling back to the media kind. */
+function guessMediaMime(fileName: string, kind?: WhatsAppMediaKind): string {
+  const ext = (fileName.split('.').pop() ?? '').toLowerCase()
+  const map: Record<string, string> = {
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    png: 'image/png',
+    webp: 'image/webp',
+    gif: 'image/gif',
+    mp4: 'video/mp4',
+    webm: 'video/webm',
+    mov: 'video/quicktime',
+    '3gp': 'video/3gpp',
+    mkv: 'video/x-matroska',
+    ogg: 'audio/ogg',
+    opus: 'audio/ogg',
+    mp3: 'audio/mpeg',
+    m4a: 'audio/mp4',
+    aac: 'audio/aac',
+    wav: 'audio/wav',
+    amr: 'audio/amr',
+    pdf: 'application/pdf',
+    txt: 'text/plain',
+    csv: 'text/csv',
+    json: 'application/json',
+    doc: 'application/msword',
+    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    xls: 'application/vnd.ms-excel',
+    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    ppt: 'application/vnd.ms-powerpoint',
+    pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    zip: 'application/zip'
+  }
+  if (map[ext]) return map[ext]
+  switch (kind) {
+    case 'image':
+      return 'image/jpeg'
+    case 'video':
+      return 'video/mp4'
+    case 'audio':
+      return 'audio/ogg'
+    case 'sticker':
+      return 'image/webp'
+    default:
+      return 'application/octet-stream'
+  }
+}
+
+/** Coarse media kind from a mime type (for a row we couldn't look up). */
+function kindFromMime(mime: string): WhatsAppMediaKind {
+  if (mime.startsWith('image/')) return 'image'
+  if (mime.startsWith('video/')) return 'video'
+  if (mime.startsWith('audio/')) return 'audio'
+  return 'document'
+}
+
+/** Guess a mime type from a filename (defaulting sensibly for images/docs). */
+function guessMime(fileName: string, isImage: boolean): string {
+  const ext = (fileName.split('.').pop() ?? '').toLowerCase()
+  const map: Record<string, string> = {
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    png: 'image/png',
+    webp: 'image/webp',
+    gif: 'image/gif',
+    pdf: 'application/pdf',
+    txt: 'text/plain',
+    md: 'text/markdown',
+    csv: 'text/csv',
+    json: 'application/json'
+  }
+  return map[ext] ?? (isImage ? 'image/jpeg' : 'application/octet-stream')
+}
+
+/** Split into ≤max UTF-16 chunks without splitting a surrogate pair. */
 function chunkByCodepoints(text: string, max: number): string[] {
   if (text.length <= max) return text ? [text] : []
   const chunks: string[] = []
@@ -2736,77 +2626,4 @@ function chunkByCodepoints(text: string, max: number): string[] {
   }
   if (current) chunks.push(current)
   return chunks
-}
-
-/** Extract plain text — or a descriptive label for media/stickers/emoji — from
- *  a Baileys message node, so the agent is aware of (and can react to) media
- *  the user sends, not just plain text. */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function extractText(message: any): string {
-  if (!message) return ''
-  const plain =
-    message.conversation ||
-    message.extendedTextMessage?.text ||
-    message.imageMessage?.caption ||
-    message.videoMessage?.caption ||
-    message.documentMessage?.caption ||
-    ''
-  if (plain) {
-    if (message.imageMessage) return `[sent a photo] ${plain}`
-    if (message.videoMessage) return `[sent a video] ${plain}`
-    if (message.documentMessage) return `[sent a document] ${plain}`
-    return plain
-  }
-  // No text — describe the media so the agent can respond appropriately
-  // (e.g. reply with an emoji or a sticker of its own).
-  if (message.stickerMessage) return '[sent a sticker]'
-  if (message.imageMessage) return '[sent a photo without a caption]'
-  if (message.videoMessage) return '[sent a video without a caption]'
-  if (message.audioMessage) return message.audioMessage.ptt ? '[sent a voice note]' : '[sent an audio clip]'
-  if (message.documentMessage) {
-    const name = message.documentMessage.fileName ? ` (${message.documentMessage.fileName})` : ''
-    return `[sent a document${name}]`
-  }
-  if (message.contactMessage || message.contactsArrayMessage) return '[shared a contact]'
-  if (message.locationMessage) return '[shared a location]'
-  if (message.reactionMessage?.text) return `[reacted ${message.reactionMessage.text}]`
-  return ''
-}
-
-/**
- * Resolve a media `source` (local file path or http(s) URL) into the shape
- * Baileys expects: a Buffer, always.
- *
- * SECURITY: remote http(s) URLs are NEVER handed to Baileys as `{ url }` — if
- * they were, Baileys would fetch the URL itself, inside the main process, with
- * no SSRF protection, timeout, or size cap. A prompt-injected model could then
- * make the app fetch `http://169.254.169.254/...` (cloud metadata) or any
- * internal/loopback endpoint via `whatsapp_send_media`. Instead we fetch the
- * URL ourselves through `safeFetchBinary` (DNS/IP firewall, redirect
- * revalidation, byte cap) and pass Baileys the resulting bytes.
- */
-async function loadMedia(source: string, paths?: PathValidator): Promise<Buffer> {
-  const s = source.trim()
-  if (/^https?:/i.test(s)) {
-    const { safeFetchBinary, SafeFetchError } = await import('../security/SafeFetch')
-    try {
-      const res = await safeFetchBinary(s, { maxBytes: 16 * 1024 * 1024, timeoutMs: 20_000 })
-      return res.buffer
-    } catch (err) {
-      const reason = err instanceof SafeFetchError ? `${err.code}: ${err.message}` : err instanceof Error ? err.message : String(err)
-      throw new Error(`refused to fetch media URL: ${reason}`)
-    }
-  }
-  if (/^data:/i.test(s)) {
-    const match = /^data:[^;,]*(?:;charset=[^;,]+)?(;base64)?,(.*)$/is.exec(s)
-    if (!match) throw new Error('invalid data: URL for media source')
-    const [, isBase64, payload] = match
-    return isBase64 ? Buffer.from(payload ?? '', 'base64') : Buffer.from(decodeURIComponent(payload ?? ''), 'utf8')
-  }
-  const path = s.startsWith('file://') ? new URL(s).pathname : s
-  // A local file is read off-device → it MUST clear the PathValidator firewall
-  // (realpath + granted-root + protected-store blocklist) so a model-chosen
-  // path can't exfiltrate ~/.ssh, the WhatsApp auth store, etc.
-  const safe = paths ? paths.validate(path) : path
-  return readFile(safe)
 }

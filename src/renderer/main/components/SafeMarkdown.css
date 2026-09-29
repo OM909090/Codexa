@@ -1,0 +1,40 @@
+/*
+ * Styling for the two DEGRADED nodes SafeMarkdown emits when it refuses a URL.
+ *
+ * The point is that a stripped link still reads as content — the user sees the
+ * text the model wrote and can judge it — while looking visibly inert so a
+ * missing click is explained rather than mysterious. A `title` on the element
+ * carries the reason on hover.
+ */
+
+.cdx-md__deadlink {
+  /* Underlined like a link, but dotted and in muted ink: recognisably "was a
+     link, is not clickable". */
+  text-decoration: underline dotted;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+  color: var(--cdx-text-dim, #8b8b93);
+  cursor: not-allowed;
+}
+
+.cdx-md__deadimg {
+  display: inline-block;
+  padding: 2px 6px;
+  border: 1px dashed var(--cdx-border, #2a2a30);
+  border-radius: 4px;
+  font-size: 0.85em;
+  color: var(--cdx-text-dim, #8b8b93);
+  background: var(--cdx-surface-2, rgba(255, 255, 255, 0.03));
+}
+
+/* An allowed image still has to be bounded: model output can reference an
+   arbitrarily large remote image, and an unconstrained <img> in a chat
+   transcript reflows the whole list when it loads. */
+.cdx-md__img {
+  max-width: 100%;
+  max-height: 420px;
+  height: auto;
+  border-radius: 6px;
+  /* Reserve a sane box before load so arrival does not shift the transcript. */
+  background: var(--cdx-surface-2, rgba(255, 255, 255, 0.03));
+}

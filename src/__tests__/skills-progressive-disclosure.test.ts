@@ -44,6 +44,7 @@ import {
   type SkillEntry
 } from '../main/marketplace/skillIndex'
 import { parseRepoRef, inferCategories, repoCategoryLabel } from '../main/marketplace/skillSources'
+import { liveSkillWorkspaces } from '../main/marketplace/MarketplaceService'
 
 // ── Install path ─────────────────────────────────────────────────────────────
 
@@ -197,6 +198,28 @@ describe('skill spec construction', () => {
     const spec = buildSkillSpec({ doc: parseSkillDoc('---\nname: x\n---\nb'), sourceKind: 'clawhub' })
     expect(spec.workspaces).toEqual(['assistant'])
     expect(spec.workspaces).not.toContain('code')
+  })
+
+  it('drops a retired workspace from a declared scope but keeps the live ones', () => {
+    const doc = parseSkillDoc('---\nname: x\nworkspaces: [assistant, code, studio, telegram]\n---\nb')
+    expect(buildSkillSpec({ doc, sourceKind: 'filesystem' }).workspaces).toEqual(['assistant', 'code', 'telegram'])
+  })
+
+  it('leaves a playbook written ONLY for the retired studio dormant (not promoted to assistant)', () => {
+    // The Content Studio playbooks drive `video_*` tools that no longer exist;
+    // the assistant default would steer the agent at missing tools.
+    const doc = parseSkillDoc('---\nname: reel\nworkspaces: [studio]\n---\nuse video_add_text')
+    expect(buildSkillSpec({ doc, sourceKind: 'filesystem' }).workspaces).toEqual([])
+    // A scope that is merely INVALID (not retired) still gets the safe default.
+    const junk = parseSkillDoc('---\nname: y\nworkspaces: [nonsense]\n---\nb')
+    expect(buildSkillSpec({ doc: junk, sourceKind: 'clawhub' }).workspaces).toEqual(['assistant'])
+  })
+
+  it('projects stored scopes onto live workspaces only', () => {
+    expect(liveSkillWorkspaces(undefined)).toEqual(['assistant']) // predates scopes
+    expect(liveSkillWorkspaces(['studio'])).toEqual([]) // dormant, not widened
+    expect(liveSkillWorkspaces(['assistant', 'studio', 'assistant'])).toEqual(['assistant'])
+    expect(liveSkillWorkspaces(['code', 'telegram'])).toEqual(['code', 'telegram'])
   })
 
   it('records the source kind and category, and never inlines the body', () => {

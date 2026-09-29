@@ -1,0 +1,19 @@
+/* The rolling spokes indicator. Spins via the shared `cdx-spin` keyframe
+   (defined once in theme.css) so no component ships its own copy.
+   `--cdx-spokes-duration` lets a caller pace it; 1s is the default beat. */
+.cdx-spokes {
+  animation: cdx-spin var(--cdx-spokes-duration, 1s) linear infinite;
+  transform-origin: center;
+  flex-shrink: 0;
+}
+
+/* Motion IS the busy signal, so when it's suppressed the ray glyph stays put and
+   the accompanying text (e.g. the composer placeholder) carries the state. A
+   frozen spinner reads as "stuck", so drop opacity slightly to read as idle-ish
+   rather than broken. */
+@media (prefers-reduced-motion: reduce) {
+  .cdx-spokes {
+    animation: none;
+    opacity: 0.7;
+  }
+}

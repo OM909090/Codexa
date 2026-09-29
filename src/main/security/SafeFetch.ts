@@ -19,8 +19,8 @@ let undiciAgent: (new (opts: unknown) => unknown) | null | undefined
 function getUndiciAgent(): (new (opts: unknown) => unknown) | null {
   if (undiciAgent !== undefined) return undiciAgent
   try {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const agent = (nodeRequire('undici') as any).Agent
+     
+    const agent = (nodeRequire('undici')).Agent
     undiciAgent = (typeof agent === 'function' ? agent : null) as (new (opts: unknown) => unknown) | null
   } catch (err) {
     log.warn('undici unavailable — SafeFetch will FAIL CLOSED on pinned fetches (DNS-rebind guard):', err)
@@ -116,6 +116,8 @@ export async function safeFetch(rawUrl: string, opts: SafeFetchOptions = {}): Pr
   const allow = new Set((opts.allowHosts ?? []).map((h) => h.toLowerCase()))
 
   let current = rawUrl
+  // Origin of the URL the CALLER asked for. Credential headers are scoped to it.
+  const initialOrigin = originOf(rawUrl)
   for (let hop = 0; hop <= maxRedirects; hop++) {
     const url = parseHttpUrl(current)
     // Resolve + validate ONCE, and pin the connection to the exact address we
@@ -138,12 +140,16 @@ export async function safeFetch(rawUrl: string, opts: SafeFetchOptions = {}): Pr
     try {
       res = await fetch(url.toString(), {
         method: opts.method ?? 'GET',
-        headers: {
-          // A neutral desktop UA — some engines reject empty UAs.
-          'user-agent': 'Mozilla/5.0 (compatible; CodexaAgent/1.0)',
-          accept: 'text/html,application/json,application/xhtml+xml,*/*;q=0.8',
-          ...opts.headers
-        },
+        headers: headersForHop(
+          {
+            // A neutral desktop UA — some engines reject empty UAs.
+            'user-agent': 'Mozilla/5.0 (compatible; CodexaAgent/1.0)',
+            accept: 'text/html,application/json,application/xhtml+xml,*/*;q=0.8'
+          },
+          opts.headers,
+          url.origin,
+          initialOrigin
+        ),
         redirect: 'manual',
         signal: ctl.signal,
         // Pin the socket to the exact validated IP. resolveDispatch FAILS CLOSED
@@ -151,7 +157,7 @@ export async function safeFetch(rawUrl: string, opts: SafeFetchOptions = {}): Pr
         // unavailable, rather than issuing an un-pinned fetch that could be
         // DNS-rebound to a private target between validation and connect.
         ...resolveDispatch(pinned)
-      } as RequestInit)
+      })
     } catch (err) {
       clearTimeout(timer)
       opts.signal?.removeEventListener('abort', onAbort)
@@ -184,6 +190,57 @@ export async function safeFetch(rawUrl: string, opts: SafeFetchOptions = {}): Pr
     }
   }
   throw new SafeFetchError('too many redirects', 'redirect')
+}
+
+/**
+ * The origin of `raw`, or `''` when it does not parse.
+ *
+ * `''` never equals a real `URL.origin`, so an unparseable input makes
+ * {@link headersForHop} treat EVERY hop as cross-origin and strip credential
+ * headers — the safe direction. (`parseHttpUrl` rejects the input a moment later
+ * anyway; this ordering just means the failure cannot leak a header first.)
+ */
+function originOf(raw: string): string {
+  try {
+    return new URL(raw).origin
+  } catch (err) {
+    // Bound + traced rather than swallowed: an unparseable URL here is worth
+    // knowing about, and `parseHttpUrl` will report it as the caller's error.
+    log.debug('could not derive an origin for credential scoping:', err)
+    return ''
+  }
+}
+
+/**
+ * Request headers that must NEVER survive a cross-origin redirect.
+ *
+ * The redirect loop re-sent `...opts.headers` verbatim on every hop, so a
+ * request carrying `Authorization: Bearer <provider key>` (or a session cookie)
+ * followed a `302` to an attacker-controlled host and handed over the
+ * credential. Browsers strip these on cross-origin redirects for exactly this
+ * reason; a manual redirect follower has to do it explicitly.
+ *
+ * Same-origin hops keep them — that is a normal `/a` → `/b` redirect on an
+ * authenticated API and breaking it would break legitimate callers.
+ */
+const CREDENTIAL_HEADERS: readonly string[] = ['authorization', 'cookie', 'proxy-authorization', 'x-api-key', 'api-key']
+
+/**
+ * Headers for one hop: the caller's headers on the first request and on
+ * same-origin redirects, credential headers removed once the origin changes.
+ */
+function headersForHop(
+  base: Record<string, string>,
+  caller: Record<string, string> | undefined,
+  origin: string,
+  initialOrigin: string
+): Record<string, string> {
+  const merged: Record<string, string> = { ...base, ...caller }
+  if (origin === initialOrigin) return merged
+  for (const key of Object.keys(merged)) {
+    if (CREDENTIAL_HEADERS.includes(key.toLowerCase())) delete merged[key]
+  }
+  return merged
 }
 
 /** Parse + enforce the http(s) scheme allow-list. */
@@ -335,8 +392,16 @@ function pinnedDispatcher(ip: string): { dispatcher?: unknown } {
   }
 }
 
-/** True for loopback / private / link-local / CGNAT / unspecified ranges. */
-function isPrivateAddress(ip: string): boolean {
+/**
+ * True for loopback / private / link-local / CGNAT / unspecified / reserved
+ * ranges, for an IP LITERAL in any spelling (v4 or v6).
+ *
+ * Exported so secondary guards decide with the SAME logic instead of restating
+ * ranges — the image guard had its own weaker IPv6 branch, which is how the same
+ * `::ffff:a9fe:a9fe` class of bypass existed in two places at once.
+ * Anything that is not a recognizable IP returns true (fail closed).
+ */
+export function isPrivateAddress(ip: string): boolean {
   const v = net.isIP(ip)
   if (v === 4) return isPrivateV4(ip)
   if (v === 6) return isPrivateV6(ip)
@@ -357,15 +422,89 @@ function isPrivateV4(ip: string): boolean {
   return false
 }
 
+/**
+ * Expand an IPv6 literal to exactly 8 numeric 16-bit groups, or null if it is
+ * not a well-formed address.
+ *
+ * Needed because IPv6 has many spellings of the SAME address, and the previous
+ * implementation compared STRING PREFIXES — so every non-canonical spelling of a
+ * blocked address walked straight through (`0:0:0:0:0:0:0:1` is loopback but is
+ * not the string `::1`). Numeric comparison is the only way to be spelling-proof.
+ *
+ * A trailing dotted-quad (`::ffff:169.254.169.254`) is folded into two hex groups
+ * first, so the embedded-IPv4 forms below are handled by the same code path
+ * whether they were written in dotted or hex notation.
+ */
+function parseV6Groups(addr: string): number[] | null {
+  let s = addr
+  const dotted = /^(.*:)(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(s)
+  if (dotted?.[1] && dotted[2]) {
+    const v4 = dotted[2].split('.').map((p) => Number(p))
+    if (v4.length !== 4 || v4.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null
+    const hi = (((v4[0] as number) << 8) | (v4[1] as number)).toString(16)
+    const lo = (((v4[2] as number) << 8) | (v4[3] as number)).toString(16)
+    s = `${dotted[1]}${hi}:${lo}`
+  }
+  const halves = s.split('::')
+  if (halves.length > 2) return null
+  const toNums = (raw: string | undefined): number[] | null => {
+    if (!raw) return []
+    const out: number[] = []
+    for (const p of raw.split(':')) {
+      if (!/^[0-9a-f]{1,4}$/.test(p)) return null
+      out.push(parseInt(p, 16))
+    }
+    return out
+  }
+  const head = toNums(halves[0])
+  const tail = halves.length === 2 ? toNums(halves[1]) : []
+  if (!head || !tail) return null
+  // No `::` — must already be all 8 groups.
+  if (halves.length === 1) return head.length === 8 ? head : null
+  const fill = 8 - head.length - tail.length
+  if (fill < 1) return null
+  return [...head, ...new Array<number>(fill).fill(0), ...tail]
+}
+
+/** Judge an IPv4 address carried inside an IPv6 address, given its two 16-bit
+ *  halves — reuses the one v4 policy rather than restating any range. */
+function isPrivateEmbeddedV4(hi: number, lo: number): boolean {
+  return isPrivateV4(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`)
+}
+
+/**
+ * True for loopback / private / link-local / multicast / reserved IPv6, INCLUDING
+ * every transition format that embeds an IPv4 address.
+ *
+ * The embedded-IPv4 forms are the reason this must be exhaustive: `::ffff:a9fe:a9fe`
+ * is the cloud metadata endpoint 169.254.169.254, and a stack that reaches it will
+ * happily serve instance credentials. Prefix-string matching caught only the
+ * dotted spelling of the v4-mapped form and missed the hex spelling, the
+ * v4-compatible form, NAT64, 6to4 and Teredo entirely.
+ */
 function isPrivateV6(ip: string): boolean {
   const addr = ip.toLowerCase().split('%')[0] ?? ''
-  if (addr === '::1' || addr === '::' ) return true // loopback / unspecified
-  if (addr.startsWith('fe80')) return true // link-local
-  if (addr.startsWith('fc') || addr.startsWith('fd')) return true // unique-local
-  if (addr.startsWith('ff')) return true // multicast
-  // IPv4-mapped (::ffff:a.b.c.d) — validate the embedded v4.
-  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(addr)
-  if (mapped?.[1]) return isPrivateV4(mapped[1])
+  const g = parseV6Groups(addr)
+  if (!g || g.length !== 8) return true // unparseable → fail closed
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = g as [number, number, number, number, number, number, number, number]
+  // The top 96 bits are zero: `::`, `::1`, and the v4-COMPATIBLE form `::a.b.c.d`.
+  const topZero = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0
+  if (topZero && g5 === 0) {
+    if (g6 === 0 && g7 <= 1) return true // :: (unspecified) / ::1 (loopback), any spelling
+    return isPrivateEmbeddedV4(g6, g7) // ::/96 IPv4-compatible (legacy, still routed)
+  }
+  if ((g0 & 0xffc0) === 0xfe80) return true // fe80::/10 link-local (fe80–febf, not just fe80)
+  if ((g0 & 0xfe00) === 0xfc00) return true // fc00::/7 unique-local (fc00–fdff)
+  if ((g0 & 0xff00) === 0xff00) return true // ff00::/8 multicast
+  if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true // 100::/64 discard-only
+  if (topZero && g5 === 0xffff) return isPrivateEmbeddedV4(g6, g7) // ::ffff:0:0/96 IPv4-mapped
+  // 64:ff9b::/96 NAT64 — a translator turns this into a plain v4 connection.
+  if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+    return isPrivateEmbeddedV4(g6, g7)
+  }
+  if (g0 === 0x2002) return isPrivateEmbeddedV4(g1, g2) // 2002::/16 6to4
+  // 2001::/32 Teredo — the tunnelled v4 client address is stored ONE'S-COMPLEMENT.
+  if (g0 === 0x2001 && g1 === 0) return isPrivateEmbeddedV4(~g6 & 0xffff, ~g7 & 0xffff)
   return false
 }
 
@@ -424,6 +563,13 @@ export interface SafeFetchBinaryResult {
   contentType: string
   buffer: Buffer
   truncated: boolean
+  /**
+   * Response headers, lower-cased. Present so a caller can implement correct
+   * HTTP behaviour (honouring `Retry-After` on a 429/503, reading
+   * `Content-Length`) WITHOUT reaching for a bare `fetch` to get at the live
+   * Response — which is how an unguarded request path gets reintroduced.
+   */
+  headers: Record<string, string>
 }
 
 const DEFAULT_BINARY_MAX_BYTES = 16 * 1024 * 1024 // 16 MiB — generous for media attachments
@@ -447,6 +593,7 @@ export async function safeFetchBinary(rawUrl: string, opts: SafeFetchOptions = {
   const allow = new Set((opts.allowHosts ?? []).map((h) => h.toLowerCase()))
 
   let current = rawUrl
+  const initialOrigin = originOf(rawUrl)
   for (let hop = 0; hop <= maxRedirects; hop++) {
     const url = parseHttpUrl(current)
     const pinned = await assertPublicHost(url.hostname, allow)
@@ -463,16 +610,17 @@ export async function safeFetchBinary(rawUrl: string, opts: SafeFetchOptions = {
     try {
       res = await fetch(url.toString(), {
         method: opts.method ?? 'GET',
-        headers: {
-          'user-agent': 'Mozilla/5.0 (compatible; CodexaAgent/1.0)',
-          accept: '*/*',
-          ...opts.headers
-        },
+        headers: headersForHop(
+          { 'user-agent': 'Mozilla/5.0 (compatible; CodexaAgent/1.0)', accept: '*/*' },
+          opts.headers,
+          url.origin,
+          initialOrigin
+        ),
         redirect: 'manual',
         signal: ctl.signal,
         // Fail-closed pin (see safeFetch): never fetch un-pinned when a pin is required.
         ...resolveDispatch(pinned)
-      } as RequestInit)
+      })
     } catch (err) {
       clearTimeout(timer)
       opts.signal?.removeEventListener('abort', onAbort)
@@ -506,11 +654,15 @@ export async function safeFetchBinary(rawUrl: string, opts: SafeFetchOptions = {
 async function readCappedBinary(res: Response, maxBytes: number, signal?: AbortSignal): Promise<SafeFetchBinaryResult> {
   const contentType = res.headers.get('content-type') ?? ''
   const finalUrl = res.url || ''
+  const headers: Record<string, string> = {}
+  res.headers.forEach((v, k) => {
+    headers[k.toLowerCase()] = v
+  })
   const reader = res.body?.getReader()
   if (!reader) {
     const buf = Buffer.from(await res.arrayBuffer().catch(() => new ArrayBuffer(0)))
     const truncated = buf.byteLength > maxBytes
-    return { status: res.status, finalUrl, contentType, buffer: truncated ? buf.subarray(0, maxBytes) : buf, truncated }
+    return { status: res.status, finalUrl, contentType, headers, buffer: truncated ? buf.subarray(0, maxBytes) : buf, truncated }
   }
   const chunks: Uint8Array[] = []
   let total = 0
@@ -545,5 +697,5 @@ async function readCappedBinary(res: Response, maxBytes: number, signal?: AbortS
     }
   }
   const buffer = Buffer.concat(chunks.map((c) => Buffer.from(c)))
-  return { status: res.status, finalUrl, contentType, buffer, truncated }
+  return { status: res.status, finalUrl, contentType, headers, buffer, truncated }
 }

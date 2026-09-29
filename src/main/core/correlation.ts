@@ -28,6 +28,46 @@ export interface CorrelationContext {
   readonly subAgentId?: string
   /** The IPC channel, for renderer-initiated work. */
   readonly channel?: string
+  /**
+   * The project root PINNED for the duration of this turn.
+   *
+   * The shared `projectRoot` holder is mutable and `project:open` re-points it at
+   * any time, while the builtin tools resolve their root FRESH on every call. So
+   * opening a different folder mid-run silently re-targeted an in-flight agent's
+   * next `read_file` / `write_file` / `run_command` — with no error, because the
+   * previous root stays granted in the PathValidator. Snapshotting the root into
+   * the turn's correlation scope makes the binding hold for the whole run: the
+   * switch takes effect on the NEXT turn, which is what the user means by it.
+   *
+   * Not logged (unlike the other fields) — it is a filesystem path, and the log
+   * deliberately never carries absolute paths.
+   */
+  readonly projectRoot?: string
+  /**
+   * The filesystem SANDBOX of a delegated background task (live runtime worker).
+   *
+   * A worker runs on autopilot — no approval prompt ever gates its tool calls —
+   * so its safety comes from WHERE it may act rather than from a human check. The
+   * policy rides the correlation scope for the same reason `projectRoot` does:
+   * every builtin tool resolves its root per call through the composition root's
+   * resolver, and this is the one context all of them already read. Inside a
+   * sandboxed scope the resolver answers `root`, Full Access is always off, file
+   * writes must land in `writeRoots`, reads in `writeRoots ∪ readRoots`, and the
+   * shell runs in a strict OS sandbox where only `writeRoots` are writable.
+   *
+   * Not logged — it holds filesystem paths.
+   */
+  readonly sandbox?: SandboxPolicy
+}
+
+/** Where a sandboxed run may act. All paths are absolute. */
+export interface SandboxPolicy {
+  /** Working directory: relative paths, the shell's cwd, and new files resolve here. */
+  readonly root: string
+  /** Every directory the run may WRITE. Always contains `root`. */
+  readonly writeRoots: readonly string[]
+  /** Extra directories the run may READ (the write roots are readable too). */
+  readonly readRoots: readonly string[]
 }
 
 const storage = new AsyncLocalStorage<CorrelationContext>()
@@ -53,12 +93,36 @@ export function withCorrelation<T>(ctx: CorrelationContext, fn: () => T): T {
  *  field — a sub-agent scope that only sets `subAgentId` must keep the parent's
  *  `taskId`, and a plain spread would overwrite it with undefined. */
 function prune(ctx: CorrelationContext): CorrelationContext {
-  const out: { -readonly [K in keyof CorrelationContext]: string } = {}
+  const out: { -readonly [K in keyof CorrelationContext]?: CorrelationContext[K] } = {}
   if (ctx.taskId) out.taskId = ctx.taskId
   if (ctx.workspace) out.workspace = ctx.workspace
   if (ctx.subAgentId) out.subAgentId = ctx.subAgentId
   if (ctx.channel) out.channel = ctx.channel
+  if (ctx.projectRoot) out.projectRoot = ctx.projectRoot
+  if (ctx.sandbox && ctx.sandbox.root) out.sandbox = ctx.sandbox
   return out
+}
+
+/**
+ * The sandbox of the currently-executing run, if it is a sandboxed background
+ * task. Read by the workspace-root resolver, the Full-Access predicate and the
+ * file/search/shell tools. Undefined everywhere else (typed turns, IPC, wakes).
+ */
+export function currentSandbox(): SandboxPolicy | undefined {
+  return storage.getStore()?.sandbox
+}
+
+/**
+ * The project root pinned for the currently-executing turn, if any.
+ *
+ * Read by the composition root's workspace-root resolver so every tool call
+ * inside one agent run resolves against the SAME root, even if the user opens a
+ * different project while it is still running. Outside a pinned scope (an IPC
+ * handler, a scheduled wake, a bare test) this returns undefined and the caller
+ * falls back to the live mutable holder — the previous behaviour.
+ */
+export function pinnedProjectRoot(): string | undefined {
+  return storage.getStore()?.projectRoot
 }
 
 /**

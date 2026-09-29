@@ -10,15 +10,18 @@ import {
   Lock,
   ExternalLink,
   Dot,
-  ChevronRight
+  ChevronRight,
+  AlertTriangle
 } from 'lucide-react'
 import type { KgNode, KgEdge, KgFilter, KgNodeDetail } from '@shared/ipc'
 import { KG_NODE_TYPES, WORKSPACE_IDS, type WorkspaceId } from '@shared/types'
 import { codexa, hasBridge } from '../lib/api'
+import { errorText } from '../lib/format'
 import { KG_NODE_COLOR, WORKSPACE_ACCENT } from '../lib/routes'
 import { useKnowledge } from '../hooks/useKnowledge'
 import { fadeUp, TRANSITION_NORMAL } from '../lib/motion'
 import { pushToast } from '../components/Toast'
+import { KnowledgeHealthStrip } from '../components/KnowledgeHealthStrip'
 import './KnowledgeView.css'
 
 type ViewMode = 'graph' | 'tree'
@@ -84,6 +87,9 @@ function communityColor(idx: number): string {
 }
 
 function prefersReducedMotion(): boolean {
+  // The in-app "Reduced motion" setting (App puts this class on <html>) counts
+  // as much as the OS preference — it used to be ignored here.
+  if (typeof document !== 'undefined' && document.documentElement.classList.contains('cdx-reduced-motion')) return true
   return (
     typeof window !== 'undefined' &&
     typeof window.matchMedia === 'function' &&
@@ -91,7 +97,12 @@ function prefersReducedMotion(): boolean {
   )
 }
 
-export function KnowledgeView() {
+interface KnowledgeViewProps {
+  /** Open a session in ITS workspace view (App routes there, then restores). */
+  onRestoreSession?: (sessionId: string) => void
+}
+
+export function KnowledgeView({ onRestoreSession }: KnowledgeViewProps = {}) {
   const [mode, setMode] = useState<ViewMode>('graph')
   const [colorBy, setColorBy] = useState<ColorMode>('community')
   const [workspaces, setWorkspaces] = useState<Set<WorkspaceId>>(new Set())
@@ -100,6 +111,8 @@ export function KnowledgeView() {
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [query, setQuery] = useState('')
   const [results, setResults] = useState<KgNode[]>([])
+  // A failed search is shown as such — an empty dropdown read as "no matches".
+  const [searchError, setSearchError] = useState<string | null>(null)
 
   const filter = useMemo<KgFilter>(
     () => ({
@@ -119,12 +132,31 @@ export function KnowledgeView() {
     const q = query.trim()
     if (!q) {
       setResults([])
+      setSearchError(null)
       return
     }
+    // `alive` drops a response that lands after the query changed — otherwise a
+    // slow search for an old query (or one still running when the box was
+    // cleared) repopulated the dropdown with stale matches.
+    let alive = true
     const t = setTimeout(() => {
-      void codexa.searchKnowledge(q, { includePrivate, limit: 12 }).then(setResults).catch(() => setResults([]))
+      void codexa
+        .searchKnowledge(q, { includePrivate, limit: 12 })
+        .then((r) => {
+          if (!alive) return
+          setResults(r)
+          setSearchError(null)
+        })
+        .catch((err) => {
+          if (!alive) return
+          setResults([])
+          setSearchError(errorText(err, 'search failed'))
+        })
     }, 220)
-    return () => clearTimeout(t)
+    return () => {
+      alive = false
+      clearTimeout(t)
+    }
   }, [query, includePrivate])
 
   const toggleWorkspace = useCallback((w: WorkspaceId) => {
@@ -182,7 +214,12 @@ export function KnowledgeView() {
   )
 
   const onReindex = useCallback(() => {
-    void reindex().then(() => pushToast('Knowledge graph reindexed', 'success')).catch(() => pushToast('Reindex failed', 'error'))
+    // `reindex()` resolves a BOOLEAN and never rejects. The previous
+    // `.then(success).catch(failure)` form could only ever take the success
+    // branch, so a failed reindex still showed the green toast.
+    void reindex().then((ok) =>
+      ok ? pushToast('Knowledge graph reindexed', 'success') : pushToast('Reindex failed — see the log for details', 'error')
+    )
   }, [reindex])
 
   const isEmpty = !loading && graph.nodes.length === 0
@@ -203,6 +240,13 @@ export function KnowledgeView() {
             <button className="cdx-kg__search-clear" onClick={() => setQuery('')} aria-label="Clear search">
               <X size={13} />
             </button>
+          )}
+          {query.trim() && searchError && (
+            <ul className="cdx-kg__results" role="status">
+              <li className="cdx-kg__result cdx-kg__result--error">
+                <AlertTriangle size={12} /> Search failed: {searchError}
+              </li>
+            </ul>
           )}
           {results.length > 0 && (
             <ul className="cdx-kg__results" role="listbox">
@@ -269,11 +313,18 @@ export function KnowledgeView() {
           </div>
         )}
 
-        <button className="cdx-kg__reindex" onClick={onReindex} disabled={reindexing}>
+        <button
+          className="cdx-kg__reindex"
+          onClick={onReindex}
+          disabled={reindexing}
+          title="Re-run knowledge extraction over every session"
+        >
           <RefreshCw size={13} className={reindexing ? 'spin' : ''} />
           {reindexing ? 'Reindexing…' : 'Reindex'}
         </button>
       </header>
+
+      <KnowledgeHealthStrip />
 
       <div className="cdx-kg__filters">
         <div className="cdx-kg__chipset" role="group" aria-label="Filter by workspace">
@@ -334,6 +385,7 @@ export function KnowledgeView() {
           onSelect={setSelectedId}
           onClose={() => setSelectedId(null)}
           communities={communities}
+          onRestoreSession={onRestoreSession}
         />
       </div>
     </div>
@@ -770,27 +822,50 @@ interface InspectorProps {
   onSelect: (id: string) => void
   onClose: () => void
   communities: Map<string, number>
+  onRestoreSession?: (sessionId: string) => void
 }
 
-function NodeInspector({ nodeId, onSelect, onClose, communities }: InspectorProps) {
+function NodeInspector({ nodeId, onSelect, onClose, communities, onRestoreSession }: InspectorProps) {
   const [detail, setDetail] = useState<KgNodeDetail | null>(null)
   const [loading, setLoading] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
 
   useEffect(() => {
-    if (!nodeId || !hasBridge) {
-      setDetail(null)
-      return
-    }
+    // Drop the previous node's detail right away: it used to stay on screen,
+    // under the new selection, until (or, on a failed read, instead of) the new
+    // node's detail arrived.
+    setDetail(null)
+    setLoadError(null)
+    if (!nodeId || !hasBridge) return
     let alive = true
     setLoading(true)
     void codexa
       .getKnowledgeNode(nodeId)
-      .then((d) => alive && setDetail(d))
-      .finally(() => alive && setLoading(false))
+      .then((d) => {
+        if (alive) setDetail(d)
+      })
+      .catch((err) => {
+        if (alive) setLoadError(errorText(err, 'read failed'))
+      })
+      .finally(() => {
+        if (alive) setLoading(false)
+      })
     return () => {
       alive = false
     }
   }, [nodeId])
+
+  // Open the session a fact came from IN ITS OWN WORKSPACE. Restoring without
+  // navigating loaded it into a view the user was not looking at, so the
+  // button appeared to do nothing.
+  const restore = (sessionId: string): void => {
+    if (onRestoreSession) {
+      onRestoreSession(sessionId)
+      return
+    }
+    if (!hasBridge) return
+    codexa.restoreSession(sessionId).catch((err) => pushToast(`Couldn't open that session: ${errorText(err, 'restore failed')}`, 'error'))
+  }
 
   if (!nodeId) {
     return (
@@ -825,7 +900,9 @@ function NodeInspector({ nodeId, onSelect, onClose, communities }: InspectorProp
         <div className="cdx-kg__insp-head">
           <span className="cdx-kg__insp-typedot" style={{ background: node ? KG_NODE_COLOR(node.type) : 'var(--cdx-text-muted)' }} />
           <div className="cdx-kg__insp-titles">
-            <h3 className="cdx-kg__insp-name">{node?.name ?? (loading ? 'Loading…' : 'Unknown')}</h3>
+            <h3 className="cdx-kg__insp-name">
+              {node?.name ?? (loading ? 'Loading…' : loadError ? 'Could not load this node' : 'Unknown')}
+            </h3>
             <span className="cdx-kg__insp-type">{node?.type}</span>
           </div>
           <button className="cdx-kg__insp-close" onClick={onClose} aria-label="Close inspector">
@@ -904,7 +981,7 @@ function NodeInspector({ nodeId, onSelect, onClose, communities }: InspectorProp
                         {s.sessionId && (
                           <button
                             className="cdx-kg__insp-restore"
-                            onClick={() => void codexa.restoreSession(s.sessionId!)}
+                            onClick={() => restore(s.sessionId!)}
                             title="Open the session this came from"
                           >
                             <ExternalLink size={11} /> Restore

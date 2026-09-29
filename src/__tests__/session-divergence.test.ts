@@ -46,14 +46,31 @@ function makeStore(opts: { dropMessages?: boolean } = {}): FakeStore {
   const msgs = new Map<string, SessionMessage[]>()
   return {
     insertSession(s) {
-      byId.set(s.id, { id: s.id, title: s.title, workspace: s.workspace, createdAt: s.createdAt })
+      byId.set(s.id, {
+        id: s.id,
+        title: s.title,
+        workspace: s.workspace,
+        createdAt: s.createdAt,
+        ...(s.parentSessionId ? { parentSessionId: s.parentSessionId } : {})
+      })
     },
     listRecent(limit) {
-      return [...byId.values()].sort((a, b) => b.createdAt - a.createdAt).slice(0, limit)
+      return [...byId.values()]
+        .filter((s) => !s.parentSessionId)
+        .sort((a, b) => b.createdAt - a.createdAt)
+        .slice(0, limit)
+    },
+    listChildren(parentSessionId) {
+      return [...byId.values()]
+        .filter((s) => s.parentSessionId === parentSessionId)
+        .sort((a, b) => a.createdAt - b.createdAt)
+    },
+    childIds(parentSessionId) {
+      return [...byId.values()].filter((s) => s.parentSessionId === parentSessionId).map((s) => s.id)
     },
     latestForWorkspace(workspace: WorkspaceId) {
       return [...byId.values()]
-        .filter((s) => s.workspace === workspace)
+        .filter((s) => s.workspace === workspace && !s.parentSessionId)
         .sort((a, b) => b.createdAt - a.createdAt)[0]?.id
     },
     sessionForConversation() {

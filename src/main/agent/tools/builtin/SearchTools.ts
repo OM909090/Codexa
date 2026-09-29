@@ -1,10 +1,13 @@
 import { promises as fs } from 'node:fs'
 import { swallow } from '@shared/swallow'
 import path from 'node:path'
-import type { WorkspaceId } from '@shared/types'
+import { isHardIsolatedWorkspace, type WorkspaceId } from '@shared/types'
 import type { ToolResult } from '../../../contracts'
+import type { SandboxPolicy } from '../../../core/correlation'
 import type { PathValidator } from '../../../security/PathValidator'
 import type { Tool } from '../../types'
+import { perUserSubdir } from '../workspaceRoots'
+import { isInsideRoot } from './FileTools'
 
 const MAX_RESULTS = 100
 const MAX_FILE_BYTES = 512 * 1024
@@ -23,7 +26,9 @@ const IGNORED_DIRS = new Set(['.git', 'node_modules', '.venv', '.venv-kokoro', '
 export function createSearchTools(
   getRoot: (ws?: WorkspaceId) => string,
   paths?: PathValidator,
-  isFullAccess?: (ws: WorkspaceId) => boolean
+  isFullAccess?: (ws: WorkspaceId) => boolean,
+  /** The calling run's sandbox (a live background task), if any. */
+  getSandbox?: () => SandboxPolicy | undefined
 ): Tool[] {
   const searchFiles: Tool = {
     name: 'search_files',
@@ -35,7 +40,7 @@ export function createSearchTools(
       '"path:line: <matched line>" for a content match — with a trailing "… results capped" note when ' +
       'there were more (narrow the query to see the rest). Case-insensitive; skips .git/node_modules/dist ' +
       'and never follows symlinks. Use read_file to open a hit.',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp', 'studio'],
+    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
     destructive: false,
     parallelSafe: true,
     timeoutMs: 30_000,
@@ -51,6 +56,10 @@ export function createSearchTools(
         maxResults: {
           type: 'number',
           description: `Max hits to return (default ${MAX_RESULTS}, capped at ${MAX_RESULTS}). Lower it for a quick, concise scan.`
+        },
+        dir: {
+          type: 'string',
+          description: 'Directory to search instead of the workspace root — relative to it, or an absolute folder you may read. Optional.'
         }
       },
       required: ['query']
@@ -59,8 +68,41 @@ export function createSearchTools(
       // Resolved fresh each call, scoped to the CALLING workspace's data root
       // (or the open project for code), so search stays within that workspace.
       const ws = input.__workspace
-      let base = path.resolve(getRoot(typeof ws === 'string' ? (ws as WorkspaceId) : undefined))
-      const full = typeof ws === 'string' && isFullAccess ? isFullAccess(ws as WorkspaceId) : false
+      const wsId = typeof ws === 'string' ? (ws as WorkspaceId) : undefined
+      // Plus the per-user sub-folder for a MULTI-USER workspace, matching
+      // `FileTools.rootFor`. Searching the bare workspace root meant one WhatsApp
+      // contact's `mode: 'content'` scan walked every other contact's folder and
+      // returned their file paths and matching lines.
+      const convo = typeof input.__conversationId === 'string' ? input.__conversationId : undefined
+      const sub = perUserSubdir(wsId, convo)
+      const sandbox = getSandbox?.()
+      let base = path.resolve(sandbox ? sandbox.root : getRoot(wsId))
+      if (sub && !sandbox) base = path.join(base, sub)
+      // WhatsApp is HARD-ISOLATED: `isFullAccess` is unconditionally true for it,
+      // which would otherwise skip the firewall below AND let the walk start from
+      // the shared root. FileTools and (now) ShellTools/DocumentService apply the
+      // same carve-out. A sandboxed run never has Full Access either.
+      const full =
+        sandbox || isHardIsolatedWorkspace(ws) ? false : typeof ws === 'string' && isFullAccess ? isFullAccess(ws as WorkspaceId) : false
+      // An explicit `dir` narrows (or, for a sandboxed task, redirects) the walk. It
+      // must stay inside the jail: the sandbox's readable roots for a task, the
+      // workspace root otherwise (anywhere under Full Access).
+      const dirArg = typeof input.dir === 'string' ? input.dir.trim() : ''
+      if (dirArg) {
+        const target = path.resolve(base, dirArg)
+        const allowed = sandbox
+          ? [...sandbox.writeRoots, ...sandbox.readRoots].some((r) => isInsideRoot(r, target))
+          : full || isInsideRoot(base, target)
+        if (!allowed) {
+          return {
+            text: sandbox
+              ? `dir "${dirArg}" is outside the folders this task may read (${[...sandbox.writeRoots, ...sandbox.readRoots].join(', ')}).`
+              : `dir "${dirArg}" escapes the workspace root. Pass a folder inside it.`,
+            isError: true
+          }
+        }
+        base = target
+      }
       // Firewall the search root (realpath + granted-root + protected blocklist)
       // — skipped in Full-Access mode so the walk can start from any allowed root.
       if (paths && !full) {

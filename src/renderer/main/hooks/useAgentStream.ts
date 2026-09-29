@@ -1,60 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { parseSessionWorkspace, type AgentEvent, type SubAgentStatus, type TodoItem, type WorkspaceId } from '@shared/types'
+import { COMPACTION_NOTICE_PREFIX, agentEventIsForShownSession, parseSessionWorkspace, type AgentEvent, type WorkspaceId } from '@shared/types'
 import type { SessionMessage } from '@shared/ipc'
 import { codexa, hasBridge } from '../lib/api'
+import { buildRestored, type TimelineItem, type TimelineTask } from '../lib/restoreTimeline'
 
-/** A diff produced by a tool call. */
-export interface TimelineDiff {
-  path: string
-  added: number
-  removed: number
-}
-
-export type TimelineItem =
-  | { id: string; kind: 'text'; text: string }
-  | { id: string; kind: 'thinking'; text: string }
-  | {
-      id: string
-      kind: 'tool'
-      toolId: string
-      name: string
-      input: Record<string, unknown>
-      result?: string
-      isError?: boolean
-      images?: string[]
-      diffs: TimelineDiff[]
-    }
-  | {
-      id: string
-      kind: 'subagent'
-      subAgentId: string
-      role: string
-      title: string
-      status: SubAgentStatus
-      detail?: string
-      error?: string
-      toolName?: string
-    }
-  | { id: string; kind: 'notice'; text: string; level?: 'info' | 'warn' }
-
-export interface TimelineTask {
-  taskId: string
-  workspace: WorkspaceId
-  title: string
-  status: 'running' | 'done' | 'error'
-  items: TimelineItem[]
-  usage: { inputTokens: number; outputTokens: number; costUsd: number }
-  toolCount: number
-  /** The agent's live task checklist (from write_todos), if any. */
-  todos?: TodoItem[]
-  /** Why the task stopped (from the `done` event). Rendered so an abnormal stop
-   *  — max steps, provider/tool error, cancellation, or one of the extended
-   *  reasons (context_exhausted/rate_limited/tool_failure/model_error/crashed)
-   *  — is never silent (S6). Derived from the shared `done` reason union so it
-   *  stays in lockstep with the contract; unknown labels fall through to a
-   *  generic "Stopped" in MessageList (no new render logic here — that's 2.4). */
-  doneReason?: Extract<AgentEvent, { type: 'done' }>['reason']
-}
+// The timeline data model + the pure transcript rebuild live in `lib/` so they
+// can be unit-tested without the preload bridge. Re-exported here so every
+// existing importer of these types keeps working unchanged.
+export type { TimelineDiff, TimelineItem, TimelineTask } from '../lib/restoreTimeline'
 
 export interface SessionStatus {
   workspace: WorkspaceId
@@ -62,6 +15,19 @@ export interface SessionStatus {
   title?: string
   toolCount?: number
 }
+
+/**
+ * Timeline ceilings.
+ *
+ * Neither list had a bound, and the Code workspace is latch-mounted for the life
+ * of the window — so `tasks` grew by one per turn indefinitely, and a long agent
+ * run appended items without limit (each `text_delta` also rebuilds the item
+ * array, so an unbounded list makes streaming quadratic). The oldest entries are
+ * dropped: the recent end is what is on screen, and the durable transcript lives
+ * in the database.
+ */
+const MAX_TASKS = 60
+const MAX_ITEMS_PER_TASK = 800
 
 /**
  * Subscribes to the multiplexed `agent:event` stream and reduces it into an
@@ -77,17 +43,52 @@ export function useAgentStream(scope?: WorkspaceId) {
   const seq = useRef(0)
   // taskIds currently flagged hidden (see the `started`/`hidden` handling below).
   const hiddenTasks = useRef<Set<string>>(new Set())
+  // The session id whose transcript is currently on screen for this scope, so a
+  // deletion of exactly that session can clear the view in real time (a deletion
+  // of some OTHER session in the workspace must NOT clear what you're looking at).
+  const shownSessionId = useRef<string | null>(null)
 
   // Restore: when a session's history arrives, rebuild the timeline from it
   // (scoped to this hook's workspace so the code/assistant panels stay isolated).
+  // The shown session id is tracked so a deletion of THAT session can clear the
+  // transcript in real time (below).
   useEffect(() => {
     if (!hasBridge) return
     return codexa.onSessionHistory((sessionId, messages) => {
       const ws = parseSessionWorkspace(sessionId)
       if (scope && ws !== scope) return
+      // A history payload whose session id carries no recognizable workspace is
+      // dropped rather than rendered as the owner's: `parseSessionWorkspace` fails
+      // closed now, and an unscoped view has no basis to claim it.
+      if (!ws) return
+      shownSessionId.current = sessionId
       lastTextId.current = {}
       lastThinkId.current = {}
       setTasks(buildRestored(messages as SessionMessage[], ws, () => `r${++seq.current}`))
+    })
+  }, [scope])
+
+  // A brand-new session for this workspace becomes the shown session.
+  useEffect(() => {
+    if (!hasBridge) return
+    return codexa.onSessionCreated((sessionId) => {
+      if (scope && parseSessionWorkspace(sessionId) !== scope) return
+      shownSessionId.current = sessionId
+    })
+  }, [scope])
+
+  // Real-time delete: if the session currently on screen is deleted (here or
+  // from anywhere), clear its transcript immediately instead of leaving a
+  // now-orphaned conversation visible until the next navigation.
+  useEffect(() => {
+    if (!hasBridge) return
+    return codexa.onSessionDeleted((sessionId) => {
+      if (scope && parseSessionWorkspace(sessionId) !== scope) return
+      if (shownSessionId.current && sessionId !== shownSessionId.current) return
+      shownSessionId.current = null
+      lastTextId.current = {}
+      lastThinkId.current = {}
+      setTasks([])
     })
   }, [scope])
 
@@ -118,8 +119,34 @@ export function useAgentStream(scope?: WorkspaceId) {
       // otherwise churn task state on every streamed character for no reason).
       if (e.type === 'artifact_open' || e.type === 'artifact_delta' || e.type === 'artifact_close') return
 
+      // NOTE: `compaction_report` used to be dropped here ("not a chat timeline
+      // row"), which is why a compaction was invisible in the transcript apart
+      // from a bare one-line notice: the SUMMARY existed only in the collapsed
+      // per-workspace dropdown, so an LLM summary that did land looked like it
+      // never ran. It now folds into the timeline as a checkpoint row (see the
+      // `compaction_report` case below) AND still feeds that dropdown, which
+      // subscribes to the same event independently.
+
       // Workspace isolation: only fold in task events for this hook's scope.
       if (scope && e.workspace !== scope) return
+
+      // SESSION isolation. The workspace filter above is not enough for
+      // assistant/code, which hold several sessions at once: a task
+      // streaming in session B passed it and rendered into whichever session's
+      // transcript was open — text, tool rows and `started` titles from a
+      // conversation the user was not looking at, and (because `subagent`/`notice`
+      // are task-creating events) phantom "Task" rows with no user message.
+      //
+      // FAILS OPEN on purpose, in both directions:
+      //  • no `sessionId` on the event — the single-session surfaces (voice, the
+      //    channel bridges) never stamp one, and their views show a workspace-wide
+      //    strip across contacts. Dropping those would blank the strip.
+      //  • no shown session yet — nothing has hydrated, so there is no session to
+      //    contradict; rendering is the only useful behaviour.
+      // Only a genuine, known mismatch drops the event. The predicate is pure and
+      // lives in `shared/` so this rule has one definition (and is testable in
+      // Node, where importing this hook would pull in `window`).
+      if (!agentEventIsForShownSession(e.sessionId, shownSessionId.current)) return
 
       // A `started` event carrying `hidden` is an internally-generated turn
       // (e.g. the island's spoken welcome cue) with no real user message.
@@ -143,7 +170,7 @@ export function useAgentStream(scope?: WorkspaceId) {
         // `diff` landing after the task was cleared. Only genuine task-opening
         // events may create one; otherwise the timeline gets a blank "Task" row.
         const CREATOR = new Set<AgentEvent['type']>([
-          'started', 'text_delta', 'thought', 'tool_call', 'subagent', 'notice', 'error', 'todos'
+          'started', 'user_message', 'text_delta', 'thought', 'tool_call', 'subagent', 'notice', 'error', 'todos'
         ])
         if (idx < 0 && !CREATOR.has(e.type)) return prev
         const draft = [...prev]
@@ -170,6 +197,12 @@ export function useAgentStream(scope?: WorkspaceId) {
           case 'started':
             task.title = e.title || task.title
             task.status = 'running'
+            break
+          case 'user_message':
+            // The opening user message: render its exact text + images as a real
+            // message block (see MessageList), not just the derived title.
+            task.userText = e.text
+            if (e.images && e.images.length > 0) task.userImages = e.images
             break
           case 'text_delta': {
             const lastId = lastTextId.current[e.taskId]
@@ -267,8 +300,55 @@ export function useAgentStream(scope?: WorkspaceId) {
             }
             break
           }
+          case 'compaction_report': {
+            // The inline compaction CHECKPOINT — one composite row per cycle.
+            //
+            // Two things make this an upsert rather than an append:
+            //  • the cycle emits TWICE (instant deterministic digest, then the
+            //    LLM summary), both carrying the same `at`, so the second emit
+            //    must UPGRADE the existing row in place — appending would leave a
+            //    stale "summarizing…" checkpoint above the finished one; and
+            //  • the seam emits its plain `COMPACTION_NOTICE_PREFIX` notice
+            //    immediately before this, so that row is ABSORBED here (reusing
+            //    its id to keep React's keys stable) instead of leaving a bare
+            //    line stacked above the checkpoint that supersedes it.
+            const row: Extract<TimelineItem, { kind: 'compaction' }> = {
+              id: nextId(),
+              kind: 'compaction',
+              at: e.at,
+              compactedMessages: e.compactedMessages,
+              tokensAfter: e.tokensAfter,
+              contextWindow: e.contextWindow,
+              summary: e.summary,
+              llm: e.llm,
+              ...(e.pending !== undefined ? { pending: e.pending } : {}),
+              ...(e.model ? { model: e.model } : {}),
+              ...(e.skipReason ? { skipReason: e.skipReason } : {}),
+              ...(typeof e.usableContext === 'number' ? { usableContext: e.usableContext } : {}),
+              ...(typeof e.contextBefore === 'number' ? { contextBefore: e.contextBefore } : {}),
+              ...(typeof e.contextAfter === 'number' ? { contextAfter: e.contextAfter } : {})
+            }
+            const at = task.items.findIndex((it) => it.kind === 'compaction' && it.at === e.at)
+            const prevRow = at >= 0 ? task.items[at] : undefined
+            if (prevRow) {
+              task.items = [...task.items.slice(0, at), { ...row, id: prevRow.id }, ...task.items.slice(at + 1)]
+              break
+            }
+            const trailing = task.items[task.items.length - 1]
+            if (trailing && trailing.kind === 'notice' && trailing.text.startsWith(COMPACTION_NOTICE_PREFIX)) {
+              task.items = [...task.items.slice(0, -1), { ...row, id: trailing.id }]
+            } else {
+              task.items = [...task.items, row]
+            }
+            break
+          }
           case 'error':
-            task.status = 'error'
+            // Only `done` ends a run. An error while it is still running may be
+            // followed by an automatic recovery, and the backend always sends
+            // `done` afterwards. Flipping to 'error' here made the view read idle
+            // mid-recovery: the Stop button vanished and a new prompt could be
+            // sent over the still-running task.
+            if (task.status !== 'running') task.status = 'error'
             task.items = [...task.items, { id: nextId(), kind: 'text', text: `⚠ ${e.message}` }]
             break
           case 'todos':
@@ -284,7 +364,26 @@ export function useAgentStream(scope?: WorkspaceId) {
             break
         }
 
+        // BOUND both dimensions. The Code workspace stays mounted for the life of
+        // the app, so neither list ever shrank on its own: `tasks` grew once per
+        // turn forever, and a single long agent run could accumulate tens of
+        // thousands of items. Dropping the OLDEST is right for a timeline — the
+        // recent end is what the user is reading, and the full transcript is on
+        // disk. Trimming here (rather than in each `case`) covers every event type.
+        if (task.items.length > MAX_ITEMS_PER_TASK) {
+          task.items = task.items.slice(task.items.length - MAX_ITEMS_PER_TASK)
+        }
         draft[writeIdx] = task
+        if (draft.length > MAX_TASKS) {
+          const dropped = draft.splice(0, draft.length - MAX_TASKS)
+          // Release the per-task delta cursors for the tasks we just dropped, so
+          // those maps don't outlive their timeline rows.
+          for (const d of dropped) {
+            delete lastTextId.current[d.taskId]
+            delete lastThinkId.current[d.taskId]
+            hiddenTasks.current.delete(d.taskId)
+          }
+        }
         return draft
       })
     }
@@ -314,59 +413,3 @@ export function useAgentStream(scope?: WorkspaceId) {
  * agent's ACTIONS + OUTCOMES visually — matching what memory reloads — instead
  * of showing only plain text.
  */
-function buildRestored(
-  messages: SessionMessage[],
-  workspace: WorkspaceId,
-  nextId: () => string
-): TimelineTask[] {
-  const tasks: TimelineTask[] = []
-  let cur: TimelineTask | null = null
-  const fresh = (title: string): TimelineTask => ({
-    taskId: nextId(),
-    workspace,
-    title,
-    status: 'done',
-    items: [],
-    usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
-    toolCount: 0
-  })
-  for (const m of messages) {
-    const toolResults = m.toolResults ?? []
-    const toolUses = m.toolUses ?? []
-
-    if (m.role === 'user') {
-      // A tool-result turn (no text, just results) pairs back onto the current
-      // task's tool rows — it must not spawn a blank task.
-      if (toolResults.length > 0 && !m.content.trim()) {
-        if (cur) {
-          for (const r of toolResults) {
-            cur.items = cur.items.map((it) =>
-              it.kind === 'tool' && it.toolId === r.toolUseId
-                ? { ...it, result: r.content, ...(r.isError !== undefined ? { isError: r.isError } : {}) }
-                : it
-            )
-          }
-        }
-        continue
-      }
-      cur = fresh(m.content)
-      tasks.push(cur)
-    } else if (m.role === 'assistant') {
-      if (!cur) {
-        cur = fresh('')
-        tasks.push(cur)
-      }
-      if (m.content.trim()) {
-        cur.items = [...cur.items, { id: nextId(), kind: 'text', text: m.content }]
-      }
-      for (const tu of toolUses) {
-        cur.toolCount += 1
-        cur.items = [
-          ...cur.items,
-          { id: nextId(), kind: 'tool', toolId: tu.id, name: tu.name, input: tu.input ?? {}, diffs: [] }
-        ]
-      }
-    }
-  }
-  return tasks
-}

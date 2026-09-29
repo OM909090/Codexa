@@ -156,7 +156,13 @@ export abstract class PythonWorkerPlugin implements TTSPlugin {
     })
 
     if (!wavPath || signal.aborted) {
-      if (wavPath) {
+      // Clean up `out`, the path we ASKED the worker to write, not just the path it
+      // told us about. An abort or a synth timeout resolves `wavPath` as null while
+      // the worker may already have produced (or be about to produce) the file — so
+      // keying cleanup on `wavPath` leaked one WAV per cancelled utterance into the
+      // temp dir, forever. `out` is deterministic, so it is always removable.
+      await rm(out, { force: true }).catch((err) => swallow(err, 'voice.tts_clip_cleanup_failed', { engine: this.id }))
+      if (wavPath && wavPath !== out) {
         await rm(wavPath, { force: true }).catch((err) =>
           swallow(err, 'voice.tts_clip_cleanup_failed', { engine: this.id })
         )
@@ -227,6 +233,13 @@ export abstract class PythonWorkerPlugin implements TTSPlugin {
       if (!this.dir) this.dir = await mkdtemp(join(tmpdir(), `codexa-${this.id}-`))
       const scriptPath = join(this.dir, 'worker.py')
       await writeFile(scriptPath, this.workerScript(), 'utf8')
+      // RESET the line buffer for the new worker. It is an instance field shared
+      // across respawns, so a partial line left by the previous worker (killed
+      // mid-write on a crash or a timeout) was prepended to the new worker's first
+      // output — corrupting its `ready` line into something unparseable. The plugin
+      // then waited out the full ready timeout and reported voice as unavailable,
+      // for 60–90 seconds, because of a few stale bytes.
+      this.stdoutBuf = ''
       const proc = spawn(py, ['-u', scriptPath], { env: { ...voiceEnv(), ...this.envExtra() } })
       this.proc = proc
       return await this.awaitReady(proc)
@@ -357,6 +370,10 @@ export abstract class PythonWorkerPlugin implements TTSPlugin {
     const proc = this.proc
     this.proc = null
     this.readyPromise = null
+    // Discard whatever partial line the dying worker left behind, so it cannot be
+    // prepended to the next worker's first output. Cleared on spawn as well —
+    // both ends, because a kill without a respawn should not leave state either.
+    this.stdoutBuf = ''
     this.rejectAll()
     if (proc) {
       // Detach listeners BEFORE killing so the old worker's async exit/error

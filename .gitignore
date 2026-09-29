@@ -51,3 +51,14 @@ Thumbs.db
 
 # ── Cloned reference material (not part of this project) ─────────────────────
 Agent-Skills-for-Context-Engineering/
+
+# ── Local operator scratch (not part of the project) ─────────────────────────
+# `monitor_script.sh` writes an unbounded `monitor_log.txt` beside it; both are a
+# local debugging aid, not source. They were sitting untracked in the repo root
+# where they read as project files.
+monitor_log.txt
+
+# Kaggle notebook OUTPUT (generated audio samples + caches). The server source
+# under kaggle/ is tracked; its artifacts are not.
+kaggle/out/
+

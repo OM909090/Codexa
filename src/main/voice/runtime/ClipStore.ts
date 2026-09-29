@@ -1,13 +1,13 @@
 import { createHash } from 'node:crypto'
 import { mkdir, readFile, writeFile, rename, readdir, stat, rm } from 'node:fs/promises'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createLogger } from '@shared/logger'
+import { dataDir } from '../../core/paths'
 
 const log = createLogger('voice:clipstore')
 
 /** Where synthesized clips persist between runs (0700, like the rest of app state). */
-export const VOICE_CACHE_DIR = join(homedir(), '.config', 'codexa', 'voice-cache')
+export const VOICE_CACHE_DIR = join(dataDir(), 'voice-cache')
 
 /**
  * A durable backing store for synthesized speech clips.

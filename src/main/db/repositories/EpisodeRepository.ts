@@ -158,7 +158,7 @@ function toEpisode(row: EpisodeRow): Episode {
   return {
     id: row.id,
     sessionId: row.session_id ?? undefined,
-    workspace: (isWorkspaceId(row.workspace) ? row.workspace : 'assistant') as WorkspaceId,
+    workspace: (isWorkspaceId(row.workspace) ? row.workspace : 'assistant'),
     scope: row.scope ?? '',
     goal: row.goal ?? '',
     startedAt: row.started_at ?? 0,

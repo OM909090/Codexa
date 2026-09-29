@@ -14,6 +14,7 @@ decides whether it is usable live (< 1.0 means it generates faster than it plays
     ~/.config/codexa/venv/bin/python scripts/hindi-tts-bench.py
 """
 
+import tempfile
 import os
 import time
 import wave
@@ -23,8 +24,12 @@ os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 
 import numpy as np
 
-OUT_DIR = "/tmp/hindi-tts-bench"
-os.makedirs(OUT_DIR, exist_ok=True)
+# `mkdtemp`, not a fixed /tmp path. `/tmp/hindi-tts-bench` is world-writable and
+# predictable: another local process can pre-create it (or place symlinks inside
+# it) and this script's writes follow them. `mkdtemp` creates a fresh 0700
+# directory with an unguessable name, so two concurrent runs also cannot collide.
+OUT_DIR = tempfile.mkdtemp(prefix="hindi-tts-bench-")
+print(f"writing benchmark output to {OUT_DIR}")
 
 HINDI = "नमस्ते, आपका काम पूरा हो गया है और सब कुछ ठीक है।"
 ENGLISH = "The deployment finished and all the tests passed."

@@ -27,6 +27,18 @@ function node(over: Partial<KgNode> & Pick<KgNode, 'id' | 'name'>): KgNode {
 function fakeKnowledge(nodes: KgNode[]): IKnowledgeService {
   return {
     graph: () => ({ graph: { nodes: [], edges: [] }, stats: { nodes: 0, edges: 0, byType: {} } }),
+    // Hybrid RAG entry point the tool now prefers. Modeled on the real service:
+    // it applies the privacy gate itself and honours the type filter, so the
+    // tool's own filtering stays a defensive second pass.
+    searchSemantic: async (query: string, opts): Promise<KgNode[]> => {
+      const q = query.toLowerCase()
+      const types = opts?.types
+      return nodes
+        .filter((n) => (opts?.allowPrivate ? true : !n.ownerPrivate))
+        .filter((n) => (types && types.length > 0 ? types.includes(n.type) : true))
+        .filter((n) => `${n.name} ${n.summary ?? ''}`.toLowerCase().includes(q))
+        .slice(0, opts?.limit ?? 8)
+    },
     node: (id: string): KgNodeDetail | null => {
       const n = nodes.find((x) => x.id === id)
       if (!n) return null
@@ -86,7 +98,7 @@ describe('knowledge tools', () => {
     const r = await run(searchKnowledge, { query: 'Apollo', __workspace: 'assistant' })
     expect(r.isError).toBeFalsy()
     expect(r.text).toContain('Apollo')
-    expect(r.text).toContain('(id: pr1)')
+    expect(r.text).toContain('id: pr1')
   })
 
   it('search excludes secret-flagged nodes even for owner workspaces', async () => {
@@ -120,7 +132,7 @@ describe('knowledge tools', () => {
     const r = await run(knowledgeNeighbors, { id: 'p1', __workspace: 'assistant' })
     expect(r.isError).toBeFalsy()
     expect(r.text).toContain('Alice')
-    expect(r.text).toContain('(id: pr1)')
+    expect(r.text).toContain('id: pr1')
     // The relationship itself is now surfaced (named + directed), not just the node.
     expect(r.text).toContain('related to')
     expect(r.text).toContain('→')
@@ -128,9 +140,9 @@ describe('knowledge tools', () => {
 
   it('search can filter to a single node type', async () => {
     const all = await run(searchKnowledge, { query: 'Apollo', __workspace: 'assistant' })
-    expect(all.text).toContain('(id: pr1)') // the project
+    expect(all.text).toContain('id: pr1') // the project
     const onlyProjects = await run(searchKnowledge, { query: 'Apollo', type: 'project', __workspace: 'assistant' })
-    expect(onlyProjects.text).toContain('(id: pr1)')
+    expect(onlyProjects.text).toContain('id: pr1')
     // "Apollo owner note" is a fact, so a project-only filter drops it.
     expect(onlyProjects.text).not.toContain('owner note')
   })

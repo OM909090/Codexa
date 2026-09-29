@@ -34,7 +34,13 @@ function GRow({ label, value, dim, indent }: { label: string; value: string; dim
 export function ContextGauge({ workspace }: { workspace: WorkspaceId }) {
   const {
     contextWindow,
+    contextKnown,
+    contextEstimated,
     contextPct,
+    compactionThreshold,
+    compactionPct,
+    historyTokens,
+    historyTrigger,
     lastInputTokens,
     lastOutputTokens,
     lastReasoningTokens,
@@ -42,17 +48,38 @@ export function ContextGauge({ workspace }: { workspace: WorkspaceId }) {
     sessionInputTokens,
     sessionOutputTokens,
     breakdown,
-    supportsReasoning
+    supportsReasoning,
+    usableWindow,
+    sessionContextTokens,
+    fromLedger,
+    calibrated,
+    calibration,
+    lastCompaction,
+    compactionCount
   } = useContextWindow(workspace)
 
   const r = 6
   const circumference = 2 * Math.PI * r
-  const offset = circumference * (1 - contextPct / 100)
+  // Unknown window → empty ring + "—", never a fabricated %.
+  const offset = circumference * (1 - (contextKnown ? contextPct : 0) / 100)
   const hasTurn = lastInputTokens > 0 || lastOutputTokens > 0
   const overhead = breakdown.systemPrompt + breakdown.memory + breakdown.skills + breakdown.tools
+  // `~` = the reading is still a pure LOCAL estimate (no provider-measured usage
+  // has calibrated it yet) — or the window itself is inferred, not reported.
+  const approx = (fromLedger && !calibrated) || contextEstimated ? '~' : ''
+  const pctLabel = `${approx}${contextPct}%`
+  const near = compactionPct > 0 && contextPct >= compactionPct - 5
 
   return (
-    <span className="cdx-ctxgauge" aria-label={`Context window ${contextPct}% of ${formatTokens(contextWindow)}`}>
+    <span
+      className={`cdx-ctxgauge${near ? ' cdx-ctxgauge--near' : ''}`}
+      aria-label={
+        contextKnown
+          ? `Context ${pctLabel} of the usable ${formatTokens(usableWindow || contextWindow)}` +
+            (compactionPct > 0 ? `, compacts at ${compactionPct}%` : '')
+          : 'Context window unknown'
+      }
+    >
       <svg className="cdx-ctxgauge__ring" width="15" height="15" viewBox="0 0 16 16" aria-hidden="true">
         <circle className="cdx-ctxgauge__track" cx="8" cy="8" r={r} />
         <circle
@@ -65,15 +92,53 @@ export function ContextGauge({ workspace }: { workspace: WorkspaceId }) {
           transform="rotate(-90 8 8)"
         />
       </svg>
-      <span className="cdx-ctxgauge__pct">{contextPct}%</span>
+      <span className="cdx-ctxgauge__pct">{contextKnown ? pctLabel : '—'}</span>
 
       <span className="cdx-ctxgauge__pop" role="tooltip">
         <span className="cdx-ctxgauge__pop-head">
-          <span className="cdx-ctxgauge__pop-title">Context window</span>
-          <span className="cdx-ctxgauge__pop-meta">{contextPct}% · {formatTokens(contextWindow)}</span>
+          <span className="cdx-ctxgauge__pop-title">Context</span>
+          <span
+            className="cdx-ctxgauge__pop-meta"
+            title={contextEstimated ? 'Estimated context window (not reported by the provider)' : undefined}
+          >
+            {contextKnown ? `${pctLabel} · ${contextEstimated ? '~' : ''}${formatTokens(contextWindow)} window` : 'unknown'}
+          </span>
         </span>
         <span className="cdx-ctxgauge__bar">
-          <span className="cdx-ctxgauge__bar-fill" style={{ width: `${contextPct}%` }} />
+          <span className="cdx-ctxgauge__bar-fill" style={{ width: `${contextKnown ? contextPct : 0}%` }} />
+          {/* The compaction line, on the SAME axis the bar fills: reaching it is
+              the moment compaction fires. */}
+          {compactionPct > 0 && compactionPct < 100 && (
+            <span className="cdx-ctxgauge__tick" style={{ left: `${compactionPct}%` }} aria-hidden="true" />
+          )}
+        </span>
+
+        <span className="cdx-ctxgauge__rows">
+          <span className="cdx-ctxgauge__sub">Live context</span>
+          <GRow
+            label="Re-sent each step"
+            value={usableWindow > 0 ? `${formatTokens(sessionContextTokens)} / ${formatTokens(usableWindow)}` : formatTokens(sessionContextTokens)}
+          />
+          {compactionPct > 0 && (
+            <GRow label="Compacts at" value={`${compactionPct}% · ${formatTokens(compactionThreshold)}`} dim />
+          )}
+          {historyTrigger > 0 && (
+            <GRow label="of which history" value={`${formatTokens(historyTokens)} / ${formatTokens(historyTrigger)}`} dim indent />
+          )}
+          {lastCompaction && (
+            <GRow
+              label={`Compacted${compactionCount > 1 ? ` (×${compactionCount})` : ''}`}
+              value={`${lastCompaction.beforePct}% → ${lastCompaction.afterPct}%`}
+              dim
+            />
+          )}
+          {fromLedger && (
+            <GRow
+              label="Calibration"
+              value={calibrated ? `×${calibration.toFixed(2)} measured` : 'estimate (no usage yet)'}
+              dim
+            />
+          )}
         </span>
 
         <span className="cdx-ctxgauge__rows">

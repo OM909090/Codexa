@@ -5,14 +5,167 @@
  */
 
 // ── Workspaces ────────────────────────────────────────────────────────────
-// `studio` is the autonomous Content Studio workspace (timeline-based video
-// production). It is a first-class owner workspace alongside assistant/code.
-export type WorkspaceId = 'assistant' | 'code' | 'studio' | 'telegram' | 'whatsapp'
+// The built-in Content Studio workspace (`studio`) was retired: video editing is
+// done through MCP servers from the assistant/code workspaces. Persisted rows
+// that still carry `studio` are migrated to `assistant` at database open.
+export type WorkspaceId = 'assistant' | 'code' | 'telegram' | 'whatsapp'
 
-export const WORKSPACE_IDS: readonly WorkspaceId[] = ['assistant', 'code', 'studio', 'telegram', 'whatsapp']
+export const WORKSPACE_IDS: readonly WorkspaceId[] = ['assistant', 'code', 'telegram', 'whatsapp']
+
+/**
+ * Workspaces that can DRIVE a browser — the owner-facing surfaces that carry the
+ * `browser_*` tools and the `browser_engine_*` lifecycle tools. WhatsApp is
+ * excluded: it has no browser or desktop tools at all.
+ *
+ * SINGLE SOURCE for browser reach. Both the engine tools and the BrowserOS MCP
+ * registration scope must agree, or the agent gets a browser it cannot drive:
+ * BrowserOS is LAUNCHED by `browser_engine_start` but driven ONLY through its
+ * `mcp__browseros__*` tools, so a workspace present in one list and absent from
+ * the other can open a live browser and then find zero tools to act on it.
+ */
+// WHATSAPP REMOVED (was added by an "explicit owner grant" that traded away the
+// fail-closed exclusion). A browser session driven from this workspace is driven
+// by whatever an external contact typed into a chat: it shares the owner's real
+// profile, cookies and logged-in sessions, and `browser_navigate` +
+// `browser_extract` is a complete read-anything primitive against every site the
+// owner is authenticated to. `ComputerUseEngine` never accepted whatsapp for the
+// same reason, so the two capability lists disagreed about the same threat.
+//
+// If the grant is wanted back, it belongs behind the explicit
+// `whatsapp.browserAllow` setting (default false) plus a per-navigation approval
+// — not behind a constant that also silently widens the BrowserOS MCP scope.
+export const BROWSER_WORKSPACE_IDS: readonly WorkspaceId[] = ['assistant', 'code', 'telegram']
 
 export function isWorkspaceId(v: unknown): v is WorkspaceId {
   return typeof v === 'string' && (WORKSPACE_IDS as readonly string[]).includes(v)
+}
+
+/**
+ * Workspaces whose tool calls a HUMAN can actually answer an allow/cancel prompt
+ * for, because they are driven from this application's own UI.
+ *
+ * This is the set `ApprovalService` prompts in, and it is deliberately the same
+ * set the composer renders an Ask/Full toggle for — the two must never drift, or
+ * a toggle sitting on "Ask" would guard nothing.
+ *
+ * `telegram` and `whatsapp` are absent because they are driven from a phone with
+ * no modal to answer. That is a reason to DENY a destructive call, not a reason
+ * to auto-run it — see {@link WORKSPACE_AUTONOMY}.
+ */
+export const UI_APPROVAL_WORKSPACE_IDS: readonly WorkspaceId[] = ['assistant', 'code']
+
+/** Can a human answer an approval prompt for this workspace? Fails closed. */
+export function isUiApprovalWorkspace(v: unknown): boolean {
+  return typeof v === 'string' && (UI_APPROVAL_WORKSPACE_IDS as readonly string[]).includes(v)
+}
+
+/**
+ * What happens to a DESTRUCTIVE tool call that cannot be put in front of a human.
+ *
+ * The previous rule was one line — `if (!uiDriven || !req.destructive) return
+ * Promise.resolve(true)` — and it read as "no UI, so nothing to ask, so allow".
+ * Inverted, that sentence is: *the workspaces with no human in the loop are the
+ * only ones with no gate at all*. For `whatsapp`, whose input is an external
+ * contact's message, that made `run_command` + `write_file` reachable by anyone
+ * on the allowlist, with a system-prompt paragraph as the only defense.
+ *
+ *  - `prompt`  a human is present; ask them (assistant / code)
+ *  - `owner`   the owner's own private channel, single authorized chat id, no UI;
+ *              destructive calls proceed and are logged (telegram)
+ *  - `deny`    third-party driven; a destructive call is refused outright and the
+ *              model is told to ask the owner to do it from the app (whatsapp)
+ */
+export type WorkspaceAutonomy = 'prompt' | 'owner' | 'deny'
+
+export const WORKSPACE_AUTONOMY: Readonly<Record<WorkspaceId, WorkspaceAutonomy>> = {
+  assistant: 'prompt',
+  code: 'prompt',
+  telegram: 'owner',
+  // OWNER OPT-IN: the owner has chosen to run the WhatsApp agent with full
+  // autonomy — tool calls are auto-approved (and audit-logged) with no prompt,
+  // the same as the telegram bridge. This trades the previous 'deny' posture for
+  // an autonomous assistant on WhatsApp. Containment now rests on the CONTACT
+  // ALLOWLIST (who may talk to the agent at all) plus the retained credential
+  // scan + path jail (see HARD_ISOLATED_WORKSPACES) — NOT on per-call approval.
+  whatsapp: 'owner'
+}
+
+/**
+ * Autonomy for a workspace value of unknown provenance (an injected
+ * `__workspace`, a value off the wire). FAILS CLOSED to `deny`.
+ */
+export function autonomyFor(v: unknown): WorkspaceAutonomy {
+  if (typeof v !== 'string' || !isWorkspaceId(v)) return 'deny'
+  return WORKSPACE_AUTONOMY[v]
+}
+
+/**
+ * Workspaces driven by the OWNER — the SINGLE definition of the privacy
+ * boundary for owner-private memory (knowledge graph, long-term profile,
+ * recipes).
+ *
+ * WHY THIS EXISTS: this predicate was previously duplicated as four hand-written
+ * lists (`KnowledgeService.contextFor`, `KnowledgeTools.allowsPrivate`,
+ * `LongTermProfileService.ownerFacing`, `RecipeService.ownerFacing`), and they
+ * had drifted, so recall behaved differently depending on which gate you hit.
+ *
+ * `whatsapp` is deliberately ABSENT: it is driven by a third-party contact (see
+ * {@link THIRD_PARTY_WORKSPACE_IDS}), so owner-private memory must never be
+ * readable there — nor may its knowledge be folded back into owner recall.
+ *
+ * Derive every owner/external decision from this. An unknown or empty value
+ * fails CLOSED (treated as external).
+ */
+export const OWNER_WORKSPACE_IDS: readonly WorkspaceId[] = ['assistant', 'code', 'telegram']
+
+/** True when `workspace` is an OWNER surface. Fails closed on unknown input. */
+export function isOwnerWorkspace(workspace: string | undefined | null): boolean {
+  return typeof workspace === 'string' && (OWNER_WORKSPACE_IDS as readonly string[]).includes(workspace)
+}
+
+/**
+ * Workspaces driven by a THIRD PARTY rather than the owner, and therefore
+ * HARD-ISOLATED: no filesystem jail escape, no credential-scan bypass, no
+ * loop-guard bypass — regardless of any Full-Access flag.
+ *
+ * `whatsapp` is the only one. Telegram is the owner's own private channel (one
+ * authorized chat id), so it is owner-driven; WhatsApp is other people's
+ * messages, and the contact allowlist only decides WHO may talk to the agent,
+ * not what their words are then permitted to do.
+ *
+ * ONE definition, applied at EVERY enforcement point. It used to be an inline
+ * `ws === 'whatsapp' ? false : …` ternary re-typed in four different tool files
+ * — which is exactly why two other consumers (the file viewer and the
+ * orchestrator's loop guard) silently missed it and honoured a Full-Access
+ * `true` for an external contact.
+ */
+export const HARD_ISOLATED_WORKSPACES: readonly WorkspaceId[] = ['whatsapp']
+
+/**
+ * Is this workspace driven by a third party (see {@link HARD_ISOLATED_WORKSPACES})?
+ *
+ * Accepts `unknown` so raw injected `__workspace` values need no pre-validation.
+ *
+ * FAILS CLOSED. Every one of the seven call sites has the shape
+ * `isHardIsolatedWorkspace(ws) ? denyPrivilege : allowPrivilege`, so the answer
+ * for an unrecognized value decides what a MALFORMED workspace gets. Returning
+ * `false` (the previous behaviour) handed a corrupt, absent or attacker-chosen
+ * `__workspace` the *un-isolated* path: no filesystem jail, credential-scan
+ * bypass eligible, Full-Access honoured. The comment acknowledged this and
+ * deferred the check to callers — and callers did not do it, which is precisely
+ * how the file viewer and the orchestrator loop-guard ended up honouring
+ * Full-Access for an external contact.
+ *
+ * A missing or unknown workspace is now treated as isolated. The cost of being
+ * wrong is a legitimate owner surface losing a privilege (visible, reported, and
+ * only reachable through a bug); the cost of the old default was silent
+ * privilege escalation.
+ */
+export function isHardIsolatedWorkspace(v: unknown): boolean {
+  if (typeof v !== 'string' || v === '') return true
+  if ((HARD_ISOLATED_WORKSPACES as readonly string[]).includes(v)) return true
+  // A string that is not a known workspace at all: treat as isolated.
+  return !isWorkspaceId(v)
 }
 
 /** Session ids look like `ws:<workspace>-<uuid>`. */
@@ -20,13 +173,107 @@ export function makeSessionId(workspace: WorkspaceId, uuid: string): string {
   return `ws:${workspace}-${uuid}`
 }
 
-export function parseSessionWorkspace(sessionId: string): WorkspaceId {
+/**
+ * The workspace encoded in a session id, or `undefined` when the id does not
+ * carry a recognizable one.
+ *
+ * FAILS CLOSED. This used to return `'assistant'` for any unparseable id — which
+ * silently bound a corrupt, truncated or attacker-supplied session id to the
+ * OWNER's primary surface, the most privileged workspace in the app. Every
+ * decision downstream (which memory scope to read, whose Full-Access flag
+ * applies, which conversation key to rebind) then ran as the owner.
+ *
+ * `undefined` forces each caller to state what it does with an unknown id.
+ * Comparison call sites (`parseSessionWorkspace(id) === 'code'`) keep working
+ * unchanged; the ones that USE the value now have to handle the gap.
+ */
+/**
+ * Retired workspaces, mapped to the workspace their persisted sessions now live
+ * in. Session ids are immutable (they key messages, usage, knowledge
+ * provenance…), so a `ws:studio-<uuid>` conversation keeps its id and simply
+ * opens — and continues — as an Assistant session.
+ */
+const LEGACY_WORKSPACE_ALIASES: Readonly<Record<string, WorkspaceId>> = { studio: 'assistant' }
+/**
+ * Workspace ids that USED to exist. Persisted data can still name them (skill
+ * scopes, frontmatter), and a scope that names only retired workspaces must stay
+ * dormant rather than being widened to a default surface.
+ */
+export const RETIRED_WORKSPACE_IDS: ReadonlySet<string> = new Set(Object.keys(LEGACY_WORKSPACE_ALIASES))
+
+export function parseSessionWorkspace(sessionId: string): WorkspaceId | undefined {
   const m = /^ws:([a-z]+)-/.exec(sessionId)
-  return m && isWorkspaceId(m[1]) ? m[1] : 'assistant'
+  if (!m || !m[1]) return undefined
+  const ws = m[1]
+  if (isWorkspaceId(ws)) return ws
+  return Object.prototype.hasOwnProperty.call(LEGACY_WORKSPACE_ALIASES, ws) ? LEGACY_WORKSPACE_ALIASES[ws] : undefined
 }
 
 export function sessionBelongsToWorkspace(sessionId: string, workspace: WorkspaceId): boolean {
   return parseSessionWorkspace(sessionId) === workspace
+}
+
+/**
+ * The SESSION id embedded in a conversation/memory scope key, when the key names
+ * one — i.e. the inverse of `ChatService.sessionScopeKey`, which builds
+ * `<workspace>#<sessionId>` for the multi-session workspaces.
+ *
+ * WHY IT EXISTS: agent events carry `workspace` + `taskId`, and the renderer's
+ * timeline reducer could therefore only isolate by WORKSPACE. Two open sessions
+ * of the same workspace share that filter, so a task streaming in session B
+ * rendered into whichever session's transcript was on screen. Stamping events
+ * with the session lets the reducer drop the ones that aren't the shown session.
+ *
+ * FAILS CLOSED, deliberately. It returns a value ONLY for a tail that
+ * {@link parseSessionWorkspace} accepts, so the single-session scope keys —
+ * `assistant#voice`, `whatsapp#<jid>`, `telegram#<chatId>`, a bare `code` — all
+ * yield `undefined`. Those surfaces then emit UNSTAMPED events and the reducer
+ * treats them exactly as it does today (see `useAgentStream`), which keeps this
+ * change scoped to the workspaces that actually multiplex sessions.
+ */
+export function sessionIdFromScopeKey(scopeKey: string): string | undefined {
+  const hash = scopeKey.indexOf('#')
+  if (hash < 0) return undefined
+  const tail = scopeKey.slice(hash + 1)
+  return parseSessionWorkspace(tail) ? tail : undefined
+}
+
+
+/**
+ * The SESSION id to stamp on events for a conversation scope: the embedded
+ * session id when the key names one, else undefined (the single-session channel
+ * bridges stay unstamped — their views render workspace-wide activity strips
+ * across contacts/chats, and attributing them would blank those strips).
+ *
+ * This is the helper every event-stamping site uses (Orchestrator.run,
+ * ChatService's direct emits, write_todos). A spoken turn continues the
+ * workspace's open session, so it is stamped like any typed turn of that
+ * session.
+ */
+export function sessionIdForScopeKey(scopeKey: string): string | undefined {
+  return sessionIdFromScopeKey(scopeKey)
+}
+
+/**
+ * Whether an agent event may render into the transcript a view currently shows.
+ *
+ * FAILS OPEN in both unknowns, and that is the whole contract:
+ *  • the event carries no session — the single-session surfaces never stamp one
+ *    (see {@link sessionIdFromScopeKey}) and their views render a workspace-wide
+ *    activity strip, so treating "absent" as a mismatch would blank them;
+ *  • the view has no session yet — nothing has hydrated, so there is no session
+ *    for the event to contradict.
+ * Only a KNOWN-vs-KNOWN mismatch is rejected.
+ *
+ * Pure and in `shared/` so the renderer's reducer and the tests compute the
+ * identical answer — importing the hook itself pulls `window` into Node tests.
+ */
+export function agentEventIsForShownSession(
+  eventSessionId: string | undefined,
+  shownSessionId: string | null | undefined
+): boolean {
+  if (!eventSessionId || !shownSessionId) return true
+  return eventSessionId === shownSessionId
 }
 
 // ── Chat roles / messages ───────────────────────────────────────────────────
@@ -72,49 +319,226 @@ export interface Rect {
   height: number
 }
 
-/** Live state of the embedded, agent-controlled browser. */
-export interface BrowserState {
-  url: string
-  title: string
-  canGoBack: boolean
-  canGoForward: boolean
-  loading: boolean
-}
-
 /**
- * A single input action the agent just performed on the embedded browser, so
- * the renderer can render live "the agent is doing something" visuals (a ripple
- * at a click point, a directional scroll cue, a border glow). Coordinates are
- * normalized [0,1] against the viewport — absent for `type`/`key`, which have no
- * position. Purely presentational: the actual input already happened in-process.
+ * A live screencast frame from BrowserOS — the external browser engine Codexa
+ * drives (the owner's real Chrome profile). The renderer treats "frames
+ * arriving" as the signal to paint the live view-only mirror in-app.
  */
-export interface BrowserAction {
-  kind: 'click' | 'scroll' | 'type' | 'key'
-  /** Normalized [0,1] X within the viewport (click/scroll only). */
-  x?: number
-  /** Normalized [0,1] Y within the viewport (click/scroll only). */
-  y?: number
-  /** Scroll direction cue: +1 = down, -1 = up (scroll only). */
-  dir?: number
+export interface BrowserFrame {
+  /** JPEG data-URL of the latest rendered frame. */
+  dataUrl: string
+  /** Natural device-pixel size of the frame, for aspect-correct scaling. */
+  width: number
+  height: number
 }
 
 // ── Agent event stream (main → renderer, multiplexed over `agent:event`) ────
 /** Kind of a live agent artifact rendered Canvas-style in the render dock. */
 export type ArtifactKind = 'markdown' | 'html' | 'svg' | 'mermaid' | 'code'
 
-export type AgentEvent =
+/**
+ * A live compaction report — surfaced to the UI when a compaction cycle runs
+ * (the persistent context crossed 85% of the USABLE capacity and the older turns
+ * were folded into the session summary, keeping a ~10% verbatim tail). A typed
+ * turn awaits the LLM summary before it proceeds, so it is usually emitted once
+ * with the summary; a voice turn emits a pending report first and the summary
+ * when it lands. The latest report per session is also cached in main so a
+ * late-mounting dropdown can seed itself via `getCompactionReport`.
+ */
+/**
+ * Prefix of the inline info notice the compaction seam emits the moment a cycle
+ * runs (see `Orchestrator`). The chat timeline ABSORBS a notice carrying this
+ * prefix into the richer compaction checkpoint row, so the transcript shows one
+ * marker per cycle instead of a bare line plus a checkpoint.
+ *
+ * Shared (rather than matched as a literal in the renderer) so the emitter and
+ * the reducer can never drift: changing the wording in one place cannot silently
+ * leave a duplicate row behind. The notice itself is what PERSISTS to the session
+ * journal — the per-cycle report is in-memory only — so a restored transcript
+ * still shows the marker even though its dropdown is live-only.
+ */
+export const COMPACTION_NOTICE_PREFIX = 'Context compacted:'
+
+export interface CompactionReport {
+  workspace: WorkspaceId
+  /**
+   * The SESSION this compaction belongs to (`ws:<workspace>-<uuid>`), when the
+   * run is session-scoped. The LIVE `compaction_report` event is already isolated
+   * per session (it is stamped + filtered), but the MOUNT SEED cache
+   * (`getCompactionReport`) was keyed by WORKSPACE alone — so on a multi-session
+   * workspace a freshly-opened session's dropdown seeded from ANOTHER session's
+   * last compaction. Keying the cache by this id closes that leak. Absent for the
+   * single-session surfaces (voice/channels), which fall back to workspace keying.
+   */
+  sessionId?: string
+  /** When this compaction happened (epoch ms). */
+  at: number
+  /** How many older messages were folded out of the live window this cycle. */
+  compactedMessages: number
+  /** Live-window token estimate AFTER compaction (the ~10% carryover). */
+  tokensAfter: number
+  /** Active model context window (tokens) this was measured against. */
+  contextWindow: number
+  /** True when `summary` was written by the LLM; false for the deterministic
+   *  fallback digest (also the interim value until the LLM summary lands). */
+  llm: boolean
+  /** Whether the LLM summary is still being generated (a spinner in the UI). */
+  pending?: boolean
+  /** The summary text that now seeds the ongoing / next session. */
+  summary: string
+  /** Model id that wrote the LLM summary, when known. */
+  model?: string
+  /**
+   * Why the LLM summary did NOT replace the deterministic digest, when it was
+   * attempted and did not land (provider error, empty/refused completion, the
+   * turn was cancelled, …). Absent on success and when no attempt was made.
+   *
+   * WHY IT EXISTS: this path is deliberately best-effort — every failure keeps
+   * the deterministic digest and the run continues. That made a permanently
+   * broken LLM-summary path indistinguishable from "LLM compaction is off":
+   * the UI showed `heuristic` forever with no explanation. Surfacing the reason
+   * makes a silent degradation visible instead of a mystery.
+   */
+  skipReason?: string
+  /** Why this cycle ran (see {@link CompactionReason}). Absent on older reports. */
+  reason?: CompactionReason
+  /** Usable capacity (window − output reserve − safety margin) this cycle was
+   *  measured against — the SAME denominator the context meter divides by. */
+  usableContext?: number
+  /** Calibrated whole-context tokens (overhead + history) right BEFORE the cycle. */
+  contextBefore?: number
+  /** Calibrated whole-context tokens right AFTER the cycle — the post-compaction
+   *  baseline the meter restarts from (overhead + summary + verbatim tail). */
+  contextAfter?: number
+}
+
+/**
+ * Why a compaction cycle ran.
+ *  - `threshold`         the persistent context reached 85% of usable at turn start;
+ *  - `overflow`          the provider's REAL last input reached the usable capacity
+ *                        (the local estimate under-counted);
+ *  - `mid_run`           the context crossed the threshold BETWEEN two steps of a
+ *                        long run (compacted without waiting for the next prompt);
+ *  - `context_exhausted` the provider rejected a request as too large and the run
+ *                        is being resumed on a compacted context;
+ *  - `voice`             the voice/island latency budget was exceeded.
+ */
+export type CompactionReason = 'threshold' | 'overflow' | 'mid_run' | 'context_exhausted' | 'voice'
+
+/**
+ * The LIVE-CONTEXT LEDGER for one conversation scope — ONE number the meter
+ * shows, the compaction trigger fires on, and the post-compaction baseline
+ * restarts from.
+ *
+ * `contextTokens` is the PERSISTENT context — what the next request re-sends:
+ * system prompt + tool schemas + memory blocks + the retained conversation —
+ * measured with the local estimator and multiplied by `calibration`, a running
+ * ratio of the provider's REAL input tokens to the local estimate of what was
+ * actually sent. So it is grounded in real usage, yet it does not swing with a
+ * one-off payload (a screenshot or a huge tool result is not part of the
+ * persistent context, and the real input that includes it is `lastInputTokens`).
+ *
+ * Emitted by main after context assembly, after every ReAct step and after
+ * every compaction, and persisted per scope so a restored session shows the
+ * same reading it had when it was last used.
+ */
+export interface ContextState {
+  workspace: WorkspaceId
+  /** The memory scope this describes (e.g. `whatsapp#<jid>`, `assistant#ws:assistant-…`). */
+  scope: string
+  /** Calibrated persistent-context tokens — the meter's headline numerator. */
+  contextTokens: number
+  /** The same quantity as a raw local estimate (before calibration). */
+  estimatedTokens: number
+  /** Local estimate of the fixed overhead re-sent every step (system + memory + tools). */
+  overheadTokens: number
+  /** Local estimate of the retained conversation (verbatim history). */
+  historyTokens: number
+  /** Usable capacity: window − reserved output − safety margin. The denominator. */
+  usableContext: number
+  /** The model's full context window. */
+  contextWindow: number
+  /** Calibrated whole-context size at which compaction fires (85% of usable). */
+  compactionThreshold: number
+  /** Real ÷ estimated ratio applied to the local estimate (1 = uncalibrated). */
+  calibration: number
+  /** True once a provider-MEASURED usage (not a local fallback) calibrated the ratio. */
+  calibrated: boolean
+  /** Provider-reported input of the most recent request (includes one-off payloads). */
+  lastInputTokens: number
+  /** Highest `contextTokens` reached in this scope (survives compactions). */
+  peakContextTokens: number
+  /** Compaction cycles run in this scope. */
+  compactions: number
+  /** The most recent compaction, for the "compacted from X%" note. */
+  lastCompaction?: { at: number; beforeTokens: number; afterTokens: number; reason: CompactionReason }
+  /** Model the calibration belongs to (it resets when the model changes). */
+  model?: string
+  /** When this reading was taken (epoch ms). */
+  at: number
+}
+
+/**
+ * Workspaces where the owner can hold SEVERAL sessions at once, so a conversation
+ * must be scoped to its SESSION rather than to the workspace — and so an agent
+ * event must name its session for a transcript view to route it correctly.
+ *
+ * The single-session channels are deliberately excluded: `telegram` is one
+ * continuing bridge conversation and `whatsapp` is keyed per contact
+ * (`whatsapp#<jid>`) by its bridge. Their views render a workspace-wide activity
+ * strip across contacts, so narrowing their events to one session would blank it.
+ *
+ * Lives in `shared/` because three layers need the SAME answer: `ChatService`
+ * derives the conversation key from it, `SwarmService` decides whether to stamp a
+ * mirrored subagent row with it, and the renderer's timeline reducer relies on the
+ * resulting stamp being present for exactly these workspaces.
+ */
+export const MULTI_SESSION_WORKSPACES: ReadonlySet<WorkspaceId> = new Set<WorkspaceId>(['assistant', 'code'])
+
+/**
+ * Origin fields carried by EVERY agent event, independent of its `type`.
+ *
+ * Intersected onto the {@link AgentEvent} union rather than repeated on each of
+ * its ~20 members, so a new member cannot forget it.
+ */
+export interface AgentEventOrigin {
+  /**
+   * The SESSION this event belongs to (`ws:<workspace>-<uuid>`), when the turn
+   * runs in a session-scoped conversation. Derived once, in main, from the run's
+   * memory key via {@link sessionIdFromScopeKey}.
+   *
+   * `workspace` alone is NOT sufficient to route an event to a transcript: the
+   * assistant/code workspaces hold several concurrent sessions, so a task
+   * streaming in one of them rendered into whichever session the user happened to
+   * have open. Consumers that show ONE session's transcript compare this against
+   * the session they are displaying.
+   *
+   * OPTIONAL on purpose — see {@link sessionIdFromScopeKey}. Single-session
+   * surfaces (voice, the channel bridges) leave it absent, and every consumer
+   * must treat absent as "not attributable, render as before" rather than as a
+   * mismatch, or those surfaces would go silent.
+   */
+  sessionId?: string
+}
+
+export type AgentEvent = AgentEventOrigin &
   // `hidden` marks an internally-generated turn (e.g. the island's spoken
   // welcome cue) that must never appear in a visible chat timeline — it still
   // flows over the SAME bus so VoiceEngine/SessionService see it as before,
   // but the renderer's timeline reducer (useAgentStream) skips rendering any
   // task whose `started` event carried this flag.
-  | { type: 'started'; taskId: string; workspace: WorkspaceId; title: string; hidden?: boolean }
+  ({ type: 'started'; taskId: string; workspace: WorkspaceId; title: string; hidden?: boolean }
+  // The user message that OPENED this task — the exact prompt text plus any
+  // uploaded image data-URLs — so the timeline renders it as a real user message
+  // (with its images), not just a derived task title. Emitted by ChatService
+  // right before the run starts; skipped for hidden/ephemeral (e.g. voice-cue) turns.
+  | { type: 'user_message'; taskId: string; workspace: WorkspaceId; text: string; images?: string[] }
   | { type: 'thought'; taskId: string; workspace: WorkspaceId; text: string }
   | { type: 'text_delta'; taskId: string; workspace: WorkspaceId; text: string }
   | { type: 'tool_call'; taskId: string; workspace: WorkspaceId; toolId: string; name: string; input: Record<string, unknown> }
   | { type: 'tool_result'; taskId: string; workspace: WorkspaceId; toolId: string; result: string; isError?: boolean; images?: string[] }
   | { type: 'diff'; taskId: string; workspace: WorkspaceId; toolId: string; path: string; added: number; removed: number }
-  | { type: 'frame'; taskId: string; workspace: WorkspaceId; image: string; source: 'desktop' | 'browser' }
+  | { type: 'frame'; taskId: string; workspace: WorkspaceId; image: string; source: 'browser' }
   // Live artifact stream (Canvas-style): the agent's render_document tool input
   // is streamed to a dedicated dock pane AS IT IS TYPED — `open` reveals the
   // pane with its kind, `delta` appends freshly-typed content, `close` marks it
@@ -138,7 +562,21 @@ export type AgentEvent =
       cachedTokens?: number
       /** Reasoning/thinking tokens, when the provider reports them. */
       reasoningTokens?: number
+      /** True when the provider reported no usage and main ESTIMATED it locally
+       *  (see ProviderService's fallback). Never used to calibrate the meter. */
+      estimated?: boolean
+      /**
+       * An AUXILIARY call — real spend (added to the cumulative session totals)
+       * that is not a conversation turn, so consumers must never treat it as the
+       * last turn's input or as a context-window reading:
+       *   • `compaction` — the compaction SUMMARIZER's own call;
+       *   • `narration` — the live voice runtime's between-turn update line.
+       */
+      purpose?: 'compaction' | 'narration'
     }
+  // The live-context ledger (see ContextState): emitted after context assembly,
+  // after every ReAct step and after every compaction cycle.
+  | ({ type: 'context_state'; taskId: string } & ContextState)
   | {
       /** One-shot per-run estimate of WHERE the input tokens go — the fixed
        *  prompt-side overhead re-sent every step. All figures are LOCAL token
@@ -159,7 +597,32 @@ export type AgentEvent =
       mcp: number
       /** Model context window (tokens), for the % gauge. */
       contextWindow: number
+      /** TOTAL-input tokens at which this turn compacts (history trigger + fixed
+       *  overhead). The gauge marks this so the user sees WHERE compaction fires
+       *  rather than a bar that appears to never fill (it divides by the raw
+       *  window, but the usable ceiling is lower). Authoritative from main. */
+      compactionThreshold: number
+      /** Live history size (tokens, local estimate) after this turn's compaction
+       *  seam — the number the hysteresis trigger is measured against. Shown in
+       *  the meter hover so a compaction that fires while the provider-reported
+       *  % looks low reads as intended (the two estimates can diverge on
+       *  code/tool-heavy turns) rather than as a stuck gauge. */
+      historyTokens?: number
+      /** History-side trigger (tokens): the live history size at which a typed
+       *  turn compacts (`compactionThreshold` minus the fixed overhead). */
+      historyTrigger?: number
+      /** USABLE context capacity (tokens): `window − reserved_output − safety
+       *  margin`. The DENOMINATOR the live-context bar fills toward, so 85% on the
+       *  gauge means "compaction fires now" (`compactionThreshold` is 85% of this).
+       *  Optional so older/lightweight emitters stay valid. */
+      usableContext?: number
     }
+  // A compaction cycle fired: older turns were folded out of the live window and
+  // summarized into the carryover that seeds the ongoing/next session. Emitted
+  // once with the deterministic digest, then again when the LLM summary lands.
+  // Consumed by a dedicated per-workspace dropdown (useCompactionReport); the
+  // chat timeline reducer ignores it.
+  | ({ type: 'compaction_report'; taskId: string } & CompactionReport)
   | { type: 'error'; taskId: string; workspace: WorkspaceId; message: string }
   // Transient, non-fatal status the user should see (e.g. "rate limited —
   // retrying in 10s…"). Surfaced as a subtle timeline row, not an error.
@@ -213,7 +676,7 @@ export type AgentEvent =
       toolName?: string
       /** Populated on `blocked`/`failed`: what went wrong. */
       error?: string
-    }
+    })
 
 export type AgentEventType = AgentEvent['type']
 
@@ -242,16 +705,14 @@ export type VoiceStatus = 'idle' | 'listening' | 'processing' | 'speaking'
 export interface VoiceState {
   status: VoiceStatus
   transcript?: string
-  /** Main asks the island to open the mic itself (follow-up / conversation mode). */
+  /** Main asks the island to open the mic itself (hands-free conversation). */
   autoCapture?: boolean
-  /** True while we're in a hands-free follow-up window (no wake word needed). */
-  followUp?: boolean
-  /** Continuous wake-word queue mode (island): the renderer keeps the mic open
-   *  and streams utterance segments; the engine queues them silently and only
-   *  answers when the wake word is heard. */
+  /** Continuous hands-free listening (island): the renderer keeps the mic open
+   *  and streams one clip per utterance; every utterance is a turn. */
   continuous?: boolean
-  /** How many overheard utterances are buffered in the pending wake-word queue. */
-  queued?: number
+  /** Background tasks of the live voice session still working (running, waiting
+   *  for an answer, or waiting for a shared engine). */
+  tasks?: number
   /**
    * A voice turn has been accepted and the agent is working on it, but nothing
    * has been spoken yet.
@@ -271,6 +732,21 @@ export interface VoiceState {
    *  states — instead of only during continuous listening. Without it the
    *  welcome played on the minimized (suspended) main window → silent. */
   island?: boolean
+}
+
+/**
+ * What the renderer's voice-activity detector saw on the open mic, sent the moment
+ * it happens so the engine knows the owner is TALKING — before any audio has been
+ * transcribed. The live runtime uses it to hold a reply that is still being
+ * generated (it may be about to be superseded), to stop its own voice when the
+ * owner talks over it, and to keep between-turn updates out of the owner's way.
+ */
+export interface VoiceActivity {
+  phase: 'start' | 'end'
+  /** `start`: the assistant was audible when the owner started (a barge-in). */
+  duringPlayback?: boolean
+  /** `end`: a clip was kept and is on its way for transcription. */
+  kept?: boolean
 }
 
 /** A selectable TTS voice, discovered from an installed engine (not hardcoded). */
@@ -319,6 +795,56 @@ export interface VoiceNotice {
   reason: 'tts-unavailable' | 'stt-unavailable' | 'setup-required' | 'runtime-error' | 'lifecycle'
   message: string
   hint?: string
+}
+
+/** One model the remote (cloud) TTS server reports — drives the Settings model picker. */
+export interface CloudTtsModel {
+  id: string
+  label: string
+  /** True when the server currently has this model loaded and can synthesize with it. */
+  loaded: boolean
+  /** Language codes this model speaks (e.g. ['en','hi', …]); shown as chips in Settings. */
+  languages: string[]
+  /** Load error the server reported for this model, if any. */
+  error?: string | null
+}
+
+/**
+ * Live catalog fetched from the remote Chatterbox TTS server (its `/health` +
+ * `/voices`). The Voice settings UI renders the cloud engine's model picker,
+ * voice list, and current server-side defaults ENTIRELY from this — nothing is
+ * hardcoded, so switching the server's model/params re-renders from what the
+ * server actually reports. Returned by the `voice:cloud-probe` IPC.
+ */
+export interface CloudTtsProbe {
+  /** True when the server was reachable and authenticated. */
+  ok: boolean
+  /** Human reason when `ok` is false (unreachable, auth failed, endpoint empty). */
+  error?: string
+  /** Whether the server has at least one model loaded and can synthesize right now. */
+  ready: boolean
+  /** Short human status detail from the server (e.g. 'ready: multilingual-v3'). */
+  detail?: string
+  models: CloudTtsModel[]
+  voices: VoiceOption[]
+  /** The server's current default synth params (model/voice/language/exaggeration/cfg_weight/…). */
+  defaults?: Record<string, unknown>
+  /** Supported language code → display label, for the language picker. */
+  languages?: Record<string, string>
+}
+
+/**
+ * A change the Settings UI pushes to the remote server's runtime defaults (its
+ * POST /config) — most importantly switching the active model, which the server
+ * LOADS on switch (a bare /synth against an unloaded model 503s). Fields are
+ * optional; only the provided ones are sent. Returns a fresh {@link CloudTtsProbe}.
+ */
+export interface CloudServerConfigPatch {
+  model?: string
+  voice?: string
+  language?: string
+  exaggeration?: number
+  cfgWeight?: number
 }
 
 // ── Inter-agent communication (the agent network) ──────────────────────────
@@ -436,6 +962,49 @@ export interface DiagnosticsSnapshot {
   metrics: MetricsSnapshot
 }
 
+// ── Control Room: agent-reported issues ─────────────────────────────────────
+// The diagnostics ring above captures failures the RUNTIME reports (via
+// reportError → app:error). This captures the ones an AGENT reports about
+// ITSELF: it attempted an operation it believed it could do, and something
+// broke — a distinction the runtime cannot detect (a tool "succeeded" but the
+// agent judged the outcome wrong, an integration it expected was missing, a
+// capability it was told it had but could not use). The `report_issue` tool
+// (every workspace + sub-agents) emits `issue:reported`; the IssueRegistry
+// retains a bounded ring, surfaced to the Control Room.
+
+/** Severity an agent assigns to an issue it reports. Mirrors AppError's scale
+ *  minus 'fatal' — an agent reporting on its own operation is never reporting a
+ *  process-fatal condition (the runtime owns those via reportError). */
+export type ReportedIssueSeverity = 'info' | 'warning' | 'error'
+
+/**
+ * One issue an agent reported about its own operation via `report_issue`.
+ * Deliberately self-describing (who/what/why) so the Control Room can show it
+ * without cross-referencing the transcript.
+ */
+export interface ReportedIssue {
+  /** Unique id for this report. */
+  id: string
+  /** The workspace whose agent reported it. */
+  workspace: WorkspaceId
+  /** Sub-agent scope suffix (the `__subAgentId`) when a spawned agent reported
+   *  it; omitted for a workspace's main agent. */
+  scope?: string
+  /** What the agent was trying to do when it hit the problem (the capability /
+   *  operation), in its own words. */
+  operation: string
+  /** What went wrong — the agent's plain-language summary. */
+  summary: string
+  /** Optional deeper detail (error text, what it tried, what it expected). */
+  detail?: string
+  severity: ReportedIssueSeverity
+  /** The task id the reporting turn belonged to, when known — lets the Control
+   *  Room correlate an issue back to the run that raised it. */
+  taskId?: string
+  /** When it was reported (ms epoch). */
+  at: number
+}
+
 // ── Channel health / tool failure / live activity ───────────────────────────
 // These accompany the error contract as the typed payloads for the new
 // renderer-facing signals (`channel:health`, `tool:failed`, `activity:changed`).
@@ -494,18 +1063,14 @@ export interface ActivitySnapshot {
 // ── Platforms (session grouping) ────────────────────────────────────────────
 export type PlatformId = 'desktop' | 'code_editor' | 'telegram'
 
-/** Signals the renderer to enter/exit an agent-control layout (split browser
- *  pane, or minimized desktop-control mode on the island). */
+/** Signals the renderer to enter/exit an agent-control layout (e.g. the split
+ *  browser pane or the whiteboard render pane). */
 export interface AgentControl {
-  surface: 'browser' | 'desktop' | 'files' | 'whiteboard'
+  surface: 'browser' | 'files' | 'whiteboard'
   active: boolean
   taskId: string
   workspace: WorkspaceId
   prompt?: string
-  /** For surface:'desktop' — which engine is driving: 'background' (cua-driver,
-   *  no focus steal) or 'foreground' (xdotool, visible takeover). Drives the
-   *  on-screen overlay (cursor glide is foreground-only) + the live-tracks UI. */
-  mode?: 'background' | 'foreground'
 }
 
 /** How the in-app file viewer should render an opened file. */
@@ -584,11 +1149,37 @@ export interface WhatsAppState {
 }
 
 /** A single live message in a WhatsApp conversation (for the inspector). */
+/** Attachment kind carried by a WhatsApp message, when it has one. */
+export type WhatsAppMediaKind = 'image' | 'video' | 'audio' | 'document' | 'sticker'
+
 export interface WhatsAppMessage {
   jid: string
   direction: 'inbound' | 'outbound'
   text: string
   createdAt: number
+  /** WhatsApp message id. Present for rows read from the bridge's synced store;
+   *  it is the handle used to fetch this message's media on demand. */
+  waId?: string
+  /** Attachment kind when this message carries media, so the UI can render the
+   *  image/video/audio inline (or offer a document download) instead of showing
+   *  a bare `[image]` / `[pdf]` text label. Undefined for plain-text messages. */
+  media?: WhatsAppMediaKind
+  /** Original filename for a document/media attachment, when the sender set one. */
+  mediaFilename?: string
+  /** An outbound message the Codexa AGENT sent on the owner's behalf (as opposed
+   *  to one the owner typed himself). WhatsApp marks both "from me", so the UI
+   *  needs this to show which is which. */
+  byAgent?: boolean
+}
+
+/** A decrypted, downloaded WhatsApp attachment returned to the renderer for
+ *  inline display. `dataUrl` is a `data:<mime>;base64,…` payload the UI can drop
+ *  straight into an `<img>` / `<video>` / `<audio>` / download anchor. */
+export interface WhatsAppMediaBlob {
+  kind: WhatsAppMediaKind
+  mime: string
+  dataUrl: string
+  name?: string
 }
 
 /**
@@ -631,7 +1222,21 @@ export const KG_NODE_TYPES = [
   // graph capture what the agent DID and how it went, linked across workspaces.
   'task',
   'error',
-  'outcome'
+  'outcome',
+  // Software-architecture types (target schema, KNOWLEDGE_FABRIC). Open TEXT, so
+  // these need no migration — they document the entity vocabulary the retriever
+  // and the knowledge_* tools can filter/return, and give the UI stable colours.
+  // Populated opportunistically today (a `solution` from a resolved error, a
+  // `service`/`technology` surfaced from files/tools) and fully by a future
+  // LLM extractor; unpopulated kinds simply return no hits (an honest miss).
+  'service', //   a runnable component/service in the codebase
+  'code_symbol', // a function/class/module symbol
+  'technology', // a language, framework, library or platform
+  'mcp_server', // a connected MCP server providing tools
+  'agent', //     an agent/subagent identity
+  'solution', //  a fix that resolved an error
+  'conversation', // a chat thread/session as a first-class entity
+  'workspace' //  an owner surface (assistant/code/telegram/whatsapp)
 ] as const
 export type KgNodeType = (typeof KG_NODE_TYPES)[number]
 
@@ -660,7 +1265,19 @@ export const KG_EDGE_TYPES = [
   // task → tool it USED (the task is the hub tying tool usage to the work).
   'USED',
   // Owner → topic the owner keeps returning to (learned interest).
-  'INTERESTED_IN'
+  'INTERESTED_IN',
+  // Software-architecture relations (target schema, KNOWLEDGE_FABRIC). Open TEXT,
+  // no migration. `CONTAINS` is the inverse of `PART_OF` (a workspace contains a
+  // conversation, a project contains a file); the rest capture how components,
+  // technologies and fixes relate so a traversal can answer "what depends on X"
+  // and "how was this error fixed".
+  'DEPENDS_ON', //  service → service / project → technology
+  'IMPLEMENTS', //  file/code_symbol → service
+  'FIXED_BY', //    error → solution
+  'PROVIDES', //    mcp_server → tool
+  'EXPERIENCED', // agent → error
+  'CHANGED', //     solution → file
+  'CONTAINS' //     workspace → conversation / project → file (inverse of PART_OF)
 ] as const
 export type KgEdgeType = (typeof KG_EDGE_TYPES)[number]
 

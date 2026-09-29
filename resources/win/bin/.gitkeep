@@ -1,0 +1,6 @@
+# Windows native helper binaries (ffmpeg.exe, ffprobe.exe, yt-dlp.exe,
+# tesseract.exe, cua-driver.exe, ...) are dropped here. electron-builder's
+# `win.extraResources` copies this directory to <app>/resources/bin, which
+# paths.bundledBinDirs() discovers at runtime. This .gitkeep guarantees the
+# source directory exists so the Windows packaging step never fails on a
+# missing `from: resources/win/bin` path (it stays empty until you add binaries).

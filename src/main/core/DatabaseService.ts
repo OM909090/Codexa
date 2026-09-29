@@ -1,10 +1,10 @@
-import { mkdirSync, chmodSync } from 'node:fs'
+import { mkdirSync, renameSync } from 'node:fs'
 import { report } from './ErrorReporter'
-import { dirname, join } from 'node:path'
-import { homedir } from 'node:os'
 import Database from 'better-sqlite3'
 import { createLogger } from '@shared/logger'
+import { dataDir, dbFile, chmodIfPosix } from './paths'
 import type { IDatabaseService } from '../contracts'
+import { retireStudioWorkspace as relabelStudioRows } from './migrations/retireStudioWorkspace'
 
 const log = createLogger('db')
 
@@ -38,8 +38,8 @@ export class DatabaseService implements IDatabaseService {
   private readonly db: Database.Database
 
   constructor() {
-    const dir = dirname(join(homedir(), '.config', 'codexa', 'codexa.db'))
-    this.path = join(homedir(), '.config', 'codexa', 'codexa.db')
+    const dir = dataDir()
+    this.path = dbFile()
     // Restrictive perms on the config dir + db file: this database persists
     // chat transcripts, WhatsApp/Telegram message history, and knowledge-graph
     // facts (which can include secrets a user pasted) — it should never be
@@ -48,7 +48,7 @@ export class DatabaseService implements IDatabaseService {
     // A failed chmod means the directory holding transcripts, message history
     // and knowledge-graph facts may stay group/world-readable. That is a real
     // exposure, so it is never swallowed — even though it must not abort boot.
-    try { chmodSync(dir, 0o700) } catch (err) { warnPerms(dir, err) }
+    try { chmodIfPosix(dir, 0o700) } catch (err) { warnPerms(dir, err) }
 
     // Opening the handle can fail (corrupt file, WAL lock held by another
     // process, unreadable path). Without a guard the raw better-sqlite3 error
@@ -57,22 +57,58 @@ export class DatabaseService implements IDatabaseService {
     // otherwise identical (a working DB opens exactly as before).
     try {
       this.db = new Database(this.path)
+      // INTEGRITY CHECK on open. A file that opens fine can still be corrupt —
+      // SQLite only notices when it reaches a damaged page, which may be hours
+      // later, mid-write, in a repository call that has no way to recover.
+      // `quick_check` is a bounded structural check (not the full
+      // `integrity_check` page scan), so it costs milliseconds on a healthy file.
+      this.assertIntegrityOrQuarantine()
     } catch (err) {
-      log.error('failed to open database', this.path, err)
-      throw new Error(
-        `Failed to open database at ${this.path}: ${err instanceof Error ? err.message : String(err)}`
-      )
+      // DISTINGUISH corruption from an environment failure. Both used to produce
+      // the same message and the same `suggestedAction`, so a user with a wrong-ABI
+      // native binding was told to delete their database — and a user with a genuinely
+      // corrupt database was left with a file that bricked every subsequent boot,
+      // with no backup taken. `ConfigService` and the scheduler both quarantine their
+      // corrupt state files; the database, the most valuable of the three, did not.
+      const message = err instanceof Error ? err.message : String(err)
+      const corrupt = /malformed|not a database|corrupt|encrypted/i.test(message)
+      if (corrupt) {
+        const moved = this.quarantineCorruptFile()
+        if (moved) {
+          log.error(`database at ${this.path} is corrupt — moved aside to ${moved}; starting with a fresh database`)
+          try {
+            this.db = new Database(this.path)
+          } catch (retryErr) {
+            throw new Error(
+              `Database at ${this.path} is corrupt and a fresh one could not be created: ${retryErr instanceof Error ? retryErr.message : String(retryErr)}`
+            )
+          }
+        } else {
+          throw new Error(
+            `Database at ${this.path} is corrupt and could not be moved aside. Move or delete it manually, then restart. (${message})`
+          )
+        }
+      } else {
+        // NOT corruption: a locked WAL, an unreadable path, or — most commonly — a
+        // better-sqlite3 built for the wrong ABI. Deleting the database would not
+        // help and would lose data, so say what this actually is.
+        log.error('failed to open database', this.path, err)
+        throw new Error(
+          `Failed to open database at ${this.path}: ${message}. ` +
+            'This is usually a native-module problem rather than a damaged file — try `npm run rebuild` before touching the database.'
+        )
+      }
     }
-    try { chmodSync(this.path, 0o600) } catch (err) { log.warn('could not chmod db file', err) }
+    try { chmodIfPosix(this.path, 0o600) } catch (err) { log.warn('could not chmod db file', err) }
     // WAL mode creates -wal/-shm sidecar files that also hold live data.
     // The WAL/SHM sidecars hold live data too. They may legitimately not exist
     // yet (ENOENT — WAL mode hasn't created them), which `warnPerms` ignores;
     // any other failure is a permissions exposure and is reported.
     try {
-      chmodSync(`${this.path}-wal`, 0o600)
+      chmodIfPosix(`${this.path}-wal`, 0o600)
     } catch (err) { warnPerms(`${this.path}-wal`, err) }
     try {
-      chmodSync(`${this.path}-shm`, 0o600)
+      chmodIfPosix(`${this.path}-shm`, 0o600)
     } catch (err) { warnPerms(`${this.path}-shm`, err) }
     // Pragmas: WAL for concurrent reads + durable-enough writes, FK enforcement.
     this.db.pragma('journal_mode = WAL')
@@ -80,11 +116,86 @@ export class DatabaseService implements IDatabaseService {
     this.db.pragma('busy_timeout = 5000')
     // Re-chmod after WAL mode creates the sidecar files (they don't exist
     // until the first write under WAL).
-    try { chmodSync(`${this.path}-wal`, 0o600) } catch (err) { warnPerms(`${this.path}-wal`, err) }
-    try { chmodSync(`${this.path}-shm`, 0o600) } catch (err) { warnPerms(`${this.path}-shm`, err) }
+    try { chmodIfPosix(`${this.path}-wal`, 0o600) } catch (err) { warnPerms(`${this.path}-wal`, err) }
+    try { chmodIfPosix(`${this.path}-shm`, 0o600) } catch (err) { warnPerms(`${this.path}-shm`, err) }
 
     this.migrate()
     log.info('opened database', this.path)
+  }
+
+  /**
+   * Throw when the open database fails a structural check.
+   *
+   * `PRAGMA quick_check` returns the single row `ok` on a healthy file. It is the
+   * bounded variant of `integrity_check` (it skips the full page scan), so this is
+   * cheap enough to run on every boot — which is the point: corruption discovered at
+   * open time can be quarantined, while corruption discovered mid-write cannot.
+   */
+  private assertIntegrityOrQuarantine(): void {
+    const rows = this.db.pragma('quick_check(1)') as Array<Record<string, unknown>>
+    const first = rows[0]
+    const verdict = first ? String(Object.values(first)[0] ?? '') : ''
+    if (verdict.toLowerCase() !== 'ok') {
+      throw new Error(`database failed its integrity check: ${verdict || 'unknown'} (file is malformed)`)
+    }
+  }
+
+  /**
+   * Move a corrupt database file (and its WAL/SHM sidecars) aside, returning the
+   * new path or null when it could not be moved.
+   *
+   * Renamed rather than deleted: the file holds the user's entire chat history,
+   * message archive and knowledge graph, and even a damaged SQLite file is often
+   * substantially recoverable with `.recover`. Silently destroying it would be the
+   * worst possible response to corruption. Mirrors `ConfigService.backupCorrupt`.
+   */
+  private quarantineCorruptFile(): string | null {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    const target = `${this.path}.corrupt-${stamp}`
+    try {
+      renameSync(this.path, target)
+    } catch (err) {
+      log.error('could not move the corrupt database aside; its contents may be unrecoverable:', err)
+      return null
+    }
+    // Sidecars belong to the old file; leaving them would confuse the fresh one.
+    for (const suffix of ['-wal', '-shm']) {
+      try {
+        renameSync(`${this.path}${suffix}`, `${target}${suffix}`)
+      } catch (err) {
+        // Normally ENOENT (no WAL yet). Anything else is worth a line but must not
+        // stop the recovery.
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          log.warn(`could not move ${this.path}${suffix} aside:`, err)
+        }
+      }
+    }
+    return target
+  }
+
+  /**
+   * Are the tables every boot depends on present?
+   *
+   * A representative subset, not an exhaustive list: if these exist the additive
+   * DDL has run to completion at least once, and if any is missing the schema is
+   * incomplete regardless of what `user_version` claims. Kept cheap — one query
+   * against `sqlite_master`.
+   */
+  private hasCoreTables(): boolean {
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT name FROM sqlite_master WHERE type='table' AND name IN
+             ('sessions','messages','usage','kg_nodes','kg_edges','embeddings')`
+        )
+        .all() as Array<{ name: string }>
+      return rows.length === 6
+    } catch (err) {
+      // If we cannot even read sqlite_master, assume incomplete and let the
+      // idempotent DDL run — the safe direction.
+      log.warn('could not inspect the schema; assuming it needs the additive DDL:', err)
+      return false
+    }
   }
 
   /**
@@ -100,6 +211,17 @@ export class DatabaseService implements IDatabaseService {
   }
 
   /**
+   * Relabel every persisted `studio` workspace/scope value to `assistant`
+   * (schema v31). Nothing is deleted; see `migrations/retireStudioWorkspace`.
+   */
+  private retireStudioWorkspace(): void {
+    const changed = relabelStudioRows(this.db, (sql, err) =>
+      log.debug('studio retirement step skipped', { sql, err })
+    )
+    if (changed > 0) log.info(`retired the Content Studio workspace: ${changed} row(s) now belong to the Assistant`)
+  }
+
+  /**
    * Incremental, idempotent schema setup, versioned via `PRAGMA user_version`.
    *
    * The legacy 0→1 step drops the chat tables once (they had an incompatible
@@ -109,7 +231,42 @@ export class DatabaseService implements IDatabaseService {
    * conversations and contacts survive an app restart/upgrade.
    */
   private migrate(): void {
-    const SCHEMA_VERSION = 25
+    // 27: adds the three hot-path indexes the audit found missing
+    // (messages(session_id, created_at), sessions(workspace, created_at),
+    // usage_events(session_id)). The shared `IF NOT EXISTS` block only runs when the
+    // version is behind, so the bump is what applies them to an existing install.
+    // 28: SUBAGENT SESSIONS — `sessions.parent_session_id/agent_id/agent_role` plus
+    // the `swarm_trace` table, so a subagent has a real (nested) session identity
+    // and its transcript, including the model's thinking, survives a restart.
+    // 29: MCP CAPABILITY DISCOVERY — the `mcp_registry` + `mcp_registry_sync`
+    // cache (so discovery is offline-capable and the registry is never a live
+    // dependency of an agent turn) plus per-install health/provenance columns on
+    // `marketplace` (health_state, error_count, tool_surface_hash, pinned_version,
+    // risk_score/band) so a server's behaviour and the terms it was approved under
+    // survive a restart.
+    // 30: STRUCTURED NOTES — the `working_notes` table (one row per scope), the
+    // agent's durable free-form scratchpad written via `update_notes` and pinned
+    // back into every turn as a volatile block. A SEPARATE table (not a column on
+    // `working_memory`) so clearing an emptied PLAN never wipes the NOTES that
+    // share a scope — the two are independent working-memory lanes.
+    // 31: the built-in Content Studio workspace was retired; its persisted rows
+    // are relabelled to `assistant` (see retireStudioWorkspace).
+    // 32: LIVE-CONTEXT LEDGER — the `context_state` table (compaction watermark,
+    // meter calibration and last reading per scope) and `usage_events.purpose`
+    // (marks the compaction summarizer's calls so they never seed the gauge).
+    // 33: LIVE RUNTIME — `live_tasks` (one row per delegated background task) and
+    // `live_task_events` (the append-only event log each task view folds from),
+    // so a voice session's tasks, findings and open questions survive a restart.
+    const SCHEMA_VERSION = 33
+    /**
+     * Schema version the one-off post-migration VACUUM belongs to.
+     *
+     * The v17 migration deleted a large number of `kg_node_sources` rows, so the
+     * file needed compacting once. Any database already at 17 or above has been
+     * compacted, so it must NOT be rewritten again — bumping SCHEMA_VERSION for an
+     * unrelated reason should not cost the user a full-file VACUUM on boot.
+     */
+    const VACUUM_UPTO = 17
     const current = this.db.pragma('user_version', { simple: true }) as number
 
     // All schema mutations run in ONE transaction so a mid-migration failure
@@ -131,8 +288,21 @@ export class DatabaseService implements IDatabaseService {
     // `CREATE ... IF NOT EXISTS` / `PRAGMA table_info` statements on every
     // launch is pure overhead — skip it. (Statements remain idempotent, so
     // this is a startup-cost optimization, not a correctness change.)
-    if (current < SCHEMA_VERSION) {
-      log.info(`migrating db schema ${current} → ${SCHEMA_VERSION} (additive)`)
+    // SELF-HEAL: the additive DDL runs when upgrading OR when a table is missing.
+    //
+    // The version stamp was treated as proof that the schema matches. It is not:
+    // `user_version` is a single integer, and once it reads `SCHEMA_VERSION` the
+    // entire `CREATE TABLE IF NOT EXISTS` block was skipped forever. A table lost
+    // to a partial migration, a failed VACUUM, a restored-from-backup file or a
+    // manual `DROP` was therefore never recreated — every query against it failed
+    // for the life of the install, and the only recovery was deleting the database.
+    //
+    // `IF NOT EXISTS` makes the block idempotent by construction, so running it
+    // when something is missing costs one extra pass and restores the schema.
+    const schemaComplete = this.hasCoreTables()
+    if (current < SCHEMA_VERSION || !schemaComplete) {
+      if (schemaComplete) log.info(`migrating db schema ${current} → ${SCHEMA_VERSION} (additive)`)
+      else log.warn('database is missing expected tables — re-running the additive schema to self-heal')
 
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS sessions (
@@ -194,6 +364,80 @@ export class DatabaseService implements IDatabaseService {
         plan       TEXT,
         updated_at INTEGER
       );
+
+      -- Structured NOTES (v30, additive): the agent's durable free-form
+      -- scratchpad — its update_notes memory-file — per conversation scope, so
+      -- decisions/state it chose to record survive a compaction/restart and are
+      -- re-pinned into the next turn as a volatile block. Overwrite semantics
+      -- (one row per scope). Kept in its OWN table rather than a working_memory
+      -- column so clearing an emptied plan never wipes the notes for that scope.
+      -- Purely additive — empty on upgrade, never touches existing history.
+      CREATE TABLE IF NOT EXISTS working_notes (
+        scope      TEXT PRIMARY KEY,
+        notes      TEXT,
+        updated_at INTEGER
+      );
+
+      -- LIVE-CONTEXT LEDGER (v32, additive), one row per conversation scope:
+      --   • watermark_*: the last transcript row (messages.id) already folded
+      --     into the session summary. A restored conversation replays ONLY the
+      --     rows after it, so a compaction survives a restart / workspace switch
+      --     instead of the whole transcript being re-sent (and re-compacted).
+      --   • ledger: the calibration (real ÷ estimated input), peak and
+      --     compaction count behind the context meter.
+      --   • snapshot: the last ContextState reading, so a restored session's
+      --     gauge shows what it showed when it was last used.
+      -- session_id is the session the scope was bound to when last written; a
+      -- deleted session's rows are removed with it.
+      CREATE TABLE IF NOT EXISTS context_state (
+        scope             TEXT PRIMARY KEY,
+        session_id        TEXT,
+        watermark_session TEXT,
+        watermark_id      INTEGER,
+        ledger            TEXT,
+        snapshot          TEXT,
+        updated_at        INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_context_state_session ON context_state (session_id, updated_at);
+
+      -- LIVE RUNTIME (v33, additive). A voice session's main assistant delegates
+      -- work to sandboxed background tasks that report STRUCTURED events; the
+      -- conversation is built from those events, never from a worker's prose.
+      --   • live_tasks: one row per task. status is denormalized from the event
+      --     log (written in the same step as each status-moving event), ordinal
+      --     is the per-conversation "task 3" handle, seen_seq/told_seq are the
+      --     main assistant's watermarks (what it has seen / already told the
+      --     owner), so nothing is announced twice across a restart.
+      --   • live_task_events: the append-only log (seq is global and monotonic).
+      CREATE TABLE IF NOT EXISTS live_tasks (
+        task_id           TEXT PRIMARY KEY,
+        ordinal           INTEGER NOT NULL,
+        conversation_key  TEXT NOT NULL,
+        workspace         TEXT NOT NULL,
+        title             TEXT NOT NULL,
+        goal              TEXT NOT NULL,
+        status            TEXT NOT NULL,
+        session_id        TEXT,
+        parent_session_id TEXT,
+        grants            TEXT,
+        root              TEXT NOT NULL,
+        created_at        INTEGER NOT NULL,
+        updated_at        INTEGER NOT NULL,
+        seen_seq          INTEGER NOT NULL DEFAULT 0,
+        told_seq          INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_live_tasks_conversation ON live_tasks (conversation_key, created_at);
+      CREATE INDEX IF NOT EXISTS idx_live_tasks_status ON live_tasks (status);
+      CREATE TABLE IF NOT EXISTS live_task_events (
+        seq              INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id          TEXT NOT NULL,
+        conversation_key TEXT NOT NULL,
+        at               INTEGER NOT NULL,
+        type             TEXT NOT NULL,
+        payload          TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_live_task_events_task ON live_task_events (task_id, seq);
+      CREATE INDEX IF NOT EXISTS idx_live_task_events_conversation ON live_task_events (conversation_key, seq);
 
       -- Tier-4 procedural memory (v21, additive): reusable, named PROCEDURES
       -- ("recipes") the agent saves and re-runs — an ordered step list keyed by
@@ -400,6 +644,18 @@ export class DatabaseService implements IDatabaseService {
       CREATE INDEX IF NOT EXISTS idx_messages_session ON messages (session_id);
       CREATE INDEX IF NOT EXISTS idx_sessions_created ON sessions (created_at);
       CREATE INDEX IF NOT EXISTS idx_conversation_sessions_session ON conversation_sessions (session_id);
+      -- Added after the audit. Each one backs a query that ran on a hot path with
+      -- no usable index, so SQLite fell back to a full table scan that got slower
+      -- with every stored turn.
+      --   • messages(session_id, created_at): MessageRepository.listBySession reads
+      --     a transcript ORDERED BY created_at. The session_id-only index above
+      --     could not serve the sort, so every history load did a filesort.
+      --   • sessions(workspace, created_at): the session list is per-workspace and
+      --     newest-first; only a bare created_at index existed.
+      --   • usage_events(session_id): UsageRepository aggregates a session's spend.
+      CREATE INDEX IF NOT EXISTS idx_messages_session_created ON messages (session_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_sessions_ws_created ON sessions (workspace, created_at);
+      CREATE INDEX IF NOT EXISTS idx_usage_events_session ON usage_events (session_id);
       CREATE INDEX IF NOT EXISTS idx_episodes_ws ON episodes (workspace, ended_at);
       CREATE INDEX IF NOT EXISTS idx_episodes_outcome ON episodes (workspace, outcome, ended_at);
       CREATE UNIQUE INDEX IF NOT EXISTS idx_artifacts_scope_name ON artifacts (scope, name);
@@ -423,6 +679,44 @@ export class DatabaseService implements IDatabaseService {
         updated_at   INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_marketplace_type ON marketplace (type, enabled);
+
+      -- MCP registry cache (v29, additive): a local mirror of the official MCP
+      -- registry so capability discovery is instant AND works offline.
+      --
+      -- The registry gives no uptime or durability guarantee, so it cannot be a
+      -- live dependency of an agent turn — discovery reads this table and only
+      -- refreshes it in the background. The status column is deliberately stored
+      -- rather than assumed: it is MUTABLE upstream, and a server whose status
+      -- flips to 'deleted' (the registry's signal for spam/malware/illegal
+      -- content) must be quarantined on the next sync, not silently kept running.
+      CREATE TABLE IF NOT EXISTS mcp_registry (
+        name          TEXT PRIMARY KEY,
+        version       TEXT,
+        status        TEXT NOT NULL DEFAULT 'active',
+        publisher     TEXT,
+        description   TEXT,
+        repository_url TEXT,
+        website_url   TEXT,
+        packages_json TEXT,
+        remotes_json  TEXT,
+        -- Registry's own updated_at (drives the incremental updated_since sync).
+        updated_at    INTEGER,
+        -- When WE last wrote this row.
+        synced_at     INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_mcp_registry_status ON mcp_registry (status, updated_at);
+      CREATE INDEX IF NOT EXISTS idx_mcp_registry_publisher ON mcp_registry (publisher);
+
+      -- Sync bookkeeping: one row, holding the high-water mark for incremental
+      -- updated_since requests plus the last outcome (so a persistently failing
+      -- sync is diagnosable instead of just looking like an empty registry).
+      CREATE TABLE IF NOT EXISTS mcp_registry_sync (
+        id            INTEGER PRIMARY KEY CHECK (id = 1),
+        last_synced_at INTEGER,
+        high_water_at INTEGER,
+        last_error    TEXT,
+        server_count  INTEGER NOT NULL DEFAULT 0
+      );
       CREATE INDEX IF NOT EXISTS idx_usage_events_created ON usage_events (created_at);
       CREATE INDEX IF NOT EXISTS idx_usage_events_ws ON usage_events (workspace, created_at);
       CREATE INDEX IF NOT EXISTS idx_wa_messages_jid ON whatsapp_messages (jid, id);
@@ -526,19 +820,72 @@ export class DatabaseService implements IDatabaseService {
     // load as plain text (back-compat).
     this.addColumnIfMissing('messages', 'meta', 'TEXT')
 
+    // 27 → 28: SUBAGENT SESSIONS. A subagent is no longer an anonymous in-memory
+    // record — it owns a real session row parented to the master session that
+    // launched it, so it can be navigated into, resumed, and restored after a
+    // restart.
+    //
+    // `parent_session_id` is what keeps this from leaking everywhere else: the
+    // sidebar, `latestForWorkspace`, and the boot restore all filter on
+    // `parent_session_id IS NULL`, so a workspace still has exactly ONE top-level
+    // session and a busy subagent can never win the "resume this on restart" race
+    // against the master that owns it.
+    //
+    // Deliberately NOT a foreign key with ON DELETE CASCADE via ALTER TABLE:
+    // SQLite cannot add a constraint to an existing table, and faking it by
+    // rebuilding `sessions` would put every user's chat history through a
+    // copy-and-swap for a nullable pointer. Deleting a master instead cascades in
+    // `SessionService.deleteSession`, which already owns the multi-table cleanup.
+    this.addColumnIfMissing('sessions', 'parent_session_id', 'TEXT')
+    // The subagent's id within its swarm run, and its role label. Stored on the
+    // session so the drill-in breadcrumb and the resume path can identify the
+    // agent WITHOUT a live run in memory — which is exactly the post-restart case.
+    this.addColumnIfMissing('sessions', 'agent_id', 'TEXT')
+    this.addColumnIfMissing('sessions', 'agent_role', 'TEXT')
+    // Partial index: only child rows are indexed, so the common
+    // `parent_session_id IS NULL` scan for top-level sessions pays nothing for it.
+    this.db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_sessions_parent
+         ON sessions (parent_session_id, created_at)
+         WHERE parent_session_id IS NOT NULL`
+    )
+
     // 22 → 23: add wa_id (the WhatsApp message id) to pre-existing
     // whatsapp_messages tables so inbound + offline/history-synced messages can
     // dedup by id. Additive + guarded; old rows load with wa_id=NULL. The unique
     // index is created below, AFTER the column is guaranteed to exist.
     this.addColumnIfMissing('whatsapp_messages', 'wa_id', 'TEXT')
-    try {
-      // UNIQUE(jid, wa_id): non-null wa_ids dedup per thread; NULLs (outbound /
-      // agent sends, and legacy rows) are distinct in SQLite so they never
-      // collide. This is the ON CONFLICT target for the deduped inbound insert.
-      this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_wa_messages_waid ON whatsapp_messages (jid, wa_id)')
-    } catch (err) {
-      log.warn('could not create idx_wa_messages_waid', err)
+    // UNIQUE(jid, wa_id): non-null wa_ids dedup per thread; NULLs (outbound /
+    // agent sends, and legacy rows) are distinct in SQLite so they never
+    // collide. This is the ON CONFLICT target for the deduped inbound insert.
+    //
+    // NOT swallowed, and dedup FIRST.
+    //
+    // This index is the `ON CONFLICT(jid, wa_id)` target for WhatsAppRepository's
+    // inbound insert, which is PREPARED in that repository's constructor during
+    // boot — OUTSIDE this migration's error handling. Warning-and-continuing was
+    // therefore the worst available outcome: the schema version got stamped as
+    // migrated while the index was absent, so every subsequent launch threw on the
+    // prepare and the migration never ran again. Permanently unbootable, silently.
+    //
+    // The one realistic reason creation fails is duplicate (jid, wa_id) rows from
+    // before this index existed, so those are collapsed first — keeping the
+    // lowest rowid per pair, which is the earliest copy. After that the create
+    // cannot fail for that reason, and anything else it throws SHOULD abort the
+    // migration so the version is not stamped and the boot handler surfaces it.
+    const deduped = this.db
+      .prepare(
+        `DELETE FROM whatsapp_messages
+          WHERE wa_id IS NOT NULL
+            AND rowid NOT IN (
+              SELECT MIN(rowid) FROM whatsapp_messages WHERE wa_id IS NOT NULL GROUP BY jid, wa_id
+            )`
+      )
+      .run()
+    if (deduped.changes > 0) {
+      log.warn(`collapsed ${deduped.changes} duplicate whatsapp_messages row(s) before adding idx_wa_messages_waid`)
     }
+    this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_wa_messages_waid ON whatsapp_messages (jid, wa_id)')
 
     // 14 → 15: per-call usage metrics on the append-only usage_events ledger —
     // model attribution + cached/reasoning token dimensions + response latency.
@@ -562,6 +909,100 @@ export class DatabaseService implements IDatabaseService {
     // agent-facing skill tools use. Additive + guarded, so existing installs keep
     // their registry untouched.
     this.addColumnIfMissing('marketplace', 'body', 'TEXT')
+
+    // ── MCP health + provenance (v29, additive) ───────────────────────────────
+    // McpService tracked `callCount`/`lastCallAt` in memory only, so every
+    // observation of how a server actually BEHAVES was lost on restart: a server
+    // that failed every call for a week looked identical, at boot, to one that had
+    // never been touched. Without persistence there is nothing to quarantine on.
+    //
+    //   health_state      — ok | degraded | quarantined. A quarantined server is
+    //                       not reconnected, so the agent stops being offered
+    //                       tools that always fail.
+    //   error_count       — CONSECUTIVE failures, for the circuit breaker.
+    //   tool_surface_hash — what the owner APPROVED. A later connect whose surface
+    //                       differs means the server gained or changed tools, which
+    //                       is a permission change and must be re-approved rather
+    //                       than silently accepted.
+    //   pinned_version    — the exact artifact that was approved.
+    //   risk_score/band   — recorded at approval so the decision stays auditable
+    //                       even after the registry entry changes underneath it.
+    //
+    // Kept on `marketplace` (like `body`) rather than a sibling table because these
+    // are per-install facts, and the columns are cheap — but note `list()` is a
+    // per-turn hot path with an explicit column list, so they are read only by the
+    // health/discovery paths that ask for them.
+    this.addColumnIfMissing('marketplace', 'health_state', "TEXT NOT NULL DEFAULT 'ok'")
+    this.addColumnIfMissing('marketplace', 'last_ok_at', 'INTEGER')
+    this.addColumnIfMissing('marketplace', 'last_error', 'TEXT')
+    this.addColumnIfMissing('marketplace', 'error_count', 'INTEGER NOT NULL DEFAULT 0')
+    this.addColumnIfMissing('marketplace', 'call_count', 'INTEGER NOT NULL DEFAULT 0')
+    this.addColumnIfMissing('marketplace', 'p50_latency_ms', 'INTEGER')
+    this.addColumnIfMissing('marketplace', 'tool_surface_hash', 'TEXT')
+    this.addColumnIfMissing('marketplace', 'risk_score', 'REAL')
+    this.addColumnIfMissing('marketplace', 'risk_band', 'TEXT')
+    this.addColumnIfMissing('marketplace', 'pinned_version', 'TEXT')
+
+    // ── Evidence-grounded knowledge (additive) ────────────────────────────────
+    // The graph already stored `confidence`, but it was a MAX() ratchet: it could
+    // only ever rise, so a fact learned wrongly at high confidence stayed
+    // authoritative forever. And it had no notion of WHEN a belief was last
+    // confirmed — `updated_at` looks like that but is refreshed by every idle
+    // re-mirror, so it cannot distinguish "re-verified today" from "touched by a
+    // background pass". These columns make the stored evidence trustworthy:
+    //
+    //   verified_at    — last time this was actually CONFIRMED against a source
+    //                    (a real observation or an explicit agent verification),
+    //                    never bumped by a no-op re-mirror. This is what lets the
+    //                    agent say "that came from a config file three weeks ago,
+    //                    let me re-check" instead of trusting it blindly.
+    //   evidence_count — how many DISTINCT sources corroborate it (log-damped
+    //                    into confidence, so a re-mirror loop cannot inflate it).
+    //   superseded_by  — the node that REPLACED this one, so an invalidated fact
+    //                    remains auditable and the successor is discoverable.
+    //   conflict_count — how often this slot has flip-flopped; a value that keeps
+    //                    changing is unstable and should not read as certain.
+    //
+    // Backfilled below so existing graphs get sensible values rather than NULLs.
+    for (const table of ['kg_nodes', 'kg_edges']) {
+      this.addColumnIfMissing(table, 'verified_at', 'INTEGER')
+      this.addColumnIfMissing(table, 'evidence_count', 'INTEGER NOT NULL DEFAULT 0')
+      this.addColumnIfMissing(table, 'superseded_by', 'TEXT')
+    }
+    this.addColumnIfMissing('kg_nodes', 'conflict_count', 'INTEGER NOT NULL DEFAULT 0')
+    // Provenance rows carry their own tier + confirmation time so a source's
+    // QUALITY is queryable, not just its existence.
+    this.addColumnIfMissing('kg_node_sources', 'source_tier', 'INTEGER NOT NULL DEFAULT 2')
+    this.addColumnIfMissing('kg_node_sources', 'verified_at', 'INTEGER')
+    try {
+      this.db.exec(`CREATE INDEX IF NOT EXISTS idx_kg_nodes_verified ON kg_nodes (verified_at)`)
+      this.db.exec(
+        `CREATE INDEX IF NOT EXISTS idx_kg_nodes_superseded ON kg_nodes (superseded_by)
+           WHERE superseded_by IS NOT NULL`
+      )
+    } catch (err) {
+      log.warn('could not create knowledge evidence indexes', err)
+    }
+    // One-time backfill. Seeding `verified_at` from `updated_at` is deliberately
+    // OPTIMISTIC: it is the best evidence an existing row has, and the alternative
+    // (NULL) would make every pre-migration fact read as never-verified and
+    // therefore permanently stale. `evidence_count` is derived from the
+    // provenance rows that already exist. Both run only where the column is still
+    // unset, so this is idempotent and cannot clobber post-migration writes.
+    try {
+      this.db.exec(`UPDATE kg_nodes SET verified_at = updated_at WHERE verified_at IS NULL`)
+      this.db.exec(`UPDATE kg_edges SET verified_at = updated_at WHERE verified_at IS NULL`)
+      this.db.exec(
+        `UPDATE kg_nodes SET evidence_count = (
+           SELECT COUNT(*) FROM kg_node_sources s WHERE s.node_id = kg_nodes.id
+         ) WHERE evidence_count = 0`
+      )
+    } catch (err) {
+      // A failed backfill leaves usable NULL/0 values (treated as "unknown"), so
+      // it must not roll back the whole upgrade — but it is loud, because it
+      // explains why confidence looks flat on this install.
+      log.warn('knowledge evidence backfill failed (values will read as unknown)', err)
+    }
     // Index the model column for the per-model distribution aggregate. Created
     // AFTER the column is guaranteed to exist (fresh installs via CREATE TABLE;
     // existing installs via the addColumnIfMissing above), so an upgrade never
@@ -670,12 +1111,23 @@ export class DatabaseService implements IDatabaseService {
     // add a UNIQUE index so future inserts (now INSERT OR IGNORE) are idempotent.
     // Cleanup only — no node/edge/fact data is touched. NULL node_id/edge_id are
     // coalesced to '' so the (exactly one of node/edge is set) rows dedupe too.
+    //
+    // The DELETE is gated on `current < 17`, unlike the index beside it. It is a
+    // one-off backfill: the UNIQUE index below makes future inserts idempotent, so
+    // once it has run there is nothing left to collapse — but the statement itself
+    // is a full self-join over the whole provenance table, and it was re-executing
+    // on EVERY version bump. The CREATE stays unconditional (IF NOT EXISTS makes it
+    // free) so a database that somehow lacks the index still gets it.
+    if (current < 17) {
+      this.db.exec(`
+        DELETE FROM kg_node_sources
+         WHERE id NOT IN (
+           SELECT MIN(id) FROM kg_node_sources
+           GROUP BY COALESCE(node_id, ''), COALESCE(edge_id, ''), source_kind, source_ref
+         );
+      `)
+    }
     this.db.exec(`
-      DELETE FROM kg_node_sources
-       WHERE id NOT IN (
-         SELECT MIN(id) FROM kg_node_sources
-         GROUP BY COALESCE(node_id, ''), COALESCE(edge_id, ''), source_kind, source_ref
-       );
       CREATE UNIQUE INDEX IF NOT EXISTS idx_kg_srcs_unique
         ON kg_node_sources (COALESCE(node_id, ''), COALESCE(edge_id, ''), source_kind, source_ref);
     `)
@@ -704,6 +1156,125 @@ export class DatabaseService implements IDatabaseService {
       CREATE INDEX IF NOT EXISTS idx_agent_comm_created ON agent_comm (created_at);
     `)
 
+    // 25 → 26: the swarm. Multi-agent work on the Code workspace's open project:
+    // one run row per project directory worked, one row per agent, the shared
+    // append-only progress document, and the message log the panel animates.
+    // Purely additive — empty on upgrade, and never touches chat history. The
+    // live run is authoritative in memory; these tables exist so a reopened panel
+    // can still answer "what did the swarm do and why" after a restart.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS swarm_runs (
+        id         TEXT PRIMARY KEY,
+        root       TEXT,
+        goal       TEXT,
+        status     TEXT,
+        task_id    TEXT,
+        file_count INTEGER DEFAULT 0,
+        loc        INTEGER DEFAULT 0,
+        created_at INTEGER,
+        updated_at INTEGER
+      );
+
+      CREATE TABLE IF NOT EXISTS swarm_agents (
+        id            TEXT PRIMARY KEY,
+        run_id        TEXT NOT NULL,
+        -- The agent's own nested chat session (v28). A swarm agent id is only
+        -- unique WITHIN its run ('a1', 'a2', ...), so the link is stored here
+        -- rather than resolved by agent id, which would collide across runs.
+        session_id    TEXT,
+        role          TEXT,
+        task          TEXT,
+        scope         TEXT,
+        status        TEXT,
+        depends_on    TEXT,
+        capabilities  TEXT,
+        tools         TEXT,
+        steps         INTEGER DEFAULT 0,
+        tokens_in     INTEGER DEFAULT 0,
+        tokens_out    INTEGER DEFAULT 0,
+        cost_usd      REAL    DEFAULT 0,
+        files_read    TEXT,
+        files_written TEXT,
+        doc_writes    INTEGER DEFAULT 0,
+        summary       TEXT,
+        error         TEXT,
+        started_at    INTEGER,
+        ended_at      INTEGER
+      );
+
+      -- The shared progress document. Append-only by design: a mutable document
+      -- shared by concurrent agents is a lost-update bug, and the history IS the
+      -- progress record. (run_id, rev) is UNIQUE: rev is one monotonic counter
+      -- per run and is what every agent awareness cursor compares against, so a
+      -- duplicate would make "what have I not seen yet" ambiguous. Writes use
+      -- INSERT OR IGNORE, so the constraint dedupes rather than throwing.
+      CREATE TABLE IF NOT EXISTS swarm_doc (
+        id      TEXT PRIMARY KEY,
+        run_id  TEXT NOT NULL,
+        section TEXT,
+        author  TEXT,
+        title   TEXT,
+        body    TEXT,
+        refs    TEXT,
+        rev     INTEGER NOT NULL,
+        at      INTEGER
+      );
+
+      CREATE TABLE IF NOT EXISTS swarm_messages (
+        id      TEXT PRIMARY KEY,
+        run_id  TEXT NOT NULL,
+        from_id TEXT,
+        to_id   TEXT,
+        kind    TEXT,
+        text    TEXT,
+        at      INTEGER
+      );
+
+      -- One agent's own transcript (v28). Previously the ONLY copy of a
+      -- subagent's reasoning, tool calls and results lived in an in-memory Map
+      -- capped at 300 entries — so a restart erased everything the agent had
+      -- thought and done, and drilling into it afterwards showed an empty panel.
+      -- The 'thought' rows are what makes the model's THINKING survive a restart.
+      --
+      -- Append-only and keyed by (agent_id, at): a transcript is a history, and
+      -- the panel reads it in time order for exactly one agent.
+      CREATE TABLE IF NOT EXISTS swarm_trace (
+        id       TEXT PRIMARY KEY,
+        run_id   TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        kind     TEXT,
+        text     TEXT,
+        tool     TEXT,
+        is_error INTEGER DEFAULT 0,
+        at       INTEGER
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_swarm_agents_run   ON swarm_agents (run_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_swarm_doc_run_rev ON swarm_doc (run_id, rev);
+      CREATE INDEX IF NOT EXISTS idx_swarm_messages_run ON swarm_messages (run_id, at);
+      CREATE INDEX IF NOT EXISTS idx_swarm_runs_created ON swarm_runs (created_at);
+      CREATE INDEX IF NOT EXISTS idx_swarm_trace_agent  ON swarm_trace (agent_id, at);
+      CREATE INDEX IF NOT EXISTS idx_swarm_trace_run    ON swarm_trace (run_id);
+    `)
+
+      // 27 → 28 for installs that already had `swarm_agents` from v26. Placed
+      // AFTER the CREATE above so a fresh install has the table to alter — an
+      // ALTER against a missing table throws, and `addColumnIfMissing` rethrows to
+      // roll the migration back, which would have made boot fail outright.
+      this.addColumnIfMissing('swarm_agents', 'session_id', 'TEXT')
+
+      // 30 → 31: RETIRE THE CONTENT STUDIO WORKSPACE. Its rows are relabelled to
+      // `assistant` (never deleted): the conversations, knowledge, episodes and
+      // usage stay reachable from the Assistant. Session IDS keep their
+      // `ws:studio-` prefix — they key messages, usage and provenance — and
+      // `parseSessionWorkspace` maps that legacy prefix to `assistant`.
+      if (current < 31) this.retireStudioWorkspace()
+
+      // 31 → 32: tag the compaction SUMMARIZER's own calls in the usage ledger.
+      // They are real spend (they stay in every total) but not conversation
+      // turns, so the last-turn/peak reads that seed the context gauge skip them.
+      this.addColumnIfMissing('usage_events', 'purpose', 'TEXT')
+
       this.db.pragma(`user_version = ${SCHEMA_VERSION}`)
     }
     })
@@ -714,7 +1285,13 @@ export class DatabaseService implements IDatabaseService {
     // so the file actually shrinks (verified ~73 MB → ~6 MB on a real DB).
     // Best-effort + guarded: a VACUUM failure (locked db / low disk) must never
     // brick boot, and it runs only on the boot that actually upgraded.
-    if (current < SCHEMA_VERSION) {
+    //
+    // Gated on `< VACUUM_UPTO`, NOT on `< SCHEMA_VERSION`. The latter is true on
+    // EVERY version bump, so this full single-threaded rewrite of the entire
+    // database file ran during boot after every release — seconds of unexplained
+    // startup freeze on a large db, for a one-off v17 cleanup that had long since
+    // happened.
+    if (current < VACUUM_UPTO) {
       try {
         this.db.exec('VACUUM')
         log.info('post-migration VACUUM complete')

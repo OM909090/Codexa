@@ -1,14 +1,32 @@
 import { existsSync, readdirSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { dataDir } from '../../core/paths'
 import type { VoiceOption } from '@shared/types'
 import type { SynthParams } from '../runtime/types'
 import { PythonWorkerPlugin } from './PythonWorkerPlugin'
 import { PARENT_WATCHDOG } from './workerPrelude'
 
 /** Where Piper voice models (.onnx + .onnx.json) live. */
-export const PIPER_VOICES_DIR = join(homedir(), '.config', 'codexa', 'piper-voices')
+export const PIPER_VOICES_DIR = join(dataDir(), 'piper-voices')
 export const DEFAULT_PIPER_VOICE = 'en_US-lessac-medium'
+
+/**
+ * A Piper voice id that is safe to interpolate into a filename.
+ *
+ * Piper voice packs are named like `en_US-lessac-medium`, `hi_IN-pratham-medium` —
+ * letters, digits, `_` and `-`, nothing else. Anything outside that shape is
+ * refused (falling back to the default) rather than sanitized into something
+ * plausible, because a voice id that needed cleaning was not a voice id.
+ *
+ * `basename` alone would not be enough: it strips directory traversal but leaves
+ * other surprises (a leading `-` reads as a flag to some tooling, and NUL truncates
+ * a C string). The allow-list is the whole check.
+ */
+export function safePiperVoice(voice: string | undefined): string {
+  const v = (voice ?? '').trim()
+  if (!v) return DEFAULT_PIPER_VOICE
+  return /^[A-Za-z0-9_-]+$/.test(v) && v.length <= 64 ? v : DEFAULT_PIPER_VOICE
+}
 /** Piper's own `noise_w` default — the baseline the emotion's cadence scales. */
 const PIPER_DEFAULT_NOISE_W = 0.8
 
@@ -114,7 +132,15 @@ export class PiperPlugin extends PythonWorkerPlugin {
   }
 
   protected buildRequest(id: string, text: string, params: SynthParams, out: string): Record<string, unknown> {
-    const model = join(PIPER_VOICES_DIR, `${params.voice || DEFAULT_PIPER_VOICE}.onnx`)
+    // `safePiperVoice` — the voice id is NOT interpolated into a path raw.
+    //
+    // `params.voice` reaches here from `settings.voice.voices` (a `z.record`, so any
+    // string) or from a `say`-style tool argument. `join(DIR, `${voice}.onnx`)` with
+    // `voice = '../../../../etc/shadow'` resolves outside the voices directory
+    // entirely, turning a voice preference into an arbitrary-file read by the worker.
+    // Sibling engines already allow-list their voice ids (Kitten's VALID_VOICE_IDS);
+    // Piper did not.
+    const model = join(PIPER_VOICES_DIR, `${safePiperVoice(params.voice)}.onnx`)
     // Piper length_scale is the inverse of speaking rate.
     const lengthScale = params.speed > 0 ? 1 / params.speed : 1
     // Piper is the one local engine that exposes real prosody, so it is the one

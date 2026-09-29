@@ -1,15 +1,24 @@
 import type { IRecipeService, ToolResult } from '../../../contracts'
 import type { Tool } from '../../types'
+import { OWNER_WORKSPACE_IDS, type WorkspaceId } from '@shared/types'
 
 /**
  * Tier-4 procedural-memory tools: let the owner's agent SAVE a reusable
  * procedure ("recipe"), LIST what it has, and pull one to RE-RUN by following
- * its steps. Owner surfaces only (assistant/code/telegram) — a WhatsApp contact
- * never authors or runs the owner's automation. `run_recipe` returns the steps
- * as a directive the agent executes with its normal tools (adapting arguments
- * to the live state), NOT a blind replay of stale tool inputs.
+ * its steps. OWNER surfaces only — a WhatsApp contact never authors or runs the
+ * owner's automation. `run_recipe` returns the steps as a directive the agent
+ * executes with its normal tools (adapting arguments to the live state), NOT a
+ * blind replay of stale tool inputs.
+ *
+ * The workspace set is the SHARED {@link OWNER_WORKSPACE_IDS}, which is what
+ * keeps these tools in lockstep with `RecipeService.ownerFacing` — the gate that
+ * decides who is SHOWN the "saved procedures you can run" block. When the two
+ * disagreed, `studio` was told (by a heading that names `run_recipe`) about
+ * procedures it had no tool to run — the "never document a tool a workspace was
+ * not offered" rule, broken in the direction that wastes tokens and teaches the
+ * model to call a tool it will be refused.
  */
-const OWNER_WORKSPACES: ('assistant' | 'code' | 'telegram')[] = ['assistant', 'code', 'telegram']
+const OWNER_WORKSPACES: readonly WorkspaceId[] = OWNER_WORKSPACE_IDS
 
 export function createRecipeTools(recipes: IRecipeService): Tool[] {
   const saveRecipe: Tool = {

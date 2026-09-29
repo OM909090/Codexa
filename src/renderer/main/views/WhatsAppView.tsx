@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { motion } from 'framer-motion'
 import {
   MessageCircle,
@@ -15,10 +15,19 @@ import {
   WifiOff,
   AlertTriangle,
   Users,
-  X
+  X,
+  Image as ImageIcon,
+  Film,
+  Mic,
+  FileText,
+  Download
 } from 'lucide-react'
-import type { WhatsAppContact, WhatsAppStatus } from '@shared/types'
+import type { WhatsAppContact, WhatsAppMediaBlob, WhatsAppMediaKind, WhatsAppMessage, WhatsAppStatus } from '@shared/types'
+import type { WhatsAppContextUsage } from '@shared/ipc'
 import { useWhatsApp } from '../hooks/useWhatsApp'
+import { useContextWindow } from '../hooks/useContextWindow'
+import { codexa, hasBridge } from '../lib/api'
+import { swallow } from '@shared/swallow'
 import { useChannelHealth } from '../hooks/useChannelHealth'
 import { useAgentControl } from '../hooks/useAgentControl'
 import { useFileTabs } from '../hooks/useFileTabs'
@@ -34,6 +43,7 @@ import { STOP_LABEL } from '../components/MessageList'
 import { RenderDock } from './RenderDock'
 import { pushToast } from '../components/Toast'
 import { fadeUp } from '../lib/motion'
+import { errorText } from '../lib/format'
 import './WhatsAppView.css'
 
 /** The most recent notable agent signal for the WhatsApp workspace, so errors,
@@ -96,13 +106,61 @@ export function WhatsAppView() {
   const whiteboardCtrl = useAgentControl('whatsapp', 'whiteboard')
   const [query, setQuery] = useState('')
   const [selected, setSelected] = useState<string | null>(null)
+  // Per-conversation context-window fill (jid → last-turn input tokens). Every
+  // WhatsApp user/group has its OWN durable session, so this shows how much of
+  // each one's context is used vs left. The window size is shared (the active
+  // model), resolved once via useContextWindow; the fill is per-JID.
+  const ctxWindow = useContextWindow('whatsapp')
+  const [ctxUsage, setCtxUsage] = useState<Record<string, WhatsAppContextUsage>>({})
+  useEffect(() => {
+    if (!hasBridge) return
+    let alive = true
+    const pull = (): void => {
+      // Defensive: this getter is a newer addition, so a renderer running against
+      // an OLDER preload (a stale dev HMR reload, or a version skew) would not
+      // have it. Calling an undefined method throws synchronously here and, from
+      // inside an effect, takes the WHOLE WhatsApp view down via the error
+      // boundary. Guard + try/catch so a missing/failing getter just hides the
+      // context bar — never blanks the workspace.
+      if (typeof codexa.whatsappContextUsage !== 'function') return
+      try {
+        void codexa
+          .whatsappContextUsage()
+          .then((rows) => {
+            if (!alive) return
+            const map: Record<string, WhatsAppContextUsage> = {}
+            for (const r of rows) map[r.jid] = r
+            setCtxUsage(map)
+          })
+          .catch((err) => swallow(err, 'ui.wa_context_usage_failed', {}, 'warn'))
+      } catch (err) {
+        swallow(err, 'ui.wa_context_usage_failed', {}, 'warn')
+      }
+    }
+    pull()
+    // Re-pull whenever a message lands (a turn ran → fill changed).
+    const offMsg = codexa.onWhatsAppMessage(() => pull())
+    return () => {
+      alive = false
+      offMsg()
+    }
+  }, [])
 
   const connected = state.status === 'connected'
   const meta = STATUS_META[state.status]
-  // Live transport health from the bus — surfaces reconnection/degradation that
-  // the coarse Baileys pairing status (connected/qr/logged_out) doesn't convey.
+  // Live TRANSPORT health from the bus. This is a genuinely independent signal
+  // from `state.status`: the pairing status only says whether a linked session
+  // exists, while channel health is driven by the bridge's liveness watchdog
+  // (socket state + an authenticated round-trip probe) and its reconnect phase.
+  //
+  // The previous predicate also required `waHealth.status !== 'connected'` AND
+  // (`connected || retrying`), which — back when health was a pure projection of
+  // the pairing status — made the "linked but unhealthy" case unreachable by
+  // construction: it was exactly the state that could never be observed. Now that
+  // health carries transport truth, ANY non-connected health is worth showing,
+  // including while the pairing status still reads "Connected".
   const waHealth = channelHealth.whatsapp
-  const showHealth = waHealth && waHealth.status !== 'connected' && (connected || waHealth.status === 'retrying')
+  const showHealth = Boolean(waHealth && waHealth.status !== 'connected')
   // Persistent in-view agent activity/error strip (parity with the other
   // workspaces). Errors/abnormal-stops are dismissible; a live "working" state
   // is not (it clears itself when the turn ends).
@@ -114,7 +172,8 @@ export function WhatsAppView() {
 
   const selectContact = (jid: string) => {
     setSelected(jid)
-    loadHistory(jid)
+    // Otherwise a failed read shows "No messages yet", which is not the same thing.
+    loadHistory(jid).catch((err) => pushToast(`Couldn't load this conversation's history: ${errorText(err, 'read failed')}`, 'error'))
   }
 
   const filtered = useMemo(() => {
@@ -134,17 +193,56 @@ export function WhatsAppView() {
   const selectedContact = selected ? contacts.find((c) => c.jid === selected) : undefined
   const msgsRef = useStickToBottom(selectedMsgs)
 
+  // Unlink in flight: the button waits for the bridge instead of claiming
+  // success the moment it is clicked.
+  const [unlinking, setUnlinking] = useState(false)
+
   const handleConnect = () => {
     connect()
-    // Persist so the workspace auto-resumes on next launch.
-    void save({ whatsapp: { enabled: true } }).catch(() => undefined)
+      .then(() => {
+        // Persist so the workspace auto-resumes on next launch — only once the
+        // bridge accepted the request.
+        void save({ whatsapp: { enabled: true } }).catch((err) =>
+          swallow(err, 'ui.wa_enable_persist_failed', {}, 'warn')
+        )
+      })
+      .catch((err) => pushToast(`Couldn't start linking: ${errorText(err, 'the bridge refused')}`, 'error'))
   }
 
-  const handleUnlink = () => {
-    disconnect()
-    void save({ whatsapp: { enabled: false } }).catch(() => undefined)
+  const handleUnlink = async () => {
+    if (unlinking) return
+    // Unlinking signs this computer out of WhatsApp and deletes the stored
+    // session — getting it back means scanning a new QR on the phone.
+    const ok = window.confirm(
+      'Unlink WhatsApp? This signs Codexa out and deletes the saved session — you will need to scan a new QR code to link again.'
+    )
+    if (!ok) return
+    setUnlinking(true)
+    try {
+      await disconnect()
+    } catch (err) {
+      pushToast(`Couldn't unlink WhatsApp: ${errorText(err, 'the bridge refused')}`, 'error')
+      return
+    } finally {
+      setUnlinking(false)
+    }
     setSelected(null)
     pushToast('WhatsApp unlinked', 'info')
+    void save({ whatsapp: { enabled: false } }).catch((err) => swallow(err, 'ui.wa_disable_persist_failed', {}, 'warn'))
+  }
+
+  const changeAutoReply = (on: boolean) => {
+    setAutoReply(on).catch((err) => pushToast(`Couldn't change auto-reply: ${errorText(err, 'the bridge refused')}`, 'error'))
+  }
+
+  const togglePaused = (jid: string, paused: boolean) => {
+    setPaused(jid, paused).catch((err) =>
+      pushToast(`Couldn't ${paused ? 'pause' : 'resume'} the agent here: ${errorText(err, 'the bridge refused')}`, 'error')
+    )
+  }
+
+  const refreshContacts = () => {
+    refresh().catch((err) => pushToast(`Couldn't refresh contacts: ${errorText(err, 'read failed')}`, 'error'))
   }
 
   return (
@@ -160,7 +258,11 @@ export function WhatsAppView() {
               {state.me ? ` · ${state.me.name}` : ''}
             </span>
             {showHealth && waHealth && (
-              <span className={`cdx-wa__health cdx-wa__health--${waHealth.status}`} title={waHealth.detail ?? ''}>
+              <span
+                className={`cdx-wa__health cdx-wa__health--${waHealth.status}`}
+                title={waHealth.detail ?? ''}
+                role="status"
+              >
                 {waHealth.status === 'retrying' ? <Loader2 size={11} className="cdx-spin" /> : <WifiOff size={11} />}
                 {waHealth.status === 'retrying' ? 'Reconnecting' : waHealth.status === 'degraded' ? 'Degraded' : 'Offline'}
                 {waHealth.detail ? ` · ${waHealth.detail}` : ''}
@@ -171,11 +273,17 @@ export function WhatsAppView() {
         <div className="cdx-wa__actions">
           <label className="cdx-wa__auto">
             <span>Auto-reply</span>
-            <Toggle checked={state.autoReply} onChange={setAutoReply} label="Auto-reply" />
+            <Toggle checked={state.autoReply} onChange={changeAutoReply} label="Auto-reply" />
           </label>
           {connected ? (
-            <Button size="sm" variant="outline" leading={<LogOut size={14} />} onClick={handleUnlink}>
-              Unlink
+            <Button
+              size="sm"
+              variant="outline"
+              leading={unlinking ? <Loader2 size={14} className="cdx-spin" /> : <LogOut size={14} />}
+              onClick={() => void handleUnlink()}
+              disabled={unlinking}
+            >
+              {unlinking ? 'Unlinking…' : 'Unlink'}
             </Button>
           ) : (
             <Button size="sm" variant="solid" leading={<RefreshCw size={14} />} onClick={handleConnect} disabled={state.status === 'connecting'}>
@@ -221,7 +329,7 @@ export function WhatsAppView() {
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
               />
-              <button className="cdx-wa__refresh" onClick={refresh} aria-label="Refresh contacts" title="Refresh">
+              <button className="cdx-wa__refresh" onClick={refreshContacts} aria-label="Refresh contacts" title="Refresh">
                 <RefreshCw size={13} />
               </button>
             </div>
@@ -257,6 +365,38 @@ export function WhatsAppView() {
                           </>
                         )}
                       </span>
+                      {(() => {
+                        const row = ctxUsage[c.jid]
+                        // The conversation's LEDGER reading when it has one: the
+                        // same calibrated context over the same usable capacity as
+                        // the desktop gauge, so "85%" means "compacts now" here too.
+                        // Older conversations fall back to the last raw input over
+                        // the window until their next turn records a reading.
+                        const ledger = row && typeof row.contextTokens === 'number' && (row.usableContext ?? 0) > 0
+                        const tokens = ledger ? (row.contextTokens ?? 0) : (row?.inputTokens ?? 0)
+                        const denom = ledger ? (row.usableContext ?? 0) : ctxWindow.contextKnown ? ctxWindow.contextWindow : 0
+                        if (denom <= 0 || tokens <= 0) return null
+                        const pct = Math.min(100, Math.round((tokens / denom) * 100))
+                        const approx = ledger && row.calibrated === false ? '~' : ''
+                        return (
+                          <span
+                            className="cdx-wa__ctx"
+                            title={
+                              ledger
+                                ? `Context ${approx}${pct}% of the usable ${denom.toLocaleString()} tokens — compacts at 85% (${tokens.toLocaleString()} re-sent each turn)`
+                                : `Context ${pct}% used, ${100 - pct}% left — ${tokens.toLocaleString()} / ${denom.toLocaleString()} tokens`
+                            }
+                          >
+                            <span className="cdx-wa__ctx-track">
+                              <span
+                                className={`cdx-wa__ctx-fill ${pct >= 85 ? 'cdx-wa__ctx-fill--hot' : ''}`}
+                                style={{ width: `${pct}%` }}
+                              />
+                            </span>
+                            <span className="cdx-wa__ctx-pct">{approx}{pct}%</span>
+                          </span>
+                        )
+                      })()}
                     </span>
                     {c.quarantined ? (
                       <ShieldOff size={12} className="cdx-wa__quarantine-ic" aria-label="Quarantined — auto-reply held" />
@@ -282,7 +422,7 @@ export function WhatsAppView() {
                     size="xs"
                     variant={selectedContact.paused ? 'solid' : 'ghost'}
                     leading={selectedContact.paused ? <Play size={13} /> : <Pause size={13} />}
-                    onClick={() => setPaused(selectedContact.jid, !selectedContact.paused)}
+                    onClick={() => togglePaused(selectedContact.jid, !selectedContact.paused)}
                   >
                     {selectedContact.kind === 'group'
                       ? (selectedContact.paused ? 'Activate here' : 'Hold in group')
@@ -302,17 +442,23 @@ export function WhatsAppView() {
                   {selectedMsgs.length === 0 ? (
                     <p className="cdx-wa__empty">No messages yet in this session.</p>
                   ) : (
-                    selectedMsgs.map((m, i) => (
-                      <motion.div
-                        key={`${m.jid}-${m.createdAt}-${i}`}
-                        className={`cdx-wa__msg ${m.direction}`}
-                        initial={{ opacity: 0, y: 4 }}
-                        animate={{ opacity: 1, y: 0 }}
-                      >
-                        <span className="cdx-wa__msg-text">{m.text}</span>
-                        <span className="cdx-wa__msg-time">{new Date(m.createdAt).toLocaleTimeString()}</span>
-                      </motion.div>
-                    ))
+                    selectedMsgs.map((m, i) => {
+                      const caption = mediaCaption(m)
+                      return (
+                        <motion.div
+                          key={`${m.jid}-${m.createdAt}-${i}`}
+                          className={`cdx-wa__msg ${m.direction}`}
+                          initial={{ opacity: 0, y: 4 }}
+                          animate={{ opacity: 1, y: 0 }}
+                        >
+                          {m.media && m.waId ? (
+                            <WaMedia jid={m.jid} waId={m.waId} kind={m.media} filename={m.mediaFilename} />
+                          ) : null}
+                          {caption ? <span className="cdx-wa__msg-text">{caption}</span> : null}
+                          <span className="cdx-wa__msg-time">{new Date(m.createdAt).toLocaleTimeString()}</span>
+                        </motion.div>
+                      )
+                    })
                   )}
                 </div>
                 <div className="cdx-wa__convo-foot">
@@ -408,4 +554,91 @@ function prettyJid(jid: string): string {
   const user = (jid.split('@')[0] ?? jid).split(':')[0] ?? ''
   if (jid.endsWith('@lid') || !/^\d+$/.test(user)) return 'WhatsApp user'
   return `+${user}`
+}
+
+const MEDIA_LABEL: Record<WhatsAppMediaKind, string> = {
+  image: 'Photo',
+  video: 'Video',
+  audio: 'Voice message',
+  document: 'Document',
+  sticker: 'Sticker'
+}
+
+/** Strip a bare `[image]`/`[video]`… placeholder from a media message so only a
+ *  real caption (or group sender prefix) shows next to the rendered attachment.
+ *  Plain text passes through; a media row with no download handle keeps its label
+ *  so it still reads in the media-unaware fallback. */
+function mediaCaption(m: WhatsAppMessage): string {
+  if (!m.media || !m.waId) return m.text
+  return m.text.replace(new RegExp(`\\s*\\[${m.media}\\]\\s*$`, 'i'), '').trim()
+}
+
+function MediaIcon({ kind }: { kind: WhatsAppMediaKind }) {
+  if (kind === 'image' || kind === 'sticker') return <ImageIcon size={15} />
+  if (kind === 'video') return <Film size={15} />
+  if (kind === 'audio') return <Mic size={15} />
+  return <FileText size={15} />
+}
+
+/**
+ * A lazily-loaded WhatsApp attachment. WhatsApp media is end-to-end encrypted
+ * and only pulled from the server on request, so this shows a compact chip until
+ * the owner clicks to load — then it fetches (decrypt + download) through the
+ * bridge and renders the image/video/audio inline, or offers a document download.
+ * This is what replaces the old bare `[photo]` / `[pdf]` text with the real file.
+ */
+function WaMedia({ jid, waId, kind, filename }: { jid: string; waId: string; kind: WhatsAppMediaKind; filename?: string }) {
+  const [status, setStatus] = useState<'idle' | 'loading' | 'loaded' | 'error'>('idle')
+  const [blob, setBlob] = useState<WhatsAppMediaBlob | null>(null)
+
+  const load = () => {
+    if (!hasBridge || status === 'loading') return
+    setStatus('loading')
+    void codexa
+      .whatsappDownloadMedia(jid, waId)
+      .then((b) => {
+        if (!b) {
+          setStatus('error')
+          return
+        }
+        setBlob(b)
+        setStatus('loaded')
+      })
+      .catch((err) => {
+        swallow(err, 'ui.wa_media_download_failed', {}, 'warn')
+        setStatus('error')
+      })
+  }
+
+  if (status === 'loaded' && blob) {
+    if (blob.kind === 'image' || blob.kind === 'sticker') {
+      return <img className="cdx-wa__media-img" src={blob.dataUrl} alt={filename || MEDIA_LABEL[kind]} loading="lazy" />
+    }
+    if (blob.kind === 'video') {
+      return <video className="cdx-wa__media-video" src={blob.dataUrl} controls preload="metadata" />
+    }
+    if (blob.kind === 'audio') {
+      return <audio className="cdx-wa__media-audio" src={blob.dataUrl} controls preload="metadata" />
+    }
+    return (
+      <a className="cdx-wa__media-doc" href={blob.dataUrl} download={blob.name || filename || 'document'}>
+        <FileText size={15} />
+        <span className="cdx-wa__media-doc-name">{blob.name || filename || 'Document'}</span>
+        <Download size={13} />
+      </a>
+    )
+  }
+
+  return (
+    <button
+      className={`cdx-wa__media-btn ${status === 'error' ? 'cdx-wa__media-btn--error' : ''}`}
+      onClick={load}
+      disabled={status === 'loading'}
+      title={filename || MEDIA_LABEL[kind]}
+    >
+      {status === 'loading' ? <Loader2 size={15} className="cdx-spin" /> : <MediaIcon kind={kind} />}
+      <span className="cdx-wa__media-label">{status === 'error' ? 'Couldn’t load — retry' : filename || MEDIA_LABEL[kind]}</span>
+      {status !== 'loading' && status !== 'error' ? <span className="cdx-wa__media-cta">Tap to view</span> : null}
+    </button>
+  )
 }

@@ -63,6 +63,18 @@ function fmtArg(a: unknown): string {
   return String(a)
 }
 
+/**
+ * Monaco's own cancellation: a `CancellationError` (name and message both
+ * "Canceled") that it rejects internal promises with when an editor is disposed
+ * mid-work — the word highlighter's pending delay, for one. Nothing awaits those,
+ * so each became an "unhandled rejection" and an error toast on an ordinary tab
+ * switch in the code editor. A cancellation is not a failure (VS Code drops them
+ * the same way); everything else still reaches the backstop.
+ */
+function isCancellation(reason: unknown): boolean {
+  return reason instanceof Error && reason.name === 'Canceled' && reason.message === 'Canceled'
+}
+
 let installed = false
 
 /**
@@ -132,6 +144,10 @@ export function installClientLogging(
     })
   })
   window.addEventListener('unhandledrejection', (e: PromiseRejectionEvent) => {
+    if (isCancellation(e.reason)) {
+      e.preventDefault()
+      return
+    }
     report('unhandled_rejection', e.reason)
   })
 }

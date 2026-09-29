@@ -1,0 +1,109 @@
+import { describe, expect, it } from 'vitest'
+import { composeSystemPrompt } from '../main/agent/context/systemPrompt'
+import { WORKSPACE_IDS, type WorkspaceId } from '@shared/types'
+
+/**
+ * FORWARD-BUDGET GUARD on the system prompt, plus presence checks for the
+ * doctrine that must reach every typed surface.
+ *
+ * WHY A SIZE TEST AT ALL: the stable prompt is re-sent on EVERY ReAct step, and
+ * `ContextAssembler` derives the volatile memory allowance by subtracting the
+ * measured prompt cost from a window-scaled budget — so prompt growth silently
+ * eats the agent's recall before it ever shows up as a bug. Growth is the default
+ * failure mode of a prompt maintained by many hands; this makes it fail CI instead
+ * of quietly degrading memory. (Pattern borrowed from grok-build, which guards its
+ * own templates with a byte ceiling and calls it "a forward-budget guard against
+ * runaway growth, not a tight target.")
+ *
+ * If a change legitimately needs more room, raise the ceiling DELIBERATELY and say
+ * why — do not let it drift.
+ */
+
+/** Bytes. Generous headroom over today's largest surface (~25 KB), not a target. */
+const PROMPT_SIZE_CEILING_BYTES = 32_768
+
+function stableFor(workspace: WorkspaceId, compact: boolean): string {
+  return composeSystemPrompt({
+    workspace,
+    voice: false,
+    island: false,
+    cwd: '/project',
+    vision: 'yes',
+    compact,
+    agentPrivateDir: '/agent/private',
+    agentSharedDir: '/agent/shared'
+  }).stable
+}
+
+describe('system prompt — forward budget', () => {
+  it('keeps every workspace under the size ceiling', () => {
+    for (const ws of WORKSPACE_IDS) {
+      const bytes = stableFor(ws, false).length
+      expect(bytes, `${ws} stable prompt is ${bytes} bytes`).toBeLessThanOrEqual(PROMPT_SIZE_CEILING_BYTES)
+    }
+  })
+
+  it('the compact tier is genuinely smaller on every workspace that drops layers', () => {
+    for (const ws of WORKSPACE_IDS) {
+      const full = stableFor(ws, false).length
+      const compact = stableFor(ws, true).length
+      expect(compact, `${ws} compact tier`).toBeLessThanOrEqual(full)
+    }
+  })
+})
+
+describe('system prompt — doctrine reaches every typed surface', () => {
+  // These are the rules whose ABSENCE produced real, reported failures, so each
+  // one is pinned rather than trusted to survive future edits of a 1000-line file.
+  const REQUIRED: ReadonlyArray<{ name: string; probe: RegExp }> = [
+    // Scope/intent: answering a question is not permission to edit.
+    { name: 'match the request (no unsolicited edits)', probe: /without making unsolicited edits/i },
+    { name: 'blocked requirements are stated, not dropped', probe: /instead of quietly dropping it/i },
+    { name: 'stay in scope', probe: /keep changes to what was asked/i },
+    { name: 'comment doctrine', probe: /never let a comment or a lint-suppression stand in for actually fixing/i },
+    // Communication: the highest-leverage output rules.
+    { name: 'write for someone who did not see the tool calls', probe: /did not see your tool calls/i },
+    { name: 'no self-coined labels', probe: /never coin an acronym/i },
+    { name: 'state facts literally', probe: /no metaphors/i },
+    { name: 'lead with the answer', probe: /answer the actual question first/i },
+    // Tool preference: the shell is not a communication channel or a file editor.
+    { name: 'prefer dedicated tools over the shell', probe: /prefer the dedicated tool over a shell command/i },
+    { name: 'never echo to talk to the owner', probe: /to talk to the owner/i },
+    { name: 'do not poll a long-running command', probe: /do not poll it in a loop/i }
+  ]
+
+  for (const ws of WORKSPACE_IDS) {
+    it(`${ws} carries all required doctrine`, () => {
+      const stable = stableFor(ws, false)
+      for (const { name, probe } of REQUIRED) {
+        expect(probe.test(stable), `${ws} is missing: ${name}`).toBe(true)
+      }
+    })
+  }
+
+  it('keeps the LOAD-BEARING doctrine on the COMPACT tier, condensed', () => {
+    // A small local window cannot afford the full blocks (see the 8K-window budget
+    // test), so the compact tier ships condensed versions. The rules whose absence
+    // caused real failures must survive that condensation; the style polish need not.
+    const stable = stableFor('code', true)
+    expect(stable).toMatch(/ANSWER questions, reviews, and planning requests without\s+editing/i)
+    expect(stable).toMatch(/Keep changes to what was asked/i)
+    expect(stable).toMatch(/did not see your tool calls/i)
+    expect(stable).toMatch(/prefer the dedicated tool over a shell command/i)
+    expect(stable).toMatch(/to talk to the owner/i)
+  })
+
+  it('is in the STABLE prefix, not the per-turn volatile suffix (cache-friendly)', () => {
+    const { volatile } = composeSystemPrompt({
+      workspace: 'code',
+      voice: false,
+      island: false,
+      cwd: '/project',
+      vision: 'yes'
+    })
+    // The volatile suffix is rebuilt every turn; doctrine there would bust the
+    // prompt cache on each step for no benefit.
+    expect(volatile).not.toMatch(/did not see your tool calls/i)
+    expect(volatile).not.toMatch(/never coin an acronym/i)
+  })
+})

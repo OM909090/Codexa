@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { WhatsAppContact, WhatsAppMessage, WhatsAppState } from '@shared/types'
+import { swallow } from '@shared/swallow'
 import { codexa, hasBridge } from '../lib/api'
 
 const EMPTY_STATE: WhatsAppState = {
@@ -25,8 +26,15 @@ export function useWhatsApp() {
   useEffect(() => {
     if (!hasBridge) return
     aliveRef.current = true
-    void codexa.whatsappGetState().then((s) => aliveRef.current && setState(s)).catch(() => undefined)
-    void codexa.whatsappListContacts().then((c) => aliveRef.current && setContacts(c)).catch(() => undefined)
+    // The live subscriptions below still deliver state; a failed seed is logged.
+    void codexa
+      .whatsappGetState()
+      .then((s) => aliveRef.current && setState(s))
+      .catch((err) => swallow(err, 'ui.wa_state_load_failed', {}, 'warn'))
+    void codexa
+      .whatsappListContacts()
+      .then((c) => aliveRef.current && setContacts(c))
+      .catch((err) => swallow(err, 'ui.wa_contacts_load_failed', {}, 'warn'))
 
     const subs = [
       codexa.onWhatsAppState((s) => setState(s)),
@@ -45,23 +53,33 @@ export function useWhatsApp() {
     }
   }, [])
 
-  const connect = useCallback(() => {
-    if (hasBridge) void codexa.whatsappConnect()
+  // Every action RETURNS its promise. They used to fire-and-forget with no
+  // catch, so a rejected unlink (rate limit, bridge error) looked exactly like a
+  // successful one and the caller had no way to tell the user.
+  const connect = useCallback(async (): Promise<void> => {
+    if (hasBridge) await codexa.whatsappConnect()
   }, [])
-  const disconnect = useCallback(() => {
-    if (hasBridge) void codexa.whatsappDisconnect()
+  const disconnect = useCallback(async (): Promise<void> => {
+    if (hasBridge) await codexa.whatsappDisconnect()
   }, [])
-  const setPaused = useCallback((jid: string, paused: boolean) => {
-    if (hasBridge) void codexa.whatsappPauseContact(jid, paused)
+  const setPaused = useCallback(async (jid: string, paused: boolean): Promise<void> => {
+    if (hasBridge) await codexa.whatsappPauseContact(jid, paused)
   }, [])
-  const setAutoReply = useCallback((on: boolean) => {
-    if (hasBridge) void codexa.whatsappSetAutoReply(on)
+  const setAutoReply = useCallback(async (on: boolean): Promise<void> => {
+    if (hasBridge) await codexa.whatsappSetAutoReply(on)
   }, [])
 
-  const refresh = useCallback(() => {
+  /** Re-read status and contacts. Applies whichever half succeeded, then
+   *  rejects if either failed. */
+  const refresh = useCallback(async (): Promise<void> => {
     if (!hasBridge) return
-    void codexa.whatsappGetState().then((s) => aliveRef.current && setState(s)).catch(() => undefined)
-    void codexa.whatsappListContacts().then((c) => aliveRef.current && setContacts(c)).catch(() => undefined)
+    const [s, c] = await Promise.allSettled([codexa.whatsappGetState(), codexa.whatsappListContacts()])
+    if (aliveRef.current) {
+      if (s.status === 'fulfilled') setState(s.value)
+      if (c.status === 'fulfilled') setContacts(c.value)
+    }
+    const failed = [s, c].find((r): r is PromiseRejectedResult => r.status === 'rejected')
+    if (failed) throw failed.reason
   }, [])
 
   /**
@@ -70,15 +88,11 @@ export function useWhatsApp() {
    * history instead of an empty pane. Idempotent: persisted rows replace the
    * current buffer for that JID.
    */
-  const loadHistory = useCallback((jid: string) => {
+  const loadHistory = useCallback(async (jid: string): Promise<void> => {
     if (!hasBridge) return
-    void codexa
-      .whatsappListMessages(jid)
-      .then((history) => {
-        if (!aliveRef.current || history.length === 0) return
-        setMessages((prev) => ({ ...prev, [jid]: history.slice(-MAX_PER_JID) }))
-      })
-      .catch(() => undefined)
+    const history = await codexa.whatsappListMessages(jid)
+    if (!aliveRef.current || history.length === 0) return
+    setMessages((prev) => ({ ...prev, [jid]: history.slice(-MAX_PER_JID) }))
   }, [])
 
   return { state, contacts, messages, connect, disconnect, setPaused, setAutoReply, refresh, loadHistory }

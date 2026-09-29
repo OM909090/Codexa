@@ -25,10 +25,11 @@ import {
   readContextLength,
   detectContextWindowByName,
   detectProviderFamily,
-  familyContextFloor
+  familyContextFloor,
+  type ProviderFamily
 } from './modelRegistry'
 import { detectReasoning, detectReasoningByName, effortsFor } from './reasoning'
-import { DEFAULT_CONTEXT_WINDOW } from './wire'
+import { DEFAULT_CONTEXT_WINDOW, LOCAL_CONTEXT_WINDOW } from './wire'
 
 /** The lowercased id+name haystack the name heuristics match against. */
 function haystack(m: OpenAIModel): string {
@@ -61,10 +62,94 @@ export function resolveContextWindow(
   // e.g. api.anthropic.com gets Claude's 200K instead of the generic default,
   // while a bare local server keeps the safe default (no risky window guess).
   if (baseURL) {
-    const floor = familyContextFloor(detectProviderFamily(baseURL))
+    const family = detectProviderFamily(baseURL)
+    const floor = familyContextFloor(family)
     if (floor !== undefined) return { value: floor, source: 'heuristic' }
+    // A LOCAL server that reported no window. llama.cpp and Ollama commonly serve
+    // 4K–8K contexts, so a cloud-sized default there made the fitter pack ~190K
+    // tokens into a 4K model and every request failed outright.
+    //
+    // But "the endpoint is on localhost" does NOT mean "the model is small". A
+    // GATEWAY / ROUTER / PROXY (LiteLLM, one-api, tokenrouter, an OpenAI-compatible
+    // aggregator, an SSH tunnel to a remote box) also binds to a loopback port
+    // while serving LARGE cloud models. Pinning those to 8K silently destroyed the
+    // session: `fitToContext` trimmed nearly all history, so the agent forgot the
+    // conversation after a single turn while the provider would have accepted an
+    // order of magnitude more.
+    //
+    // So the conservative floor is applied only when the MODEL ITSELF also looks
+    // like a locally-hosted weight file (see {@link isLocalModelServer}); a routed
+    // vendor-namespaced id keeps the generic default. Either way the empirical
+    // layer ({@link ./adaptiveWindow}) corrects a wrong guess in both directions
+    // from real acceptance/overflow evidence, so neither branch is a dead end.
+    if (isLocalBaseURL(baseURL) && isLocalModelServer(family, m.id)) {
+      return { value: LOCAL_CONTEXT_WINDOW, source: 'default' }
+    }
   }
   return { value: DEFAULT_CONTEXT_WINDOW, source: 'default' }
+}
+
+/**
+ * Ollama-style tag / quantisation / GGUF markers that only ever appear on a
+ * model served from LOCAL weights (`llama3:8b`, `…-q4_K_M`, `…gguf`, `…-awq`).
+ */
+const LOCAL_WEIGHT_MARKERS =
+  /(:latest\b|:[a-z0-9._-]*\d+b\b|:q\d|[-_.]q\d(_[0-9a-z]+)*\b|gguf|ggml|[-_.](awq|gptq|int4|int8|fp8|bnb)\b)/i
+
+/**
+ * True when a LOCAL endpoint is serving a locally-hosted MODEL (so the small
+ * {@link LOCAL_CONTEXT_WINDOW} floor is the right conservative guess), as opposed
+ * to acting as a gateway/router in front of large remote models.
+ *
+ * Ordered most → least certain:
+ *   1. A conventional local-inference port (Ollama 11434 / LM Studio 1234) is
+ *      decisive — those serve local weights by definition.
+ *   2. A local-weight marker in the id (`:8b`, `:latest`, `q4_K_M`, `gguf`, …).
+ *   3. A VENDOR-NAMESPACED id (`vendor/model`, e.g. `oc/muse-spark-1.2`,
+ *      `openai/gpt-4o`) with no such marker is how every aggregator names a
+ *      ROUTED model → not a local model server.
+ *   4. Anything else on a loopback address is ambiguous, and the conservative
+ *      floor is the safer default there (an over-estimate costs a failed request;
+ *      an under-estimate only costs history, and acceptance evidence raises it
+ *      again on the very first turn).
+ */
+export function isLocalModelServer(family: ProviderFamily, modelId?: string): boolean {
+  if (family === 'ollama' || family === 'lmstudio') return true
+  const id = (modelId ?? '').trim()
+  if (!id) return true
+  if (LOCAL_WEIGHT_MARKERS.test(id)) return true
+  // `vendor/model` (a single namespace segment) is the aggregator convention for
+  // a routed model. A bare id with no namespace stays ambiguous → conservative.
+  if (/^[^/\s]+\/[^/\s]+/.test(id)) return false
+  return true
+}
+
+/**
+ * True for a base URL that points at this machine (or a private LAN address) —
+ * i.e. a self-hosted inference server whose context window we cannot infer from
+ * a vendor family.
+ */
+function isLocalBaseURL(baseURL: string): boolean {
+  let host: string
+  try {
+    host = new URL(baseURL).hostname.toLowerCase()
+  } catch (err) {
+    // A base URL that will not parse cannot be classified as local, so the caller
+    // falls through to the general default. Nothing to report: the same malformed
+    // URL surfaces a real, actionable error on the first request attempt.
+    void err
+    return false
+  }
+  if (host === 'localhost' || host === '::1' || host.endsWith('.local') || host.endsWith('.localhost')) return true
+  if (host === '0.0.0.0') return true
+  // 127.0.0.0/8, 10/8, 192.168/16, 172.16–31/12 — the private ranges a local
+  // inference server realistically binds to.
+  return (
+    /^127\./.test(host) ||
+    /^10\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+  )
 }
 
 /** Vision: provider flag/architecture → curated → name heuristic → default(false). */

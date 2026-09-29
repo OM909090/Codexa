@@ -25,6 +25,8 @@
  * unit-testable without Electron/network.
  */
 
+import { COOLDOWN_PHRASE } from './wire'
+
 /** Applied when the provider signals a cooldown but gives no parseable "reset
  *  after Nm" hint — long enough to let a typical account lockout clear, short
  *  enough that a false positive costs at most this. */
@@ -87,8 +89,11 @@ export class ProviderCooldown {
    *  identically. */
   message(now: number = Date.now()): string {
     const secs = Math.ceil(this.remainingMs(now) / 1000)
+    // COOLDOWN_PHRASE is what `isCooldownError` matches on, which is what stops
+    // auto-resume from retrying a locally-enforced cooldown in a tight loop. Keep
+    // it in this string.
     return (
-      `The AI provider is briefly cooling down after a recently rejected request` +
+      `The AI provider is ${COOLDOWN_PHRASE} after a recently rejected request` +
       `${this.reason ? ` (${this.reason})` : ''} — try again in ~${secs}s. ` +
       'Nothing was sent; this protects every workspace from extending the lockout.'
     )

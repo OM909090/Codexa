@@ -1,18 +1,29 @@
-import { Bot, GrammyError, HttpError } from 'grammy'
+import { Bot, Context, GrammyError, HttpError } from 'grammy'
 import { run, type RunnerHandle } from '@grammyjs/runner'
 import { fetch as undiciFetch, FormData as UndiciFormData } from 'undici'
 import { readFile } from 'node:fs/promises'
+import { randomInt } from 'node:crypto'
 import { basename, extname } from 'node:path'
+import { Agent as HttpsAgent } from 'node:https'
 import { createLogger } from '@shared/logger'
 import type { AgentEvent, ChannelHealth } from '@shared/types'
 import type { ChatAttachment } from '@shared/ipc'
-import type { IChatService, IConfigService, IEventBus, ITelegramService } from '../contracts'
+import { transcribe, DEFAULT_STT_MODEL } from '../voice/stt/SpeechToText'
+import type { IChatService, IConfigService, IEventBus, IProviderService, ITelegramService } from '../contracts'
+import {
+  handleModelCommand,
+  renderContextReport,
+  type ContextSnapshot
+} from './messaging/chatCommands'
 import type { PathValidator } from '../security/PathValidator'
 import { reportError } from '../core/ErrorReporter'
 import { emitChannelHealth } from '../core/channelHealth'
 import { changedUnder } from '../core/settingsDiagnostics'
 import { CONTACT_ERROR_MESSAGE, contactStopNotice } from './contactMessages'
+import { deriveReplyStyle, renderReplyStyleBlock } from '@shared/replyStyle'
+import { allowlistPermits } from './allowlist'
 import { summarizeToolCall, buildStreamStatus } from './messaging/stepStream'
+import { ReconnectPolicy, raceWithTimeout } from './messaging/lifecycle'
 import { swallow } from '@shared/swallow'
 
 const log = createLogger('telegram')
@@ -27,6 +38,40 @@ const MAX_INBOUND_CHARS = 8000
  *  label). The provider normalizer downscales anyway; this only bounds the
  *  download. */
 const MAX_INBOUND_IMAGE_BYTES = 16 * 1024 * 1024
+/**
+ * Rolling per-chat window of the OWNER's inbound message texts, used to measure
+ * the register their replies should match (`@shared/replyStyle`).
+ *
+ * Telegram has no message table of its own — history lives only inside
+ * ChatService's memory window, which the bridge cannot read — so the samples are
+ * accumulated here as messages arrive. That means the profile warms up over a
+ * session rather than being available on the very first message, which is the
+ * correct trade: measuring 3 messages would produce a confident wrong number.
+ */
+const STYLE_SAMPLE_DEPTH = 40
+/** Bound on chats holding a sample window. */
+const MAX_STYLE_CHATS = 200
+
+/**
+ * OUTBOUND upload resilience (media send). The upload transport is the flakiest
+ * call this bridge makes: a buffered multipart POST over a long-lived TLS
+ * connection, where any blip surfaces as undici's generic `fetch failed`
+ * (wrapping ECONNRESET / EPIPE / socket hang up / TLS reset). A single attempt
+ * meant one blip = a failed send, while a plain TEXT reply (a tiny JSON body)
+ * almost always survived — the reported asymmetry where an image needed six tries.
+ *
+ * Attempts are bounded BY A TOTAL DEADLINE as well as a count, so a genuinely
+ * stalled connection cannot hold the tool open for attempts × per-attempt
+ * timeout. The per-attempt ceiling stays generous so a legitimately large video
+ * on a slow uplink is not cut short.
+ */
+const UPLOAD_ATTEMPTS = 3
+const UPLOAD_ATTEMPT_TIMEOUT_MS = 120_000
+const UPLOAD_TOTAL_BUDGET_MS = 300_000
+/** Backoff before retry N (index 0 = after the first failure). */
+const UPLOAD_BACKOFF_MS = [800, 2_000]
+/** Cap on how long we will honour a Telegram 429 `retry_after`. */
+const MAX_RETRY_AFTER_MS = 30_000
 
 /** Bound the startup receive-capability probe (getMe / webhook check) so a dead
  *  or slow network can't hang bot startup indefinitely. */
@@ -43,6 +88,41 @@ const HEALTH_MONITOR_FIRST_MS = 15_000
  *  brief blip that recovers by the next tick never cries wolf. */
 const UNREACHABLE_ESCALATE_TICKS = 3
 
+/**
+ * Grace window after launching the long-poll runner before the channel is allowed
+ * to report `connected`.
+ *
+ * `run()` returning tells us NOTHING about inbound flow — it just wires a
+ * generator and returns. That is why `restartPolling` used to publish a green dot
+ * on every restart while a competing poller kept every `getUpdates` at 409:
+ * `connected → 409 → retrying → 45s → connected …` forever, with zero throughput.
+ *
+ * The protocol makes a cheap, non-speculative confirmation possible instead:
+ * Telegram rejects a conflicting `getUpdates` IMMEDIATELY (one round-trip), and
+ * grammY's runner flips `isRunning()` to false the instant its polling task
+ * rejects. So a runner still running several seconds after launch is *observed*
+ * evidence that a long-poll is established and unconflicted — not a guess.
+ */
+const POLL_CONFIRM_MS = 5_000
+
+/** Bound the conflict pre-probe (`getUpdates` with timeout: 0). */
+const CONFLICT_PROBE_TIMEOUT_MS = 15_000
+
+/**
+ * How long to leave a re-registered webhook alone before deleting it again, and
+ * how many times to delete it at all.
+ *
+ * `verifyReceivable` runs from the 60s liveness monitor, and it deletes any
+ * webhook it finds. If ANOTHER integration legitimately owns this bot token and
+ * re-registers its webhook, that turned Codexa into a participant in an endless
+ * tug-of-war over someone else's integration — deleting their webhook every
+ * minute, forever. Clearing a *stray* webhook is right (this app is polling-only);
+ * fighting an actively-maintained one is not, so we stop and escalate to the
+ * operator instead.
+ */
+const WEBHOOK_CLEAR_COOLDOWN_MS = 10 * 60_000
+const MAX_WEBHOOK_CLEARS = 2
+
 /** Documents the attachment gateway can turn into model-readable input: PDFs
  *  (text extracted) and text/code/config (inlined). Other binaries (audio /
  *  video / archives sent as a document) are NOT forwarded — they stay a text
@@ -55,6 +135,100 @@ function isForwardableDocument(mime: string, name: string): boolean {
   return /\.(pdf|txt|md|markdown|json|xml|csv|tsv|log|ya?ml|toml|ini|cfg|conf|ts|tsx|js|jsx|mjs|cjs|py|rb|go|rs|java|kt|c|h|cpp|cc|hpp|cs|php|swift|sh|bash|sql|html?|css|scss|less)$/i.test(
     name
   )
+}
+
+/**
+ * Flatten a fetch rejection into an ACTIONABLE message by walking its `cause`
+ * chain. undici rejects with a bare `TypeError: fetch failed` and hides the real
+ * reason (ECONNRESET, EPIPE, socket hang up, TLS reset, DNS) underneath — which
+ * is why an upload failure was reported as the diagnostically useless
+ * "upload failed: fetch failed". PURE, so it is directly unit-testable.
+ */
+export function describeFetchFailure(err: unknown): string {
+  const parts: string[] = []
+  const seen = new Set<unknown>()
+  let cur: unknown = err
+  while (cur !== null && cur !== undefined && typeof cur === 'object' && !seen.has(cur)) {
+    seen.add(cur)
+    const e = cur as { message?: unknown; code?: unknown; cause?: unknown }
+    const message = typeof e.message === 'string' ? e.message.trim() : ''
+    const code = typeof e.code === 'string' ? e.code.trim() : ''
+    const label = code && message ? `${message} (${code})` : code || message
+    if (label && !parts.includes(label)) parts.push(label)
+    cur = e.cause
+  }
+  if (parts.length === 0) {
+    const s = String(err).trim()
+    return s || 'unknown error'
+  }
+  return parts.join(' <- ')
+}
+
+/** Transport-failure signatures that indicate a TRANSIENT blip worth retrying. */
+const TRANSIENT_FETCH_SIGNATURES = [
+  'econnreset',
+  'epipe',
+  'econnrefused',
+  'econnaborted',
+  'etimedout',
+  'ehostunreach',
+  'enetunreach',
+  'enetdown',
+  'eai_again',
+  'enotfound',
+  'socket hang up',
+  'other side closed',
+  'premature close',
+  'stream closed',
+  'terminated',
+  'fetch failed',
+  'network',
+  'tls',
+  'timeout',
+  'aborted'
+]
+
+/**
+ * Whether a fetch rejection is a TRANSIENT transport failure (retry is likely to
+ * succeed) rather than a permanent/programming error. Matches against the whole
+ * cause chain, because undici's outermost message is the generic "fetch failed".
+ * A malformed-URL TypeError or a pre-flight config error does not match. PURE.
+ */
+export function isTransientFetchError(err: unknown): boolean {
+  const haystack = describeFetchFailure(err).toLowerCase()
+  return TRANSIENT_FETCH_SIGNATURES.some((sig) => haystack.includes(sig))
+}
+
+/**
+ * Whether a Bot API HTTP status is worth retrying: 429 (rate limited) and 5xx
+ * (server-side). Any other 4xx is a PERMANENT client error — a bad chat id, a
+ * revoked token, a file the API rejects — where retrying only burns time and
+ * re-sends. PURE.
+ */
+export function isTransientHttpStatus(status: number): boolean {
+  return status === 429 || status >= 500
+}
+
+/**
+ * The ARGUMENT of a slash command — everything after the command word.
+ *
+ * grammY routes `/model` to the handler but does not split the argument off, and
+ * in a GROUP Telegram addresses commands as `/model@YourBot`, so a naive
+ * `text.slice('/model '.length)` breaks the moment the bot is in a group. PURE.
+ */
+export function stripCommand(text: string): string {
+  const match = /^\/[A-Za-z_]+(?:@\S+)?\s*([\s\S]*)$/.exec((text ?? '').trim())
+  return (match?.[1] ?? '').trim()
+}
+
+/** Extract Telegram's `parameters.retry_after` (seconds) as capped ms, if present. */
+function retryAfterMs(body: unknown): number | null {
+  if (!body || typeof body !== 'object') return null
+  const params = (body as { parameters?: unknown }).parameters
+  if (!params || typeof params !== 'object') return null
+  const secs = (params as { retry_after?: unknown }).retry_after
+  if (typeof secs !== 'number' || !Number.isFinite(secs) || secs <= 0) return null
+  return Math.min(Math.round(secs * 1000), MAX_RETRY_AFTER_MS)
 }
 
 /** Best-effort MIME from a filename extension for outbound uploads. Telegram
@@ -77,6 +251,24 @@ function mimeForFilename(name: string): string {
 }
 
 /**
+ * The verdict of a receive-capability check. `status`/`detail` drive the health
+ * dot; the three booleans let the caller pick the right RECOVERY, which the old
+ * single-status return could not express:
+ *
+ *   reachable  — Telegram answered `getMe` at all (drives the outage escalation).
+ *   conflict   — another consumer of this bot token holds the `getUpdates`
+ *                long-poll. Recoverable, but only on a LONG backoff.
+ *   authFailed — the token itself was rejected. NOT recoverable by retrying.
+ */
+interface ReceiveCheck {
+  status: ChannelHealth['status']
+  detail?: string
+  reachable: boolean
+  conflict?: boolean
+  authFailed?: boolean
+}
+
+/**
  * Telegram bot bridge. Incoming text messages become `telegram`-workspace agent
  * turns; the streamed assistant reply for that task is collected and sent back
  * to the originating chat. Enabled + tokened via Settings; reconfigured live.
@@ -84,9 +276,18 @@ function mimeForFilename(name: string): string {
 export class TelegramBotService implements ITelegramService {
   private bot: Bot | null = null
   private runner: RunnerHandle | null = null
+  /** Forced-IPv4 HTTPS agent for the Telegram API client (see {@link start}). */
+  private tgAgent: HttpsAgent | null = null
   private unsubBus: (() => void) | null = null
   private readonly taskChat = new Map<string, number>()
   private readonly taskBuf = new Map<string, string>()
+  /** Per-chat rolling window of the owner's own inbound texts, newest last —
+   *  the sample set the reply-style profile is measured from. */
+  private readonly styleSamples = new Map<number, string[]>()
+  /** Latest `context_breakdown` per chat, for `/context`. Kept per CHAT rather
+   *  than per task because the command is asked between turns, when the task that
+   *  produced the reading is already finished and cleaned up. */
+  private readonly contextByChat = new Map<number, ContextSnapshot>()
   /** Per-task live "status" message that streams the agent's steps to the chat:
    *  ONE message we EDIT as tool calls happen, so the user sees live progress
    *  without a flood of messages. Cleared on done/error/reset. */
@@ -101,10 +302,13 @@ export class TelegramBotService implements ITelegramService {
   private activeEnabled = false
   /** Pending polling-restart timer (after a transient runner failure). */
   private restartTimer: ReturnType<typeof setTimeout> | null = null
-  /** Per-task watchdog timers: if a task never emits done/error (crash, dropped
-   *  event), taskChat/taskBuf would leak forever and the user would get no
-   *  reply. The watchdog force-cleans up + sends a fallback. */
+  /** Per-task IDLE watchdog timers: re-armed on every progress event (see
+   *  bumpWatchdog), so they fire ONLY when a task goes fully silent for the whole
+   *  window (crash / dropped event / truly stuck) — never on a long-but-active
+   *  task. On fire they force-clean up + send a fallback so bookkeeping can't leak
+   *  and the user still gets a reply. */
   private readonly taskWatchdogs = new Map<string, ReturnType<typeof setTimeout>>()
+  /** Idle window (no agent events for this long ⇒ the task is considered stuck). */
   private static readonly TASK_WATCHDOG_MS = 5 * 60_000
   /** Debounce (ms) between live status-message edits — Telegram rate-limits
    *  edits, so rapid tool calls are coalesced into at most one edit per window. */
@@ -141,12 +345,81 @@ export class TelegramBotService implements ITelegramService {
   /** Throttle (ms) for the webhook-conflict report so a persistent conflict
    *  re-probed on the monitor can't spam the error contract every tick. */
   private lastWebhookConflictReport = 0
+  /** How many times we have deleted a webhook off this token, and when we last
+   *  did — see {@link MAX_WEBHOOK_CLEARS}. */
+  private webhookClears = 0
+  private lastWebhookClearAt = 0
+  /**
+   * Escalating recovery schedule for a POLLING CONFLICT.
+   *
+   * The old handling was a FIXED 45s retry with no attempt counter, no escalation
+   * and no error report — so a genuinely persistent conflict (a second Codexa
+   * instance, a dev copy, a script sharing the bot token) produced an unbounded
+   * silent loop that looked like a flickering status dot. `baseMs` stays above
+   * Telegram's ~30s long-poll window so a retry can never collide with our own
+   * just-superseded poll, and the schedule grows (45s → 90s → 180s → 300s
+   * forever) so two instances fighting over one token de-synchronise instead of
+   * livelocking.
+   */
+  private readonly pollRecovery = new ReconnectPolicy({
+    baseMs: 45_000,
+    maxFastMs: 180_000,
+    fastAttempts: 3,
+    cooldownMs: 5 * 60_000,
+    jitter: 0.25
+  })
+  /** One-shot latch for the persistent-conflict report. */
+  private conflictReported = false
+  /** Pending poll-confirmation timer (see {@link POLL_CONFIRM_MS}). */
+  private confirmTimer: ReturnType<typeof setTimeout> | null = null
+  /**
+   * Latched when Telegram rejects the TOKEN itself (401/403). Retrying an invalid
+   * credential can never succeed, so this stops the restart loop entirely and
+   * surfaces an unrecoverable error instead. Previously a revoked token took the
+   * generic 5s path and retried forever, reporting only `retrying` — the one case
+   * where "keep trying" is definitively wrong. Cleared by `stop()`, so a token
+   * change (which goes through `reconfigure` → stop → start) re-arms it.
+   */
+  private authFailed = false
+  private authReported = false
+  /**
+   * Monotonic start generation. `start()` has an `await` before it publishes its
+   * bot/runner, so a concurrent `settings:changed` could create a second bot whose
+   * runner assignment orphaned the first — leaving an unstoppable poller and a
+   * permanent 409. Every `start()` claims a generation; a superseded one bails
+   * without launching. Mirrors WhatsApp's `connGen`.
+   */
+  private startGen = 0
+  /**
+   * Per-chat replies that could not be delivered, oldest first.
+   *
+   * Telegram's send path retried 3× over ~2.4s and then DISCARDED the reply: the
+   * owner asked something, the agent did the work, and the answer was thrown away
+   * because of a few seconds of network trouble. Queued here and re-sent once the
+   * API answers again. In-memory (unlike WhatsApp's durable outbox) because the
+   * grammy runner re-polls on restart anyway and a Telegram outage is measured in
+   * seconds, not the hours an unpaired WhatsApp socket can be down.
+   */
+  private readonly outbox = new Map<number, string[]>()
+  private outboxTimer: NodeJS.Timeout | null = null
+  private flushingOutbox = false
+  /** Re-entrancy guard for {@link armOutboxFlush} — see the comment there. */
+  private outboxArming = false
+  /** Max queued chunks per chat before the oldest is dropped. */
+  private static readonly MAX_QUEUED_PER_CHAT = 40
+  /** Backoff between outbox flush attempts. */
+  private static readonly OUTBOX_RETRY_MS = 15_000
 
   constructor(
     private readonly config: IConfigService,
     private readonly chat: IChatService,
     private readonly bus: IEventBus,
-    private readonly paths?: PathValidator
+    private readonly paths?: PathValidator,
+    /** Model registry + context-window authority, for the in-chat `/model` and
+     *  `/context` commands. OPTIONAL so existing test doubles that construct the
+     *  bridge with four arguments keep compiling; the commands degrade to a clear
+     *  "not available" reply when it is absent rather than throwing mid-handler. */
+    private readonly provider?: IProviderService
   ) {}
 
   async start(): Promise<void> {
@@ -156,8 +429,29 @@ export class TelegramBotService implements ITelegramService {
       return
     }
     if (this.bot) return
+    // Claim the start slot SYNCHRONOUSLY. `start()` awaits `verifyReceivable()`
+    // before it assigns `activeToken`/`activeEnabled`, and `onSettingsChanged`
+    // calls it fire-and-forget — so a second `settings:changed` arriving during
+    // that await saw `this.bot` still unset by the first call's own `if (this.bot)`
+    // check only by luck, and once past it created a SECOND Bot + runner. The
+    // second assignment to `this.runner` then orphaned the first poller, which
+    // kept long-polling the same token forever: a permanent 409 conflict with no
+    // handle left to stop it. The generation counter makes the claim atomic.
+    const gen = ++this.startGen
+    const claimed = (): boolean => this.startGen === gen
+    // Issue a fresh pairing code when nothing is authorised yet (replaces the old
+    // trust-on-first-use pairing — see `authorize`).
+    this.ensurePairingCode()
 
-    const bot = new Bot(tg.botToken)
+    // Force the Telegram API client onto IPv4. On some networks the IPv6 route
+    // to api.telegram.org is dead (verified: `curl -6` gets no connection while
+    // `curl -4` returns 302), and grammy's underlying node-fetch does NOT fall
+    // back from a stalled AAAA route — which surfaced as the repeated
+    // "Network request for 'getMe' failed". This mirrors the `--force-ipv4` the
+    // video downloader already uses for the same reason. keepAlive reuses the
+    // long-poll socket; the agent is destroyed in stop().
+    this.tgAgent = new HttpsAgent({ family: 4, keepAlive: true })
+    const bot = new Bot(tg.botToken, { client: { baseFetchConfig: { agent: this.tgAgent } } })
     this.bot = bot
 
     bot.catch((err) => {
@@ -183,6 +477,13 @@ export class TelegramBotService implements ITelegramService {
           recoverable: true
         })
       }
+    })
+
+    // `/pair <code>` — the ONLY way an unauthorised chat can gain access. Must be
+    // registered before the generic handlers so it is reachable while unpaired.
+    bot.command('pair', (ctx) => {
+      const reply = this.tryPair(ctx.chat.id, ctx.message?.text ?? '')
+      return ctx.reply(reply).catch((err) => swallow(err, 'telegram.reply_failed', { cmd: 'pair' }))
     })
 
     bot.command('start', (ctx) => {
@@ -219,12 +520,55 @@ export class TelegramBotService implements ITelegramService {
         // `fresh: true` → reuse the ONE telegram session (no new session id),
         // map the old transcript into the knowledge graph, then wipe it so the
         // conversation restarts fully clean while durable learnings are kept.
-        this.chat.resetConversation('telegram', undefined, { fresh: true })
+        // Scoped to THIS chat (matching the per-chat conversationId used by
+        // startTurn), so /reset clears only the chat that asked for it instead of
+        // every Telegram conversation the bot serves.
+        this.chat.resetConversation('telegram', String(ctx.chat.id), { fresh: true })
         return ctx.reply('🔄 Started a fresh conversation. Previous context cleared.')
       } catch (err) {
         log.error('telegram /reset failed:', err)
         return ctx.reply('Sorry — I could not reset the conversation.').catch(() => undefined)
       }
+    })
+
+    // `/model` — see or switch the model WITHOUT leaving the chat. The desktop has
+    // a dropdown for this; over Telegram the owner had no way at all to tell which
+    // model was answering, let alone move to a stronger one mid-task.
+    //
+    // Handled entirely here, before any turn starts: it must NOT cost an agent turn
+    // (that would burn tokens on the model to change the model) and it must work
+    // even while a task is running.
+    bot.command('model', async (ctx) => {
+      if (!this.authorize(ctx.chat.id)) {
+        log.warn('ignoring /model from unauthorized chat', ctx.chat.id)
+        await ctx.reply('This assistant is private and not paired with this chat.').catch(() => undefined)
+        return
+      }
+      const arg = stripCommand(ctx.message?.text ?? '')
+      if (!this.provider) {
+        await this.send(ctx.chat.id, 'Model switching is not available on this build.')
+        return
+      }
+      try {
+        const reply = await handleModelCommand({ provider: this.provider, config: this.config }, arg)
+        await this.send(ctx.chat.id, reply)
+      } catch (err) {
+        log.error('telegram /model failed:', err)
+        await this.send(ctx.chat.id, 'Sorry — I could not read or change the model.')
+      }
+    })
+
+    // `/context` — how full this chat's context window is, from the SAME numbers
+    // the agent budgets against (the `context_breakdown` event), so the report can
+    // never disagree with when compaction actually fires.
+    bot.command('context', async (ctx) => {
+      if (!this.authorize(ctx.chat.id)) {
+        log.warn('ignoring /context from unauthorized chat', ctx.chat.id)
+        await ctx.reply('This assistant is private and not paired with this chat.').catch(() => undefined)
+        return
+      }
+      const model = this.config.get().provider.model.trim()
+      await this.send(ctx.chat.id, renderContextReport(this.contextByChat.get(ctx.chat.id), model))
     })
 
     bot.on('message:text', async (ctx) => {
@@ -306,6 +650,38 @@ export class TelegramBotService implements ITelegramService {
       await this.startTurn(chatId, text, file ? [file] : undefined)
     })
 
+    // Inbound VOICE NOTES + audio clips. Telegram used to have no handler at all,
+    // so a voice message reached the agent as nothing — the owner "couldn't send
+    // voice to the agent". Now the clip is downloaded and transcribed by the
+    // LOCAL STT worker, and the transcript drives the turn (best-effort: on a
+    // download/transcription failure the agent still gets a clear label).
+    const onVoice = async (ctx: Context, fileId: string, mime: string, name: string, label: string): Promise<void> => {
+      const chatId = ctx.chat?.id
+      if (chatId === undefined) return
+      if (!this.authorize(chatId)) {
+        log.warn('ignoring telegram voice from unauthorized chat', chatId)
+        try {
+          await ctx.reply('This assistant is private and not paired with this chat.')
+        } catch (err) {
+          swallow(err, 'telegram.reply_failed', { kind: 'unauthorized_voice' })
+        }
+        return
+      }
+      const att = await this.downloadInbound(fileId, mime, name, 'file')
+      const b64 = att?.dataUrl?.split(',')[1]
+      const spoken = b64 ? await this.transcribeAudio(b64) : null
+      const text = spoken ? `[voice message, transcribed] ${spoken}` : label
+      await this.startTurn(chatId, text)
+    }
+    bot.on('message:voice', async (ctx) => {
+      const v = ctx.message.voice
+      await onVoice(ctx, v.file_id, v.mime_type || 'audio/ogg', 'telegram-voice.ogg', '[sent a voice message]')
+    })
+    bot.on('message:audio', async (ctx) => {
+      const a = ctx.message.audio
+      await onVoice(ctx, a.file_id, a.mime_type || 'audio/mpeg', a.file_name || 'telegram-audio', '[sent an audio clip]')
+    })
+
     this.unsubBus = this.bus.on('agent:event', (ev) => this.onAgentEvent(ev as AgentEvent))
 
     // Verify we can actually RECEIVE before claiming "connected". Launching the
@@ -315,19 +691,67 @@ export class TelegramBotService implements ITelegramService {
     // silently receives zero updates. getMe proves the token authenticates + the
     // bot is reachable; getWebhookInfo detects the conflict. This app is
     // polling-only, so a stray webhook is always a misconfiguration we clear.
-    const health = await this.verifyReceivable(bot.api)
+    // `probeUpdates` is safe (and essential) here: no runner of ours is polling
+    // yet, so a 409 from this call can only mean ANOTHER consumer of the token
+    // holds the long-poll — the conflict getMe/getWebhookInfo cannot see.
+    const health = await this.verifyReceivable(bot.api, { probeUpdates: true })
+
+    // A newer start (or a stop) superseded us while the probe was in flight.
+    // Abandon this bot WITHOUT launching a runner — launching it would leave an
+    // unstoppable poller fighting the current one for the same token.
+    if (!claimed() || this.bot !== bot) {
+      log.warn('telegram start superseded during verification; discarding this bot')
+      try {
+        await bot.stop()
+      } catch {
+        /* never started; nothing to stop */
+      }
+      return
+    }
+
+    this.activeToken = tg.botToken
+    this.activeEnabled = tg.enabled
+
+    // A rejected token must not start a poller at all: grammY would rethrow the
+    // 401 immediately and we would loop on a credential that cannot work.
+    if (health.authFailed) {
+      log.error('telegram bot NOT started: token rejected')
+      this.enterAuthFailed(health.detail ?? 'unauthorized')
+      this.startHealthMonitor()
+      return
+    }
+
+    // A KNOWN conflict must not launch a runner either. We already proved, one
+    // round-trip ago, that another consumer holds this token's long-poll — so a
+    // runner started now would 409 immediately, and the failure would be handled
+    // twice (here and in superviseRunner), consuming two recovery attempts for one
+    // event. Wait on the escalating schedule instead and re-probe before relaunching.
+    if (health.conflict) {
+      log.warn('telegram bot started WITHOUT polling: another consumer holds this bot token')
+      this.setHealth('retrying', 'polling conflict')
+      this.scheduleConflictRestart('polling conflict')
+      this.consecutiveUnreachable = 0
+      this.unreachableReported = false
+      this.startHealthMonitor()
+      return
+    }
 
     // Long-polling runner (non-blocking).
     this.runner = run(bot)
     this.superviseRunner(this.runner)
-    this.activeToken = tg.botToken
-    this.activeEnabled = tg.enabled
     log.info('telegram bot started')
     // Channel-health now reflects a REAL receive-capability check, not merely
-    // "runner launched": `connected` only when getMe succeeded AND no webhook
-    // blocks polling; otherwise `retrying`/`degraded` with a concrete reason so
-    // the dot stops lying green while inbound is dead.
-    this.setHealth(health.status, health.detail)
+    // "runner launched": getMe proves the token authenticates and Telegram is
+    // reachable, getWebhookInfo proves no webhook blocks polling, and getUpdates
+    // proves no other process holds this token's long-poll. Even with all three
+    // green we publish `retrying` and let schedulePollConfirm() upgrade it, so the
+    // dot is only ever green over an OBSERVED surviving poll.
+    if (health.status === 'connected') {
+      this.setHealth('retrying', 'verifying poll')
+      this.schedulePollConfirm()
+    } else {
+      this.setHealth(health.status, health.detail)
+    }
     // Seed the reachability counter from the initial probe (a boot miss counts
     // as the first strike but does NOT report yet) and start the periodic
     // liveness monitor so the dot recovers to connected once the network is back
@@ -357,22 +781,51 @@ export class TelegramBotService implements ITelegramService {
       getMe: () => Promise<unknown>
       getWebhookInfo: () => Promise<{ url?: string }>
       deleteWebhook: () => Promise<unknown>
-    }
-  ): Promise<{ status: ChannelHealth['status']; detail?: string; reachable: boolean }> {
+      getUpdates?: (args: { limit: number; timeout: number }) => Promise<unknown>
+    },
+    opts?: { probeUpdates?: boolean }
+  ): Promise<ReceiveCheck> {
     try {
       await this.withTimeout(api.getMe(), STARTUP_PROBE_TIMEOUT_MS, 'getMe')
     } catch (err) {
-      // getMe failed = we can't reach Telegram (or the token is bad). Do NOT
-      // fire an error report here: at boot the network is often not ready for a
-      // beat (the runner + the liveness monitor recover within seconds), so
-      // reporting on the FIRST miss cries wolf. The monitor escalates to an
-      // error only once the outage PERSISTS across several probes.
+      // A 401/403 is the TOKEN being rejected, not the network being down, and it
+      // is the one failure that retrying cannot fix. Separating it here is what
+      // stops a revoked token from looping as `retrying` forever.
+      if (err instanceof GrammyError && (err.error_code === 401 || err.error_code === 403)) {
+        log.error('telegram: bot token rejected by Telegram:', err.description)
+        return { status: 'disconnected', detail: 'invalid bot token', reachable: true, authFailed: true }
+      }
+      // getMe failed = we can't reach Telegram. Do NOT fire an error report here:
+      // at boot the network is often not ready for a beat (the runner + the
+      // liveness monitor recover within seconds), so reporting on the FIRST miss
+      // cries wolf. The monitor escalates to an error only once the outage
+      // PERSISTS across several probes.
       const desc = err instanceof GrammyError ? err.description : err instanceof Error ? err.message : String(err)
       log.warn('telegram: getMe probe failed (will keep retrying):', desc)
       return { status: 'retrying', detail: 'unreachable', reachable: false }
     }
     try {
       const info = await this.withTimeout(api.getWebhookInfo(), STARTUP_PROBE_TIMEOUT_MS, 'getWebhookInfo')
+      if (info?.url && this.webhookClears >= MAX_WEBHOOK_CLEARS) {
+        // We have already cleared this webhook the allowed number of times and it
+        // keeps coming back, so another integration is actively maintaining it.
+        // Deleting it again would just continue a tug-of-war over a token we do
+        // not exclusively own; hand the decision to the operator instead.
+        log.error('telegram: a webhook keeps being re-registered on this bot; refusing to keep deleting it:', info.url)
+        this.reportWebhookConflict(
+          'A webhook keeps being re-registered on this Telegram bot, which blocks it from receiving messages. Another integration is using the same bot token — give Codexa its own bot, or remove the webhook via @BotFather.',
+          `webhook re-registered ${this.webhookClears} time(s): ${info.url}`
+        )
+        return { status: 'degraded', detail: 'webhook re-registered by another integration', reachable: true }
+      }
+      if (
+        info?.url &&
+        this.webhookClears > 0 &&
+        Date.now() - this.lastWebhookClearAt < WEBHOOK_CLEAR_COOLDOWN_MS
+      ) {
+        // Back off rather than re-deleting on every 60s monitor tick.
+        return { status: 'degraded', detail: 'webhook active — polling blocked', reachable: true }
+      }
       if (info?.url) {
         // A webhook is registered → Telegram refuses getUpdates, so long-polling
         // receives nothing. Clear it so inbound can flow (keeping any pending
@@ -384,21 +837,14 @@ export class TelegramBotService implements ITelegramService {
           log.error('telegram: failed to delete the conflicting webhook:', delErr)
           // Throttle: the monitor re-probes on a timer, so a persistent conflict
           // must not spam the error contract every tick.
-          const now = Date.now()
-          if (now - this.lastWebhookConflictReport > 300_000) {
-            this.lastWebhookConflictReport = now
-            reportError(this.bus, {
-              code: 'telegram.webhook_conflict',
-              source: 'telegram',
-              severity: 'error',
-              userMessage:
-                'A webhook is registered on this Telegram bot, which blocks it from receiving messages, and it could not be removed automatically. Remove it via @BotFather or your other integration.',
-              error: delErr instanceof Error ? delErr : String(delErr),
-              recoverable: false
-            })
-          }
+          this.reportWebhookConflict(
+            'A webhook is registered on this Telegram bot, which blocks it from receiving messages, and it could not be removed automatically. Remove it via @BotFather or your other integration.',
+            delErr instanceof Error ? delErr.message : String(delErr)
+          )
           return { status: 'degraded', detail: 'webhook active — polling blocked', reachable: true }
         }
+        this.webhookClears += 1
+        this.lastWebhookClearAt = Date.now()
         reportError(this.bus, {
           code: 'telegram.webhook_cleared',
           source: 'telegram',
@@ -416,7 +862,59 @@ export class TelegramBotService implements ITelegramService {
       // still flips the dot to retrying).
       log.warn('telegram: getWebhookInfo failed (non-fatal); proceeding to poll:', err)
     }
+    // ── the conflict pre-probe ────────────────────────────────────────────────
+    // getMe and getWebhookInfo BOTH succeed while another process holds this
+    // token's getUpdates long-poll, which is exactly why start() used to publish
+    // a green dot over a completely dead inbound path: the truth only arrived
+    // asynchronously, when the runner's first fetch was rejected.
+    //
+    // `getUpdates` is the only call that answers the actual question, because the
+    // conflict is a property of that endpoint. Called with `timeout: 0` it returns
+    // immediately, and with NO `offset` it confirms nothing — the server keeps
+    // using its own last-confirmed position, so the runner still receives every
+    // pending update. It is therefore a read-only liveness probe.
+    //
+    // Only run when the caller says the poller is NOT active (start / restart).
+    // From the periodic monitor it would collide with OUR OWN runner and report a
+    // conflict we created ourselves.
+    if (opts?.probeUpdates && typeof api.getUpdates === 'function') {
+      try {
+        await raceWithTimeout(
+          Promise.resolve(api.getUpdates({ limit: 1, timeout: 0 })),
+          CONFLICT_PROBE_TIMEOUT_MS,
+          'telegram.conflict_probe_race_loser'
+        )
+      } catch (err) {
+        if (err instanceof GrammyError && err.error_code === 409) {
+          log.warn('telegram: getUpdates is held by another consumer of this bot token:', err.description)
+          return { status: 'retrying', detail: 'polling conflict', reachable: true, conflict: true }
+        }
+        if (err instanceof GrammyError && (err.error_code === 401 || err.error_code === 403)) {
+          return { status: 'disconnected', detail: 'invalid bot token', reachable: true, authFailed: true }
+        }
+        // Anything else (network blip, timeout): not a conflict verdict. getMe
+        // already proved reachability, so let the runner start and let
+        // superviseRunner own whatever it hits.
+        log.warn('telegram: getUpdates conflict probe inconclusive; proceeding to poll:', err)
+      }
+    }
     return { status: 'connected', reachable: true }
+  }
+
+  /** Report a webhook conflict, throttled so a persistent one can't spam the
+   *  error contract on every monitor tick. */
+  private reportWebhookConflict(userMessage: string, detail: string): void {
+    const now = Date.now()
+    if (now - this.lastWebhookConflictReport <= 300_000) return
+    this.lastWebhookConflictReport = now
+    reportError(this.bus, {
+      code: 'telegram.webhook_conflict',
+      source: 'telegram',
+      severity: 'error',
+      userMessage,
+      error: detail,
+      recoverable: false
+    })
   }
 
   /**
@@ -449,6 +947,14 @@ export class TelegramBotService implements ITelegramService {
     // webhook look perfectly healthy in that window, so upgrading to `connected`
     // here would MASK a real inbound outage the supervisor is already handling.
     if (this.restartTimer) return
+    // Same reasoning for the poll-confirmation window. Between a restart firing and
+    // its confirmation landing there is no `restartTimer` and the fresh runner is
+    // (briefly) `isRunning()`, so a tick arriving in that gap would publish exactly
+    // the premature green this bridge no longer allows. The confirmation owns that
+    // transition; nothing else may pre-empt it.
+    if (this.confirmTimer) return
+    // A known-bad token is not a liveness question.
+    if (this.authFailed) return
     this.healthTickInFlight = true
     try {
       const h = await this.verifyReceivable(this.bot.api)
@@ -476,6 +982,9 @@ export class TelegramBotService implements ITelegramService {
         // Reachability returned — clear the outage so a future one re-reports.
         this.consecutiveUnreachable = 0
         this.unreachableReported = false
+        // Telegram is answering again: deliver anything the outage stranded.
+        // Without this, a queued reply waited only on its own retry timer.
+        if (this.outbox.size > 0) void this.flushOutbox()
       }
     } finally {
       this.healthTickInFlight = false
@@ -527,31 +1036,133 @@ export class TelegramBotService implements ITelegramService {
     const task = runner.task()
     if (!task) return
     task.catch((err: unknown) => {
-      const conflict = err instanceof GrammyError && err.error_code === 409
+      const code = err instanceof GrammyError ? err.error_code : undefined
+      const conflict = code === 409
+      const auth = code === 401 || code === 403
       const desc = err instanceof GrammyError ? err.description : (err as Error)?.message ?? String(err)
-      if (conflict) log.warn('telegram polling conflict (another instance still polling) — recovering:', desc)
+      if (conflict) log.warn('telegram polling conflict (another consumer of this bot token is polling):', desc)
+      else if (auth) log.error('telegram polling stopped — token rejected:', desc)
       else log.error('telegram polling stopped:', desc)
       // Only recover if we're still meant to be running (not during stop()).
-      // A 409 conflict means another getUpdates long-poll is still held by
-      // Telegram — including our OWN just-superseded one, which Telegram keeps
-      // alive for its poll timeout (~30s). Back off LONGER than that window so
-      // the stale poll fully expires before we retry, otherwise we collide with
-      // ourselves forever. Non-conflict errors retry quickly.
-      if (this.bot && this.activeEnabled) {
-        // Additive channel-health: a backoff restart is scheduled → retrying.
-        this.setHealth('retrying', conflict ? 'polling conflict' : desc)
-        this.scheduleRestart(conflict ? 45_000 : 5_000)
+      if (!this.bot || !this.activeEnabled) return
+      // A rejected TOKEN is the one case where retrying is definitively wrong.
+      // grammY's runner rethrows 401 without retrying (`throwIfUnrecoverable`),
+      // and the old handler funnelled it into the generic 5s branch — retrying an
+      // invalid credential every five seconds, forever, reporting only `retrying`.
+      if (auth) {
+        this.enterAuthFailed(desc)
+        return
       }
+      // A 409 means another getUpdates long-poll is held against this token —
+      // possibly our OWN just-superseded one, which Telegram keeps alive for its
+      // poll timeout (~30s). The schedule backs off well past that window and
+      // ESCALATES, so a genuinely persistent conflict becomes a reported, bounded
+      // condition instead of a silent 45s loop.
+      if (conflict) {
+        this.setHealth('retrying', 'polling conflict')
+        this.scheduleConflictRestart('polling conflict')
+        return
+      }
+      this.setHealth('retrying', desc)
+      this.scheduleRestart(5_000, desc)
     })
   }
 
-  /** Restart long-polling once after `delayMs` (debounced; backs off on repeat failure). */
-  private scheduleRestart(delayMs: number): void {
-    if (this.restartTimer) return
-    this.restartTimer = setTimeout(() => {
+  /**
+   * Latch the unrecoverable auth failure: stop the restart loop, tell the truth on
+   * the dot, and report ONCE. Cleared by `stop()`, so changing the token in
+   * Settings (which goes through `reconfigure` → stop → start) re-arms the bridge.
+   */
+  private enterAuthFailed(detail: string): void {
+    this.authFailed = true
+    if (this.restartTimer) { clearTimeout(this.restartTimer); this.restartTimer = null }
+    if (this.confirmTimer) { clearTimeout(this.confirmTimer); this.confirmTimer = null }
+    this.setHealth('disconnected', 'invalid bot token')
+    if (this.authReported) return
+    this.authReported = true
+    reportError(this.bus, {
+      code: 'telegram.auth_failed',
+      source: 'telegram',
+      severity: 'error',
+      userMessage:
+        'Telegram rejected this bot token, so the bot cannot connect. Check the token in Settings (or re-issue it via @BotFather).',
+      error: detail,
+      recoverable: false
+    })
+  }
+
+  /** Restart long-polling once after `delayMs` (single-flight; never while the
+   *  token is known-bad). */
+  private scheduleRestart(delayMs: number, reason: string): void {
+    if (this.restartTimer || this.authFailed) return
+    log.info(`telegram: scheduling polling restart in ${delayMs}ms (${reason})`)
+    const timer = setTimeout(() => {
       this.restartTimer = null
       void this.restartPolling()
     }, delayMs)
+    // Never hold the event loop open just to retry a poll.
+    timer.unref?.()
+    this.restartTimer = timer
+  }
+
+  /**
+   * Schedule the next CONFLICT recovery on the escalating {@link pollRecovery}
+   * schedule, reporting the escalation exactly once. The policy never returns
+   * "stop": a conflict can be resolved at any moment by the other process exiting,
+   * so we keep trying — just slowly, and visibly.
+   */
+  private scheduleConflictRestart(reason: string): void {
+    if (this.restartTimer || this.authFailed) return
+    const decision = this.pollRecovery.next()
+    const delay = this.pollRecovery.withJitter(decision.delayMs)
+    if (decision.escalated && !this.conflictReported) {
+      this.conflictReported = true
+      log.error(`telegram: polling conflict persisted across ${decision.attempt - 1} attempts`)
+      reportError(this.bus, {
+        code: 'telegram.polling_conflict',
+        source: 'telegram',
+        severity: 'error',
+        userMessage:
+          'Another program is polling this Telegram bot token, so Codexa cannot receive messages. Close the other Codexa instance or script, or give Codexa its own bot token from @BotFather.',
+        error: `getUpdates conflict persisted across ${decision.attempt - 1} recovery attempts`,
+        recoverable: false
+      })
+    }
+    this.scheduleRestart(delay, reason)
+  }
+
+  /**
+   * Confirm — by OBSERVATION, not assumption — that the freshly-launched poller is
+   * actually polling, and only then report `connected`.
+   *
+   * Telegram rejects a conflicting `getUpdates` within one round-trip, and grammY's
+   * runner sets `running = false` the moment its polling task rejects. So if the
+   * runner is still the current one AND still running after {@link POLL_CONFIRM_MS},
+   * a long-poll is genuinely established. This replaces the old
+   * `setHealth('connected')` fired the instant `run()` returned — which proved
+   * nothing and produced a permanent green/retrying oscillation over a dead
+   * inbound path.
+   */
+  private schedulePollConfirm(): void {
+    if (this.confirmTimer) { clearTimeout(this.confirmTimer); this.confirmTimer = null }
+    const gen = this.startGen
+    const runner = this.runner
+    const timer = setTimeout(() => {
+      this.confirmTimer = null
+      if (gen !== this.startGen || !this.bot || !this.activeEnabled) return
+      if (this.runner !== runner) return
+      // Not running ⇒ the poll already failed; superviseRunner owns the state and
+      // has scheduled recovery. Saying `connected` here is exactly the lie we are
+      // removing.
+      if (!runner?.isRunning()) return
+      this.pollRecovery.reset()
+      this.conflictReported = false
+      this.setHealth('connected')
+      // The poll is live again — deliver anything the outage stranded.
+      void this.flushOutbox()
+    }, POLL_CONFIRM_MS)
+    timer.unref?.()
+    this.confirmTimer = timer
   }
 
   /**
@@ -561,7 +1172,7 @@ export class TelegramBotService implements ITelegramService {
    * loop). One runner in, one runner out.
    */
   private async restartPolling(): Promise<void> {
-    if (!this.bot || !this.activeEnabled) return
+    if (!this.bot || !this.activeEnabled || this.authFailed) return
     try {
       if (this.runner) await this.runner.stop()
     } catch (err) {
@@ -572,31 +1183,80 @@ export class TelegramBotService implements ITelegramService {
     }
     this.runner = null
     if (!this.bot || !this.activeEnabled) return
+    // Re-probe BEFORE relaunching. A peer poller is invisible to getMe, so without
+    // this the only way to discover that the conflict is STILL held was to launch a
+    // runner and wait for it to be rejected — which is what made every restart
+    // publish a false green first. Safe to probe here precisely because our own
+    // runner is stopped.
+    const check = await this.verifyReceivable(this.bot.api, { probeUpdates: true })
+    if (!this.bot || !this.activeEnabled) return
+    if (check.authFailed) {
+      this.enterAuthFailed(check.detail ?? 'unauthorized')
+      return
+    }
+    if (check.conflict) {
+      this.setHealth('retrying', 'polling conflict')
+      this.scheduleConflictRestart('polling conflict')
+      return
+    }
+    if (!check.reachable) {
+      this.setHealth(check.status, check.detail)
+      this.scheduleRestart(30_000, check.detail ?? 'unreachable')
+      return
+    }
     try {
       this.runner = run(this.bot)
       this.superviseRunner(this.runner)
       log.info('telegram polling restarted')
-      // Additive channel-health: polling recovered → connected.
-      this.setHealth('connected')
+      // NOT `connected` yet — `run()` returning proves nothing about inbound flow.
+      // The dot goes green only once schedulePollConfirm() observes a surviving
+      // poll (or a real inbound turn / successful send does).
+      this.setHealth(check.status === 'connected' ? 'retrying' : check.status, check.detail ?? 'verifying poll')
+      this.schedulePollConfirm()
     } catch (err) {
       log.error('telegram polling restart failed; will retry:', err)
       this.setHealth('retrying', 'restart failed')
-      this.scheduleRestart(30_000)
+      this.scheduleRestart(30_000, 'restart failed')
     }
   }
 
   async stop(): Promise<void> {
+    // Invalidate any `start()` still awaiting its receive probe, so it discards
+    // its bot instead of publishing a runner over the top of this teardown.
+    this.startGen++
     if (this.restartTimer) { clearTimeout(this.restartTimer); this.restartTimer = null }
+    if (this.confirmTimer) { clearTimeout(this.confirmTimer); this.confirmTimer = null }
     // Stop the liveness monitor so it never probes (or reschedules) after stop.
     if (this.healthTimer) { clearTimeout(this.healthTimer); this.healthTimer = null }
+    if (this.outboxTimer) { clearTimeout(this.outboxTimer); this.outboxTimer = null }
     this.healthTickInFlight = false
     this.consecutiveUnreachable = 0
     this.unreachableReported = false
+    // Recovery bookkeeping is per-bot: a fresh start (e.g. a corrected token via
+    // reconfigure) must begin from the fast phase with its reports re-armed.
+    this.pollRecovery.reset()
+    this.conflictReported = false
+    this.authFailed = false
+    this.authReported = false
+    this.webhookClears = 0
+    this.lastWebhookClearAt = 0
     this.unsubBus?.()
     this.unsubBus = null
-    if (this.runner?.isRunning()) await this.runner.stop()
+    // UNCONDITIONAL: after a 409 the runner's own `running` flag is already false,
+    // so the old `isRunning()` guard skipped `stop()` in exactly the case that
+    // needed it — leaving `source.close()` (which releases the update generator)
+    // un-run. `stop()` is safe on an already-finished runner.
+    if (this.runner) {
+      try {
+        await this.runner.stop()
+      } catch (err) {
+        swallow(err, 'telegram.runner_stop_failed', { phase: 'stop' }, 'warn')
+      }
+    }
     this.runner = null
     this.bot = null
+    this.tgAgent?.destroy()
+    this.tgAgent = null
     this.activeToken = ''
     this.activeEnabled = false
     this.taskChat.clear()
@@ -637,8 +1297,8 @@ export class TelegramBotService implements ITelegramService {
       // bot is effectively remote code execution for anyone who knows its
       // @username. This is a dangerous, opt-in escape hatch that must never be
       // silently wide-open: warn (throttled) on every grant so the risk is
-      // always visible in the log, and still scope the grant to a known chat
-      // id when we have an allowlist so the blast radius is auditable.
+      // always visible in the log. (Side effect only — the grant decision is the
+      // shared allowlist call below.)
       const now = Date.now()
       if (now - this.lastAllowAllWarn > 60_000) {
         this.lastAllowAllWarn = now
@@ -648,15 +1308,69 @@ export class TelegramBotService implements ITelegramService {
           { chatId }
         )
       }
-      return true
     }
-    if (tg.allowedChatIds.includes(chatId)) return true
-    if (tg.allowedChatIds.length === 0) {
-      log.info('pairing telegram owner (first contact):', chatId)
-      this.config.save({ telegram: { allowedChatIds: [chatId] } })
-      return true
+    // Fail-closed allowlist decision — the SAME primitive the WhatsApp gate uses
+    // (allowlistPermits): reply-to-all, or an explicitly-allowed chat id, else
+    // deny. There is deliberately NO trust-on-first-use: a bot's @username is
+    // discoverable and the `telegram` workspace runs with FULL ACCESS (shell,
+    // desktop, browser, no path jail, no approval gate), so first-message pairing
+    // was remote code execution for any stranger. Pairing now requires
+    // `/pair <code>` (generated in-process, logged at startup — see `tryPair`).
+    return allowlistPermits(tg.allowAll, tg.allowedChatIds, chatId)
+  }
+
+  /**
+   * One-time code that authorises `/pair`. Regenerated on every start, held only
+   * in memory, and cleared once used — so it cannot be replayed after a restart or
+   * read out of the config file.
+   */
+  private pairingCode: string | null = null
+
+  /** Issue (and log) a pairing code when no chat is authorised yet. */
+  private ensurePairingCode(): void {
+    const tg = this.config.get().telegram
+    if (tg.allowAll || tg.allowedChatIds.length > 0) {
+      this.pairingCode = null
+      return
     }
-    return false
+    // 6 digits: enough to make guessing impractical inside one app session, short
+    // enough to type on a phone.
+    this.pairingCode = String(randomInt(100_000, 1_000_000))
+    log.warn(
+      `TELEGRAM PAIRING REQUIRED — no chat is authorised yet. Send this to your bot to claim it:\n` +
+        `    /pair ${this.pairingCode}\n` +
+        `This code is valid until Codexa restarts and can be used ONCE. Anyone who pairs gains full ` +
+        `tool access (shell/desktop/browser), so do not share it.`
+    )
+  }
+
+  /**
+   * Handle `/pair <code>`. Returns a reply for the sender.
+   *
+   * Deliberately does NOT reveal whether a code is outstanding to an unauthorised
+   * sender beyond a generic refusal, so the bot cannot be probed for pairing state.
+   */
+  private tryPair(chatId: number, text: string): string {
+    const tg = this.config.get().telegram
+    if (tg.allowedChatIds.includes(chatId)) return 'This chat is already paired.'
+    const supplied = text.replace(/^\/pair(?:@\S+)?\s*/i, '').trim()
+    if (!this.pairingCode || !supplied || supplied !== this.pairingCode) {
+      log.warn('rejected telegram pairing attempt', { chatId, hadCode: this.pairingCode !== null })
+      return 'This assistant is private and not paired with this chat.'
+    }
+    // Single use: burn the code before persisting, so two racing attempts cannot
+    // both succeed.
+    this.pairingCode = null
+    this.config.save({ telegram: { allowedChatIds: [...tg.allowedChatIds, chatId] } })
+    log.warn('paired telegram owner via /pair', { chatId })
+    reportError(this.bus, {
+      code: 'telegram.paired',
+      source: 'telegram',
+      severity: 'warning',
+      userMessage: `A Telegram chat was just paired with full tool access (chat ${chatId}). If that was not you, remove it in Settings immediately.`,
+      recoverable: true
+    })
+    return 'Paired. Codexa is online — send me a message and I\'ll get to work.'
   }
 
   /** True once the bot is running (used by media tools). */
@@ -756,6 +1470,18 @@ export class TelegramBotService implements ITelegramService {
    * deliberately bypasses grammy's streamed/chunked upload transport (unreliable
    * in the Electron main process). Throws on a non-ok API response so the caller
    * surfaces a real error instead of a silent drop.
+   *
+   * RETRIES transient transport failures (up to {@link UPLOAD_ATTEMPTS} attempts,
+   * with backoff, inside a total {@link UPLOAD_TOTAL_BUDGET_MS} deadline). The
+   * upload is the flakiest call this bridge makes, and a single blip — surfaced by
+   * undici as a bare `fetch failed` wrapping ECONNRESET/EPIPE/socket-hang-up —
+   * used to fail the whole send, while a tiny TEXT reply on the same connection
+   * succeeded. A PERMANENT failure (4xx: bad chat id, revoked token, a file the
+   * API rejects) is NOT retried: retrying only burns the budget and risks a
+   * duplicate send. Rate limits (429) honour Telegram's `retry_after`.
+   *
+   * The multipart body is rebuilt per attempt so no attempt can inherit a
+   * partially-consumed body.
    */
   private async uploadMedia(
     chatId: number,
@@ -773,34 +1499,72 @@ export class TelegramBotService implements ITelegramService {
       document: { method: 'sendDocument', field: 'document' }
     }
     const { method, field } = route[type]
-    const form = new UndiciFormData()
-    form.append('chat_id', String(chatId))
-    // Stickers reject a caption; every other type accepts one.
-    if (caption && type !== 'sticker') form.append('caption', caption)
-    // A fresh Uint8Array view (not the pooled Buffer's shared backing store) is
-    // handed to Blob so the multipart part has the exact bytes + a known length.
-    const blob = new Blob([new Uint8Array(media.bytes)], { type: media.mime })
-    form.append(field, blob, media.filename)
+    // Rebuilt per attempt: a FormData whose body was already read cannot be
+    // safely re-sent. The bytes are in memory, so this is cheap.
+    const buildForm = (): UndiciFormData => {
+      const form = new UndiciFormData()
+      form.append('chat_id', String(chatId))
+      // Stickers reject a caption; every other type accepts one.
+      if (caption && type !== 'sticker') form.append('caption', caption)
+      // A fresh Uint8Array view (not the pooled Buffer's shared backing store) is
+      // handed to Blob so the multipart part has the exact bytes + a known length.
+      const blob = new Blob([new Uint8Array(media.bytes)], { type: media.mime })
+      form.append(field, blob, media.filename)
+      return form
+    }
 
-    let res: Awaited<ReturnType<typeof undiciFetch>>
-    try {
-      res = await undiciFetch(`https://api.telegram.org/bot${token}/${method}`, {
-        method: 'POST',
-        body: form,
-        signal: AbortSignal.timeout(120_000)
-      })
-    } catch (err) {
-      throw new Error(`upload failed: ${err instanceof Error ? err.message : String(err)}`)
+    const deadline = Date.now() + UPLOAD_TOTAL_BUDGET_MS
+    let lastError = ''
+    for (let attempt = 1; attempt <= UPLOAD_ATTEMPTS; attempt++) {
+      // Never start an attempt with no budget left, and never let one attempt run
+      // past the overall deadline (so a stalled socket can't hold the tool open
+      // for attempts × per-attempt timeout).
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) break
+      const attemptTimeout = Math.min(UPLOAD_ATTEMPT_TIMEOUT_MS, remaining)
+
+      let res: Awaited<ReturnType<typeof undiciFetch>>
+      try {
+        res = await undiciFetch(`https://api.telegram.org/bot${token}/${method}`, {
+          method: 'POST',
+          body: buildForm(),
+          signal: AbortSignal.timeout(attemptTimeout)
+        })
+      } catch (err) {
+        // undici hides the real cause; describeFetchFailure unwraps the chain so
+        // the log and the final error name the ACTUAL fault (e.g. ECONNRESET).
+        lastError = describeFetchFailure(err)
+        if (!isTransientFetchError(err) || attempt === UPLOAD_ATTEMPTS) break
+        log.warn(`telegram upload attempt ${attempt}/${UPLOAD_ATTEMPTS} failed (${lastError}); retrying`)
+        await this.delay(UPLOAD_BACKOFF_MS[attempt - 1] ?? 2_000)
+        continue
+      }
+
+      let body: { ok?: boolean; description?: string } = {}
+      try {
+        body = (await res.json()) as { ok?: boolean; description?: string }
+      } catch (err) {
+        swallow(err, 'telegram.upload_body_unparsable')
+      }
+      if (res.ok && body.ok !== false) return // delivered
+
+      const described = body.description || `Telegram API returned HTTP ${res.status}`
+      lastError = described
+      // A 4xx (other than 429) is permanent — surface it immediately rather than
+      // re-sending a request the API has already rejected on its merits.
+      if (!isTransientHttpStatus(res.status) || attempt === UPLOAD_ATTEMPTS) {
+        throw new Error(described)
+      }
+      const wait = retryAfterMs(body) ?? UPLOAD_BACKOFF_MS[attempt - 1] ?? 2_000
+      log.warn(`telegram upload attempt ${attempt}/${UPLOAD_ATTEMPTS} got HTTP ${res.status} (${described}); retrying in ${wait}ms`)
+      await this.delay(wait)
     }
-    let body: { ok?: boolean; description?: string } = {}
-    try {
-      body = (await res.json()) as { ok?: boolean; description?: string }
-    } catch (err) {
-      swallow(err, 'telegram.upload_body_unparsable')
-    }
-    if (!res.ok || body.ok === false) {
-      throw new Error(body.description || `Telegram API returned HTTP ${res.status}`)
-    }
+    throw new Error(`upload failed after ${UPLOAD_ATTEMPTS} attempts: ${lastError || 'unknown error'}`)
+  }
+
+  /** Await `ms` (extracted so the upload backoff is easy to stub in tests). */
+  private delay(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms))
   }
 
   /**
@@ -823,7 +1587,22 @@ export class TelegramBotService implements ITelegramService {
       // Signal inbound so the agent-comm layer can report a relayed chat's reply
       // back to the workspace agent that asked to message them (relay round-trip).
       this.bus.emit('telegram:inbound', { chatId: String(chatId), text })
-      const { taskId } = await this.chat.start('telegram', text, attachments ? { attachments } : undefined)
+      // Per-CHAT context isolation (mirrors WhatsApp's per-JID scoping). Without
+      // a `conversationId`, ChatService keys memory on the bare workspace string
+      // `telegram`, so EVERY chat and group shared ONE memory window and ONE
+      // rolling digest: the model saw other chats' turns (wrong-context, invented
+      // answers) and that single unbounded scope hit compaction far sooner — which
+      // is what made replies drift as the conversation grew. Scoping per chat also
+      // gives each chat its own durable session binding, so a restart resumes the
+      // right conversation instead of a merged one.
+      // Measure THIS chat's register from the owner's own messages and hand the
+      // model concrete numbers. Without it "keep it short" has no calibration and
+      // a two-word question gets a desktop-length answer back.
+      const style = this.recordAndRenderStyle(chatId, text)
+      const { taskId } = await this.chat.start('telegram', style ? `${style}\n\n[New message] ${text}` : text, {
+        conversationId: String(chatId),
+        ...(attachments ? { attachments } : {})
+      })
       this.taskChat.set(taskId, chatId)
       this.taskBuf.set(taskId, '')
       this.armWatchdog(taskId, chatId)
@@ -856,6 +1635,29 @@ export class TelegramBotService implements ITelegramService {
   }
 
   /**
+   * Record this inbound message as a style sample and return the rendered
+   * "write like this" block for the chat ('' until enough samples exist).
+   *
+   * Only INBOUND text is sampled. On Telegram inbound IS the owner, so this is
+   * literally a measurement of how they write — and sampling only one side avoids
+   * the feedback loop that measuring the agent's own replies would create (see
+   * `@shared/replyStyle`).
+   */
+  private recordAndRenderStyle(chatId: number, text: string): string {
+    const samples = this.styleSamples.get(chatId) ?? []
+    samples.push(text)
+    if (samples.length > STYLE_SAMPLE_DEPTH) samples.splice(0, samples.length - STYLE_SAMPLE_DEPTH)
+    if (!this.styleSamples.has(chatId) && this.styleSamples.size >= MAX_STYLE_CHATS) {
+      // Evict the oldest-seen chat so a bot in many chats can't grow this forever.
+      const oldest = this.styleSamples.keys().next().value
+      if (oldest !== undefined) this.styleSamples.delete(oldest)
+    }
+    this.styleSamples.set(chatId, samples)
+    const style = deriveReplyStyle(samples)
+    return style ? renderReplyStyleBlock(style, 'your owner') : ''
+  }
+
+  /**
    * Download an inbound Telegram file (photo or image document) into a bounded
    * `data:` URL so it reaches the vision model through the SAME normalized path
    * as a screenshot (ChatService attachment → the ProviderService.stream() preflight gateway).
@@ -863,6 +1665,23 @@ export class TelegramBotService implements ITelegramService {
    * timeout + size cap. Best-effort: returns null on any failure / oversize, so
    * the caller falls back to the text label alone (no thrown handler).
    */
+  /**
+   * Transcribe base64 audio (a downloaded voice note / audio clip) to text via
+   * the LOCAL STT worker, using the owner's configured model. Best-effort:
+   * returns null on any failure (ffmpeg/faster-whisper missing, empty speech),
+   * so the caller falls back to a plain label and the turn is never broken.
+   */
+  private async transcribeAudio(audioBase64: string): Promise<string | null> {
+    try {
+      const v = this.config.get().voice
+      const text = (await transcribe(audioBase64, v.sttModel || DEFAULT_STT_MODEL, v.sttTimeoutMs)).trim()
+      return text || null
+    } catch (err) {
+      log.warn('telegram voice transcription failed', err)
+      return null
+    }
+  }
+
   private async downloadInbound(
     fileId: string,
     mime: string,
@@ -870,24 +1689,47 @@ export class TelegramBotService implements ITelegramService {
     kind: 'image' | 'file'
   ): Promise<ChatAttachment | null> {
     if (!this.bot || !this.activeToken) return null
-    try {
-      const file = await this.bot.api.getFile(fileId)
-      const path = file.file_path
-      if (!path) return null
-      // Telegram advertises the size — skip an oversized file before fetching.
-      if (file.file_size && file.file_size > MAX_INBOUND_IMAGE_BYTES) return null
-      const url = `https://api.telegram.org/file/bot${this.activeToken}/${path}`
-      const res = await fetch(url, { signal: AbortSignal.timeout(20_000) })
-      if (!res.ok) return null
-      const buf = Buffer.from(await res.arrayBuffer())
-      if (buf.length === 0 || buf.length > MAX_INBOUND_IMAGE_BYTES) return null
-      const clean = mime.split(';')[0]?.trim() || (kind === 'image' ? 'image/jpeg' : 'application/octet-stream')
-      const safeMime = kind === 'image' ? (/^image\//i.test(clean) ? clean : 'image/jpeg') : clean
-      return { name, mime: safeMime, kind, dataUrl: `data:${safeMime};base64,${buf.toString('base64')}` }
-    } catch (err) {
-      log.warn('inbound telegram media download failed', err)
-      return null
+    const bot = this.bot
+    const token = this.activeToken
+    // Retry TRANSIENT failures (a getFile hiccup, a slow/interrupted file fetch).
+    // Telegram's file endpoint is occasionally flaky and a single 20s attempt was
+    // dropping legitimate media, leaving the agent only a text label — which it
+    // then blindly re-tried at the turn level (the reported "data not downloading,
+    // it tries multiple times"). A bounded retry with backoff + a longer timeout
+    // downloads reliably; a definitively OVERSIZE file is a PERMANENT skip.
+    const ATTEMPTS = 3
+    let lastErr: unknown = null
+    for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
+      try {
+        const file = await bot.api.getFile(fileId)
+        const filePath = file.file_path
+        if (!filePath) return null // no downloadable path → permanent, don't retry
+        // Telegram advertises the size — an oversized file is a PERMANENT skip.
+        if (file.file_size && file.file_size > MAX_INBOUND_IMAGE_BYTES) {
+          log.warn('inbound telegram media skipped (oversize)', { fileSize: file.file_size, cap: MAX_INBOUND_IMAGE_BYTES })
+          return null
+        }
+        const url = `https://api.telegram.org/file/bot${token}/${filePath}`
+        const res = await fetch(url, { signal: AbortSignal.timeout(45_000) })
+        if (!res.ok) throw new Error(`file fetch HTTP ${res.status}`)
+        const buf = Buffer.from(await res.arrayBuffer())
+        if (buf.length === 0) throw new Error('empty file body')
+        // Oversize only discoverable after download → permanent skip, no retry.
+        if (buf.length > MAX_INBOUND_IMAGE_BYTES) {
+          log.warn('inbound telegram media skipped (oversize after download)', { bytes: buf.length })
+          return null
+        }
+        const clean = mime.split(';')[0]?.trim() || (kind === 'image' ? 'image/jpeg' : 'application/octet-stream')
+        const safeMime = kind === 'image' ? (/^image\//i.test(clean) ? clean : 'image/jpeg') : clean
+        return { name, mime: safeMime, kind, dataUrl: `data:${safeMime};base64,${buf.toString('base64')}` }
+      } catch (err) {
+        lastErr = err
+        // Backoff before the next attempt (500ms, then 1000ms).
+        if (attempt < ATTEMPTS) await new Promise((r) => setTimeout(r, 500 * attempt))
+      }
     }
+    log.warn(`inbound telegram media download failed after ${ATTEMPTS} attempts`, lastErr)
+    return null
   }
 
   private onAgentEvent(ev: AgentEvent): void {
@@ -895,10 +1737,41 @@ export class TelegramBotService implements ITelegramService {
     const chatId = this.taskChat.get(ev.taskId)
     if (chatId === undefined) return
 
+    // Keep-alive: the watchdog is an IDLE timer, not a hard task deadline. Any
+    // progress event for this task re-arms it, so a long but ACTIVE task runs to
+    // completion and only a truly STALLED task (no events for the whole window)
+    // is force-cancelled. Without this, a legitimate multi-step task was cut off
+    // at 5 minutes mid-work — which looked like "it stopped, I have to say
+    // continue every time".
+    if (ev.type !== 'done' && ev.type !== 'error') this.bumpWatchdog(ev.taskId)
+
     if (ev.type === 'tool_call') {
       // Stream each action as a live, edited status message so the Telegram user
       // sees the agent's steps as they happen (best-effort; never blocks the turn).
       this.pushStep(ev.taskId, chatId, summarizeToolCall(ev.name, ev.input))
+      return
+    }
+
+    // Remember the turn's token budget so `/context` can answer between turns.
+    // Recorded per chat: the task that produced it is gone by the time the owner
+    // asks, and this is the only place the authoritative figures cross the bus.
+    if (ev.type === 'context_breakdown') {
+      this.contextByChat.set(chatId, {
+        contextWindow: ev.contextWindow,
+        compactionThreshold: ev.compactionThreshold,
+        historyTokens: ev.historyTokens ?? 0,
+        historyTrigger: ev.historyTrigger ?? 0,
+        systemPrompt: ev.systemPrompt,
+        memory: ev.memory,
+        skills: ev.skills,
+        tools: ev.tools,
+        mcp: ev.mcp,
+        at: Date.now()
+      })
+      if (this.contextByChat.size > MAX_STYLE_CHATS) {
+        const oldest = this.contextByChat.keys().next().value
+        if (oldest !== undefined) this.contextByChat.delete(oldest)
+      }
       return
     }
 
@@ -959,6 +1832,18 @@ export class TelegramBotService implements ITelegramService {
       this.cleanupTask(taskId)
     }, TelegramBotService.TASK_WATCHDOG_MS)
     this.taskWatchdogs.set(taskId, timer)
+  }
+
+  /** Re-arm the idle watchdog on task activity so a long-but-progressing task is
+   *  never cancelled; only a task that goes silent for the whole window is. */
+  private bumpWatchdog(taskId: string): void {
+    if (!this.taskWatchdogs.has(taskId)) return
+    const chatId = this.taskChat.get(taskId)
+    if (chatId === undefined) return
+    const existing = this.taskWatchdogs.get(taskId)
+    if (existing) clearTimeout(existing)
+    this.taskWatchdogs.delete(taskId)
+    this.armWatchdog(taskId, chatId)
   }
 
   private cleanupTask(taskId: string): void {
@@ -1073,46 +1958,161 @@ export class TelegramBotService implements ITelegramService {
   }
 
   private async send(chatId: number, text: string): Promise<void> {
-    if (!this.bot) return
+    if (!this.bot) {
+      // No bot yet (starting, or restarting after a token change) — the reply is
+      // still owed. Queue it rather than returning silently.
+      for (const part of chunkByCodepoints(text, TG_MAX)) this.queueOutbound(chatId, part)
+      return
+    }
     // A transient Telegram API/network hiccup used to SILENTLY drop the reply
     // (log-only, no retry) — the user just got nothing (S2). Retry each chunk a
-    // few times with backoff; if it still fails, surface it through the unified
-    // error contract instead of swallowing. Remaining chunks are still attempted
-    // so a single failed chunk doesn't lose the rest of a long reply.
+    // few times with backoff; a chunk that still fails is QUEUED (see
+    // `queueOutbound`) instead of discarded, so the answer survives a short
+    // outage. Remaining chunks are still attempted so a single failed chunk
+    // doesn't lose the rest of a long reply.
     let anyFailed = false
     for (const part of chunkByCodepoints(text, TG_MAX)) {
-      let delivered = false
-      for (let attempt = 0; attempt < 3 && !delivered; attempt++) {
-        try {
-          await this.bot.api.sendMessage(chatId, part)
-          delivered = true
-        } catch (err) {
-          if (attempt < 2) {
-            await new Promise((r) => setTimeout(r, 800 * (attempt + 1)))
-            continue
-          }
-          anyFailed = true
-          log.error('telegram send failed after retries:', err)
-          reportError(this.bus, {
-            code: 'telegram.send_failed',
-            source: 'telegram',
-            severity: 'error',
-            userMessage: 'Failed to deliver a Telegram reply after 3 attempts.',
-            error: err,
-            recoverable: false
-          })
-          // Additive harden+repro (§2.10): also capture the send failure as a
-          // classified degradation trace. Purely additive — the preserved
-          // `telegram.send_failed` report and the retry loop above are unchanged.
-          this.reportDegradation('reply_send', err)
-        }
-      }
+      if (!(await this.sendChunk(chatId, part))) anyFailed = true
     }
     // The send path is the most direct "can I actually talk to Telegram?" signal:
     // a clean delivery recovers the health dot to connected; a failure after
     // retries degrades it — so the UI reflects real send capability, not a stale
     // "connected" from boot.
     this.setHealth(anyFailed ? 'degraded' : 'connected', anyFailed ? 'send failed' : undefined)
+  }
+
+  /**
+   * Deliver ONE chunk with bounded retries. Returns false when it could not be
+   * delivered, having queued it for the outbox (unless it is already from there).
+   */
+  private async sendChunk(chatId: number, part: string, fromOutbox = false): Promise<boolean> {
+    const bot = this.bot
+    if (!bot) {
+      if (!fromOutbox) this.queueOutbound(chatId, part)
+      return false
+    }
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await bot.api.sendMessage(chatId, part)
+        return true
+      } catch (err) {
+        // A 4xx from Telegram is PERMANENT (blocked by the user, chat deleted,
+        // message unparseable): retrying it — now or later — cannot succeed, so it
+        // must neither burn the remaining attempts nor enter the outbox, where it
+        // would be retried forever and block the chunks behind it.
+        const permanent =
+          err instanceof GrammyError && err.error_code >= 400 && err.error_code < 500 && err.error_code !== 429
+        if (!permanent && attempt < 2) {
+          // HONOUR Telegram's own backpressure. Only the upload path did this; a
+          // rate-limited TEXT reply retried on a fixed 800/1600ms schedule that can
+          // be far shorter than the demanded wait, so its retries were guaranteed
+          // to be rejected too and the reply fell through to the outbox.
+          const wait = err instanceof GrammyError ? retryAfterMs({ parameters: err.parameters }) : null
+          if (wait !== null) log.warn(`telegram send rate-limited; honouring retry_after (${wait}ms)`)
+          await new Promise((r) => setTimeout(r, wait ?? 800 * (attempt + 1)))
+          continue
+        }
+        log.error('telegram send failed:', err)
+        if (!fromOutbox && !permanent) this.queueOutbound(chatId, part)
+        reportError(this.bus, {
+          code: 'telegram.send_failed',
+          source: 'telegram',
+          severity: 'error',
+          userMessage: permanent
+            ? 'A Telegram reply was rejected and cannot be delivered.'
+            : 'A Telegram reply could not be delivered yet; it is queued and will be retried.',
+          error: err,
+          recoverable: !permanent
+        })
+        // Additive harden+repro (§2.10): also capture the send failure as a
+        // classified degradation trace.
+        this.reportDegradation('reply_send', err)
+        return false
+      }
+    }
+    return false
+  }
+
+  /** Append an undelivered chunk to the bounded per-chat outbox and arm the retry. */
+  private queueOutbound(chatId: number, part: string): void {
+    const q = this.outbox.get(chatId) ?? []
+    q.push(part)
+    let dropped = 0
+    while (q.length > TelegramBotService.MAX_QUEUED_PER_CHAT) {
+      q.shift()
+      dropped++
+    }
+    this.outbox.set(chatId, q)
+    log.warn(`telegram reply queued for ${chatId} (${q.length} pending, ${dropped} dropped)`)
+    if (dropped > 0) {
+      reportError(this.bus, {
+        code: 'telegram.outbox_overflow',
+        source: 'telegram',
+        severity: 'error',
+        userMessage: 'The Telegram outbox reached its safety limit; the oldest pending reply was dropped.',
+        recoverable: false
+      })
+    }
+    this.armOutboxFlush()
+  }
+
+  private armOutboxFlush(): void {
+    // `outboxArming` makes the arm→flush cycle strictly NON-REENTRANT.
+    //
+    // `flushOutbox` re-arms from its own `finally` when work remains. If the timer
+    // callback runs SYNCHRONOUSLY (a fake/instant `setTimeout` — which is exactly
+    // what the retry-backoff tests install), that `finally` re-enters this method
+    // before the `this.outboxTimer` assignment below has happened, so the timer
+    // guard is still null and it recurses until the stack overflows.
+    //
+    // Checking a flag that is set BEFORE `setTimeout` is called closes that window.
+    // Under a real async timer the flag is already false when the callback fires, so
+    // behaviour is unchanged.
+    if (this.outboxTimer || this.outboxArming || this.outbox.size === 0) return
+    this.outboxArming = true
+    try {
+      const timer = setTimeout(() => {
+        this.outboxTimer = null
+        void this.flushOutbox()
+      }, TelegramBotService.OUTBOX_RETRY_MS)
+      this.outboxTimer = timer
+      // Never hold the event loop open just to retry a reply.
+      timer.unref?.()
+    } finally {
+      this.outboxArming = false
+    }
+  }
+
+  /**
+   * Re-attempt every queued chunk, oldest first, preserving order per chat. The
+   * head stays queued until it is actually delivered, so ordering is never broken
+   * by a partial flush.
+   */
+  private async flushOutbox(): Promise<void> {
+    if (this.flushingOutbox) return
+    if (!this.bot || !this.activeEnabled) {
+      this.armOutboxFlush()
+      return
+    }
+    this.flushingOutbox = true
+    try {
+      for (const [chatId, parts] of [...this.outbox.entries()]) {
+        while (parts.length > 0) {
+          const head = parts[0]
+          if (head === undefined) {
+            parts.shift()
+            continue
+          }
+          if (!(await this.sendChunk(chatId, head, true))) break
+          parts.shift()
+        }
+        if (parts.length === 0) this.outbox.delete(chatId)
+      }
+    } finally {
+      this.flushingOutbox = false
+      // Anything left means the outage continues — try again later.
+      if (this.outbox.size > 0) this.armOutboxFlush()
+    }
   }
 }
 

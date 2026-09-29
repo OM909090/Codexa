@@ -1,24 +1,28 @@
 import { app, ipcMain, dialog, BrowserWindow } from 'electron'
-import { IPC, type WindowControl, type VoiceControl, type ChatAttachment, type KgFilter, type AddMcpInput } from '@shared/ipc'
+import { stat } from 'node:fs/promises'
+import { IPC, type WindowControl, type VoiceControl, type ChatAttachment, type KgFilter, type AddMcpInput, type KnowledgeHealth } from '@shared/ipc'
+import type { GenerationSnapshotService } from '../agent/GenerationSnapshotService'
 import type { DeepPartialSettings } from '@shared/settings'
-import { isWorkspaceId, type WorkspaceId } from '@shared/types'
+import { autonomyFor, isWorkspaceId, type WorkspaceId } from '@shared/types'
 import { createLogger, logEvent } from '@shared/logger'
 import {
   KEYS,
   type IChatService, type IConfigService, type IEventBus, type IFileService, type IIslandController,
   type IMcpService, type IProviderService, type ISessionService, type ITerminalService, type IVoiceEngine,
-  type IWorkspaceService, type IAppIndexer, type IApprovalService, type IKnowledgeService,
-  type IEpisodeService, type ISubAgentService, type ArtifactPersistence, type IMarketplaceService,
-  type IOrchestrationService, type IVideoService
+  type IWorkspaceService, type IAppIndexer, type IApprovalService, type IAskService, type IKnowledgeService,
+  type IEpisodeService, type ArtifactPersistence, type IMarketplaceService,
+  type ISwarmService, type IMemoryService, type IOrchestrator,
+  type IKnowledgeFabric, type IKnowledgeFabricIngestor, type IEmbeddingService
 } from '../contracts'
 import type { Container } from '../di/Container'
-import type { CuaDriverService } from '../system/cua/CuaDriverService'
 import type { SecurityGateway } from '../security/SecurityGateway'
 import type { PathValidator } from '../security/PathValidator'
-import { IpcGuard, RateLimiter, assertTrustedIpcSender, estimatePayloadBytes } from '../security'
+import { IpcGuard, RateLimiter, assertIpcWindowAuthorized, assertTrustedIpcSender, estimatePayloadBytes } from '../security'
+import { optionalWorkspaceFilter, strictWorkspace } from './workspaceScope'
 import { sanitizeVoiceAudioPayload } from '../voice/audioPayload'
+import { DictationService } from '../voice/DictationService'
 import { sanitizeAttachments } from './attachmentFirewall'
-import { reportError } from '../core/ErrorReporter'
+import { flushPreSinkErrors, reportError } from '../core/ErrorReporter'
 import { withCorrelation } from '../core/correlation'
 import type { IChannelHealthRegistry } from '../core/channelHealth'
 import {
@@ -26,6 +30,7 @@ import {
   type IErrorLogRegistry,
   type IMetricsRegistry
 } from '../core/diagnostics'
+import type { IIssueRegistry } from '../core/controlRoom'
 import type { DocumentService } from '../documents/DocumentService'
 import type { FileViewer } from '../documents/FileViewer'
 import type { WhiteboardDrawBuffer } from '../documents/WhiteboardDrawBuffer'
@@ -43,12 +48,19 @@ export function registerIpc(c: Container): void {
   const channelHealth = c.resolve<IChannelHealthRegistry>(KEYS.channelHealth)
   const errorLog = c.resolve<IErrorLogRegistry>(KEYS.errorLog)
   const metrics = c.resolve<IMetricsRegistry>(KEYS.metrics)
+  const issues = c.resolve<IIssueRegistry>(KEYS.issues)
   const security = c.resolve<SecurityGateway>(KEYS.security)
   const paths = c.resolve<PathValidator>(KEYS.pathValidator)
   const chat = c.resolve<IChatService>(KEYS.chat)
   const session = c.resolve<ISessionService>(KEYS.session)
   const approval = c.resolve<IApprovalService>(KEYS.approval)
+  const ask = c.resolve<IAskService>(KEYS.ask)
   const provider = c.resolve<IProviderService>(KEYS.provider)
+  const memory = c.resolve<IMemoryService>(KEYS.memory)
+  // Composer dictation. A leaf with no lifecycle (no timers, no subprocess, no
+  // bus subscriptions), so it is constructed here rather than registered in the
+  // container — it holds nothing that would need disposing.
+  const dictation = new DictationService(config, provider)
   const workspace = c.resolve<IWorkspaceService>(KEYS.workspace)
   const island = c.resolve<IIslandController>(KEYS.island)
   const voice = c.resolve<IVoiceEngine>(KEYS.voice)
@@ -63,6 +75,19 @@ export function registerIpc(c: Container): void {
   // checkRate was ever called, so a flooding/abusive renderer was never
   // actually locked out).
   const guardRateLimiter = new RateLimiter()
+  c.registerDisposable('ipc-handlers', () => {
+    for (const ch of Object.values(IPC)) {
+      // SILENT-OK (Wave 2.4): IPC contains both invoke and push channel names,
+      // and removeHandler on a push channel is a no-op/throw with nothing to
+      // report — the loop is deliberately indiscriminate.
+      try {
+        ipcMain.removeHandler(ch)
+      } catch (err) {
+        void err
+      }
+    }
+    guardRateLimiter.dispose()
+  })
   const guard = new IpcGuard(guardRateLimiter)
 
   /**
@@ -88,8 +113,18 @@ export function registerIpc(c: Container): void {
    *  - voice audio — bounded by `limits.voiceAudioMaxBytes`, checked in-handler.
    */
   const PAYLOAD_CAPS: Readonly<Record<string, number>> = {
-    [IPC.chatSend]: 224 * 1024 * 1024,
-    [IPC.chatSendToWorkspace]: 224 * 1024 * 1024,
+    // 24 MiB, down from 224 MiB. The old ceiling was not a protection, it was a
+    // documented OOM: the check runs AFTER Electron has structured-cloned the
+    // arguments into the main process and after the renderer inflated the bytes
+    // ~33% as base64, so two concurrent 200 MB sends cost well over 500 MB of
+    // transient main-process heap before either was rejected. 24 MiB comfortably
+    // covers the real attachment caps enforced downstream (12 files, 16 MB each
+    // pre-encode) while keeping the worst case bounded.
+    //
+    // Genuinely large payloads belong on the file-handoff path (`fileWrite` +
+    // a path reference), not inside an invoke argument.
+    [IPC.chatSend]: 24 * 1024 * 1024,
+    [IPC.chatSendToWorkspace]: 24 * 1024 * 1024,
     [IPC.whiteboardSave]: 48 * 1024 * 1024,
     [IPC.whiteboardSaveDoc]: 48 * 1024 * 1024,
     [IPC.fileWrite]: 64 * 1024 * 1024,
@@ -97,21 +132,75 @@ export function registerIpc(c: Container): void {
     [IPC.voiceAudioInterim]: 64 * 1024 * 1024
   }
 
-  // Trusted-sender gate + guard + error boundary applied to EVERY channel: each
-  // invoke must originate from the main frame of one of our own renderer entry
-  // points (never a subframe, never an arbitrary page), pass the lockout/
-  // allow-list checks, and any thrown error is logged in full but returned to
-  // the renderer as a message only (no stack/internal paths leak).
+  /**
+   * Default per-window rate limit applied to EVERY channel, in calls per 10s.
+   *
+   * Rate limiting used to be opt-in: a handler called `rl(...)` or it did not,
+   * and roughly 40% did not — including `permissions:set`, `toolApprovalRespond`,
+   * `swarmCancel`, `voiceControl`, `terminalResize` and `terminalKill`. An opt-in
+   * control that is missing from the privileged handlers is the wrong way round.
+   *
+   * This is a ceiling, not a policy: it is high enough that no interactive use
+   * can reach it, and handlers that need a TIGHTER limit still call `rl()`
+   * explicitly (which is additive — both counters apply).
+   */
+  const DEFAULT_RATE_LIMIT = 300
+  const DEFAULT_RATE_WINDOW_MS = 10_000
+
+  /**
+   * Channels exempt from the default ceiling because they are legitimately
+   * high-frequency streams driven by input events rather than user intent.
+   * Each still has its own explicit `rl()` where a tighter bound is wanted.
+   */
+  const RATE_EXEMPT: ReadonlySet<string> = new Set<string>([
+    IPC.voiceAudioInterim,
+    IPC.whiteboardPullDraw
+  ])
+
+  /**
+   * The Container-registered window identities, read at INVOKE time.
+   *
+   * Not captured once at registration: `registerIpc` runs after both windows are
+   * registered today, but a window can be destroyed and (for the island) hidden/
+   * shown across a session, and a stale captured reference would keep authorizing
+   * a window that no longer exists.
+   */
+  const registeredWindows = (): { main: BrowserWindow | null; island: BrowserWindow | null } => ({
+    main: c.resolveOptional<BrowserWindow>(KEYS.windowMain) ?? null,
+    island: c.resolveOptional<BrowserWindow>(KEYS.windowIsland) ?? null
+  })
+
+  // Trusted-sender gate + window-ROLE authorization + guard + error boundary
+  // applied to EVERY channel: each invoke must originate from the main frame of
+  // one of our own renderer entry points (never a subframe, never an arbitrary
+  // page), must come from a window whose ROLE is allowed to call that specific
+  // channel, must pass the lockout/allow-list checks, and any thrown error is
+  // logged in full but returned to the renderer as a message only (no stack or
+  // internal paths leak).
+  //
+  // Role authorization is the addition. Sender trust answers "is this one of our
+  // renderer entries?" — and BOTH windows are, because both load the same
+  // privileged preload. So the 220×420 always-on-top island pill, whose renderer
+  // genuinely calls seven channels, could invoke `file:write`, `terminal:create`,
+  // `project:open` and `permissions:set`. It runs before the guard checks so an
+  // unauthorized window's call is refused before it consumes any budget.
   const handle: typeof ipcMain.handle = (channel, listener) => {
     guard.registerChannel(channel, { maxPayloadBytes: PAYLOAD_CAPS[channel] ?? DEFAULT_CHANNEL_PAYLOAD_CAP })
     ipcMain.handle(channel, async (e, ...args) => {
       assertTrustedIpcSender(e, channel)
+      assertIpcWindowAuthorized(e.sender, channel, registeredWindows())
       guard.checkLockout(e.sender.id)
       guard.checkChannel(e.sender.id, channel)
       // Payload ceiling — previously DEAD (`checkPayloadSize` had zero call
       // sites, so no invoke was size-bounded at all). Enforced here for every
       // channel so it cannot be forgotten per handler.
       guard.checkPayloadSize(e.sender.id, channel, estimatePayloadBytes(args))
+      // Default rate ceiling for EVERY channel (see DEFAULT_RATE_LIMIT). Applied
+      // here rather than per handler so a new or privileged channel cannot ship
+      // without one — which is how `permissions:set` came to have no limit at all.
+      if (!RATE_EXEMPT.has(channel)) {
+        guard.checkRate(e.sender.id, `${channel}#default`, DEFAULT_RATE_LIMIT, DEFAULT_RATE_WINDOW_MS)
+      }
       // Establish the correlation scope for the whole handler: every structured
       // log line and every `swallow()` reached from this invoke — however many
       // awaits deep — is stamped `ch=<channel>`, so a failure inside a service
@@ -127,16 +216,38 @@ export function registerIpc(c: Container): void {
     })
   }
 
-  /** Coerce an untrusted Rect to finite, non-negative numbers so a malformed
-   *  payload can't push NaN into the view layer (which can throw). */
-  const sanitizeRect = (v: unknown): import('@shared/types').Rect => {
-    const r = (typeof v === 'object' && v !== null ? v : {}) as Record<string, unknown>
-    const n = (x: unknown): number => (typeof x === 'number' && Number.isFinite(x) && x >= 0 ? Math.min(x, 100_000) : 0)
-    return { x: n(r.x), y: n(r.y), width: n(r.width), height: n(r.height) }
-  }
 
-  const ws = (v: unknown): WorkspaceId => (isWorkspaceId(v) ? v : 'assistant')
-  const str = (v: unknown): string => (typeof v === 'string' ? security.clamp(v, 100_000) : '')
+  /** Coerce an untrusted, CALLER-SUPPLIED workspace selector — throwing on
+   *  anything unrecognized.
+   *
+   *  This replaced a fail-OPEN `ws()` that mapped any unknown value to
+   *  `assistant`, the owner's most privileged surface. Sixteen channels take a
+   *  workspace from the renderer, and in every one of them the value selects a
+   *  capability: a memory scope, a tool policy, a filesystem root, a transcript,
+   *  an access flag. A renderer that sends `'whatsap'` (typo), `{}` (shape bug) or
+   *  `undefined` (mount race) has to get an error, not the owner's data.
+   *
+   *  The policy of which channels are strict — and the deliberately-empty set of
+   *  channels where permissiveness would be legitimate — lives in
+   *  `workspaceScope.ts` and is pinned by `ipc-workspace-scope.test.ts`. Optional
+   *  workspace FILTERS (list-everything reads) use `optionalWorkspaceFilter`,
+   *  which widens a result set instead of choosing a scope. */
+  const wsStrict = (v: unknown, channel: string): WorkspaceId => strictWorkspace(v, channel)
+  /**
+   * Clamp an untrusted string AND strip the control characters that corrupt
+   * downstream sinks.
+   *
+   * The clamp alone was not enough: these values reach the persisted log, the
+   * agent's prompt and (for some) a terminal. A raw `\r`/`\x1b[2J` lets a renderer
+   * forge log lines or repaint a terminal, and a NUL truncates C-string consumers
+   * mid-value. Tab and newline are preserved — they are legitimate in message text
+   * and the log sink already collapses whitespace per field.
+   */
+  const str = (v: unknown): string => {
+    if (typeof v !== 'string') return ''
+     
+    return security.clamp(v.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ''), 100_000)
+  }
   /** Coerce an untrusted list/paging limit to a sane bounded integer so a
    *  renderer bug (or a huge/negative/NaN value) can't request an unbounded
    *  scan. Falls back to `fallback` when absent/invalid. */
@@ -177,6 +288,33 @@ export function registerIpc(c: Container): void {
     }
   }))
 
+  /**
+   * The MAIN renderer announcing that it has subscribed to its push channels.
+   *
+   * Boot errors are reported before any `app:error` subscriber exists — the
+   * database above all, which reports `db.unavailable` and then runs the whole app
+   * in degraded mode — so `ErrorReporter` queues them. That queue used to be
+   * drained inside `createBackend`, BEFORE a window existed: the main-process
+   * sinks (error log, metrics) were seeded, but the `app:error` push went to a
+   * renderer that had not been created, let alone mounted its listener. The single
+   * most diagnostic report we produce never reached a toast.
+   *
+   * Draining here instead means the renderer has provably subscribed first. Only
+   * the main window may call this (the window-role gate above refuses the island
+   * and any auxiliary window), and `flushPreSinkErrors` splices the queue, so a
+   * remount/reload replays nothing twice. `flushed` additionally records that the
+   * boot replay already happened, so the diagnostics/metrics seeding is a
+   * once-per-boot event rather than a per-mount one.
+   */
+  let bootErrorsReplayed = false
+  handle(IPC.rendererReady, () => {
+    if (bootErrorsReplayed) return { replayed: 0 }
+    bootErrorsReplayed = true
+    const replayed = flushPreSinkErrors(bus)
+    if (replayed > 0) log.info(`replayed ${replayed} boot error report(s) to the main renderer`)
+    return { replayed }
+  })
+
   // Renderer → main structured log. Closes the "renderer never logs" gap so
   // route/view changes and UI faults land in the same persisted trace as the
   // backend. Hardened against an abusive/looping renderer: rate-limited, the
@@ -207,8 +345,11 @@ export function registerIpc(c: Container): void {
   // WhatsApp/Telegram via the existing media tools. The image bytes are written
   // through DocumentService (same jail + PathValidator firewall + size cap as
   // every other document write), scoped to the workspace.
-  handle(IPC.whiteboardSave, async (_e, w: unknown, dataUrl: unknown) => {
-    const workspace = ws(w)
+  handle(IPC.whiteboardSave, async (e, w: unknown, dataUrl: unknown) => {
+    // Rate-limited: this decodes a multi-MB data URL and writes a file, so an
+    // unthrottled caller could pin a core and fill the disk.
+    rl(e, 'whiteboard:save', 60)
+    const workspace = wsStrict(w, 'whiteboard:save')
     // `body()`, NOT `str()`: str() clamps to 100 000 chars, which is far smaller
     // than any real whiteboard PNG. The clamp truncated the data URL mid-base64,
     // the regex below still matched (the remaining prefix is all valid base64
@@ -232,30 +373,44 @@ export function registerIpc(c: Container): void {
   // workspace's shared board file (so a diagram drawn by the tldraw MCP server /
   // file tools appears); save persists the canvas' current snapshot back to it.
   const wbDocs = c.resolve<DocumentService>(KEYS.documents)
-  handle(IPC.whiteboardLoadDoc, (_e, w: unknown) => wbDocs.readWhiteboard(ws(w)))
-  handle(IPC.whiteboardSaveDoc, (_e, w: unknown, json: unknown) => {
+  handle(IPC.whiteboardLoadDoc, (_e, w: unknown) => wbDocs.readWhiteboard(wsStrict(w, 'whiteboard:load-doc')))
+  handle(IPC.whiteboardSaveDoc, (e, w: unknown, json: unknown) => {
+    // Same rationale as whiteboard:save ??? a large document write per call.
+    rl(e, 'whiteboard:save-doc', 60)
     // Same reason as whiteboard:save above — `str()` clamped the .tldr snapshot
     // to 100 000 chars, writing syntactically invalid JSON OVER the user's saved
     // board. A truncated document is worse than a rejected one, so take the body
     // verbatim and let the (now reachable) size guard reject genuinely huge ones.
     const doc = body(json)
     if (doc.length > 40 * 1024 * 1024) throw new Error('whiteboard document too large')
-    return wbDocs.writeWhiteboard(doc, ws(w))
+    return wbDocs.writeWhiteboard(doc, wsStrict(w, 'whiteboard:save-doc'))
   })
   // Drain the workspace's buffered agent draw spec(s) (mount-race safe): the
   // whiteboard_draw tool enqueues here + pokes; the open canvas pulls on mount
   // and on each poke, then creates editable tldraw shapes on the shared board.
   const wbDraws = c.resolveOptional<WhiteboardDrawBuffer>('whiteboard.draws')
-  handle(IPC.whiteboardPullDraw, (_e, w: unknown) => (wbDraws ? wbDraws.drain(ws(w)) : []))
+  handle(IPC.whiteboardPullDraw, (e, w: unknown) => {
+    // EXPLICIT limit. This channel is exempt from the default per-channel ceiling
+    // because the canvas pulls on mount and on every agent poke, which is
+    // legitimately bursty — but "exempt from the default" had been read as "no
+    // limit at all", leaving the one drain channel with an unbounded call rate. A
+    // drain both mutates the buffer and returns its contents, so an unthrottled
+    // caller can spin the main process and starve every other invoke. 600 per 10s
+    // is two orders of magnitude above any real mount/poke pattern.
+    rl(e, 'whiteboard:pull-draw', 600)
+    return wbDraws ? wbDraws.drain(wsStrict(w, 'whiteboard:pull-draw')) : []
+  })
 
   // Export a live artifact (a render_document's streamed content) to a real
   // PDF/DOCX in the workspace's artifacts/ folder, then reveal it in the viewer.
   // Markdown exports as a rich document; every other kind (code/mermaid/svg/html)
   // is wrapped in a fenced block so its SOURCE is preserved in the document.
   // Never throws to the renderer — a failure returns { ok:false } for a toast.
-  handle(IPC.artifactExport, async (_e, raw: unknown) => {
+  handle(IPC.artifactExport, async (e, raw: unknown) => {
+    // Renders + writes a document (PDF/DOCX) per call ??? expensive, so bounded.
+    rl(e, 'artifact:export', 30)
     const input = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
-    const workspace = ws(input.workspace)
+    const workspace = wsStrict(input.workspace, 'artifact:export')
     const kind = str(input.kind) || 'markdown'
     const title = security.clamp(str(input.title) || 'artifact', 200)
     const content = str(input.content)
@@ -283,11 +438,23 @@ export function registerIpc(c: Container): void {
   // files are rendered in this window rather than a separate WebContentsView.
   // `e.sender` is the invoking renderer's webContents; a failure returns null.
   handle(IPC.windowCaptureRegion, async (e, r: unknown) => {
+    // A screen capture per call. Unbounded, this is both a CPU sink and a way to
+    // continuously exfiltrate window contents.
+    // 20 per 10s, down from 120. This is a user gesture (drag a region, click
+    // capture) — a dozen per minute is already generous — and each call returns a
+    // full PNG data URL. At the old limit an unbounded rectangle could stream
+    // roughly 288 MB/min of window contents out through the bridge.
+    rl(e, 'window:capture-region', 20)
     const rect = (r && typeof r === 'object' ? r : {}) as Record<string, unknown>
     const x = Math.max(0, Math.round(Number(rect.x) || 0))
     const y = Math.max(0, Math.round(Number(rect.y) || 0))
-    const width = Math.max(1, Math.round(Number(rect.width) || 0))
-    const height = Math.max(1, Math.round(Number(rect.height) || 0))
+    // CLAMP the dimensions. `capturePage` was handed whatever arrived, so
+    // `{width: 100000, height: 100000}` asked Chromium to rasterize a 10-gigapixel
+    // surface — a main-process memory spike and CPU stall from one invoke. 4096 is
+    // beyond any real display dimension, so no legitimate capture is affected.
+    const MAX_CAPTURE_PX = 4096
+    const width = Math.min(MAX_CAPTURE_PX, Math.max(1, Math.round(Number(rect.width) || 0)))
+    const height = Math.min(MAX_CAPTURE_PX, Math.max(1, Math.round(Number(rect.height) || 0)))
     try {
       const img = await e.sender.capturePage({ x, y, width, height })
       return img.isEmpty() ? null : img.toDataURL()
@@ -326,8 +493,11 @@ export function registerIpc(c: Container): void {
         if (alive(islandWin)) islandWin.showInactive()
         // Entering the island auto-starts the hands-free voice experience:
         // the agent greets, then continuous wake-word listening begins. No
-        // manual mic click. (No-op when voice is disabled.)
-        voice.enterIslandMode()
+        // manual mic click. (No-op when voice is disabled.) The island binds to
+        // the workspace the user is currently in, so the spoken conversation
+        // continues THAT workspace's active session/context rather than a fixed
+        // one.
+        voice.enterIslandMode(workspace.active())
         break
       case 'restore':
         if (alive(islandWin)) islandWin.hide()
@@ -355,12 +525,22 @@ export function registerIpc(c: Container): void {
 
   // ── chat ────────────────────────────────────────────────────────────────────
   handle(IPC.chatSend, (e, text: string, atts: unknown) => { rl(e, 'chat:send', 40); return chat.start('assistant', str(text), { attachments: attachments(atts) }) })
-  handle(IPC.chatSendToWorkspace, (e, w: unknown, text: string, atts: unknown) => { rl(e, 'chat:send-ws', 40); return chat.start(ws(w), str(text), { attachments: attachments(atts) }) })
+  handle(IPC.chatSendToWorkspace, (e, w: unknown, text: string, atts: unknown) => { rl(e, 'chat:send-ws', 40); return chat.start(wsStrict(w, 'chat:send-ws'), str(text), { attachments: attachments(atts) }) })
   handle(IPC.chatCancel, (_e, taskId: string) => chat.cancel(str(taskId)))
-  handle(IPC.chatCancelWorkspace, (_e, w: unknown) => chat.cancelWorkspace(ws(w)))
+  handle(IPC.chatCancelWorkspace, (_e, w: unknown) => chat.cancelWorkspace(wsStrict(w, 'chat:cancel-workspace')))
+  // Conversation revert: truncate a turn (+ everything after) from the transcript
+  // and the live LLM window. `conversationId` is optional (bare-key workspaces
+  // pass undefined); the index is coerced to a non-negative integer.
+  handle(IPC.chatRevertTo, (e, w: unknown, conversationId: unknown, index: unknown) => {
+    rl(e, 'chat:revert-to', 60)
+    const cid = typeof conversationId === 'string' && conversationId ? str(conversationId) : undefined
+    const idx = typeof index === 'number' && Number.isFinite(index) && index >= 0 ? Math.floor(index) : -1
+    if (idx < 0) return { text: '' }
+    return chat.revertTo?.(wsStrict(w, 'chat:revert-to'), cid, idx) ?? { text: '' }
+  })
 
   // ── workspace ─────────────────────────────────────────────────────────────
-  handle(IPC.workspaceSwitch, (_e, w: unknown) => workspace.switch(ws(w)))
+  handle(IPC.workspaceSwitch, (_e, w: unknown) => workspace.switch(wsStrict(w, 'workspace:switch')))
 
   // ── permissions (per-workspace Full-Access toggle) ──────────────────────────
   // Runtime-only holder (registered by the composition root). `set` flips a
@@ -368,8 +548,48 @@ export function registerIpc(c: Container): void {
   // no jail). Never persisted — resets to "ask" on restart.
   const access = c.resolveOptional<{ full: Partial<Record<WorkspaceId, boolean>> }>(KEYS.access)
   handle(IPC.permissionsGet, () => ({ ...(access?.full ?? {}) }))
-  handle(IPC.permissionsSet, (_e, w: unknown, full: unknown) => {
-    if (access) access.full[ws(w)] = Boolean(full)
+  /**
+   * Set the Full-Access flag for one workspace (the composer's Ask/Full toggle).
+   *
+   * This is the single most privileged channel in the app: `full` disables the
+   * filesystem jail, the approval prompt and the credential deny-scan for that
+   * workspace. It had NO rate limit, NO workspace validation beyond a
+   * fail-OPEN `ws()`, and no record that it happened — so any script running in
+   * the renderer (an XSS in rendered content, a compromised dependency) could
+   * silently grant itself full system reach and then act, with the UI toggle
+   * still displaying "Ask".
+   *
+   * Three changes:
+   *  1. `wsStrict` — a malformed workspace is an error, not a grant on the
+   *     owner's primary surface;
+   *  2. a tight rate limit — a legitimate user toggles this a handful of times,
+   *     never in a loop;
+   *  3. every transition is logged at warn with the workspace and direction, so
+   *     a grant the user did not make is visible after the fact.
+   *
+   * A grant is also refused outright for a workspace that is not owner-driven:
+   * `WORKSPACE_AUTONOMY` decides who may hold this flag, so a stale renderer (or
+   * a forged call) cannot mark `whatsapp` full and have any later check honour it.
+   */
+  handle(IPC.permissionsSet, (e, w: unknown, full: unknown) => {
+    rl(e, 'permissions:set', 20, 60_000)
+    if (!access) return
+    const target = wsStrict(w, 'permissions:set')
+    const next = Boolean(full)
+    if (next && autonomyFor(target) !== 'prompt') {
+      // Only the workspaces that HAVE an owner-answerable prompt can have that
+      // prompt waived. Telegram is auto-approved by design and does not read the
+      // flag; whatsapp must never be full.
+      log.warn(`refused Full-Access grant for non-prompt workspace "${target}"`)
+      logEvent('permissions', 'grant_refused', { workspace: target }, 'warn')
+      return
+    }
+    const prev = access.full[target] === true
+    access.full[target] = next
+    if (prev !== next) {
+      log.warn(`Full-Access ${next ? 'GRANTED' : 'revoked'} for workspace "${target}"`)
+      logEvent('permissions', next ? 'granted' : 'revoked', { workspace: target }, 'warn')
+    }
   })
 
   // ── sessions ──────────────────────────────────────────────────────────────
@@ -389,34 +609,50 @@ export function registerIpc(c: Container): void {
     rl(e, 'diagnostics:snapshot', 120)
     return diagnosticsSnapshot(errorLog, metrics)
   })
+  // Control Room: the agent-reported-issue ring. Same read-only in-memory shape
+  // as diagnostics (no DB). The rest of the Control Room reuses existing getters
+  // (diagnostics, usage:stats, agent:comm) rather than adding channels here.
+  handle(IPC.reportedIssues, (e) => {
+    rl(e, 'controlroom:issues', 120)
+    return issues.snapshot()
+  })
   // Seeds useAgentComm() with recent inter-agent exchanges before it subscribes
   // to the live agent:comm pushes forwarded by RendererFanout.
   handle(IPC.agentCommList, () => c.resolveOptional<import('../contracts').IAgentCommService>(KEYS.agentComm)?.recent(100) ?? [])
   handle(IPC.sessionMessages, (_e, id: string) => session.messages(str(id)))
-  handle(IPC.sessionNew, (_e, w: unknown) => session.create(ws(w)))
+  handle(IPC.sessionChildren, (e, parentSessionId: unknown) => {
+    rl(e, 'session:children', 120)
+    return session.listChildren(security.clamp(str(parentSessionId), 200))
+  })
+  handle(IPC.sessionNew, (_e, w: unknown) => session.create(wsStrict(w, 'session:new')))
   handle(IPC.sessionRestore, (_e, id: string) => session.restore(str(id)))
   // Authoritative per-workspace restore for channel views (Telegram): resolves
   // the CONTINUING session the backend owns (active → latestForWorkspace) and
   // re-emits its history, so the desktop transcript survives workspace switches
   // and reflects turns processed on the device while the view was unmounted.
-  handle(IPC.sessionRestoreWorkspace, (_e, w: unknown) => session.restoreWorkspace(ws(w)))
+  handle(IPC.sessionRestoreWorkspace, (_e, w: unknown) => session.restoreWorkspace(wsStrict(w, 'session:restore-workspace')))
   handle(IPC.usageTotal, () => session.usageTotal())
   handle(IPC.usageSession, (_e, id: string) => session.usageForSession(str(id)))
   handle(IPC.usageLastTurn, (_e, id: string) => session.lastTurnUsage(str(id)))
+  // The persisted live-context ledger for a session — what the gauge showed when
+  // the session was last used (see ContextState). Read-only; null before any turn.
+  handle(IPC.contextState, (_e, id: unknown) => {
+    const sid = typeof id === 'string' ? id.trim() : ''
+    if (!sid) return null
+    return c.resolveOptional<IOrchestrator>(KEYS.orchestrator)?.contextStateForSession?.(sid) ?? null
+  })
   handle(IPC.usageStats, () => session.usageStats())
+  // Latest cached compaction report for a workspace — seeds the per-workspace
+  // compaction dropdown on mount; live updates arrive as `compaction_report` events.
+  handle(IPC.compactionReport, (_e, w: unknown, s: unknown) =>
+    memory.getCompactionReport?.(wsStrict(w, 'compaction:report'), typeof s === 'string' && s ? s : undefined) ?? null
+  )
 
   // ── episodic memory ─────────────────────────────────────────────────────────
   const episodes = c.resolve<IEpisodeService>(KEYS.episodes)
   handle(IPC.episodesList, (_e, w: unknown, limit: unknown) =>
-    episodes.recent(isWorkspaceId(w) ? w : undefined, clampLimit(limit, 20))
+    episodes.recent(optionalWorkspaceFilter(w), clampLimit(limit, 20))
   )
-
-  // ── subagents ────────────────────────────────────────────────────────────
-  const subAgents = c.resolve<ISubAgentService>(KEYS.subAgents)
-  handle(IPC.subagentPrompt, (e, subAgentId: string, text: string) => {
-    rl(e, 'subagent:prompt', 60)
-    return subAgents.prompt(str(subAgentId), security.clamp(str(text), 8_000))
-  })
 
   // ── shared artifacts ───────────────────────────────────────────────────────
   const artifacts = c.resolveOptional<ArtifactPersistence>(KEYS.artifacts)
@@ -476,7 +712,11 @@ export function registerIpc(c: Container): void {
   handle(IPC.marketplaceCatalog, () => marketplace.catalog())
   handle(IPC.marketplaceInstall, (e, id: string) => { rl(e, 'mp:install', 30); return marketplace.install(str(id)) })
   handle(IPC.marketplaceUninstall, (_e, id: string) => marketplace.uninstall(str(id)))
-  handle(IPC.marketplaceSetEnabled, (_e, id: string, enabled: unknown) => marketplace.setEnabled(str(id), Boolean(enabled)))
+  handle(IPC.marketplaceSetEnabled, (e, id: string, enabled: unknown) => {
+    // Persists settings + can reconnect MCP servers.
+    rl(e, 'marketplace:set-enabled', 60)
+    return marketplace.setEnabled(str(id), Boolean(enabled))
+  })
   handle(IPC.marketplaceAddMcp, (e, input: unknown) => { rl(e, 'mp:add', 20); return marketplace.addMcpServer(sanitizeAddMcp(input)) })
   handle(IPC.marketplaceBrowseSkills, (e, q: unknown, sort: unknown, cursor: unknown) => {
     rl(e, 'mp:browse', 90)
@@ -519,61 +759,201 @@ export function registerIpc(c: Container): void {
   })
 
   // ── models / apps ─────────────────────────────────────────────────────────
-  handle(IPC.modelsList, () => provider.listModels())
+  handle(IPC.modelsList, (e) => {
+    // `listModels()` can fan out to one upstream GET per model to enrich missing
+    // context windows, so an unthrottled caller turns a UI refresh into a
+    // hundreds-of-requests burst against the provider.
+    rl(e, 'models:list', 30)
+    return provider.listModels()
+  })
+  // Authoritative active-model capabilities. Reads warm caches only (no probe),
+  // so it is safe to call on every settings change / usage event without the
+  // rate limit `models:list` needs.
+  handle(IPC.modelsActive, () => provider.activeModelInfo?.() ?? null)
   handle(IPC.appsList, (_e, query?: string) => appIndexer.list(typeof query === 'string' ? query : undefined))
 
   // ── files / project ─────────────────────────────────────────────────────────
-  handle(IPC.projectOpen, async () => {
-    // Non-parented dialog: a modal parented to a window that hosts a
-    // WebContentsView can hard-crash Electron on Linux.
-    const res = await dialog.showOpenDialog({ properties: ['openDirectory'] })
-    const dir = res.filePaths[0]
-    if (res.canceled || !dir) return null
+  // Persist an opened folder as the last project + push it onto the bounded,
+  // deduped, most-recent-first recents history so a restart can auto-reopen it
+  // and the UI can offer click-to-reimport. Paths only (never file contents).
+  const RECENTS_MAX = 12
+  const rememberProject = (dir: string): void => {
+    const prev = config.get().code
+    const recent = [dir, ...prev.recentProjects.filter((p) => p !== dir)].slice(0, RECENTS_MAX)
+    config.save({ code: { lastProjectDir: dir, recentProjects: recent } })
+  }
+  // Drop a folder from the persisted recents/last (a stale entry the user can no
+  // longer open) so it stops resurfacing in the list and on the next boot.
+  const forgetProject = (dir: string): void => {
+    const prev = config.get().code
+    if (prev.lastProjectDir !== dir && !prev.recentProjects.includes(dir)) return
+    config.save({
+      code: {
+        lastProjectDir: prev.lastProjectDir === dir ? '' : prev.lastProjectDir,
+        recentProjects: prev.recentProjects.filter((p) => p !== dir)
+      }
+    })
+  }
+  // Grant a PathValidator root + re-point the agent's file/shell/search tools at
+  // `dir` so the agent operates on the folder the user loaded (not the home dir),
+  // then record it in recents. Shared by the picker and click-to-reimport.
+  // Returns false if the grant fails (invalid/removed path) so callers surface it.
+  const pointAtProject = (dir: string): boolean => {
     try {
       paths.grantRoot(dir)
     } catch (err) {
       log.error('grantRoot failed:', err)
-      return null
+      return false
     }
-    // Re-point the agent's file/shell/search tools at the opened folder so the
-    // agent operates on the project the user just loaded (not the home dir).
     const projectRoot = c.resolveOptional<{ path: string }>(KEYS.projectRoot)
     if (projectRoot) {
       projectRoot.path = dir
       log.info('workspace root set to', dir)
     }
-    return dir
+    rememberProject(dir)
+    return true
+  }
+  handle(IPC.projectOpen, async (e) => {
+    // Opens a native picker and grants a new PathValidator root.
+    rl(e, 'project:open', 30)
+    // Non-parented dialog: a modal parented to a window that hosts a
+    // WebContentsView can hard-crash Electron on Linux.
+    const res = await dialog.showOpenDialog({ properties: ['openDirectory'] })
+    const dir = res.filePaths[0]
+    if (res.canceled || !dir) return null
+    return pointAtProject(dir) ? dir : null
+  })
+  // Re-import a KNOWN folder by path (a recents click). Validates it still exists
+  // and is a directory; a deleted/renamed folder is pruned from recents (so the
+  // list self-heals) instead of poisoning every future boot.
+  handle(IPC.projectOpenPath, async (e, p: unknown) => {
+    rl(e, 'project:open-path', 60)
+    const dir = str(p)
+    if (!dir) return null
+    // Only ever re-open a path the user ALREADY chose through the directory
+    // dialog. The handler used to call `pointAtProject(dir)` — which grants the
+    // filesystem jail a new root — for any absolute path the renderer sent, and
+    // its `existsSync` also answered "does this path exist?" for arbitrary paths,
+    // which is an oracle in its own right. Checking membership in the persisted
+    // set first makes this a re-open of a prior user decision rather than a new
+    // grant.
+    //
+    // Allow BOTH `recentProjects` AND `lastProjectDir`: on restart the renderer
+    // reopens `lastProjectDir`, but recents are bounded/rotated (RECENTS_MAX), so
+    // the last-open folder can drift OUT of the list. Refusing it then returned
+    // null, which the Code workspace surfaced as "project is no longer available"
+    // and unlinked the folder on EVERY restart. `lastProjectDir` is only ever
+    // written by `pointAtProject` (the dialog or a prior gated open), so it can
+    // never be an arbitrary renderer path — re-opening it is a re-grant of an
+    // existing user decision, exactly like the boot re-grant in createBackend.
+    const { recentProjects, lastProjectDir } = config.get().code
+    const allowed = (recentProjects ?? []).includes(dir) || (!!lastProjectDir && dir === lastProjectDir)
+    if (!allowed) {
+      log.warn('refused project:open-path for a directory that is neither in recents nor the last project')
+      logEvent('project', 'open_path_refused', {}, 'warn')
+      return null
+    }
+    try {
+      // Async stat: `existsSync`/`statSync` blocked the main process (and therefore
+      // every window's IPC and the whole event loop) on a network or spun-down disk.
+      const st = await stat(dir)
+      if (!st.isDirectory()) {
+        forgetProject(dir)
+        return null
+      }
+    } catch {
+      forgetProject(dir)
+      return null
+    }
+    return pointAtProject(dir) ? dir : null
+  })
+  handle(IPC.projectRecents, () => {
+    const { recentProjects, lastProjectDir } = config.get().code
+    return { recent: recentProjects, last: lastProjectDir || null }
   })
   handle(IPC.fileRead, (e, p: string) => { rl(e, 'file:read', 240); return file.read(str(p)) })
   handle(IPC.fileWrite, (e, p: string, content: string) => { rl(e, 'file:write', 120); return file.write(str(p), body(content)) })
   handle(IPC.fileTree, (e, root: string) => { rl(e, 'file:tree', 120); return file.tree(str(root)) })
-  handle(IPC.fileGetOpen, (_e, w: unknown) => c.resolveOptional<import('../documents/FileViewer').FileViewer>(KEYS.fileViewer)?.getOpen(ws(w)) ?? null)
+  handle(IPC.fileGetOpen, (_e, w: unknown) => c.resolveOptional<import('../documents/FileViewer').FileViewer>(KEYS.fileViewer)?.getOpen(wsStrict(w, 'file:get-open')) ?? null)
   // Per-workspace central file store (the right-side Files dock): list the
   // workspace's dedicated data folder as a tree, and open one of its files by
   // path in the render pane. Root is resolved server-side (the renderer never
   // sees the absolute root). Listing an absent/never-used store yields [].
-  const workspaceRootFor = c.resolveOptional<(w?: WorkspaceId) => string>('workspace.root')
+  const workspaceRootFor = c.resolveOptional<(w?: WorkspaceId) => string>(KEYS.workspaceRootResolver)
   handle(IPC.workspaceFilesList, async (e, w: unknown) => {
     rl(e, 'workspace:files-list', 120)
     if (!workspaceRootFor) return []
+    // wsStrict, not ws: this argument selects a FILESYSTEM ROOT. Defaulting a
+    // malformed value to `assistant` listed the owner's tree for whatever the
+    // caller actually meant.
+    const scope = wsStrict(w, 'workspace:files-list')
     try {
-      return await file.tree(workspaceRootFor(ws(w)))
+      return await file.tree(workspaceRootFor(scope))
     } catch {
       return []
     }
   })
   handle(IPC.workspaceOpenFile, (e, w: unknown, p: unknown) => {
     rl(e, 'workspace:open-file', 240)
-    return c.resolveOptional<import('../documents/FileViewer').FileViewer>(KEYS.fileViewer)?.open(str(p), ws(w)) ?? undefined
+    // wsStrict: this argument selects which jail the path is resolved inside.
+    const scope = wsStrict(w, 'workspace:open-file')
+    return c.resolveOptional<import('../documents/FileViewer').FileViewer>(KEYS.fileViewer)?.open(str(p), scope) ?? undefined
+  })
+
+  // ── generation revert / undo ────────────────────────────────────────────────
+  // A generation = one agent run (taskId). The snapshot service captured the
+  // pre-write state of every file the run touched, keyed by that id, so a run's
+  // file changes can be rolled back as a unit (or safely refused on a conflict).
+  const generationSnapshots = c.resolveOptional<GenerationSnapshotService>(KEYS.generationSnapshots)
+  handle(IPC.generationList, (_e, w?: unknown) =>
+    generationSnapshots ? generationSnapshots.list(optionalWorkspaceFilter(w)) : []
+  )
+  handle(IPC.generationRevert, (e, id: unknown, opts?: unknown) => {
+    rl(e, 'generation:revert', 60)
+    if (!generationSnapshots) {
+      return { ok: false, status: 'not-found' as const, reverted: false, restored: [], deleted: [], conflicts: [], message: 'Revert is unavailable.' }
+    }
+    const force = typeof opts === 'object' && opts !== null && (opts as { force?: unknown }).force === true
+    return generationSnapshots.apply(str(id), { force })
   })
 
   // ── terminal ──────────────────────────────────────────────────────────────
   // terminal:create is capped low (a real user opens a handful of shells); input
   // is high-volume (every keystroke) so it gets a generous window.
-  handle(IPC.terminalCreate, (e, cwd?: string) => { rl(e, 'terminal:create', 20); return terminal.create(typeof cwd === 'string' ? cwd : undefined) })
-  handle(IPC.terminalInput, (e, id: string, data: string) => { rl(e, 'terminal:input', 2000); return terminal.input(str(id), str(data)) })
-  handle(IPC.terminalResize, (_e, id: string, cols: number, rows: number) => terminal.resize(str(id), cols, rows))
-  handle(IPC.terminalKill, (_e, id: string) => terminal.kill(str(id)))
+  // A PTY belongs to the window that created it. `e.sender.id` is threaded
+  // through every call so `TerminalService` can refuse a window that asks to
+  // drive (or kill, or resize) a terminal it does not own — previously any window
+  // could write to any PTY, and those shells carry the user's full environment.
+  //
+  // `str()` is NOT used for terminal input: it strips control characters, and
+  // control characters are exactly what a terminal needs (Ctrl-C is \x03, arrow
+  // keys are escape sequences). The write is instead bounded by
+  // `MAX_INPUT_BYTES` + the per-terminal input rate limit inside the service.
+  handle(IPC.terminalCreate, (e, cwd?: string) => {
+    rl(e, 'terminal:create', 20)
+    const requested = typeof cwd === 'string' && cwd ? cwd : undefined
+    // Default to the CURRENT project root (boot-restored to the last-opened
+    // folder in createBackend), not $HOME. The Code workspace opens its terminal
+    // on mount while the renderer's project root is still resolving async, so it
+    // passed no cwd and every terminal spawned in the home dir — "the terminal is
+    // pointing to the default one" after a restart. Falling back to the granted
+    // project root here makes the shell start in the user's project immediately,
+    // regardless of when the renderer finishes restoring.
+    const projectRoot = c.resolveOptional<{ path: string }>(KEYS.projectRoot)?.path
+    return terminal.create(requested ?? projectRoot, e.sender.id)
+  })
+  handle(IPC.terminalInput, (e, id: string, data: string) => {
+    rl(e, 'terminal:input', 2000)
+    return terminal.input(str(id), typeof data === 'string' ? data : '', e.sender.id)
+  })
+  handle(IPC.terminalResize, (e, id: string, cols: number, rows: number) => {
+    rl(e, 'terminal:resize', 240)
+    return terminal.resize(str(id), cols, rows, e.sender.id)
+  })
+  handle(IPC.terminalKill, (e, id: string) => {
+    rl(e, 'terminal:kill', 60)
+    return terminal.kill(str(id), e.sender.id)
+  })
 
   // ── voice / mcp / approval ──────────────────────────────────────────────────
   handle(IPC.voiceControl, (_e, action: VoiceControl) => {
@@ -604,158 +984,138 @@ export function registerIpc(c: Container): void {
     if (!b64) return Promise.resolve()
     return voice.ingestInterim(b64)
   })
+  // The owner started / stopped talking (renderer VAD). Tiny, frequent, and on
+  // the latency path — validated, rate-limited generously, never awaited.
+  handle(IPC.voiceActivity, (e, raw: unknown) => {
+    rl(e, 'voice:activity', 240)
+    const a = raw as { phase?: unknown; duringPlayback?: unknown; kept?: unknown } | null
+    if (!a || (a.phase !== 'start' && a.phase !== 'end')) return
+    voice.activity({
+      phase: a.phase,
+      ...(a.duringPlayback === true ? { duringPlayback: true } : {}),
+      ...(a.kept === true ? { kept: true } : {})
+    })
+  })
   handle(IPC.voicePlaybackIdle, (e) => {
     rl(e, 'voice:playback-idle', 120)
     voice.onPlaybackIdle()
+  })
+  // ── dictation (speech → composer text) ──────────────────────────────────────
+  // Separate from voice:audio on purpose: that path ALWAYS ends in an agent turn
+  // plus a spoken reply. Dictation returns the transcript to the caller and does
+  // nothing else. Same payload sanitizer and cap; the partial rate matches
+  // voice:audio-interim because partials arrive at the same ~1/s cadence.
+  handle(IPC.voiceDictate, (e, audioBase64: unknown, final: unknown) => {
+    const isFinal = final === true
+    rl(e, isFinal ? 'voice:dictate' : 'voice:dictate-interim', isFinal ? 30 : 120)
+    const b64 = sanitizeVoiceAudioPayload(str(audioBase64), config.get().limits.voiceAudioMaxBytes)
+    if (!b64) {
+      log.warn('invalid or oversized voice:dictate payload dropped')
+      return Promise.resolve('')
+    }
+    return dictation.transcribeClip(b64, isFinal)
+  })
+  handle(IPC.voiceDictateRefine, (e, text: unknown) => {
+    // One call per dictation session, so a low cap is generous. It reaches the
+    // provider, hence a tighter limit than the transcription channels.
+    rl(e, 'voice:dictate-refine', 20)
+    return dictation.refine(str(text))
   })
   handle(IPC.voiceListVoices, () => voice.listVoices())
   handle(IPC.voiceCatalog, (e) => {
     rl(e, 'voice:catalog', 30)
     return voice.catalog()
   })
-  handle(IPC.voicePreview, (_e, v: string) => voice.preview(str(v)))
+  handle(IPC.voicePreview, (e, v: string) => {
+    // Each call runs a TTS synthesis pass through the local model.
+    rl(e, 'voice:preview', 30)
+    return voice.preview(str(v))
+  })
+  handle(IPC.voiceCloudProbe, (e) => {
+    // Hits the remote server's /health + /voices; cheap but network-bound.
+    rl(e, 'voice:cloud-probe', 30)
+    return voice.probeCloud()
+  })
+  handle(IPC.voiceCloudApply, (e, patch: import('@shared/types').CloudServerConfigPatch) => {
+    // Switches the server's active model / defaults (a model load can be slow).
+    rl(e, 'voice:cloud-apply', 20)
+    return voice.applyCloud(patch ?? {})
+  })
   handle(IPC.mcpList, () => mcp.list())
   handle(IPC.toolApprovalRespond, (_e, taskId: string, toolId: string, approved: boolean) =>
     approval.respond(str(taskId), str(toolId), Boolean(approved))
   )
-
-  // ── embedded browser (per-workspace views) ──────────────────────────────────
-  const browser = c.resolve<import('../contracts').IBrowserController>(KEYS.browser)
-  // Coerce the optional trailing workspace arg; an invalid/missing value falls
-  // back to the controller's default ('assistant') rather than throwing.
-  const bws = (w: unknown): WorkspaceId | undefined => (isWorkspaceId(w) ? w : undefined)
-  handle(IPC.browserNavigate, (e, url: string, w: unknown) => { rl(e, 'browser:navigate', 60); return browser.navigate(str(url), bws(w)) })
-  handle(IPC.browserSetBounds, (_e, rect: unknown, w: unknown) => browser.setBounds(sanitizeRect(rect), bws(w)))
-  handle(IPC.browserShow, (_e, visible: boolean, w: unknown) => browser.show(Boolean(visible), bws(w)))
-  handle(IPC.browserBack, (_e, w: unknown) => browser.goBack(bws(w)))
-  handle(IPC.browserForward, (_e, w: unknown) => browser.goForward(bws(w)))
-  handle(IPC.browserReload, (_e, w: unknown) => browser.reload(bws(w)))
-  handle(IPC.browserGetState, (_e, w: unknown) => browser.state(bws(w)))
-  handle(IPC.browserScreenshot, (e, w: unknown) => { rl(e, 'browser:screenshot', 60); return browser.screenshot(bws(w)) })
-  handle(IPC.browserInspectAt, (e, nx: number, ny: number, w: unknown) => {
-    rl(e, 'browser:inspect', 120)
-    return browser.inspectAt(typeof nx === 'number' ? nx : 0, typeof ny === 'number' ? ny : 0, bws(w))
+  // ask_questions: the owner's submitted answers for a pending question batch.
+  // Bounded/sanitized here (untrusted renderer payload) before it reaches the
+  // service, which resolves the parked tool call.
+  handle(IPC.askRespond, (e, id: unknown, answers: unknown) => {
+    rl(e, 'ask:respond', 120)
+    const list = Array.isArray(answers) ? answers : []
+    const clean = list.slice(0, 20).flatMap((a): import('@shared/ipc').AskAnswer[] => {
+      if (!a || typeof a !== 'object') return []
+      const rec = a as Record<string, unknown>
+      const aid = typeof rec.id === 'string' ? rec.id.slice(0, 64) : ''
+      if (!aid) return []
+      const values = Array.isArray(rec.values)
+        ? rec.values.filter((v): v is string => typeof v === 'string').slice(0, 24).map((v) => v.slice(0, 2000))
+        : []
+      const text = typeof rec.text === 'string' ? rec.text.slice(0, 8000) : undefined
+      return [{ id: aid, values, ...(text ? { text } : {}) }]
+    })
+    ask.respond(str(id), clean)
   })
-
-  // ── desktop control (cua-driver background engine) ────────────────────────
-  const cuaDriver = c.resolve<CuaDriverService>(KEYS.cuaDriver)
-  handle(IPC.desktopCuaStatus, () => cuaDriver.status())
-  // Install is heavy + touches the network (fetches trycua's official
-  // installer), so it is tightly rate-limited. It is USER-INITIATED here (the
-  // Settings button) — never auto-run.
-  handle(IPC.desktopCuaInstall, (e) => { rl(e, 'desktop:cua-install', 3, 60_000); return cuaDriver.install() })
 
   // ── whatsapp workspace ────────────────────────────────────────────────────
   const whatsapp = c.resolve<import('../contracts').IWhatsAppService>(KEYS.whatsapp)
-  handle(IPC.whatsappConnect, () => whatsapp.connect())
-  handle(IPC.whatsappDisconnect, () => whatsapp.disconnect())
+  // Connect/disconnect drive a real socket handshake and an auth-state teardown;
+  // hammering them is how the bridge ends up flapping.
+  handle(IPC.whatsappConnect, (e) => {
+    rl(e, 'whatsapp:connect', 10)
+    return whatsapp.connect()
+  })
+  handle(IPC.whatsappDisconnect, (e) => {
+    rl(e, 'whatsapp:disconnect', 10)
+    return whatsapp.disconnect()
+  })
   handle(IPC.whatsappGetState, () => whatsapp.state())
   handle(IPC.whatsappListContacts, () => whatsapp.contacts())
   handle(IPC.whatsappListMessages, (_e, jid: string) => whatsapp.messages(str(jid)))
+  // Media view: decrypt + download one message's attachment on demand. Bounded
+  // (the bridge caps size); rate-limited so a scroll can't stampede downloads.
+  handle(IPC.whatsappDownloadMedia, (e, jid: unknown, waId: unknown) => {
+    rl(e, 'whatsapp:download-media', 120)
+    return whatsapp.downloadMedia(security.clamp(str(jid), 128), security.clamp(str(waId), 256))
+  })
+  // Per-conversation context-window fill for the WhatsApp context bar: each JID
+  // owns a durable session (`whatsapp#<jid>`), so its last turn's input tokens
+  // are that conversation's window fill. Read-only, in-memory — no socket work.
+  handle(IPC.whatsappContextUsage, (e) => {
+    rl(e, 'whatsapp:context-usage', 120)
+    const orchestrator = c.resolveOptional<IOrchestrator>(KEYS.orchestrator)
+    return whatsapp.contacts().map((cn) => {
+      const scope = `whatsapp#${cn.jid}`
+      // Prefer the conversation's LEDGER reading: the same calibrated persistent
+      // context over the same usable capacity as the desktop gauge (the raw last
+      // input over the raw window disagreed with it, and swung with one-off
+      // payloads). Falls back to the last turn's input for a conversation that
+      // has not run since the ledger existed.
+      const state = orchestrator?.contextStateForScope?.(scope) ?? null
+      if (state && state.usableContext > 0) {
+        return {
+          jid: cn.jid,
+          inputTokens: state.lastInputTokens,
+          contextTokens: state.contextTokens,
+          usableContext: state.usableContext,
+          calibrated: state.calibrated
+        }
+      }
+      const sid = session.sessionForConversation(scope)
+      const last = sid ? session.lastTurnUsage(sid) : null
+      return { jid: cn.jid, inputTokens: last?.inputTokens ?? 0 }
+    })
+  })
   handle(IPC.whatsappPauseContact, (_e, jid: string, paused: boolean) => whatsapp.setPaused(str(jid), Boolean(paused)))
   handle(IPC.whatsappSetAutoReply, (_e, on: boolean) => whatsapp.setAutoReply(Boolean(on)))
-
-  // ── content studio (timeline-based video) ───────────────────────────────────
-  const video = c.resolve<IVideoService>(KEYS.video)
-  handle(IPC.videoList, (e) => {
-    rl(e, 'video:list', 120)
-    return video.list()
-  })
-  handle(IPC.videoGet, (e, id: unknown) => {
-    rl(e, 'video:get', 200)
-    return video.get(security.clamp(str(id), 80))
-  })
-  handle(IPC.videoCreate, (e, input: unknown) => {
-    rl(e, 'video:create', 30)
-    const o = (typeof input === 'object' && input !== null ? security.sanitize(input) : {}) as Record<string, unknown>
-    return video.create({
-      title: typeof o.title === 'string' ? security.clamp(o.title, 120) : undefined,
-      aspect: o.aspect === '9:16' || o.aspect === '16:9' || o.aspect === '1:1' || o.aspect === '4:5' ? o.aspect : undefined,
-      fps: typeof o.fps === 'number' ? o.fps : undefined
-    })
-  })
-  handle(IPC.videoDelete, (e, id: unknown) => {
-    rl(e, 'video:delete', 30)
-    return video.delete(security.clamp(str(id), 80))
-  })
-  // Rendering shells out to ffmpeg (can be slow) — rate-limited harder.
-  handle(IPC.videoRender, (e, id: unknown, format: unknown) => {
-    rl(e, 'video:render', 20)
-    return video.render(
-      security.clamp(str(id), 80),
-      format === 'mp4' || format === 'mov' || format === 'webm' ? { format } : undefined
-    )
-  })
-  handle(IPC.videoExport, (e, id: unknown, format: unknown, destPath: unknown) => {
-    rl(e, 'video:export', 20)
-    return video.export(security.clamp(str(id), 80), {
-      format: format === 'mp4' || format === 'mov' || format === 'webm' ? format : undefined,
-      destPath: typeof destPath === 'string' && destPath.trim() ? security.clamp(destPath, 1000) : undefined
-    })
-  })
-  // User upload: open a native picker for local media and import the chosen
-  // files into the timeline (copied into the project + added as clips). The
-  // paths come from the OS dialog (user-authorized), so they're passed straight
-  // to the service; it copies them and skips anything that isn't media.
-  handle(IPC.videoImport, async (e, id: unknown) => {
-    rl(e, 'video:import', 20)
-    const tid = security.clamp(str(id), 80)
-    if (!tid) return null
-    // Non-parented dialog: a modal parented to a window hosting a
-    // WebContentsView can hard-crash Electron on Linux (see projectOpen).
-    const res = await dialog.showOpenDialog({
-      title: 'Import media into the timeline',
-      buttonLabel: 'Import',
-      properties: ['openFile', 'multiSelections'],
-      filters: [
-        { name: 'Media', extensions: ['mp4', 'mov', 'webm', 'mkv', 'm4v', 'avi', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac'] },
-        { name: 'Video', extensions: ['mp4', 'mov', 'webm', 'mkv', 'm4v', 'avi'] },
-        { name: 'Image', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'] },
-        { name: 'Audio', extensions: ['mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac'] },
-        { name: 'All files', extensions: ['*'] }
-      ]
-    })
-    if (res.canceled || res.filePaths.length === 0) return null
-    return video.importAsset(tid, res.filePaths.slice(0, 50))
-  })
-  // Inline preview: return the last render as a data URL for the studio player.
-  handle(IPC.videoPreview, (e, id: unknown) => {
-    rl(e, 'video:preview', 40)
-    return video.previewDataUrl(security.clamp(str(id), 80))
-  })
-  // The project's asset ledger — what the studio gathered/produced for this reel.
-  handle(IPC.videoAssets, (e, id: unknown) => {
-    rl(e, 'video:assets', 200)
-    return video.listAssets(security.clamp(str(id), 80))
-  })
-  // Preview one recorded asset inline (the service jails the path to the studio
-  // root AND requires the path to be one this project actually recorded).
-  handle(IPC.videoAssetPreview, (e, id: unknown, p: unknown) => {
-    rl(e, 'video:asset-preview', 60)
-    return video.previewAssetDataUrl(security.clamp(str(id), 80), security.clamp(str(p), 1000))
-  })
-  // Effect-stack mutations from the Inspector. Params are sanitized here
-  // (prototype-pollution firewall) and re-validated against the op spec inside
-  // the service, so a renderer value can never reach ffmpeg unchecked.
-  const opParams = (v: unknown): Record<string, unknown> | undefined =>
-    typeof v === 'object' && v !== null ? (security.sanitize(v) as Record<string, unknown>) : undefined
-  handle(IPC.videoApplyOp, (e, id: unknown, clipId: unknown, op: unknown, params: unknown) => {
-    rl(e, 'video:apply-op', 120)
-    return video.applyOp(security.clamp(str(id), 80), security.clamp(str(clipId), 80), security.clamp(str(op), 60), opParams(params))
-  })
-  handle(IPC.videoUpdateOp, (e, id: unknown, clipId: unknown, opId: unknown, patch: unknown) => {
-    rl(e, 'video:update-op', 300)
-    const p = (typeof patch === 'object' && patch !== null ? security.sanitize(patch) : {}) as Record<string, unknown>
-    return video.updateOp(security.clamp(str(id), 80), security.clamp(str(clipId), 80), security.clamp(str(opId), 80), {
-      ...(p.params ? { params: opParams(p.params) } : {}),
-      ...(typeof p.enabled === 'boolean' ? { enabled: p.enabled } : {})
-    })
-  })
-  handle(IPC.videoRemoveOp, (e, id: unknown, clipId: unknown, opId: unknown) => {
-    rl(e, 'video:remove-op', 120)
-    const oid = security.clamp(str(opId), 80)
-    return video.removeOp(security.clamp(str(id), 80), security.clamp(str(clipId), 80), oid || undefined)
-  })
 
   // ── knowledge graph ─────────────────────────────────────────────────────────
   const knowledge = c.resolve<IKnowledgeService>(KEYS.knowledge)
@@ -781,6 +1141,30 @@ export function registerIpc(c: Container): void {
   handle(IPC.knowledgeReindex, (e) => {
     rl(e, 'knowledge:reindex', 4, 60_000)
     return knowledge.reindex()
+  })
+  // RAG health: the embedder, both fabric backends and the ingest progress in
+  // one read, so the Knowledge view can say WHY recall is degraded (and when it
+  // will retry) instead of the failure being invisible.
+  const knowledgeHealth = (): KnowledgeHealth => {
+    const fabric = c.resolveOptional<IKnowledgeFabric>(KEYS.knowledgeFabric)
+    const ingestor = c.resolveOptional<IKnowledgeFabricIngestor>(KEYS.knowledgeFabricIngestor)
+    const embeddings = c.resolveOptional<IEmbeddingService>(KEYS.embeddings)
+    const off = { configured: false, state: 'off' as const }
+    const base: KnowledgeHealth = fabric?.status?.() ?? { enabled: false, qdrant: off, lightrag: off }
+    return {
+      ...base,
+      ...(base.embeddings || !embeddings?.status ? {} : { embeddings: embeddings.status() }),
+      ...(ingestor ? { ingest: ingestor.status() } : {})
+    }
+  }
+  handle(IPC.knowledgeHealth, (e) => {
+    rl(e, 'knowledge:health', 120)
+    return knowledgeHealth()
+  })
+  handle(IPC.knowledgeRetryIngest, async (e) => {
+    rl(e, 'knowledge:retry-ingest', 6, 60_000)
+    await c.resolveOptional<IKnowledgeFabricIngestor>(KEYS.knowledgeFabricIngestor)?.retryNow()
+    return knowledgeHealth()
   })
 
   // Delete a session — but map its content into the knowledge graph FIRST, so
@@ -809,37 +1193,45 @@ export function registerIpc(c: Container): void {
     session.deleteSession(sid)
   })
 
-  // ── multi-agent orchestration (Swarm) ───────────────────────────────────────
-  const orchestration = c.resolve<IOrchestrationService>(KEYS.orchestration)
-  handle(IPC.orchestrationStart, (e, goal: unknown, opts: unknown) => {
-    rl(e, 'orchestration:start', 12, 60_000)
-    const o = (typeof opts === 'object' && opts !== null ? opts : {}) as { deep?: unknown; fix?: unknown; commit?: unknown }
-    return orchestration.start(security.clamp(str(goal), 2_000), {
-      deep: o.deep === true,
-      fix: o.fix === true,
-      commit: o.commit === true
-    })
+  // ── swarm (multi-agent work on the Code workspace's open project) ───────────
+  // Read-only getters plus two control verbs. There is no "start" channel on
+  // purpose: the swarm is launched by the CODE AGENT via its `swarm_dispatch`
+  // tool, so the panel's Run button just sends that agent a directive through the
+  // existing chat path. That keeps one orchestrator (a real agent making real
+  // decisions) instead of a second, hardcoded pipeline behind an IPC call.
+  const swarm = c.resolve<ISwarmService>(KEYS.swarm)
+  handle(IPC.swarmState, (e) => {
+    rl(e, 'swarm:state', 120)
+    return swarm.state()
   })
-  handle(IPC.orchestrationCancel, () => orchestration.cancel())
-  handle(IPC.orchestrationState, () => orchestration.state())
-  handle(IPC.orchestrationClear, () => orchestration.clear())
+  handle(IPC.swarmMap, (e) => {
+    rl(e, 'swarm:map', 12, 60_000)
+    return swarm.map()
+  })
+  handle(IPC.swarmTrace, (e, agentId: unknown) => {
+    rl(e, 'swarm:trace', 200)
+    return swarm.trace(security.clamp(str(agentId), 80))
+  })
+  handle(IPC.swarmSteer, (e, agentId: unknown, text: unknown) => {
+    rl(e, 'swarm:steer', 60)
+    return swarm.steer(security.clamp(str(agentId), 80), security.clamp(str(text), 8_000))
+  })
+  handle(IPC.swarmNote, (e, raw: unknown) => {
+    rl(e, 'swarm:note', 60)
+    const o = (typeof raw === 'object' && raw !== null ? security.sanitize(raw) : {}) as Record<string, unknown>
+    const refs = Array.isArray(o.refs)
+      ? o.refs.filter((r): r is string => typeof r === 'string').map((r) => security.clamp(r, 300)).slice(0, 24)
+      : []
+    return swarm.note(
+      security.clamp(str(o.section) || 'progress', 40),
+      security.clamp(str(o.title) || 'note', 160),
+      security.clamp(str(o.body), 4_000),
+      refs
+    )
+  })
+  handle(IPC.swarmCancel, () => swarm.cancel())
+  handle(IPC.swarmClear, () => swarm.clear())
 
   // Remove every handler + dispose the guard's rate limiter on shutdown so a
-  // re-init (tests / hot restart) can't hit "second handler for X" and the
-  // guard's GC interval doesn't linger.
-  c.registerDisposable('ipc-handlers', () => {
-    for (const ch of Object.values(IPC)) {
-      // SILENT-OK (Wave 2.4): IPC contains both invoke and push channel names,
-      // and removeHandler on a push channel is a no-op/throw with nothing to
-      // report — the loop is deliberately indiscriminate.
-      try {
-        ipcMain.removeHandler(ch as string)
-      } catch (err) {
-        void err
-      }
-    }
-    guardRateLimiter.dispose()
-  })
-
   log.info('ipc handlers registered')
 }

@@ -1,5 +1,36 @@
 import type { IIdentityService, ToolResult } from '../../../contracts'
 import type { Tool } from '../../types'
+import { normalizeJid } from '../../../services/waJid'
+
+/** The WhatsApp turn a tool call belongs to (see WhatsAppBridge.currentTurn). */
+export interface IdentityToolsOptions {
+  currentTurn?: (chatJid: string) => { senderJid: string; senderName: string; isOwner: boolean; isGroup: boolean } | undefined
+}
+
+/**
+ * The profile scope a WhatsApp fact belongs to. Memory is PER PERSON, not per
+ * chat: in a group, what the agent learns about a participant is stored under
+ * that participant's own scope (`whatsapp#<their jid>` — the same key as their
+ * direct chat), so Rahul is recognised in his DM and in every group alike, and
+ * two participants never share one profile. `about: "chat"` describes the group
+ * itself instead.
+ */
+function personScope(
+  input: Record<string, unknown>,
+  about: 'sender' | 'chat',
+  opts: IdentityToolsOptions
+): { scope?: string; label?: string; error?: string } {
+  const threadScope = String(input.__scope ?? '')
+  const chat = String(input.__conversationId ?? '')
+  const isGroup = chat.endsWith('@g.us')
+  if (String(input.__workspace ?? '') !== 'whatsapp' || !isGroup || about === 'chat') return { scope: threadScope }
+  const turn = opts.currentTurn?.(chat)
+  if (!turn || !turn.senderJid) return { scope: threadScope, label: 'this group' }
+  if (turn.isOwner) {
+    return { error: 'That message is from your OWNER — his profile is not editable from WhatsApp. Use about:"chat" to note something about this group.' }
+  }
+  return { scope: `whatsapp#${normalizeJid(turn.senderJid)}`, label: turn.senderName || 'this participant' }
+}
 
 /**
  * Tools that let the agent persist who it's working for and who it's talking
@@ -10,14 +41,15 @@ import type { Tool } from '../../types'
 /** Hard cap on a single durable memory note (pinned into every future prompt). */
 const MAX_NOTE_CHARS = 2_000
 
-export function createIdentityTools(identity: IIdentityService): Tool[] {
+export function createIdentityTools(identity: IIdentityService, opts: IdentityToolsOptions = {}): Tool[] {
   const rememberContact: Tool = {
     name: 'remember_contact',
     description:
-      'Save who the person in THIS chat thread is — their name, what to call them, their relationship to your ' +
-      'owner, or notes. WHEN: you learn any of that about the CONTACT you are messaging so you recognise them ' +
-      'next time (this is NOT your owner — use remember_owner for the owner). Only the fields you pass are ' +
-      'updated. RETURNS: confirmation of what is now known about them.',
+      'Save who a PERSON is — their name, what to call them, their relationship to your owner, or notes — so you ' +
+      'recognise them next time, in their direct chat AND in every group. In a direct chat it is the contact; in a ' +
+      'GROUP it is the SENDER of the message you are answering (pass about:"chat" to describe the group itself). ' +
+      'WHEN: the moment you learn any of that (they tell you, or it is obvious from the chat). Never for your ' +
+      'owner. Only the fields you pass are updated. RETURNS: confirmation of what is now known.',
     // The external contact surface only (WhatsApp). Telegram is the owner's own
     // channel, so contacts aren't tracked there — the owner uses remember /
     // remember_owner instead.
@@ -29,11 +61,19 @@ export function createIdentityTools(identity: IIdentityService): Tool[] {
         name: { type: 'string', description: "The person's name." },
         callThem: { type: 'string', description: 'What they want to be called.' },
         relation: { type: 'string', description: "Their relationship to your owner (e.g. 'brother', 'client')." },
-        notes: { type: 'string', description: 'Anything else worth remembering about them.' }
+        notes: { type: 'string', description: 'Anything else worth remembering about them.' },
+        about: {
+          type: 'string',
+          enum: ['sender', 'chat'],
+          description: 'Groups only: "sender" (default) = the person who wrote the message; "chat" = the group itself.'
+        }
       }
     },
     async run(input): Promise<ToolResult> {
-      const scope = String(input.__scope ?? '')
+      const about = input.about === 'chat' ? 'chat' : 'sender'
+      const target = personScope(input, about, opts)
+      if (target.error) return { text: target.error, isError: true }
+      const scope = target.scope ?? ''
       if (!scope || !scope.includes('#')) {
         return { text: 'No conversation scope — this tool only works inside a WhatsApp/Telegram thread.', isError: true }
       }
@@ -52,7 +92,8 @@ export function createIdentityTools(identity: IIdentityService): Tool[] {
       const known = [p.name && `name ${p.name}`, p.relation && `relation ${p.relation}`, p.callThem && `call them ${p.callThem}`]
         .filter(Boolean)
         .join(', ')
-      return { text: `Saved. I'll remember this person${known ? ` (${known})` : ''}.` }
+      const who = target.label ?? 'this person'
+      return { text: `Saved. I'll remember ${who}${known ? ` (${known})` : ''}.` }
     }
   }
 
@@ -112,6 +153,12 @@ export function createIdentityTools(identity: IIdentityService): Tool[] {
         scopeToThisChat: {
           type: 'boolean',
           description: 'If true, remember it only for the current conversation instead of globally.'
+        },
+        aboutSender: {
+          type: 'boolean',
+          description:
+            'WhatsApp groups: true = this fact is about the PERSON who wrote the message (kept with their own ' +
+            'profile, recalled in their DM and every group); false/omitted = about this group.'
         }
       },
       required: ['note']
@@ -132,8 +179,14 @@ export function createIdentityTools(identity: IIdentityService): Tool[] {
       // (memory poisoning). The owner surfaces (assistant/code/telegram) may
       // write global memories, honoring `scopeToThisChat` when the owner sets it.
       const isContactThread = String(input.__workspace ?? '') === 'whatsapp'
+      let personalScope: string | undefined
+      if (isContactThread && input.aboutSender === true) {
+        const target = personScope(input, 'sender', opts)
+        if (target.error) return { text: target.error, isError: true }
+        personalScope = target.scope
+      }
       const scope = isContactThread
-        ? threadScope || undefined
+        ? personalScope || threadScope || undefined
         : input.scopeToThisChat === true
           ? threadScope || undefined
           : undefined

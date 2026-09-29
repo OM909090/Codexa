@@ -46,6 +46,28 @@ export class Container {
     this.disposers.push({ key, fn })
   }
 
+  /**
+   * Suggested process-level allowance per registered disposer.
+   *
+   * This value only sizes the outer application shutdown deadline. It is never
+   * enforced inside {@link dispose}: timing out an individual disposer would let
+   * it keep using a dependency while the next disposer tears that dependency
+   * down. Container disposal therefore waits for each disposer to settle before
+   * descending the LIFO stack. If one never settles, the process coordinator may
+   * stop awaiting the whole operation and deliberately exit at the global
+   * deadline.
+   */
+  private static readonly DISPOSER_BUDGET_MS = 700
+
+  /**
+   * Recommended global shutdown budget derived from the current stack size.
+   * This is an operational allowance, not a guarantee that {@link dispose}
+   * resolves within it; strict dependency ordering takes precedence.
+   */
+  disposeBudgetMs(): number {
+    return this.disposers.length * Container.DISPOSER_BUDGET_MS
+  }
+
   async dispose(): Promise<void> {
     if (this.disposed) return
     this.disposed = true

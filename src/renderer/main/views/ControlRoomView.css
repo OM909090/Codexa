@@ -1,0 +1,291 @@
+.cdx-cr {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 20px 24px 40px;
+  overflow-y: auto;
+  height: 100%;
+  color: var(--cdx-text-primary);
+}
+
+.cdx-cr__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.cdx-cr__title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 18px;
+  font-weight: 600;
+  margin: 0;
+}
+
+.cdx-cr__subtitle {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  color: var(--cdx-text-secondary);
+  max-width: 60ch;
+}
+
+.cdx-cr__refresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--cdx-border);
+  background: var(--cdx-surface-2);
+  color: var(--cdx-text-secondary);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.cdx-cr__refresh:hover {
+  color: var(--cdx-text-primary);
+  border-color: var(--cdx-border-strong, var(--cdx-border));
+}
+
+/* ── overview stat strip ─────────────────────────────────────────────── */
+.cdx-cr__stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+}
+
+.cdx-cr__stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--cdx-border);
+  background: var(--cdx-surface-2);
+  position: relative;
+}
+.cdx-cr__stat-icon {
+  color: var(--cdx-text-tertiary);
+}
+.cdx-cr__stat--warn .cdx-cr__stat-icon { color: var(--cdx-state-warning); }
+.cdx-cr__stat--bad .cdx-cr__stat-icon { color: var(--cdx-state-error, var(--cdx-red-400)); }
+.cdx-cr__stat--ok .cdx-cr__stat-icon { color: var(--cdx-state-success); }
+/* UNKNOWN — the source failed to load. Deliberately neutral, never the green of
+   `--ok`: a green icon over a '—' would still read as "all good". */
+.cdx-cr__stat--unknown .cdx-cr__stat-icon { color: var(--cdx-text-tertiary); }
+.cdx-cr__stat--unknown .cdx-cr__stat-val { color: var(--cdx-text-tertiary); }
+.cdx-cr__stat-val {
+  font-size: 22px;
+  font-weight: 650;
+  line-height: 1.1;
+}
+.cdx-cr__stat-label {
+  font-size: 11.5px;
+  color: var(--cdx-text-secondary);
+}
+
+/* ── panel grid ──────────────────────────────────────────────────────── */
+.cdx-cr__grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.cdx-cr__panel {
+  border: 1px solid var(--cdx-border);
+  border-radius: 12px;
+  background: var(--cdx-surface-1);
+  padding: 14px 16px;
+  min-width: 0;
+}
+.cdx-cr__panel--wide {
+  grid-column: 1 / -1;
+}
+
+.cdx-cr__panel-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  margin: 0 0 10px;
+  color: var(--cdx-text-primary);
+}
+.cdx-cr__count {
+  margin-left: auto;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--cdx-text-tertiary);
+  background: var(--cdx-surface-3, var(--cdx-surface-2));
+  padding: 1px 8px;
+  border-radius: 999px;
+}
+
+.cdx-cr__empty {
+  font-size: 12.5px;
+  color: var(--cdx-text-tertiary);
+  margin: 6px 0;
+}
+/* "Could not load" is visually distinct from "nothing to show" — same slot, but
+   warn-coloured with an icon, so the two are never confused at a glance. */
+.cdx-cr__empty--failed {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-1, 4px);
+  color: var(--cdx-state-warning, var(--cdx-warn));
+}
+
+/* ── list items (issues / errors / relays) ───────────────────────────── */
+.cdx-cr__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 340px;
+  overflow-y: auto;
+}
+.cdx-cr__item {
+  display: flex;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--cdx-surface-2);
+  border: 1px solid var(--cdx-border);
+}
+.cdx-cr__item-body {
+  min-width: 0;
+  flex: 1;
+}
+.cdx-cr__item-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.cdx-cr__ws,
+.cdx-cr__code {
+  font-size: 11.5px;
+  font-family: var(--cdx-font-mono, monospace);
+  color: var(--cdx-text-secondary);
+}
+.cdx-cr__op {
+  font-size: 12px;
+  color: var(--cdx-text-primary);
+  font-weight: 500;
+}
+.cdx-cr__time {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--cdx-text-tertiary);
+  white-space: nowrap;
+}
+.cdx-cr__summary {
+  font-size: 12.5px;
+  color: var(--cdx-text-primary);
+  margin-top: 3px;
+  word-break: break-word;
+}
+.cdx-cr__detail {
+  font-size: 11.5px;
+  color: var(--cdx-text-secondary);
+  margin-top: 3px;
+  word-break: break-word;
+}
+.cdx-cr__detail--bad { color: var(--cdx-state-error, var(--cdx-red-400)); }
+.cdx-cr__relay-route {
+  font-size: 12px;
+  font-weight: 500;
+}
+.cdx-cr__arrow { color: var(--cdx-text-tertiary); }
+
+/* ── severity / status badges ────────────────────────────────────────── */
+.cdx-cr__badge {
+  align-self: flex-start;
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  padding: 2px 7px;
+  border-radius: 6px;
+  white-space: nowrap;
+  height: fit-content;
+}
+.cdx-cr__badge--info { background: color-mix(in srgb, var(--cdx-state-info) 18%, transparent); color: var(--cdx-state-info); }
+.cdx-cr__badge--ok { background: color-mix(in srgb, var(--cdx-state-success) 18%, transparent); color: var(--cdx-state-success); }
+.cdx-cr__badge--warn { background: color-mix(in srgb, var(--cdx-state-warning) 20%, transparent); color: var(--cdx-state-warning); }
+.cdx-cr__badge--bad { background: color-mix(in srgb, var(--cdx-state-error, var(--cdx-red-400)) 20%, transparent); color: var(--cdx-state-error, var(--cdx-red-400)); }
+
+/* ── usage ───────────────────────────────────────────────────────────── */
+.cdx-cr__usage { display: flex; flex-direction: column; gap: 12px; }
+.cdx-cr__usage-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  font-size: 12.5px;
+  color: var(--cdx-text-secondary);
+}
+.cdx-cr__usage-cols {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.cdx-cr__usage-h {
+  font-size: 11.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--cdx-text-tertiary);
+  margin: 0 0 6px;
+}
+.cdx-cr__table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.cdx-cr__table td {
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--cdx-border);
+  color: var(--cdx-text-secondary);
+}
+.cdx-cr__num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--cdx-text-primary);
+}
+
+/* ── counters ────────────────────────────────────────────────────────── */
+.cdx-cr__counters {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.cdx-cr__counter-group { min-width: 0; }
+.cdx-cr__counter-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  padding: 2px 0;
+}
+.cdx-cr__counter-key {
+  color: var(--cdx-text-secondary);
+  font-family: var(--cdx-font-mono, monospace);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cdx-cr__counter-n {
+  font-variant-numeric: tabular-nums;
+  color: var(--cdx-text-primary);
+  font-weight: 600;
+}
+
+@media (max-width: 900px) {
+  .cdx-cr__grid,
+  .cdx-cr__usage-cols,
+  .cdx-cr__counters {
+    grid-template-columns: 1fr;
+  }
+}
