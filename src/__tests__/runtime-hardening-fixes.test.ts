@@ -2,18 +2,18 @@ import { describe, it, expect, vi } from 'vitest'
 import { buildOpenAIBody } from '../main/provider/openai'
 import { IngestionCoordinator } from '../main/knowledge/IngestionCoordinator'
 import { MultimodalExtractor } from '../main/knowledge/MultimodalExtractor'
-import type { DatabaseService } from '../main/core/DatabaseService'
+import { ProviderSettings } from '../shared/settings'
 
 describe('Runtime hardening and background worker fixes', () => {
   it('omits reasoning_effort from OpenAI wire body when model does not support reasoning', () => {
-    const settings = {
+    const settings = ProviderSettings.parse({
       model: 'oc/glm-5.3-flash-free',
       baseURL: 'http://localhost:8080/v1',
       apiKey: 'test-key',
-      reasoningEffort: 'low' as const,
+      reasoningEffort: 'low',
       maxTokens: 1024,
       temperature: 0.7
-    }
+    })
     const msgs = [{ role: 'user' as const, content: 'hello' }]
     const body = buildOpenAIBody(msgs, [], settings, false, {
       contextWindow: 128_000,
@@ -27,14 +27,14 @@ describe('Runtime hardening and background worker fixes', () => {
   })
 
   it('includes reasoning_effort on OpenAI wire body when model supports reasoning', () => {
-    const settings = {
+    const settings = ProviderSettings.parse({
       model: 'openai/o3-mini',
       baseURL: 'http://localhost:8080/v1',
       apiKey: 'test-key',
-      reasoningEffort: 'low' as const,
+      reasoningEffort: 'low',
       maxTokens: 1024,
       temperature: 0.7
-    }
+    })
     const msgs = [{ role: 'user' as const, content: 'hello' }]
     const body = buildOpenAIBody(msgs, [], settings, false, {
       contextWindow: 128_000,
@@ -51,7 +51,7 @@ describe('Runtime hardening and background worker fixes', () => {
       upsertAsset: vi.fn((asset: Record<string, unknown>) => {
         capturedAsset = asset
       }),
-      asset: vi.fn((id: string) => capturedAsset)
+      asset: vi.fn((_id: string) => capturedAsset)
     }
 
     const coord = Object.create(IngestionCoordinator.prototype) as IngestionCoordinator
@@ -73,11 +73,13 @@ describe('Runtime hardening and background worker fixes', () => {
     expect(assetId).toBeTruthy()
     expect(fakeRepo.upsertAsset).toHaveBeenCalledTimes(1)
     expect(capturedAsset).toBeDefined()
-    expect(capturedAsset?.storageRef).toBeDefined()
-    expect(typeof capturedAsset?.storageRef).toBe('string')
-    expect((capturedAsset?.storageRef as string).length).toBeGreaterThan(0)
-    expect(capturedAsset?.contentHash).toBeDefined()
-    expect(typeof capturedAsset?.contentHash).toBe('string')
-    expect((capturedAsset?.contentHash as string).length).toBeGreaterThan(0)
+    // TS narrows closure-assigned variables to the initializer; re-widen here.
+    const asset = capturedAsset as unknown as Record<string, unknown>
+    expect(asset.storageRef).toBeDefined()
+    expect(typeof asset.storageRef).toBe('string')
+    expect((asset.storageRef as string).length).toBeGreaterThan(0)
+    expect(asset.contentHash).toBeDefined()
+    expect(typeof asset.contentHash).toBe('string')
+    expect((asset.contentHash as string).length).toBeGreaterThan(0)
   })
 })
