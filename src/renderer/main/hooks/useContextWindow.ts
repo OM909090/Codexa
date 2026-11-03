@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   agentEventIsForShownSession,
   parseSessionWorkspace,
@@ -261,6 +261,12 @@ export function useContextWindow(workspace: WorkspaceId): ContextWindowInfo {
    */
   const shownSessionId = useRef<string | null>(null)
   /**
+   * The hydrate generation guard — a ref (not a local) because the hydrate is
+   * shared by the session events and the mount-time prime, and a hydrate that
+   * no longer owns the generation must write nothing.
+   */
+  const hydrateGen = useRef(0)
+  /**
    * The backend's live-context LEDGER reading for the shown session — ONE number
    * for "how full is it", the same one compaction fires on. Arrives live as
    * `context_state` (after assembly, every step, every compaction) and is
@@ -393,36 +399,108 @@ export function useContextWindow(workspace: WorkspaceId): ContextWindowInfo {
   //     resetting to 0. This is the fix for the gauge collapsing to empty when
   //     switching between sessions — the fill now survives the switch because
   //     it's re-read from disk rather than kept only in volatile live state.
+  //
+  // The reset/hydrate pair is at HOOK scope (not inside the effect) so the
+  // mount-time prime below can use it too.
+  const reset = useCallback((): void => {
+    setLastInputTokens(0)
+    setLastOutputTokens(0)
+    setLastReasoningTokens(0)
+    setLastCachedTokens(0)
+    // METER B/C are LIFETIME counters, so they are zeroed ONLY here — on a
+    // genuinely new chat. A compaction never touches them (that is the whole
+    // point of keeping them separate from the live-context meter).
+    setSessionInputTokens(0)
+    setSessionOutputTokens(0)
+    setSessionReasoningTokens(0)
+    setSessionCachedTokens(0)
+    setLlmCalls(0)
+    setCompactionCount(0)
+    lastCompactionAt.current = 0
+    setPeakInputTokens(0)
+    setBreakdown(ZERO_BREAKDOWN)
+    setReportedUsableContext(0)
+    // Threshold is model-derived and repopulates on the first turn; clear it so
+    // a brand-new empty window shows no stale "compacts at" marker.
+    setReportedThreshold(0)
+    setReportedHistoryTokens(0)
+    setReportedHistoryTrigger(0)
+    // Reset the high-water: a brand-new chat must not seed a false
+    // "compacted from X%" from the previous conversation's peak.
+    setPeakSessionContextTokens(0)
+    setLedger(null)
+  }, [])
+
+  // Guards the hydrate against interleaving. It performs TWO sequential awaits
+  // and then seven setStates, so switching sessions quickly (or a `new chat`
+  // landing mid-hydrate) let an older session's numbers write over the current
+  // ones — and worse, a `reset()` could be sandwiched between the two awaits,
+  // leaving a gauge that mixed one session's last turn with another's totals.
+  // Every writer bumps this; a hydrate that no longer owns it writes nothing.
+  const hydrate = useCallback(async (id: string): Promise<void> => {
+    const mine = ++hydrateGen.current
+    const u = await codexa.getLastTurnUsage(id)
+    if (mine !== hydrateGen.current) return
+    // The second fetch is issued BEFORE any state is written, so the whole
+    // hydrate applies as one atomic batch rather than in two visible halves.
+    const s = await codexa.getSessionUsage(id)
+    if (mine !== hydrateGen.current) return
+    // The persisted live-context reading (null for a session that has not run
+    // since the ledger existed — the legacy fallback below then applies).
+    const state = typeof codexa.getContextState === 'function' ? await codexa.getContextState(id).catch(() => null) : null
+    if (mine !== hydrateGen.current) return
+    setLedger(state)
+    setLastInputTokens(u.inputTokens)
+    // Seed the peak from the session's TRUE high-water (MAX over the ledger),
+    // not the last turn — the last turn is usually smaller than the peak after
+    // a compaction, so seeding from it erased the pre-compaction level and the
+    // "compacted from X%" marker vanished on restart. `Math.max` still guards a
+    // higher live peak from being lowered by a restore.
+    setPeakInputTokens((p) => Math.max(p, u.peakInputTokens ?? u.inputTokens))
+    setLastOutputTokens(u.outputTokens)
+    setLastReasoningTokens(u.reasoningTokens)
+    setLastCachedTokens(u.cachedTokens)
+    // Resolve the model from the ledger row too, so the window (and thus the
+    // fill %) is correct for a restored session even in "auto" mode.
+    if (u.model) setActiveModelId(u.model)
+    // Cumulative session spend (persisted) so the hover reflects the whole
+    // restored session, not just turns seen live since mount. The breakdown
+    // repopulates on the next turn (it's a per-run estimate, not persisted).
+    setSessionInputTokens(s.inputTokens)
+    setSessionOutputTokens(s.outputTokens)
+    // METER B/C for the session being ADOPTED. The reasoning/cached dimensions
+    // and the call/compaction counters are live-only tallies (the ledger keeps
+    // input/output), so they restart for the adopted session rather than
+    // carrying the previous one's numbers across the switch.
+    setSessionReasoningTokens(0)
+    setSessionCachedTokens(0)
+    setLlmCalls(0)
+    setCompactionCount(0)
+    lastCompactionAt.current = 0
+    setBreakdown(ZERO_BREAKDOWN)
+    // …and DROP the per-run numbers from the session we were just showing.
+    //
+    // These four come only from `context_breakdown`, which is emitted per TURN
+    // and is not persisted, so there is nothing to hydrate them from. Leaving
+    // them behind produced the contradiction visible in the popup: a per-turn
+    // overhead of 0 with "(runs after the next message)", yet a populated
+    // "Compacts at" + "Live history" — and, worse, the fill divided THIS
+    // session's last-turn input by the PREVIOUS session's compaction threshold,
+    // so the percentage described neither session. They repopulate on this
+    // session's next turn, exactly like the breakdown above.
+    //
+    // `reportedWindow` is deliberately KEPT: the context window is a property of
+    // the MODEL, not of the conversation, so it is still correct here and holding
+    // it avoids the denominator flickering to the registry value on every switch.
+    setReportedThreshold(0)
+    setReportedHistoryTokens(0)
+    setReportedHistoryTrigger(0)
+    setReportedUsableContext(0)
+    setPeakSessionContextTokens(0)
+  }, [])
+
   useEffect(() => {
     if (!hasBridge) return
-    const reset = () => {
-      setLastInputTokens(0)
-      setLastOutputTokens(0)
-      setLastReasoningTokens(0)
-      setLastCachedTokens(0)
-      // METER B/C are LIFETIME counters, so they are zeroed ONLY here — on a
-      // genuinely new chat. A compaction never touches them (that is the whole
-      // point of keeping them separate from the live-context meter).
-      setSessionInputTokens(0)
-      setSessionOutputTokens(0)
-      setSessionReasoningTokens(0)
-      setSessionCachedTokens(0)
-      setLlmCalls(0)
-      setCompactionCount(0)
-      lastCompactionAt.current = 0
-      setPeakInputTokens(0)
-      setBreakdown(ZERO_BREAKDOWN)
-      setReportedUsableContext(0)
-      // Threshold is model-derived and repopulates on the first turn; clear it so
-      // a brand-new empty window shows no stale "compacts at" marker.
-      setReportedThreshold(0)
-      setReportedHistoryTokens(0)
-      setReportedHistoryTrigger(0)
-      // Reset the high-water: a brand-new chat must not seed a false
-      // "compacted from X%" from the previous conversation's peak.
-      setPeakSessionContextTokens(0)
-      setLedger(null)
-    }
     // The session this gauge is currently showing. `session:history` is re-emitted
     // on every restore — including `restoreWorkspace()`, which the channel views
     // call on EVERY mount — so without this a workspace switch re-hydrated the
@@ -433,78 +511,10 @@ export function useContextWindow(workspace: WorkspaceId): ContextWindowInfo {
     // Held in a ref (declared at hook scope) because the agent-event listener in
     // the effect above has to read it to reject another session's numbers.
     const shownSession = shownSessionId
-    // Guards the hydrate against interleaving. It performs TWO sequential awaits
-    // and then seven setStates, so switching sessions quickly (or a `new chat`
-    // landing mid-hydrate) let an older session's numbers write over the current
-    // ones — and worse, a `reset()` could be sandwiched between the two awaits,
-    // leaving a gauge that mixed one session's last turn with another's totals.
-    // Every writer bumps this; a hydrate that no longer owns it writes nothing.
-    const gen = { current: 0 }
-    const hydrate = async (id: string): Promise<void> => {
-      const mine = ++gen.current
-      const u = await codexa.getLastTurnUsage(id)
-      if (mine !== gen.current) return
-      // The second fetch is issued BEFORE any state is written, so the whole
-      // hydrate applies as one atomic batch rather than in two visible halves.
-      const s = await codexa.getSessionUsage(id)
-      if (mine !== gen.current) return
-      // The persisted live-context reading (null for a session that has not run
-      // since the ledger existed — the legacy fallback below then applies).
-      const state = typeof codexa.getContextState === 'function' ? await codexa.getContextState(id).catch(() => null) : null
-      if (mine !== gen.current) return
-      setLedger(state)
-      setLastInputTokens(u.inputTokens)
-      // Seed the peak from the session's TRUE high-water (MAX over the ledger),
-      // not the last turn — the last turn is usually smaller than the peak after
-      // a compaction, so seeding from it erased the pre-compaction level and the
-      // "compacted from X%" marker vanished on restart. `Math.max` still guards a
-      // higher live peak from being lowered by a restore.
-      setPeakInputTokens((p) => Math.max(p, u.peakInputTokens ?? u.inputTokens))
-      setLastOutputTokens(u.outputTokens)
-      setLastReasoningTokens(u.reasoningTokens)
-      setLastCachedTokens(u.cachedTokens)
-      // Resolve the model from the ledger row too, so the window (and thus the
-      // fill %) is correct for a restored session even in "auto" mode.
-      if (u.model) setActiveModelId(u.model)
-      // Cumulative session spend (persisted) so the hover reflects the whole
-      // restored session, not just turns seen live since mount. The breakdown
-      // repopulates on the next turn (it's a per-run estimate, not persisted).
-      setSessionInputTokens(s.inputTokens)
-      setSessionOutputTokens(s.outputTokens)
-      // METER B/C for the session being ADOPTED. The reasoning/cached dimensions
-      // and the call/compaction counters are live-only tallies (the ledger keeps
-      // input/output), so they restart for the adopted session rather than
-      // carrying the previous one's numbers across the switch.
-      setSessionReasoningTokens(0)
-      setSessionCachedTokens(0)
-      setLlmCalls(0)
-      setCompactionCount(0)
-      lastCompactionAt.current = 0
-      setBreakdown(ZERO_BREAKDOWN)
-      // …and DROP the per-run numbers from the session we were just showing.
-      //
-      // These four come only from `context_breakdown`, which is emitted per TURN
-      // and is not persisted, so there is nothing to hydrate them from. Leaving
-      // them behind produced the contradiction visible in the popup: a per-turn
-      // overhead of 0 with "(runs after the next message)", yet a populated
-      // "Compacts at" + "Live history" — and, worse, the fill divided THIS
-      // session's last-turn input by the PREVIOUS session's compaction threshold,
-      // so the percentage described neither session. They repopulate on this
-      // session's next turn, exactly like the breakdown above.
-      //
-      // `reportedWindow` is deliberately KEPT: the context window is a property of
-      // the MODEL, not of the conversation, so it is still correct here and holding
-      // it avoids the denominator flickering to the registry value on every switch.
-      setReportedThreshold(0)
-      setReportedHistoryTokens(0)
-      setReportedHistoryTrigger(0)
-      setReportedUsableContext(0)
-      setPeakSessionContextTokens(0)
-    }
     const unsubCreated = codexa.onSessionCreated((id) => {
       if (parseSessionWorkspace(id) !== workspace) return
       // Supersede any hydrate in flight — this is a brand-new empty window.
-      gen.current++
+      hydrateGen.current++
       shownSession.current = id
       reset()
     })
@@ -528,11 +538,47 @@ export function useContextWindow(workspace: WorkspaceId): ContextWindowInfo {
       })
     })
     return () => {
-      gen.current++
+      hydrateGen.current++
       unsubCreated()
       unsubHistory()
     }
-  }, [workspace])
+  }, [workspace, hydrate, reset])
+
+  // PRIME ON MOUNT — the gauge must not depend on having seen the restore.
+  //
+  // WHY: this hook is mounted THREE times for one workspace (the composer's
+  // gauge, the sidebar meter, the workspace usage strip), and each instance
+  // learns which session is on screen from the `session:history` event. An
+  // instance that mounts AFTER that event (the composer is mounted later than
+  // the panel that restored the session) never learns it: it has no ledger, so
+  // it showed no reading at all while the other instance showed the real
+  // numbers — two meters, one workspace, two answers, and no way to tell which
+  // one was right.
+  //
+  // The backend knows the workspace's ACTIVE session, so ask it once on mount
+  // and hydrate from the same persisted reading every other instance uses.
+  useEffect(() => {
+    if (!hasBridge) return
+    if (typeof codexa.listSessionState !== 'function') return
+    let alive = true
+    void (async () => {
+      try {
+        const list = await codexa.listSessionState()
+        if (!alive) return
+        const active = (list ?? []).find((s) => s.workspace === workspace)
+        if (!active) return
+        // The session:history event may have adopted it already.
+        if (shownSessionId.current === active.sessionId) return
+        shownSessionId.current = active.sessionId
+        await hydrate(active.sessionId)
+      } catch (err) {
+        swallow(err, 'ui.context_window_prime_failed', {}, 'warn')
+      }
+    })()
+    return () => {
+      alive = false
+    }
+  }, [workspace, hydrate])
 
   const activeModel = models.find((m) => m.id === activeModelId)
   // Show the window whenever the active model carries a POSITIVE context length —

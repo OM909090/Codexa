@@ -1,14 +1,15 @@
 import { memo, useCallback, useMemo, useState } from 'react'
 import { motion } from 'framer-motion'
-import { Loader2, CheckCircle2, AlertTriangle, Bot, SendHorizonal, Clock, FileCode2, ListChecks, Circle, ShieldAlert, Check, X, Mic, Files, GitCompareArrows, Undo2, RotateCcw, User, Copy, Pencil, Image as ImageIcon } from 'lucide-react'
+import { Loader2, CheckCircle2, AlertTriangle, Bot, SendHorizonal, Clock, ListChecks, Circle, ShieldAlert, Check, X, Mic, Undo2, RotateCcw, User, Copy, Pencil, Image as ImageIcon, History } from 'lucide-react'
 import type { ToolApprovalRequest } from '@shared/ipc'
 import type { TodoItem, WorkspaceId } from '@shared/types'
 import type { TimelineItem, TimelineTask } from '../hooks/useAgentStream'
+import { userTurnIndices as computeUserTurnIndices } from '../lib/restoreTimeline'
 import type { RevertEntry } from '../hooks/useRevert'
 import { useApprovals, approvalKey } from '../hooks/useApprovals'
 import { useSubAgentSessions } from '../hooks/useSubAgentSessions'
 import { useDrillIn, setDrillIn } from '../hooks/useDrillIn'
-import { previewToolInput, describeTool, basename, errorText } from '../lib/format'
+import { errorText } from '../lib/format'
 import { listItem, listStagger } from '../lib/motion'
 import { openImage } from '../lib/imageViewer'
 import { composerSeed } from '../lib/composerSeed'
@@ -16,6 +17,7 @@ import { pushToast } from './Toast'
 import { codexa, hasBridge } from '../lib/api'
 import { SubAgentSession } from './SubAgentSession'
 import { SafeMarkdown } from './SafeMarkdown'
+import { MediaDeck } from './MediaBubble'
 import { CompactionCheckpoint } from './CompactionCheckpoint'
 import { swallow } from '@shared/swallow'
 import { WebSearchActivity } from './WebSearchActivity'
@@ -23,6 +25,19 @@ import './MessageList.css'
 
 /** Tools rendered with the rich live web-search animation instead of a plain row. */
 const WEB_SEARCH_TOOLS = new Set(['parallel_web_search', 'web_extract'])
+
+/** Clean any leaked internal steering or style blocks from prompt display. */
+function sanitizePromptDisplay(raw: string): string {
+  if (!raw) return ''
+  let clean = raw
+  // Strip "HOW <WHO> ACTUALLY WRITES IN THIS CHAT ... \n\n[New message] "
+  clean = clean.replace(/^HOW [^\n]+ ACTUALLY WRITES[^\n]*\n[\s\S]*?\[New message\]\s*/i, '')
+  // Strip "[New message from ...] "
+  clean = clean.replace(/^\[New message from [^\]]+\]\s*/i, '')
+  // Strip "[AGENT RELAY — from the ...] \n\nTASK: "
+  clean = clean.replace(/^\[AGENT RELAY[^\n]*\][\s\S]*?\n\nTASK:\s*/i, '')
+  return clean.trim() || raw
+}
 
 export function Thinking({ text }: { text: string }) {
   const [open, setOpen] = useState(false)
@@ -50,16 +65,6 @@ export function Markdown({ children }: { children: string }) {
   return <SafeMarkdown className="cdx-msg__text">{children}</SafeMarkdown>
 }
 
-/** File tools whose target should open in the code editor when clicked. */
-const FILE_TOOLS = new Set(['read_file', 'write_file', 'edit_file', 'apply_patch', 'create_file'])
-
-/** The directory portion of a path (everything before the basename), rendered
- *  dimmed beside each filename in a multi-file read card. '' for a bare name. */
-function dirOf(p: string): string {
-  const parts = String(p).split(/[\\/]/).filter(Boolean)
-  return parts.length > 1 ? parts.slice(0, -1).join('/') : ''
-}
-
 /** Human labels for an abnormal task stop reason (S6: never a silent halt).
  *  Exported so other workspace surfaces (e.g. the WhatsApp agent-activity strip)
  *  render the same wording without duplicating the map. */
@@ -78,95 +83,12 @@ export const STOP_LABEL: Record<string, string> = {
   crashed: 'Stopped — crashed'
 }
 
-export const ToolRow = memo(function ToolRow({
-  item,
-  onOpenFile
-}: {
-  item: Extract<TimelineItem, { kind: 'tool' }>
-  onOpenFile?: (path: string) => void
-}) {
-  const [open, setOpen] = useState(false)
-  const pending = item.result === undefined
-  // A subagent trace carries a pre-formatted label (its lines have no structured
-  // input to derive one from); everything else derives it from name + input.
-  const { verb, target } = item.label ?? describeTool(item.name, item.input)
-  const hasDetail = Object.keys(item.input).length > 0 || item.result !== undefined || (item.images?.length ?? 0) > 0
-  // A batch `read_file` carries a `paths` array — surface EVERY filename in the
-  // expanded card (a list, not a raw JSON blob) so a multi-file read is legible.
-  const readPaths =
-    item.name === 'read_file' && Array.isArray(item.input.paths)
-      ? (item.input.paths as unknown[]).filter((p): p is string => typeof p === 'string')
-      : []
-  const isMultiRead = readPaths.length > 1
-  const filePath = FILE_TOOLS.has(item.name) && typeof item.input.path === 'string' ? item.input.path : null
-  const canOpen = Boolean(filePath && onOpenFile)
-  // A write/edit produced line diffs — mark the row with a diff glyph so the
-  // change (and the +N/−M it made) is obvious at a glance and one click opens it.
-  const hasDiff = item.diffs.length > 0
-
-  return (
-    <div className={`cdx-row cdx-row--tool ${item.isError ? 'error' : ''} ${canOpen ? 'cdx-row--openable' : ''}`}>
-      <button
-        className="cdx-row__line"
-        onClick={() => {
-          if (filePath && onOpenFile) onOpenFile(filePath)
-          if (hasDetail) setOpen((v) => !v)
-        }}
-        aria-expanded={open}
-        data-nodetail={!hasDetail && !canOpen}
-        title={canOpen ? (hasDiff ? 'Open the changed file' : 'Open in editor') : undefined}
-      >
-        {pending && <Loader2 size={12} className="cdx-spin cdx-row__spin" />}
-        {!pending && isMultiRead && <Files size={12} className="cdx-row__fileicon" />}
-        {!pending && !isMultiRead && hasDiff && <GitCompareArrows size={12} className="cdx-row__difficon" />}
-        {!pending && !isMultiRead && !hasDiff && canOpen && <FileCode2 size={12} className="cdx-row__fileicon" />}
-        <span className="cdx-row__verb">{verb}</span>
-        {target && <span className="cdx-row__target">{target}</span>}
-        {item.diffs.map((d, i) => (
-          <span key={i} className="cdx-row__diff">
-            {d.added > 0 && <span className="cdx-row__add">+{d.added}</span>}
-            {d.removed > 0 && <span className="cdx-row__del">-{d.removed}</span>}
-          </span>
-        ))}
-      </button>
-      {open && (
-        <div className="cdx-row__detail">
-          {isMultiRead ? (
-            <ul className="cdx-row__files">
-              {readPaths.map((p, i) => (
-                <li key={i} className="cdx-row__file">
-                  <FileCode2 size={11} className="cdx-row__file-ic" />
-                  <span className="cdx-row__file-name">{basename(p)}</span>
-                  {dirOf(p) && <span className="cdx-row__file-dir">{dirOf(p)}</span>}
-                </li>
-              ))}
-            </ul>
-          ) : (
-            Object.keys(item.input).length > 0 && (
-              <pre className="cdx-row__code">{previewToolInput(item.input)}</pre>
-            )
-          )}
-          {item.result !== undefined && item.result !== '' && (
-            <pre className="cdx-row__result">{item.result}</pre>
-          )}
-          {item.images && item.images.length > 0 && (
-            <div className="cdx-row__images">
-              {item.images.map((src, i) => (
-                <img
-                  key={i}
-                  src={src}
-                  alt={`Tool output ${i + 1}`}
-                  title="Click to view"
-                  onClick={() => openImage(src)}
-                />
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-    </div>
-  )
-})
+// `ToolCard` is the shared tool-call card (see `./ToolCard`); `ToolRow` stays
+// as its back-compat alias so every timeline surface renders one component.
+// Re-exported here so existing importers keep working; new code imports from
+// `./ToolCard` directly.
+import { ToolCard, ToolRow } from './ToolCard'
+export { ToolCard, ToolRow }
 
 const SubAgentRow = memo(function SubAgentRow({
   item,
@@ -316,6 +238,30 @@ const TodoCard = memo(function TodoCard({ todos }: { todos: TodoItem[] }) {
     </div>
   )
 })
+
+/**
+ * A MIGRATED session's handover, shown as a labelled block in the transcript.
+ *
+ * It is not a message from the owner (it is not rendered as one) and not a
+ * reply from the agent: it is context the owner explicitly asked to be carried
+ * over from another session, so it gets its own heading and its own body.
+ */
+export function MigrationRow({ item }: { item: Extract<TimelineItem, { kind: 'migration' }> }) {
+  return (
+    <div className="cdx-migration">
+      <div className="cdx-migration__head">
+        <History size={12} className="cdx-migration__icon" />
+        <span className="cdx-migration__title">Early session summary — {item.title}</span>
+        <span className="cdx-migration__source" title={item.source === 'model' ? 'Written by the model' : 'Mechanical fallback summary (the model could not write one)'}>
+          {item.source === 'model' ? 'model-written' : 'fallback'}
+        </span>
+      </div>
+      <div className="cdx-migration__body">
+        <SafeMarkdown>{item.text}</SafeMarkdown>
+      </div>
+    </div>
+  )
+}
 
 export function NoticeRow({ item }: { item: Extract<TimelineItem, { kind: 'notice' }> }) {
   return (
@@ -488,7 +434,10 @@ function UserMessage({
   images,
   workspace,
   userTurnIndex,
-  canRevert
+  canRevert,
+  taskId,
+  hasFileChanges,
+  onRevertFiles
 }: {
   text: string
   images?: string[]
@@ -499,11 +448,18 @@ function UserMessage({
   /** Whether conversation revert is available for this workspace (bare-key chats
    *  only — channels resolve their session per-conversation, not offered here). */
   canRevert?: boolean
+  taskId?: string
+  hasFileChanges?: boolean
+  /** Revert this generation's files. Async — the caller awaits it before it
+   *  truncates the conversation, so the two never race. */
+  onRevertFiles?: (taskId: string) => void | Promise<unknown>
 }) {
   const [failed, setFailed] = useState<Set<number>>(() => new Set())
   const [copied, setCopied] = useState<'text' | 'image' | null>(null)
   const [reverting, setReverting] = useState(false)
-  const hasText = text.trim().length > 0
+  const [showConfirm, setShowConfirm] = useState(false)
+  const cleanText = useMemo(() => sanitizePromptDisplay(text), [text])
+  const hasText = cleanText.trim().length > 0
   const hasImages = Boolean(images && images.length > 0)
   const revertable = Boolean(canRevert && typeof userTurnIndex === 'number' && userTurnIndex >= 0)
 
@@ -515,7 +471,7 @@ function UserMessage({
     // The user's ACTUAL prompt only — no metadata, ids, or UI labels. Robust copy
     // (Clipboard API → execCommand fallback) so it works even when the async
     // clipboard is unavailable or the document isn't focused.
-    void copyTextToClipboard(text).then((ok) => (ok ? flash('text') : pushToast('Copy failed', 'error')))
+    void copyTextToClipboard(cleanText).then((ok) => (ok ? flash('text') : pushToast('Copy failed', 'error')))
   }
   const copyImage = (): void => {
     const src = images?.[0]
@@ -527,23 +483,40 @@ function UserMessage({
   // EDIT: load the prompt back into the composer WITHOUT deleting anything — the
   // conversation and the model's context are left fully intact.
   const edit = (): void => {
-    composerSeed.emit({ workspace, text, ...(hasImages ? { images } : {}) })
+    composerSeed.emit({ workspace, text: cleanText, ...(hasImages ? { images } : {}) })
   }
   // REVERT: return the prompt to the composer AND remove this turn + everything
   // after it from the transcript and the live LLM window (the model forgets it).
   // The backend truncation emits `session:history`, which rebuilds the timeline
   // without this turn; we seed the composer from the card's own text (like Edit).
-  const revert = (): void => {
+  const executeRevert = (withFiles: boolean): void => {
     if (reverting || !revertable || !hasBridge) return
     setReverting(true)
-    void codexa
-      .revertConversationTo(workspace ?? 'assistant', undefined, userTurnIndex as number)
-      .then(() => composerSeed.emit({ workspace, text, ...(hasImages ? { images } : {}) }))
-      .catch((err) => {
+    setShowConfirm(false)
+    const run = async () => {
+      try {
+        if (withFiles && taskId && onRevertFiles) {
+          await onRevertFiles(taskId)
+        }
+        await codexa.revertConversationTo(workspace ?? 'assistant', undefined, userTurnIndex as number)
+        composerSeed.emit({ workspace, text: cleanText, ...(hasImages ? { images } : {}) })
+        pushToast(withFiles ? 'Reverted conversation and restored files' : 'Reverted conversation', 'info')
+      } catch (err) {
         pushToast('Revert failed', 'error')
         swallow(err, 'ui.revert_conversation_failed', { workspace }, 'warn')
-      })
-      .finally(() => setReverting(false))
+      } finally {
+        setReverting(false)
+      }
+    }
+    void run()
+  }
+
+  const handleRevertClick = (): void => {
+    if (hasFileChanges) {
+      setShowConfirm((v) => !v)
+    } else {
+      executeRevert(false)
+    }
   }
 
   // Tint the card's accent (avatar + rail) with the OWNING workspace's identity
@@ -562,7 +535,7 @@ function UserMessage({
           </span>
           <span className="cdx-usermsg__who">You</span>
         </div>
-        {hasText && <div className="cdx-usermsg__text">{text}</div>}
+        {hasText && <div className="cdx-usermsg__text">{cleanText}</div>}
         {hasImages && (
           <div className="cdx-usermsg__images">
             {images!.map((src, i) =>
@@ -609,7 +582,7 @@ function UserMessage({
           <button
             type="button"
             className="cdx-usermsg__action cdx-usermsg__action--revert"
-            onClick={revert}
+            onClick={handleRevertClick}
             disabled={reverting}
             title="Revert: return this prompt to the composer and remove it and everything after it — the assistant forgets those turns"
             aria-label="Revert to this prompt"
@@ -618,6 +591,53 @@ function UserMessage({
           </button>
         )}
       </div>
+      {showConfirm && (
+        <div
+          className="cdx-usermsg__revert-confirm"
+          style={{
+            margin: '8px 0 0 32px',
+            padding: '10px 14px',
+            borderRadius: 8,
+            background: 'var(--cdx-surface-raised, rgba(30, 30, 40, 0.95))',
+            border: '1px solid rgba(255, 255, 255, 0.12)',
+            boxShadow: '0 8px 24px rgba(0, 0, 0, 0.4)',
+            fontSize: 12
+          }}
+        >
+          <div style={{ fontWeight: 600, marginBottom: 4, color: 'var(--cdx-text-primary)' }}>
+            Revert this turn?
+          </div>
+          <div style={{ opacity: 0.8, marginBottom: 10, lineHeight: 1.4 }}>
+            This turn modified files on disk. How would you like to revert?
+          </div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="cdx-btn"
+              style={{ fontSize: 11, padding: '4px 10px', background: 'var(--cdx-danger, #ef4444)', color: '#fff' }}
+              onClick={() => executeRevert(true)}
+            >
+              Revert with file changes
+            </button>
+            <button
+              type="button"
+              className="cdx-btn"
+              style={{ fontSize: 11, padding: '4px 10px' }}
+              onClick={() => executeRevert(false)}
+            >
+              Revert conversation only
+            </button>
+            <button
+              type="button"
+              className="cdx-btn"
+              style={{ fontSize: 11, padding: '4px 10px', opacity: 0.7 }}
+              onClick={() => setShowConfirm(false)}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   )
 }
@@ -625,25 +645,41 @@ function UserMessage({
 function Item({
   item,
   onOpenFile,
+  onShowDiff,
   workspace,
-  onOpenSubAgent
+  onOpenSubAgent,
+  taskId
 }: {
   item: TimelineItem
-  onOpenFile?: (path: string) => void
+  onOpenFile?: (path: string, line?: number) => void
+  /** Open the REAL change behind a +N / -M badge. */
+  onShowDiff?: (path: string, toolId?: string) => void
   /** Owning workspace, threaded down so a subagent row can show its identity path. */
-  workspace?: string
+  workspace?: WorkspaceId
   /** Drill into a subagent's own session from its row. */
   onOpenSubAgent?: (subAgentId: string) => void
+  taskId?: string
 }) {
   if (item.kind === 'thinking') return <Thinking text={item.text} />
   if (item.kind === 'tool') {
     // Web search / extract get the rich live animation (real queries + ranked
     // results); every other tool keeps the compact single-line row.
     if (WEB_SEARCH_TOOLS.has(item.name)) return <WebSearchActivity item={item} />
-    return <ToolRow item={item} onOpenFile={onOpenFile} />
+    // A SUCCESSFUL `post_media` is shown by the media deck right below it — the
+    // row itself would only repeat "Post media" in the transcript. A failed one
+    // still shows: its message is the only record of what went wrong.
+    if (item.name === 'post_media' && !item.isError) return null
+    return <ToolCard item={item} onOpenFile={onOpenFile} onShowDiff={onShowDiff} taskId={taskId} />
   }
   if (item.kind === 'subagent') return <SubAgentRow item={item} workspace={workspace} onOpen={onOpenSubAgent} />
   if (item.kind === 'notice') return <NoticeRow item={item} />
+  // A MIGRATED session's handover — a labelled block, not a message.
+  if (item.kind === 'migration') return <MigrationRow item={item} />
+  // Media the agent POSTED into the conversation — drawn inline, in the answer.
+  // ONE deck per turn: the media of a turn is collected into a single grid of
+  // tiles instead of stacking full-width bubbles down the transcript.
+  if (item.kind === 'media')
+    return <MediaDeck media={item.media} workspace={workspace} />
   // The compaction seam, marked in place with its carryover summary in a
   // dropdown — so an LLM-written summary is visible where it happened instead of
   // only inside the collapsed per-workspace context panel.
@@ -654,21 +690,37 @@ function Item({
 export const MessageList = memo(function MessageList({
   tasks,
   onOpenFile,
+  onShowDiff,
   hideTodos = false,
   revertState,
-  onRevert
+  onRevert,
+  turnOffset = 0
 }: {
   tasks: TimelineTask[]
   /** When set, clicking a file-tool row opens that file in the code editor. */
-  onOpenFile?: (path: string) => void
+  onOpenFile?: (path: string, line?: number) => void
+  /** When set, clicking a tool card's +N/-M badge opens the REAL change. */
+  onShowDiff?: (path: string, toolId?: string) => void
   /** Suppress the inline per-task to-do card — used where a workspace pins the
    *  live plan elsewhere (e.g. pinned above the chat). */
   hideTodos?: boolean
   /** Per-generation revert state keyed by taskId. A task present here is
    *  revertable (it changed files) and gets a footer Revert/Restore control. */
   revertState?: Record<string, RevertEntry>
-  /** Revert (or re-apply) a generation's file changes. Absent ⇒ no control. */
-  onRevert?: (taskId: string) => void
+  /** Revert (or re-apply) a generation's file changes. Absent ⇒ no control.
+   *  Async: the revert is a real write, and the caller must be able to await
+   *  it (the conversation revert runs right after it). */
+  onRevert?: (taskId: string) => void | Promise<unknown>
+  /**
+   * How many user prompts were dropped off the top of the timeline.
+   *
+   * The conversation revert's ordinal is counted by the BACKEND across the
+   * whole transcript, while the timeline keeps only the recent turns — so the
+   * ordinal has to start at the number of prompts that fell off, or the
+   * backend reverts the wrong turn (it truncated the session from its first
+   * prompt).
+   */
+  turnOffset?: number
 }) {
   /**
    * SUBAGENT DRILL-IN.
@@ -720,13 +772,12 @@ export const MessageList = memo(function MessageList({
   // conversation revert passes to the backend (which counts user prompts the
   // same way: role 'user' with no tool_result blocks). A task with no user
   // message (assistant-only / restored orphan) doesn't advance the count.
-  const userTurnIndices = useMemo(() => {
-    let seq = -1
-    return tasks.map((t) => {
-      const hasUser = t.userText !== undefined || (t.userImages?.length ?? 0) > 0
-      return hasUser ? ++seq : -1
-    })
-  }, [tasks])
+  //
+  // The count STARTS at `turnOffset` — the number of prompts the trimmed
+  // timeline has dropped — because the backend counts prompts across the WHOLE
+  // transcript. Without the offset the two indexes drift, and reverting the
+  // oldest visible prompt truncates the session from its first prompt.
+  const userTurnIndices = useMemo(() => computeUserTurnIndices(tasks, turnOffset), [tasks, turnOffset])
 
   // Drilled INTO a subagent: its own session replaces the master timeline. The
   // transcript is not unmounted-and-lost — `tasks` is owned by the caller, so
@@ -798,6 +849,9 @@ export const MessageList = memo(function MessageList({
               workspace={task.workspace}
               userTurnIndex={userTurnIndices[i]}
               canRevert={task.workspace !== 'telegram' && task.workspace !== 'whatsapp'}
+              taskId={task.taskId}
+              hasFileChanges={Boolean(revertState?.[task.taskId]?.files ? Object.keys(revertState[task.taskId]!.files!).length > 0 : false)}
+              onRevertFiles={onRevert}
             />
           ) : null}
           {!hideTodos && task.todos && task.todos.length > 0 && <TodoCard todos={task.todos} />}
@@ -811,8 +865,10 @@ export const MessageList = memo(function MessageList({
                   <Item
                     item={it}
                     onOpenFile={onOpenFile}
+                    onShowDiff={onShowDiff}
                     workspace={task.workspace}
                     onOpenSubAgent={openSubAgent}
+                    taskId={task.taskId}
                   />
                   {pending && (
                     <InlineApproval request={pending} onRespond={(ok) => respond(pending.taskId, pending.toolId, ok)} />

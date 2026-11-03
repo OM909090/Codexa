@@ -25,7 +25,7 @@
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'
 import net from 'node:net'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, createWriteStream } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, createWriteStream, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -213,14 +213,16 @@ async function waitFor(cdp, expr, { timeout = 15000, label = expr } = {}) {
   throw new Error(`timeout waiting for: ${label} (last: ${JSON.stringify(last)})`)
 }
 
-async function clickEl(cdp, elExpr, label = elExpr) {
+async function clickEl(cdp, elExpr, label = elExpr, { ctrl = false } = {}) {
   const box = await waitFor(
     cdp,
     `(() => { const el = ${elExpr}; if (!el) return null; el.scrollIntoView({ block: 'center' }); const r = el.getBoundingClientRect(); if (!r.width) return null; return { x: r.left + Math.min(r.width / 2, 40), y: r.top + r.height / 2 } })()`,
     { label: `clickable ${label}` }
   )
+  // modifiers: 2 = Ctrl — a ctrl+click is a TOGGLE in a multi-select tree.
+  const modifiers = ctrl ? 2 : 0
   for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) {
-    await cdp.send('Input.dispatchMouseEvent', { type, x: box.x, y: box.y, button: 'left', clickCount: 1 })
+    await cdp.send('Input.dispatchMouseEvent', { type, x: box.x, y: box.y, button: 'left', clickCount: 1, modifiers })
   }
   await sleep(150)
 }
@@ -229,9 +231,12 @@ const KEYS = {
   End: { code: 'End', vk: 35 },
   Home: { code: 'Home', vk: 36 },
   Enter: { code: 'Enter', vk: 13, text: '\r' },
+  Escape: { code: 'Escape', vk: 27 },
   z: { code: 'KeyZ', vk: 90 },
   y: { code: 'KeyY', vk: 89 },
-  s: { code: 'KeyS', vk: 83 }
+  s: { code: 'KeyS', vk: 83 },
+  c: { code: 'KeyC', vk: 67 },
+  v: { code: 'KeyV', vk: 86 }
 }
 async function press(cdp, key, { ctrl = false } = {}) {
   const k = KEYS[key]
@@ -255,7 +260,7 @@ const typeText = async (cdp, text) => {
 }
 
 const treeRow = (name) =>
-  `[...document.querySelectorAll('.cdx-tree__row')].find((b) => b.querySelector('.cdx-tree__name')?.textContent === ${JSON.stringify(name)})`
+  `[...document.querySelectorAll('.cdx-explorer__row')].find((b) => b.querySelector('.cdx-explorer__name')?.textContent === ${JSON.stringify(name)})`
 const fileTab = (name) =>
   `[...document.querySelectorAll('.cdx-code__tab')].find((t) => !t.classList.contains('cdx-code__tab--diff') && t.querySelector('.cdx-code__tab-name')?.textContent === ${JSON.stringify(name)})`
 const EDITOR_LINES = `document.querySelector('.cdx-code__editor .monaco-editor:not(.monaco-diff-editor *) .view-lines')`
@@ -464,7 +469,67 @@ async function scenarios(cdp, provider, project) {
   await allowPending(cdp)
   await expectDisk('agent write #2 reached disk', alpha, A200)
   await waitAgentIdle(cdp, provider)
-  check('a diff tab shows the agent’s change', await hasDiffTab(cdp))
+  // The diff does NOT open on its own any more — the owner asks for it by
+  // clicking the +N/-M on the tool card.
+  check('the diff does not open by itself', !(await hasDiffTab(cdp)), 'the diff opens only on request')
+  const diffBadges = await cdp.eval(
+    `[...document.querySelectorAll('.cdx-row__diff')].map((r) => r.textContent).join('|')`
+  )
+  const cardText = await cdp.eval(`[...document.querySelectorAll('.cdx-row--tool')].map((r) => r.textContent).join(' ')`)
+  check('the edit card shows the +N/-M line counts', /\+\d/.test(String(diffBadges)), String(diffBadges))
+  // The counts belong to the file name they describe — they must sit right
+  // after it, not at the far end of the row.
+  const badgePos = await cdp.eval(`(() => {
+    const row = document.querySelector('.cdx-row--tool')
+    const name = row?.querySelector('.cdx-row__target')
+    const badge = row?.querySelector('.cdx-row__diff')
+    if (!row || !name || !badge) return null
+    const a = name.getBoundingClientRect()
+    const b = badge.getBoundingClientRect()
+    const r = row.getBoundingClientRect()
+    return JSON.stringify({ gap: Math.round(b.left - a.right), rowWidth: Math.round(r.width) })
+  })()`)
+  check(
+    'the +N/-M sits right after the edited file name',
+    badgePos !== null && JSON.parse(badgePos).gap < 40 && JSON.parse(badgePos).gap > -40,
+    String(badgePos)
+  )
+  check('the edit card no longer shows "at lines N"', !/at lines?\s*\d/i.test(String(cardText)), String(cardText).slice(0, 160))
+  await clickEl(cdp, `document.querySelector('.cdx-row__diff--action')`, 'the +N/-M badge')
+  await waitFor(cdp, `Boolean(document.querySelector('.cdx-code__tab--diff'))`, { timeout: 10000, label: 'the diff tab' })
+  check('clicking the +N/-M opens the real diff', await hasDiffTab(cdp))
+  // The diff compares against the file's PREVIOUS content — not an empty
+  // string, which used to render the WHOLE file as added (all green).
+  const diffText = await cdp.eval(`(() => {
+    const el = document.querySelector('.cdx-code__editor .monaco-diff-editor')
+    return el ? el.textContent : ''
+  })()`)
+  const diffNorm = String(diffText).replace(/\u00a0/g, ' ')
+  check(
+    'the diff shows the OLD content on its "before" side',
+    diffNorm.includes('alpha = 1//A1') && diffNorm.includes('alpha = 100'),
+    diffNorm.slice(0, 140)
+  )
+  // The file was edited TWICE. Each badge must open ITS OWN change — looking
+  // the change up by path alone opened the FIRST edit both times, so the
+  // counts on the card and the diff that appeared disagreed.
+  const badgeCount = await cdp.eval(`document.querySelectorAll('.cdx-row__diff--action').length`)
+  check('both edits have their own badge', Number(badgeCount) >= 2, String(badgeCount))
+  await clickEl(
+    cdp,
+    `[...document.querySelectorAll('.cdx-row__diff--action')][${Number(badgeCount) - 1}]`,
+    'the last +N/-M badge'
+  )
+  await sleep(500)
+  const diffText2 = await cdp.eval(
+    `document.querySelector('.cdx-code__editor .monaco-diff-editor')?.textContent ?? ''`
+  )
+  const diffNorm2 = String(diffText2).replace(/\u00a0/g, ' ')
+  check(
+    'the second badge opens the SECOND edit’s change',
+    diffNorm2.includes('alpha = 100') && diffNorm2.includes('alpha = 200'),
+    diffNorm2.slice(0, 140)
+  )
   await shot(cdp, 's2-agent-diff')
   await clickEl(cdp, fileTab('alpha.ts'), 'tab alpha.ts')
   await expectEditor(cdp, 'the editor shows the agent’s latest text', A200)
@@ -573,6 +638,123 @@ async function scenarios(cdp, provider, project) {
   await expectEditor(cdp, 'Ctrl+Z walks back the shell’s change in the editor too', UNSAVED)
   await press(cdp, 'y', { ctrl: true })
   await expectEditor(cdp, 'Ctrl+Y re-applies it', SHELLED)
+
+  console.log('\nS7 — the explorer: a NAMED, categorised actions menu; multi-select; copy & paste')
+  const actionsBtn = `document.querySelector('.cdx-explorer__actions-trigger')`
+  const oneNamedControl = await cdp.eval(
+    `(() => { const b = ${actionsBtn}; return Boolean(b) && b.textContent.trim().length > 0 && document.querySelectorAll('.cdx-explorer__actions-trigger').length === 1 })()`
+  )
+  check('the explorer has ONE named control, not a row of bare icons', oneNamedControl === true, String(oneNamedControl))
+  await clickEl(cdp, actionsBtn, 'explorer actions button')
+  const menuInfo = await cdp.eval(`(() => {
+    const menu = document.querySelector('.cdx-explorer__actions')
+    if (!menu) return null
+    return {
+      categories: [...menu.querySelectorAll('.cdx-explorer__actions-category')].map((e) => e.textContent.trim()),
+      items: [...menu.querySelectorAll('.cdx-explorer__actions-item')].map((e) => e.textContent.trim())
+    }
+  })()`)
+  check('the actions menu opens', menuInfo !== null, JSON.stringify(menuInfo))
+  check(
+    'its groups are named (Create / Clipboard / View / Project)',
+    !!menuInfo && ['Create', 'Clipboard', 'View', 'Project'].every((c) => menuInfo.categories.includes(c)),
+    JSON.stringify(menuInfo?.categories)
+  )
+  check(
+    'its commands are named, not icons',
+    !!menuInfo &&
+      menuInfo.items.some((i) => i.includes('New file')) &&
+      menuInfo.items.some((i) => i.includes('Paste')) &&
+      menuInfo.items.some((i) => i.includes('Show hidden files')),
+    JSON.stringify(menuInfo?.items)
+  )
+  await shot(cdp, 's7-actions-menu')
+  await press(cdp, 'Escape')
+  await sleep(250)
+  check('Escape closes the menu', (await cdp.eval(`!document.querySelector('.cdx-explorer__actions')`)) === true)
+
+  // Multi-select: a ctrl+click adds to the selection instead of replacing it.
+  // The modifier is carried by a real MouseEvent (CDP's mouse modifiers do not
+  // always reach the page's event flags).
+  const ctrlClicked = await cdp.eval(`(() => {
+    const row = ${treeRow('beta.ts')}
+    if (!row) return 'no row'
+    row.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true }))
+    return 'sent'
+  })()`)
+  check('a ctrl+click reaches the row', ctrlClicked === 'sent', String(ctrlClicked))
+  await clickEl(cdp, treeRow('alpha.ts'), 'tree alpha.ts')
+  await cdp.eval(`(() => {
+    const row = ${treeRow('beta.ts')}
+    if (!row) return 'no row'
+    row.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true }))
+    return 'sent'
+  })()`)
+  await sleep(200)
+  const status = await cdp.eval(`document.querySelector('.cdx-explorer__status')?.textContent ?? ''`)
+  check('ctrl+click selects more than one row', /2 selected/.test(status), status)
+
+  // Copy & paste: the copy lands next to the original, on disk and in the tree.
+  await press(cdp, 'c', { ctrl: true })
+  await sleep(250)
+  await press(cdp, 'v', { ctrl: true })
+  await waitFor(cdp, `Boolean(${treeRow('alpha (copy).ts')})`, { timeout: 20000, label: 'the pasted copy in the tree' })
+  check('the pasted copy is on disk', existsSync(join(project, 'alpha (copy).ts')), 'alpha (copy).ts')
+  check(
+    'the pasted copy has the same content as the original',
+    readFileSync(join(project, 'alpha (copy).ts'), 'utf8') === readFileSync(alpha, 'utf8')
+  )
+  await shot(cdp, 's7-after-paste')
+
+  // Drag & drop: dragging a row onto a folder MOVES it there.
+  // ('dest' — not 'target': the explorer deliberately SKIPS build-output
+  // directory names like target/dist/build, so a folder called 'target'
+  // would never appear in the tree at all.)
+  mkdirSync(join(project, 'dest'), { recursive: true })
+  const watchProbe = await cdp.eval(`(async () => {
+    try { await window.codexa.watchProject(${JSON.stringify(project)}); return 'watch-ok' }
+    catch (e) { return 'watch-error: ' + String(e) }
+  })()`)
+  check('the project root can be watched for changes', watchProbe === 'watch-ok', String(watchProbe))
+  const changedProbe = await cdp.eval(`(async () => {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => resolve('no-event'), 4000)
+      const off = window.codexa.onFileChanged((p) => { clearTimeout(timer); off(); resolve('event: ' + p.path) })
+      window.codexa.writeFile(${JSON.stringify(join(project, 'probe.txt'))}, 'probe').catch(() => {})
+    })
+  })()`)
+  check('a change on disk pushes a file:changed event', String(changedProbe).startsWith('event:'), String(changedProbe))
+  const dirProbe = await cdp.eval(`(async () => {
+    try { const l = await window.codexa.listDir(${JSON.stringify(project)}); return l.nodes.map((n) => n.name).join(',') }
+    catch (e) { return 'error: ' + String(e) }
+  })()`)
+  check('the backend lists the new folder', String(dirProbe).includes('dest'), String(dirProbe))
+  const rowsProbe = await cdp.eval(
+    `[...document.querySelectorAll('.cdx-explorer__name')].map((e) => e.textContent).join(',')`
+  )
+  check('the tree rows right now', true, String(rowsProbe))
+  await sleep(1200) // the watcher re-lists the root, so the new folder appears
+  const rowsAfter = await cdp.eval(
+    `[...document.querySelectorAll('.cdx-explorer__name')].map((e) => e.textContent).join(',')`
+  )
+  check('the tree shows the new folder', String(rowsAfter).includes('dest'), String(rowsAfter))
+  await waitFor(cdp, `Boolean(${treeRow('dest')})`, { timeout: 15000, label: 'the dest folder' })
+  const dragged = await cdp.eval(`(() => {
+    const names = [...document.querySelectorAll('.cdx-explorer__name')].map((e) => e.textContent).join('|')
+    const src = document.querySelector('[data-path$="/alpha.ts"]')
+    const dst = document.querySelector('[data-path$="/dest"]')
+    if (!src || !dst) return 'missing: ' + names
+    const dt = new DataTransfer()
+    src.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }))
+    dst.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }))
+    dst.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }))
+    return 'dispatched'
+  })()`)
+  check('the drag reaches the tree', dragged === 'dispatched', String(dragged))
+  await sleep(1500)
+  check('the dropped file MOVED into the folder', existsSync(join(project, 'dest', 'alpha.ts')), 'dest/alpha.ts')
+  check('and left its old path', !existsSync(join(project, 'alpha.ts')), 'alpha.ts')
+  await shot(cdp, 's7-after-drag')
 }
 
 // ─── main ───────────────────────────────────────────────────────────────────

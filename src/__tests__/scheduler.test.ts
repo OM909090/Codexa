@@ -6,7 +6,7 @@ import {
   type ScheduledWake,
   type SchedulerStore,
   type CreateWakeInput,
-  type IScheduler
+  type IScheduler,
 } from '../main/schedule/SchedulerService'
 import { createScheduleTools } from '../main/agent/tools/builtin/ScheduleTools'
 import { ChatService } from '../main/chat/ChatService'
@@ -126,6 +126,7 @@ function fakeScheduler() {
       return w
     },
     list: () => wakes,
+    runs: () => [],
     cancel(id) {
       const i = wakes.findIndex((w) => w.id === id)
       if (i >= 0) {
@@ -285,5 +286,179 @@ describe('a scheduled wake fires into its ORIGIN session', () => {
     const wake = wakes[0]!
     const fired = await chat.start(wake.workspace, wake.prompt, wake.conversationId ? { conversationId: wake.conversationId } : {})
     expect(keyOf(fired.taskId)).toBe('telegram')
+  })
+})
+
+describe('SchedulerService — run ledger (Control Room audit trail)', () => {
+  it('records every fire with workspace, prompt, and task linkage', async () => {
+    const nowRef = { t: 1000 }
+    const { svc } = makeService(() => ({ taskId: 'task-1' }) as never, nowRef)
+    svc.create({ workspace: 'code', prompt: 'nightly build check', delayMs: 5000 })
+    nowRef.t = 6000
+    svc.tick()
+    await Promise.resolve()
+    await new Promise((r) => setTimeout(r, 0))
+    const runs = svc.runs()
+    expect(runs).toHaveLength(1)
+    expect(runs[0]!.workspace).toBe('code')
+    expect(runs[0]!.prompt).toBe('nightly build check')
+    expect(runs[0]!.taskId).toBe('task-1')
+    expect(runs[0]!.status).toBe('running')
+  })
+
+  it('settles a run to done with output when its turn completes', async () => {
+    const nowRef = { t: 1000 }
+    const { svc } = makeService(() => ({ taskId: 'task-9' }) as never, nowRef)
+    svc.create({ workspace: 'assistant', prompt: 'remind me', delayMs: 5000 })
+    nowRef.t = 6000
+    svc.tick()
+    await new Promise((r) => setTimeout(r, 0))
+    svc.settleRun({ taskId: 'task-9' }, { status: 'done', output: 'Reminder delivered.' })
+    const runs = svc.runs()
+    expect(runs[0]!.status).toBe('done')
+    expect(runs[0]!.output).toBe('Reminder delivered.')
+    expect(runs[0]!.resolvedAt).toBe(6000)
+  })
+
+  it('ignores settle for unknown task ids (never throws)', () => {
+    const nowRef = { t: 1000 }
+    const { svc } = makeService(() => undefined, nowRef)
+    expect(() => svc.settleRun({ taskId: 'nope' }, { status: 'done' })).not.toThrow()
+    expect(svc.runs()).toHaveLength(0)
+  })
+
+  it('bounds the ledger at MAX_SCHEDULE_RUNS', async () => {
+    const nowRef = { t: 1000 }
+    const { svc } = makeService(() => undefined, nowRef)
+    for (let i = 0; i < 210; i++) {
+      svc.create({ workspace: 'assistant', prompt: `wake ${i}`, delayMs: 1000 })
+      nowRef.t += 2000
+      svc.tick()
+      await Promise.resolve()
+    }
+    await new Promise((r) => setTimeout(r, 0))
+    expect(svc.runs(500)).toHaveLength(200)
+  })
+})
+
+describe('SchedulerService — run ledger tracking (who / how long / what came out)', () => {
+  it('propagates creatorTaskId from wake to run', async () => {
+    const nowRef = { t: 1000 }
+    const { svc } = makeService(() => ({ taskId: 'task-7' }) as never, nowRef)
+    svc.create({ workspace: 'assistant', prompt: 'ping', delayMs: 5000, creatorTaskId: 'creator-1' })
+    nowRef.t = 6000
+    svc.tick()
+    await Promise.resolve()
+    await new Promise((r) => setTimeout(r, 0))
+    const runs = svc.runs()
+    expect(runs).toHaveLength(1)
+    expect(runs[0]!.taskId).toBe('task-7')
+    expect(runs[0]!.creatorTaskId).toBe('creator-1')
+  })
+
+  it('records durationMs + reason on settle', async () => {
+    const nowRef = { t: 1000 }
+    const { svc } = makeService(() => ({ taskId: 'task-8' }) as never, nowRef)
+    svc.create({ workspace: 'code', prompt: 'build', delayMs: 5000 })
+    nowRef.t = 6000
+    svc.tick()
+    await Promise.resolve()
+    await new Promise((r) => setTimeout(r, 0))
+    nowRef.t = 9500
+    svc.settleRun({ taskId: 'task-8' }, { status: 'done', output: 'ok', reason: 'end_turn' })
+    const runs = svc.runs()
+    expect(runs[0]!.status).toBe('done')
+    expect(runs[0]!.durationMs).toBe(3500)
+    expect(runs[0]!.reason).toBe('end_turn')
+    expect(runs[0]!.resolvedAt).toBe(9500)
+  })
+
+  it('persists the run ledger and reloads it on start (bounded)', async () => {
+    const nowRef = { t: 1000 }
+    let storedRuns: import('../main/schedule/SchedulerService').ScheduleRun[] = []
+    const runStore: import('../main/schedule/SchedulerService').RunLedgerStore = {
+      load: () => storedRuns,
+      save: (r) => {
+        storedRuns = [...r]
+      },
+    }
+    let stored: ScheduledWake[] = []
+    const store: SchedulerStore = {
+      load: () => stored,
+      save: (w) => {
+        stored = [...w]
+      },
+    }
+    const svc = new SchedulerService({
+      fire: () => undefined,
+      store,
+      runStore,
+      now: () => nowRef.t,
+      ...noTimers,
+    })
+    svc.create({ workspace: 'assistant', prompt: 'a', delayMs: 1000 })
+    nowRef.t = 2000
+    svc.tick()
+    await Promise.resolve()
+    await new Promise((r) => setTimeout(r, 0))
+    expect(storedRuns).toHaveLength(1)
+    // A fresh service reloads the ledger instead of resetting to empty.
+    const svc2 = new SchedulerService({
+      fire: () => undefined,
+      store,
+      runStore,
+      now: () => nowRef.t,
+      ...noTimers,
+    })
+    svc2.start()
+    expect(svc2.runs()).toHaveLength(1)
+    expect(svc2.runs()[0]!.prompt).toBe('a')
+  })
+
+  it('notifies on create / cancel / settle so the Control Room re-pulls', async () => {
+    const nowRef = { t: 1000 }
+    let calls = 0
+    let stored: ScheduledWake[] = []
+    const store: SchedulerStore = {
+      load: () => stored,
+      save: (w) => {
+        stored = [...w]
+      },
+    }
+    const svc = new SchedulerService({
+      fire: () => ({ taskId: 't1' }),
+      store,
+      now: () => nowRef.t,
+      onChanged: () => {
+        calls += 1
+      },
+      ...noTimers,
+    })
+    const w = svc.create({ workspace: 'assistant', prompt: 'x', delayMs: 5000 })
+    expect(calls).toBe(1)
+    // A second wake that stays pending past the tick (its fire time is later),
+    // so cancel() actually removes something and notifies.
+    const pending = svc.create({ workspace: 'assistant', prompt: 'later', delayMs: 60_000 })
+    expect(calls).toBe(2)
+    nowRef.t = 6000
+    svc.tick()
+    await Promise.resolve()
+    svc.settleRun({ taskId: 't1' }, { status: 'done' })
+    expect(calls).toBeGreaterThanOrEqual(4)
+    expect(svc.cancel(pending.id)).toBe(true)
+    expect(calls).toBeGreaterThanOrEqual(5)
+    void w
+  })
+
+  it('passes the scheduling task as creatorTaskId from the tool', async () => {
+    const { sched, created } = fakeScheduler()
+    await runTool(sched)({
+      action: 'create',
+      prompt: 'remind me',
+      inSeconds: 60,
+      __workspace: 'assistant',
+      __taskId: 'sched-task-1',
+    })
+    expect(created[0]!.creatorTaskId).toBe('sched-task-1')
   })
 })

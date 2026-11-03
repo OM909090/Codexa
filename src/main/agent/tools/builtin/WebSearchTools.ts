@@ -1,8 +1,9 @@
 import type { SearchSettings } from '@shared/settings'
 import { createLogger } from '@shared/logger'
-import { safeFetch, SafeFetchError } from '../../../security/SafeFetch'
+import { safeFetch, assertPublicHost, SafeFetchError } from '../../../security/SafeFetch'
 import type { ToolResult } from '../../../contracts'
 import type { Tool } from '../../types'
+import type { IIngestionCoordinator } from '../../../knowledge/IngestionCoordinator'
 
 const log = createLogger('tools:web-search')
 
@@ -11,6 +12,13 @@ const MAX_PARALLEL_URLS = 6
 const MAX_EXTRACT_CHARS = 20_000
 const SEARCH_TIMEOUT_MS = 20_000
 const EXTRACT_TIMEOUT_MS = 18_000
+/**
+ * Per-request budget for one Crawl4AI crawl (browser render + markdown).
+ * Six of these run in parallel inside a 90s tool timeout, so 40s keeps the
+ * worst case (crawl fails → direct-fetch fallback) inside the tool budget.
+ */
+const CRAWL_TIMEOUT_MS = 40_000
+const CRAWL_MAX_BYTES = 8 * 1024 * 1024
 
 /** One search hit surfaced to the model. */
 export interface SearchHit {
@@ -27,6 +35,45 @@ export interface SearchHit {
   /** How many engines returned this same URL — strong corroboration signal used
    *  as the secondary rank key after score. */
   engineCount?: number
+  /** Optional media thumbnail/image URL for rich multimodal deck outputs. */
+  thumbnail?: string
+  /**
+   * The FULL-SIZE image URL, when the engine has one (the image category's
+   * `img_src`). The thumbnail is a small preview; this is the picture worth
+   * POSTING into the chat.
+   */
+  image?: string
+  /** Content category: 'general' | 'images' | 'videos' | 'news' | 'it'. */
+  category?: string
+}
+
+/**
+ * A URL from a search result, or undefined when the field is missing or EMPTY.
+ *
+ * The image engines return `"thumbnail": ""` next to a real `img_src`, so a
+ * plain `typeof x === 'string'` test accepts the empty string and shadows the
+ * field that actually carries the picture.
+ */
+function pickUrl(v: unknown): string | undefined {
+  return typeof v === 'string' && v.trim() ? v.trim() : undefined
+}
+
+/**
+ * The media URLs one search result carries.
+ *
+ * `thumbnail` is the small PREVIEW (for the result card); `image` is the
+ * FULL-SIZE picture (what the agent POSTS into the chat). An EMPTY field counts
+ * as absent — that is the whole point: the image engines send
+ * `"thumbnail": ""` and a real `img_src` side by side, and treating the empty
+ * string as a value is what left every visual result with no picture at all.
+ */
+export function mediaUrlsFrom(o: Record<string, unknown>): { thumbnail?: string; image?: string } {
+  const preview = pickUrl(o.thumbnail_src) ?? pickUrl(o.img_src) ?? pickUrl(o.thumbnail)
+  const image = pickUrl(o.img_src) ?? pickUrl(o.thumbnail_src) ?? pickUrl(o.thumbnail)
+  return {
+    ...(preview ? { thumbnail: preview } : {}),
+    ...(image && image !== preview ? { image } : image ? { image } : {})
+  }
 }
 
 /** Extract the SearXNG endpoint host so SafeFetch permits this one local target. */
@@ -125,17 +172,71 @@ function scoreOf(h: SearchHit): number {
 }
 
 /**
- * RE-RANK merged hits by SearXNG relevance score (desc), then by how many
- * engines corroborated the URL (desc), then by original arrival order (stable).
- * This is the core "unrelated / unranked results" fix: the tool used to surface
- * results in raw arrival order, so a low-relevance hit from a fast engine could
- * lead. When no scores are present the sort is a no-op (stable), so nothing
- * regresses on a SearXNG build that omits them.
+ * Lexical overlap between the query and a hit (title + URL + snippet), as a
+ * ratio in [0,1]. SearXNG's own score is a black box per engine and often
+ * near-tied across hits from the same engine — so two hits with equal scores
+ * were ordered by engine speed, not by whether they mention the query terms.
+ * This overlap is the SECONDARY rank key (after score, before corroboration):
+ * a hit that names the query terms outranks one that merely scored well. Pure —
+ * exported for tests.
  */
-function rankHits(hits: SearchHit[]): SearchHit[] {
+export function queryOverlap(query: string, hit: SearchHit): number {
+  const tokens = (query ?? '')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/i)
+    .filter((t) => t.length >= 2)
+  if (tokens.length === 0) return 0
+  const hay = `${hit.title ?? ''} ${hit.url ?? ''} ${hit.snippet ?? ''}`.toLowerCase()
+  let hits = 0
+  for (const t of tokens) {
+    // Word-boundary match: `go` must not hit `google`, `ai` must not hit `said`.
+    try {
+      const escaped = t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const left = /^\w/.test(t) ? '\\b' : ''
+      const right = /\w$/.test(t) ? '\\b' : ''
+      if (new RegExp(`${left}${escaped}${right}`).test(hay)) hits++
+    } catch {
+      if (hay.includes(t)) hits++
+    }
+  }
+  return hits / tokens.length
+}
+
+function recencyBoost(hit: SearchHit, query: string): number {
+  if (!hit.publishedDate) return 0
+  const d = new Date(hit.publishedDate).getTime()
+  if (Number.isNaN(d)) return 0
+  const ageDays = (Date.now() - d) / (24 * 3600 * 1000)
+  const wantsFresh = /\b(latest|news|today|recent|current|update|new|202[4-7])\b/i.test(query)
+  if (wantsFresh) {
+    if (ageDays <= 2) return 0.6
+    if (ageDays <= 7) return 0.4
+    if (ageDays <= 30) return 0.25
+    if (ageDays <= 90) return 0.12
+  } else {
+    if (ageDays <= 30) return 0.15
+  }
+  return 0
+}
+
+/**
+ * RE-RANK merged hits by SearXNG relevance score + recency boost (desc), then by
+ * QUERY OVERLAP (desc — the hit that actually names the query terms leads), then
+ * by how many engines corroborated the URL (desc), then by original arrival order (stable).
+ * Nothing is ever DROPPED here — overlap only reorders, so a quirky-but-right
+ * result is never lost.
+ */
+export function rankHits(hits: SearchHit[], query?: string): SearchHit[] {
+  const q = (query ?? '').trim()
   return hits
-    .map((h, i) => ({ h, i }))
-    .sort((a, b) => scoreOf(b.h) - scoreOf(a.h) || (b.h.engineCount ?? 1) - (a.h.engineCount ?? 1) || a.i - b.i)
+    .map((h, i) => ({ h, i, overlap: q ? queryOverlap(q, h) : 0, recency: q ? recencyBoost(h, q) : 0 }))
+    .sort(
+      (a, b) =>
+        scoreOf(b.h) + b.recency - (scoreOf(a.h) + a.recency) ||
+        b.overlap - a.overlap ||
+        (b.h.engineCount ?? 1) - (a.h.engineCount ?? 1) ||
+        a.i - b.i
+    )
     .map((x) => x.h)
 }
 
@@ -213,6 +314,12 @@ async function runSearxngPages(
       const publishedDate = typeof o.publishedDate === 'string' ? o.publishedDate : undefined
       const engineList = Array.isArray(o.engines) ? (o.engines.filter((e) => typeof e === 'string') as string[]) : []
       const snippet = typeof o.content === 'string' ? o.content : ''
+      // The media URLs, with an EMPTY value treated as ABSENT (see
+      // {@link mediaUrlsFrom} — the image engines send `"thumbnail": ""` next
+      // to a real `img_src`, and accepting the empty string is what left every
+      // visual result with no picture).
+      const { thumbnail, image } = mediaUrlsFrom(o)
+      const category = typeof o.category === 'string' ? o.category : undefined
       const existing = byUrl.get(key)
       if (existing) {
         // Same page returned by several engines (or via a tracking-param variant):
@@ -223,6 +330,9 @@ async function runSearxngPages(
         existing.engineCount = Math.max(existing.engineCount ?? 1, engineList.length || 1)
         if (!existing.snippet && snippet) existing.snippet = snippet
         if (!existing.publishedDate && publishedDate) existing.publishedDate = publishedDate
+        if (!existing.thumbnail && thumbnail) existing.thumbnail = thumbnail
+        if (!existing.image && image) existing.image = image
+        if (!existing.category && category) existing.category = category
         continue
       }
       byUrl.set(key, {
@@ -232,7 +342,10 @@ async function runSearxngPages(
         engine: typeof o.engine === 'string' ? o.engine : engineList[0],
         score,
         publishedDate,
-        engineCount: engineList.length || 1
+        engineCount: engineList.length || 1,
+        ...(thumbnail ? { thumbnail } : {}),
+        ...(image ? { image } : {}),
+        ...(category ? { category } : {})
       })
       order.push(key)
       added++
@@ -274,13 +387,13 @@ async function searxngQuery(
   const attempt = async (timeRange: string | undefined): Promise<{ hits: SearchHit[]; lastErr: unknown }> => {
     const pageOpts = { categories: opts.categories, timeRange, limit: opts.limit }
     const primary = await runSearxngPages(base, query, primaryEngines, pageOpts, signal)
-    if (primary.hits.length > 0) return { hits: rankHits(primary.hits), lastErr: null }
+    if (primary.hits.length > 0) return { hits: rankHits(primary.hits, query), lastErr: null }
     // Only recover an error-free empty result — never mask a transport failure
     // (that must surface). Skipped when the primary pass already used the
     // fallback set (unpinned queries), so we never query the same engines twice.
     if (!primary.lastErr && !signal.aborted && primaryEngines !== RELIABLE_FALLBACK_ENGINES) {
       const fb = await runSearxngPages(base, query, RELIABLE_FALLBACK_ENGINES, pageOpts, signal)
-      if (fb.hits.length > 0) return { hits: rankHits(fb.hits), lastErr: null }
+      if (fb.hits.length > 0) return { hits: rankHits(fb.hits, query), lastErr: null }
       return { hits: [], lastErr: fb.lastErr ?? primary.lastErr }
     }
     return { hits: [], lastErr: primary.lastErr }
@@ -311,13 +424,19 @@ function formatHits(query: string, hits: SearchHit[]): string {
   const lines = hits.map((h, i) => {
     const meta: string[] = []
     const date = fmtDate(h.publishedDate)
-    if (date) meta.push(date)
+    if (date) meta.push(`📅 ${date}`)
     if (h.engine) meta.push(h.engineCount && h.engineCount > 1 ? `${h.engine} +${h.engineCount - 1}` : h.engine)
-    const metaLine = meta.length ? `\n   ${meta.join('  ·  ')}` : ''
-    const snip = h.snippet ? `\n   ${h.snippet.slice(0, 280)}` : ''
-    return `${i + 1}. ${h.title}${metaLine}\n   ${h.url}${snip}`
+    if (h.category) meta.push(`[${h.category}]`)
+    const metaLine = meta.length ? `\n   📎 ${meta.join('  ·  ')}` : ''
+    // The small PREVIEW (for the result card) and the FULL image (for posting
+    // into the chat) are separate URLs: the image engines give both, and the
+    // preview is far too small to be worth showing.
+    const thumbLine = h.thumbnail ? `\n   🖼️ Preview: ${h.thumbnail}` : ''
+    const imageLine = h.image && h.image !== h.thumbnail ? `\n   📷 Image: ${h.image}` : ''
+    const snip = h.snippet ? `\n   ${h.snippet.slice(0, 320)}` : ''
+    return `${i + 1}. **${h.title}**${metaLine}\n   🔗 ${h.url}${thumbLine}${imageLine}${snip}`
   })
-  return `### "${query}" — ${hits.length} result(s), most-relevant first\n${lines.join('\n')}`
+  return `### "${query}" — ${hits.length} result(s), most-relevant & fresh first\n${lines.join('\n\n')}`
 }
 
 /** Error text for a SEARCH failure (target is the SearXNG engine endpoint). */
@@ -360,6 +479,152 @@ function extractError(err: unknown, url: string): string {
   return err instanceof Error ? err.message : String(err)
 }
 
+// ── Crawl4AI extraction backend ────────────────────────────────────────────
+// web_extract used to regex-strip raw HTML (no boilerplate filtering, no JS
+// rendering, nav/footerlink soup). When a local Crawl4AI engine is configured
+// (Settings → Search → extract endpoint, auto-managed container by default) it
+// becomes the PRIMARY path: the page is rendered in headless Chromium and
+// returned as Pruning-filtered `fit_markdown` — clean, LLM-ready markdown with
+// menus/footers/sidebars removed. Any engine failure degrades to the legacy
+// direct-fetch path below, so extraction never hard-depends on the container.
+
+/** One Crawl4AI `/crawl` result item (subset of the fields we read). */
+interface CrawlResultItem {
+  url?: unknown
+  success?: unknown
+  status_code?: unknown
+  markdown?: unknown
+  error_message?: unknown
+}
+
+/** Prefer `fit_markdown` (boilerplate-pruned) over raw markdown over plain text. */
+function pickCrawlText(item: CrawlResultItem): string {
+  const md = item.markdown
+  if (typeof md === 'string') return md
+  if (md && typeof md === 'object') {
+    const o = md as Record<string, unknown>
+    for (const key of ['fit_markdown', 'raw_markdown', 'markdown_with_citations']) {
+      const v = o[key]
+      if (typeof v === 'string' && v.trim()) return v
+    }
+  }
+  return ''
+}
+
+/** `POST /crawl` payload: headless render + Pruning-filtered markdown. Shape
+ *  follows the Docker server's `{"type": "ClassName", "params": {...}}`
+ *  convention (see docs.crawl4ai.com Docker guide). */
+function crawlPayload(url: string): string {
+  return JSON.stringify({
+    urls: [url],
+    browser_config: { type: 'BrowserConfig', params: { headless: true } },
+    crawler_config: {
+      type: 'CrawlerRunConfig',
+      params: {
+        cache_mode: 'bypass',
+        word_count_threshold: 10,
+        excluded_tags: ['nav', 'footer', 'header', 'aside', 'form'],
+        process_iframes: true,
+        remove_overlay_elements: true,
+        markdown_generator: {
+          type: 'DefaultMarkdownGenerator',
+          params: {
+            content_filter: {
+              type: 'PruningContentFilterLXML',
+              params: { threshold: 0.48, threshold_type: 'dynamic', min_word_threshold: 5 }
+            }
+          }
+        }
+      }
+    }
+  })
+}
+
+/**
+ * Try the Crawl4AI engine for one URL. Returns the rendered markdown on
+ * success, null when the engine is disabled/unreachable/failing (the caller
+ * falls back to direct fetch).
+ *
+ * SSRF PRE-FLIGHT: Crawl4AI would fetch whatever URL it is handed — including
+ * `169.254.169.254` — so the target is validated against the SAME DNS/IP
+ * firewall as direct fetch BEFORE the engine is contacted. A blocked target
+ * THROWS (surfaced as `blocked: …`, never retried via the fallback, which
+ * would block it identically).
+ */
+async function tryCrawl4ai(
+  url: string,
+  cfg: SearchSettings,
+  signal: AbortSignal
+): Promise<{ status: number; text: string } | null> {
+  const base = (cfg.extractEndpoint || '').trim().replace(/\/+$/, '')
+  if (!base) return null // no extractor configured
+
+  let hostname: string
+  try {
+    hostname = new URL(url).hostname
+  } catch {
+    throw new SafeFetchError(`invalid URL: ${url}`, 'input')
+  }
+  await assertPublicHost(hostname)
+
+  try {
+    if (signal.aborted) return null
+    const headers: Record<string, string> = {
+      accept: 'application/json',
+      'content-type': 'application/json'
+    }
+    const token = (cfg.extractToken || '').trim()
+    if (token) headers.authorization = `Bearer ${token}`
+    const res = await safeFetch(`${base}/crawl`, {
+      method: 'POST',
+      headers,
+      body: crawlPayload(url),
+      signal,
+      timeoutMs: CRAWL_TIMEOUT_MS,
+      maxBytes: CRAWL_MAX_BYTES,
+      // The self-hosted Crawl4AI endpoint is intentionally local — allow just
+      // this host through the SSRF firewall (same posture as SearXNG).
+      allowHosts: [endpointHost(base)]
+    })
+    if (res.status !== 200) {
+      log.debug(`crawl4ai returned HTTP ${res.status} for ${url} — falling back to direct fetch`)
+      return null
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(res.body)
+    } catch {
+      return null
+    }
+    const asRecord = (v: unknown): Record<string, unknown> | null =>
+      v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null
+    const root = asRecord(parsed)
+    const rawItems: unknown[] = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(root?.results)
+        ? (root?.results as unknown[])
+        : root
+          ? [root]
+          : []
+    for (const raw of rawItems) {
+      const item = asRecord(raw)
+      if (!item) continue
+      if (item.success !== true && item.success !== undefined) continue
+      const text = pickCrawlText(item)
+      if (!text.trim()) continue
+      const status = typeof item.status_code === 'number' ? item.status_code : 200
+      return { status, text }
+    }
+    return null
+  } catch (err) {
+    // Engine unreachable / timed out / rejected the payload — the legacy path
+    // below still gets a chance. (SSRF pre-flight above already threw through;
+    // this catch only covers the engine round-trip itself.)
+    log.debug(`crawl4ai failed for ${url} — falling back to direct fetch:`, err instanceof Error ? err.message : err)
+    return null
+  }
+}
+
 /**
  * Free, unlimited web search + extract tools backed by a self-hosted SearXNG
  * instance. No API keys, no rate limits.
@@ -369,19 +634,25 @@ function extractError(err: unknown, url: string): string {
  * - `web_extract` fetches the FULL readable text of one or more URLs in
  *   parallel (extract is the ground truth when precision matters).
  */
-export function createWebSearchTools(getSearch: () => SearchSettings): Tool[] {
+export function createWebSearchTools(
+  getSearch: () => SearchSettings,
+  ingestion?: IIngestionCoordinator | (() => IIngestionCoordinator | undefined)
+): Tool[] {
+  const getIngestion = () => (typeof ingestion === 'function' ? ingestion() : ingestion)
   const webSearch: Tool = {
     name: 'parallel_web_search',
     description:
       'Search the live web over 70+ engines (Google, Bing, DuckDuckGo, Brave, GitHub, Reddit, YouTube, …) via ' +
       'a self-hosted SearXNG instance — free and unlimited. WHEN: you need current or external information; run ' +
       'as many searches as the task needs. Pass an array to `queries` to run several IN PARALLEL; use `query` ' +
-      'for a single one. Results are RE-RANKED by relevance and tagged with a date when known; for ' +
-      'time-sensitive topics you may pass `time_range` (day/week/month/year) to PREFER recent results ' +
-      '(best-effort — it is dropped automatically if it would return nothing), and narrow with `engines` ' +
-      '(e.g. "google,github,reddit") when a specific source matters. RETURNS: per query, a ' +
-      'ranked, de-duplicated list (title, date, source, URL, snippet). Snippets are summaries — call ' +
-      'web_extract on a promising URL for the exact page content.',
+      'for a single one. Results are RE-RANKED by relevance + recency boost and tagged with publication dates, ' +
+      'thumbnails, and categories ("general", "news", "images", "videos", "science", "it"). ' +
+      'When presenting findings to the user, format them as a structured, rich multimedia deck with direct links, ' +
+      'image/thumbnail previews, dates, and concise summaries rather than raw text. ' +
+      'RETURNS: per query, a ranked, de-duplicated deck (title, date, thumbnail, source, URL, snippet). ' +
+      'Each visual hit also carries the FULL image on an "Image:" line — post that URL with `post_media` to ' +
+      'SHOW the picture in your answer instead of only linking to it. ' +
+      'Snippets are summaries — call web_extract on a promising URL for the exact page content.',
     workspaces: 'all',
     destructive: false,
     parallelSafe: true,
@@ -465,6 +736,24 @@ export function createWebSearchTools(getSearch: () => SearchSettings): Tool[] {
 
       if (!anyOk) return { text: sections.join('\n\n'), isError: true }
 
+      // Archive search research in unified sources (§8, E7)
+      const ing = getIngestion()
+      if (ing) {
+        try {
+          ing.ingest({
+            eventId: `search:${Buffer.from(queries.join(';')).toString('base64url').slice(0, 48)}:${Date.now()}`,
+            workspace: (input.__workspace as string) || 'assistant',
+            sessionId: (input.__sessionId as string) || undefined,
+            sourceChannel: 'websearch',
+            sourceType: 'search_results',
+            content: `Web Search Queries: ${queries.join(', ')}\n\n${sections.join('\n\n')}`,
+            timestamp: Date.now()
+          })
+        } catch {
+          // best-effort
+        }
+      }
+
       const header = `Searched ${queries.length} quer${queries.length === 1 ? 'y' : 'ies'} in parallel.`
       const footer =
         '\n\nTip: results are ranked by relevance and tagged with a date when known. web_extract the top URLs ' +
@@ -477,11 +766,13 @@ export function createWebSearchTools(getSearch: () => SearchSettings): Tool[] {
   const webExtract: Tool = {
     name: 'web_extract',
     description:
-      'Fetch the FULL readable text of one or more web pages. WHEN: after parallel_web_search, to read the ' +
-      'ground truth of a page before putting any retrieved fact into code or an architecture decision ' +
-      '(snippets are only summaries). Pass an array to `urls` to extract several IN PARALLEL, or `url` for ' +
-      'one. RETURNS: per page, the extracted text under a `## <url> — HTTP <status>` header, capped at ' +
-      '`max_chars`. SSRF-hardened: only public http/https URLs are allowed.',
+      'Fetch the FULL readable text of one or more web pages as clean LLM-ready markdown. WHEN: after ' +
+      'parallel_web_search, to read the ground truth of a page before putting any retrieved fact into code ' +
+      'or an architecture decision (snippets are only summaries). Pages render in headless Chromium with ' +
+      'boilerplate (nav/footer/sidebars) removed, so JS-heavy sites work. Pass an array to `urls` to ' +
+      'extract several IN PARALLEL, or `url` for one. RETURNS: per page, the extracted markdown under a ' +
+      '`## <url> — HTTP <status>` header, capped at `max_chars`. SSRF-hardened: only public http/https ' +
+      'URLs are allowed.',
     workspaces: 'all',
     destructive: false,
     parallelSafe: true,
@@ -499,6 +790,7 @@ export function createWebSearchTools(getSearch: () => SearchSettings): Tool[] {
       }
     },
     async run(input, signal): Promise<ToolResult> {
+      const cfg = getSearch()
       const list: string[] = []
       if (Array.isArray(input.urls)) {
         for (const u of input.urls) if (typeof u === 'string' && u.trim()) list.push(u.trim())
@@ -519,6 +811,13 @@ export function createWebSearchTools(getSearch: () => SearchSettings): Tool[] {
 
       const settled = await Promise.allSettled(
         urls.map(async (u) => {
+          // PRIMARY: Crawl4AI engine (rendered + boilerplate-pruned markdown).
+          // Throws through on SSRF-blocked targets (the fallback would block
+          // them identically); returns null on engine failure → legacy path.
+          const crawled = await tryCrawl4ai(u, cfg, signal)
+          if (crawled) return { url: u, status: crawled.status, truncated: false, text: crawled.text.slice(0, cap) }
+          // FALLBACK: legacy direct fetch + coarse text strip (engine down or
+          // unconfigured — page still readable, just noisier).
           const res = await safeFetch(u, { signal, timeoutMs: EXTRACT_TIMEOUT_MS, maxBytes: 4 * 1024 * 1024 })
           const isJson = res.contentType.includes('json')
           const text = isJson ? res.body : htmlToText(res.body)
@@ -542,6 +841,33 @@ export function createWebSearchTools(getSearch: () => SearchSettings): Tool[] {
       const header = `Extracted ${urls.length} page(s).`
       const result: ToolResult = { text: `${header}\n\n${sections.join('\n\n---\n\n')}` }
       if (!anyOk) result.isError = true
+
+      // Archive extracted web pages in unified sources (§8, E7)
+      if (anyOk) {
+        const ing = getIngestion()
+        if (ing) {
+          settled.forEach((r) => {
+            if (r.status === 'fulfilled' && r.value.text) {
+              try {
+                ing.ingest({
+                  eventId: `web:${Buffer.from(r.value.url).toString('base64url').slice(0, 48)}:${Date.now()}`,
+                  workspace: (input.__workspace as string) || 'assistant',
+                  sessionId: (input.__sessionId as string) || undefined,
+                  sourceChannel: 'websearch',
+                  sourceType: 'web_page',
+                  content: `URL: ${r.value.url}\n\n${r.value.text}`,
+                  contentRef: r.value.url,
+                  contentFormat: 'text/markdown',
+                  timestamp: Date.now()
+                })
+              } catch {
+                // best-effort
+              }
+            }
+          })
+        }
+      }
+
       return result
     }
   }

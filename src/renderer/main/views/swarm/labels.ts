@@ -22,8 +22,7 @@ export const CAPABILITY_LABELS: Record<SwarmCapability, string> = {
   shell: 'run commands',
   web: 'web',
   browser: 'browser',
-  docs: 'documents',
-  knowledge: 'knowledge'
+  docs: 'documents'
 }
 
 export const MESSAGE_LABELS: Record<SwarmMessageKind, string> = {

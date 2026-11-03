@@ -1,102 +1,195 @@
+/* =============================================================================
+ * Codexa Control Room — Floating Unpinned Vertex-Curved Glass Design
+ * Luxury dark glassmorphism, continuous squircle curvature, and responsive
+ * spring hover feedback matching the primary sidebar language.
+ * ===========================================================================*/
+
 .cdx-cr {
   display: flex;
   flex-direction: column;
-  gap: 16px;
-  padding: 20px 24px 40px;
+  gap: 12px;
+  padding: 8px 10px 12px 6px;
   overflow-y: auto;
+  overflow-x: hidden;
   height: 100%;
+  min-height: 0;
+  box-sizing: border-box;
   color: var(--cdx-text-primary);
 }
 
+/* Minimal custom scrollbar */
+.cdx-cr::-webkit-scrollbar,
+.cdx-cr__list::-webkit-scrollbar {
+  width: 4px;
+}
+.cdx-cr::-webkit-scrollbar-track,
+.cdx-cr__list::-webkit-scrollbar-track {
+  background: transparent;
+}
+.cdx-cr::-webkit-scrollbar-thumb,
+.cdx-cr__list::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 9999px;
+}
+.cdx-cr::-webkit-scrollbar-thumb:hover,
+.cdx-cr__list::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+/* ── Floating Header Bar ─────────────────────────────────────────────────── */
 .cdx-cr__head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 16px;
+  padding: 14px 20px;
+  background: linear-gradient(180deg, rgba(22, 22, 30, 0.85) 0%, rgba(13, 13, 19, 0.90) 100%);
+  backdrop-filter: blur(28px) saturate(140%);
+  -webkit-backdrop-filter: blur(28px) saturate(140%);
+  border-radius: 20px; /* Vertex curve */
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 
+    0 12px 32px -6px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  flex-shrink: 0;
+  position: relative;
+}
+
+/* Top horizon glow line */
+.cdx-cr__head::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 20px;
+  right: 20px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(167, 139, 250, 0.35), rgba(99, 102, 241, 0.25), transparent);
+  pointer-events: none;
 }
 
 .cdx-cr__title {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 12px;
   font-size: 18px;
-  font-weight: 600;
+  font-weight: 700;
+  letter-spacing: -0.015em;
   margin: 0;
+  color: #ffffff;
+}
+.cdx-cr__title svg {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px; /* Vertex squircle */
+  background: linear-gradient(135deg, rgba(167, 139, 250, 0.2) 0%, rgba(124, 58, 237, 0.12) 100%);
+  border: 1px solid rgba(167, 139, 250, 0.28);
+  color: var(--cdx-violet-400, #a78bfa);
+  box-shadow: 0 0 14px rgba(139, 92, 246, 0.2);
+  flex-shrink: 0;
 }
 
 .cdx-cr__subtitle {
-  margin: 4px 0 0;
+  margin: 3px 0 0 48px;
   font-size: 12.5px;
-  color: var(--cdx-text-secondary);
-  max-width: 60ch;
+  color: var(--cdx-text-tertiary);
+  max-width: 65ch;
+  line-height: 1.45;
 }
 
 .cdx-cr__refresh {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 7px 12px;
-  border-radius: 8px;
-  border: 1px solid var(--cdx-border);
-  background: var(--cdx-surface-2);
+  padding: 8px 14px;
+  border-radius: 10px; /* Vertex curve */
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.04);
   color: var(--cdx-text-secondary);
   font-size: 12.5px;
+  font-weight: 500;
   cursor: pointer;
+  transition: all 180ms ease;
 }
 .cdx-cr__refresh:hover {
-  color: var(--cdx-text-primary);
-  border-color: var(--cdx-border-strong, var(--cdx-border));
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(167, 139, 250, 0.45);
 }
 
-/* ── overview stat strip ─────────────────────────────────────────────── */
+/* ── Overview Stat Strip ─────────────────────────────────────────────────── */
 .cdx-cr__stats {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
   gap: 10px;
 }
 
 .cdx-cr__stat {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: 12px 14px;
-  border-radius: 10px;
-  border: 1px solid var(--cdx-border);
-  background: var(--cdx-surface-2);
+  gap: 4px;
+  padding: 14px 16px;
+  border-radius: 16px; /* Vertex curve */
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: linear-gradient(180deg, rgba(22, 22, 30, 0.85) 0%, rgba(13, 13, 19, 0.90) 100%);
+  backdrop-filter: blur(28px) saturate(140%);
+  -webkit-backdrop-filter: blur(28px) saturate(140%);
+  box-shadow: 
+    0 12px 28px -6px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.1);
   position: relative;
+  transition: all 180ms ease;
 }
+.cdx-cr__stat:hover {
+  transform: translateY(-2px);
+  border-color: rgba(255, 255, 255, 0.14);
+  box-shadow: 
+    0 16px 36px -6px rgba(0, 0, 0, 0.55),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
 .cdx-cr__stat-icon {
   color: var(--cdx-text-tertiary);
+  margin-bottom: 2px;
 }
 .cdx-cr__stat--warn .cdx-cr__stat-icon { color: var(--cdx-state-warning); }
 .cdx-cr__stat--bad .cdx-cr__stat-icon { color: var(--cdx-state-error, var(--cdx-red-400)); }
 .cdx-cr__stat--ok .cdx-cr__stat-icon { color: var(--cdx-state-success); }
-/* UNKNOWN — the source failed to load. Deliberately neutral, never the green of
-   `--ok`: a green icon over a '—' would still read as "all good". */
 .cdx-cr__stat--unknown .cdx-cr__stat-icon { color: var(--cdx-text-tertiary); }
 .cdx-cr__stat--unknown .cdx-cr__stat-val { color: var(--cdx-text-tertiary); }
 .cdx-cr__stat-val {
-  font-size: 22px;
-  font-weight: 650;
+  font-size: 24px;
+  font-weight: 700;
   line-height: 1.1;
+  color: #ffffff;
+  font-variant-numeric: tabular-nums;
 }
 .cdx-cr__stat-label {
   font-size: 11.5px;
-  color: var(--cdx-text-secondary);
+  color: var(--cdx-text-tertiary);
 }
 
-/* ── panel grid ──────────────────────────────────────────────────────── */
+/* ── Panel Grid — Floating Vertex-Curved Glass Panels ────────────────────── */
 .cdx-cr__grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
+  gap: 10px;
 }
 .cdx-cr__panel {
-  border: 1px solid var(--cdx-border);
-  border-radius: 12px;
-  background: var(--cdx-surface-1);
-  padding: 14px 16px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 20px; /* Vertex curve */
+  background: linear-gradient(180deg, rgba(20, 20, 28, 0.85) 0%, rgba(12, 12, 17, 0.90) 100%);
+  backdrop-filter: blur(28px) saturate(140%);
+  -webkit-backdrop-filter: blur(28px) saturate(140%);
+  padding: 18px 20px;
   min-width: 0;
+  box-shadow: 
+    0 16px 40px -8px rgba(0, 0, 0, 0.55),
+    0 4px 14px rgba(0, 0, 0, 0.3),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
 }
 .cdx-cr__panel--wide {
   grid-column: 1 / -1;
@@ -105,20 +198,21 @@
 .cdx-cr__panel-title {
   display: flex;
   align-items: center;
-  gap: 7px;
-  font-size: 13px;
-  font-weight: 600;
-  margin: 0 0 10px;
-  color: var(--cdx-text-primary);
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 700;
+  margin: 0 0 14px;
+  color: #ffffff;
 }
 .cdx-cr__count {
   margin-left: auto;
-  font-size: 11.5px;
-  font-weight: 500;
+  font-size: 11px;
+  font-weight: 600;
   color: var(--cdx-text-tertiary);
-  background: var(--cdx-surface-3, var(--cdx-surface-2));
-  padding: 1px 8px;
-  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  padding: 2px 8px;
+  border-radius: 9999px; /* Pill */
 }
 
 .cdx-cr__empty {
@@ -126,8 +220,6 @@
   color: var(--cdx-text-tertiary);
   margin: 6px 0;
 }
-/* "Could not load" is visually distinct from "nothing to show" — same slot, but
-   warn-coloured with an icon, so the two are never confused at a glance. */
 .cdx-cr__empty--failed {
   display: flex;
   align-items: center;
@@ -135,24 +227,30 @@
   color: var(--cdx-state-warning, var(--cdx-warn));
 }
 
-/* ── list items (issues / errors / relays) ───────────────────────────── */
+/* ── List Items (issues / errors / relays) ───────────────────────────────── */
 .cdx-cr__list {
   list-style: none;
   margin: 0;
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
   max-height: 340px;
   overflow-y: auto;
 }
 .cdx-cr__item {
   display: flex;
   gap: 10px;
-  padding: 8px 10px;
-  border-radius: 8px;
-  background: var(--cdx-surface-2);
-  border: 1px solid var(--cdx-border);
+  padding: 10px 12px;
+  border-radius: 12px; /* Vertex curve */
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid rgba(255, 255, 255, 0.05);
+  transition: all 180ms ease;
+}
+.cdx-cr__item:hover {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(255, 255, 255, 0.09);
+  transform: translateX(2px);
 }
 .cdx-cr__item-body {
   min-width: 0;
@@ -171,8 +269,8 @@
   color: var(--cdx-text-secondary);
 }
 .cdx-cr__op {
-  font-size: 12px;
-  color: var(--cdx-text-primary);
+  font-size: 12.5px;
+  color: #ffffff;
   font-weight: 500;
 }
 .cdx-cr__time {
@@ -184,7 +282,7 @@
 .cdx-cr__summary {
   font-size: 12.5px;
   color: var(--cdx-text-primary);
-  margin-top: 3px;
+  margin-top: 4px;
   word-break: break-word;
 }
 .cdx-cr__detail {
@@ -195,20 +293,20 @@
 }
 .cdx-cr__detail--bad { color: var(--cdx-state-error, var(--cdx-red-400)); }
 .cdx-cr__relay-route {
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 500;
 }
 .cdx-cr__arrow { color: var(--cdx-text-tertiary); }
 
-/* ── severity / status badges ────────────────────────────────────────── */
+/* ── Severity / Status Badges ────────────────────────────────────────────── */
 .cdx-cr__badge {
   align-self: flex-start;
-  font-size: 10.5px;
-  font-weight: 600;
+  font-size: 10px;
+  font-weight: 700;
   text-transform: uppercase;
-  letter-spacing: 0.03em;
+  letter-spacing: 0.04em;
   padding: 2px 7px;
-  border-radius: 6px;
+  border-radius: 9999px; /* Pill */
   white-space: nowrap;
   height: fit-content;
 }
@@ -217,8 +315,8 @@
 .cdx-cr__badge--warn { background: color-mix(in srgb, var(--cdx-state-warning) 20%, transparent); color: var(--cdx-state-warning); }
 .cdx-cr__badge--bad { background: color-mix(in srgb, var(--cdx-state-error, var(--cdx-red-400)) 20%, transparent); color: var(--cdx-state-error, var(--cdx-red-400)); }
 
-/* ── usage ───────────────────────────────────────────────────────────── */
-.cdx-cr__usage { display: flex; flex-direction: column; gap: 12px; }
+/* ── Usage ───────────────────────────────────────────────────────────────── */
+.cdx-cr__usage { display: flex; flex-direction: column; gap: 14px; }
 .cdx-cr__usage-summary {
   display: flex;
   flex-wrap: wrap;
@@ -232,11 +330,12 @@
   gap: 16px;
 }
 .cdx-cr__usage-h {
-  font-size: 11.5px;
+  font-size: 11px;
   text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--cdx-text-tertiary);
-  margin: 0 0 6px;
+  letter-spacing: 0.06em;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.4);
+  margin: 0 0 8px;
 }
 .cdx-cr__table {
   width: 100%;
@@ -244,21 +343,21 @@
   font-size: 12px;
 }
 .cdx-cr__table td {
-  padding: 4px 6px;
-  border-bottom: 1px solid var(--cdx-border);
+  padding: 6px 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
   color: var(--cdx-text-secondary);
 }
 .cdx-cr__num {
   text-align: right;
   font-variant-numeric: tabular-nums;
-  color: var(--cdx-text-primary);
+  color: #ffffff;
 }
 
-/* ── counters ────────────────────────────────────────────────────────── */
+/* ── Counters ────────────────────────────────────────────────────────────── */
 .cdx-cr__counters {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
+  gap: 14px;
 }
 .cdx-cr__counter-group { min-width: 0; }
 .cdx-cr__counter-row {
@@ -267,7 +366,12 @@
   justify-content: space-between;
   gap: 8px;
   font-size: 12px;
-  padding: 2px 0;
+  padding: 4px 6px;
+  border-radius: 6px;
+  transition: background 140ms ease;
+}
+.cdx-cr__counter-row:hover {
+  background: rgba(255, 255, 255, 0.04);
 }
 .cdx-cr__counter-key {
   color: var(--cdx-text-secondary);
@@ -278,7 +382,7 @@
 }
 .cdx-cr__counter-n {
   font-variant-numeric: tabular-nums;
-  color: var(--cdx-text-primary);
+  color: #ffffff;
   font-weight: 600;
 }
 
@@ -288,4 +392,78 @@
   .cdx-cr__counters {
     grid-template-columns: 1fr;
   }
+}
+
+/* ── Schedules (audit trail + per-workspace map) ─────────────────────────── */
+.cdx-cr__subhead {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.4);
+  margin: 14px 0 8px;
+}
+.cdx-cr__sched-map {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.cdx-cr__sched-ws {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 11.5px;
+}
+.cdx-cr__sched-nums {
+  color: var(--cdx-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.cdx-cr__expand {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  width: 100%;
+  padding: 0;
+  background: transparent;
+  border: none;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+  margin-top: 4px;
+}
+.cdx-cr__expand:hover .cdx-cr__summary {
+  color: var(--cdx-text-primary);
+}
+.cdx-cr__prompt {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--cdx-text-secondary);
+}
+
+/* Clickable workspace-map chips (Agent runs filter). Buttons reset to chip look. */
+button.cdx-cr__sched-ws {
+  cursor: pointer;
+  color: inherit;
+  font: inherit;
+  transition: all 180ms ease;
+}
+button.cdx-cr__sched-ws:hover {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(167, 139, 250, 0.45);
+}
+.cdx-cr__sched-ws--active {
+  border-color: rgba(167, 139, 250, 0.6);
+  background: rgba(167, 139, 250, 0.12);
 }

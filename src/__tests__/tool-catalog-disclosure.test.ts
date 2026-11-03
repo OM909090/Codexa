@@ -13,11 +13,8 @@ import { Orchestrator } from '../main/agent/Orchestrator'
 import { EventBus } from '../main/core/EventBus'
 import { estimateToolTokens } from '../main/provider/TokenService'
 import { COMPACT_CAPABILITY_POINTER, composeSystemPrompt } from '../main/agent/context/systemPrompt'
-import { createKnowledgeTools } from '../main/agent/tools/builtin/KnowledgeTools'
-import { createRecallTools } from '../main/agent/tools/builtin/RecallTools'
-import type { IKnowledgeGateway, IKnowledgeService, IProviderService, RecallItem } from '../main/contracts'
+import type { IProviderService } from '../main/contracts'
 import type { Tool, ToolDefinition } from '../main/agent/types'
-import type { KgNode } from '@shared/ipc'
 import type { WorkspaceId } from '@shared/types'
 
 /**
@@ -98,11 +95,9 @@ function enumOf(def: ToolDefinition): string[] {
 }
 
 describe('rarely-used tools are lazy (extras), not core', () => {
-  it('verify_knowledge and report_issue sit in the extras group', () => {
-    for (const name of ['verify_knowledge', 'report_issue']) {
-      expect(toolGroupOf(name), name).toBe('extras')
-      expect(isCoreTool(name), name).toBe(false)
-    }
+  it('report_issue sits in the extras group', () => {
+    expect(toolGroupOf('report_issue'), 'report_issue').toBe('extras')
+    expect(isCoreTool('report_issue'), 'report_issue').toBe(false)
   })
 
   it('every lazy group carries a label for the prompt and a SHORT menu line', () => {
@@ -291,97 +286,5 @@ describe('system prompt — P3 corrections stay corrected', () => {
     for (const ws of ['assistant', 'code'] as WorkspaceId[]) {
       expect(stable(ws), ws).toMatch(/Narrate briefly, then act/)
     }
-  })
-})
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tool results disclose the lazy follow-up tools at the moment they matter
-// ─────────────────────────────────────────────────────────────────────────────
-
-const DAY = 86_400_000
-
-function kgNode(over: Partial<KgNode> & Pick<KgNode, 'id' | 'name'>): KgNode {
-  return {
-    type: 'fact',
-    summary: '',
-    scope: 'global',
-    ownerPrivate: false,
-    confidence: 1,
-    mentionCount: 1,
-    createdAt: 0,
-    updatedAt: Date.now(),
-    ...over
-  }
-}
-
-function knowledgeWith(nodes: KgNode[]): IKnowledgeService {
-  return {
-    searchSemantic: async () => nodes,
-    search: () => nodes
-  } as unknown as IKnowledgeService
-}
-
-const signal = new AbortController().signal
-
-describe('search_knowledge result — lazy follow-up tools', () => {
-  const stale = kgNode({ id: 'f1', type: 'file', name: 'parser config', updatedAt: Date.now() - 400 * DAY })
-  const fresh = kgNode({ id: 'f2', type: 'fact', name: 'parser owner' })
-  const search = (nodes: KgNode[]): Tool => createKnowledgeTools(knowledgeWith(nodes)).find((t) => t.name === 'search_knowledge')!
-
-  it('names knowledge_neighbors with the group that holds it', async () => {
-    const r = await search([fresh]).run({ query: 'parser', __workspace: 'assistant' }, signal)
-    expect(r.text).toContain('knowledge_neighbors(id)')
-    expect(r.text).toContain('load_tools(groups:["extras"])')
-    expect(r.text).not.toContain('verify_knowledge') // nothing is stale
-  })
-
-  it('names verify_knowledge on a STALE result, on an owner surface', async () => {
-    const r = await search([stale]).run({ query: 'parser', __workspace: 'code' }, signal)
-    expect(r.text).toMatch(/stale/)
-    expect(r.text).toContain('verify_knowledge(id, outcome:"confirmed"|"refuted")')
-  })
-
-  it('never points the contact-facing surface at verify_knowledge', async () => {
-    const r = await search([stale]).run({ query: 'parser', __workspace: 'whatsapp' }, signal)
-    expect(r.text).toMatch(/stale/)
-    expect(r.text).not.toContain('verify_knowledge')
-  })
-})
-
-describe('recall result — verify_knowledge only for a stale GRAPH item', () => {
-  const item = (over: Partial<RecallItem>): RecallItem => ({
-    store: 'knowledge',
-    ref: 'n1',
-    name: 'browseros endpoint',
-    score: 0.9,
-    evidence: '(id: n1 · stale 40d)',
-    followable: true,
-    ...over
-  })
-  const recallWith = (items: RecallItem[]): Tool => {
-    const gateway: IKnowledgeGateway = {
-      recall: async (query) => ({ query, items, emptyStores: [], unavailableStores: [] })
-    }
-    return createRecallTools(gateway)[0]!
-  }
-
-  it('names verify_knowledge for a stale knowledge-graph item on an owner surface', async () => {
-    const r = await recallWith([item({})]).run({ query: 'browseros', __workspace: 'telegram' }, signal)
-    expect(r.text).toContain('verify_knowledge')
-    expect(r.text).toContain('load_tools(groups:["extras"])')
-  })
-
-  it('does not for a stale NON-graph item (verify_knowledge takes a graph id)', async () => {
-    const r = await recallWith([item({ store: 'experience', followable: false })]).run(
-      { query: 'browseros', __workspace: 'assistant' },
-      signal
-    )
-    expect(r.text).toMatch(/stale/)
-    expect(r.text).not.toContain('verify_knowledge')
-  })
-
-  it('does not on the contact-facing surface', async () => {
-    const r = await recallWith([item({})]).run({ query: 'browseros', __workspace: 'whatsapp' }, signal)
-    expect(r.text).not.toContain('verify_knowledge')
   })
 })

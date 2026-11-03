@@ -29,6 +29,7 @@ export function ImageMarkerModal({
 }) {
   const baseRef = useRef<HTMLCanvasElement>(null)
   const overlayRef = useRef<HTMLCanvasElement>(null)
+  const stageRef = useRef<HTMLDivElement>(null)
   const drawing = useRef(false)
   const last = useRef<{ x: number; y: number } | null>(null)
   const undoStack = useRef<ImageData[]>([])
@@ -36,11 +37,19 @@ export function ImageMarkerModal({
   const [stroke, setStroke] = useState<number>(STROKE_DEFAULT)
   const [eraser, setEraser] = useState(false)
   const [ready, setReady] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [dims, setDims] = useState<{ w: number; h: number }>({ w: 0, h: 0 })
+  // The DISPLAY size of the image (the canvases keep their intrinsic size and
+  // are scaled by CSS). It is computed here so the overlay and the base canvas
+  // are guaranteed to occupy the SAME box — with CSS alone the canvas was
+  // scaled by `max-height` while the overlay filled its wrapper, so the marks
+  // landed somewhere else entirely.
+  const [display, setDisplay] = useState<{ w: number; h: number } | null>(null)
 
   // Load the image, size both canvases to its natural resolution, draw the base.
   useEffect(() => {
     let alive = true
+    setLoadError(null)
     const img = new Image()
     img.onload = () => {
       if (!alive) return
@@ -58,12 +67,34 @@ export function ImageMarkerModal({
       }
       setReady(true)
     }
-    img.onerror = () => alive && setReady(true)
+    img.onerror = () => {
+      if (!alive) return
+      setLoadError('That image could not be loaded, so there is nothing to mark up.')
+      setReady(true)
+    }
     img.src = src
     return () => {
       alive = false
     }
   }, [src])
+
+  // Fit the image into the stage: the same box for the base and the overlay.
+  useEffect(() => {
+    if (!ready || !dims.w || !dims.h) return
+    const fit = (): void => {
+      const stage = stageRef.current
+      if (!stage) return
+      const pad = 40
+      const maxW = Math.max(80, stage.clientWidth - pad)
+      const maxH = Math.max(80, stage.clientHeight - pad)
+      const scale = Math.min(maxW / dims.w, maxH / dims.h, 1)
+      setDisplay({ w: Math.round(dims.w * scale), h: Math.round(dims.h * scale) })
+    }
+    fit()
+    const ro = new ResizeObserver(fit)
+    if (stageRef.current) ro.observe(stageRef.current)
+    return () => ro.disconnect()
+  }, [dims.h, dims.w, ready])
 
   const overlayCtx = (): CanvasRenderingContext2D | null => overlayRef.current?.getContext('2d') ?? null
 
@@ -148,7 +179,14 @@ export function ImageMarkerModal({
     if (!ctx) return onClose()
     ctx.drawImage(base, 0, 0)
     ctx.drawImage(overlay, 0, 0)
-    onSave(out.toDataURL('image/png'))
+    try {
+      onSave(out.toDataURL('image/png'))
+    } catch (err) {
+      // A canvas tainted by a cross-origin image cannot be exported. Say so —
+      // the marks looked fine, so a silent failure here is mystifying.
+      swallow(err, 'ui.image_marker_export_failed', { name })
+      setLoadError('These annotations could not be saved — the image came from another app.')
+    }
   }
 
   // Esc closes; Ctrl/Cmd+Z undoes.
@@ -189,6 +227,7 @@ export function ImageMarkerModal({
             value={stroke}
             onChange={(e) => setStroke(clampStroke(Number(e.target.value)))}
           />
+          <span className="cdx-marker__size-value">{stroke}px</span>
         </label>
         <button
           type="button"
@@ -222,19 +261,26 @@ export function ImageMarkerModal({
           <Check size={16} /> Save
         </button>
       </div>
-      <div className="cdx-marker__stage">
-        <div className="cdx-marker__canvaswrap" style={dims.w ? { aspectRatio: `${dims.w} / ${dims.h}` } : undefined}>
-          <canvas ref={baseRef} className="cdx-marker__base" />
-          <canvas
-            ref={overlayRef}
-            className={`cdx-marker__overlay ${eraser ? 'is-eraser' : 'is-marker'}`}
-            onPointerDown={beginStroke}
-            onPointerMove={moveStroke}
-            onPointerUp={endStroke}
-            onPointerLeave={endStroke}
-            onPointerCancel={endStroke}
-          />
-        </div>
+      <div className="cdx-marker__stage" ref={stageRef}>
+        {loadError ? (
+          <p className="cdx-marker__error">{loadError}</p>
+        ) : (
+          <div
+            className="cdx-marker__canvaswrap"
+            style={display ? { width: `${display.w}px`, height: `${display.h}px` } : undefined}
+          >
+            <canvas ref={baseRef} className="cdx-marker__base" />
+            <canvas
+              ref={overlayRef}
+              className={`cdx-marker__overlay ${eraser ? 'is-eraser' : 'is-marker'}`}
+              onPointerDown={beginStroke}
+              onPointerMove={moveStroke}
+              onPointerUp={endStroke}
+              onPointerLeave={endStroke}
+              onPointerCancel={endStroke}
+            />
+          </div>
+        )}
       </div>
     </div>,
     document.body

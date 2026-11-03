@@ -4,6 +4,7 @@ import { createLogger } from '@shared/logger'
 import { swallow } from '@shared/swallow'
 import type {
   AgentEvent,
+  ChannelHealth,
   CloudServerConfigPatch,
   CloudTtsProbe,
   VoiceActivity,
@@ -23,6 +24,7 @@ import type {
   IVoiceEngine
 } from '../contracts'
 import { emitChannelHealth } from '../core/channelHealth'
+import { changedUnder } from '../core/settingsDiagnostics'
 import { isTerminalStatus } from '../live/events'
 import { LiveConversation } from '../live/LiveConversation'
 import { SpeechScheduler } from '../live/SpeechScheduler'
@@ -31,6 +33,7 @@ import type { TaskSupervisor } from '../live/TaskSupervisor'
 import { EchoGuard } from './echoGuard'
 import { hasDevanagari } from './plugins/scriptRouting'
 import { CHATTERBOX_CLOUD_ID } from './plugins/ChatterboxCloudPlugin'
+import { resolveTtsFallback } from './ttsFallback'
 import { PluginRegistry } from './plugins/PluginRegistry'
 import { previewLine } from './runtime/previewText'
 import type { RuntimeHooks, SpeakOptions } from './runtime/types'
@@ -65,6 +68,13 @@ const ISLAND_WELCOME =
  * latency path — it only covers a lost playback-idle report.
  */
 const DRAIN_BACKSTOP_MARGIN_MS = 1_500
+
+/**
+ * Maximum time a speech stream may remain held waiting for ongoing speech.
+ * If no ongoing speech continues within this window, the held reply is
+ * automatically released rather than waiting until the end of the turn.
+ */
+const HOLD_WATCHDOG_MS = 1_800
 
 /** The TTS side the engine drives (the VoiceRuntime in the app). */
 export interface SpeechRuntimePort {
@@ -171,11 +181,32 @@ export class LiveVoiceEngine implements IVoiceEngine {
   private audible = false
   private drainBackstop: ReturnType<typeof setTimeout> | null = null
   private audibleUntil = 0
+  private holdWatchdog: ReturnType<typeof setTimeout> | null = null
   /** Renderer VAD: the owner is speaking right now. */
   private vadActive = false
   /** Kept clips still being transcribed — the owner said something not yet read. */
   private clipsInFlight = 0
   private lastTranscript = ''
+  /**
+   * Liveness proof for the `ChannelHealth.liveness` evidence (probe 3).
+   * Voice proves life by TRAFFIC, not by pings — there is no poll loop here:
+   * `lastMediaAt` is the last utterance that reached the agent or the last
+   * clip put on the speaker. `supervised` is true while a mic session is open
+   * (the engine owns the lifecycle, so a dead session is noticed, not silent).
+   */
+  private lastVoiceMediaAt = 0
+  /** Emit voice health with its liveness evidence attached. */
+  private emitVoiceHealth(status: ChannelHealth['status'], detail?: string): void {
+    emitChannelHealth(this.deps.bus, {
+      channel: 'voice',
+      status,
+      ...(detail ? { detail } : {}),
+      liveness: {
+        ...(this.lastVoiceMediaAt > 0 ? { lastMediaAt: this.lastVoiceMediaAt } : {}),
+        supervised: this.mode !== null
+      }
+    })
+  }
   private interimBusy = false
   private ttsNoticeSent = false
   private ttsLangNoticeSent = false
@@ -185,7 +216,8 @@ export class LiveVoiceEngine implements IVoiceEngine {
     this.registry = deps.registry ?? new PluginRegistry(() => config.get().voice.cloud)
     const hooks: RuntimeHooks = {
       onClipEmitted: (durationMs) => this.onClipEmitted(durationMs),
-      onSynthUnavailable: (detail) => this.emitSetupNotice(detail)
+      onSynthUnavailable: (detail) => this.emitSetupNotice(detail),
+      onFallbackEngine: (primary, fallback) => this.emitFallbackNotice(primary, fallback)
     }
     this.runtime = deps.createRuntime ? deps.createRuntime(hooks) : new VoiceRuntime(bus, this.registry, hooks)
     this.stt = deps.stt ?? defaultStt(config)
@@ -213,7 +245,6 @@ export class LiveVoiceEngine implements IVoiceEngine {
         if (e.type !== 'ACTIVITY' && this.conversation && e.conversationKey === this.conversation.key) this.publish()
       })
     )
-    if (config.get().voice.enabled) this.warmModels('boot')
   }
 
   // ── IVoiceEngine ──────────────────────────────────────────────────────────
@@ -226,13 +257,14 @@ export class LiveVoiceEngine implements IVoiceEngine {
     this.warmModels('mic-start')
     if (this.mode !== 'continuous') this.mode = 'push'
     this.publish()
-    emitChannelHealth(this.deps.bus, { channel: 'voice', status: 'connected' })
+    this.emitVoiceHealth('connected')
     return Promise.resolve()
   }
 
   stop(): Promise<void> {
     const wasActive = this.projected.status !== 'idle'
     this.sessionEpoch++
+    this.clearHoldWatchdog()
     this.cancelTurn()
     this.speech.interrupt()
     this.releaseConversation()
@@ -243,8 +275,12 @@ export class LiveVoiceEngine implements IVoiceEngine {
     this.island = false
     this.islandWorkspace = null
     this.publish()
-    emitChannelHealth(this.deps.bus, { channel: 'voice', status: 'disconnected' })
+    this.emitVoiceHealth('disconnected')
     if (wasActive) this.deps.bus.emit('voice:notice', { level: 'info', reason: 'lifecycle', message: 'Voice stopped.' })
+    if (!this.deps.config.get().voice.wakeWord) {
+      void this.stt.dispose?.().catch((err) => log.debug('stt dispose on voice stop:', err))
+    }
+    void this.runtime.dispose().catch((err) => log.debug('runtime dispose on voice stop:', err))
     return Promise.resolve()
   }
 
@@ -279,11 +315,29 @@ export class LiveVoiceEngine implements IVoiceEngine {
       // The owner is talking: our voice stops NOW — what is playing and what is
       // still being synthesized. Whatever the reply says next is kept, not
       // spoken, until we know what the owner said.
-      if (event.duringPlayback || this.audible || this.runtime.busy()) this.stopAudio()
+      //
+      // ONLY real playback evidence stops the audio:
+      //   • `duringPlayback` — the segment began while we were speaking AND
+      //     cleared the sustained-speech barge-in gate, so it is the owner
+      //     cutting in, not the room;
+      //   • `this.audible` — a clip is genuinely leaving the speaker right now.
+      //
+      // `runtime.busy()` used to be the third trigger and it was wrong: busy()
+      // is true for the WHOLE generate-ahead backlog (queued OR synthesizing),
+      // not for playback. So any VAD `start` — the owner's own first syllable, a
+      // cough, a desk bump — wiped every remaining clip of a reply that had not
+      // finished being synthesized. Short replies escaped because they finish
+      // before a second trigger arrives; long ones did not, which is exactly the
+      // reported "speaks the first chunks, then goes quiet" shape. The cloud TTS
+      // had already returned the audio; the app discarded it and returned to
+      // listening. Queued-but-unsounded audio is not talking over anyone, and the
+      // hold below keeps the rest of the reply until we know what was said.
+      if (event.duringPlayback || this.audible) this.stopAudio()
       const t = this.turn
-      if (t?.running) this.speech.hold(t.id)
+      if (t?.running) this.holdStream(t.id)
     } else {
       this.vadActive = false
+      this.clearHoldWatchdog()
     }
     this.ownerChanged()
   }
@@ -291,6 +345,7 @@ export class LiveVoiceEngine implements IVoiceEngine {
   bargeIn(): void {
     // The explicit Stop: silence everything and drop the turn — but never the
     // background tasks, which are the owner's to cancel by name.
+    this.clearHoldWatchdog()
     this.conversation?.live.abortNarration()
     this.cancelTurn()
     this.speech.interrupt()
@@ -306,7 +361,7 @@ export class LiveVoiceEngine implements IVoiceEngine {
     this.mode = 'continuous'
     this.echo.clear()
     this.publish()
-    emitChannelHealth(this.deps.bus, { channel: 'voice', status: 'connected', detail: 'island mode' })
+    this.emitVoiceHealth('connected', 'island mode')
     if (this.deps.config.get().voice.islandWelcome) void this.dispatch(ISLAND_WELCOME, { hidden: true })
   }
 
@@ -350,6 +405,7 @@ export class LiveVoiceEngine implements IVoiceEngine {
 
   onWakeDetected(): void {
     if (this.mode !== 'continuous') this.mode = 'push'
+    this.warmModels('wake-word')
     this.deps.bus.emit('voice:transcript', 'Listening…')
     this.publish()
   }
@@ -371,7 +427,7 @@ export class LiveVoiceEngine implements IVoiceEngine {
       this.dispatchUtterance(text)
     } catch (err) {
       log.error('wake transcription failed:', err)
-      emitChannelHealth(this.deps.bus, { channel: 'voice', status: 'degraded', detail: 'speech-to-text unavailable' })
+      this.emitVoiceHealth('degraded', 'speech-to-text unavailable')
     } finally {
       await drop()
     }
@@ -379,6 +435,7 @@ export class LiveVoiceEngine implements IVoiceEngine {
 
   async dispose(): Promise<void> {
     this.clearDrainBackstop()
+    this.clearHoldWatchdog()
     for (const un of this.unsubs) un()
     this.unsubs.length = 0
     this.releaseConversation()
@@ -400,7 +457,7 @@ export class LiveVoiceEngine implements IVoiceEngine {
       text = (await this.stt.final(audioBase64)).trim()
     } catch (err) {
       log.error('transcription failed:', err)
-      emitChannelHealth(this.deps.bus, { channel: 'voice', status: 'degraded', detail: 'speech-to-text unavailable' })
+      this.emitVoiceHealth('degraded', 'speech-to-text unavailable')
       this.deps.bus.emit('voice:notice', {
         level: 'warn',
         reason: 'stt-unavailable',
@@ -409,6 +466,7 @@ export class LiveVoiceEngine implements IVoiceEngine {
       })
     } finally {
       this.clipsInFlight = Math.max(0, this.clipsInFlight - 1)
+      this.ownerChanged()
     }
     if (epoch !== this.sessionEpoch) return
     // Noise, a Whisper silence-hallucination, or our own voice through the mic:
@@ -428,6 +486,9 @@ export class LiveVoiceEngine implements IVoiceEngine {
 
   /** New words from the owner: they supersede whatever turn is in flight. */
   private dispatchUtterance(text: string): void {
+    // MEDIA FLOW proof (probe 3): the owner's words survived VAD + STT + echo
+    // guard and reached the agent — inbound traffic is flowing.
+    this.lastVoiceMediaAt = Date.now()
     const cut = this.turn
     // A reply cut off while it was still being generated left no trace in the
     // conversation (the superseded run persists nothing after its abort), so what
@@ -440,11 +501,15 @@ export class LiveVoiceEngine implements IVoiceEngine {
     const previous = this.turn
     if (previous) this.speech.cancel(previous.id)
     this.speech.cancelHeld()
+    this.clearHoldWatchdog()
     const id = randomUUID()
     const turn: Turn = { id, runId: id, hidden: opts.hidden === true, running: true, spoke: false }
     this.turn = turn
     this.speech.open(id, 'reply')
-    if (this.ownerBusy()) this.speech.hold(id)
+    // A newly dispatched turn for an utterance that was just transcribed must
+    // NOT be unconditionally held. Endpoint delay or trailing clips must not
+    // trap the reply in a silent hold. Only hold if new speech activity occurs
+    // after the utterance was dispatched (handled via activity({ phase: 'start' })).
     this.conversation?.live.signal({ mainTurnActive: true })
     this.publish()
     const target = this.target()
@@ -492,7 +557,17 @@ export class LiveVoiceEngine implements IVoiceEngine {
   private onAgentEvent(ev: AgentEvent): void {
     if (!('taskId' in ev)) return
     const t = this.turn
-    if (!t || ev.taskId !== t.runId) return
+    if (!t) return
+    if (ev.taskId !== t.runId) {
+      // A reply that produced text but was never spoken is the hardest voice bug
+      // to diagnose, because the failure is INVISIBLE: STT works, the agent
+      // answers in the timeline, and the room stays silent. Record the mismatch
+      // so the log names the turn we were waiting for versus the one that spoke.
+      if (ev.type === 'text_delta') {
+        log.warn('voice: dropped a text_delta for another task', { want: t.runId, got: ev.taskId })
+      }
+      return
+    }
     switch (ev.type) {
       case 'text_delta':
         this.speech.push(t.id, ev.text)
@@ -514,6 +589,19 @@ export class LiveVoiceEngine implements IVoiceEngine {
 
   private endTurn(t: Turn): void {
     t.running = false
+    this.clearHoldWatchdog()
+    // A turn that has FINISHED must never be swallowed by a hold. `close()`
+    // deliberately keeps a held stream alive (so barge-in keeps its text), and
+    // `cancelHeld()` exists for the case where the owner's words made it
+    // obsolete — but if the hold outlived the turn for any other reason, the
+    // agent's whole reply was accumulated in a buffer and silently dropped:
+    // STT worked, the agent answered, and nothing was ever spoken. Releasing
+    // here makes "the turn ended ⇒ its text was spoken (or deliberately
+    // dropped by cancelHeld)" the invariant instead of an accident of timing.
+    if (this.speech.isHeld(t.id)) {
+      log.warn('voice: releasing a reply held past the end of its turn — it would not have been spoken', { taskId: t.runId })
+      this.speech.release(t.id)
+    }
     this.speech.close(t.id)
     if (this.turn === t) this.turn = null
     this.conversation?.live.signal({ mainTurnActive: false })
@@ -523,6 +611,7 @@ export class LiveVoiceEngine implements IVoiceEngine {
   private cancelTurn(): void {
     const t = this.turn
     if (!t) return
+    this.clearHoldWatchdog()
     this.turn = null
     this.speech.cancel(t.id)
     if (t.running) this.deps.chat.cancel(t.runId)
@@ -537,9 +626,37 @@ export class LiveVoiceEngine implements IVoiceEngine {
   /** Re-evaluate after the owner's speaking state moved. */
   private ownerChanged(): void {
     const busy = this.ownerBusy()
-    if (!busy) this.speech.releaseHeld()
+    if (!busy) {
+      this.clearHoldWatchdog()
+      this.speech.releaseHeld()
+    }
     this.conversation?.live.signal({ ownerSpeaking: busy })
     this.publish()
+  }
+
+  private holdStream(id: string): void {
+    this.speech.hold(id)
+    this.armHoldWatchdog()
+  }
+
+  private armHoldWatchdog(): void {
+    this.clearHoldWatchdog()
+    this.holdWatchdog = setTimeout(() => {
+      this.holdWatchdog = null
+      if (this.speech.hasHeld()) {
+        log.info('voice: hold watchdog expired — releasing held reply')
+        this.vadActive = false
+        this.speech.releaseHeld()
+        this.ownerChanged()
+      }
+    }, HOLD_WATCHDOG_MS)
+    if (typeof this.holdWatchdog.unref === 'function') this.holdWatchdog.unref()
+  }
+
+  private clearHoldWatchdog(): void {
+    if (!this.holdWatchdog) return
+    clearTimeout(this.holdWatchdog)
+    this.holdWatchdog = null
   }
 
   // ── background-task narration ─────────────────────────────────────────────
@@ -590,6 +707,9 @@ export class LiveVoiceEngine implements IVoiceEngine {
   }
 
   private onClipEmitted(durationMs: number): void {
+    // MEDIA FLOW proof (probe 3): a synthesized clip actually left for the
+    // speaker — the voice channel carries traffic, not just an open mic.
+    this.lastVoiceMediaAt = Date.now()
     this.armDrainBackstop(durationMs)
     this.setAudible(true)
   }
@@ -668,11 +788,31 @@ export class LiveVoiceEngine implements IVoiceEngine {
 
   private synthOptions(): SpeakOptions {
     const v = this.deps.config.get().voice
-    const voice =
-      v.engine === CHATTERBOX_CLOUD_ID
-        ? v.cloud.voice || this.registry.defaultVoiceForEngine(v.engine)
-        : v.voices[v.engine] || this.registry.defaultVoiceForEngine(v.engine)
-    return { engine: v.engine, voice, speed: v.rate, noise: v.piperNoise }
+    const fallbackEngine = resolveTtsFallback(v.engine, v.ttsFallbackEngine)
+    return {
+      engine: v.engine,
+      voice: this.voiceFor(v.engine),
+      speed: v.rate,
+      noise: v.piperNoise,
+      fallbackEngine,
+      fallbackVoice: this.voiceFor(fallbackEngine)
+    }
+  }
+
+  /**
+   * The voice id to speak `engineId` in.
+   *
+   * The remote engine keeps its selected voice in its own config block (the
+   * server's voice namespace is nothing to do with the local ones), while every
+   * local engine keeps its own entry in the per-engine map — which is what gives
+   * a substituted engine its OWN voice rather than the primary's voice id,
+   * which it has never heard of.
+   */
+  private voiceFor(engineId: string): string {
+    const v = this.deps.config.get().voice
+    if (!engineId) return ''
+    if (engineId === CHATTERBOX_CLOUD_ID) return v.cloud.voice || this.registry.defaultVoiceForEngine(engineId)
+    return v.voices[engineId] || this.registry.defaultVoiceForEngine(engineId)
   }
 
   /** Pay the STT + TTS model-load cost up front, off the owner's first utterance. */
@@ -698,12 +838,36 @@ export class LiveVoiceEngine implements IVoiceEngine {
     })
   }
 
-  /** Warn (once) when the reply is Hindi but the selected engine cannot speak it. */
+  /**
+   * Warn (once) when the reply is Hindi but an engine that will be asked to
+   * speak it cannot.
+   *
+   * Both engines that could be on the line are checked, not just the selected
+   * one. The fallback is only reached when the cloud server is down, so the
+   * mismatch would otherwise surface at the worst possible moment — mid-outage,
+   * with no time to change it — and the Devanagari would be read as gibberish by
+   * an English-only model while every layer reported success.
+   */
   private checkTtsLanguage(text: string): void {
     if (this.ttsLangNoticeSent) return
     if (!hasDevanagari(text)) return
-    const engine = this.deps.config.get().voice.engine
-    if (engine === 'kokoro' || engine === CHATTERBOX_CLOUD_ID) return
+    const v = this.deps.config.get().voice
+    const speaksHindi = (id: string): boolean => id === 'kokoro' || id === CHATTERBOX_CLOUD_ID
+    const engine = v.engine
+    // The selected engine speaks it — but a fallback that does NOT would still
+    // read this line as gibberish the moment the server falls over.
+    if (speaksHindi(engine)) {
+      const fallback = resolveTtsFallback(engine, v.ttsFallbackEngine)
+      if (!fallback || speaksHindi(fallback)) return
+      this.ttsLangNoticeSent = true
+      this.deps.bus.emit('voice:notice', {
+        level: 'warn',
+        reason: 'tts-unavailable',
+        message: `The fallback voice cannot speak Hindi — only Kokoro does. If the cloud server goes down, Hindi replies will not be understood.`,
+        hint: 'Settings › Voice — pick Kokoro as the fallback engine.'
+      })
+      return
+    }
     this.ttsLangNoticeSent = true
     this.deps.bus.emit('voice:notice', {
       level: 'warn',
@@ -724,13 +888,33 @@ export class LiveVoiceEngine implements IVoiceEngine {
     })
   }
 
+  /**
+   * Tell the user their reply is being spoken by a DIFFERENT engine than the one
+   * they selected. An `info` chip, not a warning: the substitute is one they
+   * configured, the speech is good, and the point is only that they should know
+   * — an unannounced voice swap is how a Hindi question ends up answered by an
+   * English-only speaker without anyone noticing why.
+   */
+  private emitFallbackNotice(primary: string, fallback: string): void {
+    this.deps.bus.emit('voice:notice', {
+      level: 'info',
+      reason: 'runtime-error',
+      message: `The ${primary} server is unreachable — replying with ${fallback} instead.`,
+      hint: 'Settings › Voice — reconnect the cloud server, or choose a different fallback engine.'
+    })
+  }
+
   private onSettingsChanged(): void {
+    const reacted = changedUnder(this.deps.config.lastChange(), 'voice')
+    if (reacted.length === 0) return
     const v = this.deps.config.get().voice
     if (!v.enabled && this.mode) {
       this.stop().catch((err) => log.warn('stopping voice after it was disabled failed:', err))
       return
     }
-    if (v.enabled) this.warmModels('settings-change')
+    if (v.enabled && this.mode !== null) {
+      this.warmModels('settings-change')
+    }
   }
 }
 

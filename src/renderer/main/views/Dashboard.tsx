@@ -35,7 +35,7 @@ import { useDrillIn } from '../hooks/useDrillIn'
 import { useRevert } from '../hooks/useRevert'
 import { ArtifactsBar } from '../components/ArtifactsBar'
 import { ActivityPanel } from '../components/ActivityPanel'
-import { formatRelativeTime } from '../lib/format'
+import { formatRelativeTime, errorText } from '../lib/format'
 import { WORKSPACE_ACCENT } from '../lib/routes'
 import { pushToast } from '../components/Toast'
 import './Dashboard.css'
@@ -52,7 +52,7 @@ interface DashboardProps {
 }
 
 export function Dashboard({ onSessionActivity }: DashboardProps) {
-  const { tasks, clear } = useAgentStream('assistant')
+  const { tasks, clear, turnOffset } = useAgentStream('assistant')
   const { entries: revertState, revert: onRevert } = useRevert('assistant')
   const provider = useProviderControls()
   // Episodic memory across ALL workspaces — the recallable record of completed
@@ -76,36 +76,48 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
   useEffect(() => {
     if (!hasBridge) return
     let alive = true
-    void codexa.listSessions(50).then((s) => alive && setSessions(s))
-    void codexa.listSessionState().then((s) => {
-      if (!alive) return
-      // After a restart the backend re-registers the last ACTIVE session per
-      // workspace (SessionService.restoreActiveSessions). Attach the dashboard
-      // to the assistant one so the conversation the user was last working in
-      // (including the voice session, if that was most recent) is shown again —
-      // instead of a blank/new chat. onSessionHistory then hydrates the timeline
-      // + sets activeSessionId. Only on mount, and only if nothing is active yet.
-      const assistant = s.find((e) => e.workspace === 'assistant')
-      if (assistant)
-        void codexa
-          .restoreSession(assistant.sessionId)
-          .catch((err) => swallow(err, 'ui.restore_session_failed', { workspace: 'assistant' }, 'warn'))
-    })
+    // Every session-list read is guarded: an IPC rejection without a `.catch`
+    // is an UNHANDLED promise rejection, and the app's global backstop logged
+    // it as an app error with no idea which view caused it.
+    const refreshSessions = (): void => {
+      void codexa
+        .listSessions(50)
+        .then((s) => alive && setSessions(s))
+        .catch((err) => swallow(err, 'ui.list_sessions_failed', { workspace: 'assistant' }, 'warn'))
+    }
+    refreshSessions()
+    void codexa
+      .listSessionState()
+      .then((s) => {
+        if (!alive) return
+        // After a restart the backend re-registers the last ACTIVE session per
+        // workspace (SessionService.restoreActiveSessions). Attach the dashboard
+        // to the assistant one so the conversation the user was last working in
+        // (including the voice session, if that was most recent) is shown again —
+        // instead of a blank/new chat. onSessionHistory then hydrates the timeline
+        // + sets activeSessionId. Only on mount, and only if nothing is active yet.
+        const assistant = s.find((e) => e.workspace === 'assistant')
+        if (assistant)
+          void codexa
+            .restoreSession(assistant.sessionId)
+            .catch((err) => swallow(err, 'ui.restore_session_failed', { workspace: 'assistant' }, 'warn'))
+      })
+      .catch((err) => swallow(err, 'ui.list_session_state_failed', { workspace: 'assistant' }, 'warn'))
     const unsubCreated = codexa.onSessionCreated(() => {
-      void codexa.listSessions(50).then((s) => alive && setSessions(s))
+      refreshSessions()
     })
     // Restoring an assistant session (incl. the permanent voice session opened
     // when island mode starts) makes it active → show its real persisted usage,
     // and refresh the nav list so a newly-surfaced session (e.g. voice) appears.
     const unsubHistory = codexa.onSessionHistory((id) => {
       if (parseSessionWorkspace(id) === 'assistant') {
-        void codexa.listSessions(50).then((s) => alive && setSessions(s))
+        refreshSessions()
       }
     })
     // A session deleted from the sidebar (or by a backend cascade) must leave
     // this list as well — it stayed here, clickable, until the next remount.
     const unsubDeleted = codexa.onSessionDeleted(() => {
-      void codexa.listSessions(50).then((s) => alive && setSessions(s))
+      refreshSessions()
     })
     return () => {
       alive = false
@@ -141,7 +153,13 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
     }
     // The web-search toggle nudges the agent to use its browser/search tools.
     const finalText = ctx?.webSearch ? `Use web search to answer this: ${text}` : text
-    void codexa.sendTask(finalText, attachments).catch(() => pushToast('Failed to send task', 'error'))
+    // The REAL reason matters here: an unsupported attachment (a video, an
+    // audio file) is rejected by the gateway with a precise message, and the
+    // generic toast threw that away — the user lost their prompt and was told
+    // only that the task failed.
+    void codexa
+      .sendTask(finalText, attachments)
+      .catch((err: unknown) => pushToast(`Failed to send: ${errorText(err, 'unknown error')}`, 'error', 7000))
     onSessionActivity?.()
   }
 
@@ -180,7 +198,7 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
           {isEmpty ? (
             <div className="cdx-dash__empty" aria-hidden="true" />
           ) : (
-            <MessageList tasks={tasks} revertState={revertState} onRevert={onRevert} />
+            <MessageList tasks={tasks} revertState={revertState} onRevert={onRevert} turnOffset={turnOffset} />
           )}
         </div>
         {/* Hidden while drilled into a subagent: that session renders its OWN

@@ -142,7 +142,7 @@ describe('Code editor — one model per file, no cross-file text', () => {
 
   it('judges unsaved against the disk base, and never saves over a newer disk version unasked', () => {
     // A save re-reads disk first (saveAction) instead of writing blind.
-    const save = code.slice(code.indexOf('const saveFile = useCallback'), code.indexOf('// Root element'))
+    const save = code.slice(code.indexOf('const saveOneFile = useCallback'), code.indexOf('// Root element'))
     expect(save).toMatch(/saveAction\(buf, onDisk\)/)
     expect(save.indexOf('codexa.readFile(path)')).toBeLessThan(save.indexOf('codexa.writeFile(path, text)'))
     expect(save).toMatch(/window\.confirm\(/)
@@ -167,15 +167,24 @@ describe('Code editor — one model per file, no cross-file text', () => {
   })
 
   it('saves from the buffer, rebases on what was written, and serializes saves per file', () => {
-    const save = code.slice(code.indexOf('const saveFile = useCallback'), code.indexOf('// Root element'))
+    const save = code.slice(code.indexOf('const saveOneFile = useCallback'), code.indexOf('// Root element'))
     expect(save).toMatch(/saveChainRef\.current\.get\(path\)/)
     // The written text becomes the buffer's base; keystrokes typed while the
     // write was in flight differ from it, so they stay unsaved.
     expect(save).toMatch(/buffersRef\.current\.set\(path, \{ text: now\.text, disk: text \}\)/)
   })
 
-  it('keeps the file tree fresh: a Refresh button and a re-read when a run ends', () => {
-    expect(code).toMatch(/aria-label="Refresh file tree"/)
+  it('keeps the file tree fresh: a refresh affordance and a re-read when a run ends', () => {
+    // The tree lives in its own component now, so the refresh affordance moved
+    // with it: a "Refresh tree" item in the explorer's context menu, plus the
+    // empty-state CTA. The test used to pin an `aria-label` on a button that
+    // the refactor removed, which left the suite red while the behaviour was
+    // intact.
+    const explorer = src('../renderer/main/components/Explorer/Explorer.tsx')
+    expect(explorer).toMatch(/Refresh tree/)
+    // …and the tree is re-read when a run ends (shell commands and generators
+    // create files without a write_file call), with the open tabs re-checked
+    // against disk.
     const at = code.indexOf("} else if (e.type === 'done') {")
     expect(at).toBeGreaterThan(-1)
     const done = code.slice(at, at + 600)

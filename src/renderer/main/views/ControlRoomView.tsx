@@ -1,10 +1,10 @@
-import { useMemo } from 'react'
-import { AlertTriangle, Activity, RefreshCw, Radio, Coins, Bug, Network } from 'lucide-react'
-import type { AgentCommRecord, AppError, ReportedIssue } from '@shared/types'
-import type { MonthlyUsage, UsageSummary } from '@shared/ipc'
+import { useMemo, useState } from 'react'
+import { AlertTriangle, Activity, RefreshCw, Radio, Coins, Bug, Network, Clock, ChevronDown, ChevronRight, History } from 'lucide-react'
+import type { AgentCommRecord, AppError, ReportedIssue, WorkspaceId } from '@shared/types'
+import type { Episode, MonthlyUsage, ScheduleRunInfo, ScheduleWakeInfo, UsageSummary } from '@shared/ipc'
 import { useControlRoom } from '../hooks/useControlRoom'
 import { useDiagnostics } from '../hooks/useDiagnostics'
-import { formatCost, formatRelativeTime, formatTokens, truncate } from '../lib/format'
+import { formatCost, formatDuration, formatRelativeTime, formatTokens, truncate } from '../lib/format'
 import './ControlRoomView.css'
 
 /**
@@ -52,13 +52,25 @@ export function ControlRoomView() {
         tone: data.failed.relays ? 'unknown' : 'ok'
       },
       {
+        icon: Clock,
+        label: 'Schedules',
+        value: data.failed.schedules ? '—' : data.schedules.length,
+        tone: data.failed.schedules ? 'unknown' : data.schedules.length ? 'warn' : 'ok'
+      },
+      {
+        icon: History,
+        label: 'Agent runs',
+        value: data.failed.episodes ? '—' : data.episodes.length,
+        tone: data.failed.episodes ? 'unknown' : 'ok'
+      },
+      {
         icon: Coins,
         label: 'Tokens (all-time)',
         value: allTime ? formatTokens(allTime.inputTokens + allTime.outputTokens) : '—',
         tone: data.failed.usage ? 'unknown' : 'ok'
       }
     ]
-  }, [data.issues.length, data.relays.length, data.failed, totals, allTime, diagKnown])
+  }, [data.issues.length, data.relays.length, data.schedules.length, data.episodes.length, data.failed, totals, allTime, diagKnown])
 
   const refreshAll = (): void => {
     refresh()
@@ -73,7 +85,7 @@ export function ControlRoomView() {
             <Activity size={18} /> Control Room
           </h1>
           <p className="cdx-cr__subtitle">
-            Everything moving across Codexa — issues agents reported, errors, the agent network, and token spend.
+            Everything moving across Codexa — issues agents reported, errors, the agent network, schedules and run history, and token spend.
           </p>
         </div>
         <button className="cdx-cr__refresh" onClick={refreshAll} title="Refresh">
@@ -100,6 +112,17 @@ export function ControlRoomView() {
         <IssuesPanel issues={data.issues} failed={data.failed.issues} loading={data.loading} />
         <ErrorsPanel errors={diag?.errors ?? []} failed={diagFailed} loading={diagLoading} />
         <RelayPanel relays={data.relays} failed={data.failed.relays} loading={data.loading} />
+        <SchedulesPanel
+          wakes={data.schedules}
+          runs={data.scheduleRuns}
+          failed={data.failed.schedules}
+          loading={data.loading}
+        />
+        <AgentRunsPanel
+          episodes={data.episodes}
+          failed={data.failed.episodes}
+          loading={data.loading}
+        />
         <UsagePanel month={month} allTime={allTime} failed={data.failed.usage} loading={data.loading} />
         <CountersPanel
           title="Failure counters"
@@ -249,6 +272,337 @@ function RelayPanel({ relays, failed, loading }: { relays: AgentCommRecord[]; fa
             </li>
           ))}
         </ul>
+      )}
+    </section>
+  )
+}
+
+const RUN_TONE: Record<string, string> = { running: 'info', done: 'ok', error: 'bad' }
+
+function SchedulesPanel({
+  wakes,
+  runs,
+  failed,
+  loading
+}: {
+  wakes: ScheduleWakeInfo[]
+  runs: ScheduleRunInfo[]
+  failed: boolean
+  loading: boolean
+}) {
+  const [openWake, setOpenWake] = useState<string | null>(null)
+  const [openRun, setOpenRun] = useState<string | null>(null)
+  // Per-workspace map: who (workspace + conversation) owns how many schedules
+  // and runs. This is the "who → what → where" audit the Control Room lacked.
+  const byWorkspace = useMemo(() => {
+    const map = new Map<WorkspaceId, { wakes: number; runs: number; convos: Set<string> }>()
+    const touch = (ws: WorkspaceId): { wakes: number; runs: number; convos: Set<string> } => {
+      let e = map.get(ws)
+      if (!e) {
+        e = { wakes: 0, runs: 0, convos: new Set() }
+        map.set(ws, e)
+      }
+      return e
+    }
+    for (const w of wakes) {
+      const e = touch(w.workspace)
+      e.wakes += 1
+      if (w.conversationId) e.convos.add(w.conversationId)
+    }
+    for (const r of runs) {
+      const e = touch(r.workspace)
+      e.runs += 1
+      if (r.conversationId) e.convos.add(r.conversationId)
+    }
+    return [...map.entries()].sort((a, b) => b[1].runs + b[1].wakes - (a[1].runs + a[1].wakes))
+  }, [wakes, runs])
+  const runsByWake = useMemo(() => {
+    const map = new Map<string, ScheduleRunInfo[]>()
+    for (const r of runs) {
+      const list = map.get(r.wakeId) ?? []
+      list.push(r)
+      map.set(r.wakeId, list)
+    }
+    return map
+  }, [runs])
+
+  return (
+    <section className="cdx-cr__panel cdx-cr__panel--wide">
+      <h2 className="cdx-cr__panel-title">
+        <Clock size={14} /> Schedules{' '}
+        <span className="cdx-cr__count">{failed ? '—' : `${wakes.length} pending · ${runs.length} runs`}</span>
+      </h2>
+      {failed ? (
+        <PanelUnavailable what="scheduled wakes and runs" />
+      ) : loading && wakes.length === 0 && runs.length === 0 ? (
+        <PanelLoading />
+      ) : wakes.length === 0 && runs.length === 0 ? (
+        <p className="cdx-cr__empty">No agent has scheduled anything yet — wakes created with schedule_wake appear here.</p>
+      ) : (
+        <>
+          {byWorkspace.length > 0 && (
+            <div className="cdx-cr__sched-map" aria-label="Schedules by workspace">
+              {byWorkspace.map(([ws, e]) => (
+                <span key={ws} className="cdx-cr__sched-ws" title={`${e.convos.size} conversation(s): ${[...e.convos].slice(0, 5).join(', ') || 'default lane'}`}>
+                  <span className="cdx-cr__ws">{ws}</span>
+                  <span className="cdx-cr__sched-nums">{e.wakes} pending · {e.runs} runs</span>
+                </span>
+              ))}
+            </div>
+          )}
+          {wakes.length > 0 && (
+            <>
+              <h3 className="cdx-cr__subhead">Pending ({wakes.length})</h3>
+              <ul className="cdx-cr__list">
+                {wakes.slice(0, 20).map((w) => {
+                  const open = openWake === w.id
+                  const wruns = runsByWake.get(w.id) ?? []
+                  return (
+                    <li key={w.id} className="cdx-cr__item">
+                      <span className="cdx-cr__badge cdx-cr__badge--info">{w.everyMs ? 'recurring' : 'once'}</span>
+                      <div className="cdx-cr__item-body">
+                        <div className="cdx-cr__item-top">
+                          <span className="cdx-cr__ws">{w.workspace}{w.conversationId ? `#${truncate(w.conversationId, 18)}` : ''}</span>
+                          {w.label && <span className="cdx-cr__op">“{truncate(w.label, 40)}”</span>}
+                          <time className="cdx-cr__time" title={new Date(w.fireAt).toLocaleString()}>
+                            fires {formatRelativeTime(w.fireAt)}
+                          </time>
+                          <span className="cdx-cr__op">{wruns.length} run{wruns.length === 1 ? '' : 's'}</span>
+                        </div>
+                        <button
+                          type="button"
+                          className="cdx-cr__expand"
+                          onClick={() => setOpenWake(open ? null : w.id)}
+                          aria-expanded={open}
+                        >
+                          {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                          <span className="cdx-cr__summary">{truncate(w.prompt, 140)}</span>
+                        </button>
+                        {open && (
+                          <div className="cdx-cr__detail">
+                            <div>Created {formatRelativeTime(w.createdAt)} · id <code>{w.id}</code></div>
+                            {w.creatorTaskId && (
+                              <div title={`scheduling task ${w.creatorTaskId}${w.creatorSessionId ? ` · session ${w.creatorSessionId}` : ''}`}>
+                                Scheduled by task <code>{truncate(w.creatorTaskId, 8)}</code>
+                                {w.creatorSessionId ? <> · session <code>{truncate(w.creatorSessionId, 20)}</code></> : null}
+                              </div>
+                            )}
+                            <div className="cdx-cr__prompt">{w.prompt}</div>
+                            {wruns.length > 0 && (
+                              <div>Recent runs: {wruns.slice(0, 5).map((r) => (
+                                <span key={r.id} className={`cdx-cr__badge cdx-cr__badge--${RUN_TONE[r.status ?? 'running'] ?? 'info'}`}>
+                                  {formatRelativeTime(r.firedAt)}
+                                </span>
+                              ))}</div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </li>
+                  )
+                })}
+              </ul>
+            </>
+          )}
+          {runs.length > 0 && (
+            <>
+              <h3 className="cdx-cr__subhead">Recent runs ({runs.length})</h3>
+              <ul className="cdx-cr__list">
+                {runs.slice(0, 20).map((r) => {
+                  const open = openRun === r.id
+                  return (
+                    <li key={r.id} className="cdx-cr__item">
+                      <span className={`cdx-cr__badge cdx-cr__badge--${RUN_TONE[r.status ?? 'running'] ?? 'info'}`}>
+                        {r.status ?? 'running'}
+                      </span>
+                      <div className="cdx-cr__item-body">
+                        <div className="cdx-cr__item-top">
+                          <span className="cdx-cr__ws">{r.workspace}{r.conversationId ? `#${truncate(r.conversationId, 18)}` : ''}</span>
+                          {r.label && <span className="cdx-cr__op">“{truncate(r.label, 40)}”</span>}
+                          <time className="cdx-cr__time">{formatRelativeTime(r.firedAt)}</time>
+                          {r.durationMs != null && (
+                            <span className="cdx-cr__op" title={r.resolvedAt ? `settled ${new Date(r.resolvedAt).toLocaleString()}` : 'run time'}>
+                              {formatDuration(r.durationMs)}
+                            </span>
+                          )}
+                          {r.reason && <span className="cdx-cr__op" title={`stop reason: ${r.reason}`}>{truncate(r.reason, 20)}</span>}
+                          {r.taskId && <span className="cdx-cr__op" title={`task ${r.taskId}${r.sessionId ? ` · session ${r.sessionId}` : ''}`}>task {truncate(r.taskId, 8)}</span>}
+                        </div>
+                        <button
+                          type="button"
+                          className="cdx-cr__expand"
+                          onClick={() => setOpenRun(open ? null : r.id)}
+                          aria-expanded={open}
+                        >
+                          {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                          <span className="cdx-cr__summary">{truncate(r.output ?? r.prompt, 140)}</span>
+                        </button>
+                        {open && (
+                          <div className="cdx-cr__detail">
+                            <div>Wake <code>{r.wakeId}</code> · fired {new Date(r.firedAt).toLocaleString()}</div>
+                            {r.taskId && <div>Task <code>{r.taskId}</code>{r.sessionId ? <> · session <code>{r.sessionId}</code></> : ' (session not yet bound)'}</div>}
+                            {r.creatorTaskId && (
+                              <div title={`scheduling task ${r.creatorTaskId}${r.creatorSessionId ? ` · session ${r.creatorSessionId}` : ''}`}>
+                                Scheduled by task <code>{truncate(r.creatorTaskId, 8)}</code>
+                                {r.creatorSessionId ? <> · session <code>{truncate(r.creatorSessionId, 20)}</code></> : null}
+                              </div>
+                            )}
+                            <div className="cdx-cr__prompt">Prompt: {r.prompt}</div>
+                            {r.output && <div>Output: {r.output}</div>}
+                            {r.resolvedAt && (
+                              <div>
+                                Settled {formatRelativeTime(r.resolvedAt)}
+                                {r.durationMs != null ? <> · took {formatDuration(r.durationMs)}</> : null}
+                                {r.reason ? <> · reason <code>{r.reason}</code></> : null}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </li>
+                  )
+                })}
+              </ul>
+            </>
+          )}
+        </>
+      )}
+    </section>
+  )
+}
+
+const OUTCOME_TONE: Record<Episode['outcome'], string> = {
+  end_turn: 'ok',
+  cancelled: 'info',
+  max_steps: 'warn',
+  error: 'bad'
+}
+
+/**
+ * Agent runs — the general trail of every substantive task across all
+ * workspaces: its prompt (goal), output (summary), duration, tools and files.
+ * Sourced from the persisted episode log, so it survives restarts and covers
+ * plain user turns as well as scheduled wakes.
+ */
+function AgentRunsPanel({
+  episodes,
+  failed,
+  loading
+}: {
+  episodes: Episode[]
+  failed: boolean
+  loading: boolean
+}) {
+  const [openEp, setOpenEp] = useState<string | null>(null)
+  const [filter, setFilter] = useState<WorkspaceId | 'all'>('all')
+  const byWorkspace = useMemo(() => {
+    const map = new Map<WorkspaceId, { count: number; totalMs: number }>()
+    for (const e of episodes) {
+      let entry = map.get(e.workspace)
+      if (!entry) {
+        entry = { count: 0, totalMs: 0 }
+        map.set(e.workspace, entry)
+      }
+      entry.count += 1
+      if (Number.isFinite(e.endedAt) && Number.isFinite(e.startedAt) && e.endedAt >= e.startedAt) {
+        entry.totalMs += e.endedAt - e.startedAt
+      }
+    }
+    return [...map.entries()].sort((a, b) => b[1].count - a[1].count)
+  }, [episodes])
+  const filtered = filter === 'all' ? episodes : episodes.filter((e) => e.workspace === filter)
+
+  return (
+    <section className="cdx-cr__panel cdx-cr__panel--wide">
+      <h2 className="cdx-cr__panel-title">
+        <History size={14} /> Agent runs{' '}
+        <span className="cdx-cr__count">{failed ? '—' : episodes.length}</span>
+      </h2>
+      {failed ? (
+        <PanelUnavailable what="agent run history" />
+      ) : loading && episodes.length === 0 ? (
+        <PanelLoading />
+      ) : episodes.length === 0 ? (
+        <p className="cdx-cr__empty">No agent runs recorded yet — substantive tasks appear here with their prompts, outputs and durations.</p>
+      ) : (
+        <>
+          {byWorkspace.length > 0 && (
+            <div className="cdx-cr__sched-map" aria-label="Agent runs by workspace">
+              <button
+                type="button"
+                className={`cdx-cr__sched-ws${filter === 'all' ? ' cdx-cr__sched-ws--active' : ''}`}
+                onClick={() => setFilter('all')}
+              >
+                <span className="cdx-cr__ws">all</span>
+                <span className="cdx-cr__sched-nums">{episodes.length} runs</span>
+              </button>
+              {byWorkspace.map(([ws, e]) => (
+                <button
+                  key={ws}
+                  type="button"
+                  className={`cdx-cr__sched-ws${filter === ws ? ' cdx-cr__sched-ws--active' : ''}`}
+                  onClick={() => setFilter(filter === ws ? 'all' : ws)}
+                  title={`${e.count} runs · ${formatDuration(e.totalMs)} total`}
+                >
+                  <span className="cdx-cr__ws">{ws}</span>
+                  <span className="cdx-cr__sched-nums">{e.count} runs · {formatDuration(e.totalMs)}</span>
+                </button>
+              ))}
+            </div>
+          )}
+          <ul className="cdx-cr__list">
+            {filtered.slice(0, 30).map((e) => {
+              const open = openEp === e.id
+              const durationMs = Number.isFinite(e.endedAt) && Number.isFinite(e.startedAt) && e.endedAt >= e.startedAt
+                ? e.endedAt - e.startedAt
+                : undefined
+              const convo = e.scope.includes('#') ? e.scope.slice(e.scope.indexOf('#') + 1) : undefined
+              return (
+                <li key={e.id} className="cdx-cr__item">
+                  <span className={`cdx-cr__badge cdx-cr__badge--${OUTCOME_TONE[e.outcome] ?? 'info'}`}>
+                    {e.outcome}
+                  </span>
+                  <div className="cdx-cr__item-body">
+                    <div className="cdx-cr__item-top">
+                      <span className="cdx-cr__ws">{e.workspace}{convo ? `#${truncate(convo, 18)}` : ''}</span>
+                      <span className="cdx-cr__op">{e.stepCount} steps · {e.toolsUsed.length} tools</span>
+                      {durationMs != null && (
+                        <span className="cdx-cr__op" title={`started ${new Date(e.startedAt).toLocaleString()}`}>
+                          {formatDuration(durationMs)}
+                        </span>
+                      )}
+                      <time className="cdx-cr__time">{formatRelativeTime(e.endedAt)}</time>
+                    </div>
+                    <button
+                      type="button"
+                      className="cdx-cr__expand"
+                      onClick={() => setOpenEp(open ? null : e.id)}
+                      aria-expanded={open}
+                    >
+                      {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                      <span className="cdx-cr__summary">{truncate(e.goal, 140)}</span>
+                    </button>
+                    {open && (
+                      <div className="cdx-cr__detail">
+                        <div>Ended {new Date(e.endedAt).toLocaleString()}{durationMs != null ? <> · took {formatDuration(durationMs)}</> : null}</div>
+                        {e.sessionId && <div>Session <code>{e.sessionId}</code></div>}
+                        <div className="cdx-cr__prompt">Prompt: {e.goal}</div>
+                        {e.summary && <div>Output: {e.summary}</div>}
+                        {e.toolsUsed.length > 0 && <div>Tools: {e.toolsUsed.slice(0, 12).join(', ')}</div>}
+                        {e.filesTouched.length > 0 && <div>Files: {e.filesTouched.slice(0, 6).join(', ')}{e.filesTouched.length > 6 ? ` (+${e.filesTouched.length - 6} more)` : ''}</div>}
+                        {e.errors.length > 0 && (
+                          <div className="cdx-cr__detail--bad">
+                            Errors: {e.errors.slice(0, 3).map((err) => `${err.tool}: ${truncate(err.message, 120)}`).join(' · ')}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </li>
+              )
+            })}
+          </ul>
+        </>
       )}
     </section>
   )

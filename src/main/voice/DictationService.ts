@@ -60,16 +60,29 @@ export class DictationService {
    * from an Island caption; an invoke result is unambiguous by construction.
    *
    * `final` distinguishes a committed utterance from a live partial. Both are
-   * filtered, but only finals are worth the cloud round-trip: partials are
-   * re-transcribed every ~900ms as the clip grows, so they stay local-only for
-   * the same reason `VoiceEngine.ingestInterim` does.
+   * filtered, but only finals are worth the cloud round-trip: a partial is
+   * re-transcribed every ~900 ms as the clip grows, and this app's cloud STT
+   * measures 4–31 s per call, so routing partials there would make the live tail
+   * arrive minutes late and queue a burst of GPU work per sentence. Partials
+   * therefore stay LOCAL by design — they are a preview, and the local worker is
+   * the only thing fast enough to be one. The COMMITTED text always honours
+   * Settings › Voice › STT source, and that is what lands in the box.
+   *
+   * So "the composer is using local" is only ever true of the live preview: the
+   * text you actually keep is the one that went through the configured source.
    */
   async transcribeClip(audioBase64: string, final: boolean): Promise<string> {
     if (!audioBase64) return ''
     const v = this.config.get().voice
     let raw: string
     try {
-      raw = final ? await this.finalTranscribe(audioBase64) : await transcribe(audioBase64, v.sttModel || DEFAULT_STT_MODEL, v.sttTimeoutMs)
+      raw = final
+        ? await this.finalTranscribe(audioBase64)
+        : await transcribeWithSource(v.sttSource || 'local', audioBase64, {
+            model: v.sttModel || DEFAULT_STT_MODEL,
+            timeoutMs: v.sttTimeoutMs,
+            cloud: v.cloud?.endpoint ? { endpoint: v.cloud.endpoint, token: v.cloud.token } : undefined
+          }).catch(() => transcribe(audioBase64, v.sttModel || DEFAULT_STT_MODEL, v.sttTimeoutMs))
     } catch (err) {
       // Report upward as empty rather than throwing: a single failed chunk must
       // not tear down a dictation session the user is mid-sentence in. The

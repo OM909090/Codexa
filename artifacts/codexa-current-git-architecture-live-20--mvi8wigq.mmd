@@ -1,0 +1,55 @@
+flowchart TB
+    classDef pushed fill:#1b2a1f,stroke:#3fa66b,color:#cfe8d8
+    classDef live fill:#2a2418,stroke:#d9a441,color:#f3e2bd
+    classDef danger fill:#2e1a1a,stroke:#d9534f,color:#f6d4d2
+    classDef agent fill:#1a1f2e,stroke:#5b8def,color:#d7e2fb
+    classDef ghost fill:#1c1c20,stroke:#4a4a55,color:#b9b9c4
+    classDef newwork fill:#241a2e,stroke:#a06fd9,color:#e6d6f7
+
+    subgraph REMOTE["🌐 REMOTE — the only pushed copy"]
+        direction TB
+        ORIG["origin/main = 58ffaec<br/>2026-09-29 07:21<br/><i>0 ahead · 0 behind</i>"]
+    end
+
+    subgraph LOCAL["💻 LOCAL REPOSITORIES"]
+        direction TB
+        subgraph MAINWT["&lt;check out&gt; /home/om/Desktop/antigravity — branch: main"]
+            direction TB
+            MAINREF["main = 58ffaec<br/><i>same commit as origin</i>"]
+            WT["⚠ WORKING TREE — 299 uncommitted changes<br/>161 modified · 129 untracked · 9 deleted<br/>+16,448 / −5,725 lines<br/><b>THE ONLY COPY OF THIS WORK</b>"]
+            NEW["🆕 untracked: the media feature<br/>src/main/media/ · MediaTools.ts<br/>MediaBubble.tsx/.css · 6 new tests"]
+            MAINREF --> WT
+            WT -.-> NEW
+        end
+        subgraph POOL["&lt;check out&gt; ~/.local/share/kilo/worktree-pool/…/acoustic-bite"]
+            POOLWT["detached HEAD = 58ffaec<br/>third copy of the SAME commit<br/><i>carries none of the uncommitted work</i>"]
+        end
+    end
+
+    ORIG -.->|identical| MAINREF
+    ORIG -.->|identical| POOLWT
+
+    subgraph SAFETY["🛟 RECOVERY ANCHORS"]
+        direction LR
+        STASH["stash: EMPTY (0)"]
+        REFLOG["reflog: 12 entries<br/><i>only commits — the 299<br/>uncommitted files are NOT in it</i>"]
+        BRANCH["other local branches: NONE"]
+    end
+
+    subgraph AGENTS["🤖 AGENTS WRITING INTO THE SAME WORKING TREE"]
+        direction LR
+        A1["Codexa code session<br/>3266e97e (me)<br/>post_media · search cards"]
+        A2["Codexa code task<br/>b987c724 (other session)<br/>useContextWindow · tool-card diff badge"]
+    end
+
+    A1 -->|"writes"| WT
+    A2 -->|"writes — 19:28 onward"| WT
+
+    WT -.->|"✕ no checkpoint branch"| SAFETY
+    A1 -.->|"⚠ same files, no ownership map"| A2
+
+    NOTE["🔴 THE GAP<br/>One commit anchors everything — and it is 3 weeks old.<br/>299 files of real work live only in the working tree.<br/>One checkout / stash / reset from either agent<br/>destroys the other's work with no way back.<br/><br/>BEFORE the next parallel round:<br/>① checkpoint commit on a local branch (no push)<br/>② git worktree add per agent → separate dirs, zero collisions<br/>③ file-ownership map in the shared MANIFEST.jsonl<br/>④ one busy-lock: a tree in motion means the suite is void"]
+
+    MAINWT -.-> NOTE
+    SAFETY -.-> NOTE
+    AGENTS -.-> NOTE

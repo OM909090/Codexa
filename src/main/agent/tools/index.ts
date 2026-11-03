@@ -2,15 +2,19 @@ import type { OperationalLimits } from '@shared/settings'
 import type { WorkspaceId } from '@shared/types'
 import type { PathValidator } from '../../security/PathValidator'
 import type { SandboxPolicy } from '../../core/correlation'
+import type { FileOwnership } from '@shared/fileOwnership'
 import type { Tool } from '../types'
 import { createFileTools, type FileWriteHook } from './builtin/FileTools'
 import { createShellTools } from './builtin/ShellTools'
 import { createSearchTools } from './builtin/SearchTools'
+import type { BackgroundCommands } from '../../services/BackgroundCommands'
 
 export { ToolRegistry } from './ToolRegistry'
 export { createFileTools, type FileWriteHook } from './builtin/FileTools'
 export { createShellTools } from './builtin/ShellTools'
 export { createSearchTools } from './builtin/SearchTools'
+export { createKnowledgeTools } from './builtin/KnowledgeTools'
+export { createMemoryTools, type MemoryToolsDeps } from './builtin/MemoryTools'
 
 /**
  * Construct the full set of builtin tools bound to a live workspace-root getter:
@@ -41,11 +45,16 @@ export function createBuiltinTools(
   onFileWrite?: FileWriteHook,
   /** The calling run's sandbox (a live background task) — the file, search and
    *  shell tools jail to it. Read per call (it rides the correlation scope). */
-  getSandbox?: () => SandboxPolicy | undefined
+  getSandbox?: () => SandboxPolicy | undefined,
+  /** Commands that outlived their timeout and keep running in the background. */
+  background?: BackgroundCommands,
+  /** The FILE OWNERSHIP scope of the calling run — the file tools refuse a
+   *  write outside it. Read per call (the scope belongs to the run). */
+  getOwnership?: (input: Record<string, unknown>) => FileOwnership | null | undefined
 ): Tool[] {
   return [
-    ...createFileTools(getRoot, paths, isFullAccess, onFileWrite, getSandbox),
-    ...createShellTools(getRoot, getLimits, isFullAccess, getSandbox),
+    ...createFileTools(getRoot, paths, isFullAccess, onFileWrite, getSandbox, getOwnership),
+    ...createShellTools(getRoot, getLimits, isFullAccess, getSandbox, background),
     ...createSearchTools(getRoot, paths, isFullAccess, getSandbox)
   ]
 }

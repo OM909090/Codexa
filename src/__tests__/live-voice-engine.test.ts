@@ -268,6 +268,60 @@ describe('LiveVoiceEngine', () => {
     expect(next.opts.interruptedReply).toBe('Today is sunny and warm, with a light breeze.')
   })
 
+  it('does NOT discard a long reply when the VAD reports speech while audio is only QUEUED', async () => {
+    // THE REGRESSION. `stopAudio()` used to fire on `runtime.busy()`, which is
+    // true for the whole generate-ahead BACKLOG (queued or synthesizing), not
+    // for playback. So any VAD `start` — the owner's own first syllable, a cough,
+    // a desk bump, TTS bleed — called `runtime.interrupt()`, which wipes the
+    // queue and tells the renderer to flush. A long reply was cut off after its
+    // first chunks even though the cloud TTS had already returned the remaining
+    // audio, and the engine returned to listening.
+    //
+    // The fix: only real playback evidence stops audio. Here the runtime is
+    // `busy` (a deep synthesis backlog) but NOTHING is audible, and the segment
+    // did not pass the barge-in gate — so the reply must survive intact.
+    const h = harness()
+    h.engine.enterIslandMode('assistant')
+    await utter(h, 'c1', 'give me the full market update')
+    const id = h.chat.last().opts.taskId!
+    // Synthesis is running AHEAD of playback: the reply is being chunked and
+    // clips are queued/synthesizing, but none has left the speaker yet — so
+    // nothing is audible. This is the normal state of a long reply for most of
+    // its duration, and it is exactly what `busy()` reported.
+    delta(h, id, 'Markets opened higher today. ')
+    h.runtime.queued = true
+    expect(h.engine.state().status).not.toBe('speaking')
+
+    // The owner (or the room) makes a sound that is NOT a barge-in.
+    const before = h.runtime.interrupts
+    h.engine.activity({ phase: 'start', duringPlayback: false })
+
+    expect(h.runtime.interrupts, 'a queued backlog is not playback — it must not be flushed').toBe(before)
+
+    // The whole reply still reaches the speaker.
+    h.engine.activity({ phase: 'end', kept: false })
+    delta(h, id, 'The second session ran higher still. ')
+    expect(h.runtime.spoken).toEqual(['Markets opened higher today.', 'The second session ran higher still.'])
+  })
+
+  it('a genuine barge-in during playback still stops everything immediately', async () => {
+    // The counterpart: `duringPlayback` (a segment that cleared the
+    // sustained-speech gate while we were audible) MUST still cut the voice, or
+    // the fix above would have broken the real interrupt.
+    const h = harness()
+    h.engine.enterIslandMode('assistant')
+    await utter(h, 'c1', 'read me the long update')
+    const id = h.chat.last().opts.taskId!
+    delta(h, id, 'Here is the long update. ')
+    h.runtime.hooks.onClipEmitted?.(1200)
+    h.runtime.queued = true
+    const before = h.runtime.interrupts
+    h.engine.activity({ phase: 'start', duringPlayback: true })
+    expect(h.runtime.interrupts).toBe(before + 1)
+    delta(h, id, 'Anything after the cut. ')
+    expect(h.runtime.spoken).toEqual(['Here is the long update.'])
+  })
+
   it('the Stop button silences and drops the spoken turn — background tasks keep running', async () => {
     const h = harness()
     h.engine.enterIslandMode('assistant')

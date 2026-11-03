@@ -559,7 +559,7 @@ export class KnowledgeService implements IKnowledgeService {
     // the bar the tool honestly reports "no knowledge found" instead of noise.
     // (The context block deliberately keeps NO floor — it wants salient fillers.)
     const tokens = kgQueryTokens(q)
-    const relevant = ranked.filter(({ n }) => isRelevantHit(n, tokens, queryVector, vecByKey))
+    const relevant = ranked.filter(({ n }) => isRelevantHit(n, tokens, queryVector, vecByKey, q))
     return relevant.slice(0, limit).map((r) => ({ node: r.n, relevance: queryRelevance(r.n, q, queryVector, vecByKey) }))
   }
 
@@ -770,15 +770,33 @@ export function rankNodes(
  * above {@link SEMANTIC_MATCH_FLOOR}? This is the gate {@link KnowledgeService.searchSemantic}
  * applies AFTER ranking so only real matches are returned, never salient-but-
  * unrelated pool fillers. Exported for direct unit testing.
+ *
+ * Multi-token queries need a STRONGER signal than one shared word: either the
+ * whole query as a phrase, 2+ distinct token hits, or the cosine floor. A big
+ * graph holds thousands of nodes, and any single common token ("project",
+ * "voice", "model") matches hundreds of them — letting one token admit a node
+ * is exactly how unrelated fillers crowded out the close, meaningful matches.
+ * Single-token queries keep the old behavior (one hit is all there is).
  */
 export function isRelevantHit(
   n: KgNode,
   tokens: string[],
   queryVector?: Float32Array,
-  vecByKey?: Map<string, Float32Array> | null
+  vecByKey?: Map<string, Float32Array> | null,
+  query?: string
 ): boolean {
   const hay = `${n.name} ${n.summary ?? ''}`.toLowerCase()
-  if (tokens.some((t) => hay.includes(t))) return true
+  if (tokens.length <= 1) {
+    if (tokens.some((t) => hay.includes(t))) return true
+  } else {
+    const q = (query ?? '').trim().toLowerCase()
+    // The whole query as a contiguous phrase is the strongest lexical signal.
+    if (q.length > 0 && hay.includes(q)) return true
+    let hits = 0
+    for (const t of tokens) {
+      if (hay.includes(t) && ++hits >= 2) return true
+    }
+  }
   if (queryVector && vecByKey) {
     const vec = vecByKey.get(`kg:${n.id}`)
     if (vec && cosine(queryVector, vec) >= SEMANTIC_MATCH_FLOOR) return true

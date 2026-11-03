@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { KnowledgeService } from '../main/knowledge/KnowledgeService'
 import { KnowledgeExtractor } from '../main/knowledge/KnowledgeExtractor'
-import { createKnowledgeTools } from '../main/agent/tools/builtin/KnowledgeTools'
 import type {
   IEventBus,
   IIdentityService,
@@ -195,55 +194,6 @@ describe('KnowledgeService.node — scope boundary on the direct-id read', () =>
     const svc = build(fakeStore(nodes, edges))
     expect(svc.node('proj', { workspace: 'whatsapp' })).toBeNull()
     expect(svc.node('does-not-exist', { workspace: 'whatsapp' })).toBeNull()
-  })
-})
-
-describe('knowledge_neighbors tool — passes the caller workspace through', () => {
-  /** Captures the opts the tool hands the service. */
-  function spyService(): { svc: import('../main/contracts').IKnowledgeService; calls: unknown[] } {
-    const calls: unknown[] = []
-    const svc = {
-      graph: () => ({ graph: { nodes: [], edges: [] }, stats: { nodes: 0, edges: 0, byType: {} } }),
-      search: () => [],
-      searchSemantic: async () => [],
-      node: (id: string, opts?: unknown) => {
-        calls.push(opts)
-        return { node: node({ id, name: 'x' }), edges: [], sources: [], neighbors: [] }
-      }
-    } as unknown as import('../main/contracts').IKnowledgeService
-    return { svc, calls }
-  }
-
-  function neighborsTool(svc: import('../main/contracts').IKnowledgeService) {
-    const tool = createKnowledgeTools(svc).find((t) => t.name === 'knowledge_neighbors')
-    if (!tool) throw new Error('knowledge_neighbors tool missing')
-    return tool
-  }
-
-  it('forwards __workspace so the service can gate scope', async () => {
-    const { svc, calls } = spyService()
-    await neighborsTool(svc).run({ id: 'n1', __workspace: 'whatsapp' }, {} as never)
-    expect(calls).toEqual([{ workspace: 'whatsapp' }])
-  })
-
-  it('falls back to __scope (the shape subagents inject)', async () => {
-    const { svc, calls } = spyService()
-    await neighborsTool(svc).run({ id: 'n1', __scope: 'code' }, {} as never)
-    expect(calls).toEqual([{ workspace: 'code' }])
-  })
-
-  it('passes opts (workspace undefined) when unresolvable — service fails closed', async () => {
-    const { svc, calls } = spyService()
-    await neighborsTool(svc).run({ id: 'n1' }, {} as never)
-    // The object is still passed: that is what makes the service restrict rather
-    // than serve the whole graph.
-    expect(calls).toEqual([{ workspace: undefined }])
-  })
-
-  it('rejects an unknown workspace string rather than trusting it', async () => {
-    const { svc, calls } = spyService()
-    await neighborsTool(svc).run({ id: 'n1', __workspace: 'assistant; DROP' }, {} as never)
-    expect(calls).toEqual([{ workspace: undefined }])
   })
 })
 

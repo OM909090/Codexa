@@ -22,6 +22,9 @@ const log = createLogger('schedule')
  *   • wakes are DURABLE (a JSON file under the app data dir) and re-armed on
  *     startup, so a scheduled follow-up survives a restart — an overdue one-shot
  *     fires on the first tick after launch.
+ *   • the run ledger (every fire: who scheduled it, where it ran, how long it
+ *     took, what came out) is ALSO durable, so the Control Room audit trail
+ *     survives a restart instead of resetting to empty.
  *
  * This lives under `src/main/schedule` (NOT `src/main/cron`, which a guard test
  * keeps empty) and adds NO Dashboard surface — it is an agent capability, wired
@@ -42,6 +45,8 @@ export interface ScheduledWake {
   /** Recurring interval in ms; undefined ⇒ one-shot. */
   everyMs?: number
   lastFiredAt?: number
+  /** Task that created this wake (the scheduling turn) — the "who" audit. */
+  creatorTaskId?: string
 }
 
 /** Durable backing store for scheduled wakes (JSON file in prod; a fake in tests). */
@@ -61,6 +66,8 @@ export interface CreateWakeInput {
   at?: number
   /** Recurring: fire every this-many ms (floored at {@link MIN_EVERY_MS}). */
   everyMs?: number
+  /** Task that scheduled this wake (the scheduling turn) — the "who" audit. */
+  creatorTaskId?: string
 }
 
 /** The narrow surface the `schedule_wake` tool depends on (keeps the tool testable). */
@@ -68,13 +75,26 @@ export interface IScheduler {
   create(input: CreateWakeInput): ScheduledWake
   list(workspace?: WorkspaceId): ScheduledWake[]
   cancel(id: string): boolean
+  /** Run ledger for the Control Room audit trail (newest first). */
+  runs(limit?: number): ScheduleRun[]
+}
+
+/** Durable backing store for the run ledger (JSON file in prod; a fake in tests). */
+export interface RunLedgerStore {
+  load(): ScheduleRun[]
+  save(runs: ScheduleRun[]): void
 }
 
 export interface SchedulerDeps {
-  /** Deliver a due wake (prod: chat.start). Best-effort; a throw/reject is caught. */
-  fire: (wake: ScheduledWake) => void | Promise<void>
-  /** Durable store. Omit ⇒ in-memory only (lost on restart). */
+  /** Deliver a due wake (prod: chat.start). Best-effort; a throw/reject is caught.
+   *  May resolve the chat task id + session so the run ledger can link fire → task → session. */
+  fire: (wake: ScheduledWake) => unknown
+  /** Durable store for wakes. Omit ⇒ in-memory only (lost on restart). */
   store?: SchedulerStore
+  /** Durable store for the run ledger. Omit ⇒ in-memory only (lost on restart). */
+  runStore?: RunLedgerStore
+  /** Called after create/cancel/fire/settle so the Control Room re-pulls. */
+  onChanged?: () => void
   /** Injectable clock (tests). */
   now?: () => number
   /** Poll granularity in ms (default 15s; floored at 1s). Armed only while wakes exist. */
@@ -88,9 +108,43 @@ export interface SchedulerDeps {
 export const MIN_EVERY_MS = 60_000
 export const MIN_DELAY_MS = 1_000
 
+/** One fired wake: who scheduled it, where it ran, what came out. Bounded ring. */
+export interface ScheduleRun {
+  id: string
+  /** The wake that fired (stable across recurring fires). */
+  wakeId: string
+  workspace: WorkspaceId
+  conversationId?: string
+  /** The user prompt the wake ran (self-contained task text). */
+  prompt: string
+  label?: string
+  /** When the wake fired. */
+  firedAt: number
+  /** The chat task id, when the fire callback reports one. */
+  taskId?: string
+  /** Durable session the run's turn bound to (drill-down target). */
+  sessionId?: string
+  /** Task that created the wake (the scheduling turn) — the "who" audit. */
+  creatorTaskId?: string
+  /** Outcome once known: set when the run's turn settles. */
+  status?: 'running' | 'done' | 'error'
+  /** Terminal detail: assistant reply excerpt, completion, or error text. */
+  output?: string
+  resolvedAt?: number
+  /** Wall-clock run time (resolvedAt - firedAt) once settled. */
+  durationMs?: number
+  /** Terminal stop reason (the agent done reason) when known. */
+  reason?: string
+}
+
+/** Cap on retained run records (bounded ring, newest kept). */
+export const MAX_SCHEDULE_RUNS = 200
+
 export class SchedulerService implements IScheduler {
   private wakes: ScheduledWake[] = []
   private timer: ReturnType<typeof setInterval> | null = null
+  /** Run ledger (newest last internally, served newest-first). Bounded ring. */
+  private runLog: ScheduleRun[] = []
   private readonly now: () => number
   private readonly pollMs: number
   private readonly setIntervalFn: (fn: () => void, ms: number) => ReturnType<typeof setInterval>
@@ -103,14 +157,22 @@ export class SchedulerService implements IScheduler {
     this.clearIntervalFn = deps.clearInterval ?? ((h): void => clearInterval(h))
   }
 
-  /** Load persisted wakes, arm the poll, and fire anything already overdue (a
-   *  one-shot whose time passed while the app was closed). Call once at startup. */
+  /** Load persisted wakes + run ledger, arm the poll, and fire anything already
+   *  overdue (a one-shot whose time passed while the app was closed). Call once
+   *  at startup. */
   start(): void {
     try {
       this.wakes = this.deps.store?.load() ?? []
     } catch (err) {
       log.warn('failed to load scheduled wakes', err)
       this.wakes = []
+    }
+    try {
+      const loaded = this.deps.runStore?.load() ?? []
+      this.runLog = Array.isArray(loaded) ? loaded.filter(isValidRun).slice(-MAX_SCHEDULE_RUNS) : []
+    } catch (err) {
+      log.warn('failed to load schedule run ledger', err)
+      this.runLog = []
     }
     this.arm()
     if (this.wakes.some((w) => w.fireAt <= this.now())) this.tick()
@@ -141,11 +203,13 @@ export class SchedulerService implements IScheduler {
       ...(input.label ? { label: input.label.slice(0, 120) } : {}),
       createdAt: now,
       fireAt,
-      ...(everyMs !== undefined ? { everyMs } : {})
+      ...(everyMs !== undefined ? { everyMs } : {}),
+      ...(input.creatorTaskId ? { creatorTaskId: input.creatorTaskId } : {}),
     }
     this.wakes.push(wake)
     this.persist()
     this.arm()
+    this.notifyChanged()
     return wake
   }
 
@@ -161,8 +225,69 @@ export class SchedulerService implements IScheduler {
     if (removed) {
       this.persist()
       this.arm()
+      this.notifyChanged()
     }
     return removed
+  }
+
+  /** Run ledger for the Control Room audit trail (newest first, bounded). */
+  runs(limit = 100): ScheduleRun[] {
+    const n = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 100
+    return this.runLog.slice(-n).reverse()
+  }
+
+  /**
+   * Mark a fired run settled once its turn completes. Matched by task id when
+   * the fire callback reports one, else by wake id (latest running run).
+   * Best-effort: unknown ids are ignored, never throw.
+   */
+  settleRun(
+    id: { taskId?: string; wakeId?: string },
+    outcome: { status: 'done' | 'error'; output?: string; reason?: string },
+  ): void {
+    try {
+      const rec = this.runLog.find(
+        (r) =>
+          r.status === 'running' &&
+          ((id.taskId && r.taskId === id.taskId) || (!id.taskId && id.wakeId && r.wakeId === id.wakeId)),
+      )
+      if (!rec) return
+      rec.status = outcome.status
+      if (outcome.output) rec.output = outcome.output.slice(0, 2000)
+      if (outcome.reason) rec.reason = outcome.reason.slice(0, 120)
+      rec.resolvedAt = this.now()
+      rec.durationMs = Math.max(0, rec.resolvedAt - rec.firedAt)
+      this.persistRuns()
+      this.notifyChanged()
+    } catch (err) {
+      log.warn('failed to settle schedule run', err)
+    }
+  }
+
+  /** Record one fire in the bounded run ledger. */
+  private recordRun(wake: ScheduledWake, taskId?: string, sessionId?: string): void {
+    try {
+      this.runLog.push({
+        id: randomUUID(),
+        wakeId: wake.id,
+        workspace: wake.workspace,
+        ...(wake.conversationId ? { conversationId: wake.conversationId } : {}),
+        prompt: wake.prompt,
+        ...(wake.label ? { label: wake.label } : {}),
+        firedAt: this.now(),
+        ...(taskId ? { taskId } : {}),
+        ...(sessionId ? { sessionId } : {}),
+        ...(wake.creatorTaskId ? { creatorTaskId: wake.creatorTaskId } : {}),
+        status: 'running',
+      })
+      if (this.runLog.length > MAX_SCHEDULE_RUNS) {
+        this.runLog.splice(0, this.runLog.length - MAX_SCHEDULE_RUNS)
+      }
+      this.persistRuns()
+      this.notifyChanged()
+    } catch (err) {
+      log.warn('failed to record schedule run', err)
+    }
   }
 
   /**
@@ -176,9 +301,35 @@ export class SchedulerService implements IScheduler {
     if (due.length === 0) return []
     for (const w of due) {
       try {
-        void Promise.resolve(this.deps.fire(w)).catch((err) => log.warn('scheduled wake fire failed', err))
+        const res = this.deps.fire(w) as unknown
+        // The fire callback may report the chat task id + session (sync return
+        // or promise); record the run either way so the ledger never misses a
+        // fire. Task → session binding resolves lazily at IPC read time too, so
+        // a missing sessionId here is backfilled, not lost.
+        if (res && typeof (res as Promise<unknown>).then === 'function') {
+          void (res as Promise<{ taskId?: string; sessionId?: string } | void>)
+            .then((r) =>
+              this.recordRun(
+                w,
+                typeof r === 'object' && r ? (r as { taskId?: string }).taskId : undefined,
+                typeof r === 'object' && r ? (r as { sessionId?: string }).sessionId : undefined,
+              ),
+            )
+            .catch((err) => {
+              log.warn('scheduled wake fire failed', err)
+              this.recordRun(w)
+            })
+        } else {
+          const r = res as { taskId?: string; sessionId?: string } | void
+          this.recordRun(
+            w,
+            typeof r === 'object' && r ? r.taskId : undefined,
+            typeof r === 'object' && r ? r.sessionId : undefined,
+          )
+        }
       } catch (err) {
         log.warn('scheduled wake fire threw', err)
+        this.recordRun(w)
       }
       w.lastFiredAt = now
     }
@@ -233,6 +384,22 @@ export class SchedulerService implements IScheduler {
       log.warn('failed to persist scheduled wakes', err)
     }
   }
+
+  private persistRuns(): void {
+    try {
+      this.deps.runStore?.save(this.runLog.slice(-MAX_SCHEDULE_RUNS))
+    } catch (err) {
+      log.warn('failed to persist schedule run ledger', err)
+    }
+  }
+
+  private notifyChanged(): void {
+    try {
+      this.deps.onChanged?.()
+    } catch (err) {
+      log.warn('schedule onChanged threw', err)
+    }
+  }
 }
 
 /**
@@ -265,14 +432,14 @@ export function createFileSchedulerStore(filePath: string): SchedulerStore {
       log.error(
         `scheduled wakes could not be read (${why}) — the file has been moved to ${dest} so it is not overwritten. ` +
           'Scheduled reminders will not fire until it is repaired or removed.',
-        err
+        err,
       )
       return dest
     } catch (renameErr) {
       log.error(
         `scheduled wakes could not be read (${why}) AND could not be moved aside — refusing to treat this as "no wakes".`,
         err,
-        renameErr
+        renameErr,
       )
       return null
     }
@@ -309,7 +476,7 @@ export function createFileSchedulerStore(filePath: string): SchedulerStore {
         // fired), but the count is surfaced — this used to be silent, so a
         // schema change could quietly discard every wake and look like success.
         log.warn(
-          `dropped ${parsed.length - valid.length} of ${parsed.length} scheduled wakes that no longer match the expected shape`
+          `dropped ${parsed.length - valid.length} of ${parsed.length} scheduled wakes that no longer match the expected shape`,
         )
       }
       return valid.map(sanitizeWake)
@@ -338,7 +505,81 @@ export function createFileSchedulerStore(filePath: string): SchedulerStore {
         }
         throw err
       }
+    },
+  }
+}
+
+/**
+ * JSON-file store for the run ledger under the app data dir. Same atomic-write
+ * + quarantine discipline as the wake store: a corrupt ledger is moved aside,
+ * never silently zeroed, so run history is never lost without a trace.
+ */
+export function createFileRunLedgerStore(filePath: string): RunLedgerStore {
+  const quarantine = (why: string, err?: unknown): string | null => {
+    const dest = `${filePath}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}`
+    try {
+      renameSync(filePath, dest)
+      log.error(
+        `schedule run ledger could not be read (${why}) — moved to ${dest} so it is not overwritten.`,
+        err,
+      )
+      return dest
+    } catch (renameErr) {
+      log.error(
+        `schedule run ledger could not be read (${why}) AND could not be moved aside.`,
+        err,
+        renameErr,
+      )
+      return null
     }
+  }
+
+  return {
+    load(): ScheduleRun[] {
+      if (!existsSync(filePath)) return []
+      let raw: string
+      try {
+        raw = readFileSync(filePath, 'utf8')
+      } catch (err) {
+        log.error(`schedule run ledger file ${filePath} could not be read.`, err)
+        return []
+      }
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(raw)
+      } catch (err) {
+        quarantine('not valid JSON', err)
+        return []
+      }
+      if (!Array.isArray(parsed)) {
+        quarantine(`expected an array, found ${typeof parsed}`)
+        return []
+      }
+      const valid = parsed.filter(isValidRun)
+      if (valid.length !== parsed.length) {
+        log.warn(
+          `dropped ${parsed.length - valid.length} of ${parsed.length} schedule runs that no longer match the expected shape`,
+        )
+      }
+      return valid.slice(-MAX_SCHEDULE_RUNS)
+    },
+    save(runs: ScheduleRun[]): void {
+      mkdirSync(dirname(filePath), { recursive: true })
+      const tmp = `${filePath}.${process.pid}.tmp`
+      try {
+        writeFileSync(tmp, JSON.stringify(runs.slice(-MAX_SCHEDULE_RUNS), null, 2), 'utf8')
+        renameSync(tmp, filePath)
+      } catch (err) {
+        try {
+          unlinkSync(tmp)
+        } catch (cleanupErr) {
+          if ((cleanupErr as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+            log.warn(`could not remove the partial run-ledger temp file ${tmp}:`, cleanupErr)
+          }
+        }
+        throw err
+      }
+    },
   }
 }
 
@@ -371,5 +612,18 @@ function isValidWake(w: unknown): w is ScheduledWake {
     typeof r.fireAt === 'number' &&
     Number.isFinite(r.fireAt) &&
     typeof r.workspace === 'string'
+  )
+}
+
+function isValidRun(r: unknown): r is ScheduleRun {
+  if (!r || typeof r !== 'object') return false
+  const v = r as Record<string, unknown>
+  return (
+    typeof v.id === 'string' &&
+    typeof v.wakeId === 'string' &&
+    typeof v.prompt === 'string' &&
+    typeof v.firedAt === 'number' &&
+    Number.isFinite(v.firedAt) &&
+    typeof v.workspace === 'string'
   )
 }

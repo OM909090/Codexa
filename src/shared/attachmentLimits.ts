@@ -45,3 +45,22 @@ export const MAX_TEXT_CHARS = 200_000
  * allocating anything — and explain the refusal instead of silently dropping.
  */
 export const MAX_TOTAL_ATTACHMENT_BYTES = 18 * 1024 * 1024
+
+/**
+ * Hard ceiling on the media items one chat turn may carry.
+ *
+ * This is a RUNAWAY GUARD, not a design limit: the agent is free to show as
+ * many pictures as the answer actually needs (the deck arranges them), and the
+ * model is never told about this number. It only exists so a loop that posts
+ * on every step cannot fill the transcript without end.
+ */
+export const MAX_CHAT_MEDIA_PER_MESSAGE = 200
+
+/**
+ * Max bytes of ONE media item posted into a chat.
+ *
+ * Generous enough for a short video or a high-resolution photo, bounded
+ * enough that a single "download this 200 MB file" cannot exhaust memory:
+ * the bytes are held in main while they are validated and written.
+ */
+export const MAX_CHAT_MEDIA_BYTES = 25 * 1024 * 1024

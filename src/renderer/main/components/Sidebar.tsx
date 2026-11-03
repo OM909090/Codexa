@@ -1,10 +1,6 @@
 import { useMemo } from 'react'
-import { motion } from 'framer-motion'
+import { motion, AnimatePresence } from 'framer-motion'
 import {
-  Sparkles,
-  Code2,
-  Send,
-  MessageCircle,
   Settings as SettingsIcon,
   Plus,
   Search,
@@ -18,11 +14,18 @@ import {
   Activity,
   Trash2
 } from 'lucide-react'
+import {
+  AssistantIcon,
+  CodeIcon,
+  CodexaMark,
+  TelegramIcon,
+  WhatsAppIcon,
+} from './WorkspaceIcons'
 import type { SessionEntry } from '@shared/ipc'
 import type { ChannelHealth, WorkspaceId } from '@shared/types'
 import { WORKSPACE_ACCENT, type ViewId } from '../lib/routes'
 import { formatRelativeTime, timeGroup } from '../lib/format'
-import { SPRING_SNAPPY } from '../lib/motion'
+import { SPRING_SNAPPY, SPRING_SMOOTH } from '../lib/motion'
 import { useChannelHealth } from '../hooks/useChannelHealth'
 import { Tooltip } from './Tooltip'
 import './Sidebar.css'
@@ -51,7 +54,7 @@ const WORKSPACE_LABEL: Record<WorkspaceId, string> = {
 
 interface WsTab {
   id: ViewId
-  icon: typeof Sparkles
+  icon: (props: { size?: number; className?: string }) => React.ReactElement
   label: string
   accent: string
   shortcut?: string
@@ -59,14 +62,14 @@ interface WsTab {
 
 /** Primary agent workspaces (each is a full agent surface with its own chat). */
 const PRIMARY_WORKSPACES: WsTab[] = [
-  { id: 'dashboard', icon: Sparkles, label: 'Assistant', accent: WORKSPACE_ACCENT.assistant, shortcut: '⌘1' },
-  { id: 'code', icon: Code2, label: 'Code', accent: WORKSPACE_ACCENT.code, shortcut: '⌘2' }
+  { id: 'dashboard', icon: AssistantIcon, label: 'Assistant', accent: WORKSPACE_ACCENT.assistant, shortcut: '⌘1' },
+  { id: 'code', icon: CodeIcon, label: 'Code', accent: WORKSPACE_ACCENT.code, shortcut: '⌘2' }
 ]
 
 /** Messaging-channel workspaces (carry a live connection-health dot). */
 const CHANNELS: WsTab[] = [
-  { id: 'telegram', icon: Send, label: 'Telegram', accent: WORKSPACE_ACCENT.telegram, shortcut: '⌘4' },
-  { id: 'whatsapp', icon: MessageCircle, label: 'WhatsApp', accent: WORKSPACE_ACCENT.whatsapp, shortcut: '⌘5' }
+  { id: 'telegram', icon: TelegramIcon, label: 'Telegram', accent: WORKSPACE_ACCENT.telegram, shortcut: '⌘4' },
+  { id: 'whatsapp', icon: WhatsAppIcon, label: 'WhatsApp', accent: WORKSPACE_ACCENT.whatsapp, shortcut: '⌘5' }
 ]
 
 /** The switcher, grouped so the rail reads as Workspaces vs. Channels. */
@@ -118,42 +121,65 @@ export function Sidebar({
   }, [sessions])
 
   return (
-    <nav className={`cdx-sidebar ${collapsed ? 'collapsed' : ''}`} aria-label="Primary navigation">
+    <motion.nav
+      className={`cdx-sidebar ${collapsed ? 'collapsed' : ''}`}
+      aria-label="Primary navigation"
+      layout
+      transition={SPRING_SMOOTH}
+    >
       <div className="cdx-sidebar__top">
         <div className="cdx-sidebar__brand">
-          <span className="cdx-sidebar__logo">
-            <Sparkles size={16} />
-          </span>
+          <motion.span
+            className="cdx-sidebar__logo"
+            whileHover={{ scale: 1.08, rotate: 6 }}
+            whileTap={{ scale: 0.94 }}
+            transition={SPRING_SNAPPY}
+          >
+            <CodexaMark size={17} />
+          </motion.span>
           <span className="cdx-sidebar__brand-text">Codexa</span>
-          <button
+          <motion.button
             className="cdx-sidebar__collapse"
+            whileHover={{ scale: 1.1, backgroundColor: 'rgba(255, 255, 255, 0.08)' }}
+            whileTap={{ scale: 0.92 }}
+            transition={SPRING_SNAPPY}
             onClick={onToggleCollapse}
             aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
           >
             {collapsed ? <ChevronRight size={14} /> : <ChevronLeft size={14} />}
-          </button>
+          </motion.button>
         </div>
 
         <Tooltip label="New task" shortcut="⌘N" side="right">
           <motion.button
             className="cdx-sidebar__new"
-            whileHover={{ scale: 1.015 }}
-            whileTap={{ scale: 0.985 }}
+            whileHover={{ scale: 1.02, y: -1 }}
+            whileTap={{ scale: 0.98 }}
             transition={SPRING_SNAPPY}
             onClick={onNewTask}
           >
-            <Plus size={15} />
+            <span className="cdx-sidebar__new-icon">
+              <Plus size={15} />
+            </span>
             <span className="cdx-sidebar__label">New Task</span>
             <kbd className="cdx-sidebar__kbd">⌘N</kbd>
           </motion.button>
         </Tooltip>
 
         <Tooltip label="Search" shortcut="⌘K" side="right">
-          <button className="cdx-sidebar__search" onClick={onOpenSearch}>
-            <Search size={14} />
-            <span className="cdx-sidebar__label">Search</span>
+          <motion.button
+            className="cdx-sidebar__search"
+            whileHover={{ scale: 1.015 }}
+            whileTap={{ scale: 0.985 }}
+            transition={SPRING_SNAPPY}
+            onClick={onOpenSearch}
+          >
+            <span className="cdx-sidebar__search-icon">
+              <Search size={14} />
+            </span>
+            <span className="cdx-sidebar__label">Search or jump to...</span>
             <kbd className="cdx-sidebar__kbd">⌘K</kbd>
-          </button>
+          </motion.button>
         </Tooltip>
 
         {NAV_GROUPS.map((group) => (
@@ -167,17 +193,19 @@ export function Sidebar({
                 const status = channel ? channelHealth[channel]?.status : undefined
                 return (
                   <Tooltip key={ws.id} label={ws.label} shortcut={ws.shortcut} side="right">
-                    <button
+                    <motion.button
                       role="tab"
                       aria-selected={active}
                       className={`cdx-ws-tab ${active ? 'active' : ''}`}
                       style={{ ['--ws-color' as string]: ws.accent }}
                       onClick={() => onNavigate(ws.id)}
+                      whileHover={{ x: collapsed ? 0 : 3, scale: collapsed ? 1.06 : 1 }}
+                      whileTap={{ scale: 0.98 }}
+                      transition={SPRING_SNAPPY}
                     >
                       <span className="cdx-ws-tab__icon">
-                        <Icon size={15} />
-                        {/* Live channel-health dot (telegram/whatsapp) — minimal by
-                            design; visual polish is deferred to runtime QA. */}
+                        <Icon size={14} />
+                        {/* Live channel-health dot (telegram/whatsapp) */}
                         {status && (
                           <span
                             className={`cdx-ws-tab__health cdx-ws-tab__health--${status}`}
@@ -188,7 +216,7 @@ export function Sidebar({
                       </span>
                       <span className="cdx-sidebar__label">{ws.label}</span>
                       {ws.shortcut && <kbd className="cdx-sidebar__kbd">{ws.shortcut}</kbd>}
-                    </button>
+                    </motion.button>
                   </Tooltip>
                 )
               })}
@@ -207,41 +235,47 @@ export function Sidebar({
             return (
               <div key={g} className="cdx-sess-group">
                 <div className="cdx-sess-group__label cdx-sidebar__label">{g}</div>
-                {items.map((s) => {
-                  const active = s.id === activeSessionId
-                  return (
-                    <motion.div
-                      key={s.id}
-                      className={`cdx-sess ${active ? 'selected' : ''}`}
-                      style={{ ['--ws-color' as string]: WORKSPACE_ACCENT[s.workspace] }}
-                      whileHover={{ x: 2 }}
-                      transition={SPRING_SNAPPY}
-                    >
-                      <button
-                        className="cdx-sess__open"
-                        onClick={() => onRestoreSession(s.id)}
-                        title={s.title}
+                <AnimatePresence initial={false}>
+                  {items.map((s) => {
+                    const active = s.id === activeSessionId
+                    return (
+                      <motion.div
+                        key={s.id}
+                        className={`cdx-sess ${active ? 'selected' : ''}`}
+                        style={{ ['--ws-color' as string]: WORKSPACE_ACCENT[s.workspace] }}
+                        whileHover={{ x: collapsed ? 0 : 3 }}
+                        transition={SPRING_SNAPPY}
+                        layout="position"
                       >
-                        <span className="cdx-sess__dot" />
-                        <span className="cdx-sess__title cdx-sidebar__label">{s.title}</span>
-                        {/* Workspace tag so the session history says WHICH workspace
-                            it belongs to (the color dot alone wasn't legible). */}
-                        <span className="cdx-sess__tag cdx-sidebar__label">{WORKSPACE_LABEL[s.workspace]}</span>
-                        <span className="cdx-sess__time cdx-sidebar__label">{formatRelativeTime(s.createdAt)}</span>
-                      </button>
-                      {onDeleteSession && (
                         <button
-                          className="cdx-sess__del cdx-sidebar__label"
-                          onClick={(e) => { e.stopPropagation(); onDeleteSession(s.id) }}
-                          aria-label={`Delete session: ${s.title}`}
-                          title="Delete session"
+                          className="cdx-sess__open"
+                          onClick={() => onRestoreSession(s.id)}
+                          title={s.title}
                         >
-                          <Trash2 size={12} />
+                          <span className="cdx-sess__dot" />
+                          <span className="cdx-sess__title cdx-sidebar__label">{s.title}</span>
+                          <span className="cdx-sess__tag cdx-sidebar__label">{WORKSPACE_LABEL[s.workspace]}</span>
+                          <span className="cdx-sess__time cdx-sidebar__label">{formatRelativeTime(s.createdAt)}</span>
                         </button>
-                      )}
-                    </motion.div>
-                  )
-                })}
+                        {onDeleteSession && (
+                          <motion.button
+                            className="cdx-sess__del cdx-sidebar__label"
+                            whileHover={{ scale: 1.15 }}
+                            whileTap={{ scale: 0.9 }}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              onDeleteSession(s.id)
+                            }}
+                            aria-label={`Delete session: ${s.title}`}
+                            title="Delete session"
+                          >
+                            <Trash2 size={12} />
+                          </motion.button>
+                        )}
+                      </motion.div>
+                    )
+                  })}
+                </AnimatePresence>
               </div>
             )
           })
@@ -249,53 +283,114 @@ export function Sidebar({
       </div>
 
       <div className="cdx-sidebar__bottom">
-        <button
-          className={`cdx-nav-row ${view === 'browser' ? 'selected' : ''}`}
-          onClick={() => onNavigate('browser')}
-        >
-          <Globe size={14} />
-          <span className="cdx-sidebar__label">Browser</span>
-          <kbd className="cdx-sidebar__kbd">⌘3</kbd>
-        </button>
-        <button
-          className={`cdx-nav-row ${view === 'knowledge' ? 'selected' : ''}`}
-          onClick={() => onNavigate('knowledge')}
-        >
-          <Network size={14} />
-          <span className="cdx-sidebar__label">Knowledge</span>
-          <kbd className="cdx-sidebar__kbd">⌘6</kbd>
-        </button>
-        <button
-          className={`cdx-nav-row ${view === 'marketplace' ? 'selected' : ''}`}
-          onClick={() => onNavigate('marketplace')}
-        >
-          <Blocks size={14} />
-          <span className="cdx-sidebar__label">Marketplace</span>
-        </button>
-        <button
-          className={`cdx-nav-row ${view === 'controlroom' ? 'selected' : ''}`}
-          onClick={() => onNavigate('controlroom')}
-        >
-          <Activity size={14} />
-          <span className="cdx-sidebar__label">Control Room</span>
-        </button>
-        <button className="cdx-nav-row" onClick={onOpenIsland}>
-          <PanelTop size={14} />
-          <span className="cdx-sidebar__label">Island</span>
-        </button>
-        <button
-          className={`cdx-nav-row ${view === 'settings' ? 'selected' : ''}`}
-          onClick={() => onNavigate('settings')}
-        >
-          <SettingsIcon size={14} />
-          <span className="cdx-sidebar__label">Settings</span>
-          <kbd className="cdx-sidebar__kbd">⌘,</kbd>
-        </button>
-        <button className="cdx-nav-row" onClick={onOpenSearch}>
-          <HelpCircle size={14} />
-          <span className="cdx-sidebar__label">Help</span>
-        </button>
+        <Tooltip label="Browser" shortcut="⌘3" side="right">
+          <motion.button
+            className={`cdx-nav-row ${view === 'browser' ? 'selected' : ''}`}
+            onClick={() => onNavigate('browser')}
+            whileHover={{ x: collapsed ? 0 : 3, scale: collapsed ? 1.05 : 1 }}
+            whileTap={{ scale: 0.98 }}
+            transition={SPRING_SNAPPY}
+          >
+            <span className="cdx-nav-row__icon">
+              <Globe size={14} />
+            </span>
+            <span className="cdx-sidebar__label">Browser</span>
+            <kbd className="cdx-sidebar__kbd">⌘3</kbd>
+          </motion.button>
+        </Tooltip>
+
+        <Tooltip label="Knowledge" shortcut="⌘6" side="right">
+          <motion.button
+            className={`cdx-nav-row ${view === 'knowledge' ? 'selected' : ''}`}
+            onClick={() => onNavigate('knowledge')}
+            whileHover={{ x: collapsed ? 0 : 3, scale: collapsed ? 1.05 : 1 }}
+            whileTap={{ scale: 0.98 }}
+            transition={SPRING_SNAPPY}
+          >
+            <span className="cdx-nav-row__icon">
+              <Network size={14} />
+            </span>
+            <span className="cdx-sidebar__label">Knowledge</span>
+            <kbd className="cdx-sidebar__kbd">⌘6</kbd>
+          </motion.button>
+        </Tooltip>
+
+        <Tooltip label="Marketplace" side="right">
+          <motion.button
+            className={`cdx-nav-row ${view === 'marketplace' ? 'selected' : ''}`}
+            onClick={() => onNavigate('marketplace')}
+            whileHover={{ x: collapsed ? 0 : 3, scale: collapsed ? 1.05 : 1 }}
+            whileTap={{ scale: 0.98 }}
+            transition={SPRING_SNAPPY}
+          >
+            <span className="cdx-nav-row__icon">
+              <Blocks size={14} />
+            </span>
+            <span className="cdx-sidebar__label">Marketplace</span>
+          </motion.button>
+        </Tooltip>
+
+        <Tooltip label="Control Room" side="right">
+          <motion.button
+            className={`cdx-nav-row ${view === 'controlroom' ? 'selected' : ''}`}
+            onClick={() => onNavigate('controlroom')}
+            whileHover={{ x: collapsed ? 0 : 3, scale: collapsed ? 1.05 : 1 }}
+            whileTap={{ scale: 0.98 }}
+            transition={SPRING_SNAPPY}
+          >
+            <span className="cdx-nav-row__icon">
+              <Activity size={14} />
+            </span>
+            <span className="cdx-sidebar__label">Control Room</span>
+          </motion.button>
+        </Tooltip>
+
+        <Tooltip label="Island" side="right">
+          <motion.button
+            className="cdx-nav-row"
+            onClick={onOpenIsland}
+            whileHover={{ x: collapsed ? 0 : 3, scale: collapsed ? 1.05 : 1 }}
+            whileTap={{ scale: 0.98 }}
+            transition={SPRING_SNAPPY}
+          >
+            <span className="cdx-nav-row__icon">
+              <PanelTop size={14} />
+            </span>
+            <span className="cdx-sidebar__label">Island</span>
+          </motion.button>
+        </Tooltip>
+
+        <Tooltip label="Settings" shortcut="⌘," side="right">
+          <motion.button
+            className={`cdx-nav-row ${view === 'settings' ? 'selected' : ''}`}
+            onClick={() => onNavigate('settings')}
+            whileHover={{ x: collapsed ? 0 : 3, scale: collapsed ? 1.05 : 1 }}
+            whileTap={{ scale: 0.98 }}
+            transition={SPRING_SNAPPY}
+          >
+            <span className="cdx-nav-row__icon">
+              <SettingsIcon size={14} />
+            </span>
+            <span className="cdx-sidebar__label">Settings</span>
+            <kbd className="cdx-sidebar__kbd">⌘,</kbd>
+          </motion.button>
+        </Tooltip>
+
+        <Tooltip label="Help" side="right">
+          <motion.button
+            className="cdx-nav-row"
+            onClick={onOpenSearch}
+            whileHover={{ x: collapsed ? 0 : 3, scale: collapsed ? 1.05 : 1 }}
+            whileTap={{ scale: 0.98 }}
+            transition={SPRING_SNAPPY}
+          >
+            <span className="cdx-nav-row__icon">
+              <HelpCircle size={14} />
+            </span>
+            <span className="cdx-sidebar__label">Help</span>
+          </motion.button>
+        </Tooltip>
       </div>
-    </nav>
+    </motion.nav>
   )
 }

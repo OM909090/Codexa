@@ -10,6 +10,14 @@
 export interface WebHit {
   title: string
   url: string
+  /** Thumbnail image URL the engine reported (the small preview for the card). */
+  thumbnail?: string
+  /** The FULL-SIZE image URL, when the engine has one — what the agent posts. */
+  image?: string
+  /** Publication date the engine reported, as it appeared in the result. */
+  date?: string
+  /** The result's snippet text. */
+  snippet?: string
 }
 
 /** Per-query result block parsed from a parallel_web_search result. */
@@ -60,8 +68,10 @@ export function urlHost(url: string): string {
  * Parse a parallel_web_search markdown result into per-query blocks. Matches the
  * shape emitted by WebSearchTools.formatHits:
  *   ### "<query>" — <n> result(s)
- *   1. <title> _(engine)_
- *      <url>
+ *   1. **<title>**
+ *      📅 <date>  ·  <engine>  ·  [<category>]
+ *      🔗 <url>
+ *      🖼️ Thumbnail: <url>
  *      <snippet>
  * plus the "No results." and "[error] …" variants.
  */
@@ -73,6 +83,13 @@ export function parseWebSearchResult(text: string | undefined): WebQueryResult[]
 
   const headerRe = /^###\s+"(.*?)"(?:\s+[—-]\s+(\d+)\s+result)?/
   const numberedRe = /^\s*\d+\.\s+(.*)$/
+  const linkRe = /🔗\s*(https?:\/\/\S+)/i
+  // The small preview for the card. The old wording ("Thumbnail:") is still
+  // accepted so a transcript written before the change still renders.
+  const thumbRe = /(?:Preview|Thumbnail):\s*(https?:\/\/\S+)/i
+  // The FULL-SIZE image — what the agent posts into the chat.
+  const imageRe = /📷\s*Image:\s*(https?:\/\/\S+)/i
+  const dateRe = /📅\s*([0-9]{4}-[0-9]{2}-[0-9]{2})/
 
   for (const raw of lines) {
     const line = raw.replace(/\s+$/, '')
@@ -95,15 +112,49 @@ export function parseWebSearchResult(text: string | undefined): WebQueryResult[]
     }
     const numbered = numberedRe.exec(line)
     if (numbered) {
-      // Strip a trailing " _(engine)_" annotation from the title.
-      const title = (numbered[1] ?? '').replace(/\s*_\(.*?\)_\s*$/, '').trim()
+      // The title is emitted as `**Bold**` — strip the markdown markers so the
+      // card shows the title, not the asterisks.
+      const title = (numbered[1] ?? '')
+        .replace(/\s*_\(.*?\)_\s*$/, '')
+        .replace(/^\*\*(.*)\*\*$/, '$1')
+        .trim()
       cur.hits.push({ title, url: '' })
       continue
     }
-    // A bare URL line pairs onto the most recent hit lacking one.
-    if (/^https?:\/\//i.test(trimmed)) {
-      const last = cur.hits[cur.hits.length - 1]
-      if (last && !last.url) last.url = trimmed
+    const last = cur.hits[cur.hits.length - 1]
+    if (!last) continue
+    // The link line — `🔗 https://…` (the tool's own format). The parser used
+    // to accept only a line that STARTED with `http`, so every hit came back
+    // with an EMPTY url and the results panel rendered dead, plain text.
+    const link = linkRe.exec(trimmed)
+    if (link) {
+      last.url = link[1] ?? ''
+      continue
+    }
+    // The preview line — `🖼️ Preview: https://…`.
+    const thumb = thumbRe.exec(trimmed)
+    if (thumb) {
+      last.thumbnail = thumb[1] ?? ''
+      continue
+    }
+    // The full-image line — `📷 Image: https://…`.
+    const image = imageRe.exec(trimmed)
+    if (image) {
+      last.image = image[1] ?? ''
+      continue
+    }
+    // The meta line — `📎 2026-09-27 · bing · [images]` — carries the date and
+    // the engine. It used to be mistaken for the SNIPPET (a result with no
+    // date had nothing else to fall through to), so the card showed
+    // "bing images · [images]" where the description should be.
+    if (trimmed.startsWith('📎')) {
+      const date = dateRe.exec(trimmed)
+      if (date) last.date = date[1] ?? ''
+      continue
+    }
+    // Anything else on its own line under a hit is its snippet.
+    if (!last.snippet && trimmed && !/^https?:\/\//i.test(trimmed)) {
+      last.snippet = trimmed
     }
   }
   return blocks

@@ -1,15 +1,17 @@
 import { useEffect, useRef, useState } from 'react'
-import { FileText, X } from 'lucide-react'
+import { FileText, Pencil, X } from 'lucide-react'
 import type { OpenFile, WorkspaceId } from '@shared/types'
 import { PaneClip } from '../components/PaneClip'
 import { SafeMarkdown } from '../components/SafeMarkdown'
+import { ImageMarkerModal } from '../components/ImageMarkerModal'
 import './FileViewerPane.css'
 
 /**
  * Right-docked viewer for a file the agent created/opened (surface:'files'),
  * mirroring AgentBrowserPane. Renders by kind:
  *   • pdf   → Chromium's built-in PDF viewer in a data: <iframe>
- *   • image → <img> (data:)
+ *   • image → <img> (data:) — with the SAME annotator the composer uses, so
+ *              an image opened here can be marked up too
  *   • html  → sandboxed data: <iframe>
  *   • docx  → sandboxed srcdoc <iframe> (mammoth-converted HTML, restyled)
  *   • markdown → react-markdown
@@ -27,6 +29,12 @@ export function FileViewerPane({
   workspace: WorkspaceId
 }) {
   const paneRef = useRef<HTMLDivElement>(null)
+  // The annotated copy of the image (the viewer's own copy — the file on disk
+  // is never modified).
+  const [marked, setMarked] = useState<string | null>(null)
+  const [marking, setMarking] = useState(false)
+  const imageUrl = marked ?? file.dataUrl
+
   return (
     <section className="cdx-fileview">
       <div className="cdx-fileview__banner">
@@ -39,20 +47,44 @@ export function FileViewerPane({
         </button>
       </div>
       <div className="cdx-fileview__pane" ref={paneRef}>
-        <FileBody file={file} />
+        <FileBody file={file} imageUrl={imageUrl} onMarkUp={imageUrl ? () => setMarking(true) : undefined} />
       </div>
+      {marking && imageUrl && (
+        <ImageMarkerModal
+          src={imageUrl}
+          name={file.name}
+          onClose={() => setMarking(false)}
+          onSave={(dataUrl) => {
+            setMarked(dataUrl)
+            setMarking(false)
+          }}
+        />
+      )}
     </section>
   )
 }
 
-function FileBody({ file }: { file: OpenFile }) {
+function FileBody({
+  file,
+  imageUrl,
+  onMarkUp
+}: {
+  file: OpenFile
+  imageUrl?: string
+  onMarkUp?: () => void
+}) {
   switch (file.kind) {
     case 'pdf':
       return file.dataUrl ? <PdfFrame file={file} /> : <Fallback file={file} />
     case 'image':
-      return file.dataUrl ? (
+      return imageUrl ? (
         <div className="cdx-fileview__imgwrap">
-          <img className="cdx-fileview__img" src={file.dataUrl} alt={file.name} />
+          <img className="cdx-fileview__img" src={imageUrl} alt={file.name} />
+          {onMarkUp && (
+            <button type="button" className="cdx-fileview__mark" onClick={onMarkUp} title="Mark up this image">
+              <Pencil size={13} /> Mark up
+            </button>
+          )}
         </div>
       ) : (
         <Fallback file={file} />

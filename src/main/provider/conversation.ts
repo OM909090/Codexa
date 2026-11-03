@@ -160,7 +160,7 @@ const TRIM_NOTICE_GENERIC =
   `${TRIM_NOTICE_PREFIX} earlier turns of this conversation were trimmed to fit the model context window, so ` +
   'you are NOT seeing the full history. Do NOT guess or claim to recall specifics from the missing part. If you ' +
   'need something from earlier — a file, a value, a decision — re-read it with a tool (read_file / ' +
-  'search_workspace / search_knowledge) or ask. Any session summary above covers only the gist.]'
+  'search_files) or ask. Any session summary above covers only the gist.]'
 
 /** Max manifest chars appended to the trim notice (bounded so the notice itself
  *  can't blow the budget it exists to enforce). */
@@ -216,7 +216,7 @@ function describeDropped(dropped: ChatMessage[]): string {
   if (intents.length > 0) parts.push(`earliest requests: ${intents.map((s) => `"${s}"`).join(' | ')}`)
   parts.push(
     'You are NOT seeing the full history. Do NOT guess or claim to recall specifics from the missing part — ' +
-      're-read anything you need with a tool (read_file / search_workspace / search_knowledge) or ask.'
+      're-read anything you need with a tool (read_file / search_files) or ask.'
   )
   let out = `${TRIM_NOTICE_PREFIX} ${parts.join('. ')}]`
   if (out.length > TRIM_NOTICE_PREFIX.length + TRIM_MANIFEST_CHARS + 2) {

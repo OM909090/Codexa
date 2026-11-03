@@ -2,11 +2,32 @@ import path from 'node:path'
 import { readFile, stat } from 'node:fs/promises'
 import type { VoiceSettings } from '@shared/settings'
 import type { WorkspaceId } from '@shared/types'
+import { createLogger } from '@shared/logger'
 import type { ToolResult } from '../../../contracts'
 import type { PathValidator } from '../../../security/PathValidator'
 import type { Tool } from '../../types'
-import { transcribe, DEFAULT_STT_MODEL } from '../../../voice/stt/SpeechToText'
+import type { IIngestionCoordinator } from '../../../knowledge/IngestionCoordinator'
+import { DEFAULT_STT_MODEL } from '../../../voice/stt/SpeechToText'
 import { synthesizeToFile } from '../../../voice/synthToFile'
+import { resolveTtsFallback } from '../../../voice/ttsFallback'
+
+const log = createLogger('tools:speech')
+
+/**
+ * Structured audio log line for STT/TTS generations (local + cloud). Emitted
+ * through the shared logger (name + duration + size ONLY — never audio bytes
+ * or text), so a corrupted or slow generation is diagnosable from the log
+ * instead of silent. The voice runtime emits its own lines; these cover the
+ * agent tool path (`transcribe_audio` / `synthesize_speech`), which previously
+ * logged nothing at all.
+ */
+function logAudioEvent(kind: 'stt' | 'stt-done' | 'stt-error' | 'tts' | 'tts-done' | 'tts-error', fields: Record<string, unknown>): void {
+  try {
+    log.info(`audio ${kind}`, fields)
+  } catch {
+    /* logging must never fail the tool call */
+  }
+}
 
 /** Cap on an audio file we will read + transcribe (a few minutes of speech). */
 const MAX_AUDIO_BYTES = 25 * 1024 * 1024
@@ -33,8 +54,10 @@ export function createSpeechTools(deps: {
   getRoot: (ws?: WorkspaceId) => string
   paths?: PathValidator
   voice: () => VoiceSettings
+  ingestion?: IIngestionCoordinator | (() => IIngestionCoordinator | undefined)
 }): Tool[] {
-  const { getRoot, paths, voice } = deps
+  const { getRoot, paths, voice, ingestion } = deps
+  const getIngestion = () => (typeof ingestion === 'function' ? ingestion() : ingestion)
 
   /** Resolve a user-supplied path against the workspace root and run it through
    *  the PathValidator firewall (realpath + protected-path blocklist). */
@@ -72,22 +95,73 @@ export function createSpeechTools(deps: {
       } catch {
         return { text: `Path is outside your workspace or not allowed: ${raw}`, isError: true }
       }
+      let sizeBytes = 0
       try {
         const info = await stat(abs)
         if (!info.isFile()) return { text: `Not a file: ${raw}`, isError: true }
         if (info.size > MAX_AUDIO_BYTES) {
           return { text: `Audio file is too large to transcribe (max ${Math.round(MAX_AUDIO_BYTES / 1024 / 1024)}MB).`, isError: true }
         }
+        sizeBytes = info.size
       } catch {
         return { text: `File not found: ${raw}`, isError: true }
       }
       try {
         const v = voice()
+        const startedAt = Date.now()
+        logAudioEvent('stt', { source: v.sttSource, model: v.sttModel, bytes: sizeBytes, file: raw })
+        // Read ONCE. This used to `readFile` the whole clip twice — once purely to
+        // log its length (which `stat` already told us) and again to base64 it —
+        // so a 25 MB upload was read 50 MB and held as a ~33 MB string twice per
+        // call. The size for the log now comes from the `stat` above.
         const b64 = (await readFile(abs)).toString('base64')
-        const text = (await transcribe(b64, v.sttModel || DEFAULT_STT_MODEL, v.sttTimeoutMs)).trim()
+        const { transcribeWithSource } = await import('../../../voice/stt/SpeechToText')
+        const text = (
+          await transcribeWithSource(v.sttSource || 'local', b64, {
+            model: v.sttModel || DEFAULT_STT_MODEL,
+            timeoutMs: v.sttTimeoutMs,
+            cloud: v.cloud?.endpoint ? { endpoint: v.cloud.endpoint, token: v.cloud.token } : undefined
+          })
+        ).trim()
+        logAudioEvent('stt-done', {
+          source: v.sttSource,
+          ms: Date.now() - startedAt,
+          chars: text.length,
+          file: raw
+        })
         if (!text) return { text: '(no speech detected in the audio)' }
+
+        // Archive audio transcript & register asset (§8, E3; §9.3)
+        const ingestionSvc = getIngestion()
+        if (ingestionSvc) {
+          try {
+            const assetId = ingestionSvc.registerAsset({
+              filename: path.basename(abs),
+              mime: 'audio/wav',
+              sizeBytes,
+              storageRef: abs,
+              workspace: (input.__workspace as string) || 'assistant',
+              transcriptRef: abs,
+              extractionStatus: 'completed'
+            })
+            ingestionSvc.ingest({
+              eventId: `voice:transcribe:${assetId}`,
+              workspace: (input.__workspace as string) || 'assistant',
+              sessionId: (input.__sessionId as string) || undefined,
+              sourceChannel: 'voice',
+              sourceType: 'audio_transcript',
+              content: `Audio transcription (${path.basename(abs)}):\n${text}`,
+              contentRef: abs,
+              timestamp: Date.now()
+            })
+          } catch {
+            // best-effort
+          }
+        }
+
         return { text }
       } catch (err) {
+        logAudioEvent('stt-error', { error: err instanceof Error ? err.message : String(err), file: raw })
         return {
           text:
             'Local speech-to-text is unavailable (ffmpeg or faster-whisper not installed). ' +
@@ -132,8 +206,74 @@ export function createSpeechTools(deps: {
       } catch {
         return { text: `Output path is outside your workspace or not allowed: ${filename}`, isError: true }
       }
-      const res = await synthesizeToFile(text, out, voiceId ? { voice: voiceId } : {})
-      if (!res.ok) return { text: res.reason || 'Speech synthesis failed.', isError: true }
+      // Honor the configured engine: cloud TTS when the user selected it (and
+      // configured an endpoint), local Kokoro otherwise. The tool previously
+      // never forwarded the cloud config, so `engine: 'chatterbox-cloud'` in
+      // Settings had no effect on agent voice replies.
+      //
+      // The configured FALLBACK engine rides along too, so a voiceover track
+      // degrades exactly like live speech when the cloud server is down instead
+      // of failing while the assistant is still talking.
+      const v = voice()
+      const useCloud = v.engine === 'chatterbox-cloud' && !!v.cloud?.endpoint?.trim()
+      const fallbackEngine = resolveTtsFallback(useCloud ? 'chatterbox-cloud' : 'kokoro', v.ttsFallbackEngine)
+      const startedAt = Date.now()
+      logAudioEvent('tts', { engine: useCloud ? 'chatterbox-cloud' : 'kokoro', chars: text.length, file: filename })
+      const res = await synthesizeToFile(
+        text,
+        out,
+        voiceId ? { voice: voiceId } : {},
+        useCloud
+          ? {
+              engine: 'chatterbox-cloud',
+              cloud: v.cloud,
+              fallbackEngine,
+              // Each engine keeps its own voice; the substitute never reuses the
+              // remote engine's voice id, which it has never heard of.
+              fallbackVoice: fallbackEngine ? v.voices[fallbackEngine] || '' : ''
+            }
+          : {}
+      )
+      if (!res.ok) {
+        logAudioEvent('tts-error', { engine: res.engine ?? (useCloud ? 'chatterbox-cloud' : 'kokoro'), error: res.reason ?? 'unknown', file: filename })
+        return { text: res.reason || 'Speech synthesis failed.', isError: true }
+      }
+      // Validate the WAV before reporting success: a non-RIFF payload (e.g. a
+      // JSON error body saved as .wav when the cloud server misbehaves) plays
+      // as corruption. Catch it here with a clear reason instead of shipping a
+      // broken file to the chat.
+      try {
+        const bytes = await readFile(out)
+        const magic = bytes.length >= 4 ? bytes.toString('ascii', 0, 4) : ''
+        if (magic !== 'RIFF') {
+          logAudioEvent('tts-error', { engine: res.engine, error: `non-RIFF payload (${magic || 'empty'})`, bytes: bytes.length, file: filename })
+          return {
+            text: `Speech synthesis returned a corrupted file (not a WAV — the TTS server may have sent an error page). Not saved. Try again, or switch the voice engine in Settings › Voice.`,
+            isError: true
+          }
+        }
+        logAudioEvent('tts-done', { engine: res.engine, ms: Date.now() - startedAt, bytes: bytes.length, file: filename })
+
+        // Register synthesized audio asset (§8, E3; §9.3)
+        const ttsIngestion = getIngestion()
+        if (ttsIngestion) {
+          try {
+            ttsIngestion.registerAsset({
+              filename,
+              mime: 'audio/wav',
+              sizeBytes: bytes.length,
+              storageRef: out,
+              workspace: (input.__workspace as string) || 'assistant',
+              extractionStatus: 'completed'
+            })
+          } catch {
+            // best-effort
+          }
+        }
+      } catch (err) {
+        logAudioEvent('tts-error', { engine: res.engine, error: err instanceof Error ? err.message : String(err), file: filename })
+        return { text: `Speech synthesis failed to write the file: ${err instanceof Error ? err.message : String(err)}`, isError: true }
+      }
       return { text: `Saved spoken audio to ${out} (engine: ${res.engine ?? 'local'}). Send it with a media tool to reply by voice.` }
     }
   }

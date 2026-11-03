@@ -43,16 +43,130 @@ export const CHATTERBOX_CLOUD_LABEL = 'Chatterbox — cloud (expressive, multili
 
 /** The built-in speaker every model exposes; always selectable even before a probe. */
 const BUILTIN_VOICE = 'default'
-/** Per-request synth ceiling. Generous for a long sentence over a tunnel, but
- *  bounded so a dead server never hangs the speaker. The runtime also passes its
- *  own abort signal, which we honor. */
+/**
+ * Per-request synth ceiling for a SHORT line, plus the per-character allowance
+ * that scales it for longer ones.
+ *
+ * WHY THIS IS LENGTH-SCALED: the budget was a flat 30 s for every line, but
+ * generation time scales with the text. A ~10-word sentence is comfortably
+ * inside 30 s; a 240-char unit from a long reply (the SentenceSplitter's soft
+ * cap) is not, so a long agent reply timed out line after line and the cloud
+ * voice went silent for the whole answer while short replies spoke fine. The
+ * extra per-character headroom is what a long line actually needs, still bounded
+ * so a dead server can never hang the speaker indefinitely.
+ */
 const SYNTH_TIMEOUT_MS = 30_000
-/** Health / catalog probes are cheap; fail fast so Settings stays responsive. */
-const PROBE_TIMEOUT_MS = 8_000
+/** Extra budget per character of the line (≈0.5 s/char, generous for a tunnel). */
+const SYNTH_TIMEOUT_PER_CHAR_MS = 500
+/** Hard ceiling so a pathological line cannot stretch the wait without bound. */
+const SYNTH_TIMEOUT_MAX_MS = 180_000
+
+/** The ceiling for one line, scaled to its length. */
+function synthTimeoutFor(charCount: number): number {
+  const chars = Number.isFinite(charCount) && charCount > 0 ? charCount : 0
+  return Math.min(SYNTH_TIMEOUT_MAX_MS, SYNTH_TIMEOUT_MS + chars * SYNTH_TIMEOUT_PER_CHAR_MS)
+}
+/** Health / catalog probes are cheap; keep Settings responsive. */
+const PROBE_TIMEOUT_MS = 10_000
+/** Initialization / cold-start timeout: allow remote GPU containers / tunnels to wake up. */
+const INIT_TIMEOUT_MS = 15_000
 
 /** Trim a trailing slash so `${base}/synth` never doubles up. */
 function normalizeEndpoint(raw: string): string {
   return (raw ?? '').trim().replace(/\/+$/, '')
+}
+
+export interface ParsedAudio {
+  wav: Buffer
+  sampleRate?: number
+}
+
+/**
+ * Parse an audio response from the cloud TTS server.
+ *
+ * Flexible parsing supports:
+ * - Direct binary WAV array buffer (starts with 'RIFF')
+ * - JSON responses: `{ audio_base64: "...", wav: "...", audio: "...", sample_rate: 24000 }`
+ *   or nested under `{ data: { ... } }`
+ * - Base64 data URLs: `data:audio/wav;base64,...`
+ * - Plain raw base64 string
+ */
+export function parseAudioResponse(rawBuf: Buffer): ParsedAudio | null {
+  if (rawBuf.length === 0) return null
+
+  // 1. Direct binary WAV
+  if (rawBuf.length >= 4 && rawBuf.toString('ascii', 0, 4) === 'RIFF') {
+    let sampleRate: number | undefined
+    if (rawBuf.length >= 28) {
+      const r = rawBuf.readUInt32LE(24)
+      if (r >= 8000 && r <= 96000) sampleRate = r
+    }
+    return { wav: rawBuf, sampleRate }
+  }
+
+  // 2. Text / JSON / Base64 / Data URL
+  const text = rawBuf.toString('utf8').trim()
+  if (!text) return null
+
+  let base64Candidate: string | null = null
+  let jsonRate: number | undefined
+
+  if (text.startsWith('{') || text.startsWith('[') || text.startsWith('"')) {
+    try {
+      const json = JSON.parse(text)
+      if (typeof json === 'string') {
+        base64Candidate = json
+      } else if (json && typeof json === 'object') {
+        const obj = json as Record<string, unknown>
+        for (const k of ['audio_base64', 'audioBase64', 'wav', 'audio', 'audio_data', 'audioData']) {
+          if (typeof obj[k] === 'string') {
+            base64Candidate = obj[k] as string
+            break
+          }
+        }
+        if (!base64Candidate && obj.data && typeof obj.data === 'object') {
+          const d = obj.data as Record<string, unknown>
+          for (const k of ['audio_base64', 'audioBase64', 'wav', 'audio', 'audio_data', 'audioData']) {
+            if (typeof d[k] === 'string') {
+              base64Candidate = d[k] as string
+              break
+            }
+          }
+        }
+        const sr = Number(obj.sample_rate ?? obj.sampleRate ?? obj.rate)
+        if (Number.isFinite(sr) && sr > 0) jsonRate = sr
+      }
+    } catch {
+      // Not valid JSON
+    }
+  }
+
+  if (!base64Candidate) {
+    base64Candidate = text
+  }
+
+  // Strip data URL scheme if present (e.g. data:audio/wav;base64,....)
+  const dataUrlPrefix = /^data:audio\/[^;]+;base64,/i
+  if (dataUrlPrefix.test(base64Candidate)) {
+    base64Candidate = base64Candidate.replace(dataUrlPrefix, '').trim()
+  }
+
+  // Try decoding base64
+  try {
+    const decoded = Buffer.from(base64Candidate, 'base64')
+    if (decoded.length >= 4 && decoded.toString('ascii', 0, 4) === 'RIFF') {
+      let sampleRate: number | undefined
+      if (decoded.length >= 28) {
+        const r = decoded.readUInt32LE(24)
+        if (r >= 8000 && r <= 96000) sampleRate = r
+      }
+      return { wav: decoded, sampleRate: sampleRate ?? jsonRate }
+    }
+  } catch {
+    // base64 decode failed
+  }
+
+  return null
 }
 
 export class ChatterboxCloudPlugin implements TTSPlugin {
@@ -94,13 +208,29 @@ export class ChatterboxCloudPlugin implements TTSPlugin {
     try {
       const res = await fetch(`${endpoint}/health`, {
         headers: this.headers(),
-        signal: AbortSignal.timeout(PROBE_TIMEOUT_MS)
+        signal: AbortSignal.timeout(INIT_TIMEOUT_MS)
       })
-      if (!res.ok) {
-        this.log.warn(`health check failed: HTTP ${res.status}`)
-        return false
+      if (res.ok) return true
+      // HTTP 503 means the server is reachable and running, but still cold-starting or loading models.
+      // Return true so runtime doesn't falsely report engine as uninstalled during cold starts.
+      if (res.status === 503) {
+        this.log.info('cloud server reachable (cold starting/loading models)')
+        return true
       }
-      return true
+      // If /health returned 404, probe /voices as fallback for servers without /health
+      if (res.status === 404) {
+        try {
+          const vres = await fetch(`${endpoint}/voices`, {
+            headers: this.headers(),
+            signal: AbortSignal.timeout(INIT_TIMEOUT_MS)
+          })
+          if (vres.ok || vres.status === 503) return true
+        } catch {
+          /* ignore */
+        }
+      }
+      this.log.warn(`health check failed: HTTP ${res.status}`)
+      return false
     } catch (err) {
       this.log.warn('cloud server unreachable:', (err as Error).message)
       return false
@@ -142,7 +272,17 @@ export class ChatterboxCloudPlugin implements TTSPlugin {
     this.inflight.add(ctrl)
     const onAbort = (): void => ctrl.abort()
     signal.addEventListener('abort', onAbort, { once: true })
-    const timer = setTimeout(() => ctrl.abort(), SYNTH_TIMEOUT_MS)
+    // Distinguish OUR timeout from the caller's barge-in/stop. Both surface as an
+    // AbortError, but only the former is a failure worth reporting — and it was
+    // previously swallowed as "expected", which is why a long line that timed out
+    // produced no log line at all and read to the owner as total silence.
+    let timedOut = false
+    const budget = synthTimeoutFor(text.length)
+    const timer = setTimeout(() => {
+      timedOut = true
+      ctrl.abort()
+    }, budget)
+    const startedAt = Date.now()
 
     try {
       const res = await fetch(`${endpoint}/synth`, {
@@ -157,17 +297,38 @@ export class ChatterboxCloudPlugin implements TTSPlugin {
         this.log.warn(`synth failed: HTTP ${res.status}${reason ? ` — ${reason.slice(0, 200)}` : ''}`)
         return null
       }
-      const buf = Buffer.from(await res.arrayBuffer())
-      if (buf.length === 0) {
+      const rawBuf = Buffer.from(await res.arrayBuffer())
+      if (rawBuf.length === 0) {
         this.log.warn('synth returned empty audio')
         return null
       }
+      const parsed = parseAudioResponse(rawBuf)
+      if (!parsed) {
+        const contentType = (res.headers.get('content-type') ?? '').toLowerCase()
+        const preview = rawBuf.subarray(0, 160).toString('utf8').replace(/\s+/g, ' ').trim()
+        this.log.warn(
+          `synth returned non-WAV bytes (content-type: ${contentType || 'missing'}; ` +
+            `magic: ${rawBuf.length >= 4 ? rawBuf.toString('ascii', 0, 4) : '(empty)'}; ${rawBuf.length} bytes): ${preview.slice(0, 160)}`
+        )
+        return null
+      }
       const headerRate = Number(res.headers.get('x-sample-rate'))
-      const sampleRate = Number.isFinite(headerRate) && headerRate > 0 ? headerRate : 24_000
-      return { wav: buf, sampleRate }
+      const sampleRate = Number.isFinite(headerRate) && headerRate > 0
+        ? headerRate
+        : parsed.sampleRate ?? 24_000
+      this.log.info('synth ok', { ms: Date.now() - startedAt, bytes: parsed.wav.length, sampleRate })
+      return { wav: parsed.wav, sampleRate }
     } catch (err) {
-      // An abort (barge-in, stop, or timeout) is expected — stay quiet.
-      if ((err as Error).name !== 'AbortError') {
+      // A barge-in / stop is genuinely expected and stays quiet. A TIMEOUT is
+      // not: it means the server was too slow for this line, which is exactly
+      // what made long replies go silent without a trace. Name it, with the
+      // budget and the line length, so the cause is diagnosable from the log.
+      if (timedOut) {
+        this.log.warn(
+          `synth timed out after ${Math.round(budget / 1000)}s for a ${text.length}-char line ` +
+            '(raise it or shorten the line; the server was still generating)'
+        )
+      } else if ((err as Error).name !== 'AbortError') {
         this.log.warn('synth request error:', (err as Error).message)
       }
       return null
@@ -227,7 +388,7 @@ export class ChatterboxCloudPlugin implements TTSPlugin {
         headers: this.headers(),
         signal: AbortSignal.timeout(PROBE_TIMEOUT_MS)
       })
-      if (!health.ok) {
+      if (!health.ok && health.status !== 503) {
         const reason =
           health.status === 401 || health.status === 403
             ? 'Authentication failed — check the bearer token.'
@@ -237,8 +398,13 @@ export class ChatterboxCloudPlugin implements TTSPlugin {
       const h = (await health.json().catch(() => ({}))) as Record<string, unknown>
       const models = parseModels(h.models)
       const defaults = (h.defaults as Record<string, unknown>) ?? undefined
-      const detail = typeof h.detail === 'string' ? h.detail : undefined
-      const ready = h.ready === true
+      const detail =
+        typeof h.detail === 'string'
+          ? h.detail
+          : health.status === 503
+            ? 'Server is starting up and loading models...'
+            : undefined
+      const ready = health.ok && h.ready === true
 
       // Voices come from /voices (with language labels); tolerate its absence.
       let voices: VoiceOption[] = []

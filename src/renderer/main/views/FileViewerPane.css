@@ -66,6 +66,7 @@
   display: block;
 }
 .cdx-fileview__imgwrap {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -73,6 +74,26 @@
   padding: 16px;
   background: #14161d;
 }
+.cdx-fileview__mark {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.6);
+  color: #e6e6e6;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 120ms ease, background 120ms ease;
+}
+.cdx-fileview__imgwrap:hover .cdx-fileview__mark { opacity: 1; }
+.cdx-fileview__mark:hover { background: rgba(0, 0, 0, 0.8); }
 .cdx-fileview__img {
   max-width: 100%;
   max-height: 100%;

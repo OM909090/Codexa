@@ -40,6 +40,13 @@ export class SessionService implements ISessionService {
   private readonly records = new Map<string, SessionRecord>()
   private readonly activeByWorkspace = new Map<WorkspaceId, string>()
   private readonly taskSession = new Map<string, string>()
+  /**
+   * Optional durable-ingestion hook (see {@link ISessionService.onPersistedTurn}).
+   * Set post-construction by the composition root; null/absent ⇒ no-op.
+   * Implemented as a plain mutable field (not a constructor param) so the
+   * dozens of existing test doubles keep compiling unchanged.
+   */
+  onPersistedTurn: ISessionService['onPersistedTurn'] = null
   /** Task ids that originated from the hands-free voice island. `appendForTask`
    *  stamps their persisted assistant turns with `source: 'voice-island'` so the
    *  transcript can show which stretch of a conversation was spoken. */
@@ -119,6 +126,18 @@ export class SessionService implements ISessionService {
    */
   activeFor(workspace: WorkspaceId): string | undefined {
     return this.activeByWorkspace.get(workspace)
+  }
+  /**
+   * The workspace that OWNS a session (probe 4 — adoption isolation gate).
+   * Reads the live record first, then the durable store; undefined when the
+   * session is unknown on both (deleted, or never existed). Pure read — never
+   * creates, binds, or mutates. ChatService uses it to refuse adopting a
+   * session from another workspace into this conversation (fail-closed).
+   */
+  workspaceForSession(sessionId: string): WorkspaceId | undefined {
+    const live = this.records.get(sessionId)?.entry.workspace
+    if (live) return live
+    return this.store?.getSession(sessionId)?.workspace
   }
 
   sessionForConversation(key: string): string | undefined {
@@ -358,8 +377,14 @@ export class SessionService implements ISessionService {
     if (message.toolUses && message.toolUses.length > 0) sm.toolUses = message.toolUses
     if (message.toolResults && message.toolResults.length > 0) sm.toolResults = message.toolResults
     if (source) sm.source = source
+    // The agent run this turn belongs to. The restored timeline is rebuilt
+    // from these rows, and the per-generation file REVERT is keyed by exactly
+    // this id — without it a reopened session lost the Revert control (the
+    // rebuilt task ids were synthetic) and a revert call would target a
+    // bogus generation.
+    sm.taskId = taskId
     if (rec) rec.messages.push(sm)
-    const meta = buildMeta(message, source)
+    const meta = buildMeta(message, source, taskId)
     const id = this.persistMessage({
       sessionId: sid,
       role: message.role,
@@ -587,6 +612,30 @@ export class SessionService implements ISessionService {
    * detect + report ONLY: the message is neither retried nor dropped from memory
    * (defect 1.8 is `harden + repro` — no guess-repair of an unknown divergence).
    */
+  /**
+   * Fire the unified-ingestion hook with the exact persisted row. Never throws:
+   * ingestion is best-effort and must not break persistence (durability of the
+   * transcript outranks the index). Shared by the stored and store-less paths.
+   */
+  private firePersistedHook(
+    row: { sessionId: string; role: 'user' | 'assistant' | 'system'; content: string; meta?: string },
+    id: number | undefined
+  ): void {
+    const hook = this.onPersistedTurn
+    if (!hook) return
+    try {
+      hook({
+        sessionId: row.sessionId,
+        role: row.role,
+        content: row.content,
+        ...(row.meta ? { meta: row.meta } : {}),
+        ...(typeof id === 'number' && id > 0 ? { messageId: id } : {}),
+      })
+    } catch {
+      // Swallowed by design.
+    }
+  }
+
   private persistMessage(row: { sessionId: string; role: 'user' | 'assistant' | 'system'; content: string; meta?: string }): number | undefined {
     // DURABILITY FIRST: append to the crash-safe journal BEFORE the store write.
     // This does not depend on SQLite succeeding, so even if every store attempt
@@ -594,7 +643,13 @@ export class SessionService implements ISessionService {
     // store by `checkDivergence`. No-op when no journal is wired (tests).
     this.journal?.append(row)
 
-    if (!this.store) return undefined
+    if (!this.store) {
+      // Store-less (tests / in-memory mode): the transcript row above IS the
+      // record. Fire the ingestion hook so the archive path is identical —
+      // ingestion.archive() writes to its OWN durable store when a db exists.
+      this.firePersistedHook(row, undefined)
+      return undefined
+    }
     let persisted = false
     let id: number | undefined
     const rowId = (v: number | void): number | undefined =>
@@ -617,6 +672,12 @@ export class SessionService implements ISessionService {
     if (persisted) {
       this.expectedPersisted.set(row.sessionId, (this.expectedPersisted.get(row.sessionId) ?? 0) + 1)
     }
+    // UNIFIED INGESTION HOOK (§4): after the durable write, hand the exact
+    // persisted row to the ingestion coordinator (archive-first, synchronous).
+    // Fires for every text path that reaches this choke point — desktop,
+    // Telegram, voice, browser, CUA, calls, scheduler — covering E2–E14.
+    // WhatsApp's store path is separate (see WhatsAppBridge.emitMessage).
+    this.firePersistedHook(row, id)
     this.checkDivergence(row.sessionId)
     return id
   }
@@ -775,6 +836,10 @@ export class SessionService implements ISessionService {
   // ── live recording from the agent event stream ─────────────────────────────
   private record(ev: AgentEvent): void {
     if (ev.type === 'session_status') return
+    // A migrated session's handover is a WORKSPACE-level event (it carries no
+    // task): it is context that was injected, not a turn of the conversation,
+    // so none of the per-task bookkeeping below applies to it.
+    if (ev.type === 'migrated_session') return
     // Per-session attribution comes ONLY from the task→session binding made at
     // turn start (ChatService.bindTask + the `started` handler below) — NEVER
     // from the workspace-active session. The active session is workspace-global
@@ -934,20 +999,24 @@ function zeroUsage(): UsageSummary {
  * `toolUses` it requested; a user turn carries the compact `toolResults`.
  * Returns undefined for plain-text turns (stored as NULL meta → back-compat).
  */
-function buildMeta(message: ChatMessage, source?: string): string | undefined {
+function buildMeta(message: ChatMessage, source?: string, taskId?: string): string | undefined {
   const meta: {
     images?: ChatMessage['images']
     reasoning?: ChatMessage['reasoning']
     toolUses?: ChatMessage['toolUses']
     toolResults?: ChatMessage['toolResults']
     source?: string
+    taskId?: string
   } = {}
   if (message.images && message.images.length > 0) meta.images = message.images
   if (message.reasoning) meta.reasoning = message.reasoning
   if (message.toolUses && message.toolUses.length > 0) meta.toolUses = message.toolUses
   if (message.toolResults && message.toolResults.length > 0) meta.toolResults = message.toolResults
   if (source) meta.source = source
-  return meta.images || meta.reasoning || meta.toolUses || meta.toolResults || meta.source
+  // The agent run this turn belongs to — the id the per-generation revert is
+  // keyed by, so a restored transcript stays addressable.
+  if (taskId) meta.taskId = taskId
+  return meta.images || meta.reasoning || meta.toolUses || meta.toolResults || meta.source || meta.taskId
     ? JSON.stringify(meta)
     : undefined
 }

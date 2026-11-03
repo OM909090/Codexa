@@ -207,7 +207,7 @@ export class SpeechScheduler {
   /** Keep this stream's pieces instead of speaking them. */
   hold(id: string): void {
     const s = this.streams.get(id)
-    if (s) s.held = true
+    if (s && !s.closed) s.held = true
   }
 
   /** Speak what a held stream kept, and let it speak freely again. */
@@ -223,6 +223,11 @@ export class SpeechScheduler {
 
   isHeld(id: string): boolean {
     return this.streams.get(id)?.held === true
+  }
+
+  hasHeld(): boolean {
+    for (const s of this.streams.values()) if (s.held) return true
+    return false
   }
 
   /** Release every held stream (the owner's speech turned out to be nothing new). */
@@ -242,12 +247,18 @@ export class SpeechScheduler {
     this.streams.delete(id)
     if (this.current === id) this.current = null
     s.chunker.reset()
+    s.buffer = []
+    s.held = false
     if (s.spoke > 0) this.sink.stop()
   }
 
   /** Barge-in: stop all speech and drop every stream. */
   interrupt(): void {
-    for (const s of this.streams.values()) s.chunker.reset()
+    for (const s of this.streams.values()) {
+      s.chunker.reset()
+      s.buffer = []
+      s.held = false
+    }
     this.streams.clear()
     this.current = null
     this.sink.stop()

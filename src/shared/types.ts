@@ -4,6 +4,8 @@
  * care; changing a shape here ripples through every layer.
  */
 
+import type { CallStatus } from './callModel'
+
 // ── Workspaces ────────────────────────────────────────────────────────────
 // The built-in Content Studio workspace (`studio`) was retired: video editing is
 // done through MCP servers from the assistant/code workspaces. Persisted rows
@@ -286,13 +288,75 @@ export interface ToolUseBlock {
   input: Record<string, unknown>
 }
 
+/**
+ * One media item the agent POSTED into the conversation — the "media bubble".
+ *
+ * WHY THIS EXISTS: the agent could only ever answer in text. A tool that
+ * returned an image (a computer-use screenshot, a BrowserOS frame) hid it
+ * inside the tool card, and a picture found on the web was a URL in prose. So
+ * "show me the photo" produced a link, not a photo.
+ *
+ * The BYTES live on disk and the item carries the path: the renderer reads
+ * them over the existing `file:read-media` IPC and draws a Blob URL, which
+ * keeps the renderer off the disk and keeps the page's CSP at `data:`/`blob:`
+ * only (no remote image is ever fetched by the chat surface).
+ */
+export interface ChatMediaItem {
+  /** Stable id within its turn (used as the React key). */
+  id: string
+  /** What the renderer should draw. */
+  kind: 'image' | 'video' | 'audio' | 'file'
+  /** Absolute path of the bytes on disk. */
+  path: string
+  /**
+   * The same file RELATIVE to the workspace's data root (e.g. `media/x.png`).
+   *
+   * The file viewer opens files by a path relative to the workspace root, so
+   * this is what makes "open this in the viewer" work; the absolute path stays
+   * for the byte read.
+   */
+  relPath?: string
+  /** MIME type of the bytes. */
+  mime: string
+  /** Display name (the file name). */
+  name: string
+  /** Size in bytes. */
+  size: number
+  /** Where the bytes came from. */
+  source: 'local' | 'remote' | 'capture'
+  /** The original remote URL, when `source === 'remote'`. */
+  url?: string
+  /** Optional caption the agent wrote alongside the media. */
+  caption?: string
+}
+
 /** The result of a tool call, paired back by `toolUseId` (Anthropic `tool_result`). */
 export interface ToolResultPayload {
   toolUseId: string
   content: string
   isError?: boolean
+  /**
+   * The line changes this tool made (how many lines it added and removed, per
+   * file). They ride on the tool result because that is what gets PERSISTED —
+   * so the transcript's tool card still shows its green +N / red -M after a
+   * restart, and the counts are not lost with the live timeline.
+   *
+   * `before`/`after` are the two sides of the change (the file as it was, and
+   * as it was right after THIS edit). They are what the diff view compares —
+   * without them a restored card could count the change but not show it.
+   */
+  diffs?: Array<{ path: string; added: number; removed: number; before?: string; after?: string; line?: number }>
   /** Screenshots / captured frames returned by the tool (vision models). */
   images?: string[]
+  /**
+   * Media the tool POSTED into the conversation (see {@link ChatMediaItem}).
+   *
+   * It rides on the tool result because that is where the post happened, and
+   * the result turn is what gets PERSISTED — so the media bubble is still there
+   * after a restart. The paths are small (the bytes stay on disk), unlike the
+   * base64 images above, which are dropped on the way to durable memory.
+   */
+  media?: ChatMediaItem[]
 }
 
 export interface ChatMessage {
@@ -420,10 +484,15 @@ export interface CompactionReport {
  *  - `mid_run`           the context crossed the threshold BETWEEN two steps of a
  *                        long run (compacted without waiting for the next prompt);
  *  - `context_exhausted` the provider rejected a request as too large and the run
- *                        is being resumed on a compacted context;
- *  - `voice`             the voice/island latency budget was exceeded.
+ *                        is being resumed on a compacted context.
+ *
+ * There is deliberately NO voice/island variant: every surface compacts on the
+ * same threshold. A `voice` reason used to exist for a tighter spoken-thread
+ * budget that compacted at ~2% of a large window; it folded away the same
+ * conversation repeatedly for no gain, so the surface stopped having its own
+ * rule.
  */
-export type CompactionReason = 'threshold' | 'overflow' | 'mid_run' | 'context_exhausted' | 'voice'
+export type CompactionReason = 'threshold' | 'overflow' | 'mid_run' | 'context_exhausted'
 
 /**
  * The LIVE-CONTEXT LEDGER for one conversation scope — ONE number the meter
@@ -537,7 +606,12 @@ export type AgentEvent = AgentEventOrigin &
   | { type: 'text_delta'; taskId: string; workspace: WorkspaceId; text: string }
   | { type: 'tool_call'; taskId: string; workspace: WorkspaceId; toolId: string; name: string; input: Record<string, unknown> }
   | { type: 'tool_result'; taskId: string; workspace: WorkspaceId; toolId: string; result: string; isError?: boolean; images?: string[] }
-  | { type: 'diff'; taskId: string; workspace: WorkspaceId; toolId: string; path: string; added: number; removed: number }
+  // Media the agent POSTED into the conversation (the `post_media` tool). The
+  // renderer draws it inline in the transcript as a media bubble — an image, a
+  // playable video, an audio clip or a file card — instead of the agent having
+  // to describe it or paste a link.
+  | { type: 'media'; taskId: string; workspace: WorkspaceId; media: ChatMediaItem[] }
+  | { type: 'diff'; taskId: string; workspace: WorkspaceId; toolId: string; path: string; added: number; removed: number; before?: string; after?: string; line?: number }
   | { type: 'frame'; taskId: string; workspace: WorkspaceId; image: string; source: 'browser' }
   // Live artifact stream (Canvas-style): the agent's render_document tool input
   // is streamed to a dedicated dock pane AS IT IS TYPED — `open` reveals the
@@ -630,6 +704,18 @@ export type AgentEvent = AgentEventOrigin &
   // The agent's live task checklist (plan). Replaced wholesale each update so
   // the UI can render a to-do list that ticks off as the work progresses.
   | { type: 'todos'; taskId: string; workspace: WorkspaceId; items: TodoItem[] }
+  // A voice call the agent placed. Carries the correlation id so the timeline
+  // row, the desktop call panel and the log all refer to one call without
+  // agreeing on a lookup — and so an unanswered call is visibly still a call
+  // rather than a task that quietly went idle.
+  | {
+      type: 'call'
+      taskId: string
+      workspace: WorkspaceId
+      callId: string
+      correlationId: string
+      status: CallStatus
+    }
   // Terminal reason for a task. The first four values are the original enum;
   // the trailing five are the extended abnormal-stop taxonomy so a specific
   // cause is preserved instead of collapsing every abnormal halt into `error`.
@@ -657,6 +743,23 @@ export type AgentEvent = AgentEventOrigin &
         | 'tool_failure'
         | 'model_error'
         | 'crashed'
+    }
+  // A past session the owner MIGRATED into this conversation: the handover the
+  // model wrote for it (or the deterministic digest, when the model could not
+  // write one). It is injected into the working session's CONTEXT and shown in
+  // the transcript immediately — the owner must see the handover land without
+  // reloading the session.
+  | {
+      type: 'migrated_session'
+      workspace: WorkspaceId
+      /** The session the handover was written for. */
+      sessionId?: string
+      /** A human name for the migrated session. */
+      title: string
+      /** The handover itself. */
+      text: string
+      /** Who wrote it: the model, or the deterministic fallback digest. */
+      source: 'model' | 'digest'
     }
   | { type: 'session_status'; workspace: WorkspaceId; status: 'idle' | 'running' | 'error'; title?: string; toolCount?: number }
   // Progress of a subagent spawned by the parent orchestrator (assistant/code
@@ -781,6 +884,45 @@ export interface VoiceEngineInfo {
   /** Short reason when unavailable (e.g. 'kokoro not installed'). */
   error?: string
   voices: VoiceOption[]
+}
+
+/** What a latency measurement is measuring. */
+export type BenchKind = 'stt' | 'tts'
+
+export interface BenchRequest {
+  kind: BenchKind
+  /** STT: a Whisper checkpoint name. TTS: an engine id (kokoro | piper | kittentts). */
+  target: string
+  /** TTS only — the voice to speak with. */
+  voice?: string
+  /** Ceiling in percent of the whole machine. Default 20. */
+  budgetPct?: number
+}
+
+/**
+ * One measured candidate.
+ *
+ * `loadPct` is the number the verdict hangs on: cpu-seconds burned per second
+ * of audio, as a percentage of the whole machine. `rtf` (<1 = faster than
+ * realtime) is shown for intuition but never decides pass/fail, because a model
+ * can be realtime and still saturate the box while it runs.
+ */
+export interface BenchResult {
+  kind: BenchKind
+  target: string
+  voice?: string
+  /** False when the engine could not be run (missing module, bad voice, timeout). */
+  ok: boolean
+  error?: string
+  audioSeconds?: number
+  cpuSeconds?: number
+  wallSeconds?: number
+  rtf?: number
+  loadPct?: number
+  fits?: boolean
+  ncpu?: number
+  /** Recognised text (STT) so quality can be judged alongside speed. */
+  transcript?: string
 }
 
 /**
@@ -1024,6 +1166,81 @@ export interface ChannelHealth {
   detail?: string
   /** When the transition happened (ms epoch). */
   at: number
+  /**
+   * LIVENESS EVIDENCE — what proves this status is still true RIGHT NOW, rather
+   * than a stale echo of the last transition hours ago.
+   *
+   * A `connected` WITHOUT liveness is a claim, not a fact: the registry caches
+   * the latest transition per channel, so a socket that died silently keeps
+   * reporting `connected` until something notices. Every field here is OPTIONAL
+   * and additive (older emitters send none; consumers treat absence as
+   * "unproven"), and every value is a timestamp or counter — never a secret.
+   * A UI that renders `connected` MUST prefer these readings over the bare
+   * status: `connected` + fresh heartbeat = HEALTHY; `connected` + stale or
+   * absent heartbeat = SUSPECT (show degraded, not green).
+   */
+  liveness?: ChannelLiveness
+}
+
+/**
+ * One channel's proof-of-life at the moment its health transition was emitted.
+ *
+ *   • `lastHeartbeatAt` — last PROVEN round-trip (a answered ping/pong, a
+ *     successful poll probe, a socket event). Heartbeat proves the TRANSPORT.
+ *   • `lastMediaAt` — last time real traffic flowed (audio frame, inbound
+ *     message, poll payload). Media proves the CHANNEL, not just the socket:
+ *     a connection that answers pings but carries nothing for hours is alive
+ *     but idle, and the UI may say so.
+ *   • `reconnects` — reconnect/re-poll cycles this process. A climbing count
+ *     is the supervision signal that the link is flapping even while the
+ *     current status reads `connected`.
+ *   • `supervised` — a monitor loop is actively watching this channel (the
+ *     Telegram 60s health tick, the gateway ping/pong sweep). Absent/false
+ *     means NOBODY will notice if it dies silently.
+ */
+export interface ChannelLiveness {
+  lastHeartbeatAt?: number
+  lastMediaAt?: number
+  reconnects?: number
+  supervised?: boolean
+}
+
+/** How old a heartbeat may be before a `connected` stops reading as HEALTHY. */
+export const HEARTBEAT_FRESH_MS = 5 * 60_000
+
+/**
+ * Rendering verdict for one channel-health snapshot: is this channel proven
+ * HEALTHY, merely CLAIMED-connected (SUSPECT — the sticky-CONNECTED case), or
+ * plainly down?
+ *
+ *   • non-`connected` statuses pass through as-is (the emitter already told
+ *     the truth: degraded/disconnected/retrying need no proof);
+ *   • `connected` + heartbeat within {@link HEARTBEAT_FRESH_MS} → `healthy`;
+ *   • `connected` + older/absent heartbeat → `suspect`: the transport MIGHT
+ *     be alive, but nothing has proven it recently — the UI must surface the
+ *     doubt (a liveness note), NEVER a bare green dot.
+ *
+ * Pure (takes `nowMs` for tests). Lives here — not in main — so the renderer
+ * derives the SAME verdict from the SAME rule as the main-process diagnostics.
+ */
+export type LivenessVerdict = 'healthy' | 'suspect' | 'down'
+export function livenessVerdict(health: ChannelHealth, nowMs = Date.now()): LivenessVerdict {
+  if (health.status !== 'connected') return 'down'
+  const beat = health.liveness?.lastHeartbeatAt ?? 0
+  const media = health.liveness?.lastMediaAt ?? 0
+  const latestProof = Math.max(beat, media)
+  if (latestProof > 0 && nowMs - latestProof <= HEARTBEAT_FRESH_MS) return 'healthy'
+  return 'suspect'
+}
+
+/**
+ * Whether a channel's supervision loop is known to be watching it (the
+ * `supervised` liveness flag). Absent/false means NOBODY will notice a silent
+ * death — a `connected` from an unsupervised channel is always `suspect`,
+ * however fresh its last heartbeat.
+ */
+export function isSupervised(health: ChannelHealth): boolean {
+  return health.liveness?.supervised === true
 }
 
 /**

@@ -1,0 +1,357 @@
+/*
+ * The Code workspace file explorer.
+ *
+ * Visually continuous with the rest of the workspace: the same spacing scale,
+ * the same interactive surfaces, the same focus treatment. The tree is dense
+ * (a project tree is read, not read as prose) but keeps a clear selected /
+ * active distinction — "selected" is the keyboard cursor, "active" is the file
+ * open in the editor.
+ */
+
+.cdx-explorer {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.cdx-explorer__filter {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  padding: var(--cdx-space-2) var(--cdx-space-3);
+  border-bottom: 1px solid var(--cdx-border-subtle);
+}
+.cdx-explorer__filter-input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 26px 0 8px;
+  border: 1px solid var(--cdx-border-default);
+  border-radius: var(--cdx-radius-sm, 8px);
+  background: rgba(0, 0, 0, 0.25);
+  color: var(--cdx-text-primary);
+  font-size: var(--cdx-text-body-sm);
+  outline: none;
+  transition: border-color 180ms ease, box-shadow 180ms ease;
+}
+.cdx-explorer__filter-input::placeholder { color: var(--cdx-text-muted); }
+.cdx-explorer__filter-input:focus {
+  border-color: rgba(167, 139, 250, 0.5);
+  box-shadow: 0 0 10px rgba(139, 92, 246, 0.25);
+}
+.cdx-explorer__filter-input:disabled { opacity: 0.5; }
+.cdx-explorer__filter-clear {
+  position: absolute;
+  right: calc(var(--cdx-space-3) + 74px);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border: none;
+  border-radius: var(--cdx-radius-full, 999px);
+  background: transparent;
+  color: var(--cdx-text-muted);
+  cursor: pointer;
+}
+.cdx-explorer__filter-clear:hover {
+  background: var(--cdx-interactive-hover);
+  color: var(--cdx-text-primary);
+}
+.cdx-explorer__filter-count {
+  flex-shrink: 0;
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-tertiary);
+  white-space: nowrap;
+}
+
+/* The one control that replaced a row of icons: a NAMED dropdown, so the
+   sidebar spends one button's width instead of six and every command says
+   what it is. */
+.cdx-explorer__actions-trigger {
+  flex-shrink: 0;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--cdx-border-default);
+  border-radius: var(--cdx-radius-sm, 8px);
+  background: transparent;
+  color: var(--cdx-text-secondary);
+  font-size: var(--cdx-text-caption);
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.cdx-explorer__actions-trigger:hover:not(:disabled) {
+  background: var(--cdx-interactive-hover);
+  color: var(--cdx-text-primary);
+}
+.cdx-explorer__actions-trigger.active {
+  background: var(--cdx-interactive-selected);
+  color: var(--cdx-text-primary);
+}
+.cdx-explorer__actions-trigger:disabled { opacity: 0.4; cursor: default; }
+
+.cdx-explorer__actions {
+  position: absolute;
+  top: calc(100% - 2px);
+  right: var(--cdx-space-3);
+  z-index: 45;
+  min-width: 210px;
+  max-height: 70vh;
+  overflow-y: auto;
+  padding: var(--cdx-space-1);
+  border: 1px solid var(--cdx-border-strong);
+  border-radius: var(--cdx-radius-sm, 8px);
+  background: #1c1c22;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+}
+.cdx-explorer__actions-group + .cdx-explorer__actions-group {
+  margin-top: var(--cdx-space-1);
+  padding-top: var(--cdx-space-1);
+  border-top: 1px solid var(--cdx-border-subtle);
+}
+.cdx-explorer__actions-category {
+  padding: 4px 8px 2px;
+  color: var(--cdx-text-faint);
+  font-size: var(--cdx-text-micro);
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.cdx-explorer__actions-item {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  width: 100%;
+  padding: 5px 8px;
+  border: none;
+  border-radius: var(--cdx-radius-xs, 4px);
+  background: transparent;
+  color: var(--cdx-text-secondary);
+  font-size: var(--cdx-text-body-sm);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.cdx-explorer__actions-item:hover:not(:disabled) {
+  background: var(--cdx-interactive-hover);
+  color: var(--cdx-text-primary);
+}
+.cdx-explorer__actions-item:disabled { opacity: 0.4; cursor: default; }
+.cdx-explorer__actions-check {
+  width: 10px;
+  flex-shrink: 0;
+  color: var(--cdx-text-accent);
+  font-size: var(--cdx-text-caption);
+}
+.cdx-explorer__actions-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cdx-explorer__actions-hint {
+  flex-shrink: 0;
+  color: var(--cdx-text-faint);
+  font-size: var(--cdx-text-micro);
+}
+
+.cdx-explorer__scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: var(--cdx-space-1) 0;
+  outline: none;
+}
+.cdx-explorer__scroll:focus-visible {
+  box-shadow: inset 0 0 0 1px var(--cdx-interactive-focus-ring);
+}
+
+.cdx-explorer__tree {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.cdx-explorer__row {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-1-5);
+  width: 100%;
+  padding: 3px 8px;
+  color: var(--cdx-text-secondary);
+  font-size: var(--cdx-text-body-sm);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+.cdx-explorer__row:hover { background: var(--cdx-interactive-hover); }
+.cdx-explorer__row.selected { background: var(--cdx-interactive-selected); }
+/* The keyboard cursor — a hairline, so it never reads as "a second selection". */
+.cdx-explorer__row.focused { box-shadow: inset 0 0 0 1px var(--cdx-border-strong); }
+.cdx-explorer__row.active {
+  background: var(--cdx-interactive-selected);
+  color: var(--cdx-text-primary);
+  box-shadow: inset 2px 0 0 var(--cdx-accent-400, #7aa2f7);
+}
+/* A folder that would receive the dragged rows. */
+.cdx-explorer__row.drop-target {
+  background: rgba(167, 139, 250, 0.16);
+  box-shadow: inset 0 0 0 1px rgba(167, 139, 250, 0.55);
+}
+
+.cdx-explorer__chev {
+  flex-shrink: 0;
+  color: var(--cdx-text-muted);
+  transition: transform var(--cdx-duration-normal, 150ms);
+}
+.cdx-explorer__chev.open { transform: rotate(90deg); }
+.cdx-explorer__chev-spacer { width: 13px; flex-shrink: 0; }
+.cdx-explorer__folder { flex-shrink: 0; color: var(--cdx-accent-400, #7aa2f7); }
+.cdx-explorer__fileicon { flex-shrink: 0; }
+
+.cdx-explorer__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.cdx-explorer__meta {
+  flex-shrink: 0;
+  margin-left: auto;
+  padding-left: var(--cdx-space-2);
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-faint);
+}
+.cdx-explorer__badge {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: var(--cdx-radius-xs, 4px);
+  background: var(--cdx-interactive-selected);
+  color: var(--cdx-text-tertiary);
+  font-size: var(--cdx-text-micro);
+  line-height: 1;
+}
+.cdx-explorer__badge--error {
+  background: rgba(239, 68, 68, 0.18);
+  color: #f87171;
+}
+
+.cdx-explorer__error {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-1);
+  padding: 2px 8px;
+  color: #f87171;
+  font-size: var(--cdx-text-micro);
+  font-style: italic;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cdx-explorer__rename {
+  flex: 1;
+  min-width: 0;
+  height: 20px;
+  padding: 0 4px;
+  border: 1px solid rgba(167, 139, 250, 0.5);
+  border-radius: var(--cdx-radius-xs, 4px);
+  background: rgba(0, 0, 0, 0.35);
+  color: var(--cdx-text-primary);
+  font-size: var(--cdx-text-body-sm);
+  font-family: inherit;
+  outline: none;
+}
+.cdx-explorer__row--pending { cursor: default; }
+
+.cdx-explorer__empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  padding: var(--cdx-space-8) var(--cdx-space-4);
+  color: var(--cdx-text-muted);
+  text-align: center;
+}
+.cdx-explorer__empty p {
+  margin: 0;
+  font-size: var(--cdx-text-body-sm);
+  word-break: break-word;
+}
+.cdx-explorer__cta {
+  padding: 4px 10px;
+  border: 1px solid var(--cdx-border-default);
+  border-radius: var(--cdx-radius-sm, 8px);
+  background: transparent;
+  color: var(--cdx-text-secondary);
+  font-size: var(--cdx-text-body-sm);
+  cursor: pointer;
+}
+.cdx-explorer__cta:hover {
+  background: var(--cdx-interactive-hover);
+  color: var(--cdx-text-primary);
+}
+
+.cdx-explorer__status {
+  flex-shrink: 0;
+  padding: 3px var(--cdx-space-3);
+  border-top: 1px solid var(--cdx-border-subtle);
+  color: var(--cdx-text-faint);
+  font-size: var(--cdx-text-micro);
+  text-align: right;
+}
+
+/* The right-click menu is positioned in viewport coordinates, so it can open
+   past the edge of the narrow sidebar. */
+.cdx-explorer__menu {
+  position: fixed;
+  z-index: 60;
+  min-width: 190px;
+  padding: var(--cdx-space-1);
+  border: 1px solid var(--cdx-border-strong);
+  border-radius: var(--cdx-radius-sm, 8px);
+  background: #1c1c22;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+}
+.cdx-explorer__menu button {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  width: 100%;
+  padding: 5px 8px;
+  border: none;
+  border-radius: var(--cdx-radius-xs, 4px);
+  background: transparent;
+  color: var(--cdx-text-secondary);
+  font-size: var(--cdx-text-body-sm);
+  text-align: left;
+  cursor: pointer;
+}
+.cdx-explorer__menu button:hover {
+  background: var(--cdx-interactive-hover);
+  color: var(--cdx-text-primary);
+}
+.cdx-explorer__menu button:disabled {
+  opacity: 0.4;
+  cursor: default;
+  background: transparent;
+}
+.cdx-explorer__menu button.danger { color: #f87171; }
+.cdx-explorer__menu button.danger:hover { background: rgba(239, 68, 68, 0.14); }
+.cdx-explorer__menu button svg { flex-shrink: 0; opacity: 0.8; }
+.cdx-explorer__menu-sep {
+  display: block;
+  height: 1px;
+  margin: var(--cdx-space-1) 0;
+  background: var(--cdx-border-default);
+}

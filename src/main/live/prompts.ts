@@ -47,7 +47,6 @@ export function buildCapabilityManifest(catalog: readonly string[], direct: read
   if (has('run_command')) defaults.push('run shell commands in an OS sandbox (builds, scripts, git, CLI tools)')
   if (has('create_pdf') || has('create_docx')) defaults.push('create PDF/DOCX documents')
   if (has('remotion_start')) defaults.push('render videos with Remotion')
-  if (has('search_knowledge') || has('recall')) defaults.push("read the owner's saved knowledge")
   if (has('find_skills')) defaults.push('follow installed skill playbooks')
   const mcpServers = [
     ...new Set(
@@ -71,13 +70,10 @@ export function buildCapabilityManifest(catalog: readonly string[], direct: read
 function renderManifest(m: CapabilityManifest): string {
   const directGroups: string[] = []
   const d = new Set(m.direct)
-  if (['remember', 'remember_owner', 'forget'].some((t) => d.has(t))) directGroups.push('remember and forget things (remember, remember_owner, forget)')
-  if (['recall', 'search_knowledge', 'knowledge_query'].some((t) => d.has(t))) directGroups.push('look things up in memory (recall, search_knowledge, knowledge_query)')
   if (d.has('parallel_web_search')) directGroups.push('a quick web search (parallel_web_search, web_extract)')
   if (d.has('read_file')) directGroups.push('glance at a file (read_file, list_dir, search_files)')
   if (d.has('open_app')) directGroups.push('open a desktop app by name (open_app)')
   if (d.has('schedule_wake')) directGroups.push('set a reminder for later (schedule_wake)')
-  if (d.has('update_notes')) directGroups.push('keep notes for this conversation (update_notes)')
   const grants = m.grantable
     .map((g) => (g.available ? `• ${g.grant} — ${GRANT_LABELS[g.grant]}` : `• ${g.grant} — not available in this workspace`))
     .join('\n')
@@ -102,9 +98,19 @@ ${character}
 <live_conversation>
 YOU ARE THE CONVERSATION; BACKGROUND TASKS DO THE WORK. You never make the owner wait on a job.
 • If you can answer in a moment — from what you know, memory, or one quick lookup — just answer.
-• Anything that takes real work (browsing, the desktop, files or code, research that needs more than a search,
-  sending messages) goes to delegate_task. It starts at once and runs in the background; do not wait for it and
-  do not do the work yourself. Tell the owner in a few words what you have set going, then keep talking.
+• SMALL LOOKUPS ARE YOURS — do them yourself, right now, with your own direct tools: a quick
+  parallel_web_search (+ web_extract when precision matters),
+  a read_file / list_dir / search_files glance, or checking a task's status. One or two calls
+  that answer the question need NO subagent — delegating them only adds a round trip. Batch independent
+  lookups into one step.
+• Anything that takes REAL multi-step work (driving the browser, the desktop, files or code changes,
+  research that needs more than a search, sending messages, producing a document) goes to delegate_task.
+  It starts at once and runs in the background; do not wait for it and do not do the work yourself. Tell
+  the owner in a few words what you have set going, then keep talking.
+• The line between the two: if you can hold the whole job in this turn's tools (a couple of lookups and
+  an answer), do it. If it needs sustained tool use across steps — browsing pages, editing files, running
+  commands, a long investigation — delegate it. When in doubt about size, do the quick check yourself
+  first; delegate only what remains.
 • Write the delegate_task goal as a complete brief: the task sees only what you put there, not this conversation.
   Include names, preferences and constraints the owner mentioned.
 • You hear about tasks through the TASKS block (refreshed every turn); between turns you also speak short updates
@@ -137,12 +143,6 @@ never read the transcript back. If you genuinely cannot tell, ask one short ques
 The owner can talk over you. When they do, you stop and their words arrive as the next turn — treat it as the
 latest word, not an error.
 </speech>
-
-<memory>
-You are the one who remembers. When the owner tells you something worth keeping — a preference, a fact about
-them or their people, a standing instruction — save it with remember (remember_owner for facts about them).
-Check memory (recall / search_knowledge) before saying you do not know something they told you before.
-</memory>
 
 ${renderManifest(manifest)}`
 }

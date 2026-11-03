@@ -41,7 +41,7 @@ describe('fitToContext — announces a history trim', () => {
     expect(head.content).toContain('[CONTEXT NOTICE:')
     expect(head.content).toContain('trimmed')
     // It must tell the model what to DO about it, not just that it happened.
-    expect(head.content).toMatch(/re-read|read_file|search_knowledge/i)
+    expect(head.content).toMatch(/re-read|read_file/i)
   })
 
   it('does NOT add the notice when the whole conversation fits (no loss to report)', () => {
@@ -83,7 +83,7 @@ describe('composeSystemPrompt — announces omitted memory blocks', () => {
     expect(volatile).toContain('CONTEXT NOTE:')
     expect(volatile).toContain('digest')
     expect(volatile).toContain('knowledge')
-    expect(volatile).toMatch(/search_knowledge|read_file/i)
+    expect(volatile).toMatch(/read_file/i)
     // The key instruction: missing, not irrelevant — do not reconstruct it.
     expect(volatile).toMatch(/MISSING/i)
   })

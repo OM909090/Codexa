@@ -140,6 +140,23 @@ const LOCAL_ENGINES: readonly EngineDescriptor[] = [
   }
 ]
 
+/**
+ * Instantiate a plugin for a LOCAL engine id, with no registry instance.
+ *
+ * The one-off voiceover path (`synthToFile`) needs an engine it can construct,
+ * warm and unload on its own, outside any registry — it is a self-contained
+ * call with no registry and no cloud config getter. Reading the SAME descriptor
+ * table the registry uses keeps engine ids in one place: a fallback configured as
+ * `piper` resolves to Piper here and to Piper there, and neither path carries a
+ * second id→plugin mapping that could drift.
+ *
+ * Returns null for the remote engine and for any id this build does not know,
+ * rather than substituting a different model.
+ */
+export function createLocalPlugin(engineId: string): TTSPlugin | null {
+  return LOCAL_ENGINES.find((e) => e.id === engineId)?.create() ?? null
+}
+
 export class PluginRegistry {
   private readonly plugins = new Map<string, TTSPlugin>()
   private readonly descriptors: EngineDescriptor[]

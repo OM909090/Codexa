@@ -66,33 +66,8 @@ function whatsAppChatDir(workspace: WorkspaceId, memKey: string): string | null 
 /** Default context window when the provider exposes no `contextWindowFor`. */
 const DEFAULT_CONTEXT_WINDOW = 200_000
 
-/**
- * Tighter fraction on VOICE / island turns so the per-turn context is smaller →
- * lower time-to-first-token. Only the compaction BUDGET changes; the streamed
- * reply / generate-ahead TTS path is untouched.
- *
- * Voice is the ONE surface with a tight ceiling. It is not an exception to the
- * send-everything rule for convenience — a spoken turn is judged on
- * time-to-first-token, and re-sending a full transcript costs seconds there. It
- * uses hysteresis like typed turns (compact past the budget, down to
- * VOICE_TARGET_FRACTION of it) so a long spoken thread does not re-fold on every
- * turn. Typed turns never take this path.
- */
-const VOICE_HISTORY_RATIO = 0.25
-
-/**
- * Feature flag for the tighter voice trim. When false, voice turns behave exactly
- * like typed ones (full history until the trigger); typed turns are unaffected
- * either way.
- */
-const VOICE_CONTEXT_TRIM_ENABLED = true
-
 /** Floor for the fitted per-turn history budget (never starve a tiny window). */
 const HISTORY_BUDGET_FLOOR = 2_000
-
-/** Tighter ceiling for voice/island turns — low latency and short spoken threads
- *  need far less verbatim history than a typed coding session. */
-export const MAX_HISTORY_BUDGET_VOICE = 16_000
 
 /**
  * THE CONTEXT STRATEGY — send everything, then compact at 85% of usable, keeping 10%.
@@ -127,8 +102,15 @@ export const MAX_HISTORY_BUDGET_VOICE = 16_000
  * the failure it removes (the agent not knowing what it already did) is worse
  * than the one it accepts.
  *
- * Voice/island turns opt out (see {@link VOICE_HISTORY_RATIO}) — they are judged
- * on time-to-first-token.
+ * VOICE / island turns follow this rule EXACTLY as typed turns do. They used to
+ * carry a second, much tighter budget (a fixed ~16k history ceiling) so a
+ * spoken turn would reach its first token sooner — but the ceiling was ABSOLUTE,
+ * so it did not relax on a bigger window: on a 1M-context model the spoken thread
+ * was folded into a summary at ~2% of usable, over and over, discarding history
+ * the model could have held many times over. Speaking a prompt changes how the
+ * reply is rendered, not how much context the turn is allowed, so the surface no
+ * longer changes any compaction arithmetic. The generate-ahead TTS path is
+ * untouched.
  */
 export const COMPACT_TRIGGER_RATIO = 0.85
 export const COMPACT_TARGET_RATIO = 0.1
@@ -284,21 +266,17 @@ export interface AssembledContext {
    * 85% of this, so the gauge reading 85% means compaction fires now.
    */
   usableContext: number
-  /** History-budget fraction applied this turn (typed 0.5 / voice 0.25). */
-  historyRatio: number
-  /** Fitted per-turn history budget in tokens. */
+  /** The carryover target this turn's seam fitted to, in tokens. */
   historyBudget: number
   /** Live history size (tokens, local estimate) AFTER this turn's compaction
    *  seam — the number the hysteresis trigger is measured against. Surfaced so
    *  the meter can show what actually trips compaction (it can diverge from the
    *  provider-reported input the % gauge divides by). */
   historyTokens: number
-  /** History-side trigger (tokens): the live history size at which a typed turn
+  /** History-side trigger (tokens): the live history size at which a turn
    *  compacts. The meter marks `compactionThreshold` (this plus the fixed
    *  overhead); this is its history-only component. */
   historyTrigger: number
-  /** Whether the voice trim flag was on (log-only instrumentation). */
-  trimEnabled: boolean
   /** Result of the per-turn compaction seam (undefined when nothing was compacted).
    *  Carries the evicted turns + the pre-compaction digest so the Orchestrator
    *  can asynchronously produce an LLM summary of what was dropped. */
@@ -421,6 +399,8 @@ export interface ContextAssemblyInput {
    * any turn. See `composeSystemPrompt`'s `live`.
    */
   live?: { role: 'main' | 'worker'; base: string; volatile: string }
+  /** True when this turn was relayed from an owner workspace (assistant/code/telegram). */
+  ownerRelay?: boolean
   signal: AbortSignal
 }
 
@@ -432,6 +412,16 @@ export interface ContextAssemblerDeps {
   identity?: IIdentityService
   knowledge?: IKnowledgeService
   episodes?: IEpisodeService
+  /**
+   * Unified memory-book index service (§5.4 index-first bootstrap). When wired,
+   * every turn loads the scope's memory-book INDEX before anything else — even
+   * on trivial greetings — so the agent's first response is grounded in durable
+   * memory. Optional (absent ⇒ prior behaviour, no index block).
+   */
+  memoryBook?: {
+    bootstrap(opts: { workspace: WorkspaceId | string; contactId?: string; groupId?: string }): { scope: string } | null
+    renderIndex(scope: string): string
+  }
   /** Optional LOCAL semantic-recall service. When enabled + a model is loaded,
    *  the assembler embeds the query once and passes the vector to the retrieval
    *  blocks for a hybrid (lexical + semantic) ranking. Absent ⇒ pure lexical. */
@@ -477,15 +467,38 @@ export interface ContextAssemblerDeps {
  *  hold the turn hostage — past this the deterministic digest stands. */
 const COMPACTION_SUMMARY_TIMEOUT_MS = 90_000
 
-/**
- * Voice/island hysteresis: compact when the calibrated history passes the voice
- * budget, down to this fraction of it. Trimming every turn to exactly the budget
- * (the old behaviour) re-ran the fold — and, with LLM compaction on, a summarizer
- * call — on EVERY spoken turn once the thread was long.
- */
-export const VOICE_TARGET_FRACTION = 0.6
-
 export { fitTextToTokens } from './volatileBudget'
+
+/**
+ * Resolve a turn's memory-book scope from its conversation key (pure, no I/O).
+ *
+ * Fail-closed: returns null (no index) rather than a wrong/global index when
+ * the key cannot be attributed to exactly one scope. WhatsApp DM keys
+ * (`whatsapp#<jid>`) resolve per-contact; a `@g.us` JID resolves to the group
+ * scope even in a DM-shaped key. Owner workspaces resolve to KG_OWNER.
+ */
+export function parseMemoryBookScope(
+  memKey: string,
+  workspace: string
+): { contactId?: string; groupId?: string; owner: boolean } | null {
+  const key = (memKey ?? '').trim()
+  if (!key) return null
+  // WhatsApp conversation keys are `whatsapp#<jid>`.
+  const wa = /^whatsapp#(.+)$/.exec(key)
+  if (wa?.[1]) {
+    const jid = wa[1].trim()
+    if (!jid) return null
+    if (jid.endsWith('@g.us')) return { groupId: jid, owner: false }
+    return { contactId: jid, owner: false }
+  }
+  // Bare `whatsapp` workspace without a conversation key: no exact scope is
+  // resolvable — return null rather than a global fallback (§5.4: never use an
+  // unrestricted global search as a fallback for a failed scope lookup).
+  if (workspace === 'whatsapp') return null
+  // Owner workspaces (bare or session-scoped) share KG_OWNER.
+  if (workspace === 'assistant' || workspace === 'code' || workspace === 'telegram') return { owner: true }
+  return null
+}
 
 export class ContextAssembler {
   constructor(
@@ -493,6 +506,34 @@ export class ContextAssembler {
     private readonly deps: ContextAssemblerDeps,
     private readonly tokens: ITokenService = tokenService
   ) {}
+
+  /**
+   * INDEX-FIRST MEMORY-BOOK BOOTSTRAP (§5.4): load the scope's memory-book
+   * index via the injected service and render it for the prompt.
+   *
+   * An index-load failure surfaces as a visible degraded note (NOT silent):
+   * the agent is told continuity is unavailable so it treats it as missing
+   * rather than inventing it. Fail-open for the TURN (never throws).
+   */
+  private memoryBookIndexFor(memKey: string, workspace: WorkspaceId): string {
+    const svc = this.deps.memoryBook
+    if (!svc) return ''
+    try {
+      const parsed = parseMemoryBookScope(memKey, workspace)
+      if (!parsed) return ''
+      const loaded = svc.bootstrap({
+        workspace,
+        ...(parsed.contactId ? { contactId: parsed.contactId } : {}),
+        ...(parsed.groupId ? { groupId: parsed.groupId } : {}),
+      })
+      if (!loaded) {
+        return '## Memory library\n(unavailable this turn — index load failed; treat durable continuity as missing, do not invent it)'
+      }
+      return svc.renderIndex(loaded.scope)
+    } catch {
+      return ''
+    }
+  }
 
   /**
    * Run the compaction seam, gather + budget the volatile memory blocks, and
@@ -527,15 +568,6 @@ export class ContextAssembler {
     const hasWindow = typeof this.provider.contextWindowFor === 'function'
     const contextWindow = hasWindow ? this.provider.contextWindowFor() : DEFAULT_CONTEXT_WINDOW
     const k = clampCalibration(input.calibration)
-    // `historyRatio` sizes the voice trim; typed turns target the ~10% carryover.
-    const historyRatio = voiceTurn && VOICE_CONTEXT_TRIM_ENABLED ? VOICE_HISTORY_RATIO : COMPACT_TARGET_RATIO
-    // VOICE ONLY: a tight, absolute ceiling on the spoken thread (calibrated
-    // tokens), for time-to-first-token. Typed turns send the whole conversation
-    // and are bounded only by the 85% threshold.
-    const voiceBudget = Math.max(
-      HISTORY_BUDGET_FLOOR,
-      Math.min(Math.floor(contextWindow * historyRatio), MAX_HISTORY_BUDGET_VOICE)
-    )
     const vision = this.provider.modelVision()
     const cwd = this.deps.getCwd?.()
     // The agent's OWN file area for this conversation. Derived from the workspace
@@ -589,25 +621,34 @@ export class ContextAssembler {
     // turn plus the tokens they'd add. Identity, plan, notes and the digest are
     // cheap / in-memory and matter even for a short turn ("continue").
     const trivial = isTrivialTurn(prompt)
-    const identityBlock = this.deps.identity?.contextFor(memKey, workspace) ?? ''
+    const effectiveWs: WorkspaceId = input.ownerRelay ? 'assistant' : workspace
+    const identityBlock = this.deps.identity?.contextFor(memKey, effectiveWs) ?? ''
     const planBlock = this.deps.workingMemory?.planFor(memKey) ?? ''
     // The durable NOTES scratchpad (update_notes) — continuity-critical: it is the
     // note-taking lever that must survive a compaction.
     const notesBlock = this.deps.workingMemory?.notesBlockFor(memKey) ?? ''
+    // INDEX-FIRST MEMORY-BOOK BOOTSTRAP (§5.4): load the scope's memory-book
+    // index BEFORE the first model response — including greetings. Deliberately
+    // NOT gated on `trivial`: a "hi" still needs identity/preference continuity.
+    // Cheap by design (one bounded indexed read + in-memory render, no LLM, no
+    // embeddings), fail-open (any error ⇒ ''), and scope-exact: the memKey
+    // (`whatsapp#<jid>`) resolves to that contact's isolated scope — never a
+    // global fallback when the scope lookup fails.
+    const memoryBookBlock = this.memoryBookIndexFor(memKey, effectiveWs)
     // Embed the query ONCE (async, LOCAL model) so knowledge recall can blend a
     // semantic score. Skipped on trivial turns, when semantic recall is off or the
     // model isn't loaded, and on the external whatsapp surface (kept light).
     // BOUNDED: a busy or cold-starting local model must never hold the turn.
-    const semanticWorkspace = workspace !== 'whatsapp'
+    const semanticWorkspace = workspace !== 'whatsapp' || input.ownerRelay === true
     const queryVector =
       !trivial && semanticWorkspace && this.deps.embeddings?.enabled()
         ? await embedQueryWithin(this.deps.embeddings, prompt, QUERY_EMBED_DEADLINE_MS, input.signal)
         : undefined
-    const knowledgeBlock = trivial ? '' : (this.deps.knowledge?.contextFor(memKey, workspace, prompt, queryVector) ?? '')
-    const profileBlock = trivial ? '' : (this.deps.getProfileContext?.(workspace) ?? '')
+    const knowledgeBlock = trivial ? '' : (this.deps.knowledge?.contextFor(memKey, effectiveWs, prompt, queryVector) ?? '')
+    const profileBlock = trivial ? '' : (this.deps.getProfileContext?.(effectiveWs) ?? '')
     const skillBlock = trivial ? '' : (this.deps.getSkillContext?.(workspace, prompt) ?? '')
-    const experienceBlock = trivial ? '' : (this.deps.episodes?.experienceFor(memKey, workspace, prompt, queryVector) ?? '')
-    const recipeBlock = trivial ? '' : (this.deps.getRecipeContext?.(workspace) ?? '')
+    const experienceBlock = trivial ? '' : (this.deps.episodes?.experienceFor(memKey, effectiveWs, prompt, queryVector) ?? '')
+    const recipeBlock = trivial ? '' : (this.deps.getRecipeContext?.(effectiveWs) ?? '')
 
     const tk = (s: string): number => (s && s.trim() ? this.tokens.countText(s) : 0)
     // Budget + compose for a given digest. Called once, and again after a
@@ -627,6 +668,7 @@ export class ContextAssembler {
         { kind: 'identity', text: identityBlock },
         { kind: 'plan', text: planBlock },
         { kind: 'notes', text: notesBlock },
+        { kind: 'memorybook', text: memoryBookBlock },
         { kind: 'knowledge', text: knowledgeBlock },
         { kind: 'profile', text: profileBlock },
         { kind: 'skill', text: skillBlock },
@@ -669,6 +711,7 @@ export class ContextAssembler {
         identityBlock: admitted.has('identity') ? identityBlock : '',
         planBlock: admitted.has('plan') ? planBlock : '',
         notesBlock: admitted.has('notes') ? notesBlock : '',
+        memoryBookBlock: admitted.has('memorybook') ? memoryBookBlock : '',
         skillBlock: admitted.has('skill') ? skillBlock : '',
         knowledgeBlock: admitted.has('knowledge') ? knowledgeBlock : '',
         profileBlock: admitted.has('profile') ? profileBlock : '',
@@ -687,6 +730,7 @@ export class ContextAssembler {
         (admitted.has('identity') ? tk(identityBlock) : 0) +
         (admitted.has('plan') ? tk(planBlock) : 0) +
         (admitted.has('notes') ? tk(notesBlock) : 0) +
+        (admitted.has('memorybook') ? tk(memoryBookBlock) : 0) +
         tk(digest) +
         (admitted.has('knowledge') ? tk(knowledgeBlock) : 0) +
         (admitted.has('profile') ? tk(profileBlock) : 0) +
@@ -726,19 +770,17 @@ export class ContextAssembler {
     const reportedInput = input.lastInputTokens ?? 0
     let reason: CompactionReason | undefined
     if (input.force) reason = input.force
-    else if (voiceTurn) reason = k * liveHistoryTokens > voiceBudget ? 'voice' : undefined
     else if (contextBefore >= compactionThreshold) reason = 'threshold'
     else if (reportedInput > 0 && reportedInput >= usableContext) reason = 'overflow'
 
     // The carryover target, in LOCAL-estimate units (the memory window is sized
-    // with the local estimator, so a calibrated target is divided back by k).
-    // Typed: 10% of usable (or the configured `historyTokenBudget`). Voice: the
-    // hysteresis floor. A provider overflow halves it — the request that failed
-    // proves the estimate is optimistic for this conversation.
+    // with the local estimator, so a calibrated target is divided back by k):
+    // 10% of usable, or the configured `historyTokenBudget`. A provider overflow
+    // halves it — the request that failed proves the estimate is optimistic for
+    // this conversation. One target for every surface: voice included.
     const cfgCarryover = this.deps.getHistoryBudgetCap?.() ?? 0
-    let targetReal = voiceTurn
-      ? Math.floor(voiceBudget * VOICE_TARGET_FRACTION)
-      : cfgCarryover > 0
+    let targetReal =
+      cfgCarryover > 0
         ? Math.max(HISTORY_BUDGET_FLOOR, cfgCarryover)
         : compactTargetFor(contextWindow, overheadBefore, outputReserve)
     if (reason === 'context_exhausted') targetReal = Math.floor(targetReal / 2)
@@ -820,13 +862,11 @@ export class ContextAssembler {
       contextWindow,
       compactionThreshold,
       usableContext,
-      historyRatio,
       historyBudget,
       // The live history AFTER the seam (the pre-seam size on the common turn that
       // does not compact — never 0 for a non-empty window).
       historyTokens,
       historyTrigger,
-      trimEnabled: VOICE_CONTEXT_TRIM_ENABLED,
       ...(compaction ? { compaction } : {}),
       shouldPromptNewSession,
       breakdown: built.breakdown,

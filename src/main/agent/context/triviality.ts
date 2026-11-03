@@ -9,8 +9,8 @@
  *
  * {@link isTrivialTurn} identifies those turns so the caller can:
  *   • skip GATHERING the knowledge/experience/skill blocks (keep identity +
- *     digest) — the retrieval blocks are supplementary and still pullable on
- *     demand via `search_knowledge`, so nothing is lost; and
+ *     digest) — the retrieval blocks are supplementary and still available on
+ *     demand via files/search, so nothing is lost; and
  *   • ship only the small {@link CORE_TOOL_NAMES} set on a FRESH trivial first
  *     turn instead of all ~59 tools — a greeting is answered in one text turn
  *     with no tools, and the full catalog returns the instant the conversation
@@ -99,11 +99,6 @@ export const CORE_TOOL_NAMES: ReadonlySet<string> = new Set([
   'run_command',
   // web
   'parallel_web_search', 'web_extract',
-  // durable memory (recall + save). The EXTENDED ops (remember_owner, forget,
-  // knowledge_neighbors) are the lazy `extras` group per toolGroupOf — the single
-  // source of truth — reachable via load_tools, so they are deliberately NOT
-  // listed here (listing them made CORE and toolGroupOf disagree; F5).
-  'search_knowledge', 'remember',
   // lightweight planning
   'write_todos',
   // the lazy tool-group loader is always available (never hide the way to reach

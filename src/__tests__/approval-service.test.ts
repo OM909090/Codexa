@@ -216,6 +216,22 @@ describe('ApprovalService — abort handling', () => {
     await expect(p).resolves.toBe(true)
     expect(calls.filter((c) => c.event === 'tool:approval-resolved')).toHaveLength(0)
   })
+
+  it('removes the aborted approval from pending so hasPending() clears', async () => {
+    // Regression: the abort handler compared the pending entry to the inner
+    // `resolve` instead of the stored `settle`, so the map entry leaked and
+    // `hasPending()` stayed true forever — parking every future availability
+    // probe on a prompt nobody can answer.
+    const { bus } = fakeBus()
+    const svc = new ApprovalService(bus)
+    const ctl = new AbortController()
+    const p = svc.request(req(), ctl.signal)
+    await flush()
+    expect(svc.hasPending?.()).toBe(true)
+    ctl.abort()
+    await expect(p).resolves.toBe(false)
+    expect(svc.hasPending?.()).toBe(false)
+  })
 })
 
 describe('ApprovalService — bookkeeping', () => {

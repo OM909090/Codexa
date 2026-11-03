@@ -10,7 +10,7 @@ const EMPTY_STATE: WhatsAppState = {
 }
 
 /** Per-JID rolling message log (most recent last), capped for memory. */
-const MAX_PER_JID = 200
+const MAX_PER_JID = 2000
 
 /**
  * Live WhatsApp workspace state: subscribes to the backend's status/QR,
@@ -69,10 +69,13 @@ export function useWhatsApp() {
     if (hasBridge) await codexa.whatsappSetAutoReply(on)
   }, [])
 
-  /** Re-read status and contacts. Applies whichever half succeeded, then
+  /** Re-read status and contacts — after forcing a full store re-sync first,
+   *  so a refresh actually pulls chats that arrived while the app was offline
+   *  (not just re-reads memory). Applies whichever half succeeded, then
    *  rejects if either failed. */
   const refresh = useCallback(async (): Promise<void> => {
     if (!hasBridge) return
+    await codexa.whatsappSyncNow().catch((err) => swallow(err, 'ui.wa_sync_failed', {}, 'warn'))
     const [s, c] = await Promise.allSettled([codexa.whatsappGetState(), codexa.whatsappListContacts()])
     if (aliveRef.current) {
       if (s.status === 'fulfilled') setState(s.value)

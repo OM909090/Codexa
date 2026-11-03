@@ -1,6 +1,7 @@
 import { memo, useEffect, useState } from 'react'
-import { Globe, Search, Check, AlertTriangle, ChevronDown, FileText } from 'lucide-react'
+import { Globe, Search, Check, AlertTriangle, ChevronDown, FileText, ImageOff } from 'lucide-react'
 import { sanitizeHref } from '@shared/href'
+import { codexa } from '../lib/api'
 import type { TimelineItem } from '../hooks/useAgentStream'
 import {
   webSearchQueries,
@@ -40,9 +41,9 @@ function SearchSpinner() {
     <span className="cdx-websearch__spinner" aria-hidden="true">
       <svg viewBox="0 0 48 48" width="20" height="20" fill="none" strokeWidth="4" strokeLinecap="round">
         <g className="cdx-ws-spin">
-          <circle cx="24" cy="24" r="20" stroke="#FF2E7E" strokeDasharray="34 100" />
-          <circle cx="24" cy="24" r="14" stroke="#00E5FF" strokeDasharray="24 80" />
-          <circle cx="24" cy="24" r="8" stroke="#4ADE80" strokeDasharray="14 60" />
+          <circle cx="24" cy="24" r="18" stroke="#FF2E7E" strokeDasharray="34 100" />
+          <circle cx="24" cy="24" r="12" stroke="#00E5FF" strokeDasharray="24 80" />
+          <circle cx="24" cy="24" r="6" stroke="#4ADE80" strokeDasharray="14 60" />
         </g>
       </svg>
     </span>
@@ -59,51 +60,160 @@ function CyclingStep({ steps }: { steps: string[] }) {
   return <span className="cdx-websearch__step">{steps[i]}…</span>
 }
 
+/**
+ * A REMOTE thumbnail, fetched by the app and drawn from a Blob URL.
+ *
+ * WHY: the page may not load a third-party host — its CSP allows only
+ * `data:`/`blob:` — so a thumbnail that is simply referenced as a URL renders
+ * as an empty box. The bytes are fetched over the `media:fetch-remote` IPC
+ * (SSRF-guarded, size-capped) and cached by URL so the same thumbnail is
+ * downloaded once per session.
+ *
+ * A failure is NOT an error state the user has to read: the card simply drops
+ * its picture and keeps the text.
+ */
+const THUMB_CACHE = new Map<string, string>()
+/** How many thumbnails stay cached. A long session would otherwise hold every
+ *  fetched image in memory for the life of the window. */
+const THUMB_CACHE_MAX = 60
+
+const RemoteThumb = memo(function RemoteThumb({ url, alt }: { url?: string; alt: string }) {
+  const [src, setSrc] = useState<string | null>(url ? (THUMB_CACHE.get(url) ?? null) : null)
+  const [failed, setFailed] = useState(false)
+
+  useEffect(() => {
+    if (!url) return
+    const cached = THUMB_CACHE.get(url)
+    if (cached) {
+      setSrc(cached)
+      return
+    }
+    let alive = true
+    void codexa
+      .fetchRemoteMedia(url)
+      .then((res) => {
+        if (!alive) return
+        const bytes = new Uint8Array(res.bytes)
+        const blob = new Blob([bytes.buffer], { type: res.mime || 'image/jpeg' })
+        const objectUrl = URL.createObjectURL(blob)
+        THUMB_CACHE.set(url, objectUrl)
+        // Evict the OLDEST entry and release its bytes.
+        while (THUMB_CACHE.size > THUMB_CACHE_MAX) {
+          const oldest = THUMB_CACHE.keys().next().value
+          if (oldest === undefined) break
+          const evicted = THUMB_CACHE.get(oldest)
+          THUMB_CACHE.delete(oldest)
+          if (evicted) URL.revokeObjectURL(evicted)
+        }
+        setSrc(objectUrl)
+      })
+      .catch(() => {
+        if (alive) setFailed(true)
+      })
+    return () => {
+      alive = false
+    }
+  }, [url])
+
+  if (!url || failed || !src) {
+    return (
+      <span className="cdx-ws-card__thumb cdx-ws-card__thumb--empty" aria-hidden>
+        {url ? <ImageOff size={14} /> : null}
+      </span>
+    )
+  }
+  return <span className="cdx-ws-card__thumb">
+    <img src={src} alt={alt} loading="lazy" referrerPolicy="no-referrer" />
+  </span>
+})
+
+/**
+ * ONE RESULT CARD — a small tile: the picture, the title, the source.
+ *
+ * The link used to be DEAD: the parser only accepted a result line that began
+ * with `http`, while the search tool writes the link on a `🔗 `-prefixed line,
+ * so every card rendered as unclickable text. Now the URL, the thumbnail and
+ * the date are read off the lines the tool actually writes.
+ *
+ * It is deliberately COMPACT: the search row used to run the full height of
+ * the chat panel (48 results, each a full-width row), pushing the agent's
+ * answer out of sight. The cards are a grid of small tiles and the description
+ * lives in the raw output, one click away.
+ */
+function ResultCard({ title, url, thumbnail, date }: {
+  title: string
+  url: string
+  thumbnail?: string
+  date?: string
+}) {
+  const href = safeHitHref(url)
+  const body = (
+    <>
+      <RemoteThumb url={thumbnail} alt={title} />
+      <span className="cdx-ws-card__body">
+        <span className="cdx-ws-card__title">{title || urlHost(url)}</span>
+        <span className="cdx-ws-card__meta">
+          {urlHost(url)}
+          {date ? ` · ${date}` : ''}
+        </span>
+      </span>
+    </>
+  )
+  if (!href) {
+    // A stripped scheme renders as inert text — the title stays visible so the
+    // result is still diagnosable.
+    return <div className="cdx-ws-card cdx-ws-card--dead">{body}</div>
+  }
+  return (
+    <a className="cdx-ws-card" href={href} target="_blank" rel="noreferrer noopener" title={href}>
+      {body}
+    </a>
+  )
+}
+
+/** How many result tiles one query shows. The rest stay in the raw output.
+ *  Kept small on purpose: the search row used to cover the whole chat panel. */
+const CARDS_PER_QUERY = 4
+
 function SearchResults({ blocks }: { blocks: WebQueryResult[] }) {
   return (
     <div className="cdx-websearch__results">
-      {blocks.map((b, i) => (
-        <div key={`${b.query}-${i}`} className="cdx-websearch__block">
-          <div className="cdx-websearch__block-head">
-            <Search size={11} className="cdx-websearch__block-icon" />
-            <span className="cdx-websearch__block-query">{b.query}</span>
+      {blocks.map((b, i) => {
+        const shown = b.hits.slice(0, CARDS_PER_QUERY)
+        const more = b.hits.length - shown.length
+        return (
+          <div key={`${b.query}-${i}`} className="cdx-websearch__block">
+            <div className="cdx-websearch__block-head">
+              <Search size={11} className="cdx-websearch__block-icon" />
+              <span className="cdx-websearch__block-query">{b.query}</span>
+              {b.error ? (
+                <span className="cdx-websearch__block-count cdx-websearch__block-count--err">failed</span>
+              ) : (
+                <span className="cdx-websearch__block-count">{b.count ?? b.hits.length}</span>
+              )}
+            </div>
             {b.error ? (
-              <span className="cdx-websearch__block-count cdx-websearch__block-count--err">failed</span>
+              <p className="cdx-websearch__err">{b.error}</p>
             ) : (
-              <span className="cdx-websearch__block-count">{b.count ?? b.hits.length}</span>
+              <>
+                <div className="cdx-ws-cards">
+                  {shown.map((h, j) => (
+                    <ResultCard
+                      key={j}
+                      title={h.title}
+                      url={h.url}
+                      {...(h.thumbnail ? { thumbnail: h.thumbnail } : {})}
+                      {...(h.date ? { date: h.date } : {})}
+                    />
+                  ))}
+                  {b.hits.length === 0 && <div className="cdx-websearch__hit cdx-websearch__hit--none">No results</div>}
+                </div>
+                {more > 0 && <div className="cdx-ws-cards__more">+{more} more result{more === 1 ? '' : 's'} — show the raw output</div>}
+              </>
             )}
           </div>
-          {b.error ? (
-            <p className="cdx-websearch__err">{b.error}</p>
-          ) : (
-            <ul className="cdx-websearch__hits">
-              {b.hits.slice(0, 4).map((h, j) => (
-                <li key={j} className="cdx-websearch__hit">
-                  {/* `h.url` comes from a third-party search engine's response,
-                      so the scheme is not ours to trust. `safeHitHref` returns
-                      null for anything outside http/https/mailto and the row
-                      renders as plain text instead of a link. */}
-                  {safeHitHref(h.url) ? (
-                    <a
-                      href={safeHitHref(h.url) as string}
-                      rel="noreferrer noopener"
-                      target="_blank"
-                      title={h.url}
-                      className="cdx-websearch__hit-link"
-                    >
-                      <span className="cdx-websearch__hit-title">{h.title || urlHost(h.url)}</span>
-                      <span className="cdx-websearch__hit-host">{urlHost(h.url)}</span>
-                    </a>
-                  ) : (
-                    <span className="cdx-websearch__hit-title">{h.title}</span>
-                  )}
-                </li>
-              ))}
-              {b.hits.length === 0 && <li className="cdx-websearch__hit cdx-websearch__hit--none">No results</li>}
-            </ul>
-          )}
-        </div>
-      ))}
+        )
+      })}
     </div>
   )
 }
@@ -142,9 +252,9 @@ function ExtractResults({ pages }: { pages: WebExtractPage[] }) {
  * Live web-search activity row (replaces the plain tool row for
  * `parallel_web_search` / `web_extract`). While the tool runs it shows a
  * multi-ring spinner, a cycling step, and the REAL queries/URLs the agent
- * dispatched; when the result lands it parses the tool output into the REAL
- * ranked results (title + source host) or extracted pages (host + HTTP status),
- * with a toggle to reveal the raw output.
+ * dispatched; when the result lands it renders the REAL ranked results as
+ * cards — thumbnail, title, source, date, snippet and a working link — or the
+ * extracted pages, with a toggle to reveal the raw output.
  */
 export const WebSearchActivity = memo(function WebSearchActivity({ item }: { item: ToolItem }) {
   const [showRaw, setShowRaw] = useState(false)

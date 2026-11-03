@@ -19,7 +19,7 @@ const RECIPE_CONTEXT_TOKEN_BUDGET = 400
 const MAX_LISTED = 10
 
 /** Heading the recipe discovery block is pinned under (kept stable for tests). */
-export const RECIPE_HEADING = '## Saved procedures you can run (recall full steps with run_recipe)'
+export const RECIPE_HEADING = '## Saved procedures'
 
 /** Owner surfaces that may author/see recipes — procedural automation is the
  *  owner's tool; an external WhatsApp contact never authors/runs automation.

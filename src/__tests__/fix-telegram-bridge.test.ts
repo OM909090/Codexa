@@ -32,7 +32,10 @@ vi.mock('@shared/logger', () => ({
     warn: warnSpy,
     error: vi.fn(),
     debug: vi.fn()
-  })
+  }),
+  // The bridge logs structured delivery events through `logEvent`; the mock must
+  // provide it or importing it yields undefined and calling it throws.
+  logEvent: vi.fn()
 }))
 
 function makeConfig(allowAll: boolean, allowedChatIds: number[] = []): IConfigService {

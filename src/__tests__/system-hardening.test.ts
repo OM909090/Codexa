@@ -443,6 +443,8 @@ describe('Settings reachability — previously-unbacked tabs & controls (Propert
     { group: 'search', field: 'endpoint' },
     { group: 'search', field: 'engines' },
     { group: 'search', field: 'maxResults' },
+    { group: 'search', field: 'extractEndpoint' },
+    { group: 'search', field: 'extractToken' },
     // NOTE: the Limits and Swarm tabs were removed by user request — their
     // OperationalLimits / subagent ProviderSettings fields remain in the schema
     // at their defaults (still validated elsewhere) but no longer have UI

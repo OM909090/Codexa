@@ -85,12 +85,14 @@ describe('swarm_dispatch destructiveness', () => {
       for (const name of subagent) expect(vis, `${name} in ${ws}`).toContain(name)
     }
 
-    // OWNER OPT-IN: whatsapp now inherits the assistant toolset, so it gets the
-    // SUBAGENT tools too — but swarm_map stays code-only (the assistant lacks it,
-    // so the whatsapp→assistant inheritance never grants it).
+    // whatsapp is EXCLUDED by design, not by omission: SwarmTools declares
+    // `workspaces: ['assistant', 'code', 'telegram']` ("`whatsapp` is excluded
+    // on purpose — that agent serves an external contact, and a third party
+    // must not be able to trigger agent fan-out") and ToolRegistry withholds
+    // the whole 'swarm' group there. swarm_map stays code-only everywhere else.
     const wa = visibleIn('whatsapp')
     expect(wa, 'swarm_map must stay code-only (whatsapp)').not.toContain('swarm_map')
-    for (const name of subagent) expect(wa, `${name} in whatsapp`).toContain(name)
+    for (const name of subagent) expect(wa, `${name} NOT in whatsapp`).not.toContain(name)
   })
 
   it('leaves tools without destructiveFor answering from their static flag', () => {

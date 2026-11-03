@@ -72,9 +72,10 @@ class FakeMemory {
     return []
   }
   /** This scenario's premise is a session ALREADY over the hard threshold, so the
-   *  live window is reported at that size — which puts it over the 90% ceiling and
-   *  makes the assembler run the cycle. (The typed path only compacts at the
-   *  ceiling now; voice/island still compact every turn.) */
+   *  live window is reported at that size — which puts it over the 85% trigger and
+   *  makes the assembler run the cycle. Every surface compacts on the same
+   *  trigger; only the compact→new-session PROMPT is limited to single-session
+   *  channels. */
   estimatedTokensFor(): number {
     return this.estimatedTokens
   }
@@ -241,10 +242,19 @@ describe('compact → new-session prompt (Task 4.6)', () => {
   it('does not prompt when the cycle leaves the WHOLE context under the hard line', async () => {
     const events: BusEvent[] = []
     // The hard line is 90% of USABLE (128_000 − 0 output reserve − 2_000 margin =
-    // 126_000 → 113_400), measured on the whole context (prompt overhead + history),
-    // the same axis as the meter. 100k of history plus the small test prompt is
-    // under it even though a cycle ran.
-    const mem = new FakeMemory(100_000)
+    // 126_000 → 113_400), measured on the whole context (PROMPT OVERHEAD +
+    // history), the same axis as the meter. The 85% trigger is 107_100.
+    //
+    // The whole context is the LIVE system prompt plus this fake's history, so
+    // the history alone does not decide the band — the prompt's own size does.
+    // The previous fixture (108_000) sat ~250 tokens from the hard line and
+    // therefore broke the moment ANY prompt grew (it did, when the assistant
+    // prompt gained the media guidance). This fixture sits in the middle of the
+    // band instead, so the premise survives ordinary prompt edits: with the
+    // real overhead (~5.7k) the whole context is ~109.7k — over the 85%
+    // trigger (so the cycle really runs) and comfortably under the 113_400 hard
+    // line (so compacting alone was enough, and no fresh session is asked for).
+    const mem = new FakeMemory(104_000)
     await runTurn(newOrchestrator(makeProvider(), mem, makeBus(events)), {
       taskId: 'voice-boundary',
       voice: true

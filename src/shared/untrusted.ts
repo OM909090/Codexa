@@ -41,6 +41,7 @@ export type UntrustedSource =
   | 'plan'
   | 'notes'
   | 'contact-message'
+  | 'memory-book-index'
   | 'file-content'
   | 'command-output'
   | 'document'

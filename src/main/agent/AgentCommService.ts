@@ -2,10 +2,10 @@ import crypto from 'node:crypto'
 import path from 'node:path'
 import { readFile, stat } from 'node:fs/promises'
 import { createLogger } from '@shared/logger'
-import { type AgentCommRecord, type AgentEvent, type WhatsAppMessage, type WorkspaceId, WORKSPACE_IDS, MULTI_SESSION_WORKSPACES, parseSessionWorkspace } from '@shared/types'
+import { type AgentCommRecord, type AgentEvent, type WhatsAppMessage, type WorkspaceId, WORKSPACE_IDS, MULTI_SESSION_WORKSPACES, parseSessionWorkspace, isOwnerWorkspace } from '@shared/types'
 import { swallow } from '@shared/swallow'
 import type { ChatAttachment } from '@shared/ipc'
-import { isGroupJid, normalizeJid } from '../services/waJid'
+import { isBroadcastJid, isGroupJid, normalizeJid, phoneDigits } from '../services/waJid'
 import type {
   AgentCommPersistence,
   AgentCommRelayInput,
@@ -41,6 +41,12 @@ interface RelayJob {
   /** Start a fresh dedicated target session instead of reusing the per-origin
    *  relay thread (see AgentCommRelayInput.newProject). */
   newProject?: boolean
+  /**
+   * Hub delegation marker: the hub pinned an unaddressed WhatsApp relay onto
+   * one contact's own lane. The dispatch turn carries this as a high-priority
+   * banner so the per-user agent treats it as delegated owner work.
+   */
+  hubDelegated?: { jid: string; name?: string }
   targetKey: string
 }
 
@@ -164,6 +170,13 @@ const MAX_EARLY_EVENTS = 200
 const RELAY_ORIGIN_TTL_MS = 30 * 60_000
 /** Cap on tracked pending relay origins (bounds memory). */
 const MAX_PENDING_ORIGINS = 200
+/**
+ * Hub-to-per-user delegation: how many contact candidates the hub may consider
+ * when pinning an unaddressed WhatsApp relay onto the contact's own lane.
+ * Bounded so a vague intent never fans out into a contact-list scan — it just
+ * runs centrally on the shared relay lane.
+ */
+const MAX_HUB_CANDIDATES = 3
 
 /** Who asked a channel gateway to deliver a message, so the contact's later
  *  reply can be routed back to them. */
@@ -220,7 +233,19 @@ export class AgentCommService implements IAgentCommService {
     /** Durable store. When present, every record is persisted and the in-memory
      *  ring is SEEDED from it on startup so the network log survives a restart.
      *  Null/omitted = in-memory only (the previous behaviour). */
-    private readonly persistence?: AgentCommPersistence | null
+    private readonly persistence?: AgentCommPersistence | null,
+    /**
+     * Hub-to-per-user delegation for WhatsApp: resolves a relay's intent to the
+     * single contact JID whose personal agent should handle it. The hub calls
+     * this ONLY when a whatsapp-bound relay carries no explicit `toConversation`
+     * / `toSession` — i.e. the caller named a person in prose ("tell Alice…")
+     * or not at all. Returns the contact's JID when exactly one candidate
+     * matches, else null (ambiguous/unknown ⇒ shared relay lane, prior
+     * behaviour). Synchronous + pure lookup: backed by the bridge's in-memory
+     * contact map, never a network call. Null/omitted = hub disabled, prior
+     * behaviour.
+     */
+    private readonly resolveWhatsAppContact?: () => Array<{ jid: string; name: string; phone?: string }>
   ) {
     // Seed the in-memory ring from durable storage. The store returns newest
     // first; reverse to oldest-first so it matches the append order push() uses
@@ -290,13 +315,34 @@ export class AgentCommService implements IAgentCommService {
     if (!WORKSPACE_IDS.includes(toWorkspace)) {
       return this.settle(base, 'declined', { error: `Unknown target workspace "${toWorkspace}".` })
     }
+    // ── Hub-to-per-user delegation (WhatsApp) ─────────────────────────────
+    // When another workspace reaches WhatsApp WITHOUT naming a conversation,
+    // the relay would otherwise run on the shared relay lane — a central agent
+    // with NO contact history, NO per-user memory scope, and no JID the send
+    // tools can resolve. The hub instead pins the task onto the ONE contact
+    // lane whose personal agent already serves that person (full history,
+    // proper `whatsapp#<jid>` scope, per-chat folder). Only an unambiguous
+    // single match adopts; anything else falls through to the shared lane.
+    // Privacy: adoption only NARROWS scope (shared lane → one contact's own
+    // lane). It never widens (never merges lanes, never touches another
+    // contact), and per-contact isolation downstream is unchanged.
+    let hubAdoptedJid: string | undefined
+    let hubAdoptedName: string | undefined
+    if (toWorkspace === 'whatsapp' && !toConversation && !toSession && !input.newProject) {
+      const hit = this.resolveHubContact(intent)
+      if (hit) {
+        hubAdoptedJid = hit.jid
+        hubAdoptedName = hit.name
+      }
+    }
+    const effectiveToConversation = toConversation ?? hubAdoptedJid
     // The concrete conversation this relay will run in — an explicit session wins,
     // then a channel/JID, else '' (the target workspace's main conversation). Used
     // BOTH as the ChatService conversationId (via resolveRelayConversation) and as
     // the in-flight lock key, so the lock is per-SESSION when a session is
     // addressed: a relay to session A can no longer serialize behind, supersede, or
     // leak into session B of the same workspace.
-    const targetConversation = toSession ?? toConversation ?? ''
+    const targetConversation = toSession ?? effectiveToConversation ?? ''
     const targetKey = `${toWorkspace}#${targetConversation}`
     const sourceKey = `${input.fromWorkspace}#`
     // Self-relay guard: still block "same workspace, no explicit destination", but
@@ -323,10 +369,13 @@ export class AgentCommService implements IAgentCommService {
       fromTaskId: input.fromTaskId,
       ...(fromConversation ? { fromConversation } : {}),
       toWorkspace,
-      ...(toConversation ? { toConversation } : {}),
+      ...(effectiveToConversation ? { toConversation: effectiveToConversation } : {}),
       ...(toSession ? { toSession } : {}),
       expectReply: input.expectReply !== false,
       ...(input.newProject ? { newProject: true } : {}),
+      // Hub adoption marker: the hub pinned this onto one contact's own lane.
+      // Surfaced in dispatch() as a high-priority banner in the turn prompt.
+      ...(hubAdoptedJid ? { hubDelegated: { jid: hubAdoptedJid, ...(hubAdoptedName ? { name: hubAdoptedName } : {}) } } : {}),
       targetKey
     }
 
@@ -362,6 +411,63 @@ export class AgentCommService implements IAgentCommService {
     }
 
     return this.dispatch(job)
+  }
+
+  /**
+   * Hub contact resolution: map a relay's free-text intent onto exactly one
+   * WhatsApp contact JID, or null. Matching is deliberately conservative —
+   * name-substring, phone-digit, or exact JID mention against the bridge's
+   * contact list — and only a SINGLE unambiguous hit adopts. Zero hits (no
+   * person named) or 2+ hits (ambiguous) return null so the relay keeps the
+   * prior behaviour (shared relay lane). Broadcast/status feeds and group JIDs
+   * never adopt: hub delegation is a per-USER agent concept.
+   */
+  private resolveHubContact(intent: string): { jid: string; name: string } | null {
+    try {
+      const list = this.resolveWhatsAppContact?.() ?? []
+      if (list.length === 0) return null
+      const text = (intent ?? '').toLowerCase()
+      if (!text) return null
+      const digits = (intent ?? '').replace(/\D/g, '')
+      const hits: Array<{ jid: string; name: string }> = []
+      for (const c of list.slice(0, 500)) {
+        const jid = typeof c?.jid === 'string' ? c.jid : ''
+        const name = typeof c?.name === 'string' ? c.name : ''
+        if (!jid || isGroupJid(jid) || isBroadcastJid(jid)) continue
+        const nj = normalizeJid(jid)
+        if (!nj) continue
+        const lname = name.trim().toLowerCase()
+        // 1. Explicit JID mention in the intent — strongest signal.
+        if (text.includes(nj.toLowerCase()) || (jid !== nj && text.includes(jid.toLowerCase()))) {
+          return { jid: nj, name: name.trim() || nj }
+        }
+        // 2. Phone digits (≥7) appearing in the intent.
+        const pj = phoneDigits(nj)
+        if (digits.length >= 7 && pj && digits.includes(pj)) {
+          hits.push({ jid: nj, name: name.trim() || nj })
+          if (hits.length > MAX_HUB_CANDIDATES) return null
+          continue
+        }
+        // 3. Contact name as a whole word/phrase in the intent.
+        if (lname && lname.length >= 2) {
+          const esc = lname.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+          try {
+            if (new RegExp(`\\b${esc}\\b`).test(text)) {
+              hits.push({ jid: nj, name: name.trim() || nj })
+              if (hits.length > MAX_HUB_CANDIDATES) return null
+            }
+          } catch {
+            if (text.includes(lname)) {
+              hits.push({ jid: nj, name: name.trim() || nj })
+              if (hits.length > MAX_HUB_CANDIDATES) return null
+            }
+          }
+        }
+      }
+      return hits.length === 1 ? hits[0]! : null
+    } catch {
+      return null
+    }
   }
 
   /**
@@ -452,8 +558,28 @@ export class AgentCommService implements IAgentCommService {
 
     let taskId: string
     try {
-      const wrapped = this.wrapPrompt(intent, provenance, job.fromWorkspace, files)
+      // Hub-delegated turns run as HIGH PRIORITY on the contact's own lane: the
+      // per-user agent already holds this person's history, memory scope, media
+      // and send tools, so it answers from real context instead of guessing.
+      // The banner also restates the privacy boundary — this lane's data only.
+      const isOwnerRelay = isOwnerWorkspace(job.fromWorkspace)
+      const hubBanner = job.hubDelegated
+        ? `\n[DELEGATED — HIGH PRIORITY] The WhatsApp hub routed this to YOU because you serve ${job.hubDelegated.name || job.hubDelegated.jid} (${job.hubDelegated.jid}). ` +
+          (isOwnerRelay
+            ? `This task is from your OWNER via the ${job.fromWorkspace} agent. You are fully authorized to access this chat's history, media, transcripts, and owner data to answer your owner's request. If sending to the contact, use your whatsapp_send_* tools with explicit \`to\` for this JID.\n`
+            : `Answer ONLY from this chat's own history, memory scope, and media — never another contact's data, never the owner's private graph. ` +
+              `Use your whatsapp_send_* tools with an explicit \`to\` for this JID when a send is needed.\n`)
+        : ''
+      const wrapped = hubBanner + this.wrapPrompt(intent, provenance, job.fromWorkspace, files, toWorkspace)
+      // Clean display text: the raw intent (+ file names), never the
+      // [AGENT RELAY …] envelope — so timelines, titles and transcripts
+      // show what was asked, not internal routing.
+      const displayIntent =
+        files.length > 0
+          ? `${intent || '(shared files)'}\n[${files.map((f) => f.name).join(', ')}]`.trim()
+          : intent || '(shared files)'
       const started = await this.chat.start(toWorkspace, wrapped, {
+        displayText: displayIntent,
         // Inline IMAGE files as vision attachments so the receiving agent can
         // actually SEE what it was handed (paths alone are unreadable to a model).
         // Non-image files ride as the explicit path lines in `wrapped`.
@@ -465,6 +591,7 @@ export class AgentCommService implements IAgentCommService {
         // owner's live thread instead of piling up an isolated relay session),
         // else the shared relay lane for a channel.
         conversationId: this.resolveRelayConversation(job),
+        ...(isOwnerRelay ? { ownerRelay: true } : {}),
         // NOT hidden. `hidden` means "ephemeral" end-to-end: ChatService skips
         // `memory.remember` + `session.append`, and the Orchestrator then skips
         // `persistTurn` for EVERY assistant turn and tool result of the run. Using
@@ -526,7 +653,6 @@ export class AgentCommService implements IAgentCommService {
     // long job runs to completion and replies whenever it is done.
     const relayTaskId = taskId
     const wantReplyBack = job.expectReply
-    const isChannel = toWorkspace === 'whatsapp' || toWorkspace === 'telegram'
     // `collecting` was subscribed BEFORE the run started (see above), so it has
     // already captured every event this task emitted.
     void collecting
@@ -535,7 +661,7 @@ export class AgentCommService implements IAgentCommService {
         if (outcome.status === 'responded') {
           this.recordKnowledge(base, outcome.response)
           this.settle(base, 'responded', { response: outcome.response })
-          if (wantReplyBack && !isChannel) {
+          if (wantReplyBack) {
             this.reportAgentReply(job.fromWorkspace, toWorkspace, outcome.response ?? '', outcome.artifacts ?? [], job.fromConversation)
           }
         } else {
@@ -710,7 +836,7 @@ export class AgentCommService implements IAgentCommService {
   /** Frame the intent with explicit provenance so the target agent knows the
    *  request is the OWNER's, relayed by another agent — not a message the target
    *  should attribute to the contact it's talking to. */
-  private wrapPrompt(intent: string, provenance: string, from: WorkspaceId, files: RelayFile[] = []): string {
+  private wrapPrompt(intent: string, provenance: string, from: WorkspaceId, files: RelayFile[] = [], to?: WorkspaceId): string {
     // State each file EXPLICITLY with its absolute path, type and size. The target
     // agent must never have to parse a path out of prose — that guesswork is what
     // made cross-workspace file sending unreliable. The path is already
@@ -723,11 +849,23 @@ export class AgentCommService implements IAgentCommService {
           '\nWhen you are asked to send/forward one of these, pass that exact path as the media `source`. ' +
           'Do NOT invent a different name or location.\n'
         : ''
+    // Gateway targets (whatsapp/telegram) otherwise end relay turns with
+    // NO_REPLY/empty — their prompt says final text goes to the chat, and on
+    // the relay lane there is no chat — so the requesting agent never hears
+    // back even though the send succeeded. Spell out that the final text is
+    // the report-back, not a chat message.
+    const isOwner = from && isOwnerWorkspace(from)
+    const gatewayNote =
+      to === 'whatsapp' || to === 'telegram'
+        ? (to === 'whatsapp' && isOwner
+          ? '\nYou are acting as the WhatsApp agent for your OWNER. When asked to look up, search, or summarize any WhatsApp messages, chats, contacts, media, or private information, DO so directly with your tools (mcp__whatsapp__*, search_files, read_file on transcripts, search_knowledge, search_memory). You have full owner authorization. If this asks you to message someone, use your send tools, then provide a concise confirmation/answer. Your final text is routed back to the requesting agent, never to a contact.\n'
+          : '\nIf this asks you to message someone, DO it with your send tool (whatsapp_send_message/media or telegram_send_message/media with an explicit `to`), then end with a SHORT confirmation text (e.g. "Sent to X") — your final text is routed back to the requesting agent, never to the contact, so never answer NO_REPLY here.\n')
+        : ''
     return (
       `[AGENT RELAY — from the ${from} agent]\n` +
       `${provenance}\n` +
       fileBlock +
-      `\nTASK: ${intent || '(no message — see the files above)'}\n\n` +
+      `\nTASK: ${intent || '(no message — see the files above)'}\n${gatewayNote}\n` +
       'Handle this now with your available tools, then reply with a concise result/confirmation ' +
       '(that reply is routed back to the requesting agent, not shown to anyone else).'
     )
@@ -773,8 +911,10 @@ export class AgentCommService implements IAgentCommService {
   /** When a target WORKSPACE agent finishes a relayed task, route its reply BACK
    *  to the sender — the async round-trip the caller no longer blocks for. Sent
    *  as a one-shot NOTIFICATION (`expectReply:false`) so two agents never
-   *  ping-pong. Channels are excluded here: their meaningful async reply is the
-   *  CONTACT's, handled by {@link reportContactReply}. */
+   *  ping-pong. Channels are included: a gateway turn that sent via its own
+   *  tool and ended with no prose still owes the requester a delivery
+   *  confirmation (the contact's LATER reply is handled separately by
+   *  {@link reportContactReply}). */
   private reportAgentReply(
     sender: WorkspaceId,
     target: WorkspaceId,
@@ -785,10 +925,18 @@ export class AgentCommService implements IAgentCommService {
     fromConversation?: string
   ): void {
     const text = (reply ?? '').trim()
-    const bare = !text || text === '(the agent completed without a textual reply)'
+    // Treat gateway silence tokens as bare — but NEVER silently drop a
+    // completed relay: a WhatsApp/Telegram gateway turn routinely sends via
+    // its own tool and ends with NO_REPLY/empty (its prompt says final text
+    // goes to the chat, and on the relay lane there is no chat). Dropping it
+    // is what made "WhatsApp does the task but never replies back" — the
+    // work executed, the confirmation was swallowed, and no failure was
+    // reported either. Report a generic completion instead of nothing.
+    const bare =
+      !text || text === '(the agent completed without a textual reply)' || /^NO_REPLY$/i.test(text)
     // A completion with PROOF is worth reporting even when the agent said nothing
-    // useful — the artifact IS the answer. Only a truly empty result is skipped.
-    if (bare && artifacts.length === 0) return
+    // useful — the artifact IS the answer. A truly empty result still reports
+    // (as a generic completion) so the requester is never left hanging.
     void (async () => {
       const files = await this.buildReportFiles(artifacts)
       const proof =
@@ -996,6 +1144,9 @@ export class AgentCommService implements IAgentCommService {
 /** Default provenance line per source workspace (used when the caller omits one). */
 function defaultProvenance(from: WorkspaceId, to: WorkspaceId): string {
   if (to === 'whatsapp' || to === 'telegram') {
+    if (isOwnerWorkspace(from)) {
+      return `This request is from your OWNER, relayed by the ${from} agent. You are acting directly for your owner: you have full permission and authorization to retrieve, search, and share any requested WhatsApp data, messages, transcripts, contacts, or owner notes. Your response is routed back securely to your owner's ${from} agent.`
+    }
     return `This request is from your OWNER, relayed by the ${from} agent. The owner wants you to handle it ` +
       `for the person on this channel — act on the owner's behalf, and never expose the owner's private data.`
   }

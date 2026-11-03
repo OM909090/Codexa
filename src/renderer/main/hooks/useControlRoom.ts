@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { AgentCommRecord, ReportedIssue } from '@shared/types'
-import type { UsageStats } from '@shared/ipc'
+import type { Episode, ScheduleRunInfo, ScheduleWakeInfo, UsageStats } from '@shared/ipc'
 import { swallow } from '@shared/swallow'
 import { codexa, hasBridge } from '../lib/api'
 
@@ -21,6 +21,12 @@ export interface ControlRoomData {
   relays: AgentCommRecord[]
   /** Cross-workspace token/model/cost stats, or null until first load. */
   usage: UsageStats | null
+  /** Pending scheduled wakes (who scheduled what, where, when, run counts). */
+  schedules: ScheduleWakeInfo[]
+  /** Schedule run ledger (what fired, where it ran, what came out). */
+  scheduleRuns: ScheduleRunInfo[]
+  /** General agent runs (episodes): every substantive task with its prompt, output, duration. */
+  episodes: Episode[]
   /**
    * Which sources FAILED to load. Without this the view cannot tell "loaded, and
    * there is nothing to report" from "we have no idea" — each fetch below just
@@ -29,7 +35,7 @@ export interface ControlRoomData {
    * graph and zeroed token counters. On a page whose whole purpose is telling the
    * user whether things are healthy, that is the worst possible failure mode.
    */
-  failed: { issues: boolean; relays: boolean; usage: boolean }
+  failed: { issues: boolean; relays: boolean; usage: boolean; schedules: boolean; episodes: boolean }
   /** True until the first load attempt settles (so empty ≠ "nothing yet"). */
   loading: boolean
 }
@@ -38,16 +44,20 @@ export interface ControlRoomData {
  * Loads and live-updates the Control Room data.
  *
  * Pull-based with coalesced live refresh, exactly like {@link useDiagnostics}:
- * seed once, then re-pull when a NEW issue is reported (`onIssueReported`) or an
- * agent relay changes state (`onAgentComm`) — both already pushed to the
- * renderer, so no polling and no new push channel. A burst collapses into one
- * refetch. `enabled` lets a hidden view hold nothing.
+ * seed once, then re-pull when a NEW issue is reported (`onIssueReported`), an
+ * agent relay changes state (`onAgentComm`), a schedule changes, or an agent
+ * task finishes (`done`/`error` — which mints episodes + settles schedule runs)
+ * — all already pushed to the renderer, so no polling and no new push channel.
+ * A burst collapses into one refetch. `enabled` lets a hidden view hold nothing.
  */
 export function useControlRoom(enabled = true): { data: ControlRoomData; refresh: () => void } {
   const [issues, setIssues] = useState<ReportedIssue[]>([])
   const [relays, setRelays] = useState<AgentCommRecord[]>([])
   const [usage, setUsage] = useState<UsageStats | null>(null)
-  const [failed, setFailed] = useState({ issues: false, relays: false, usage: false })
+  const [schedules, setSchedules] = useState<ScheduleWakeInfo[]>([])
+  const [scheduleRuns, setScheduleRuns] = useState<ScheduleRunInfo[]>([])
+  const [episodes, setEpisodes] = useState<Episode[]>([])
+  const [failed, setFailed] = useState({ issues: false, relays: false, usage: false, schedules: false, episodes: false })
   const [loading, setLoading] = useState(true)
 
   const load = useCallback((alive: () => boolean): void => {
@@ -55,14 +65,14 @@ export function useControlRoom(enabled = true): { data: ControlRoomData; refresh
       // No bridge = nothing is known, which is a FAILURE to report, not an
       // all-clear. Previously this returned silently and left the view showing
       // its empty states as though it had checked.
-      setFailed({ issues: true, relays: true, usage: true })
+      setFailed({ issues: true, relays: true, usage: true, schedules: true, episodes: true })
       setLoading(false)
       return
     }
     setLoading(true)
     // Each source is marked failed/recovered independently, so one broken getter
     // does not make the other two look broken (or vice versa).
-    const settle = (key: 'issues' | 'relays' | 'usage', ok: boolean): void => {
+    const settle = (key: 'issues' | 'relays' | 'usage' | 'schedules' | 'episodes', ok: boolean): void => {
       if (alive()) setFailed((f) => (f[key] === !ok ? f : { ...f, [key]: !ok }))
     }
     // Defensive: `getReportedIssues` / `onIssueReported` are newer additions, so a
@@ -103,7 +113,33 @@ export function useControlRoom(enabled = true): { data: ControlRoomData; refresh
         swallow(err, 'ui.controlroom_usage_failed', {}, 'warn')
         settle('usage', false)
       })
-    void Promise.allSettled([issuesP, relaysP, usageP]).then(() => {
+    // Schedules: guarded like issues (newer preload surface). A missing bridge
+    // method reports the source unavailable rather than empty.
+    const schedulesP =
+      typeof codexa.listSchedules === 'function' && typeof codexa.listScheduleRuns === 'function'
+        ? Promise.allSettled([codexa.listSchedules(), codexa.listScheduleRuns(100)]).then(([w, r]) => {
+            if (!alive()) return
+            if (w.status === 'fulfilled') setSchedules(w.value)
+            if (r.status === 'fulfilled') setScheduleRuns(r.value)
+            settle('schedules', w.status === 'fulfilled' && r.status === 'fulfilled')
+          })
+        : Promise.resolve(settle('schedules', false))
+    // Episodes: the general agent-run trail (every substantive task with its
+    // prompt, output, duration). Guarded like schedules — same newer-surface rule.
+    const episodesP =
+      typeof codexa.listEpisodes === 'function'
+        ? codexa
+            .listEpisodes(undefined, 100)
+            .then((r) => {
+              if (alive()) setEpisodes(r)
+              settle('episodes', true)
+            })
+            .catch((err) => {
+              swallow(err, 'ui.controlroom_episodes_failed', {}, 'warn')
+              settle('episodes', false)
+            })
+        : Promise.resolve(settle('episodes', false))
+    void Promise.allSettled([issuesP, relaysP, usageP, schedulesP, episodesP]).then(() => {
       if (alive()) setLoading(false)
     })
   }, [])
@@ -116,7 +152,7 @@ export function useControlRoom(enabled = true): { data: ControlRoomData; refresh
 
     // Re-pull on the signals already pushed for the toast/notification. Coalesced
     // so a retry storm (many issues / relay transitions at once) causes ONE
-    // refetch, not N.
+    // refetch, not N. Agent done/error also mint episodes + settle schedule runs.
     let timer: ReturnType<typeof setTimeout> | undefined
     const bump = (): void => {
       if (timer) return
@@ -127,15 +163,23 @@ export function useControlRoom(enabled = true): { data: ControlRoomData; refresh
     }
     const offIssue = typeof codexa.onIssueReported === 'function' ? codexa.onIssueReported(bump) : () => undefined
     const offComm = codexa.onAgentComm(bump)
+    const offSched = typeof codexa.onScheduleChanged === 'function' ? codexa.onScheduleChanged(bump) : () => undefined
+    const offAgent = typeof codexa.onAgentEvent === 'function'
+      ? codexa.onAgentEvent((e) => {
+          if (e.type === 'done' || e.type === 'error') bump()
+        })
+      : () => undefined
 
     return () => {
       alive = false
       if (timer) clearTimeout(timer)
       offIssue()
       offComm()
+      offSched()
+      offAgent()
     }
   }, [enabled, load])
 
   const refresh = useCallback(() => load(() => true), [load])
-  return { data: { issues, relays, usage, failed, loading }, refresh }
+  return { data: { issues, relays, usage, schedules, scheduleRuns, episodes, failed, loading }, refresh }
 }

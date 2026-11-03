@@ -22,20 +22,18 @@ const TOOL_PHASE: Record<string, string> = {
   list_dir: 'Exploring files',
   search_files: 'Searching your code',
   run_command: 'Running commands',
-  write_todos: 'Planning the work',
-  remember: 'Updating memory',
-  remember_owner: 'Updating memory',
-  remember_contact: 'Updating memory',
-  forget: 'Updating memory'
+  write_todos: 'Planning the work'
 }
 
 /** Prefix → phase label, for tool families (browser_*, whatsapp_*, …). */
 const TOOL_PREFIX_PHASE: Array<[string, string]> = [
+  // BrowserOS's own tools are `mcp__browseros__*` — the assistant browses with
+  // THOSE, not with the `browser_*` lifecycle tools, so without this the phase
+  // read "Running mcp browseros act" instead of "Browsing the web".
+  ['mcp__browseros__', 'Browsing the web'],
   ['browser_', 'Browsing the web'],
   ['whatsapp_', 'Working in WhatsApp'],
-  ['telegram_', 'Working in Telegram'],
-  ['knowledge_', 'Consulting its knowledge'],
-  ['memory_', 'Updating memory']
+  ['telegram_', 'Working in Telegram']
 ]
 
 /** Map a tool name to a present-tense phase, falling back to a humanized name. */

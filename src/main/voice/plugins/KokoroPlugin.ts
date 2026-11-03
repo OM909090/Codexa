@@ -61,8 +61,10 @@ const KOKORO_GRADES: Record<string, string> = {
   hm_psi: 'C'
 }
 
-/** Well-known Kokoro voices to offer when none are downloaded yet. */
-const KOKORO_FALLBACK_IDS = ['af_heart', 'af_bella', 'af_nicole', 'bf_emma', 'am_michael', 'bm_george']
+/** Well-known Kokoro voices to offer when none are downloaded yet. Includes the
+ *  Hindi pair (hf_alpha / hm_psi): Kokoro's Hindi frontend is a headline
+ *  capability, and without them a fresh install offers no Hindi voice at all. */
+const KOKORO_FALLBACK_IDS = ['af_heart', 'af_bella', 'af_nicole', 'bf_emma', 'am_michael', 'bm_george', 'hf_alpha', 'hm_psi']
 
 /** Derive display metadata for a Kokoro voice id (`<lang><gender>_<name>`). */
 function kokoroMeta(id: string, downloaded: boolean): VoiceOption {
@@ -115,7 +117,11 @@ export function kokoroSegments(text: string, voice: string): Array<{ text: strin
   return splitByScript(text).map((run) => ({ text: run.text, lang: kokoroLangCode(voice, run.script) }))
 }
 
-/** Enumerate Kokoro voices from the downloaded set (real discovery). */
+/** Enumerate Kokoro voices from the downloaded set (real discovery), unioned
+ *  with the well-known fallback IDs so the catalogue always offers the Hindi
+ *  pair even when only a subset is downloaded (a partial HF cache otherwise
+ *  hides voices the backend can synthesize on demand). The `downloaded` flag
+ *  stays truthful per voice — fallback-only entries read `false`. */
 export function listKokoroVoices(): VoiceOption[] {
   const dir = kokoroVoicesDir()
   if (!dir) return KOKORO_FALLBACK_IDS.map((id) => kokoroMeta(id, false))
@@ -124,7 +130,10 @@ export function listKokoroVoices(): VoiceOption[] {
       .filter((f) => f.endsWith('.pt'))
       .map((f) => f.replace(/\.pt$/, ''))
       .sort()
-    return ids.length > 0 ? ids.map((id) => kokoroMeta(id, true)) : KOKORO_FALLBACK_IDS.map((id) => kokoroMeta(id, false))
+    if (ids.length === 0) return KOKORO_FALLBACK_IDS.map((id) => kokoroMeta(id, false))
+    const downloaded = new Set(ids)
+    const merged = [...ids, ...KOKORO_FALLBACK_IDS.filter((id) => !downloaded.has(id))].sort()
+    return merged.map((id) => kokoroMeta(id, downloaded.has(id)))
   } catch {
     return KOKORO_FALLBACK_IDS.map((id) => kokoroMeta(id, false))
   }
@@ -207,6 +216,32 @@ if __name__ == "__main__":
 `
 
 /** Kokoro — neural, multilingual (the default, best-quality local engine). */
+/**
+ * Reject any voice id that is not a plain Kokoro voice name.
+ *
+ * WHY THIS IS A SECURITY BOUNDARY, not a formatting nicety: the worker hands
+ * `voice` straight to `KPipeline`, which resolves it to
+ * `<voices_dir>/<voice>.pt` and `torch.load`s that path. `voice` is
+ * AGENT-REACHABLE — `synthesize_speech` takes a `voice` argument straight from
+ * model input — so an unvalidated id was a path-traversal primitive into a
+ * pickle deserializer: `voice: "../../../../tmp/anything"` made the worker load
+ * an arbitrary file. Same bug class this codebase already fixed twice elsewhere
+ * (the MCP command validator and the media-path jail), so it is enforced here
+ * rather than trusted.
+ *
+ * A real voice id is `<lang><gender>_<name>` (`af_heart`, `hm_psi`, `zf_xiaobei`)
+ * — lowercase letters, digits and a single underscore. Anything containing a
+ * separator, a dot or a slash cannot be a voice and is refused up front.
+ */
+const KOKORO_VOICE_RE = /^[a-z]{2}_[a-z0-9_]+$/
+
+export function isValidKokoroVoice(voice: string): boolean {
+  const v = (voice ?? '').trim()
+  if (!v || v.length > 64) return false
+  if (v.includes('..') || v.includes('/') || v.includes('\\')) return false
+  return KOKORO_VOICE_RE.test(v)
+}
+
 export class KokoroPlugin extends PythonWorkerPlugin {
   readonly id = 'kokoro'
   readonly label = 'Kokoro — neural, multilingual (best)'
@@ -218,7 +253,14 @@ export class KokoroPlugin extends PythonWorkerPlugin {
   }
 
   protected buildRequest(id: string, text: string, params: SynthParams, out: string): Record<string, unknown> {
-    const voice = params.voice || DEFAULT_KOKORO_VOICE
+    // Validate at the chokepoint (see isValidKokoroVoice). A bad id falls back
+    // to the default voice rather than reaching the worker, so no caller —
+    // agent input included — can steer it at an arbitrary path.
+    const requested = (params.voice || '').trim()
+    const voice = isValidKokoroVoice(requested) ? requested : DEFAULT_KOKORO_VOICE
+    if (requested && !isValidKokoroVoice(requested)) {
+      kokoroLog.warn('refused an invalid Kokoro voice id; using the default', { requested })
+    }
     return { id, out, voice, speed: params.speed, segments: kokoroSegments(text, voice) }
   }
 

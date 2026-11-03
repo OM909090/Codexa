@@ -1,0 +1,5 @@
+src/main/agent/AgentControlCoordinator.ts
+src/main/agent/Orchestrator.ts
+src/main/agent/artifactStream.ts
+src/main/agent/loopDetector.ts
+src/main/agent/types.ts

@@ -1,10 +1,12 @@
 import crypto from 'node:crypto'
-import { createLogger } from '@shared/logger'
+import { createLogger, logEvent } from '@shared/logger'
 import { MULTI_SESSION_WORKSPACES, parseSessionWorkspace, sessionIdForScopeKey, type ChatMessage, type WorkspaceId } from '@shared/types'
 import type { SessionMessage } from '@shared/ipc'
 import { prepareChatAttachments } from './AttachmentGateway'
 import { withCorrelation } from '../core/correlation'
+import { adoptionPreservesIsolation, relationshipsPreserved } from '../state/ownership'
 import { buildSessionHandoff } from '../agent/context/handoff'
+import { buildMigrationDigest } from './migrationDigest'
 import type {
   ChatStartOptions,
   ChatStartResult,
@@ -38,6 +40,15 @@ const QUIESCE_TIMEOUT_MS = 2_000
  * itself is still tracked until it really settles.
  */
 const CANCEL_WATCHDOG_MS = 10_000
+
+/**
+ * How long the model may take to write a migrated session's handover.
+ *
+ * The owner is waiting on the Migrate button, so the call is bounded: past
+ * this deadline the deterministic digest is used instead. A migration must
+ * never hang, and it must never fail outright.
+ */
+const MIGRATION_SUMMARY_TIMEOUT_MS = 45_000
 
 /**
  * Entry point for user-initiated agent turns. Owns per-task AbortControllers
@@ -210,7 +221,16 @@ export class ChatService implements IChatService {
      * the same root even if the owner opens a different folder mid-run. Optional —
      * absent ⇒ the tools keep reading the live holder per call (prior behaviour).
      */
-    private readonly getProjectRoot?: () => string
+    private readonly getProjectRoot?: () => string,
+    /**
+     * The MODEL-WRITTEN handover for a migrated session (see `migrate`).
+     * Injected — the provider lives in the composition root — and optional:
+     * without it the migration falls back to the deterministic digest.
+     */
+    private readonly summarizeMigration?: (
+      input: { title: string; messages: ChatMessage[] },
+      signal: AbortSignal
+    ) => Promise<{ ok: true; summary: string; model?: string } | { ok: false; reason: string }>
   ) {
     log.debug('chat service ready')
     // When a session is restored, adopt it as the active session for its
@@ -244,6 +264,19 @@ export class ChatService implements IChatService {
       }
     })
   }
+
+  /**
+   * Attach the multimodal asset pipeline (§9, E4/E8). Called by the composition
+   * root after the service exists. Absent ⇒ attachments are not registered
+   * (prior behaviour). The hook receives each validated attachment with its
+   * turn scope; it must never throw (the caller guards anyway).
+   */
+  attachMultimodal(
+    hook?: ((att: import('@shared/ipc').ChatAttachment, scope: { workspace: WorkspaceId; conversationId?: string }) => void) | null
+  ): void {
+    if (hook) this.multimodalHook = hook
+  }
+  private multimodalHook?: ((att: import('@shared/ipc').ChatAttachment, scope: { workspace: WorkspaceId; conversationId?: string }) => void) | null
 
   /** Join the queue of `start()` calls for `key` (see {@link startQueue}). */
   private enterStartQueue(key: string): { ready: Promise<void>; release: () => void } {
@@ -297,6 +330,22 @@ export class ChatService implements IChatService {
     const gate = this.enterStartQueue(key)
     const attachmentsReady = prepareChatAttachments(opts?.attachments ?? [])
     attachmentsReady.catch(() => undefined)
+    // §9 ASSET REGISTRATION (E4/E8): register each validated attachment with
+    // its turn scope. Fire-and-forget — registration never blocks or breaks
+    // the turn. The raw `opts.attachments` (not the prepared form) carry the
+    // original name/mime/dataUrl needed for hashing.
+    if (this.multimodalHook && (opts?.attachments ?? []).length > 0) {
+      const hook = this.multimodalHook
+      const atts = opts?.attachments ?? []
+      const scope = { workspace, ...(conversationId ? { conversationId } : {}) }
+      for (const att of atts) {
+        try {
+          hook(att, scope)
+        } catch {
+          // Swallowed — asset registration must not break the turn.
+        }
+      }
+    }
     try {
       await gate.ready
       return await this.startQueued(workspace, text, key, resolvedSessionId, await attachmentsReady, opts)
@@ -430,7 +479,8 @@ export class ChatService implements IChatService {
       this.memory.remember(key, cut, cutRef || undefined)
     }
 
-    const userMessage = images.length > 0 ? { role: 'user' as const, content, images } : { role: 'user' as const, content }
+    const displayBody = opts?.displayText?.trim() ? opts.displayText.trim() : content
+    const userMessage = images.length > 0 ? { role: 'user' as const, content: displayBody, images } : { role: 'user' as const, content: displayBody }
     const hidden = opts?.hidden === true
     if (!hidden) {
       // Persist FIRST so the live-window entry carries its durable row id — the
@@ -459,7 +509,7 @@ export class ChatService implements IChatService {
         type: 'user_message',
         taskId,
         workspace,
-        text,
+        text: opts?.displayText ?? text,
         ...stamp,
         ...(images.length > 0 ? { images } : {})
       })
@@ -492,6 +542,10 @@ export class ChatService implements IChatService {
         taskId,
         workspace,
         prompt: content,
+        // Clean text for titles/goals — the model still gets the full prompt
+        // (with style/relay steering), but titles, episode goals and triviality
+        // checks use the raw user text so internal blocks never leak into the UI.
+        ...(displayBody.trim() ? { displayPrompt: displayBody } : {}),
         signal: controller.signal,
         memoryKey: key,
         sessionId,
@@ -508,7 +562,8 @@ export class ChatService implements IChatService {
         // `activeTaskByKey` entry — `cancel()` clears that map, so the inferred
         // form reported a plain user Stop as "superseded" and skipped the seal
         // that keeps the model from repeating a side effect it already performed.
-        isSuperseded: () => this.superseded.has(taskId)
+        isSuperseded: () => this.superseded.has(taskId),
+        ...(opts?.ownerRelay ? { ownerRelay: true } : {})
       })
     )
       .catch((err: unknown) => {
@@ -902,6 +957,200 @@ export class ChatService implements IChatService {
     }
   }
 
+  /**
+   * MIGRATE a finished session's work into the WORKING session's context.
+   *
+   * The owner picks a past session; its transcript is carried to the MODEL,
+   * which writes the handover ("what this session was doing, what it decided,
+   * what is left"), and that handover is appended to the working session's
+   * transcript AND to its live memory window — WITHOUT starting a turn: a
+   * running agent is never interrupted, and it simply sees the handover in the
+   * context of its next turn.
+   *
+   * The deterministic digest (`migrationDigest.ts`) is the FALLBACK: if the
+   * provider errors, times out or returns nothing usable, the mechanical digest
+   * is injected instead and the migration still succeeds. A handover is never
+   * able to fail outright.
+   */
+  async migrate(
+    sourceSessionId: string,
+    targetWorkspace: WorkspaceId,
+    title?: string,
+    /**
+     * The EXPLICIT destination session.
+     *
+     * WHY THIS EXISTS: without it the destination was ALWAYS "whatever session
+     * is active right now". That is a race, not a contract: the owner could
+     * click Migrate, switch sessions while the summary was being written, and
+     * the handover would land in a conversation they had already left — or in
+     * one they never opened. The summary is now bound to a destination that
+     * was resolved BEFORE the (slow) summarization started, and the binding
+     * is re-verified before the handover is committed.
+     */
+    destinationSessionId?: string
+  ): Promise<{ ok: boolean; message: string }> {
+    try {
+      const msgs = this.session.messages(sourceSessionId)
+      if (!msgs || msgs.length === 0) {
+        return { ok: false, message: 'That session has nothing to migrate.' }
+      }
+      // ── RESOLVE THE DESTINATION FIRST ──────────────────────────────────────
+      // The destination is bound BEFORE the summary is written, so a session
+      // switch during summarization cannot redirect the handover.
+      let sessionId: string | undefined
+      if (destinationSessionId) {
+        // An explicit destination must EXIST and belong to the target
+        // workspace. A destination from another workspace is refused rather
+        // than silently redirected.
+        const owner = this.session.workspaceForSession?.(destinationSessionId)
+        if (owner !== undefined && owner !== targetWorkspace) {
+          return {
+            ok: false,
+            message: `That destination session belongs to the ${owner} workspace, not ${targetWorkspace}.`
+          }
+        }
+        // EXISTENCE: `workspaceForSession` answers undefined for a session it
+        // does not know (deleted, or never existed) and the owning workspace
+        // for one it does. It is the authoritative check — `messages()` returns
+        // an EMPTY array for a session that exists but has no turns yet, so it
+        // cannot distinguish "empty" from "gone".
+        if (owner === undefined && typeof this.session.workspaceForSession === 'function') {
+          return { ok: false, message: 'The destination session no longer exists.' }
+        }
+        sessionId = destinationSessionId
+      } else {
+        const key = this.currentKeyFor(targetWorkspace)
+        sessionId = this.session.sessionForConversation(key) ?? this.session.latestForWorkspace(targetWorkspace)
+      }
+      if (!sessionId) {
+        return {
+          ok: false,
+          message:
+            'There is no working session to migrate into. Open one first, or create a new session, ' +
+            'then migrate again.'
+        }
+      }
+      if (sessionId === sourceSessionId) {
+        return { ok: false, message: 'That is already the working session.' }
+      }
+      // The conversation key the destination's memory lives under. Derived
+      // from the DESTINATION (not from whatever is active now).
+      const key = this.scopeKeyFor(targetWorkspace, sessionId)
+      const label = title?.trim() || sourceSessionId
+      // THE MODEL WRITES THE HANDOVER. The deterministic digest is the fallback.
+      let body = ''
+      let source: 'model' | 'digest' = 'model'
+      const digest = buildMigrationDigest(msgs, label)
+      if (this.summarizeMigration) {
+        const outcome = await this.summarizeWithDeadline({ title: label, messages: msgs })
+        if (outcome.ok) {
+          body = outcome.summary
+        } else {
+          log.warn('migration fell back to the deterministic digest', outcome.reason)
+          body = digest
+          source = 'digest'
+        }
+      } else {
+        body = digest
+        source = 'digest'
+      }
+      // ── RE-VERIFY THE DESTINATION BEFORE COMMITTING ────────────────────────
+      // The summarization above is slow (a model call). The destination may
+      // have been DELETED in the meantime, or the user may have switched away
+      // from it. Appending to a deleted session would either throw or land in
+      // a session the user is no longer looking at.
+      //
+      // The bound destination is NOT re-resolved to "whatever is active now" —
+      // that is exactly the ambiguity this method exists to remove. If the
+      // bound destination is gone, the migration REFUSES rather than redirecting.
+      if (destinationSessionId && destinationSessionId !== sessionId) {
+        return { ok: false, message: 'The destination session changed before the summary was ready. Try again.' }
+      }
+      // The same authoritative existence check as before the summarization:
+      // the destination may have been DELETED while the (slow) model call was
+      // running.
+      const liveOwner = this.session.workspaceForSession?.(sessionId)
+      if (liveOwner === undefined && typeof this.session.workspaceForSession === 'function') {
+        return { ok: false, message: 'The destination session no longer exists — the summary was not applied.' }
+      }
+
+      const note = this.buildMigrationNote(label, body)
+      // The persisted source says WHO wrote the handover, so a restored
+      // transcript shows the same provenance as the live one.
+      const ref = this.session.append(sessionId, note, source === 'model' ? 'migrated-session' : 'migrated-session-digest')
+      this.memory.remember(key, note, ref || undefined)
+      // LIVE: the working session shows the handover immediately, without a
+      // reload — the transcript row alone only appears on the next restore.
+      this.bus.emit('agent:event', {
+        type: 'migrated_session',
+        workspace: targetWorkspace,
+        sessionId,
+        title: label,
+        text: body,
+        source
+      })
+      log.info('migrated a session into the working session', {
+        workspace: targetWorkspace,
+        source: sourceSessionId,
+        target: sessionId,
+        summary: source
+      })
+      return { ok: true, message: body }
+    } catch (err) {
+      log.warn('migrate failed', errMsg(err))
+      return { ok: false, message: 'Could not migrate that session.' }
+    }
+  }
+
+  /**
+   * The note injected into the working session: the handover, framed so the
+   * model reads it as BACKGROUND (not as a new request from the owner) and
+   * acknowledges it in its next reply — the owner asked for the report, so it
+   * has to be asked for explicitly.
+   */
+  private buildMigrationNote(title: string, body: string): ChatMessage {
+    return {
+      role: 'user',
+      content:
+        `**Migrated from the earlier session "${title}"** — context only, not a new request from the owner.\n\n` +
+        `${body}\n\n` +
+        "Treat the above as background: the owner's CURRENT request takes priority. In your next reply, " +
+        'acknowledge this early session summary in one short sentence — what it covered and what that session was ' +
+        'working on — then continue with the current request.'
+    }
+  }
+
+  /**
+   * The model-written handover, bounded by a deadline.
+   *
+   * The owner is waiting on the Migrate button, so the call cannot hang: past
+   * the deadline the signal is aborted and the DETERMINISTIC digest is used
+   * instead. A migration therefore always completes, with the best summary
+   * available at the time.
+   */
+  private async summarizeWithDeadline(
+    input: { title: string; messages: ChatMessage[] }
+  ): Promise<{ ok: true; summary: string; model?: string } | { ok: false; reason: string }> {
+    const summarize = this.summarizeMigration
+    if (!summarize) return { ok: false, reason: 'no summarizer is wired' }
+    const ctl = new AbortController()
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      ctl.abort()
+    }, MIGRATION_SUMMARY_TIMEOUT_MS)
+    const timeoutReason = `the summary did not finish within ${Math.round(MIGRATION_SUMMARY_TIMEOUT_MS / 1000)}s`
+    try {
+      const outcome = await summarize(input, ctl.signal)
+      if (!outcome.ok && timedOut) return { ok: false, reason: timeoutReason }
+      return outcome
+    } catch (err) {
+      return { ok: false, reason: timedOut ? timeoutReason : errMsg(err) }
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
   clearSessionMemory(workspace: WorkspaceId): void {
     // Clear the bare-workspace live window AND any isolated conversation keys
     // under it (`workspace#<conversationId>`) — a WhatsApp/Telegram workspace
@@ -940,6 +1189,30 @@ export class ChatService implements IChatService {
    * Channel conversations resume in the backend without unexpectedly replacing
    * the desktop renderer's currently-open transcript. */
   private adoptConversation(key: string, sessionId: string, workspace: WorkspaceId): void {
+    // ISOLATION GATE (probe 4 — crossWorkspaceIsolation/adoptionPreservesIsolation).
+    // A session adopted here rehydrates its WHOLE transcript into this
+    // conversation's live window, so adopting a session owned by ANOTHER
+    // workspace would graft that workspace's history into this one — a
+    // cross-workspace leak through the restore path (stale binding, retired
+    // workspace, session id reused across surfaces). Refuse fail-closed: warn
+    // loudly and start a FRESH session in this workspace instead of rehydrating
+    // the wrong conversation. Same recovery shape as bindConversationResilient.
+    const owner = this.session.workspaceForSession?.(sessionId)
+    if (owner !== undefined && !adoptionPreservesIsolation(owner, workspace)) {
+      log.warn('refusing cross-workspace session adoption — starting fresh', { key, sessionId, owner, workspace })
+      logEvent('session', 'adoption_refused', { owner, workspace }, 'warn')
+      const fresh = this.session.create(workspace).sessionId
+      this.sessionByKey.set(key, fresh)
+      this.session.bindConversation(key, fresh, workspace)
+      return
+    }
+    // Relationship check (probe 4): for a session-scoped key the embedded
+    // session must agree with the adopted one, else history grafts across
+    // conversations. Fail-loud (warn) but proceed — the isolation gate above
+    // is what refuses; this names the drift for diagnostics.
+    if (!relationshipsPreserved(key, sessionId)) {
+      log.warn('session/scope relationship drift on adoption', { key, sessionId })
+    }
     this.session.ensure(sessionId, workspace)
     this.sessionByKey.set(key, sessionId)
     // Preserve the durable digest while replacing only the live window. Calling

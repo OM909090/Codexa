@@ -1,0 +1,220 @@
+/**
+ * The Agent Workspaces panel.
+ *
+ * Only design tokens are used, so it reads correctly in both themes. The
+ * state colours are the same ones the rest of the app uses for
+ * success/warning/error, so a blocked task looks the same here as it does
+ * in the transcript.
+ */
+.cdx-ws {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
+  overflow-y: auto;
+  background: var(--cdx-bg-base);
+  color: var(--cdx-text-primary);
+  font-family: var(--cdx-font-sans);
+  font-size: var(--cdx-text-body-sm);
+}
+.cdx-ws__empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--cdx-space-2);
+  padding: var(--cdx-space-6) var(--cdx-space-4);
+  color: var(--cdx-text-faint);
+  text-align: center;
+  line-height: 1.5;
+}
+.cdx-ws__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--cdx-space-2) var(--cdx-space-3);
+  border-bottom: 1px solid var(--cdx-border-subtle);
+  color: var(--cdx-text-secondary);
+  font-size: var(--cdx-text-micro);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.cdx-ws__count { color: var(--cdx-text-faint); }
+.cdx-ws__list { display: flex; flex-direction: column; }
+.cdx-ws__row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--cdx-space-1);
+  width: 100%;
+  padding: var(--cdx-space-2) var(--cdx-space-3);
+  border: 0;
+  border-bottom: 1px solid var(--cdx-border-subtle);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.cdx-ws__row:hover { background: var(--cdx-bg-raised); }
+.cdx-ws__row-head { display: flex; align-items: center; gap: var(--cdx-space-2); min-width: 0; }
+.cdx-ws__row-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.cdx-ws__row-stage { color: var(--cdx-text-faint); font-size: var(--cdx-text-micro); }
+.cdx-ws__row-stage.off { color: var(--cdx-state-warning-text); }
+.cdx-ws__row-branch {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-1);
+  color: var(--cdx-text-muted);
+  font-size: var(--cdx-text-micro);
+}
+.cdx-ws__row-commits { margin-left: auto; font-family: var(--cdx-font-mono); opacity: 0.75; }
+.cdx-ws__row-notes { color: var(--cdx-text-faint); font-size: var(--cdx-text-micro); }
+.cdx-ws__rail { display: flex; gap: 3px; margin-top: 2px; }
+.cdx-ws__rail-dot {
+  width: 14px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--cdx-border-subtle);
+}
+.cdx-ws__rail-dot.on { background: var(--cdx-accent); }
+.cdx-ws__more {
+  padding: var(--cdx-space-1) var(--cdx-space-3);
+  border: 0;
+  background: transparent;
+  color: var(--cdx-text-faint);
+  font: inherit;
+  font-size: var(--cdx-text-micro);
+  text-align: left;
+  cursor: pointer;
+}
+.cdx-ws__more:hover { color: var(--cdx-text-secondary); }
+.cdx-ws__review {
+  border-top: 1px solid var(--cdx-border-subtle);
+  padding: var(--cdx-space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--cdx-space-2);
+}
+.cdx-ws__review-head { display: flex; align-items: center; gap: var(--cdx-space-2); }
+.cdx-ws__review-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cdx-ws__review-stat { font-family: var(--cdx-font-mono); font-size: var(--cdx-text-micro); }
+.cdx-ws__close { border: 0; background: transparent; color: var(--cdx-text-faint); cursor: pointer; padding: 0; }
+.cdx-ws__close:hover { color: var(--cdx-text-primary); }
+.cdx-ws__message { color: var(--cdx-text-muted); font-size: var(--cdx-text-micro); line-height: 1.45; }
+.cdx-ws__files {
+  max-height: 220px;
+  overflow-y: auto;
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-input);
+}
+.cdx-ws__file {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  padding: 3px var(--cdx-space-2);
+  font-size: var(--cdx-text-micro);
+}
+.cdx-ws__file-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--cdx-font-mono);
+}
+.cdx-ws__file-status { color: var(--cdx-text-faint); }
+.cdx-ws__file-binary { color: var(--cdx-text-faint); font-style: italic; }
+.cdx-ws__file-count { font-family: var(--cdx-font-mono); }
+.cdx-ws__add { color: var(--cdx-state-success-text); }
+.cdx-ws__del { color: var(--cdx-state-error-text); }
+.cdx-ws__conflicts { display: flex; flex-direction: column; gap: var(--cdx-space-1); }
+.cdx-ws__conflict {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--cdx-space-1);
+  color: var(--cdx-state-warning-text);
+  font-size: var(--cdx-text-micro);
+  line-height: 1.4;
+}
+.cdx-ws__actions { display: flex; align-items: center; gap: var(--cdx-space-2); flex-wrap: wrap; }
+.cdx-ws__btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px var(--cdx-space-2);
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-input);
+  background: transparent;
+  color: var(--cdx-text-secondary);
+  font: inherit;
+  font-size: var(--cdx-text-micro);
+  cursor: pointer;
+}
+.cdx-ws__btn:hover:not(:disabled) { background: var(--cdx-bg-raised); color: var(--cdx-text-primary); }
+.cdx-ws__btn:disabled { opacity: 0.45; cursor: default; }
+.cdx-ws__btn.primary { border-color: var(--cdx-accent); color: var(--cdx-accent); }
+.cdx-ws__btn.danger:hover:not(:disabled) { color: var(--cdx-state-error-text); }
+.cdx-ws__target {
+  flex: 1;
+  min-width: 90px;
+  height: 26px;
+  padding: 0 var(--cdx-space-2);
+  font: inherit;
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-primary);
+  background: var(--cdx-input-bg);
+  border: 1px solid var(--cdx-input-border);
+  border-radius: var(--cdx-radius-input);
+}
+.cdx-ws__checks { display: flex; flex-direction: column; gap: var(--cdx-space-1); }
+.cdx-ws__check {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-muted);
+}
+.cdx-ws__check.ok { color: var(--cdx-state-success-text); }
+.cdx-ws__check.err { color: var(--cdx-state-error-text); }
+.cdx-ws__check pre {
+  margin: 0;
+  flex: 1;
+  min-width: 0;
+  max-height: 140px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-faint);
+}
+.cdx-ws__promotion {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--cdx-space-1);
+  padding: var(--cdx-space-2);
+  border-radius: var(--cdx-radius-input);
+  font-size: var(--cdx-text-micro);
+  line-height: 1.45;
+}
+.cdx-ws__promotion.ok { background: var(--cdx-bg-raised); color: var(--cdx-state-success-text); }
+.cdx-ws__promotion.err { background: var(--cdx-bg-raised); color: var(--cdx-state-error-text); }
+.cdx-ws__preserved { color: var(--cdx-text-faint); }
+.cdx-ws__preserved code { font-family: var(--cdx-font-mono); }
+/* The state classes are NAMESPACED.
+   They used to be bare `.ok` / `.warn` / `.err` / `.spin` in a
+   component-scoped stylesheet — which applies to the WHOLE document once the
+   panel is mounted, and collided with the identical bare classes in
+   `Settings.css` and `KnowledgeView.css`. The panel's own file already used
+   the `cdx-ws__` prefix everywhere else. */
+.cdx-ws__icon.spin { animation: cdx-ws-spin 1s linear infinite; }
+@keyframes cdx-ws-spin { to { transform: rotate(360deg); } }
+.cdx-ws__icon.ok { color: var(--cdx-state-success-text); }
+.cdx-ws__icon.warn { color: var(--cdx-state-warning-text); }
+.cdx-ws__icon.err { color: var(--cdx-state-error-text); }

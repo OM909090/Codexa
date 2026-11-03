@@ -29,14 +29,16 @@ describe('composition-root lifecycle wiring', () => {
       [
         'const searchEngine = container.register(KEYS.searchEngine',
         "container.registerDisposable('search'",
+        'const extractEngine = container.register(KEYS.extractEngine',
+        "container.registerDisposable('extract'",
         'const updateService ='
       ],
-      ['const knowledge = container.register(', "container.registerDisposable('knowledge'", 'tools.registerAll(createKnowledgeTools'],
+      ['const knowledge = container.register(', "container.registerDisposable('knowledge'", 'const episodes ='],
       ['const episodes = container.register(', "container.registerDisposable('episodes'", 'const recipes ='],
       ['const mcp = container.register(KEYS.mcp', "container.registerDisposable('mcp'", '// Marketplace:'],
       ['const voice = container.register(KEYS.voice', "container.registerDisposable('voice'", '// Fully-offline'],
       ['const terminal = container.register(KEYS.terminal', "container.registerDisposable('terminal'", 'const telegram ='],
-      ['const telegram = container.register(KEYS.telegram', "container.registerDisposable('telegram'", "bus.on('settings:changed'"],
+      ['const telegram = container.register(KEYS.telegram', "container.registerDisposable('telegram'", "bus.on('settings:changed', () => { void telegram.reconfigure() })"],
       ['const whatsapp = container.register(', "container.registerDisposable('whatsapp'", 'const fileTransfer ='],
       ['const fanout = container.register(KEYS.fanout', "container.registerDisposable('fanout'", 'fanout.start()']
     ]

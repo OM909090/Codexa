@@ -1,66 +1,87 @@
+/* =============================================================================
+ * Codexa Browser — Floating Unpinned Vertex-Curved Glass Design
+ * Luxury dark glassmorphism, continuous squircle curvature, and responsive
+ * spring hover feedback matching the primary sidebar language.
+ * ===========================================================================*/
+
 .cdx-browser {
   display: flex;
   flex-direction: column;
   height: 100%;
   min-height: 0;
-  background: var(--cdx-bg-base, #0f1117);
+  padding: 8px 10px 12px 6px;
+  gap: 8px;
+  box-sizing: border-box;
+  background: transparent;
+  overflow: hidden;
 }
 
+/* ── Floating Browser Header Chrome Bar ──────────────────────────────────── */
 .cdx-browser__chrome {
   display: flex;
   align-items: center;
   gap: var(--cdx-space-2, 8px);
-  padding: var(--cdx-space-2, 8px) var(--cdx-space-3, 12px);
-  border-bottom: 1px solid var(--cdx-border-default, rgba(255, 255, 255, 0.08));
+  padding: 10px 16px;
+  background: linear-gradient(180deg, rgba(22, 22, 30, 0.85) 0%, rgba(13, 13, 19, 0.90) 100%);
+  backdrop-filter: blur(28px) saturate(140%);
+  -webkit-backdrop-filter: blur(28px) saturate(140%);
+  border-radius: 18px; /* Vertex curve */
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 
+    0 12px 32px -6px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
   flex-shrink: 0;
-  /* Let the address row shrink within the browser column so its children can
-     compress rather than push the view wider at narrow widths (Req 2.28). */
   min-width: 0;
 }
 
 .cdx-browser__nav {
   display: flex;
-  gap: 2px;
+  gap: 4px;
 }
 
 .cdx-browser__btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
-  border: none;
-  border-radius: var(--cdx-radius-sm, 6px);
+  width: 32px;
+  height: 32px;
+  border: 1px solid transparent;
+  border-radius: 8px; /* Vertex curve */
   background: transparent;
   color: var(--cdx-text-secondary, #b1bac4);
   cursor: pointer;
-  transition: background 120ms ease, color 120ms ease;
+  transition: all 160ms ease;
 }
 .cdx-browser__btn:hover:not(:disabled) {
-  background: var(--cdx-interactive-hover, rgba(255, 255, 255, 0.06));
-  color: var(--cdx-text-primary, #e6edf3);
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.08);
+  color: #ffffff;
 }
 .cdx-browser__btn:disabled {
   opacity: 0.35;
   cursor: default;
 }
 .cdx-browser__btn--close:hover:not(:disabled) {
-  background: var(--cdx-state-error-soft, rgba(239, 68, 68, 0.15));
-  color: var(--cdx-state-error, #ef4444);
+  background: rgba(239, 68, 68, 0.16);
+  color: #f87171;
+  border-color: rgba(239, 68, 68, 0.25);
 }
 
 /* Visual clip / inspector trigger */
 .cdx-browser__btn--clip:hover:not(:disabled) {
-  background: var(--cdx-accent-soft, rgba(255, 255, 255, 0.08));
-  color: var(--cdx-text-primary, #e6edf3);
+  background: rgba(139, 92, 246, 0.15);
+  border-color: rgba(139, 92, 246, 0.3);
+  color: #ffffff;
 }
 .cdx-browser__btn--clip.active {
-  color: var(--cdx-accent-secondary, #8b5cf6);
-  background: var(--cdx-accent-secondary-soft, rgba(139, 92, 246, 0.16));
+  color: #ffffff;
+  background: rgba(139, 92, 246, 0.22);
+  border-color: rgba(167, 139, 250, 0.5);
+  box-shadow: 0 0 14px rgba(139, 92, 246, 0.35);
   animation: cdx-clip-pulse 1.4s var(--cdx-ease-in-out, ease-in-out) infinite;
 }
 @keyframes cdx-clip-pulse {
-  0%, 100% { box-shadow: 0 0 0 0 var(--cdx-accent-secondary-soft, rgba(139, 92, 246, 0.16)); }
+  0%, 100% { box-shadow: 0 0 0 0 rgba(139, 92, 246, 0.25); }
   50% { box-shadow: 0 0 0 4px transparent; }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -69,21 +90,21 @@
 
 .cdx-browser__url {
   flex: 1;
-  /* Shrink below the input's intrinsic (~20ch) width so the address bar fits a
-     narrow browser view; no-op at wide widths where flex:1 fills the row. */
   min-width: 0;
-  height: 32px;
-  padding: 0 var(--cdx-space-3, 12px);
-  border: 1px solid var(--cdx-border-default, rgba(255, 255, 255, 0.08));
-  border-radius: var(--cdx-radius-full, 999px);
-  background: var(--cdx-bg-surface, #161b22);
+  height: 34px;
+  padding: 0 14px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 9999px; /* Pill */
+  background: rgba(255, 255, 255, 0.035);
   color: var(--cdx-text-primary, #e6edf3);
   font-size: 13px;
   outline: none;
+  transition: all 180ms ease;
 }
 .cdx-browser__url:focus {
-  border-color: var(--cdx-border-strong);
-  box-shadow: var(--cdx-focus-ring);
+  background: rgba(255, 255, 255, 0.055);
+  border-color: rgba(167, 139, 250, 0.45);
+  box-shadow: 0 0 14px rgba(139, 92, 246, 0.22);
 }
 
 .cdx-browser__title {
@@ -95,39 +116,43 @@
   color: var(--cdx-text-tertiary, #8b949e);
 }
 
+/* ── Floating Viewport Container ─────────────────────────────────────────── */
 .cdx-browser__viewport {
   position: relative;
   flex: 1;
   min-height: 0;
-  /* The native WebContentsView is layered on top of this region by the main
-     process; the background only shows through before first navigation. */
   background: #ffffff;
+  border-radius: 20px; /* Vertex curve */
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 
+    0 16px 40px -8px rgba(0, 0, 0, 0.55),
+    0 4px 14px rgba(0, 0, 0, 0.3);
 }
 
-/* Live agent-control glow: while the agent is driving the page, an INSET ring +
-   soft outer glow frames the viewport. Because the native view sits above this
-   region, the ring is drawn with an inset box-shadow (paints over the view's
-   inner edge) plus an outer glow on the surrounding chrome, so the cue is
-   visible without needing DOM on top of the native view. */
+/* Live agent-control glow */
 .cdx-browser__viewport--controlling {
   box-shadow:
     inset 0 0 0 2px var(--cdx-accent-secondary, #8b5cf6),
-    inset 0 0 16px 0 var(--cdx-accent-secondary-soft, rgba(139, 92, 246, 0.35)),
-    0 0 0 1px var(--cdx-accent-secondary, #8b5cf6);
+    inset 0 0 16px 0 rgba(139, 92, 246, 0.35),
+    0 0 0 1px var(--cdx-accent-secondary, #8b5cf6),
+    0 20px 48px -8px rgba(0, 0, 0, 0.65);
   animation: cdx-browser-control 1.5s var(--cdx-ease-in-out, ease-in-out) infinite;
 }
 @keyframes cdx-browser-control {
   0%, 100% {
     box-shadow:
       inset 0 0 0 2px var(--cdx-accent-secondary, #8b5cf6),
-      inset 0 0 12px 0 var(--cdx-accent-secondary-soft, rgba(139, 92, 246, 0.28)),
-      0 0 0 1px var(--cdx-accent-secondary, #8b5cf6);
+      inset 0 0 12px 0 rgba(139, 92, 246, 0.28),
+      0 0 0 1px var(--cdx-accent-secondary, #8b5cf6),
+      0 20px 48px -8px rgba(0, 0, 0, 0.65);
   }
   50% {
     box-shadow:
       inset 0 0 0 2px var(--cdx-accent-secondary, #8b5cf6),
-      inset 0 0 22px 2px var(--cdx-accent-secondary-soft, rgba(139, 92, 246, 0.5)),
-      0 0 0 1px var(--cdx-accent-secondary, #8b5cf6);
+      inset 0 0 22px 2px rgba(139, 92, 246, 0.5),
+      0 0 0 1px var(--cdx-accent-secondary, #8b5cf6),
+      0 24px 54px -6px rgba(0, 0, 0, 0.75);
   }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -136,9 +161,7 @@
   }
 }
 
-/* Live view-only mirror of an external browser (BrowserOS) the agent drives.
-   Fills the viewport, purely presentational (no pointer interaction) — the user
-   watches; the agent drives via MCP tools, not by clicking here. */
+/* Live view-only mirror */
 .cdx-browser__mirror {
   position: absolute;
   inset: 0;
@@ -157,89 +180,4 @@
   object-fit: contain;
   display: block;
   -webkit-user-drag: none;
-}
-.cdx-browser__mirror-badge {
-  position: absolute;
-  top: 10px;
-  right: 10px;
-  padding: 4px 10px;
-  border-radius: var(--cdx-radius-full, 999px);
-  background: rgba(18, 18, 24, 0.82);
-  color: #fff;
-  font-size: var(--cdx-text-caption, 11.5px);
-  font-weight: 500;
-  letter-spacing: 0.02em;
-  box-shadow: var(--cdx-shadow-md, 0 2px 8px rgba(0, 0, 0, 0.4));
-}
-
-.cdx-browser__placeholder {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  background: var(--cdx-bg-base, #0f1117);
-  color: var(--cdx-text-tertiary, #8b949e);
-}
-.cdx-browser__placeholder p {
-  margin: 0;
-  font-size: var(--cdx-text-body-lg);
-  font-weight: 600;
-  color: var(--cdx-text-secondary, #b1bac4);
-}
-.cdx-browser__placeholder span {
-  font-size: var(--cdx-text-body-sm);
-}
-
-.cdx-spin {
-  animation: cdx-spin 1s linear infinite;
-}
-@keyframes cdx-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-/* ── Visual clip overlay (screenshot drag-select) ─────────────────────────── */
-.cdx-clip {
-  position: absolute;
-  inset: 0;
-  z-index: var(--cdx-z-overlay, 500);
-  cursor: crosshair;
-  overflow: hidden;
-  background: var(--cdx-bg-void);
-  user-select: none;
-  animation: cdx-fade-in var(--cdx-duration-fast, 120ms) var(--cdx-ease-out, ease);
-}
-.cdx-clip__shot {
-  width: 100%;
-  height: 100%;
-  object-fit: fill;
-  display: block;
-  pointer-events: none;
-  -webkit-user-drag: none;
-}
-.cdx-clip__hint {
-  position: absolute;
-  top: 12px;
-  left: 50%;
-  transform: translateX(-50%);
-  padding: 6px 14px;
-  border-radius: var(--cdx-radius-full, 999px);
-  background: rgba(18, 18, 24, 0.92);
-  color: #fff;
-  font-size: var(--cdx-text-caption, 11.5px);
-  font-weight: 500;
-  pointer-events: none;
-  box-shadow: var(--cdx-shadow-lg);
-}
-.cdx-clip__box {
-  position: absolute;
-  border: 2px solid var(--cdx-accent-secondary, #8b5cf6);
-  background: var(--cdx-accent-secondary-soft, rgba(139, 92, 246, 0.16));
-  box-shadow: 0 0 0 100000px rgba(8, 8, 12, 0.45);
-  border-radius: var(--cdx-radius-xs, 4px);
-  pointer-events: none;
 }

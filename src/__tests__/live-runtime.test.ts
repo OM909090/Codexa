@@ -93,19 +93,6 @@ function harness(workerRoute: Route) {
   const session = new SessionService(null, bus)
   const memory = new MemoryService(null)
   const approval = { request: vi.fn(async () => true), respond: vi.fn() }
-  const remembered: unknown[] = []
-  const fakeRemember: Tool = {
-    name: 'remember',
-    description: 'save a fact',
-    workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
-    destructive: false,
-    inputSchema: { type: 'object', properties: { text: { type: 'string' } } },
-    run: async (input) => {
-      remembered.push(input)
-      return { text: 'saved' }
-    }
-  }
-  tools.register(fakeRemember)
   tools.registerAll(createFileTools(() => wsData, undefined, () => false, undefined, () => currentSandbox()))
   const seen: Array<{ sys: string; tools: string[] }> = []
   const mainRoute: Route = (_sys, msgs) => {
@@ -145,7 +132,7 @@ function harness(workerRoute: Route) {
   orch.attachLive({ hooks: supervisor, leases: broker })
   const { sessionId } = session.create('assistant')
   const mainKey = `assistant#${sessionId}`
-  return { base, wsData, bus, events, tools, session, memory, approval, remembered, seen, orch, store, broker, supervisor, sessionId, mainKey }
+  return { base, wsData, bus, events, tools, session, memory, approval, seen, orch, store, broker, supervisor, sessionId, mainKey }
 }
 
 async function runMain(h: ReturnType<typeof harness>, text: string, taskId = 'main-1'): Promise<void> {
@@ -195,7 +182,6 @@ describe('main assistant → background task → question → answer → report'
         outsidePath = path.join(path.dirname(path.dirname(sys.match(/working folder is (\S+) —/)?.[1] ?? '/x/y')), 'escape.txt')
         return [
           ...call('w3', 'write_file', { path: outsidePath, content: 'nope' }),
-          ...call('w4', 'remember', { text: 'owner likes B' }),
           { type: 'stop' }
         ]
       }
@@ -242,10 +228,6 @@ describe('main assistant → background task → question → answer → report'
     const results = h.events.filter((e): e is Extract<AgentEvent, { type: 'tool_result' }> => e.type === 'tool_result')
     expect(results.find((e) => e.toolId === 'w3')?.result).toMatch(/outside the folders this task may write/)
 
-    // POLICY: owner memory is the main's job — the worker's `remember` was refused.
-    expect(results.find((e) => e.toolId === 'w4')?.result).toMatch(/not available to a background task/)
-    expect(h.remembered).toEqual([])
-
     // The answer reached the worker as a tool result, attributed to the owner.
     expect(results.find((e) => e.toolId === 'w5')?.result).toMatch(/from the owner.*price/)
 
@@ -271,12 +253,11 @@ describe('main assistant → background task → question → answer → report'
     await done
     const mainSeen = h.seen.find((s) => s.sys.includes('<live_conversation>'))!
     const workerSeen = h.seen.find((s) => s.sys.includes('BACKGROUND TASK #'))!
-    expect(mainSeen.tools).toEqual(expect.arrayContaining(['delegate_task', 'check_tasks', 'answer_subagent', 'steer_task', 'cancel_task', 'remember', 'read_file']))
+    expect(mainSeen.tools).toEqual(expect.arrayContaining(['delegate_task', 'check_tasks', 'answer_subagent', 'steer_task', 'cancel_task', 'read_file']))
     expect(mainSeen.tools).not.toContain('write_file')
     expect(mainSeen.tools).not.toContain('report_progress')
     expect(mainSeen.tools).not.toContain('load_tools')
     expect(workerSeen.tools).toEqual(expect.arrayContaining(['report_progress', 'ask_parent', 'write_file', 'read_file']))
-    expect(workerSeen.tools).not.toContain('remember')
     expect(workerSeen.tools).not.toContain('delegate_task')
     // The worker is told where it may act — its real folders.
     const task = h.store.list(h.mainKey)[0]!
@@ -559,7 +540,17 @@ describe('TaskStore', () => {
 
   it('persists to SQLite with the shipped schema and survives a "restart" as interrupted', () => {
     const SRC = readFileSync(fileURLToPath(new URL('../main/core/DatabaseService.ts', import.meta.url)), 'utf8')
-    expect(SRC).toMatch(/const SCHEMA_VERSION = 33/)
+    // 33 shipped the live_tasks/live_task_events DDL asserted below; v34 added the
+    // call tables, so the pin moves with the schema the file actually ships.
+    //
+    // A FLOOR, not an exact match. This used to pin the literal version, which
+    // meant every unrelated schema bump (35, 36, …) failed a test about live-task
+    // persistence — and the version it named had already gone stale in the tree,
+    // so it was already red before any of those bumps. What this test actually
+    // cares about is that the DDL below exists at SOME version at or above the one
+    // that introduced it.
+    const version = Number(/const SCHEMA_VERSION = (\d+)/.exec(SRC)?.[1])
+    expect(version).toBeGreaterThanOrEqual(34)
     const ddl = (table: string): string => {
       const head = `CREATE TABLE IF NOT EXISTS ${table} (`
       const start = SRC.indexOf(head)
@@ -606,7 +597,6 @@ describe('TaskStore', () => {
 describe('live policy and prompts', () => {
   it('keeps each role to its tools', () => {
     expect(mainMayUse('delegate_task')).toBe(true)
-    expect(mainMayUse('remember_owner')).toBe(true)
     expect(mainMayUse('write_file')).toBe(false)
     expect(mainMayUse('browser_engine_start')).toBe(false)
     expect(workerMayUse('write_file', [])).toBe(true)
@@ -615,7 +605,7 @@ describe('live policy and prompts', () => {
     expect(workerMayUse('mcp__cua-driver__click', ['computer'])).toBe(true)
     expect(workerMayUse('whatsapp_send_message', [])).toBe(false)
     expect(workerMayUse('whatsapp_send_message', ['messaging'])).toBe(true)
-    for (const never of ['remember', 'forget', 'ask_questions', 'swarm_dispatch', 'delegate_task', 'schedule_wake', 'install_mcp_server']) {
+    for (const never of ['ask_questions', 'swarm_dispatch', 'delegate_task', 'schedule_wake', 'install_mcp_server']) {
       expect(workerMayUse(never, ['computer', 'messaging', 'project_write'])).toBe(false)
     }
     expect(isLiveOnlyTool('report_progress')).toBe(true)
@@ -623,7 +613,7 @@ describe('live policy and prompts', () => {
   })
 
   it('the main prompt is generated from the real catalog — nothing it cannot do', () => {
-    const noDevices = buildCapabilityManifest(['read_file', 'write_file', 'parallel_web_search', 'remember'], ['read_file', 'remember'])
+    const noDevices = buildCapabilityManifest(['read_file', 'write_file', 'parallel_web_search'], ['read_file'])
     const p1 = mainAssistantPrompt(noDevices)
     expect(p1).not.toMatch(/real browser/)
     expect(p1).toMatch(/computer — not available in this workspace/)

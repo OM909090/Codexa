@@ -685,14 +685,18 @@ export class ProviderGateway {
     // "new models don't show after refresh" symptom. `listModels()` itself keeps
     // NO in-memory copy of the list (it re-fetches on every call), so this closes
     // the last place staleness could hide.
+    //
+    // No auth header when the key is empty: public catalogs (opencode's) reject
+    // an empty Bearer as invalid credentials instead of serving anonymously.
+    const headers: Record<string, string> = {
+      'Cache-Control': 'no-cache',
+      Pragma: 'no-cache'
+    }
+    if (apiKey.trim() !== '') headers['Authorization'] = `Bearer ${apiKey.trim()}`
     return fetch(url, {
       method: 'GET',
       cache: 'no-store',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Cache-Control': 'no-cache',
-        Pragma: 'no-cache'
-      },
+      headers,
       signal: AbortSignal.timeout(MODELS_TIMEOUT_MS)
     })
   }

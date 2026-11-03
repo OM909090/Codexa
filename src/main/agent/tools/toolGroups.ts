@@ -49,7 +49,7 @@ export const LAZY_GROUPS: ReadonlyArray<{ id: LazyGroupId; label: string; summar
   { id: 'video', label: 'Remotion renders', summary: 'Remotion motion-graphics renders — remotion_start, then mcp__remotion-studio__*' },
   { id: 'swarm', label: 'subagents', summary: 'subagents that work in their own context — swarm_dispatch (+ swarm_map for a codebase)' },
   { id: 'documents', label: 'PDF/DOCX, whiteboard, artifacts', summary: 'create/read PDF and DOCX, the whiteboard, shared artifacts' },
-  { id: 'extras', label: 'scheduling, recipes, owner memory, knowledge upkeep, issue reports', summary: 'schedule_wake, recipes, remember_owner/contact, forget, knowledge_neighbors, verify_knowledge, report_issue' },
+  { id: 'extras', label: 'scheduling, issue reports', summary: 'schedule_wake, report_issue' },
   { id: 'skills', label: 'skill marketplace', summary: 'install NEW skills — search_skill_marketplace, install_marketplace_skill, discover_skill_repos, install_skill_repo' },
   { id: 'mcp', label: 'MCP servers', summary: 'configured MCP server tools, and discover/inspect/install_mcp_server' }
 ]
@@ -108,25 +108,15 @@ const SKILL_GROWTH_TOOLS: ReadonlySet<string> = new Set([
 
 /**
  * `extras` — situational tools, lazy so they cost nothing on the steps that do not
- * use them. `verify_knowledge` and `report_issue` joined when a catalog audit found
- * them in the CORE set at ~700 tokens of schema between them, re-sent on every
- * step of every turn for actions a run takes rarely. Each is disclosed just in
- * time instead: search_knowledge / recall name verify_knowledge exactly when a
- * result is stale, and the owner prompts' `<issue_reporting>` line names
- * report_issue. (A registered tool still runs if called before its group is
- * loaded — the Orchestrator gates on registration, not on the offered catalog.)
+ * use them. `report_issue` joined when a catalog audit found it
+ * in the CORE set re-sent on every step of every turn for an action a run takes
+ * rarely. It is disclosed just in time instead: the owner prompts'
+ * `<issue_reporting>` line names report_issue. (A registered tool still runs if
+ * called before its group is loaded — the Orchestrator gates on registration,
+ * not on the offered catalog.)
  */
 const EXTRAS_TOOLS: ReadonlySet<string> = new Set([
-  'remember_owner',
-  'remember_contact',
-  'remember_coding_style',
-  'forget',
-  'knowledge_neighbors',
-  'verify_knowledge',
   'report_issue',
-  'list_recipes',
-  'run_recipe',
-  'save_recipe',
   'schedule_wake'
 ])
 
@@ -134,6 +124,11 @@ const EXTRAS_TOOLS: ReadonlySet<string> = new Set([
  * The lazy group a tool belongs to, or `null` when the tool is CORE (always
  * offered). Prefix-matched groups first (the big, unmistakable families), then
  * the explicit name sets. Unknown ⇒ CORE.
+ *
+ * MCP DOMAIN selectors (`mcp:<server>` / `mcp:<server>:<domain>`) are NOT groups
+ * returned here — `toolGroupOf('mcp__x__y')` stays `'mcp'` so every existing
+ * caller (idle-expiry, menus, counts) keeps working. Domain narrowing happens in
+ * {@link toolVisibleForGroups} via the `partitioned` set the caller passes.
  */
 export function toolGroupOf(name: string): LazyGroupId | null {
   // BrowserOS's own MCP tools are BROWSER tools — group them with the built-in
@@ -173,41 +168,183 @@ export function isCoreTool(name: string): boolean {
  * everywhere else.
  *
  * WhatsApp: the whatsapp MCP read tools (`mcp__whatsapp__*` — search the chat,
- * look a contact up, get older messages) and `remember_contact` are what EVERY
- * WhatsApp turn needs to ground itself and to learn who it is talking to. Behind
- * the lazy `mcp` / `extras` groups the model never saw them: the prompt taught
- * them by name, the schemas were absent, and the agent concluded it had no way to
- * look anything up. On the assistant workspace they stay lazy (rarely needed there).
+ * look a contact up, get older messages) ground EVERY WhatsApp turn. Behind the
+ * lazy `mcp` group the model never saw them: the prompt taught them by name, the
+ * schemas were absent, and the agent concluded it had no way to look anything
+ * up. On the assistant workspace they stay lazy (rarely needed there).
  */
 export function isWorkspaceCoreTool(name: string, workspace: string | undefined): boolean {
-  if (workspace === 'whatsapp') return name.startsWith('mcp__whatsapp__') || name === 'remember_contact'
+  if (workspace === 'whatsapp') return name.startsWith('mcp__whatsapp__')
   return false
 }
+
+/**
+ * MCP server id → the lazy group that IS that engine.
+ *
+ * The ids are written out here (rather than imported from the engine modules)
+ * for the same reason the name prefixes above are: this module is imported by
+ * the tool registry and the orchestrator, and the engines import the registry —
+ * an import back would close the cycle. The ids are the same constants the
+ * engines pass to `mcp.connect` (`cua-driver`, `browseros`, `remotion-studio`).
+ */
+const ENGINE_GROUP_SERVERS: ReadonlyMap<string, LazyGroupId> = new Map([
+  ['cua-driver', 'computer'],
+  ['browseros', 'browser'],
+  ['remotion-studio', 'video']
+])
 
 /**
  * Whether a tool definition should be offered this turn, given the set of lazy
  * groups activated for the conversation. `activeGroups === undefined` means "no
  * gating" (the full catalog) — used by subagents/tests and any caller that has
  * not opted into lazy loading.
+ *
+ * `partitioned` names the MCP servers whose tools load BY DOMAIN (see
+ * `MCP_DOMAIN_PARTITION_THRESHOLD`): for those servers a blanket `mcp` does NOT
+ * admit their tools — only `mcp:<server>` (the whole server) or
+ * `mcp:<server>:<domain>` (one domain) does. Servers outside the set keep the
+ * legacy behavior (`mcp` admits all their tools). Non-MCP tools are unaffected.
  */
 export function toolVisibleForGroups(
   name: string,
   activeGroups: ReadonlySet<string> | undefined,
-  workspace?: string
+  workspace?: string,
+  partitioned?: ReadonlySet<string>
 ): boolean {
   if (activeGroups === undefined) return true
   if (isWorkspaceCoreTool(name, workspace)) return true
+  const mcpSel = mcpSelectorOf(name)
   const group = toolGroupOf(name)
+  // A PARTITIONED server's tools are admitted ONLY by an explicit server or
+  // domain selector — blanket `mcp` never floods them. Without a partition set
+  // (legacy callers: subagents, tests, ToolRegistry without inventory) the old
+  // blanket-`mcp` behavior applies so nothing silently vanishes.
+  if (mcpSel && partitioned && partitioned.has(mcpSel.server)) {
+    // …EXCEPT for an ENGINE server's own group. The partition exists so a big
+    // GENERIC server cannot flood the catalog; but the driver/browser/video
+    // groups exist precisely to surface one engine's tools, and the group
+    // summary, the tool description, the system prompt and the app's own
+    // "unknown tool" recovery all promise that they arrive together.
+    //
+    // WITHOUT this exemption the flow breaks exactly when the agent follows
+    // it: Cua Driver crossed the partition threshold (36 tools), so
+    // `load_tools(["computer"])` showed the three lifecycle tools and HID the
+    // driving tools behind `mcp:cua-driver` — the agent could start the
+    // driver and then not see a single one of its tools.
+    const engineGroup = ENGINE_GROUP_SERVERS.get(mcpSel.server)
+    if (engineGroup && group === engineGroup) return activeGroups.has(engineGroup)
+    return (
+      activeGroups.has(`mcp:${mcpSel.server}`) ||
+      activeGroups.has(`mcp:${mcpSel.server}:${mcpSel.domain}`)
+    )
+  }
   return group === null || activeGroups.has(group)
 }
 
-/** Normalize a caller-supplied list into the set of KNOWN lazy group ids. */
-export function normalizeGroups(input: unknown): LazyGroupId[] {
+/**
+ * Google Workspace (`workspace-mcp`) service names — the values its `--tools`
+ * flag accepts. v2 names tools VERB-first (`search_gmail_messages`,
+ * `create_calendar`), so the legacy "prefix before the first underscore" rule
+ * yields ~25 verb buckets (`get`, `manage`, `list`…) instead of services.
+ * Matching the service as a whole token / token-segment first recovers the real
+ * partition (`gmail`, `drive`, …); anything without one keeps the prefix rule.
+ *
+ * SINGULAR ≠ PLURAL: several services also appear in tool names in singular
+ * form (`modify_sheet_values`, `get_page_thumbnail`), so the matcher covers
+ * those aliases too and maps them back to the canonical `--tools` name
+ * (`sheet` → `sheets`, `slide` → `slides`, `doc` → `docs`, `form` → `forms`,
+ * `task` → `tasks`, `contact` → `contacts`, `event` → `calendar`).
+ * The canonical name is what the domain index prints AND what `mcp:<server>:`
+ * selectors accept — one vocabulary on both sides, or gating and inventory
+ * disagree about what a domain names.
+ *
+ * Shared by `mcpSelectorOf` (visibility gating) and `McpService.mcpToolDomain`
+ * (inventory) so both agree — two domain rules would admit in one place what the
+ * other names differently. The shared `start_google_auth` helper matches no
+ * service and falls through on purpose: it is one tool the owner runs once, not
+ * a domain worth loading.
+ */
+export const WORKSPACE_SERVICE_DOMAINS: ReadonlyArray<string> = [
+  'gmail', 'drive', 'calendar', 'docs', 'sheets', 'chat',
+  'forms', 'slides', 'tasks', 'contacts', 'search', 'appscript'
+]
+
+/**
+ * Singular/token aliases mapped to their canonical `--tools` service name.
+ * Checked only when no canonical name matched, and only as whole `_`-separated
+ * tokens (so `task` matches `manage_task` but never `multitask_x`).
+ */
+const WORKSPACE_SERVICE_ALIASES: Readonly<Record<string, string>> = {
+  sheet: 'sheets',
+  slide: 'slides',
+  doc: 'docs',
+  form: 'forms',
+  task: 'tasks',
+  contact: 'contacts',
+  event: 'calendar',
+  events: 'calendar',
+  spreadsheet: 'sheets',
+  presentation: 'slides',
+  message: 'chat',
+  space: 'chat',
+  script: 'appscript',
+  deployment: 'appscript',
+  trigger: 'appscript'
+}
+
+/**
+ * The Workspace service a server-local tool name belongs to, or undefined when
+ * it carries no service token. Pure — exported for McpService + tests.
+ */
+export function serviceDomainOf(serverLocalName: string): string | undefined {
+  const raw = (serverLocalName ?? '').trim().toLowerCase()
+  if (!raw) return undefined
+  for (const svc of WORKSPACE_SERVICE_DOMAINS) {
+    if (raw === svc || raw.startsWith(`${svc}_`) || raw.endsWith(`_${svc}`) || raw.includes(`_${svc}_`)) {
+      return svc
+    }
+  }
+  for (const token of raw.split('_')) {
+    const hit = WORKSPACE_SERVICE_ALIASES[token]
+    if (hit) return hit
+  }
+  return undefined
+}
+
+/**
+ * Parse a namespaced MCP tool name into its server + domain selectors.
+ * Returns undefined for non-MCP names. The server id here is the SANITIZED
+ * prefix segment (dots → underscores); callers comparing against live server
+ * ids must sanitize the same way (see `mcpServerIdForSelector` in McpService).
+ * The domain prefers a Workspace service token (`serviceDomainOf`) and falls
+ * back to the prefix-before-underscore rule — the same order
+ * `McpService.mcpToolDomain` uses, so gating and inventory agree.
+ */
+export function mcpSelectorOf(name: string): { server: string; domain: string } | undefined {
+  const m = /^mcp__([^_](?:[^_]|_(?!_))*)__(.+)$/.exec(name)
+  if (!m) return undefined
+  const tool = m[2] as string
+  const domain = serviceDomainOf(tool) ?? prefixDomainOf(tool)
+  return { server: m[1] as string, domain }
+}
+
+/** Legacy rule: the prefix before the first underscore, lowercased. */
+function prefixDomainOf(tool: string): string {
+  const us = tool.indexOf('_')
+  return (us <= 0 ? 'general' : tool.slice(0, us) || 'general').toLowerCase()
+}
+
+/**
+ * Normalize a caller-supplied list into the set of KNOWN lazy group ids PLUS
+ * MCP domain selectors (`mcp:<server>` / `mcp:<server>:<domain>`).
+ */
+export function normalizeGroups(input: unknown): Array<LazyGroupId | string> {
   const raw = Array.isArray(input) ? input : typeof input === 'string' ? [input] : []
-  const seen = new Set<LazyGroupId>()
+  const seen = new Set<LazyGroupId | string>()
   for (const g of raw) {
     const s = String(g).trim().toLowerCase()
-    if (LAZY_GROUP_IDS.has(s)) seen.add(s as LazyGroupId)
+    if (LAZY_GROUP_IDS.has(s)) seen.add(s)
+    else if (/^mcp:[a-z0-9_-]+(?::[a-z0-9-]+)?$/.test(s)) seen.add(s)
   }
   return [...seen]
 }

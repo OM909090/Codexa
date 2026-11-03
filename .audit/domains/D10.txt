@@ -1,0 +1,13 @@
+src/main/agent/tools/builtin/TransferTools.ts
+src/main/services/WhatsAppBridge.ts
+src/main/services/allowlist.ts
+src/main/services/contactMessages.ts
+src/main/services/phoneCountry.ts
+src/main/services/signalLogFilter.ts
+src/main/services/waJid.ts
+src/main/services/whatsapp/waContext.ts
+src/main/services/whatsapp/waRuntime.ts
+src/main/services/whatsapp/waStore.ts
+src/main/services/whatsapp/waTranscripts.ts
+src/main/services/whatsappGates.ts
+src/main/transfer/FileTransferService.ts

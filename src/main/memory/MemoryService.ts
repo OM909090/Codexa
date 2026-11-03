@@ -25,7 +25,8 @@ import { report } from '../core/ErrorReporter'
 import type { IMemoryService, IDatabaseService, MessageRef, WatermarkStore, WindowSeed } from '../contracts'
 import { tokenService, estimateMessageTokens } from '../provider/TokenService'
 import { DIGEST_BUDGET_BASELINE, fitTextToTokens } from '../agent/context/volatileBudget'
-import { createLogger } from '@shared/logger'
+import { createLogger, logEvent } from '@shared/logger'
+import { relationshipsPreserved } from '../state/ownership'
 
 const log = createLogger('memory:service')
 
@@ -298,6 +299,17 @@ export class MemoryService implements IMemoryService {
     for (const seed of seeds) {
       const validated = seed?.message ? this.validateMessage(seed.message) : null
       if (!validated) continue
+      // RELATIONSHIP gate (probe 4 — relationshipsPreserved). A seed carrying
+      // another session's ref adopted into a session-scoped key grafts that
+      // session's history onto this conversation. Skip the grafted seed loudly
+      // (warn + count) rather than silently mixing histories; the restore still
+      // proceeds with the seeds that belong here.
+      const refSession = validRef(seed.ref) ? seed.ref.sessionId : undefined
+      if (refSession && !relationshipsPreserved(key, refSession)) {
+        log.warn('adoptWindow: refusing seed from another session (history graft)', { key, refSession })
+        logEvent('memory', 'adoption_seed_refused', { refSession }, 'warn')
+        continue
+      }
       entries.push(validRef(seed.ref) ? { m: validated, ref: { sessionId: seed.ref.sessionId, id: seed.ref.id } } : { m: validated })
     }
     const window = this.trim(key, entries)
@@ -884,6 +896,26 @@ export class MemoryService implements IMemoryService {
   private flushDigest(key: string): boolean {
     const rendered = this.digests.get(key)
     if (rendered === undefined || !this.store) return false
+    // A digest that renders to NOTHING (or only whitespace) is not a durable
+    // summary of the rows it is about to cover. `saveSummary` deliberately
+    // no-ops on empty text so a transient empty render cannot wipe a good file —
+    // which means the write "succeeds" without persisting anything. Reporting
+    // true here then advanced the compaction watermark anyway, so the evicted
+    // rows were dropped from the window, never replayed after a restart, and
+    // never summarised either. That is silent, permanent loss of exactly the
+    // turns that had just fallen out of the live window — the worst possible
+    // moment to lose them. An empty digest must leave the watermark alone.
+    if (!rendered.trim()) {
+      report({
+        code: 'memory.digest_empty',
+        source: 'memory',
+        severity: 'warning',
+        userMessage: 'A conversation summary came out empty; older turns are being kept in the live window instead of being summarised away.',
+        error: `the digest for scope "${key}" rendered empty, so its rows stay in the window`,
+        recoverable: true
+      })
+      return false
+    }
     try {
       this.store.saveSummary(key, rendered)
       return true

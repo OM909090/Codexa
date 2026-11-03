@@ -25,6 +25,7 @@ import {
 } from 'lucide-react'
 import type { ModelInfo, DeepPartial } from '@shared/ipc'
 import type { VoiceOption, VoiceEngineInfo, CloudTtsProbe } from '@shared/types'
+import { VoiceBenchmarkPanel } from './VoiceBenchmarkPanel'
 import { isSecretSet, type Settings as SettingsType } from '@shared/settings'
 import { codexa, hasBridge } from '../lib/api'
 import { errorText } from '../lib/format'
@@ -47,6 +48,7 @@ type TabId =
   | 'telegram'
   | 'whatsapp'
   | 'search'
+  | 'memory'
   | 'computer'
   | 'about'
 
@@ -57,6 +59,7 @@ const TABS: { id: TabId; label: string; icon: typeof Key }[] = [
   { id: 'telegram', label: 'Telegram', icon: Send },
   { id: 'whatsapp', label: 'WhatsApp', icon: MessageCircle },
   { id: 'search', label: 'Search', icon: Search },
+  { id: 'memory', label: 'Memory', icon: Info },
   { id: 'computer', label: 'Computer', icon: Cpu },
   { id: 'about', label: 'About', icon: Info }
 ]
@@ -65,9 +68,15 @@ const TABS: { id: TabId; label: string; icon: typeof Key }[] = [
 const NIM_BASE_URL = 'https://integrate.api.nvidia.com/v1'
 /** Neutral fallback for the "Custom / OpenRouter" preset. */
 const OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1'
+/** OpenCode inference endpoint (documented free + paid catalog). */
+const OPENCODE_BASE_URL = 'https://opencode.ai/inference/v1'
 /** Is the active provider NVIDIA NIM? (matches the hosted-inference host). */
 function isNimBase(url: string): boolean {
   return url.toLowerCase().includes('integrate.api.nvidia.com')
+}
+/** Is this OpenCode's inference endpoint? */
+function isOpencodeBase(url: string): boolean {
+  return url.toLowerCase().includes('opencode.ai/inference')
 }
 
 /**
@@ -121,6 +130,11 @@ export function Settings() {
   // half-typed id is never saved as the active model.
   const modelListId = useId()
   const [modelDraft, setModelDraft] = useState('')
+  const [embedTesting, setEmbedTesting] = useState(false)
+  const [embedTestResult, setEmbedTestResult] = useState<{ reachable: boolean; latencyMs?: number; model?: string; dim?: number; error?: string } | null>(null)
+  const [embedStats, setEmbedStats] = useState<Record<string, unknown> | null>(null)
+  const [reindexing, setReindexing] = useState(false)
+  const [reindexResult, setReindexResult] = useState<string | null>(null)
   const providerModel = settings?.provider.model
   // The chat/subagent model dropdowns list CHAT models only — a provider like
   // NVIDIA NIM returns embedding/image/rerank models in the same /models list.
@@ -179,6 +193,38 @@ export function Settings() {
     void loadModels()
     return () => clearModelRetry()
   }, [loadModels, clearModelRetry])
+
+  const handleTestEmbeddings = useCallback(async () => {
+    if (!hasBridge || typeof codexa.testEmbeddings !== 'function') return
+    setEmbedTesting(true)
+    setEmbedTestResult(null)
+    try {
+      const res = await codexa.testEmbeddings()
+      setEmbedTestResult(res)
+      if (typeof codexa.getEmbeddingsStats === 'function') {
+        const stats = await codexa.getEmbeddingsStats()
+        setEmbedStats(stats)
+      }
+    } catch (err) {
+      setEmbedTestResult({ reachable: false, error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      setEmbedTesting(false)
+    }
+  }, [hasBridge])
+
+  const handleReindex = useCallback(async () => {
+    if (!hasBridge || typeof codexa.reindexKnowledge !== 'function') return
+    setReindexing(true)
+    setReindexResult(null)
+    try {
+      const stats = await codexa.reindexKnowledge()
+      setReindexResult(`Re-indexed ${stats.nodes} nodes, ${stats.edges} edges.`)
+    } catch (err) {
+      setReindexResult(`Re-index failed: ${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      setReindexing(false)
+    }
+  }, [hasBridge])
 
   // Re-fetch the model list when the provider CONNECTION changes (type, base URL,
   // or whether a key is set) — not on every settings change.
@@ -281,6 +327,8 @@ export function Settings() {
   // When NIM is the active provider, surface a live connection state derived
   // purely from the existing model-fetch signals (no extra probe).
   const nimActive = settings.provider.type === 'nvidia'
+  const opencodeActive = settings.provider.type === 'opencode'
+  const customActive = settings.provider.type === 'custom'
   const nimStatus = modelsLoading
     ? { kind: 'loading' as const, text: 'Connecting to NVIDIA NIM…' }
     : models.length > 0
@@ -355,16 +403,17 @@ export function Settings() {
               </button>
               <button
                 type="button"
-                className={`cdx-preset ${nimActive ? '' : 'active'}`}
-                aria-pressed={!nimActive}
+                className={`cdx-preset ${customActive ? 'active' : ''}`}
+                aria-pressed={customActive}
                 onClick={() => {
                   // Preserve an existing custom endpoint; only reset to the
-                  // neutral default when switching away from NVIDIA's fixed URL.
-                  const nextBase = isNimBase(settings.provider.baseURL)
+                  // neutral default when switching away from NVIDIA's fixed URL
+                  // or the 9Router gateway.
+                  const nextBase = isNimBase(settings.provider.baseURL) || isOpencodeBase(settings.provider.baseURL)
                     ? OPENROUTER_BASE_URL
                     : settings.provider.baseURL
                   // Reset the stored model when the provider identity actually
-                  // changes (type nvidia→custom, or the base URL changes) so a
+                  // changes (type nvidia/opencode→custom, or the base URL changes) so a
                   // now-invalid id can't be sent to the new endpoint.
                   const switching =
                     settings.provider.type !== 'custom' || nextBase !== settings.provider.baseURL
@@ -383,6 +432,33 @@ export function Settings() {
                 <span className="cdx-preset__body">
                   <span className="cdx-preset__name">Custom / OpenRouter</span>
                   <span className="cdx-preset__meta">Any OpenAI-compatible endpoint</span>
+                </span>
+              </button>
+              <button
+                type="button"
+                className={`cdx-preset ${opencodeActive ? 'active' : ''}`}
+                aria-pressed={opencodeActive}
+                onClick={() => {
+                  // OpenCode inference (Console). Pins the documented base; the
+                  // model catalog is public but chat needs a Console Bearer key
+                  // (free models bill $0). Reset stored models on switch so a
+                  // previous provider's id can't 404 the new endpoint.
+                  const switching = settings.provider.type !== 'opencode' || settings.provider.baseURL !== OPENCODE_BASE_URL
+                  setBaseUrlDraft(OPENCODE_BASE_URL)
+                  void commit({
+                    provider: {
+                      type: 'opencode',
+                      baseURL: OPENCODE_BASE_URL,
+                      wireFormat: 'auto',
+                      ...(switching ? { model: '', subAgentModel: '' } : {})
+                    }
+                  })
+                }}
+              >
+                <span className="cdx-preset__icon"><Cpu size={16} /></span>
+                <span className="cdx-preset__body">
+                  <span className="cdx-preset__name">OpenCode</span>
+                  <span className="cdx-preset__meta">opencode.ai/inference · free models $0</span>
                 </span>
               </button>
             </div>
@@ -423,7 +499,9 @@ export function Settings() {
               hint={
                 nimActive
                   ? 'Locked to NVIDIA NIM’s hosted inference endpoint.'
-                  : 'Any OpenAI-compatible endpoint (must expose /models and /messages).'
+                  : opencodeActive
+                    ? 'Model list is public; chat needs a Console key (opencode.ai/console) — free models bill $0, paid need credits. Jev uses /systemone, which Codexa does not speak.'
+                    : 'Any OpenAI-compatible endpoint (must expose /models and /messages).'
               }
             >
               <input
@@ -675,7 +753,7 @@ export function Settings() {
                 and an English-only ear can only ever produce English text. */}
             <Field
               label="STT model (local source)"
-              hint="The LOCAL faster-whisper model — used when Speech-to-text source is Local (falls back to whisper.cpp). Multilingual models understand Hindi and English — the .en models understand English ONLY, whatever voice you pick. Cloud STT uses the model configured on the server instead."
+              hint="The LOCAL faster-whisper model — used when Speech-to-text source is Local (falls back to whisper.cpp). Multilingual models understand Hindi and English — the .en models understand English ONLY, whatever voice you pick. Cloud STT uses the model configured on the server instead. Run 'Measure all ears' below to see what each one costs on this CPU before choosing — `small` and above can saturate the machine."
             >
               <select
                 className="cdx-input"
@@ -685,15 +763,15 @@ export function Settings() {
                 <optgroup label="Multilingual — Hindi + English">
                   <option value="tiny">tiny — fastest, roughest</option>
                   <option value="base">base — fast (recommended)</option>
-                  <option value="small">small — more accurate (best for Hindi)</option>
-                  <option value="medium">medium — slower, accurate</option>
-                  <option value="large-v3">large-v3 — best, slowest</option>
+                  <option value="small">small — more accurate (best for Hindi) — heavy on CPU</option>
+                  <option value="medium">medium — slower, accurate — very heavy on CPU</option>
+                  <option value="large-v3">large-v3 — best, slowest — far too heavy for this CPU</option>
                 </optgroup>
                 <optgroup label="English only — cannot transcribe Hindi">
                   <option value="tiny.en">tiny.en — fastest</option>
                   <option value="base.en">base.en — fast</option>
-                  <option value="small.en">small.en — more accurate</option>
-                  <option value="medium.en">medium.en — slower, accurate</option>
+                  <option value="small.en">small.en — more accurate — heavy on CPU</option>
+                  <option value="medium.en">medium.en — slower, accurate — very heavy on CPU</option>
                 </optgroup>
               </select>
             </Field>
@@ -722,6 +800,121 @@ export function Settings() {
               onCommit={(n) => commit({ voice: { sttTimeoutMs: n } })}
             />
           </Section>
+        )}
+
+        {tab === 'voice' && (
+          <Section title="Voice calls" subtitle="When an agent may ring your paired Android phone, and for how long. Takes effect on the next call — never interrupts a live one.">
+            <ToggleField
+              label="Agent-initiated calls"
+              hint="Master switch. When off, every agent call request is refused with an explanation — the agent carries on without calling."
+              checked={settings.calls.agentCallsEnabled}
+              onChange={(v) => commit({ calls: { agentCallsEnabled: v } })}
+            />
+            <Field
+              label="Workspaces allowed to call"
+              hint="Comma-separated workspace ids (e.g. assistant, code). Empty = every workspace may call. Unknown ids are ignored."
+            >
+              <input
+                className="cdx-input"
+                value={(settings.calls.allowedWorkspaces ?? []).join(', ')}
+                placeholder="empty = all workspaces"
+                onBlur={(e) => {
+                  const list = e.target.value.split(',').map((w) => w.trim()).filter((w) => w.length > 0)
+                  void commit({ calls: { allowedWorkspaces: list } })
+                }}
+              />
+            </Field>
+            <ToggleField
+              label="Quiet hours"
+              hint="Suppress agent calls during a local-time window, e.g. overnight. Urgent calls still wait unless the bypass below is on."
+              checked={settings.calls.quietHours !== null}
+              onChange={(v) => commit({ calls: { quietHours: v ? { start: 22, end: 7 } : null } })}
+            />
+            {settings.calls.quietHours !== null && (
+              <>
+                <NumberField
+                  label="Quiet from (hour, 0–23)"
+                  hint="Local hour calls stop being placed. 22 = 10pm."
+                  value={settings.calls.quietHours.start}
+                  min={0}
+                  max={23}
+                  onCommit={(n) => commit({ calls: { quietHours: { start: n, end: settings.calls.quietHours?.end ?? 7 } } })}
+                />
+                <NumberField
+                  label="Quiet until (hour, 0–23)"
+                  hint="Local hour calls resume. 7 = 7am. A window like 22→7 wraps past midnight."
+                  value={settings.calls.quietHours.end}
+                  min={0}
+                  max={23}
+                  onCommit={(n) => commit({ calls: { quietHours: { start: settings.calls.quietHours?.start ?? 22, end: n } } })}
+                />
+                <ToggleField
+                  label="Urgent calls bypass quiet hours"
+                  hint="Off by default: an agent that can mark everything urgent has no quiet hours at all."
+                  checked={settings.calls.allowUrgentBypassQuietHours}
+                  onChange={(v) => commit({ calls: { allowUrgentBypassQuietHours: v } })}
+                />
+              </>
+            )}
+            <NumberField
+              label="Max concurrent calls"
+              hint="How many calls may hold audio at once; extras queue. 1–8."
+              value={settings.calls.maxConcurrentCalls}
+              min={1}
+              max={8}
+              onCommit={(n) => commit({ calls: { maxConcurrentCalls: n } })}
+            />
+            <NumberField
+              label="Max call duration (minutes)"
+              hint="A live call is ended after this long. 1–240 minutes."
+              value={Math.round(settings.calls.maxCallDurationMs / 60_000)}
+              min={1}
+              max={240}
+              onCommit={(n) => commit({ calls: { maxCallDurationMs: n * 60_000 } })}
+            />
+            <NumberField
+              label="Cooldown between calls (seconds)"
+              hint="Minimum gap between two agent calls in one workspace. 0 = no cooldown."
+              value={Math.round(settings.calls.cooldownMs / 1000)}
+              min={0}
+              max={3600}
+              onCommit={(n) => commit({ calls: { cooldownMs: n * 1000 } })}
+            />
+            <NumberField
+              label="Rate limit: max calls"
+              hint="At most this many agent calls per workspace in the window below, regardless of priority. 1–1000."
+              value={settings.calls.rateLimitMax}
+              min={1}
+              max={1000}
+              onCommit={(n) => commit({ calls: { rateLimitMax: n } })}
+            />
+            <NumberField
+              label="Rate limit window (minutes)"
+              hint="Sliding window for the cap above. 1–1440 minutes."
+              value={Math.round(settings.calls.rateLimitWindowMs / 60_000)}
+              min={1}
+              max={1440}
+              onCommit={(n) => commit({ calls: { rateLimitWindowMs: n * 60_000 } })}
+            />
+            <NumberField
+              label="Ring timeout (seconds)"
+              hint="How long the phone rings before it counts as missed. 5–300 seconds."
+              value={Math.round(settings.calls.ringTimeoutMs / 1000)}
+              min={5}
+              max={300}
+              onCommit={(n) => commit({ calls: { ringTimeoutMs: n * 1000 } })}
+            />
+            <ToggleField
+              label="Retain call transcripts"
+              hint="When off, no transcript rows are stored at all — the conversation still happens, but nothing is kept."
+              checked={settings.calls.retainTranscripts}
+              onChange={(v) => commit({ calls: { retainTranscripts: v } })}
+            />
+          </Section>
+        )}
+
+        {tab === 'voice' && (
+          <CallsPanel />
         )}
 
         {tab === 'appearance' && (
@@ -849,10 +1042,10 @@ export function Settings() {
             />
             <NumberField
               label="Group context depth"
-              hint="How many recent group messages the agent is given as context when summoned (0–100)."
+              hint="How many recent group messages seed the agent when summoned (0–500, default 500 = full thread). DMs always carry the full conversation; later turns add everything since the last reply."
               value={settings.whatsapp.groupContextDepth}
               min={0}
-              max={100}
+              max={500}
               onCommit={(n) => commit({ whatsapp: { groupContextDepth: n } })}
             />
           </Section>
@@ -888,7 +1081,207 @@ export function Settings() {
               max={50}
               onCommit={(n) => commit({ search: { maxResults: n } })}
             />
+            <TextField
+              label="Crawl4AI endpoint"
+              hint="Local Crawl4AI extraction engine for web_extract (rendered, boilerplate-free markdown). Empty disables it and web_extract falls back to direct fetch."
+              value={settings.search.extractEndpoint}
+              placeholder="http://localhost:11235"
+              onCommit={(v) => commit({ search: { extractEndpoint: v } })}
+            />
+            <SecretField
+              label="Crawl4AI token"
+              hint="Stored locally and encrypted. Auto-generated when the managed container launches; paste your own container's token if you run Crawl4AI yourself."
+              saved={isSecretSet(settings.search.extractToken)}
+              placeholder="paste the Crawl4AI API token"
+              revealable
+              onCommit={(v) => commit({ search: { extractToken: v } })}
+            />
           </Section>
+        )}
+
+        {tab === 'memory' && (
+          <>
+          <Section title="Memory" subtitle="Conversation memory and the local embedding layer that makes recall match by meaning, not just keywords.">
+            <ToggleField
+              label="Semantic recall (local embeddings)"
+              hint="Blend a LOCAL embedding-similarity score into knowledge recall so relevant facts surface even when worded differently. Fully offline (BAAI/bge-small-en-v1.5) — no provider, no cost. Off or uninstalled ⇒ pure keyword recall."
+              checked={settings.limits.semanticRecall}
+              onChange={(v) => commit({ limits: { semanticRecall: v } })}
+            />
+            <ToggleField
+              label="Knowledge fabric (LightRAG + Qdrant)"
+              hint="Graph-RAG + hybrid-vector retrieval behind the knowledge gateway. Off by default and self-disabling when Qdrant/LightRAG are unreachable (falls back to the built-in SQLite graph). Turn on after npm run setup:knowledge-fabric."
+              checked={settings.knowledgeFabric.enabled}
+              onChange={(v) => commit({ knowledgeFabric: { enabled: v } })}
+            />
+            <TextField
+              label="Qdrant URL"
+              hint="Local Qdrant instance (loopback). Collection defaults to codexa_knowledge."
+              value={settings.knowledgeFabric.qdrant.url}
+              placeholder="http://127.0.0.1:6333"
+              onCommit={(v) => commit({ knowledgeFabric: { qdrant: { url: v } } })}
+            />
+            <TextField
+              label="LightRAG host:port"
+              hint="Local LightRAG server (managed sidecar when autostart is on)."
+              value={`${settings.knowledgeFabric.lightrag.host}:${settings.knowledgeFabric.lightrag.port}`}
+              placeholder="127.0.0.1:9621"
+              onCommit={(v) => {
+                const [host, port] = v.split(':')
+                commit({
+                  knowledgeFabric: {
+                    lightrag: {
+                      ...(host?.trim() ? { host: host.trim() } : {}),
+                      ...(port && Number.isFinite(Number(port)) ? { port: Number(port) } : {})
+                    }
+                  }
+                })
+              }}
+            />
+            <NumberField
+              label="Knowledge context budget (tokens)"
+              hint="Token budget for the cross-session knowledge block pinned into the prompt. Larger = more recall, higher cost."
+              value={settings.limits.knowledgeContextTokenBudget}
+              min={0}
+              max={8000}
+              onCommit={(n) => commit({ limits: { knowledgeContextTokenBudget: n } })}
+            />
+            <NumberField
+              label="Past-experience budget (tokens)"
+              hint="Token budget for the prior successes/failures block. 0 disables it."
+              value={settings.limits.experienceTokenBudget}
+              min={0}
+              max={4000}
+              onCommit={(n) => commit({ limits: { experienceTokenBudget: n } })}
+            />
+          </Section>
+          <Section
+            title="Cloud embeddings"
+            subtitle="Vector embeddings for the unified knowledge graph (ingestion, re-indexing, retrieval). Local is the default offline path; a cloud provider adds higher-quality vectors at API cost. Sources are always archived first — an embedding outage never loses a message (lexical fallback)."
+          >
+            <Field label="Embedding provider" hint="Local = built-in offline model (384-dim, no key, no cost). Cloud providers need a key + matching dimension.">
+              <select
+                className="cdx-input"
+                value={settings.embeddings.provider}
+                onChange={(e) =>
+                  commit({ embeddings: { provider: e.target.value as SettingsType['embeddings']['provider'] } })
+                }
+              >
+                <option value="local">Local (offline, default)</option>
+                <option value="openai">OpenAI</option>
+                <option value="azure-openai">Azure OpenAI</option>
+                <option value="voyage">Voyage AI</option>
+                <option value="cohere">Cohere</option>
+                <option value="ollama">Ollama (local server)</option>
+                <option value="custom">Custom (OpenAI-compatible)</option>
+              </select>
+            </Field>
+            {settings.embeddings.provider !== 'local' && (
+              <>
+                <TextField
+                  label="Embedding model"
+                  hint="Model id for the provider (e.g. text-embedding-3-small, voyage-3, embed-english-v3.0, nomic-embed-text)."
+                  value={settings.embeddings.model}
+                  placeholder="text-embedding-3-small"
+                  onCommit={(v) => commit({ embeddings: { model: v.trim() || 'text-embedding-3-small' } })}
+                />
+                <SecretField
+                  label="API key"
+                  hint="Stored locally and encrypted, never logged. Leave blank to keep the saved key (Ollama needs none)."
+                  saved={isSecretSet(settings.embeddings.apiKey)}
+                  placeholder="sk-…"
+                  revealable
+                  onCommit={(v) => commit({ embeddings: { apiKey: v } })}
+                />
+                <TextField
+                  label="Base URL (optional)"
+                  hint="Custom endpoint. Blank ⇒ provider default (Azure: your resource endpoint; Ollama: http://localhost:11434)."
+                  value={settings.embeddings.baseUrl}
+                  placeholder="https://api.openai.com"
+                  onCommit={(v) => commit({ embeddings: { baseUrl: v.trim() } })}
+                />
+                {settings.embeddings.provider === 'azure-openai' && (
+                  <TextField
+                    label="Deployment id"
+                    hint="Azure OpenAI deployment name for the embedding model."
+                    value={settings.embeddings.deploymentId}
+                    placeholder="text-embedding-3-small"
+                    onCommit={(v) => commit({ embeddings: { deploymentId: v.trim() } })}
+                  />
+                )}
+                <NumberField
+                  label="Vector dimension"
+                  hint="Must match the model's output (e.g. 1536 for text-embedding-3-small, 1024 for Voyage/Cohere, 384 for local). Mismatched writes are refused — changing models requires a re-index."
+                  value={settings.embeddings.dim}
+                  min={1}
+                  max={8192}
+                  onCommit={(n) => commit({ embeddings: { dim: n } })}
+                />
+                <NumberField
+                  label="Batch size"
+                  hint="Texts per embed request. Lower it on rate-limit errors."
+                  value={settings.embeddings.batchSize}
+                  min={1}
+                  max={2048}
+                  onCommit={(n) => commit({ embeddings: { batchSize: n } })}
+                />
+                <ToggleField
+                  label="Local fallback"
+                  hint="Fall back to the local embedder + lexical retrieval when the cloud provider is unreachable. Off ⇒ retrieval waits for the cloud (not recommended)."
+                  checked={settings.embeddings.localFallback}
+                  onChange={(v) => commit({ embeddings: { localFallback: v } })}
+                />
+                <ToggleField
+                  label="Allow insecure (non-HTTPS) endpoint"
+                  hint="Only for private-network endpoints (e.g. LAN Ollama over HTTP). Never enable for public providers — keys would travel in cleartext."
+                  checked={settings.embeddings.allowInsecure}
+                  onChange={(v) => commit({ embeddings: { allowInsecure: v } })}
+                />
+                <div style={{ display: 'flex', gap: 10, marginTop: 14, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="cdx-btn"
+                    disabled={embedTesting}
+                    onClick={() => void handleTestEmbeddings()}
+                  >
+                    {embedTesting ? 'Testing connection…' : 'Test connection'}
+                  </button>
+                  <button
+                    type="button"
+                    className="cdx-btn"
+                    disabled={reindexing}
+                    onClick={() => void handleReindex()}
+                  >
+                    {reindexing ? 'Re-indexing graph…' : 'Re-index Knowledge Graph'}
+                  </button>
+                  {embedTestResult && (
+                    <span
+                      style={{
+                        padding: '4px 8px',
+                        borderRadius: 4,
+                        fontSize: 12,
+                        background: embedTestResult.reachable ? 'rgba(34, 197, 94, 0.15)' : 'rgba(239, 68, 68, 0.15)',
+                        color: embedTestResult.reachable ? '#22c55e' : '#ef4444'
+                      }}
+                    >
+                      {embedTestResult.reachable
+                        ? `Connected (${embedTestResult.latencyMs}ms, dim: ${embedTestResult.dim})`
+                        : `Failed: ${embedTestResult.error || 'unreachable'}`}
+                    </span>
+                  )}
+                  {reindexResult && (
+                    <span style={{ fontSize: 12, opacity: 0.85 }}>{reindexResult}</span>
+                  )}
+                </div>
+                {embedStats && (
+                  <div style={{ marginTop: 10, fontSize: 12, opacity: 0.75 }}>
+                    Embedding provider stats: {Number(embedStats.calls ?? 0)} calls, {Number(embedStats.successes ?? 0)} successes, avg latency: {Number(embedStats.avgLatencyMs ?? 0)}ms
+                  </div>
+                )}
+              </>
+            )}
+          </Section>
+          </>
         )}
 
         {tab === 'computer' && (
@@ -1660,6 +2053,16 @@ function VoiceStudio({ voice, commit }: { voice: SettingsType['voice']; commit: 
 
   const setEngine = (id: string): void => void commit({ voice: { engine: id } })
 
+  // Fallback candidates: every engine that can actually speak right now, minus
+  // the remote one (it cannot fall back to itself) and the selected one. A
+  // stored value that is no longer in this list (engine uninstalled) is still
+  // rendered — silently rewriting it would erase a choice the user may want back
+  // — but it is flagged, because the runtime will go quiet rather than guess.
+  const fallbackChoices = engines.filter((e) => e.available && e.id !== CLOUD_ENGINE_ID && e.id !== voice.engine)
+  const fallbackEngine = voice.ttsFallbackEngine || 'none'
+  const fallbackStale =
+    fallbackEngine !== 'none' && !engines.some((e) => e.id === fallbackEngine && e.available)
+
   const speakDemoFallback = (id: string): boolean => {
     if (typeof window === 'undefined' || !window.speechSynthesis) return false
     const v = allVoices.find((x) => x.id === id)
@@ -1765,6 +2168,34 @@ function VoiceStudio({ voice, commit }: { voice: SettingsType['voice']; commit: 
         <p className="cdx-field__hint cdx-vwarn">{active.error}</p>
       )}
 
+      {/* The TTS half of the cloud story. Speech-to-text has always fallen back to
+          local Whisper when the server is down; speech did not, so a dead tunnel
+          meant silence. The substitute is chosen from the same discovered catalog
+          as the engine itself — which is the whole point: Kokoro speaks Hindi and
+          Kitten does not, so only the user knows which trade-off they want. */}
+      {isCloud && (
+        <Field
+          label="Fallback engine"
+          hint="If the cloud server is unreachable, speak this line with the engine chosen here instead of going silent. It is retried per line, so a server that comes back is picked up on the next sentence. Leave as None to keep replies silent while the server is down."
+        >
+          <select
+            className="cdx-input"
+            value={fallbackEngine}
+            onChange={(e) => commit({ voice: { ttsFallbackEngine: e.target.value } })}
+          >
+            <option value="none">None — stay silent while the server is down</option>
+            {fallbackChoices.map((e) => (
+              <option key={e.id} value={e.id}>{e.label}</option>
+            ))}
+          </select>
+          {fallbackStale && (
+            <p className="cdx-field__hint cdx-vwarn">
+              The saved fallback “{voice.ttsFallbackEngine}” isn’t available right now — replies will go silent until it is installed or the cloud server answers.
+            </p>
+          )}
+        </Field>
+      )}
+
       {(isCloud || voice.sttSource === 'cloud') && (
         <CloudServerPanel cloud={voice.cloud} commit={commit} onConnected={loadCatalog} ttsCloud={isCloud} />
       )}
@@ -1851,6 +2282,33 @@ function VoiceStudio({ voice, commit }: { voice: SettingsType['voice']; commit: 
           onCommit={(v) => void commit({ voice: { piperNoise: v } })}
         />
       )}
+
+      {/* Latency + CPU measurement, on THIS machine. The pickers above are a
+          preference; this is the evidence for it — every local candidate run
+          against a ceiling and scored on sustained load, not just "is it
+          realtime" (a model can be realtime and still saturate the CPU). */}
+      <Field
+        label="Measure latency & CPU"
+        hint="Benchmark the installed voice engines and Whisper models on this machine against a CPU ceiling, then apply the winner with one click. Each candidate runs in its own process, sequentially, so the numbers aren't inflated by each other."
+      >
+        <VoiceBenchmarkPanel
+          engines={engines}
+          activeEngine={voice.engine}
+          activeVoice={selected}
+          activeSttModel={voice.sttModel}
+          onApply={(patch) => {
+            const vp: DeepPartial<SettingsType> = {}
+            if (patch.sttModel) Object.assign(vp, { voice: { sttModel: patch.sttModel } })
+            if (patch.engine) Object.assign(vp, { voice: { engine: patch.engine } })
+            if (patch.voices) {
+              Object.assign(vp, {
+                voice: { voices: { ...voice.voices, ...patch.voices } }
+              })
+            }
+            void commit(vp)
+          }}
+        />
+      </Field>
     </div>
   )
 }
@@ -2027,5 +2485,152 @@ function CloudServerPanel({
         />
       )}
     </div>
+  )
+}
+
+/**
+ * The desktop Calls panel: pairing, gateway state, paired phones, live call
+ * state, and recent history. Lives in the Voice tab under the policy section.
+ *
+ * Everything here reads authoritative backend state (no local mirrors that can
+ * drift): the list/devices reads happen on mount and refresh, and `onCallState`
+ * pushes live transitions into the same rows.
+ */
+function CallsPanel() {
+  const [gateway, setGateway] = useState<{ running: boolean; urls?: string[]; port?: number } | null>(null)
+  const [pairCode, setPairCode] = useState<{ code: string; expiresAt: number } | null>(null)
+  const [pairLabel, setPairLabel] = useState('Codexa phone')
+  const [devices, setDevices] = useState<import('@shared/ipc').CallDeviceEntry[]>([])
+  const [calls, setCalls] = useState<import('@shared/ipc').CallListEntry[]>([])
+  const [live, setLive] = useState<import('@shared/ipc').CallStateChange | null>(null)
+  const [loading, setLoading] = useState(true)
+
+  const refresh = useCallback(() => {
+    if (!hasBridge) {
+      setLoading(false)
+      return
+    }
+    setLoading(true)
+    Promise.all([codexa.callGatewayInfo(), codexa.callList(25), codexa.callDevices()])
+      .then(([g, list, devs]) => {
+        setGateway(g.running ? { running: true, urls: (g as { urls?: string[] }).urls, port: (g as { port?: number }).port } : { running: false })
+        setCalls(list ?? [])
+        setDevices(devs ?? [])
+      })
+      .catch((err) => pushToast(`Couldn't load call state: ${errorText(err, 'unknown error')}`, 'error'))
+      .finally(() => setLoading(false))
+  }, [])
+
+  useEffect(() => {
+    refresh()
+    if (!hasBridge) return
+    // Live push: patch the matching history row in place, and hold the latest
+    // change for the active-call banner. A transition for a call not yet in
+    // the list refreshes — it raced the initial read.
+    const unsub = codexa.onCallState((change) => {
+      setLive(change)
+      setCalls((prev) => {
+        const idx = prev.findIndex((c) => c.callId === change.callId)
+        if (idx < 0) {
+          refresh()
+          return prev
+        }
+        const next = [...prev]
+        next[idx] = { ...next[idx]!, status: change.status }
+        return next
+      })
+    })
+    return () => unsub()
+  }, [refresh])
+
+  const mintCode = (): void => {
+    if (!hasBridge) return
+    codexa
+      .createCallPairingCode(pairLabel.trim() || 'Codexa phone')
+      .then((r) => {
+        if ('error' in r) {
+          pushToast(`Couldn't mint a pairing code: ${r.error}`, 'error')
+          return
+        }
+        setPairCode({ code: r.code, expiresAt: r.expiresAt })
+      })
+      .catch((err) => pushToast(`Couldn't mint a pairing code: ${errorText(err, 'unknown error')}`, 'error'))
+  }
+
+  const hangUp = (callId: string): void => {
+    if (!hasBridge) return
+    codexa
+      .callEnd(callId)
+      .then(() => refresh())
+      .catch((err) => pushToast(`Couldn't end the call: ${errorText(err, 'unknown error')}`, 'error'))
+  }
+
+  const liveCall = calls.find((c) => !['ended', 'rejected', 'missed', 'cancelled', 'failed'].includes(c.status))
+
+  return (
+    <Section title="Calls" subtitle="Pair your Android phone, see live call state, and browse recent history. State here is authoritative — it is the same backend the phone talks to.">
+      {!hasBridge && <p className="cdx-field__hint">The app bridge is not connected.</p>}
+      {loading && <p className="cdx-field__hint">Loading call state…</p>}
+      {!loading && (
+        <>
+          <Field label="Gateway" hint={gateway?.running ? `Listening${gateway.port ? ` on port ${gateway.port}` : ''}. Your phone must reach one of these addresses.` : 'The voice gateway is not running — pairing and calls are unavailable.'}>
+            <div>
+              {(gateway?.urls ?? []).map((u) => (
+                <div key={u}><code>{u}</code></div>
+              ))}
+              {!gateway?.running && <span>Not running</span>}
+            </div>
+          </Field>
+          <Field label="Pair a phone" hint="Mint a single-use code (expires in 60s), then enter it in the Android app.">
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <input
+                className="cdx-input"
+                value={pairLabel}
+                onChange={(e) => setPairLabel(e.target.value)}
+                placeholder="Phone label"
+                style={{ maxWidth: 200 }}
+              />
+              <button className="cdx-btn" type="button" onClick={mintCode}>Mint pairing code</button>
+              {pairCode && <code>{pairCode.code}</code>}
+            </div>
+          </Field>
+          <Field label="Paired phones" hint="Phones the orchestrator can ring. Revocation happens on the phone (logout) — a revoked phone stops receiving rings.">
+            <div>
+              {devices.length === 0 && <span className="cdx-field__hint">No phones paired yet.</span>}
+              {devices.map((d) => (
+                <div key={d.deviceId}>
+                  {d.label} <span className="cdx-field__hint">({d.platform}{d.lastSeenAt ? ` · seen ${new Date(d.lastSeenAt).toLocaleString()}` : ''})</span>
+                </div>
+              ))}
+            </div>
+          </Field>
+          {liveCall && (
+            <Field label="Live call" hint="Currently in flight. Hanging up here ends it everywhere, including the phone.">
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                <span>📞 {liveCall.purpose.summary} — <strong>{liveCall.status}</strong> ({liveCall.workspaceId})</span>
+                <button className="cdx-btn" type="button" onClick={() => hangUp(liveCall.callId)}>Hang up</button>
+              </div>
+            </Field>
+          )}
+          {live && !liveCall && (
+            <p className="cdx-field__hint">Last transition: {live.callId} → {live.status} ({live.event}).</p>
+          )}
+          <Field label="Recent calls" hint="Newest first, with how each call ended.">
+            <div>
+              {calls.length === 0 && <span className="cdx-field__hint">No calls yet.</span>}
+              {calls.slice(0, 15).map((c) => (
+                <div key={c.callId}>
+                  {c.direction === 'agent_to_user' ? '📞 Agent → you' : '📱 You → agent'} · {c.workspaceId}
+                  {' · '}{c.purpose.summary} · <strong>{c.status}</strong>
+                  {c.endReason ? ` (${c.endReason.replace(/_/g, ' ')})` : ''}
+                  {c.createdAt ? ` · ${new Date(c.createdAt).toLocaleString()}` : ''}
+                </div>
+              ))}
+            </div>
+          </Field>
+          <button className="cdx-btn" type="button" onClick={refresh}>Refresh</button>
+        </>
+      )}
+    </Section>
   )
 }

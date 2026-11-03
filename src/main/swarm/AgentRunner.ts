@@ -8,6 +8,7 @@ import type { IProviderService, IToolRegistry, ProviderCallOptions, ProviderUsag
 import type { ToolDefinition } from '../agent/types'
 import { ARTIFACT_TOOL, artifactStreamAdvance, newArtifactStreamState, type ArtifactStreamState } from '../agent/artifactStream'
 import { inScope, normalizeScope } from './repoIndex'
+import { isToolAllowed } from './toolPolicy'
 import { agentSystemPrompt, agentTaskPrompt } from './prompts'
 
 const log = createLogger('swarm:agent')
@@ -51,6 +52,27 @@ export interface AgentRunnerDeps {
   resumeBrief?: string
   /** Pull unseen shared-document entries. Called at every step boundary. */
   awareness: (agentId: string, cursor: number) => { text: string; rev: number } | null
+  /**
+   * The conflict / edit-loop detector, shared with the orchestrator.
+   *
+   * When it BLOCKS a task, the agent is told to stop and report — the change
+   * it was making cannot succeed, and retrying it burns the whole run.
+   * Optional ⇒ the runner keeps its own inline streak guard.
+   */
+  loopDetector?: {
+    record(attempt: {
+      kind: 'patch_rejected' | 'stale_revision' | 'scope_violation' | 'merge_conflict' | 'reverted_peer'
+      target: string
+      fingerprint: string
+      taskId: string
+      at: number
+    }): { blocked: boolean; attempts: number; message?: string }
+    recordSuccess(taskId: string, kind: 'patch_rejected' | 'stale_revision' | 'scope_violation' | 'merge_conflict' | 'reverted_peer', target: string): void
+    recordChange?(taskId: string, target: string, fingerprint: string): { blocked: boolean; attempts: number; message?: string }
+  }
+  /** Called when the loop detector blocks this agent, so the task's workspace
+   *  can be marked blocked and the owner can see it. */
+  onBlocked?: (agentId: string, reason: string) => void
   /** Drain queued human guidance for this agent. */
   guidance: (agentId: string) => string[]
 
@@ -61,8 +83,6 @@ export interface AgentRunnerDeps {
   onStep: (steps: number) => void
   onFiles: (read: string[], written: string[]) => void
   onCursor: (rev: number) => void
-  /** The agent successfully queried the knowledge graph with this text. */
-  onRecall: (query: string) => void
   /** Live document stream into the agent's OWN render area. */
   onDocOpen: (docId: string, kind: string, title: string) => void
   onDocDelta: (docId: string, text: string) => void
@@ -287,7 +307,12 @@ export class AgentRunner {
       return { text: `Tool ${call.name}: arguments were not valid JSON. Re-issue the call with a well-formed object.`, isError: true }
     }
 
-    // 2. Loop guard: identical call three times running means the agent is stuck.
+    // 2. Loop guard: the same call repeated means the agent is stuck.
+    //
+    // The shared detector counts IDENTICAL attempts across the whole task,
+    // so a loop that spans several steps (a stale write refused, then the
+    // same write attempted again under a different tool) is caught too — not
+    // just three consecutive identical calls.
     const fingerprint = `${call.name}:${JSON.stringify(call.input)}`
     if (fingerprint === this.lastFingerprint) this.streak++
     else {
@@ -295,8 +320,17 @@ export class AgentRunner {
       this.streak = 1
     }
     if (this.streak >= LOOP_STREAK) {
+      // The inline guard fires on the THIRD identical call, so the shared
+      // detector only ever saw two attempts and never blocked. The workspace
+      // was therefore never marked blocked, and the owner was never told —
+      // the pipeline would happily review and promote a looping agent's work.
+      const reason = `You called \`${call.name}\` with identical arguments ${LOOP_STREAK} times. Change approach or report what you have.`
+      deps.onBlocked?.(
+        agent.id,
+        `Blocked: ${reason} The agent repeated one operation ${LOOP_STREAK} times without making progress.`
+      )
       return {
-        text: `Refused: you called \`${call.name}\` with identical arguments ${LOOP_STREAK} times. Change approach or report what you have.`,
+        text: `Refused: ${reason}`,
         isError: true
       }
     }
@@ -327,7 +361,13 @@ export class AgentRunner {
       // Trusted, runtime-injected context. Stripping model-supplied `__` keys
       // first means a model cannot forge its own identity or widen its scope.
       __workspace: 'code',
-      __scope: this.agent.runId,
+      // The scope must be PER AGENT, not per run. Every agent in a run
+      // shares the run id — but each agent now works in its OWN worktree, so
+      // the same relative path is a DIFFERENT file for each of them. With a
+      // shared scope, one agent's read overwrote another's recorded revision
+      // for that path, and the second agent's write was refused as stale
+      // even though its own file had never changed.
+      __scope: `${this.agent.runId}:${this.agent.id}`,
       __subAgentId: this.agent.id,
       __taskId: this.agent.runId,
       __swarmAgentId: this.agent.id,
@@ -343,14 +383,50 @@ export class AgentRunner {
       await delay(300 * (attempt + 1))
     }
 
-    // 4. Record evidence from what ACTUALLY succeeded, never from the model's prose.
+    // 4. The shared loop detector.
+    //
+    // A STRUCTURED refusal (a stale write, a scope violation) repeated is a
+    // loop the inline streak check cannot see, because the agent's arguments
+    // change slightly each time it retries — so the "identical arguments"
+    // streak never trips, while the agent burns the whole run on it.
+    //
+    // A generic failure ("the command exited 1") is NOT counted: the model may
+    // legitimately retry a test that fails for a different reason each time.
+    const detector = deps.loopDetector
+    const kind = loopKindOf(last.code)
+    if (detector) {
+      const target = loopTargetOf(call.name, call.input)
+      if (kind && target) {
+        const verdict = detector.record({
+          kind,
+          target,
+          fingerprint,
+          taskId: agent.id,
+          at: Date.now()
+        })
+        if (verdict.blocked) {
+          const reason = verdict.message ?? 'This agent is repeating the same failing operation.'
+          deps.onBlocked?.(agent.id, reason)
+          return {
+            text:
+              `Refused: ${reason} Stop retrying this operation — record what you have with swarm_note ` +
+              'and report, so the change can be reconciled by the integration owner.',
+            isError: true
+          }
+        }
+      } else if (!last.isError) {
+        // A success clears the counter for the target. The kind is the one
+        // that was actually recorded — the hardcoded 'patch_rejected' never
+        // matched, so a task that failed twice, succeeded, then hit the same
+        // failure once more was blocked even though it had made progress.
+        detector.recordSuccess(agent.id, kind ?? 'patch_rejected', target ?? call.name)
+      }
+    }
+
+    // 5. Record evidence from what ACTUALLY succeeded, never from the model's prose.
     if (!last.isError) {
       if (isWriteTool(call.name)) for (const p of paths) this.filesWritten.add(p)
       else if (isReadTool(call.name)) for (const p of paths) this.filesRead.add(p)
-      if (KNOWLEDGE_TOOLS.has(call.name)) {
-        const query = typeof call.input.query === 'string' ? call.input.query : typeof call.input.id === 'string' ? call.input.id : ''
-        if (query.trim()) deps.onRecall(query.trim())
-      }
     }
     this.trace('result', compact(last.text).slice(0, 400), call.name, last.isError)
     deps.onActivity(last.isError ? `failed: ${call.name}` : `finished ${call.name}`)
@@ -375,11 +451,21 @@ export class AgentRunner {
     messages.push({ role: 'user', content: fresh.text })
   }
 
-  /** The tool schemas this agent may see — its allowlist, intersected with the
-   *  registry's `code`-workspace catalog. */
+  /**
+   * The tool schemas this agent may see — its allowlist, intersected with the
+   * registry's `code`-workspace catalog.
+   *
+   * The filter is {@link isToolAllowed}, NOT a bare `includes`. BrowserOS's
+   * driving tools are registered only AFTER `browser_engine_start` runs, so they
+   * cannot be in the allowlist snapshot taken at dispatch; a strict name filter
+   * therefore hid them from the model's schema entirely, and a browser-capable
+   * agent was told the browser was up while seeing no way to drive it. The
+   * predicate is the same one the executor enforces, so what is SHOWN and what
+   * is ALLOWED stay in agreement by construction.
+   */
   private allowedToolDefs(): ToolDefinition[] {
     const catalog = this.deps.tools.listFor('code') as ToolDefinition[]
-    return catalog.filter((d) => this.agent.tools.includes(d.function?.name ?? ''))
+    return catalog.filter((d) => isToolAllowed(d.function?.name ?? '', this.agent.tools))
   }
 
   private trace(kind: SwarmTraceEntry['kind'], text: string, tool?: string, isError?: boolean): void {
@@ -396,13 +482,42 @@ export class AgentRunner {
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 const PARSE_ERROR_KEY = '__parseError'
+
+/**
+ * The loop-detector kind for a structured tool failure code.
+ *
+ * Only the codes where repeating the SAME call cannot succeed are mapped.
+ * Everything else is the model's to interpret.
+ */
+function loopKindOf(
+  code: string | undefined
+): 'patch_rejected' | 'stale_revision' | 'scope_violation' | 'merge_conflict' | 'reverted_peer' | undefined {
+  switch (code) {
+    case 'STALE_REVISION':
+      return 'stale_revision'
+    case 'FILE_SCOPE_VIOLATION':
+      return 'scope_violation'
+    default:
+      return undefined
+  }
+}
+
+/**
+ * The file a tool call targeted — the thing the loop detector counts per.
+ */
+function loopTargetOf(_toolName: string, input: Record<string, unknown>): string | undefined {
+  if (typeof input.path === 'string' && input.path) return input.path
+  if (Array.isArray(input.paths)) {
+    const first = input.paths.find((p) => typeof p === 'string')
+    if (typeof first === 'string' && first) return first
+  }
+  return undefined
+}
 /** Tools that mutate PROJECT SOURCE — confined to the agent's own subtree. */
-const SCOPED_WRITE_TOOLS = new Set(['write_file', 'edit_file'])
+const SCOPED_WRITE_TOOLS = new Set(['write_file', 'edit_file', 'edit_many'])
 /** Every tool whose success means a file exists because of this agent. */
 const WRITE_TOOLS = new Set([...SCOPED_WRITE_TOOLS, 'create_pdf', 'create_docx'])
 const READ_TOOLS = new Set(['read_file', 'read_document', 'list_dir', 'search_files'])
-/** Tools whose success means the agent pulled something out of durable memory. */
-const KNOWLEDGE_TOOLS = new Set(['search_knowledge', 'knowledge_neighbors', 'recall'])
 const PATH_KEYS = ['path', 'paths', 'file', 'files']
 
 function isScopedWriteTool(name: string): boolean {
@@ -424,6 +539,15 @@ export function extractPaths(input: Record<string, unknown>): string[] {
     const v = input[key]
     if (typeof v === 'string' && v.trim()) out.push(normalizeScope(v.trim()))
     else if (Array.isArray(v)) for (const it of v) if (typeof it === 'string' && it.trim()) out.push(normalizeScope(it.trim()))
+  }
+  // `edit_many` carries its file set as `edits: [{path, …}]` — harvest each
+  // entry's path so batched edits join the touched-file trail like single edits.
+  const edits = input['edits']
+  if (Array.isArray(edits)) {
+    for (const e of edits) {
+      const p = (e as Record<string, unknown> | null)?.['path']
+      if (typeof p === 'string' && p.trim()) out.push(normalizeScope(p.trim()))
+    }
   }
   return [...new Set(out)]
 }

@@ -1,0 +1,6 @@
+src/main/agent/tools/ToolRegistry.ts
+src/main/agent/tools/argShapes.ts
+src/main/agent/tools/index.ts
+src/main/agent/tools/toolGroups.ts
+src/main/agent/tools/toolInput.ts
+src/main/agent/tools/workspaceRoots.ts

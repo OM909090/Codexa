@@ -115,6 +115,54 @@ export function detectStyle(text: string): PreferenceSignal[] {
 }
 
 /**
+ * Decision statements — what the AGENT concluded or committed to ("I decided to
+ * use X because…", "going with Y", "the approach is Z"). Each maps to a
+ * `decision` node hanging off the session, so later recall can answer "what did
+ * we decide about X". Kept conservative like the preference patterns: a cue
+ * verb plus real content after it, so bare "decided" mentions don't mine noise.
+ */
+const DECISION_PATTERNS: RegExp[] = [
+  /\b(?:i |we )?(?:decided|deciding|chose|chosen|going with|opted for|settled on|switch(?:ed|ing) to)\b([^.!?\n]{8,160})/i,
+  /\bthe approach (?:is|will be)\b([^.!?\n]{8,160})/i
+]
+
+/** A detected agent decision statement (label + provenance quote). */
+export interface DecisionSignal {
+  /** Short label for the node name, e.g. "decided to use HS256". */
+  label: string
+  /** The exact sentence that stated it (provenance quote). */
+  quote: string
+}
+
+/**
+ * Detect agent decision statements in one assistant message. Returns at most 2
+ * per message so a long summary doesn't flood the graph. Skips secrets (same
+ * rule as preferences) — decided values can carry credentials.
+ */
+export function detectDecisions(text: string): DecisionSignal[] {
+  const clean = text.replace(/\s+/g, ' ').trim()
+  if (clean.length < 12 || clean.length > 4000) return []
+  const out: DecisionSignal[] = []
+  const seen = new Set<string>()
+  for (const re of DECISION_PATTERNS) {
+    // Global scan per pattern: several decisions can live in one message.
+    const g = new RegExp(re.source, `${re.flags}g`)
+    let m: RegExpExecArray | null
+    while ((m = g.exec(clean)) !== null) {
+      const object = (m[1] ?? '').replace(/[.,;:!?]+$/, '').trim()
+      if (object.length < 8) continue
+      const label = `decided: ${object}`.slice(0, 80)
+      const key = label.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push({ label, quote: clean.slice(Math.max(0, (m.index ?? 0) - 40), (m.index ?? 0) + 200).trim().slice(0, 200) })
+      if (out.length >= 2) return out
+    }
+  }
+  return out
+}
+
+/**
  * Curated interest vocabulary — technologies, domains and activities worth
  * tracking as recurring interests. Matched case-insensitively as whole words.
  * Kept curated (not "any noun") so counts are meaningful, not noise.

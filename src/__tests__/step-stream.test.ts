@@ -35,6 +35,23 @@ describe('buildStreamStatus', () => {
     expect(s).toContain('• Running: b')
   })
 
+  it('is a pure formatter: the bridge sends its output at most once per turn, then only edits', () => {
+    // Regression pin for the narration-spam bug (one chat message per tool
+    // call): the delivery contract lives in TelegramBridge.flushStatus
+    // (exactly-once first send; abandon-on-failure, never retry-per-step) and
+    // pushStep (dead streams drop steps). This formatter must stay a pure
+    // string builder with no send side-effect of its own — assert the shape
+    // the contract depends on: a single composed text per step list.
+    const a = buildStreamStatus(['Reading a'])
+    const b = buildStreamStatus(['Reading a', 'Running: b'])
+    expect(a).not.toBe(b)
+    expect(b).toContain('• Reading a')
+    expect(b).toContain('• Running: b')
+    // One composed string, not one per step — the bridge sends this whole
+    // text as ONE message (then edits it), never one message per line.
+    expect(b.split('\n').filter((l) => l.startsWith('•'))).toHaveLength(2)
+  })
+
   it('collapses older steps beyond maxLines into a "+N earlier" note', () => {
     const steps = Array.from({ length: 10 }, (_, i) => `step ${i}`)
     const s = buildStreamStatus(steps, { maxLines: 4 })

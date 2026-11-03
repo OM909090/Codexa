@@ -184,8 +184,8 @@ describe('Orchestrator — loop guard end to end', () => {
   it('still breaks a stuck read that keeps returning the same thing', async () => {
     let reads = 0
     const events = await runWith(
-      scripted(Array.from({ length: 5 }, () => ({ name: 'read_notes', input: { path: 'a.md' } }))),
-      [tool('read_notes', () => (reads++, 'same notes'))]
+      scripted(Array.from({ length: 5 }, () => ({ name: 'read_file', input: { path: 'a.md' } }))),
+      [tool('read_file', () => (reads++, 'same notes'))]
     )
     expect(reads).toBe(LOOP_REPEAT_THRESHOLD - 1)
     const refusals = events.filter((e) => e.type === 'tool_result' && (e as { isError?: boolean }).isError)

@@ -26,17 +26,13 @@ const ALWAYS: readonly string[] = ['swarm_note', 'swarm_read_doc', 'swarm_handof
 const BY_CAPABILITY: Record<SwarmCapability, readonly string[]> = {
   read: ['read_file', 'list_dir', 'read_document'],
   search: ['search_files'],
-  write: ['write_file', 'edit_file'],
+  write: ['write_file', 'edit_file', 'edit_many'],
   shell: ['run_command'],
   web: ['parallel_web_search', 'web_extract'],
   // BrowserOS is the browser: open/close/inspect it with the engine tools; its
   // actual driving tools are the dynamically-registered mcp__browseros__* set.
   browser: ['browser_engine_start', 'browser_engine_stop', 'browser_engines'],
-  docs: ['render_document', 'create_pdf', 'create_docx', 'whiteboard_draw', 'whiteboard_read'],
-  // `recall` spans the graph AND episodes/recipes/profile; a subagent granted
-  // `knowledge` should reach all of the owner's memory, not only the graph third
-  // of it — otherwise it re-derives what a past run already learned.
-  knowledge: ['search_knowledge', 'knowledge_neighbors', 'recall']
+  docs: ['render_document', 'create_pdf', 'create_docx', 'whiteboard_draw', 'whiteboard_read']
 }
 
 /** Capabilities granted when a spec asks for none — strictly read-only. */
@@ -78,9 +74,28 @@ export function resolveTools(capabilities: readonly SwarmCapability[]): string[]
  * True when `tool` is inside `allowed`. MCP tools are matched by their exact
  * namespaced name, so a server that appears mid-run cannot widen an agent that
  * was already dispatched.
+ *
+ * EXCEPT for the browser server, and the exception is the whole point of the
+ * `browser` capability. BrowserOS's driving tools
+ * (`mcp__browseros__snapshot`, `…_act`, `…_run`, …) only EXIST once
+ * `browser_engine_start` has run — they are registered dynamically, after the
+ * agent was dispatched. Matching them by exact name meant the allowlist could
+ * never contain them, so a browser-capable subagent was shown the lifecycle
+ * tools but NOT the browser itself: it would call `browser_engines`, be told
+ * "MCP tools registered", and then correctly report that it could not drive
+ * anything. Matching that one server by prefix lets the capability mean what it
+ * says ("drive your own browser") the moment the tools appear.
+ *
+ * Scoped deliberately to `mcp__browseros__`: every OTHER MCP server stays
+ * exact-match, so an unrelated server connecting mid-run still cannot widen an
+ * agent that was already dispatched.
  */
+const BROWSER_MCP_PREFIX = 'mcp__browseros__'
+
 export function isToolAllowed(tool: string, allowed: readonly string[]): boolean {
-  return allowed.includes(tool)
+  if (allowed.includes(tool)) return true
+  if (tool.startsWith(BROWSER_MCP_PREFIX) && allowed.includes('browser_engine_start')) return true
+  return false
 }
 
 /** Tools that mutate the project, for the "this agent can change your code" badge. */
@@ -96,6 +111,5 @@ export const CAPABILITY_LABEL: Record<SwarmCapability, string> = {
   shell: "run the project's own commands",
   web: 'search the web',
   browser: 'drive your own browser',
-  docs: 'render documents/diagrams',
-  knowledge: 'query the knowledge graph'
+  docs: 'render documents/diagrams'
 }

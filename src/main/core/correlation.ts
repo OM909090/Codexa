@@ -58,6 +58,24 @@ export interface CorrelationContext {
    * Not logged — it holds filesystem paths.
    */
   readonly sandbox?: SandboxPolicy
+  /**
+   * The Git WORKTREE a parallel coding agent works in.
+   *
+   * A swarm agent that shares the user's project directory with its peers can
+   * overwrite their in-flight edits: two agents writing the same file resolve
+   * to the same path, and whichever write lands last wins. Giving each agent
+   * its own worktree makes the paths distinct, so the collision cannot happen
+   * at the filesystem level at all.
+   *
+   * It rides the correlation scope for the same reason `projectRoot` does: the
+   * workspace-root resolver is the ONE place every builtin tool asks "where do
+   * I work", and it already reads this context. A tool call inside a worktree
+   * scope therefore lands in the worktree, while the SAME call from a typed
+   * turn (no scope) still lands in the user's project.
+   *
+   * Not logged — it holds a filesystem path.
+   */
+  readonly worktreeRoot?: string
 }
 
 /** Where a sandboxed run may act. All paths are absolute. */
@@ -100,6 +118,7 @@ function prune(ctx: CorrelationContext): CorrelationContext {
   if (ctx.channel) out.channel = ctx.channel
   if (ctx.projectRoot) out.projectRoot = ctx.projectRoot
   if (ctx.sandbox && ctx.sandbox.root) out.sandbox = ctx.sandbox
+  if (ctx.worktreeRoot) out.worktreeRoot = ctx.worktreeRoot
   return out
 }
 
@@ -123,6 +142,17 @@ export function currentSandbox(): SandboxPolicy | undefined {
  */
 export function pinnedProjectRoot(): string | undefined {
   return storage.getStore()?.projectRoot
+}
+
+/**
+ * The Git worktree the currently-executing run works in, if any.
+ *
+ * Read by the composition root's workspace-root resolver, so every file, shell,
+ * document and search tool inside a worktree-scoped run resolves against the
+ * worktree instead of the user's project. Undefined outside such a scope.
+ */
+export function currentWorktreeRoot(): string | undefined {
+  return storage.getStore()?.worktreeRoot
 }
 
 /**

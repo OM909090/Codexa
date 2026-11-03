@@ -46,7 +46,7 @@ describe('isTrivialTurn', () => {
   })
 
   it('CORE_TOOL_NAMES is the lightweight set and EXCLUDES heavy surfaces', () => {
-    for (const name of ['read_file', 'list_dir', 'search_files', 'run_command', 'parallel_web_search', 'search_knowledge', 'remember']) {
+    for (const name of ['read_file', 'list_dir', 'search_files', 'run_command', 'parallel_web_search']) {
       expect(CORE_TOOL_NAMES.has(name), `core should include ${name}`).toBe(true)
     }
     for (const name of ['desktop_click', 'desktop_screenshot', 'browser_navigate', 'whatsapp_send_message', 'telegram_send_media', 'run_swarm', 'spawn_subagents', 'create_pdf', 'say']) {

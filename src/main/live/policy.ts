@@ -38,27 +38,13 @@ export function isLiveOnlyTool(name: string): boolean {
 }
 
 /**
- * The main voice assistant's direct tools: memory and knowledge, quick web and
+ * The main voice assistant's direct tools: quick web and
  * read-only file lookups, the live task controls, and launching an app. A fixed
- * allowlist (not lazy groups) — the main needs `remember_owner`/`forget` without
- * a `load_tools` round trip, and must not be able to load a device group at all.
+ * allowlist (not lazy groups) — the main must not be able to load a device group at all.
  */
 export const MAIN_DIRECT_TOOLS: ReadonlySet<string> = new Set([
   // live task control
   ...LIVE_MAIN_TOOLS,
-  // memory — the main is the one that talks to the owner, so it is the one that remembers
-  'remember',
-  'forget',
-  'remember_owner',
-  'remember_contact',
-  'recall',
-  'search_knowledge',
-  'knowledge_query',
-  'knowledge_recent',
-  'knowledge_workspace',
-  'knowledge_neighbors',
-  'read_notes',
-  'update_notes',
   // quick lookups
   'parallel_web_search',
   'web_extract',
@@ -74,13 +60,6 @@ const WORKER_NEVER: ReadonlySet<string> = new Set([
   ...LIVE_MAIN_TOOLS,
   // the owner is reached through ask_parent only
   'ask_questions',
-  // durable OWNER memory is the main assistant's job
-  'remember',
-  'forget',
-  'remember_owner',
-  'remember_contact',
-  'remember_coding_style',
-  'save_recipe',
   // no recursion: a worker does not spawn workers or relay to other workspaces
   'message_agent',
   // no scheduling future runs from a background task

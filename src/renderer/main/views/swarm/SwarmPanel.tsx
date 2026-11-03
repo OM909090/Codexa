@@ -7,6 +7,7 @@ import { pushToast } from '../../components/Toast'
 import { SwarmGraph } from './SwarmGraph'
 import { AgentInspector } from './AgentInspector'
 import { ProgressDoc } from './ProgressDoc'
+import { WorkspacePanel } from './WorkspacePanel'
 import { fmtElapsed, fmtTokens, fmtUsd, MESSAGE_LABELS } from './labels'
 import './Swarm.css'
 
@@ -32,6 +33,16 @@ export function SwarmPanel({ root }: { root: string | null }) {
   const [allowWrite, setAllowWrite] = useState(false)
   const [allowShell, setAllowShell] = useState(false)
   const [selectedId, setSelectedId] = useState<string | null>(null)
+  /**
+   * Which half of the swarm surface is showing: the live graph, or the
+   * workspaces each agent produced.
+   *
+   * They are the same feature seen from two ends — the graph shows what the
+   * agents are DOING, the workspaces show what they produced and how their
+   * changes come back. A toggle (rather than a separate view) keeps them in
+   * one place: the owner switches to the workspaces when the run is done.
+   */
+  const [surface, setSurface] = useState<'swarm' | 'workspaces'>('swarm')
 
   const selected = useMemo(() => state.agents.find((a) => a.id === selectedId) ?? null, [state.agents, selectedId])
   const trace = useAgentTrace(selected?.id ?? null, traces)
@@ -123,6 +134,26 @@ export function SwarmPanel({ root }: { root: string | null }) {
         <Stat label="cost" value={fmtUsd(m.costUsd, m.tokensIn + m.tokensOut)} />
         {m.elapsedMs > 0 && <Stat label="elapsed" value={fmtElapsed(m.elapsedMs)} />}
         <span className="cdx-swarm__spacer" />
+        <div className="cdx-swarm__surfaces" role="tablist" aria-label="Swarm surface">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={surface === 'swarm'}
+            className={`cdx-swarm__surface ${surface === 'swarm' ? 'on' : ''}`}
+            onClick={() => setSurface('swarm')}
+          >
+            Agents
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={surface === 'workspaces'}
+            className={`cdx-swarm__surface ${surface === 'workspaces' ? 'on' : ''}`}
+            onClick={() => setSurface('workspaces')}
+          >
+            Workspaces
+          </button>
+        </div>
         <span className="cdx-swarm__root" title={root}>
           {shortPath(root)}
           {state.run ? ` · ${state.run.fileCount} files` : ''}
@@ -130,6 +161,10 @@ export function SwarmPanel({ root }: { root: string | null }) {
       </div>
 
       <div className="cdx-swarm__body">
+        {surface === 'workspaces' ? (
+          <WorkspacePanel />
+        ) : (
+          <>
         <div className="cdx-swarm__stage">
           <SwarmGraph
             agents={state.agents}
@@ -171,6 +206,8 @@ export function SwarmPanel({ root }: { root: string | null }) {
           />
         ) : (
           <ScopeList scopes={state.scopes} />
+        )}
+          </>
         )}
       </div>
 

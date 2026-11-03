@@ -9,6 +9,7 @@ import type { Tool } from '../../types'
 import { scrubSecretEnv } from '../../../security/EnvScrubber'
 import { buildSandboxedCommand, sandboxAvailable } from '../../../security/commandSandbox'
 import type { SandboxPolicy } from '../../../core/correlation'
+import type { BackgroundCommand, BackgroundCommands } from '../../../services/BackgroundCommands'
 
 /** Grace period between SIGTERM and SIGKILL when tearing down a command tree. */
 const KILL_GRACE_MS = 2_000
@@ -254,7 +255,9 @@ export function createShellTools(
   getLimits: () => OperationalLimits,
   isFullAccess?: (ws: WorkspaceId) => boolean,
   /** The calling run's sandbox (a live background task), if any. */
-  getSandbox?: () => SandboxPolicy | undefined
+  getSandbox?: () => SandboxPolicy | undefined,
+  /** Commands that outlived their timeout and are still running. */
+  background?: BackgroundCommands
 ): Tool[] {
   const runCommand: Tool = {
     name: 'run_command',
@@ -432,6 +435,9 @@ export function createShellTools(
 
         let settled = false
         let timedOut = false
+        // Set when the command was handed over to the background instead of
+        // being killed at its timeout.
+        let backgrounded: BackgroundCommand | null = null
         let exitCode: number | null = null
         let exitOsSignal: NodeJS.Signals | null = null
         let killTimer: NodeJS.Timeout | null = null
@@ -479,6 +485,18 @@ export function createShellTools(
         child.stderr?.on('data', (b: Buffer) => stderrSink.push(b))
 
         const buildResult = (): ToolResult => {
+          // A command that passed its timeout was HANDED OVER, not killed: it
+          // keeps running, the agent gets its id, and both the agent and the
+          // owner can watch it and stop it.
+          if (backgrounded) {
+            const out = backgrounded.output().trimEnd()
+            return {
+              text:
+                `The command is still running in the BACKGROUND (id: ${backgrounded.id}) — it was NOT killed.\n` +
+                `Check its progress with check_command(id: "${backgrounded.id}") and stop it with terminate_command(id: "${backgrounded.id}").\n\n` +
+                `Output so far:\n${out || '(no output yet)'}`
+            }
+          }
           const out = stdoutSink.text()
           const errOut = stderrSink.text()
           const parts: string[] = []
@@ -554,7 +572,36 @@ export function createShellTools(
         // cleared them on `exit`, which is exactly why Stop became a no-op the
         // instant a short foreground finished while a backgrounded child kept
         // the tool pending.)
-        const timer = setTimeout(() => { timedOut = true; terminate() }, limits.commandTimeoutMs)
+        const timer = setTimeout(() => {
+          // The timeout is NOT a kill switch any more. Without a background
+          // registry (tests, minimal setups) the old behaviour stands; with it,
+          // the command is handed over and keeps running.
+          if (!background) {
+            timedOut = true
+            terminate()
+            return
+          }
+          backgrounded = background.start({
+            command,
+            cwd,
+            workspace: typeof ws === 'string' ? (ws as WorkspaceId) : undefined,
+            // The run that started it — the owner only sees the commands of the
+            // session they are looking at.
+            taskId: typeof input.__taskId === 'string' ? input.__taskId : undefined,
+            pid: child.pid,
+            child,
+            detached,
+            // Stopping it later (the agent, the owner, or the app's shutdown)
+            // tears down the WHOLE process group, not just the shell.
+            kill: () => terminate(),
+            output: () => {
+              const o = stdoutSink.text().trimEnd()
+              const e = stderrSink.text().trimEnd()
+              return [o, e ? `[stderr]\n${e}` : ''].filter(Boolean).join('\n')
+            }
+          })
+          settle()
+        }, limits.commandTimeoutMs)
         timer.unref?.()
         const onAbort = (): void => terminate()
         if (signal) {
@@ -595,5 +642,65 @@ export function createShellTools(
     }
   }
 
-  return [runCommand]
+  /**
+   * WATCH a command that outlived its timeout (it was handed over to the
+   * background, NOT killed). Reports whether it is still running, how long it
+   * has been running, and its output so far.
+   */
+  const checkCommand: Tool = {
+    name: 'check_command',
+    description:
+      'Check a command that is still running in the BACKGROUND. A run_command that passed its timeout is not ' +
+      'killed — it keeps running and is reported with an id (e.g. "cmd_1"). Use this to see whether it is still ' +
+      'going and what it has printed so far. RETURNS: its state, runtime and output.',
+    workspaces: ['assistant', 'code', 'telegram'],
+    destructive: false,
+    inputSchema: {
+      type: 'object',
+      properties: { id: { type: 'string', description: 'The background command id, e.g. "cmd_1".' } },
+      required: ['id']
+    },
+    async run(input): Promise<ToolResult> {
+      if (!background) return { text: 'No background commands are running.', isError: true }
+      const id = typeof input.id === 'string' ? input.id.trim() : ''
+      if (!id) return { text: 'Provide the command id (e.g. "cmd_1").', isError: true }
+      const entry = background.get(id)
+      if (!entry) return { text: `No background command with id "${id}".`, isError: true }
+      const secs = Math.round((Date.now() - entry.startedAt) / 1000)
+      const state = entry.running
+        ? `still running (${secs}s so far)`
+        : `finished (exit code ${entry.exitCode ?? 'unknown'}${entry.killed ? ', terminated' : ''})`
+      const out = entry.output().trimEnd()
+      return { text: `Command ${entry.id} — ${state}\n$ ${entry.command}\n\n${out || '(no output yet)'}` }
+    }
+  }
+
+  /**
+   * STOP a command that is still running in the background. Kills the whole
+   * process group, so a build's children go with it.
+   */
+  const terminateCommand: Tool = {
+    name: 'terminate_command',
+    description:
+      'STOP a command that is still running in the BACKGROUND (it was handed over when it passed its timeout). ' +
+      'Kills the whole process tree. Use it when the command is no longer needed — e.g. a dev server that will ' +
+      'never finish on its own.',
+    workspaces: ['assistant', 'code', 'telegram'],
+    destructive: true,
+    inputSchema: {
+      type: 'object',
+      properties: { id: { type: 'string', description: 'The background command id, e.g. "cmd_1".' } },
+      required: ['id']
+    },
+    async run(input): Promise<ToolResult> {
+      if (!background) return { text: 'No background commands are running.', isError: true }
+      const id = typeof input.id === 'string' ? input.id.trim() : ''
+      if (!id) return { text: 'Provide the command id (e.g. "cmd_1").', isError: true }
+      const stopped = background.terminate(id)
+      if (!stopped) return { text: `No running background command with id "${id}".`, isError: true }
+      return { text: `Stopped the background command ${id}.` }
+    }
+  }
+
+  return [runCommand, checkCommand, terminateCommand]
 }

@@ -28,9 +28,25 @@ describe('useContextWindow — one number, live and restored', () => {
   it('hydrates a restored/switched-to session from the PERSISTED reading', () => {
     expect(hook).toMatch(/codexa\.getContextState\(id\)/)
     // …inside the generation-guarded hydrate, before any state is written.
-    const hydrate = hook.slice(hook.indexOf('const hydrate = async'), hook.indexOf('const unsubCreated'))
+    // The anchor is the hydrate's DECLARATION, whatever shape it takes (a
+    // plain async function or a useCallback) — the rule is about the ORDER of
+    // the reads and the writes, not about the syntax.
+    const start = hook.indexOf('const hydrate = ')
+    expect(start).toBeGreaterThan(0)
+    const hydrate = hook.slice(start, hook.indexOf('const unsubCreated'))
     expect(hydrate).toMatch(/getContextState/)
     expect(hydrate.indexOf('getContextState')).toBeLessThan(hydrate.indexOf('setLastInputTokens(u.inputTokens)'))
+  })
+
+  it('primes the gauge on MOUNT, so every instance shows the same session', () => {
+    // The hook is mounted three times for one workspace (composer gauge,
+    // sidebar meter, usage strip). Each instance learned the shown session from
+    // the `session:history` EVENT, so one that mounted after the restore never
+    // learned it and showed no reading at all — two meters, one workspace, two
+    // answers. The backend knows the workspace's active session, so the gauge
+    // asks for it on mount.
+    expect(hook).toMatch(/listSessionState/)
+    expect(hook).toMatch(/await hydrate\(active\.sessionId\)/)
   })
 
   it('never lets an auxiliary call (compaction summarizer, voice narration) read as the last turn or the peak', () => {

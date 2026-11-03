@@ -15,7 +15,7 @@
 import type { ProviderType } from '@shared/settings'
 import type { OpenAIModel } from './types'
 import type { Capability, ModelProfile } from './profile'
-import { curatedCapabilities } from './registry.data'
+import { curatedCapabilities, exactOpenCodeCaps } from './registry.data'
 import {
   detectVision,
   detectInputModality,
@@ -43,6 +43,13 @@ export function resolveContextWindow(
   type: ProviderType = 'nvidia',
   baseURL?: string
 ): Capability<number> {
+  // For models with an EXACT catalog entry (OpenCode / 9Router), the catalog
+  // is authoritative — the gateway's reported window is often stale/wrong, so
+  // prefer the catalog value over the provider-reported one.
+  const exact = exactOpenCodeCaps(m.id, type)
+  if (exact?.contextWindow !== undefined) {
+    return { value: exact.contextWindow, source: 'registry' }
+  }
   // Probe EVERY primary window key the provider might use (context_length,
   // vLLM's max_model_len, OpenRouter's top_provider.context_length, …) so a
   // custom provider that DOES advertise its real window is honored verbatim
@@ -154,6 +161,11 @@ function isLocalBaseURL(baseURL: string): boolean {
 
 /** Vision: provider flag/architecture → curated → name heuristic → default(false). */
 export function resolveVision(m: OpenAIModel, type: ProviderType = 'nvidia'): Capability<boolean> {
+  // Exact catalog entry is authoritative (gateway-reported flags are often wrong).
+  const exact = exactOpenCodeCaps(m.id, type)
+  if (exact?.vision !== undefined) {
+    return { value: exact.vision, source: 'registry' }
+  }
   // A provider that publishes an explicit `capabilities.vision` flag knows its
   // own model best — honor it above every inference layer.
   if (typeof m.capabilities?.vision === 'boolean') {
@@ -170,6 +182,11 @@ export function resolveVision(m: OpenAIModel, type: ProviderType = 'nvidia'): Ca
 
 /** Reasoning: provider flag/params → curated → name heuristic → default(false). */
 export function resolveReasoning(m: OpenAIModel, type: ProviderType = 'nvidia'): Capability<boolean> {
+  // Exact catalog entry is authoritative.
+  const exact = exactOpenCodeCaps(m.id, type)
+  if (exact?.reasoning !== undefined) {
+    return { value: exact.reasoning, source: 'registry' }
+  }
   // The tokenrouter/kiro proxy advertises a per-model `capabilities.thinking`
   // flag. It distinguishes the `-thinking` variant from its non-thinking sibling
   // (same base id), so it's authoritative — take it over params/registry/name.
@@ -188,6 +205,11 @@ export function resolveReasoning(m: OpenAIModel, type: ProviderType = 'nvidia'):
 
 /** Audio/video input: provider architecture → curated → name heuristic → unknown. */
 export function resolveModality(m: OpenAIModel, kind: 'audio' | 'video', type: ProviderType = 'nvidia'): Capability<boolean> | undefined {
+  const exact = exactOpenCodeCaps(m.id, type)
+  const exactVal = kind === 'audio' ? exact?.audio : exact?.video
+  if (exactVal !== undefined) {
+    return { value: exactVal, source: 'registry' }
+  }
   const provider = detectInputModality(m, kind)
   if (provider !== undefined) return { value: provider, source: 'provider' }
   const curated = curatedCapabilities(m.id, type)[kind]

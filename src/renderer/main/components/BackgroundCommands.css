@@ -1,0 +1,84 @@
+/*
+ * The background-commands strip above the chat input.
+ *
+ * One compact row per command that outlived its timeout: a spinner, the
+ * command, how long it has run, and a stop button. It must stay TINY — the
+ * chat column is already the shortest panel in the workspace, and this strip
+ * only exists while something is actually running.
+ */
+
+.cdx-bgcmds {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 6px 0;
+}
+
+.cdx-bgcmds__item {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  padding: 3px 6px;
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-xs, 4px);
+  background: rgba(255, 255, 255, 0.04);
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-tertiary);
+  min-width: 0;
+}
+
+.cdx-bgcmds__spin {
+  flex-shrink: 0;
+  color: var(--cdx-text-muted);
+}
+
+/* The collapsed header line — one click opens the list. */
+.cdx-bgcmds__toggle {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  width: 100%;
+  padding: 3px 6px;
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-xs, 4px);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--cdx-text-tertiary);
+  font-size: var(--cdx-text-micro);
+  text-align: left;
+  cursor: pointer;
+}
+.cdx-bgcmds__toggle:hover { background: var(--cdx-interactive-hover); color: var(--cdx-text-secondary); }
+
+.cdx-bgcmds__cmd {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--cdx-font-mono);
+  color: var(--cdx-text-secondary);
+}
+
+.cdx-bgcmds__time {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  color: var(--cdx-text-faint);
+}
+
+.cdx-bgcmds__stop {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border: none;
+  border-radius: var(--cdx-radius-xs, 4px);
+  background: transparent;
+  color: var(--cdx-text-muted);
+  cursor: pointer;
+}
+.cdx-bgcmds__stop:hover {
+  background: rgba(239, 68, 68, 0.18);
+  color: #f87171;
+}

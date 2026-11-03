@@ -97,6 +97,20 @@ export function basename(p: string): string {
   return parts[parts.length - 1] ?? String(p)
 }
 
+/** `1536` → `1.5 KB`. File size for the explorer's detail column. */
+export function formatBytes(n: number): string {
+  if (!Number.isFinite(n) || n < 0) return '—'
+  if (n < 1024) return `${n} B`
+  const units = ['KB', 'MB', 'GB', 'TB']
+  let value = n / 1024
+  let i = 0
+  while (value >= 1024 && i < units.length - 1) {
+    value /= 1024
+    i++
+  }
+  return `${value < 10 ? value.toFixed(1) : Math.round(value)} ${units[i]}`
+}
+
 /**
  * Map a tool call to a minimal, human "verb + target" label (Cursor-style):
  *   read_file → { verb: 'Read', target: 'MessageList.tsx' }
@@ -138,13 +152,25 @@ export function describeTool(
   const map: Record<string, { verb: string; target: string }> = {
     write_file: { verb: 'Wrote', target: file },
     edit_file: { verb: 'Edited', target: file },
+    // A batched `edit_many` reads as "N files" (the names are listed in the
+    // expanded card), mirroring the `read_file` batch treatment above.
+    edit_many: {
+      verb: 'Edited',
+      target: Array.isArray(inp.edits)
+        ? (() => {
+            const files = new Set(
+              (inp.edits as unknown[])
+                .map((e) => ((e as Record<string, unknown> | null)?.['path']))
+                .filter((p): p is string => typeof p === 'string' && p.length > 0)
+            )
+            return files.size > 1 ? `${files.size} files` : files.size === 1 ? basename([...files][0]!) : 'files'
+          })()
+        : 'files'
+    },
     create_file: { verb: 'Created', target: file },
     apply_patch: { verb: 'Patched', target: file },
     list_files: { verb: 'Listed', target: file || 'directory' },
     search_workspace: { verb: 'Searched', target: truncate(query, 52) },
-    search_knowledge: { verb: 'Recalled', target: truncate(query, 52) },
-    knowledge_neighbors: { verb: 'Explored', target: 'knowledge graph' },
-    recall: { verb: 'Recalled', target: truncate(query, 52) },
     // `name`/`capability` come from the tool INPUT here, not the tool's own name.
     discover_mcp_servers: { verb: 'Searched', target: truncate(s(inp.capability), 44) || 'the MCP registry' },
     inspect_mcp_server: { verb: 'Inspected', target: truncate(s(inp.name), 44) || 'an MCP server' },
@@ -162,10 +188,6 @@ export function describeTool(
     search_files: { verb: 'Searched', target: truncate(query, 52) },
     browser_engine_start: { verb: 'Opened', target: 'browser' },
     browser_engine_stop: { verb: 'Closed', target: 'browser' },
-    remember: { verb: 'Remembered', target: truncate(text, 48) },
-    remember_owner: { verb: 'Remembered', target: 'owner detail' },
-    remember_contact: { verb: 'Remembered', target: 'contact detail' },
-    forget: { verb: 'Forgot', target: 'a memory' },
     whatsapp_send_media: { verb: 'Sent', target: `${s(inp.type) || 'media'} on WhatsApp` },
     telegram_send_media: { verb: 'Sent', target: `${s(inp.type) || 'media'} on Telegram` },
     whatsapp_send_message: { verb: 'Messaged', target: `${truncate(s(inp.to), 40) || 'a contact'} on WhatsApp` },
@@ -180,3 +202,14 @@ export function describeTool(
   return { verb, target: words.slice(1).join(' ') }
 }
 
+
+/** "45s", "2m 5s", "1h 3m" — spoken-length duration for run times and status lines. */
+export function formatDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return '—'
+  const s = Math.round(ms / 1000)
+  if (s < 60) return `${s}s`
+  const m = Math.floor(s / 60)
+  if (m < 60) return s % 60 ? `${m}m ${s % 60}s` : `${m}m`
+  const h = Math.floor(m / 60)
+  return m % 60 ? `${h}h ${m % 60}m` : `${h}h`
+}

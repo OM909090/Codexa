@@ -186,10 +186,11 @@ export class DatabaseService implements IDatabaseService {
       const rows = this.db
         .prepare(
           `SELECT name FROM sqlite_master WHERE type='table' AND name IN
-             ('sessions','messages','usage','kg_nodes','kg_edges','embeddings')`
+             ('sessions','messages','usage','kg_nodes','kg_edges','embeddings',
+              'ukg_ml_books','ukg_ml_chapters','ukg_ml_entries','ukg_ml_revisions')`
         )
         .all() as Array<{ name: string }>
-      return rows.length === 6
+      return rows.length === 10
     } catch (err) {
       // If we cannot even read sqlite_master, assume incomplete and let the
       // idempotent DDL run — the safe direction.
@@ -257,7 +258,19 @@ export class DatabaseService implements IDatabaseService {
     // 33: LIVE RUNTIME — `live_tasks` (one row per delegated background task) and
     // `live_task_events` (the append-only event log each task view folds from),
     // so a voice session's tasks, findings and open questions survive a restart.
-    const SCHEMA_VERSION = 33
+    // 34: VOICE CALLS — `call_devices` (paired phones), `calls` (one row per
+    // call, status denormalized from `call_events`), `call_events` (the
+    // append-only lifecycle log) and `call_transcripts`. The transcript table
+    // carries an explicit `kind` column because a VERBATIM transcript, a
+    // generated summary, an explicit user decision, an inferred preference and
+    // an unresolved question are five DIFFERENT things — and a model-generated
+    // summary must never be readable as user approval.
+    // 35: UNIFIED KNOWLEDGE (v35, additive). Canonical durable source store +
+    // ingestion queue/cursors/dead-letters, asset registry, memory-book index,
+    // and embedding-job queue for the unified KG/memory-book/multimodal/cloud
+    // embeddings architecture. All tables are new; no existing table is
+    // altered, so upgrading never touches chat history or the existing graph.
+    const SCHEMA_VERSION = 37
     /**
      * Schema version the one-off post-migration VACUUM belongs to.
      *
@@ -438,6 +451,82 @@ export class DatabaseService implements IDatabaseService {
       );
       CREATE INDEX IF NOT EXISTS idx_live_task_events_task ON live_task_events (task_id, seq);
       CREATE INDEX IF NOT EXISTS idx_live_task_events_conversation ON live_task_events (conversation_key, seq);
+
+      -- VOICE CALLS (v34, additive). Two-way agent↔owner calling. Everything is
+      -- additive and empty on upgrade; no existing table is touched.
+      --   • call_devices: paired phones. push_token is the FCM registration
+      --     token — a credential, so it is never logged and never leaves the main
+      --     process except over the authenticated mobile API.
+      --   • calls: one row per call. status is denormalized from call_events
+      --     (written in the same step as each status-moving event) so a history
+      --     list never has to fold the log. workspace is the authorization
+      --     boundary for the whole call. requested_priority is what the AGENT
+      --     asked for and effective_priority is what POLICY granted; they are
+      --     separate columns precisely so an agent that calls everything URGENT
+      --     cannot rewrite the record of what it was actually allowed to do.
+      --   • call_events: the append-only lifecycle trail (seq monotonic).
+      --   • call_transcripts: the kind column separates what was SAID from what
+      --     was DECIDED. Only 'decision' rows are ever read back as an instruction.
+      CREATE TABLE IF NOT EXISTS call_devices (
+        device_id       TEXT PRIMARY KEY,
+        label           TEXT NOT NULL,
+        platform        TEXT NOT NULL DEFAULT 'android',
+        push_token      TEXT,
+        push_token_at   INTEGER,
+        revoked_at      INTEGER,
+        created_at      INTEGER NOT NULL,
+        last_seen_at    INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_call_devices_live ON call_devices (revoked_at, last_seen_at);
+      CREATE TABLE IF NOT EXISTS calls (
+        call_id             TEXT PRIMARY KEY,
+        correlation_id      TEXT NOT NULL,
+        direction           TEXT NOT NULL,
+        caller_type         TEXT NOT NULL,
+        caller_identity     TEXT NOT NULL,
+        recipient_type      TEXT NOT NULL,
+        recipient_identity  TEXT NOT NULL,
+        workspace           TEXT NOT NULL,
+        agent_id            TEXT,
+        session_id          TEXT,
+        task_id             TEXT,
+        device_id           TEXT,
+        purpose_summary     TEXT NOT NULL,
+        purpose_detail      TEXT,
+        requested_priority  TEXT NOT NULL DEFAULT 'normal',
+        effective_priority  TEXT NOT NULL DEFAULT 'normal',
+        status              TEXT NOT NULL,
+        end_reason          TEXT,
+        detail              TEXT,
+        created_at          INTEGER NOT NULL,
+        ringing_at          INTEGER,
+        answered_at         INTEGER,
+        ended_at            INTEGER,
+        updated_at          INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_calls_workspace ON calls (workspace, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_calls_status ON calls (status);
+      CREATE INDEX IF NOT EXISTS idx_calls_correlation ON calls (correlation_id);
+      CREATE INDEX IF NOT EXISTS idx_calls_device ON calls (device_id, created_at DESC);
+      CREATE TABLE IF NOT EXISTS call_events (
+        seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+        call_id      TEXT NOT NULL,
+        at           INTEGER NOT NULL,
+        type         TEXT NOT NULL,
+        from_status  TEXT,
+        to_status    TEXT,
+        payload      TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_call_events_call ON call_events (call_id, seq);
+      CREATE TABLE IF NOT EXISTS call_transcripts (
+        id       INTEGER PRIMARY KEY AUTOINCREMENT,
+        call_id  TEXT NOT NULL,
+        at       INTEGER NOT NULL,
+        speaker  TEXT NOT NULL,
+        kind     TEXT NOT NULL,
+        text     TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_call_transcripts_call ON call_transcripts (call_id, at);
 
       -- Tier-4 procedural memory (v21, additive): reusable, named PROCEDURES
       -- ("recipes") the agent saves and re-runs — an ordered step list keyed by
@@ -1274,6 +1363,294 @@ export class DatabaseService implements IDatabaseService {
       // They are real spend (they stay in every total) but not conversation
       // turns, so the last-turn/peak reads that seed the context gauge skip them.
       this.addColumnIfMissing('usage_events', 'purpose', 'TEXT')
+
+      // 34 → 35: UNIFIED KNOWLEDGE. Canonical source-event store, ingestion
+      // queue/cursors/dead-letters, asset registry, memory-book index, and
+      // embedding-job queue. All tables are NEW (CREATE IF NOT EXISTS) — no
+      // existing table is altered, so upgrading never touches chat history,
+      // WhatsApp threads, usage, or the existing graph.
+      this.db.exec(`
+      -- Canonical durable source events: the COMPLETE original event/message,
+      -- archived BEFORE any retrieval-time truncation. The graph holds derived
+      -- facts; this table is the only place the original survives.
+      CREATE TABLE IF NOT EXISTS ukg_sources (
+        source_id       TEXT PRIMARY KEY,
+        event_id        TEXT,
+        workspace       TEXT NOT NULL,
+        session_id      TEXT,
+        conversation_id TEXT,
+        source_channel  TEXT NOT NULL,
+        source_type     TEXT NOT NULL,
+        speaker_id      TEXT,
+        speaker_type    TEXT,
+        speaker_name    TEXT,
+        contact_id      TEXT,
+        group_id        TEXT,
+        parent_message_id TEXT,
+        reply_to_message_id TEXT,
+        timestamp       INTEGER NOT NULL,
+        sequence_number INTEGER,
+        content_format  TEXT,
+        content         TEXT NOT NULL,
+        content_ref     TEXT,
+        content_hash    TEXT NOT NULL,
+        attachment_ids  TEXT,
+        ingestion_status TEXT NOT NULL DEFAULT 'archived',
+        created_at      INTEGER NOT NULL,
+        updated_at      INTEGER NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_ukg_sources_event ON ukg_sources (event_id) WHERE event_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_ukg_sources_session ON ukg_sources (session_id, timestamp);
+      CREATE INDEX IF NOT EXISTS idx_ukg_sources_scope ON ukg_sources (workspace, contact_id, group_id, timestamp);
+      CREATE INDEX IF NOT EXISTS idx_ukg_sources_status ON ukg_sources (ingestion_status, created_at);
+      CREATE INDEX IF NOT EXISTS idx_ukg_sources_hash ON ukg_sources (content_hash);
+
+      -- Unified ingestion queue: one row per pending index job, with retry
+      -- backoff. Decouples source persistence from embedding/indexing so a
+      -- cloud embedding outage never loses a message.
+      CREATE TABLE IF NOT EXISTS ukg_ingest_queue (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        source_id     TEXT NOT NULL,
+        job_kind      TEXT NOT NULL,
+        status        TEXT NOT NULL DEFAULT 'pending',
+        attempts      INTEGER NOT NULL DEFAULT 0,
+        next_run_at   INTEGER NOT NULL,
+        last_error    TEXT,
+        created_at    INTEGER NOT NULL,
+        updated_at    INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_ukg_queue_status ON ukg_ingest_queue (status, next_run_at);
+
+      -- Durable per-scope ingestion cursors (never advance past unprocessed rows).
+      CREATE TABLE IF NOT EXISTS ukg_ingest_cursors (
+        scope           TEXT PRIMARY KEY,
+        last_source_seq INTEGER NOT NULL DEFAULT 0,
+        updated_at      INTEGER NOT NULL
+      );
+
+      -- Dead-letter records for permanently failing ingestion jobs.
+      CREATE TABLE IF NOT EXISTS ukg_dead_letters (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        source_id   TEXT,
+        job_kind    TEXT,
+        reason      TEXT,
+        attempts    INTEGER NOT NULL DEFAULT 1,
+        created_at  INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_ukg_dead_source ON ukg_dead_letters (source_id);
+
+      -- Multimodal asset registry: original media references, hashes, and
+      -- extraction status. Binaries stay in the secure file layer; graph rows
+      -- reference assets by id, never inline them.
+      CREATE TABLE IF NOT EXISTS ukg_assets (
+        asset_id         TEXT PRIMARY KEY,
+        filename         TEXT,
+        mime             TEXT,
+        size_bytes       INTEGER,
+        content_hash     TEXT NOT NULL,
+        storage_ref      TEXT NOT NULL,
+        source_id        TEXT,
+        workspace        TEXT,
+        session_id       TEXT,
+        contact_id       TEXT,
+        group_id         TEXT,
+        captured_at      INTEGER,
+        extraction_status TEXT NOT NULL DEFAULT 'pending',
+        ocr_text_ref     TEXT,
+        caption          TEXT,
+        transcript_ref   TEXT,
+        embedding_status TEXT NOT NULL DEFAULT 'pending',
+        created_at       INTEGER NOT NULL,
+        updated_at       INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_ukg_assets_source ON ukg_assets (source_id);
+      CREATE INDEX IF NOT EXISTS idx_ukg_assets_scope ON ukg_assets (workspace, contact_id, group_id);
+      CREATE INDEX IF NOT EXISTS idx_ukg_assets_hash ON ukg_assets (content_hash);
+
+      -- Memory-book index: navigational entries pointing at canonical records.
+      -- One logical index per scope; categories are logical collections, not
+      -- physical tables.
+      CREATE TABLE IF NOT EXISTS ukg_memory_index (
+        id           TEXT PRIMARY KEY,
+        scope        TEXT NOT NULL,
+        category     TEXT NOT NULL,
+        title        TEXT NOT NULL,
+        record_kind  TEXT NOT NULL,
+        record_ref   TEXT NOT NULL,
+        provenance   TEXT,
+        confidence   REAL,
+        verified_at  INTEGER,
+        created_at   INTEGER NOT NULL,
+        updated_at   INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_ukg_mindex_scope ON ukg_memory_index (scope, category, updated_at);
+
+      -- MEMORY LIBRARY (v36) — books -> chapters -> entries.
+      --
+      -- Replaces the flat ukg_memory_index navigation table above, which could
+      -- only ever file a fact under one of a FIXED set of categories and had no
+      -- hierarchy above it. On the real database that model had already degraded:
+      -- of 708 rows, 497 sat in the 'note' fallback and dozens more in ad-hoc
+      -- categories (voice-rule, secret, shipped-reel) that were not part of
+      -- the declared union at all — a flat list an agent could not extend.
+      --
+      -- The library model is agent-extensible: an agent may create a book, add a
+      -- chapter to it, and file facts under that chapter, so organization grows
+      -- with the evidence instead of being capped by an enum. The old table is
+      -- LEFT IN PLACE (unused, no longer read or written) so this migration is
+      -- reversible without a restore; phase 2 drops it once the hierarchy has
+      -- proven itself on real use.
+      CREATE TABLE IF NOT EXISTS ukg_ml_books (
+        id           TEXT PRIMARY KEY,
+        scope        TEXT NOT NULL,
+        slug         TEXT NOT NULL,
+        title        TEXT NOT NULL,
+        kind         TEXT NOT NULL DEFAULT 'topic',
+        summary      TEXT,
+        created_at   INTEGER NOT NULL,
+        updated_at   INTEGER NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_ukg_ml_books_slug ON ukg_ml_books (scope, slug);
+      CREATE INDEX IF NOT EXISTS idx_ukg_ml_books_scope ON ukg_ml_books (scope, updated_at);
+
+      CREATE TABLE IF NOT EXISTS ukg_ml_chapters (
+        id           TEXT PRIMARY KEY,
+        book_id      TEXT NOT NULL,
+        slug         TEXT NOT NULL,
+        title        TEXT NOT NULL,
+        summary      TEXT,
+        ordinal      INTEGER NOT NULL DEFAULT 0,
+        created_at   INTEGER NOT NULL,
+        updated_at   INTEGER NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_ukg_ml_chapters_slug ON ukg_ml_chapters (book_id, slug);
+      CREATE INDEX IF NOT EXISTS idx_ukg_ml_chapters_book ON ukg_ml_chapters (book_id, ordinal);
+
+      CREATE TABLE IF NOT EXISTS ukg_ml_entries (
+        id            TEXT PRIMARY KEY,
+        chapter_id    TEXT NOT NULL,
+        title         TEXT NOT NULL,
+        detail        TEXT,
+        record_kind   TEXT NOT NULL DEFAULT 'note',
+        record_ref    TEXT NOT NULL DEFAULT '',
+        provenance    TEXT,
+        confidence    REAL NOT NULL DEFAULT 1.0,
+        importance    REAL NOT NULL DEFAULT 0.5,
+        -- Superseded entries are kept, never deleted: the history is the point.
+        is_current    INTEGER NOT NULL DEFAULT 1,
+        superseded_by TEXT,
+        verified_at   INTEGER,
+        created_at    INTEGER NOT NULL,
+        updated_at    INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_ukg_ml_entries_chapter
+        ON ukg_ml_entries (chapter_id, is_current, updated_at);
+
+      -- BRANCHES — a genuine alternative line of evidence, held open for review.
+      --
+      -- A contradiction is NOT the same as a correction. "The project moved to
+      -- SQLite" supersedes the old value (supersede_fact, history kept). But
+      -- "one source says PostgreSQL, another says SQLite, and you cannot tell
+      -- which is newer" is not a correction — flattening it would silently pick
+      -- a winner. That is a branch: the canonical entry stays current and true
+      -- as far as we know, and the competing reading is recorded beside it,
+      -- unresolved, until an agent or the owner settles it.
+      --
+      -- Branches are deliberately NOT created for ordinary edits — a routine
+      -- update is a revision, not a fork. The status column moves open ->
+      -- resolved (the branch won and was promoted) or -> discarded (it lost).
+      CREATE TABLE IF NOT EXISTS ukg_ml_branches (
+        id             TEXT PRIMARY KEY,
+        scope          TEXT NOT NULL,
+        base_entry_id  TEXT NOT NULL,
+        title          TEXT NOT NULL,
+        rationale      TEXT,
+        status         TEXT NOT NULL DEFAULT 'open',
+        created_at     INTEGER NOT NULL,
+        updated_at     INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_ukg_ml_branches_scope ON ukg_ml_branches (scope, status, created_at);
+      CREATE INDEX IF NOT EXISTS idx_ukg_ml_branches_base ON ukg_ml_branches (base_entry_id, status);
+
+      -- Entries carrying a branch live inside it. A NULL branch_id is an ordinary
+      -- entry on the canonical line of the story. The column is added through the
+      -- idempotent helper below, not inline DDL — a bare ALTER would fail on the
+      -- self-heal re-run.
+
+      -- Every mutation the agents make to the library, with before/after, so a
+      -- wrong reorganization is inspectable and recoverable without a restore.
+      CREATE TABLE IF NOT EXISTS ukg_ml_revisions (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        scope        TEXT NOT NULL,
+        target_kind  TEXT NOT NULL,
+        target_id    TEXT NOT NULL,
+        op           TEXT NOT NULL,
+        before_json  TEXT,
+        after_json   TEXT,
+        reason       TEXT,
+        created_at   INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_ukg_ml_revisions_target
+        ON ukg_ml_revisions (target_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_ukg_ml_revisions_scope
+        ON ukg_ml_revisions (scope, created_at);
+
+      -- Embedding jobs: versioned re-embed/index work per provider+model+dim.
+      -- Tracks provider, model, dimension, content hash, and status so
+      -- incompatible vector spaces are never mixed in one index.
+      CREATE TABLE IF NOT EXISTS ukg_embed_jobs (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        record_kind   TEXT NOT NULL,
+        record_ref    TEXT NOT NULL,
+        provider      TEXT NOT NULL,
+        model         TEXT NOT NULL,
+        dim           INTEGER NOT NULL,
+        content_hash  TEXT NOT NULL,
+        status        TEXT NOT NULL DEFAULT 'pending',
+        attempts      INTEGER NOT NULL DEFAULT 0,
+        next_run_at   INTEGER NOT NULL,
+        last_error    TEXT,
+        created_at    INTEGER NOT NULL,
+        updated_at    INTEGER NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_ukg_embed_unique
+        ON ukg_embed_jobs (record_kind, record_ref, provider, model, dim);
+      CREATE INDEX IF NOT EXISTS idx_ukg_embed_status ON ukg_embed_jobs (status, next_run_at);
+
+      -- Agent workspace allocations (v37, additive): one row per coding task
+      -- that received a dedicated Git worktree for parallel agent isolation.
+      -- Persisted so worktree state survives an app restart and the integration
+      -- pipeline can inspect what each agent produced.
+      CREATE TABLE IF NOT EXISTS task_workspaces (
+        id                TEXT PRIMARY KEY,
+        task_id           TEXT NOT NULL,
+        agent_id          TEXT NOT NULL DEFAULT '',
+        repository_root   TEXT NOT NULL,
+        worktree_path     TEXT NOT NULL,
+        branch_name       TEXT NOT NULL,
+        base_commit       TEXT NOT NULL DEFAULT '',
+        head_commit       TEXT NOT NULL DEFAULT '',
+        allowed_paths     TEXT NOT NULL DEFAULT '',
+        restricted_paths  TEXT NOT NULL DEFAULT '',
+        status            TEXT NOT NULL DEFAULT 'pending',
+        created_at        TEXT NOT NULL,
+        last_activity_at  TEXT NOT NULL,
+        validation_status TEXT NOT NULL DEFAULT 'unknown',
+        notes             TEXT NOT NULL DEFAULT ''
+      );
+      CREATE INDEX IF NOT EXISTS idx_task_workspaces_task_id
+        ON task_workspaces (task_id);
+      CREATE INDEX IF NOT EXISTS idx_task_workspaces_status
+        ON task_workspaces (status);
+      `)
+
+      // The library tables now exist, so the branch column can be added. This runs
+      // AFTER the DDL on purpose: `addColumnIfMissing` rethrows on failure so a
+      // half-applied schema is never stamped as migrated, and calling it before
+      // ukg_ml_entries exists would roll back the whole upgrade on a fresh
+      // install. An entry filed inside a BRANCH (a contested alternative reading)
+      // rather than on its canonical line; NULL means an ordinary entry.
+      this.addColumnIfMissing('ukg_ml_entries', 'branch_id', 'TEXT')
 
       this.db.pragma(`user_version = ${SCHEMA_VERSION}`)
     }

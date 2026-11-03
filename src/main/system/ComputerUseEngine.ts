@@ -88,7 +88,45 @@ export const CUA_DRIVER_TOOL_DENY: readonly string[] = [
   // Driver self-configuration — not part of task work.
   'get_config',
   'set_config',
-  'check_for_update'
+  'check_for_update',
+  // Force-kill a process (kill -9 equivalent). The agent closing an app by
+  // KILLING it is the classic way to lose the owner's unsaved work, and the
+  // agent has no reason to reach for it when the app's own UI can close it.
+  // Reversible: drop the name from this list to offer it again.
+  'kill_app',
+  // Installs a Driver-managed extension (the local perception model). That is
+  // a download and a driver self-configuration, not task work — and a task
+  // must not quietly add software to the owner's machine.
+  'install_extension',
+  // ── The surface the agent does not need (keeps the catalog lean) ────────────
+  // The driver's own browser family is denied above; its new HTML-select tool
+  // belongs to it.
+  'browser_select',
+  // The owner's clipboard is THEIRS: reading it can pull out a password or a
+  // private message, and writing it destroys what they just copied. Typing and
+  // `set_value` cover the legitimate cases.
+  'clipboard_read',
+  'clipboard_write',
+  // The synthetic agent pointer — cosmetic in a background-only workflow.
+  'get_cursor_position',
+  'get_screen_size',
+  'move_cursor',
+  // Low-level mouse primitives: `drag` is the tool for dragging, and
+  // press/release separately is how an unattended script ends up holding a
+  // button down on the owner's desktop.
+  'mouse_button_down',
+  'mouse_button_up',
+  'mouse_drag',
+  'parallel_mouse_drag',
+  // Needs the `perception` extension, whose installer is denied above — it can
+  // never succeed, so offering it only wastes a call.
+  'parse_visual_regions',
+  // A full-desktop capture is a very large image for a frame that carries no
+  // elements (the X root window's tree is empty). Read the window you mean.
+  'get_desktop_state',
+  // Moving/resizing the owner's windows is an intrusive side effect the agent
+  // rarely needs; `zoom` covers "I cannot read that".
+  'set_window_frame'
 ]
 
 /**
@@ -234,6 +272,19 @@ for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
 `
 
 /**
+ * True when a `major.minor.patch` version string is at least `major.minor`.
+ * An unreadable or empty version is NEVER "at least" anything — the caller
+ * then assumes the older, smaller surface.
+ */
+export function versionAtLeast(version: string, major: number, minor: number): boolean {
+  const m = version.trim().match(/^(\d+)\.(\d+)/)
+  if (!m) return false
+  const vmaj = Number(m[1])
+  const vmin = Number(m[2])
+  return vmaj > major || (vmaj === major && vmin >= minor)
+}
+
+/**
  * Manager for native computer control via the EXTERNAL Cua Driver MCP server
  * (trycua/cua — `cua-driver mcp`), the replacement for the previous
  * `@agent-sh/computer-use-linux` engine.
@@ -270,6 +321,8 @@ export class ComputerUseEngine {
   private started = false
   private starting: Promise<{ ok: boolean; detail: string }> | null = null
   private disposed = false
+  /** Cached `cua-driver --version` ("" when it could not be read). */
+  private driverVersionCache: string | null = null
 
   constructor(
     private readonly config: IConfigService,
@@ -279,6 +332,59 @@ export class ComputerUseEngine {
   /** True when computer control is selectable at all (settings gate). */
   enabled(): boolean {
     return this.config.get().computerUse.enabled
+  }
+
+  /**
+   * The installed driver's version, e.g. "0.37.0" ("" when unknown).
+   *
+   * WHY IT MATTERS: the driver's tool surface CHANGES between releases —
+   * 0.35 added `run_steps`/`run_script`, 0.36 reworked `list_windows`, 0.37
+   * added `get_guide` and the `hint`/`next_call` recovery fields, and
+   * `get_window_state` stopped requiring `window_id`. The agent is told which
+   * surface it has, so the playbook can say "batch this" or "one call at a
+   * time" truthfully instead of teaching tools that may not exist.
+   */
+  driverVersion(): string {
+    return this.driverVersionCache ?? ''
+  }
+
+  /**
+   * Surface advice for a given driver RELEASE.
+   *
+   * The tool surface MOVES between releases: batching (`run_steps`) arrived in
+   * 0.35, `list_windows` was reworked in 0.36, and `get_guide` plus the
+   * refusal `hint`/`next_call` recovery fields in 0.37. The agent must be told
+   * which one it has, or the playbook teaches tools that do not exist.
+   */
+  private surfaceAdvice(version: string): string {
+    const hasBatch = versionAtLeast(version, 0, 35)
+    const hasGuide = versionAtLeast(version, 0, 37)
+    return hasBatch
+      ? 'This build BATCHES: send the actions you already know as ONE run_steps call (steps + observe:{}), ' +
+        'name the window once on the batch, and put expect/wait_for checks in the steps — that replaces an ' +
+        'action call plus a separate read. ' +
+        (hasGuide
+          ? 'It also has get_guide (the driver\'s own guide: batching, menus, drag, browser) and every refusal ' +
+            'carries a hint plus a next_call to run — read them instead of guessing.'
+          : 'Every refusal carries a hint plus a next_call to run — read them instead of guessing.')
+      : 'This build has NO batching: one action per call, then a read. ' +
+        'Every refusal carries a hint plus a next_call to run — read them instead of guessing.'
+  }
+
+  /** Read `cua-driver --version` once and cache it. Never throws. */
+  private async readDriverVersion(binary: string): Promise<string> {
+    if (this.driverVersionCache !== null) return this.driverVersionCache
+    this.driverVersionCache = await new Promise<string>((resolve) => {
+      execFile(binary, ['--version'], { timeout: A11Y_CMD_TIMEOUT_MS }, (err, stdout) => {
+        if (err) {
+          resolve('')
+          return
+        }
+        const m = String(stdout).match(/(\d+\.\d+\.\d+)/)
+        resolve(m?.[1] ?? '')
+      })
+    })
+    return this.driverVersionCache
   }
 
   /** Human-readable state for the agent's `computer_use_status` tool + Settings UI. */
@@ -304,7 +410,22 @@ export class ComputerUseEngine {
       }
     }
     if (this.started && this.mcp.serverStatus(COMPUTER_USE_MCP_ID)?.status === 'connected') {
-      return { ok: true, detail: 'Computer control is already running and connected.' }
+      // NOT a bare one-liner. The driver is often already up (another
+      // workspace started it, or the same agent calls start twice) — and that
+      // path used to return "already running and connected" with no version,
+      // no surface advice and no "load the skill" instruction, so an agent
+      // that arrived late got the LEAST guidance of all.
+      return {
+        ok: true,
+        detail:
+          `Computer control is already running and connected (Cua Driver ${this.driverVersion() || 'version unknown'}). ` +
+          'Its mcp__cua-driver__* tools are in your catalog — call them exactly as listed. ' +
+          this.surfaceAdvice(this.driverVersion()) +
+          '\n\nREQUIRED NEXT STEP: load the "Computer Use" skill now (load_skill "Computer Use") and follow it — it ' +
+          'is the playbook for driving this machine (the exact call sequence, the element-cache rule, the ' +
+          'failure map, and what is / is not a real limitation). Do not act on the desktop until you have ' +
+          'loaded it. Call computer_use_stop when done.'
+      }
     }
     if (this.starting) return this.starting
     this.starting = this.startInner().finally(() => {
@@ -393,6 +514,9 @@ export class ComputerUseEngine {
           'computer_use_start again. If it lives elsewhere, set CUA_DRIVER_BIN to its absolute path.'
       }
     }
+    // Read the version BEFORE spawning: the tool surface differs between
+    // releases, and the agent has to be told which one it actually has.
+    const version = await this.readDriverVersion(binary)
     // Do this BEFORE spawning the server: Cua Driver reads a11y state at startup,
     // so enabling afterwards would leave this run without an accessibility tree.
     await this.enableAccessibility()
@@ -443,17 +567,27 @@ export class ComputerUseEngine {
       }
     }
     this.started = true
-    log.info('cua-driver MCP connected', { tools: server.toolCount })
+    log.info('cua-driver MCP connected', { tools: server.toolCount, version })
+    const surface = this.surfaceAdvice(version)
     return {
       ok: true,
       detail:
-        `Computer control ready — ${server.toolCount} tools as mcp__cua-driver__* (Cua Driver, standard mode). ` +
+        `Computer control ready — ${server.toolCount} tools as mcp__cua-driver__* (Cua Driver ${version || 'version unknown'}, standard mode). ` +
         'It drives apps IN THE BACKGROUND via AT-SPI + XTEST: read the UI with get_window_state, act by ' +
-        'element_index (click / type_text / press_key / scroll) or x,y, and VERIFY by re-reading — WITHOUT ' +
+        'element_token (click / type_text / press_key / scroll) or x,y, and VERIFY by re-reading — WITHOUT ' +
         'stealing your cursor or keyboard focus.\n\n' +
+        'THE LOOP: list_windows (or list_apps) to pick the exact target → get_window_state {pid, window_id} ' +
+        '→ ONE action on one element → re-read to verify → computer_use_stop at the end.\n' +
+        'TWO FIELDS BREAK THE CALL: pid is required by nearly every tool and window_id by get_window_state, ' +
+        'verify_state, invoke_menu and zoom — take both from the same list_windows row and pass them every ' +
+        'time. Target an element with element_token (a bare element_index also needs the matching ' +
+        'snapshot_id), and never drive the desktop from the shell (xdotool, import, wmctrl, … are refused).\n\n' +
+        surface +
+        '\n\n' +
         'REQUIRED NEXT STEP: load the "Computer Use" skill now (load_skill "Computer Use") and follow it — it ' +
-        'is the playbook for driving this machine (read state, act by element, verify each step, and what is / ' +
-        'is not a real limitation). Do not act on the desktop until you have loaded it. Call computer_use_stop when done.'
+        'is the playbook for driving this machine (the exact call sequence, the element-cache rule, the ' +
+        'failure map, and what is / is not a real limitation). Do not act on the desktop until you have ' +
+        'loaded it. Call computer_use_stop when done.'
     }
   }
 

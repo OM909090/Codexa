@@ -19,8 +19,22 @@ import { WORKSPACE_IDS, type WorkspaceId } from '@shared/types'
  * why — do not let it drift.
  */
 
-/** Bytes. Generous headroom over today's largest surface (~25 KB), not a target. */
-const PROMPT_SIZE_CEILING_BYTES = 32_768
+/**
+ * Bytes. A forward-budget GUARD, not a tight target — the ceiling exists to
+ * catch runaway growth, and must be raised deliberately (with a reason here)
+ * rather than drift.
+ *
+ * Raised 32_768 → 34_000 → 35_000 → 36_000. The browser guidance now carries the
+ * snapshot → act → run loop and the "not connected → point at the fix, don't
+ * fall back" rule, which are load-bearing for BrowserOS. whatsapp — which gets
+ * the browser block INSTEAD of the whole device block — is the largest surface;
+ * its COMPACT tier is roughly 10 KB smaller, so the cost is bounded and paid
+ * only on the full tier. +~600 for the whatsapp voice-precedence ladder
+ * (contact > owner-identity > static fallback), the NO_REPLY carve-out, and
+ * the disclosure-over-mimicry line — the three collision resolutions that stop
+ * the agent answering from the wrong voice or dropping group context.
+ */
+const PROMPT_SIZE_CEILING_BYTES = 36_000
 
 function stableFor(workspace: WorkspaceId, compact: boolean): string {
   return composeSystemPrompt({

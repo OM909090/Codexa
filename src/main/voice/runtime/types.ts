@@ -120,6 +120,21 @@ export interface SpeakOptions {
   noise: number
   /** Explicit emotion; when omitted the EmotionAnalyzer infers one from text. */
   emotion?: Emotion
+  /**
+   * Engine that speaks this line when `engine` is the remote one and it fails.
+   *
+   * Empty/`none` means no substitute — the runtime notifies and stays silent, the
+   * behaviour this app shipped with. Resolved by the CALLER (which owns the
+   * settings) rather than read here, so the runtime keeps no config access, same
+   * as `engine`/`voice`/`speed`.
+   */
+  fallbackEngine?: string
+  /**
+   * The fallback engine's OWN voice, from the same per-engine map that backs
+   * `voice`. Not optional in practice: handing Kokoro a Chatterbox voice id
+   * synthesizes with a voice it has never heard of, which is worse than silence.
+   */
+  fallbackVoice?: string
 }
 
 /** Lifecycle status of one queued utterance (event-driven, for observers). */
@@ -145,6 +160,17 @@ export interface RuntimeHooks {
   /** Fired once (per session) when synthesis is unavailable and we fell back to
    *  the renderer's Web Speech API. */
   onSynthUnavailable?: (detail: string) => void
+  /**
+   * Fired once (per session) the configured fallback engine takes over a line
+   * because the selected engine could not produce it.
+   *
+   * Separate from {@link onSynthUnavailable} because the news is different: the
+   * user is hearing speech, but in a DIFFERENT voice than the one they chose.
+   * Silence is diagnosable; an unannounced voice swap is how you end up with a
+   * Hindi question answered by an English-only speaker, which is exactly the
+   * failure this seam was added to prevent — so it must be surfaced, not silent.
+   */
+  onFallbackEngine?: (primary: string, fallback: string) => void
 }
 
 /** Discovery surface reused by Settings (unchanged shape). */

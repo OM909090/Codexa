@@ -86,12 +86,24 @@ export function swallow(
 }
 
 /**
+ * Start an async action WITHOUT awaiting it, and make sure a rejection can
+ * never escape unhandled: it is counted and traced like any other discarded
+ * rejection, instead of dying as an unhandled rejection the UI never sees.
+ *
+ * Use it for fire-and-forget work whose failures are already handled INSIDE
+ * the action (a best-effort refresh, a re-list) — the catch here is the
+ * safety net, not the error handling.
+ */
+export function runQuiet(p: Promise<unknown>, ctx: string, fields?: Record<string, unknown>): void {
+  p.catch((err) => swallow(err, ctx, fields, 'warn'))
+}
+
+/**
  * Snapshot of how many rejections each context has discarded this session, in
  * descending order. Read by the main-process metrics registry so "we are
  * silently dropping 4 000 MCP reconnects an hour" becomes a visible number
  * instead of an invisible one.
- */
-export function swallowCounts(): Array<{ ctx: string; count: number }> {
+ */export function swallowCounts(): Array<{ ctx: string; count: number }> {
   return [...counts.entries()]
     .map(([ctx, count]) => ({ ctx, count }))
     .sort((a, b) => b.count - a.count)

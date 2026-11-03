@@ -32,9 +32,12 @@ const LAYER = {
   floor: 'SAFETY FLOOR (applies in every mode',
   conduct: 'DEFAULT TO HELPING:',
   environment: 'WHERE YOU ARE: Codexa is a desktop application running LOCALLY',
-  operating: 'SKILLS FIRST (before starting real work):',
+  operating: 'SKILLS FIRST — CHECK BEFORE YOU START WORK',
   toneWorkstation: 'TONE AND FORMATTING: write PROSE',
-  toneChat: 'write for a phone screen, never a wall of text',
+  // Phone-shaped formatting layer (shared by both chat channels). Telegram's
+  // long-form variant rewords it ("WITHOUT a length cap"), so match the shared
+  // prefix rather than the full sentence.
+  toneChat: 'write for a phone screen',
   device: 'COMPUTER / DESKTOP (Cua Driver)',
   network: 'AGENT NETWORK (message_agent)',
   swarm: 'SWARM:'

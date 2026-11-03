@@ -40,6 +40,7 @@ import type {
   SwarmPersistence
 } from '../contracts'
 import { AgentRunner, type AgentRunnerDeps } from './AgentRunner'
+import type { AgentWorkspaceManager } from '../services/AgentWorkspaceManager'
 import { assignIds, dagState, failedDependency, findCycles, unknownDeps, type DagOutcome } from './dag'
 import { SwarmDoc } from './SwarmDoc'
 import { buildRepoIndex, normalizeScope, OUT_OF_TREE, repoBrief, scopeBrief, type RepoIndex } from './repoIndex'
@@ -172,7 +173,28 @@ export class SwarmService implements ISwarmService {
      * above: the composition root builds sessions and the swarm in one pass, and
      * a direct constructor dependency would be circular.
      */
-    private readonly sessions?: () => ISessionService | null | undefined
+    private readonly sessions?: () => ISessionService | null | undefined,
+    /**
+     * Optional: when wired, each swarm agent receives its own dedicated Git
+     * worktree so concurrent agents write to fully isolated directories.
+     * Absent → prior behaviour: all agents share run.root.
+     */
+    private readonly agentWorkspaces?: AgentWorkspaceManager | null,
+    /**
+     * Optional: the shared conflict / edit-loop detector. When it BLOCKS an
+     * agent, the agent is told to stop and the task's workspace is marked
+     * blocked so the owner can see it.
+     */
+    private readonly loopDetector?: {
+      record(attempt: {
+        kind: 'patch_rejected' | 'stale_revision' | 'scope_violation' | 'merge_conflict' | 'reverted_peer'
+        target: string
+        fingerprint: string
+        taskId: string
+        at: number
+      }): { blocked: boolean; attempts: number; message?: string }
+      recordSuccess(taskId: string, kind: 'patch_rejected' | 'stale_revision' | 'scope_violation' | 'merge_conflict' | 'reverted_peer', target: string): void
+    } | null
   ) {}
 
   /**
@@ -474,10 +496,22 @@ export class SwarmService implements ISwarmService {
     // Track the complete continuation, including result persistence and metrics.
     // Deferring runner.run ensures the promise is visible to shutdown before the
     // provider can execute or synchronously re-enter through a callback.
+    // The RESUME path needs the worktree scope too. Without it the resumed
+    // turn resolved its working directory to the USER'S LIVE PROJECT — so an
+    // agent whose first turn wrote into its own worktree wrote into the
+    // owner's repository on every subsequent turn, which is exactly the
+    // collision the worktree exists to prevent.
+    const resumeWorktree = this.agentWorkspaces?.getRecord(agent.id)?.worktreePath
     const execution = Promise.resolve()
       .then(() =>
-        withCorrelation({ taskId: run.taskId || run.id, workspace: this.origin?.workspace ?? 'code', subAgentId: agent.id }, () =>
-          runner.run(signal)
+        withCorrelation(
+          {
+            taskId: run.taskId || run.id,
+            workspace: this.origin?.workspace ?? 'code',
+            subAgentId: agent.id,
+            ...(resumeWorktree ? { worktreeRoot: resumeWorktree } : {})
+          },
+          () => runner.run(signal)
         )
       )
       .then((outcome) => {
@@ -751,7 +785,22 @@ export class SwarmService implements ISwarmService {
    * project starts a new one.
    */
   private ensureRun(root: string, ctx: SwarmDispatchContext): SwarmRun {
-    if (this.run && this.run.root === root && this.run.status !== 'cancelled') {
+    // A run that can no longer admit work must NOT be handed back.
+    //
+    // `dispatchAdmissionClosed` refuses a run whose status is `cancelled` OR
+    // `failed`, but this guard only excluded `cancelled`. So a `failed` run was
+    // returned here and then rejected by the gate — for every subsequent
+    // dispatch, forever, with no escape except an explicit `clear()`. Runs reach
+    // `failed` routinely: `restore()` marks a run `running`/`mapping` at boot as
+    // failed (the app died mid-swarm), so one restart during a swarm silently
+    // disarmed every later dispatch for THAT PROJECT ROOT — the one symptom was
+    // "Swarm dispatch cancelled before any agents started" on every attempt,
+    // for a scope that had nothing wrong with it.
+    //
+    // A dead run is now replaced by a fresh one, exactly like a cancelled one.
+    // Its history is dropped by the `clear()` below, which is already what
+    // happens whenever a new run starts.
+    if (this.run && this.run.root === root && this.run.status !== 'cancelled' && this.run.status !== 'failed') {
       this.run.goal = this.run.goal || ctx.goal
       if (ctx.taskId) this.run.taskId = ctx.taskId
       return this.run
@@ -1040,15 +1089,58 @@ export class SwarmService implements ISwarmService {
       .filter((u): u is SwarmAgent => Boolean(u))
       .map((u) => ({ role: u.role, status: u.status, summary: u.summary, filesWritten: u.filesWritten }))
 
+    // Allocate an isolated Git worktree for this agent when the manager is wired.
+    // Best-effort: a failure logs a warning but never blocks the run — agents
+    // fall back to the shared project root, preserving prior behaviour.
+    if (this.agentWorkspaces && run.root) {
+      try {
+        await this.agentWorkspaces.allocate({
+          taskId: agent.id,
+          agentId: agent.id,
+          repositoryRoot: run.root,
+          taskSlug: agent.role.slice(0, 32),
+          // The agent's mapped subtree IS its write scope. Without this the
+          // ownership layer resolved to an EMPTY scope — unrestricted — so it
+          // never refused anything, and the pipeline's "outside the declared
+          // scope" check never fired either.
+          //
+          // `'.'` means the whole project, which the ownership layer spells
+          // `'**'`.
+          allowedPaths: agent.scope && agent.scope !== '.' ? [agent.scope] : ['**']
+        })
+      } catch (err) {
+        log.warn('worktree allocation failed — agent will use shared root', { agentId: agent.id, err })
+      }
+    }
+
     const runner = new AgentRunner(agent, this.runnerDeps(agent, run, upstreamBrief(upstream)))
 
     // Refine the log correlation scope with this agent's id: several agents
     // stream against the same provider and tool registry at once, and this is the
     // only thing that makes their interleaved log lines separable afterwards.
+    // The correlation scope carries the agent's WORKTREE root. The builtin
+    // tools resolve their working directory through the composition root's
+    // resolver, which reads this scope — so the agent's file, shell, document
+    // and search calls land INSIDE its own worktree, never in the user's
+    // project. Without it, `deps.root` only changes the PROMPT text: the tools
+    // would still write to the shared directory and two agents could still
+    // overwrite each other.
+    const worktreeRoot = this.agentWorkspaces?.getRecord(agent.id)?.worktreePath
     const outcome = await withCorrelation(
-      { taskId: run.taskId || run.id, workspace: this.agentWorkspace(agent), subAgentId: agent.id },
+      {
+        taskId: run.taskId || run.id,
+        workspace: this.agentWorkspace(agent),
+        subAgentId: agent.id,
+        ...(worktreeRoot ? { worktreeRoot } : {})
+      },
       () => runner.run(parentSignal)
     )
+
+    // Update the worktree record to reflect the final outcome.
+    if (this.agentWorkspaces) {
+      if (outcome.status === 'done') this.agentWorkspaces.complete(agent.id)
+      else this.agentWorkspaces.fail(agent.id, outcome.error ?? 'swarm agent failed')
+    }
 
     if (outcome.status === 'done') {
       this.settle(agent, 'done', outcome.summary)
@@ -1085,10 +1177,23 @@ export class SwarmService implements ISwarmService {
    * broken in exactly the surface the owner had just opened.
    */
   private runnerDeps(agent: SwarmAgent, run: SwarmRun, upstream: string, resume?: string): AgentRunnerDeps {
+    // Use the agent's dedicated worktree when one is allocated; fall back to
+    // the shared project root so behaviour is unchanged when the manager is absent.
+    const agentRoot = this.agentWorkspaces?.getRecord(agent.id)?.worktreePath ?? run.root
     return {
       provider: this.provider,
       tools: this.tools,
-      root: run.root,
+      root: agentRoot,
+      ...(this.loopDetector ? { loopDetector: this.loopDetector } : {}),
+      // A blocked agent marks its WORKSPACE blocked, so the panel shows it
+      // and the integration pipeline refuses to promote it.
+      ...(this.loopDetector
+        ? {
+            onBlocked: (agentId: string, reason: string) => {
+              this.agentWorkspaces?.block(agentId, reason)
+            }
+          }
+        : {}),
       goal: run.goal,
       maxSteps: Math.max(4, this.getLimits().maxSteps),
       ...(this.modelOptions ? { modelOptions: this.modelOptions } : {}),
@@ -1123,7 +1228,6 @@ export class SwarmService implements ISwarmService {
         agent.docCursor = rev
         this.emitAgent(agent)
       },
-      onRecall: (query) => this.linkRecall(agent, query),
       onDocOpen: (docId, kind, title) => this.docOpen(agent, docId, kind, title),
       onDocDelta: (docId, text) => this.docDelta(agent, docId, text),
       onDocClose: (docId) => this.docClose(agent, docId)
@@ -1290,13 +1394,7 @@ export class SwarmService implements ISwarmService {
     }
   }
 
-  /** An agent pulled something out of the graph — record what it actually got. */
-  private linkRecall(agent: SwarmAgent, query: string): void {
-    this.addLinks(agent, query, 'recalled')
-  }
-
-  /**
-   * Resolve `query` against the graph and link the agent to what came back.
+  /** Resolve `query` against the graph and link the agent to what came back.
    * Returns false when the lookup failed, so a caller in a loop stops instead of
    * reporting the same failure per file.
    */

@@ -1,6 +1,12 @@
 import { WORKSPACE_IDS, type WorkspaceId } from '@shared/types'
 import type { IEventBus, IWorkspaceService } from '../contracts'
 import { createLogger } from '@shared/logger'
+import {
+  crossWorkspaceIsolation,
+  singleSourceOfTruth,
+  type DatumKind,
+  type DatumOwnership
+} from '../state/ownership'
 
 const log = createLogger('workspace')
 
@@ -89,6 +95,24 @@ export class WorkspaceService implements IWorkspaceService {
 
   active(): WorkspaceId {
     return this.current
+  }
+  /**
+   * Ownership-table lookup (probe 4): the declared single source of truth for
+   * a datum — owner, writers, readers, isolation boundary. Backed by the ONE
+   * {@link singleSourceOfTruth} table so ownership answers can never drift
+   * between callers; the workspace domain is its query surface because scopes
+   * are workspace-rooted.
+   */
+  datumOwnership(kind: DatumKind): DatumOwnership {
+    return singleSourceOfTruth[kind]
+  }
+  /**
+   * Whether two conversation scopes belong to the SAME owner workspace
+   * (probe 4 — {@link crossWorkspaceIsolation}). State may flow between them;
+   * across owners it must not. Used by adoption/restore seams and unit-tested.
+   */
+  scopesShareOwner(aScope: string, bScope: string): boolean {
+    return crossWorkspaceIsolation(aScope, bScope)
   }
 
   switch(workspace: WorkspaceId): void {

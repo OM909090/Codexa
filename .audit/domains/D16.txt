@@ -1,0 +1,14 @@
+src/main/knowledge/fabric/KnowledgeFabric.ts
+src/main/knowledge/fabric/KnowledgeFabricBridge.ts
+src/main/knowledge/fabric/KnowledgeFabricIngestor.ts
+src/main/knowledge/fabric/LightRagBackend.ts
+src/main/knowledge/fabric/QdrantBackend.ts
+src/main/knowledge/fabric/sparse.ts
+src/main/marketplace/ClawHubClient.ts
+src/main/marketplace/MarketplaceService.ts
+src/main/marketplace/McpDiscoveryService.ts
+src/main/marketplace/mcpRegistryClient.ts
+src/main/marketplace/mcpRisk.ts
+src/main/marketplace/skillDoc.ts
+src/main/marketplace/skillIndex.ts
+src/main/marketplace/skillSources.ts

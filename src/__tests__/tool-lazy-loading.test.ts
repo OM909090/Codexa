@@ -44,13 +44,12 @@ describe('toolGroupOf — heavy families are grouped, everything else is core', 
     expect(toolGroupOf('create_pdf')).toBe('documents')
     expect(toolGroupOf('whiteboard_draw')).toBe('documents')
     expect(toolGroupOf('schedule_wake')).toBe('extras')
-    expect(toolGroupOf('knowledge_neighbors')).toBe('extras')
   })
 
   it('treats the reliability-critical + unknown tools as CORE (never gated)', () => {
     for (const n of [
       'read_file', 'write_file', 'edit_file', 'list_dir', 'search_files', 'search_workspace',
-      'run_command', 'parallel_web_search', 'web_extract', 'search_knowledge', 'remember',
+      'run_command', 'parallel_web_search', 'web_extract',
       'write_todos', 'find_skills', 'load_skill', 'message_agent', 'send_file',
       'telegram_send_media', 'whatsapp_send_message', 'some_future_tool'
     ]) {

@@ -11,6 +11,7 @@ import type {
 } from './types'
 import type { Settings } from './settings'
 import type { UpdateInfo } from './ipc'
+import type { CallStatus } from './callModel'
 
 /**
  * The internal main-process event bus contract. Services emit these; the
@@ -33,6 +34,35 @@ export interface BusEvents {
    */
   'voice:audio': (dataUrl: string, gapMs?: number) => void
   'voice:transcript': (text: string) => void
+  /**
+   * A voice call changed state.
+   *
+   * Carries the correlation id as well as the status so the desktop, the mobile
+   * client and the agent runtime can all talk about the same call without
+   * agreeing on a database lookup, and so one log line can be traced end to end.
+   */
+  'call:state': (change: {
+    callId: string
+    correlationId: string
+    status: CallStatus
+    event: string
+  }) => void
+  /**
+   * A voice call reached a terminal state. Carries the originating task (when
+   * the call was agent-initiated) plus the owner's EXPLICIT decisions — and
+   * only those. The backend delivers this to the originating task's session so
+   * the agent continues with the answer; an empty `decisions` array means "no
+   * answer to act on", never implicit approval.
+   */
+  'call:completed': (completion: {
+    callId: string
+    correlationId: string
+    workspace: WorkspaceId
+    taskId: string | null
+    status: CallStatus
+    endReason: string | null
+    decisions: string[]
+  }) => void
   /** Barge-in: hard-clear the TTS pipeline + renderer audio queue immediately. */
   'voice:flush': () => void
   /**
@@ -174,6 +204,11 @@ export interface BusEvents {
    */
   'agent:comm': (record: import('./types').AgentCommRecord) => void
   /**
+   * A schedule fired or a scheduled run settled — the Control Room re-pulls
+   * the schedule ledger live. Payload is empty; the getters carry the data.
+   */
+  'schedule:changed': () => void
+  /**
    * An artifact was written/overwritten in the given `scope`. Lets artifact
    * surfaces refresh off a real signal instead of a done/tool heuristic.
    */
@@ -184,6 +219,19 @@ export interface BusEvents {
    * 'files' surface and renders the payload (pdf/image/html/docx/markdown/text).
    */
   'file:open': (file: import('./types').OpenFile) => void
+  /**
+   * A path inside a WATCHED project root changed on disk — by the agent, by a
+   * shell command, by another editor, or by the user. Forwarded to the renderer
+   * so the explorer's tree refreshes the folder that changed instead of waiting
+   * for a manual reload.
+   */
+  'file:changed': (payload: { path: string }) => void
+  /**
+   * The set of commands running in the BACKGROUND changed (one was handed over
+   * after its timeout, finished, or was terminated). The renderer keeps a
+   * compact strip of them above the composer.
+   */
+  'background:changed': (payload: { commands: import('./ipc').BackgroundCommandView[] }) => void
   /**
    * A workspace's `whiteboard.tldr` changed on disk (the agent drew via the
    * tldraw MCP server / file tools, or another writer touched it). Forwarded to

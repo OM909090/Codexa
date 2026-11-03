@@ -231,3 +231,95 @@
   .cdx-websearch__status--pending { animation: none; color: var(--cdx-text-primary); }
   .cdx-ws-spin circle { animation: none; }
 }
+
+/*
+ * RESULT CARDS — a compact grid of tiles: the picture, the title, the source.
+ *
+ * The search row used to run the full height of the chat panel (48 results as
+ * full-width rows), pushing the agent's answer out of sight. The tiles are
+ * small, sit side by side, and the description lives in the raw output one
+ * click away.
+ */
+.cdx-ws-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: var(--cdx-space-2);
+  margin: var(--cdx-space-1) 0 0 17px;
+}
+
+.cdx-ws-cards__more {
+  margin: 4px 0 0 17px;
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-faint);
+}
+
+.cdx-ws-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-sm, 6px);
+  background: var(--cdx-surface-raised, rgba(255, 255, 255, 0.02));
+  text-decoration: none;
+  color: inherit;
+  overflow: hidden;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.cdx-ws-card:hover {
+  border-color: var(--cdx-border-strong, rgba(255, 255, 255, 0.22));
+  background: var(--cdx-interactive-hover, rgba(255, 255, 255, 0.05));
+}
+
+/* A result whose scheme was stripped — inert, but still readable. */
+.cdx-ws-card--dead {
+  cursor: default;
+  opacity: 0.75;
+}
+
+.cdx-ws-card__thumb {
+  flex-shrink: 0;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  border-radius: var(--cdx-radius-xs, 4px);
+  overflow: hidden;
+  background: var(--cdx-bg-elevated, rgba(0, 0, 0, 0.25));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--cdx-text-faint);
+}
+
+.cdx-ws-card__thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.cdx-ws-card__body {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  padding: 5px 7px 7px;
+}
+
+.cdx-ws-card__title {
+  font-size: var(--cdx-text-micro);
+  font-weight: 600;
+  color: var(--cdx-text-primary);
+  line-height: 1.3;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.cdx-ws-card__meta {
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

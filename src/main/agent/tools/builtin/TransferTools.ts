@@ -3,6 +3,7 @@ import type { IAgentCommService, RelayFile, ToolResult } from '../../../contract
 import type { Tool } from '../../types'
 import { TransferError, type FileTransferService, type MaterializedFile } from '../../../transfer/FileTransferService'
 import { resolveWaRecipient, type TelegramMediaSender, type WhatsAppMediaSender } from './MessagingTools'
+import type { IIngestionCoordinator } from '../../../knowledge/IngestionCoordinator'
 
 /**
  * `send_file` — ONE tool that sends ANY file to ANY destination in the network.
@@ -48,9 +49,13 @@ export interface TransferToolsDeps {
   tg?: TelegramMediaSender
   /** Active model vision, so an image preview is attached only when it is useful. */
   modelVision?: () => 'yes' | 'no' | 'unknown'
+  /** Ingestion coordinator for recording transfers (§8, E14). */
+  ingestion?: IIngestionCoordinator | (() => IIngestionCoordinator | undefined)
 }
 
 export function createTransferTools(deps: TransferToolsDeps): Tool[] {
+  const getIngestion = () => (typeof deps.ingestion === 'function' ? deps.ingestion() : deps.ingestion)
+
   /**
    * Build the success result: name EXACTLY what was sent (so a wrong file is
    * immediately obvious) and, for an image a vision model can use, attach a
@@ -61,6 +66,32 @@ export function createTransferTools(deps: TransferToolsDeps): Tool[] {
     const size = `${(file.size / 1024).toFixed(1)} KB`
     const captured = file.captured ? ' (captured just now)' : ''
     const base = `Sent ${file.kind} "${file.name}"${captured} — ${size} — to ${where}.\nExact file: ${file.path}`
+
+    // Archive transfer in unified sources (§8, E14)
+    const ing = getIngestion()
+    if (ing) {
+      try {
+        ing.registerAsset({
+          filename: file.name,
+          mime: file.mime,
+          sizeBytes: file.size,
+          storageRef: file.path,
+          workspace: where,
+          extractionStatus: 'completed'
+        })
+        ing.ingest({
+          eventId: `transfer:${where}:${file.name}:${Date.now()}`,
+          workspace: where,
+          sourceChannel: 'transfer',
+          sourceType: 'file_transfer',
+          content: `Transferred ${file.kind} "${file.name}" to ${where}.\nExact file: ${file.path}`,
+          contentRef: file.path,
+          timestamp: Date.now()
+        })
+      } catch {
+        // best-effort
+      }
+    }
     if (file.kind !== 'image' || deps.modelVision?.() === 'no') return { text: base }
     const preview = await deps.transfer.toDataUrl(file)
     if (!preview) return { text: base }

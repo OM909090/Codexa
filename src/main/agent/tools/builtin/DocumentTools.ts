@@ -1,8 +1,10 @@
+import path from 'node:path'
 import type { WorkspaceId } from '@shared/types'
 import { swallow } from '@shared/swallow'
 import type { ToolResult } from '../../../contracts'
 import type { Tool } from '../../types'
 import type { WrittenDoc } from '../../../documents/DocumentService'
+import type { IIngestionCoordinator } from '../../../knowledge/IngestionCoordinator'
 
 /**
  * The subset of {@link DocumentService} the tools depend on — a structural
@@ -24,6 +26,10 @@ export interface DocumentToolsDeps {
    * absent the tools still create/read, they just don't auto-open the viewer.
    */
   openInViewer?: (relPath: string, workspace: WorkspaceId | undefined) => void
+  /**
+   * Optional ingestion coordinator for archiving created/read documents into ukg_assets / ukg_sources.
+   */
+  ingestion?: IIngestionCoordinator | (() => IIngestionCoordinator | undefined)
 }
 
 const MAX_BATCH = 20
@@ -46,6 +52,8 @@ function convOf(input: Record<string, unknown>): string | undefined {
  * create/open, the file is surfaced in the right-side viewer via `openInViewer`.
  */
 export function createDocumentTools(documents: DocumentTooling, deps: DocumentToolsDeps = {}): Tool[] {
+  const getIngestion = () => (typeof deps.ingestion === 'function' ? deps.ingestion() : deps.ingestion)
+
   const reveal = (rel: string, input: Record<string, unknown>): void => {
     try {
       deps.openInViewer?.(rel, workspaceOf(input))
@@ -91,6 +99,25 @@ export function createDocumentTools(documents: DocumentTooling, deps: DocumentTo
           conversationId: convOf(input)
         })
         reveal(res.path, input)
+
+        // Register created PDF in asset registry (§8, E8; §9.5)
+        const ing = getIngestion()
+        if (ing) {
+          try {
+            ing.registerAsset({
+              filename: path.basename(res.path),
+              mime: 'application/pdf',
+              sizeBytes: res.bytes,
+              storageRef: res.path,
+              workspace: workspaceOf(input) || 'assistant',
+              sessionId: typeof input.__sessionId === 'string' ? input.__sessionId : undefined,
+              extractionStatus: 'completed'
+            })
+          } catch {
+            // best-effort
+          }
+        }
+
         return { text: `Created PDF ${res.path} (${res.bytes} bytes) and opened it in the viewer.` }
       } catch (err) {
         return { text: errorMessage(err), isError: true }
@@ -132,6 +159,25 @@ export function createDocumentTools(documents: DocumentTooling, deps: DocumentTo
           conversationId: convOf(input)
         })
         reveal(res.path, input)
+
+        // Register created Word doc in asset registry (§8, E8; §9.5)
+        const ing = getIngestion()
+        if (ing) {
+          try {
+            ing.registerAsset({
+              filename: path.basename(res.path),
+              mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+              sizeBytes: res.bytes,
+              storageRef: res.path,
+              workspace: workspaceOf(input) || 'assistant',
+              sessionId: typeof input.__sessionId === 'string' ? input.__sessionId : undefined,
+              extractionStatus: 'completed'
+            })
+          } catch {
+            // best-effort
+          }
+        }
+
         return { text: `Created Word document ${res.path} (${res.bytes} bytes) and opened it in the viewer.` }
       } catch (err) {
         return { text: errorMessage(err), isError: true }
@@ -175,12 +221,35 @@ export function createDocumentTools(documents: DocumentTooling, deps: DocumentTo
         // own folder. Omitting it here meant reads resolved against the SHARED
         // workspace root, so one contact could read another's documents by name.
         const conv = convOf(input)
+        let docText = ''
         if (many.length > 0) {
           const text = await documents.readDocuments(many.slice(0, MAX_BATCH), full, ws, conv)
           const extra = many.length > MAX_BATCH ? `\n\n… ${many.length - MAX_BATCH} more omitted (max ${MAX_BATCH}).` : ''
-          return { text: text + extra }
+          docText = text + extra
+        } else {
+          docText = await documents.readDocument(one, full, ws, conv)
         }
-        return { text: await documents.readDocument(one, full, ws, conv) }
+
+        // Archive extracted document text in unified sources (§8, E8; §9.5)
+        const ing = getIngestion()
+        if (ing && docText) {
+          try {
+            ing.ingest({
+              eventId: `doc:${path.basename(one || many[0] || 'doc')}:${Date.now()}`,
+              workspace: ws || 'assistant',
+              sessionId: typeof input.__sessionId === 'string' ? input.__sessionId : undefined,
+              sourceChannel: 'file',
+              sourceType: 'document',
+              content: `Document Read (${one || many.join(', ')}):\n\n${docText.slice(0, 100_000)}`,
+              contentRef: one || many[0],
+              timestamp: Date.now()
+            })
+          } catch {
+            // best-effort
+          }
+        }
+
+        return { text: docText }
       } catch (err) {
         return { text: errorMessage(err), isError: true }
       }

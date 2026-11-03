@@ -192,12 +192,12 @@ describe('skill body sanitization', () => {
 })
 
 describe('skill spec construction', () => {
-  it('scopes a fresh third-party skill to assistant only, never code', () => {
-    // Skill text reaches the system prompt; the code workspace holds shell/file
-    // tools, which would turn an injected playbook into an execution path.
+  it('scopes a fresh skill to EVERY workspace by default', () => {
+    // The owner installs a skill to have it available; the injection defence is
+    // the untrusted-reference framing on the BODY, not the scope it is offered
+    // in. Installing stays an explicit, approval-gated act.
     const spec = buildSkillSpec({ doc: parseSkillDoc('---\nname: x\n---\nb'), sourceKind: 'clawhub' })
-    expect(spec.workspaces).toEqual(['assistant'])
-    expect(spec.workspaces).not.toContain('code')
+    expect(spec.workspaces).toEqual(['assistant', 'code', 'telegram', 'whatsapp'])
   })
 
   it('drops a retired workspace from a declared scope but keeps the live ones', () => {
@@ -205,18 +205,24 @@ describe('skill spec construction', () => {
     expect(buildSkillSpec({ doc, sourceKind: 'filesystem' }).workspaces).toEqual(['assistant', 'code', 'telegram'])
   })
 
-  it('leaves a playbook written ONLY for the retired studio dormant (not promoted to assistant)', () => {
+  it('leaves a playbook written ONLY for the retired studio dormant (not promoted)', () => {
     // The Content Studio playbooks drive `video_*` tools that no longer exist;
-    // the assistant default would steer the agent at missing tools.
+    // the every-workspace default would steer the agent at missing tools.
     const doc = parseSkillDoc('---\nname: reel\nworkspaces: [studio]\n---\nuse video_add_text')
     expect(buildSkillSpec({ doc, sourceKind: 'filesystem' }).workspaces).toEqual([])
-    // A scope that is merely INVALID (not retired) still gets the safe default.
+    // A scope that is merely INVALID (not retired) falls back to every workspace.
     const junk = parseSkillDoc('---\nname: y\nworkspaces: [nonsense]\n---\nb')
-    expect(buildSkillSpec({ doc: junk, sourceKind: 'clawhub' }).workspaces).toEqual(['assistant'])
+    expect(buildSkillSpec({ doc: junk, sourceKind: 'clawhub' }).workspaces).toEqual([
+      'assistant',
+      'code',
+      'telegram',
+      'whatsapp'
+    ])
   })
 
   it('projects stored scopes onto live workspaces only', () => {
-    expect(liveSkillWorkspaces(undefined)).toEqual(['assistant']) // predates scopes
+    // An absent scope predates scoping and now means "everywhere".
+    expect(liveSkillWorkspaces(undefined)).toEqual(['assistant', 'code', 'telegram', 'whatsapp'])
     expect(liveSkillWorkspaces(['studio'])).toEqual([]) // dormant, not widened
     expect(liveSkillWorkspaces(['assistant', 'studio', 'assistant'])).toEqual(['assistant'])
     expect(liveSkillWorkspaces(['code', 'telegram'])).toEqual(['code', 'telegram'])

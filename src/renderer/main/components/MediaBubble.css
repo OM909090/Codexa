@@ -1,0 +1,233 @@
+/*
+ * Media decks — the images, videos, clips and files the agent POSTED into the
+ * conversation.
+ *
+ * A turn's media is ONE deck: a responsive grid of tiles, each with its own
+ * caption and a link back to the source. A lone image keeps its natural shape
+ * (a hero picture should not be cropped into a tile); several sit side by side
+ * so the answer reads as a set of references rather than a column of full-width
+ * pictures.
+ */
+
+.cdx-mediadeck {
+  margin: var(--cdx-space-2) 0;
+}
+
+.cdx-mediadeck--grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: var(--cdx-space-2);
+  max-width: 720px;
+}
+
+.cdx-mediadeck--single {
+  max-width: 520px;
+}
+
+.cdx-mediabubble {
+  margin: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-sm, 6px);
+  background: var(--cdx-surface-raised, rgba(255, 255, 255, 0.02));
+  overflow: hidden;
+}
+
+/* The media area. In a grid it is a uniform tile (the picture is cropped to
+   fit, so the deck stays tidy); on its own it keeps the picture's own shape. */
+.cdx-mediabubble__frame {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--cdx-bg-elevated, rgba(0, 0, 0, 0.25));
+  min-height: 0;
+}
+
+.cdx-mediadeck--grid .cdx-mediabubble__frame {
+  aspect-ratio: 4 / 3;
+}
+
+.cdx-mediabubble__imgbtn {
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: zoom-in;
+}
+
+.cdx-mediabubble__img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+/* A lone picture keeps its own proportions (capped so a tall screenshot
+   cannot take over the transcript). */
+.cdx-mediadeck--single .cdx-mediabubble__img {
+  object-fit: contain;
+  max-height: 420px;
+}
+
+.cdx-mediabubble__video {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: #000;
+}
+
+.cdx-mediadeck--single .cdx-mediabubble__video {
+  max-height: 420px;
+}
+
+.cdx-mediabubble__audio {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-3);
+  padding: var(--cdx-space-3);
+  width: 100%;
+  color: var(--cdx-text-muted);
+}
+
+.cdx-mediabubble__player {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+}
+
+/* The file card — a compact row, not a big tile. */
+.cdx-mediabubble--file {
+  border: none;
+  background: none;
+}
+
+.cdx-mediabubble__frow {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-3);
+  padding: var(--cdx-space-2) var(--cdx-space-3);
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-sm, 6px);
+  background: var(--cdx-surface-raised, rgba(255, 255, 255, 0.03));
+  max-width: 420px;
+}
+
+.cdx-mediabubble__ficon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--cdx-radius-xs, 4px);
+  background: var(--cdx-bg-elevated, rgba(0, 0, 0, 0.25));
+  color: var(--cdx-text-muted);
+  flex-shrink: 0;
+}
+
+.cdx-mediabubble__meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.cdx-mediabubble__name {
+  font-size: var(--cdx-text-body-sm);
+  color: var(--cdx-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cdx-mediabubble__sub {
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-faint);
+}
+
+.cdx-mediabubble__act {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: var(--cdx-radius-xs, 4px);
+  border: 1px solid var(--cdx-border-subtle);
+  background: transparent;
+  color: var(--cdx-text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.cdx-mediabubble__act:hover {
+  color: var(--cdx-text-primary);
+  background: var(--cdx-bg-elevated, rgba(255, 255, 255, 0.06));
+}
+
+/* The caption line: what this picture IS, and where it came from. */
+.cdx-mediabubble__caption {
+  display: flex;
+  align-items: baseline;
+  gap: var(--cdx-space-2);
+  padding: 6px var(--cdx-space-2) 7px;
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-muted);
+  line-height: 1.4;
+}
+
+.cdx-mediadeck--single .cdx-mediabubble__caption {
+  padding: var(--cdx-space-2) var(--cdx-space-3);
+  font-size: var(--cdx-text-body-sm);
+  color: var(--cdx-text-secondary, var(--cdx-text-muted));
+}
+
+.cdx-mediabubble__captext {
+  flex: 1;
+  min-width: 0;
+}
+
+.cdx-mediabubble__source {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  color: var(--cdx-text-accent, #7aa2f7);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.cdx-mediabubble__source:hover {
+  text-decoration: underline;
+}
+
+.cdx-mediabubble__loading,
+.cdx-mediabubble__err {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  padding: var(--cdx-space-3);
+  font-size: var(--cdx-text-body-sm);
+  color: var(--cdx-text-muted);
+}
+
+.cdx-mediabubble__err {
+  color: var(--cdx-state-error-text, #ef4444);
+}
+
+/* The caption is Markdown (the agent can put a link in it), so the wrapper's
+   own paragraph spacing is removed — it sits on one line with the source. */
+.cdx-mediabubble__captext p,
+.cdx-mediabubble__captext p:first-child {
+  margin: 0;
+}
+.cdx-mediabubble__captext a {
+  color: var(--cdx-text-accent, #7aa2f7);
+  text-decoration: none;
+}
+.cdx-mediabubble__captext a:hover {
+  text-decoration: underline;
+}

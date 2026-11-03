@@ -1,0 +1,7 @@
+src/main/agent/tools/builtin/MessagingTools.ts
+src/main/db/repositories/WhatsAppRepository.ts
+src/main/services/TelegramBridge.ts
+src/main/services/messaging/chatCommands.ts
+src/main/services/messaging/lifecycle.ts
+src/main/services/messaging/stepStream.ts
+src/main/services/messaging/waMentions.ts

@@ -5,7 +5,7 @@ import { readFile } from 'node:fs/promises'
 import { randomInt } from 'node:crypto'
 import { basename, extname } from 'node:path'
 import { Agent as HttpsAgent } from 'node:https'
-import { createLogger } from '@shared/logger'
+import { createLogger, logEvent } from '@shared/logger'
 import type { AgentEvent, ChannelHealth } from '@shared/types'
 import type { ChatAttachment } from '@shared/ipc'
 import { transcribe, DEFAULT_STT_MODEL } from '../voice/stt/SpeechToText'
@@ -23,6 +23,7 @@ import { CONTACT_ERROR_MESSAGE, contactStopNotice } from './contactMessages'
 import { deriveReplyStyle, renderReplyStyleBlock } from '@shared/replyStyle'
 import { allowlistPermits } from './allowlist'
 import { summarizeToolCall, buildStreamStatus } from './messaging/stepStream'
+import { isNoReply } from './whatsapp/waContext'
 import { ReconnectPolicy, raceWithTimeout } from './messaging/lifecycle'
 import { swallow } from '@shared/swallow'
 
@@ -293,7 +294,7 @@ export class TelegramBotService implements ITelegramService {
    *  without a flood of messages. Cleared on done/error/reset. */
   private readonly taskStream = new Map<
     string,
-    { chatId: number; messageId: number | null; steps: string[]; timer: ReturnType<typeof setTimeout> | null }
+    { chatId: number; messageId: number | null; steps: string[]; timer: ReturnType<typeof setTimeout> | null; dead?: boolean }
   >()
   /** Most recent chat id we heard from — the default recipient for media sends
    *  now that the session is no longer scoped by chat id. */
@@ -326,6 +327,17 @@ export class TelegramBotService implements ITelegramService {
    *  failures and back to connected on recovery, instead of showing a permanent
    *  green "connected" while every message silently fails. */
   private lastHealthKey = ''
+  /**
+   * Liveness proof for the `ChannelHealth.liveness` evidence (probe 3).
+   *
+   * `setHealth` stamps these into every emission so `connected` carries its
+   * proof instead of being a stale echo: the last successful reachability
+   * probe (`verifyReceivable`), the last inbound message that actually flowed,
+   * and the poll-restart count as the flap signal. `supervised` is true while
+   * the 60s health monitor is armed — somebody WILL notice if this dies.
+   */
+  private lastProbeAt = 0
+  private lastInboundAt = 0
   /** Throttle (ms) for bot.catch API/network degradation reports so a flaky
    *  connection can't spam the error toast on every failed call. */
   private lastCatchReport = 0
@@ -362,11 +374,19 @@ export class TelegramBotService implements ITelegramService {
    * livelocking.
    */
   private readonly pollRecovery = new ReconnectPolicy({
-    baseMs: 45_000,
-    maxFastMs: 180_000,
+    // HIGH-PRIORITY lane (Oct 2026): Codexa shares this bot token with the
+    // OpenClaw gateway, so the conflict pre-probe almost always finds the poll
+    // HELD. Retry FAST past Telegram's ~30s long-poll window (not 45s — the
+    // first retry is the one most likely to win the race), then ESCALATE hard
+    // to a long cooldown with heavy jitter so the two apps de-synchronise
+    // instead of livelocking in lockstep. Bounds are jitter-safe: even the
+    // lowest jittered delay stays above the 30s window, and the cooldown floor
+    // stays above the fast-phase ceiling so the schedule keeps growing.
+    baseMs: 38_000,
+    maxFastMs: 150_000,
     fastAttempts: 3,
     cooldownMs: 5 * 60_000,
-    jitter: 0.25
+    jitter: 0.3
   })
   /** One-shot latch for the persistent-conflict report. */
   private conflictReported = false
@@ -421,6 +441,31 @@ export class TelegramBotService implements ITelegramService {
      *  "not available" reply when it is absent rather than throwing mid-handler. */
     private readonly provider?: IProviderService
   ) {}
+
+  /**
+   * Unified-ingestion entry point (§9, E2). Set post-construction by the
+   * composition root. Absent (tests, null-db builds) ⇒ no-op.
+   */
+  ingestion?: {
+    registerAsset(asset: {
+      assetId?: string
+      filename?: string
+      mime?: string
+      sizeBytes?: number
+      contentHash?: string
+      storageRef?: string
+      sourceId?: string
+      workspace?: string
+      sessionId?: string
+      contactId?: string
+      groupId?: string
+      capturedAt?: number
+      extractionStatus?: string
+      caption?: string
+      transcriptRef?: string
+      embeddingStatus?: string
+    }): string
+  }
 
   async start(): Promise<void> {
     const tg = this.config.get().telegram
@@ -958,6 +1003,10 @@ export class TelegramBotService implements ITelegramService {
     this.healthTickInFlight = true
     try {
       const h = await this.verifyReceivable(this.bot.api)
+      // HEARTBEAT proof (probe 3): the reachability probe answered — the
+      // transport round-trips RIGHT NOW. Stamped on every successful probe so
+      // the next `connected` emission carries a fresh heartbeat, not a stale one.
+      if (h.reachable) this.lastProbeAt = Date.now()
       // The poller died out from under us (not merely a reachability blip) →
       // reflect that instead of a false green.
       if (h.status === 'connected' && this.runner && !this.runner.isRunning()) {
@@ -1020,7 +1069,17 @@ export class TelegramBotService implements ITelegramService {
     const key = `${status}|${detail ?? ''}`
     if (key === this.lastHealthKey) return
     this.lastHealthKey = key
-    emitChannelHealth(this.bus, { channel: 'telegram', status, ...(detail ? { detail } : {}) })
+    emitChannelHealth(this.bus, {
+      channel: 'telegram',
+      status,
+      ...(detail ? { detail } : {}),
+      liveness: {
+        ...(this.lastProbeAt > 0 ? { lastHeartbeatAt: this.lastProbeAt } : {}),
+        ...(this.lastInboundAt > 0 ? { lastMediaAt: this.lastInboundAt } : {}),
+        reconnects: this.pollRecovery.attempts,
+        supervised: this.healthTimer !== null
+      }
+    })
   }
 
   /**
@@ -1576,6 +1635,29 @@ export class TelegramBotService implements ITelegramService {
    * same behavior the inline text handler had before this was extracted.
    */
   private async startTurn(chatId: number, text: string, attachments?: ChatAttachment[]): Promise<void> {
+    // §9 ASSET REGISTRATION (E2): every inbound Telegram file/photo/voice
+    // attachment gets a durable asset record under the owner scope (Telegram
+    // is an owner workspace — KG_OWNER). Best-effort, never breaks the turn.
+    if (this.ingestion && attachments && attachments.length > 0) {
+      for (const att of attachments) {
+        try {
+          this.ingestion.registerAsset({
+            filename: att.name,
+            mime: att.mime,
+            workspace: 'telegram',
+            capturedAt: Date.now(),
+            extractionStatus: 'pending',
+            embeddingStatus: 'pending',
+          })
+        } catch {
+          // Swallowed by design.
+        }
+      }
+    }
+    // MEDIA FLOW proof (probe 3): an authorized inbound message traversed the
+    // whole poll path and reached the agent — the channel carries traffic, not
+    // just an open socket. Stamped before anything can fail below.
+    this.lastInboundAt = Date.now()
     try {
       // The typing indicator is the first network call; a transient failure here
       // must NOT throw before chat.start runs (that would drop the turn), so it
@@ -1601,6 +1683,7 @@ export class TelegramBotService implements ITelegramService {
       const style = this.recordAndRenderStyle(chatId, text)
       const { taskId } = await this.chat.start('telegram', style ? `${style}\n\n[New message] ${text}` : text, {
         conversationId: String(chatId),
+        displayText: text,
         ...(attachments ? { attachments } : {})
       })
       this.taskChat.set(taskId, chatId)
@@ -1746,8 +1829,11 @@ export class TelegramBotService implements ITelegramService {
     if (ev.type !== 'done' && ev.type !== 'error') this.bumpWatchdog(ev.taskId)
 
     if (ev.type === 'tool_call') {
-      // Stream each action as a live, edited status message so the Telegram user
-      // sees the agent's steps as they happen (best-effort; never blocks the turn).
+      // Live progress, ONE message edited in place: each tool call appends a
+      // step line to the turn's running status, which flushStatus SENDS once
+      // and then only EDITS. Never sends a fresh message per step — the chat
+      // must show exactly TWO messages per turn at most: the single live status
+      // (edited in place, then marked done) and the final reply.
       this.pushStep(ev.taskId, chatId, summarizeToolCall(ev.name, ev.input))
       return
     }
@@ -1790,18 +1876,27 @@ export class TelegramBotService implements ITelegramService {
         this.taskBuf.set(ev.taskId, next)
       }
     } else if (ev.type === 'done') {
-      // Prefer the streamed reply; on an abnormal stop with nothing streamed,
-      // give the contact a short, non-technical reason instead of a bare
-      // "(no response)". Normal/cancelled stops with no text fall back to
-      // "(no response)" (unchanged).
+      // Prefer the streamed reply. What goes out depends on the STOP REASON:
+      //
+      //  • A real stop with no text → a short, non-technical notice.
+      //  • `end_turn` / `cancelled` with no text → NOTHING. `ChatService.startQueued`
+      //    SUPERSEDES an in-flight turn on the same conversation key, so this is
+      //    the path a cancelled-by-a-newer-message turn lands on: the newer turn
+      //    owns the chat and its answer is on its way. The old code fell
+      //    through to a literal "(no response)" and sent it, so a superseded
+      //    turn injected a useless line into every chat it lost.
+      //  • `NO_REPLY` → also nothing (the agent deliberately stayed silent).
       const buffered = (this.taskBuf.get(ev.taskId) ?? '').trim()
-      const text = buffered || contactStopNotice(ev.reason) || '(no response)'
-      // `send` handles its own delivery errors internally, but guard the
-      // fire-and-forget call anyway so an unexpected throw can never escape as
-      // a process-level unhandledRejection.
-      // Mark the live status message complete, then deliver the reply itself.
+      const text = buffered || contactStopNotice(ev.reason) || ''
+      const silent = !text || isNoReply(text)
+      logEvent('telegram', silent ? 'reply.silent' : 'reply.sent', {
+        chatId,
+        reason: ev.reason,
+        chars: text.length
+      }, 'info')
       this.finalizeStream(ev.taskId)
-      this.dispatchSend(chatId, text)
+      // Nothing to say means nothing is sent — never a placeholder apology.
+      if (!silent) this.dispatchSend(chatId, text)
       this.cleanupTask(ev.taskId)
     } else if (ev.type === 'error') {
       // Harden+repro (§2.10 / Property 5): capture the turn degradation as a
@@ -1858,7 +1953,12 @@ export class TelegramBotService implements ITelegramService {
 
   /** Append a step to the task's live status and schedule a debounced edit. */
   private pushStep(taskId: string, chatId: number, line: string): void {
-    const st = this.taskStream.get(taskId) ?? { chatId, messageId: null, steps: [], timer: null }
+    const existing = this.taskStream.get(taskId)
+    // A stream whose first send failed is abandoned for the turn (see
+    // flushStatus): drop the step silently — scheduling another send is what
+    // created one chat message per tool call.
+    if (existing?.dead) return
+    const st = existing ?? { chatId, messageId: null, steps: [], timer: null }
     st.steps.push(line)
     this.taskStream.set(taskId, st)
     if (!st.timer) {
@@ -1870,10 +1970,24 @@ export class TelegramBotService implements ITelegramService {
   }
 
   /** Send (first time) or edit the task's live status message. Best-effort: a
-   *  failed edit/send is logged and never breaks the turn. */
+   *  failed edit/send is logged and never breaks the turn.
+   *
+   *  EXACTLY-ONCE first send: the status message is sent at most once per turn.
+   *  If the FIRST send fails (network blip, flood-wait), the live status is
+   *  abandoned for the turn — the pending steps are dropped and no further send
+   *  is ever attempted. Retrying the first send on every subsequent step is
+   *  what turned one status line into N separate chat messages (each retry
+   *  landing as its own bubble while the user watched: "starting browser…",
+   *  "opening insta…", "will do…" — the reported narration-spam bug). The steps
+   *  stay in `st.steps` (the final reply is unaffected); only the live status
+   *  display is abandoned. A failed EDIT of an already-sent status is harmless
+   *  (the message simply stays one step behind) and keeps its normal
+   *  retry-on-next-step behavior, since edits never create new messages. */
   private async flushStatus(taskId: string): Promise<void> {
     const st = this.taskStream.get(taskId)
     if (!st || !this.bot) return
+    // Already gave up on this turn's status — never re-attempt (see above).
+    if (st.dead) return
     const text = buildStreamStatus(st.steps)
     try {
       if (st.messageId == null) {
@@ -1883,7 +1997,17 @@ export class TelegramBotService implements ITelegramService {
         await this.bot.api.editMessageText(st.chatId, st.messageId, text)
       }
     } catch (err) {
-      log.warn('telegram step-stream update failed', err)
+      if (st.messageId == null) {
+        // First send failed: abandon the live status for this turn. Clear the
+        // timer so no further flush is scheduled; subsequent pushStep calls
+        // no-op via the `dead` flag (they still record steps for the final
+        // reply path, which is separate).
+        if (st.timer) { clearTimeout(st.timer); st.timer = null }
+        st.dead = true
+        log.warn('telegram step-stream first send failed; live status abandoned for this turn', err)
+      } else {
+        log.warn('telegram step-stream update failed', err)
+      }
     }
   }
 

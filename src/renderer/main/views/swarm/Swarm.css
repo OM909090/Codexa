@@ -990,3 +990,22 @@
     animation: none;
   }
 }
+
+/* ── surface toggle (agents ⇄ workspaces) ───────────────────────────────── */
+.cdx-swarm__surfaces {
+  display: inline-flex;
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-input);
+  overflow: hidden;
+}
+.cdx-swarm__surface {
+  padding: 2px var(--cdx-space-2);
+  border: 0;
+  background: transparent;
+  color: var(--cdx-text-faint);
+  font: inherit;
+  font-size: var(--cdx-text-micro);
+  cursor: pointer;
+}
+.cdx-swarm__surface:hover { color: var(--cdx-text-secondary); }
+.cdx-swarm__surface.on { background: var(--cdx-bg-raised); color: var(--cdx-text-primary); }

@@ -37,7 +37,7 @@ const log = createLogger('live:supervisor')
 const DEFAULT_MAX_CONCURRENT = 6
 
 /** Tool calls that produce their own structured events, or none worth logging. */
-const NO_ACTIVITY_TOOLS: ReadonlySet<string> = new Set(['report_progress', 'ask_parent', 'load_tools', 'write_todos', 'read_notes', 'update_notes'])
+const NO_ACTIVITY_TOOLS: ReadonlySet<string> = new Set(['report_progress', 'ask_parent', 'load_tools', 'write_todos'])
 
 /** Longest report kept verbatim on a COMPLETED event. */
 const MAX_REPORT_CHARS = 8_000

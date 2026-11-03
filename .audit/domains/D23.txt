@@ -1,0 +1,14 @@
+src/main/agent/tools/builtin/BrowserEngineTools.ts
+src/main/agent/tools/builtin/ComputerUseTools.ts
+src/main/browser/BrowserOsEngine.ts
+src/main/browser/browserOsPorts.ts
+src/main/browser/humanize.ts
+src/main/search/ExtractEngineService.ts
+src/main/search/SearchEngineService.ts
+src/main/system/AppIndexer.ts
+src/main/system/ComputerUseEngine.ts
+src/main/system/computerUseSkill.ts
+src/main/system/requirements/RequirementsService.ts
+src/main/system/requirements/detect.ts
+src/main/system/requirements/registry.ts
+src/main/system/requirements/types.ts

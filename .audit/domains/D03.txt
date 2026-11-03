@@ -1,0 +1,2 @@
+src/main/agent/GenerationSnapshotService.ts
+src/main/agent/mcp/McpService.ts

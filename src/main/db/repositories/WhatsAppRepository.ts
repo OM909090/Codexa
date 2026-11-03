@@ -69,7 +69,7 @@ interface DeadLetterRow {
 }
 
 /** How many messages to retain (and return) per WhatsApp thread. */
-const MAX_PER_JID = 500
+const MAX_PER_JID = 2000
 
 /** Global cap on retained dead-lettered inbound turns. They hold inbound PII and
  *  were previously append-only with no bound, so keep only the newest N as a

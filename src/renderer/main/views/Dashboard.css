@@ -16,16 +16,11 @@
   position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1fr) clamp(288px, 24vw, 360px);
-  /* Explicitly bound the single row to the container height. Without a definite
-     row track, the grid row grows to content height, so the side rail's
-     `overflow-y: auto` had nothing to scroll against — the panels overflowed
-     and the rail couldn't scroll (issue 3). minmax(0,1fr) makes the track
-     exactly the container height and lets children shrink + scroll. */
   grid-template-rows: minmax(0, 1fr);
   gap: var(--cdx-space-5);
   height: 100%;
   min-height: 0;
-  padding: var(--cdx-space-6) var(--cdx-space-7);
+  padding: var(--cdx-space-5) var(--cdx-space-6);
   overflow: hidden;
 }
 /* Soft aurora glow bleeding from the top-center, echoing the inspiration's
@@ -81,8 +76,7 @@
   flex-direction: column;
   gap: var(--cdx-space-5);
   min-height: 0;
-  /* Floating, centered conversation column (Claude-desktop cadence) rather
-     than an edge-to-edge stretch — the chat is the visual focus. */
+  /* Centered, clean conversation column — neutral, unbordered as it was */
   width: 100%;
   max-width: 880px;
   margin-inline: auto;
@@ -97,13 +91,59 @@
 .cdx-dash__empty { flex: 1; }
 .cdx-dash__composer { flex-shrink: 0; }
 
+/* ── Unified Floating Right Panel (Sidebar Style) ──────────────────────────
+   Combines Activity, Sessions, Agent Comm, Recent Tasks, and Files into
+   ONE continuous floating vertex-curved panel container, just like the
+   main navigation sidebar! */
 .cdx-dash__secondary {
   display: flex;
   flex-direction: column;
-  gap: var(--cdx-space-5);
+  gap: 10px;
   overflow-y: auto;
+  overflow-x: hidden;
   min-height: 0;
-  padding-right: var(--cdx-space-1);
+  padding: 14px 12px;
+  box-sizing: border-box;
+
+  /* Unified floating vertex-curved glass panel — matching .cdx-sidebar */
+  background: linear-gradient(180deg, rgba(22, 22, 30, 0.85) 0%, rgba(13, 13, 19, 0.90) 100%);
+  backdrop-filter: blur(28px) saturate(140%);
+  -webkit-backdrop-filter: blur(28px) saturate(140%);
+  border-radius: 22px; /* Vertex curves */
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 
+    0 20px 48px -8px rgba(0, 0, 0, 0.65),
+    0 4px 16px rgba(0, 0, 0, 0.35),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.02);
+  position: relative;
+}
+
+/* Subtle top horizon glow line like sidebar */
+.cdx-dash__secondary::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 20px;
+  right: 20px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(167, 139, 250, 0.35), rgba(99, 102, 241, 0.25), transparent);
+  pointer-events: none;
+}
+
+/* Minimal custom scrollbar matching sidebar */
+.cdx-dash__secondary::-webkit-scrollbar {
+  width: 4px;
+}
+.cdx-dash__secondary::-webkit-scrollbar-track {
+  background: transparent;
+}
+.cdx-dash__secondary::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 9999px;
+}
+.cdx-dash__secondary::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.22);
 }
 .cdx-dash__muted {
   margin: 0;
@@ -120,22 +160,32 @@
   backdrop-filter: var(--cdx-glass-l1-blur) var(--cdx-glass-saturate);
   -webkit-backdrop-filter: var(--cdx-glass-l1-blur) var(--cdx-glass-saturate);
   border: 1px solid var(--cdx-border-default, var(--cdx-border-subtle));
-  border-radius: var(--cdx-radius-lg);
-  padding: var(--cdx-space-4);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  border-radius: 20px; /* Vertex curve */
+  padding: 16px 18px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 .cdx-panel__head {
   display: flex;
   align-items: center;
-  gap: var(--cdx-space-2);
+  gap: 10px;
   margin-bottom: var(--cdx-space-3);
 }
-.cdx-panel__icon { display: inline-flex; color: var(--cdx-text-accent); }
+.cdx-panel__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px; /* Vertex curve */
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: var(--cdx-violet-400, #a78bfa);
+}
 .cdx-panel__title {
   margin: 0;
-  font-size: var(--cdx-text-h5);
-  font-weight: 600;
-  color: var(--cdx-text-primary);
+  font-size: 14px;
+  font-weight: 700;
+  color: #ffffff;
 }
 .cdx-panel__body { display: flex; flex-direction: column; gap: var(--cdx-space-3); }
 
@@ -248,19 +298,59 @@
   overflow-x: hidden;
   padding-right: 2px;
 }
+.cdx-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.cdx-search__icon {
+  position: absolute;
+  left: 12px;
+  color: var(--cdx-text-muted);
+  pointer-events: none;
+}
+.cdx-search__input {
+  width: 100%;
+  height: 32px;
+  padding: 0 12px 0 32px;
+  border-radius: 10px; /* Vertex curve */
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  color: var(--cdx-text-primary);
+  font-size: 12.5px;
+  outline: none;
+  transition: all 180ms ease;
+}
+.cdx-search__input:focus {
+  border-color: rgba(167, 139, 250, 0.45);
+  box-shadow: 0 0 12px rgba(139, 92, 246, 0.2);
+  background: rgba(255, 255, 255, 0.05);
+}
 .cdx-sess-row {
   display: flex;
   align-items: center;
   gap: var(--cdx-space-2-5);
-  padding: var(--cdx-space-2);
+  padding: 8px 10px;
   background: transparent;
-  border: none;
-  border-radius: var(--cdx-radius-sm);
+  border: 1px solid transparent;
+  border-radius: 10px; /* Vertex curve */
   cursor: pointer;
   text-align: left;
+  transition: all 180ms cubic-bezier(0.16, 1, 0.3, 1);
 }
-.cdx-sess-row:hover { background: var(--cdx-interactive-hover); }
-.cdx-sess-row__dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ws-color, var(--cdx-accent-500)); flex-shrink: 0; }
+.cdx-sess-row:hover {
+  background: rgba(255, 255, 255, 0.045);
+  border-color: rgba(255, 255, 255, 0.05);
+  transform: translateX(3px);
+}
+.cdx-sess-row__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ws-color, var(--cdx-accent-500));
+  box-shadow: 0 0 6px color-mix(in srgb, var(--ws-color, #fff) 50%, transparent);
+  flex-shrink: 0;
+}
 .cdx-sess-row__body { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .cdx-sess-row__title { font-size: var(--cdx-text-body-sm); color: var(--cdx-text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cdx-sess-row__meta { font-size: var(--cdx-text-micro); color: var(--cdx-text-tertiary); text-transform: capitalize; }
@@ -545,24 +635,42 @@
   border-color: color-mix(in srgb, var(--cdx-accent-500) 40%, transparent);
 }
 
-/* ── Premium side-rail panels ──────────────────────────────────────────────
-   Larger radius, soft gradient glass, and a gentle hover lift so the rail
-   reads as a set of floating cards rather than flat boxes. */
-.cdx-dash .cdx-panel {
-  border-radius: var(--cdx-radius-xl);
-  padding: var(--cdx-space-5);
-  background: linear-gradient(180deg, rgba(30, 31, 41, 0.6), rgba(22, 22, 29, 0.5));
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.04);
-  transition:
-    border-color var(--cdx-duration-moderate) var(--cdx-ease-default),
-    box-shadow var(--cdx-duration-moderate) var(--cdx-ease-default),
-    transform var(--cdx-duration-moderate) var(--cdx-ease-default);
+/* ── Unified Side-Rail Sections (Sidebar Style) ───────────────────────────
+   Inside the unified .cdx-dash__secondary panel, each section (Activity,
+   Sessions, Agent Comm, Recent Tasks, Files) is a clean, vertex-curved
+   module with subtle framing, matching the sidebar's nav groups. */
+.cdx-dash .cdx-panel,
+.cdx-dash .cdx-activity {
+  border-radius: 14px; /* Vertex curve inside the unified panel */
+  padding: 12px 14px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid rgba(255, 255, 255, 0.045);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  transition: all 180ms ease;
 }
-.cdx-dash .cdx-panel:hover {
-  border-color: var(--cdx-border-default);
-  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+.cdx-dash .cdx-panel:hover,
+.cdx-dash .cdx-activity:hover {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  transform: none;
 }
-.cdx-dash .cdx-panel__title { letter-spacing: -0.01em; }
+.cdx-dash .cdx-panel__title {
+  letter-spacing: -0.015em;
+  font-weight: 700;
+  font-size: 13px;
+  color: #ffffff;
+}
+
+/* Also ensure the RenderDock in the right column has matching vertex curve */
+.cdx-dash__right > .cdx-dock {
+  border-radius: 22px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 20px 48px -8px rgba(0, 0, 0, 0.65);
+}
 
 /* Gradient accent for the context-window fill, matching the send button. */
 .cdx-dash .cdx-usage__ctx-fill {
@@ -723,11 +831,28 @@
   display: flex;
   align-items: flex-start;
   gap: var(--cdx-space-2-5);
-  padding: var(--cdx-space-2);
-  border-radius: var(--cdx-radius-sm);
+  padding: 8px 10px;
+  border-radius: 10px; /* Vertex curve */
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.045);
+  transition: all 180ms cubic-bezier(0.16, 1, 0.3, 1);
 }
-.cdx-episode:hover { background: var(--cdx-interactive-hover); }
-.cdx-episode__outcome { display: inline-flex; flex-shrink: 0; margin-top: 1px; }
+.cdx-episode:hover {
+  background: rgba(255, 255, 255, 0.055);
+  border-color: rgba(255, 255, 255, 0.08);
+  transform: translateX(3px);
+}
+.cdx-episode__outcome {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.05);
+  flex-shrink: 0;
+  margin-top: 1px;
+}
 .cdx-episode__body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .cdx-episode__goal {
   font-size: var(--cdx-text-body-sm);
@@ -765,9 +890,18 @@
 .cdx-comm__row {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
   min-width: 0;
   font-size: var(--cdx-text-body-sm);
+  padding: 8px 10px;
+  border-radius: 10px; /* Vertex curve */
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.045);
+  transition: all 180ms ease;
+}
+.cdx-comm__row:hover {
+  background: rgba(255, 255, 255, 0.055);
+  border-color: rgba(255, 255, 255, 0.08);
 }
 .cdx-comm__head {
   display: flex;

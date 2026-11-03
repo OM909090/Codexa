@@ -23,6 +23,8 @@ export interface OpenAIBuildContext {
   contextWindow: number
   /** The registry-reported context length (undefined when unknown). */
   rawContextLength: number | undefined
+  /** Whether the model supports reasoning/thinking (default: true). */
+  supportsReasoning?: boolean
 }
 
 /** Steering note added when the active model can't accept image input. */
@@ -62,7 +64,8 @@ export function buildOpenAIBody(
   if (system) oaMessages.push({ role: 'system', content: system })
   for (const m of fitted) oaMessages.push(...toOpenAIMessages(m, stripImages))
 
-  const reasoningOn = Boolean(reasoningEffort && reasoningEffort !== 'off')
+  const reasoningSupported = ctx.supportsReasoning !== false
+  const reasoningOn = Boolean(reasoningSupported && reasoningEffort && reasoningEffort !== 'off')
   const body: Record<string, unknown> = {
     model,
     stream: true,

@@ -4,7 +4,7 @@ import { createLogger } from '@shared/logger'
 import { isHardIsolatedWorkspace, type WorkspaceId } from '@shared/types'
 import { normName } from '../db/repositories/KnowledgeRepository'
 import { sourceTierOf } from './evidence'
-import { detectPreferences, detectStyle, detectInterests, interestLabel, type PreferenceSignal } from './UserSignals'
+import { detectPreferences, detectStyle, detectDecisions, detectInterests, interestLabel, type PreferenceSignal } from './UserSignals'
 import { contradictedValues, slotsFor } from './slots'
 import type {
   IIdentityService,
@@ -204,6 +204,11 @@ export class KnowledgeExtractor {
       changed = this.mirrorMemories() || changed
       changed = (await this.mirrorContacts()) || changed
       changed = this.ensureProjectNode() !== null || changed
+      // WhatsApp corpus linker (E1 cursor repair): scan whatsapp_messages rows
+      // after the stored cursor into per-contact/per-group scopes, advancing
+      // the cursor to the max id seen. Runs before the session pass so contact
+      // chatter lands in the graph even when its session transcript is thin.
+      changed = this.mirrorWhatsAppMessages() || changed
 
       // Interest counts accumulate across ALL scanned sessions this pass, so a
       // topic the user keeps returning to becomes a salient INTEREST edge.
@@ -355,6 +360,107 @@ export class KnowledgeExtractor {
     return changed
   }
 
+  /**
+   * WhatsApp corpus linker (E1 cursor repair, §8).
+   *
+   * Scans `whatsapp_messages` rows after the `whatsapp` scope's
+   * `last_wa_message_id` cursor and links contact chatter into per-JID scopes
+   * (`whatsapp#<jid>` for DMs, `whatsapp#<group-jid>` for groups) — the same
+   * scope family the contact person-nodes use, so recall stays per-contact.
+   *
+   * Repairs the dead cursor: previously nothing read this table, so the cursor
+   * was carried forward unchanged forever and contact messages never reached
+   * the graph through this path. Now the cursor advances to the max id seen
+   * each pass (monotonic — never moves backward), making the pass idempotent
+   * and restart-safe.
+   *
+   * Scope discipline: DM rows link under the contact's own scope (never the
+   * owner graph); group rows link under the group's scope with the sender's
+   * name preserved in the provenance quote. Owner-private is set on learned
+   * detail so only the owner recalls it (Option B cross-workspace recall).
+   */
+  private mirrorWhatsAppMessages(): boolean {
+    const read = this.store.whatsappMessagesAfter
+    if (typeof read !== 'function') return false
+    const CURSOR_SCOPE = 'whatsapp'
+    const cursor = this.store.getExtractState(CURSOR_SCOPE)
+    const rows = read.call(this.store, cursor.lastWaMessageId, MAX_MESSAGES_PER_SESSION)
+    if (rows.length === 0) return false
+    let changed = false
+    let maxId = cursor.lastWaMessageId
+    for (const m of rows) {
+      if (m.id > maxId) maxId = m.id
+      const jid = (m.jid ?? '').trim()
+      const text = (m.text ?? '').trim()
+      if (!jid || !text) continue
+      // Broadcast/status rows never enter the graph.
+      if (jid === 'status@broadcast' || jid.endsWith('@broadcast')) continue
+      const group = jid.endsWith('@g.us')
+      const scope = `whatsapp#${jid}`
+      // Speaker: for groups, preserve the sender prefix ("Alice: …") as the
+      // author; for DMs the contact owns the scope.
+      let speaker = ''
+      let body = text
+      if (group) {
+        const match = /^([^:\n]{1,40}):\s([\s\S]*)$/.exec(text)
+        if (match?.[1]) {
+          speaker = match[1].trim()
+          body = (match[2] ?? '').trim()
+        }
+      }
+      if (!body) continue
+      // Link the message as a lightweight `utterance` node under the exact
+      // contact/group scope — the per-thread recall surface. Natural-keyed on
+      // the WA row id so replays reinforce instead of duplicating.
+      const nodeId = this.resolveNode(
+        {
+          type: 'utterance',
+          name: truncate(body, 80),
+          summary: body.length > 80 ? truncate(body, 200) : undefined,
+          scope,
+          ownerPrivate: true,
+          confidence: 0.55,
+          props: {
+            jid,
+            waRowId: m.id,
+            direction: m.direction,
+            ...(speaker ? { speaker } : {}),
+            ...(m.waId ? { waId: m.waId } : {}),
+          },
+          naturalKey: { field: 'waRowId', value: String(m.id) },
+        },
+        {
+          sourceKind: 'message',
+          sourceRef: m.waId ?? String(m.id),
+          workspace: 'whatsapp',
+          quote: truncate(body, 200),
+        }
+      )
+      // Hang the utterance off the contact/group person node when one exists
+      // (mirrorContacts ensures it), so per-contact recall traverses naturally.
+      const person = this.store.findByProp('person', 'jid', jid)
+      if (person) {
+        this.resolveEdge(
+          {
+            sourceId: person.id,
+            targetId: nodeId,
+            rel: 'SAID',
+            scope,
+            ownerPrivate: true,
+            confidence: 0.55,
+          },
+          { sourceKind: 'message', sourceRef: m.waId ?? String(m.id), workspace: 'whatsapp' }
+        )
+      }
+      changed = true
+    }
+    // Advance the cursor monotonically — never backward, even when this pass
+    // saw only skippable rows (otherwise a poison row would pin the cursor
+    // and force a rescan of the same window on every pass).
+    this.store.setExtractState(CURSOR_SCOPE, { lastMessageId: cursor.lastMessageId, lastWaMessageId: maxId })
+    return changed
+  }
+
   private mirrorSession(
     session: KgSourceSession,
     personMatchers: readonly PersonMatcher[],
@@ -426,6 +532,13 @@ export class KnowledgeExtractor {
           }
         }
       }
+      // Capture the AGENT's own decision statements (role 'assistant') in owner
+      // workspaces as `decision` nodes hanging off the session — the "what was
+      // decided" record for later recall. Telegram included: a decision made in
+      // a Telegram thread still applies while coding. Contact chatter never is.
+      if (ownerFacing && m.role === 'assistant') {
+        this.captureSessionDecisions(raw, session.id, sessionNodeId, m.id, session.workspace)
+      }
     }
     this.store.setExtractState(session.id, { lastMessageId: maxId, lastWaMessageId: cursor.lastWaMessageId })
     return changed
@@ -496,6 +609,49 @@ export class KnowledgeExtractor {
       // never be found and invalidated by its own supersession pass.
       const successorId = link(sig)
       if (successorId && sig.style) this.supersedeContradicted('fact', { style: sig.style }, successorId)
+    }
+  }
+
+  /**
+   * Capture the agent's own DECISION statements in an owner-workspace session
+   * as `decision` nodes hanging off the session node (`DECIDED_IN` edge), so
+   * later recall can answer "what did we decide about X". Assistant-role only,
+   * owner workspaces only (assistant/code/telegram — the caller gates this).
+   * Secrets are skipped; restating the same decision reinforces ONE node via a
+   * stable natural key instead of forking duplicates.
+   */
+  private captureSessionDecisions(
+    text: string,
+    sessionId: string,
+    sessionNodeId: string,
+    messageId: number,
+    workspace: WorkspaceId
+  ): void {
+    const decisions = detectDecisions(text)
+    if (decisions.length === 0) return
+    for (const sig of decisions) {
+      if (looksSecret(sig.quote) || looksSecret(sig.label)) {
+        log.debug('skipping decision signal that looks like a secret')
+        continue
+      }
+      const decisionKey = `dec:${normName(sig.label)}`
+      const decisionId = this.resolveNode(
+        {
+          type: 'decision',
+          name: truncate(sig.label, 80),
+          summary: truncate(sig.quote, 160),
+          scope: 'global',
+          ownerPrivate: true,
+          confidence: 0.6,
+          props: { decisionKey, fromSession: sessionId },
+          naturalKey: { field: 'decisionKey', value: decisionKey }
+        },
+        { sourceKind: 'message', sourceRef: String(messageId), sessionId, workspace, quote: truncate(sig.quote, 200) }
+      )
+      this.resolveEdge(
+        { sourceId: sessionNodeId, targetId: decisionId, rel: 'DECIDED_IN', scope: workspace, ownerPrivate: true, confidence: 0.6 },
+        { sourceKind: 'message', sourceRef: String(messageId), sessionId, workspace }
+      )
     }
   }
 
@@ -695,7 +851,7 @@ function truncate(s: string, max: number): string {
  * `remember` is the sanctioned path for storing secrets). Matches common
  * key/token shapes plus phrases that name a credential near a value.
  */
-function looksSecret(text: string): boolean {
+export function looksSecret(text: string): boolean {
   const t = text ?? ''
   // Known token prefixes (OpenAI/OpenRouter, GitHub, Slack, AWS, Google, …).
   if (/\b(sk-[a-z0-9-]{16,}|gh[pousr]_[a-z0-9]{20,}|xox[baprs]-[a-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})\b/i.test(t)) {

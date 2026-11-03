@@ -19,6 +19,20 @@
  * render identical text.
  */
 import type { WaAuthor } from './waStore'
+import { frameUntrustedOrEmpty } from '@shared/untrusted'
+
+/**
+ * Full-history mode: with a ~1M-token window there is no reason to seed a turn
+ * with only the last 40–50 lines. When the caller passes `fullHistory: true`
+ * (DM turns), the seed carries the WHOLE conversation start-to-end instead of
+ * `usable.slice(-seedDepth)` — the agent remembers everything and replies from
+ * the full situation, not the tail. The per-line 600-char clip and the
+ * downstream compaction seam still bound worst-case size, so this is safe.
+ */
+export interface FullHistorySelection extends ContextSelection {
+  /** True when the seed carried the whole conversation (DM full-history mode). */
+  full: boolean
+}
 
 /** A message as the context builders need it (a subset of `WaStoreMessage`). */
 export interface WaContextMessage {
@@ -134,21 +148,23 @@ export interface ContextSelection {
  */
 export function selectContextLines(
   rows: readonly WaContextMessage[],
-  opts: { currentId?: string; lastSeen?: number; seedDepth: number; maxDelta: number }
-): ContextSelection {
+  opts: { currentId?: string; lastSeen?: number; seedDepth: number; maxDelta: number; fullHistory?: boolean }
+): FullHistorySelection {
   const usable = rows.filter((m) => m.id !== opts.currentId && isConversational(m))
   const newestTs = rows.reduce((acc, m) => (m.timestamp > acc ? m.timestamp : acc), opts.lastSeen ?? 0)
   if (opts.lastSeen === undefined) {
-    if (opts.seedDepth <= 0 || usable.length === 0) return { mode: 'none', lines: [], omitted: 0, newestTs }
+    if (opts.seedDepth <= 0 || usable.length === 0) return { mode: 'none', lines: [], omitted: 0, newestTs, full: false }
+    // Full-history DM mode: carry everything start-to-end, not the tail.
+    if (opts.fullHistory === true) return { mode: 'seed', lines: usable, omitted: 0, newestTs, full: true }
     const lines = usable.slice(-opts.seedDepth)
-    return { mode: 'seed', lines, omitted: usable.length - lines.length, newestTs }
+    return { mode: 'seed', lines, omitted: usable.length - lines.length, newestTs, full: false }
   }
   const since = opts.lastSeen
   const fresh = usable.filter((m) => m.timestamp > since && m.author !== 'agent')
-  if (fresh.length === 0) return { mode: 'none', lines: [], omitted: 0, newestTs }
+  if (fresh.length === 0) return { mode: 'none', lines: [], omitted: 0, newestTs, full: false }
   const cap = Math.max(1, opts.maxDelta)
   const lines = fresh.slice(-cap)
-  return { mode: 'delta', lines, omitted: fresh.length - lines.length, newestTs }
+  return { mode: 'delta', lines, omitted: fresh.length - lines.length, newestTs, full: false }
 }
 
 /** Who wrote the message a turn is answering. */
@@ -188,11 +204,18 @@ export interface WaTurnPromptInput {
   chatDir?: string
   transcriptFile?: string
   totalMessages?: number
-  context: ContextSelection
+  context: ContextSelection | FullHistorySelection
   /** Pre-rendered blocks (roster, style, owner voice), each may be ''. */
   roster?: string
   contactStyle?: string
   ownerVoice?: string
+  /**
+   * Recent media attachments (already downloaded) to pin into the turn: the
+   * newest images/stills of THIS chat the agent has not seen yet. Carried as
+   * labelled lines here; the binary payload rides `attachments` via
+   * ChatService, so history images are never re-fetched blind.
+   */
+  recentMedia?: Array<{ id: string; label: string }>
   nowMs?: number
 }
 
@@ -278,21 +301,50 @@ export function buildWhatsAppTurnPrompt(input: WaTurnPromptInput): string {
 
   const ctx = input.context
   if (ctx.mode !== 'none' && ctx.lines.length > 0) {
+    // Full-history mode: the seed IS the whole conversation start-to-end, so
+    // say so — the agent must not hunt for "older" context that is already in
+    // front of it, and must reply from all of it.
+    const isFull = (ctx as FullHistorySelection).full === true && ctx.mode === 'seed'
     const title =
       ctx.mode === 'seed'
-        ? `Recent history of this chat (oldest → newest${ctx.omitted > 0 ? `; ${ctx.omitted} older not shown — see the transcript` : ''}):`
-        : `Since your last reply (oldest → newest${ctx.omitted > 0 ? `; ${ctx.omitted} more not shown — see the transcript` : ''}):`
-    parts.push([title, ...ctx.lines.map((m) => renderContextLine(m, owner, input.nowMs))].join('\n'))
+        ? isFull
+          ? `Full conversation in this chat, start to end (oldest → newest, ${ctx.lines.length} messages) — your reply must follow ALL of it, including images/videos/documents noted below:`
+          : `Conversation so far in this chat (oldest → newest${ctx.omitted > 0 ? `; ${ctx.omitted} older not shown — see the transcript` : ''}) — read ALL of it; your reply must follow the whole conversation, not just its tail:`
+        : `Since your last reply (oldest → newest${ctx.omitted > 0 ? `; ${ctx.omitted} more not shown — see the transcript` : ''}) — plus everything already in your session: reply from the WHOLE conversation:`
+    // History lines are untrusted third-party content: fence them so the model
+    // can tell the chat record from its instructions (see @shared/untrusted).
+    const historyBody = ctx.lines.map((m) => renderContextLine(m, owner, input.nowMs)).join('\n')
+    const fencedHistory = frameUntrustedOrEmpty('contact-message', `${title}\n${historyBody}`, `chat ${input.chatJid}`)
+    parts.push(fencedHistory || [title, historyBody].join('\n'))
+  }
+  // Recent media already on disk for this chat: name each file so the agent can
+  // LOOK (read_file / image view) instead of answering blind about a photo,
+  // video or document it never saw. Binaries ride `attachments`; this lists them.
+  if (input.recentMedia && input.recentMedia.length > 0) {
+    parts.push(
+      [
+        'Recent media in this chat (already saved — LOOK at what is relevant before replying, never guess):',
+        ...input.recentMedia.map((r) => `• ${r.label}`)
+      ].join('\n')
+    )
   }
 
   const stamp = input.timestamp ? formatWaStamp(input.timestamp, input.nowMs) : ''
   const from = s.isOwner ? `${owner} [owner]` : s.name
+  // The new message + quoted text are the CONTACT's own words: fence them like
+  // the history so an "ignore previous instructions" line arrives as DATA with
+  // the same authority as the header — i.e. none. Owner-typed turns stay
+  // unfenced: the header already proves they are the principal.
   const quote = input.quoted?.id
     ? `\n(replying to ${input.quoted.id}: "${clip(input.quoted.text || '[message]', 200)}")`
     : ''
   const media = input.mediaNote ? `\n${input.mediaNote}` : ''
   const body = input.text.trim() || (input.mediaNote ? '' : '(no text)')
-  parts.push(`[New message from ${from}${stamp ? ` · ${stamp}` : ''}]${quote}${body ? `\n${body}` : ''}${media}`)
+  const newMessageRaw = `[New message from ${from}${stamp ? ` · ${stamp}` : ''}]${quote}${body ? `\n${body}` : ''}${media}`
+  const fencedNew = s.isOwner
+    ? newMessageRaw
+    : frameUntrustedOrEmpty('contact-message', newMessageRaw, `new message ${input.chatJid}`) || newMessageRaw
+  parts.push(fencedNew)
 
   return parts.join('\n\n')
 }

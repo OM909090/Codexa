@@ -2,6 +2,7 @@ import { createLogger } from '@shared/logger'
 import { swallow } from '@shared/swallow'
 import type { IEventBus } from '../../contracts'
 import type { PluginRegistry } from '../plugins/PluginRegistry'
+import { resolveTtsFallback } from '../ttsFallback'
 import type { SpeakOptions, SynthParams, RuntimeHooks } from './types'
 import { sanitizeForSpeech, isPronounceable } from './text'
 import { splitSentences } from './SentenceSplitter'
@@ -14,14 +15,37 @@ const log = createLogger('voice:runtime')
 /** How many upcoming units may synthesize in parallel while one plays. */
 const LOOKAHEAD = 2
 
+/**
+ * Minimum spacing between two "voice is unavailable" notices.
+ *
+ * Long enough that one failing reply does not fire a toast per line, short
+ * enough that an owner who fixes the server and hits the fault again still
+ * hears about it.
+ */
+const NOTIFY_REPEAT_MS = 60_000
+
 /** One queued speakable unit and its in-flight synthesis. */
 interface Item {
   text: string
   engine: string
+  /** Substitute engine for THIS line ('' = none configured/applicable). */
+  fallbackEngine: string
+  /** The substitute's own voice id. */
+  fallbackVoice: string
   params: SynthParams
   epoch: number
   synth: Promise<Buffer | null> | null
 }
+
+/** A synthesized clip plus the engine that actually produced it. */
+interface SynthClip {
+  wav: Buffer
+  engine: string
+}
+
+/** One engine's result for one line: audio, the reason it could not speak, or
+ *  `null` when the attempt was aborted (an interrupt, not a failure). */
+type EngineAttempt = { wav: Buffer } | { reason: string } | null
 
 /**
  * Voice Runtime — the model-agnostic pipeline between the agent's text and the
@@ -48,7 +72,11 @@ export class VoiceRuntime {
   private pumping = false
   private epoch = 0
   private ac = new AbortController()
-  private noticeSent = false
+  /** Timestamp of the last synth-unavailable notice (0 = none yet). Spaced, not
+   *  once-per-session: see {@link notify}. */
+  private lastNoticeAt = 0
+  /** Session latch for the "a different engine is speaking" notice. */
+  private fallbackNoticeSent = false
 
   constructor(
     private readonly bus: IEventBus,
@@ -106,8 +134,8 @@ export class VoiceRuntime {
     // the Settings preview matches what the user will actually hear.
     const params: SynthParams = buildSynthParams(clean, opts)
     const ac = new AbortController()
-    const wav = await this.synthWith(opts.engine, clean, params, ac.signal)
-    return wav ? this.toDataUrl(wav) : null
+    const clip = await this.synthWith(opts, clean, params, ac.signal)
+    return clip ? this.toDataUrl(clip.wav) : null
   }
 
   /**
@@ -123,6 +151,12 @@ export class VoiceRuntime {
    * The active engine becomes fully inference-ready. Fully best-effort — every
    * failure degrades to the previous lazy-load behaviour and is logged, never
    * thrown.
+   *
+   * The configured fallback engine is deliberately NOT warmed. Loading a second
+   * model on every voice start would cost RAM and seconds for the majority of
+   * sessions where the server never falls over, and the substitute still works
+   * when it does — paying the same first-line load cost a local engine has always
+   * paid. Warming it is a follow-up only if the first fallback proves too slow.
    */
   async warm(opts: SpeakOptions): Promise<void> {
     const signal = this.ac.signal
@@ -153,16 +187,24 @@ export class VoiceRuntime {
     // Memory tier only — the persisted clips are the point of the durable tier
     // and must outlive both dispose() and the process.
     this.cache.clear()
-    // Reset the one-shot "synth unavailable" latch so a later engine swap /
-    // re-init can surface the notice again instead of staying permanently
-    // suppressed from a previous session's failure.
-    this.noticeSent = false
+    // Reset the notice throttles so a later engine swap / re-init can surface
+    // the notice again instead of staying suppressed from a previous failure.
+    this.lastNoticeAt = 0
+    this.fallbackNoticeSent = false
     await this.registry.disposeAll()
   }
 
   // ── scheduler ─────────────────────────────────────────────────────────────
   private makeItem(text: string, opts: SpeakOptions): Item {
-    return { text, engine: opts.engine, params: buildSynthParams(text, opts), epoch: this.epoch, synth: null }
+    return {
+      text,
+      engine: opts.engine,
+      fallbackEngine: opts.fallbackEngine ?? '',
+      fallbackVoice: opts.fallbackVoice ?? '',
+      params: buildSynthParams(text, opts),
+      epoch: this.epoch,
+      synth: null
+    }
   }
 
   /**
@@ -217,62 +259,161 @@ export class VoiceRuntime {
     }
   }
 
-  /** Synthesize one item: cache → active engine → fallback engine. */
+  /**
+   * Synthesize one item: cache → active engine → configured fallback engine.
+   *
+   * The cache is keyed by the engine that actually PRODUCED a clip, not the one
+   * that was selected. That distinction only became load-bearing with the
+   * fallback: a line spoken by Kokoro during a cloud outage must not be served
+   * from cache once the server is back, or the recovered engine would appear to
+   * work while the user keeps hearing the substitute. Reading under the
+   * selected engine's key and writing under the producing engine's key makes the
+   * cache self-correcting — a cloud line caches under cloud only if cloud really
+   * synthesized it.
+   */
   private async synthItem(item: Item): Promise<Buffer | null> {
-    const key = AudioCache.key(item.engine, item.params.voice, item.params.speed, item.params.noise, item.params.emotion, item.text)
-    const cached = await this.cache.load(key)
+    const p = item.params
+    const cached = await this.cache.load(AudioCache.key(item.engine, p.voice, p.speed, p.noise, p.emotion, item.text))
     if (cached) return cached
-    const wav = await this.synthWith(item.engine, item.text, item.params, this.ac.signal)
-    if (wav) this.cache.set(key, wav)
-    return wav
+    const clip = await this.synthWith(
+      {
+        engine: item.engine,
+        voice: p.voice,
+        speed: p.speed,
+        noise: p.noise,
+        emotion: p.emotion,
+        fallbackEngine: item.fallbackEngine,
+        fallbackVoice: item.fallbackVoice
+      },
+      item.text,
+      p,
+      this.ac.signal
+    )
+    if (!clip) return null
+    const voice = clip.engine === item.engine ? p.voice : item.fallbackVoice
+    this.cache.set(AudioCache.key(clip.engine, voice, p.speed, p.noise, p.emotion, item.text), clip.wav)
+    return clip.wav
   }
 
   /**
-   * Synthesize with the selected engine — and ONLY that engine.
+   * Synthesize with the selected engine, then — only if the user configured a
+   * substitute for this engine — with that one.
    *
-   * There is deliberately no substitute engine. A silent swap to another model
-   * was worse than failing: the user chose a specific voice, the app answered in
-   * a different one, and nothing anywhere said so. It is actively wrong now that
-   * only one engine (Kokoro) speaks Hindi — falling back to KittenTTS would
-   * answer a Hindi question in an English-only voice and read the Devanagari as
-   * gibberish. A failure here surfaces as a notice and real silence, which is
-   * diagnosable; the wrong voice is not.
+   * The substitution is opt-in and mirrors the STT dispatch exactly:
+   *
+   *  - No configured substitute (the default) → unchanged behaviour. A notice
+   *    fires and the line is silent.
+   *  - A configured substitute is tried for THIS line only. The primary is
+   *    retried on every subsequent line, so a server that comes back is picked
+   *    up on the next sentence with no latch to clear and no settings change.
+   *  - `resolveTtsFallback` decides applicability, so a local engine never gains
+   *    a substitute and the remote engine can never "fall back" to itself.
+   *
+   * Every local→local refusal that stood here before is kept: a substituted
+   * engine is still the engine the user NAMED, so the Hindi/English mismatch is
+   * reported rather than papered over, and the swap is never silent.
    */
-  private async synthWith(engineId: string, text: string, params: SynthParams, signal: AbortSignal): Promise<Buffer | null> {
+  private async synthWith(opts: SpeakOptions, text: string, params: SynthParams, signal: AbortSignal): Promise<SynthClip | null> {
+    const first = await this.tryEngine(opts.engine, opts.voice, text, params, signal)
+    // An aborted line was interrupted, not failed — a barge-in must never spend
+    // a second engine's load time talking over the user's next words.
+    if (!first || signal.aborted) return null
+    if ('wav' in first) return { wav: first.wav, engine: opts.engine }
+
+    const fallback = resolveTtsFallback(opts.engine, opts.fallbackEngine)
+    if (!fallback) {
+      // The original failure path, unchanged: the reason named once per session, then silence.
+      this.notify(first.reason)
+      return null
+    }
+
+    const second = await this.tryEngine(fallback, opts.fallbackVoice ?? '', text, params, signal)
+    if (!second || signal.aborted) return null
+    if ('wav' in second) {
+      log.warn(
+        `voice: ${opts.engine} could not speak a ${text.length}-char line (${first.reason}) — ` +
+          `substituted "${fallback}" for this line (retries "${opts.engine}" on the next one)`
+      )
+      this.notifyFallback(opts.engine, fallback)
+      return { wav: second.wav, engine: fallback }
+    }
+    // Both engines failed. Report the PRIMARY's reason — it is the engine the
+    // user selected and the one whose Settings entry needs attention — but never
+    // claim the line is silent only because the primary failed, since the
+    // substitute genuinely could not either.
+    this.notify(`${first.reason}; fallback engine "${fallback}" failed too (${second.reason})`)
+    log.error(`voice: both "${opts.engine}" and its fallback "${fallback}" produced no audio — staying silent`)
+    return null
+  }
+
+  /**
+   * One engine's attempt at one line: the audio it made, or why it could not.
+   *
+   * Returns `null` only when the attempt was ABORTED, which is not a failure —
+   * nothing is reported for an interrupted line. Every other failure comes back
+   * with a reason that is already phrased for the user, because the caller is
+   * the only thing that knows whether the news is worth telling (a failing
+   * primary that a substitute is about to cover is not). Never throws.
+   */
+  private async tryEngine(
+    engineId: string,
+    voice: string,
+    text: string,
+    params: SynthParams,
+    signal: AbortSignal
+  ): Promise<EngineAttempt> {
     const plugin = this.registry.get(engineId)
     if (!plugin) {
-      this.notify(`unknown voice engine "${engineId}" — pick an installed engine in Settings › Voice`)
-      log.error(`voice: no such engine "${engineId}"; not substituting another voice`)
-      return null
+      const reason = `unknown voice engine "${engineId}" — pick an installed engine in Settings › Voice`
+      log.error(`voice: ${reason}`)
+      return { reason }
     }
+    let reason: string
     try {
       if (!(await plugin.initialize())) {
-        this.notify(`voice engine "${engineId}" is not installed — run npm run setup:voice`)
-        log.error(`voice: engine "${engineId}" unavailable; not substituting another voice`)
-        return null
+        reason =
+          engineId === 'chatterbox-cloud'
+            ? 'cloud voice engine "chatterbox-cloud" is unreachable or not ready — check Settings › Voice cloud endpoint and token.'
+            : `voice engine "${engineId}" is not installed — run npm run setup:voice`
+      } else {
+        const audio = await plugin.generate(text, { ...params, voice }, signal)
+        if (audio) return { wav: audio.wav }
+        reason = `voice engine "${engineId}" produced no audio`
       }
-      const audio = await plugin.generate(text, params, signal)
-      if (audio) return audio.wav
-      if (signal.aborted) return null
-      this.notify(`voice engine "${engineId}" produced no audio`)
-      log.error(`voice: ${engineId} returned no audio for a ${text.length}-char line`)
-      return null
     } catch (err) {
-      if (signal.aborted) return null
-      this.notify(`voice engine "${engineId}" failed: ${(err as Error).message}`)
-      log.error(`${engineId} synth error:`, (err as Error).message)
-      return null
+      reason = `voice engine "${engineId}" failed: ${(err as Error).message}`
     }
+    if (signal.aborted) return null
+    log.error(`voice: ${reason} (${text.length}-char line)`)
+    return { reason }
+  }
+
+  /** The "a different voice is speaking" notice, one per session. */
+  private notifyFallback(primary: string, fallback: string): void {
+    if (this.fallbackNoticeSent) return
+    this.fallbackNoticeSent = true
+    this.hooks.onFallbackEngine?.(primary, fallback)
   }
 
   private toDataUrl(wav: Buffer): string {
     return `data:audio/wav;base64,${wav.toString('base64')}`
   }
 
-  /** Fire the one-time synth-unavailable hook (deduped for the session). */
+  /** Fire the synth-unavailable notice.
+   *
+   *  NOT a strict once-per-session latch: the latch exists to avoid spamming the
+   *  same toast for every line of a reply, but it previously reset ONLY on
+   *  dispose(). So a cloud engine that timed out on one line stayed silent for the
+   *  REST of the session — which is exactly the reported symptom (short replies
+   *  speak, then the voice goes quiet for every later message with no notice).
+   *
+   *  Re-notify on a SPACED interval instead: the owner learns the voice is down
+   *  again after it recovers-and-fails-again, without one toast per line.
+   */
   private notify(detail: string): void {
-    if (this.noticeSent) return
-    this.noticeSent = true
+    const now = Date.now()
+    if (this.lastNoticeAt > 0 && now - this.lastNoticeAt < NOTIFY_REPEAT_MS) return
+    this.lastNoticeAt = now
     this.hooks.onSynthUnavailable?.(detail)
   }
 }

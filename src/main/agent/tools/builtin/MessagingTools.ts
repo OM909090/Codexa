@@ -48,7 +48,7 @@ function classifyMediaSource(source: string, platform: 'wa' | 'tg'): { kind: 're
  * error `ToolResult` when a local path is refused. Also surfaces the resolved
  * path so the caller can put it in the approval reason.
  */
-function guardMediaSource(
+export function guardMediaSource(
   source: string,
   paths: PathValidator,
   platform: 'wa' | 'tg'
@@ -379,6 +379,14 @@ export function createMessagingTools(
           fileName: opt(input.fileName),
           ...(opt(input.reply_to) ? { replyTo: opt(input.reply_to) } : {})
         })
+        // Pin the recipient for the agent-comm round-trip (same as text sends):
+        // without this the contact's later reply is never reported back to the
+        // workspace agent that asked for the delivery.
+        try {
+          wa.noteRelaySend?.(typeof input.__taskId === 'string' ? input.__taskId : '', jid)
+        } catch (err) {
+          swallow(err, 'messaging.note_relay_failed', { channel: 'whatsapp-media' }, 'warn')
+        }
         // Verify-after-send: name WHAT was sent, and for an image attach a preview
         // (read back from the same validated bytes) so the agent SEES exactly what
         // left the device and can catch a wrong file.
@@ -473,7 +481,11 @@ export function createMessagingTools(
       'Send a plain TEXT message over WhatsApp to a contact. Pass `to` as a contact NAME, phone number, ' +
       'or JID (from whatsapp_find_contact); inside a WhatsApp chat it defaults to the current contact. ' +
       'This is how you PROACTIVELY message someone (e.g. the owner asks you to text a person) — it resolves ' +
-      'the contact, delivers the message, and reports whether it was delivered or queued (if offline).',
+      'the contact, delivers the message, and reports whether it was delivered or queued (if offline). ' +
+      'SINGLE HUMAN-LIKE REPLY CONTRACT: your final reply text at the end of the turn IS your reply — ' +
+      'DO NOT use this tool to send progress pings, "checking now", "one moment", or working updates. ' +
+      'Work 100% silently while tools run, and let the final turn deliver the single complete answer. ' +
+      'Use this tool only when proactively messaging a different contact or when asked to send an explicit separate message.',
     workspaces: ['whatsapp'],
     destructive: true,
     inputSchema: {
@@ -526,7 +538,11 @@ export function createMessagingTools(
     name: 'telegram_send_message',
     description:
       'Send a plain TEXT message over Telegram to a chat. Pass `to` as a numeric chat id; inside a ' +
-      'Telegram chat it defaults to the current chat. Use this to proactively message a Telegram chat.',
+      'Telegram chat it defaults to the current chat. Use this to proactively message a Telegram chat. ' +
+      'MID-TURN PROGRESS ONLY: during an active turn, the bridge already delivers your final reply — call ' +
+      'this mid-turn ONLY for ONE deliberate progress ping on a genuinely long job (it defaults to this ' +
+      'chat). NEVER narrate each step ("checking now", "opening X", "will do") — work silently and let the ' +
+      'final reply carry the result.',
     workspaces: ['telegram'],
     destructive: true,
     inputSchema: {
@@ -636,6 +652,11 @@ export function createMessagingTools(
       const sentSource = guard.resolvedPath ?? finalSource
       try {
         await tg.sendMedia(chatId, { type, source: sentSource, caption: opt(input.caption) })
+        try {
+          tg.noteRelaySend?.(typeof input.__taskId === 'string' ? input.__taskId : '', String(chatId))
+        } catch (err) {
+          swallow(err, 'messaging.note_relay_failed', { channel: 'telegram-media' }, 'warn')
+        }
         // Verify-after-send: name WHAT was sent and, for an image, attach a preview
         // so the agent SEES exactly what left the device.
         const preview = await buildPreview(type, sentSource)

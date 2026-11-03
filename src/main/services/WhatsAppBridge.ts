@@ -1,7 +1,8 @@
-import { readFile, writeFile, mkdir, copyFile, stat } from 'node:fs/promises'
+import { readFile, writeFile, mkdir, copyFile, stat, readdir } from 'node:fs/promises'
 import { join, basename } from 'node:path'
 import { homedir } from 'node:os'
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import QRCode from 'qrcode'
 import { createLogger, logEvent } from '@shared/logger'
 import type {
@@ -64,7 +65,7 @@ import { CONTACT_ERROR_MESSAGE, contactStopNotice } from './contactMessages'
 import { swallow } from '@shared/swallow'
 import { deriveReplyStyle, renderReplyStyleBlock } from '@shared/replyStyle'
 import { extractMentionJids, formatGroupRoster } from './messaging/waMentions'
-import type { WhatsAppMcpRuntime, WaRuntimeEvent, WaRuntimeMessage, WaSendMediaType } from './whatsapp/waRuntime'
+import { WhatsAppMcpRuntime, isStaleMediaDecline, type WaRuntimeEvent, type WaRuntimeMessage, type WaSendMediaType } from './whatsapp/waRuntime'
 import { authorOf, type WaAuthor, type WhatsAppStoreReader, type WaStoreMessage } from './whatsapp/waStore'
 
 const log = createLogger('whatsapp')
@@ -85,6 +86,21 @@ const MAX_INBOUND_MEDIA_BYTES = 16 * 1024 * 1024
 const MAX_VIEW_MEDIA_BYTES = 48 * 1024 * 1024
 /** Cap on an inbound voice note / audio clip we download + transcribe. */
 const MAX_INBOUND_AUDIO_BYTES = 25 * 1024 * 1024
+/** Max age of messages swept for background auto-downloading media (7 days). */
+const MAX_SWEEP_MEDIA_AGE_MS = 7 * 24 * 60 * 60_000
+/** Max consecutive media download failures in one chat before stopping sweep on it. */
+const MAX_SWEEP_CONSECUTIVE_FAILURES = 2
+/**
+ * Bytes of a media file hashed into its `ukg_assets.content_hash`.
+ *
+ * `ukg_assets.content_hash` is `NOT NULL`, and an asset row is only useful for
+ * dedup/lookup if the hash identifies the CONTENT — so it must be computed from
+ * bytes. A large video hashed whole would be slow for no benefit, so a head
+ * sample is hashed instead (the same trade `MultimodalExtractor.hashBytes`
+ * makes). Mirrored here rather than imported so the bridge does not take a
+ * dependency on the extraction pipeline for one hash.
+ */
+const ASSET_HASH_SAMPLE_BYTES = 1024 * 1024
 /** Idle (not hard) per-task watchdog: fires only when a turn goes fully silent. */
 const LANE_WATCHDOG_MS = 5 * 60_000
 /** Consecutive turn failures that mark a JID suspect / quarantine it. */
@@ -99,6 +115,10 @@ const MAX_QUEUED_PER_JID = 20
 const MAX_TASK_BUF_CHARS = 64_000
 /** Backfill cooldown so repeated connects can't re-scan the whole store. */
 const BACKFILL_COOLDOWN_MS = 30_000
+/** Periodic re-sync while the bridge is up: contacts + history + transcripts.
+ *  Catches chats that changed while a sync was throttled, and anything the
+ *  live socket missed (offline stretches, throttled history_synced bursts). */
+const SYNC_INTERVAL_MS = 5 * 60_000
 /** How many recent messages the reply-style profile is measured over. */
 const STYLE_SAMPLE_DEPTH = 60
 /** How long a derived style profile is reused before being re-measured. A chat's
@@ -107,8 +127,12 @@ const STYLE_SAMPLE_DEPTH = 60
 const STYLE_CACHE_TTL_MS = 5 * 60_000
 /** Bound on cached style profiles (a 24/7 bridge sees many threads). */
 const MAX_STYLE_CACHE = 500
-/** Most messages a "since your last reply" delta carries before pointing at the transcript. */
-const MAX_DELTA_LINES = 60
+/** Most messages a "since your last reply" delta carries inline before pointing at the transcript.
+ *  Raised from 60: the delta is the ONLY history a continuing turn sees beyond
+ *  its session, and truncating it is what made replies follow "the last few
+ *  messages" instead of the whole conversation. The transcript file remains the
+ *  overflow for anything older. */
+const MAX_DELTA_LINES = 120
 /** Owner-voice sampling: his own messages in this chat, then across all chats. */
 const OWNER_VOICE_CHAT_SAMPLES = 40
 const OWNER_VOICE_GLOBAL_SAMPLES = 120
@@ -168,6 +192,49 @@ export interface WhatsAppBridgeDeps {
    *  When provided, the bridge also WRITES there: full transcripts, inbound
    *  media, and captured screenshots. Omitted in tests → nothing is written. */
   chatDir?: (jid: string) => string
+  /**
+   * Unified-ingestion entry point (E1, §4 + §8). When provided by the
+   * composition root, every inbound/outbound message archived to the WhatsApp
+   * store is ALSO archived (complete, untruncated) into the canonical
+   * source-event store with its exact contact/group scope. Optional so all
+   * existing test doubles keep compiling (absent ⇒ no-op).
+   */
+  ingestion?: {
+    ingest(event: {
+      eventId?: string
+      workspace: string
+      sessionId?: string
+      conversationId?: string
+      sourceChannel: string
+      sourceType: string
+      speakerId?: string
+      speakerType?: string
+      speakerName?: string
+      contactId?: string
+      groupId?: string
+      timestamp?: number
+      contentFormat?: string
+      content: string
+    }): { sourceId: string; alreadyArchived: boolean }
+    registerAsset(asset: {
+      assetId?: string
+      filename?: string
+      mime?: string
+      sizeBytes?: number
+      contentHash?: string
+      storageRef?: string
+      sourceId?: string
+      workspace?: string
+      sessionId?: string
+      contactId?: string
+      groupId?: string
+      capturedAt?: number
+      extractionStatus?: string
+      caption?: string
+      transcriptRef?: string
+      embeddingStatus?: string
+    }): string
+  }
 }
 
 /** What the bridge knows about the turn currently running in a chat. Tools read
@@ -236,8 +303,22 @@ export class WhatsAppBridge implements IWhatsAppService {
   private activeEnabled = false
   private warnedEmptyAllowlist = false
   private lastHealthKey = ''
+  /**
+   * Liveness proof for the `ChannelHealth.liveness` evidence (probe 3).
+   * Heartbeat = last transport event of any kind (the socket is provably
+   * alive); media = last inbound MESSAGE (traffic flows, not just the socket);
+   * reconnects = `connecting` transitions this process (flap signal).
+   */
+  private lastTransportAt = 0
+  private lastInboundAt = 0
+  private reconnectCount = 0
   private backfilling = false
   private lastBackfillAt = 0
+  /** A backfill skipped by the cooldown / an in-flight run is retried once the
+   *  cooldown passes, so a throttled history_synced burst is never lost. */
+  private backfillRetryTimer: ReturnType<typeof setTimeout> | null = null
+  /** Periodic re-sync (contacts + history + transcripts) while the bridge is up. */
+  private syncTimer: ReturnType<typeof setInterval> | null = null
   /** Per-JID measured reply-style profile (see `@shared/replyStyle`), cached for
    *  {@link STYLE_CACHE_TTL_MS}. This is what calibrates reply LENGTH to the chat
    *  instead of leaving "be brief" to the model's imagination. */
@@ -331,7 +412,74 @@ export class WhatsAppBridge implements IWhatsAppService {
     }
     this.transcripts?.resume()
     if (!this.unsubBus) this.unsubBus = this.bus.on('agent:event', (ev) => this.onAgentEvent(ev as AgentEvent))
-    if (this.activeEnabled) await this.connect().catch((err) => log.error('whatsapp auto-connect failed', err))
+    // BOOT CATCH-UP (works offline): the Go bridge keeps writing its synced
+    // store even while the app is closed, so on every boot we re-sync contacts
+    // + history + transcripts STRAIGHT FROM DISK — no socket needed. This is
+    // what closes an offline gap (e.g. chats that moved address while the app
+    // was down): the workspace is current before the socket even connects, and
+    // agents get proper context from the first turn.
+    await this.bootSync().catch((err) => log.warn('whatsapp boot sync failed', err))
+    if (this.activeEnabled) {
+      this.armSyncTimer()
+      await this.connect().catch((err) => log.error('whatsapp auto-connect failed', err))
+    }
+  }
+
+  /**
+   * One full catch-up pass from the on-disk synced store: contacts (including
+   * LID-addressed DMs), per-thread history into the local tables, and the
+   * per-chat transcript files agents read. Safe offline — the reader opens the
+   * store read-only per call and no-ops when the file is absent.
+   */
+  private async bootSync(): Promise<void> {
+    // Bypass the backfill cooldown once: a restart must pick up everything the
+    // store gained while the app was down, not skip it as "too soon".
+    this.lastBackfillAt = 0
+    await this.syncContactsFromStore()
+    await this.backfillHistory()
+    await this.sweepTranscripts(true)
+  }
+
+  /**
+   * Public full re-sync (contacts + history + transcripts) from the synced
+   * store. Works connected AND offline (reads straight from disk), so the UI
+   * refresh button and any agent can force the workspace current on demand.
+   */
+  async syncNow(): Promise<{ contacts: number; freshMessages: number; transcripts: number }> {
+    const before = this.contactMap.size
+    await this.syncContactsFromStore()
+    const freshMessages = await this.backfillHistory()
+    const transcripts = await this.sweepTranscripts(true)
+    // Keep pulling older phone history on every periodic pass (best-effort,
+    // connection-gated inside): this is what lands chats the link-time window
+    // never included, so the workspace converges to the phone over runs.
+    if (this.isConnected()) {
+      void this.deepHistorySync().catch((err) => log.warn('whatsapp periodic deep history failed', err))
+      void this.sweepRecentMedia().catch((err) => log.warn('whatsapp periodic media sweep failed', err))
+    }
+    return { contacts: this.contactMap.size - before, freshMessages, transcripts }
+  }
+
+  /** Start the periodic re-sync while the bridge is up (idempotent). Catches
+   *  anything the live socket missed: offline stretches, throttled
+   *  history_synced bursts, chats that changed mid-cooldown. */
+  private armSyncTimer(): void {
+    if (this.syncTimer) return
+    this.syncTimer = setInterval(() => {
+      void this.syncNow().catch((err) => log.warn('whatsapp periodic sync failed', err))
+    }, SYNC_INTERVAL_MS)
+    this.syncTimer.unref?.()
+  }
+
+  private clearSyncTimer(): void {
+    if (this.syncTimer) {
+      clearInterval(this.syncTimer)
+      this.syncTimer = null
+    }
+    if (this.backfillRetryTimer) {
+      clearTimeout(this.backfillRetryTimer)
+      this.backfillRetryTimer = null
+    }
   }
 
   async stop(): Promise<void> {
@@ -343,6 +491,7 @@ export class WhatsAppBridge implements IWhatsAppService {
       clearTimeout(this.contactsEmitTimer)
       this.contactsEmitTimer = null
     }
+    this.clearSyncTimer()
     this.cancelTrackedTasks()
     this.transcripts?.stop()
     if (this.runtime) await this.runtime.stop().catch(() => undefined)
@@ -354,8 +503,11 @@ export class WhatsAppBridge implements IWhatsAppService {
     const enabled = this.config.get().whatsapp.enabled
     if (enabled === this.activeEnabled) return
     this.activeEnabled = enabled
-    if (enabled) await this.connect().catch((err) => log.error('whatsapp reconfigure connect failed', err))
-    else {
+    if (enabled) {
+      this.armSyncTimer()
+      await this.connect().catch((err) => log.error('whatsapp reconfigure connect failed', err))
+    } else {
+      this.clearSyncTimer()
       if (this.runtime) await this.runtime.stop().catch(() => undefined)
       this.setStatus('disconnected')
     }
@@ -387,6 +539,9 @@ export class WhatsAppBridge implements IWhatsAppService {
       // The REST port is known now — register the MCP server so mcp__whatsapp__*
       // tools become available to the owner's agent.
       this.registerMcp()
+      // Manual connects (QR pairing button) must also get the periodic re-sync;
+      // start()/reconfigure() arm it on their own paths (idempotent).
+      this.armSyncTimer()
     } finally {
       this.connecting = false
     }
@@ -395,6 +550,7 @@ export class WhatsAppBridge implements IWhatsAppService {
   /** Unlink: stop + wipe the local session/message store and all local state. */
   async disconnect(): Promise<void> {
     this.activeEnabled = false
+    this.clearSyncTimer()
     if (this.runtime) await this.runtime.wipe().catch(() => undefined)
     this.me = undefined
     this.qr = undefined
@@ -445,6 +601,10 @@ export class WhatsAppBridge implements IWhatsAppService {
   }
 
   private async ensureReader(): Promise<WhatsAppStoreReader | null> {
+    // Offline-capable: the reader only needs the store FILE path, not a live
+    // socket. Materialize the runtime object (path holder, no process) when
+    // missing so boot/offline syncs read straight from disk.
+    if (!this.runtime) await this.ensureRuntime()
     if (!this.runtime) return null
     if (!this.reader) {
       try {
@@ -480,6 +640,9 @@ export class WhatsAppBridge implements IWhatsAppService {
 
   // ── runtime events ─────────────────────────────────────────────────────────
   private onRuntimeEvent(e: WaRuntimeEvent): void {
+    // HEARTBEAT proof (probe 3): ANY transport event proves the socket is alive
+    // RIGHT NOW. Stamped before dispatch so even an unhandled event type counts.
+    this.lastTransportAt = Date.now()
     switch (e.type) {
       case 'qr':
         void QRCode.toDataURL(e.code)
@@ -517,11 +680,14 @@ export class WhatsAppBridge implements IWhatsAppService {
         if (this.activeEnabled && this.statusValue === 'connected') this.setStatus('connecting')
         break
       case 'history_synced':
-        void this.syncContactsFromStore()
-        void this.backfillHistory()
-        void this.sweepTranscripts()
+        // One serialized pass (not three racing ones): contacts first so the
+        // backfill + transcript labels resolve against fresh names.
+        void this.runStoreSync('history_synced')
         break
       case 'message':
+        // MEDIA FLOW proof (probe 3): an inbound message traversed the whole
+        // socket path and reached dispatch — the channel carries traffic.
+        this.lastInboundAt = Date.now()
         this.onInbound(e)
         break
       case 'message_edit':
@@ -542,30 +708,52 @@ export class WhatsAppBridge implements IWhatsAppService {
 
   private async onConnected(): Promise<void> {
     this.flushOutbound()
-    await this.syncContactsFromStore()
-    await this.backfillHistory()
-    await this.sweepTranscripts(true)
+    await this.runStoreSync('connected')
     void this.deepHistorySync()
+    void this.sweepRecentMedia().catch((err) => log.warn('whatsapp media auto-download sweep failed', err))
+  }
+
+  /**
+   * One serialized store pass: contacts → history → transcripts, in that order
+   * (transcript labels resolve against fresh contact names). Concurrent callers
+   * collapse onto the in-flight pass instead of racing three duplicate scans —
+   * this is what makes history_synced bursts and reconnects safe.
+   */
+  private storeSyncChain: Promise<void> | null = null
+
+  private runStoreSync(_reason: string): Promise<void> {
+    if (this.storeSyncChain) return this.storeSyncChain
+    this.storeSyncChain = (async () => {
+      try {
+        await this.syncContactsFromStore()
+        await this.backfillHistory()
+        await this.sweepTranscripts(true)
+      } finally {
+        this.storeSyncChain = null
+      }
+    })()
+    return this.storeSyncChain
   }
 
   /**
    * Write the full transcript of every chat into its workspace folder (see
    * {@link WaTranscriptWriter}). Throttled — history syncs arrive in bursts —
-   * and incremental: unchanged chats are skipped.
+   * and incremental: unchanged chats are skipped. Returns how many transcripts
+   * were (re)written, so callers can report sync results.
    */
-  private async sweepTranscripts(force = false): Promise<void> {
+  private async sweepTranscripts(force = false): Promise<number> {
     const writer = this.transcripts
-    if (!writer || this.config.get().whatsapp.syncTranscripts === false) return
+    if (!writer || this.config.get().whatsapp.syncTranscripts === false) return 0
     const now = Date.now()
     if (!force && now - this.lastTranscriptSweep < TRANSCRIPT_SWEEP_COOLDOWN_MS) {
       // Coalesce: one more sweep once the cooldown passes.
       const wait = TRANSCRIPT_SWEEP_COOLDOWN_MS - (now - this.lastTranscriptSweep)
       setTimeout(() => void this.sweepTranscripts(true), wait).unref?.()
-      return
+      return 0
     }
     this.lastTranscriptSweep = now
     const reader = await this.ensureReader()
-    if (!reader) return
+    if (!reader) return 0
     try {
       const jids = reader
         .listChats({ withMessagesOnly: true })
@@ -573,8 +761,10 @@ export class WhatsAppBridge implements IWhatsAppService {
         .filter((j) => j && !isBroadcastJid(j))
       const written = await writer.writeAll([...new Set(jids)])
       if (written > 0) logEvent('whatsapp', 'transcripts.written', { chats: written }, 'info')
+      return written
     } catch (err) {
       log.warn('whatsapp transcript sweep failed', err)
+      return 0
     }
   }
 
@@ -607,9 +797,13 @@ export class WhatsAppBridge implements IWhatsAppService {
   }
 
   /**
-   * Pull OLDER history for the most active chats, one on-demand request per chat
-   * per run, spaced out. WhatsApp only pushes a bounded window at link time; this
-   * is how older messages reach the store (and so the transcripts) afterwards.
+   * Pull OLDER history for every chat, rotating across runs. WhatsApp only pushes
+   * a bounded window at link time; this is how older messages reach the store
+   * (and so the transcripts, contacts and the agent) afterwards. The 40/run cap
+   * is a pacing budget, NOT a coverage limit: once every known chat has been
+   * asked, the rotation restarts so each new run deepens the next-oldest slice.
+   * Without the reset, any chat past the first 40 (usually the older ones on the
+   * phone) would NEVER be pulled.
    */
   private async deepHistorySync(): Promise<void> {
     const wa = this.config.get().whatsapp
@@ -618,22 +812,86 @@ export class WhatsAppBridge implements IWhatsAppService {
     if (!reader) return
     this.deepHistoryRunning = true
     try {
-      const chats = reader
+      const all = reader
         .listChats({ withMessagesOnly: true })
         .map((c) => c.jid)
-        .filter((j) => j && !isBroadcastJid(j) && !this.historyRequested.has(j))
-        .slice(0, DEEP_HISTORY_MAX_CHATS)
+        .filter((j) => j && !isBroadcastJid(j))
+      let pending = all.filter((j) => !this.historyRequested.has(j as string))
+      if (pending.length === 0 && all.length > 0) {
+        // Rotation complete: start the next pass so older chats keep deepening
+        // instead of stalling after the first 40.
+        this.historyRequested.clear()
+        pending = [...all] as string[]
+        logEvent('whatsapp', 'history.rotation_restart', { chats: all.length }, 'info')
+      }
+      const chats = pending.slice(0, DEEP_HISTORY_MAX_CHATS)
       for (const jid of chats) {
         if (!this.isConnected() || !this.runtime) break
-        this.historyRequested.add(jid)
-        const res = await this.runtime.requestHistory(jid, DEEP_HISTORY_BATCH)
-        if (!res.ok) logEvent('whatsapp', 'history.request_failed', { jid: redactJid(jid), reason: res.message }, 'debug')
+        this.historyRequested.add(jid as string)
+        const res = await this.runtime.requestHistory(jid as string, DEEP_HISTORY_BATCH)
+        if (!res.ok) logEvent('whatsapp', 'history.request_failed', { jid: redactJid(jid as string), reason: res.message }, 'debug')
         await new Promise((r) => setTimeout(r, DEEP_HISTORY_SPACING_MS))
       }
     } catch (err) {
       log.warn('whatsapp deep history sync failed', err)
     } finally {
       this.deepHistoryRunning = false
+    }
+  }
+
+  /**
+   * Auto-download recent media files across active chats so images, documents,
+   * videos and voice notes are saved and maintained in Codexa immediately.
+   * Runs in background with bounded pacing so the bridge is never flooded.
+   */
+  private async sweepRecentMedia(): Promise<void> {
+    if (!this.isConnected() || !this.runtime) return
+    const reader = await this.ensureReader()
+    if (!reader) return
+    try {
+      const now = Date.now()
+      const chats = reader.listChats({ withMessagesOnly: true }).slice(0, 30)
+      for (const chat of chats) {
+        if (!this.isConnected() || !this.runtime) break
+        const jid = normalizeJid(chat.jid)
+        if (!jid || isBroadcastJid(jid)) continue
+        if (chat.lastMessageTime > 0 && now - chat.lastMessageTime > MAX_SWEEP_MEDIA_AGE_MS) {
+          continue
+        }
+        const messages = reader.listMessages(chat.jid, 25)
+        const mediaMsgs = messages.filter((m) => m.id && m.mediaType)
+        let consecutiveFailures = 0
+        for (const m of mediaMsgs) {
+          if (!this.isConnected() || !this.runtime) break
+          if (consecutiveFailures >= MAX_SWEEP_CONSECUTIVE_FAILURES) {
+            log.debug('whatsapp sweep: skipping remaining media in chat due to consecutive failures', {
+              jid,
+              consecutiveFailures
+            })
+            break
+          }
+          if (m.timestamp > 0 && now - m.timestamp > MAX_SWEEP_MEDIA_AGE_MS) {
+            continue
+          }
+          if (this.isMediaFailed(jid, m.id)) {
+            continue
+          }
+          let got: unknown = null
+          try {
+            got = await this.fetchMedia(jid, m.id, { kind: m.mediaType, filename: m.filename })
+          } catch {
+            got = null
+          }
+          if (!got) {
+            consecutiveFailures++
+          } else {
+            consecutiveFailures = 0
+          }
+          await new Promise((r) => setTimeout(r, 150))
+        }
+      }
+    } catch (err) {
+      log.warn('whatsapp media sweep failed', err)
     }
   }
 
@@ -651,11 +909,17 @@ export class WhatsAppBridge implements IWhatsAppService {
       for (const chat of reader.listChats({ withMessagesOnly: true })) {
         const jid = normalizeJid(chat.jid)
         if (!jid || isBroadcastJid(jid)) continue
-        // Skip privacy-`@lid` aliases in the bulk sync: they render as opaque
-        // "WhatsApp user" duplicates of a real phone contact and are the bulk of
-        // the noise. A live message from a LID still creates its contact on the
-        // fly (onInbound → markEngaged), and identity collapses via `contact.lid`.
-        if (isLidJid(jid)) continue
+        // Privacy-`@lid` DMs carry their OWN history (modern WhatsApp is
+        // LID-addressed: the phone twin usually has no messages at all), so a
+        // message-backed LID chat IS a real conversation — include it. Skipping
+        // every LID here is what dropped LID-addressed DMs (including the
+        // owner's own migrated self-chat) from the workspace whenever no live
+        // message had yet created the contact on the fly. Names resolve via the
+        // existing chain (store name → kept name → push-learned name).
+        if (isLidJid(jid)) {
+          if (this.upsertLidContact(chat.jid, chat.name || undefined, chat.lastMessageTime || undefined)) changed = true
+          continue
+        }
         if (isGroupJid(jid)) {
           if (this.upsertGroupContact(jid, chat.name || undefined, undefined, chat.lastMessageTime || undefined)) changed = true
           continue
@@ -689,16 +953,27 @@ export class WhatsAppBridge implements IWhatsAppService {
   }
 
   /** Backfill recent per-thread history into our tables (persist-only, no bus
-   *  flood) so the conversation panes + group context have history to show. */
-  private async backfillHistory(): Promise<void> {
-    if (this.backfilling) return
+   *  flood) so the conversation panes + group context have history to show.
+   *  Returns how many NEW rows were written, so sync callers can report it. A
+   *  pass skipped by the cooldown / an in-flight run is retried once the
+   *  cooldown passes instead of being dropped — a throttled history_synced
+   *  burst must never lose its chats. */
+  private async backfillHistory(): Promise<number> {
+    if (this.backfilling) {
+      this.scheduleBackfillRetry('in-flight')
+      return 0
+    }
     const now = Date.now()
-    if (now - this.lastBackfillAt < BACKFILL_COOLDOWN_MS) return
+    if (now - this.lastBackfillAt < BACKFILL_COOLDOWN_MS) {
+      this.scheduleBackfillRetry('cooldown')
+      return 0
+    }
     this.backfilling = true
     this.lastBackfillAt = now
+    let fresh = 0
     try {
       const reader = await this.ensureReader()
-      if (!reader) return
+      if (!reader) return 0
       // Every chat, not just the 40 most recent: the local table backs the
       // workspace panes and the pre-reader fallback for EVERY conversation.
       for (const chat of reader.listChats({ withMessagesOnly: true })) {
@@ -712,10 +987,14 @@ export class WhatsAppBridge implements IWhatsAppService {
           if (group) {
             text = `${this.groupSpeakerLabel(m, jid)}: ${body}`
           }
-          this.persistMessage(
-            { jid, direction: m.fromMe ? 'outbound' : 'inbound', text, createdAt: m.timestamp || Date.now() },
-            m.id
-          )
+          if (
+            this.persistMessage(
+              { jid, direction: m.fromMe ? 'outbound' : 'inbound', text, createdAt: m.timestamp || Date.now() },
+              m.id
+            )
+          ) {
+            fresh++
+          }
         }
         // Yield between chats: this runs on the main process and a large account
         // has hundreds of them.
@@ -726,6 +1005,19 @@ export class WhatsAppBridge implements IWhatsAppService {
     } finally {
       this.backfilling = false
     }
+    return fresh
+  }
+
+  /** Retry a skipped backfill once the cooldown passes (single pending retry —
+   *  bursts collapse onto it rather than stacking timers). */
+  private scheduleBackfillRetry(_why: 'cooldown' | 'in-flight'): void {
+    if (this.backfillRetryTimer) return
+    const wait = Math.max(0, BACKFILL_COOLDOWN_MS - (Date.now() - this.lastBackfillAt)) + 500
+    this.backfillRetryTimer = setTimeout(() => {
+      this.backfillRetryTimer = null
+      void this.runStoreSync('backfill-retry').catch((err) => log.warn('whatsapp backfill retry failed', err))
+    }, wait)
+    this.backfillRetryTimer.unref?.()
   }
 
   // ── inbound ─────────────────────────────────────────────────────────────────
@@ -788,6 +1080,20 @@ export class WhatsAppBridge implements IWhatsAppService {
     // agent had a read tool it could not aim and reported that it could not read
     // the file. Both are fixed by naming the media AND passing the identifiers plus
     // an explicit fetch instruction.
+    // ARRIVAL PREFETCH: WhatsApp CDN media is transient — the ciphertext URL +
+    // keys the Go bridge stored can go stale (or need a live sender for the
+    // media-retry path), so fetch EVERY kind NOW, while the sender is online
+    // and the keys are fresh. Fire-and-forget: the turn must never wait on it,
+    // and a failure only degrades to the on-demand path below.
+    if (evt.mediaType && evt.id && this.runtime) {
+      const preJid = jid
+      const preId = evt.id
+      const preKind = evt.mediaType
+      const preName = evt.filename
+      void this.fetchMedia(preJid, preId, { kind: preKind, filename: preName }).catch((err) =>
+        log.warn('arrival media prefetch failed', redactJid(preJid), err)
+      )
+    }
     const mediaNote = this.inboundMediaNote(evt)
     // A caption keeps the text AND the fetch hint, so the agent can use both.
     const promptText = text ? (mediaNote ? `${text}\n\n${mediaNote}` : text) : mediaNote
@@ -831,6 +1137,18 @@ export class WhatsAppBridge implements IWhatsAppService {
     const gjid = normalizeJid(evt.chatJid)
     const fromMe = evt.fromMe
     this.rememberSender(evt)
+    // Same arrival prefetch as DMs (see above): fetch while keys are fresh.
+    // Runs for owner-sent media too — the owner's own phone photos deserve the
+    // same durability as a contact's.
+    if (evt.mediaType && evt.id && this.runtime) {
+      const preJid = gjid
+      const preId = evt.id
+      const preKind = evt.mediaType
+      const preName = evt.filename
+      void this.fetchMedia(preJid, preId, { kind: preKind, filename: preName }).catch((err) =>
+        log.warn('arrival media prefetch failed', redactJid(preJid), err)
+      )
+    }
 
     if (fromMe && evt.id && this.sentMessageIds.has(evt.id)) {
       this.sentMessageIds.delete(evt.id)
@@ -1068,6 +1386,11 @@ export class WhatsAppBridge implements IWhatsAppService {
       isGroup: false
     })
     const media = evt ? await this.prepareInboundMedia(evt, jid) : { attachment: null, note: '' }
+    // Recent on-disk media of THIS chat so the agent SEES what the conversation
+    // already holds (not just the triggering attachment): newest images/stills
+    // already saved under the chat folder. Binaries ride `attachments`. Offline
+    // (no runtime) the collector returns empty — text history still grounds it.
+    const recentMedia = this.runtime ? await this.collectRecentMedia(jid, evt?.id) : { labels: [], attachments: [] }
     const prompt = this.buildTurnPrompt({
       kind: 'dm',
       jid,
@@ -1081,11 +1404,19 @@ export class WhatsAppBridge implements IWhatsAppService {
       // "short" or for "sounds like Om".
       contactStyle: ownerTurn ? '' : this.replyStyleBlock(jid, contactName),
       depth: wa.dmContextDepth ?? 40,
+      // DM documentary mode: the seed below carries the WHOLE conversation
+      // start-to-end (~1M window), so the agent replies from everything it
+      // knows about this person — never from the tail alone.
+      fullHistory: true,
+      ...(recentMedia.labels.length > 0 ? { recentMedia: recentMedia.labels } : {}),
       ...(ownerTurn ? { engagement: 'owner-instruction' as const } : {})
     })
     const { taskId } = await this.chat.start('whatsapp', prompt, {
       conversationId: jid,
-      ...(media.attachment ? { attachments: [media.attachment] } : {})
+      displayText: text,
+      ...(((media.attachment ? [media.attachment] : []).concat(recentMedia.attachments)).length > 0
+        ? { attachments: (media.attachment ? [media.attachment] : []).concat(recentMedia.attachments) }
+        : {})
     })
     this.taskChat.set(taskId, jid)
     this.taskBuf.set(taskId, '')
@@ -1111,6 +1442,10 @@ export class WhatsAppBridge implements IWhatsAppService {
     roster?: string
     memberCount?: number
     engagement?: 'mentioned' | 'ambient' | 'owner-instruction'
+    /** DM turns: seed the whole conversation start-to-end (1M window). */
+    fullHistory?: boolean
+    /** Recent on-disk media of this chat to name in the turn. */
+    recentMedia?: Array<{ id: string; label: string }>
   }): string {
     const { jid, evt } = input
     const ownerName = this.ownerName()
@@ -1129,11 +1464,32 @@ export class WhatsAppBridge implements IWhatsAppService {
     // No store yet (first seconds after linking): fall back to the local table
     // so the first reply is still grounded.
     if (ctxRows.length === 0) ctxRows.push(...this.localContextRows(jid, input.chatName))
+    // DM full-history mode: the seed read widens to the whole thread so the
+    // selection below CAN carry start-to-end (still 600-char/line clipped).
+    const fullHistory = input.fullHistory === true && input.kind === 'dm'
+    if (fullHistory) {
+      const all = this.reader?.listAllMessages(jid) ?? []
+      if (all.length > 0) {
+        ctxRows.length = 0
+        for (const m of all) {
+          ctxRows.push({
+            id: m.id,
+            timestamp: m.timestamp,
+            content: m.content,
+            mediaType: m.mediaType,
+            filename: m.filename,
+            author: this.authorOfRow(m, legacy),
+            speaker: input.chatName
+          })
+        }
+      }
+    }
     const selection = selectContextLines(ctxRows, {
       currentId: evt?.id,
       lastSeen: this.lastSeen.get(jid),
       seedDepth: input.depth,
-      maxDelta: MAX_DELTA_LINES
+      maxDelta: MAX_DELTA_LINES,
+      ...(fullHistory ? { fullHistory: true } : {})
     })
     const newest = Math.max(selection.newestTs, evt?.timestamp ?? 0)
     if (newest > 0) this.lastSeen.set(jid, newest)
@@ -1168,7 +1524,8 @@ export class WhatsAppBridge implements IWhatsAppService {
       context: selection,
       roster: input.roster,
       contactStyle: input.contactStyle,
-      ownerVoice: this.ownerVoiceBlock(jid, ownerName)
+      ownerVoice: this.ownerVoiceBlock(jid, ownerName),
+      ...(input.recentMedia && input.recentMedia.length > 0 ? { recentMedia: input.recentMedia } : {})
     })
   }
 
@@ -1217,6 +1574,10 @@ export class WhatsAppBridge implements IWhatsAppService {
       isGroup: true
     })
     const media = evt ? await this.prepareInboundMedia(evt, groupJid) : { attachment: null, note: '' }
+    // Same recent-media grounding as DMs: the agent must SEE the room's photos,
+    // videos and documents, not just their labels. Offline (no runtime) the
+    // collector returns empty — the turn still runs on text history.
+    const recentMedia = this.runtime ? await this.collectRecentMedia(groupJid, evt?.id) : { labels: [], attachments: [] }
     const prompt = this.buildTurnPrompt({
       kind: 'group',
       jid: groupJid,
@@ -1227,14 +1588,20 @@ export class WhatsAppBridge implements IWhatsAppService {
       evt,
       mediaNote: spokenReq ? '' : media.note,
       contactStyle: this.replyStyleBlock(groupJid, 'this group'),
-      depth: wa.groupContextDepth ?? 50,
+      // Groups carry the full thread too — no artificial cap: with a ~1M window
+      // the agent should remember everything and respond from the whole room.
+      depth: wa.groupContextDepth ?? 500,
       roster,
-      engagement
+      engagement,
+      ...(recentMedia.labels.length > 0 ? { recentMedia: recentMedia.labels } : {})
     })
 
     const { taskId } = await this.chat.start('whatsapp', prompt, {
       conversationId: groupJid,
-      ...(media.attachment ? { attachments: [media.attachment] } : {})
+      displayText: request,
+      ...(((media.attachment ? [media.attachment] : []).concat(recentMedia.attachments)).length > 0
+        ? { attachments: (media.attachment ? [media.attachment] : []).concat(recentMedia.attachments) }
+        : {})
     })
     this.taskChat.set(taskId, groupJid)
     this.taskBuf.set(taskId, '')
@@ -1430,14 +1797,37 @@ export class WhatsAppBridge implements IWhatsAppService {
     }
   }
 
-  /** Download + locally transcribe an inbound voice note (best-effort → text). */
+  /** Download + locally transcribe an inbound voice note (best-effort → text).
+   *
+   *  The audio file itself is ALSO copied into the chat's `media/` folder (same
+   *  naming as every other inbound file) so the agent — and the owner — can
+   *  still open the original bytes later via `transcribe_audio` even though the
+   *  provider wire only carries the transcript. A failed copy never fails the
+   *  transcription: text is the contract, the file is the backup. */
   private async transcribeInboundVoice(evt: WaRuntimeMessage): Promise<string | null> {
-    if (!this.runtime || evt.mediaType !== 'audio' || !evt.id) return null
+    if (!this.runtime || evt.mediaType !== 'audio' || !evt.id || this.isMediaFailed(evt.chatJid, evt.id)) return null
     try {
       const path = await this.runtime.download(evt.id, evt.chatJid)
       if (!path) return null
       const buf = await readFile(path)
       if (!buf.length || buf.length > MAX_INBOUND_AUDIO_BYTES) return null
+      // Persist the original audio next to every other inbound file BEFORE
+      // transcribing (fire-and-forget copy — transcription must not wait on it,
+      // and a copy failure must not lose the text).
+      if (this.deps.chatDir && evt.chatJid) {
+        void (async (): Promise<void> => {
+          try {
+            const jid = normalizeJid(evt.chatJid)
+            const dir = join(this.chatFolder(jid), 'media')
+            await mkdir(dir, { recursive: true })
+            const base = `voice-${(evt.id ?? 'note').replace(/[^\w-]/g, '_')}.ogg`
+            const target = join(dir, `${(evt.id ?? 'note').replace(/[^\w-]/g, '_')}_${base.replace(/^voice-/, '')}`)
+            await copyFile(path, target).catch(() => undefined)
+          } catch {
+            /* best-effort backup only */
+          }
+        })()
+      }
       const text = await transcribe(buf.toString('base64'), DEFAULT_STT_MODEL)
       return text?.trim() || null
     } catch (err) {
@@ -1470,8 +1860,17 @@ export class WhatsAppBridge implements IWhatsAppService {
     const who = evt.fromMe ? this.ownerName() : 'they'
     const label = `${who} sent ${mediaArticle(kind)}${evt.filename && kind === 'document' ? ` "${evt.filename}"` : ''}`
     const fetchHint = `fetch it with whatsapp_get_media (message_id "${evt.id}") if you need it`
-    // Voice notes are transcribed separately; big videos are only fetched on demand.
-    const eager = kind === 'image' || kind === 'sticker' || kind === 'gif' || (kind === 'document' && isForwardableWhatsAppDoc('', evt.filename))
+    // Everything arrives prefetched (see onInbound/onGroupMessage) and is saved
+    // into the chat folder by fetchMedia. What can ride the wire depends on what
+    // the attachment gateway accepts:
+    //   • images / stickers / GIF+video STILLS  → vision attachment
+    //   • forwardable documents (PDF, text, JSON) → inline file bytes
+    //   • audio + raw video + other binaries → NEVER attached. `prepareChatAttachments`
+    //     REJECTS audio/* and video/*, so attaching them threw an AttachmentInputError
+    //     that failed the WHOLE inbound turn (the "voice note breaks the reply" report).
+    //     They are still saved in the chat folder and named in the note, so the agent
+    //     opens them with read_file / read_document / transcribe_audio.
+    const eager = kind === 'image' || kind === 'sticker' || kind === 'gif' || kind === 'video' || kind === 'audio' || (kind === 'document' && isForwardableWhatsAppDoc('', evt.filename))
     if (!eager || !this.runtime) {
       return { attachment: null, note: `[${label} · id ${evt.id} — ${fetchHint}]` }
     }
@@ -1480,24 +1879,54 @@ export class WhatsAppBridge implements IWhatsAppService {
       if (!got) return { attachment: null, note: `[${label} · id ${evt.id} — download failed; ${fetchHint}]` }
       const saved = got.relPath ? ` — saved in this chat's folder as ${got.relPath}` : ''
       if (got.preview) {
-        const what = kind === 'gif' ? 'a still frame of the GIF is attached' : kind === 'sticker' ? 'the sticker is attached' : 'it is attached'
+        const what = kind === 'gif' ? 'a still frame of the GIF is attached' : kind === 'sticker' ? 'the sticker is attached' : kind === 'video' ? 'a still frame of the video is attached (full video saved alongside)' : 'it is attached'
         return {
           attachment: { name: got.name, mime: got.previewMime ?? 'image/png', kind: 'image', dataUrl: got.preview },
           note: `[${label}${saved}; ${what} — LOOK at it before replying, never guess what it shows]`
         }
       }
-      if (kind === 'document' && got.size <= MAX_INBOUND_MEDIA_BYTES) {
-        const buf = await readFile(got.path)
+      if (kind === 'document' && got.size > 0 && got.size <= MAX_INBOUND_MEDIA_BYTES) {
         const mime = guessMime(got.name, false)
-        return {
-          attachment: { name: got.name, mime, kind: 'file', dataUrl: `data:${mime};base64,${buf.toString('base64')}` },
-          note: `[${label}${saved}; its content is attached — read it before replying]`
+        if (isForwardableWhatsAppDoc(mime, got.name)) {
+          const buf = await readFile(got.path)
+          return {
+            attachment: { name: got.name, mime, kind: 'file', dataUrl: `data:${mime};base64,${buf.toString('base64')}` },
+            note: `[${label}${saved}; its content is attached — read it before replying]`
+          }
         }
       }
-      return { attachment: null, note: `[${label}${saved} — open it with read_document/read_file before answering about it]` }
+      const what = kind === 'audio' ? 'its audio was received (listen via transcribe_audio on the saved file if needed)' : kind === 'video' ? 'the full video was received and saved' : 'its content was received and saved'
+      // Name the actual saved file whenever we know it — `relPath` is the folder-
+      // relative path, but fall back to the basename so the agent is never told
+      // "inspect the saved file" without being told WHICH file.
+      const where = got.relPath ?? basename(got.path)
+      return { attachment: null, note: `[${label}${saved} as ${where}; ${what} — inspect with read_document/read_file or transcribe_audio]` }
     } catch (err) {
       log.warn('inbound media preparation failed', err)
       return { attachment: null, note: `[${label} · id ${evt.id} — ${fetchHint}]` }
+    }
+  }
+
+  isMediaFailed(chatJid: string, messageId: string): boolean {
+    if (this.runtime) {
+      return this.runtime.isMediaFailed(chatJid, messageId)
+    }
+    return WhatsAppMcpRuntime.isMediaFailed(chatJid, messageId)
+  }
+
+  markMediaFailed(chatJid: string, messageId: string, reason?: string): void {
+    if (this.runtime) {
+      this.runtime.markMediaFailed(chatJid, messageId, reason)
+    } else {
+      WhatsAppMcpRuntime.markMediaFailed(chatJid, messageId, reason)
+    }
+  }
+
+  unmarkMediaFailed(chatJid: string, messageId: string): void {
+    if (this.runtime) {
+      this.runtime.unmarkMediaFailed(chatJid, messageId)
+    } else {
+      WhatsAppMcpRuntime.unmarkMediaFailed(chatJid, messageId)
     }
   }
 
@@ -1510,7 +1939,7 @@ export class WhatsAppBridge implements IWhatsAppService {
   async fetchMedia(
     chatJid: string,
     messageId: string,
-    hint: { kind?: string; filename?: string } = {}
+    hint: { kind?: string; filename?: string; force?: boolean } = {}
   ): Promise<{
     path: string
     relPath?: string
@@ -1520,11 +1949,59 @@ export class WhatsAppBridge implements IWhatsAppService {
     preview?: string
     previewMime?: string
   } | null> {
-    if (!this.runtime || !messageId) return null
+    if (!messageId) return null
     const jid = normalizeJid(chatJid)
     const row = hint.kind ? null : (this.reader?.getMessage(jid, messageId) ?? null)
     const kind = (hint.kind || row?.mediaType || '').toLowerCase()
-    const src = await this.runtime.download(messageId, jid)
+    const safeMsgId = messageId.replace(/[^\w-]/g, '_')
+    const prefix = `${safeMsgId}_`
+
+    // 1. Check if already downloaded and maintained in this chat's folder
+    if (this.deps.chatDir) {
+      const dir = join(this.chatFolder(jid), 'media')
+      try {
+        const entries = await readdir(dir).catch(() => [])
+        const existing = entries.find((e) => e.startsWith(prefix))
+        if (existing) {
+          const target = join(dir, existing)
+          const st = await stat(target).catch(() => null)
+          if (st && st.size > 0) {
+            const name = existing.slice(prefix.length) || hint.filename || row?.filename || existing
+            const path = target
+            const relPath = `media/${existing}`
+            const size = st.size
+            let preview: string | undefined
+            let previewMime: string | undefined
+            if (size > 0 && size <= MAX_INBOUND_MEDIA_BYTES) {
+              if (kind === 'image') {
+                const mime = guessMime(name, true)
+                preview = `data:${mime};base64,${(await readFile(path)).toString('base64')}`
+                previewMime = mime
+              } else if (kind === 'sticker' || kind === 'gif' || kind === 'video') {
+                const still = await extractStillFrame(path)
+                if (still) {
+                  preview = `data:image/png;base64,${still.toString('base64')}`
+                  previewMime = 'image/png'
+                } else if (kind === 'sticker') {
+                  preview = `data:image/webp;base64,${(await readFile(path)).toString('base64')}`
+                  previewMime = 'image/webp'
+                }
+              }
+            }
+            return { path, relPath, name, kind, size, ...(preview ? { preview, previewMime } : {}) }
+          }
+        }
+      } catch {
+        /* proceed to network download */
+      }
+    }
+
+    if (!hint.force && this.isMediaFailed(jid, messageId)) {
+      return null
+    }
+
+    if (!this.runtime) return null
+    const src = await this.runtime.download(messageId, jid, hint.force)
     if (!src) return null
     const name = basename(hint.filename || row?.filename || src)
     let path = src
@@ -1532,7 +2009,7 @@ export class WhatsAppBridge implements IWhatsAppService {
     if (this.deps.chatDir) {
       const dir = join(this.chatFolder(jid), 'media')
       await mkdir(dir, { recursive: true })
-      const target = join(dir, `${messageId.replace(/[^\w-]/g, '_')}_${name.replace(/[^\w.-]/g, '_')}`)
+      const target = join(dir, `${safeMsgId}_${name.replace(/[^\w.-]/g, '_')}`)
       await copyFile(src, target).catch(() => undefined)
       if (await stat(target).then((s) => s.size > 0, () => false)) {
         path = target
@@ -1558,7 +2035,145 @@ export class WhatsAppBridge implements IWhatsAppService {
         }
       }
     }
-    return { path, ...(relPath ? { relPath } : {}), name, kind, size, ...(preview ? { preview, previewMime } : {}) }
+    const result = { path, ...(relPath ? { relPath } : {}), name, kind, size, ...(preview ? { preview, previewMime } : {}) }
+    // §9 ASSET REGISTRATION (E1): durable asset record with the chat's exact
+    // scope (contact vs group by JID). Best-effort — never breaks the fetch.
+    try {
+      await this.registerMediaAsset(chatJid, messageId, result)
+    } catch {
+      // Swallowed by design.
+    }
+    // Remember downloaded media in per-user private memory so the agent retains context of shared files
+    try {
+      this.deps.identity?.addMemory(
+        `Received ${kind || 'media'}: "${result.name}" (saved in media/${basename(result.path)}) [id=${messageId}]`,
+        { scope: `whatsapp#${jid}`, label: 'shared_media' }
+      )
+    } catch {
+      // Swallowed by design.
+    }
+    return result
+  }
+
+  /**
+   * Register one downloaded media file as a durable asset (§9.1). The file
+   * itself stays in the chat folder (secure file layer); only the reference +
+   * hash enter the asset registry. Scope-exact: group JIDs register under the
+   * group scope, DMs under the contact scope.
+   */
+  private async registerMediaAsset(
+    chatJid: string,
+    messageId: string,
+    got: { path: string; relPath?: string; name: string; kind: string; size: number; preview?: string; previewMime?: string }
+  ): Promise<void> {
+    const ingestion = this.deps.ingestion
+    if (!ingestion) return
+    const jid = normalizeJid(chatJid)
+    if (!jid || isBroadcastJid(jid)) return
+    const group = isGroupJid(jid)
+    const mime = got.kind === 'image' ? 'image/*' : got.kind === 'audio' ? 'audio/*' : got.kind === 'video' ? 'video/*' : 'application/octet-stream'
+    // `ukg_assets.content_hash` is NOT NULL, so an asset row MUST carry a hash
+    // derived from the bytes. This call passed only a path, so every WhatsApp
+    // media insert failed with "NOT NULL constraint failed: ukg_assets.storage_ref"
+    // (well, the sibling NOT NULL column it was reported against) and the row was
+    // discarded — media was never reaching durable storage at all. A head sample
+    // is hashed rather than the whole file so a large video stays cheap; this
+    // mirrors MultimodalExtractor.hashBytes.
+    let contentHash = ''
+    try {
+      const buf = await readFile(got.path)
+      const sample = buf.length > ASSET_HASH_SAMPLE_BYTES ? buf.subarray(0, ASSET_HASH_SAMPLE_BYTES) : buf
+      contentHash = createHash('sha256').update(sample).digest('hex')
+    } catch (err) {
+      // Without bytes there is no honest hash, and NOT NULL forbids null — so
+      // report and skip rather than write a placeholder that would collide with
+      // every other unhashed file.
+      log.warn('media asset hash failed; skipping asset registration', redactJid(jid), err)
+      return
+    }
+    ingestion.registerAsset({
+      assetId: `asset:wa:${jid}:${messageId}`,
+      filename: got.name,
+      mime,
+      sizeBytes: got.size,
+      contentHash,
+      storageRef: got.path,
+      workspace: 'whatsapp',
+      ...(group ? { groupId: jid } : { contactId: jid }),
+      capturedAt: Date.now(),
+      extractionStatus: 'pending',
+      embeddingStatus: 'pending',
+      ...(got.previewMime ? { caption: `[${got.kind} preview available]` } : {}),
+    })
+  }
+
+  /**
+   * Recent media already saved for this chat: the newest media-bearing messages
+   * (photos, stickers, GIF/video, voice notes, forwardable documents) BEFORE the
+   * triggering message, so the agent SEES/HEARS the conversation instead of
+   * answering blind from `[photo]` labels. Scans the last 30 store rows for
+   * media ids, downloads the newest few not already attached this turn, and
+   * returns labelled lines for the envelope plus binary attachments for the
+   * model (vision previews where possible, real file bytes otherwise).
+   * Bounded (3 files, 16MB each) and best-effort — a failure yields no
+   * media, never a failed turn.
+   */
+  private async collectRecentMedia(
+    chatJid: string,
+    excludeId?: string
+  ): Promise<{ labels: Array<{ id: string; label: string }>; attachments: ChatAttachment[] }> {
+    const empty = { labels: [], attachments: [] } as {
+      labels: Array<{ id: string; label: string }>
+      attachments: ChatAttachment[]
+    }
+    try {
+      const rows = this.readStoreMessages(chatJid, 30) ?? []
+      const seen = new Set<string>()
+      const ids: string[] = []
+      for (let i = rows.length - 1; i >= 0; i--) {
+        const m = rows[i]
+        if (!m || !m.id || m.id === excludeId || seen.has(m.id)) continue
+        if (!m.mediaType) continue
+        seen.add(m.id)
+        ids.push(m.id)
+        if (ids.length >= 3) break
+      }
+      if (ids.length === 0) return empty
+      const labels: Array<{ id: string; label: string }> = []
+      const attachments: ChatAttachment[] = []
+      for (const id of ids) {
+        try {
+          const got = await this.fetchMedia(chatJid, id)
+          if (!got) continue
+          const k = (got.kind || '').toLowerCase()
+          if (got.preview) {
+            labels.push({ id, label: `${got.name} [id=${id}] — attached below, LOOK at it` })
+            attachments.push({ name: got.name, mime: got.previewMime ?? 'image/png', kind: 'image', dataUrl: got.preview })
+            continue
+          }
+          if (k === 'document' && got.size > 0 && got.size <= MAX_INBOUND_MEDIA_BYTES) {
+            try {
+              const mime = guessMime(got.name, false)
+              if (isForwardableWhatsAppDoc(mime, got.name)) {
+                const buf = await readFile(got.path)
+                labels.push({ id, label: `${got.name} [id=${id}] — document attached below` })
+                attachments.push({ name: got.name, mime, kind: 'file', dataUrl: `data:${mime};base64,${buf.toString('base64')}` })
+                continue
+              }
+            } catch {
+              continue
+            }
+          }
+          labels.push({ id, label: `${got.name} [id=${id}] — ${k || 'file'} saved in media/${basename(got.path)}; inspect with tools` })
+        } catch {
+          continue
+        }
+      }
+      return { labels, attachments }
+    } catch (err) {
+      log.warn('recent media collect failed', err)
+      return { labels: [], attachments: [] }
+    }
   }
 
   // ── agent reply → outbound ─────────────────────────────────────────────────
@@ -1604,6 +2219,12 @@ export class WhatsAppBridge implements IWhatsAppService {
         })
         this.capturePending.set(key, pending)
       }
+      return
+    }
+
+    if (ev.type === 'tool_call') {
+      // Discard intermediate working narration so only the final answer after tool completion is delivered
+      this.taskBuf.set(ev.taskId, '')
       return
     }
 
@@ -1944,7 +2565,7 @@ export class WhatsAppBridge implements IWhatsAppService {
     return [...this.contactMap.values()].sort((a, b) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0))
   }
 
-  messages(jid: string): WhatsAppMessage[] {
+  async messages(jid: string): Promise<WhatsAppMessage[]> {
     // The Go bridge's synced `messages.db` is the SOURCE OF TRUTH for history —
     // it holds every chat WhatsApp streamed, not just the bounded set our
     // backfill copied locally. Read it directly so reopening ANY conversation
@@ -1952,9 +2573,14 @@ export class WhatsAppBridge implements IWhatsAppService {
     // previous chats". Fall back to the local table when the reader isn't up yet
     // (pre-connect) or the chat has nothing there.
     const resolved = normalizeJid(jid)
-    const fromStore = this.readThreadFromStore(resolved, 300)
+    await this.ensureReader()
+    const fromStore = this.readThreadFromStore(resolved, 2000)
     if (fromStore && fromStore.length > 0) return fromStore
-    if (!this.reader) void this.ensureReader() // prewarm so the next open is authoritative
+    // Trigger history request if connected and chat has not been deepened yet
+    if (this.isConnected() && this.runtime && !this.historyRequested.has(resolved)) {
+      this.historyRequested.add(resolved)
+      void this.runtime.requestHistory(resolved, 100).catch(() => undefined)
+    }
     try {
       return this.store?.listMessages(resolved) ?? []
     } catch (err) {
@@ -2015,23 +2641,38 @@ export class WhatsAppBridge implements IWhatsAppService {
    * when asked for, so this runs lazily when the owner opens an attachment.
    */
   async downloadMedia(jid: string, waId: string): Promise<WhatsAppMediaBlob | null> {
-    if (!waId || !this.isConnected() || !this.runtime) return null
+    if (!waId) return null
     const resolved = normalizeJid(jid)
     // Best-effort row lookup for the true media kind + original filename.
     const row = this.readStoreMessages(resolved, 500)?.find((r) => r.id === waId)
+    const hintKind = row?.mediaType || undefined
+    const hintFilename = row?.filename || undefined
+    // Media WhatsApp itself released (the bridge declines it as stale: 403/410,
+    // "incomplete media information", a hash mismatch) can only fail again —
+    // asking for it costs a full bridge round trip PLUS the media-retry
+    // timeout, and a group full of month-old photos is hundreds of those at
+    // once. A media that failed for a TRANSIENT reason (timeout, socket) is
+    // still worth a retry, so only the definitive case is skipped.
+    const known = WhatsAppMcpRuntime.getFailedMedia(resolved, waId)
+    const released = known ? isStaleMediaDecline(known.reason ?? '') : false
     try {
-      const path = await this.runtime.download(waId, resolved)
-      if (!path) return null
-      const buf = await readFile(path)
+      const got = await this.fetchMedia(resolved, waId, {
+        kind: hintKind,
+        filename: hintFilename,
+        force: !released
+      })
+      if (!got) return null
+      const buf = await readFile(got.path)
       if (!buf.length || buf.length > MAX_VIEW_MEDIA_BYTES) return null
-      const name = row?.filename?.trim() || basename(path)
-      const mime = guessMediaMime(name, mapMediaKind(row?.mediaType ?? ''))
-      const kind = mapMediaKind(row?.mediaType ?? '') ?? kindFromMime(mime)
+      const name = got.name || row?.filename?.trim() || basename(got.path)
+      const mediaType = got.kind || (row?.mediaType ?? '')
+      const mime = got.previewMime || guessMediaMime(name, mapMediaKind(mediaType))
+      const kind = mapMediaKind(mediaType) ?? kindFromMime(mime)
       return {
         kind,
         mime,
         dataUrl: `data:${mime};base64,${buf.toString('base64')}`,
-        ...(row?.filename?.trim() ? { name: row.filename.trim() } : {})
+        ...(name ? { name } : {})
       }
     } catch (err) {
       log.warn('whatsapp media view download failed', err)
@@ -2290,6 +2931,38 @@ export class WhatsAppBridge implements IWhatsAppService {
     return true
   }
 
+  /**
+   * Upsert a privacy-`@lid` DM from the synced store. Same shape as a phone DM
+   * but never derives phone/country from the LID (that is the wrong-country
+   * bug — see `jidMeta`); the real name resolves through the store name, a
+   * previously-kept/learned name, or the neutral LID label. Returns true when
+   * the contact was created or its recency/name moved (caller emits).
+   */
+  private upsertLidContact(rawJid: string, storeName?: string, lastActiveAt?: number): boolean {
+    const jid = normalizeJid(rawJid)
+    if (!isLidJid(jid)) return false
+    const existing = this.contactMap.get(jid)
+    const keptName = existing?.name && !isNumericName(existing.name) ? existing.name : undefined
+    const cleanStore = storeName && !isNumericName(storeName) ? storeName.trim() : undefined
+    const name = cleanStore || keptName || this.computeDisplay(jid)
+    const at = lastActiveAt || existing?.lastActiveAt || Date.now()
+    const prev = existing ? `${existing.name}|${existing.lastActiveAt}` : ''
+    const contact: WhatsAppContact = {
+      jid,
+      name,
+      status: 'engaged',
+      lastActiveAt: at,
+      paused: this.paused.has(jid),
+      quarantined: this.quarantined.has(jid),
+      kind: 'dm',
+      lid: jid,
+      display: this.computeDisplay(jid, name)
+    }
+    this.contactMap.set(jid, contact)
+    this.persistContact(contact)
+    return prev !== `${name}|${at}`
+  }
+
   private senderName(participantJid: string | undefined, pushName?: string): string {
     if (!participantJid) return pushName?.trim() || 'Someone'
     const resolved = normalizeJid(participantJid)
@@ -2372,7 +3045,23 @@ export class WhatsAppBridge implements IWhatsAppService {
     const key = `${status}|${this.statusValue}`
     if (key === this.lastHealthKey) return
     this.lastHealthKey = key
-    emitChannelHealth(this.bus, { channel: 'whatsapp', status, detail: this.statusValue })
+    // A `connecting` transition is a (re)connect attempt — the flap signal.
+    // Counted here (not in connect()) so manual + automatic + retry paths all count.
+    if (this.statusValue === 'connecting') this.reconnectCount++
+    emitChannelHealth(this.bus, {
+      channel: 'whatsapp',
+      status,
+      detail: this.statusValue,
+      liveness: {
+        ...(this.lastTransportAt > 0 ? { lastHeartbeatAt: this.lastTransportAt } : {}),
+        ...(this.lastInboundAt > 0 ? { lastMediaAt: this.lastInboundAt } : {}),
+        reconnects: this.reconnectCount,
+        // No dedicated monitor loop watches this socket (unlike Telegram's 60s
+        // tick): the runtime's own events are the supervision. Stated plainly
+        // so `connected` without events reads as unproven, not healthy.
+        supervised: false
+      }
+    })
   }
 
   private emitContacts(): void {
@@ -2386,7 +3075,69 @@ export class WhatsAppBridge implements IWhatsAppService {
   private emitMessage(m: WhatsAppMessage, waId?: string): boolean {
     const isNew = this.persistMessage(m, waId)
     if (isNew) this.bus.emit('whatsapp:message', m)
+    // UNIFIED INGESTION (E1, §4 + §8): archive the message (complete,
+    // untruncated) into the canonical source-event store with its EXACT
+    // contact/group scope. Only on genuinely new rows (dedup-safe), never on
+    // a backfill replay of an already-persisted row — though even a double
+    // archive is idempotent via the eventId key. Fire-and-forget: never
+    // throws, never blocks the bridge.
+    if (isNew) {
+      try {
+        this.archiveToUnifiedStore(m, waId)
+      } catch {
+        // Swallowed by design — the WhatsApp store write above is the durable
+        // record; the unified archive is the index.
+      }
+    }
     return isNew
+  }
+
+  /**
+   * Archive one WhatsApp message into the unified source-event store (§4.1).
+   *
+   * Scope resolution ( §2.2–2.4, §3):
+   *   • group JID (`@g.us`) → group graph, author = sender push-name when known
+   *   • DM JID → that contact's personal graph (stable JID, not display name)
+   *   • `byAgent` outbound → speakerType 'agent', else contact 'user'
+   *   • owner's own `fromMe` non-agent sends → speakerType 'owner'
+   *
+   * The eventId (`wa:<jid>:<waId|hash>`) makes replays idempotent; the
+   * backfill path reuses emitMessage so history sync is covered with no
+   * separate hook. Also advances the per-scope UKG ingestion cursor (§4.3).
+   */
+  private archiveToUnifiedStore(m: WhatsAppMessage, waId?: string): void {
+    const ingestion = this.deps.ingestion
+    if (!ingestion) return
+    const text = m.text ?? ''
+    if (!text.trim()) return
+    const jid = normalizeJid(m.jid)
+    if (!jid || isBroadcastJid(jid)) return
+    const group = isGroupJid(jid)
+    // Author for group messages: the sender prefix ("Alice: …") when present.
+    let speakerName: string | undefined
+    let speakerId: string | undefined
+    if (group) {
+      const match = /^([^:\n]{1,40}):\s/.exec(text)
+      if (match?.[1]) speakerName = match[1].trim()
+    } else {
+      speakerName = this.contactMap.get(jid)?.name?.trim() || undefined
+      speakerId = jid
+    }
+    const fromAgent = m.byAgent === true
+    ingestion.ingest({
+      eventId: waId ? `wa:${jid}:${waId}` : `wa:${jid}:${m.createdAt}:${text.length}`,
+      workspace: 'whatsapp',
+      conversationId: jid,
+      sourceChannel: 'whatsapp',
+      sourceType: m.direction === 'inbound' ? 'user_message' : 'assistant_response',
+      ...(speakerId ? { speakerId } : {}),
+      speakerType: fromAgent ? 'agent' : m.direction === 'inbound' ? 'user' : 'owner',
+      ...(speakerName ? { speakerName } : {}),
+      ...(group ? { groupId: jid } : { contactId: jid }),
+      timestamp: m.createdAt || Date.now(),
+      contentFormat: 'text',
+      content: text,
+    })
   }
 
   private reportPersistenceError(code: string, userMessage: string, error: unknown): void {

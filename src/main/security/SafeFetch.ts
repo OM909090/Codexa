@@ -60,6 +60,12 @@ const DEFAULT_MAX_REDIRECTS = 4
 export interface SafeFetchOptions {
   method?: string
   headers?: Record<string, string>
+  /**
+   * Optional request body (e.g. a JSON payload POSTed to a loopback engine
+   * such as Crawl4AI). Dropped on redirect — a body is never replayed to a
+   * redirect target (the follow-up hop becomes a GET).
+   */
+  body?: string
   /** Caller cancellation (composed with the internal timeout). */
   signal?: AbortSignal
   timeoutMs?: number
@@ -150,6 +156,12 @@ export async function safeFetch(rawUrl: string, opts: SafeFetchOptions = {}): Pr
           url.origin,
           initialOrigin
         ),
+        // A body is only ever sent on the FIRST hop. Redirect follow-ups are
+        // plain GETs: replaying a caller's payload (e.g. a Crawl4AI crawl
+        // request carrying a bearer token) to a redirect target would leak it
+        // to an attacker-influenced host — the same reason credential headers
+        // are stripped cross-origin in headersForHop.
+        ...(hop === 0 && opts.body !== undefined ? { body: opts.body } : {}),
         redirect: 'manual',
         signal: ctl.signal,
         // Pin the socket to the exact validated IP. resolveDispatch FAILS CLOSED

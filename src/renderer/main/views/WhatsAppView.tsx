@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { motion } from 'framer-motion'
 import {
   MessageCircle,
@@ -34,6 +34,7 @@ import { useFileTabs } from '../hooks/useFileTabs'
 import { useRenderArtifacts } from '../hooks/useRenderArtifacts'
 import { useAgentStream, type TimelineTask } from '../hooks/useAgentStream'
 import { deriveAgentActivity } from '../lib/agentActivity'
+import { getWaMedia, putWaMedia, waMediaKey } from '../lib/waMediaCache'
 import { useStickToBottom } from '../hooks/useStickToBottom'
 import { useSettings } from '../hooks/useSettings'
 import { Button } from '../components/Button'
@@ -50,6 +51,12 @@ import './WhatsAppView.css'
  *  abnormal stops, and live work are persistently visible on the tab (parity
  *  with Telegram/assistant/code) — not just a transient toast. */
 type WaAgentSignal = { tone: 'error' | 'stopped' | 'working'; text: string; taskId: string }
+
+/** How many of the newest attachments in a conversation load without a tap.
+ *  Kept small on purpose: every one of them is an IPC download, and the IPC
+ *  rate limit is per window (see IpcGuard) — a bigger number is what let a
+ *  media-heavy group lock the whole window out. */
+const AUTO_DOWNLOAD_MEDIA = 8
 
 function deriveWaAgentSignal(tasks: TimelineTask[], status: string): WaAgentSignal | null {
   const t = tasks[tasks.length - 1]
@@ -181,17 +188,33 @@ export function WhatsAppView() {
     const base = q
       ? contacts.filter((c) => c.name.toLowerCase().includes(q) || c.jid.includes(q))
       : contacts
-    // Surface 1:1 chats ABOVE groups so a large group list (often dozens) can't
-    // bury the DM contacts — the "I can only see groups, not contacts" report.
-    // Order within each section preserves the backend's recency sort.
-    const dms = base.filter((c) => c.kind !== 'group')
-    const groups = base.filter((c) => c.kind === 'group')
-    return [...dms, ...groups]
+    // Latest chats on top, exactly like WhatsApp — DMs and groups intermixed by
+    // recency. The previous DM-above-groups partition buried a fresh group under
+    // stale DMs; recency is the only ordering.
+    return [...base].sort((a, b) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0))
   }, [contacts, query])
 
-  const selectedMsgs = selected ? messages[selected] ?? [] : []
+  // Stable identity: the empty case must not hand a fresh array to every
+  // consumer on every render.
+  const selectedMsgs = useMemo(() => (selected ? messages[selected] ?? [] : []), [selected, messages])
   const selectedContact = selected ? contacts.find((c) => c.jid === selected) : undefined
   const msgsRef = useStickToBottom(selectedMsgs)
+
+  // Which attachments may load themselves. The list is oldest-first and scrolled
+  // to the bottom, so the NEWEST handful are the ones the owner is looking at;
+  // those are the only ones worth fetching unprompted. A group can hold
+  // hundreds of attachments and loading every one of them at once overruns the
+  // IPC rate limit, which locks the whole window out for five minutes and
+  // leaves every attachment in the view showing "Couldn't load". The rest wait
+  // for a tap.
+  const autoDownloadIds = useMemo(() => {
+    const ids = new Set<string>()
+    for (let i = selectedMsgs.length - 1; i >= 0 && ids.size < AUTO_DOWNLOAD_MEDIA; i--) {
+      const m = selectedMsgs[i]
+      if (m?.media && m.waId) ids.add(m.waId)
+    }
+    return ids
+  }, [selectedMsgs])
 
   // Unlink in flight: the button waits for the bridge instead of claiming
   // success the moment it is clicked.
@@ -452,7 +475,13 @@ export function WhatsAppView() {
                           animate={{ opacity: 1, y: 0 }}
                         >
                           {m.media && m.waId ? (
-                            <WaMedia jid={m.jid} waId={m.waId} kind={m.media} filename={m.mediaFilename} />
+                            <WaMedia
+                              jid={m.jid}
+                              waId={m.waId}
+                              kind={m.media}
+                              filename={m.mediaFilename}
+                              autoDownload={autoDownloadIds.has(m.waId)}
+                            />
                           ) : null}
                           {caption ? <span className="cdx-wa__msg-text">{caption}</span> : null}
                           <span className="cdx-wa__msg-time">{new Date(m.createdAt).toLocaleTimeString()}</span>
@@ -586,12 +615,32 @@ function MediaIcon({ kind }: { kind: WhatsAppMediaKind }) {
  * the owner clicks to load — then it fetches (decrypt + download) through the
  * bridge and renders the image/video/audio inline, or offers a document download.
  * This is what replaces the old bare `[photo]` / `[pdf]` text with the real file.
+ *
+ * `autoDownload` is decided by the view, not by the row: only the handful of
+ * attachments the owner is actually looking at load themselves, the rest wait
+ * for a tap. A media-heavy group holds hundreds of attachments, and loading
+ * every one of them at once overruns the IPC rate limit — the guard then locks
+ * the whole window out for five minutes and EVERY attachment in the view goes
+ * back to "Couldn't load".
  */
-function WaMedia({ jid, waId, kind, filename }: { jid: string; waId: string; kind: WhatsAppMediaKind; filename?: string }) {
+function WaMedia({
+  jid,
+  waId,
+  kind,
+  filename,
+  autoDownload
+}: {
+  jid: string
+  waId: string
+  kind: WhatsAppMediaKind
+  filename?: string
+  autoDownload: boolean
+}) {
   const [status, setStatus] = useState<'idle' | 'loading' | 'loaded' | 'error'>('idle')
   const [blob, setBlob] = useState<WhatsAppMediaBlob | null>(null)
+  const key = waMediaKey(jid, waId)
 
-  const load = () => {
+  const load = useCallback(() => {
     if (!hasBridge || status === 'loading') return
     setStatus('loading')
     void codexa
@@ -601,6 +650,7 @@ function WaMedia({ jid, waId, kind, filename }: { jid: string; waId: string; kin
           setStatus('error')
           return
         }
+        putWaMedia(key, b)
         setBlob(b)
         setStatus('loaded')
       })
@@ -608,7 +658,26 @@ function WaMedia({ jid, waId, kind, filename }: { jid: string; waId: string; kin
         swallow(err, 'ui.wa_media_download_failed', {}, 'warn')
         setStatus('error')
       })
-  }
+  }, [jid, waId, key, status])
+
+  // An attachment decoded earlier in this session is shown straight away: a
+  // re-render (or a re-mount after the message list re-keys) must not pay for
+  // the same download twice.
+  useEffect(() => {
+    const hit = getWaMedia(key)
+    if (!hit) return
+    setBlob(hit)
+    setStatus('loaded')
+  }, [key])
+
+  // Auto-download so media doesn't stay un-downloaded on WhatsApp servers —
+  // but only for the attachments the view marked as auto-downloadable, and only
+  // when there is nothing cached to show already.
+  useEffect(() => {
+    if (!autoDownload || status !== 'idle') return
+    if (getWaMedia(key)) return
+    load()
+  }, [autoDownload, key, load, status])
 
   if (status === 'loaded' && blob) {
     if (blob.kind === 'image' || blob.kind === 'sticker') {

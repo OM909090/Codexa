@@ -49,7 +49,10 @@ describe('resolveContextWindow — breadth across provider shapes', () => {
     for (const id of ['oc/muse-spark-1.2-contributor-free', 'oc/hy3-free']) {
       const win = resolveContextWindow(model(id), 'custom', 'http://localhost:20128/v1')
       expect(win.value, id).not.toBe(LOCAL_CONTEXT_WINDOW)
-      expect(win.value, id).toBe(DEFAULT_CONTEXT_WINDOW)
+      // A curated registry entry (e.g. 1M for muse-spark) outranks the generic
+      // default — the property under test is "not pinned to the 8K floor", not
+      // "exactly the default".
+      expect(win.value, id).toBeGreaterThan(LOCAL_CONTEXT_WINDOW)
     }
   })
 
@@ -80,7 +83,7 @@ describe('resolveContextWindow — breadth across provider shapes', () => {
     expect(local.source).toBe('provider')
 
     const gateway = resolveContextWindow(
-      model('oc/muse-spark-1.2-contributor-free', { context_length: 1_000_000 }),
+      model('oc/some-unlisted-gateway-model', { context_length: 1_000_000 }),
       'custom',
       'http://localhost:20128/v1'
     )

@@ -29,13 +29,22 @@ import type { Settings } from '@shared/settings'
 const hoisted = vi.hoisted(() => ({
   binaryInstalled: true,
   timeline: [] as string[],
-  writes: [] as string[]
+  writes: [] as string[],
+  // Files "on disk" for the bundled-skill install: writeFileSync populates it,
+  // readFileSync reads it. Keeps the install path hermetic (no real fs).
+  files: new Map<string, string>()
 }))
 
 vi.mock('node:child_process', () => ({
-  execFile: (cmd: string, _args: string[], _opts: unknown, cb: (err: Error | null) => void) => {
+  execFile: (
+    cmd: string,
+    args: string[],
+    _opts: unknown,
+    cb: (err: Error | null, stdout?: string) => void
+  ) => {
     hoisted.timeline.push(`exec:${cmd}`)
-    cb(null)
+    // `cua-driver --version` prints the version; the a11y steps print nothing.
+    cb(null, args.includes('--version') ? 'cua-driver 0.37.0\n' : '')
   }
 }))
 
@@ -45,8 +54,14 @@ vi.mock('node:fs', () => ({
   // test says it's installed.
   existsSync: (p: string) => hoisted.binaryInstalled && String(p).endsWith('cua-driver'),
   mkdirSync: () => undefined,
-  writeFileSync: (p: string) => {
+  readFileSync: (p: string) => {
+    const v = hoisted.files.get(String(p))
+    if (v === undefined) throw new Error('ENOENT')
+    return v
+  },
+  writeFileSync: (p: string, data: string) => {
     hoisted.writes.push(String(p))
+    hoisted.files.set(String(p), String(data))
   }
 }))
 
@@ -55,9 +70,18 @@ import {
   ComputerUseEngine,
   COMPUTER_USE_MCP_ID,
   COMPUTER_USE_MCP_WORKSPACES,
-  CUA_DRIVER_INSTALL_HINT
+  CUA_DRIVER_INSTALL_HINT,
+  versionAtLeast
 } from '../main/system/ComputerUseEngine'
+import {
+  COMPUTER_USE_SKILL_MARKDOWN,
+  COMPUTER_USE_SKILL_NAME,
+  COMPUTER_USE_SKILL_SLUG,
+  installComputerUseSkill
+} from '../main/system/computerUseSkill'
 import { createComputerUseTools } from '../main/agent/tools/builtin/ComputerUseTools'
+import { toolVisibleForGroups } from '../main/agent/tools/toolGroups'
+import { parseSkillDoc } from '../main/marketplace/skillDoc'
 
 // ── Test doubles ─────────────────────────────────────────────────────────────
 
@@ -96,6 +120,7 @@ beforeEach(() => {
   hoisted.binaryInstalled = true
   hoisted.timeline.length = 0
   hoisted.writes.length = 0
+  hoisted.files.clear()
 })
 
 // ── Public tool-name / back-compat surface ───────────────────────────────────
@@ -219,13 +244,74 @@ describe('computer-use launch contract', () => {
     for (const keep of ['get_window_state', 'click', 'type_text', 'press_key', 'list_windows']) {
       expect(deny, `${keep} must stay available`).not.toContain(keep)
     }
+    // The 0.35+ BATCHING tools stay available: `run_steps` is declarative and
+    // bounded (64 steps / 60 s), and `run_script` passes the same permission
+    // checks as a direct call — the owner asked for it explicitly.
+    for (const keep of ['run_steps', 'run_script', 'get_guide']) {
+      expect(deny, `${keep} must stay available`).not.toContain(keep)
+    }
+    // Installing a driver extension is a download + self-configuration, not
+    // task work — a task must not quietly add software to the owner's machine.
+    expect(deny).toContain('install_extension')
+    // Force-killing an app is how unsaved work disappears.
+    expect(deny).toContain('kill_app')
   })
 
   it('enables the AT-SPI bus BEFORE spawning the server', async () => {
     const m = makeMcp()
     const engine = new ComputerUseEngine(makeConfig({ enabled: true, enableShell: false }), m.mcp)
     await engine.ensureStarted()
-    expect(hoisted.timeline).toEqual(['exec:gsettings', 'exec:dbus-send', 'connect'])
+    // The version probe runs first (the tool surface depends on the release),
+    // then the two a11y-enable commands, and only then the server spawn.
+    expect(hoisted.timeline).toHaveLength(4)
+    expect(hoisted.timeline[0]).toMatch(/^exec:.*cua-driver$/)
+    expect(hoisted.timeline.slice(1)).toEqual(['exec:gsettings', 'exec:dbus-send', 'connect'])
+  })
+
+  it('names the driver version and the surface it actually has', async () => {
+    // The driver's tool surface MOVES between releases (0.35 added run_steps,
+    // 0.37 added get_guide and the refusal hints). The start result must tell
+    // the agent which one it has, or the playbook teaches tools that do not
+    // exist.
+    const m = makeMcp()
+    const engine = new ComputerUseEngine(makeConfig({ enabled: true, enableShell: false }), m.mcp)
+    const res = await engine.ensureStarted()
+    expect(res.ok).toBe(true)
+    expect(res.detail).toContain('0.37.0')
+    expect(res.detail).toMatch(/run_steps/)
+    expect(res.detail).toMatch(/get_guide/)
+    expect(engine.driverVersion()).toBe('0.37.0')
+  })
+
+  it('does not promise batching on a driver too old to have it', async () => {
+    expect(versionAtLeast('0.28.1', 0, 35)).toBe(false)
+    expect(versionAtLeast('0.35.2', 0, 35)).toBe(true)
+    expect(versionAtLeast('0.37.0', 0, 37)).toBe(true)
+    expect(versionAtLeast('0.36.0', 0, 37)).toBe(false)
+    expect(versionAtLeast('', 0, 35)).toBe(false)
+    expect(versionAtLeast('not-a-version', 0, 35)).toBe(false)
+  })
+
+  it('keeps the driver REACHABLE: loading "computer" must surface its MCP tools', () => {
+    // THE bug this pins: the driver exposes 36 tools, which is over the
+    // domain-partition threshold, so its tools were hidden behind the
+    // `mcp:cua-driver` selector. The documented flow (load the computer group
+    // → computer_use_start → drive) therefore showed the agent the three
+    // lifecycle tools and NOT ONE driving tool — it could start the driver and
+    // then not see anything to drive it with.
+    const partitioned = new Set(['cua-driver'])
+    const group = new Set(['computer'])
+    for (const tool of [
+      'mcp__cua-driver__list_windows',
+      'mcp__cua-driver__get_window_state',
+      'mcp__cua-driver__click',
+      'mcp__cua-driver__run_steps',
+      'mcp__cua-driver__get_guide'
+    ]) {
+      expect(toolVisibleForGroups(tool, group, 'code', partitioned), tool).toBe(true)
+    }
+    // The partition's own job is untouched: blanket `mcp` must not flood.
+    expect(toolVisibleForGroups('mcp__cua-driver__click', new Set(['mcp']), 'code', partitioned)).toBe(false)
   })
 })
 
@@ -329,5 +415,121 @@ describe('computer-use lifecycle tools drive the engine', () => {
     const out = await start.run({}, new AbortController().signal)
     expect(out.isError).toBe(true)
     expect(m.connect).not.toHaveBeenCalled()
+  })
+})
+
+// ── The bundled "Computer Use" playbook ───────────────────────────────────────
+
+describe('the bundled Computer Use skill', () => {
+  it('is written into the skills root so `load_skill "Computer Use"` resolves', () => {
+    const res = installComputerUseSkill('/skills')
+    expect(res.path).toBe(`/skills/${COMPUTER_USE_SKILL_SLUG}/SKILL.md`)
+    expect(res.written).toBe(true)
+    expect(hoisted.files.get(res.path)).toBe(COMPUTER_USE_SKILL_MARKDOWN)
+  })
+
+  it('is idempotent — a second install does not rewrite the file', () => {
+    installComputerUseSkill('/skills')
+    const again = installComputerUseSkill('/skills')
+    expect(again.written).toBe(false)
+  })
+
+  it('declares the frontmatter name the model is told to load', () => {
+    expect(COMPUTER_USE_SKILL_NAME).toBe('Computer Use')
+    expect(COMPUTER_USE_SKILL_MARKDOWN).toMatch(/^---\n/)
+    expect(COMPUTER_USE_SKILL_MARKDOWN).toMatch(/^name: Computer Use$/m)
+    expect(COMPUTER_USE_SKILL_MARKDOWN).toMatch(/^description: .+/m)
+  })
+
+  it('fits the loader cap (a skill body is truncated past 24k chars)', () => {
+    expect(COMPUTER_USE_SKILL_MARKDOWN.length).toBeLessThan(24_000)
+  })
+  it('names the two fields that break the call, with the driver\'s real error', () => {
+    // ROOT CAUSE of the failed desktop turns in the logs: the agent called
+    // get_window_state / click without the target's pid.
+    expect(COMPUTER_USE_SKILL_MARKDOWN).toContain('Missing required integer field: pid')
+    expect(COMPUTER_USE_SKILL_MARKDOWN).toMatch(/`pid` is required/)
+    expect(COMPUTER_USE_SKILL_MARKDOWN).toMatch(/`window_id`\*{0,2} is required/)
+  })
+
+  it('teaches the NEWER driver surface (batching, guide, refusal hints)', () => {
+    // 0.35+ run_steps: one call for the actions you already know.
+    expect(COMPUTER_USE_SKILL_MARKDOWN).toContain('run_steps')
+    expect(COMPUTER_USE_SKILL_MARKDOWN).toContain('observe:{}')
+    expect(COMPUTER_USE_SKILL_MARKDOWN).toMatch(/expect/)
+    // 0.37+ get_guide + the refusal recovery fields.
+    expect(COMPUTER_USE_SKILL_MARKDOWN).toContain('get_guide')
+    expect(COMPUTER_USE_SKILL_MARKDOWN).toContain('next_call')
+    expect(COMPUTER_USE_SKILL_MARKDOWN).toContain('hint')
+    // Both list_windows shapes (0.36+ `window_id=`, older `xid=`).
+    expect(COMPUTER_USE_SKILL_MARKDOWN).toContain('window_id=65011719')
+    expect(COMPUTER_USE_SKILL_MARKDOWN).toContain('xid=65011719')
+    expect(COMPUTER_USE_SKILL_MARKDOWN).toContain('pid=Some(')
+  })
+
+  it('prefers element_token over a bare element_index (and says why)', () => {
+    expect(COMPUTER_USE_SKILL_MARKDOWN).toMatch(/use `element_token`, not `element_index`/)
+    expect(COMPUTER_USE_SKILL_MARKDOWN).toMatch(/snapshot_id/)
+  })
+
+  it('carries the orientation → observe → act → verify → end loop', () => {
+    for (const step of ['list_windows', 'get_window_state', 'verify_state', 'computer_use_stop']) {
+      expect(COMPUTER_USE_SKILL_MARKDOWN).toContain(step)
+    }
+  })
+
+  it('forbids driving the desktop from the shell (the agent really did try `import`)', () => {
+    for (const bad of ['xdotool', 'wmctrl', 'scrot', 'import']) {
+      expect(COMPUTER_USE_SKILL_MARKDOWN).toContain(bad)
+    }
+    expect(COMPUTER_USE_SKILL_MARKDOWN).toMatch(/Never drive the desktop from the shell/)
+  })
+
+  it('keeps the no-foreground contract and the failure map', () => {
+    expect(COMPUTER_USE_SKILL_MARKDOWN).toContain('background_unavailable')
+    expect(COMPUTER_USE_SKILL_MARKDOWN).toContain('bring_to_front')
+    expect(COMPUTER_USE_SKILL_MARKDOWN).toMatch(/unknown is never success/i)
+  })
+
+  it('tells the model this is the owner\'s real machine', () => {
+    expect(COMPUTER_USE_SKILL_MARKDOWN).toMatch(/owner'?s REAL desktop session/i)
+    expect(COMPUTER_USE_SKILL_MARKDOWN).toMatch(/Do not type credentials/i)
+  })
+
+  it('parses with the app\'s own frontmatter parser, so the index sees the right name', () => {
+    // The skill is only reachable if the scanner reads `name: Computer Use`
+    // out of the frontmatter — that is the key `load_skill` matches on.
+    const doc = parseSkillDoc(COMPUTER_USE_SKILL_MARKDOWN)
+    expect(doc.hadFrontmatter).toBe(true)
+    expect(doc.name).toBe(COMPUTER_USE_SKILL_NAME)
+    expect(doc.description?.length ?? 0).toBeGreaterThan(40)
+    expect(doc.topics).toContain('desktop')
+    expect(doc.body).toContain('# Computer Use')
+  })
+})
+
+describe('the computer-use tool descriptions carry the contract', () => {
+  const desc = (name: string): string => {
+    const engine = new ComputerUseEngine(makeConfig({ enabled: true, enableShell: false }), makeMcp().mcp)
+    const tool = createComputerUseTools(engine).find((t) => t.name === name)
+    if (!tool) throw new Error(`missing tool ${name}`)
+    return tool.description
+  }
+
+  it('computer_use_start states the loop, the required fields and the shell ban', () => {
+    const d = desc('computer_use_start')
+    expect(d).toContain('list_windows')
+    expect(d).toContain('get_window_state')
+    expect(d).toContain('element_token')
+    expect(d).toMatch(/pid is required/)
+    expect(d).toContain('xdotool')
+    expect(d).toContain('load_skill "Computer Use"')
+    expect(d).toContain('computer_use_stop')
+  })
+
+  it('computer_use_stop says when to call it (and that it is safe when idle)', () => {
+    const d = desc('computer_use_stop')
+    expect(d).toMatch(/end of any machine-control task/i)
+    expect(d).toMatch(/safe to call/i)
   })
 })

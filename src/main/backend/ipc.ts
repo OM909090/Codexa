@@ -1,5 +1,7 @@
-import { app, ipcMain, dialog, BrowserWindow } from 'electron'
+import { app, ipcMain, dialog, shell, clipboard, BrowserWindow } from 'electron'
 import { stat } from 'node:fs/promises'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
 import { IPC, type WindowControl, type VoiceControl, type ChatAttachment, type KgFilter, type AddMcpInput, type KnowledgeHealth } from '@shared/ipc'
 import type { GenerationSnapshotService } from '../agent/GenerationSnapshotService'
 import type { DeepPartialSettings } from '@shared/settings'
@@ -7,7 +9,7 @@ import { autonomyFor, isWorkspaceId, type WorkspaceId } from '@shared/types'
 import { createLogger, logEvent } from '@shared/logger'
 import {
   KEYS,
-  type IChatService, type IConfigService, type IEventBus, type IFileService, type IIslandController,
+  type IChatService, type IConfigService, type IEventBus, type IFileService, type IFileWatcher, type IIslandController,
   type IMcpService, type IProviderService, type ISessionService, type ITerminalService, type IVoiceEngine,
   type IWorkspaceService, type IAppIndexer, type IApprovalService, type IAskService, type IKnowledgeService,
   type IEpisodeService, type ArtifactPersistence, type IMarketplaceService,
@@ -19,7 +21,12 @@ import type { SecurityGateway } from '../security/SecurityGateway'
 import type { PathValidator } from '../security/PathValidator'
 import { IpcGuard, RateLimiter, assertIpcWindowAuthorized, assertTrustedIpcSender, estimatePayloadBytes } from '../security'
 import { optionalWorkspaceFilter, strictWorkspace } from './workspaceScope'
+
 import { sanitizeVoiceAudioPayload } from '../voice/audioPayload'
+import { runBenchmark } from '../voice/VoiceBenchmark'
+import { synthesizeToFile } from '../voice/synthToFile'
+import { PIPER_VOICES_DIR, safePiperVoice } from '../voice/plugins/PiperPlugin'
+import { DEFAULT_KOKORO_VOICE } from '../voice/plugins/KokoroPlugin'
 import { DictationService } from '../voice/DictationService'
 import { sanitizeAttachments } from './attachmentFirewall'
 import { flushPreSinkErrors, reportError } from '../core/ErrorReporter'
@@ -31,9 +38,14 @@ import {
   type IMetricsRegistry
 } from '../core/diagnostics'
 import type { IIssueRegistry } from '../core/controlRoom'
+import type { CallGatewayServer } from '../calls/CallGatewayServer'
 import type { DocumentService } from '../documents/DocumentService'
 import type { FileViewer } from '../documents/FileViewer'
 import type { WhiteboardDrawBuffer } from '../documents/WhiteboardDrawBuffer'
+import { GitService } from '../services/GitService'
+import type { AgentWorkspaceManager } from '../services/AgentWorkspaceManager'
+import type { IntegrationPipeline } from '../services/IntegrationPipeline'
+import { BackgroundCommands } from '../services/BackgroundCommands'
 
 const log = createLogger('ipc')
 
@@ -42,6 +54,41 @@ const log = createLogger('ipc')
  * input, call the owning service, return a DTO. No business logic lives here.
  * Main→renderer push events are handled by RendererFanout, not this module.
  */
+/**
+ * The speech clip the STT benchmark transcribes, rendered once per session.
+ *
+ * Measuring on a silent or synthetic clip would flatter every model (nothing to
+ * decode), so this is real speech of a known length, produced by the app's own
+ * TTS. Cached because re-synthesizing on every button press would double the
+ * cost of a run and pollute the measurement with generation work.
+ */
+let benchSamplePath: string | null = null
+let benchSamplePending: Promise<string> | null = null
+
+async function benchSampleWav(): Promise<string> {
+  if (benchSamplePath) return benchSamplePath
+  if (benchSamplePending) return benchSamplePending
+  const text =
+    'Hey, this is a low latency voice pipeline test for the desktop assistant.'
+  benchSamplePending = (async () => {
+    const out = join(tmpdir(), `codexa-bench-sample-${process.pid}.wav`)
+    const res = await synthesizeToFile(text, out, { voice: DEFAULT_KOKORO_VOICE })
+    if (!res.ok) throw new Error(res.reason ?? 'could not render the benchmark sample')
+    benchSamplePath = out
+    return out
+  })()
+  try {
+    return await benchSamplePending
+  } finally {
+    benchSamplePending = null
+  }
+}
+
+/** Piper voice files live beside the app's data dir, not in a temp location. */
+function piperDir(): string {
+  return PIPER_VOICES_DIR
+}
+
 export function registerIpc(c: Container): void {
   const config = c.resolve<IConfigService>(KEYS.config)
   const bus = c.resolve<IEventBus>(KEYS.eventBus)
@@ -256,6 +303,23 @@ export function registerIpc(c: Container): void {
     return Math.min(Math.floor(v), max)
   }
 
+  /** Project a call record onto the desktop history DTO (no internal `detail`). */
+  const toCallListEntry = (call: import('@shared/callModel').CallRecord): import('@shared/ipc').CallListEntry => ({
+    callId: call.callId,
+    correlationId: call.correlationId,
+    workspaceId: call.workspace,
+    agentId: call.agentId,
+    taskId: call.taskId,
+    direction: call.direction,
+    status: call.status,
+    endReason: call.endReason,
+    purpose: call.purpose,
+    priority: call.requestedPriority,
+    createdAt: call.createdAt,
+    answeredAt: call.answeredAt,
+    endedAt: call.endedAt
+  })
+
   // Attachment firewall (bound count, well-formed base64 data: URLs, size caps).
   // Extracted into a pure, unit-tested module (attachmentFirewall.ts). Unlike
   // the previous inline version it CARRIES kind:'file' (PDF/audio/binary)
@@ -267,6 +331,33 @@ export function registerIpc(c: Container): void {
   // corrupts large files on save. PathValidator still gates which paths are
   // writable; the body itself is passed through verbatim.
   const body = (v: unknown): string => (typeof v === 'string' ? v : '')
+
+  /**
+   * The local file paths the OS clipboard holds right now — what the user
+   * copied in a file manager (a `text/uri-list` of file:// URLs). Empty when
+   * the clipboard holds text, or when the platform cannot read it (Wayland).
+   * That is never an error: paste simply has nothing to paste.
+   */
+  const clipboardFilePaths = (): string[] => {
+    try {
+      const raw = clipboard.readBuffer('text/uri-list').toString('utf8')
+      const out: string[] = []
+      for (const line of raw.split(/\r?\n/)) {
+        const trimmed = line.trim()
+        if (!trimmed.startsWith('file://')) continue
+        try {
+          const p = decodeURIComponent(new URL(trimmed).pathname)
+          if (p) out.push(p)
+        } catch (err) {
+          log.debug('clipboard uri line skipped', trimmed, err)
+        }
+      }
+      return out
+    } catch (err) {
+      log.debug('clipboard file list unavailable', err)
+      return []
+    }
+  }
 
   // Per-window rate limiting on abuse-prone channels (a runaway or compromised
   // renderer frame can't flood the agent, filesystem, or connectors). Throws →
@@ -594,6 +685,30 @@ export function registerIpc(c: Container): void {
 
   // ── sessions ──────────────────────────────────────────────────────────────
   handle(IPC.sessionList, (_e, limit: number) => session.list(clampLimit(limit, 20)))
+  // The destination is passed through EXPLICITLY so the handover cannot be
+  // redirected by a session switch while the summary is being written.
+  const migrateSession = async (
+    _e: Electron.IpcMainInvokeEvent,
+    sessionId: unknown,
+    workspace: unknown,
+    title?: unknown,
+    destinationSessionId?: unknown
+  ) => {
+    rl(_e, 'session:migrate', 30)
+    const id = typeof sessionId === 'string' ? sessionId : ''
+    if (!id) return { ok: false, message: 'No session to migrate.' }
+    const ws = wsStrict(workspace, 'session:migrate')
+    const chat = c.resolveOptional<IChatService>(KEYS.chat)
+    if (!chat?.migrate) return { ok: false, message: 'Migration is not available here.' }
+    // The handover is written by the MODEL, so this is a bounded model call.
+    return chat.migrate(
+      id,
+      ws,
+      typeof title === 'string' ? title : undefined,
+      typeof destinationSessionId === 'string' && destinationSessionId ? destinationSessionId : undefined
+    )
+  }
+  handle(IPC.sessionMigrate, migrateSession)
   handle(IPC.sessionListState, () => session.listState())
   // system-stability spine: seeds useActivitySnapshot() before it subscribes to
   // the activity:changed pushes forwarded by RendererFanout (defect 1.7 / 2.7).
@@ -619,6 +734,50 @@ export function registerIpc(c: Container): void {
   // Seeds useAgentComm() with recent inter-agent exchanges before it subscribes
   // to the live agent:comm pushes forwarded by RendererFanout.
   handle(IPC.agentCommList, () => c.resolveOptional<import('../contracts').IAgentCommService>(KEYS.agentComm)?.recent(100) ?? [])
+  // Schedule audit trail for the Control Room: pending wakes (who scheduled
+  // what, where, when, how many runs) + the run ledger (what fired, where it
+  // ran, what came out). Session ids resolve lazily via the task→session
+  // binding so a run drills down to its transcript.
+  handle(IPC.scheduleList, () => {
+    const scheduler = c.resolveOptional<import('../schedule/SchedulerService').SchedulerService>('schedule.service')
+    const session = c.resolveOptional<ISessionService>(KEYS.session)
+    const wakes = scheduler?.list() ?? []
+    const runs = scheduler?.runs(200) ?? []
+    const runCount = new Map<string, number>()
+    for (const r of runs) runCount.set(r.wakeId, (runCount.get(r.wakeId) ?? 0) + 1)
+    return wakes.map((w) => {
+      const base = w as typeof w & { creatorSessionId?: string }
+      const creatorSid =
+        !base.creatorSessionId && base.creatorTaskId
+          ? session?.sessionForTask(base.creatorTaskId)
+          : undefined
+      return {
+        ...w,
+        runCount: runCount.get(w.id) ?? 0,
+        // Backfill the scheduling turn's session while its binding still exists.
+        ...(creatorSid ? { creatorSessionId: creatorSid } : {}),
+      }
+    })
+  })
+  handle(IPC.scheduleRuns, (_e, limit: unknown) => {
+    const scheduler = c.resolveOptional<import('../schedule/SchedulerService').SchedulerService>('schedule.service')
+    const session = c.resolveOptional<ISessionService>(KEYS.session)
+    const n = typeof limit === 'number' && Number.isFinite(limit) ? Math.min(200, Math.max(1, Math.floor(limit))) : 100
+    return (scheduler?.runs(n) ?? []).map((r) => {
+      const base = r as typeof r & { creatorSessionId?: string }
+      // Prefer the session captured at fire time (the binding is deleted on
+      // settle, so a lazy lookup alone would miss settled runs); fall back to
+      // the live task→session binding for runs still in flight.
+      const lazy = !base.sessionId && base.taskId ? session?.sessionForTask(base.taskId) : undefined
+      const creatorLazy =
+        !base.creatorSessionId && base.creatorTaskId ? session?.sessionForTask(base.creatorTaskId) : undefined
+      return {
+        ...r,
+        ...(lazy ? { sessionId: lazy } : {}),
+        ...(creatorLazy ? { creatorSessionId: creatorLazy } : {}),
+      }
+    })
+  })
   handle(IPC.sessionMessages, (_e, id: string) => session.messages(str(id)))
   handle(IPC.sessionChildren, (e, parentSessionId: unknown) => {
     rl(e, 'session:children', 120)
@@ -874,6 +1033,95 @@ export function registerIpc(c: Container): void {
   handle(IPC.fileRead, (e, p: string) => { rl(e, 'file:read', 240); return file.read(str(p)) })
   handle(IPC.fileWrite, (e, p: string, content: string) => { rl(e, 'file:write', 120); return file.write(str(p), body(content)) })
   handle(IPC.fileTree, (e, root: string) => { rl(e, 'file:tree', 120); return file.tree(str(root)) })
+  handle(IPC.fileListDir, (e, p: string, opts?: unknown) => {
+    rl(e, 'file:list-dir', 600)
+    const o = (typeof opts === 'object' && opts !== null ? opts : {}) as { offset?: unknown; limit?: unknown }
+    const offset = typeof o.offset === 'number' && Number.isFinite(o.offset) && o.offset > 0 ? Math.floor(o.offset) : 0
+    return file.listDir(str(p), { offset, limit: clampLimit(o.limit, 1000, 5000) })
+  })
+  handle(IPC.fileReadMedia, async (e, p: string, kind: unknown) => {
+    rl(e, 'file:read-media', 30)
+    const k = kind === 'image' || kind === 'video' || kind === 'audio' ? kind : 'image'
+    return file.readMedia(str(p), k)
+  })
+  // Download a REMOTE image (a web-search thumbnail) and hand back the bytes.
+  //
+  // WHY: the chat page may not load a third-party host — its CSP allows only
+  // `data:`/`blob:` — so the thumbnail is fetched by the APP (through the SSRF
+  // firewall) and drawn from a Blob URL. It also keeps the owner's read of the
+  // owner's page from being reported to whoever hosts the image.
+  handle(IPC.mediaFetchRemote, async (e, url: string) => {
+    rl(e, 'media:fetch-remote', 60)
+    const media = c.resolveOptional<import('../media/MediaStore').MediaStore>(KEYS.media)
+    if (!media) throw new Error('media fetching is not available')
+    const target = str(url)
+    if (!/^https?:\/\//i.test(target)) throw new Error('only http(s) urls can be fetched')
+    // A thumbnail is small; the cap keeps a hostile "image" from being a
+    // 100 MB download.
+    const res = await media.fetchRemote(target, { maxBytes: 6 * 1024 * 1024 })
+    return { bytes: new Uint8Array(res.buffer), mime: res.contentType || 'image/jpeg', size: res.buffer.length }
+  })
+  handle(IPC.fileCopy, async (e, from: string, to: string) => {
+    rl(e, 'file:copy', 120)
+    await file.copy(str(from), str(to))
+  })
+  handle(IPC.fileClipboardFiles, (e) => {
+    rl(e, 'file:clipboard-files', 30)
+    return clipboardFilePaths()
+  })
+  handle(IPC.fileRename, async (e, from: string, to: string) => {
+    rl(e, 'file:rename', 60)
+    await file.rename(str(from), str(to))
+  })
+  handle(IPC.fileWatch, (e, root: string) => {
+    rl(e, 'file:watch', 60)
+    c.resolve<IFileWatcher>(KEYS.fileWatcher).watch(str(root))
+  })
+  handle(IPC.fileUnwatch, (e, root: string) => {
+    rl(e, 'file:unwatch', 60)
+    c.resolve<IFileWatcher>(KEYS.fileWatcher).unwatch(str(root))
+  })
+  handle(IPC.shellReveal, (e, p: string) => {
+    rl(e, 'shell:reveal', 60)
+    // Only a path inside a granted root may be handed to the OS file manager.
+    shell.showItemInFolder(paths.validate(str(p)))
+  })
+  handle(IPC.backgroundList, (e, taskId?: unknown) => {
+    rl(e, 'background:list', 120)
+    return c.resolve<BackgroundCommands>(KEYS.background).views(typeof taskId === 'string' ? taskId : undefined)
+  })
+  handle(IPC.backgroundTerminate, (e, id: string) => {
+    rl(e, 'background:terminate', 60)
+    return c.resolve<BackgroundCommands>(KEYS.background).terminate(str(id))
+  })
+  handle(IPC.dirCreate, async (e, p: string) => { rl(e, 'dir:create', 60); await file.createDirectory(str(p)) })
+  handle(IPC.fileDelete, async (e, p: string) => { rl(e, 'file:delete', 60); await file.delete(str(p)) })
+
+  const gitService = new GitService(paths)
+  handle(IPC.gitStatus, async (e, root?: unknown) => {
+    rl(e, 'git:status', 60)
+    const targetRoot = typeof root === 'string' && root ? str(root) : (c.resolveOptional<{ path: string }>(KEYS.projectRoot)?.path || '')
+    if (!targetRoot) return { isRepo: false, branch: '', clean: true, files: [] }
+    return gitService.status(targetRoot)
+  })
+  handle(IPC.gitDiff, async (e, root?: unknown, path?: unknown) => {
+    rl(e, 'git:diff', 60)
+    const targetRoot = typeof root === 'string' && root ? str(root) : (c.resolveOptional<{ path: string }>(KEYS.projectRoot)?.path || '')
+    if (!targetRoot) return ''
+    return gitService.diff(targetRoot, typeof path === 'string' && path ? str(path) : undefined)
+  })
+  handle(IPC.gitHead, async (e, root?: unknown, path?: unknown) => {
+    rl(e, 'git:head', 60)
+    const targetRoot = typeof root === 'string' && root ? str(root) : (c.resolveOptional<{ path: string }>(KEYS.projectRoot)?.path || '')
+    if (!targetRoot || typeof path !== 'string' || !path) return ''
+    return gitService.headContent(targetRoot, str(path))
+  })
+  handle(IPC.gitRestore, async (e, root?: unknown, path?: unknown) => {
+    rl(e, 'git:restore', 60)
+    const targetRoot = typeof root === 'string' && root ? str(root) : (c.resolveOptional<{ path: string }>(KEYS.projectRoot)?.path || '')
+    if (!targetRoot) return { success: false, message: 'No project open.' }
+    return gitService.restore(targetRoot, typeof path === 'string' && path ? str(path) : undefined)
+  })
   handle(IPC.fileGetOpen, (_e, w: unknown) => c.resolveOptional<import('../documents/FileViewer').FileViewer>(KEYS.fileViewer)?.getOpen(wsStrict(w, 'file:get-open')) ?? null)
   // Per-workspace central file store (the right-side Files dock): list the
   // workspace's dedicated data folder as a tree, and open one of its files by
@@ -914,7 +1162,10 @@ export function registerIpc(c: Container): void {
       return { ok: false, status: 'not-found' as const, reverted: false, restored: [], deleted: [], conflicts: [], message: 'Revert is unavailable.' }
     }
     const force = typeof opts === 'object' && opts !== null && (opts as { force?: unknown }).force === true
-    return generationSnapshots.apply(str(id), { force })
+    const file = typeof opts === 'object' && opts !== null && typeof (opts as { file?: unknown }).file === 'string'
+      ? str((opts as { file?: unknown }).file)
+      : undefined
+    return generationSnapshots.apply(str(id), { force, ...(file ? { file } : {}) })
   })
 
   // ── terminal ──────────────────────────────────────────────────────────────
@@ -1021,6 +1272,58 @@ export function registerIpc(c: Container): void {
     rl(e, 'voice:dictate-refine', 20)
     return dictation.refine(str(text))
   })
+  // ── voice calling: pair a phone ──────────────────────────────────────────
+  // Minting the pairing code is the one action that AUTHORISES a device, so it
+  // lives here — on the trusted desktop renderer — and is deliberately not an
+  // HTTP endpoint. A code is single-use and expires in 60s, and it carries no
+  // credential: the long-lived token is returned exactly once, to the phone that
+  // redeems it.
+  handle(IPC.callPairingCode, (e, label: unknown) => {
+    rl(e, 'call:pairing-code', 5, 60_000)
+    const gateway = c.resolveOptional<CallGatewayServer>(KEYS.callGateway)
+    if (!gateway) return Promise.resolve({ error: 'gateway_unavailable' })
+    const deviceLabel = str(label).trim().slice(0, 60) || 'Codexa phone'
+    return Promise.resolve(gateway.createPairingCode(deviceLabel))
+  })
+  handle(IPC.callGatewayInfo, (e) => {
+    rl(e, 'call:gateway-info', 30)
+    const gateway = c.resolveOptional<CallGatewayServer>(KEYS.callGateway)
+    if (!gateway) return Promise.resolve({ running: false })
+    return Promise.resolve({ running: true, ...gateway.address() })
+  })
+  // ── voice calling: desktop calls panel ───────────────────────────────────
+  // Read-only history + device list for the desktop UI, plus hang-up. All
+  // resolve through the same orchestrator the gateway uses, so the panel can
+  // never disagree with the phone about what a call is doing.
+  handle(IPC.callList, (e, limit: unknown) => {
+    rl(e, 'call:list', 30)
+    const calls = c.resolveOptional<import('../calls/CallOrchestrator').CallOrchestrator>(KEYS.calls)
+    if (!calls) return Promise.resolve([])
+    const n = typeof limit === 'number' && Number.isFinite(limit) ? Math.min(Math.max(Math.floor(limit), 1), 100) : 25
+    return Promise.resolve(calls.history().slice(0, n).map(toCallListEntry))
+  })
+  handle(IPC.callDevices, (e) => {
+    rl(e, 'call:devices', 30)
+    const calls = c.resolveOptional<import('../calls/CallOrchestrator').CallOrchestrator>(KEYS.calls)
+    if (!calls) return Promise.resolve([])
+    return Promise.resolve(calls.devices().map((d) => ({
+      deviceId: d.deviceId,
+      label: d.label,
+      platform: d.platform,
+      lastSeenAt: d.lastSeenAt,
+      createdAt: d.createdAt
+    })))
+  })
+  handle(IPC.callEnd, async (e, callId: unknown) => {
+    rl(e, 'call:end', 20)
+    const calls = c.resolveOptional<import('../calls/CallOrchestrator').CallOrchestrator>(KEYS.calls)
+    if (!calls) return { ok: false }
+    const id = str(callId)
+    if (!id) return { ok: false }
+    await calls.cancel(id)
+    return { ok: true }
+  })
+
   handle(IPC.voiceListVoices, () => voice.listVoices())
   handle(IPC.voiceCatalog, (e) => {
     rl(e, 'voice:catalog', 30)
@@ -1040,6 +1343,33 @@ export function registerIpc(c: Container): void {
     // Switches the server's active model / defaults (a model load can be slow).
     rl(e, 'voice:cloud-apply', 20)
     return voice.applyCloud(patch ?? {})
+  })
+  // ── latency / CPU benchmark ────────────────────────────────────────────────
+  // Spawns a real python process per candidate, so this is genuinely expensive
+  // (seconds per model, tens of seconds for `medium`). Deliberately rate-limited
+  // well below the other voice channels: a user mashing "run all" would saturate
+  // the very CPU the benchmark is trying to measure, and every result after the
+  // first would be garbage.
+  handle(IPC.voiceBenchmark, async (e, req: unknown) => {
+    rl(e, 'voice:benchmark', 4)
+    const r = (req ?? {}) as Record<string, unknown>
+    const kind = r.kind === 'tts' ? 'tts' : 'stt'
+    const target = str(r.target).slice(0, 64)
+    const budget = clampLimit(r.budgetPct, 20, 100)
+    if (!target) return { kind, target, ok: false, error: 'no target' }
+
+    if (kind === 'stt') {
+      // Transcribe a rendered sample so the cost is measured on real speech of a
+      // known length, rather than a silent clip that would flatter the model.
+      const wav = await benchSampleWav()
+      return runBenchmark({ kind, target, budgetPct: budget, wavPath: wav })
+    }
+
+    const voiceId = str(r.voice).slice(0, 64)
+    // Piper needs a real file on disk; Kokoro/KittenTTS take a voice id.
+    const voicePath =
+      target === 'piper' ? join(piperDir(), `${safePiperVoice(voiceId)}.onnx`) : undefined
+    return runBenchmark({ kind, target, voice: voiceId, voicePath, budgetPct: budget })
   })
   handle(IPC.mcpList, () => mcp.list())
   handle(IPC.toolApprovalRespond, (_e, taskId: string, toolId: string, approved: boolean) =>
@@ -1080,6 +1410,13 @@ export function registerIpc(c: Container): void {
   handle(IPC.whatsappGetState, () => whatsapp.state())
   handle(IPC.whatsappListContacts, () => whatsapp.contacts())
   handle(IPC.whatsappListMessages, (_e, jid: string) => whatsapp.messages(str(jid)))
+  // Force a full re-sync (contacts + history + transcripts) from the on-disk
+  // synced store — works offline. The UI refresh button calls this first so a
+  // refresh actually pulls new chats, not just re-reads memory.
+  handle(IPC.whatsappSync, (e) => {
+    rl(e, 'whatsapp:sync', 4, 60_000)
+    return whatsapp.syncNow()
+  })
   // Media view: decrypt + download one message's attachment on demand. Bounded
   // (the bridge caps size); rate-limited so a scroll can't stampede downloads.
   handle(IPC.whatsappDownloadMedia, (e, jid: unknown, waId: unknown) => {
@@ -1141,6 +1478,16 @@ export function registerIpc(c: Container): void {
   handle(IPC.knowledgeReindex, (e) => {
     rl(e, 'knowledge:reindex', 4, 60_000)
     return knowledge.reindex()
+  })
+  handle(IPC.embeddingsTest, async (e) => {
+    rl(e, 'embeddings:test', 10, 60_000)
+    const { getEmbeddingProviderRegistry } = await import('../memory/embedding/EmbeddingProviderRegistry')
+    return getEmbeddingProviderRegistry().testPrimary()
+  })
+  handle(IPC.embeddingsStats, async (e) => {
+    rl(e, 'embeddings:stats', 60, 60_000)
+    const { getEmbeddingProviderRegistry } = await import('../memory/embedding/EmbeddingProviderRegistry')
+    return getEmbeddingProviderRegistry().stats()
   })
   // RAG health: the embedder, both fabric backends and the ingest progress in
   // one read, so the Knowledge view can say WHY recall is degraded (and when it
@@ -1231,6 +1578,79 @@ export function registerIpc(c: Container): void {
   })
   handle(IPC.swarmCancel, () => swarm.cancel())
   handle(IPC.swarmClear, () => swarm.clear())
+
+  // ── agent workspaces (parallel-task isolation + the integration pipeline) ──
+  // The controlled path a completed coding task's changes take into the
+  // owner's branch: review → validate → promote. Every failure path
+  // PRESERVES the candidate — nothing is reset, and the agent's branch still
+  // holds every commit.
+  const agentWorkspaces = c.resolveOptional<AgentWorkspaceManager>(KEYS.agentWorkspaces)
+  const integration = c.resolveOptional<IntegrationPipeline>(KEYS.integration)
+  handle(IPC.agentWorkspaces, (e) => {
+    rl(e, 'agent-workspaces:list', 60)
+    return agentWorkspaces?.listViews() ?? []
+  })
+  handle(IPC.agentWorkspaceReview, async (e, taskId: unknown) => {
+    rl(e, 'agent-workspaces:review', 30)
+    const id = security.clamp(str(taskId), 120)
+    if (!id) return { taskId: '', stage: 'failed', branchName: '', baseCommit: '', headCommit: '', files: [], diff: '', totalAdded: 0, totalRemoved: 0, conflicts: [], unexpectedFiles: [], mergeable: false, message: 'No task was named.' }
+    if (!integration) {
+      return { taskId: id, stage: 'failed', branchName: '', baseCommit: '', headCommit: '', files: [], diff: '', totalAdded: 0, totalRemoved: 0, conflicts: [], unexpectedFiles: [], mergeable: false, message: 'The integration pipeline is not available.' }
+    }
+    const review = await integration.review(id)
+    return {
+      taskId: review.taskId,
+      stage: review.stage,
+      branchName: review.branchName,
+      baseCommit: review.baseCommit.slice(0, 8),
+      headCommit: review.headCommit.slice(0, 8),
+      files: review.files,
+      // The unified diff is NOT sent. It can be megabytes, it crossed the IPC
+      // boundary on every open, and the panel never rendered it — the per-file
+      // list carries the same information in a form the panel actually uses.
+      diff: '',
+      totalAdded: review.totalAdded,
+      totalRemoved: review.totalRemoved,
+      conflicts: review.conflicts.map((x) => ({ kind: x.kind, detail: x.detail })),
+      unexpectedFiles: review.unexpectedFiles,
+      mergeable: review.mergeable,
+      message: review.message
+    }
+  })
+  handle(IPC.agentWorkspaceChecks, async (e, taskId: unknown) => {
+    rl(e, 'agent-workspaces:checks', 6, 60_000)
+    const id = security.clamp(str(taskId), 120)
+    if (!id || !integration) return { ok: false, results: [] }
+    const outcome = await integration.runChecks(id)
+    return {
+      ok: outcome.ok,
+      results: outcome.results.map((r) => ({ label: r.label, ok: r.ok, output: r.output.slice(0, 8000) }))
+    }
+  })
+  handle(IPC.agentWorkspacePromote, async (e, taskId: unknown, opts?: unknown) => {
+    rl(e, 'agent-workspaces:promote', 6, 60_000)
+    const id = security.clamp(str(taskId), 120)
+    if (!id || !integration) return { ok: false, reason: 'The integration pipeline is not available.' }
+    const o = (typeof opts === 'object' && opts !== null ? security.sanitize(opts) : {}) as Record<string, unknown>
+    const target = typeof o.target === 'string' && o.target ? security.clamp(o.target, 120) : undefined
+    const result = await integration.promote(id, target ? { target } : undefined)
+    return {
+      ok: result.ok,
+      ...(result.target ? { target: result.target } : {}),
+      ...(result.commit ? { commit: result.commit } : {}),
+      ...(result.reason ? { reason: result.reason } : {}),
+      ...(result.preservedCandidate ? { preservedCandidate: result.preservedCandidate } : {})
+    }
+  })
+  handle(IPC.agentWorkspaceRelease, async (e, taskId: unknown, opts?: unknown) => {
+    rl(e, 'agent-workspaces:release', 30)
+    const id = security.clamp(str(taskId), 120)
+    if (!id || !agentWorkspaces) return { ok: false, reason: 'No task was named.' }
+    const o = (typeof opts === 'object' && opts !== null ? security.sanitize(opts) : {}) as Record<string, unknown>
+    const force = o.force === true
+    const result = await agentWorkspaces.releaseWorktree(id, { force })
+    return { ok: result.ok, ...(result.reason ? { reason: result.reason } : {}) }
+  })
 
   // Remove every handler + dispose the guard's rate limiter on shutdown so a
   log.info('ipc handlers registered')

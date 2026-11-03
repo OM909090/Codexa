@@ -10,7 +10,8 @@ import type {
   KgExtractState,
   KgSourceSession,
   KgSourceMessage,
-  KgSourceContact
+  KgSourceContact,
+  KgSourceWhatsAppMessage
 } from '../../contracts'
 import type { DatabaseService } from '../../core/DatabaseService'
 import { corruptRow } from './rowGuard'
@@ -999,6 +1000,43 @@ export class KnowledgeRepository {
       // has never run). Recorded so a genuine query fault isn't mistaken for
       // "the user has no contacts", which silently empties the person graph.
       return corruptRow('whatsapp_contacts projection', err, [])
+    }
+  }
+
+  /**
+   * WhatsApp per-thread messages after a row id (the WhatsApp KG cursor, §8 E1).
+   *
+   * Repairs the dead `last_wa_message_id` cursor: previously NOTHING ever read
+   * `whatsapp_messages`, so contact chatter never reached the graph through this
+   * path and the cursor was carried forward unchanged forever. Now each pass
+   * scans rows after the stored cursor and advances it to the max id seen.
+   * Bounded; empty (not throwing) when the table is missing.
+   */
+  whatsappMessagesAfter(afterId: number, limit: number): KgSourceWhatsAppMessage[] {
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT id, jid, direction, text, created_at, wa_id FROM whatsapp_messages
+           WHERE id > ? ORDER BY id ASC LIMIT ?`
+        )
+        .all(afterId, clampLimit(limit, 400)) as Array<{
+        id: number
+        jid: string | null
+        direction: string | null
+        text: string | null
+        created_at: number | null
+        wa_id: string | null
+      }>
+      return rows.map((r) => ({
+        id: r.id,
+        jid: r.jid ?? '',
+        direction: r.direction ?? 'inbound',
+        text: r.text ?? '',
+        createdAt: r.created_at ?? 0,
+        ...(r.wa_id ? { waId: r.wa_id } : {}),
+      }))
+    } catch (err) {
+      return corruptRow('whatsapp_messages projection', err, [])
     }
   }
 

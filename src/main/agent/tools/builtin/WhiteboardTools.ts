@@ -1,6 +1,7 @@
 import type { WorkspaceId, WhiteboardDrawSpec } from '@shared/types'
 import type { ToolResult } from '../../../contracts'
 import type { Tool } from '../../types'
+import type { IIngestionCoordinator } from '../../../knowledge/IngestionCoordinator'
 
 /**
  * The subset of DocumentService the whiteboard tool needs — reading the shared
@@ -37,7 +38,12 @@ export interface WhiteboardDrawSink {
   enqueue(ws: WorkspaceId | undefined, spec: WhiteboardDrawSpec): void
 }
 
-export function createWhiteboardTools(docs: WhiteboardTooling, draw?: WhiteboardDrawSink): Tool[] {
+export function createWhiteboardTools(
+  docs: WhiteboardTooling,
+  draw?: WhiteboardDrawSink,
+  ingestion?: IIngestionCoordinator | (() => IIngestionCoordinator | undefined)
+): Tool[] {
+  const getIngestion = () => (typeof ingestion === 'function' ? ingestion() : ingestion)
   const read: Tool = {
     name: 'whiteboard_read',
     description:
@@ -128,6 +134,24 @@ export function createWhiteboardTools(docs: WhiteboardTooling, draw?: Whiteboard
         return { text: 'whiteboard_draw: provide at least one node, e.g. { "nodes": [{ "id": "a", "text": "Start" }] }.' }
       }
       draw.enqueue(ws, spec)
+
+      // Archive diagram in unified sources (§8, E8)
+      const ing = getIngestion()
+      if (ing) {
+        try {
+          ing.ingest({
+            eventId: `whiteboard:${ws}:${Date.now()}`,
+            workspace: ws,
+            sourceChannel: 'whiteboard',
+            sourceType: 'diagram',
+            content: `Whiteboard Diagram in ${ws}:\n${JSON.stringify(spec, null, 2)}`,
+            timestamp: Date.now()
+          })
+        } catch {
+          // best-effort
+        }
+      }
+
       const edgeCount = spec.edges?.length ?? 0
       return {
         text:

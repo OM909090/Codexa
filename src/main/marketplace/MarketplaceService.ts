@@ -3,7 +3,7 @@ import { createLogger } from '@shared/logger'
 import { swallow } from '@shared/swallow'
 import type { AddMcpInput, ClawSkillPage, InstalledSkill, MarketplaceItem, SkillRepoCandidate, SkillUpdate } from '@shared/ipc'
 import { MCP_CATALOG } from '@shared/catalog'
-import { isWorkspaceId, type WorkspaceId } from '@shared/types'
+import { isWorkspaceId, WORKSPACE_IDS, type WorkspaceId } from '@shared/types'
 import {
   resolveSkillBody,
   type IEventBus,
@@ -495,15 +495,15 @@ export class MarketplaceService implements IMarketplaceService {
           summary,
           category,
           ...(patch.topics ? { topics: patch.topics.map((t) => t.trim()).filter(Boolean).slice(0, 24) } : {}),
-          // Only live workspace ids are ever written. An empty (or all-invalid)
-          // patch keeps the current live scope; if the skill had none left (it
-          // was scoped to a retired workspace) it falls back to the safe
-          // assistant-only default, so saving never re-persists a dead id.
+          // Only live workspace ids are ever written. A skill with no live
+          // scope left (it was scoped to a retired workspace) falls back to
+          // every workspace, so saving never re-persists a dead id and never
+          // silently narrows a playbook out of reach.
           workspaces: ((): WorkspaceId[] => {
             const requested = liveSkillWorkspaces(patch.workspaces ?? [])
             if (requested.length > 0) return requested
             const current = liveSkillWorkspaces(skill.workspaces)
-            return current.length > 0 ? current : ['assistant']
+            return current.length > 0 ? current : [...ALL_SKILL_WORKSPACES]
           })(),
           // Drop any legacy inline body so `resolveSkillBody` reads the column.
           prompt: undefined
@@ -590,7 +590,13 @@ export class MarketplaceService implements IMarketplaceService {
     // reconnect, with no DB migration. Custom servers (no matching seed) stay
     // unset → McpService.resolveMcpWorkspaces offers them to all workspaces.
     const workspaces = spec.workspaces ?? MCP_CATALOG.find((s) => s.id === rec.id)?.mcp?.workspaces
-    await this.mcp.connect(rec.id, rec.name, { command: spec.command, args: spec.args, env: spec.env, cwd: spec.cwd, url: spec.url, workspaces })
+    // Pass the FULL stored spec through rather than a hand-picked subset: every
+    // new connect option otherwise has to be re-added here or it silently drops
+    // on reconnect — which is exactly how `toolAllow`/`toolDeny`/`headers` and
+    // now `explicitLoad` would have been lost (a split Workspace server
+    // reconnecting WITHOUT explicitLoad would re-flood blanket `mcp`).
+    // `workspaces` still resolves with the catalog fallback above.
+    await this.mcp.connect(rec.id, rec.name, { ...spec, workspaces })
   }
 
   private recordToItem(r: MarketplaceRecord): MarketplaceItem {
@@ -632,8 +638,38 @@ function slugify(s: string): string {
  * (the studio playbooks drive tools that no longer exist). An ABSENT scope keeps
  * the established assistant-only default.
  */
+/**
+ * Every workspace a skill can be used from.
+ *
+ * Deliberately just {@link WORKSPACE_IDS} — the canonical list — so this can
+ * never drift out of step with the workspace union itself.
+ */
+export const ALL_SKILL_WORKSPACES: readonly WorkspaceId[] = WORKSPACE_IDS
+
+/**
+ * A skill's stored workspace scope, restricted to workspaces that still exist.
+ *
+ * Install records persist the scope verbatim, so a skill installed for the
+ * retired Content Studio still carries `studio`. Surfacing that raw value would
+ * show the owner a scope they cannot edit (the editor only offers live
+ * workspaces), and an edit would write the dead id straight back.
+ *
+ * A record naming NO live workspace resolves to `[]` and stays dormant rather
+ * than being silently promoted into workspaces it was never written for.
+ *
+ * An ABSENT scope — and a scope naming only retired workspaces — now means
+ * EVERY workspace. Skills are inert reference playbooks: the index only ever
+ * contributes a category census plus a ranked name list, and reading one is a
+ * cheap `load_skill` call. Gating them per-workspace bought nothing and cost
+ * real capability — the whole engineering/test/security library sat invisible to
+ * `code`, which is the workspace that would use it most, and a Telegram or
+ * WhatsApp message could not reach a playbook the owner had deliberately
+ * installed. Only the INSTALL decision stays approval-gated.
+ */
 export function liveSkillWorkspaces(stored: readonly string[] | undefined): WorkspaceId[] {
-  if (!stored) return ['assistant']
+  if (!stored) return [...ALL_SKILL_WORKSPACES]
+  // A scope naming only retired/invalid workspaces stays DORMANT. Widening it
+  // would publish a playbook whose tools no longer exist.
   return [...new Set(stored.filter(isWorkspaceId))]
 }
 

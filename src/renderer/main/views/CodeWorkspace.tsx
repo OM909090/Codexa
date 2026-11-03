@@ -1,4 +1,6 @@
 import { swallow } from '@shared/swallow'
+import { splitWaves, BATCH_READ_CONCURRENCY } from '@shared/batchRead'
+import { languageForPath, mediaKindForPath } from '@shared/fileKind'
 import { useCallback, useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import Editor, { DiffEditor, type OnMount } from '@monaco-editor/react'
 import { disposeEditorModel, disposeModelAt, editorModelPath, replaceModelText } from '../lib/monacoSetup'
@@ -6,11 +8,14 @@ import { cleanBuffer, externalChange, isDirty, saveAction, type FileBuffer } fro
 import {
   FolderOpen,
   File as FileIcon,
-  Folder,
-  ChevronRight,
+  Image as ImageIcon,
+  Video,
+  Music,
   TerminalSquare,
   Save,
   GitCompare,
+  GitBranch,
+  RotateCcw,
   Bot,
   Globe,
   X,
@@ -18,10 +23,10 @@ import {
   Loader2,
   PenTool,
   Boxes,
-  History,
-  RefreshCw
+  RefreshCw,
+  History
 } from 'lucide-react'
-import type { FileNode, RevertResult } from '@shared/ipc'
+import type { RevertResult, SessionEntry } from '@shared/ipc'
 import { parseSessionWorkspace } from '@shared/types'
 import { codexa, hasBridge } from '../lib/api'
 import { errorText } from '../lib/format'
@@ -32,6 +37,9 @@ import { useProviderControls } from '../hooks/useProviderControls'
 import { useAgentControl } from '../hooks/useAgentControl'
 import { useFileView } from '../hooks/useFileView'
 import { FileViewerPane } from './FileViewerPane'
+import { Explorer, type ExplorerHandle } from '../components/Explorer/Explorer'
+import { MediaPreview } from '../components/MediaPreview'
+import { BackgroundCommandsStrip } from '../components/BackgroundCommands'
 import { WhiteboardPane } from './WhiteboardPane'
 import { Composer } from '../components/Composer'
 import { MessageList } from '../components/MessageList'
@@ -45,64 +53,8 @@ import { BrowserView } from './BrowserView'
 import { SwarmPanel } from './swarm/SwarmPanel'
 import './CodeWorkspace.css'
 
-interface TreeProps {
-  nodes: FileNode[]
-  depth: number
-  onOpen: (path: string) => void
-  activePath: string | null
-}
-
-function Tree({ nodes, depth, onOpen, activePath }: TreeProps) {
-  return (
-    <ul className="cdx-tree" role="group">
-      {nodes.map((n) => (
-        <TreeNode key={n.path} node={n} depth={depth} onOpen={onOpen} activePath={activePath} />
-      ))}
-    </ul>
-  )
-}
-
-function TreeNode({
-  node,
-  depth,
-  onOpen,
-  activePath
-}: {
-  node: FileNode
-  depth: number
-  onOpen: (path: string) => void
-  activePath: string | null
-}) {
-  const [open, setOpen] = useState(depth < 1)
-  const isDir = node.type === 'dir'
-  return (
-    <li>
-      <button
-        className={`cdx-tree__row ${activePath === node.path ? 'active' : ''}`}
-        style={{ paddingLeft: `${depth * 12 + 8}px` }}
-        onClick={() => (isDir ? setOpen((v) => !v) : onOpen(node.path))}
-      >
-        {isDir ? (
-          <ChevronRight size={13} className={`cdx-tree__chev ${open ? 'open' : ''}`} />
-        ) : (
-          <span className="cdx-tree__spacer" />
-        )}
-        {isDir ? (
-          open ? <FolderOpen size={14} className="cdx-tree__folder" /> : <Folder size={14} className="cdx-tree__folder" />
-        ) : (
-          <FileIcon size={14} color={fileIconColor(node.name)} />
-        )}
-        <span className="cdx-tree__name">{node.name}</span>
-      </button>
-      {isDir && open && node.children && node.children.length > 0 && (
-        <Tree nodes={node.children} depth={depth + 1} onOpen={onOpen} activePath={activePath} />
-      )}
-    </li>
-  )
-}
-
 export function CodeWorkspace() {
-  const { tasks, clear } = useAgentStream('code')
+  const { tasks, clear, turnOffset, shownSessionId } = useAgentStream('code')
   const provider = useProviderControls()
   const browserCtrl = useAgentControl('code', 'browser')
   const fileCtrl = useFileView('code')
@@ -114,21 +66,30 @@ export function CodeWorkspace() {
   // Mirror of `root`, set in the same place, for callbacks that must see the
   // current project without being re-created (and re-subscribed) on a switch.
   const rootRef = useRef<string | null>(null)
-  // Recently-opened project folders (most-recent-first) for the click-to-reimport
-  // menu, seeded from persisted settings on mount; `recentsOpen` toggles the
-  // sidebar-header dropdown.
+  // Recently-opened project folders (most-recent-first), seeded from persisted
+  // settings on mount. They are listed in the explorer's Actions menu (and in
+  // its empty state) — the sidebar header stays free of extra controls.
   const [recents, setRecents] = useState<string[]>([])
-  const [recentsOpen, setRecentsOpen] = useState(false)
+  // The past CODE sessions, shown in the agent panel's session list — each with
+  // a Migrate action (summarise that session into the working session).
+  const [sessionsOpen, setSessionsOpen] = useState(false)
+  const [codeSessions, setCodeSessions] = useState<SessionEntry[]>([])
+  const [migrating, setMigrating] = useState<string | null>(null)
   // Guards the one-shot boot auto-reopen so it fires once and never clobbers a
   // project the user has already opened this session.
   const autoOpenedRef = useRef(false)
   // Resizable panel widths (agent panel + file tree), persisted across sessions.
   const [agentW, setAgentW] = useState(() => clampW(Number(localStorage.getItem('cdx.code.agentW')) || 340, 260, 620))
   const [treeW, setTreeW] = useState(() => clampW(Number(localStorage.getItem('cdx.code.treeW')) || 220, 160, 520))
-  const [tree, setTree] = useState<FileNode[]>([])
+  // The explorer owns the tree itself (it lists a folder when it is opened).
+  // This token is the ONLY handle the workspace has on it: bumping it makes the
+  // explorer re-list the project and every open folder.
+  const [treeToken, setTreeToken] = useState(0)
+  const explorerRef = useRef<ExplorerHandle>(null)
   const [activePath, setActivePath] = useState<string | null>(null)
   const [openFiles, setOpenFiles] = useState<string[]>([])
-  const [activeTab, setActiveTab] = useState<'browser' | 'file' | 'diff' | 'files' | 'whiteboard' | 'swarm'>('file')
+  const [activeTab, setActiveTab] = useState<'browser' | 'file' | 'diff' | 'files' | 'whiteboard' | 'swarm' | 'git'>('file')
+  const [gitStatus, setGitStatus] = useState<{ isRepo: boolean; branch: string; clean: boolean; files: Array<{ path: string; status: 'modified' | 'added' | 'deleted' | 'untracked' | 'renamed'; staged: boolean }> } | null>(null)
   // Text the editor was last given for the active file. NOT updated per
   // keystroke (the editor owns the live text; `buffersRef` mirrors it), so it can
   // lag behind what is on screen — see `setDisplayedText`.
@@ -155,7 +116,7 @@ export function CodeWorkspace() {
   }, [diff])
   // Pending write_file calls awaiting their result, keyed by toolId, so we can
   // snapshot "before" at call time (race-free) and show the diff on success.
-  const pendingWritesRef = useRef<Map<string, { path: string; before: string; after: string; reread: boolean }>>(new Map())
+  const pendingWritesRef = useRef<Map<string, { path: string; after: string; reread: boolean }>>(new Map())
   // In-flight tool calls that may change files without a write_file (run_command,
   // swarm_*), by toolId — their results trigger a re-check of the open tabs.
   const fsTouchingCallsRef = useRef<Set<string>>(new Set())
@@ -171,9 +132,12 @@ export function CodeWorkspace() {
   // Derived, not stored: a separate flag could (and did) disagree with the tab's
   // dot after an agent write or a save that raced a keystroke.
   const dirty = activePath !== null && dirtyPaths.has(activePath)
+  const dirtyCount = dirtyPaths.size
   const [showTerminal, setShowTerminal] = useState(true)
   const fileLang = languageForPath(activePath)
   const diffLang = languageForPath(diff?.path ?? null)
+  // A media file (image/video/audio) previews instead of opening as text.
+  const mediaKind = mediaKindForPath(activePath)
   const codeTasks = tasks.filter((t) => t.workspace === 'code')
   const agentStreamRef = useStickToBottom(codeTasks)
   // The task currently in flight — its live phase is surfaced INSIDE the
@@ -288,22 +252,35 @@ export function CodeWorkspace() {
   // Re-read open files and take on anything that changed on disk behind the
   // editor's back — a shell command, a generator, another program. Without this
   // a tab kept showing the old text after the agent ran `sed` on it.
+  //
+  // Batched through the SHARED batch contract (waves of 6, the same bound the
+  // backend `read_file(paths)` uses): the old version awaited one IPC round-trip
+  // per file, so re-checking 20 tabs cost 20 sequential main-process reads.
   const reconcileWithDisk = useCallback(
     async (paths: readonly string[]) => {
-      for (const path of paths) {
-        if (!buffersRef.current.has(path)) continue
-        const epoch = epochOf(baseEpochRef.current, path)
-        let onDisk: string
-        try {
-          onDisk = await codexa.readFile(path)
-        } catch {
-          continue // gone or unreadable: leave the tab (and its buffer) alone
+      const wanted = paths.filter((p) => buffersRef.current.has(p))
+      if (wanted.length === 0) return
+      const epochs = new Map<string, number>()
+      for (const p of wanted) epochs.set(p, epochOf(baseEpochRef.current, p))
+      for (const wave of splitWaves(wanted, BATCH_READ_CONCURRENCY)) {
+        const results = await Promise.all(
+          wave.map(async (path) => {
+            try {
+              return { path, onDisk: await codexa.readFile(path) } as const
+            } catch {
+              return { path, onDisk: null } as const
+            }
+          })
+        )
+        for (const { path, onDisk } of results) {
+          // Gone or unreadable: leave the tab (and its buffer) alone.
+          if (onDisk === null) continue
+          // Closed while the read was in flight, or its project replaced.
+          if (!buffersRef.current.has(path) || !openFilesRef.current.includes(path)) continue
+          // A save, an agent write or a reopen got there first: this read is stale.
+          if (epochOf(baseEpochRef.current, path) !== epochs.get(path)) continue
+          takeDiskVersion(path, onDisk)
         }
-        // Closed while the read was in flight, or its project replaced.
-        if (!buffersRef.current.has(path) || !openFilesRef.current.includes(path)) continue
-        // A save, an agent write or a reopen got there first: this read is stale.
-        if (epochOf(baseEpochRef.current, path) !== epoch) continue
-        takeDiskVersion(path, onDisk)
       }
     },
     [takeDiskVersion]
@@ -357,24 +334,76 @@ export function CodeWorkspace() {
     setContent('')
   }, [])
 
-  // Re-read the project tree. `quiet` is for background refreshes (after every
-  // agent write), which must not toast on each failure; an explicit open or the
-  // Refresh button reports it.
-  const loadTree = useCallback(async (r: string, quiet: boolean): Promise<void> => {
+  const loadGitStatus = useCallback(async () => {
+    if (!hasBridge || !rootRef.current || typeof codexa.gitStatus !== 'function') return
     try {
-      const t = await codexa.getFileTree(r)
-      // Another project may have replaced this one while the tree loaded.
-      if (rootRef.current === r) setTree(t)
-    } catch (err) {
-      swallow(err, 'ui.file_tree_failed', {}, 'warn')
-      if (!quiet && rootRef.current === r) pushToast(`Couldn't read ${basename(r)}: ${errorText(err, 'unknown error')}`, 'error')
+      const res = await codexa.gitStatus(rootRef.current)
+      setGitStatus(res)
+    } catch {
+      // not a git repo or git unavailable
     }
   }, [])
 
+  // Re-read the project tree. `quiet` is for background refreshes (after every
+  // agent write), which must not toast on each failure; an explicit open or the
+  // Refresh button reports it.
+  // Ask the explorer to re-list the project. The explorer owns the tree now,
+  // so this is a token bump rather than a fetch here.
   const refreshTree = useCallback(() => {
     if (!hasBridge || !rootRef.current) return
-    void loadTree(rootRef.current, true)
-  }, [loadTree])
+    setTreeToken((v) => v + 1)
+    void loadGitStatus()
+  }, [loadGitStatus])
+
+  const handleGitRestoreFile = async (filePath: string) => {
+    if (!rootRef.current || typeof codexa.gitRestore !== 'function') return
+    try {
+      const res = await codexa.gitRestore(rootRef.current, filePath)
+      if (res.success) {
+        pushToast(`Restored ${filePath}`, 'info')
+        await loadGitStatus()
+        refreshTree()
+        scheduleReconcile([`${rootRef.current}/${filePath}`])
+      } else {
+        pushToast(res.message, 'error')
+      }
+    } catch (err) {
+      pushToast(`Restore failed: ${err instanceof Error ? err.message : String(err)}`, 'error')
+    }
+  }
+
+  const handleGitRestoreAll = async () => {
+    if (!rootRef.current || typeof codexa.gitRestore !== 'function') return
+    if (!window.confirm('Discard all local uncommitted changes in this repository?')) return
+    try {
+      const res = await codexa.gitRestore(rootRef.current)
+      if (res.success) {
+        pushToast('Restored all files from HEAD', 'info')
+        await loadGitStatus()
+        refreshTree()
+      } else {
+        pushToast(res.message, 'error')
+      }
+    } catch (err) {
+      pushToast(`Restore failed: ${err instanceof Error ? err.message : String(err)}`, 'error')
+    }
+  }
+
+  const handleViewGitDiff = async (filePath: string) => {
+    if (!rootRef.current || typeof codexa.gitDiff !== 'function') return
+    try {
+      const absPath = `${rootRef.current}/${filePath}`
+      // The HEAD version as the "before" side: comparing against an empty
+      // string rendered the WHOLE file as added (all green) instead of the
+      // region that actually changed.
+      const head = await codexa.gitHeadContent(rootRef.current, filePath).catch(() => '')
+      const diskContent = await codexa.readFile(absPath).catch(() => '')
+      setDiff({ id: ++diffSeqRef.current, path: absPath, before: head, after: diskContent })
+      setActiveTab('diff')
+    } catch {
+      void openFile(`${rootRef.current}/${filePath}`)
+    }
+  }
 
   // A project switch throws away every open buffer, so ask first when any of
   // them hold unsaved edits. Asked BEFORE the backend switch: once the agent's
@@ -397,7 +426,7 @@ export function CodeWorkspace() {
     async (r: string) => {
       // The same folder again: keep every tab and its edits, just re-read the tree.
       if (r === rootRef.current) {
-        await loadTree(r, false)
+        refreshTree()
         return
       }
       for (const p of openFilesRef.current) {
@@ -416,10 +445,10 @@ export function CodeWorkspace() {
       setActiveTab('file')
       rootRef.current = r
       setRoot(r)
-      setTree([])
-      await loadTree(r, false)
+      // The explorer re-lists on its own when the root changes.
+      refreshTree()
     },
-    [loadTree, updateOpenFiles, clearDoc]
+    [refreshTree, updateOpenFiles, clearDoc]
   )
 
   const openProject = useCallback(async () => {
@@ -443,10 +472,9 @@ export function CodeWorkspace() {
   const reopenProject = useCallback(
     async (dir: string) => {
       if (!hasBridge) return
-      setRecentsOpen(false)
       // Already open: re-selecting it is a refresh, not a reset of every tab.
       if (dir === rootRef.current) {
-        await loadTree(dir, false)
+        refreshTree()
         return
       }
       if (!confirmDiscardEdits()) return
@@ -466,7 +494,7 @@ export function CodeWorkspace() {
         pushToast(`Failed to open folder: ${errorText(err, 'unknown error')}`, 'error')
       }
     },
-    [applyRoot, confirmDiscardEdits, loadTree]
+    [applyRoot, confirmDiscardEdits, refreshTree]
   )
 
   // Restore the last-opened project on mount so the code workspace resumes where
@@ -510,6 +538,16 @@ export function CodeWorkspace() {
       updateOpenFiles((prev) =>
         prev.includes(path) ? prev : capOpenFiles([...prev, path], buffersRef.current, [activePathRef.current, path])
       )
+      // A media file is never opened as TEXT: Monaco would show the raw bytes
+      // (a PNG as mojibake, an MP4 as a wall of nulls). It gets the preview
+      // surface instead, which fetches the bytes and renders them.
+      // `showDoc` (not a bare setActivePath) so the active path and its text
+      // still move together.
+      if (mediaKindForPath(path)) {
+        showDoc(path, '')
+        setActiveTab('file')
+        return
+      }
       // Already open with an in-memory buffer → restore it (keeps unsaved edits).
       // Synchronous, so a caller batching other state updates gets no empty frame.
       // Then check disk in the background: the tab may have been changed behind
@@ -552,6 +590,46 @@ export function CodeWorkspace() {
       setActiveTab('file')
     },
     [updateOpenFiles, showDoc, clearDoc, scheduleReconcile]
+  )
+
+  // Show a file in the OS file manager (the explorer's "reveal" action).
+  const revealInFolder = useCallback((path: string) => {
+    if (!hasBridge || typeof codexa.revealInFolder !== 'function') return
+    void codexa.revealInFolder(path).catch((err) => {
+      pushToast(`Couldn't reveal ${basename(path)}: ${errorText(err, 'failed')}`, 'error')
+    })
+  }, [])
+
+  // A file renamed from the explorer: the open tab (and any unsaved edits)
+  // FOLLOWS the rename. Left behind, the tab would still point at the old
+  // path, and saving it would re-create the file the user just renamed.
+  const handleRenamed = useCallback(
+    (from: string, to: string) => {
+      const buf = buffersRef.current.get(from)
+      if (!buf) return // not open here — nothing to carry over
+      buffersRef.current.delete(from)
+      bumpEpoch(baseEpochRef.current, from)
+      conflictNotedRef.current.delete(from)
+      buffersRef.current.set(to, buf)
+      bumpEpoch(baseEpochRef.current, to)
+      updateOpenFiles((prev) => prev.map((p) => (p === from ? to : p)))
+      setDirtyPaths((prev) => {
+        if (!prev.has(from)) return prev
+        const next = new Set(prev)
+        next.delete(from)
+        next.add(to)
+        return next
+      })
+      if (activePathRef.current === from) {
+        // showDoc moves the active path and its text together (the invariant
+        // the editor's model depends on).
+        showDoc(to, buf.text)
+      }
+      // The Monaco model is keyed by path — the old one belongs to a file that
+      // no longer exists.
+      disposeEditorModel(from)
+    },
+    [showDoc, updateOpenFiles]
   )
 
   const closeFile = useCallback(
@@ -686,20 +764,24 @@ export function CodeWorkspace() {
       // the file after it succeeds to compute the real "after".
       if (e.type === 'tool_call' && (e.name === 'write_file' || e.name === 'edit_file') && typeof e.input?.path === 'string') {
         const abs = resolveAbs(e.input.path)
-        const before = buffersRef.current.get(abs)?.text ?? ''
+        // NOTE: the pre-write content is NOT read here. By the time this event
+        // reaches the renderer the write has usually already landed, so a
+        // renderer-side read returns the NEW content (which is why the diff
+        // used to be empty and every click said "no recorded change"). The
+        // tool carries the real "before" in its diff event instead.
         const reread = e.name === 'edit_file'
         const after = !reread && typeof e.input.content === 'string' ? e.input.content : ''
-        // BOUNDED. Each entry holds the file's FULL text twice (before + after), and
-        // it is only released when the matching `tool_result` arrives — so every
+        // BOUNDED. Each entry holds the file's FULL text (after) and it is
+        // only released when the matching `tool_result` arrives — so every
         // write whose result never came (cancelled turn, crashed task, dropped
-        // event) pinned two copies of a file in memory for the life of the window.
+        // event) pinned a copy of a file in memory for the life of the window.
         // Evicting the oldest is safe: a diff we never got a result for is one we
         // are never going to render.
         if (pendingWritesRef.current.size >= MAX_PENDING_WRITES) {
           const oldest = pendingWritesRef.current.keys().next().value
           if (oldest !== undefined) pendingWritesRef.current.delete(oldest)
         }
-        pendingWritesRef.current.set(e.toolId, { path: abs, before, after, reread })
+        pendingWritesRef.current.set(e.toolId, { path: abs, after, reread })
       } else if (e.type === 'tool_result') {
         const pend = pendingWritesRef.current.get(e.toolId)
         if (!pend) return
@@ -723,10 +805,6 @@ export function CodeWorkspace() {
               ? prev
               : capOpenFiles([...prev, pend.path], buffersRef.current, [activePathRef.current, pend.path])
           )
-          if (pend.before !== after) {
-            setDiff({ id: ++diffSeqRef.current, path: pend.path, before: pend.before, after })
-            setActiveTab('diff')
-          }
           refreshTree()
         }
         if (pend.reread) {
@@ -745,13 +823,242 @@ export function CodeWorkspace() {
     })
   }, [resolveAbs, refreshTree, takeDiskVersion, scheduleReconcile, updateOpenFiles])
 
-  // Reveal a file the agent is working on (invoked from the tool rows).
-  const revealAgentFile = useCallback((p: string) => { void openFile(resolveAbs(p)) }, [openFile, resolveAbs])
+  // The pending "reveal this line" — set when a file is opened from a tool
+  // card, applied once the editor has the file's model (the Monaco wrapper
+  // mounts asynchronously, so the line cannot be set at the moment of the open).
+  const pendingReveal = useRef<{ path: string; line: number } | null>(null)
 
-  const saveFile = useCallback(async () => {
-    const path = activePathRef.current
-    if (!path) return
+  // Put the cursor on a pending line and centre it.
+  //
+  // WHY IT IS NOT A ONE-SHOT: the Monaco wrapper keeps the editor INSTANCE
+  // alive across tab switches (it swaps the model instead of remounting), so
+  // `onMount` fired only for the FIRST file opened in the session. Opening a
+  // file that was already open in another tab switched the model and left the
+  // cursor wherever it was — the owner saw the file and had to hunt for the
+  // change. Applying the reveal whenever the ACTIVE file matches the pending
+  // one covers both cases (a fresh mount and a model swap).
+  const applyPendingReveal = useCallback((ed: Parameters<OnMount>[0] | null): void => {
+    const pending = pendingReveal.current
+    if (!pending || !ed) return
+    const place = (): boolean => {
+      try {
+        // No model yet (the wrapper swaps it a tick after the path change) —
+        // leave the pending in place and try again.
+        if (!ed.getModel()) return false
+        ed.setPosition({ lineNumber: pending.line, column: 1 })
+        ed.revealLineInCenter(pending.line)
+        return true
+      } catch (err) {
+        // The editor has no model yet (the wrapper swaps it a tick after the
+        // path change) — leave the pending in place; the retry lands it.
+        swallow(err, 'ui.editor_reveal_failed', {}, 'warn')
+        return false
+      }
+    }
+    if (!place()) return
+    if (pendingReveal.current === pending) pendingReveal.current = null
+  }, [])
+
+  // Apply a pending reveal whenever the shown file changes — the model-swap
+  // path (the editor is already mounted, so no mount event ever fires).
+  useEffect(() => {
+    const pending = pendingReveal.current
+    if (!pending || pending.path !== activePath) return
+    const ed = editorRef.current
+    if (!ed) return
+    applyPendingReveal(ed)
+    // The model swap lands a tick after the path change, so the position is
+    // re-applied once the new model is in place.
+    const timer = setTimeout(() => applyPendingReveal(editorRef.current), 80)
+    return () => clearTimeout(timer)
+  }, [activePath, content, applyPendingReveal])
+
+  // Reveal a file the agent is working on (invoked from the tool rows). When
+  // the card knows WHICH line the agent changed, the editor lands on it.
+  const revealAgentFile = useCallback(
+    (p: string, line?: number) => {
+      const abs = resolveAbs(p)
+      if (line && line > 0) {
+        pendingReveal.current = { path: abs, line }
+        // The file may already be the ACTIVE one (the editor is mounted) —
+        // then there is nothing to wait for, and the line is set right away.
+        const ed = editorRef.current
+        if (ed && activePathRef.current === abs) applyPendingReveal(ed)
+      }
+      void openFile(abs)
+    },
+    [openFile, resolveAbs, applyPendingReveal]
+  )
+
+  // The past code sessions (for the Migrate action).
+  const loadCodeSessions = useCallback(async () => {
+    if (!hasBridge || typeof codexa.listSessions !== 'function') return
+    try {
+      const list = await codexa.listSessions(30)
+      setCodeSessions((list ?? []).filter((s) => s.workspace === 'code' && !s.parentSessionId))
+    } catch (err) {
+      swallow(err, 'ui.code_sessions_failed', {}, 'warn')
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!sessionsOpen) return
+    void loadCodeSessions()
+  }, [sessionsOpen, loadCodeSessions])
+
+  /**
+   * Migrate a past session into the working session: the backend digests that
+   * transcript and appends it to the working session's CONTEXT — no turn is
+   * started, so a running agent is never interrupted.
+   */
+  /**
+   * OPEN a past session: restore its exact persisted history and bind the
+   * workspace to it.
+   *
+   * WHY THIS EXISTS: the session panel only offered "Migrate", which injects
+   * a summary of the past session into the CURRENT one. There was no way to
+   * actually OPEN a past session from the Code workspace — the user could not
+   * go back to a conversation they had started. This is the missing half.
+   *
+   * The backend does the real work: `restoreSession` hydrates the transcript,
+   * marks the session active for the workspace, and emits `session:history`,
+   * which rebuilds the timeline. The `shownSessionId` in the timeline reducer
+   * then filters out any event belonging to a DIFFERENT session, so a run
+   * that is still streaming in another session cannot bleed into this one.
+   *
+   * The stale-response guard matters here: clicking session A then session B
+   * fires two restores. The second must win even if the first resolves later.
+   * `restoreSeqRef` makes the comparison explicit, and the guard is applied
+   * again at the point the timeline is rebuilt (the backend's own ordering).
+   */
+  const restoreSeqRef = useRef(0)
+  const [restoringSession, setRestoringSession] = useState<string | null>(null)
+  /**
+   * The id of the session whose transcript is currently on screen.
+   *
+   * The backend knows this, but the renderer needs it too — it is the
+   * migration DESTINATION, and it must be captured at the moment the owner
+   * clicks, not resolved later.
+   */
+  const shownSessionIdRef = useRef<string | null>(null)
+  // Keep the ref in step with the hook's value: the hook owns the truth (it
+  // sees every session:history / session:created / session:deleted event),
+  // and the ref is what the migrate handler reads at the moment of the click.
+  useEffect(() => {
+    shownSessionIdRef.current = shownSessionId ?? null
+  }, [shownSessionId])
+  const openSession = useCallback(async (s: SessionEntry) => {
+    if (!hasBridge) return
+    const seq = ++restoreSeqRef.current
+    setRestoringSession(s.id)
+    try {
+      await codexa.restoreSession(s.id)
+      // A slower restore for an earlier session must NOT clear the panel the
+      // user is now looking at.
+      if (seq !== restoreSeqRef.current) return
+      setSessionsOpen(false)
+    } catch (err) {
+      if (seq !== restoreSeqRef.current) return
+      pushToast(`Couldn't open "${s.title || 'session'}": ${errorText(err, 'restore failed')}`, 'error')
+    } finally {
+      if (seq === restoreSeqRef.current) setRestoringSession(null)
+    }
+  }, [])
+
+  const migrateSession = useCallback(async (s: SessionEntry) => {
+    setMigrating(s.id)
+    try {
+      // The destination is the session the user is LOOKING AT, captured at the
+      // moment they clicked. Passing it explicitly means a session switch while
+      // the summary is being written cannot redirect the handover into an
+      // unrelated conversation.
+      const destination = shownSessionIdRef.current
+      const res = await codexa.migrateSession(s.id, 'code', s.title, destination ?? undefined)
+      pushToast(
+        res.ok ? `Migrated "${s.title || 'session'}" into this session's context` : res.message,
+        res.ok ? 'info' : 'error'
+      )
+      if (res.ok) setSessionsOpen(false)
+    } catch (err) {
+      pushToast(`Migration failed: ${errorText(err, 'failed')}`, 'error')
+    } finally {
+      setMigrating(null)
+    }
+  }, [])
+
+  // Open the REAL change behind a tool card's +N / -M badge — the diff of what
+  // the agent did to that file, on demand (it is never shown automatically).
+  const showAgentDiff = useCallback(
+    (p: string, toolId?: string) => {
+      const abs = resolveAbs(p)
+      // Find the recorded change FOR THIS EDIT. The same file can be edited
+      // several times in a session and every edit has its own before/after, so
+      // looking it up by path alone opened the FIRST edit of that file — the
+      // counts on the card and the diff that appeared then disagreed.
+      //
+      // The RECORD is looked up first, and the two SIDES of it second: a
+      // record whose text was not kept (the file was too large to carry, or
+      // the durable copy shed it) still KNOWS the counts — so reporting "no
+      // recorded change" for it was a lie the owner could disprove with the
+      // badge right next to the toast.
+      let record: { path: string; added: number; removed: number; before?: string; after?: string } | undefined
+      for (const task of codeTasks) {
+        for (const item of task.items) {
+          if (item.kind !== 'tool') continue
+          if (toolId && item.toolId !== toolId) continue
+          const hit = item.diffs.find((d) => resolveAbs(d.path) === abs)
+          if (hit) {
+            record = hit
+            break
+          }
+        }
+        if (record) break
+      }
+      if (!record) {
+        // Nothing recorded for this edit (a path outside this project, or a
+        // tool that reports no change). Open the file rather than dead-ending
+        // on a toast — the owner asked to see the file.
+        pushToast('No recorded change for that file — opening it', 'info')
+        void openFile(abs)
+        return
+      }
+      const before = record.before
+      const after = record.after
+      if (before === undefined) {
+        // The change WAS recorded (the card is showing its +N/-M) but the file
+        // was too large to keep a copy of, so there is nothing to diff
+        // against. Say exactly that.
+        pushToast(
+          `No copy of ${basename(abs)} was kept (too large to store) — the agent changed ` +
+            `+${record.added}/-${record.removed} lines. Opening it.`,
+          'info'
+        )
+        void openFile(abs)
+        return
+      }
+      const show = (afterText: string): void => {
+        setDiff({ id: ++diffSeqRef.current, path: abs, before, after: afterText })
+        setActiveTab('diff')
+      }
+      // The "after" the tool recorded is the file as it was right after THAT
+      // edit; the file on disk may have moved on since.
+      if (after !== undefined) {
+        show(after)
+        return
+      }
+      void codexa
+        .readFile(abs)
+        .then(show)
+        .catch((err) => pushToast(`Couldn't read ${basename(abs)}: ${errorText(err, 'failed')}`, 'error'))
+    },
+    [codeTasks, resolveAbs]
+  )
+
+  // Write ONE open file to disk (conflict-checked). Shared by Save and Save All,
+  // so both go through the same epoch/confirm/chain rules — never two writers.
+  const saveOneFile = useCallback(async (path: string, silent: boolean): Promise<'saved' | 'skipped' | 'kept' | 'failed'> => {
     const prev = saveChainRef.current.get(path) ?? Promise.resolve()
+    let outcome: 'saved' | 'skipped' | 'kept' | 'failed' = 'skipped'
     const run = prev.then(async () => {
       // Read at write time (not click time), so a queued save writes the latest text.
       const buf = buffersRef.current.get(path)
@@ -773,6 +1080,7 @@ export function CodeWorkspace() {
         // Nothing unsaved. Pick up whatever changed on disk rather than writing
         // the old text back over it — unless an agent write landed meanwhile.
         if (onDisk !== null && epochOf(baseEpochRef.current, path) === epoch) takeDiskVersion(path, onDisk)
+        outcome = 'skipped'
         return
       }
       if (
@@ -783,12 +1091,14 @@ export function CodeWorkspace() {
         )
       ) {
         pushToast(`Not saved — ${basename(path)} keeps the version on disk, and your edits stay open here`, 'info')
+        outcome = 'kept'
         return
       }
       try {
         await codexa.writeFile(path, text)
       } catch (err) {
         pushToast(`Failed to save ${basename(path)}: ${errorText(err, 'write failed')}`, 'error')
+        outcome = 'failed'
         return
       }
       // Disk now holds `text`: that is the buffer's new base. Anything typed
@@ -798,12 +1108,84 @@ export function CodeWorkspace() {
       bumpEpoch(baseEpochRef.current, path)
       conflictNotedRef.current.delete(path)
       syncDirty(path)
-      pushToast(`Saved ${basename(path)}`, 'success', 1800)
+      if (!silent) pushToast(`Saved ${basename(path)}`, 'success', 1800)
+      outcome = 'saved'
     })
     saveChainRef.current.set(path, run)
     await run
     if (saveChainRef.current.get(path) === run) saveChainRef.current.delete(path)
+    return outcome
   }, [syncDirty, takeDiskVersion])
+
+  const saveFile = useCallback(async () => {
+    const path = activePathRef.current
+    if (!path) return
+    await saveOneFile(path, false)
+  }, [saveOneFile])
+
+  // Save every open tab with unsaved edits, in tab order. One toast at the end
+  // (not one per file) so a 20-file save doesn't spam; conflicts still ask per
+  // file via saveOneFile. Sequential — parallel writes through two save chains
+  // to the same path would interleave.
+  const saveAllFiles = useCallback(async () => {
+    const dirtyList = openFilesRef.current.filter((p) => isDirty(buffersRef.current.get(p)))
+    if (dirtyList.length === 0) {
+      pushToast('Nothing to save — every open file already matches disk', 'info', 1800)
+      return
+    }
+    let saved = 0
+    let failed = 0
+    for (const p of dirtyList) {
+      const outcome = await saveOneFile(p, true)
+      if (outcome === 'saved') saved++
+      else if (outcome === 'failed') failed++
+    }
+    if (failed > 0) pushToast(`Save All: ${saved} saved, ${failed} failed`, 'error')
+    else pushToast(`Saved ${saved} file${saved === 1 ? '' : 's'}`, 'success', 1800)
+  }, [saveOneFile])
+
+  // Close every tab except the one on screen (dirty tabs still confirm first).
+  // A long agent run can open dozens of tabs; this is the one-click way back.
+  const closeOtherFiles = useCallback(() => {
+    const active = activePathRef.current
+    for (const p of [...openFilesRef.current]) {
+      if (p === active) continue
+      if (isDirty(buffersRef.current.get(p))) {
+        const ok = window.confirm(`Discard unsaved changes to ${basename(p)}?`)
+        if (!ok) continue
+      }
+      buffersRef.current.delete(p)
+      bumpEpoch(baseEpochRef.current, p)
+      conflictNotedRef.current.delete(p)
+      disposeEditorModel(p)
+    }
+    setDirtyPaths((prev) => {
+      const next = new Set<string>()
+      if (active && prev.has(active)) next.add(active)
+      return next
+    })
+    updateOpenFiles((prev) => prev.filter((p) => p === active))
+  }, [updateOpenFiles])
+
+  // Close every open tab (dirty tabs still confirm first). The editor shows the
+  // empty state afterwards — never a closed file's text under no tab.
+  const closeAllFiles = useCallback(() => {
+    for (const p of [...openFilesRef.current]) {
+      if (isDirty(buffersRef.current.get(p))) {
+        const ok = window.confirm(`Discard unsaved changes to ${basename(p)}?`)
+        if (!ok) return
+      }
+    }
+    for (const p of openFilesRef.current) {
+      buffersRef.current.delete(p)
+      bumpEpoch(baseEpochRef.current, p)
+      conflictNotedRef.current.delete(p)
+      disposeEditorModel(p)
+    }
+    updateOpenFiles(() => [])
+    setDirtyPaths(new Set())
+    clearDoc()
+  }, [updateOpenFiles, clearDoc])
 
   // Root element, to tell whether this (always-mounted) view is on screen.
   const viewRef = useRef<HTMLDivElement>(null)
@@ -816,17 +1198,24 @@ export function CodeWorkspace() {
         // dashboard or Settings. Only act while the view is actually visible.
         if (!viewRef.current || viewRef.current.getClientRects().length === 0) return
         e.preventDefault()
-        void saveFile()
+        if (e.shiftKey) void saveAllFiles()
+        else void saveFile()
       }
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [saveFile])
+  }, [saveFile, saveAllFiles])
 
   const sendToCode = (text: string, ctx?: { webSearch?: boolean }, attachments?: import('@shared/ipc').ChatAttachment[]) => {
     if (!hasBridge) return
     const finalText = ctx?.webSearch ? `Use web search to answer this: ${text}` : text
-    void codexa.sendTaskToWorkspace('code', finalText, attachments).catch(() => pushToast('Failed to send', 'error'))
+    // The REAL reason matters: an unsupported attachment (a video, an audio
+    // file) is rejected by the gateway with a precise message, and the generic
+    // toast threw it away — the user lost their prompt and was told only that
+    // the send failed.
+    void codexa
+      .sendTaskToWorkspace('code', finalText, attachments)
+      .catch((err: unknown) => pushToast(`Failed to send: ${errorText(err, 'unknown error')}`, 'error', 7000))
   }
 
   // Start a fresh code conversation: creates a new code session (which resets
@@ -876,23 +1265,65 @@ export function CodeWorkspace() {
   const resizeTeardownRef = useRef<(() => void) | null>(null)
 
   // Drag-to-resize the agent panel / file tree. Editor takes the remaining space.
+  // OPTIMIZED for 120 FPS buttery smoothness:
+  // Updates CSS variables (--code-agent-w, --code-tree-w) directly on viewRef.current
+  // inside requestAnimationFrame without triggering heavy React re-renders of Monaco,
+  // FileTree, or MessageList. The final clamped width is committed to state on mouseup.
   const startResize = useCallback((which: 'agent' | 'tree', e: ReactMouseEvent) => {
     e.preventDefault()
     const startX = e.clientX
     const startAgent = agentW
     const startTree = treeW
+    let latestW = which === 'agent' ? startAgent : startTree
+    let rafId: number | null = null
+
+    const container = viewRef.current
+    if (container) {
+      container.classList.add('cdx-code--resizing')
+    }
+
     const onMove = (ev: MouseEvent) => {
       const dx = ev.clientX - startX
-      if (which === 'agent') setAgentW(clampW(startAgent + dx, 260, 620))
-      else setTreeW(clampW(startTree + dx, 160, 520))
+      if (which === 'agent') {
+        latestW = clampW(startAgent + dx, 260, 620)
+        if (container) {
+          if (rafId !== null) cancelAnimationFrame(rafId)
+          rafId = requestAnimationFrame(() => {
+            container.style.setProperty('--code-agent-w', `${latestW}px`)
+            rafId = null
+          })
+        }
+      } else {
+        latestW = clampW(startTree + dx, 160, 520)
+        if (container) {
+          if (rafId !== null) cancelAnimationFrame(rafId)
+          rafId = requestAnimationFrame(() => {
+            container.style.setProperty('--code-tree-w', `${latestW}px`)
+            rafId = null
+          })
+        }
+      }
     }
+
     const onUp = () => {
+      if (rafId !== null) cancelAnimationFrame(rafId)
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
       document.body.style.cursor = ''
       document.body.style.userSelect = ''
+      if (container) {
+        container.classList.remove('cdx-code--resizing')
+      }
       resizeTeardownRef.current = null
+
+      // Commit to React state and persist once on release
+      if (which === 'agent') setAgentW(latestW)
+      else setTreeW(latestW)
+
+      // Signal Monaco editor to update its layout cleanly
+      window.dispatchEvent(new Event('resize'))
     }
+
     resizeTeardownRef.current = onUp
     document.body.style.cursor = 'col-resize'
     document.body.style.userSelect = 'none'
@@ -927,96 +1358,50 @@ export function CodeWorkspace() {
         <div className="cdx-code__sidebar-head">
           <span className="cdx-code__sidebar-title">{root ? basename(root) : 'Explorer'}</span>
           <div className="cdx-code__sidebar-actions">
-            {recents.length > 0 && (
-              <div className="cdx-code__recents-wrap">
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  iconOnly
-                  onClick={() => setRecentsOpen((v) => !v)}
-                  aria-label="Recent projects"
-                  aria-expanded={recentsOpen}
-                >
-                  <History size={14} />
-                </Button>
-                {recentsOpen && (
-                  <>
-                    <div className="cdx-code__recents-backdrop" onClick={() => setRecentsOpen(false)} />
-                    <div className="cdx-code__recents-menu" role="menu">
-                      <span className="cdx-code__recents-label">Recent projects</span>
-                      <ul className="cdx-code__recents-list">
-                        {recents.map((dir) => (
-                          <li key={dir}>
-                            <button
-                              type="button"
-                              role="menuitem"
-                              className={`cdx-code__recent ${dir === root ? 'active' : ''}`}
-                              onClick={() => void reopenProject(dir)}
-                              title={dir}
-                            >
-                              <FolderOpen size={13} className="cdx-code__recent-ic" />
-                              <span className="cdx-code__recent-name">{basename(dir)}</span>
-                              <span className="cdx-code__recent-dir">{parentDir(dir)}</span>
-                            </button>
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  </>
-                )}
-              </div>
-            )}
-            {root && (
-              <Button
-                size="xs"
-                variant="ghost"
-                iconOnly
-                onClick={() => void loadTree(root, false)}
-                aria-label="Refresh file tree"
-                title="Refresh file tree"
-              >
-                <RefreshCw size={14} />
-              </Button>
-            )}
-            <Button size="xs" variant="ghost" iconOnly onClick={openProject} aria-label="Open project">
-              <FolderOpen size={14} />
+            {/* One NAMED control. Everything else (new file, new folder,
+                refresh, hidden files, details, collapse/expand, the recent
+                projects) lives in the explorer's categorised Actions menu —
+                a row of unlabelled icons ate the sidebar's width and said
+                nothing about what they did. */}
+            <Button size="xs" variant="outline" onClick={() => void openProject()} title="Open another folder">
+              Open folder
             </Button>
           </div>
         </div>
-        <div className="cdx-code__tree-scroll">
-          {tree.length === 0 ? (
-            <div className="cdx-code__empty">
-              <FolderOpen size={22} />
-              <p>{root ? 'This folder is empty' : 'No project open'}</p>
-              <Button size="sm" variant="outline" onClick={openProject}>
-                Open folder
-              </Button>
-              {recents.length > 0 && (
-                <div className="cdx-code__recents-empty">
-                  <span className="cdx-code__recents-label">Recent</span>
-                  <ul className="cdx-code__recents-list">
-                    {recents.map((dir) => (
-                      <li key={dir}>
-                        <button
-                          type="button"
-                          className="cdx-code__recent"
-                          onClick={() => void reopenProject(dir)}
-                          title={dir}
-                        >
-                          <FolderOpen size={13} className="cdx-code__recent-ic" />
-                          <span className="cdx-code__recent-name">{basename(dir)}</span>
-                          <span className="cdx-code__recent-dir">{parentDir(dir)}</span>
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-            </div>
-          ) : (
-            <Tree nodes={tree} depth={0} onOpen={openFile} activePath={activePath} />
-          )}
-        </div>
+        <Explorer
+          ref={explorerRef}
+          root={root}
+          activePath={activePath}
+          onOpenFile={(p) => void openFile(p)}
+          onRenamed={handleRenamed}
+          recents={recents}
+          onOpenRecent={(dir) => void reopenProject(dir)}
+          onOpenProject={() => void openProject()}
+          refreshToken={treeToken}
+          emptyExtra={
+            recents.length > 0 ? (
+              <div className="cdx-code__recents-empty">
+                <span className="cdx-code__recents-label">Recent</span>
+                <ul className="cdx-code__recents-list">
+                  {recents.map((dir) => (
+                    <li key={dir}>
+                      <button
+                        type="button"
+                        className="cdx-code__recent"
+                        onClick={() => void reopenProject(dir)}
+                        title={dir}
+                      >
+                        <FolderOpen size={13} className="cdx-code__recent-ic" />
+                        <span className="cdx-code__recent-name">{basename(dir)}</span>
+                        <span className="cdx-code__recent-dir">{parentDir(dir)}</span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null
+          }
+        />
       </aside>
 
       <main className="cdx-code__main">
@@ -1031,7 +1416,7 @@ export function CodeWorkspace() {
               onClick={() => void openFile(p)}
               onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void openFile(p) } }}
             >
-              <FileIcon size={12} />
+              <FileTabIcon path={p} />
               <span className="cdx-code__tab-name">{basename(p)}</span>
               {dirtyPaths.has(p) && <span className="cdx-code__tab-dirty" aria-label="Unsaved changes" />}
               <button
@@ -1141,6 +1526,46 @@ export function CodeWorkspace() {
             <Boxes size={12} />
             <span className="cdx-code__tab-name">Swarm</span>
           </div>
+          {gitStatus?.isRepo && (
+            <div
+              role="tab"
+              tabIndex={0}
+              aria-selected={activeTab === 'git'}
+              className={`cdx-code__tab cdx-code__tab--browser ${activeTab === 'git' ? 'active' : ''}`}
+              onClick={() => { setActiveTab('git'); void loadGitStatus() }}
+              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setActiveTab('git') } }}
+              title={`Git branch: ${gitStatus.branch} (${gitStatus.files.length} changed file${gitStatus.files.length === 1 ? '' : 's'})`}
+            >
+              <GitBranch size={12} />
+              <span className="cdx-code__tab-name">
+                Git: {gitStatus.branch} {gitStatus.files.length > 0 ? `(${gitStatus.files.length})` : ''}
+              </span>
+            </div>
+          )}
+          {/* Bulk tab actions: a long agent run opens dozens of tabs — one click
+              back to one tab (dirty tabs still confirm first, see close helpers). */}
+          {openFiles.length > 1 && (
+            <div className="cdx-code__tabs-actions">
+              <button
+                type="button"
+                className="cdx-code__tabs-action"
+                onClick={closeOtherFiles}
+                title="Close every tab except the one on screen"
+                aria-label="Close other tabs"
+              >
+                Close others
+              </button>
+              <button
+                type="button"
+                className="cdx-code__tabs-action"
+                onClick={closeAllFiles}
+                title="Close every open tab"
+                aria-label="Close all tabs"
+              >
+                Close all
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="cdx-code__editor-head">
@@ -1149,9 +1574,11 @@ export function CodeWorkspace() {
               ? 'Agent Browser'
               : activeTab === 'swarm'
                 ? 'Swarm'
-                : activeTab === 'diff' && diff
-                  ? `${basename(diff.path)} — agent changes`
-                  : activePath ? basename(activePath) : 'No file'}
+                : activeTab === 'git'
+                  ? `Git Changes (${gitStatus?.branch || 'HEAD'})`
+                  : activeTab === 'diff' && diff
+                    ? `${basename(diff.path)} — agent changes`
+                    : activePath ? basename(activePath) : 'No file'}
             {activeTab === 'file' && dirty && <span className="cdx-code__dirty" aria-label="Unsaved changes" />}
           </span>
           <div className="cdx-code__editor-actions">
@@ -1177,6 +1604,19 @@ export function CodeWorkspace() {
             <Button size="xs" variant="ghost" leading={<Save size={13} />} disabled={activeTab === 'browser' || !activePath || !dirty} onClick={saveFile}>
               Save
             </Button>
+            {/* Tab-strip overflow actions: the batch tab operations live here so
+                the per-tab close buttons are not the only way to manage a
+                dozen agent-opened tabs. Save All is enabled exactly when dirty
+                tabs exist; the close actions confirm per dirty tab inside. */}
+            <Button size="xs" variant="ghost" disabled={dirtyCount === 0} onClick={() => void saveAllFiles()} aria-label={`Save all files (${dirtyCount} unsaved)`} title={dirtyCount > 0 ? `Save all (${dirtyCount} unsaved)` : 'Save all (nothing unsaved)'}>
+              Save all
+            </Button>
+            <Button size="xs" variant="ghost" disabled={openFiles.length <= 1} onClick={closeOtherFiles} aria-label="Close other tabs" title="Close every tab except the one on screen">
+              Close others
+            </Button>
+            <Button size="xs" variant="ghost" disabled={openFiles.length === 0} onClick={closeAllFiles} aria-label="Close all tabs" title="Close every tab">
+              Close all
+            </Button>
           </div>
         </div>
 
@@ -1185,6 +1625,75 @@ export function CodeWorkspace() {
             <SwarmPanel root={root} />
           ) : activeTab === 'browser' ? (
             <BrowserView workspace="code" />
+          ) : activeTab === 'git' && gitStatus ? (
+            <div className="cdx-code__git-pane" style={{ padding: 20, overflowY: 'auto', height: '100%', color: 'var(--cdx-text-primary)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <GitBranch size={16} color="var(--cdx-accent-400, #7aa2f7)" />
+                  <span style={{ fontWeight: 600, fontSize: 14 }}>Branch: {gitStatus.branch}</span>
+                  <span style={{ fontSize: 12, opacity: 0.7 }}>
+                    ({gitStatus.clean ? 'clean working tree' : `${gitStatus.files.length} changed file${gitStatus.files.length === 1 ? '' : 's'}`})
+                  </span>
+                </div>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <Button size="xs" variant="ghost" onClick={() => void loadGitStatus()}>
+                    <RefreshCw size={12} /> Refresh
+                  </Button>
+                  {!gitStatus.clean && (
+                    <Button size="xs" variant="outline" onClick={() => void handleGitRestoreAll()}>
+                      <RotateCcw size={12} /> Restore All
+                    </Button>
+                  )}
+                </div>
+              </div>
+
+              {gitStatus.clean ? (
+                <div style={{ padding: 32, textAlign: 'center', opacity: 0.6, fontSize: 13 }}>
+                  No uncommitted changes in working tree.
+                </div>
+              ) : (
+                <ul style={{ listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {gitStatus.files.map((f) => (
+                    <li
+                      key={f.path}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        padding: '8px 12px',
+                        borderRadius: 6,
+                        background: 'rgba(255, 255, 255, 0.04)',
+                        border: '1px solid rgba(255, 255, 255, 0.06)'
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }} onClick={() => void handleViewGitDiff(f.path)}>
+                        <span
+                          style={{
+                            fontSize: 10,
+                            fontWeight: 700,
+                            padding: '2px 5px',
+                            borderRadius: 3,
+                            background: f.status === 'modified' ? 'rgba(234, 179, 8, 0.2)' : f.status === 'added' ? 'rgba(34, 197, 94, 0.2)' : f.status === 'deleted' ? 'rgba(239, 68, 68, 0.2)' : 'rgba(59, 130, 246, 0.2)',
+                            color: f.status === 'modified' ? '#eab308' : f.status === 'added' ? '#22c55e' : f.status === 'deleted' ? '#ef4444' : '#3b82f6'
+                          }}
+                        >
+                          {f.status.toUpperCase().slice(0, 1)}
+                        </span>
+                        <span style={{ fontSize: 12, fontFamily: 'monospace' }}>{f.path}</span>
+                      </div>
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <Button size="xs" variant="ghost" onClick={() => void handleViewGitDiff(f.path)}>
+                          <GitCompare size={12} /> Diff
+                        </Button>
+                        <Button size="xs" variant="ghost" onClick={() => void handleGitRestoreFile(f.path)}>
+                          <RotateCcw size={12} /> Restore
+                        </Button>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
           ) : activeTab === 'files' && fileCtrl.file ? (
             <FileViewerPane file={fileCtrl.file} onClose={fileCtrl.close} workspace="code" />
           ) : activeTab === 'whiteboard' ? (
@@ -1203,6 +1712,26 @@ export function CodeWorkspace() {
               original={diff.before}
               modified={diff.after}
               loading={<div className="cdx-code__editor-empty"><Loader2 size={20} className="cdx-spin" /><p>Loading diff…</p></div>}
+              onMount={(editor) => {
+                // REVEAL THE CHANGE. The diff widget opens at the top of the
+                // file, so the owner had to hunt for the lines the agent
+                // touched. Jump both sides to the first changed line.
+                const revealFirst = (): void => {
+                  const changes = editor.getLineChanges?.() ?? []
+                  const first = changes[0]
+                  if (!first) return
+                  const original = editor.getOriginalEditor?.()
+                  const modified = editor.getModifiedEditor?.()
+                  original?.revealLineInCenter(first.originalStartLineNumber)
+                  modified?.revealLineInCenter(first.modifiedStartLineNumber)
+                  original?.setPosition({ lineNumber: first.originalStartLineNumber, column: 1 })
+                  modified?.setPosition({ lineNumber: first.modifiedStartLineNumber, column: 1 })
+                }
+                // The diff is computed asynchronously — reveal once it lands.
+                revealFirst()
+                const sub = editor.onDidUpdateDiff(() => revealFirst())
+                return () => sub.dispose()
+              }}
               options={{
                 readOnly: true,
                 renderSideBySide: false,
@@ -1215,6 +1744,8 @@ export function CodeWorkspace() {
                 renderWhitespace: 'selection'
               }}
             />
+          ) : activePath && mediaKind ? (
+            <MediaPreview path={activePath} kind={mediaKind} onReveal={revealInFolder} />
           ) : activePath ? (
             <Editor
               theme="vs-dark"
@@ -1234,6 +1765,11 @@ export function CodeWorkspace() {
               loading={<div className="cdx-code__editor-empty"><Loader2 size={20} className="cdx-spin" /><p>Loading editor…</p></div>}
               onMount={(ed) => {
                 editorRef.current = ed
+                // A file opened from a tool card: put the cursor on the line
+                // the agent changed (the card knew it). The reveal is also
+                // applied when the shown file changes (a model swap), so this
+                // only has to cover the FIRST mount.
+                applyPendingReveal(ed)
                 ed.onDidDispose(() => {
                   if (editorRef.current === ed) editorRef.current = null
                 })
@@ -1289,6 +1825,9 @@ export function CodeWorkspace() {
 
         <footer className="cdx-code__statusbar">
           <span className="cdx-code__status-item">{fileLang}</span>
+          <span className="cdx-code__status-item" title={`${openFiles.length} open tabs · ${dirtyCount} with unsaved edits`}>
+            {openFiles.length} open{dirtyCount > 0 ? ` · ${dirtyCount} unsaved` : ''}
+          </span>
           <span className="cdx-code__status-spacer" />
           <span className="cdx-code__status-item">{root ? basename(root) : 'no workspace'}</span>
         </footer>
@@ -1301,6 +1840,16 @@ export function CodeWorkspace() {
           <span className="cdx-code__agent-head-spacer" />
           <button
             type="button"
+            className={`cdx-code__agent-sessions-btn ${sessionsOpen ? 'active' : ''}`}
+            onClick={() => setSessionsOpen((v) => !v)}
+            aria-label="Session list"
+            aria-expanded={sessionsOpen}
+            title="Past sessions — open one to continue it, or migrate one into this session's context"
+          >
+            <History size={14} />
+          </button>
+          <button
+            type="button"
             className="cdx-code__agent-newchat"
             onClick={newCodeChat}
             aria-label="New chat"
@@ -1308,12 +1857,48 @@ export function CodeWorkspace() {
           >
             <Plus size={14} />
           </button>
+          {sessionsOpen && (
+            <div className="cdx-code__sessions" role="menu" aria-label="Past sessions">
+              <div className="cdx-code__sessions-head">Past sessions</div>
+              {codeSessions.length === 0 ? (
+                <div className="cdx-code__sessions-empty">No past sessions yet.</div>
+              ) : (
+                codeSessions.map((s) => (
+                  <div key={s.id} className="cdx-code__sessions-row">
+                    <button
+                      type="button"
+                      className="cdx-code__sessions-title cdx-code__sessions-open"
+                      disabled={restoringSession === s.id}
+                      onClick={() => void openSession(s)}
+                      title="Open this session — restore its conversation and continue it"
+                    >
+                      {restoringSession === s.id ? 'Opening…' : s.title || 'Untitled session'}
+                    </button>
+                    <button
+                      type="button"
+                      className="cdx-code__sessions-migrate"
+                      disabled={migrating === s.id}
+                      onClick={() => void migrateSession(s)}
+                      title="Summarise this session and feed it into the working session's context"
+                    >
+                      {migrating === s.id ? 'Migrating…' : 'Migrate'}
+                    </button>
+                  </div>
+                ))
+              )}
+              <div className="cdx-code__sessions-note">
+                <strong>Open</strong> restores that session and continues it. <strong>Migrate</strong>{' '}
+                summarises it and drops it into THIS session&apos;s context — the running agent is never
+                interrupted.
+              </div>
+            </div>
+          )}
         </header>
         <div className="cdx-code__agent-stream" ref={agentStreamRef}>
           {codeTasks.length === 0 ? (
             <p className="cdx-code__agent-empty">Ask the agent to work on your code.</p>
           ) : (
-            <MessageList tasks={codeTasks} onOpenFile={revealAgentFile} revertState={revertState} onRevert={onRevert} />
+            <MessageList tasks={codeTasks} onOpenFile={revealAgentFile} onShowDiff={showAgentDiff} revertState={revertState} onRevert={onRevert} turnOffset={turnOffset} />
           )}
         </div>
         {/* Suppressed while drilled into a subagent — its session owns the whole
@@ -1322,6 +1907,7 @@ export function CodeWorkspace() {
           <>
             <ArtifactsBar scope="code" />
             <div className="cdx-code__agent-composer">
+              <BackgroundCommandsStrip taskId={codeTasks[codeTasks.length - 1]?.taskId} />
               <Composer
                 onSend={(t, ctx, atts) => sendToCode(t, ctx, atts)}
                 placeholder="Ask the code agent…"
@@ -1368,32 +1954,19 @@ function basename(p: string): string {
   return parts[parts.length - 1] ?? p
 }
 
-/** A distinct icon tint per file type so the tree scans quickly (VS Code-ish). */
-function fileIconColor(name: string): string {
-  const ext = name.split('.').pop()?.toLowerCase() ?? ''
-  const map: Record<string, string> = {
-    ts: '#3178c6', tsx: '#3178c6',
-    js: '#f1e05a', jsx: '#f1e05a', mjs: '#f1e05a', cjs: '#f1e05a',
-    json: '#cbcb41',
-    css: '#563d7c', scss: '#c6538c', less: '#1d365d',
-    html: '#e34c26',
-    md: '#519aba', mdx: '#519aba',
-    py: '#3572A5',
-    rs: '#dea584',
-    go: '#00ADD8',
-    sh: '#89e051', bash: '#89e051',
-    yml: '#cb171e', yaml: '#cb171e',
-    toml: '#9c4221',
-    png: '#a074c4', jpg: '#a074c4', jpeg: '#a074c4', gif: '#a074c4', svg: '#ffb13b', webp: '#a074c4',
-    lock: '#8b949e'
-  }
-  return map[ext] ?? '#8b949e'
-}
-
 /** Clamp a panel width to sane min/max bounds. */
 function clampW(v: number, min: number, max: number): number {
   if (!Number.isFinite(v)) return min
   return Math.max(min, Math.min(max, v))
+}
+
+/** The icon on an editor tab — a media file shows its kind, not a generic page. */
+function FileTabIcon({ path }: { path: string }) {
+  const kind = mediaKindForPath(path)
+  if (kind === 'image') return <ImageIcon size={12} />
+  if (kind === 'video') return <Video size={12} />
+  if (kind === 'audio') return <Music size={12} />
+  return <FileIcon size={12} />
 }
 
 /** Open editor tabs retained. */
@@ -1448,29 +2021,4 @@ function capOpenFiles(
     out.push(p)
   }
   return out
-}
-
-/** Map a file path's extension to a Monaco language id. NOT a React hook — the
- *  previous `useLanguage` name tripped the rules-of-hooks linter and misled
- *  readers into thinking it had hook semantics. */
-function languageForPath(path: string | null): string {
-  if (!path) return 'plaintext'
-  const ext = path.split('.').pop()?.toLowerCase() ?? ''
-  const map: Record<string, string> = {
-    ts: 'typescript',
-    tsx: 'typescript',
-    js: 'javascript',
-    jsx: 'javascript',
-    json: 'json',
-    css: 'css',
-    html: 'html',
-    md: 'markdown',
-    py: 'python',
-    rs: 'rust',
-    go: 'go',
-    sh: 'shell',
-    yml: 'yaml',
-    yaml: 'yaml'
-  }
-  return map[ext] ?? 'plaintext'
 }

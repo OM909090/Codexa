@@ -1,0 +1,33 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Codexa Companion - pairing</title>
+<style>
+ body{margin:0;background:#0b0d12;color:#e7e9f0;font:15px/1.6 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+ .wrap{display:flex;gap:28px;align-items:flex-start;padding:28px;flex-wrap:wrap}
+ .cap{max-width:320px}
+ h1{font-size:20px;margin:0 0 4px}
+ .sub{color:#9aa3b2;font-size:13px;margin:0 0 12px}
+ img{width:300px;border-radius:20px;border:1px solid #2e3342;display:block}
+ ul{padding-left:18px;margin:8px 0 0}li{margin:4px 0}
+ code{background:#1a1d27;padding:1px 5px;border-radius:5px;font-size:12px;color:#b3c5ff}
+ .ok{color:#3bd07c;font-weight:600}
+ .tag{display:inline-block;background:#1a1d27;border:1px solid #2e3342;border-radius:8px;padding:4px 9px;margin:3px 4px 0 0;font-size:12px}
+</style></head><body><div class="wrap">
+<div>
+<h1>Pair this phone</h1>
+<p class="sub">Live from the headless Android&nbsp;14 emulator &mdash; <code>ai.codexa.companion</code></p>
+<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==" alt="Codexa pairing screen">
+</div>
+<div class="cap">
+<h1>What this screen proves</h1>
+<p>Running on <code>codexa_phone</code> (API&nbsp;34), headless, KVM-accelerated, captured with <code>adb screencap</code>.</p>
+<ul>
+<li>An <b>unpaired phone opens on pairing</b> &mdash; not a dashboard. Nothing past this gate is reachable without an authoritative gateway.</li>
+<li><b>Background delivery is disclosed before pairing.</b> Force-stop, revoked notifications, battery limits and Do&nbsp;Disturb can all stop a call arriving.</li>
+<li><b>A call is not permission to act.</b> Saying &ldquo;delete the files&rdquo; does not bypass your approval gates.</li>
+<li>The pairing code is <b>single use, 60&nbsp;s</b> &mdash; the server enforces it.</li>
+</ul>
+<p><span class="tag">Verified via accessibility tree, not eyeballed</span>
+<span class="tag">320&times;640</span>
+<span class="tag">Release APK also builds</span></p>
+<p class="ok">Still honest: no audio yet, so nothing rings.</p>
+</div></div></body></html>

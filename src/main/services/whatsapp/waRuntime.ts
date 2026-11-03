@@ -7,6 +7,7 @@ import { homedir } from 'node:os'
 import { createInterface } from 'node:readline'
 import { createLogger, logEvent } from '@shared/logger'
 import { dataSubdir, augmentedPath } from '../../core/paths'
+import { normalizeJid } from '../waJid'
 
 const log = createLogger('whatsapp:runtime')
 
@@ -14,7 +15,7 @@ const log = createLogger('whatsapp:runtime')
  * Bumped whenever the vendored Go/Python source changes so the runtime re-copies
  * the sources into the writable data dir and rebuilds the Go bridge binary.
  */
-const RUNTIME_VERSION = '2026.09-whatsmeow-current-4-origin-react-history'
+const RUNTIME_VERSION = '2026.10-whatsmeow-current-7-fix-group-media-directpath'
 
 /** The stdout sentinel the patched Go bridge prefixes every structured event with. */
 const EVENT_PREFIX = '@@WA_EVT@@ '
@@ -170,6 +171,39 @@ async function resolveGoBin(): Promise<string | null> {
     if (existsSync(c)) return c
   }
   return whichCmd(process.platform === 'win32' ? 'go.exe' : 'go')
+}
+
+/** Record of a media download that failed definitively. */
+export interface WaFailedMediaEntry {
+  chatJid: string
+  messageId: string
+  reason?: string
+  failedAt: number
+}
+
+/**
+ * Detect whether a bridge download decline message represents a definitive
+ * CDN expiration, missing media metadata, or hash mismatch (stale/dead media).
+ */
+export function isStaleMediaDecline(message: string): boolean {
+  if (!message) return false
+  const m = message.toLowerCase()
+  return (
+    m.includes('403') ||
+    m.includes('410') ||
+    m.includes('404') ||
+    m.includes('hash of media') ||
+    m.includes('hash') ||
+    m.includes('incomplete media') ||
+    m.includes('timed out waiting for media retry') ||
+    m.includes('media retry also failed') ||
+    m.includes('not a media message') ||
+    m.includes('unsupported media type') ||
+    m.includes('failed to find message') ||
+    m.includes('download failed with status code') ||
+    m.includes('expired') ||
+    m.includes('directpath')
+  )
 }
 
 /**
@@ -482,6 +516,7 @@ export class WhatsAppMcpRuntime {
   /** Stop the process AND wipe the local session + message store (unlink). */
   async wipe(): Promise<void> {
     await this.stop()
+    WhatsAppMcpRuntime.clearFailedMedia()
     try {
       await rm(join(this.bridgeDir, 'store'), { recursive: true, force: true })
     } catch (err) {
@@ -565,9 +600,161 @@ export class WhatsAppMcpRuntime {
     return this.postJson('history', { chat_jid: chatJid, count })
   }
 
-  /** Download a message's media via the bridge; returns the local file path. */
-  async download(messageId: string, chatJid: string): Promise<string | null> {
-    if (!this.isRunning()) return null
+  /** Download a message's media via the bridge; returns the local file path.
+   *
+   * Retry policy: transport failures (fetch throw / timeout / abort — the
+   * `fetch failed` and `TimeoutError` lines that dominate the logs) are
+   * retried with backoff, because a single 60s attempt turns every transient
+   * bridge hiccup into a lost download. A bridge `success:false` response is
+   * DEFINITIVE (expired on the sender's phone / not a media message) and is
+   * returned immediately — retrying that is pointless.
+   *
+   * Single-flight per message: concurrent callers for the same message share
+   * one attempt instead of stampeding the bridge. */
+  // ── Negative cache / tombstone for permanently failed media downloads ────
+  private static readonly failedMediaCache = new Map<string, WaFailedMediaEntry>()
+  private static readonly failedMessageIds = new Map<string, string>()
+  private static readonly MAX_FAILED_MEDIA_CACHE = 10_000
+  private static readonly FAILED_MEDIA_TTL_MS = 14 * 24 * 60 * 60_000
+
+  private static failedMediaKey(chatJid: string, messageId: string): string {
+    let c = chatJid || ''
+    let m = messageId || ''
+    if (c.length > 0 && !c.includes('@') && m.includes('@')) {
+      const tmp = c
+      c = m
+      m = tmp
+    }
+    const cleanJid = normalizeJid(c) || c.trim().toLowerCase()
+    return `${cleanJid}|${m.trim()}`
+  }
+
+  static isMediaFailed(chatJid: string, messageId: string): boolean {
+    const cleanId = (messageId || '').trim()
+    if (!cleanId) return false
+    const key = WhatsAppMcpRuntime.failedMediaKey(chatJid, cleanId)
+    let entry = WhatsAppMcpRuntime.failedMediaCache.get(key)
+    if (!entry) {
+      const altKey = WhatsAppMcpRuntime.failedMessageIds.get(cleanId)
+      if (altKey) entry = WhatsAppMcpRuntime.failedMediaCache.get(altKey)
+    }
+    if (!entry) return false
+    if (Date.now() - entry.failedAt > WhatsAppMcpRuntime.FAILED_MEDIA_TTL_MS) {
+      WhatsAppMcpRuntime.failedMediaCache.delete(key)
+      WhatsAppMcpRuntime.failedMessageIds.delete(cleanId)
+      return false
+    }
+    return true
+  }
+
+  static markMediaFailed(chatJid: string, messageId: string, reason?: string): void {
+    const cleanId = (messageId || '').trim()
+    if (!cleanId) return
+    const key = WhatsAppMcpRuntime.failedMediaKey(chatJid, cleanId)
+    if (WhatsAppMcpRuntime.failedMediaCache.size >= WhatsAppMcpRuntime.MAX_FAILED_MEDIA_CACHE) {
+      const oldest = WhatsAppMcpRuntime.failedMediaCache.keys().next().value
+      if (oldest) {
+        WhatsAppMcpRuntime.failedMediaCache.delete(oldest)
+      }
+    }
+    let c = chatJid || ''
+    const m = messageId || ''
+    if (c.length > 0 && !c.includes('@') && m.includes('@')) {
+      c = m
+    }
+    const cleanJid = normalizeJid(c) || c.trim().toLowerCase()
+    WhatsAppMcpRuntime.failedMediaCache.set(key, {
+      chatJid: cleanJid,
+      messageId: cleanId,
+      reason,
+      failedAt: Date.now()
+    })
+    WhatsAppMcpRuntime.failedMessageIds.set(cleanId, key)
+  }
+
+  static unmarkMediaFailed(chatJid: string, messageId: string): void {
+    const cleanId = (messageId || '').trim()
+    if (!cleanId) return
+    const key = WhatsAppMcpRuntime.failedMediaKey(chatJid, cleanId)
+    WhatsAppMcpRuntime.failedMediaCache.delete(key)
+    WhatsAppMcpRuntime.failedMessageIds.delete(cleanId)
+  }
+
+  static clearFailedMedia(): void {
+    WhatsAppMcpRuntime.failedMediaCache.clear()
+    WhatsAppMcpRuntime.failedMessageIds.clear()
+  }
+
+  static getFailedMedia(chatJid: string, messageId: string): WaFailedMediaEntry | undefined {
+    const cleanId = (messageId || '').trim()
+    if (!cleanId) return undefined
+    const key = WhatsAppMcpRuntime.failedMediaKey(chatJid, cleanId)
+    return WhatsAppMcpRuntime.failedMediaCache.get(key)
+  }
+
+  isMediaFailed(chatJid: string, messageId: string): boolean {
+    return WhatsAppMcpRuntime.isMediaFailed(chatJid, messageId)
+  }
+
+  markMediaFailed(chatJid: string, messageId: string, reason?: string): void {
+    WhatsAppMcpRuntime.markMediaFailed(chatJid, messageId, reason)
+  }
+
+  unmarkMediaFailed(chatJid: string, messageId: string): void {
+    WhatsAppMcpRuntime.unmarkMediaFailed(chatJid, messageId)
+  }
+
+  /** Download a message's media via the bridge; returns the local file path.
+   *
+   * Retry policy: transport failures (fetch throw / timeout / abort — the
+   * `fetch failed` and `TimeoutError` lines that dominate the logs) are
+   * retried with backoff, because a single 60s attempt turns every transient
+   * bridge hiccup into a lost download. A bridge `success:false` response is
+   * DEFINITIVE (expired on the sender's phone / not a media message) and is
+   * returned immediately — retrying that is pointless.
+   *
+   * Single-flight per message: concurrent callers for the same message share
+   * one attempt instead of stampeding the bridge. */
+  async download(messageId: string, chatJid: string, force = false): Promise<string | null> {
+    if (!messageId) return null
+    if (!force && this.isMediaFailed(chatJid, messageId)) {
+      return null
+    }
+    if (force) {
+      this.unmarkMediaFailed(chatJid, messageId)
+    }
+    if (!this.isRunning()) {
+      if (this.starting) {
+        for (let w = 0; w < 10; w++) {
+          await new Promise((r) => setTimeout(r, 500))
+          if (this.isRunning()) break
+        }
+      }
+      if (!this.isRunning()) return null
+    }
+    const key = `${chatJid}|${messageId}`
+    const pending = WhatsAppMcpRuntime.downloadInflight.get(key)
+    if (pending) {
+      try {
+        return await pending
+      } catch {
+        return null
+      }
+    }
+    const attempt = this.downloadWithRetry(messageId, chatJid)
+    WhatsAppMcpRuntime.downloadInflight.set(key, attempt)
+    try {
+      return await attempt
+    } finally {
+      WhatsAppMcpRuntime.downloadInflight.delete(key)
+    }
+  }
+
+  private static readonly downloadInflight = new Map<string, Promise<string | null>>()
+  private static readonly DOWNLOAD_ATTEMPTS = 3
+  private static readonly DOWNLOAD_RETRY_DELAYS_MS = [1_000, 3_000]
+
+  private async downloadOnce(messageId: string, chatJid: string): Promise<string | null | undefined> {
     try {
       const res = await fetch(`${this.apiBaseUrl}/download`, {
         method: 'POST',
@@ -575,12 +762,43 @@ export class WhatsAppMcpRuntime {
         body: JSON.stringify({ message_id: messageId, chat_jid: chatJid }),
         signal: AbortSignal.timeout(60_000)
       })
-      const data = (await res.json().catch(() => ({}))) as { success?: boolean; path?: string }
-      return data?.success && typeof data.path === 'string' ? data.path : null
+      const data = (await res.json().catch(() => ({}))) as { success?: boolean; path?: string; message?: string }
+      if (data?.success && typeof data.path === 'string') return data.path
+      // Bridge said no (expired / not-media / missing info): definitive, don't retry.
+      const msg = data?.message ?? (res.ok ? 'unknown' : `HTTP ${res.status}`)
+      this.markMediaFailed(chatJid, messageId, msg)
+      if (isStaleMediaDecline(msg)) {
+        log.debug('media download declined by bridge (stale/expired)', { chatJid, messageId, message: msg })
+      } else {
+        log.warn('media download declined by bridge', { chatJid, messageId, message: msg })
+      }
+      return undefined
     } catch (err) {
-      log.warn('media download failed', err)
-      return null
+      // Transport failure (fetch failed / timeout / abort): retryable.
+      throw err
     }
+  }
+
+  private async downloadWithRetry(messageId: string, chatJid: string): Promise<string | null> {
+    let lastErr: unknown = null
+    for (let i = 0; i < WhatsAppMcpRuntime.DOWNLOAD_ATTEMPTS; i++) {
+      if (i > 0) {
+        const delay = WhatsAppMcpRuntime.DOWNLOAD_RETRY_DELAYS_MS[i - 1] ?? 3_000
+        await new Promise((r) => setTimeout(r, delay))
+      }
+      try {
+        const got = await this.downloadOnce(messageId, chatJid)
+        if (got === undefined) return null // definitive decline — no retry
+        if (got) return got
+        // Empty-but-not-declined: treat as transient, fall through to retry.
+        lastErr = new Error('empty download path')
+      } catch (err) {
+        lastErr = err
+      }
+    }
+    log.warn('media download failed after retries', lastErr)
+    this.markMediaFailed(chatJid, messageId, lastErr instanceof Error ? lastErr.message : String(lastErr))
+    return null
   }
 
   /** Fetch a group's subject + participant roster. */

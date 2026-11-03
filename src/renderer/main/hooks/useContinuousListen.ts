@@ -48,6 +48,14 @@ const SPEECH_ON_RMS_SPEAKING = 0.045
  *  a genuine barge-in (ms) — a brief blip won't cut the assistant off. */
 const BARGEIN_MIN_MS = 350
 const MIN_SPEECH_MS = 250 // ignore blips shorter than this
+/** Utterance length past which the endpoint window shrinks (see the endpoint
+ *  block below). Long enough that a normal sentence — even a slow one — keeps the
+ *  full configured pause; short enough that a monologue gets split before the
+ *  per-clip transcribe cost runs away. */
+const LONG_SPEECH_MS = 8_000
+/** The shortened endpoint window for long speech: long enough to catch a breath
+ *  between clauses, short enough to keep every clip inside the transcribe budget. */
+const LONG_SPEECH_TAIL_MS = 300
 /**
  * VAD sampling period. Every endpoint decision is quantized to this, so at the
  * old 50 ms it added up to 50 ms of avoidable delay to the end of each utterance
@@ -57,6 +65,10 @@ const MIN_SPEECH_MS = 250 // ignore blips shorter than this
 const POLL_MS = 20
 /** Don't emit interim captions more often than this, or before this much speech. */
 const INTERIM_MIN_GAP_MS = 900
+/** How much of the utterance the live preview re-reads, in ms of audio. Bounded so
+ *  each preview tick costs the same regardless of how long the owner has been
+ *  speaking (see emitInterim). ~6 s covers the words currently being spoken. */
+const INTERIM_TAIL_MS = 6_000
 
 /**
  * Silence after speech at which the utterance is submitted for transcription
@@ -103,6 +115,14 @@ export interface ContinuousListenOptions {
   onSegment: (base64: string) => void
   /** Partial, mid-utterance clip for live captions (best-effort). */
   onInterim?: (base64: string) => void
+  /**
+   * Minimum gap between live previews, in ms. Supplied live by the caller (which
+   * RAISES it as previews get slower) rather than fixed here: a preview
+   * transcribes audio, so when it is slow, re-requesting one every fixed cadence
+   * only ever queues stale work and the caption arrives in a lump at the end.
+   * Defaults to the historical 900 ms when the caller does not say.
+   */
+  interimIntervalMs?: number
   /**
    * The owner started talking (a segment began). `duringPlayback`: it passed the
    * barge-in gate while the assistant was speaking.
@@ -195,7 +215,17 @@ export function useContinuousListen(opts: ContinuousListenOptions): void {
     const emitInterim = (): void => {
       const cb = ref.current.onInterim
       if (!cb || disposed || !recorder || recorder.size() === 0) return
-      cb(samplesToWavBase64(recorder.take()))
+      // Bound the PREVIEW's cost. Every tick re-transcribed the WHOLE utterance so
+      // far, so the work grew with the sentence and the preview fell further
+      // behind the longer the owner spoke (measured locally: 7–22 s for a long
+      // clip against a 900 ms cadence — so most ticks were dropped and the text
+      // arrived late, "in a bunch"). The preview only ever shows the newest
+      // words anyway, so cap it to a short tail: constant work per tick, and the
+      // caption keeps up. The FULL clip is still what the final transcribes, so
+      // nothing is lost from what actually gets committed.
+      const all = recorder.take()
+      const cap = INTERIM_TAIL_MS * (PCM_SAMPLE_RATE / 1000) * 2 // bytes, 16-bit mono
+      cb(samplesToWavBase64(all.length > cap ? all.subarray(all.length - cap) : all))
     }
 
     const startSegment = (asBargeIn: boolean): void => {
@@ -224,7 +254,7 @@ export function useContinuousListen(opts: ContinuousListenOptions): void {
     }
 
     const tick = (): void => {
-      const { speaking, bargeIn, endpointMs, maxSegmentMs } = ref.current
+      const { speaking, bargeIn, endpointMs, maxSegmentMs, interimIntervalMs } = ref.current
       const level = rms()
 
       if (!recording) {
@@ -276,7 +306,11 @@ export function useContinuousListen(opts: ContinuousListenOptions): void {
         // allow a fresh one once they stop again.
         offsetSubmitted = false
         // Live captions while they're still talking, throttled.
-        if (speechMs >= INTERIM_MIN_GAP_MS && segMs - lastInterimAt >= INTERIM_MIN_GAP_MS) {
+        // The gap is the CALLER's current advice, not a fixed constant: dictation
+        // raises it whenever a preview proved slow, so the loop stops asking for
+        // captions it cannot keep up with.
+        const interimGap = Math.max(INTERIM_MIN_GAP_MS, interimIntervalMs ?? INTERIM_MIN_GAP_MS)
+        if (speechMs >= interimGap && segMs - lastInterimAt >= interimGap) {
           lastInterimAt = segMs
           emitInterim()
         }
@@ -297,7 +331,18 @@ export function useContinuousListen(opts: ContinuousListenOptions): void {
       // keep talking" pause — NOT a hard processing timeout.
       // Honor the configured endpoint down to 200 ms. The old 300 ms floor
       // silently overrode any faster setting, so tuning it below 300 did nothing.
-      const tail = Math.max(200, endpointMs)
+      //
+      // ADAPTIVE for long speech. Both halves of a turn cost time in the
+      // transcribe: the live preview RE-READS the whole accumulated clip every
+      // tick, and the final transcribes all of it. Measured here, a growing local
+      // clip took 7–22 s to transcribe while partials fire every ~900 ms, so a
+      // 30 s monologue became one clip nothing could keep up with — partials were
+      // dropped for seconds at a time (the text appeared "in a bunch", or not at
+      // all) and the final took forever. Shrinking the endpoint as the utterance
+      // grows splits a long sentence into a few short segments, which keeps each
+      // clip inside the real-time budget. The full configured window is still
+      // used while the owner is brief, so a normal pause is not cut short.
+      const tail = segMs < LONG_SPEECH_MS ? Math.max(200, endpointMs) : LONG_SPEECH_TAIL_MS
       const hardCap = Math.max(5_000, maxSegmentMs)
       if ((speechMs >= MIN_SPEECH_MS && silenceMs >= tail) || segMs >= hardCap) {
         stopSegment(speechMs >= MIN_SPEECH_MS)
@@ -337,6 +382,9 @@ export function useContinuousListen(opts: ContinuousListenOptions): void {
         release()
         fail('Audio system unavailable')
         return
+      }
+      if (audioCtx.state === 'suspended') {
+        await audioCtx.resume().catch((err) => logClientError('voice.capture', 'audioCtx resume failed', err))
       }
       const source = audioCtx.createMediaStreamSource(stream)
       analyser = audioCtx.createAnalyser()

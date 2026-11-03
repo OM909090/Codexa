@@ -46,6 +46,16 @@ export function createScheduleTools(scheduler: IScheduler): Tool[] {
       const workspace: WorkspaceId = isWorkspaceId(input.__workspace) ? input.__workspace : 'assistant'
       const conversationId =
         typeof input.__conversationId === 'string' && input.__conversationId ? input.__conversationId : undefined
+      // Who scheduled this wake (the scheduling turn) — the Control Room "who" audit.
+      // Injected by the Orchestrator as __taskId; absent for swarm subagents (which
+      // carry __swarmAgentId instead) — both are recorded when present.
+      const creatorTaskId =
+        typeof input.__taskId === 'string' && input.__taskId
+          ? input.__taskId
+          : typeof (input as Record<string, unknown>).__swarmAgentId === 'string' &&
+              (input as Record<string, unknown>).__swarmAgentId
+            ? String((input as Record<string, unknown>).__swarmAgentId)
+            : undefined
 
       if (action === 'list') {
         const wakes = scheduler.list(workspace)
@@ -88,7 +98,8 @@ export function createScheduleTools(scheduler: IScheduler): Tool[] {
           ...(label ? { label } : {}),
           ...(delayMs !== undefined ? { delayMs } : {}),
           ...(at !== undefined ? { at } : {}),
-          ...(everyMs !== undefined ? { everyMs } : {})
+          ...(everyMs !== undefined ? { everyMs } : {}),
+          ...(creatorTaskId ? { creatorTaskId } : {}),
         })
         return {
           text: `Scheduled wake ${wake.id} — ${describeWhen(wake)}${label ? ` ("${label}")` : ''}. It will run: ${truncate(prompt, 100)}`

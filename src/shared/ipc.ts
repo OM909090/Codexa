@@ -1,6 +1,13 @@
-import type { AgentEvent, AppError, IslandState, VoiceState, VoiceOption, VoiceEngineInfo, WorkspaceId, PlatformId, Rect, BrowserFrame, AgentControl, WhatsAppState, WhatsAppContact, WhatsAppMessage, WhatsAppMediaBlob, KgNodeType, KgEdgeType, ToolUseBlock, ToolResultPayload, ChannelHealth, ToolFailure, ActivitySnapshot, AgentCommRecord, OpenFile, ArtifactKind, WhiteboardDrawSpec, DiagnosticsSnapshot, ReportedIssue, CompactionReport, ContextState } from './types'
+import type { AgentEvent, AppError, IslandState, VoiceState, VoiceOption, VoiceEngineInfo, WorkspaceId, PlatformId, Rect, BrowserFrame, AgentControl, WhatsAppState, WhatsAppContact, WhatsAppMessage, WhatsAppMediaBlob, KgNodeType, KgEdgeType, ToolUseBlock, ToolResultPayload, ChannelHealth, ToolFailure, ActivitySnapshot, AgentCommRecord, OpenFile, ArtifactKind, WhiteboardDrawSpec, DiagnosticsSnapshot, ReportedIssue, CompactionReport, ContextState, BenchRequest, BenchResult } from './types'
 import type { Settings, ReasoningEffort } from './settings'
+import type { MediaKind } from './fileKind'
 import type { SwarmDocEntry, SwarmEvent, SwarmScope, SwarmState, SwarmTraceEntry } from './swarm'
+import type {
+  AgentWorkspaceCheckResult,
+  AgentWorkspacePromotion,
+  AgentWorkspaceReview,
+  AgentWorkspaceView
+} from './agentWorkspace'
 
 /**
  * The renderer ↔ main IPC contract. Three parts kept in lockstep:
@@ -73,6 +80,8 @@ export const IPC = {
   sessionRestore: 'session:restore',
   sessionRestoreWorkspace: 'session:restore-workspace',
   sessionDelete: 'session:delete',
+  /** Migrate a past session's work into the working session's context. */
+  sessionMigrate: 'session:migrate',
   sessionCreated: 'session:created',
   sessionHistory: 'session:history',
   /** A session was permanently deleted — the renderer drops it from lists and
@@ -124,7 +133,39 @@ export const IPC = {
   projectRecents: 'project:recents',
   fileRead: 'file:read',
   fileWrite: 'file:write',
+  dirCreate: 'dir:create',
+  fileDelete: 'file:delete',
   fileTree: 'file:tree',
+  /** List ONE directory (the lazy explorer's read). */
+  fileListDir: 'file:list-dir',
+  /** Read a media file (image/video/audio) as bytes for the preview. */
+  fileReadMedia: 'file:read-media',
+  /** Download a REMOTE image (a web-search thumbnail) and return its bytes. */
+  mediaFetchRemote: 'media:fetch-remote',
+  /** Copy a file or directory (recursively) to a new path. */
+  fileCopy: 'file:copy',
+  /** The file paths the OS clipboard currently holds (copied in a file manager). */
+  fileClipboardFiles: 'file:clipboard-files',
+  /** Rename/move a file or directory inside the project. */
+  fileRename: 'file:rename',
+  /** Start/stop watching the project root for external changes. */
+  fileWatch: 'file:watch',
+  fileUnwatch: 'file:unwatch',
+  /** Push: a watched path changed on disk. */
+  fileChanged: 'file:changed',
+  /** Show a file/folder in the OS file manager. */
+  shellReveal: 'shell:reveal',
+  /** The commands still running in the background. */
+  backgroundList: 'background:list',
+  /** Stop a background command. */
+  backgroundTerminate: 'background:terminate',
+  /** Push: the set of background commands changed. */
+  backgroundChanged: 'background:changed',
+  gitStatus: 'git:status',
+  gitDiff: 'git:diff',
+  gitRestore: 'git:restore',
+  /** The HEAD version of a file — the "before" side of a working-tree diff. */
+  gitHead: 'git:head',
   // per-workspace file store: list the workspace's central folder tree, and open
   // one of its files by path in the render pane (the right-side Files dock).
   workspaceFilesList: 'workspace:files-list',
@@ -157,6 +198,22 @@ export const IPC = {
   // dictation (speech → composer text; NOT a spoken conversation turn)
   voiceDictate: 'voice:dictate',
   voiceDictateRefine: 'voice:dictate-refine',
+  // Voice CALLING: mint the single-use code that lets a phone pair, and read the
+  // gateway's LAN address back. Minting is deliberately desktop-only (the
+  // renderer is a trusted surface and a network client is not) — see
+  // `CallGatewayServer.createPairingCode`.
+  callPairingCode: 'call:pairing-code',
+  callGatewayInfo: 'call:gateway-info',
+  /** Recent calls, newest first (desktop history + diagnostics). */
+  callList: 'call:list',
+  /** Paired phones (device rows the orchestrator can ring). */
+  callDevices: 'call:devices',
+  /** End a call from the desktop (hang up / cancel a ring). */
+  callEnd: 'call:end',
+  /** Live call state changes, pushed the moment they happen. */
+  callState: 'call:state',
+  // one-shot latency/CPU measurement of a local STT or TTS candidate
+  voiceBenchmark: 'voice:benchmark',
   // mcp
   mcpList: 'mcp:list',
   mcpToolsChanged: 'mcp:tools-changed',
@@ -176,6 +233,8 @@ export const IPC = {
   whatsappGetState: 'whatsapp:get-state',
   whatsappListContacts: 'whatsapp:list-contacts',
   whatsappListMessages: 'whatsapp:list-messages',
+  /** Force a full contacts + history + transcript re-sync from the synced store. */
+  whatsappSync: 'whatsapp:sync',
   whatsappDownloadMedia: 'whatsapp:download-media',
   whatsappPauseContact: 'whatsapp:pause-contact',
   whatsappSetAutoReply: 'whatsapp:set-auto-reply',
@@ -190,6 +249,8 @@ export const IPC = {
   knowledgeSearch: 'knowledge:search',
   knowledgeReindex: 'knowledge:reindex',
   knowledgeChanged: 'knowledge:changed',
+  embeddingsTest: 'embeddings:test',
+  embeddingsStats: 'embeddings:stats',
   /** Health of the RAG stack (embedder, Qdrant, LightRAG, ingest progress). */
   knowledgeHealth: 'knowledge:health',
   /** Clear backoffs and re-run the knowledge ingest now. */
@@ -203,6 +264,13 @@ export const IPC = {
   swarmCancel: 'swarm:cancel',
   swarmClear: 'swarm:clear',
   swarmEvent: 'swarm:event',
+  // agent workspaces (the parallel-task isolation + integration pipeline).
+  // `workspaces:list` seeds the panel; the rest act on one task.
+  agentWorkspaces: 'agent-workspaces:list',
+  agentWorkspaceReview: 'agent-workspaces:review',
+  agentWorkspaceChecks: 'agent-workspaces:checks',
+  agentWorkspacePromote: 'agent-workspaces:promote',
+  agentWorkspaceRelease: 'agent-workspaces:release',
   // system-stability spine — renderer-facing push signals (see events.ts / RendererFanout).
   // Each value mirrors its `BusEvents` name and is forwarded 1:1 by RendererFanout.FORWARDS.
   toolFailed: 'tool:failed',
@@ -233,6 +301,11 @@ export const IPC = {
   issueReported: 'issue:reported',
   // recent inter-agent communication records (seeds the UI before live pushes).
   agentCommList: 'agent:comm-list',
+  /** Schedule audit trail: pending wakes + run ledger for the Control Room. */
+  scheduleList: 'schedule:list',
+  scheduleRuns: 'schedule:runs',
+  /** Push: a schedule fired or a scheduled run settled. */
+  scheduleChanged: 'schedule:changed',
   // dependency check
   depCheckResult: 'dep:check-result',
   // update availability (a newer version was found on the web feed)
@@ -327,6 +400,17 @@ export interface SessionMessage {
   imageRefs?: string[]
   /** Assistant reasoning replayed with tool-use history when the provider requires it. */
   reasoning?: string
+  /**
+   * The agent RUN (task id) this turn belongs to.
+   *
+   * WHY: the per-generation file REVERT is keyed by the generation id, which
+   * IS the agent's task id. A restored transcript used to be rebuilt with
+   * synthetic ids (`r1`, `r2`, …), so after a restart the revert state and the
+   * transcript never matched — the Revert control was simply gone, and a revert
+   * call would have targeted a bogus id. Carrying the real id makes the
+   * restored timeline addressable again.
+   */
+  taskId?: string
   /**
    * Optional tool trail persisted alongside the turn (from the `messages.meta`
    * JSON column). An assistant turn carries the `toolUses` it requested; the
@@ -456,6 +540,13 @@ export interface McpInstallSpec {
   toolAllow?: string[]
   /** Tool names never registered from this server. Applied after `toolAllow`. */
   toolDeny?: string[]
+  /**
+   * Load ONLY by explicit selector (`mcp:<server>` / `mcp:<server>:<domain>`),
+   * even when the server is small enough for blanket-`mcp` behavior. The twelve
+   * per-service Workspace splits (`ws-gmail`, `ws-drive`, …) set this so a
+   * blanket `load_tools(["mcp"])` loads zero Workspace schemas.
+   */
+  explicitLoad?: boolean
 }
 
 /**
@@ -719,6 +810,54 @@ export interface UsageStats {
 }
 
 /**
+ * Schedule audit trail DTOs (Control Room Schedules panel).
+ *
+ * `ScheduleWakeInfo` = who scheduled what: the pending wake with its owning
+ * workspace/conversation, prompt, label, timing, and run count. `ScheduleRunInfo`
+ * = what actually ran: one fire with its task/session linkage and outcome.
+ */
+export interface ScheduleWakeInfo {
+  id: string
+  workspace: WorkspaceId
+  conversationId?: string
+  prompt: string
+  label?: string
+  createdAt: number
+  fireAt: number
+  everyMs?: number
+  lastFiredAt?: number
+  runCount: number
+  /** Task that created this wake (the scheduling turn) — the "who" audit. */
+  creatorTaskId?: string
+  /** Durable session of the scheduling turn, when it can be resolved. */
+  creatorSessionId?: string
+}
+
+export interface ScheduleRunInfo {
+  id: string
+  wakeId: string
+  workspace: WorkspaceId
+  conversationId?: string
+  prompt: string
+  label?: string
+  firedAt: number
+  taskId?: string
+  /** Durable session the run's turn bound to (drill-down target). */
+  sessionId?: string
+  /** Task that created the wake (the scheduling turn) — the "who" audit. */
+  creatorTaskId?: string
+  /** Durable session of the scheduling turn, when it can be resolved. */
+  creatorSessionId?: string
+  status?: 'running' | 'done' | 'error'
+  output?: string
+  resolvedAt?: number
+  /** Wall-clock run time (resolvedAt - firedAt) once settled. */
+  durationMs?: number
+  /** Terminal stop reason (the agent done reason) when known. */
+  reason?: string
+}
+
+/**
  * Coarse category of a model, inferred from its id/name/modalities. A provider
  * like NVIDIA NIM exposes chat, embedding, rerank, and image-generation models
  * side by side in one `/models` list; `kind` lets the UI show each in its own
@@ -761,6 +900,97 @@ export interface FileNode {
    *  (bugfix.md §2.7) so the UI can show a "…more" affordance and callers know
    *  the tree is incomplete rather than assuming the missing files don't exist. */
   truncated?: boolean
+  /** Set on a directory that could NOT be listed (permission denied, I/O
+   *  error). The explorer renders it as an inline, non-expandable error node
+   *  instead of showing an empty folder — an unreadable folder must not look
+   *  like an empty one. */
+  error?: string
+  /** Size in bytes (files only) — the explorer's metadata readout. */
+  size?: number
+  /** Last-modified time in unix milliseconds (files only). */
+  modified?: number
+}
+
+/**
+ * ONE directory listing — the lazy explorer's unit of work. The explorer lists
+ * a directory when it is expanded (instead of pulling the whole project tree
+ * up front), so this is bounded by a per-directory entry cap rather than by
+ * the global tree depth/node caps.
+ */export interface DirListing {
+  /** The directory that was listed (absolute, validated). */
+  path: string
+  /** Its entries, folders first then case-insensitive alphabetical. */
+  nodes: FileNode[]
+  /** Set when the directory could not be read (e.g. permission denied). */
+  error?: string
+  /** True when the listing was cut short by the per-directory entry cap. */
+  truncated?: boolean
+  /** Total entries in the directory (before the cap), when known. */
+  total?: number
+}
+
+/**
+ * A command that is still running in the BACKGROUND — it passed its timeout
+ * and was handed over instead of being killed. The owner sees these in the
+ * strip above the composer, and the agent can check or stop them.
+ */
+export interface BackgroundCommandView {
+  /** Short id (`cmd_1`) the agent and the owner address it by. */
+  id: string
+  /** The command line, as the agent wrote it. */
+  command: string
+  /** The directory it runs in. */
+  cwd: string
+  /** When it started (unix ms). */
+  startedAt: number
+  /** True while the process is still alive. */
+  running: boolean
+  /** The run (session) that started it — the owner only sees their own. */
+  taskId?: string
+  /** Set when it was terminated. */
+  killed: boolean
+  /** The exit code, once it finished. */
+  exitCode: number | null
+  /** The tail of its output (a preview). */
+  tail: string
+}
+
+/**
+ * One call for the desktop history / active-call view. Mirrors the gateway's
+ * device-facing projection (`CallGatewayServer.publicCall`) — never internal
+ * `detail`.
+ */
+export interface CallListEntry {
+  callId: string
+  correlationId: string
+  workspaceId: string
+  agentId: string | null
+  taskId: string | null
+  direction: 'agent_to_user' | 'user_to_agent'
+  status: string
+  endReason: string | null
+  purpose: { summary: string; detail?: string }
+  priority: string
+  createdAt: number
+  answeredAt: number | null
+  endedAt: number | null
+}
+
+/** One paired phone for the desktop devices view. The push token never crosses. */
+export interface CallDeviceEntry {
+  deviceId: string
+  label: string
+  platform: string
+  lastSeenAt: number | null
+  createdAt: number
+}
+
+/** A live call state change, pushed the moment it happens. */
+export interface CallStateChange {
+  callId: string
+  correlationId: string
+  status: string
+  event: string
 }
 
 /**
@@ -1180,6 +1410,24 @@ export interface CodexaApi {
   // sessions
   /** TOP-LEVEL sessions only. Subagent sessions are reached through their parent. */
   listSessions(limit?: number): Promise<SessionEntry[]>
+  /**
+   * Migrate a past session's work into the working session's context: its
+   * transcript is digested and appended to the working session WITHOUT starting
+   * a turn, so a running agent is never interrupted.
+   */
+  /**
+   * Migrate a finished session's work into a destination session's context.
+   *
+   * `destinationSessionId` binds the destination EXPLICITLY — the handover
+   * lands in THAT session, even if the user switches sessions while the
+   * summary is being written. Omit it to use the currently-active session.
+   */
+  migrateSession(
+    sourceSessionId: string,
+    workspace: WorkspaceId,
+    title?: string,
+    destinationSessionId?: string
+  ): Promise<{ ok: boolean; message: string }>
   listSessionState(): Promise<SessionStateEntry[]>
   getSessionMessages(sessionId: string): Promise<SessionMessage[]>
   /**
@@ -1283,7 +1531,7 @@ export interface CodexaApi {
   /** Revert a generation's file changes to their exact pre-generation state (or,
    *  if already reverted, re-apply them). Aborts safely on a conflict unless
    *  `force` is set — see {@link RevertResult}. */
-  revertGeneration(generationId: string, opts?: { force?: boolean }): Promise<RevertResult>
+  revertGeneration(generationId: string, opts?: { force?: boolean; file?: string }): Promise<RevertResult>
   // files
   openProject(): Promise<string | null>
   /** Re-open a KNOWN project folder by absolute path (a recents click): grants
@@ -1295,7 +1543,48 @@ export interface CodexaApi {
   getRecentProjects(): Promise<{ recent: string[]; last: string | null }>
   readFile(path: string): Promise<string>
   writeFile(path: string, content: string): Promise<void>
+  createDirectory(path: string): Promise<void>
+  deleteFile(path: string): Promise<void>
   getFileTree(root: string): Promise<FileNode[]>
+  /** List ONE directory — the lazy explorer reads a folder when it opens. */
+  listDir(path: string, opts?: { offset?: number; limit?: number }): Promise<DirListing>
+  /** Read a media file (image/video/audio) as bytes, for the workspace preview. */
+  readMediaFile(path: string, kind: MediaKind): Promise<{ bytes: Uint8Array; mime: string; size: number }>
+  /**
+   * Download a REMOTE image and return its bytes.
+   *
+   * WHY: the chat surface may not load a third-party host (the page's CSP
+   * allows only `data:`/`blob:`), so a web-search thumbnail is fetched BY THE
+   * APP and drawn from a Blob URL. The fetch goes through the same SSRF
+   * firewall as every other remote read (scheme allow-list, DNS/IP validation
+   * with connection pinning, validated redirect hops, byte cap).
+   */
+  fetchRemoteMedia(url: string): Promise<{ bytes: Uint8Array; mime: string; size: number }>
+  /** Copy a file or directory (recursively) to a new path. */
+  copyFile(from: string, to: string): Promise<void>
+  /** The local file paths the OS clipboard holds right now (empty when none). */
+  clipboardFiles(): Promise<string[]>
+  /** Rename (or move) a file/directory inside the project root. */
+  renameFile(from: string, to: string): Promise<void>
+  /** Watch the project root for changes made outside the app (live tree). */
+  watchProject(root: string): Promise<void>
+  /** Stop watching a project root. */
+  unwatchProject(root: string): Promise<void>
+  /** A watched path changed on disk (the explorer re-lists that folder). */
+  onFileChanged(cb: (p: { path: string }) => void): Unsub
+  /** Reveal a file or folder in the OS file manager (Finder/Explorer/Nautilus). */
+  revealInFolder(path: string): Promise<void>
+  /** The commands still running in the background (handed over at their timeout). */
+  listBackgroundCommands(taskId?: string): Promise<BackgroundCommandView[]>
+  /** Stop a background command. */
+  terminateBackgroundCommand(id: string): Promise<boolean>
+  /** The set of background commands changed. */
+  onBackgroundChanged(cb: (p: { commands: BackgroundCommandView[] }) => void): Unsub
+  gitStatus(root?: string): Promise<{ isRepo: boolean; branch: string; clean: boolean; files: Array<{ path: string; status: 'modified' | 'added' | 'deleted' | 'untracked' | 'renamed'; staged: boolean }> }>
+  gitDiff(root?: string, path?: string): Promise<string>
+  gitRestore(root?: string, path?: string): Promise<{ success: boolean; message: string }>
+  /** The HEAD version of a file (the "before" side of the working-tree diff). */
+  gitHeadContent(root: string, path: string): Promise<string>
   /** List the per-workspace central file store (the workspace's dedicated data
    *  folder) as a tree — powers the right-side Files dock. Resolved server-side
    *  so the renderer never needs the absolute root. */
@@ -1373,10 +1662,29 @@ export interface CodexaApi {
   getVoiceCatalog(): Promise<VoiceEngineInfo[]>
   /** Synthesize a demo line for `voice` → data-URL (or null if unavailable). */
   previewVoice(voice: string): Promise<string | null>
+  /** Measure one local STT/TTS candidate's latency and CPU load. Expensive —
+   *  spawns a python process per candidate, so it is rate-limited. */
+  benchmarkVoice(req: BenchRequest): Promise<BenchResult>
   /** Probe the remote cloud TTS server (models/voices/defaults) for Settings. */
   probeCloudVoice(): Promise<import('./types').CloudTtsProbe>
   /** Apply a change (e.g. switch the active model) to the cloud server → fresh catalog. */
   applyCloudVoice(patch: import('./types').CloudServerConfigPatch): Promise<import('./types').CloudTtsProbe>
+  /**
+   * Mint the single-use code a phone redeems to pair with this desktop's voice
+   * gateway. Deliberately a trusted-renderer call: it is the action that
+   * AUTHORISES a new device, so it must not be reachable over the network.
+   */
+  createCallPairingCode(label: string): Promise<{ code: string; expiresAt: number } | { error: string }>
+  /** Whether the gateway is running, and the LAN addresses a phone can dial. */
+  callGatewayInfo(): Promise<{ running: false } | { running: true; host: string; port: number; urls: string[] }>
+  /** Recent calls, newest first — the desktop history view. */
+  callList(limit?: number): Promise<CallListEntry[]>
+  /** Paired phones the orchestrator can ring. */
+  callDevices(): Promise<CallDeviceEntry[]>
+  /** End a call from the desktop (hang up a live call, cancel a ring). */
+  callEnd(callId: string): Promise<{ ok: boolean }>
+  /** Live call state changes — subscribe for the active-call indicator. */
+  onCallState(cb: (change: CallStateChange) => void): Unsub
   // mcp
   listMcpServers(): Promise<McpServerInfo[]>
   onMcpToolsChanged(cb: () => void): Unsub
@@ -1406,6 +1714,12 @@ export interface CodexaApi {
   whatsappListContacts(): Promise<WhatsAppContact[]>
   /** Persisted message history for one thread (oldest → newest). */
   whatsappListMessages(jid: string): Promise<WhatsAppMessage[]>
+  /**
+   * Force a full contacts + history + transcript re-sync from the on-disk
+   * synced store (works offline). Reports what changed: new contacts picked
+   * up, fresh local history rows, transcripts rewritten.
+   */
+  whatsappSyncNow(): Promise<{ contacts: number; freshMessages: number; transcripts: number }>
   /** Decrypt + download one message's media for inline display (image/video/
    *  audio) or a document download. Null when unavailable or too large. */
   whatsappDownloadMedia(jid: string, waId: string): Promise<WhatsAppMediaBlob | null>
@@ -1428,6 +1742,10 @@ export interface CodexaApi {
   searchKnowledge(query: string, filter?: KgFilter): Promise<KgNode[]>
   /** Rebuild the graph from existing sessions/messages/contacts/memories. */
   reindexKnowledge(): Promise<KgStats>
+  /** Test connection to the primary cloud embedding provider (§10.1). */
+  testEmbeddings(): Promise<{ reachable: boolean; latencyMs?: number; model?: string; dim?: number; error?: string }>
+  /** Observability statistics for cloud embedding provider (§10.1). */
+  getEmbeddingsStats(): Promise<Record<string, unknown> | null>
   /** Live refresh signal — the graph changed (extraction/reindex ran). */
   onKnowledgeChanged(cb: () => void): Unsub
   /** Health of the semantic-recall / RAG stack (embedder, Qdrant, LightRAG, ingest). */
@@ -1453,6 +1771,46 @@ export interface CodexaApi {
   clearSwarm(): Promise<void>
   /** Live streaming updates for the Swarm panel. */
   onSwarmEvent(cb: (e: SwarmEvent) => void): Unsub
+  // agent workspaces — the parallel coding tasks, their isolation, and the
+  // controlled path their changes take into the owner's branch.
+  /**
+   * Every coding task that has a workspace, with its lifecycle state.
+   *
+   * The ABSOLUTE worktree path is deliberately NOT included: the renderer
+   * never needs it, and an absolute path in a renderer payload is a path a
+   * bug or an injection could exfiltrate.
+   */
+  listAgentWorkspaces(): Promise<AgentWorkspaceView[]>
+  /**
+   * The review of one task's changes: the REAL diff, the per-file line
+   * counts derived from it, the conflicts, and the mergeability.
+   */
+  reviewAgentWorkspace(taskId: string): Promise<AgentWorkspaceReview>
+  /**
+   * Run the repository's own validation commands against a task's candidate.
+   * Resolves the per-check outcomes; a failure means the task is BLOCKED and
+   * its changes are NOT promoted.
+   */
+  checkAgentWorkspace(taskId: string): Promise<{ ok: boolean; results: AgentWorkspaceCheckResult[] }>
+  /**
+   * Promote a task's changes onto the target branch — through a candidate
+   * branch, after the review and the checks pass.
+   *
+   * A failed promotion PRESERVES the candidate: nothing is reset, and the
+   * agent's own branch still holds every commit.
+   */
+  promoteAgentWorkspace(
+    taskId: string,
+    opts?: { target?: string }
+  ): Promise<AgentWorkspacePromotion>
+  /**
+   * Remove a task's worktree. Refuses when it holds uncommitted or
+   * untracked work, unless `force` is set.
+   */
+  releaseAgentWorkspace(
+    taskId: string,
+    opts?: { force?: boolean }
+  ): Promise<{ ok: boolean; reason?: string }>
   // system-stability spine — renderer-facing consumers for the new signals.
   // Purely additive; every method above is unchanged. `on*` subscribe to the
   // push channels forwarded by RendererFanout; `get*` seed current state via
@@ -1484,6 +1842,12 @@ export interface CodexaApi {
   onAgentComm(cb: (r: AgentCommRecord) => void): Unsub
   /** Recent inter-agent communication records (seed before subscribing). */
   listAgentComm(): Promise<AgentCommRecord[]>
+  /** Schedule audit trail: pending wakes (who scheduled what, where, when). */
+  listSchedules(): Promise<ScheduleWakeInfo[]>
+  /** Schedule run ledger: what fired, where it ran, what came out. */
+  listScheduleRuns(limit?: number): Promise<ScheduleRunInfo[]>
+  /** A schedule fired or a scheduled run settled — re-pull the ledger. */
+  onScheduleChanged(cb: () => void): Unsub
   /** An artifact was written/overwritten in the given `scope`. */
   onArtifactChanged(cb: (scope: string) => void): Unsub
   // dependency check

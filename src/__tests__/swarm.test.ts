@@ -303,7 +303,7 @@ describe('swarm tool isolation', () => {
   })
 
   it('never exposes a way to launch more agents (recursion is impossible by construction)', () => {
-    const grants: SwarmCapability[][] = [['read'], ['read', 'write', 'shell', 'browser', 'docs', 'web', 'knowledge', 'search']]
+    const grants: SwarmCapability[][] = [['read'], ['read', 'write', 'shell', 'browser', 'docs', 'web', 'search']]
     for (const caps of grants) {
       const tools = resolveTools(clampCapabilities(caps, { write: true, shell: true }))
       expect(tools).not.toContain('swarm_dispatch')
@@ -817,11 +817,6 @@ describe('swarm capability sets', () => {
       'read_document',
       'whiteboard_draw',
       'whiteboard_read',
-      'search_knowledge',
-      'knowledge_neighbors',
-      // Built from the KnowledgeGateway, which the composition root assembles
-      // from all four memory stores — same category as the two above.
-      'recall',
       'parallel_web_search',
       'web_extract',
       // BrowserOS engine lifecycle — wired from the BrowserOsEngine service in

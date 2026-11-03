@@ -1,0 +1,4 @@
+src/main/backend/artifactStore.ts
+src/main/backend/createBackend.ts
+src/main/backend/ipc.ts
+src/preload/index.ts

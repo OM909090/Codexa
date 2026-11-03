@@ -60,9 +60,8 @@ export function isSettled(status: SwarmAgentStatus): boolean {
  *  - `web`       — web search + page extraction.
  *  - `browser`   — its OWN embedded browser view (isolated per agent).
  *  - `docs`      — render live documents/diagrams into its own render area.
- *  - `knowledge` — query the knowledge graph.
  */
-export type SwarmCapability = 'read' | 'search' | 'write' | 'shell' | 'web' | 'browser' | 'docs' | 'knowledge'
+export type SwarmCapability = 'read' | 'search' | 'write' | 'shell' | 'web' | 'browser' | 'docs'
 
 export const SWARM_CAPABILITIES: readonly SwarmCapability[] = [
   'read',
@@ -71,8 +70,7 @@ export const SWARM_CAPABILITIES: readonly SwarmCapability[] = [
   'shell',
   'web',
   'browser',
-  'docs',
-  'knowledge'
+  'docs'
 ]
 
 export function isSwarmCapability(v: unknown): v is SwarmCapability {

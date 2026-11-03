@@ -1,0 +1,15 @@
+src/main/agent/tools/builtin/KnowledgeTools.ts
+src/main/db/repositories/KnowledgeRepository.ts
+src/main/db/repositories/UnifiedSourceRepository.ts
+src/main/knowledge/CompactionPromotionService.ts
+src/main/knowledge/IngestionCoordinator.ts
+src/main/knowledge/KnowledgeExtractor.ts
+src/main/knowledge/KnowledgeGateway.ts
+src/main/knowledge/KnowledgeService.ts
+src/main/knowledge/MultimodalExtractor.ts
+src/main/knowledge/UserSignals.ts
+src/main/knowledge/evidence.ts
+src/main/knowledge/fuse.ts
+src/main/knowledge/rank.ts
+src/main/knowledge/scopeResolver.ts
+src/main/knowledge/slots.ts

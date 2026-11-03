@@ -503,7 +503,11 @@ export class ProviderService implements IProviderService {
     // (never the possibly-changed current type).
     const ownerIdentity = this.providerKey(p)
     const ownerType = p.type
-    if (!apiKey) return []
+    // Model discovery needs a key — EXCEPT opencode, whose catalog endpoint is
+    // public (verified: `GET https://opencode.ai/inference/v1/models` → 200
+    // keyless, bare records). An empty Bearer is worse than none there
+    // ("Invalid credential"), so the gateway omits the header when empty.
+    if (!apiKey && ownerType !== 'opencode') return []
 
     // Providers host /models at different paths relative to the chat base URL
     // (OpenRouter: <base>/models; Minimax: <base>/v1/models; some at the origin).
@@ -522,7 +526,9 @@ export class ProviderService implements IProviderService {
         let data = Array.isArray(body.data) ? body.data : []
         // CUSTOM providers must surface REAL model data, not the 200K default.
         // When the listing omits context_length, best-effort fetch each model's
-        // detail endpoint to recover the true window/capabilities.
+        // detail endpoint to recover the true window/capabilities. Opencode is
+        // excluded: its detail endpoint is 404 (verified), so probing would
+        // only burn up to 160 failing requests — FRONTIER covers its families.
         if (ownerType === 'custom') data = await this.enrichMissingContext(baseURL, apiKey, data)
         const models = data
           .map((raw) => this.toModelInfo(raw, ownerType, ownerIdentity, baseURL))
@@ -687,7 +693,9 @@ export class ProviderService implements IProviderService {
 
     // First-run UX: with no API key, an empty Bearer just earns a raw 401.
     // Short-circuit with an actionable message and skip the doomed round-trip.
-    if (apiKey.trim() === '') {
+    // Opencode is exempt: its catalog is public and its server returns an
+    // actionable `FreeTierError` for keyless chat, so let it through.
+    if (apiKey.trim() === '' && base.type !== 'opencode') {
       yield { type: 'error', message: 'No provider API key — add one in Settings (Provider ▸ API key).', kind: 'auth' }
       return
     }
@@ -810,14 +818,16 @@ export class ProviderService implements IProviderService {
       // Native Anthropic authenticates with `x-api-key`; gateways accept Bearer.
       // Trim the key: a trailing newline/space (common on paste) makes fetch throw
       // "Invalid header value", which would be misclassified as a network error
-      // and pointlessly retried.
+      // and pointlessly retried. An EMPTY key sends no auth header at all: some
+      // endpoints (opencode's public catalog + free tier) treat an empty Bearer
+      // as invalid credentials rather than anonymous.
       const headers: Record<string, string> = { 'Content-Type': 'application/json' }
       const key = apiKey.trim()
       if (format === 'anthropic' && isNativeAnthropic(baseURL)) {
-        headers['x-api-key'] = key
+        if (key) headers['x-api-key'] = key
         headers['anthropic-version'] = '2023-06-01'
       } else {
-        headers['Authorization'] = `Bearer ${key}`
+        if (key) headers['Authorization'] = `Bearer ${key}`
         if (format === 'anthropic') headers['anthropic-version'] = '2023-06-01'
       }
 
@@ -1536,9 +1546,14 @@ export class ProviderService implements IProviderService {
     p: ProviderSettings,
     stripImages: boolean
   ): Record<string, unknown> {
+    const m = this.resolveModel(p.model)
+    const prof = this.resolvedProfile(m)
+    const ov = this.overrideFor(m)
+    const supportsReasoning = ov?.reasoning !== undefined ? ov.reasoning : prof.reasoning.value
     return buildOpenAIWireBody(messages, tools, p, stripImages, {
       contextWindow: this.contextWindowFor(p.model),
-      rawContextLength: this.rawContextLength(p.model)
+      rawContextLength: this.rawContextLength(p.model),
+      supportsReasoning
     })
   }
 

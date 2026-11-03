@@ -116,12 +116,20 @@ export class ToolRegistry implements IToolRegistry {
    * included only when that group is in `activeGroups`. Pass `undefined` (the
    * default) to get the FULL catalog with no lazy gating (subagents/tests, and
    * any caller that has not opted into lazy loading).
+   *
+   * `partitioned` names the MCP servers whose tools load BY DOMAIN; their tools
+   * are admitted only by an explicit `mcp:<server>` / `mcp:<server>:<domain>`
+   * selector, never by blanket `mcp`. Absent ⇒ legacy blanket behavior.
    */
-  listFor(workspace: WorkspaceId, activeGroups?: ReadonlySet<string>): ToolDefinition[] {
+  listFor(
+    workspace: WorkspaceId,
+    activeGroups?: ReadonlySet<string>,
+    partitioned?: ReadonlySet<string>
+  ): ToolDefinition[] {
     const defs: ToolDefinition[] = []
     for (const tool of this.tools.values()) {
       if (!ToolRegistry.visibleIn(tool, workspace)) continue
-      if (!toolVisibleForGroups(tool.name, activeGroups, workspace)) continue
+      if (!toolVisibleForGroups(tool.name, activeGroups, workspace, partitioned)) continue
       defs.push({
         type: 'function',
         function: {
@@ -184,11 +192,47 @@ export class ToolRegistry implements IToolRegistry {
     const startedAt = Date.now()
     logEvent('tool', 'start', { name })
     try {
+      // INTENT SNAPSHOT (probe 2 — intentPreservedAcrossRetry). Freeze the
+      // dispatched input so the run holds the ORIGINAL intent, not a working
+      // copy a tool could mutate mid-flight: any retry replays this frozen
+      // snapshot rather than mutated partial state. No builtin mutates its
+      // input (verified by grep); a future tool that tries throws HERE, inside
+      // the try, and surfaces as a visible error instead of silently corrupting
+      // the intent every later retry would replay.
+      const intentSnapshot: Record<string, unknown> = Object.freeze({ ...input })
       // Long-running tools (e.g. subagent orchestration) opt out of the hard
       // timeout — they'd otherwise be killed mid-flight. Abort still propagates.
       const result = tool.longRunning
-        ? await tool.run(input, signal)
-        : await this.withTimeout(tool, input, signal)
+        ? await tool.run(intentSnapshot, signal)
+        : await this.withTimeout(tool, intentSnapshot, signal)
+      // OBSERVE-BEFORE-ASSERT (probe 2 — effectObserved/readBack). A tool that
+      // reports success must have its effect OBSERVED in the system of record
+      // before the loop advances on it. Tools that declare `readBack` get it
+      // enforced here — the single dispatch choke point every caller (typed
+      // turns, subagents, swarm, channels) passes through, so no path can skip
+      // the gate. Unobserved success becomes a VISIBLE error, never a silent
+      // advance: that conversion is the whole point (failure must be visible).
+      if (!result.isError && tool.readBack) {
+        let observation: { observed: boolean; detail?: string }
+        try {
+          observation = await tool.readBack(intentSnapshot, result)
+        } catch (err) {
+          // The OBSERVATION failed, not the effect: a read that errors is not
+          // proof of absence. Pass with a logged warning (fail-loud, per the
+          // readBack contract) rather than converting a real success to error.
+          logEvent('tool', 'readback_unavailable', { name }, 'warn')
+          swallow(err, 'tool.readback_failed', { name }, 'warn')
+          observation = { observed: true }
+        }
+        if (!observation.observed) {
+          const text =
+            `Tool ${name} reported success, but its effect was NOT observed` +
+            `${observation.detail ? ` (${observation.detail})` : ''}. ` +
+            `Do not advance on this result — retry the call or verify manually.`
+          logEvent('tool', 'effect_unobserved', { name }, 'warn')
+          return { ...result, text, isError: true }
+        }
+      }
       logEvent(
         'tool',
         result.isError ? 'error' : 'end',
@@ -279,10 +323,9 @@ export class ToolRegistry implements IToolRegistry {
     // allowlist is the entry gate, and the credential scan + path jail
     // (HARD_ISOLATED_WORKSPACES) remain in force on top of this.
     //
-    // EXCEPT desktop control and the owner's own identity. The assistant rule used
+    // EXCEPT desktop control. The assistant rule used
     // to hand WhatsApp `computer_use_*` / `mcp__cua-driver__*` (drive the owner's
-    // screen) and `remember_owner` / `forget` (rewrite who the agent works for,
-    // wipe the owner's memories) — to a surface a third party drives. Those are
+    // screen) — to a surface a third party drives. Those are
     // withheld here, which also withholds them from `execute`.
     if (workspace === 'whatsapp') {
       if (!tool.workspaces.includes('whatsapp') && isWhatsAppWithheld(tool.name)) return false
@@ -294,7 +337,6 @@ export class ToolRegistry implements IToolRegistry {
 
 /**
  * Assistant tools the WhatsApp agent does NOT inherit (see `visibleIn`):
- *   • the owner's identity and memory controls;
  *   • anything that COMMANDS the owner's other agents or runs work unattended on
  *     his behalf — `message_agent` / `send_file` to an agent / subagents /
  *     self-scheduled wakes. The owner's assistant HAS desktop control, so a
@@ -303,9 +345,6 @@ export class ToolRegistry implements IToolRegistry {
  *     Control Room (`report_issue`).
  */
 const WHATSAPP_WITHHELD = new Set([
-  'remember_owner',
-  'forget',
-  'remember_coding_style',
   'message_agent',
   'send_file',
   'schedule_wake',

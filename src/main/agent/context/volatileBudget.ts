@@ -20,6 +20,7 @@ export type VolatileBlockKind =
   | 'plan'
   | 'notes'
   | 'digest'
+  | 'memorybook'
   | 'knowledge'
   | 'profile'
   | 'experience'
@@ -38,24 +39,31 @@ export type VolatileBlockKind =
  *                  compaction — the notes the agent kept must outlive the auto
  *                  summary of the turns that got evicted.
  *  4. digest     — this session's continuity (compressed early turns; irreplaceable).
- *  5. knowledge  — durable cross-session facts the digest doesn't capture.
- *  6. profile    — the owner's long-term "how you work" (frequent commands +
+ *  5. memorybook — the memory-book INDEX (§5.4): cheap, navigational, and
+ *                  what grounds the FIRST response. Outranks the slices below.
+ *  6. knowledge  — durable cross-session facts the digest doesn't capture.
+ *  7. profile    — the owner's long-term "how you work" (frequent commands +
  *                  coding style); small, durable, and directly task-shaping.
- *  7. experience — procedural recall (past successes to imitate / failures to avoid).
- *  8. recipe     — the owner's own saved procedures (names/descriptions) it can
+ *  8. experience — procedural recall (past successes to imitate / failures to avoid).
+ *  9. recipe     — the owner's own saved procedures (names/descriptions) it can
  *                  re-run; self-authored + task-specific, so above generic skills.
- *  9. skill      — installed playbooks (useful, but static workspace guidance).
+ *  10. skill     — installed playbooks (useful, but static workspace guidance).
  */
 const PRIORITY: Record<VolatileBlockKind, number> = {
   identity: 1,
   plan: 2,
   notes: 3,
   digest: 4,
-  knowledge: 5,
-  profile: 6,
-  experience: 7,
-  recipe: 8,
-  skill: 9
+  // The memory-book INDEX (§5.4): the navigational table of contents the agent
+  // consults before checking out detail. Ranked above the knowledge slice —
+  // the index is what makes the first response grounded even when the full
+  // recall blocks lose the budget race.
+  memorybook: 5,
+  knowledge: 6,
+  profile: 7,
+  experience: 8,
+  recipe: 9,
+  skill: 10
 }
 
 /** A candidate volatile block plus the rendered text used for token accounting. */

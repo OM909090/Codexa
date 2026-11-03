@@ -10,13 +10,9 @@ import { createSearchTools } from '../main/agent/tools/builtin/SearchTools'
 import { createWebSearchTools } from '../main/agent/tools/builtin/WebSearchTools'
 import { createDocumentTools } from '../main/agent/tools/builtin/DocumentTools'
 import { createRenderDocumentTools } from '../main/agent/tools/builtin/RenderDocumentTools'
-import { createIdentityTools } from '../main/agent/tools/builtin/IdentityTools'
 import { createArtifactTools } from '../main/agent/tools/builtin/ArtifactTools'
 import { createTodoTools } from '../main/agent/tools/builtin/TodoTools'
 import { createSwarmTools } from '../main/agent/tools/builtin/SwarmTools'
-import { createKnowledgeTools } from '../main/agent/tools/builtin/KnowledgeTools'
-import { createRecipeTools } from '../main/agent/tools/builtin/RecipeTools'
-import { createProfileTools } from '../main/agent/tools/builtin/ProfileTools'
 import { createSkillTools } from '../main/agent/tools/builtin/SkillTools'
 import { createSkillDiscoveryTools } from '../main/agent/tools/builtin/SkillDiscoveryTools'
 import { createSkillMarketplaceTools } from '../main/agent/tools/builtin/SkillMarketplaceTools'
@@ -26,10 +22,7 @@ import { createAgentCommTools } from '../main/agent/tools/builtin/AgentCommTools
 import { createControlRoomTools } from '../main/agent/tools/builtin/ControlRoomTools'
 import { createSpeechTools } from '../main/agent/tools/builtin/SpeechTools'
 import { createMessagingTools } from '../main/agent/tools/builtin/MessagingTools'
-import { createKnowledgeFabricTools } from '../main/agent/tools/builtin/KnowledgeFabricTools'
-import { createRecallTools } from '../main/agent/tools/builtin/RecallTools'
 import { createAskTools } from '../main/agent/tools/builtin/AskTools'
-import { createNotesTools } from '../main/agent/tools/builtin/NotesTools'
 import { createMcpDiscoveryTools } from '../main/agent/tools/builtin/McpDiscoveryTools'
 import { createScheduleTools } from '../main/agent/tools/builtin/ScheduleTools'
 import { createBrowserEngineTools } from '../main/agent/tools/builtin/BrowserEngineTools'
@@ -81,13 +74,9 @@ function groups(): Array<{ group: string; tools: Tool[]; error?: string }> {
     g('WebSearch', () => createWebSearchTools(() => any$)),
     g('Document', () => createDocumentTools(any$, any$)),
     g('RenderDocument', () => createRenderDocumentTools({ persist: any$ })),
-    g('Identity', () => createIdentityTools(any$)),
     g('Artifact', () => createArtifactTools(any$)),
     g('Todo', () => createTodoTools(any$, any$)),
     g('Swarm', () => createSwarmTools(any$)),
-    g('Knowledge', () => createKnowledgeTools(any$)),
-    g('Recipe', () => createRecipeTools(any$)),
-    g('Profile', () => createProfileTools(any$)),
     g('Skill', () => createSkillTools(any$)),
     g('SkillDiscovery', () => createSkillDiscoveryTools(any$)),
     g('SkillMarketplace', () => createSkillMarketplaceTools(any$)),
@@ -97,10 +86,7 @@ function groups(): Array<{ group: string; tools: Tool[]; error?: string }> {
     g('ControlRoom', () => createControlRoomTools(any$)),
     g('Speech', () => createSpeechTools({ getRoot: () => any$, paths: any$, voice: () => any$ })),
     g('Messaging', () => createMessagingTools(any$, any$, any$, any$, any$)),
-    g('KnowledgeFabric', () => createKnowledgeFabricTools(any$, any$)),
-    g('Recall', () => createRecallTools(any$)),
     g('Ask', () => createAskTools(any$)),
-    g('Notes', () => createNotesTools(any$)),
     g('McpDiscovery', () => createMcpDiscoveryTools(any$)),
     g('Schedule', () => createScheduleTools(any$)),
     g('BrowserEngine', () => createBrowserEngineTools(any$)),
@@ -144,12 +130,28 @@ const visible = (t: Tool, ws: WorkspaceId): boolean => {
  * measured cost: assistant 7140, code 7140, telegram 7094, whatsapp 8239 — after
  * verify_knowledge + report_issue moved to `extras` (~590 of schema) and the
  * loader menu became per workspace. See the lazy-baseline suite.
+ *
+ * Re-baselined for the deliberate `edit_many` batched-edit CORE addition
+ * (+~200: assistant 7708, code 7708, telegram 7745, whatsapp 9362). A batched
+ * multi-file edit primitive is a per-step schema cost on every surface that
+ * edits files — the probe-6 gap it closes (12 sequential edit_file calls per
+ * review) outweighs the tokens, and the ceiling still catches unplanned growth.
  */
 const LEAN_BUDGET_TOKENS: Record<WorkspaceId, number> = {
-  assistant: 7_500,
-  code: 7_500,
-  telegram: 7_450,
-  whatsapp: 8_650
+  assistant: 8_100,
+  code: 8_100,
+  // Re-baselined for the slightly longer `browser_engine_start` description,
+  // which now names the snapshot -> act -> run loop so the agent is pointed at
+  // the right method the moment it opens the browser.
+  telegram: 8_150,
+  // Re-baselined for TWO deliberate core additions:
+  //   • `read_memory_book` (+~450) — owner memory checkout on every step, which
+  //     is the whole point of the memory book being always available.
+  //   • the longer `browser_engine_start` description (+~67).
+  // NOTE: whatsapp core-only was ALREADY over its old ceiling before either
+  // change (8815 vs 8650), so these numbers track real growth, not drift.
+  // Re-baselined again for `edit_many` (+~200, measured 9362).
+  whatsapp: 9_850
 }
 
 /**
@@ -187,19 +189,6 @@ describe('tool routing — device control never reaches the external-contact sur
       }
     }
     expect(missing).toEqual([])
-  })
-
-  it('routes owner memory tools to whatsapp the same as the assistant (owner opt-in)', () => {
-    // Under the owner opt-in whatsapp mirrors the assistant, so memory tools are
-    // routed identically rather than withheld.
-    const memory = ['remember_owner', 'forget']
-    for (const { tools } of groups()) {
-      for (const tool of tools) {
-        if (memory.includes(tool.name)) {
-          expect(visible(tool, 'whatsapp'), `${tool.name}`).toBe(visible(tool, 'assistant'))
-        }
-      }
-    }
   })
 
   it('ships no built-in Content Studio video suite any more', () => {
@@ -318,11 +307,18 @@ describe('tool routing — per-workspace schema budget', () => {
   // set: assistant 14778, code 14714, telegram 12567, whatsapp 16081 — ceilings
   // are ~5% over (whatsapp's 22_000 had been slack by ~6k, which hid nothing but
   // would have hidden a whole misrouted group).
+  // Re-baselined for the deliberate `edit_many` addition (measured: telegram
+  // 13239, whatsapp 17114 — a CORE file tool, so it bills every surface that
+  // edits files). Assistant/code stay under their existing ceilings.
   const BUDGET: Record<WorkspaceId, number> = {
     assistant: 15_500,
     code: 15_500,
-    telegram: 13_200,
-    whatsapp: 16_900
+    telegram: 13_900,
+    // Re-baselined for the longer `browser_engine_start` description (it names
+    // the snapshot -> act -> run loop). It is a CORE browser tool, so it is
+    // billed every step on a surface that has browser access.
+    // Re-baselined again for `edit_many` (measured 17114).
+    whatsapp: 18_000
   }
 
   for (const ws of WORKSPACE_IDS) {

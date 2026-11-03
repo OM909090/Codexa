@@ -231,9 +231,12 @@ export class WhatsAppStoreReader {
   /** One message by id, or null. */
   getMessage(chatJid: string, id: string): WaStoreMessage | null {
     return this.withDb(null as WaStoreMessage | null, 'getMessage', (db) => {
-      const row = db.prepare(`SELECT ${this.columns(db)} FROM messages WHERE chat_jid = ? AND id = ?`).get(chatJid, id) as
+      let row = db.prepare(`SELECT ${this.columns(db)} FROM messages WHERE chat_jid = ? AND id = ?`).get(chatJid, id) as
         | MessageRow
         | undefined
+      if (!row) {
+        row = db.prepare(`SELECT ${this.columns(db)} FROM messages WHERE id = ? LIMIT 1`).get(id) as MessageRow | undefined
+      }
       return row ? mapRow(row) : null
     })
   }

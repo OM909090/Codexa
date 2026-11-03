@@ -1,0 +1,94 @@
+/*
+ * Media preview (image / video / audio) in the Code workspace editor area.
+ *
+ * The stage centres the content and lets it use every pixel available: an
+ * image is shown at its natural size until it overflows, a video fills the
+ * width, audio gets a compact player. Everything sits on the editor's own
+ * background so the preview reads as part of the workspace, not a popup.
+ */
+
+.cdx-media {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--cdx-bg-elevated, rgba(0, 0, 0, 0.2));
+}
+
+.cdx-media__bar {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  flex-shrink: 0;
+  padding: 4px var(--cdx-space-3);
+  border-bottom: 1px solid var(--cdx-border-subtle);
+  color: var(--cdx-text-muted);
+}
+.cdx-media__name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--cdx-text-body-sm);
+}
+.cdx-media__size {
+  flex-shrink: 0;
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-faint);
+}
+
+.cdx-media__stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--cdx-space-4);
+  overflow: auto;
+}
+
+.cdx-media__img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: var(--cdx-radius-xs, 4px);
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.45);
+}
+
+.cdx-media__video {
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: var(--cdx-radius-xs, 4px);
+  background: #000;
+}
+
+.cdx-media__audio {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--cdx-space-4);
+  color: var(--cdx-text-muted);
+}
+.cdx-media__player {
+  width: min(520px, 80vw);
+}
+
+.cdx-media--loading,
+.cdx-media--error {
+  align-items: center;
+  justify-content: center;
+  gap: var(--cdx-space-2);
+  color: var(--cdx-text-muted);
+  text-align: center;
+}
+.cdx-media--error { color: #f87171; }
+.cdx-media__title {
+  margin: 0;
+  font-size: var(--cdx-text-body);
+  color: var(--cdx-text-primary);
+}
+.cdx-media__note {
+  margin: 0;
+  font-size: var(--cdx-text-body-sm);
+}

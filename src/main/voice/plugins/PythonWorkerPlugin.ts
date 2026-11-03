@@ -72,6 +72,26 @@ export abstract class PythonWorkerPlugin implements TTSPlugin {
   private stderrTail = ''
   private unavailable = false
   private dir: string | null = null
+  private idleTimer: NodeJS.Timeout | null = null
+  private readonly idleTimeoutMs: number = 180_000
+
+  private armIdleTimer(): void {
+    this.clearIdleTimer()
+    if (this.pending.size === 0 && this.proc) {
+      this.idleTimer = setTimeout(() => {
+        this.log.info(`${this.id} idle timeout reached — unloading worker to free resources`)
+        void this.unload()
+      }, this.idleTimeoutMs)
+      this.idleTimer.unref?.()
+    }
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer)
+      this.idleTimer = null
+    }
+  }
 
   async initialize(): Promise<boolean> {
     if (this.unavailable) return false
@@ -106,92 +126,105 @@ export abstract class PythonWorkerPlugin implements TTSPlugin {
       const ms = Date.now() - startedAt
       if (audio) this.log.info(`${this.id} warm in ${ms}ms — first spoken sentence will not pay the model load`)
       else this.log.warn(`${this.id} warmup produced no audio after ${ms}ms`)
+      this.armIdleTimer()
       return audio !== null
     } catch (err) {
       // Warmup is an optimization: a failure must never break voice, but it must
       // be visible, because the symptom otherwise is just "the first reply is slow".
       this.log.warn(`${this.id} warmup failed (first utterance will pay the model load):`, err)
+      this.armIdleTimer()
       return false
     }
   }
 
   async generate(text: string, params: SynthParams, signal: AbortSignal): Promise<SynthAudio | null> {
     if (this.unavailable || signal.aborted) return null
+    this.clearIdleTimer()
     const ready = await this.ensureReady()
-    if (!ready || !this.proc || !this.dir) return null
+    if (!ready || !this.proc || !this.dir) {
+      this.armIdleTimer()
+      return null
+    }
 
     const id = crypto.randomUUID()
     const out = join(this.dir, `${id}.wav`)
     const payload = JSON.stringify(this.buildRequest(id, text, params, out)) + '\n'
 
-    const wavPath = await new Promise<string | null>((resolve) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id)
-        this.log.warn('synth timed out; restarting worker')
-        this.kill()
-        resolve(null)
-      }, this.synthTimeoutMs)
-      const onAbort = (): void => {
-        if (!this.pending.delete(id)) return
-        clearTimeout(timer)
-        resolve(null)
-      }
-      signal.addEventListener('abort', onAbort, { once: true })
-      this.pending.set(id, {
-        resolve: (p) => {
+    try {
+      const wavPath = await new Promise<string | null>((resolve) => {
+        const timer = setTimeout(() => {
+          this.pending.delete(id)
+          this.log.warn('synth timed out; restarting worker')
+          this.kill()
+          resolve(null)
+        }, this.synthTimeoutMs)
+        const onAbort = (): void => {
+          if (!this.pending.delete(id)) return
+          clearTimeout(timer)
+          resolve(null)
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+        this.pending.set(id, {
+          resolve: (p) => {
+            signal.removeEventListener('abort', onAbort)
+            resolve(p)
+          },
+          timer
+        })
+        try {
+          this.proc?.stdin.write(payload)
+        } catch (err) {
+          clearTimeout(timer)
+          this.pending.delete(id)
           signal.removeEventListener('abort', onAbort)
-          resolve(p)
-        },
-        timer
+          this.log.warn('failed to write synth request:', (err as Error).message)
+          resolve(null)
+        }
       })
-      try {
-        this.proc?.stdin.write(payload)
-      } catch (err) {
-        clearTimeout(timer)
-        this.pending.delete(id)
-        signal.removeEventListener('abort', onAbort)
-        this.log.warn('failed to write synth request:', (err as Error).message)
-        resolve(null)
-      }
-    })
 
-    if (!wavPath || signal.aborted) {
-      // Clean up `out`, the path we ASKED the worker to write, not just the path it
-      // told us about. An abort or a synth timeout resolves `wavPath` as null while
-      // the worker may already have produced (or be about to produce) the file — so
-      // keying cleanup on `wavPath` leaked one WAV per cancelled utterance into the
-      // temp dir, forever. `out` is deterministic, so it is always removable.
-      await rm(out, { force: true }).catch((err) => swallow(err, 'voice.tts_clip_cleanup_failed', { engine: this.id }))
-      if (wavPath && wavPath !== out) {
+      if (!wavPath || signal.aborted) {
+        // Clean up `out`, the path we ASKED the worker to write, not just the path it
+        // told us about. An abort or a synth timeout resolves `wavPath` as null while
+        // the worker may already have produced (or be about to produce) the file — so
+        // keying cleanup on `wavPath` leaked one WAV per cancelled utterance into the
+        // temp dir, forever. `out` is deterministic, so it is always removable.
+        await rm(out, { force: true }).catch((err) => swallow(err, 'voice.tts_clip_cleanup_failed', { engine: this.id }))
+        if (wavPath && wavPath !== out) {
+          await rm(wavPath, { force: true }).catch((err) =>
+            swallow(err, 'voice.tts_clip_cleanup_failed', { engine: this.id })
+          )
+        }
+        return null
+      }
+      try {
+        const wav = await readFile(wavPath)
+        return { wav, sampleRate: 24_000 }
+      } catch (err) {
+        this.log.warn('could not read synthesized wav:', (err as Error).message)
+        return null
+      } finally {
         await rm(wavPath, { force: true }).catch((err) =>
           swallow(err, 'voice.tts_clip_cleanup_failed', { engine: this.id })
         )
       }
-      return null
-    }
-    try {
-      const wav = await readFile(wavPath)
-      return { wav, sampleRate: 24_000 }
-    } catch (err) {
-      this.log.warn('could not read synthesized wav:', (err as Error).message)
-      return null
     } finally {
-      await rm(wavPath, { force: true }).catch((err) =>
-        swallow(err, 'voice.tts_clip_cleanup_failed', { engine: this.id })
-      )
+      this.armIdleTimer()
     }
   }
 
   stop(): void {
+    this.clearIdleTimer()
     // Fail every in-flight request; the worker keeps its loaded model.
     for (const [id, p] of this.pending) {
       clearTimeout(p.timer)
       p.resolve(null)
       this.pending.delete(id)
     }
+    this.armIdleTimer()
   }
 
   async unload(): Promise<void> {
+    this.clearIdleTimer()
     const proc = this.proc
     if (proc) {
       try {
@@ -356,6 +389,7 @@ export abstract class PythonWorkerPlugin implements TTSPlugin {
       }
       p.resolve(null)
     }
+    this.armIdleTimer()
   }
 
   private rejectAll(): void {

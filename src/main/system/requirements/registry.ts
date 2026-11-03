@@ -58,15 +58,15 @@ export function buildRegistry(platform: NodeJS.Platform): Requirement[] {
     },
     {
       id: 'container-runtime',
-      label: 'Docker or Podman (local web-search engine)',
+      label: 'Docker or Podman (local web-search + extraction engines)',
       features: ['search'],
       kind: 'containerRuntime',
       probes: ['docker', 'podman'],
       optional: true, // web search falls back to the configured hosted endpoint
       platforms: ALL,
       installHint: isWin
-        ? 'Install Docker Desktop for a private local SearXNG; otherwise web search uses the configured hosted endpoint.'
-        : 'Install Podman or Docker for a private local SearXNG; otherwise web search uses the configured hosted endpoint.'
+        ? 'Install Docker Desktop for private local search (SearXNG) + extraction (Crawl4AI); otherwise web search uses the configured hosted endpoint and extracts fall back to direct fetch.'
+        : 'Install Podman or Docker for private local search (SearXNG) + extraction (Crawl4AI); otherwise web search uses the configured hosted endpoint and extracts fall back to direct fetch.'
     },
     {
       id: 'git',

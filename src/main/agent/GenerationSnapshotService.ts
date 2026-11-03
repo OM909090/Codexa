@@ -372,7 +372,7 @@ export class GenerationSnapshotService {
    * of a reverted generation) is the mirror image, checked against the
    * pre-generation state.
    */
-  async apply(generationId: string, opts?: { force?: boolean }): Promise<RevertResult> {
+  async apply(generationId: string, opts?: { force?: boolean; file?: string }): Promise<RevertResult> {
     await this.init()
     const rec = this.records.get(generationId)
     if (!rec) {
@@ -416,10 +416,14 @@ export class GenerationSnapshotService {
     }
   }
 
-  private async applyInner(rec: GenerationRecord, opts?: { force?: boolean }): Promise<RevertResult> {
-    const files = Object.values(rec.files)
+  private async applyInner(rec: GenerationRecord, opts?: { force?: boolean; file?: string }): Promise<RevertResult> {
+    const allFiles = Object.values(rec.files)
+    const targetFile = opts?.file?.trim()
+    const files = targetFile
+      ? allFiles.filter((f) => f.rel === targetFile || f.path === targetFile || path.basename(f.path) === path.basename(targetFile))
+      : allFiles
     if (files.length === 0) {
-      return { ok: false, status: 'empty', reverted: rec.reverted, restored: [], deleted: [], conflicts: [], message: 'This generation did not change any files.' }
+      return { ok: false, status: 'empty', reverted: rec.reverted, restored: [], deleted: [], conflicts: [], message: targetFile ? `File "${targetFile}" was not changed in this generation.` : 'This generation did not change any files.' }
     }
     const force = opts?.force === true
     const undo = !rec.reverted // undo = go to pre-gen state; else redo = go to gen's after-state

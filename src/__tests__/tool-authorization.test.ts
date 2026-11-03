@@ -75,9 +75,9 @@ describe('ToolRegistry.execute — workspace authorization', () => {
   it("still allows a tool declared 'all' everywhere, including whatsapp", async () => {
     // Hardening must not break the tools that are genuinely global.
     const reg = new ToolRegistry()
-    reg.register(tool('search_knowledge', 'all'))
+    reg.register(tool('read_file_global', 'all'))
     for (const ws of ['assistant', 'code', 'telegram', 'whatsapp']) {
-      expect(ran(await reg.execute('search_knowledge', { __workspace: ws }, sig()))).toBe(true)
+      expect(ran(await reg.execute('read_file_global', { __workspace: ws }, sig()))).toBe(true)
     }
   })
 

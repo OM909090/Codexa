@@ -1,0 +1,15 @@
+src/main/agent/AgentCommService.ts
+src/main/agent/tools/builtin/AgentCommTools.ts
+src/main/agent/tools/builtin/ArtifactTools.ts
+src/main/agent/tools/builtin/AskTools.ts
+src/main/agent/tools/builtin/ScheduleTools.ts
+src/main/agent/tools/builtin/TodoTools.ts
+src/main/chat/ApprovalService.ts
+src/main/chat/AskService.ts
+src/main/chat/AttachmentGateway.ts
+src/main/chat/AttachmentStore.ts
+src/main/chat/ChatService.ts
+src/main/chat/SessionJournal.ts
+src/main/chat/SessionService.ts
+src/main/chat/migrationDigest.ts
+src/main/chat/migrationSummarizer.ts

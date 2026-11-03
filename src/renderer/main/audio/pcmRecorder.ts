@@ -58,17 +58,24 @@ export function openCaptureContext(): AudioContext | null {
     logClientError('voice.capture', 'no AudioContext in this window — the microphone cannot be read')
     return null
   }
+  let ctx: AudioContext | null = null
   try {
-    return new Ctor({ sampleRate: PCM_SAMPLE_RATE })
+    ctx = new Ctor({ sampleRate: PCM_SAMPLE_RATE })
   } catch (err) {
     logClientError('voice.capture', `a ${PCM_SAMPLE_RATE} Hz AudioContext was refused; resampling in JS instead`, err)
   }
-  try {
-    return new Ctor()
-  } catch (err) {
-    logClientError('voice.capture', 'could not open an AudioContext for capture', err)
-    return null
+  if (!ctx) {
+    try {
+      ctx = new Ctor()
+    } catch (err) {
+      logClientError('voice.capture', 'could not open an AudioContext for capture', err)
+      return null
+    }
   }
+  if (ctx && ctx.state === 'suspended') {
+    void ctx.resume().catch(() => undefined)
+  }
+  return ctx
 }
 
 /**

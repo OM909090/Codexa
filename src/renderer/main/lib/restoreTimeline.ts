@@ -1,4 +1,4 @@
-import type { AgentEvent, SubAgentStatus, TodoItem, WorkspaceId } from '@shared/types'
+import type { AgentEvent, ChatMediaItem, SubAgentStatus, TodoItem, WorkspaceId } from '@shared/types'
 import type { SessionMessage } from '@shared/ipc'
 import type { SwarmTraceEntry } from '@shared/swarm'
 
@@ -20,6 +20,19 @@ export interface TimelineDiff {
   path: string
   added: number
   removed: number
+  /**
+   * The pre-edit content, when the tool could carry it. It is what the diff
+   * view compares against — without it the owner would see a whole-file
+   * addition instead of the changed region.
+   */
+  before?: string
+  /**
+   * The content right after THIS edit. A later edit must not rewrite what this
+   * one changed, so the diff shows this pair — not the file as it is now.
+   */
+  after?: string
+  /** The line the edit started on — the editor jumps here. */
+  line?: number
 }
 
 export type TimelineItem =
@@ -55,6 +68,33 @@ export type TimelineItem =
       toolName?: string
     }
   | { id: string; kind: 'notice'; text: string; level?: 'info' | 'warn' }
+  /**
+   * A past session the owner MIGRATED into this conversation: the handover the
+   * model wrote for it (or the deterministic digest, when the model could not
+   * write one), shown as a labelled block in the transcript.
+   *
+   * Live: from the `migrated_session` agent event. Restore: from the
+   * persisted turn, which carries the `migrated-session` source.
+   */
+  | {
+      id: string
+      kind: 'migration'
+      /** A human name for the migrated session. */
+      title: string
+      /** The handover itself. */
+      text: string
+      /** Who wrote it: the model, or the deterministic fallback digest. */
+      source: 'model' | 'digest'
+    }
+  /**
+   * Media the agent POSTED into the conversation (the `post_media` tool) —
+   * rendered inline in the transcript as a media bubble.
+   *
+   * Live: from the `media` agent event. Restore: from the persisted tool
+   * result, which carries the media items (the paths) — so a reopened session
+   * still shows the picture the agent put in front of the owner.
+   */
+  | { id: string; kind: 'media'; media: ChatMediaItem[] }
   /**
    * A context-compaction CHECKPOINT: the inline marker in the transcript at the
    * point older turns were folded into the durable summary, carrying the summary
@@ -124,6 +164,21 @@ export interface TimelineTask {
 }
 
 /**
+ * Split a persisted migration note into its title + handover body.
+ *
+ * The note's own framing (the header line and the closing instruction to the
+ * model) is addressed to the MODEL — the transcript shows the handover itself,
+ * under its own heading.
+ */
+export function parseMigrationNote(content: string): { title: string; text: string } {
+  const lines = content.split('\n')
+  const title = /\*\*Migrated from the earlier session "(.+?)"\*\*/.exec(lines[0] ?? '')?.[1] ?? 'an earlier session'
+  const end = lines.findIndex((l) => l.startsWith('Treat the above as background'))
+  const body = lines.slice(1, end === -1 ? lines.length : end).join('\n').trim()
+  return { title, text: body }
+}
+
+/**
  * Rebuild the chat timeline from a session's persisted transcript.
  *
  * Mapping:
@@ -157,6 +212,28 @@ export function buildRestored(
     const toolUses = m.toolUses ?? []
 
     if (m.role === 'user') {
+      // A MIGRATED session's handover: not a request from the owner, but a
+      // labelled block that joins the conversation. It is appended to the task
+      // it was migrated into, so it does not split the transcript into a "turn"
+      // the owner never started (which is what it looked like before).
+      if (m.source?.startsWith('migrated-session')) {
+        const { title, text } = parseMigrationNote(m.content)
+        const item: TimelineItem = {
+          id: nextId(),
+          kind: 'migration',
+          title,
+          text,
+          source: m.source === 'migrated-session-digest' ? 'digest' : 'model'
+        }
+        if (cur) {
+          cur.items = [...cur.items, item]
+        } else {
+          cur = fresh(`Migrated session: ${title}`)
+          cur.items = [item]
+          tasks.push(cur)
+        }
+        continue
+      }
       // A tool-result turn (no text, just results) pairs back onto the current
       // task's tool rows — it must not spawn a blank task.
       if (toolResults.length > 0 && !m.content.trim()) {
@@ -164,9 +241,42 @@ export function buildRestored(
           for (const r of toolResults) {
             cur.items = cur.items.map((it) =>
               it.kind === 'tool' && it.toolId === r.toolUseId
-                ? { ...it, result: r.content, ...(r.isError !== undefined ? { isError: r.isError } : {}) }
+                ? {
+                    ...it,
+                    result: r.content,
+                    ...(r.isError !== undefined ? { isError: r.isError } : {}),
+                    // The line changes ride on the persisted tool result, so the
+                    // card still shows its +N / -M after a restart — and the
+                    // "before" content lets the diff view show the real change.
+                    ...(r.diffs && r.diffs.length > 0
+                      ? {
+                          diffs: [
+                            ...it.diffs,
+                            ...r.diffs.map((d) => ({
+                              path: d.path,
+                              added: d.added,
+                              removed: d.removed,
+                              ...(d.before !== undefined ? { before: d.before } : {}),
+                              ...(d.after !== undefined ? { after: d.after } : {}),
+                              ...(d.line !== undefined ? { line: d.line } : {})
+                            }))
+                          ]
+                        }
+                      : {})
+                  }
                 : it
             )
+            // Media the agent POSTED in that step — the bubble is rebuilt from
+            // the persisted tool result, so the picture survives the restart.
+            // Consecutive posts merge into ONE deck, exactly as the live stream
+            // groups them.
+            if (r.media && r.media.length > 0) {
+              const last = cur.items[cur.items.length - 1]
+              cur.items =
+                last && last.kind === 'media'
+                  ? [...cur.items.slice(0, -1), { ...last, media: [...last.media, ...r.media] }]
+                  : [...cur.items, { id: nextId(), kind: 'media', media: r.media }]
+            }
           }
         }
         continue
@@ -181,6 +291,12 @@ export function buildRestored(
         cur = fresh('')
         tasks.push(cur)
       }
+      // The agent RUN this turn belongs to. The restored task used to keep the
+      // synthetic id (`r1`, `r2`, …), so the per-generation file REVERT — which
+      // is keyed by the generation id (=== the agent's task id) — never matched
+      // a restored row: the Revert control was gone after a restart, and a
+      // revert call would have targeted a bogus generation.
+      if (m.taskId) cur.taskId = m.taskId
       // Restore the model's THINKING.
       //
       // Reasoning has always been persisted on the assistant turn
@@ -210,6 +326,26 @@ export function buildRestored(
   return tasks
 }
 
+
+/**
+ * The ordinal of each task among the REAL user prompts of the session.
+ *
+ * The conversation revert passes this ordinal to the backend, which counts
+ * prompts across the WHOLE persisted transcript — while the timeline keeps
+ * only the recent turns. `offset` is the number of prompts the trimmed
+ * timeline has dropped, so the two indexes agree; without it the ordinals
+ * drift and reverting the oldest visible prompt truncates the session from
+ * its FIRST prompt.
+ *
+ * Pure (no React) so it can be pinned directly.
+ */
+export function userTurnIndices(tasks: TimelineTask[], offset = 0): number[] {
+  let seq = offset - 1
+  return tasks.map((t) => {
+    const hasUser = t.userText !== undefined || (t.userImages?.length ?? 0) > 0
+    return hasUser ? ++seq : -1
+  })
+}
 
 /**
  * Fold a SUBAGENT's transcript (`SwarmTraceEntry[]`) into the same

@@ -1,0 +1,97 @@
+import { watch, type FSWatcher } from 'node:fs'
+import { join } from 'node:path'
+import { createLogger } from '@shared/logger'
+import type { IEventBus } from '../contracts'
+
+const log = createLogger('services:filewatch')
+
+/**
+ * Directories whose contents are never interesting to the explorer — the same
+ * skip-list the tree walker uses. A recursive watcher fires for EVERY write
+ * inside `node_modules`, so without this filter a single `npm install` would
+ * flood the renderer with thousands of change events.
+ */
+const IGNORED_SEGMENTS = new Set([
+  'node_modules', '.git', '.hg', '.svn',
+  '.venv', '.venv-kokoro', 'venv', '__pycache__',
+  'out', 'dist', 'build', 'target', '.next', '.turbo', '.cache', 'coverage'
+])
+
+/**
+ * Watches a project root for changes made OUTSIDE the app's own file tools —
+ * a shell command, another editor, a `git checkout`, the user's own `rm`.
+ *
+ * The explorer's tree used to refresh only on an explicit button press or
+ * after an agent tool call, so a file created in the terminal simply never
+ * appeared. This closes that gap: every change under a watched root is
+ * published on the bus as `file:changed`, and the renderer re-lists the
+ * folder that changed.
+ *
+ * The watcher is deliberately coarse — it reports the changed PATH and lets the
+ * renderer decide what to re-list, so one directory write does not force a
+ * whole-project reload.
+ */
+export class FileWatcher {
+  private readonly watchers = new Map<string, FSWatcher>()
+
+  constructor(private readonly bus: IEventBus) {}
+
+  /** Start watching `root` (idempotent — watching the same root twice is a no-op). */
+  watch(root: string): void {
+    if (this.watchers.has(root)) return
+    try {
+      const watcher = this.createWatcher(root, true)
+      if (!watcher) return
+      this.watchers.set(root, watcher)
+    } catch (err) {
+      // A recursive watch is unsupported on some platform/runtime combinations.
+      // Fall back to a root-level watch: it still catches files created or
+      // removed directly in the project root, which is the common case.
+      log.warn('recursive watch unavailable, falling back to root-level watch:', root, err)
+      try {
+        const watcher = this.createWatcher(root, false)
+        if (watcher) this.watchers.set(root, watcher)
+      } catch (err2) {
+        log.warn('could not watch root:', root, err2)
+      }
+    }
+  }
+
+  /** Stop watching `root`. */
+  unwatch(root: string): void {
+    const watcher = this.watchers.get(root)
+    if (!watcher) return
+    this.watchers.delete(root)
+    try {
+      watcher.close()
+    } catch (err) {
+      log.warn('could not close watcher for', root, err)
+    }
+  }
+
+  /** Stop every watcher (app shutdown). */
+  dispose(): void {
+    for (const root of [...this.watchers.keys()]) this.unwatch(root)
+  }
+
+  private createWatcher(root: string, recursive: boolean): FSWatcher | null {
+    const watcher = watch(root, { recursive, persistent: false }, (_event, filename) => {
+      if (!filename) return
+      const rel = filename.toString()
+      if (isIgnoredPath(rel)) return
+      this.bus.emit('file:changed', { path: join(root, rel) })
+    })
+    watcher.on('error', (err) => {
+      log.warn('watch error for', root, err)
+    })
+    return watcher
+  }
+}
+
+/** True when any segment of the changed path is a skip-listed directory. */
+function isIgnoredPath(rel: string): boolean {
+  for (const segment of rel.split(/[\\/]/)) {
+    if (IGNORED_SEGMENTS.has(segment)) return true
+  }
+  return false
+}

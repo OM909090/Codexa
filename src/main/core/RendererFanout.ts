@@ -31,6 +31,7 @@ const FORWARDS: ReadonlyArray<readonly [BusEventName, string]> = [
   ['tool:approval-resolved', IPC.toolApprovalResolved],
   ['ask:request', IPC.askRequest],
   ['ask:resolved', IPC.askResolved],
+  ['call:state', IPC.callState],
   ['terminal:data', IPC.terminalData],
   ['dep:check-result', IPC.depCheckResult],
   ['update:available', IPC.updateAvailable],
@@ -49,7 +50,10 @@ const FORWARDS: ReadonlyArray<readonly [BusEventName, string]> = [
   ['activity:changed', IPC.activityChanged],
   ['artifact:changed', IPC.artifactChanged],
   ['agent:comm', IPC.agentComm],
+  ['schedule:changed', IPC.scheduleChanged],
   ['file:open', IPC.fileOpen],
+  ['file:changed', IPC.fileChanged],
+  ['background:changed', IPC.backgroundChanged],
   ['whiteboard:changed', IPC.whiteboardChanged],
   ['whiteboard:draw', IPC.whiteboardDraw]
 ]

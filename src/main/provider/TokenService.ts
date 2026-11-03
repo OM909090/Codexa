@@ -148,11 +148,22 @@ const IMAGE_TOKEN_COST = 1_400
 
 /**
  * Estimate the tokens one conversation turn consumes: its text content, any
- * tool-call inputs (as JSON) and names, any tool-result text, plus a flat block
- * cost per attached image (message images + images riding inside tool results).
+ * tool-call inputs (as JSON) and names, any tool-result text, any REPLAYED
+ * REASONING, plus a flat block cost per attached image (message images + images
+ * riding inside tool results).
+ *
+ * `m.reasoning` is counted because it is genuinely re-sent: `openai.ts` puts
+ * `reasoning_content` on every assistant tool-use turn when the endpoint needs
+ * thinking replay (an extended-thinking model behind an OpenAI→Anthropic proxy
+ * rejects a follow-up tool turn whose thinking block is missing). Not counting
+ * it made the fitter blind to 1–8K hidden tokens per turn — so compaction and
+ * the memory budgets, which both read this, under-reserved and the request
+ * overflowed the window at exactly the point where a long reasoning run could
+ * least afford it.
  */
 export function estimateMessageTokens(m: ChatMessage): number {
   let tokens = tokenService.countText(m.content)
+  if (m.reasoning) tokens += tokenService.countText(m.reasoning)
   if (m.toolUses) {
     for (const t of m.toolUses) tokens += tokenService.countJson(t.input) + tokenService.countText(t.name)
   }

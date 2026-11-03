@@ -53,7 +53,7 @@ const PENDING_TIMEOUT_MS = 5 * 60_000
  * turn — open forever if the window was closed or the card scrolled out of view.
  */
 export class ApprovalService implements IApprovalService {
-  private readonly pending = new Map<string, { resolve: (approved: boolean) => void; cleanup: () => void }>()
+  private readonly pending = new Map<string, { resolve: (approved: boolean) => void; cleanup: () => void; workspace: WorkspaceId }>()
 
   constructor(
     private readonly bus: IEventBus,
@@ -177,18 +177,33 @@ export class ApprovalService implements IApprovalService {
       if (signal) {
         onAbort = (): void => {
           if (settled) return
-          if (this.pending.get(key)?.resolve === resolve) this.pending.delete(key)
+          if (this.pending.get(key)?.resolve === settle) this.pending.delete(key)
           settle(false)
           this.bus.emit('tool:approval-resolved', req.taskId, req.toolId)
         }
         signal.addEventListener('abort', onAbort, { once: true })
       }
-      this.pending.set(key, { resolve: settle, cleanup })
+      this.pending.set(key, { resolve: settle, cleanup, workspace: req.workspace })
       this.bus.emit('tool:approval-request', req)
     })
   }
 
   private key(taskId: string, toolId: string): string {
     return `${taskId}:${toolId}`
+  }
+
+  /**
+   * Is any approval prompt currently parked (optionally: for this workspace)?
+   *
+   * Used by the call directory's availability probe: an agent parked on an
+   * approval is `waiting_for_approval`, not `available`.
+   */
+  hasPending(workspace?: WorkspaceId): boolean {
+    if (this.pending.size === 0) return false
+    if (!workspace) return true
+    for (const entry of this.pending.values()) {
+      if (entry.workspace === workspace) return true
+    }
+    return false
   }
 }

@@ -342,6 +342,9 @@ func extractTextContent(msg *waProto.Message) string {
 	if msg == nil {
 		return ""
 	}
+	if unwrapped := unwrapHistoryMessage(msg); unwrapped != nil {
+		msg = unwrapped
+	}
 
 	// Try to get text content
 	if text := msg.GetConversation(); text != "" {
@@ -859,10 +862,21 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 		return "", "", "", nil, nil, nil, 0
 	}
 
+	if unwrapped := unwrapHistoryMessage(msg); unwrapped != nil {
+		msg = unwrapped
+	}
+	if dwc := msg.GetDocumentWithCaptionMessage(); dwc != nil {
+		return extractMediaInfo(dwc.GetMessage())
+	}
+
 	// Check for image message
 	if img := msg.GetImageMessage(); img != nil {
+		u := img.GetDirectPath()
+		if u == "" {
+			u = img.GetURL()
+		}
 		return "image", "image_" + time.Now().Format("20060102_150405") + ".jpg",
-			img.GetURL(), img.GetMediaKey(), img.GetFileSHA256(), img.GetFileEncSHA256(), img.GetFileLength()
+			u, img.GetMediaKey(), img.GetFileSHA256(), img.GetFileEncSHA256(), img.GetFileLength()
 	}
 
 	// Check for video message. A GIF is a looping muted video on the wire.
@@ -871,25 +885,33 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 		if vid.GetGifPlayback() {
 			kind = "gif"
 		}
+		u := vid.GetDirectPath()
+		if u == "" {
+			u = vid.GetURL()
+		}
 		return kind, kind + "_" + time.Now().Format("20060102_150405") + ".mp4",
-			vid.GetURL(), vid.GetMediaKey(), vid.GetFileSHA256(), vid.GetFileEncSHA256(), vid.GetFileLength()
+			u, vid.GetMediaKey(), vid.GetFileSHA256(), vid.GetFileEncSHA256(), vid.GetFileLength()
 	}
 
 	// Codexa: stickers were silently dropped upstream (no text, no media type),
 	// so a sticker reply never reached the store or the agent at all.
 	if st := msg.GetStickerMessage(); st != nil {
+		u := st.GetDirectPath()
+		if u == "" {
+			u = st.GetURL()
+		}
 		return "sticker", "sticker_" + time.Now().Format("20060102_150405") + ".webp",
-			st.GetURL(), st.GetMediaKey(), st.GetFileSHA256(), st.GetFileEncSHA256(), st.GetFileLength()
-	}
-
-	if dwc := msg.GetDocumentWithCaptionMessage(); dwc != nil {
-		return extractMediaInfo(dwc.GetMessage())
+			u, st.GetMediaKey(), st.GetFileSHA256(), st.GetFileEncSHA256(), st.GetFileLength()
 	}
 
 	// Check for audio message
 	if aud := msg.GetAudioMessage(); aud != nil {
+		u := aud.GetDirectPath()
+		if u == "" {
+			u = aud.GetURL()
+		}
 		return "audio", "audio_" + time.Now().Format("20060102_150405") + ".ogg",
-			aud.GetURL(), aud.GetMediaKey(), aud.GetFileSHA256(), aud.GetFileEncSHA256(), aud.GetFileLength()
+			u, aud.GetMediaKey(), aud.GetFileSHA256(), aud.GetFileEncSHA256(), aud.GetFileLength()
 	}
 
 	// Check for document message
@@ -898,8 +920,12 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 		if filename == "" {
 			filename = "document_" + time.Now().Format("20060102_150405")
 		}
+		u := doc.GetDirectPath()
+		if u == "" {
+			u = doc.GetURL()
+		}
 		return "document", filename,
-			doc.GetURL(), doc.GetMediaKey(), doc.GetFileSHA256(), doc.GetFileEncSHA256(), doc.GetFileLength()
+			u, doc.GetMediaKey(), doc.GetFileSHA256(), doc.GetFileEncSHA256(), doc.GetFileLength()
 	}
 
 	return "", "", "", nil, nil, nil, 0
@@ -909,7 +935,10 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger) {
 	// Save message to database
 	chatJID := msg.Info.Chat.String()
-	sender := msg.Info.Sender.User
+	sender := msg.Info.Sender.ToNonAD().String()
+	if sender == "" {
+		sender = msg.Info.Sender.User
+	}
 
 	// Get appropriate chat name (pass nil for conversation since we don't have one for regular messages)
 	name := GetChatName(client, messageStore, msg.Info.Chat, chatJID, nil, sender, logger)
@@ -1062,6 +1091,14 @@ func (store *MessageStore) GetMediaInfo(id, chatJID string) (string, string, str
 		id, chatJID,
 	).Scan(&mediaType, &filename, &url, &mediaKey, &fileSHA256, &fileEncSHA256, &fileLength)
 
+	// If not found with exact chatJID, fall back to matching id only (message IDs are globally unique in WhatsApp)
+	if err != nil {
+		err = store.db.QueryRow(
+			"SELECT media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length FROM messages WHERE id = ?",
+			id,
+		).Scan(&mediaType, &filename, &url, &mediaKey, &fileSHA256, &fileEncSHA256, &fileLength)
+	}
+
 	return mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, err
 }
 
@@ -1172,8 +1209,8 @@ func tryMediaRetryDownload(
 	var sender string
 	var isFromMe bool
 	_ = store.db.QueryRow(
-		"SELECT sender, is_from_me FROM messages WHERE id = ? AND chat_jid = ?",
-		messageID, chatJID,
+		"SELECT sender, is_from_me FROM messages WHERE id = ?",
+		messageID,
 	).Scan(&sender, &isFromMe)
 
 	info := &types.MessageInfo{
@@ -1184,9 +1221,15 @@ func tryMediaRetryDownload(
 			IsGroup:  chat.Server == types.GroupServer,
 		},
 	}
-	if sender != "" {
-		if sjid, e := types.ParseJID(sender); e == nil {
-			info.Sender = sjid
+	if isFromMe && client.Store.ID != nil {
+		info.Sender = client.Store.ID.ToNonAD()
+	} else if sender != "" {
+		if strings.Contains(sender, "@") {
+			if sjid, e := types.ParseJID(sender); e == nil {
+				info.Sender = sjid
+			}
+		} else {
+			info.Sender = types.NewJID(sender, types.DefaultUserServer)
 		}
 	}
 	if info.Sender.User == "" {
@@ -1210,6 +1253,10 @@ func tryMediaRetryDownload(
 		if newPath == "" {
 			return nil, fmt.Errorf("media retry returned no direct path (media likely unavailable on the sender's phone)")
 		}
+		// Persist the fresh direct path so the NEXT request for this message succeeds
+		// directly instead of paying for another retry round-trip. Best-effort: a
+		// write failure must not fail this download, which already has its bytes.
+		_, _ = store.db.Exec("UPDATE messages SET url = ? WHERE id = ?", newPath, messageID)
 		dl := &MediaDownloader{
 			DirectPath:    newPath,
 			MediaKey:      mediaKey,
@@ -1233,6 +1280,10 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	var err error
 
 	// First, check if we already have this file
+	var dbChatJID string
+	if dbErr := messageStore.db.QueryRow("SELECT chat_jid FROM messages WHERE id = ?", messageID).Scan(&dbChatJID); dbErr == nil && dbChatJID != "" {
+		chatJID = dbChatJID
+	}
 	chatDir := fmt.Sprintf("store/%s", strings.ReplaceAll(chatJID, ":", "_"))
 	localPath := ""
 
@@ -1242,8 +1293,8 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	if err != nil {
 		// Try to get basic info if extended info isn't available
 		err = messageStore.db.QueryRow(
-			"SELECT media_type, filename FROM messages WHERE id = ? AND chat_jid = ?",
-			messageID, chatJID,
+			"SELECT media_type, filename FROM messages WHERE id = ?",
+			messageID,
 		).Scan(&mediaType, &filename)
 
 		if err != nil {
@@ -1271,7 +1322,38 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		}
 		return '_'
 	}, messageID)
-	localPath = fmt.Sprintf("%s/%s_%s", chatDir, safeID, filepath.Base(filename))
+	baseName := filepath.Base(filename)
+	if baseName == "" || baseName == "." || baseName == "/" {
+		ext := ".bin"
+		switch mediaType {
+		case "image":
+			ext = ".jpg"
+		case "video":
+			ext = ".mp4"
+		case "audio":
+			ext = ".ogg"
+		case "sticker":
+			ext = ".webp"
+		case "document":
+			ext = ".pdf"
+		}
+		baseName = fmt.Sprintf("%s_%s%s", mediaType, safeID, ext)
+	}
+	localPath = fmt.Sprintf("%s/%s_%s", chatDir, safeID, baseName)
+
+	// Check if any file for this message already exists in chatDir
+	if entries, err := os.ReadDir(chatDir); err == nil {
+		for _, entry := range entries {
+			if !entry.IsDir() && strings.HasPrefix(entry.Name(), safeID+"_") {
+				fullExisting := filepath.Join(chatDir, entry.Name())
+				if info, statErr := entry.Info(); statErr == nil && info.Size() > 0 {
+					if absExisting, absErr := filepath.Abs(fullExisting); absErr == nil {
+						return true, mediaType, filename, absExisting, nil
+					}
+				}
+			}
+		}
+	}
 
 	// Get absolute path
 	absPath, err := filepath.Abs(localPath)
@@ -1285,15 +1367,15 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		return true, mediaType, filename, absPath, nil
 	}
 
+	// Extract direct path from URL
+	directPath := extractDirectPathFromURL(url)
+
 	// If we don't have all the media info we need, we can't download
-	if url == "" || len(mediaKey) == 0 || len(fileSHA256) == 0 || len(fileEncSHA256) == 0 || fileLength == 0 {
+	if (url == "" && directPath == "") || len(mediaKey) == 0 || len(fileSHA256) == 0 || len(fileEncSHA256) == 0 || fileLength == 0 {
 		return false, "", "", "", fmt.Errorf("incomplete media information for download")
 	}
 
 	fmt.Printf("Attempting to download media for message %s in chat %s...\n", messageID, chatJID)
-
-	// Extract direct path from URL
-	directPath := extractDirectPathFromURL(url)
 
 	// Create a downloader that implements DownloadableMessage
 	var waMediaType whatsmeow.MediaType
@@ -1310,8 +1392,13 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		return false, "", "", "", fmt.Errorf("unsupported media type: %s", mediaType)
 	}
 
+	downloadURL := url
+	if strings.HasPrefix(url, "/") {
+		downloadURL = "https://mmg.whatsapp.net" + url
+	}
+
 	downloader := &MediaDownloader{
-		URL:           url,
+		URL:           downloadURL,
 		DirectPath:    directPath,
 		MediaKey:      mediaKey,
 		FileLength:    fileLength,
@@ -1344,24 +1431,30 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	return true, mediaType, filename, absPath, nil
 }
 
-// Extract direct path from a WhatsApp media URL
+// Extract direct path from a WhatsApp media URL (preserving query parameters required by WhatsApp MMG CDN)
 func extractDirectPathFromURL(url string) string {
-	// The direct path is typically in the URL, we need to extract it
-	// Example URL: https://mmg.whatsapp.net/v/t62.7118-24/13812002_698058036224062_3424455886509161511_n.enc?ccb=11-4&oh=...
-
-	// Find the path part after the domain
-	parts := strings.SplitN(url, ".net/", 2)
-	if len(parts) < 2 {
-		return url // Return original URL if parsing fails
+	if url == "" {
+		return ""
+	}
+	if strings.HasPrefix(url, "/") {
+		return url
 	}
 
-	pathPart := parts[1]
+	// Find the path part after the domain
+	// Example URL: https://mmg.whatsapp.net/v/t62.7118-24/13812002_698058036224062_3424455886509161511_n.enc?ccb=11-4&oh=...
+	parts := strings.SplitN(url, ".net/", 2)
+	if len(parts) == 2 {
+		return "/" + parts[1]
+	}
 
-	// Remove query parameters
-	pathPart = strings.SplitN(pathPart, "?", 2)[0]
+	if idx := strings.Index(url, "://"); idx != -1 {
+		rest := url[idx+3:]
+		if slash := strings.Index(rest, "/"); slash != -1 {
+			return rest[slash:]
+		}
+	}
 
-	// Create proper direct path format
-	return "/" + pathPart
+	return url
 }
 
 // Start a REST API server to expose the WhatsApp client functionality

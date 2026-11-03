@@ -139,6 +139,7 @@ export class MessageRepository {
       if (trail?.toolUses?.length) msg.toolUses = trail.toolUses
       if (trail?.toolResults?.length) msg.toolResults = trail.toolResults
       if (typeof trail?.source === 'string') msg.source = trail.source
+      if (typeof trail?.taskId === 'string' && trail.taskId) msg.taskId = trail.taskId
       return msg
     })
   }
@@ -151,6 +152,8 @@ interface MessageMeta {
   toolUses?: SessionMessage['toolUses']
   toolResults?: SessionMessage['toolResults']
   source?: string
+  /** The agent run (task id) this turn belongs to — see `SessionMessage.taskId`. */
+  taskId?: string
 }
 
 function parseMeta(raw: string | null): MessageMeta | undefined {
@@ -165,12 +168,70 @@ function parseMeta(raw: string | null): MessageMeta | undefined {
   }
 }
 
-/** Keep the tool-trail meta bounded. Oversized meta is dropped to NULL (the
- *  turn then rehydrates as plain text — back-compat) rather than persisting an
- *  unbounded blob or a truncated-invalid JSON string. */
-function clampMeta(meta: string | undefined): string | null {
+/** Keep the tool-trail meta bounded. Oversized meta is DEGRADED, not dropped:
+ *  the two sides of a diff and then the inline images are shed first, and the
+ *  trail itself (which tools ran, which files they changed, and by how much)
+ *  is kept whenever it can be made to fit.
+ *
+ *  WHY: the old answer was "over the cap ⇒ store NULL", which turned the
+ *  turn into plain text on restore. The tool rows lost their results AND
+ *  their line-change counts — so after a restart the green +N / red -M
+ *  badges (and the whole tool trail) simply vanished, even though the agent
+ *  had made the edits. A cap must never delete the evidence.
+ */
+export function clampMeta(meta: string | undefined): string | null {
   if (meta == null) return null
-  return Buffer.byteLength(meta, 'utf8') <= MAX_META_BYTES ? meta : null
+  if (Buffer.byteLength(meta, 'utf8') <= MAX_META_BYTES) return meta
+  return slimMeta(meta)
+}
+
+/**
+ * Strip the heavy parts of a tool-trail meta until it fits, keeping the trail.
+ *
+ * Shed in order of expendability:
+ *   1. the two sides of a diff (the file text — the COUNTS are what the card
+ *      shows, and the diff view can re-read the file);
+ *   2. the inline images (base64 data URLs — megabytes, and already dropped
+ *      from the durable copy of a tool result);
+ *   3. the images of the turn itself.
+ * Returns null when even the stripped blob does not fit (the caller then
+ * stores NULL, exactly as before).
+ */
+function slimMeta(meta: string): string | null {
+  let parsed: Record<string, unknown>
+  try {
+    const raw = JSON.parse(meta) as unknown
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+    parsed = raw as Record<string, unknown>
+  } catch (err) {
+    // A meta blob that does not parse is a corrupt row — report it like every
+    // other undecodable row instead of dropping it silently.
+    return corruptRow('messages.meta', err, null)
+  }
+  const results = parsed.toolResults
+  if (Array.isArray(results)) {
+    for (const r of results) {
+      if (!r || typeof r !== 'object') continue
+      const row = r as Record<string, unknown>
+      const diffs = row.diffs
+      if (Array.isArray(diffs)) {
+        for (const d of diffs) {
+          if (!d || typeof d !== 'object') continue
+          const diff = d as Record<string, unknown>
+          delete diff.before
+          delete diff.after
+        }
+      }
+      delete row.images
+    }
+  }
+  const withoutImages = { ...parsed }
+  delete withoutImages.images
+  const fits = (candidate: unknown): string | null => {
+    const out = JSON.stringify(candidate)
+    return Buffer.byteLength(out, 'utf8') <= MAX_META_BYTES ? out : null
+  }
+  return fits(withoutImages)
 }
 
 function normalizeRole(role: string | null): ChatRole {

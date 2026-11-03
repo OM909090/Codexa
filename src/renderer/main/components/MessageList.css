@@ -135,7 +135,8 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  margin-left: auto;
+  /* Sits RIGHT AFTER the file name, not at the far right of the row — the
+     counts belong to the name they describe. */
   padding-left: var(--cdx-space-2);
   font-family: var(--cdx-font-mono);
   font-size: var(--cdx-text-micro);
@@ -144,6 +145,19 @@
 }
 .cdx-row__add { color: var(--cdx-state-success-text, #4ade80); }
 .cdx-row__del { color: var(--cdx-state-error-text, #f87171); }
+/* The +N / -M badge is a BUTTON: clicking it opens the real change, so the
+   owner sees WHAT changed instead of only how much. */
+.cdx-row__diff--action {
+  border: none;
+  background: transparent;
+  padding: 1px 4px;
+  border-radius: var(--cdx-radius-xs, 4px);
+  font-family: inherit;
+  cursor: pointer;
+}
+.cdx-row__diff--action:hover {
+  background: var(--cdx-interactive-hover);
+}
 
 .cdx-row__detail {
   display: flex;
@@ -289,6 +303,46 @@
 .cdx-notice.warn { color: var(--cdx-state-warning-text, #fbbf24); }
 .cdx-notice__icon { flex-shrink: 0; opacity: 0.8; }
 .cdx-notice__text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ── Migrated-session handover block ──────────────────────────────────────── */
+/*
+ * The handover the model wrote for a past session the owner migrated into
+ * this conversation. It is context, not a message: it gets its own bordered
+ * block with a heading, so it can never be mistaken for something the owner
+ * typed (which is how it looked before it had a row of its own).
+ */
+.cdx-migration {
+  margin: var(--cdx-space-2) 0;
+  border: 1px solid var(--cdx-border-subtle);
+  border-left: 2px solid var(--cdx-state-success, #4ade80);
+  border-radius: var(--cdx-radius-md);
+  background: var(--cdx-surface-raised, rgba(255, 255, 255, 0.03));
+  padding: var(--cdx-space-2) var(--cdx-space-3);
+}
+.cdx-migration__head {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  font-size: var(--cdx-text-body-sm);
+  color: var(--cdx-text-secondary);
+}
+.cdx-migration__icon { color: var(--cdx-state-success, #4ade80); flex-shrink: 0; }
+.cdx-migration__title { font-weight: 600; }
+.cdx-migration__source {
+  margin-left: auto;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--cdx-text-tertiary);
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+.cdx-migration__body {
+  margin-top: var(--cdx-space-2);
+  font-size: var(--cdx-text-body);
+  color: var(--cdx-text-primary);
+}
 
 /* Openable file-tool rows (click to reveal in the editor). */
 .cdx-row--openable .cdx-row__line { cursor: pointer; }
@@ -965,4 +1019,13 @@ button.cdx-sa__path:focus-visible {
     opacity: 1;
     transform: none;
   }
+}
+
+/* The row that holds the media bubbles an agent posted into the answer. */
+.cdx-mediarow {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--cdx-space-2);
+  margin: var(--cdx-space-2) 0;
 }

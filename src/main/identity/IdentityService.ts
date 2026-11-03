@@ -6,7 +6,14 @@ import { randomUUID } from 'node:crypto'
 import { createLogger } from '@shared/logger'
 import { dataDir, chmodIfPosix } from '../core/paths'
 import type { WorkspaceId } from '@shared/types'
-import type { IIdentityService, MemoryNote } from '../contracts'
+import {
+  type IIdentityService,
+  type MemoryBookPage,
+  type MemoryBookQuery,
+  type MemoryChapter,
+  type MemoryNote,
+  MEMORY_CHAPTERS
+} from '../contracts'
 import { tokenService } from '../provider/TokenService'
 
 const log = createLogger('identity')
@@ -24,6 +31,86 @@ const FORGET_MIN_FRAGMENT = 4
 const MAX_MEMORY_TEXT_LENGTH = 8_000
 /** Cap on total stored memories (oldest evicted first past this). */
 const MAX_MEMORIES = 2_000
+
+// ── user memory book: chapters ────────────────────────────────────────────────
+// Every durable memory belongs to exactly one CHAPTER so an agent can check out
+// one shelf of the book at a time instead of the whole store. The chapter is
+// assigned by {@link categorizeMemory} on write (an explicit label wins, then
+// text cues) and persisted on the note, so reloads agree without recomputing.
+
+/** The shelves of the user memory book — re-exported from the shared contract so
+ *  both the service and its callers name the same chapters. */
+export type { MemoryChapter, MemoryBookPage, MemoryBookQuery } from '../contracts'
+
+/** Default/max page size for the book API (bounds one tool checkout). */
+const DEFAULT_BOOK_PAGE_SIZE = 20
+const MAX_BOOK_PAGE_SIZE = 100
+/** Entries previewed per chapter in the rendered index block. */
+const BOOK_INDEX_PREVIEW_PER_CHAPTER = 5
+/** Max chars of a memory shown per index line. */
+const BOOK_INDEX_SNIPPET_CHARS = 120
+
+/** Label/text cues that mark a credential — mirrors the extractor's secret
+ *  heuristic (kept local: `src/main/knowledge` is outside this module's
+ *  import surface). Secrets keep their downstream redaction behavior because
+ *  chapters never alter labels — the label-based checks downstream still see
+ *  exactly what the caller stored. */
+const SECRET_LABEL_RE = /secret|credential|password|passwd|token|api[_-]?key|private[_\s-]?key/i
+
+function looksLikeSecretText(t: string): boolean {
+  if (/\b(sk-[a-z0-9-]{16,}|gh[pousr]_[a-z0-9]{20,}|xox[baprs]-[a-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})\b/i.test(t)) {
+    return true
+  }
+  if (/\b(password|passwd|secret|api[_\s-]?key|access[_\s-]?token|bearer|private[_\s-]?key)\b[\s:=]+\S{6,}/i.test(t)) {
+    return true
+  }
+  return false
+}
+
+const DECISION_RE = /\b(decided|decision|decide|chose|chosen|agreed|settled on|going with|selected)\b/i
+const PREFERENCE_RE = /\b(prefer\w*|favo[u?]rite|call me|likes? to|dislikes?|hates?|hated)\b/i
+const COMMAND_RE = /^\s*(\/|npm |npx |node |pnpm |yarn |docker |kubectl |git )/i
+const PROJECT_RE = /\b(project|repo|repository|codebase|codexa|workspace)\b/i
+const PERSON_RE = /\b(wife|husband|brother|sister|mother|father|mom|dad|son|daughter|friend|colleague|client|boss|partner|girlfriend|boyfriend|family|relative)\b/i
+const FACT_RE = /\b(my|the|this|his|her|their)\s+\w+\s+(is|are|was|were)\b/i
+
+/**
+ * Assign a memory to its book chapter. An explicit label naming a chapter wins
+ * (so callers keep full control); otherwise secret cues win over everything
+ * (a credential must never land on a casual shelf), then text cues, then the
+ * `note` catch-all. Pure — exported for unit testing.
+ */
+export function categorizeMemory(label: string | undefined, text: string): MemoryChapter {
+  const lab = (label ?? '').trim().toLowerCase()
+  const t = text ?? ''
+  // Secrets first: label OR text cues. Never altered downstream — the label is
+  // preserved untouched so the knowledge mirror's redaction still fires.
+  if (lab === 'secret' || SECRET_LABEL_RE.test(lab) || looksLikeSecretText(t)) return 'secret'
+  if ((MEMORY_CHAPTERS as readonly string[]).includes(lab)) return lab as MemoryChapter
+  if (DECISION_RE.test(t)) return 'decision'
+  if (PREFERENCE_RE.test(t)) return 'preference'
+  if (COMMAND_RE.test(t)) return 'command'
+  if (PROJECT_RE.test(t)) return 'project'
+  if (PERSON_RE.test(t)) return 'person'
+  if (FACT_RE.test(t)) return 'fact'
+  return 'note'
+}
+
+/** A {@link MemoryNote} with its book chapter attached (persisted in memories.json). */
+interface ChapteredMemoryNote extends MemoryNote {
+  chapter?: MemoryChapter
+}
+
+/** Zeroed chapter counts in canonical order. */
+function emptyChapterCounts(): Record<MemoryChapter, number> {
+  return { preference: 0, decision: 0, fact: 0, project: 0, person: 0, command: 0, secret: 0, note: 0 }
+}
+
+/** Collapse whitespace and clip to a short one-line snippet for index display. */
+function snippet(text: string, max = BOOK_INDEX_SNIPPET_CHARS): string {
+  const oneLine = (text ?? '').replace(/\s+/g, ' ').trim()
+  return oneLine.length > max ? `${oneLine.slice(0, max - 1)}…` : oneLine
+}
 
 /**
  * Who the assistant works for — one global profile shared by every workspace
@@ -212,22 +299,31 @@ export class IdentityService implements IIdentityService {
   // ── durable free-form memory ────────────────────────────────────────────────
   /** Store any important fact/command/secret/preference the agent should keep
    *  forever. Global by default (recalled in every workspace); pass a scope to
-   *  tie it to one conversation. De-dupes identical text within a scope. */
+   *  tie it to one conversation. De-dupes identical text within a scope. The
+   *  note is assigned a book {@link MemoryChapter chapter} (explicit label wins,
+   *  else auto-categorized from label/text cues); the label itself is preserved
+   *  untouched so secret redaction downstream keeps working. */
   addMemory(text: string, opts?: { label?: string; scope?: string }): MemoryNote {
     const clean = text.trim().slice(0, MAX_MEMORY_TEXT_LENGTH)
     const scope = opts?.scope?.trim() || undefined
+    const label = opts?.label?.trim() || undefined
     const existing = this.memories.find((m) => m.text === clean && m.scope === scope)
     if (existing) {
-      if (opts?.label) existing.label = opts.label
+      if (label) existing.label = label
+      // Chapters are backfilled for notes stored before chapters existed, and
+      // refreshed when the label changes (a rename can move the shelf).
+      ;(existing as ChapteredMemoryNote).chapter =
+        categorizeMemory((existing as ChapteredMemoryNote).label, existing.text)
       this.writeJson(this.memoriesFile, this.memories)
       return existing
     }
-    const note: MemoryNote = {
+    const note: ChapteredMemoryNote = {
       id: randomUUID(),
       text: clean,
-      label: opts?.label?.trim() || undefined,
+      label,
       scope,
-      createdAt: Date.now()
+      createdAt: Date.now(),
+      chapter: categorizeMemory(label, clean)
     }
     this.memories.push(note)
     // Bound total memory count — evict the oldest once the cap is exceeded so
@@ -243,6 +339,88 @@ export class IdentityService implements IIdentityService {
   /** Global memories plus (optionally) those tied to `scope`. */
   listMemories(scope?: string): MemoryNote[] {
     return this.memories.filter((m) => !m.scope || (scope && m.scope === scope))
+  }
+
+  /**
+   * Paged checkout of the user memory book. `chapter` narrows to one shelf
+   * (absent/invalid = all). Entries are most-recent-first; `chapters` counts
+   * the chapters over the whole scope-filtered set (not just the page), so the
+   * agent can see the index before paging deeper.
+   *
+   * Privacy: on the external `whatsapp` surface the owner book NEVER opens —
+   * only notes scoped to `query.scope` are visible (empty without a scope).
+   * Every other workspace is the owner and sees global + scoped notes.
+   */
+  getUserMemoryBook(query: MemoryBookQuery = {}): MemoryBookPage {
+    const pool = this.bookScopePool(query.scope, query.workspace)
+    for (const m of pool) {
+      const c = m as ChapteredMemoryNote
+      if (!c.chapter) c.chapter = categorizeMemory(c.label, c.text)
+    }
+    // The whole shelf set (for the counts index), then the requested chapter.
+    const chapters = emptyChapterCounts()
+    for (const m of pool) {
+      chapters[this.chapterOf(m)]++
+    }
+    const valid = query.chapter && (MEMORY_CHAPTERS as readonly string[]).includes(query.chapter)
+      ? (query.chapter as MemoryChapter)
+      : undefined
+    const shelf = valid ? pool.filter((m) => this.chapterOf(m) === valid) : pool
+    const ordered = shelf.slice().reverse() // most-recent-first
+    const pageSize = Math.min(
+      MAX_BOOK_PAGE_SIZE,
+      Math.max(1, Math.floor(query.pageSize ?? DEFAULT_BOOK_PAGE_SIZE) || DEFAULT_BOOK_PAGE_SIZE)
+    )
+    const totalEntries = ordered.length
+    const totalPages = Math.max(1, Math.ceil(totalEntries / pageSize))
+    const page = Math.min(totalPages, Math.max(1, Math.floor(query.page ?? 1) || 1))
+    const entries = ordered.slice((page - 1) * pageSize, page * pageSize).map((m) => ({ ...m }))
+    return { entries, page, pageSize, totalEntries, totalPages, chapters }
+  }
+
+  /**
+   * Compact rendered book-index block grouped by chapter (non-empty chapters
+   * only, canonical order, up to 5 snippets each): the table of contents the
+   * agent consults before checking out a chapter page. Same scope/privacy
+   * filtering as {@link getUserMemoryBook}. Returns '' when the shelf is empty.
+   */
+  renderMemoryBookIndex(scope?: string, workspace?: WorkspaceId): string {
+    const pool = this.bookScopePool(scope, workspace)
+    const byChapter = new Map<MemoryChapter, MemoryNote[]>()
+    for (const m of pool.slice().reverse()) {
+      const ch = this.chapterOf(m)
+      const list = byChapter.get(ch) ?? []
+      if (list.length < BOOK_INDEX_PREVIEW_PER_CHAPTER) list.push(m)
+      byChapter.set(ch, list)
+    }
+    const lines: string[] = []
+    for (const ch of MEMORY_CHAPTERS) {
+      const list = byChapter.get(ch)
+      if (!list || list.length === 0) continue
+      const total = pool.filter((m) => this.chapterOf(m) === ch).length
+      lines.push(`### ${ch} (${total})`)
+      for (const m of list) {
+        lines.push(`- ${snippet(m.text)}`)
+      }
+    }
+    if (lines.length === 0) return ''
+    return `## Memory book index\n${lines.join('\n')}`
+  }
+
+  /** Scope-filtered pool for the book APIs, with the whatsapp privacy gate. */
+  private bookScopePool(scope?: string, workspace?: WorkspaceId): MemoryNote[] {
+    if (workspace === 'whatsapp') {
+      // External contact surface: the owner book never opens. Only notes
+      // scoped to THIS conversation are visible — and only with a scope.
+      if (!scope) return []
+      return this.memories.filter((m) => m.scope != null && m.scope === scope)
+    }
+    return this.listMemories(scope)
+  }
+
+  /** A note's chapter, backfilling pre-chapter notes on the fly (no rewrite). */
+  private chapterOf(m: MemoryNote): MemoryChapter {
+    return (m as ChapteredMemoryNote).chapter ?? categorizeMemory(m.label, m.text)
   }
 
   forgetMemory(idOrText: string): number {
@@ -361,8 +539,7 @@ export class IdentityService implements IIdentityService {
       if (p?.notes) lines.push(`- Notes: ${p.notes}`)
       lines.push(
         '- Several people write here. The turn header names who wrote each new message and what you already ' +
-          'know about THEM. Learn people with `remember_contact` — in a group it saves the SENDER of the message ' +
-          'you are answering; about:"chat" describes the group itself.'
+          'know about THEM from the conversation and chat history.'
       )
       parts.push(lines.join('\n'))
     } else if (isolated) {
@@ -380,8 +557,7 @@ export class IdentityService implements IIdentityService {
           '## New contact — learn who they are\n' +
             'You have not saved anything about this person yet. Their WhatsApp name (in the turn header) is a ' +
             'start — use it. Learn the rest naturally over the conversation (what to call them, how they know ' +
-            'your owner) rather than asking all at once, and call `remember_contact` the moment you learn any ' +
-            'of it so you recognise them next time. Do not interrogate, and read the chat history first — the ' +
+            'your owner) rather than asking all at once, and read the chat history first — the ' +
             'answer is often already there.'
         )
       }

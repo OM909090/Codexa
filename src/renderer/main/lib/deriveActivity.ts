@@ -1,4 +1,4 @@
-import { WORKSPACE_IDS, type ActivitySnapshot, type ChannelHealth, type WorkspaceId } from '@shared/types'
+import { WORKSPACE_IDS, livenessVerdict, type ActivitySnapshot, type ChannelHealth, type WorkspaceId } from '@shared/types'
 import type { ChannelHealthMap } from '../hooks/useChannelHealth'
 import { isRealSessionId } from './deriveFleet'
 
@@ -39,6 +39,26 @@ export interface ChannelRow {
   /** Status → human label. */
   label: string
   detail?: string
+  /**
+   * LIVENESS NOTE (probe 3 — CONNECTED vs HEALTHY). Present only when the
+   * status reads `connected` but the liveness evidence does NOT prove it
+   * (stale/absent heartbeat): "connection unproven — last heartbeat …" or "no
+   * heartbeat yet". The label/tone stay exactly as before (preservation), so a
+   * proven-healthy channel renders identically and an unproven one renders the
+   * same dot PLUS a visible doubt — sticky-CONNECTED can no longer look
+   * identical to proven-HEALTHY. Absent when healthy or when down (a down
+   * status is already truthful and needs no note).
+   */
+  livenessNote?: string
+}
+
+/** Human age for a liveness timestamp ("45s ago", "12m ago", "3h ago"). */
+function ageAgo(atMs: number, nowMs: number): string {
+  const s = Math.max(0, Math.floor((nowMs - atMs) / 1000))
+  if (s < 60) return `${s}s ago`
+  const m = Math.floor(s / 60)
+  if (m < 60) return `${m}m ago`
+  return `${Math.floor(m / 60)}h ago`
 }
 
 /** The complete live-activity view-model: what's working + channel health. */
@@ -146,12 +166,26 @@ export function deriveActivity(snapshot: ActivitySnapshot[], health: ChannelHeal
   for (const channel of CHANNEL_ORDER) {
     const h = health[channel]
     if (!h) continue
+    // A `connected` the evidence does not prove gets a visible doubt note —
+    // same dot, plus the truth. Proven-healthy and down channels render
+    // exactly as before (no note).
+    let livenessNote: string | undefined
+    if (h.status === 'connected' && livenessVerdict(h) === 'suspect') {
+      const beat = h.liveness?.lastHeartbeatAt ?? 0
+      const media = h.liveness?.lastMediaAt ?? 0
+      const latest = Math.max(beat, media)
+      livenessNote =
+        latest > 0
+          ? `connection unproven — last heartbeat ${ageAgo(latest, Date.now())}`
+          : 'connection unproven — no heartbeat yet'
+    }
     channels.push({
       channel,
       status: h.status,
       tone: HEALTH_TONE[h.status],
       label: HEALTH_LABEL[h.status],
-      ...(h.detail !== undefined ? { detail: h.detail } : {})
+      ...(h.detail !== undefined ? { detail: h.detail } : {}),
+      ...(livenessNote !== undefined ? { livenessNote } : {})
     })
   }
 

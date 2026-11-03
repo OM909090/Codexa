@@ -9,6 +9,7 @@ import { pushToast } from '../components/Toast'
 export interface RevertEntry {
   reverted: boolean
   fileCount: number
+  files?: Record<string, unknown>
   /** A revert/restore is in flight for this generation. */
   busy?: boolean
   /**

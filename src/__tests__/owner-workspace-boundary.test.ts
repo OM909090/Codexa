@@ -77,11 +77,10 @@ describe('owner workspace boundary', () => {
   it('no privacy gate hardcodes the owner workspace list', () => {
     const files = [
       'main/knowledge/KnowledgeService.ts',
-      'main/agent/tools/builtin/KnowledgeTools.ts',
       'main/memory/LongTermProfileService.ts',
       'main/memory/RecipeService.ts'
     ]
-    // The exact shape of the four drifted gates that caused the bug.
+    // The exact shape of the drifted gates that caused the bug.
     const hardcoded = /===\s*'assistant'\s*\|\|\s*\w+\s*===\s*'code'\s*\|\|\s*\w+\s*===\s*'telegram'/
     for (const rel of files) {
       expect(hardcoded.test(src(rel)), `${rel} re-hardcodes the owner list`).toBe(false)
@@ -91,7 +90,6 @@ describe('owner workspace boundary', () => {
   it('every privacy gate derives from the shared predicate', () => {
     for (const rel of [
       'main/knowledge/KnowledgeService.ts',
-      'main/agent/tools/builtin/KnowledgeTools.ts',
       'main/memory/LongTermProfileService.ts',
       'main/memory/RecipeService.ts'
     ]) {
@@ -99,17 +97,5 @@ describe('owner workspace boundary', () => {
         /isOwnerWorkspace|OWNER_WORKSPACE_IDS/
       )
     }
-  })
-
-  /**
-   * Recipes are the one subsystem where the privacy gate and the TOOL grant must
-   * agree: `RecipeService.ownerFacing` decides who is shown a block whose heading
-   * names `run_recipe`, so a workspace shown that block must actually hold the
-   * tool. Otherwise the prompt documents a tool the workspace was never offered.
-   */
-  it('recipe tools are offered to exactly the workspaces shown the recipe block', () => {
-    const tools = src('main/agent/tools/builtin/RecipeTools.ts')
-    expect(tools).toMatch(/OWNER_WORKSPACE_IDS/)
-    expect(/OWNER_WORKSPACES:\s*\(?'assistant'/.test(tools), 'RecipeTools re-hardcodes its list').toBe(false)
   })
 })

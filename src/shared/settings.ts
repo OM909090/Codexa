@@ -28,12 +28,27 @@ export type WireFormat = z.infer<typeof WireFormat>
 export const NVIDIA_BASE_URL = 'https://integrate.api.nvidia.com/v1'
 
 /**
+ * OpenCode (Console/inference) default endpoint. The official model catalog
+ * (`GET /models`, keyless, bare `{id, created, owned_by}` records — 84 models,
+ * 10 `*-free` at last probe) and per-family chat paths (`/chat/completions`,
+ * `/messages`, `/responses`, `/systemone`) live under this base. Chat requires
+ * a Console Bearer key (free models bill $0); keyless chat is rejected with
+ * `FreeTierError` (free tier only from within OpenCode). Model ids are bare
+ * (`muse-spark-1.3-contributor-free`); the `opencode/` prefix exists only in
+ * OpenCode's own config (`opencode/<id>`).
+ */
+export const OPENCODE_BASE_URL = 'https://opencode.ai/inference/v1'
+
+/**
  * Provider kind. 'nvidia' pins the base URL to NVIDIA NIM and permits curated
- * per-model context/capabilities (NIM advertises none over /models). 'custom'
+ * per-model context/capabilities (NIM advertises none over /models).
+ * 'opencode' targets OpenCode's inference endpoint directly: the keyless
+ * `/models` catalog returns bare records, so the shared FRONTIER registry
+ * fills vision/reasoning/context — never hardcoded per-model windows. 'custom'
  * is any other OpenAI/Anthropic-compatible endpoint whose real model data is
  * FETCHED, never hardcoded, falling back to 200K when unknown.
  */
-export const ProviderType = z.enum(['nvidia', 'custom'])
+export const ProviderType = z.enum(['nvidia', 'opencode', 'custom'])
 export type ProviderType = z.infer<typeof ProviderType>
 
 export const ProviderSettings = z.object({
@@ -133,7 +148,8 @@ export type ProviderSettings = z.infer<typeof ProviderSettings>
 
 /**
  * Effective chat base URL: NVIDIA's fixed endpoint when `type === 'nvidia'`,
- * otherwise the user-configured `baseURL`. One source of truth so every consumer
+ * otherwise the user-configured `baseURL` (the opencode preset stores
+ * {@link OPENCODE_BASE_URL}). One source of truth so every consumer
  * (chat stream, /models discovery, embeddings) targets the right host.
  */
 export function effectiveBaseURL(p: Pick<ProviderSettings, 'type' | 'baseURL'>): string {
@@ -158,15 +174,40 @@ export const VoiceSettings = z.object({
    *             bilingual speech in a single voice.
    *  - `kitten` Tiny and fastest, lowest quality, English only.
    *
-   * There is no fallback between engines: whatever is selected here is what
-   * speaks, and if it cannot, the app says so instead of quietly using another
-   * voice. See VoiceRuntime.synthWith.
+   * There is no fallback between LOCAL engines: whatever is selected here is
+   * what speaks, and if it cannot, the app says so instead of quietly using
+   * another voice. See VoiceRuntime.synthWith. The one exception is the remote
+   * engine, which has an opt-in substitute in {@link ttsFallbackEngine} below.
    */
   engine: z.string().default('kokoro'),
   /**
+   * Which engine speaks when the REMOTE engine is down — the TTS counterpart of
+   * {@link sttSource}'s automatic local fallback.
+   *
+   * STT has always had this: a cloud `/transcribe` that is unreachable or returns
+   * an empty transcript falls back to the local Whisper worker for that clip, so
+   * a dead tunnel costs latency and never the turn. TTS had no equivalent —
+   * VoiceRuntime deliberately refused to substitute ANY engine, because a silent
+   * swap speaks in a voice the user did not pick (and only Kokoro speaks Hindi,
+   * so the swap read Devanagari as gibberish).
+   *
+   * An EXPLICIT choice removes the objection: the user picks the substitute from
+   * the same discovered catalog they pick the primary from, so the fallback is a
+   * decision rather than an accident. `'none'` (the default) keeps the previous
+   * behaviour exactly — surface a notice and stay silent — until one is chosen.
+   *
+   * Scope mirrors STT precisely: it applies only when `engine` is the remote
+   * engine, and only for the LINE that failed. The remote is retried on every
+   * subsequent line, so a server that comes back is picked up again immediately
+   * with no latch to clear.
+   */
+  ttsFallbackEngine: z.string().default('none'),
+  /**
    * Selected voice per engine (engineId → voiceId). Keeping a choice per engine
-   * means switching engines remembers each one's voice. Populated from the
-   * discovered voice catalog — nothing hardcoded.
+   * means switching engines remembers each one's voice — and it is what gives the
+   * fallback above its own voice, rather than speaking the primary's voice id at
+   * an engine that has never heard of it. Populated from the discovered voice
+   * catalog — nothing hardcoded.
    */
   voices: z.record(z.string(), z.string()).default({}),
   /** Speaking rate multiplier for all engines (Kokoro speed / Piper 1÷speed). */
@@ -355,9 +396,11 @@ export const WhatsAppSettings = z.object({
    * later turn gets everything since its previous reply instead). The complete
    * history is always in the group's transcript file. 0 disables the seed.
    */
-  groupContextDepth: z.number().int().min(0).max(500).default(50),
-  /** Same as {@link groupContextDepth}, for direct chats. */
-  dmContextDepth: z.number().int().min(0).max(500).default(40),
+  groupContextDepth: z.number().int().min(0).max(500).default(500),
+  /** Same as {@link groupContextDepth}, for direct chats. DM turns additionally
+   *  seed the whole conversation start-to-end (full-history mode), so this is
+   *  only the fallback when that read is unavailable. */
+  dmContextDepth: z.number().int().min(0).max(500).default(500),
   /**
    * Write the FULL synced history of every chat to
    * `~/.codexa/workspaces/whatsapp/<chat>/chat-history.md` — the folder the
@@ -433,6 +476,18 @@ export function isAllowedSearchEndpoint(value: string): boolean {
   return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)
 }
 
+/**
+ * Is `value` a Crawl4AI endpoint we are willing to trust by NAME?
+ *
+ * Same security posture as {@link isAllowedSearchEndpoint}: the endpoint's host
+ * is passed to SafeFetch's `allowHosts` (the documented SSRF-firewall bypass),
+ * so it must be an explicit loopback address. Empty means "no extractor
+ * configured" — web_extract falls back to direct fetch.
+ */
+export function isAllowedExtractEndpoint(value: string): boolean {
+  return isAllowedSearchEndpoint(value)
+}
+
 export const SearchSettings = z.object({
   enabled: z.boolean().default(true),
   /**
@@ -468,7 +523,30 @@ export const SearchSettings = z.object({
    */
   engines: z.string().default(''),
   /** Cap on results returned per query (the agent may request fewer). */
-  maxResults: z.number().int().min(1).max(50).default(10)
+  maxResults: z.number().int().min(1).max(50).default(10),
+  /**
+   * Crawl4AI extraction-engine base URL. LOOPBACK ONLY — same SSRF posture as
+   * `endpoint` above: its host is granted an exemption from the SafeFetch
+   * firewall so the web_extract tool can POST crawl jobs to it. An empty value
+   * disables the engine and web_extract falls back to direct fetch.
+   */
+  extractEndpoint: z
+    .string()
+    .default('http://localhost:11235')
+    .refine(isAllowedExtractEndpoint, {
+      message:
+        'The extract endpoint must be a loopback URL (http://localhost:11235, http://127.0.0.1:11235). ' +
+        'Its host is exempted from the SSRF firewall, so a non-local address would let web_extract reach ' +
+        'internal services. Put a remote Crawl4AI behind a local proxy instead.'
+    }),
+  /**
+   * Bearer token for the Crawl4AI server (required since Crawl4AI 0.9, which is
+   * secure-by-default — every endpoint except /health needs it). SECRET —
+   * encrypted at rest, redacted in the renderer DTO. Auto-generated on first
+   * boot when the managed container is launched; paste your own container's
+   * token here if you run Crawl4AI yourself.
+   */
+  extractToken: z.string().default('')
 })
 
 /**
@@ -623,6 +701,47 @@ export const OperationalLimits = z.object({
   voiceAudioMaxBytes: z.number().int().min(256 * 1024).max(64 * 1024 * 1024).default(9 * 1024 * 1024)
 })
 export type OperationalLimits = z.infer<typeof OperationalLimits>
+
+/**
+ * Two-way voice CALL policy — the owner-configurable half of
+ * `CallOrchestrator`'s `CallPolicy` (see `src/main/calls/CallOrchestrator.ts`).
+ *
+ * The orchestrator's defaults stay the code-level fallback (tests, no-settings
+ * boots); when settings exist, `createBackend` applies THIS section onto the
+ * orchestrator at boot and re-applies it on every `settings:changed`. The shape
+ * mirrors `DEFAULT_CALL_POLICY` field for field so the mapping is 1:1 and a new
+ * policy knob cannot be added on one side and forgotten on the other.
+ */
+export const CallPolicySettings = z.object({
+  /** Master switch for agent-initiated calls. Off ⇒ every request is denied. */
+  agentCallsEnabled: z.boolean().default(true),
+  /**
+   * Which workspaces may initiate calls. Empty = all workspaces. A non-empty
+   * list is an allow-list of workspace ids; anything else is denied.
+   */
+  allowedWorkspaces: z.array(z.string()).default([]),
+  /**
+   * Local-time quiet-hours window `[start, end)` in whole hours, or null for
+   * no quiet hours. Wraps past midnight (`22 → 7` means 22:00–06:59).
+   */
+  quietHours: z.object({ start: z.number().int().min(0).max(23), end: z.number().int().min(0).max(23) }).nullable().default(null),
+  /** Whether URGENT may break quiet hours. Off by default. */
+  allowUrgentBypassQuietHours: z.boolean().default(false),
+  /** How many calls may hold media at once; extras queue. */
+  maxConcurrentCalls: z.number().int().min(1).max(8).default(1),
+  /** Longest a call may stay live before it is ended. */
+  maxCallDurationMs: z.number().int().min(60_000).max(4 * 60 * 60_000).default(15 * 60_000),
+  /** Minimum gap between two agent-initiated calls in one workspace. */
+  cooldownMs: z.number().int().min(0).max(60 * 60_000).default(60_000),
+  /** Sliding-window cap per workspace, applied independently of priority. */
+  rateLimitMax: z.number().int().min(1).max(1_000).default(5),
+  rateLimitWindowMs: z.number().int().min(60_000).max(24 * 60 * 60_000).default(60 * 60_000),
+  /** How long the phone may ring before it counts as missed. */
+  ringTimeoutMs: z.number().int().min(5_000).max(5 * 60_000).default(45_000),
+  /** Whether call transcripts are retained at all. */
+  retainTranscripts: z.boolean().default(true)
+})
+export type CallPolicySettings = z.infer<typeof CallPolicySettings>
 
 /**
  * Update-detection settings. On launch (and, if configured, periodically)
@@ -851,6 +970,50 @@ export const LightRagSettings = z.object({
 })
 export type LightRagSettings = z.infer<typeof LightRagSettings>
 
+/**
+ * Cloud embedding provider for the unified knowledge-graph vector layer
+ * (§10). The local 384-dim embedder stays the default/offline path; when a
+ * cloud provider is configured here, ingestion + re-indexing + retrieval use
+ * it through the shared EmbeddingProviderRegistry, with lexical fallback when
+ * it is unreachable. All fields are optional-with-defaults so existing
+ * installs parse unchanged (provider 'local' = prior behaviour).
+ *
+ * SECURITY (§10.2): `apiKey` is a SECRET_PATH — encrypted at rest, redacted in
+ * the renderer DTO + diagnostics trace, never logged. `allowInsecure` defaults
+ * false: remote providers require HTTPS unless the owner explicitly opts a
+ * private-network endpoint out with full warning in the UI.
+ *
+ * DIMENSION SAFETY (§10.4): `dim` is validated against the provider's actual
+ * output on test/apply; a mismatch refuses writes rather than mixing vector
+ * spaces. Changing models requires a re-index (tracked in ukg_embed_jobs).
+ */
+export const EmbedProviderType = z.enum(['local', 'openai', 'azure-openai', 'voyage', 'cohere', 'ollama', 'custom'])
+export type EmbedProviderType = z.infer<typeof EmbedProviderType>
+export const EmbeddingsSettings = z.object({
+  /** Active embedding provider. 'local' = the built-in offline model (default). */
+  provider: EmbedProviderType.default('local'),
+  /** Cloud embedding model id (ignored for 'local'). */
+  model: z.string().default('text-embedding-3-small'),
+  /** Expected vector dimension (validated before writes). */
+  dim: z.number().int().min(1).max(8192).default(1536),
+  /** Provider base URL (OpenAI-compatible endpoint, Azure endpoint, or Ollama host). Blank ⇒ provider default. */
+  baseUrl: z.string().default(''),
+  /** API key / bearer credential. SECRET — encrypted at rest, redacted everywhere else. Blank for keyless local endpoints (Ollama). */
+  apiKey: z.string().default(''),
+  /** Azure OpenAI deployment id (azure-openai only). */
+  deploymentId: z.string().default(''),
+  /** Batch size for embed calls (bounded per provider capabilities). */
+  batchSize: z.number().int().min(1).max(2048).default(128),
+  /** Per-request timeout (ms). */
+  timeoutMs: z.number().int().min(1000).max(300000).default(30000),
+  /** Max retries per batch (exponential backoff + jitter). */
+  maxRetries: z.number().int().min(0).max(10).default(3),
+  /** Allow non-HTTPS endpoints (private-network only, explicit opt-in). */
+  allowInsecure: z.boolean().default(false),
+  /** Fall back to the local embedder when the cloud provider is unreachable. */
+  localFallback: z.boolean().default(true),
+})
+export type EmbeddingsSettings = z.infer<typeof EmbeddingsSettings>
 export const KnowledgeFabricSettings = z.object({
   /** Master switch. OFF ⇒ the Knowledge Gateway uses only the SQLite graph
    *  (current behaviour). ON ⇒ it ALSO ingests into + retrieves from LightRAG and
@@ -879,7 +1042,9 @@ export const Settings = z.object({
   remotion: RemotionSettings.default(() => RemotionSettings.parse({})),
   code: CodeWorkspaceSettings.default(() => CodeWorkspaceSettings.parse({})),
   knowledgeFabric: KnowledgeFabricSettings.default(() => KnowledgeFabricSettings.parse({})),
-  limits: OperationalLimits.default(() => OperationalLimits.parse({}))
+  embeddings: EmbeddingsSettings.default(() => EmbeddingsSettings.parse({})),
+  limits: OperationalLimits.default(() => OperationalLimits.parse({})),
+  calls: CallPolicySettings.default(() => CallPolicySettings.parse({}))
 })
 export type Settings = z.infer<typeof Settings>
 
@@ -917,7 +1082,14 @@ export const SECRET_PATHS: readonly string[] = [
   // treatment as every other credential (encrypted at rest, redacted in the DTO
   // and the diagnostics trace).
   'knowledgeFabric.qdrant.apiKey',
-  'knowledgeFabric.lightrag.apiKey'
+  'knowledgeFabric.lightrag.apiKey',
+  // Cloud embedding provider credential (§10.2). Same treatment as every other
+  // bearer key: encrypted at rest, redacted in the DTO + diagnostics trace,
+  // never in a log line, graph row, embedding, or agent-readable memory book.
+  'embeddings.apiKey',
+  // Crawl4AI extraction-engine token (secure-by-default bearer auth for the
+  // loopback /crawl + /md endpoints). Same treatment as every other credential.
+  'search.extractToken'
 ]
 
 /**

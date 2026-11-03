@@ -9,14 +9,15 @@
  * Each domain agent: implement your interface, register your class under its
  * key in the composition root, and depend only on other domains' interfaces.
  */
-import type {
+import {
   ActivitySnapshot,
   AgentEvent,
   IslandState,
   IslandMode,
   VoiceState,
-  WorkspaceId,
+  type WorkspaceId,
   ChatMessage,
+  ChatMediaItem,
   CompactionReport,
   ContextState,
   AgentCommRecord,
@@ -59,8 +60,10 @@ import type {
   McpInstallSpec,
   SkillInstallSpec,
   AddMcpInput,
-  ClawSkillPage
+  ClawSkillPage,
+  DirListing
 } from '@shared/ipc'
+import type { MediaKind } from '@shared/fileKind'
 import type {
   SwarmAgent,
   SwarmAgentSpec,
@@ -123,15 +126,42 @@ export const KEYS = {
    *  (project folder for `code`, dedicated store for everything else). */
   workspaceRootResolver: 'workspace.rootResolver',
   searchEngine: 'search.engine',
+  /** Lifecycle-managed local Crawl4AI extraction engine (web_extract backend). */
+  extractEngine: 'search.extractEngine',
   island: 'island.controller',
   voice: 'voice.engine',
+  /** The voice-call orchestrator — owns call lifecycle, independent of any
+   *  single agent session (see `main/calls/CallOrchestrator.ts`). */
+  calls: 'voice.calls',
+  /** The authenticated HTTP/WS control plane a paired phone connects to. */
+  callGateway: 'voice.gateway',
   file: 'services.file',
+  /** The media store — writes the media an agent posts into a chat to disk. */
+  media: 'services.media',
+  /** Watches a project root for changes made outside the app (live explorer). */
+  fileWatcher: 'services.fileWatcher',
+  /** Commands that outlived their timeout and keep running in the background. */
+  background: 'services.backgroundCommands',
   documents: 'services.documents',
   fileViewer: 'services.fileViewer',
+  /** Git operations (status, diff, worktrees, branches) for the Code workspace. */
+  git: 'services.git',
+  /** Per-task Git worktree allocation for parallel agent isolation. */
+  agentWorkspaces: 'services.agentWorkspaces',
+  /** The controlled review → validate → promote pipeline for task changes. */
+  integration: 'services.integration',
+  /** The shared conflict / edit-loop detector. */
+  loopDetector: 'services.loopDetector',
   terminal: 'services.terminal',
   telegram: 'services.telegram',
   whatsapp: 'services.whatsapp',
   knowledge: 'knowledge.service',
+  /** Canonical unified source-event store (durable archive of every event). */
+  unifiedSources: 'knowledge.unifiedSources',
+  /** Shared ingestion lifecycle: archive → normalize → index → retrieve. */
+  ingestion: 'knowledge.ingestion',
+  /** Scope resolver + memory-book index service for the unified KG. */
+  memoryBook: 'knowledge.memoryBook',
   /** ONE retrieval door over the knowledge graph + episodes + recipes + profile. */
   knowledgeGateway: 'knowledge.gateway',
   /** Knowledge FABRIC: the LightRAG + Qdrant retrieval layer behind the gateway
@@ -481,6 +511,20 @@ export interface IProviderService {
 export interface ToolResult {
   text: string
   images?: string[]
+  /**
+   * The line-level change this tool made to a file (how many lines it added
+   * and removed). The Orchestrator turns these into `diff` agent events, so
+   * the transcript's tool card can show a green `+N` / red `-M` next to the
+   * edit — and so a click on it can open the REAL change, not just a count.
+   */
+  diffs?: Array<{ path: string; added: number; removed: number; before?: string; after?: string; line?: number }>
+  /**
+   * Media the tool POSTED into the conversation (see `ChatMediaItem`). The
+   * Orchestrator turns this into a `media` agent event, which the transcript
+   * renders inline — the path a tool takes to put a picture, a video or a file
+   * in front of the owner instead of describing it.
+   */
+  media?: ChatMediaItem[]
   isError?: boolean
   /**
    * Optional machine-readable failure classifier accompanying `isError: true`
@@ -491,13 +535,24 @@ export interface ToolResult {
    * `tool_result`/`tool:failed` spine as any other error — no new channel.
    */
   code?: string
+  /**
+   * The content revision this tool produced.
+   *
+   * Only the file tools set it. The orchestrator feeds it to the conflict
+   * detector, which is how a task that restores a PEER's version of a file is
+   * recognised as a revert — a conflict no per-file check can see, because
+   * each write is individually valid.
+   */
+  revision?: string
 }
 
 export interface IToolRegistry {
   /** Project visible tools for a workspace. `activeGroups` (optional) gates the
    *  heavy lazy tool groups: omitted ⇒ full catalog; provided ⇒ CORE tools plus
-   *  only the tools whose lazy group is in the set. */
-  listFor(workspace: WorkspaceId, activeGroups?: ReadonlySet<string>): unknown[]
+   *  only the tools whose lazy group is in the set. `partitioned` names the MCP
+   *  servers whose tools load BY DOMAIN (explicit `mcp:<server>` selectors only);
+   *  omitted ⇒ legacy blanket `mcp` behavior. */
+  listFor(workspace: WorkspaceId, activeGroups?: ReadonlySet<string>, partitioned?: ReadonlySet<string>): unknown[]
   execute(name: string, input: Record<string, unknown>, signal: AbortSignal): Promise<ToolResult>
   has(name: string): boolean
   /** Resolve a possibly-mangled tool name (e.g. a model that wrote
@@ -530,6 +585,11 @@ export interface RunOptions {
    *  because it is an internal cue; Orchestrator must append it for this run
    *  only so the model still sees it. */
   ephemeralPrompt?: boolean
+  /** Clean user-facing text for titles, episode goals and triviality checks.
+   *  When the model prompt carries internal steering (style calibration,
+   *  relay envelopes), this is the raw user text — so titles/goals never
+   *  leak internal blocks. Falls back to `prompt` when absent. */
+  displayPrompt?: string
   /**
    * True once ANOTHER task has taken over this conversation (the user sent a new
    * prompt, superseding this run).
@@ -550,6 +610,8 @@ export interface RunOptions {
    * `src/main/live/`.
    */
   live?: LiveRunRef
+  /** True when this turn was relayed from an owner workspace (assistant/code/telegram). */
+  ownerRelay?: boolean
 }
 
 /** Which live-runtime role a run plays. */
@@ -616,6 +678,14 @@ export interface IOrchestrator {
    * shared-engine lease broker. Optional so lightweight doubles remain valid.
    */
   attachLive?(live: { hooks?: ILiveRunHooks; leases?: IResourceLeases }): void
+  /**
+   * The newest image any tool returned in this conversation scope.
+   *
+   * The `post_media` tool uses it to put a CAPTURED picture in front of the
+   * owner: the bytes of a tool result never reach the transcript, only the
+   * model's context, so the model has no handle it could copy — this is it.
+   */
+  lastFrameImages?(scope: string): string[]
 }
 
 // ── Shared artifact store (subagent hand-off surface) ────────────────────────
@@ -761,6 +831,16 @@ export interface McpConnectSpec {
   toolAllow?: string[]
   /** Deny-list of tool names, applied after `toolAllow`. */
   toolDeny?: string[]
+  /**
+   * Load ONLY by explicit selector (`mcp:<server>` / `mcp:<server>:<domain>`),
+   * even when the server is small enough to keep legacy blanket-`mcp` behavior.
+   * The twelve per-service Workspace splits (`ws-gmail`, `ws-drive`, …) set
+   * this so a blanket `load_tools(["mcp"])` loads zero Workspace schemas —
+   * without it, splitting the two big servers would re-flood the catalog with
+   * twelve small ones. Pure admission control: it changes nothing about
+   * registration, health, or drift detection.
+   */
+  explicitLoad?: boolean
   /** Tool names to treat as READ-ONLY (non-destructive) regardless of their MCP
    *  annotations. MCP tools fail closed to "destructive" (approval-gated), which
    *  in a third-party autonomy workspace (e.g. `whatsapp`, driven by an outside
@@ -834,6 +914,13 @@ export interface IMcpService {
   probe?(spec: McpConnectSpec): Promise<McpProbeResult>
   /** Re-list tools on a LIVE server as a smoke check (never throws). */
   health?(id: string): Promise<McpHealth>
+  /**
+   * Domain inventory over connected servers: server id → domain → tool count.
+   * Optional so pre-existing doubles still satisfy the contract. The
+   * Orchestrator reads it to partition big servers by domain in `load_tools`;
+   * absent ⇒ legacy blanket `mcp` behavior everywhere.
+   */
+  domainInventory?(): Record<string, Record<string, number>>
 }
 
 // ── MCP capability discovery ─────────────────────────────────────────────────
@@ -1409,6 +1496,56 @@ export interface MemoryNote {
   scope?: string
   createdAt: number
 }
+/**
+ * The shelves of the user memory book — every durable memory belongs to exactly
+ * one chapter so an agent can check out one shelf at a time instead of the whole
+ * store. `note` is the catch-all.
+ */
+export type MemoryChapter =
+  | 'preference'
+  | 'decision'
+  | 'fact'
+  | 'project'
+  | 'person'
+  | 'command'
+  | 'secret'
+  | 'note'
+/** Canonical chapter order — used for the counts index and the rendered index. */
+export const MEMORY_CHAPTERS: readonly MemoryChapter[] = [
+  'preference',
+  'decision',
+  'fact',
+  'project',
+  'person',
+  'command',
+  'secret',
+  'note'
+]
+/** Arguments for {@link IIdentityService.getUserMemoryBook}. */
+export interface MemoryBookQuery {
+  /** Restrict to one chapter; absent/invalid = all chapters. */
+  chapter?: string
+  /** 1-based page (clamped into range). Defaults to 1. */
+  page?: number
+  /** Entries per page, clamped to 1–100. Defaults to 20. */
+  pageSize?: number
+  /** Restrict to global + this conversation scope (mirrors `listMemories`). */
+  scope?: string
+  /**
+   * Privacy gate: on the external `whatsapp` surface the owner book is NEVER
+   * readable — only notes scoped to `scope` are visible (empty without one).
+   */
+  workspace?: WorkspaceId
+}
+/** One page of the user memory book plus the chapter counts index. */
+export interface MemoryBookPage {
+  entries: MemoryNote[]
+  page: number
+  pageSize: number
+  totalEntries: number
+  totalPages: number
+  chapters: Record<MemoryChapter, number>
+}
 export interface IIdentityService {
   getOwner(): OwnerProfile
   setOwner(patch: Partial<OwnerProfile>): void
@@ -1423,6 +1560,19 @@ export interface IIdentityService {
   listMemories(scope?: string): MemoryNote[]
   /** Remove a memory by id (or a matching text fragment). Returns count removed. */
   forgetMemory(idOrText: string): number
+  /**
+   * Paged checkout of the user memory book. `chapter` narrows to one shelf
+   * (absent/invalid = all); `chapters` counts the whole scope-filtered set so
+   * the agent sees the index before paging deeper. `whatsapp` callers only ever
+   * see notes scoped to their own conversation (see the implementation).
+   */
+  getUserMemoryBook(query?: MemoryBookQuery): MemoryBookPage
+  /**
+   * Compact rendered book-index block grouped by chapter (non-empty chapters
+   * only, canonical order): the table of contents the agent reads before
+   * checking out a chapter page. Returns '' when the shelf is empty.
+   */
+  renderMemoryBookIndex(scope?: string, workspace?: WorkspaceId): string
   /** System-prompt identity block for a conversation (owner + contact + recall). */
   contextFor(scope: string, workspace: WorkspaceId): string
 }
@@ -1430,6 +1580,8 @@ export interface IIdentityService {
 // ── Chat / approval / session ────────────────────────────────────────────────
 export interface ChatStartOptions {
   conversationId?: string
+  /** Clean user-facing text to display in timeline and persist in transcript (omits internal steering/style blocks). */
+  displayText?: string
   /** A spoken turn (tighter history budget for time-to-first-token). */
   voice?: boolean
   /** Spoken through the hands-free island (its transcript rows are marked so). */
@@ -1448,6 +1600,8 @@ export interface ChatStartOptions {
    * nothing after its abort.
    */
   interruptedReply?: string
+  /** True when this turn was relayed from an owner workspace (assistant/code/telegram). */
+  ownerRelay?: boolean
 }
 
 /** What `IChatService.start` hands back: the run, and the conversation it joined. */
@@ -1509,11 +1663,41 @@ export interface IChatService {
    * doubles remain valid.
    */
   revertTo?(workspace: WorkspaceId, conversationId: string | undefined, userTurnIndex: number): { text: string }
+  /**
+   * MIGRATE a past session's work into the working session's context.
+   *
+   * The source transcript is carried to the MODEL, which writes the handover,
+   * and that handover is appended to the working session (transcript + live
+   * memory window) WITHOUT starting a turn: a running agent is never
+   * interrupted — it simply sees the handover in the context of its next turn.
+   *
+   * Async because the handover is a model call (bounded by a deadline); the
+   * deterministic digest is the fallback when it cannot be written.
+   */
+  /**
+   * Migrate a finished session's work into a destination session's context.
+   *
+   * `destinationSessionId` binds the destination EXPLICITLY. When it is
+   * omitted the currently-active session is used — but the destination is
+   * resolved BEFORE the (slow) summarization and re-verified before the
+   * handover is committed, so a session switch mid-flight cannot redirect it.
+   */
+  migrate?(
+    sourceSessionId: string,
+    targetWorkspace: WorkspaceId,
+    title?: string,
+    destinationSessionId?: string
+  ): Promise<{ ok: boolean; message: string }>
 }
 
 export interface IApprovalService {
   request(req: ToolApprovalRequest, signal?: AbortSignal): Promise<boolean>
   respond(taskId: string, toolId: string, approved: boolean): void
+  /**
+   * Is any approval prompt currently parked (optionally: for this workspace)?
+   * Optional so existing test doubles keep type-checking.
+   */
+  hasPending?(workspace?: WorkspaceId): boolean
 }
 
 /**
@@ -1622,6 +1806,26 @@ export interface ISessionService {
   list(limit: number): SessionEntry[]
   listState(): SessionStateEntry[]
   /**
+   * Optional durable-ingestion hook (unified knowledge graph, §4).
+   *
+   * Invoked from the single durable write path (`persistMessage`) AFTER the
+   * store write with the exact row persisted — session, role, full content and
+   * meta. The composition root sets it post-construction so test doubles that
+   * construct SessionService directly keep compiling (absent ⇒ no-op).
+   *
+   * The hook MUST never throw: it runs on the hot persistence path and any
+   * error is swallowed by the caller. Ingestion itself is synchronous SQLite
+   * (archive-first) so it cannot block the turn.
+   */
+  onPersistedTurn?: ((row: {
+    sessionId: string
+    role: 'user' | 'assistant' | 'system'
+    content: string
+    meta?: string
+    /** The `messages.id` when the store assigned one (0/undefined otherwise). */
+    messageId?: number
+  }) => void) | null
+  /**
    * Live per-workspace/channel activity snapshot: one entry per active
    * workspace ({@link ActivitySnapshot}) derived from the same session state
    * `listState()` reads. Seeds the renderer's `useActivitySnapshot` hook before
@@ -1649,6 +1853,12 @@ export interface ISessionService {
    * old one). Optional so lightweight session doubles remain valid.
    */
   activeFor?(workspace: WorkspaceId): string | undefined
+  /**
+   * The workspace that OWNS a session (probe 4 — adoption isolation gate).
+   * Live record first, then the durable store; undefined when unknown.
+   * Optional so lightweight session doubles remain valid.
+   */
+  workspaceForSession?(sessionId: string): WorkspaceId | undefined
   /** Persisted session assigned to a logical conversation key such as
    * `whatsapp#<jid>`. This is what preserves per-contact identity on restart. */
   sessionForConversation(key: string): string | undefined
@@ -1901,7 +2111,13 @@ export interface IWhatsAppService {
   state(): import('@shared/types').WhatsAppState
   contacts(): import('@shared/types').WhatsAppContact[]
   /** Persisted message history for a single thread (oldest → newest). */
-  messages(jid: string): import('@shared/types').WhatsAppMessage[]
+  messages(jid: string): import('@shared/types').WhatsAppMessage[] | Promise<import('@shared/types').WhatsAppMessage[]>
+  /**
+   * Full re-sync (contacts + history + transcripts) from the on-disk synced
+   * store. Works connected AND offline, so the UI refresh button and agents
+   * can force the workspace current on demand. Reports what changed.
+   */
+  syncNow(): Promise<{ contacts: number; freshMessages: number; transcripts: number }>
   /** Decrypt + download one message's media for inline viewing in the workspace;
    *  null when unavailable (not connected, too large, or no such media). */
   downloadMedia(jid: string, waId: string): Promise<import('@shared/types').WhatsAppMediaBlob | null>
@@ -2025,6 +2241,15 @@ export interface KgSourceContact {
   country?: string
   lastActiveAt?: number
 }
+/** One row of the WhatsApp per-thread message log (for KG extraction). */
+export interface KgSourceWhatsAppMessage {
+  id: number
+  jid: string
+  direction: string
+  text: string
+  createdAt: number
+  waId?: string
+}
 
 /**
  * Persistence seam for the knowledge graph (mirrors SessionPersistence /
@@ -2087,6 +2312,13 @@ export interface KnowledgePersistence {
   listSessions(limit: number): KgSourceSession[]
   messagesForSessionAfter(sessionId: string, afterId: number, limit: number): KgSourceMessage[]
   listSourceContacts(): KgSourceContact[]
+  /**
+   * WhatsApp per-thread messages after a row id (for the WhatsApp KG cursor,
+   * §8 E1). Bounded; empty when the table is missing. Optional so lighter
+   * persistence doubles keep compiling (absent ⇒ WhatsApp corpus linking
+   * degrades to session transcripts only).
+   */
+  whatsappMessagesAfter?(afterId: number, limit: number): KgSourceWhatsAppMessage[]
 }
 
 /**
@@ -2621,7 +2853,27 @@ export interface IEpisodeService {
 export interface IFileService {
   read(path: string): Promise<string>
   write(path: string, content: string): Promise<void>
+  createDirectory(path: string): Promise<void>
+  delete(path: string): Promise<void>
   tree(root: string): Promise<FileNode[]>
+  /** List ONE directory (the lazy explorer's read). */
+  listDir(path: string, opts?: { offset?: number; limit?: number }): Promise<DirListing>
+  /** Read a media file (image/video/audio) as bytes, for the workspace preview. */
+  readMedia(path: string, kind: MediaKind): Promise<{ bytes: Uint8Array; mime: string; size: number }>
+  /** Copy a file or directory (recursively) to a new path. */
+  copy(from: string, to: string): Promise<void>
+  /** Rename/move a file or directory; refuses to overwrite an existing target. */
+  rename(from: string, to: string): Promise<void>
+}
+
+/** Watches a project root for changes made outside the app's own file tools. */
+export interface IFileWatcher {
+  /** Start watching a root (idempotent). */
+  watch(root: string): void
+  /** Stop watching a root. */
+  unwatch(root: string): void
+  /** Stop every watcher (app shutdown). */
+  dispose(): void
 }
 
 /**

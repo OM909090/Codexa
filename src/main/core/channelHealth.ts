@@ -1,4 +1,13 @@
 import type { ChannelHealth, WhatsAppStatus } from '@shared/types'
+// The liveness rule lives in `@shared/types` — one definition shared by the
+// main-process diagnostics and the renderer. Re-exported here so existing
+// main-process importers keep working unchanged.
+export {
+  HEARTBEAT_FRESH_MS,
+  isSupervised,
+  livenessVerdict,
+  type LivenessVerdict
+} from '@shared/types'
 import { logEvent } from '@shared/logger'
 import type { IEventBus } from '../contracts'
 
@@ -11,6 +20,15 @@ import type { IEventBus } from '../contracts'
  * existing `channel:health` bus event — forwarded to the renderer by
  * RendererFanout and cached in the main process by {@link ChannelHealthRegistry}.
  * No parallel notification mechanism is introduced (Requirement 3.3).
+ *
+ * CONNECTED vs HEALTHY (probe 3): a `connected` status WITHOUT heartbeat /
+ * media-flow / supervision evidence is a CLAIM, not a fact — the registry
+ * caches the latest transition per channel, so a silently-dead socket keeps
+ * reporting `connected` until something notices. Emitters attach
+ * {@link ChannelHealth.liveness} proof (last heartbeat round-trip, last media
+ * flow, reconnect count, supervision flag); {@link livenessVerdict} turns that
+ * evidence into the rendering rule: `connected` + fresh heartbeat = HEALTHY,
+ * `connected` + stale/absent heartbeat = SUSPECT (show degraded, not green).
  */
 
 /** Stable channel-order for a deterministic snapshot. */
@@ -23,12 +41,23 @@ const CHANNEL_ORDER: ReadonlyArray<ChannelHealth['channel']> = ['voice', 'telegr
  */
 export function emitChannelHealth(
   bus: IEventBus,
-  payload: { channel: ChannelHealth['channel']; status: ChannelHealth['status']; detail?: string }
+  payload: {
+    channel: ChannelHealth['channel']
+    status: ChannelHealth['status']
+    detail?: string
+    /**
+     * Proof-of-life readings at emit time (see `ChannelLiveness`). Optional —
+     * emitters that have no signal yet send none, and absence means "unproven",
+     * never "healthy". Passed through verbatim; timestamps/counters only.
+     */
+    liveness?: ChannelHealth['liveness']
+  }
 ): void {
   const health: ChannelHealth = {
     channel: payload.channel,
     status: payload.status,
     ...(payload.detail ? { detail: payload.detail } : {}),
+    ...(payload.liveness ? { liveness: { ...payload.liveness } } : {}),
     at: Date.now()
   }
   // Persist every liveness transition to the trace so a channel that silently

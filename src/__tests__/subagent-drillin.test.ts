@@ -150,9 +150,14 @@ describe('SubAgentSession — renders like the MAIN chat, not a bespoke view', (
   })
 
   it('lets ToolRow show a pre-computed label for trace-sourced tools', () => {
-    // The subagent trace has no structured input; the fold hands ToolRow a
-    // ready "verb + target" label instead of re-deriving one.
-    expect(list).toMatch(/item\.label \?\? describeTool/)
+    // The subagent trace has no structured input; the fold hands the card a
+    // ready "verb + target" label instead of re-deriving one. The card lives
+    // in ToolCard.tsx (extracted from MessageList so every surface renders one
+    // component); MessageList re-exports it for existing importers.
+    const card = src('renderer/main/components/ToolCard.tsx')
+    expect(card).toMatch(/item\.label \?\? describeTool/)
+    expect(list).toMatch(/from '\.\/ToolCard'/)
+    expect(list).toMatch(/export \{ ToolCard, ToolRow \}/)
   })
 })
 

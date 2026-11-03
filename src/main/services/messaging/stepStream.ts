@@ -27,6 +27,15 @@ export function summarizeToolCall(name: string, input: Record<string, unknown> =
       return `Writing ${path || 'a file'}`
     case 'edit_file':
       return `Editing ${path || 'a file'}`
+    case 'edit_many': {
+      const edits = Array.isArray(input.edits) ? input.edits : []
+      const files = new Set(
+        edits
+          .map((e) => ((e as Record<string, unknown> | null)?.['path']))
+          .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+      )
+      return files.size > 0 ? `Editing ${edits.length} spot(s) in ${files.size} file(s)` : 'Editing files'
+    }
     case 'list_dir':
       return `Listing ${path || 'a folder'}`
     case 'search_files':

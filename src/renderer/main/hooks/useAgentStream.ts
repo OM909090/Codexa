@@ -47,6 +47,17 @@ export function useAgentStream(scope?: WorkspaceId) {
   // deletion of exactly that session can clear the view in real time (a deletion
   // of some OTHER session in the workspace must NOT clear what you're looking at).
   const shownSessionId = useRef<string | null>(null)
+  /**
+   * How many USER PROMPTS have been dropped off the top of the timeline.
+   *
+   * WHY: the conversation revert passes the ordinal of a prompt to the backend,
+   * which counts prompts across the WHOLE persisted transcript — while the
+   * timeline keeps only the last {@link MAX_TASKS} turns. The two indexes
+   * therefore drifted apart, and "Revert this turn" on the oldest visible
+   * prompt truncated the session from its FIRST prompt — the whole conversation
+   * wiped, reported as success. The offset restores the missing count.
+   */
+  const droppedTurns = useRef(0)
 
   // Restore: when a session's history arrives, rebuild the timeline from it
   // (scoped to this hook's workspace so the code/assistant panels stay isolated).
@@ -64,6 +75,9 @@ export function useAgentStream(scope?: WorkspaceId) {
       shownSessionId.current = sessionId
       lastTextId.current = {}
       lastThinkId.current = {}
+      // A rebuilt transcript covers the WHOLE session again, so nothing is
+      // dropped: the prompt ordinals start from zero.
+      droppedTurns.current = 0
       setTasks(buildRestored(messages as SessionMessage[], ws, () => `r${++seq.current}`))
     })
   }, [scope])
@@ -148,6 +162,41 @@ export function useAgentStream(scope?: WorkspaceId) {
       // Node, where importing this hook would pull in `window`).
       if (!agentEventIsForShownSession(e.sessionId, shownSessionId.current)) return
 
+      // A MIGRATED session's handover. It is a WORKSPACE-level event (no task),
+      // so it is handled before the task lookup below and joins the LAST task
+      // of the conversation — the working session the owner is looking at. The
+      // owner must SEE the handover land the moment it is written, without
+      // reloading the session.
+      if (e.type === 'migrated_session') {
+        const item: TimelineItem = {
+          id: `i${++seq.current}`,
+          kind: 'migration',
+          title: e.title,
+          text: e.text,
+          source: e.source
+        }
+        setTasks((prev) => {
+          if (prev.length === 0) {
+            return [
+              {
+                taskId: `migrated-${e.sessionId ?? e.title}`,
+                workspace: e.workspace,
+                title: `Migrated session: ${e.title}`,
+                status: 'done',
+                items: [item],
+                usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
+                toolCount: 0
+              }
+            ]
+          }
+          const last = prev.length - 1
+          const draft = [...prev]
+          draft[last] = { ...draft[last]!, items: [...draft[last]!.items, item] }
+          return draft
+        })
+        return
+      }
+
       // A `started` event carrying `hidden` is an internally-generated turn
       // (e.g. the island's spoken welcome cue) with no real user message.
       // Remember its taskId so every later event for it (text_delta, tool_call,
@@ -170,7 +219,7 @@ export function useAgentStream(scope?: WorkspaceId) {
         // `diff` landing after the task was cleared. Only genuine task-opening
         // events may create one; otherwise the timeline gets a blank "Task" row.
         const CREATOR = new Set<AgentEvent['type']>([
-          'started', 'user_message', 'text_delta', 'thought', 'tool_call', 'subagent', 'notice', 'error', 'todos'
+          'started', 'user_message', 'text_delta', 'thought', 'tool_call', 'subagent', 'notice', 'error', 'todos', 'media'
         ])
         if (idx < 0 && !CREATOR.has(e.type)) return prev
         const draft = [...prev]
@@ -256,10 +305,35 @@ export function useAgentStream(scope?: WorkspaceId) {
                 : it
             )
             break
+          case 'media':
+            // Media the agent POSTED into the conversation (the `post_media`
+            // tool) — rendered inline in the transcript as a media DECK.
+            //
+            // CONSECUTIVE posts merge into ONE deck: six pictures in a turn
+            // are six tiles of a set, not six separate blocks stacked down the
+            // transcript. Break any open text run first, so the narration that
+            // follows starts a fresh item BELOW the deck.
+            lastTextId.current[e.taskId] = ''
+            lastThinkId.current[e.taskId] = ''
+            {
+              const last = task.items[task.items.length - 1]
+              if (last && last.kind === 'media') {
+                task.items = [...task.items.slice(0, -1), { ...last, media: [...last.media, ...e.media] }]
+              } else {
+                task.items = [...task.items, { id: nextId(), kind: 'media', media: e.media }]
+              }
+            }
+            break
           case 'diff':
             task.items = task.items.map((it) =>
               it.kind === 'tool' && it.toolId === e.toolId
-                ? { ...it, diffs: [...it.diffs, { path: e.path, added: e.added, removed: e.removed }] }
+                ? {
+                    ...it,
+                    diffs: [
+                      ...it.diffs,
+                      { path: e.path, added: e.added, removed: e.removed, ...(e.before !== undefined ? { before: e.before } : {}), ...(e.after !== undefined ? { after: e.after } : {}), ...(e.line !== undefined ? { line: e.line } : {}) }
+                    ]
+                  }
                 : it
             )
             break
@@ -297,6 +371,22 @@ export function useAgentStream(scope?: WorkspaceId) {
               task.items = [...task.items.slice(0, -1), { ...last, text: e.text, ...(e.level ? { level: e.level } : {}) }]
             } else {
               task.items = [...task.items, { id: nextId(), kind: 'notice', text: e.text, ...(e.level ? { level: e.level } : {}) }]
+            }
+            break
+          }
+          case 'call': {
+            // A voice call the agent placed, or its completion. Rendered as a
+            // notice row so the timeline shows the call without a new item
+            // kind — the call panel (not the chat timeline) is the rich view.
+            const label =
+              e.status === 'ringing' || e.status === 'requested' || e.status === 'queued'
+                ? `📞 Calling the owner (call ${e.callId}, ${e.status})…`
+                : `📞 Call ${e.callId} ended: ${e.status}`
+            const last = task.items[task.items.length - 1]
+            if (last && last.kind === 'notice' && last.text.startsWith('📞 Call ')) {
+              task.items = [...task.items.slice(0, -1), { ...last, text: label }]
+            } else {
+              task.items = [...task.items, { id: nextId(), kind: 'notice', text: label }]
             }
             break
           }
@@ -382,6 +472,10 @@ export function useAgentStream(scope?: WorkspaceId) {
             delete lastTextId.current[d.taskId]
             delete lastThinkId.current[d.taskId]
             hiddenTasks.current.delete(d.taskId)
+            // Count the USER PROMPTS that fell off the top: the conversation
+            // revert's ordinal is relative to the WHOLE transcript, so without
+            // this the ordinals drift and the backend reverts the wrong turn.
+            if (d.userText !== undefined || (d.userImages?.length ?? 0) > 0) droppedTurns.current++
           }
         }
         return draft
@@ -400,9 +494,23 @@ export function useAgentStream(scope?: WorkspaceId) {
     setTasks([])
     lastTextId.current = {}
     lastThinkId.current = {}
+    droppedTurns.current = 0
   }, [])
 
-  return { tasks, statuses, clear }
+  return {
+    tasks,
+    statuses,
+    clear,
+    turnOffset: droppedTurns.current,
+    /**
+     * The id of the session whose transcript is currently on screen.
+     *
+     * Exposed so a surface can bind an action to the EXACT session the user is
+     * looking at (e.g. a migration destination) instead of resolving "the
+     * current session" later, when it may have changed.
+     */
+    shownSessionId: shownSessionId.current
+  }
 }
 
 /**

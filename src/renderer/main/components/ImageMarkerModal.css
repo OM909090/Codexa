@@ -58,6 +58,12 @@
   width: 96px;
   accent-color: var(--cdx-accent-500, #3b82f6);
 }
+.cdx-marker__size-value {
+  min-width: 30px;
+  color: var(--cdx-text-muted, #9aa0aa);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
 .cdx-marker__btn {
   display: inline-flex;
   align-items: center;
@@ -112,17 +118,19 @@
   display: flex;
   box-shadow: 0 12px 48px rgba(0, 0, 0, 0.55);
 }
-/* Both canvases share the same displayed box; intrinsic size is the image's
-   natural resolution, scaled down here to fit. */
+/* Both canvases share the same displayed box (sized in JS from the image's
+   natural size); their intrinsic size stays the image's resolution, so the
+   marks are drawn at full quality and scaled down for display. The overlay is
+   absolutely positioned over the base — the two MUST occupy the same box or
+   the marks land somewhere else entirely. */
 .cdx-marker__base,
 .cdx-marker__overlay {
-  max-width: 100%;
-  max-height: calc(100vh - 140px);
-  width: auto;
-  height: auto;
-  object-fit: contain;
+  width: 100%;
+  height: 100%;
 }
 .cdx-marker__base {
+  position: absolute;
+  inset: 0;
   display: block;
   background: #fff;
   border-radius: 4px;
@@ -130,9 +138,14 @@
 .cdx-marker__overlay {
   position: absolute;
   inset: 0;
-  width: 100%;
-  height: 100%;
   touch-action: none;
+}
+.cdx-marker__error {
+  margin: 0;
+  max-width: 420px;
+  color: var(--cdx-text-muted, #9aa0aa);
+  font-size: 13px;
+  text-align: center;
 }
 .cdx-marker__overlay.is-marker {
   cursor: crosshair;

@@ -1,13 +1,13 @@
 import { app, BrowserWindow, desktopCapturer, screen as electronScreen, session as electronSession } from 'electron'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { dataDir, augmentedPath } from '../core/paths'
-import { mkdirSync, existsSync, statSync, readdirSync, renameSync } from 'node:fs'
-import { execFile } from 'node:child_process'
-import { createLogger } from '@shared/logger'
+import { dataDir, augmentedPath, dataSubdir } from '../core/paths'
+import { mkdirSync, existsSync, statSync, readdirSync, renameSync, readFileSync } from 'node:fs'
+import { execFile, spawn } from 'node:child_process'
+import { createLogger, logEvent } from '@shared/logger'
 import { IPC } from '@shared/ipc'
-import { Container } from '../di/Container'
 import { isHardIsolatedWorkspace, type ChatMessage, type WorkspaceId } from '@shared/types'
+import { Container } from '../di/Container'
 import {
   KEYS,
   type SessionPersistence,
@@ -26,7 +26,9 @@ import {
   type SwarmPersistence,
   type IMarketplaceService,
   type ISessionService,
-  type IChatService
+  type IApprovalService,
+  type IChatService,
+  type IOrchestrator
 } from '../contracts'
 
 import { ConfigService } from '../core/ConfigService'
@@ -62,33 +64,43 @@ import { PathValidator } from '../security/PathValidator'
 import { SecurityGateway } from '../security/SecurityGateway'
 
 import { ProviderService } from '../provider/ProviderService'
-import { ToolRegistry, createBuiltinTools } from '../agent/tools'
+import { ToolRegistry, createBuiltinTools, createKnowledgeTools, createMemoryTools } from '../agent/tools'
 import { GenerationSnapshotService } from '../agent/GenerationSnapshotService'
 import { createToolLoaderTools } from '../agent/tools/toolGroups'
 import { workspaceRootDirs, resolveWorkspaceRoot, workspacesRoot, perUserSubdir } from '../agent/tools/workspaceRoots'
-import { currentSandbox, pinnedProjectRoot } from '../core/correlation'
+import { currentSandbox, currentWorktreeRoot, pinnedProjectRoot } from '../core/correlation'
 import { createSwarmTools } from '../agent/tools/builtin/SwarmTools'
 import { createAgentCommTools } from '../agent/tools/builtin/AgentCommTools'
 import { createAskTools } from '../agent/tools/builtin/AskTools'
 import { createControlRoomTools } from '../agent/tools/builtin/ControlRoomTools'
 import { createTransferTools } from '../agent/tools/builtin/TransferTools'
+import { createMediaTools } from '../agent/tools/builtin/MediaTools'
+import { MediaStore } from '../media/MediaStore'
 import { FileTransferService } from '../transfer/FileTransferService'
 import { AgentCommService } from '../agent/AgentCommService'
 import { createArtifactTools } from '../agent/tools/builtin/ArtifactTools'
 import { createRenderDocumentTools } from '../agent/tools/builtin/RenderDocumentTools'
 import { createWhiteboardTools } from '../agent/tools/builtin/WhiteboardTools'
 import { createTodoTools } from '../agent/tools/builtin/TodoTools'
-import { createNotesTools } from '../agent/tools/builtin/NotesTools'
-import { createRecipeTools } from '../agent/tools/builtin/RecipeTools'
-import { createProfileTools } from '../agent/tools/builtin/ProfileTools'
 import { createSpeechTools } from '../agent/tools/builtin/SpeechTools'
+import { createCallTools } from '../agent/tools/builtin/CallTools'
+import { CallAgentTurn } from '../calls/CallAgentTurn'
+import { createCallOrchestrator, createAgentDirectory, policyFromSettings } from '../calls/defaults'
+import { GatewayDelivery } from '../calls/GatewayDelivery'
+import { CallGatewayServer } from '../calls/CallGatewayServer'
+import { CallRepository } from '../calls/CallRepository'
 import { Orchestrator } from '../agent/Orchestrator'
 import { SwarmService } from '../swarm/SwarmService'
 import { selectSubAgentModel, inferRequiresVision } from '../swarm/modelSelect'
 import { McpService } from '../agent/mcp/McpService'
 import { AgentControlCoordinator } from '../agent/AgentControlCoordinator'
 import { SearchEngineService } from '../search/SearchEngineService'
+import { ExtractEngineService } from '../search/ExtractEngineService'
 import { UpdateService } from '../services/UpdateService'
+import { GitService } from '../services/GitService'
+import { AgentWorkspaceManager } from '../services/AgentWorkspaceManager'
+import { IntegrationPipeline, type ValidationCommand } from '../services/IntegrationPipeline'
+import { ConflictLoopDetector } from '../services/ConflictLoopDetector'
 
 import { MemoryService } from '../memory/MemoryService'
 import { digestBudgetFor } from '../agent/context/volatileBudget'
@@ -103,11 +115,22 @@ import { createMcpDiscoveryTools } from '../agent/tools/builtin/McpDiscoveryTool
 import { IdentityService } from '../identity/IdentityService'
 import { KnowledgeService } from '../knowledge/KnowledgeService'
 import { KnowledgeGateway } from '../knowledge/KnowledgeGateway'
+import { IngestionCoordinator } from '../knowledge/IngestionCoordinator'
+import { MemoryBookService } from '../knowledge/MemoryBookService'
+import { CompactionPromotionService } from '../knowledge/CompactionPromotionService'
+import { MultimodalExtractor } from '../knowledge/MultimodalExtractor'
+
+import { UnifiedSourceRepository } from '../db/repositories/UnifiedSourceRepository'
+import {
+  configureEmbeddingProviderRegistry,
+} from '../memory/embedding/EmbeddingProviderRegistry'
+import type { CloudEmbedProviderConfig } from '../memory/embedding/CloudEmbeddingProvider'
 import { ApprovalService } from '../chat/ApprovalService'
 import { AskService } from '../chat/AskService'
 import { SessionService } from '../chat/SessionService'
 import { SessionJournal } from '../chat/SessionJournal'
 import { ChatService } from '../chat/ChatService'
+import { summarizeMigration } from '../chat/migrationSummarizer'
 
 import { WorkspaceService } from '../workspace/WorkspaceService'
 import { IslandController } from '../island/IslandController'
@@ -115,28 +138,26 @@ import { LiveVoiceEngine } from '../voice/LiveVoiceEngine'
 import { WakeWordEngine } from '../voice/WakeWordEngine'
 import { AppIndexer } from '../system/AppIndexer'
 import { TaskStore, type LiveTaskPersistence } from '../live/TaskStore'
+import { isTerminalStatus as isLiveTerminal } from '../live/events'
 import { ResourceBroker } from '../live/ResourceBroker'
 import { TaskSupervisor } from '../live/TaskSupervisor'
 import { createLiveMainTools, createLiveWorkerTools } from '../live/LiveTools'
 import { LiveTaskRepository } from '../db/repositories/LiveTaskRepository'
 import { BrowserOsEngine } from '../browser/BrowserOsEngine'
 import { ComputerUseEngine } from '../system/ComputerUseEngine'
+import { installComputerUseSkill } from '../system/computerUseSkill'
 import { RemotionEngine } from '../remotion/RemotionEngine'
 import { createBrowserEngineTools } from '../agent/tools/builtin/BrowserEngineTools'
 import { createComputerUseTools } from '../agent/tools/builtin/ComputerUseTools'
 import { createRemotionTools } from '../agent/tools/builtin/RemotionTools'
 import { createDocumentTools } from '../agent/tools/builtin/DocumentTools'
 import { createScheduleTools } from '../agent/tools/builtin/ScheduleTools'
-import { SchedulerService, createFileSchedulerStore } from '../schedule/SchedulerService'
+import { SchedulerService, createFileRunLedgerStore, createFileSchedulerStore } from '../schedule/SchedulerService'
 import { DocumentService } from '../documents/DocumentService'
 import { createPdfRenderer } from '../documents/pdfRender'
 import { FileViewer } from '../documents/FileViewer'
 import { WhiteboardWatcher } from '../documents/WhiteboardWatcher'
 import { WhiteboardDrawBuffer } from '../documents/WhiteboardDrawBuffer'
-import { createIdentityTools } from '../agent/tools/builtin/IdentityTools'
-import { createKnowledgeTools } from '../agent/tools/builtin/KnowledgeTools'
-import { createRecallTools } from '../agent/tools/builtin/RecallTools'
-import { createKnowledgeFabricTools } from '../agent/tools/builtin/KnowledgeFabricTools'
 import { QdrantBackend } from '../knowledge/fabric/QdrantBackend'
 import { LightRagBackend } from '../knowledge/fabric/LightRagBackend'
 import { KnowledgeFabric } from '../knowledge/fabric/KnowledgeFabric'
@@ -148,6 +169,8 @@ import { createSkillMarketplaceTools } from '../agent/tools/builtin/SkillMarketp
 import { createMessagingTools } from '../agent/tools/builtin/MessagingTools'
 import { createWebSearchTools } from '../agent/tools/builtin/WebSearchTools'
 import { FileService } from '../services/FileService'
+import { FileWatcher } from '../services/FileWatcher'
+import { BackgroundCommands } from '../services/BackgroundCommands'
 import { TerminalService } from '../services/TerminalService'
 import { TelegramBotService } from '../services/TelegramBridge'
 import { WhatsAppBridge } from '../services/WhatsAppBridge'
@@ -192,6 +215,16 @@ export async function createBackend(container = new Container()): Promise<Backen
   // teardown must be able to use it.
   container.registerDisposable('bus', () => bus.removeAllListeners())
 
+  // Commands that pass their timeout are HANDED OVER, not killed: they keep
+  // running in the background, and the registry is the one place that knows
+  // which are alive — the agent's check_command / terminate_command and the
+  // owner's strip above the composer read the same list.
+  const backgroundCommands = container.register(KEYS.background, new BackgroundCommands(bus))
+  // When Codexa exits, every command that is still running in the background is
+  // stopped: they are real process trees, and leaving them behind would strand
+  // them with no owner and no way to stop them.
+  container.registerDisposable('background-commands', () => backgroundCommands.dispose())
+
   const pathValidator = new PathValidator()
   pathValidator.grantRoot(homedir())
   // The agent's OWN private working directory — where it stores files/images it
@@ -232,6 +265,124 @@ export async function createBackend(container = new Container()): Promise<Backen
     })
   }
   registerDatabaseOwnership(container, db)
+
+  // ── git + parallel-agent isolation ───────────────────────────────────────
+  // ONE GitService for the whole app: the Code workspace's status/diff view and
+  // the agent-worktree manager share it, so there is a single place where Git
+  // commands are issued (and where they can be audited).
+  const gitService = container.register(KEYS.git, new GitService(pathValidator))
+  // The worktree manager allocates an isolated Git worktree + branch per coding
+  // task, so concurrent swarm agents write to separate directories and can never
+  // overwrite each other's files. Optional at runtime: without a database the
+  // manager still works in memory (it just cannot survive a restart).
+  const agentWorkspaces = container.register(
+    KEYS.agentWorkspaces,
+    new AgentWorkspaceManager(gitService, db, (dir) => pathValidator.grantRoot(dir))
+  )
+  // Reconcile persisted worktree allocations against actual Git state on boot:
+  // a worktree that vanished while the app was closed is reported (not silently
+  // forgotten), and one that survived keeps its recoverable work.
+  void agentWorkspaces.reconcileOnStartup().catch((err) => {
+    log.warn('agent workspace reconcile on startup failed:', (err as Error).message)
+  })
+
+  // The INTEGRATION PIPELINE — the controlled path a completed task's changes
+  // take into the owner's branch.
+  //
+  // Two rules are load-bearing here:
+  //   1. The CANDIDATE is a separate branch + worktree. The owner's checkout
+  //      is never merged into; the candidate absorbs the change and the
+  //      owner's branch is only touched at the very last step.
+  //   2. A failed promotion PRESERVES the candidate. Nothing is reset, and the
+  //      agent's own branch still holds every commit.
+  // The CONFLICT / EDIT-LOOP DETECTOR — shared by the orchestrator (typed
+  // turns) and the swarm runner (parallel agents), so a loop is detected the
+  // same way wherever it happens.
+  //
+  // It is attached to the orchestrator AFTER it is constructed (the
+  // orchestrator owns the typed-turn path) and passed to the swarm service
+  // (which owns the parallel-agent path).
+  const loopDetector = container.register(KEYS.loopDetector, new ConflictLoopDetector())
+
+  container.register(
+    KEYS.integration,
+    new IntegrationPipeline({
+      git: gitService,
+      workspaces: agentWorkspaces,
+      // The validation commands are resolved from the repository's OWN
+      // package.json — the app never invents a command. A repository with no
+      // test script has no checks, and the pipeline says so rather than
+      // pretending it validated something.
+      // The default target: the repository's CURRENT branch, resolved at
+      // promotion time. Without this the panel's "target branch (default:
+      // current)" was a lie — an empty field always failed with "No target
+      // branch was given", AFTER a candidate branch and a full second copy of
+      // the repository had already been created.
+      defaultTarget: async () => {
+        const root = container.resolveOptional<{ path: string }>(KEYS.projectRoot)?.path
+        if (!root) return ''
+        return (await gitService.currentBranch(root)) || ''
+      },
+      validationCommands: (repoRoot) => validationCommandsFor(repoRoot),
+      runCommand: async (cmd) => runValidationCommand(cmd),
+      createCandidate: async (task) => {
+        // The candidate is a SEPARATE BRANCH at the task's HEAD, checked out in
+        // its own worktree. It is:
+        //   • where the validation checks run (so a check sees the task's
+        //     code, not the owner's working tree);
+        //   • what the owner inspects before promoting;
+        //   • what SURVIVES if the task is cleaned up, so a promoted change is
+        //     never lost to a later cleanup.
+        const candidateBranch = `${task.branchName}-candidate`
+        const candidatePath = `${task.worktreePath}-candidate`
+        // COMMIT THE AGENT'S WORK FIRST.
+        //
+        // An agent writes files; it does not commit them, and nothing in the
+        // runtime commits on its behalf. So the work lived in the worktree's
+        // WORKING TREE while the candidate branch was created from the
+        // worktree's HEAD — which was still the base commit. The candidate
+        // therefore contained NONE of the agent's work, and the promotion
+        // fast-forwarded the target to an empty branch and reported SUCCESS:
+        // the owner was told a change landed, and the branch was unchanged.
+        //
+        // The commit is made on the AGENT'S OWN BRANCH, in the AGENT'S OWN
+        // worktree. The owner's branch and working tree are not touched.
+        const committed = await gitService.commitAll(
+          task.worktreePath,
+          `agent: ${task.taskId || task.branchName}`
+        )
+        // The LIVE head, now that the work is recorded.
+        const liveHead = (committed ?? (await agentWorkspaces.refreshHead(task))) || task.baseCommit
+        await gitService.createBranch(task.repositoryRoot, candidateBranch, liveHead)
+        await gitService.addWorktree(task.repositoryRoot, candidatePath, candidateBranch)
+        return { branch: candidateBranch, worktreePath: candidatePath }
+      },
+      promote: async (opts) => {
+        // Fast-forward THE REQUESTED TARGET to the candidate.
+        //
+        // `git merge` acts on whatever branch is CHECKED OUT where it runs, so
+        // a promotion that asked for `main` but ran in a checkout on `feature`
+        // advanced `feature` — while reporting "promoted to main". The target
+        // is now resolved explicitly: it is merged in the worktree that has it
+        // checked out (so Git protects that tree's uncommitted work), or — if
+        // it is checked out nowhere — the branch POINTER is advanced, which
+        // touches no working tree at all.
+        const ff = await gitService.fastForwardTo(opts.targetRoot, opts.target, opts.candidateBranch)
+        if (!ff.ok) return { ok: false, reason: ff.reason }
+        return { ok: true, commit: ff.commit }
+      },
+      // The candidate is cleaned up once the promotion lands, so a repeated
+      // promotion of the same task does not fail on "branch already exists"
+      // and so a full second copy of the repository does not sit on disk
+      // forever.
+      discardCandidate: async (task) => {
+        const candidateBranch = `${task.branchName}-candidate`
+        const candidatePath = `${task.worktreePath}-candidate`
+        await gitService.removeWorktree(task.repositoryRoot, candidatePath, { force: true }).catch(() => undefined)
+        await gitService.deleteBranch(task.repositoryRoot, candidateBranch).catch(() => undefined)
+      }
+    })
+  )
 
   // ── agent brain ──────────────────────────────────────────────────────────
   // The provider is the single choke point for every LLM call. It owns a
@@ -335,10 +486,25 @@ export async function createBackend(container = new Container()): Promise<Backen
   // that asks "where do I work" (files, shell, documents, speech, transfers) lands
   // inside the sandbox rather than the workspace root.
   const workspaceRoot = (ws?: WorkspaceId): string =>
-    currentSandbox()?.root ?? resolveWorkspaceRoot(ws, pinnedProjectRoot() ?? projectRoot.path, homeDefault, wsRootDirs)
+    currentSandbox()?.root ??
+    // A parallel coding agent's OWN Git worktree wins over the shared project
+    // root: that is the whole point of the worktree — the agent's file and
+    // shell tools land in an isolated directory, never in the user's repo.
+    currentWorktreeRoot() ??
+    resolveWorkspaceRoot(ws, pinnedProjectRoot() ?? projectRoot.path, homeDefault, wsRootDirs)
   // Expose the resolver so IPC handlers (the right-side Files dock) can list +
   // open a workspace's central file store without knowing the absolute root.
   container.register(KEYS.workspaceRootResolver, workspaceRoot)
+  // The MEDIA STORE — where the media an agent posts into a chat lives.
+  //
+  // It writes into the per-workspace DATA dir (`~/.codexa/workspaces/<ws>`),
+  // NEVER the opened project: a picture the agent fetched must not land in the
+  // user's repository. The dir is already granted to the PathValidator above,
+  // so the renderer can read the bytes back over `file:read-media`.
+  const mediaStore = container.register(
+    KEYS.media,
+    new MediaStore({ dataDir: (ws) => wsRootDirs[ws], paths: pathValidator })
+  )
   // Generation-scoped file snapshots → full revert/undo of an agent run. The
   // pre-write hook is threaded into the file tools so every write_file/edit_file
   // is captured under its run's taskId and can later be rolled back safely.
@@ -360,7 +526,12 @@ export async function createBackend(container = new Container()): Promise<Backen
       pathValidator,
       isFullAccess,
       (info) => generationSnapshots.onFileWrite(info),
-      () => currentSandbox()
+      () => currentSandbox(),
+      backgroundCommands,
+      // The FILE OWNERSHIP scope of the calling run. A concurrent coding task
+      // declares the paths it may modify; the file tools refuse a write
+      // outside that scope. Absent scope ⇒ unrestricted (prior behaviour).
+      (input) => agentWorkspaces.ownershipFor(input)
     )
   )
   // `load_tools` — the lazy tool-group loader. CORE tools ship every step; the
@@ -373,6 +544,12 @@ export async function createBackend(container = new Container()): Promise<Backen
   // stopped on quit. Constructed before the web-search tools for clarity.
   const searchEngine = container.register(KEYS.searchEngine, new SearchEngineService(config))
   container.registerDisposable('search', () => searchEngine.stop())
+  // Auto-managed local Crawl4AI extraction engine (Podman/Docker) — the
+  // web_extract backend (rendered + boilerplate-pruned markdown). Same
+  // lifecycle pattern as the search engine above; web_extract degrades to
+  // direct fetch when it is down or unconfigured.
+  const extractEngine = container.register(KEYS.extractEngine, new ExtractEngineService(config))
+  container.registerDisposable('extract', () => extractEngine.stop())
   // Update detection: on launch (+ periodically) checks the configured web feed
   // for a newer version and emits `update:available`. Detection-only (never
   // downloads/installs), and inert until settings.updates.feedUrl is set.
@@ -384,7 +561,12 @@ export async function createBackend(container = new Container()): Promise<Backen
   // Free, unlimited web search over the self-hosted SearXNG endpoint (70+
   // engines, parallel queries) plus SSRF-hardened page extraction. Reads live
   // search settings each call.
-  tools.registerAll(createWebSearchTools(() => config.get().search))
+  tools.registerAll(
+    createWebSearchTools(
+      () => config.get().search,
+      () => container.resolveOptional<IngestionCoordinator>(KEYS.ingestion) ?? undefined
+    )
+  )
 
   // Computer-use surfaces are BOTH external engines now (no in-process browser
   // or desktop engine). The BROWSER is BrowserOS — the owner's real Chrome
@@ -408,7 +590,8 @@ export async function createBackend(container = new Container()): Promise<Backen
       // Fire-and-forget: revealing the viewer must never fail the tool.
       openInViewer: (rel, ws) => {
         void fileViewer.open(rel, ws)
-      }
+      },
+      ingestion: () => container.resolveOptional<IngestionCoordinator>(KEYS.ingestion) ?? undefined
     })
   )
   // Live artifact render surface (render_document): the orchestrator streams
@@ -426,25 +609,23 @@ export async function createBackend(container = new Container()): Promise<Backen
   // poked to pull it; the tool_call also reveals the pane (AgentControlCoordinator).
   const whiteboardDraws = container.register('whiteboard.draws', new WhiteboardDrawBuffer())
   tools.registerAll(
-    createWhiteboardTools(documents, {
-      enqueue: (ws, spec) => {
-        if (!ws) return
-        whiteboardDraws.push(ws, spec)
-        bus.emit('whiteboard:draw', { workspace: ws })
-      }
-    })
+    createWhiteboardTools(
+      documents,
+      {
+        enqueue: (ws, spec) => {
+          if (!ws) return
+          whiteboardDraws.push(ws, spec)
+          bus.emit('whiteboard:draw', { workspace: ws })
+        }
+      },
+      () => container.resolveOptional<IngestionCoordinator>(KEYS.ingestion) ?? undefined
+    )
   )
 
   // Long-term identity: owner profile + per-conversation profiles + summaries,
   // stored in a dedicated directory so the agent remembers who it serves and
   // who it talks to across restarts.
   const identity = container.register(KEYS.identity, new IdentityService())
-  // The WhatsApp bridge is built later; identity tools reach its "who wrote the
-  // message I am answering" through this late-bound ref (per-person memory in groups).
-  const whatsappTurnRef: {
-    current: ((chatJid: string) => { senderJid: string; senderName: string; isOwner: boolean; isGroup: boolean } | undefined) | null
-  } = { current: null }
-  tools.registerAll(createIdentityTools(identity, { currentTurn: (chatJid) => whatsappTurnRef.current?.(chatJid) }))
   container.register(KEYS.toolRegistry, tools)
 
   // The live-context ledger + compaction watermark (`context_state`, schema v32),
@@ -492,16 +673,203 @@ export async function createBackend(container = new Container()): Promise<Backen
   if (artifactStore) tools.registerAll(createArtifactTools(artifactStore))
   // Live task checklist (assistant + code) — the agent's plan, streamed to the UI.
   tools.registerAll(createTodoTools(bus, workingMemory))
-  // Durable free-form NOTES scratchpad (update_notes / read_notes) — the agent's
-  // own decisions/state per session, pinned back into every turn so it survives a
-  // context compaction/restart (the structured note-taking long-horizon lever).
-  tools.registerAll(createNotesTools(workingMemory))
   // `transcribe_audio` + `synthesize_speech` (every workspace + sub-agents): the
   // built-in LOCAL STT (Whisper) + TTS (Kokoro), jailed to the workspace root, so
   // any agent can read an audio file or reply BY VOICE (synthesize → send media).
   tools.registerAll(
-    createSpeechTools({ getRoot: (ws) => workspaceRoot(ws), paths: pathValidator, voice: () => config.get().voice })
+    createSpeechTools({
+      getRoot: (ws) => workspaceRoot(ws),
+      paths: pathValidator,
+      voice: () => config.get().voice,
+      ingestion: () => container.resolveOptional<IngestionCoordinator>(KEYS.ingestion) ?? undefined
+    })
   )
+  // TWO-WAY VOICE CALLS. The orchestrator owns call lifecycle — policy,
+  // authorization, dedupe, the concurrency limit, the queue and restart recovery —
+  // and is deliberately INDEPENDENT of any agent session: an agent turn that
+  // crashes, a workspace that is switched, or a model request that aborts cannot
+  // tear down a call, because none of them own it.
+  //
+  // `request_human_voice_call` is the agent's only door, and it holds no FCM
+  // client, socket or media handle — just a request. Until push + WebRTC exist,
+  // the delivery port fails truthfully (`device_unreachable`) rather than
+  // pretending a device rang, so the whole call domain is live and exercisable
+  // while nothing is able to claim a call connected.
+  if (db) {
+    // The delivery port comes first: it holds the gateway the orchestrator's
+    // ring pushes flow through, and the gateway is assembled below.
+    //
+    // The holder is assigned once the gateway exists. Any ring pushed before
+    // then (impossible in practice — the gateway starts before any call can be
+    // placed) returns false, which the orchestrator treats as `unreachable`.
+    const deliveryTarget: { gateway: CallGatewayServer | null } = { gateway: null }
+    const delivery = new GatewayDelivery(
+      (deviceId, payload) => deliveryTarget.gateway?.sendToDevice(deviceId, payload) ?? false,
+      () => deliveryTarget.gateway?.connectedDeviceIds() ?? []
+    )
+    const calls = createCallOrchestrator(bus, db, delivery, () => ({
+      // Live availability, resolved lazily: these services are registered
+      // further down this function, and a call can only be placed long after
+      // boot. Each probe is best-effort — a missing service reads as "no
+      // signal", which correctly folds to `available`.
+      hasActiveRun: (workspace) => {
+        const session = container.resolveOptional<ISessionService>(KEYS.session)
+        try {
+          return (session?.listState() ?? []).some((s) => s.workspace === workspace && s.status === 'running')
+        } catch {
+          return false
+        }
+      },
+      hasPendingApproval: (workspace) => {
+        const approvalSvc = container.resolveOptional<IApprovalService>(KEYS.approval)
+        try {
+          return approvalSvc?.hasPending?.(workspace) ?? false
+        } catch {
+          return false
+        }
+      },
+      hasRunningBackgroundTask: (workspace) => {
+        const store = container.resolveOptional<TaskStore>(KEYS.liveTasks)
+        try {
+          return (store?.list() ?? []).some((t) => t.workspace === workspace && !isLiveTerminal(t.status))
+        } catch {
+          return false
+        }
+      }
+    }))
+    container.register(KEYS.calls, calls)
+    container.registerDisposable('calls', () => void calls.dispose())
+    tools.registerAll(createCallTools(bus, calls))
+
+    // The owner's call policy lives in settings (`settings.calls`) and the
+    // orchestrator enforces it. Apply it at boot and re-apply on every settings
+    // change, so a policy edit in Settings takes effect on the NEXT request
+    // without a restart. Never mutates a live call — `setPolicy` only affects
+    // future requests by contract.
+    const applyCallPolicy = (): void => {
+      try {
+        calls.setPolicy(policyFromSettings(config.get().calls))
+      } catch (err) {
+        log.warn('could not apply the call policy from settings:', (err as Error).message)
+      }
+    }
+    applyCallPolicy()
+    bus.on('settings:changed', () => applyCallPolicy())
+
+    // Deliver a finished call's outcome to the task that placed it. This is
+    // what fulfils the tool's promise that "their confirmed decision arrives
+    // as a message": the completion carries the originating taskId plus ONLY
+    // the owner's explicit decisions, and they land in that task's session as
+    // a user message — never as a model paraphrase. An empty decision list is
+    // delivered too ("no answer to act on"), so the agent learns the call
+    // ended without guidance instead of waiting forever.
+    bus.on('call:completed', (...args: unknown[]) => {
+      const completion = args[0] as {
+        callId: string
+        correlationId: string
+        workspace: WorkspaceId
+        taskId: string | null
+        status: import('@shared/callModel').CallStatus
+        endReason: string | null
+        decisions: string[]
+      }
+      try {
+        const session = container.resolveOptional<ISessionService>(KEYS.session)
+        const lines = completion.decisions.length > 0
+          ? completion.decisions.map((d) => `• ${d}`)
+          : ['(no explicit decision — the call ended without a confirmed answer)']
+        const text =
+          `Voice call ${completion.callId} ended (${completion.status}` +
+          (completion.endReason ? `, ${completion.endReason}` : '') + ').\n' +
+          'Owner decisions:\n' + lines.join('\n')
+        if (completion.taskId && session?.sessionForTask(completion.taskId)) {
+          session.appendForTask(completion.taskId, { role: 'user', content: text })
+        } else if (completion.taskId && session) {
+          // The originating task has no bound session (finished before the call
+          // ended, or never bound one). Route by workspace session instead of
+          // dropping it: the decision is still the owner's answer.
+          const sid = session.latestForWorkspace(completion.workspace)
+          if (sid) session.append(sid, { role: 'user', content: text })
+        }
+
+        // Archive call outcome into unified source storage (§8, E12)
+        try {
+          const ingestionSvc = container.resolveOptional<IngestionCoordinator>(KEYS.ingestion)
+          ingestionSvc?.ingest({
+            eventId: `call:${completion.callId}`,
+            workspace: completion.workspace,
+            sourceChannel: 'phone',
+            sourceType: 'call_outcome',
+            content: text,
+            timestamp: Date.now()
+          })
+        } catch {
+          // best-effort
+        }
+
+        bus.emit('agent:event', {
+          type: 'call',
+          taskId: completion.taskId ?? '',
+          workspace: completion.workspace,
+          callId: completion.callId,
+          correlationId: completion.correlationId,
+          status: completion.status
+        })
+      } catch (err) {
+        log.warn('delivering a call completion failed:', (err as Error).message)
+      }
+    })
+
+    // The Voice GATEWAY — the authenticated control plane the paired phone talks
+    // to. Separate from the orchestrator on purpose: the orchestrator owns call
+    // STATE, the gateway owns the NETWORK door to it. The agent engine holds
+    // neither, which is what lets a call survive an agent turn crashing.
+    //
+    // `port: 0` asks the OS for a free port (tests do this); in the app the port
+    // is fixed and shown in Settings so a phone on the same LAN can reach it.
+    // The conversation itself. Without this the gateway is a control plane that
+    // rings a phone and then stays silent — a claim logs "no voice pipeline
+    // attached" and drops the audio. `CallAgentTurn` runs the spoken request
+    // through the SAME orchestrator a chat turn uses, so a call gets the real
+    // model, tools and history rather than a second path into them.
+    //
+    // Built lazily and reused: it holds no per-call state (its listener is
+    // subscribed per run and removed when that run ends), so one instance
+    // serves every conversation. `chat` is assembled further down this
+    // function, so it is read on the first turn rather than at construction —
+    // a phone can only claim a call long after the app has booted.
+    let agentTurn: CallAgentTurn | null = null
+    const gateway = new CallGatewayServer({
+      orchestrator: calls,
+      repo: new CallRepository(db),
+      directory: createAgentDirectory(),
+      bus,
+      host: '0.0.0.0',
+      port: Number(process.env.CODEXA_GATEWAY_PORT ?? 8787),
+      voice: {
+        config,
+        turn: (text, signal, ctx) => {
+          agentTurn ??= new CallAgentTurn({ chat, bus })
+          return agentTurn.run(ctx.workspace, text, ctx.taskId, signal)
+        }
+      },
+      // Lazy: the session service is registered further down. Read on the first
+      // request rather than at construction, for the same reason as `chat`.
+      sessions: {
+        list: (limit) =>
+          (container.resolveOptional<ISessionService>(KEYS.session)?.list(limit) ?? []) as never
+      }
+    })
+    container.register(KEYS.callGateway, gateway)
+    deliveryTarget.gateway = gateway
+    container.registerDisposable('call-gateway', () => void gateway.stop())
+    gateway
+      .start()
+      .then(({ port }) => logEvent('calls', 'gateway_ready', { port }))
+      .catch((err: unknown) =>
+        log.warn(`voice gateway did not start: ${err instanceof Error ? err.message : String(err)}`)
+      )
+  }
   // The SWARM — multi-agent work on the CODE workspace's open project, and
   // nowhere else. `projectRoot.path` IS that directory (project:open re-points
   // it), so the swarm's root always tracks what the Code workspace has loaded.
@@ -577,7 +945,15 @@ export async function createBackend(container = new Container()): Promise<Backen
       // Lazy: SessionService is constructed below. Each agent gets its OWN nested
       // session, parented to the master session that dispatched it, so the owner
       // can navigate into it, read what it thought, and send it a follow-up.
-      () => container.resolveOptional<import('../contracts').ISessionService>(KEYS.session)
+      () => container.resolveOptional<import('../contracts').ISessionService>(KEYS.session),
+      // The worktree manager: each swarm agent gets its OWN Git worktree +
+      // branch, so concurrent agents write to isolated directories and cannot
+      // overwrite each other's files. Best-effort — a failure falls back to the
+      // shared project root rather than failing the run.
+      agentWorkspaces,
+      // The shared conflict / edit-loop detector, so a looping agent is
+      // stopped in the swarm exactly as it would be in a typed turn.
+      loopDetector
     )
   )
   tools.registerAll(createSwarmTools(swarm))
@@ -616,12 +992,6 @@ export async function createBackend(container = new Container()): Promise<Backen
     )
   )
   container.registerDisposable('knowledge', () => knowledge.dispose())
-  // Expose the graph as PULL tools (search + neighbor expansion) so every
-  // workspace agent — and its subagents — can recall a specific durable fact
-  // mid-task that the always-on injected context block didn't include. Privacy
-  // is gated inside the tools identically to that block (owner-private nodes
-  // stay hidden from whatsapp/telegram threads).
-  tools.registerAll(createKnowledgeTools(knowledge))
   // Episodic + procedural memory. Records every finished task as an episode and
   // feeds prior experience (successes to imitate, failures to avoid) back into
   // the next task's system prompt. The session lookup is lazy (SessionService is
@@ -640,13 +1010,11 @@ export async function createBackend(container = new Container()): Promise<Backen
   // and re-runs. Owner-scoped (global); a small discovery block (names +
   // descriptions) is pinned into owner workspaces, full steps pulled on demand.
   const recipes = container.register(KEYS.recipes, new RecipeService(buildRecipeStore(db)))
-  tools.registerAll(createRecipeTools(recipes))
   // Tier-2 long-term profile: auto-captures the owner's frequently-run command
   // stems (off the bus) + owner-recorded coding-style notes, injected as one
   // "how you work" block. Subscribes to the bus, so register a disposable.
   const profile = container.register(KEYS.profile, new LongTermProfileService(buildProfileStore(db), bus))
   container.registerDisposable('profile', () => profile.dispose())
-  tools.registerAll(createProfileTools(profile))
   // THE KNOWLEDGE GATEWAY — one door over all four memory tiers, fused onto a
   // single comparable relevance scale. Three of those tiers (experience, recipes,
   // profile) were previously PUSH-only: they could be injected into the prompt but
@@ -659,7 +1027,110 @@ export async function createBackend(container = new Container()): Promise<Backen
     KEYS.knowledgeGateway,
     new KnowledgeGateway(knowledge, episodes, recipes, profile)
   )
-  tools.registerAll(createRecallTools(knowledgeGateway))
+  void knowledgeGateway
+
+  // ── UNIFIED KNOWLEDGE: IngestionCoordinator + MemoryBookService ─────────────
+  // These two services power the durable source archive, ingestion queue, asset
+  // registry, per-scope memory-book index, and index-first session bootstrap.
+  // They are registered AFTER knowledge/gateway so downstream services (WhatsApp,
+  // Telegram, voice) can resolve them lazily via the container.
+  //
+  // KEYS.unifiedSources  — the raw repo (exposed for direct reads by tests/audit)
+  // KEYS.ingestion       — IngestionCoordinator (the shared "archive first" door)
+  // KEYS.memoryBook      — MemoryBookService (index, bootstrap, sync)
+  if (db) {
+    const unifiedSourceRepo = container.register(
+      KEYS.unifiedSources,
+      new UnifiedSourceRepository(db)
+    )
+    void unifiedSourceRepo
+
+    const ingestionCoordinator = container.register(
+      KEYS.ingestion,
+      new IngestionCoordinator(db)
+    )
+    container.registerDisposable('knowledge.ingestion', () => ingestionCoordinator.dispose())
+
+    const memoryBookSvc = container.register(
+      KEYS.memoryBook,
+      new MemoryBookService(db)
+    )
+    // Fold the legacy flat index (ukg_memory_index) into books/chapters/entries.
+    // Idempotent and guarded per scope, so it is a one-off no-op afterwards.
+    // Runs here rather than in the DDL because it is DATA migration, not schema:
+    // the old rows are left untouched as a rollback path.
+    try {
+      memoryBookSvc.migrateFlatIndex(db)
+    } catch (err) {
+      log.warn('memory library migration failed — starting empty', err)
+    }
+
+    // Register Knowledge & Memory tools (§11 Unified Retrieval & Agent Tools):
+    // search_knowledge, knowledge_neighbors, verify_knowledge, search_memory,
+    // read_memory_book, get_source, update_notes.
+    tools.registerAll(createKnowledgeTools(knowledge))
+    tools.registerAll(
+      createMemoryTools({
+        gateway: knowledgeGateway,
+        memoryBook: memoryBookSvc,
+        unifiedSources: unifiedSourceRepo,
+        workingMemory,
+        identity
+      })
+    )
+
+    // NO KG → memory-library mirror here, deliberately.
+//
+// The library is maintained ONLY by the agents that work with it (see the
+// "YOU ARE THE LIBRARIAN" block in the system prompt). An automatic mirror of
+// the knowledge graph used to re-file every graph node as a library fact on each
+// `knowledge:changed` pass — which meant the library filled itself with rows
+// nobody judged worth keeping, mirrored over a graph that ALREADY holds all of
+// it for recall. The graph is the recall substrate; the library is the curated,
+// human-meaningful layer above it, and only an agent can decide what belongs
+// there.
+  } else {
+    // In-memory fallback (tests without a disk db)
+    tools.registerAll(createKnowledgeTools(knowledge))
+    tools.registerAll(
+      createMemoryTools({
+        gateway: knowledgeGateway,
+        workingMemory,
+        identity
+      })
+    )
+  }
+
+  // ── CLOUD EMBEDDING PROVIDER REGISTRY ────────────────────────────────────────
+  // Reads the embedding provider settings and wires the registry so the
+  // IngestionCoordinator and KnowledgeService can use cloud embeddings when
+  // configured. Falls back to the local embedder transparently.
+  {
+    // Typed read of the `embeddings` settings section (§10.1). 'local' (the
+    // default) leaves the registry unconfigured — retrieval stays on the local
+    // embedder + lexical fallback, exactly as before.
+    const applyEmbedConfig = (): void => {
+      const embedCfg = config.get().embeddings
+      if (!embedCfg || embedCfg.provider === 'local') return
+      configureEmbeddingProviderRegistry({
+        primary: {
+          type: embedCfg.provider as CloudEmbedProviderConfig['type'],
+          ...(embedCfg.apiKey ? { apiKey: embedCfg.apiKey } : {}),
+          model: embedCfg.model,
+          dim: embedCfg.dim,
+          ...(embedCfg.baseUrl ? { baseUrl: embedCfg.baseUrl } : {}),
+          ...(embedCfg.deploymentId ? { deploymentId: embedCfg.deploymentId } : {}),
+          batchSize: embedCfg.batchSize,
+          timeoutMs: embedCfg.timeoutMs,
+          allowInsecure: embedCfg.allowInsecure,
+        },
+        localFallbackEnabled: embedCfg.localFallback,
+      })
+    }
+    applyEmbedConfig()
+    bus.on('settings:changed', applyEmbedConfig)
+  }
+
   // ── KNOWLEDGE FABRIC (LightRAG + Qdrant) behind the gateway ────────────────
   // Strictly the LightRAG + Qdrant + SQLite stack: LightRAG (a managed local
   // Python sidecar) supplies graph-RAG relationships, Qdrant (local, dense +
@@ -691,7 +1162,6 @@ export async function createBackend(container = new Container()): Promise<Backen
   // fabric.dispose() tears down BOTH backends (and kills the LightRAG sidecar), so
   // a single LIFO disposable is sufficient.
   container.registerDisposable('knowledge.fabric', () => knowledgeFabric.dispose())
-  tools.registerAll(createKnowledgeFabricTools(knowledgeFabric, knowledge))
   // CONTENT INGESTOR — the "also-write" half of the triple-write. The SQLite graph
   // is written by KnowledgeExtractor; this feeds the actual CONVERSATION CONTENT
   // into the fabric so recall finds what was SAID, not just artifact node labels:
@@ -747,13 +1217,78 @@ export async function createBackend(container = new Container()): Promise<Backen
   // here first, so a swallowed SQLite write is recoverable (SessionService
   // self-heals the store's missing tail from it) instead of being silent loss.
   const session = container.register(KEYS.session, new SessionService(db, bus, buildSessionStore(db), new SessionJournal()))
+  // UNIFIED INGESTION WIRING (§4, entry points E2–E14): every turn that reaches
+  // the durable session store is archived (complete, untruncated) into the
+  // canonical source-event store via the ingestion coordinator. The hook fires
+  // synchronously inside persistMessage — ingestion.archive() is a single
+  // SQLite write + idempotent by eventId, so it cannot block the turn.
+  //
+  // Scope note: this path knows workspace + session but NOT the WhatsApp JID
+  // (the conversation key lives in ChatService, not SessionService), so
+  // whatsapp rows land without contact/group ids here and are RE-KEYED by the
+  // WhatsApp bridge hook below, which has the JID. Owner workspaces
+  // (assistant/code/telegram) share KG_OWNER; whatsapp stays per-contact.
+  // Set only when both session persistence and ingestion exist (db builds).
+  if (db) {
+    const ingestion = container.resolveOptional<IngestionCoordinator>(KEYS.ingestion)
+    if (ingestion) {
+      session.onPersistedTurn = (row) => {
+        try {
+          const ws = session.workspaceForSession?.(row.sessionId)
+          // Ephemeral/internal rows (voice-island cues are still real turns and
+          // ARE archived; only skip when we cannot attribute a workspace).
+          const workspace = ws ?? 'assistant'
+          ingestion.ingest({
+            // Stable idempotency key: one durable row ⇒ one source event.
+            // Prefix namespaces the messages-table id space so a future
+            // whatsapp_messages row with the same numeric id can never collide.
+            eventId: `msg:${row.sessionId}:${row.messageId ?? 'noid'}`,
+            workspace,
+            sessionId: row.sessionId,
+            sourceChannel: workspace === 'telegram' ? 'telegram' : workspace === 'whatsapp' ? 'whatsapp' : 'desktop',
+            sourceType: row.role === 'user' ? 'user_message' : row.role === 'assistant' ? 'assistant_response' : 'system',
+            speakerType: row.role === 'user' ? 'user' : row.role === 'assistant' ? 'agent' : 'system',
+            timestamp: Date.now(),
+            contentFormat: 'text',
+            content: row.content,
+          })
+        } catch {
+          // Never break the turn for the index.
+        }
+      }
+    }
+  }
   // `knowledge` is registered above; pass its bounded reindex as the "map the
   // old transcript into the graph before wiping it" hook for Telegram `/new`
   // (so a fresh conversation never loses what the agent learned).
+  //
+  // The migrator is the LAST argument: the handover for a migrated session is
+  // written by the MODEL (the provider lives here), with the deterministic
+  // digest as the fallback when the model cannot write one.
   const chat = container.register(
     KEYS.chat,
-    new ChatService(orchestrator, memory, session, bus, () => knowledge.reindex(), workingMemory, () => projectRoot.path)
+    new ChatService(
+      orchestrator,
+      memory,
+      session,
+      bus,
+      () => knowledge.reindex(),
+      workingMemory,
+      () => projectRoot.path,
+      (input, signal) => summarizeMigration(provider, input, signal)
+    )
   )
+  // Multimodal asset pipeline (§9, E4/E8): register every validated turn
+  // attachment as a durable asset under the turn's workspace scope.
+  if (db) {
+    const ingestionForMedia = container.resolveOptional<IngestionCoordinator>(KEYS.ingestion)
+    if (ingestionForMedia) {
+      const mm = new MultimodalExtractor(ingestionForMedia)
+      chat.attachMultimodal((att, scope) => {
+        mm.registerChatAttachment(att, { workspace: scope.workspace, ...(scope.conversationId ? { sourceId: scope.conversationId } : {}) })
+      })
+    }
+  }
   // Self-wake scheduler (the agent's personal cron): lets the agent schedule its
   // FUTURE self to run a prompt it wrote — reminders, follow-ups, periodic
   // checks. Durable across restarts (a JSON file under the app data dir) and
@@ -762,20 +1297,121 @@ export async function createBackend(container = new Container()): Promise<Backen
   // agent capability exposed only through the schedule_wake tool.
   const scheduler = new SchedulerService({
     store: createFileSchedulerStore(join(dataDir(), 'scheduled-wakes.json')),
+    runStore: createFileRunLedgerStore(join(dataDir(), 'scheduled-runs.json')),
+    onChanged: () => bus.emit('schedule:changed'),
     fire: (wake) => {
-      void chat
+      // Return the chat task id + session so the run ledger can link fire →
+      // task → session. A failure still records (ledger catches the rejection).
+      // chat.start resolves with { taskId, conversationKey, sessionId } — the
+      // session is captured HERE because the task→session binding is deleted
+      // when the turn settles, so a lazy lookup at settle/IPC time would miss.
+      return chat
         .start(wake.workspace, wake.prompt, wake.conversationId ? { conversationId: wake.conversationId } : {})
-        .catch((err) => log.warn('scheduled wake chat.start failed', err))
+        .then((r): { taskId?: string; sessionId?: string } => ({ taskId: r.taskId, sessionId: r.sessionId }))
+        .catch((err): { taskId?: string; sessionId?: string } | undefined => {
+          log.warn('scheduled wake chat.start failed', err)
+          return undefined
+        })
     }
   })
   container.register('schedule.service', scheduler)
   scheduler.start()
   container.registerDisposable('schedule.service', () => scheduler.dispose())
+  // Settle the run ledger when a scheduled turn completes: match the terminal
+  // agent event back to the run by task id so the Control Room shows done/error
+  // plus the reply excerpt + duration — not a permanent "running".
+  //
+  // The `done` event carries NO text (only the stop reason), so the output is
+  // read from the settled session: the last assistant message of the run's
+  // session is the reply the owner actually saw. Resolved lazily from the
+  // container to avoid a construction cycle (session is registered above, but
+  // this closure runs long after boot — the lookup is per-event).
+  bus.on('agent:event', (raw) => {
+    try {
+      const ev = raw as { type?: string; taskId?: string; message?: string; reason?: string; sessionId?: string }
+      if (!ev || typeof ev.taskId !== 'string') return
+      if (ev.type === 'done') {
+        const reason = typeof ev.reason === 'string' ? ev.reason : undefined
+        const ok = reason === 'end_turn' || reason === 'max_steps'
+        // The `done` event carries NO text (only the stop reason), so the
+        // output is the run's last assistant message. Prefer the session id
+        // stamped ON the event (Orchestrator.emit stamps done before releasing
+        // the binding); fall back to the live task→session lookup, which still
+        // exists at this point because SessionService unbinds on ITS OWN done
+        // handler — listener order is registration order, and this handler was
+        // registered after SessionService was constructed.
+        const stamped = typeof ev.sessionId === 'string' && ev.sessionId ? ev.sessionId : undefined
+        scheduler.settleRun(
+          { taskId: ev.taskId },
+          {
+            status: ok ? 'done' : 'error',
+            output: lastAssistantText(ev.taskId, stamped),
+            ...(reason ? { reason } : {}),
+          },
+        )
+      } else if (ev.type === 'error') {
+        scheduler.settleRun(
+          { taskId: ev.taskId },
+          { status: 'error', output: typeof ev.message === 'string' ? ev.message.slice(0, 2000) : undefined },
+        )
+      }
+    } catch {
+      // Ledger settling must never break the event bus.
+    }
+  })
+
+  /** Last assistant message text for a task's session — the run's visible output. */
+  function lastAssistantText(taskId: string, stampedSessionId?: string): string | undefined {
+    try {
+      const svc = container.resolveOptional<ISessionService>(KEYS.session)
+      if (!svc) return undefined
+      const sid = stampedSessionId ?? svc.sessionForTask(taskId)
+      if (!sid) return undefined
+      const msgs = svc.messages(sid)
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        const m = msgs[i]
+        if (m && m.role === 'assistant' && m.content.trim()) return m.content.slice(0, 2000)
+      }
+      return undefined
+    } catch {
+      return undefined
+    }
+  }
   tools.registerAll(createScheduleTools(scheduler))
   // Live MCP client: connects stdio/remote MCP servers and registers their
   // tools (`mcp__<id>__<tool>`) into the agent's registry.
   const mcp = container.register(KEYS.mcp, new McpService(tools, bus))
   container.registerDisposable('mcp', () => mcp.disconnectAll())
+  // Domain-partitioned MCP loading: big servers (>25 tools) load by domain
+  // (`mcp:<server>:<domain>`) instead of flooding the catalog on blanket `mcp`.
+  // Attached AFTER the MCP service exists (it is constructed after the
+  // Orchestrator); absent inventory ⇒ legacy blanket behavior.
+  orchestrator.attachMcpInventory(
+    () => new Set(mcp.partitionedServers()),
+    () => mcp.domainInventory()
+  )
+  // Index-first memory-book bootstrap (§5.4): the ContextAssembler loads the
+  // turn's exact-scope index on EVERY turn (even greetings) once this is
+  // attached. Resolved lazily — the memory-book service is constructed after
+  // the Orchestrator; absent (null-db builds) ⇒ no index block.
+  orchestrator.attachMemoryBook(container.resolveOptional<MemoryBookService>(KEYS.memoryBook))
+  // The shared conflict / edit-loop detector. Attached to the ORCHESTRATOR
+  // (the typed-turn path) — the swarm runner gets the same instance through
+  // the swarm service, so a loop is detected identically wherever it happens.
+  orchestrator.attachLoopDetector(loopDetector)
+  // Compaction promotion (§7.2): on every compaction cycle, archive the
+  // scope's working notes, promote durable candidates into the KG, and seed
+  // fresh continuation notes. All deps optional — absent (null-db builds) ⇒
+  // compaction runs without promotion.
+  if (db) {
+    orchestrator.attachPromotion(
+      new CompactionPromotionService({
+        ingestion: container.resolveOptional<IngestionCoordinator>(KEYS.ingestion),
+        workingMemory,
+        memory,
+      })
+    )
+  }
   // Marketplace: curated MCP catalog + custom servers + skills from ClawHub, git
   // repositories, and the local conventional skills directories.
   const marketplace = container.register(
@@ -850,6 +1486,18 @@ export async function createBackend(container = new Container()): Promise<Backen
   tools.registerAll(createMcpDiscoveryTools(mcpDiscovery))
   // Register skills already present on disk, off the boot path. Best-effort: a
   // missing directory is normal and must never delay or fail startup.
+  //
+  // The app's OWN "Computer Use" playbook is written FIRST: the system prompt
+  // and `computer_use_start` both tell the model to `load_skill "Computer Use"`,
+  // so that name has to resolve to the real driver tool surface — otherwise the
+  // model is told to follow a playbook that does not exist. It must be on disk
+  // before the scan below, which is what indexes it.
+  try {
+    const installed = installComputerUseSkill(dataSubdir('skills'))
+    if (installed.written) log.info('bundled Computer Use skill installed', { path: installed.path })
+  } catch (err) {
+    log.warn('bundled Computer Use skill install failed', err)
+  }
   void marketplace
     .syncLocalSkills()
     .catch((err) => log.warn('local skill sync failed', err))
@@ -924,12 +1572,22 @@ export async function createBackend(container = new Container()): Promise<Backen
   }
   container.registerDisposable('wakeword', () => wakeWord.dispose())
   container.register(KEYS.file, new FileService(pathValidator, () => config.get().limits))
+  // Watches the open project root so the explorer sees changes made OUTSIDE the
+  // app's own file tools (a shell command, another editor, `git checkout`).
+  const fileWatcher = container.register(KEYS.fileWatcher, new FileWatcher(bus))
+  container.registerDisposable('filewatcher', () => fileWatcher.dispose())
   const terminal = container.register(KEYS.terminal, new TerminalService(bus))
   container.registerDisposable('terminal', () => terminal.killAll())
   // `provider` powers the in-chat `/model` and `/context` commands: the model
   // registry to switch between, and the context-window authority the report is
   // measured against (so it agrees with what the agent actually budgets).
   const telegram = container.register(KEYS.telegram, new TelegramBotService(config, chat, bus, pathValidator, provider))
+  // Telegram unified-ingestion dep (§9, E2): asset registration under KG_OWNER.
+  // Message text itself flows through chat.start → SessionService hook (Task #1).
+  {
+    const ingestionForTg = container.resolveOptional<IngestionCoordinator>(KEYS.ingestion)
+    if (ingestionForTg) telegram.ingestion = ingestionForTg
+  }
   container.registerDisposable('telegram', () => telegram.stop())
   bus.on('settings:changed', syncWakeWord)
   // Restart the bot when telegram settings change (no-op if unchanged).
@@ -947,10 +1605,12 @@ export async function createBackend(container = new Container()): Promise<Backen
       mcp,
       provider,
       identity,
-      chatDir: (jid) => join(wsRootDirs.whatsapp, perUserSubdir('whatsapp', jid))
+      chatDir: (jid) => join(wsRootDirs.whatsapp, perUserSubdir('whatsapp', jid)),
+      // Unified-ingestion entry point (E1): lazily resolved so bridge
+      // construction never depends on ingestion existing (null-db builds).
+      ingestion: container.resolveOptional<IngestionCoordinator>(KEYS.ingestion) ?? undefined,
     })
   )
-  whatsappTurnRef.current = (chatJid) => whatsapp.currentTurn(chatJid)
   container.registerDisposable('whatsapp', () => whatsapp.stop())
   // Connect/disconnect WhatsApp when its enabled flag changes.
   bus.on('settings:changed', () => { void whatsapp.reconfigure() })
@@ -1017,9 +1677,14 @@ export async function createBackend(container = new Container()): Promise<Backen
   // registered above; passed lazily so a completed relay can be mapped into the
   // graph. The `message_agent` tool is the owner-facing edge (assistant/code/
   // telegram only — a whatsapp contact's agent is a target, never an initiator).
+  // The hub resolver lets unaddressed WhatsApp relays adopt the ONE contact lane
+  // whose per-user agent already serves that person (history + proper scope),
+  // instead of running centrally on the shared relay lane with no context.
   const agentComm = container.register(
     KEYS.agentComm,
-    new AgentCommService(chat, bus, () => knowledge, buildAgentCommStore(db))
+    new AgentCommService(chat, bus, () => knowledge, buildAgentCommStore(db), () =>
+      (whatsapp?.contacts?.() ?? []).map((c) => ({ jid: c.jid, name: c.name, ...(c.phone ? { phone: c.phone } : {}) }))
+    )
   )
   tools.registerAll(createAgentCommTools(agentComm))
 
@@ -1056,7 +1721,28 @@ export async function createBackend(container = new Container()): Promise<Backen
       wa: whatsapp,
       tg: telegram,
       // Attach an image preview only when the model can actually use it.
-      modelVision: () => provider.modelVision()
+      modelVision: () => provider.modelVision(),
+      ingestion: () => container.resolveOptional<IngestionCoordinator>(KEYS.ingestion) ?? undefined
+    })
+  )
+  // ── post_media (show media in the chat) ──────────────────────────────────
+  // The agent could only answer in text: a picture found on the web came back
+  // as a URL in prose and a screenshot it took was buried inside a tool card.
+  // This tool posts media INTO the conversation — an image bubble, a playable
+  // video, an audio clip, a file card — in the assistant/code workspaces, and
+  // delivers it to the current chat on Telegram/WhatsApp.
+  tools.registerAll(
+    createMediaTools({
+      transfer: fileTransfer,
+      media: mediaStore,
+      wa: whatsapp,
+      tg: telegram,
+      captureScreen,
+      paths: pathValidator,
+      // The newest picture a tool returned in this conversation — the model
+      // cannot copy a data URL it was never shown, so this is the only handle it
+      // has on a capture it just took.
+      lastCapture: (scope) => container.resolveOptional<IOrchestrator>(KEYS.orchestrator)?.lastFrameImages?.(scope) ?? []
     })
   )
 
@@ -1195,11 +1881,20 @@ export async function createBackend(container = new Container()): Promise<Backen
   // sessions those agents hang off are already registered. Synchronous, one
   // indexed read of the latest run.
   lifecycle.on('post-init', 'swarm.hydrate', () => swarm.hydrate())
-  // Both start() calls connect over the NETWORK, so awaiting them would let a
-  // slow/stalled connect block `lifecycle.boot()` — which in turn delays
-  // createBackend resolving and the post-boot window/quit wiring. Detached keeps
-  // that property while making a failed connect visible instead of relying on
-  // the generic global unhandledRejection handler.
+  // ── Telegram HIGH-PRIORITY lane ──────────────────────────────────────────
+  // Proven by log forensics (Oct 2026): Codexa shares its Telegram bot token
+  // with the OpenClaw gateway (@CLAWD_SPECIAL_BOT), so both fight over the ONE
+  // getUpdates long-poll and flap `connected → 409 → retrying` every ~40s.
+  // Telegram enforces a single holder server-side — no client priority can hold
+  // the poll while two apps share one token (separate tokens is the real fix).
+  // Until then Codexa takes the priority lane: telegram.start fires FIRST and
+  // uncontested, while the other network-heavy boots are deferred below so
+  // nothing starves its getMe/webhook/conflict pre-probe. Both start() calls
+  // connect over the NETWORK, so awaiting them would let a slow/stalled connect
+  // block `lifecycle.boot()` — which in turn delays createBackend resolving and
+  // the post-boot window/quit wiring. Detached keeps that property while making
+  // a failed connect visible instead of relying on the generic global
+  // unhandledRejection handler.
   lifecycle.onDetached('post-init', 'telegram.start', () => telegram.start())
   // `onDetached`, matching telegram directly above. The `on(... () => { void
   // whatsapp.start() })` form was a hook that returned INSTANTLY and discarded the
@@ -1208,18 +1903,36 @@ export async function createBackend(container = new Container()): Promise<Backen
   // chip and the boot trace both showed a bridge that had started fine while it
   // was actually dead. `onDetached` keeps the non-blocking property AND routes the
   // rejection to the same failure sink every other hook uses.
-  lifecycle.onDetached('post-init', 'whatsapp.start', () => whatsapp.start())
+  lifecycle.onDetached('post-init', 'whatsapp.start', () => whatsapp.start(), 8_000)
   // Bounded knowledge-graph catch-up over existing sessions/messages/contacts
   // (non-blocking; high-water marks in kg_extract_state keep it cheap).
-  lifecycle.onDetached('post-init', 'kg.backfill', () => knowledge.reindexIfBehind(), 1_500)
+  // DEFERRED to 12s so it never contends with telegram.start's
+  // getMe/webhook/conflict pre-probe on the high-priority lane.
+  lifecycle.onDetached('post-init', 'kg.backfill', () => knowledge.reindexIfBehind(), 12_000)
+  // Unified memory-book migration (§13): index existing identity memories +
+  // KG nodes into their scopes (owner / per-contact / per-group). Idempotent
+  // upserts — safe to run on every boot; re-runs are near-free after the
+  // first pass. Non-blocking, after the KG backfill.
+  // DEFERRED to 15s: stays off the Telegram high-priority lane (its SQLite
+  // The one-off legacy-import already ran via `memoryBookSvc.migrateFlatIndex(db)`
+  // above (guarded per scope, so it is a no-op afterwards). The former
+  // `MemoryBookMigration` boot step is intentionally NOT run: it re-filed identity
+  // notes and graph nodes into the library on EVERY boot, which is exactly the
+  // deterministic writing the library no longer accepts. Its job — importing
+  // data that predates the library — is done, and one-off, by the flat-index
+  // migration. The identity notes it used to import remain fully readable
+  // through `IdentityService.getUserMemoryBook`, and the knowledge graph keeps
+  // every node it would have copied.
   // Reconnect MCP servers the user enabled. Per-server failures are already
   // isolated (each shows 'error' status in the marketplace); a rejection here
   // means the reconnect pass ITSELF failed, which nothing used to report.
+  // DEFERRED to 16s: MCP stdio spawns are CPU-heavy and must not starve the
+  // Telegram pre-probe on the high-priority lane.
   lifecycle.onDetached(
     'post-init',
     'marketplace.init',
     () => container.resolve<IMarketplaceService>(KEYS.marketplace).initEnabled(),
-    2_000
+    16_000
   )
   // Audit every enabled MCP server once the reconnect pass has had time to settle:
   // re-list its tools, quarantine a server that keeps failing (the circuit breaker
@@ -1242,7 +1955,13 @@ export async function createBackend(container = new Container()): Promise<Backen
     30_000
   )
   // Bring the local web-search engine up on boot (non-blocking).
-  lifecycle.onDetached('post-init', 'search.start', () => searchEngine.start())
+  // DEFERRED to 18s: SearXNG/docker boot is the heaviest boot task and must not
+  // contend with the Telegram high-priority lane.
+  lifecycle.onDetached('post-init', 'search.start', () => searchEngine.start(), 18_000)
+  // Bring the local extraction engine (Crawl4AI) up alongside search — same
+  // deferred lane, since its image pull is equally heavy. web_extract works
+  // without it (direct-fetch fallback), so this is purely an upgrade path.
+  lifecycle.onDetached('post-init', 'extract.start', () => extractEngine.start(), 20_000)
   // BrowserOS is NOT started at boot — the agent launches it on demand with
   // browser_engine_start (and closes it with browser_engine_stop), so a heavy
   // second browser never costs boot time or memory until it's actually needed.
@@ -1360,6 +2079,81 @@ export async function createBackend(container = new Container()): Promise<Backen
 }
 
 /** Builds the SQLite-backed session persistence adapter (null when no db). */
+/**
+ * The validation commands for a repository, resolved from ITS OWN package.json.
+ *
+ * The app never invents a command: if the repository declares no `test` script,
+ * there is no test command to run, and the pipeline reports "no checks" rather
+ * than pretending it validated something. The argv is an ARRAY — the script
+ * body is never shell-interpolated.
+ */
+function validationCommandsFor(repoRoot: string): ValidationCommand[] {
+  try {
+    const pkgPath = join(repoRoot, 'package.json')
+    if (!existsSync(pkgPath)) return []
+    const raw = readFileSync(pkgPath, 'utf8')
+    const pkg = JSON.parse(raw) as { scripts?: Record<string, string> }
+    const scripts = pkg.scripts ?? {}
+    const out: ValidationCommand[] = []
+    // The type check and the tests, in that order: a type error makes the
+    // test result meaningless, so the cheap check runs first.
+    if (typeof scripts['typecheck'] === 'string') {
+      out.push({ argv: ['npm', 'run', '--silent', 'typecheck'], cwd: repoRoot, label: 'typecheck' })
+    }
+    if (typeof scripts['test'] === 'string') {
+      out.push({ argv: ['npm', 'run', '--silent', 'test'], cwd: repoRoot, label: 'test' })
+    }
+    return out
+  } catch (err) {
+    log.warn('could not resolve the validation commands for a repository:', (err as Error).message)
+    return []
+  }
+}
+
+/**
+ * Run one validation command.
+ *
+ * The command's argv is an array, so nothing is shell-interpolated. The
+ * timeout is generous (a full test suite can be slow) but bounded — a hung
+ * check must not hold the pipeline open forever.
+ */
+async function runValidationCommand(cmd: ValidationCommand): Promise<{ ok: boolean; output: string }> {
+  return new Promise((resolve) => {
+    const child = spawn(cmd.argv[0]!, cmd.argv.slice(1), {
+      cwd: cmd.cwd,
+      env: { ...process.env, CI: '1' },
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+    let output = ''
+    const cap = 64 * 1024
+    child.stdout.on('data', (d: Buffer) => {
+      if (output.length < cap) output += d.toString('utf8')
+    })
+    child.stderr.on('data', (d: Buffer) => {
+      if (output.length < cap) output += d.toString('utf8')
+    })
+    const timer = setTimeout(() => {
+      // A hung check is a FAILED check, not a hang: the pipeline must not
+      // wait forever for a command that will never finish.
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        /* the process may have exited between the timeout and the kill */
+      }
+      resolve({ ok: false, output: `${output}\n[the check timed out and was stopped]` })
+    }, 15 * 60_000)
+    timer.unref?.()
+    child.on('error', (err) => {
+      clearTimeout(timer)
+      resolve({ ok: false, output: `could not start the check: ${err.message}` })
+    })
+    child.on('close', (code) => {
+      clearTimeout(timer)
+      resolve({ ok: code === 0, output })
+    })
+  })
+}
+
 function buildSessionStore(db: DatabaseService | null): SessionPersistence | null {
   if (!db) return null
   const sessions = new SessionRepository(db)
@@ -1459,7 +2253,8 @@ function buildKnowledgeStore(db: DatabaseService | null): KnowledgePersistence |
     setExtractState: (scope, state) => repo.setExtractState(scope, state),
     listSessions: (limit) => repo.listSessions(limit),
     messagesForSessionAfter: (sessionId, afterId, limit) => repo.messagesForSessionAfter(sessionId, afterId, limit),
-    listSourceContacts: () => repo.listSourceContacts()
+    listSourceContacts: () => repo.listSourceContacts(),
+    whatsappMessagesAfter: (afterId, limit) => repo.whatsappMessagesAfter(afterId, limit),
   }
 }
 

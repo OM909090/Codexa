@@ -4,10 +4,8 @@ import { toAppError } from '../main/core/ErrorReporter'
 import { lexicalScore } from '../main/knowledge/fuse'
 import { chunkForSqlite, placeholders, SQLITE_MAX_VARIABLES } from '../main/db/sqlChunk'
 import { readEnumList, readString, readInt, readBool, firstError } from '../main/agent/tools/toolInput'
-import { createRecallTools } from '../main/agent/tools/builtin/RecallTools'
-import type { IKnowledgeGateway, RecallOptions } from '../main/contracts'
 import { frameUntrusted, stripFenceMarkers } from '../shared/untrusted'
-import { isAllowedSearchEndpoint } from '../shared/settings'
+import { isAllowedExtractEndpoint, isAllowedSearchEndpoint } from '../shared/settings'
 import { resolveSttModel, STT_MODEL_CHOICES, DEFAULT_STT_MODEL } from '../main/voice/stt/SpeechToText'
 import { WORKSPACE_TOOL_POLICIES } from '../main/workspace/WorkspaceService'
 import { BROWSER_WORKSPACE_IDS, isHardIsolatedWorkspace, parseSessionWorkspace } from '@shared/types'
@@ -244,6 +242,30 @@ describe('the SearXNG endpoint may only be loopback', () => {
   })
 })
 
+describe('the Crawl4AI extract endpoint may only be loopback', () => {
+  it('accepts loopback spellings (and empty = extractor disabled)', () => {
+    for (const ok of ['', 'http://localhost:11235', 'http://127.0.0.1:11235', 'http://127.1.2.3:9', 'https://localhost']) {
+      expect(isAllowedExtractEndpoint(ok), ok).toBe(true)
+    }
+  })
+
+  it('rejects anything that would grant a NON-local host a firewall exemption', () => {
+    // Same SSRF posture as the search endpoint: the host lands in safeFetch's
+    // allowHosts for the /crawl POST, so a public value there would let the
+    // engine address (and the tool exfiltrate through) an internal service.
+    for (const bad of [
+      'http://169.254.169.254',
+      'http://10.0.0.5:11235',
+      'https://evil.example.com',
+      'http://user:pass@localhost:11235',
+      'file:///etc/passwd',
+      'not a url'
+    ]) {
+      expect(isAllowedExtractEndpoint(bad), bad).toBe(false)
+    }
+  })
+})
+
 describe('the speech-to-text model name is allow-listed', () => {
   it('accepts the known checkpoints', () => {
     for (const m of STT_MODEL_CHOICES) expect(resolveSttModel(m)).toBe(m)
@@ -294,62 +316,5 @@ describe('third-party workspace containment', () => {
       expect(parseSessionWorkspace(bad), bad).toBeUndefined()
     }
     expect(parseSessionWorkspace('ws:code-abc')).toBe('code')
-  })
-})
-
-describe('the recall tool uses the fail-closed readers (T03-H3 wiring)', () => {
-  // The readers being *tested* is not the same as the readers being *used*. This
-  // block exercises the tool's own `run` so the wiring cannot silently regress
-  // back to the comma-split that widened narrowing arguments.
-  const calls: RecallOptions[] = []
-  const gateway: IKnowledgeGateway = {
-    async recall(query, opts) {
-      calls.push(opts ?? {})
-      return { query, items: [], emptyStores: ['knowledge'], unavailableStores: [] }
-    }
-  }
-  const tool = createRecallTools(gateway)[0]!
-  const run = (input: Record<string, unknown>) => {
-    calls.length = 0
-    return tool.run(input, {} as never)
-  }
-
-  it('narrows on a JSON-encoded stores array instead of searching every tier', async () => {
-    const res = await run({ query: 'anything', stores: '["knowledge"]' })
-    expect(res.isError).toBeFalsy()
-    expect(calls[0]?.stores).toEqual(['knowledge'])
-  })
-
-  it('refuses an unknown store name and never reaches the gateway', async () => {
-    const res = await run({ query: 'anything', stores: '["knowlege"]' })
-    expect(res.isError).toBe(true)
-    expect(res.text).toContain('knowlege')
-    expect(calls).toHaveLength(0)
-  })
-
-  it('refuses an unknown node type rather than dropping the filter', async () => {
-    const res = await run({ query: 'anything', type: 'persson' })
-    expect(res.isError).toBe(true)
-    expect(calls).toHaveLength(0)
-  })
-
-  it('refuses an out-of-range limit rather than clamping to 20', async () => {
-    const res = await run({ query: 'anything', limit: 500 })
-    expect(res.isError).toBe(true)
-    expect(calls).toHaveLength(0)
-  })
-
-  it('applies the documented defaults when the narrowing args are omitted', async () => {
-    const res = await run({ query: 'anything' })
-    expect(res.isError).toBeFalsy()
-    expect(calls[0]).toMatchObject({ limit: 8 })
-    expect(calls[0]?.stores).toBeUndefined()
-    expect(calls[0]?.types).toBeUndefined()
-  })
-
-  it('rejects an over-long query instead of embedding a pasted document', async () => {
-    const res = await run({ query: 'x'.repeat(2001) })
-    expect(res.isError).toBe(true)
-    expect(calls).toHaveLength(0)
   })
 })

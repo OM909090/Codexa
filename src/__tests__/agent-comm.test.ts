@@ -587,3 +587,84 @@ describe('AgentCommService — session routing controller (reuse, isolate, newPr
     expect(starts.includes('assistant')).toBe(true) // the origin was woken to receive the failure notice
   })
 })
+
+describe('AgentCommService — WhatsApp hub-to-per-user delegation', () => {
+  const CONTACTS = [
+    { jid: '15551234567@s.whatsapp.net', name: 'Alice', phone: '15551234567' },
+    { jid: '15557654321@s.whatsapp.net', name: 'Bob', phone: '15557654321' },
+  ]
+  function hubChat(bus: EventBus, starts: Array<{ workspace: WorkspaceId; conversationId?: string; text: string }>): IChatService {
+    let n = 0
+    const svc: Partial<IChatService> = {
+      async start(workspace, text, opts) {
+        const taskId = `t-${++n}`
+        starts.push({ workspace, conversationId: opts?.conversationId, text })
+        setTimeout(() => {
+          bus.emit('agent:event', ev({ type: 'text_delta', taskId, workspace, text: 'Sent to Alice.' }))
+          bus.emit('agent:event', ev({ type: 'done', taskId, workspace, reason: 'end_turn' }))
+        }, 0)
+        return { taskId }
+      },
+      cancel() {}, cancelWorkspace() {}, isTaskActive() { return false }, clearSessionMemory() {}, resetConversation() { return 'reset' }
+    }
+    return svc as IChatService
+  }
+
+  it('pins an unaddressed whatsapp relay naming one contact onto that contact lane', async () => {
+    const bus = new EventBus()
+    const starts: Array<{ workspace: WorkspaceId; conversationId?: string; text: string }> = []
+    const comm = new AgentCommService(hubChat(bus, starts), bus, undefined, null, () => CONTACTS)
+    const res = await comm.relay({ fromWorkspace: 'assistant', fromTaskId: 'p', toWorkspace: 'whatsapp', intent: 'Tell Alice the meeting moved to 3pm' })
+    expect(res.status).toBe('sent')
+    await tick()
+    // Adopted: runs on Alice's own lane (per-user agent with full context), not the shared relay lane.
+    expect(starts[0]?.conversationId).toBe('15551234567@s.whatsapp.net')
+    // The per-user agent is told this is delegated owner work at high priority.
+    expect(starts[0]?.text).toContain('DELEGATED — HIGH PRIORITY')
+    expect(starts[0]?.text).toContain('15551234567@s.whatsapp.net')
+  })
+
+  it('keeps the shared relay lane when the intent names nobody (no contact context to adopt)', async () => {
+    const bus = new EventBus()
+    const starts: Array<{ workspace: WorkspaceId; conversationId?: string; text: string }> = []
+    const comm = new AgentCommService(hubChat(bus, starts), bus, undefined, null, () => CONTACTS)
+    await comm.relay({ fromWorkspace: 'assistant', fromTaskId: 'p', toWorkspace: 'whatsapp', intent: 'Summarize recent WhatsApp activity' })
+    await tick()
+    expect(starts[0]?.conversationId).toBe('relay')
+  })
+
+  it('keeps the shared relay lane when the intent is ambiguous (two contacts match)', async () => {
+    const bus = new EventBus()
+    const starts: Array<{ workspace: WorkspaceId; conversationId?: string; text: string }> = []
+    const dupes = [
+      { jid: '1@s.whatsapp.net', name: 'Sam' },
+      { jid: '2@s.whatsapp.net', name: 'Sam' },
+    ]
+    const comm = new AgentCommService(hubChat(bus, starts), bus, undefined, null, () => dupes)
+    await comm.relay({ fromWorkspace: 'assistant', fromTaskId: 'p', toWorkspace: 'whatsapp', intent: 'Tell Sam hello' })
+    await tick()
+    // Ambiguous ⇒ never guess a recipient for a private message.
+    expect(starts[0]?.conversationId).toBe('relay')
+  })
+
+  it('never adopts a group lane (per-user delegation is 1:1 only)', async () => {
+    const bus = new EventBus()
+    const starts: Array<{ workspace: WorkspaceId; conversationId?: string; text: string }> = []
+    const withGroup = [...CONTACTS, { jid: '120363414083955653@g.us', name: 'Family' }]
+    const comm = new AgentCommService(hubChat(bus, starts), bus, undefined, null, () => withGroup)
+    await comm.relay({ fromWorkspace: 'assistant', fromTaskId: 'p', toWorkspace: 'whatsapp', intent: 'Tell Family dinner is at 7' })
+    await tick()
+    expect(starts[0]?.conversationId).toBe('relay')
+  })
+
+  it('honours an explicit toConversation over hub adoption', async () => {
+    const bus = new EventBus()
+    const starts: Array<{ workspace: WorkspaceId; conversationId?: string; text: string }> = []
+    const comm = new AgentCommService(hubChat(bus, starts), bus, undefined, null, () => CONTACTS)
+    await comm.relay({ fromWorkspace: 'assistant', fromTaskId: 'p', toWorkspace: 'whatsapp', toConversation: '15557654321@s.whatsapp.net', intent: 'Tell Alice hi' })
+    await tick()
+    // Explicit address wins — the hub never overrides what the caller chose.
+    expect(starts[0]?.conversationId).toBe('15557654321@s.whatsapp.net')
+    expect(starts[0]?.text).not.toContain('DELEGATED — HIGH PRIORITY')
+  })
+})

@@ -238,6 +238,66 @@ export interface CloudSttConfig {
  * (the server auto-detects per clip, matching the local worker) so a speaker who
  * switches language mid-conversation is transcribed correctly.
  */
+/**
+ * Extract transcribed text from standard cloud STT response formats.
+ *
+ * Supports:
+ * - Direct string / raw text
+ * - `body.text`, `body.transcription`, `body.transcript`, `body.result`, `body.output`
+ * - `body.data.text`, `body.data.transcript`, `body.data.transcription`, etc.
+ * - `body.result.text`, `body.output.text`, etc.
+ * - `body.segments` (array of objects with `.text` or array of strings)
+ *
+ * Returns the extracted text (empty string `""` is a valid transcription of silence/no speech),
+ * or `null` if the response body is not recognizable as a valid STT payload.
+ */
+export function extractTranscript(body: unknown): string | null {
+  if (typeof body === 'string') {
+    return body.trim()
+  }
+  if (!body || typeof body !== 'object') {
+    return null
+  }
+  const rec = body as Record<string, unknown>
+
+  // Direct string fields
+  for (const key of ['text', 'transcription', 'transcript', 'result', 'output']) {
+    const val = rec[key]
+    if (typeof val === 'string') return val.trim()
+  }
+
+  // Nested in data, result, or output (when they are objects rather than strings)
+  for (const parentKey of ['data', 'result', 'output']) {
+    const parent = rec[parentKey]
+    if (parent && typeof parent === 'object' && !Array.isArray(parent)) {
+      const nested = parent as Record<string, unknown>
+      for (const key of ['text', 'transcription', 'transcript', 'result', 'output']) {
+        const val = nested[key]
+        if (typeof val === 'string') return val.trim()
+      }
+    }
+  }
+
+  // Segments array
+  if (Array.isArray(rec.segments)) {
+    const parts = rec.segments
+      .map((s) => {
+        if (typeof s === 'string') return s.trim()
+        if (s && typeof s === 'object') {
+          const sRec = s as Record<string, unknown>
+          if (typeof sRec.text === 'string') return sRec.text.trim()
+          if (typeof sRec.transcript === 'string') return sRec.transcript.trim()
+          if (typeof sRec.transcription === 'string') return sRec.transcription.trim()
+        }
+        return ''
+      })
+      .filter((p) => p.length > 0)
+    return parts.join(' ').trim()
+  }
+
+  return null
+}
+
 export async function transcribeCloud(
   audioBase64: string,
   cfg: CloudSttConfig,
@@ -252,6 +312,8 @@ export async function transcribeCloud(
   // speaker who switches language mid-conversation. The server accepts it, so
   // forwarding it is free when a caller does want a pin.
   const language = opts?.language?.trim()
+  const startedAt = Date.now()
+  log.info('cloud STT start', { timeoutMs })
   try {
     const res = await fetch(`${endpoint}/transcribe`, {
       method: 'POST',
@@ -267,12 +329,33 @@ export async function transcribeCloud(
       log.warn(`cloud STT failed: HTTP ${res.status}${reason ? ` — ${reason.slice(0, 200)}` : ''}`)
       return null
     }
-    const body = (await res.json().catch(() => null)) as { text?: unknown } | null
-    return body && typeof body.text === 'string' ? body.text : null
+    const rawText = await res.text().catch(() => null)
+    if (rawText === null) {
+      log.warn('cloud STT failed: unable to read response body')
+      return null
+    }
+    let body: unknown = null
+    try {
+      body = JSON.parse(rawText)
+    } catch {
+      // If not valid JSON, treat raw text as transcript if HTTP 200
+      body = rawText
+    }
+    const text = extractTranscript(body)
+    if (text === null) {
+      log.warn('cloud STT returned unrecognized response body', {
+        body: typeof body === 'string' ? body.slice(0, 160) : JSON.stringify(body).slice(0, 160)
+      })
+      return null
+    }
+    log.info('cloud STT done', { ms: Date.now() - startedAt, chars: text.length })
+    return text
   } catch (err) {
-    // An abort (timeout) is expected when the tunnel is slow/dead — stay quiet.
+    // An abort (timeout) is expected when the tunnel is slow/dead — log at info.
     if ((err as Error).name !== 'AbortError') {
       log.warn('cloud STT request error:', (err as Error).message)
+    } else {
+      log.info('cloud STT timed out', { ms: Date.now() - startedAt, timeoutMs })
     }
     return null
   }
@@ -355,17 +438,37 @@ export async function transcribeWithSource(
   opts: SttCallOptions
 ): Promise<string> {
   if (!audioBase64) return ''
+  const startedAt = Date.now()
   const provider = source && source !== 'local' ? sttProviders.get(source) : undefined
   if (provider) {
-    const viaProvider = await provider(audioBase64, opts)
-    if (viaProvider !== null) return viaProvider
-    log.warn(`STT source "${source}" unavailable — falling back to local for this clip`)
+    log.info('STT start', { source, model: opts.model, bytes: audioBase64.length })
+    const viaProvider = await Promise.resolve(provider(audioBase64, opts)).catch((err) => {
+      log.warn(`STT provider "${source}" threw error:`, (err as Error).message)
+      return null
+    })
+    // A provider returns string (including "" for silence/no-speech) on success,
+    // or null on failure (unavailable, network error, timeout, unparseable).
+    // An empty string from a successful HTTP 200 call is legitimate silence/VAD-filtered
+    // audio and must NOT trigger a slow duplicate local worker transcription.
+    // Only null indicates provider failure that needs fallback to local.
+    if (viaProvider !== null) {
+      const clean = viaProvider.trim()
+      log.info('STT done', { source, ms: Date.now() - startedAt, chars: clean.length })
+      return clean
+    }
+    log.warn(
+      `STT source "${source}" returned no text (unavailable) — falling back to local for this clip`
+    )
   } else if (source && source !== 'local') {
     // A configured-but-unregistered source is a misconfiguration, not a reason
     // to go silent: name it once and transcribe locally so voice still works.
     log.warn(`unknown STT source "${source}" — using the local worker`)
+  } else {
+    log.info('STT start', { source: 'local', model: opts.model, bytes: audioBase64.length })
   }
-  return transcribe(audioBase64, resolveSttModel(opts.model), opts.timeoutMs)
+  const text = await transcribe(audioBase64, resolveSttModel(opts.model), opts.timeoutMs)
+  log.info('STT done', { source: 'local', ms: Date.now() - startedAt, chars: text.length })
+  return text
 }
 
 /** Persistent faster-whisper worker: loads the model once, transcribes on demand. */
@@ -381,16 +484,38 @@ class WhisperWorker {
   private stderrTail = ''
   private unavailable = false
   private dir: string | null = null
+  private idleTimer: NodeJS.Timeout | null = null
+  private readonly idleTimeoutMs: number = 180_000
+
+  private armIdleTimer(): void {
+    this.clearIdleTimer()
+    if (this.pending.size === 0 && this.segPending.size === 0 && this.proc) {
+      this.idleTimer = setTimeout(() => {
+        log.info('whisper worker idle timeout reached — disposing process to free resources')
+        void this.dispose()
+      }, this.idleTimeoutMs)
+      this.idleTimer.unref?.()
+    }
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer)
+      this.idleTimer = null
+    }
+  }
 
   /** Transcribe a 16 kHz mono WAV → text, or null when the worker is unavailable. */
   async transcribe(wav: string, model: string, timeoutMs = 60_000): Promise<string | null> {
     if (this.unavailable) return null
+    this.clearIdleTimer()
     if (!(await this.ensureReady()) || !this.proc) return null
     const id = crypto.randomUUID()
     const payload = JSON.stringify({ id, wav, model: resolveSttModel(model) }) + '\n'
     return new Promise<string | null>((resolve) => {
       const timer = setTimeout(() => {
         this.pending.delete(id)
+        this.armIdleTimer()
         log.warn('whisper transcribe timed out; restarting worker')
         this.kill()
         resolve(null)
@@ -401,6 +526,7 @@ class WhisperWorker {
       } catch {
         clearTimeout(timer)
         this.pending.delete(id)
+        this.armIdleTimer()
         resolve(null)
       }
     })
@@ -415,12 +541,14 @@ class WhisperWorker {
     timeoutMs = 5 * 60_000
   ): Promise<Array<{ start: number; end: number; text: string }> | null> {
     if (this.unavailable) return null
+    this.clearIdleTimer()
     if (!(await this.ensureReady()) || !this.proc) return null
     const id = crypto.randomUUID()
     const payload = JSON.stringify({ id, cmd: 'segments', wav: media, model: resolveSttModel(model) }) + '\n'
     return new Promise<Array<{ start: number; end: number; text: string }> | null>((resolve) => {
       const timer = setTimeout(() => {
         this.segPending.delete(id)
+        this.armIdleTimer()
         log.warn('whisper segments timed out; restarting worker')
         this.kill()
         resolve(null)
@@ -431,6 +559,7 @@ class WhisperWorker {
       } catch {
         clearTimeout(timer)
         this.segPending.delete(id)
+        this.armIdleTimer()
         resolve(null)
       }
     })
@@ -442,12 +571,14 @@ class WhisperWorker {
    * and avoidable first-response stall. */
   async warmup(model: string, timeoutMs = 90_000): Promise<boolean> {
     if (this.unavailable) return false
+    this.clearIdleTimer()
     if (!(await this.ensureReady()) || !this.proc) return false
     const id = crypto.randomUUID()
     const payload = JSON.stringify({ id, cmd: 'warmup', model: resolveSttModel(model) }) + '\n'
     const result = await new Promise<string | null>((resolve) => {
       const timer = setTimeout(() => {
         this.pending.delete(id)
+        this.armIdleTimer()
         resolve(null)
       }, timeoutMs)
       this.pending.set(id, { resolve, timer })
@@ -456,13 +587,16 @@ class WhisperWorker {
       } catch {
         clearTimeout(timer)
         this.pending.delete(id)
+        this.armIdleTimer()
         resolve(null)
       }
     })
+    this.armIdleTimer()
     return result !== null
   }
 
   async dispose(): Promise<void> {
+    this.clearIdleTimer()
     const proc = this.proc
     if (proc) {
       try {
@@ -620,6 +754,7 @@ class WhisperWorker {
         if (msg.error) log.warn('whisper segments failed:', msg.error)
         seg.resolve(null)
       }
+      this.armIdleTimer()
       return
     }
     const p = this.pending.get(msg.id)
@@ -631,6 +766,7 @@ class WhisperWorker {
       if (msg.error) log.warn('whisper transcribe failed:', msg.error)
       p.resolve(null)
     }
+    this.armIdleTimer()
   }
 
   private rejectAll(): void {

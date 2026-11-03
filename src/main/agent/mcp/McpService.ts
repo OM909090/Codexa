@@ -20,6 +20,7 @@ import type { ToolRegistry } from '../tools/ToolRegistry'
 import { McpCommandValidator } from '../../security/McpCommandValidator'
 import { scrubSecretEnv } from '../../security/EnvScrubber'
 import { assertPublicHost } from '../../security/SafeFetch'
+import { serviceDomainOf } from '../tools/toolGroups'
 
 const log = createLogger('mcp')
 
@@ -77,6 +78,15 @@ interface Live {
   lastCallAt: number
   /** Number of calls in the current rate window. */
   callCount: number
+  /**
+   * True when this server loads ONLY by explicit selector, even though it is
+   * small enough to keep legacy blanket-`mcp` behavior. Set from the connect
+   * spec's `explicitLoad` — the split Workspace servers (`ws-gmail`,
+   * `ws-drive`, …) opt in so twelve small servers don't re-flood the catalog
+   * that splitting the two big ones just drained. A blanket `mcp` never admits
+   * these tools; only `mcp:<server>` (or `mcp:<server>:<domain>`) does.
+   */
+  explicitLoad: boolean
 }
 /* eslint-enable @typescript-eslint/no-explicit-any */
 
@@ -328,6 +338,54 @@ export function toolAdmitter(
 }
 
 /**
+ * Above this many registered tools, a server is DOMAIN-PARTITIONED: its tools
+ * are no longer all offered by a blanket `load_tools(["mcp"])` — instead the
+ * agent loads one domain at a time (`mcp:<server>:<domain>`). An 83-tool Google
+ * Workspace server ships ~83k tokens of JSON schema; offering all of it on every
+ * step dominated the per-turn context. Partitioning keeps the per-turn catalog
+ * to one domain's schemas while every tool stays one `load_tools` call away.
+ */
+export const MCP_DOMAIN_PARTITION_THRESHOLD = 25
+
+/**
+ * Infer a tool's DOMAIN from its server-local name: a Google Workspace service
+ * token when present (`search_gmail_messages` → `gmail`), else the prefix
+ * before the first underscore (`calendar_list_events` → `calendar`),
+ * lowercased. A name with no underscore (or an empty/degenerate prefix) falls
+ * into `general`. The service-first order matches `mcpSelectorOf` in
+ * toolGroups.ts — gating and inventory must agree. Pure — exported for tests.
+ */
+export function mcpToolDomain(serverLocalName: string): string {
+  // Service-first: serviceDomainOf lives in toolGroups.ts alongside
+  // mcpSelectorOf so gating and inventory share ONE rule (two copies would
+  // eventually disagree about what a domain names). No cycle: toolGroups never
+  // imports McpService.
+  const svc = serviceDomainOf(serverLocalName ?? '')
+  if (svc) return svc
+  const raw = (serverLocalName ?? '').trim().toLowerCase()
+  const idx = raw.indexOf('_')
+  if (idx <= 0) return 'general'
+  const domain = raw.slice(0, idx).replace(/[^a-z0-9-]/g, '')
+  return domain || 'general'
+}
+
+/**
+ * Split a namespaced MCP tool name (`mcp__<server>__<tool>`) into its server id
+ * and domain. Returns undefined when the name is not a namespaced MCP tool.
+ * The server id is matched against the SANITIZED prefix form (dots become
+ * underscores — see {@link nsPrefix}); the domain is inferred from the tool
+ * portion via {@link mcpToolDomain}. Pure — exported for tests.
+ */
+export function mcpToolServerDomain(namespaced: string): { server: string; domain: string } | undefined {
+  const m = /^mcp__([^_](?:[^_]|_(?!_))*)__(.+)$/.exec(namespaced)
+  if (!m) return undefined
+  return { server: m[1]!, domain: mcpToolDomain(m[2]!) }
+}
+
+/** One server's domain breakdown: domain → registered tool count. */
+export type McpDomainInventory = Record<string, Record<string, number>>
+
+/**
  * Coerce a server-supplied inputSchema into a safe JSON-Schema object. Rejects
  * non-objects, arrays, and oversized blobs (returning a permissive empty object
  * schema instead) and ensures `type: 'object'` + a plain `properties` map, so a
@@ -490,6 +548,50 @@ export class McpService implements IMcpService {
   serverStatus(id: string): McpServerStatus | undefined {
     const s = this.servers.get(id)
     return s ? { status: s.status, error: s.error, toolCount: s.toolCount } : undefined
+  }
+
+  /**
+   * Domain inventory over every CONNECTED server: server id → domain → tool
+   * count. A server is partitioned (its domains load individually) once its
+   * tool count exceeds {@link MCP_DOMAIN_PARTITION_THRESHOLD} OR it opted into
+   * `explicitLoad` at connect time; smaller servers keep the legacy all-at-once
+   * behavior. Read by the Orchestrator's `load_tools` handler so the domain
+   * INDEX names exactly what is connected.
+   */
+  domainInventory(): McpDomainInventory {
+    const out: McpDomainInventory = {}
+    for (const [id, s] of this.servers) {
+      if (s.status !== 'connected') continue
+      const prefix = nsPrefix(id)
+      const domains: Record<string, number> = {}
+      for (const full of s.toolNames) {
+        const local = full.startsWith(prefix) ? full.slice(prefix.length) : full
+        const domain = mcpToolDomain(local)
+        domains[domain] = (domains[domain] ?? 0) + 1
+      }
+      if (Object.keys(domains).length > 0) out[id] = domains
+    }
+    return out
+  }
+
+  /**
+   * Server ids whose tools load BY DOMAIN (never by blanket `mcp`): every
+   * server over the tool-count threshold, PLUS every server that opted into
+   * `explicitLoad` at connect time (small split servers that must stay quiet
+   * until named). Exported as a plain array — `createBackend` wraps it in a
+   * Set for the Orchestrator's partition check.
+   */
+  partitionedServers(): string[] {
+    const inv = this.domainInventory()
+    const out = Object.keys(inv).filter((id) => {
+      const domains = inv[id]!
+      const total = Object.values(domains).reduce((a, b) => a + b, 0)
+      return total > MCP_DOMAIN_PARTITION_THRESHOLD
+    })
+    for (const [id, s] of this.servers) {
+      if (s.status === 'connected' && s.explicitLoad && !out.includes(id)) out.push(id)
+    }
+    return out
   }
 
   /**
@@ -696,7 +798,7 @@ export class McpService implements IMcpService {
 
     // Replace any prior connection for this id.
     await this.disconnect(id)
-    const record: Live = { client: null, status: 'connecting', toolCount: 0, toolNames: [], name, lastCallAt: 0, callCount: 0 }
+    const record: Live = { client: null, status: 'connecting', toolCount: 0, toolNames: [], name, lastCallAt: 0, callCount: 0, explicitLoad: spec.explicitLoad === true }
     this.servers.set(id, record)
     this.emitChanged()
     // Identity check for this specific connect() attempt: `disconnect()` (e.g.
@@ -967,7 +1069,7 @@ export class McpService implements IMcpService {
             signal,
             timeout: TOOL_CALL_TIMEOUT_MS
           })
-          return mapMcpResult(res)
+          return mapMcpResult(res, serverId)
         } catch (err) {
           return { text: `MCP ${serverName}/${def.name} failed: ${err instanceof Error ? err.message : String(err)}`, isError: true }
         }
@@ -980,9 +1082,11 @@ export class McpService implements IMcpService {
   }
 }
 
-/** Map an MCP CallTool result into our ToolResult (text + images) with size caps. */
+/** Map an MCP CallTool result into our ToolResult (text + images) with size caps.
+ *  Exported for tests: the recovery-field forwarding below is the contract the
+ *  agent relies on when a server refuses a call. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function mapMcpResult(res: any): ToolResult {
+export function mapMcpResult(res: any, serverId?: string): ToolResult {
   const content = Array.isArray(res?.content) ? res.content : []
   const texts: string[] = []
   const images: string[] = []
@@ -1011,7 +1115,50 @@ function mapMcpResult(res: any): ToolResult {
   if (text.length > MAX_RESULT_TEXT_BYTES) {
     text = text.slice(0, MAX_RESULT_TEXT_BYTES) + '\n… [truncated to 1 MiB]'
   }
+  // ── The server's own RECOVERY fields ──────────────────────────────────────
+  // A refusal from a well-behaved MCP server carries the recovery it already
+  // knows: Cua Driver (0.37+) sends `hint` ("what to do next"), `next_call`
+  // ("safe to run as is"), `refusal.code` and `suggestion`. Only `content` and
+  // `isError` used to survive the mapping, so the agent got the failure and
+  // NOT the vendor's answer to it — and the whole point of those fields is
+  // that the agent should not have to guess the recovery. Forward them.
+  const recovery = recoveryLines(res?.structuredContent, serverId)
+  if (recovery) text = text ? `${text}\n${recovery}` : recovery
   return { text, isError: Boolean(res?.isError), ...(images.length ? { images } : {}) }
+}
+
+/**
+ * Render a server's recovery fields (`hint`, `next_call`, refusal code,
+ * suggestion) as compact text the agent can act on. Returns '' when the
+ * server sent none.
+ *
+ * The `next_call` is re-namespaced with the server id so the agent can call it
+ * exactly as the catalog lists it (`mcp__<server>__<tool>`), not as the raw
+ * name the server used.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function recoveryLines(sc: any, serverId?: string): string {
+  if (!sc || typeof sc !== 'object') return ''
+  const lines: string[] = []
+  const hint = typeof sc.hint === 'string' ? sc.hint.trim() : ''
+  if (hint) lines.push(`[driver hint] ${hint}`)
+  const next = sc.next_call
+  if (next && typeof next === 'object' && typeof next.tool === 'string') {
+    const args =
+      next.arguments && typeof next.arguments === 'object' ? JSON.stringify(next.arguments) : ''
+    const tool = serverId ? `mcp__${serverId}__${next.tool}` : next.tool
+    lines.push(`[driver next call] ${tool}${args ? ` ${args}` : ''}`)
+  }
+  const code =
+    typeof sc.code === 'string'
+      ? sc.code.trim()
+      : typeof sc.refusal?.code === 'string'
+        ? sc.refusal.code.trim()
+        : ''
+  if (code) lines.push(`[driver code] ${code}`)
+  const suggestion = typeof sc.suggestion === 'string' ? sc.suggestion.trim() : ''
+  if (suggestion) lines.push(`[driver suggestion] ${suggestion}`)
+  return lines.join('\n')
 }
 
 

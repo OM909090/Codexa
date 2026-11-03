@@ -21,6 +21,12 @@ const MAX_DICTATION_CHARS = 20_000
  * and the next utterance appends.
  */
 const DICTATION_ENDPOINT_MS = 900
+/** Live-preview cadence bounds. The UPPER bound is generous because a preview
+ *  can genuinely take many seconds (it transcribes audio); the lower bound keeps
+ *  a fast local worker responsive. The effective gap is ADAPTIVE — see the
+ *  `interimIntervalRef` update in `onInterim`. */
+const MIN_INTERIM_GAP_MS = 400
+const MAX_INTERIM_GAP_MS = 4_000
 /** Hard cap per utterance clip. Long enough for a full spoken paragraph, short
  *  enough that transcription latency stays reasonable. */
 const DICTATION_MAX_SEGMENT_MS = 30_000
@@ -96,6 +102,11 @@ export function useDictation(opts: { onCommit?: (text: string) => void } = {}): 
    * the concrete reason composer dictation felt "not normal" next to the island.
    */
   const interimBusy = useRef(false)
+  /** Effective gap between live previews — raised automatically when a preview is
+   *  slow, so the caption keeps streaming instead of arriving in one lump. */
+  const interimIntervalRef = useRef(MIN_INTERIM_GAP_MS)
+  /** Report the current preview cadence so the capture loop can honour it. */
+  const interimInterval = useCallback(() => interimIntervalRef.current, [])
 
   const settle = useCallback((delta: number): void => {
     inFlight.current = Math.max(0, inFlight.current + delta)
@@ -139,6 +150,7 @@ export function useDictation(opts: { onCommit?: (text: string) => void } = {}): 
       if (interimBusy.current) return
       const mine = session.current
       interimBusy.current = true
+      const startedAt = Date.now()
       void codexa
         .dictate(base64, false)
         .then((text) => {
@@ -150,6 +162,14 @@ export function useDictation(opts: { onCommit?: (text: string) => void } = {}): 
         // Partials are best-effort — a failure just means no live text this tick.
         .catch(() => undefined)
         .finally(() => {
+          // Back the cadence off to what a preview actually COSTS. A single
+          // preview measured 7-22s here, so at the fixed cadence the busy-guard
+          // skipped every tick for that whole window and the caption arrived in
+          // one lump at the end. Adapting keeps the tail streaming; the floor
+          // stops a fast local worker being throttled needlessly and the ceiling
+          // bounds the wait when a preview is slow.
+          const cost = Date.now() - startedAt
+          interimIntervalRef.current = Math.min(Math.max(cost * 1.5, MIN_INTERIM_GAP_MS), MAX_INTERIM_GAP_MS)
           interimBusy.current = false
         })
     },
@@ -190,6 +210,9 @@ export function useDictation(opts: { onCommit?: (text: string) => void } = {}): 
     bargeIn: true,
     endpointMs: DICTATION_ENDPOINT_MS,
     maxSegmentMs: DICTATION_MAX_SEGMENT_MS,
+    // The preview cadence adapts to what a preview costs (see onInterim), so the
+    // capture loop must read it live rather than using its own fixed gap.
+    interimIntervalMs: interimInterval(),
     onSegment,
     onInterim,
     onError

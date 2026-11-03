@@ -63,6 +63,23 @@ export interface Tool {
    * keeps the default prompt.
    */
   approvalReason?(input: Record<string, unknown>): string | undefined
+  /**
+   * Optional OBSERVE-BEFORE-ASSERT gate (probe 2): after `run` reports success,
+   * the registry calls this to READ BACK the effect from the system of record —
+   * bytes on disk, row in DB, ack/receipt — before success is asserted to the
+   * agent loop. Returning `{ observed: false }` converts the success into a
+   * visible error ("claimed success but the effect was not observed — do not
+   * advance"), which is what stops false completion: a write that threw
+   * silently, a send with a dropped ack, a persist that never landed.
+   *
+   * Conservative by contract: only EXPLICIT negative evidence (the file is
+   * gone, the content is absent) fails. An observation that itself errors
+   * (transient read failure) PASSES with a logged warning — a failed read is
+   * not proof of absence, and failing closed here would convert real successes
+   * into errors. Tools without a `readBack` keep current behavior; their gap
+   * is tracked in the verification matrix, never silently claimed.
+   */
+  readBack?(input: Record<string, unknown>, result: ToolResult): Promise<{ observed: boolean; detail?: string }>
   run(input: Record<string, unknown>, signal: AbortSignal): Promise<ToolResult>
 }
 

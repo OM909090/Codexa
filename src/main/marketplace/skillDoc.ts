@@ -231,22 +231,30 @@ export function buildSkillSpec(input: {
 }): SkillInstallSpec {
   const { doc, sourceKind, fallbackSummary, fallbackCategory, dir, workspaces } = input
   // An explicit frontmatter `workspaces:` list (validated to real workspace ids)
-  // wins — this is how a skill opts into a specific surface (e.g. a playbook
-  // declaring `[assistant, code]`). Absent/invalid falls back
-  // to the caller's value, then the safe ASSISTANT-only default: third-party
-  // skill text reaches the system prompt, so a fresh install is never scoped to
-  // `code` (whose shell/file tools would turn a prompt-injected playbook into an
-  // execution path) unless the user opts in.
+  // wins — this is how a skill opts into a narrower surface. Absent/invalid falls
+  // back to the caller's value, then to EVERY workspace.
+  //
+  // WHY NOT ASSISTANT-ONLY ANY MORE: that default was a prompt-injection
+  // precaution — third-party skill text reaches the system prompt, so scoping a
+  // fresh install to `assistant` kept it away from the shell/file tools that
+  // would turn an injected playbook into an execution path. It also meant the
+  // owner's explicitly installed playbooks were invisible to `code`, `telegram`
+  // and `whatsapp`, which is not what "I installed this skill" means. The
+  // injection defence does not actually depend on this line: skill BODIES are
+  // only ever injected as UNTRUSTED REFERENCE DATA, wrapped and explicitly
+  // subordinated to the system prompt (see `renderSkillIndex` / `loadSkill`),
+  // and INSTALLING a skill remains an explicit owner-approved action. So the
+  // default widens to every workspace; the safety lives in the framing.
   const raw = (doc.workspaces ?? []).map((w) => w.toLowerCase().trim())
   const declared = raw.filter((w): w is WorkspaceId => (WORKSPACE_IDS as readonly string[]).includes(w))
   // A playbook written ONLY for a retired workspace (the Content Studio's
   // `[studio]` skills drive tools that no longer exist) stays DORMANT — scoped
-  // to nothing — instead of falling through to the assistant default, where it
-  // would steer the agent at missing tools. The owner can re-scope it.
+  // to nothing — instead of being promoted to every workspace, where it would
+  // steer the agent at missing tools. The owner can re-scope it.
   const onlyRetired = declared.length === 0 && raw.some((w) => RETIRED_WORKSPACE_IDS.has(w))
   const resolvedWorkspaces: WorkspaceId[] = declared.length > 0
     ? [...new Set(declared)]
-    : onlyRetired ? [] : (workspaces ?? ['assistant'])
+    : onlyRetired ? [] : (workspaces ?? [...WORKSPACE_IDS])
   return {
     summary: deriveSummary(doc, fallbackSummary),
     category: doc.category ?? fallbackCategory ?? 'Uncategorized',
