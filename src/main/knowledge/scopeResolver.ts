@@ -14,6 +14,13 @@ import { isOwnerWorkspace, type WorkspaceId } from '@shared/types'
  */
 
 export const OWNER_GRAPH = 'KG_OWNER'
+/**
+ * Curated, owner-published projection the WhatsApp proxy may READ (never write).
+ * Owner workspaces publish notes into this scope via the `publish_shared_note`
+ * tool; the proxy's read path resolves against this scope alone, never KG_OWNER,
+ * never another contact's scope.
+ */
+export const SHARED_PROXY = 'KG_SHARED_PROXY'
 
 export function personScope(contactId: string): string {
   return `KG_WHATSAPP_PERSON/${contactId}`
@@ -23,18 +30,24 @@ export function groupScope(groupId: string): string {
   return `KG_WHATSAPP_GROUP/${groupId}`
 }
 
-/** Which logical scopes a caller may read. Fail-closed on unknown input. */
+/**
+ * Which logical scopes a caller may read. Fail-closed on unknown input.
+ *
+ * The `whatsapp` proxy surface reads ITS OWN scope plus the owner-published
+ * shared projection — nothing else. Owner workspaces read OWNER_GRAPH plus the
+ * shared projection (so owner agents can see what they published).
+ */
 export function permittedScopes(opts: {
   workspace?: WorkspaceId | string
   contactId?: string
   groupId?: string
 }): string[] {
   const ws = typeof opts.workspace === 'string' ? opts.workspace : ''
-  if (opts.groupId) return [groupScope(opts.groupId)]
-  if (opts.contactId) return [personScope(opts.contactId)]
-  if (isOwnerWorkspace(ws)) return [OWNER_GRAPH]
+  if (opts.groupId) return [groupScope(opts.groupId), SHARED_PROXY]
+  if (opts.contactId) return [personScope(opts.contactId), SHARED_PROXY]
+  if (isOwnerWorkspace(ws)) return [OWNER_GRAPH, SHARED_PROXY]
   // External contact surface: exact per-thread scope when resolvable, else none.
-  if (ws === 'whatsapp' && opts.contactId) return [personScope(opts.contactId)]
+  if (ws === 'whatsapp' && opts.contactId) return [personScope(opts.contactId), SHARED_PROXY]
   return []
 }
 
@@ -42,6 +55,9 @@ export function permittedScopes(opts: {
 export function sqlScopesFor(logicalScope: string): { scopes: string[]; prefixes: string[] } {
   if (logicalScope === OWNER_GRAPH) {
     return { scopes: ['global', 'assistant', 'code', 'telegram'], prefixes: ['whatsapp#'] }
+  }
+  if (logicalScope === SHARED_PROXY) {
+    return { scopes: ['shared-proxy'], prefixes: [] }
   }
   const person = /^KG_WHATSAPP_PERSON\/(.+)$/.exec(logicalScope)
   if (person?.[1]) return { scopes: [`whatsapp#${person[1]}`], prefixes: [] }

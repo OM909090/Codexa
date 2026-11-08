@@ -16,6 +16,7 @@ import {
   AlertTriangle,
   Users,
   X,
+  Info,
   Image as ImageIcon,
   Film,
   Mic,
@@ -23,7 +24,7 @@ import {
   Download
 } from 'lucide-react'
 import type { WhatsAppContact, WhatsAppMediaBlob, WhatsAppMediaKind, WhatsAppMessage, WhatsAppStatus } from '@shared/types'
-import type { WhatsAppContextUsage } from '@shared/ipc'
+import type { WhatsAppContextUsage, WhatsAppContactLearning } from '@shared/ipc'
 import { useWhatsApp } from '../hooks/useWhatsApp'
 import { useContextWindow } from '../hooks/useContextWindow'
 import { codexa, hasBridge } from '../lib/api'
@@ -40,6 +41,7 @@ import { useSettings } from '../hooks/useSettings'
 import { Button } from '../components/Button'
 import { Toggle } from '../components/Toggle'
 import { AgentActivity } from '../components/AgentActivity'
+import { WaStepsRail } from '../components/WaStepsRail'
 import { STOP_LABEL } from '../components/MessageList'
 import { RenderDock } from './RenderDock'
 import { pushToast } from '../components/Toast'
@@ -96,7 +98,7 @@ const BUCKET_LABEL: Record<WhatsAppContact['status'], string> = {
 }
 
 export function WhatsAppView() {
-  const { state, contacts, messages, connect, disconnect, setPaused, setAutoReply, refresh, loadHistory } = useWhatsApp()
+  const { state, contacts, messages, connect, disconnect, setPaused, setAutoReply, refresh, loadHistory, getContactLearning, forgetContact } = useWhatsApp()
   const { settings, save } = useSettings()
   const channelHealth = useChannelHealth()
   // Agent activity for this workspace — surfaced as a persistent in-view strip
@@ -113,6 +115,12 @@ export function WhatsAppView() {
   const whiteboardCtrl = useAgentControl('whatsapp', 'whiteboard')
   const [query, setQuery] = useState('')
   const [selected, setSelected] = useState<string | null>(null)
+  // Learning drawer — owner-only read of what the proxy knows about the
+  // selected contact (profile + scoped notes) with an owner-facing Forget.
+  const [learningOpen, setLearningOpen] = useState(false)
+  const [learning, setLearning] = useState<WhatsAppContactLearning | null>(null)
+  const [learningLoading, setLearningLoading] = useState(false)
+  const [forgetting, setForgetting] = useState(false)
   // Per-conversation context-window fill (jid → last-turn input tokens). Every
   // WhatsApp user/group has its OWN durable session, so this shows how much of
   // each one's context is used vs left. The window size is shared (the active
@@ -154,6 +162,50 @@ export function WhatsAppView() {
   }, [])
 
   const connected = state.status === 'connected'
+  // Learning drawer effect — when the drawer is open for the selected contact,
+  // pull the profile + scoped notes. Changes on select or when the drawer is
+  // toggled; we do not poll on every message (it's the owner peeking, not the
+  // agent — the information it shows was learned at *some* point and is fine
+  // to sit while open; the owner can re-click to refresh, since the drawer is
+  // a one-shot peek, not a live feed).
+  useEffect(() => {
+    if (!hasBridge || !learningOpen || !selected) return
+    let alive = true
+    setLearningLoading(true)
+    setLearning(null)
+    getContactLearning(selected)
+      .then((res) => {
+        if (!alive) return
+        setLearning(res)
+        setLearningLoading(false)
+      })
+      .catch((err) => {
+        if (!alive) return
+        swallow(err, 'ui.wa_learning_pull_failed', {}, 'warn')
+        setLearningLoading(false)
+      })
+    return () => {
+      alive = false
+    }
+  }, [learningOpen, selected, getContactLearning])
+  // Esc / outside-dismiss for the learning drawer.
+  useEffect(() => {
+    if (!learningOpen) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setLearningOpen(false)
+    }
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null
+      if (target?.closest('.cdx-wa__learning-drawer, .cdx-wa__learning-chip')) return
+      setLearningOpen(false)
+    }
+    window.addEventListener('keydown', onKey)
+    window.addEventListener('pointerdown', onPointerDown, true)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('pointerdown', onPointerDown, true)
+    }
+  }, [learningOpen])
   const meta = STATUS_META[state.status]
   // Live TRANSPORT health from the bus. This is a genuinely independent signal
   // from `state.status`: the pairing status only says whether a linked session
@@ -172,6 +224,9 @@ export function WhatsAppView() {
   // workspaces). Errors/abnormal-stops are dismissible; a live "working" state
   // is not (it clears itself when the turn ends).
   const waTasks = tasks.filter((t) => t.workspace === 'whatsapp')
+  // The point-in-time right-most turn — the current internal execution the
+  // owner wants to see. Older turns are not surfaced here to avoid clutter.
+  const latestWaTask = waTasks[waTasks.length - 1]
   const agentStatus = statuses['whatsapp']?.status ?? 'idle'
   const agentSignal = deriveWaAgentSignal(waTasks, agentStatus)
   const agentDismissible = agentSignal?.tone === 'error' || agentSignal?.tone === 'stopped'
@@ -441,6 +496,17 @@ export function WhatsAppView() {
                     <span className="cdx-wa__contact-name">{selectedContact.name}</span>
                     <span className="cdx-wa__convo-jid">{selectedContact.display ?? prettyJid(selectedContact.jid)}</span>
                   </div>
+                  <WaStepsRail task={latestWaTask} />
+                  <button
+                    type="button"
+                    className="cdx-wa__learning-chip"
+                    aria-label="What Codexa has learned about this contact — opens a read-only panel"
+                    aria-expanded={learningOpen}
+                    onClick={() => setLearningOpen((v) => !v)}
+                  >
+                    <Info size={13} aria-hidden="true" />
+                    <span>Learning</span>
+                  </button>
                   <Button
                     size="xs"
                     variant={selectedContact.paused ? 'solid' : 'ghost'}
@@ -452,6 +518,80 @@ export function WhatsAppView() {
                       : (selectedContact.paused ? 'Resume agent' : 'Pause agent')}
                   </Button>
                 </div>
+                {learningOpen && selectedContact && (
+                  <div className="cdx-wa__learning-drawer" role="dialog" aria-label="What Codexa has learned about this contact">
+                    <div className="cdx-wa__learning-head">
+                      <span className="cdx-wa__learning-title">What Codexa knows about {selectedContact.name}</span>
+                      <button type="button" className="cdx-wa__learning-close" aria-label="Close" onClick={() => setLearningOpen(false)}>
+                        <X size={13} />
+                      </button>
+                    </div>
+                    <div className="cdx-wa__learning-body">
+                      {learningLoading && <p className="cdx-wa__learning-empty">Loading what was learned…</p>}
+                      {!learningLoading && learning && (
+                        <>
+                          <section>
+                            <h4>Profile</h4>
+                            {learning.profile ? (
+                              <ul className="cdx-wa__learning-list">
+                                {learning.profile.name && <li><span>Name:</span>{learning.profile.name}</li>}
+                                {learning.profile.callThem && <li><span>Called:</span>{learning.profile.callThem}</li>}
+                                {learning.profile.relation && <li><span>Relation:</span>{learning.profile.relation}</li>}
+                                {learning.profile.notes && <li><span>Notes:</span>{learning.profile.notes}</li>}
+                              </ul>
+                            ) : (
+                              <p className="cdx-wa__learning-empty">Nothing saved yet.</p>
+                            )}
+                          </section>
+                          <section>
+                            <h4>Notes in this chat <small>(scoped to this conversation only)</small></h4>
+                            {learning.notes.length === 0 ? (
+                              <p className="cdx-wa__learning-empty">Nothing written yet — the proxy learns from delivered turns.</p>
+                            ) : (
+                              <ul className="cdx-wa__learning-list">
+                                {learning.notes.map((n) => (
+                                  <li key={n.id}>
+                                    <span>{n.label ?? 'note'}:</span>
+                                    {n.text}
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </section>
+                          {learning.lastLearned ? (
+                            <p className="cdx-wa__learning-meta">Last learned {new Date(learning.lastLearned).toLocaleString()}</p>
+                          ) : null}
+                        </>
+                      )}
+                      {!learningLoading && !learning && (
+                        <p className="cdx-wa__learning-empty">Nothing learned yet for this chat.</p>
+                      )}
+                    </div>
+                    <div className="cdx-wa__learning-foot">
+                      <button
+                        type="button"
+                        className="cdx-wa__learning-forget"
+                        disabled={forgetting}
+                        onClick={() => {
+                          const answer = window.confirm(
+                            `Forget everything Codexa has learned about ${selectedContact.name}?\n\nClears this chat's scoped notes and the saved profile for this person. This is irreversible.`
+                          )
+                          if (!answer) return
+                          setForgetting(true)
+                          forgetContact(selectedContact.jid)
+                            .then(() => {
+                              setLearning(null)
+                              pushToast(`Forgot everything about ${selectedContact.name}.`, 'success')
+                            })
+                            .catch((err) => pushToast(`Couldn't forget this contact: ${errorText(err, 'failed')}`, 'error'))
+                            .finally(() => setForgetting(false))
+                        }}
+                      >
+                        {forgetting ? 'Forgetting…' : 'Forget everything about this person'}
+                      </button>
+                    </div>
+                  </div>
+                )}
                 {selectedContact.quarantined && (
                   <div className="cdx-wa__quarantine-banner">
                     <ShieldOff size={14} />

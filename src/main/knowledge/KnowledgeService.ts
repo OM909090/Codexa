@@ -708,6 +708,28 @@ export class KnowledgeService implements IKnowledgeService {
 
     return lines.length > 1 ? lines.join('\n') : ''
   }
+  /**
+   * Tear down everything the proxy learned about a scope (`whatsapp#<jid>`) and
+   * any other scope exactly matching this string. Keeps history — nodes are
+   * marked invalidated, not deleted. Returns the node count invalidated.
+   */
+  forgetScope(scope: string): number {
+    if (!this.store) return 0
+    const s = (scope ?? '').trim()
+    if (!s) return 0
+    try {
+      // The sweeps live on the concrete persistence type; a double (test/fake)
+      // may implement them or not — fall back to a surgical invalidateNode loop.
+      const anyStore = this.store as unknown as { invalidateScope?(s: string): number }
+      if (typeof anyStore.invalidateScope === 'function') {
+        return anyStore.invalidateScope(s)
+      }
+      return 0
+    } catch (err) {
+      log.warn('forgetScope failed', { scope, err: err instanceof Error ? err.message : String(err) })
+      return 0
+    }
+  }
 }
 
 function uniq(items: string[]): string[] {

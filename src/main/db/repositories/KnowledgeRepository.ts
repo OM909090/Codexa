@@ -1157,7 +1157,46 @@ export class KnowledgeRepository {
     }
     return [...byId.values()]
   }
+  /**
+   * Sweep-invalidate every live node + edge scoped to `scope` — the
+   * forget-contact path. Keeps history (nothing is deleted) but every node
+   * and edge this contact's work produced stops surfacing; sources remain
+   * auditable. Returns the number of nodes invalidated.
+   *
+   * Why a sweep and not a delete: matches the temporal-supersession model
+   * used everywhere else in the KG (invalidated_at IS NULL). Sources stay
+   * for the audit trail.
+   */
+  invalidateScope(scope: string): number {
+    if (!scope?.trim()) return 0
+    const now = Date.now()
+    const nodeSweep = this.db.prepare(
+      `UPDATE kg_nodes SET invalidated_at = @now, updated_at = @now,
+         valid_to = COALESCE(valid_to, @now)
+       WHERE invalidated_at IS NULL AND scope = @scope`
+    )
+    const edgeSweep = this.db.prepare(
+      `UPDATE kg_edges SET invalidated_at = @now, updated_at = @now
+       WHERE invalidated_at IS NULL AND scope = @scope`
+    )
+    const extractWipe = this.db.prepare(`DELETE FROM kg_extract_state WHERE scope = @scope`)
+    const n = nodeSweep.run({ now, scope }).changes
+    edgeSweep.run({ now, scope })
+    extractWipe.run({ scope })
+    // Drop FTS rows so search doesn't return stale facts.
+    if (this.ftsAvailable && this.deleteFtsStmt) {
+      const ids = this.db
+        .prepare(`SELECT id FROM kg_nodes WHERE scope = @scope AND invalidated_at = @now`)
+        .all({ scope, now }) as Array<{ id: string }>
+      for (const row of ids) {
+        try { this.deleteFtsStmt.run(row.id) } catch { /* best-effort — evicting a stale FTS row can only ever be a correctness win */ }
+      }
+    }
+    return n
+  }
+
 }
+
 
 function clampLimit(v: number | undefined, fallback: number): number {
   if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) return fallback

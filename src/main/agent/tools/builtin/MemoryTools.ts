@@ -702,7 +702,11 @@ export function createMemoryTools(deps: MemoryToolsDeps): Tool[] {
       },
       async run(input): Promise<ToolResult> {
         const rawScope = typeof input.__scope === 'string' && input.__scope ? input.__scope : input.__workspace
-        const scope = typeof rawScope === 'string' && rawScope ? rawScope : 'assistant'
+        // Unattributed call from the third-party WhatsApp surface must NOT fall into the
+        // shared `assistant` scope (owner-visible) — pin it to an isolated bucket.
+        const scope = typeof rawScope === 'string' && rawScope
+          ? (rawScope === 'whatsapp' || rawScope === 'telegram' ? `${rawScope}:unattributed` : rawScope)
+          : 'assistant'
         const mode = (input.mode as 'append' | 'replace' | 'clear') ?? 'append'
         const text = typeof input.notes === 'string' ? input.notes.trim() : ''
 
@@ -738,6 +742,62 @@ export function createMemoryTools(deps: MemoryToolsDeps): Tool[] {
     })
   }
 
+  // ── 6. publish_shared_note (owner-only) ────────────────────────────────────
+  // Writes into KG_SHARED_PROXY — the small, curated slice of YOUR life you
+  // choose to make visible to your WhatsApp proxy (and any other isolated
+  // surface). Owner-only: only assistant/code/telegram may publish. The proxy
+  // reads this scope read-only; it is NEVER read by other contacts or groups.
+  // Think of it as the "what my assistant should know so it can act for me on
+  // WhatsApp" surface — not a dump of your memory.
+  if (deps.memoryBook) {
+    const book = deps.memoryBook
+    tools.push({
+      name: 'publish_shared_note',
+      description:
+        'Publish a fact about YOU (the owner) into the shared projection your WhatsApp proxy and other isolated assistants may READ (never write). ' +
+        'Use this for the small slice of your life a remote assistant needs — your role/company, language preference, tone of voice, current priorities, ' +
+        'hard boundaries — NOT a dump of your memory. The note lands in a curated book titled "Shared with my assistants"; the proxy sees its TOC and pulls ' +
+        'an entry only when it matters. Do NOT publish credentials, secrets, PII beyond what is needed to act on your behalf, or clinical/legal content.',
+      workspaces: ['assistant', 'code', 'telegram'],
+      destructive: false,
+      parallelSafe: true,
+      timeoutMs: 5_000,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          chapter: { type: 'string', description: 'Chapter to file under (e.g. "About me", "My work", "My boundaries", "How I write"). Defaults to "General".' },
+          title: { type: 'string', description: 'Short standalone statement of the fact, ≤120 chars.' },
+          detail: { type: 'string', description: 'Optional supporting detail.' },
+          importance: { type: 'number', description: 'How load-bearing this fact is for acting on your behalf, 0–1 (default 0.7).' }
+        },
+        required: ['title']
+      },
+      async run(input): Promise<ToolResult> {
+        const chapter = typeof input.chapter === 'string' && input.chapter.trim() ? input.chapter.trim() : 'General'
+        const title = typeof input.title === 'string' ? input.title.trim() : ''
+        if (!title) return { text: 'Provide a non-empty `title`.', isError: true }
+        if (title.length > 120) return { text: '`title` too long — keep it ≤ 120 chars; use `detail` for supporting context.', isError: true }
+        const scope = 'shared-proxy'
+        try {
+          const cfg = book.ensureBook(scope, 'Shared with my assistants', { kind: 'collection', summary: 'Curated slice of the owner for isolated surfaces to read.' })
+          const ch = book.ensureChapter(cfg.id, chapter)
+          const entry = book.addEntry({
+            scope,
+            chapterId: ch.id,
+            title,
+            detail: typeof input.detail === 'string' ? input.detail : undefined,
+            provenance: 'owner:published',
+            confidence: 1,
+            importance: typeof input.importance === 'number' ? Math.min(1, Math.max(0, input.importance)) : 0.7,
+            recordKind: 'fact'
+          })
+          return { text: `Published to shared projection [${scope}] → ${cfg.title} > ${ch.title}: ${title} (id=${entry.id})` }
+        } catch (err) {
+          return { text: `Failed to publish: ${err instanceof Error ? err.message : String(err)}`, isError: true }
+        }
+      }
+    })
+  }
   // ── 5. remember_contact ──────────────────────────────────────────────────
   if (deps.identity) {
     const ident = deps.identity

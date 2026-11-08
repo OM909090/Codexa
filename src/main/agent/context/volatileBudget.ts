@@ -17,6 +17,8 @@ import type { ITokenService } from '../../provider/TokenService'
 /** The volatile block kinds, in priority order (highest kept first). */
 export type VolatileBlockKind =
   | 'identity'
+  | 'dossier'
+  | 'sharedproxy'
   | 'plan'
   | 'notes'
   | 'digest'
@@ -51,19 +53,27 @@ export type VolatileBlockKind =
  */
 const PRIORITY: Record<VolatileBlockKind, number> = {
   identity: 1,
-  plan: 2,
-  notes: 3,
-  digest: 4,
+  // Dossier is the external-surface contact profile — same rank as identity
+  // (who you are talking to). Kept adjacent so budget trims never prefer a
+  // global store over a third-party chat's notes here.
+  dossier: 2,
+  // The owner-published shared projection — the small slice of the owner's
+  // life the proxy may read. Ranked just below the contact dossier so a tight
+  // budget still keeps the contact's own facts over the owner's projection.
+  sharedproxy: 3,
+  plan: 4,
+  notes: 5,
+  digest: 6,
   // The memory-book INDEX (§5.4): the navigational table of contents the agent
   // consults before checking out detail. Ranked above the knowledge slice —
   // the index is what makes the first response grounded even when the full
   // recall blocks lose the budget race.
-  memorybook: 5,
-  knowledge: 6,
-  profile: 7,
-  experience: 8,
-  recipe: 9,
-  skill: 10
+  memorybook: 7,
+  knowledge: 8,
+  profile: 9,
+  experience: 10,
+  recipe: 11,
+  skill: 12
 }
 
 /** A candidate volatile block plus the rendered text used for token accounting. */

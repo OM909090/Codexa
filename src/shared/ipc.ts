@@ -166,6 +166,29 @@ export const IPC = {
   gitRestore: 'git:restore',
   /** The HEAD version of a file — the "before" side of a working-tree diff. */
   gitHead: 'git:head',
+  // workspace Git (Source Control view)
+  gitRepoStatus: 'git:repo-status',
+  gitRepoBranches: 'git:repo-branches',
+  gitRepoLog: 'git:repo-log',
+  gitRepoAheadBehind: 'git:repo-ahead-behind',
+  gitRepoRemotes: 'git:repo-remotes',
+  gitRepoStashList: 'git:repo-stash-list',
+  gitRepoTags: 'git:repo-tags',
+  gitRepoCompare: 'git:repo-compare',
+  gitRepoBlame: 'git:repo-blame',
+  gitRepoSetStaged: 'git:repo-set-staged',
+  gitRepoCommit: 'git:repo-commit',
+  gitRepoBranchCreate: 'git:repo-branch-create',
+  gitRepoCheckout: 'git:repo-checkout',
+  gitRepoBranchRename: 'git:repo-branch-rename',
+  gitRepoBranchDelete: 'git:repo-branch-delete',
+  gitRepoPush: 'git:repo-push',
+  gitRepoPull: 'git:repo-pull',
+  gitRepoFetch: 'git:repo-fetch',
+  gitRepoApplyPatch: 'git:repo-apply-patch',
+  gitRepoStashPush: 'git:repo-stash-push',
+  gitRepoStashPop: 'git:repo-stash-pop',
+  gitRepoStashDrop: 'git:repo-stash-drop',
   // per-workspace file store: list the workspace's central folder tree, and open
   // one of its files by path in the render pane (the right-side Files dock).
   workspaceFilesList: 'workspace:files-list',
@@ -227,6 +250,9 @@ export const IPC = {
   askRequest: 'ask:request',
   askRespond: 'ask:respond',
   askResolved: 'ask:resolved',
+  // welcome greeting & calendar context
+  welcomeGreeting: 'welcome:greeting',
+  welcomeSuggestions: 'welcome:suggestions',
   // whatsapp workspace
   whatsappConnect: 'whatsapp:connect',
   whatsappDisconnect: 'whatsapp:disconnect',
@@ -241,8 +267,16 @@ export const IPC = {
   whatsappState: 'whatsapp:state',
   whatsappContacts: 'whatsapp:contacts',
   whatsappMessage: 'whatsapp:message',
+  whatsappGetContactLearning: 'whatsapp:get-contact-learning',
+  whatsappForgetContact: 'whatsapp:forget-contact',
   /** Per-conversation context-window fill for the WhatsApp context bar. */
   whatsappContextUsage: 'whatsapp:context-usage',
+  /**
+   * Owner-only observability: the LAST agent turn for one conversation — tool
+   * calls, outcome, LOCAL token accounting and the external gate it ran under.
+   * Never carries message bodies, tool arguments or result text.
+   */
+  whatsappProbe: 'whatsapp:probe',
   // knowledge graph
   knowledgeGraph: 'knowledge:graph',
   knowledgeNode: 'knowledge:node',
@@ -291,6 +325,12 @@ export const IPC = {
    * this adds no push channel and no parallel notification path.
    */
   diagnosticsSnapshot: 'diagnostics:snapshot',
+  /**
+   * Control Room: native desktop-control engine status (Cua Driver) — enabled /
+   * running / MCP tools registered / driver version. Pull-only, same pattern as
+   * diagnostics — no new push channel.
+   */
+  computerUseStatus: 'computer-use:status',
   /**
    * Control Room: the retained agent-reported-issue ring (`report_issue`). Pull
    * getter; the live signal is `issueReported` below, so the Control Room
@@ -467,6 +507,110 @@ export interface WhatsAppContextUsage {
   usableContext?: number
   /** Whether a provider-measured usage calibrated the reading. */
   calibrated?: boolean
+}
+
+/** Owner-only view of what the proxy has learned about ONE WhatsApp contact —
+ *  profile lines the agent has saved about them and the notes it wrote scoped to
+ *  this chat (`whatsapp#<jid>`). Empty notes list + `profile: undefined` means
+ *  the proxy has not yet learned anything about this person (honest default). */
+export interface WhatsAppContactLearning {
+  jid: string
+  profile?: { name?: string; callThem?: string; relation?: string; notes?: string; updatedAt?: number }
+  notes: Array<{ id: string; label?: string; text: string; createdAt: number }>
+  /** ISO timestamp (ms, 0 when none) of the newest captured fact. */
+  lastLearned?: number
+}
+
+/**
+ * Owner-only observability for ONE WhatsApp conversation's most recent turn.
+ *
+ * ── What it is for ───────────────────────────────────────────────────────────
+ * The WhatsApp agent acts on a THIRD-PARTY's words with no human in the loop.
+ * "Which API/tool calls does it make?" was unanswerable from inside the app:
+ * the log shows fragments, the timeline shows a task, and nothing ties the two
+ * together. This DTO is the one record that does — the exact tool calls, their
+ * outcome, the LOCAL token estimate of the context that carried them, and the
+ * external gate the turn ran under.
+ *
+ * ── Privacy ─────────────────────────────────────────────────────────────────
+ * It deliberately carries NO message bodies, NO tool arguments, NO tool result
+ * text and NO JID on the wire. Everything is a counter, a duration, an outcome
+ * or a coarse class. The JID is matched in main and returned ONLY when the
+ * caller already knows it (the caller chose which conversation to inspect) —
+ * this getter is the same trust level as the contact list the OWNER reads.
+ */
+export interface WhatsAppTurnProbe {
+  jid: string
+  /** The task id of the turn the probe describes (absent ⇒ nothing yet). */
+  taskId?: string
+  /** What the turn actually was. */
+  turn?: {
+    kind: 'dm' | 'group'
+    /** 'contact' = an external person; 'owner' = the owner from his own phone;
+     *  'owner-instruction' = an owner-tagged instruction; 'relay' = the owner's
+     *  other agent delegated this turn; 'group' is implicit in `kind`. */
+    origin: 'contact' | 'owner' | 'owner-instruction' | 'relay'
+    /** The turn was dropped by a gate before an agent ran. */
+    skipped?: string
+    startedAt?: number
+    /** Milliseconds from turn start to the terminal event (done/error). */
+    durationMs?: number
+    /** The agent's final answer reached the chat (true) or was silenced. */
+    delivered?: boolean
+    terminal?: 'done' | 'error' | 'watchdog' | 'skipped'
+  }
+  /** Local (never provider-billed) token accounting for the turn. */
+  context?: {
+    systemPrompt: number
+    memory: number
+    skills: number
+    tools: number
+    mcp: number
+    contextWindow: number
+    compactionThreshold: number
+    contextBefore?: number
+    contextAfter?: number
+    /** Blocks that had content but lost the volatile budget race. */
+    omittedBlocks?: string[]
+  }
+  /** One row per TOOL CALL the turn made. Ordered by the order they ran. */
+  tools: WhatsAppTurnProbeTool[]
+  /** What reached the provider, in counts — never content. */
+  provider?: {
+    /** TOTAL input tokens reported by the provider on the last request. */
+    lastInputTokens?: number
+    /** TOTAL output tokens generated. */
+    lastOutputTokens?: number
+    /** Prompt tokens served from the provider cache. */
+    cachedTokens?: number
+    /** Requests made during the turn (compaction summarizer excluded). */
+    requests?: number
+  }
+  /** The approval/external-drive posture this turn ran under. */
+  policy: {
+    /** WORKSPACE_AUTONOMY.whatsapp ('owner' | 'deny' | 'prompt'). */
+    autonomy: 'prompt' | 'owner' | 'deny'
+    /** true ⇒ no human could be put in front of a destructive tool call. */
+    noHumanInTheLoop: boolean
+    /** The contact allowlist decision for this turn's sender. */
+    allowlisted: boolean
+    /** The turn ran under the external (third-party) surface boundary. */
+    externalSurface: boolean
+  }
+}
+
+/** One tool call made during a WhatsApp turn — counts, never payloads. */
+export interface WhatsAppTurnProbeTool {
+  name: string
+  /** Milliseconds between the tool call the model made and its result. */
+  ms?: number
+  isError: boolean
+  /** Size of the result text the model receives (characters, not bytes). */
+  resultChars: number
+  /** True when the tool returned images (they then ride the next request). */
+  images: number
+  /** MCP tools are round trips to a second process — counted separately. */
+  viaMcp: boolean
 }
 
 /**
@@ -748,6 +892,15 @@ export interface Episode {
   /** Short deterministic summary built from the trail (no LLM). */
   summary: string
   createdAt: number
+}
+
+/** Welcome greeting and daily calendar context. */
+export interface WelcomeGreeting {
+  greeting: string
+  date: string
+  subtext?: string
+  eventsCount?: number
+  calendarSummary?: string
 }
 
 /** Persisted token/cost totals for one workspace within a bucket (e.g. a month). */
@@ -1450,6 +1603,10 @@ export interface CodexaApi {
   /** Delete a session. Its content is mapped into the knowledge graph FIRST so
    *  nothing the agent learned is lost, then the transcript is removed. */
   deleteSession(sessionId: string): Promise<void>
+  /** Get personalized greeting and calendar context for the welcome screen. */
+  getWelcomeGreeting(): Promise<WelcomeGreeting>
+  /** Get dynamic agent-generated starter prompt suggestions based on context, calendar, and recent work. */
+  getWelcomeSuggestions(): Promise<string[]>
   getUsageTotal(): Promise<UsageSummary>
   /** Cumulative token usage for one session. */
   getSessionUsage(sessionId: string): Promise<UsageSummary>
@@ -1585,6 +1742,30 @@ export interface CodexaApi {
   gitRestore(root?: string, path?: string): Promise<{ success: boolean; message: string }>
   /** The HEAD version of a file (the "before" side of the working-tree diff). */
   gitHeadContent(root: string, path: string): Promise<string>
+  /** Source Control view operations. */
+  gitRepoStatus(root?: string): Promise<import('./gitTypes').GitStatusEntry[]>
+  gitRepoBranches(root?: string): Promise<import('./gitTypes').GitBranches>
+  gitRepoLog(root?: string, limit?: number, skip?: number): Promise<import('./gitTypes').GitLogEntry[]>
+  gitRepoAheadBehind(root?: string): Promise<import('./gitTypes').GitAheadBehind>
+  gitRepoRemotes(root?: string): Promise<import('./gitTypes').GitRemoteInfo[]>
+  gitRepoStashList(root?: string): Promise<import('./gitTypes').GitStashEntry[]>
+  gitRepoTags(root?: string): Promise<import('./gitTypes').GitTag[]>
+  gitRepoCompare(root: string, base?: string): Promise<import('./gitTypes').GitBranchCompare>
+  gitRepoBlame(root: string, path: string, maxLines?: number): Promise<import('./gitTypes').GitBlameLine[]>
+  gitRepoSetStaged(root: string, path: string, staged: boolean): Promise<import('./gitTypes').GitCommitResult>
+  gitRepoCommit(root: string, message: string): Promise<import('./gitTypes').GitCommitResult>
+  gitRepoBranchCreate(root: string, name: string): Promise<import('./gitTypes').GitCommitResult>
+  gitRepoCheckout(root: string, name: string, create?: boolean): Promise<import('./gitTypes').GitCommitResult>
+  gitRepoBranchRename(root: string, oldName: string, newName: string): Promise<import('./gitTypes').GitCommitResult>
+  gitRepoBranchDelete(root: string, name: string, force?: boolean): Promise<import('./gitTypes').GitCommitResult>
+  gitRepoPush(root: string): Promise<import('./gitTypes').GitCommitResult>
+  gitRepoPull(root: string): Promise<import('./gitTypes').GitCommitResult>
+  gitRepoFetch(root: string): Promise<import('./gitTypes').GitCommitResult>
+  /** mode: 'worktree' (default) writes to disk; 'cached' stages only; 'index' does both. */
+  gitRepoApplyPatch(root: string, patch: string, mode?: 'worktree' | 'cached' | 'index'): Promise<import('./gitTypes').GitApplyPatchResult>
+  gitRepoStashPush(root: string, message?: string): Promise<import('./gitTypes').GitCommitResult>
+  gitRepoStashPop(root: string): Promise<import('./gitTypes').GitCommitResult>
+  gitRepoStashDrop(root: string, index: number): Promise<import('./gitTypes').GitCommitResult>
   /** List the per-workspace central file store (the workspace's dedicated data
    *  folder) as a tree — powers the right-side Files dock. Resolved server-side
    *  so the renderer never needs the absolute root. */
@@ -1730,6 +1911,21 @@ export interface CodexaApi {
    *  session window is used. Pair `inputTokens` with the active model's window
    *  (from {@link useContextWindow}) for the percentage. */
   whatsappContextUsage(): Promise<WhatsAppContextUsage[]>
+  /**
+   * Owner-only observability of the LAST turn in one conversation: the tool
+   * calls made, their outcome and cost, the LOCAL token estimate, and the
+   * external gate the turn ran under. Carries no message bodies, tool
+   * arguments or result text. Returns a probe with `tools: []` when no turn
+   * has run yet in this process.
+   */
+  getWhatsAppProbe(jid: string): Promise<WhatsAppTurnProbe>
+  /** Owner-only read of what the proxy has learned about ONE contact — profile
+   *  lines saved, scoped notes the proxy wrote. Empty/no-profile response means
+   *  the proxy has learned nothing yet (honest default). */
+  getWhatsAppContactLearning(jid: string): Promise<WhatsAppContactLearning | null>
+  /** Owner-only hard forget: wipes the contact's per-scope notes/profile
+   *  (the proxy is re-anchored to the first message next time it sees them). */
+  whatsappForgetContact(jid: string): Promise<void>
   onWhatsAppState(cb: (s: WhatsAppState) => void): Unsub
   onWhatsAppContacts(cb: (c: WhatsAppContact[]) => void): Unsub
   onWhatsAppMessage(cb: (m: WhatsAppMessage) => void): Unsub
@@ -1827,6 +2023,13 @@ export interface CodexaApi {
    * refresh it off the existing `app:error` push rather than polling.
    */
   getDiagnostics(): Promise<DiagnosticsSnapshot>
+  /**
+   * Control Room: read-only native desktop-control engine status snapshot
+   * (Cua Driver) — enabled / running / MCP tools registered / driver version.
+   * Optional so older preload bridges keep compiling; the Control Room treats
+   * absence as "unknown" rather than an all-clear.
+   */
+  getComputerUseStatus?(): Promise<{ enabled: boolean; running: boolean; mcpConnected: boolean; driverVersion: string }>
   /**
    * Control Room: the retained agent-reported issues (`report_issue`), newest
    * first. Pull-only — seed on open, then re-pull off {@link onIssueReported}.

@@ -2,7 +2,7 @@ import { createLogger } from '@shared/logger'
 import type { WorkspaceId } from '@shared/types'
 import type { DatabaseService } from '../core/DatabaseService'
 import { MemoryLibraryRepository, type BookRow, type BookSummary, type BranchRow, type ChapterRow, type EntryRow } from '../db/repositories/MemoryLibraryRepository'
-import { permittedScopes } from './scopeResolver'
+import { permittedScopes, SHARED_PROXY } from './scopeResolver'
 import { report } from '../core/ErrorReporter'
 
 const log = createLogger('knowledge:memory-book')
@@ -113,7 +113,14 @@ export interface IMemoryBookService {
   // ── reads ──────────────────────────────────────────────────────────────────
   getLibrary(scope: string): MemoryLibrary
   /** The compact table of contents injected into the system prompt. */
-  renderIndex(scope: string): string
+  renderIndex(scope: string, opts?: { maxBooks?: number }): string
+  /**
+   * The owner-published shared projection — a curated slice of the owner's
+   * life the WhatsApp proxy may read (never write). Rendered with a provenance
+   * banner so the proxy knows this is the OWNER's curated projection, not the
+   * owner's raw memory. Empty string when the owner has published nothing.
+   */
+  renderSharedProxyIndex(): string
   /** Load the appropriate library for a workspace/contact/group. */
   bootstrap(opts: { workspace: WorkspaceId | string; contactId?: string; groupId?: string }): MemoryLibrary | null
 
@@ -152,7 +159,6 @@ const DEFAULT_CHAPTER = 'General'
  * the ones an agent created but has not yet written anything into.
  */
 const TOC_MAX_BOOKS = 40
-
 export class MemoryBookService implements IMemoryBookService {
   private readonly repo: MemoryLibraryRepository
   /** Short TTL cache — a turn reads the TOC more than once. */
@@ -660,13 +666,14 @@ export class MemoryBookService implements IMemoryBookService {
    * pulls exactly those entries with `read_memory_book`. That is what keeps a
    * growing library from crowding out real context.
    */
-  renderIndex(scope: string): string {
+  renderIndex(scope: string, opts?: { maxBooks?: number }): string {
     const lib = this.getLibrary(scope)
     if (lib.books.length === 0) return ''
 
     // Busiest books first, so the cap keeps what actually holds knowledge.
     const ranked = [...lib.books].sort((a, b) => b.entryCount - a.entryCount || a.title.localeCompare(b.title))
-    const shown = ranked.slice(0, TOC_MAX_BOOKS)
+    const maxBooks = Math.min(TOC_MAX_BOOKS, Math.max(1, Math.floor(opts?.maxBooks ?? TOC_MAX_BOOKS)))
+    const shown = ranked.slice(0, maxBooks)
     const hidden = ranked.length - shown.length
 
     const lines: string[] = [`## Memory library: ${scope}`, '']
@@ -681,6 +688,37 @@ export class MemoryBookService implements IMemoryBookService {
     }
     lines.push('')
     lines.push('This is the table of CONTENTS, not the facts. Use read_memory_book with a book or chapter to pull the entries you need.')
+    return lines.join('\n')
+  }
+  /**
+   * The owner-published projection — a small, curated slice of the owner's
+   * life the proxy may read (never write). Rendered with a provenance banner
+   * so the proxy treats it as the OWNER's words, not its own recall.
+   * Empty string when the owner has published nothing.
+   */
+  renderSharedProxyIndex(): string {
+    const lib = this.getLibrary(SHARED_PROXY)
+    if (lib.books.length === 0) return ''
+    const lines: string[] = [
+      '## What your owner has shared with you (read-only, curated by them)',
+      '',
+      'This is a SMALL, owner-curated projection — the owner chose to publish these facts for you to read. ' +
+        'They are NOT the owner\'s full memory; do not extrapolate beyond what is listed. ' +
+        'Use `read_memory_book` with book/chapter to pull a specific entry.',
+      ''
+    ]
+    for (const b of lib.books) {
+      // Supersede/revive nothing here — render what is current.
+      const liveChapters = b.chapters.filter((c) => c.entries.length > 0)
+      if (liveChapters.length === 0) continue
+      lines.push(`▸ ${b.title} [${b.kind}]`)
+      for (const c of liveChapters) {
+        lines.push(`    • ${c.title} (${c.entries.length})`)
+      }
+    }
+    if (lines.length === 3) return ''
+    lines.push('')
+    lines.push('These entries are the owner\'s voice. Quote them as such — do not paraphrase them into your own claims about the owner.')
     return lines.join('\n')
   }
 

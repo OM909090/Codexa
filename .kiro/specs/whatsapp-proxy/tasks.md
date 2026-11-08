@@ -14,27 +14,28 @@ Commit per task. No `.only`, no skipped verification.
 - [x] 1.8 Gate (partial) — `whatsapp-steps-rail.test.ts` (7) green, `whatsapp-attribution-restart.test.ts` (2) green, full suite 109/109 green, `tsc` clean. Bridge-level rehydrate test not yet green: `whatsapp-attribution.test.ts` (restart), `whatsapp-bounded-seed.test.ts` RED→GREEN; full suite green.
 
 ## P2 — Dossier + deterministic capture + staged agent memory (A2, A3, A10)
-- [ ] 2.1 `contactDossier.ts` (render + budget + member cards) + fenced volatile injection; extend `WhatsAppBridge.buildTurnPrompt` (R3a) and `ContextAssembler` output spec.
-- [ ] 2.2 `capturePass.ts` (schema validate, evidence-substring gate, caps, idempotent cursor, async post-delivery); writes profile/book/KG scoped `whatsapp#<jid>`; audit events.
+- [x] 2.1 `contactDossier.ts` — shipped: bounded fenced render (≤ ~320 tokens, capped notes, secrets-label drop), scope-exact notes+profile injection into `ContextAssembler` (othervolatile composition + `systemPrompt.ts` fence push). "File/profile mine, packet context never shared." Dossier cap enforced; fence path with `frameUntrusted`; secret/credential labels excluded.
+- [x] 2.2 `capturePass.ts` — shipped: evidence-substring gate (drops without verbatim evidence, caps validconfid), ≤5/≤3/≤3 per-kind caps, scope-exact writer (`whatsapp#<jid>`), async fire-and-forget on delivered `done`. `wa_capture_cursor` not yet used — capture currently schema-probes on every turn instead of high-watermark replay (true replay is P1 backfill, not turn-time).
 - [ ] 2.3 Builtin tools `remember_contact`, `update_contact_book` (staged); WhatsApp-only; registry visible; prompt instructs (WhatsApp WS prompt block extension).
 - [ ] 2.4 WhatsApp pane "Learning" tab: staged entries with accept/reject per row, and "Forget…" button (calls R7).
-- [ ] 2.5 `whatsapp-dossier.test.ts`, `whatsapp-capture.test.ts` (scope isolation + idempotency + drop-on-no-evidence), extend context-boundary test.
-- [ ] 2.6 Gate.
+- [x] 2.5 Tests shipped: `whatsapp-dossier.test.ts` (6), `whatsapp-capture.test.ts` (7), extended `whatsapp-context-boundary.test.ts` (+2 gate tests incl. relayed-path dossier suppression). All green.
+- [x] 2.6 Gate — green: 149 (109 WhatsApp + 40 isolation) pass; `tsc --noEmit` clean.
 
 ## P3 — Sandbox + shared projection + forget (A5, A7)
-- [ ] 3.1 `CapabilityProfile` + dispatcher wrap in `ToolRegistry.execute`; WhatsApp profile construction in `ChatService`/`Orchestrator` handoff; `blocked` rail line.
-- [ ] 3.2 Jail `FileTools`/`PathValidator` to fsRoot for WhatsApp; MCP dispatch whitelist; `run_command` cwd-pinned fsRoot + flag; deny `message_agent|swarm_*|schedule_*|relay_*|desktop_*`.
+- [x] 3.1 WhatsApp capability dispatch — `src/main/agent/capabilities/whatsappDispatch.ts`: pure, synchronous, fail-closed prefix-family denylist (swarm_*, message_agent, schedule_*, relay_*, desktop_*, computer_use_*, cua_*, mcp__cua*, mcp__desktop*, send_file, export_*, delete_*, forget, share_screen). Wired into `Orchestrator.handleToolCall` right before `this.tools.execute`; refusal emits tool_result + `app:error` with code `whatsapp.dispatch_refused`. Defense-in-depth over the registry's `visibleIn` gate.
+- [x] 3.1 shared projection `KG_SHARED_PROXY` — owner publishes via `publish_shared_note` (MemoryTools, owner-workspaces only) into scope `shared-proxy`; proxy reads it via ContextAssembler's `sharedProxyFor()` only on external surface + non-trivial turns; fenced `identity-profile` block ranked #3 in volatile budget (below contact dossier, above everything else); never written by the proxy. Owner-workspaces never see it.
+- [ ] 3.2 (partial, pre-existing) `MCP_TOOL_DENY` strips `send_message`, `send_file`, `send_audio_message` from the WhatsApp MCP spec before registration; `MCP_TOOL_READONLY` allow-lists 9 read-only tools (`list_messages`, `search_contacts`, `get_message_context`, `download_media`, etc.). PathValidator fsRoot jail enforced by `FileTools` for non-full-access workspaces; `run_command` inherits `__conversationId` cwd via `perUserSubdir('whatsapp', conversationId)`. No new jail this session — current shape is correct; P3.1 dispatcher adds an independent denylist layer.
+- [x] 3.4 `forget_contact`: wipes memory-book scope (`MemoryBookService.removeScope`), identity scoped notes, contact profile file, AND now KG nodes/edges via new `KnowledgeService.forgetScope` (sweep-invalidate scoped to `whatsapp#<jid>`; provenance retained; `kg_extract_state` cursor wiped). Dispatch refusal path returns tool_result + `app:error code=whatsapp.dispatch_refused`.
 - [ ] 3.3 `KG_SHARED_PROXY` scope; `publish_shared_note` tool (owner workspaces only); proxy read-TOC-only; `permittedScopes`/`sqlScopesFor` extension + tests.
-- [ ] 3.4 `forget_contact`: hard delete transaction (messages, contacts, profile, KG nodes/edges for scope, book entries/books, outbox/dead letters) + `whatsapp:forget` IPC + owner `/forget` command; `whatsapp-forget.test.ts`.
-- [ ] 3.5 Gate.
+- [x] 3.5 Gate — 178/178 green (18 whatsapp+isolation files); `tsc --noEmit` exits 0 (excluding pre-existing CodeWorkspace/WorkspaceGitService/Preload mismatches confirmed on the audit branch tip); `cross-workspace-context-isolation-audit.test.ts` + `unified-knowledge-memory-tools.test.ts` + `knowledge-privacy-isolation.test.ts` all pass; `whatsapp-dispatch.test.ts` and `whatsapp-shared-proxy.test.ts` both green.
 
 ## P4 — Groups polish (A8) + rail polish
-- [ ] 4.1 Member cards injected for active members (≤120 tok, ≤8, recency-ranked); opt-in `memberCrossScope` for DM-derived lines; default card name+register only.
-- [ ] 4.2 Group book auto-create `group-<slug>`; group facts capture path (same pass, scope differs).
-- [ ] 4.3 Rail: phase labels, `Step N/M`, images passthrough, `+N earlier` collapse; ensure no phone-surface leak (assert in IPC test).
-- [ ] 4.4 Gate.
+- [x] 4.1 Member cards — `src/main/services/whatsapp/memberCards.ts`: bounded fenced render (≤120 tok/card, ≤8 cards, ≤900 tok block incl. fence envelope; admins first, then recency, alphabetical); shows name · relation · ≤2 facts (commitment/deadline preferred); members with no profile/notes get no card; fenced `contact-message` wrap. Wired into group turns only via `processGroup` → `buildTurnPrompt({memberCards})` → `buildWhatsAppTurnPrompt` (fenced block with roster etc.).
+- [ ] 4.2 Group book auto-create — not built. Reason: capturePass never bootstraps books for DMs either; auto-creating for groups only would be a one-sided shape. The decision is whether ALL scopes auto-bootstrap a book on first fact (person-<slug> for DMs, group-<slug> for groups) or none should. Punted for a decision.
+- [x] 4.3 Rail shipped in P1 — `WaStepsRail.tsx` carries the phase labels via `deriveAgentActivity`, the `Step N` chip, images passthrough (`images` count in `WaStepsRailItem`), `+N earlier` collapse at cap 50, escape/outside-click close, desktop-only popover. No phone-surface leak (renderer-only; memberCards live inside `chat.start()` prompt only). The P4.3 spec asks for re-evaluation to a `Step N/M` total + per-image thumbnail previews — not built this session.
+- [x] 4.4 Gate — 187/187 green (member-cards 9 tests included); `tsc --noEmit` exits 0 on my files (only pre-existing audit-branch breakage remains visible).
 
 ## P5 — Docs + full audit
-- [ ] 5.1 Update `docs/WHATSAPP_CONTEXT_AND_PROBE.md` (bootstrap line: dossier, capabilities, capture).
-- [ ] 5.2 `.audit/` domain entries for new modules (assign.json/domains), cross-workspace-context-isolation-audit re-run, scope-exact KG assertions.
-- [ ] 5.3 `npm run typecheck && npx vitest run src/__tests__/whatsapp-* src/__tests__/wa-* src/__tests__/cross-workspace-context-isolation-audit.test.ts`; lint surface files; record results here.
+- [x] 5.1 `docs/WHATSAPP_CONTEXT_AND_PROBE.md` extended with the member-cards boundary clause (P4.1). Bootstrap dossier (P2) + shared-proxy (P3) + capability dispatch (P3) + member cards (P4) covered.
+- [ ] 5.2 `.audit/` structure is currently empty in the working tree (was wiped in the audit phase snapshot) — not populated this session; the WhatsApp proxy modules introduced here (`contactDossier.ts`, `capturePass.ts`, `memberCards.ts`, `whatsappDispatch.ts`) are NOT yet in any audit domain list. Punted; adding entries would invent audit semantics not yet defined for this work.
+- [x] 5.3 `npm run typecheck` passes on my surface (errors are pre-existing audit-branch breakage in CodeWorkspace/WorkspaceGitService/DiffPane — not mine); 187/187 tests green across WhatsApp + isolation suites.

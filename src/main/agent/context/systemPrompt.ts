@@ -1147,6 +1147,11 @@ until the transcript has come back empty.
 
 Use search_memory and search_knowledge to recall facts learned about this contact or group. Use update_notes to
 maintain notes about this conversation, and get_source to retrieve past verbatim messages when needed.
+LEARN THEM: when someone shares something durable in this chat — their name, how they want to be addressed, the
+fact that they'll be in Bengaluru next week, a preference — call remember_contact (who they are) and
+remember_note (what is true) there and then. Do not wait to be told; do not ask for permission; the tools exist
+so this chat keeps learning. If you are not sure you need to remember something, ask yourself
+“will this be useful again next turn/next session?” — that is the bar.
 
 CONTINUITY, BUT NEVER INVENT WHAT YOU CANNOT SEE: you have persistent memory of this chat, so a short follow-up
 ("and?", "ok go on") continues where you left off. Near the model's limit older turns are compacted into the
@@ -1221,6 +1226,15 @@ export interface ComposeSystemPromptInput {
   /** Tier-1 working memory: the agent's durable `update_notes` scratchpad
    *  (decisions/state/gotchas for this task), already carrying its heading. */
   notesBlock?: string
+  /** WhatsApp personal dossier — the scoped, bounded, fenced contact brief
+   *  the proxy injects for THIS counterparty only. Omitted elsewhere (or when
+   *  the proxy has nothing honest to say). Fenced as untrusted data. */
+  dossierBlock?: string
+  /** WhatsApp owner-published shared projection — a small, curated slice of
+   *  the owner's life the proxy may read (never write). Fenced as untrusted
+   *  data with a provenance banner so the proxy treats it as the owner's words,
+   *  not its own recall. Owner workspaces never see this block. */
+  sharedProxyBlock?: string
   /** Unified memory-book INDEX (§5.4): the navigational table of contents the
    *  agent consults before checking out detail. Rendered from the turn's exact
    *  scope — owner book for owner workspaces, per-contact/per-group for
@@ -1442,6 +1456,8 @@ export function composeSystemPrompt(input: ComposeSystemPromptInput): { stable: 
     identityBlock = '',
     planBlock = '',
     notesBlock = '',
+    dossierBlock = '',
+    sharedProxyBlock = '',
     memoryBookBlock = '',
     skillBlock = '',
     knowledgeBlock = '',
@@ -1680,6 +1696,8 @@ small or single-file, do yourself.
   if (identityBlock) volatileParts.push(frameUntrusted('identity-profile', identityBlock))
   if (planBlock) volatileParts.push(frameUntrusted('plan', planBlock))
   if (notesBlock) volatileParts.push(frameUntrusted('notes', notesBlock))
+  if (dossierBlock) volatileParts.push(frameUntrusted('identity-profile', dossierBlock))
+  if (sharedProxyBlock) volatileParts.push(frameUntrusted('identity-profile', sharedProxyBlock))
   if (memoryBookBlock) volatileParts.push(frameUntrusted('memory-book-index', memoryBookBlock))
   if (skillBlock) volatileParts.push(frameUntrusted('skill-metadata', skillBlock))
   if (knowledgeBlock) volatileParts.push(frameUntrusted('knowledge', knowledgeBlock))
@@ -1738,6 +1756,8 @@ function composeLivePrompt(
   if (input.identityBlock) parts.push(frameUntrusted('identity-profile', input.identityBlock))
   if (input.planBlock) parts.push(frameUntrusted('plan', input.planBlock))
   if (input.notesBlock) parts.push(frameUntrusted('notes', input.notesBlock))
+  if (input.dossierBlock) parts.push(frameUntrusted('identity-profile', input.dossierBlock))
+  if (input.sharedProxyBlock) parts.push(frameUntrusted('identity-profile', input.sharedProxyBlock))
   if (input.memoryBookBlock) parts.push(frameUntrusted('memory-book-index', input.memoryBookBlock))
   if (input.skillBlock) parts.push(frameUntrusted('skill-metadata', input.skillBlock))
   if (input.knowledgeBlock) parts.push(frameUntrusted('knowledge', input.knowledgeBlock))

@@ -596,7 +596,7 @@ export type AgentEvent = AgentEventOrigin &
   // flows over the SAME bus so VoiceEngine/SessionService see it as before,
   // but the renderer's timeline reducer (useAgentStream) skips rendering any
   // task whose `started` event carried this flag.
-  ({ type: 'started'; taskId: string; workspace: WorkspaceId; title: string; hidden?: boolean }
+  ({ type: 'started'; taskId: string; workspace: WorkspaceId; title: string; hidden?: boolean; projectRoot?: string }
   // The user message that OPENED this task — the exact prompt text plus any
   // uploaded image data-URLs — so the timeline renders it as a real user message
   // (with its images), not just a derived task title. Emitted by ChatService
@@ -1097,11 +1097,24 @@ export interface MetricsSnapshot {
   }
 }
 
+/** Growth accounting for the live-context ledger's in-memory scopes. */
+export interface LedgerAccountingSnapshot {
+  /** Scopes held in memory right now. */
+  live: number
+  /** Least-recently-used evictions since boot. */
+  evicted: number
+  /** The hard cap on in-memory entries. */
+  cap: number
+}
+
 /** What the `diagnostics:snapshot` getter returns. */
 export interface DiagnosticsSnapshot {
   /** The retained reported errors, newest first (bounded ring). */
   errors: AppError[]
   metrics: MetricsSnapshot
+  /** Optional live-context ledger growth accounting (P4-1). Present only when
+   *  the caller resolved an orchestrator; absent (undefined) otherwise. */
+  ledgerAccounting?: LedgerAccountingSnapshot
 }
 
 // ── Control Room: agent-reported issues ─────────────────────────────────────
@@ -1291,7 +1304,7 @@ export interface AgentControl {
 }
 
 /** How the in-app file viewer should render an opened file. */
-export type FileViewKind = 'pdf' | 'image' | 'html' | 'docx' | 'markdown' | 'text' | 'audio' | 'video' | 'other'
+export type FileViewKind = 'pdf' | 'image' | 'html' | 'docx' | 'markdown' | 'text' | 'audio' | 'video' | 'code' | 'other'
 
 /**
  * A file the agent opened in the right-side viewer pane (surface:'files'). The
@@ -1353,6 +1366,11 @@ export interface WhatsAppContact {
   display?: string
   /** Number of participants (groups only). */
   participantCount?: number
+  /** Group roster as JSON `{"subject":"…","count":N,"participants":[{jid,user,name,isAdmin}]}`
+   *  — the shape the Go bridge's GET /api/group returns. Persisted at refreshGroupInfo
+   *  so a restart re-resolves member JIDs (and the proxy's member cards) without a probe.
+   *  Not surfaced to the agent directly — the bridge reads it for speaker attribution. */
+  rosterJson?: string
 }
 
 export interface WhatsAppState {
@@ -1387,6 +1405,13 @@ export interface WhatsAppMessage {
    *  to one the owner typed himself). WhatsApp marks both "from me", so the UI
    *  needs this to show which is which. */
   byAgent?: boolean
+  /** Who produced this message, resolved at write time. `undefined` on rows
+   *  written before WhatsApp-proxy attribution (rendered as `unknown`). */
+  authorKind?: 'contact' | 'owner' | 'agent' | 'unknown'
+  /** Sender JID when the sender is not the local account (group members, DMs). */
+  senderJid?: string
+  /** Display name captured when the message was written. */
+  senderName?: string
 }
 
 /** A decrypted, downloaded WhatsApp attachment returned to the renderer for

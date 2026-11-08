@@ -110,7 +110,7 @@ type CapabilityProfile = {
 - New `wa_capture_cursor (jid TEXT PRIMARY KEY, last_wa_id TEXT, last_ts INTEGER)`.
 
 ## 4. Migration strategy
-v28: add columns + index `idx_wa_messages_author ON whatsapp_messages(jid, author_kind)`; backfill in one transaction chunked per 1000 rows; `wa_capture_cursor` create; no data rewrite for outbound rows (classified by origin).
+v39 (shipped): add columns + index `idx_wa_messages_author ON whatsapp_messages(jid, author_kind)`; backfill in one transaction chunked per 1000 rows; `wa_capture_cursor` create; no data rewrite for outbound rows (classified by origin).
 
 ## 5. Test matrix (maps to A1–A10)
 New files: `whatsapp-attribution.test.ts`, `whatsapp-capture.test.ts`, `whatsapp-dossier.test.ts`, `whatsapp-capability.test.ts`, `whatsapp-steps-rail.test.tsx` (render test, mocked IPC), `whatsapp-forget.test.ts`, `whatsapp-bounded-seed.test.ts`. Extend `whatsapp-context-boundary.test.ts` for dossier + member-cards assertions. Reuse existing harnesses (`makeAssembler` mocks; `buildWhatsAppTurnPrompt` pure inputs).

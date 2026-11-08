@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { WhatsAppContact, WhatsAppMessage, WhatsAppState } from '@shared/types'
+import type { WhatsAppContactLearning } from '@shared/ipc'
 import { swallow } from '@shared/swallow'
 import { codexa, hasBridge } from '../lib/api'
 
@@ -84,6 +85,19 @@ export function useWhatsApp() {
     const failed = [s, c].find((r): r is PromiseRejectedResult => r.status === 'rejected')
     if (failed) throw failed.reason
   }, [])
+  /** Owner-only fetch of what the proxy has learned about ONE contact — the
+   *  profile it holds + the notes it wrote scoped to THIS chat. Read BARE
+   *  (no side effects); renders in the pane's Learning drawer. */
+  const getContactLearning = useCallback(async (jid: string): Promise<WhatsAppContactLearning | null> => {
+    if (!hasBridge) return null
+    return codexa.getWhatsAppContactLearning(jid)
+  }, [])
+  /** Owner-only action: hard-forget the proxy's knowledge of ONE contact —
+   *  scoped notes + per-contact profile wiped. No undos. */
+  const forgetContact = useCallback(async (jid: string): Promise<void> => {
+    if (!hasBridge) return
+    await codexa.whatsappForgetContact(jid)
+  }, [])
 
   /**
    * Load a thread's persisted history from disk and merge it under the live
@@ -98,5 +112,5 @@ export function useWhatsApp() {
     setMessages((prev) => ({ ...prev, [jid]: history.slice(-MAX_PER_JID) }))
   }, [])
 
-  return { state, contacts, messages, connect, disconnect, setPaused, setAutoReply, refresh, loadHistory }
+  return { state, contacts, messages, connect, disconnect, setPaused, setAutoReply, refresh, loadHistory, getContactLearning, forgetContact }
 }
