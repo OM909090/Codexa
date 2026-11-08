@@ -180,6 +180,9 @@ export const KEYS = {
   /** MCP capability discovery (registry mirror + probe + gated install). */
   mcpDiscovery: 'agent.mcpDiscovery',
   appIndexer: 'system.appIndexer',
+  /** Native desktop-control engine (Cua Driver MCP). Registered so IPC can
+   *  serve the Control Room a read-only status snapshot. */
+  computerUse: 'system.computerUse',
   /** Live runtime: the event-sourced background-task store. */
   liveTasks: 'live.tasks',
   /** Live runtime: runs background tasks; the Orchestrator's live hooks. */
@@ -432,6 +435,10 @@ export interface ProviderCallOptions {
    * Independent of `priority`: a background TASK is still the owner's work.
    */
   patience?: 'interactive' | 'background'
+  /** For capture/debug labeling only — which workspace issued this call. */
+  workspace?: string
+  /** For capture/debug labeling only — the run's task id. */
+  taskId?: string
 }
 
 export interface IProviderService {
@@ -673,6 +680,13 @@ export interface IOrchestrator {
   contextStateForSession?(sessionId: string): ContextState | null
   /** The latest live-context reading for one memory scope (e.g. `whatsapp#<jid>`). */
   contextStateForScope?(scope: string): ContextState | null
+  /**
+   * Growth accounting for the live-context ledger's in-memory scopes (P4-1) —
+   * how many are held now, how many were evicted since boot, and the cap.
+   * Optional so lightweight doubles remain valid; the diagnostics snapshot
+   * omits the field when absent.
+   */
+  ledgerAccounting?(): { live: number; evicted: number; cap: number } | null
   /**
    * Attach the live runtime (voice main assistant + background tasks) and the
    * shared-engine lease broker. Optional so lightweight doubles remain valid.
@@ -1575,6 +1589,16 @@ export interface IIdentityService {
   renderMemoryBookIndex(scope?: string, workspace?: WorkspaceId): string
   /** System-prompt identity block for a conversation (owner + contact + recall). */
   contextFor(scope: string, workspace: WorkspaceId): string
+  /** Stage a profile write the owner must accept before it applies. */
+  stageProfileWrite(scope: string, patch: Partial<ContactProfile>, provenance: string): string
+  /** Owner accepts a staged profile write for a scope — applies it. */
+  acceptStagedWrite(scope: string, stagedId: string): ContactProfile | null
+  /** Owner rejects a staged profile write — profile untouched. */
+  rejectStagedWrite(scope: string, stagedId: string): boolean
+  /** Owner modifies a staged profile write before accepting — applies with modifications. */
+  editStagedWrite(scope: string, stagedId: string, modifiedPatch: Partial<ContactProfile>): ContactProfile | null
+  /** Owner reads the staged queue for a scope — bounded, owner-only. */
+  listStagedWrites(scope: string): Array<{ id: string; patch: Partial<ContactProfile>; provenance: string; stagedAt: number }>
 }
 
 // ── Chat / approval / session ────────────────────────────────────────────────
@@ -2123,6 +2147,26 @@ export interface IWhatsAppService {
   downloadMedia(jid: string, waId: string): Promise<import('@shared/types').WhatsAppMediaBlob | null>
   setPaused(jid: string, paused: boolean): void
   setAutoReply(on: boolean): void
+  /**
+   * Owner-only observability of the LAST agent turn for this conversation: the
+   * tools it called, their outcome/size, the local token estimate, and the
+   * external gate the turn ran under. Never message bodies / tool arguments /
+   * result text. Empty probe when no turn has run yet.
+   */
+  getProbe(jid: string): import('@shared/ipc').WhatsAppTurnProbe
+}
+
+/**
+ * Durable persistence for Telegram's relay outbox — the messages that already
+ * exhausted their retries and are waiting out a Telegram outage. Mirrors the
+ * WhatsApp durable outbox (in-memory was the documented F-12 gap: a restart
+ * mid-outage silently dropped queued replies). Null = in-memory only.
+ */
+export interface TelegramPersistence {
+  /** Pending replies grouped by chat id, in FIFO order. */
+  listOutbound(): Array<{ chatId: string; texts: string[] }>
+  /** Replace one chat's durable pending-reply queue atomically. */
+  replaceOutbound(chatId: string, texts: string[]): void
 }
 
 /**
@@ -2145,6 +2189,11 @@ export interface WhatsAppPersistence {
    * messages per chat, anchored on the oldest message we already hold.
    */
   historyAnchors(limit: number): Array<{ jid: string; waId: string; fromMe: boolean; createdAt: number; count: number }>
+  /** WhatsApp proxy (R1d): full sender JIDs observed per wa_id, newest first.
+   *  Optional; absent ⇒ the bridge degrades to its liveSightings map built at boot
+   *  from nothing, and restart attribution falls back to written-time sender_jid
+   *  alone (still exact for post-v28 rows — this exists to accelerate legacy rows). */
+  senderSightings?(limit: number): Array<{ waId: string; senderJid: string }>
   /** Pending replies grouped by contact, in FIFO order. */
   listOutbound(): Array<{ jid: string; texts: string[] }>
   /** Replace one contact's durable pending-reply queue atomically. */
@@ -2440,6 +2489,17 @@ export interface IKnowledgeService {
    * unchanged lexical behavior. Kept SYNC (vectors are read synchronously).
    */
   contextFor(scope: string, workspace: WorkspaceId, query: string, queryVector?: Float32Array): string
+  /**
+   * Invalidate every live node/edge whose scope equals `scope` — the
+   * "forget this person" teardown. Keeps history (nothing is deleted), nodes
+   * are marked `invalidated_at`/`valid_to` so retrieval stops surfacing them,
+   * and the `kg_extract_state` cursor for the scope is reset.
+   * Returns the number of nodes invalidated.
+   *
+   * OWNER surfaces only — a contact must never be able to use this to erase
+   * someone else's data. Optional so existing doubles satisfy the contract.
+   */
+  forgetScope?(scope: string): number
 }
 
 // ── Knowledge gateway (ONE door over every memory store) ─────────────────────
