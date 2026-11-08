@@ -95,6 +95,43 @@ describe('CompactionPromotionService.promote — §7.2 lifecycle', () => {
     expect(archived.length).toBe(countAfterFirst)
   })
 
+  it('does NOT re-promote carried-over continuation notes on the next compaction', () => {
+    // Regression for the "triple-count" defect: notes were re-scanned each
+    // compaction, so a decision surviving into the continuation-notes prefix
+    // was promoted once per cycle forever, inflating KG mention counts. The
+    // synthetic prefix line must not re-feed the regex.
+    const { ingestion, archived } = fakeIngestion()
+    const wm = fakeWorkingMemory('We decided to standardize on Postgres for all new services.')
+    const svc = new CompactionPromotionService({
+      ingestion,
+      workingMemory: wm as never,
+      memory: null,
+    })
+    const input = {
+      memKey: 'assistant',
+      workspace: 'assistant' as const,
+      sessionId: 's1',
+      notes: 'We decided to standardize on Postgres for all new services.',
+      summary: '',
+      evicted: [],
+      generation: 4,
+    }
+    const first = svc.promote(input)
+    // Simulate the continuation notes the previous compaction wrote — the
+    // decision line survives, wrapped in the synthetic prefix.
+    const carriedNotes =
+      '[Continued after compaction · gen 4 — full notes archived]\nWe decided to standardize on Postgres for all new services.'
+    // A NEW PromotionInput (what the hook would feed on the next compaction):
+    // same carried notes but a fresh generation — the synthetic prefix line
+    // is stripped, so the same decision promotes EXACTLY ONCE across cycles.
+    wm.setNotes('assistant', carriedNotes)
+    const second = svc.promote({ ...input, notes: carriedNotes, evicted: [], generation: 5 })
+    expect(first.decisionsPromoted).toBeGreaterThanOrEqual(1)
+    expect(second.decisionsPromoted).toBe(0)
+    const promotions = archived.filter((a) => a.eventId?.startsWith('promoted-'))
+    expect(promotions.length).toBe(first.decisionsPromoted)
+  })
+
   it('never promotes secrets', () => {
     const { ingestion, archived } = fakeIngestion()
     const svc = new CompactionPromotionService({

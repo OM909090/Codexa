@@ -12,28 +12,34 @@ import type { IIngestionCoordinator } from './IngestionCoordinator'
 const log = createLogger('knowledge:promotion')
 
 /**
- * COMPACTION PROMOTION SERVICE (§7) — session notes → durable knowledge.
+ * COMPACTION PROMOTION SERVICE (§7) — session notes → durable source events.
  *
  * Session notes are temporary working state. When context compaction fires,
  * this service runs the §7.2 lifecycle:
  *
- *   1. Archive the current notes (durable snapshot keyed by session+generation)
- *   2. Extract durable candidates (decisions, preferences) from notes + summary
- *   3. Upsert approved knowledge into the appropriate scope's graph
- *   4. Refresh the memory-book index
- *   5. Write fresh continuation notes for the continuing session
+ *   1. Archive the current notes as a durable source event (ukg_sources —
+ *      read-only archive for the agent's `get_source` + health stats).
+ *   2. Extract candidate decisions/preferences from notes + summary + the
+ *      evicted transcript (deterministic UserSignals regexes).
+ *   3. Emit one `promoted-decision` / `promoted-pref` source event per
+ *      candidate (archive-only provenance; nothing consumes them).
+ *   4. Write fresh continuation notes for the continuing session.
  *
- * Promotion rules (§7.3):
- *   • confirmed decisions → durable decision nodes
- *   • repeated explicit preferences → preference candidates
- *   • temporary debugging observations → episode/finding (skipped: ephemeral)
- *   • unverified assumptions → stay labeled assumptions (skipped)
- *   • secrets/credentials → NEVER promoted (looksSecret gate)
+ * WHAT THIS DOES NOT DO — deliberately:
+ *   • It does NOT write into the knowledge graph. The extractor already scans
+ *     assistant messages and creates `decision` nodes; a second SQLite writer
+ *     here would double-count salience for the same evidence.
+ *   • It does NOT re-scan a continuation note as if it were fresh evidence:
+ *     a notes buffer beginning with the `[Continued after compaction` marker
+ *     is wholly derived and is excluded from candidate extraction, so carried
+ *     decisions promote exactly once.
+ *   • The memory library has NO automatic writer — promotion never files
+ *     anything there (curated by agents via remember_fact/remember_* tools).
  *
  * Idempotency: keyed on (scope, digest generation). A repeated compaction at
- * the same generation is a no-op. A failed graph write preserves the archived
- * notes and marks promotion pending — never advances the watermark, never
- * loses the notes.
+ * the same generation is a no-op. A failed archive write preserves the notes
+ * and marks promotion pending — never advances the watermark, never loses the
+ * notes.
  */
 
 export interface PromotionInput {
@@ -112,7 +118,7 @@ export class CompactionPromotionService {
       return { archived: false, decisionsPromoted: 0, preferencesPromoted: 0, notesReset: false, pending: true, pendingReason: 'archive_failed' }
     }
 
-    // ── 2+3. Extract + upsert candidates ────────────────────────────────
+    // ── 3. Extract + upsert candidates ─────────────────────────────────
     let decisions = 0
     let preferences = 0
     try {
@@ -195,7 +201,20 @@ export class CompactionPromotionService {
     const preferences: PreferenceSignal[] = []
     const seen = new Set<string>()
     const sources: string[] = []
-    if (input.notes.trim()) sources.push(input.notes)
+    // NOTES re-scan: continuation notes written by writeContinuationNotes begin
+    // with "[Continued after compaction · gen N …". The body lines under that
+    // marker are DERIVED from notes we already scanned at a previous generation
+    // — re-promoting them each compaction inflated KG mention-counts with zero
+    // new evidence, so the regex would see the same sentence forever. A notes
+    // string beginning with the marker is wholly derived and is skipped.
+    const continuation = /^\s*\[Continued after compaction/i.test(input.notes)
+    const notes = continuation
+      ? ''
+      : input.notes
+          .split('\n')
+          .filter((l) => !/^\s*\[Session notes archive/i.test(l))
+          .join('\n')
+    if (notes.trim()) sources.push(notes)
     if (input.summary.trim()) sources.push(input.summary)
     for (const m of input.evicted) {
       if (m.role === 'assistant' && m.content.trim()) sources.push(m.content)
@@ -221,9 +240,11 @@ export class CompactionPromotionService {
   private upsertDecision(input: PromotionInput, d: DecisionSignal): void {
     const ingestion = this.deps.ingestion
     if (!ingestion) return
-    // The decision is archived as a source event; the KG extractor's
-    // captureSessionDecisions picks it up on the next backfill pass with full
-    // provenance (no duplicate extractor — one pipeline, §8 shared requirement).
+    // The decision is archived as a source event (ukg_sources, archive-only) —
+    // the KG extractor does NOT read ukg_sources, so nothing re-scans this row.
+    // The durable decision node itself is created by KnowledgeExtractor's
+    // captureSessionDecisions over the ASSISTANT message, independently of this
+    // pass; this row exists purely as provenance.
     ingestion.ingest({
       eventId: `promoted-decision:${input.memKey}:g${input.generation}:${hashLabel(d.label)}`,
       workspace: input.workspace,
@@ -239,12 +260,12 @@ export class CompactionPromotionService {
       contentFormat: 'text',
       content: `We decided: ${d.label}. Context: ${d.quote}`,
     })
-    // NO library write here. Promotion archives the evidence into the ingestion
-    // stream (above), which feeds the knowledge graph — the recall substrate.
-    // Filing it into the memory library as well was a DETERMINISTIC write: the
-    // library is curated by the agents that work with it, and a decision nobody
-    // judged worth keeping does not belong there. An agent that considers this
-    // durable calls `remember_fact` itself.
+    // NO library write here. Promotion archives the evidence as an archive row
+    // (ukg_sources is read only by get_source / health stats). Filing it into
+    // the memory library as well would be a DETERMINISTIC write: the library
+    // is curated by the agents that work with it, and a decision nobody judged
+    // worth keeping does not belong there. An agent that considers this durable
+    // calls `remember_fact` itself.
   }
 
   private upsertPreference(input: PromotionInput, p: PreferenceSignal): void {
@@ -265,8 +286,8 @@ export class CompactionPromotionService {
       contentFormat: 'text',
       content: `Preference: ${p.label}. Stated as: ${p.quote}`,
     })
-    // NO library write — see upsertDecision. The evidence goes to the graph; the
-    // agent decides what is worth keeping in the library.
+    // NO library write — see upsertDecision. Agent decides what is worth
+    // keeping in the library; the archive row is read-only provenance.
   }
 
   /**
