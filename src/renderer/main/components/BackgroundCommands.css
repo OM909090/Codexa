@@ -1,53 +1,124 @@
 /*
- * The background-commands strip above the chat input.
+ * The background-commands strip — shared by the assistant and the code workspaces.
  *
- * One compact row per command that outlived its timeout: a spinner, the
- * command, how long it has run, and a stop button. It must stay TINY — the
- * chat column is already the shortest panel in the workspace, and this strip
- * only exists while something is actually running.
+ * Collapsed by default: one tiny pill showing how many commands are running and
+ * how long the longest has been going. Expanding the pill reveals a compact list
+ * of rows (status pip → command → cwd → elapsed → stop). It stays TINY because
+ * the chat column already owns its own height budget.
  */
 
 .cdx-bgcmds {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: 4px 6px 0;
+  gap: 6px;
+  padding: 6px 8px 0;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+/* ── Collapsed pill ─────────────────────────────────────────────────────── */
+
+.cdx-bgcmds__pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  min-height: 28px;
+  border-radius: var(--cdx-radius-full, 9999px);
+  border: 1px solid color-mix(in srgb, var(--cdx-amber-400, #fbbf24) 35%, rgba(255, 255, 255, 0.08));
+  background: color-mix(in srgb, var(--cdx-amber-400, #fbbf24) 10%, var(--cdx-bg-raised, #1c1c25));
+  color: var(--cdx-amber-400, #fbbf24);
+  font-size: var(--cdx-text-caption, 11.5px);
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+  overflow: hidden;
+  transition: background var(--cdx-duration-fast, 100ms) ease,
+    border-color var(--cdx-duration-fast, 100ms) ease;
+}
+
+.cdx-bgcmds__pill:hover {
+  background: color-mix(in srgb, var(--cdx-amber-400, #fbbf24) 16%, var(--cdx-bg-raised, #1c1c25));
+  border-color: color-mix(in srgb, var(--cdx-amber-400, #fbbf24) 55%, rgba(255, 255, 255, 0.12));
+}
+
+.cdx-bgcmds__pulse {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--cdx-amber-400, #fbbf24);
+  box-shadow: 0 0 0 0 color-mix(in srgb, var(--cdx-amber-400, #fbbf24) 60%, transparent);
+  animation: cdx-bgcmds-pulse 1.6s ease-in-out infinite;
+  flex-shrink: 0;
+}
+
+@keyframes cdx-bgcmds-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--cdx-amber-400, #fbbf24) 50%, transparent); }
+  50% { box-shadow: 0 0 0 5px transparent; }
+}
+
+.cdx-bgcmds__glyph { flex-shrink: 0; opacity: 0.8; }
+
+.cdx-bgcmds__pill-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--cdx-amber-400, #fbbf24);
+}
+
+.cdx-bgcmds__pill-time {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  color: var(--cdx-amber-400, #fbbf24);
+  opacity: 0.85;
+}
+
+.cdx-bgcmds__chevron {
+  flex-shrink: 0;
+  opacity: 0.7;
+  transition: transform var(--cdx-duration-fast, 100ms) ease;
+}
+.cdx-bgcmds__chevron.is-open { transform: rotate(180deg); }
+
+/* ── Expanded list ──────────────────────────────────────────────────────── */
+.cdx-bgcmds__list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px;
+  border-radius: var(--cdx-radius-lg, 12px);
+  border: 1px solid var(--cdx-border-default, rgba(255, 255, 255, 0.08));
+  background: var(--cdx-bg-raised, #1c1c25);
+  box-shadow: var(--cdx-shadow-float, 0 8px 28px rgba(0, 0, 0, 0.35));
 }
 
 .cdx-bgcmds__item {
   display: flex;
   align-items: center;
-  gap: var(--cdx-space-2);
-  padding: 3px 6px;
-  border: 1px solid var(--cdx-border-subtle);
-  border-radius: var(--cdx-radius-xs, 4px);
-  background: rgba(255, 255, 255, 0.04);
-  font-size: var(--cdx-text-micro);
-  color: var(--cdx-text-tertiary);
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: var(--cdx-radius-md, 8px);
+  background: var(--cdx-bg-elevated, #23232e);
+  border: 1px solid transparent;
   min-width: 0;
+  font-size: var(--cdx-text-caption, 11.5px);
 }
+.cdx-bgcmds__item:hover { border-color: var(--cdx-border-subtle, rgba(255, 255, 255, 0.06)); }
 
-.cdx-bgcmds__spin {
+.cdx-bgcmds__item.is-running .cdx-bgcmds__pip { background: var(--cdx-state-success, #22c55e); }
+.cdx-bgcmds__item.is-killed .cdx-bgcmds__pip { background: var(--cdx-text-muted, #6e6e73); }
+
+.cdx-bgcmds__pip {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
   flex-shrink: 0;
-  color: var(--cdx-text-muted);
+  background: var(--cdx-state-success, #22c55e);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--cdx-state-success, #22c55e) 45%, transparent);
 }
-
-/* The collapsed header line — one click opens the list. */
-.cdx-bgcmds__toggle {
-  display: flex;
-  align-items: center;
-  gap: var(--cdx-space-2);
-  width: 100%;
-  padding: 3px 6px;
-  border: 1px solid var(--cdx-border-subtle);
-  border-radius: var(--cdx-radius-xs, 4px);
-  background: rgba(255, 255, 255, 0.04);
-  color: var(--cdx-text-tertiary);
-  font-size: var(--cdx-text-micro);
-  text-align: left;
-  cursor: pointer;
-}
-.cdx-bgcmds__toggle:hover { background: var(--cdx-interactive-hover); color: var(--cdx-text-secondary); }
 
 .cdx-bgcmds__cmd {
   flex: 1;
@@ -55,14 +126,26 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-family: var(--cdx-font-mono);
-  color: var(--cdx-text-secondary);
+  font-family: var(--cdx-font-mono, monospace);
+  color: var(--cdx-text-primary, #ededf0);
+}
+
+.cdx-bgcmds__cwd {
+  flex-shrink: 0;
+  color: var(--cdx-text-tertiary, #8b8b90);
+  font-size: var(--cdx-text-micro, 10px);
+  max-width: 100px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .cdx-bgcmds__time {
   flex-shrink: 0;
   font-variant-numeric: tabular-nums;
-  color: var(--cdx-text-faint);
+  color: var(--cdx-text-faint, #4b4b4f);
+  min-width: 34px;
+  text-align: right;
 }
 
 .cdx-bgcmds__stop {
@@ -70,15 +153,20 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 16px;
-  height: 16px;
+  width: 20px;
+  height: 20px;
   border: none;
-  border-radius: var(--cdx-radius-xs, 4px);
+  border-radius: var(--cdx-radius-sm, 6px);
   background: transparent;
-  color: var(--cdx-text-muted);
+  color: var(--cdx-text-muted, #6e6e73);
   cursor: pointer;
+  transition: background var(--cdx-duration-fast, 100ms) ease, color var(--cdx-duration-fast, 100ms) ease;
 }
 .cdx-bgcmds__stop:hover {
-  background: rgba(239, 68, 68, 0.18);
-  color: #f87171;
+  background: var(--cdx-state-error-muted, rgba(239, 68, 68, 0.14));
+  color: var(--cdx-state-error-text, #f87171);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cdx-bgcmds__pulse { animation: none; }
 }

@@ -29,7 +29,6 @@ export type LazyGroupId =
   | 'browser'
   | 'computer'
   | 'video'
-  | 'swarm'
   | 'documents'
   | 'extras'
   | 'skills'
@@ -47,7 +46,6 @@ export const LAZY_GROUPS: ReadonlyArray<{ id: LazyGroupId; label: string; summar
   { id: 'browser', label: 'web pages behind JS or a login', summary: 'BrowserOS with the owner\u2019s real Chrome logins — browser_engine_start, then mcp__browseros__*' },
   { id: 'computer', label: 'desktop apps', summary: 'native desktop control in the background (Cua Driver) — computer_use_start, then mcp__cua-driver__*' },
   { id: 'video', label: 'Remotion renders', summary: 'Remotion motion-graphics renders — remotion_start, then mcp__remotion-studio__*' },
-  { id: 'swarm', label: 'subagents', summary: 'subagents that work in their own context — swarm_dispatch (+ swarm_map for a codebase)' },
   { id: 'documents', label: 'PDF/DOCX, whiteboard, artifacts', summary: 'create/read PDF and DOCX, the whiteboard, shared artifacts' },
   { id: 'extras', label: 'scheduling, issue reports', summary: 'schedule_wake, report_issue' },
   { id: 'skills', label: 'skill marketplace', summary: 'install NEW skills — search_skill_marketplace, install_marketplace_skill, discover_skill_repos, install_skill_repo' },
@@ -149,7 +147,6 @@ export function toolGroupOf(name: string): LazyGroupId | null {
   if (name === 'browser_engines') return 'browser'
   if (name.startsWith('computer_use_')) return 'computer'
   if (name.startsWith('remotion_')) return 'video'
-  if (name.startsWith('swarm_')) return 'swarm'
   if (MCP_DISCOVERY_TOOLS.has(name)) return 'mcp'
   if (DOCUMENTS_TOOLS.has(name)) return 'documents'
   if (EXTRAS_TOOLS.has(name)) return 'extras'

@@ -202,94 +202,6 @@
 
 .cdx-spin { animation: cdx-spin 1s linear infinite; }
 
-/* ── Subagent rows (parent-orchestrated work) ─────────────────────────────── */
-.cdx-sa {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  margin: 2px 0;
-  padding: 6px 8px;
-  border: 1px solid var(--cdx-border-subtle);
-  border-left: 2px solid var(--cdx-border-strong);
-  border-radius: var(--cdx-radius-sm);
-  background: var(--cdx-bg-surface);
-}
-.cdx-sa--working, .cdx-sa--spawned { border-left-color: var(--cdx-state-success); }
-.cdx-sa--completed { border-left-color: var(--cdx-text-tertiary); opacity: 0.85; }
-.cdx-sa--blocked, .cdx-sa--failed { border-left-color: var(--cdx-state-error, #f87171); }
-
-.cdx-sa__line {
-  display: flex;
-  align-items: center;
-  gap: var(--cdx-space-2);
-  font-size: var(--cdx-text-body-sm);
-  min-width: 0;
-}
-.cdx-sa__bot { color: var(--cdx-text-tertiary); flex-shrink: 0; }
-.cdx-sa__label { color: var(--cdx-text-primary); font-weight: 600; flex-shrink: 0; }
-.cdx-sa__role {
-  font-size: var(--cdx-text-micro);
-  text-transform: uppercase;
-  letter-spacing: 0.03em;
-  color: var(--cdx-text-tertiary);
-  background: var(--cdx-bg-base);
-  padding: 1px 6px;
-  border-radius: var(--cdx-radius-full);
-  flex-shrink: 0;
-}
-.cdx-sa__title {
-  color: var(--cdx-text-secondary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-width: 0;
-  flex: 1;
-}
-.cdx-sa__status { margin-left: auto; flex-shrink: 0; display: inline-flex; }
-.cdx-sa__spin { color: var(--cdx-text-tertiary); }
-.cdx-sa__ok { color: var(--cdx-state-success-text, #4ade80); }
-.cdx-sa__warn { color: var(--cdx-state-error-text, #f87171); }
-
-.cdx-sa__detail {
-  font-size: var(--cdx-text-body-sm);
-  color: var(--cdx-text-tertiary);
-  padding-left: calc(13px + var(--cdx-space-2));
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.cdx-sa__err { color: var(--cdx-state-error-text, #f87171); }
-
-.cdx-sa__prompt {
-  display: flex;
-  align-items: center;
-  gap: var(--cdx-space-2);
-  margin-top: 2px;
-}
-.cdx-sa__input {
-  flex: 1;
-  min-width: 0;
-  background: var(--cdx-bg-base);
-  border: 1px solid var(--cdx-border-subtle);
-  border-radius: var(--cdx-radius-sm);
-  padding: 5px 8px;
-  font-size: var(--cdx-text-body-sm);
-  color: var(--cdx-text-primary);
-}
-.cdx-sa__input:focus { outline: none; border-color: var(--cdx-border-strong); }
-.cdx-sa__send {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 5px 8px;
-  border: 1px solid var(--cdx-border-subtle);
-  border-radius: var(--cdx-radius-sm);
-  background: var(--cdx-interactive-hover);
-  color: var(--cdx-text-primary);
-  cursor: pointer;
-}
-.cdx-sa__send:disabled { opacity: 0.5; cursor: default; }
-
 /* ── Transient notice rows (retries / backoff) ────────────────────────────── */
 .cdx-notice {
   display: flex;
@@ -545,186 +457,6 @@
 }
 .cdx-approve-inline__allow:hover { filter: brightness(0.94); }
 
-/*
- * Subagent DIRECTORY-STYLE IDENTITY — `<workspace>/main/<subagentId>`.
- *
- * With several subagents running at once, a bare "Subagent · Reviewer" row does
- * not say WHICH agent it is, and nothing ties it to what that agent wrote. This
- * path mirrors the on-disk agent data layout (workspace → session → agents → id),
- * so the label doubles as a pointer to that agent's private folder and its shared
- * MANIFEST entries — a run stays traceable from the transcript to its files.
- *
- * Monospace + dimmed separators so it reads as a path rather than prose, and
- * `min-width: 0` on the segment lets the id ellipsize instead of pushing the
- * role/title/status off the row.
- */
-.cdx-sa__path {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 2px;
-  flex-shrink: 0;
-  max-width: 42%;
-  font-family: var(--cdx-font-mono, ui-monospace, monospace);
-  font-size: var(--cdx-text-tiny, 11px);
-  color: var(--cdx-text-tertiary);
-  white-space: nowrap;
-}
-.cdx-sa__path-seg {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  min-width: 0;
-}
-/* The agent itself is the meaningful part of the path — lift it out of the dim. */
-.cdx-sa__path-seg--self {
-  color: var(--cdx-text-secondary);
-  font-weight: 500;
-}
-.cdx-sa__path-sep {
-  color: var(--cdx-border-subtle);
-}
-
-/*
- * The subagent path is a BUTTON (it navigates into that agent's own session), so
- * it needs the usual control reset — otherwise the browser's default background,
- * border and padding break the single-line row it sits in.
- */
-button.cdx-sa__path {
-  appearance: none;
-  background: none;
-  border: none;
-  padding: 0 2px;
-  margin: 0;
-  font: inherit;
-  font-family: var(--cdx-font-mono, ui-monospace, monospace);
-  font-size: var(--cdx-text-tiny, 11px);
-  line-height: inherit;
-  cursor: pointer;
-  border-radius: 4px;
-  text-align: left;
-}
-button.cdx-sa__path:disabled {
-  cursor: default;
-}
-/* Affordance only when it actually navigates. */
-button.cdx-sa__path:not(:disabled):hover {
-  background: var(--cdx-bg-hover, rgb(255 255 255 / 6%));
-}
-button.cdx-sa__path:not(:disabled):hover .cdx-sa__path-seg--self {
-  color: var(--cdx-accent, #6ea8fe);
-}
-button.cdx-sa__path:focus-visible {
-  outline: 1px solid var(--cdx-accent, #6ea8fe);
-  outline-offset: 1px;
-}
-
-/*
- * Drilled into a subagent: the transcript column becomes a full-height container
- * so SubAgentSession's own header / scrolling trace / composer layout works. The
- * default `gap` is dropped because the child manages its own spacing.
- */
-.cdx-msglist--subagent {
-  height: 100%;
-  min-height: 0;
-  gap: 0;
-}
-
-/*
- * SUBAGENT ROSTER — the durable list of a session's subagents.
- *
- * Shown only for agents that are NOT already present as live rows in the
- * timeline below, which in practice means "after a restart". A restored timeline
- * is rebuilt from persisted chat messages and therefore contains no agent events,
- * so without this the agents' sessions and transcripts existed on disk with
- * nothing to navigate to them. Styled as a quiet index rather than a feature
- * panel: it is a way back in, not something to look at.
- */
-.cdx-subroster {
-  display: flex;
-  flex-direction: column;
-  gap: var(--cdx-space-2);
-  padding: var(--cdx-space-2) var(--cdx-space-3);
-  background: var(--cdx-bg-surface);
-  border: 1px solid var(--cdx-border-subtle);
-  border-radius: var(--cdx-radius-md);
-}
-.cdx-subroster__head {
-  display: flex;
-  align-items: center;
-  gap: var(--cdx-space-2);
-  font-size: var(--cdx-text-micro);
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--cdx-text-tertiary);
-}
-.cdx-subroster__count {
-  padding: 0 6px;
-  font-size: var(--cdx-text-micro);
-  color: var(--cdx-text-tertiary);
-  background: var(--cdx-bg-base);
-  border: 1px solid var(--cdx-border-subtle);
-  border-radius: var(--cdx-radius-full);
-}
-.cdx-subroster__list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-.cdx-subroster__item {
-  display: flex;
-  align-items: baseline;
-  gap: var(--cdx-space-2);
-  width: 100%;
-  /* Control reset: this is a button acting as a list row. */
-  appearance: none;
-  background: none;
-  border: none;
-  padding: var(--cdx-space-1) var(--cdx-space-2);
-  border-radius: var(--cdx-radius-sm);
-  text-align: left;
-  cursor: pointer;
-  color: inherit;
-}
-.cdx-subroster__item:hover {
-  background: var(--cdx-bg-base);
-}
-.cdx-subroster__item:focus-visible {
-  outline: 1px solid var(--cdx-border-strong, var(--cdx-border-subtle));
-  outline-offset: -1px;
-}
-.cdx-subroster__path {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 2px;
-  flex-shrink: 0;
-  font-family: var(--cdx-font-mono, ui-monospace, monospace);
-  font-size: var(--cdx-text-tiny, 11px);
-  color: var(--cdx-text-tertiary);
-  white-space: nowrap;
-}
-.cdx-subroster__sep {
-  color: var(--cdx-border-subtle);
-}
-.cdx-subroster__self {
-  color: var(--cdx-text-secondary);
-  font-weight: 500;
-}
-.cdx-subroster__role {
-  flex-shrink: 0;
-  font-size: var(--cdx-text-micro);
-  color: var(--cdx-text-secondary);
-}
-.cdx-subroster__title {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-width: 0;
-  font-size: var(--cdx-text-micro);
-  color: var(--cdx-text-tertiary);
-}
-
 /* Voice-island turn marker — a small pill on tasks that were spoken through the
    hands-free island (task.source === 'voice-island'). Theme-neutral: uses
    currentColor + opacity so it fits any accent without a hardcoded palette. */
@@ -839,85 +571,33 @@ button.cdx-sa__path:focus-visible {
    speaker header (avatar + "You") names who is talking, the way a modern chat
    transcript does, instead of relying on a bare bordered box. */
 /* Wraps the bubble + its action row so the controls sit UNDER the card and
-   reveal on hover/focus of the whole unit. */
+/* Compact single-row pill for the user prompt — same visual family as the
+   composer and the Antigravity reference. Image attachments show as tight
+   thumbnails on the left, the prompt fills the remaining width, action icons
+   are muted inline on the right. Long prompts clamp to 3 lines. */
 .cdx-usermsg-wrap {
   position: relative;
-  margin: var(--cdx-space-1) 0 var(--cdx-space-3);
+  margin: var(--cdx-space-1) 0 var(--cdx-space-2);
 }
 .cdx-usermsg {
   --cdx-usermsg-accent: var(--cdx-accent-secondary);
-  position: relative;
   display: flex;
-  flex-direction: column;
+  align-items: center;
   gap: var(--cdx-space-2);
   margin: 0;
-  padding: var(--cdx-space-2-5) var(--cdx-space-3-5);
-  border: 1px solid var(--cdx-border-default);
-  border-radius: var(--cdx-radius-lg);
-  background:
-    linear-gradient(
-      180deg,
-      color-mix(in srgb, var(--cdx-usermsg-accent) 7%, var(--cdx-bg-raised)),
-      var(--cdx-bg-raised) 64%
-    );
-  box-shadow: var(--cdx-shadow-sm), var(--cdx-inset-highlight);
-}
-/* The accent edge: a soft vertical wash keyed to the workspace, inset so it
-   follows the card's rounded corners instead of the hard 2px rail from before. */
-.cdx-usermsg::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  top: var(--cdx-space-2);
-  bottom: var(--cdx-space-2);
-  width: 3px;
-  border-radius: var(--cdx-radius-full);
-  background: linear-gradient(
-    180deg,
-    var(--cdx-usermsg-accent),
-    color-mix(in srgb, var(--cdx-usermsg-accent) 35%, transparent)
-  );
-  opacity: 0.75;
-}
-/* Speaker header — a small tinted avatar + "You", so the message is attributed
-   the way a professional chat UI does. */
-.cdx-usermsg__head {
-  display: flex;
-  align-items: center;
-  gap: var(--cdx-space-2);
-}
-.cdx-usermsg__avatar {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 20px;
-  height: 20px;
-  border-radius: var(--cdx-radius-full);
-  color: var(--cdx-usermsg-accent);
-  background: color-mix(in srgb, var(--cdx-usermsg-accent) 18%, transparent);
-  flex-shrink: 0;
-}
-.cdx-usermsg__who {
-  font-size: var(--cdx-text-caption);
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  color: var(--cdx-text-secondary);
-}
-.cdx-usermsg__text {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere; /* a long unbroken paste/URL can't overflow horizontally */
-  /* Matches the assistant reply size (`.cdx-msg__text`) so the two read as one
-     conversation rather than two different type systems. */
-  font-size: var(--cdx-text-body);
-  line-height: 1.6;
-  color: var(--cdx-text-primary);
-  max-height: 16em; /* clamp a huge prompt so it can't dominate the transcript */
-  overflow-y: auto;
+  padding: var(--cdx-space-2) var(--cdx-space-2-5);
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: 20px;
+  background: var(--cdx-bg-raised);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  min-height: 44px;
+  overflow: hidden;
 }
 .cdx-usermsg__images {
   display: flex;
-  flex-wrap: wrap;
-  gap: var(--cdx-space-2);
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
 }
 .cdx-usermsg__thumb {
   display: inline-flex;
@@ -929,16 +609,14 @@ button.cdx-sa__path:focus-visible {
   background: var(--cdx-bg-void);
   cursor: pointer;
   overflow: hidden;
-  max-width: 160px;
-  max-height: 160px;
+  width: 36px;
+  height: 36px;
 }
 .cdx-usermsg__thumb img {
   display: block;
-  max-width: 160px;
-  max-height: 160px;
-  width: auto;
-  height: auto;
-  object-fit: contain; /* preserve aspect ratio */
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
 }
 .cdx-usermsg__thumb:hover {
   border-color: var(--cdx-border-interactive);
@@ -948,41 +626,53 @@ button.cdx-sa__path:focus-visible {
   outline-offset: 1px;
 }
 .cdx-usermsg__thumb--err {
-  width: 64px;
-  height: 64px;
   color: var(--cdx-text-muted);
   cursor: default;
 }
+.cdx-usermsg__more {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--cdx-radius-sm);
+  border: 1px solid var(--cdx-border-subtle);
+  color: var(--cdx-text-secondary);
+  font-size: var(--cdx-text-micro);
+  font-variant-numeric: tabular-nums;
+  background: var(--cdx-bg-elevated);
+}
+.cdx-usermsg__text {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--cdx-text-body-sm);
+  line-height: 1.45;
+  color: var(--cdx-text-primary);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
 
-/* ── User message action row (Copy / Copy image / Edit) ────────────────────
-   Revealed on hover / keyboard focus rather than always painted, so a resting
-   transcript is clean prose and the controls surface only when the card is the
-   thing you're working with — the pattern modern chat UIs use. `focus-within`
-   keeps them fully keyboard-reachable (they never leave the DOM). */
+/* Inline icon buttons — always visible but muted; the transcript reads as a
+   conversation, not a control panel. */
 .cdx-usermsg__actions {
   display: flex;
   align-items: center;
   gap: 2px;
-  margin-top: 3px;
-  padding-left: var(--cdx-space-1);
-  opacity: 0;
-  transform: translateY(-2px);
-  transition:
-    opacity var(--cdx-duration-normal) var(--cdx-ease-out),
-    transform var(--cdx-duration-normal) var(--cdx-ease-out);
+  flex-shrink: 0;
+  margin: 0;
+  padding: 0 0 0 var(--cdx-space-2);
+  border-left: 1px solid var(--cdx-border-subtle);
 }
-.cdx-usermsg-wrap:hover .cdx-usermsg__actions,
-.cdx-usermsg-wrap:focus-within .cdx-usermsg__actions {
-  opacity: 1;
-  transform: none;
-}
-/* Square icon buttons (no text labels). */
 .cdx-usermsg__action {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 26px;
-  height: 24px;
+  height: 26px;
   padding: 0;
   border: 1px solid transparent;
   border-radius: var(--cdx-radius-sm);

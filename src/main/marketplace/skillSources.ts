@@ -1,5 +1,4 @@
 import { execFile } from 'node:child_process'
-import { swallow } from '@shared/swallow'
 import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -87,9 +86,9 @@ async function readSkillDoc(dir: string): Promise<string | null> {
         continue
       }
       return await fs.readFile(file, 'utf8')
-    } catch (err) {
-      // Missing candidate is the normal case — try the next name.
-      swallow(err, 'marketplace.skill_doc_candidate_missing', { name })
+    } catch {
+      // Missing candidate is the normal case — try the next name. Silently:
+      // expected probes must not flood the event log.
     }
   }
   return null
@@ -106,9 +105,9 @@ async function resolveSkillsBase(root: string): Promise<string> {
     try {
       const stat = await fs.stat(candidate)
       if (stat.isDirectory()) return candidate
-    } catch (err) {
+    } catch {
       // Absent subdirectory is expected — a flat layout has none of these.
-      swallow(err, 'marketplace.skills_subdir_missing', { sub })
+      // Silently: expected probes must not flood the event log.
     }
   }
   return root

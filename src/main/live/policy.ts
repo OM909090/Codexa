@@ -83,9 +83,6 @@ const MESSAGING_TOOLS: ReadonlySet<string> = new Set([
   'send_file'
 ])
 
-function isSwarmTool(name: string): boolean {
-  return name.startsWith('swarm_')
-}
 
 function isComputerTool(name: string): boolean {
   return name.startsWith('computer_use_') || name.startsWith('mcp__cua-driver__')
@@ -93,7 +90,7 @@ function isComputerTool(name: string): boolean {
 
 /** May a worker holding `grants` call `name`? */
 export function workerMayUse(name: string, grants: readonly LiveGrant[]): boolean {
-  if (WORKER_NEVER.has(name) || isSwarmTool(name)) return false
+  if (WORKER_NEVER.has(name)) return false
   if (MESSAGING_TOOLS.has(name)) return grants.includes('messaging')
   if (isComputerTool(name)) return grants.includes('computer')
   return true

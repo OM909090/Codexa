@@ -17,6 +17,7 @@ interface ContactRow {
   lid: string | null
   display: string | null
   participant_count: number | null
+  roster_json?: string | null
 }
 
 interface MessageRow {
@@ -25,6 +26,9 @@ interface MessageRow {
   text: string | null
   created_at: number | null
   wa_id?: string | null
+  sender_jid?: string | null
+  sender_name?: string | null
+  author_kind?: string | null
 }
 
 interface OutboundRow {
@@ -99,6 +103,7 @@ export class WhatsAppRepository {
   private readonly pruneDeadLettersStmt: Statement
   private readonly listDeadLettersStmt: Statement
   private readonly clearDeadLettersStmt: Statement
+  private readonly senderSightingsStmt: Statement
   private readonly insertMessageTxn: Transaction
   private readonly insertDeadLetterTxn: Transaction
   private readonly replaceOutboundTxn: Transaction
@@ -106,8 +111,8 @@ export class WhatsAppRepository {
 
   constructor(db: DatabaseService) {
     this.upsertContactStmt = db.raw.prepare(
-      `INSERT INTO whatsapp_contacts (jid, name, status, phone, country, flag, paused, quarantined, last_active_at, updated_at, kind, lid, display, participant_count)
-       VALUES (@jid, @name, @status, @phone, @country, @flag, @paused, @quarantined, @lastActiveAt, @updatedAt, @kind, @lid, @display, @participantCount)
+      `INSERT INTO whatsapp_contacts (jid, name, status, phone, country, flag, paused, quarantined, last_active_at, updated_at, kind, lid, display, participant_count, roster_json)
+       VALUES (@jid, @name, @status, @phone, @country, @flag, @paused, @quarantined, @lastActiveAt, @updatedAt, @kind, @lid, @display, @participantCount, @rosterJson)
        ON CONFLICT(jid) DO UPDATE SET
          name = excluded.name,
          status = excluded.status,
@@ -132,16 +137,17 @@ export class WhatsAppRepository {
          kind = excluded.kind,
          lid = excluded.lid,
          display = excluded.display,
-         participant_count = excluded.participant_count`
+         participant_count = excluded.participant_count,
+         roster_json = COALESCE(excluded.roster_json, whatsapp_contacts.roster_json)`
     )
     this.listContactsStmt = db.raw.prepare(
-      `SELECT jid, name, status, phone, country, flag, paused, quarantined, last_active_at, kind, lid, display, participant_count
+      `SELECT jid, name, status, phone, country, flag, paused, quarantined, last_active_at, kind, lid, display, participant_count, roster_json
        FROM whatsapp_contacts
        ORDER BY last_active_at DESC`
     )
     this.insertMessageStmt = db.raw.prepare(
-      `INSERT INTO whatsapp_messages (jid, direction, text, created_at, wa_id)
-       VALUES (@jid, @direction, @text, @createdAt, @waId)
+      `INSERT INTO whatsapp_messages (jid, direction, text, created_at, wa_id, sender_jid, sender_name, author_kind)
+       VALUES (@jid, @direction, @text, @createdAt, @waId, @senderJid, @senderName, @authorKind)
        ON CONFLICT(jid, wa_id) DO NOTHING`
     )
     // NEWEST rows, re-ordered ascending — so the result is the RECENT tail in
@@ -153,8 +159,8 @@ export class WhatsAppRepository {
     // the model messages from the start of the conversation as if they were the
     // latest, and the UI's thread view showed the oldest page.
     this.listMessagesStmt = db.raw.prepare(
-      `SELECT jid, direction, text, created_at, wa_id FROM (
-         SELECT jid, direction, text, created_at, wa_id, id
+      `SELECT jid, direction, text, created_at, wa_id, sender_jid, sender_name, author_kind FROM (
+         SELECT jid, direction, text, created_at, wa_id, sender_jid, sender_name, author_kind, id
          FROM whatsapp_messages
          WHERE jid = ?
          ORDER BY id DESC
@@ -209,10 +215,33 @@ export class WhatsAppRepository {
        ORDER BY id ASC`
     )
     this.clearDeadLettersStmt = db.raw.prepare(`DELETE FROM whatsapp_dead_letters`)
+    // WhatsApp proxy (R1d): full sender JIDs observed per thread, newest first.
+    // Built once at boot so restart resurrects the liveSightings/recentSenders
+    // rings without asking WhatsApp again. The jid column is the store's own
+    // `chat_jid` — we need (wa_id, sender_jid-ish user part, host hint) so the
+    // bare-user probe can settle LID-vs-phone. The local table stores what the
+    // in-process path persisted via emitMessage (sender_jid), so newer rows are
+    // already exact; legacy rows contribute a host guess via text/direction.
+    this.senderSightingsStmt = db.raw.prepare(
+      `SELECT DISTINCT wa_id AS waId, sender_jid AS senderJid
+       FROM whatsapp_messages
+       WHERE wa_id IS NOT NULL AND sender_jid IS NOT NULL
+       ORDER BY id DESC
+       LIMIT ?`
+    )
     // Insert + ring-buffer prune atomically (a prune failure must not leave the
     // row written under a thrown error).
     this.insertMessageTxn = db.raw.transaction((m: WhatsAppMessage, waId: string | null) => {
-      const info = this.insertMessageStmt.run({ jid: m.jid, direction: m.direction, text: m.text, createdAt: m.createdAt, waId })
+      const info = this.insertMessageStmt.run({
+        jid: m.jid,
+        direction: m.direction,
+        text: m.text,
+        createdAt: m.createdAt,
+        waId,
+        senderJid: m.senderJid ?? null,
+        senderName: m.senderName ?? null,
+        authorKind: m.authorKind ?? (m.direction === 'inbound' ? 'contact' : m.byAgent ? 'agent' : 'owner')
+      })
       if (info.changes > 0) this.pruneMessagesStmt.run({ jid: m.jid, keep: MAX_PER_JID })
       return info.changes > 0
     })
@@ -266,7 +295,8 @@ export class WhatsAppRepository {
       kind: c.kind ?? 'dm',
       lid: c.lid ?? null,
       display: c.display ?? null,
-      participantCount: c.participantCount ?? null
+      participantCount: c.participantCount ?? null,
+      rosterJson: c.rosterJson ?? null
     })
   }
 
@@ -285,7 +315,8 @@ export class WhatsAppRepository {
       kind: r.kind === 'group' ? 'group' : 'dm',
       lid: r.lid ?? undefined,
       display: r.display ?? undefined,
-      participantCount: r.participant_count ?? undefined
+      participantCount: r.participant_count ?? undefined,
+      rosterJson: r.roster_json ?? undefined
     }))
   }
 
@@ -327,7 +358,10 @@ export class WhatsAppRepository {
       direction: r.direction === 'outbound' ? 'outbound' : 'inbound',
       text: r.text ?? '',
       createdAt: r.created_at ?? 0,
-      ...(r.wa_id ? { waId: r.wa_id } : {})
+      ...(r.wa_id ? { waId: r.wa_id } : {}),
+      ...(r.sender_jid ? { senderJid: r.sender_jid } : {}),
+      ...(r.sender_name ? { senderName: r.sender_name } : {}),
+      ...(r.author_kind ? { authorKind: r.author_kind as WhatsAppMessage['authorKind'] } : {})
     }))
   }
 
@@ -343,6 +377,13 @@ export class WhatsAppRepository {
    *  bounding the table to the newest {@link MAX_DEAD_LETTERS} entries. */
   insertDeadLetter(entry: { jid: string; text: string; reason: string; attempts: number }): void {
     this.insertDeadLetterTxn(entry)
+  }
+
+  /** WhatsApp proxy (R1d): full sender JIDs observed per wa_id, newest first.
+   *  Lets restart rehydrate the live-sighting ring without a socket round-trip. */
+  senderSightings(limit = 10_000): Array<{ waId: string; senderJid: string }> {
+    const rows = this.senderSightingsStmt.all(limit) as Array<{ waId: string | null; senderJid: string | null }>
+    return rows.filter((r): r is { waId: string; senderJid: string } => Boolean(r.waId && r.senderJid))
   }
 
   /** All dead-lettered inbound turns (oldest → newest) for inspection/retry. */

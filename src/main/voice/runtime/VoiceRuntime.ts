@@ -101,7 +101,14 @@ export class VoiceRuntime {
       if (!isPronounceable(unit)) continue
       this.queue.push(this.makeItem(unit, opts))
     }
-    if (!this.pumping) void this.pump()
+    if (!this.pumping) {
+      // pump() is fire-and-forget by design. A rejection escaping it (e.g. a
+      // synthItem throw, a WAV parse failure) would otherwise go unhandled and
+      // the queue would stall forever: pumping stays true via `finally` only on
+      // the code paths that ran to completion, but a throw escapes entirely and
+      // leaves nothing to reopen the loop. Catch → report → reopen empty.
+      void this.pump().catch((err) => swallow(err, 'voice.pump_crashed', {}, 'error'))
+    }
   }
 
   /** Something is queued or being synthesized — it will play unless interrupted. */

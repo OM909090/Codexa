@@ -45,6 +45,9 @@ import { pushToast } from '../Toast'
 import { useExplorer, type PendingCreate, type SelectMode } from '../../hooks/useExplorer'
 import './Explorer.css'
 
+/** Debounce window for agent-driven re-lists (a burst of agent writes must
+ *  not each trigger a full re-list of every expanded folder). */
+const REFRESH_DEBOUNCE_MS = 200
 /** The actions the sidebar header can trigger on the explorer. */
 export interface ExplorerHandle {
   refresh: () => void
@@ -69,6 +72,13 @@ export interface ExplorerProps {
   onOpenRecent?: (dir: string) => void
   /** Bumped by the owner to force a re-list (e.g. after an agent write). */
   refreshToken?: number
+  /**
+   * Called with the current expansion list whenever folders expand/collapse.
+   * The owner mirrors it into the project's workspace document so the state
+   * is captured alongside tabs/layout (this view keeps its own key as the
+   * immediate source of truth).
+   */
+  onExpandedChange?: (paths: string[]) => void
   /** Rendered in the tree area when there is no project. */
   emptyExtra?: ReactNode
 }
@@ -110,10 +120,10 @@ interface ActionGroup {
  * of a row of icons that ate the sidebar's width.
  */
 export const Explorer = forwardRef<ExplorerHandle, ExplorerProps>(function Explorer(
-  { root, activePath, onOpenFile, onRenamed, onOpenProject, recents, onOpenRecent, refreshToken, emptyExtra },
+  { root, activePath, onOpenFile, onRenamed, onOpenProject, recents, onOpenRecent, refreshToken, emptyExtra, onExpandedChange },
   ref
 ) {
-  const explorer = useExplorer(root, onOpenFile, onRenamed)
+  const explorer = useExplorer(root, onOpenFile, onRenamed, onExpandedChange)
   const {
     rootNodes,
     childrenOf,
@@ -157,6 +167,8 @@ export const Explorer = forwardRef<ExplorerHandle, ExplorerProps>(function Explo
   const treeRef = useRef<HTMLDivElement>(null)
   // The paths being dragged — the drop handler reads the ref, not the payload.
   const dragPathsRef = useRef<string[]>([])
+  // Debounce timer for agent-driven refreshes (see the refreshToken effect).
+  const relistTimerRef = useRef<number | null>(null)
 
   // The owner can force a re-list (after the agent wrote a file). The FIRST
   // token is skipped: the explorer already lists the project when it mounts,
@@ -168,7 +180,21 @@ export const Explorer = forwardRef<ExplorerHandle, ExplorerProps>(function Explo
     const first = lastToken.current === undefined
     lastToken.current = refreshToken
     if (first) return
-    refresh()
+    // DEBOUNCED. An agent run that writes 20 files in a row produced 20 token
+    // bumps, and the old code re-listed every expanded directory on each one —
+    // a readDirectory storm with no feedback to the main process. The trailing
+    // edge still forces exactly one refresh once the burst settles.
+    if (relistTimerRef.current !== null) window.clearTimeout(relistTimerRef.current)
+    relistTimerRef.current = window.setTimeout(() => {
+      relistTimerRef.current = null
+      refresh()
+    }, REFRESH_DEBOUNCE_MS)
+    return () => {
+      if (relistTimerRef.current !== null) {
+        window.clearTimeout(relistTimerRef.current)
+        relistTimerRef.current = null
+      }
+    }
   }, [refreshToken, refresh])
 
   useImperativeHandle(

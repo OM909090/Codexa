@@ -15,6 +15,7 @@ import {
   MEMORY_CHAPTERS
 } from '../contracts'
 import { tokenService } from '../provider/TokenService'
+import { peekToday, formatTodayBlock } from '../welcome/calendar'
 
 const log = createLogger('identity')
 
@@ -169,6 +170,11 @@ export class IdentityService implements IIdentityService {
   /** Free-form durable memories the agent stores (global by default). */
   private memories: MemoryNote[] = []
   private readonly memoriesFile = join(this.identityDir, 'memories.json')
+  /** Owner-curated staged profile writes — never auto-applied; owner approves each.
+   *  Same shape as ContactProfile but carries provenance ('agent:turn:<wa_id>' or 'owner:<tool>')
+   *  and stagedAt so the UI can render a queue. Cleared on owner approval or rejection. */
+  private stagedWrites = new Map<string, Array<{ id: string; patch: Partial<ContactProfile>; provenance: string; stagedAt: number }>>()
+  private readonly stagedFile = join(this.identityDir, 'staged-writes.json')
 
   constructor() {
     try {
@@ -211,10 +217,18 @@ export class IdentityService implements IIdentityService {
         if (p?.scope) this.contacts.set(p.scope, p)
       }
       this.memories = this.readJson<MemoryNote[]>(this.memoriesFile) ?? []
+      // Staged profile writes — owner hasn't accepted yet. Each provenance is a
+      // 'agent:turn:<wa_id>' string; the UI renders them in the Learning drawer
+      // and the owner can accept / reject / edit per row. Empty in first run.
+      const stagedMap = this.readJson<Record<string, Array<{ id: string; patch: Partial<ContactProfile>; provenance: string; stagedAt: number }>>>(this.stagedFile) ?? {}
+      for (const [scope, list] of Object.entries(stagedMap)) {
+        if (Array.isArray(list)) this.stagedWrites.set(scope, list)
+      }
       log.info('identity loaded', {
         owner: Boolean(this.owner.name),
         contacts: this.contacts.size,
-        memories: this.memories.length
+        memories: this.memories.length,
+        staged: this.stagedWrites.size
       })
     } catch (err) {
       // Everything the assistant knows about the owner — profile, contacts,
@@ -261,6 +275,60 @@ export class IdentityService implements IIdentityService {
     this.contacts.set(scope, next)
     this.writeJson(join(this.contactsDir, `${safeName(scope)}.json`), next)
     return next
+  }
+  /** Stage a profile write proposed by the agent — owner can accept / reject / modify.
+   *  Idempotent on exact (scope, patch, provenance) so re-running capture doesn't flood the queue. */
+  stageProfileWrite(scope: string, patch: Partial<ContactProfile>, provenance: string): string {
+    const sid = randomUUID()
+    const entry = { id: sid, patch: { scope, ...patch }, provenance, stagedAt: Date.now() }
+    const list = this.stagedWrites.get(scope) ?? []
+    // De-dupe by (text-signature of patch, provenance): capture re-runs should not multiply.
+    const sig = JSON.stringify({ p: patch, r: provenance })
+    if (list.some((e) => JSON.stringify({ p: e.patch, r: e.provenance }) === sig)) return list.find((e) => JSON.stringify({ p: e.patch, r: e.provenance }) === sig)!.id
+    list.push(entry)
+    this.stagedWrites.set(scope, list)
+    this.persistStaged()
+    return sid
+  }
+  /** Owner accepts a staged write — apply it to the contact profile and persist. */
+  acceptStagedWrite(scope: string, stagedId: string): ContactProfile | null {
+    const list = this.stagedWrites.get(scope) ?? []
+    const entry = list.find((e) => e.id === stagedId)
+    if (!entry) return null
+    const updated = this.updateProfile(scope, entry.patch)
+    this.stagedWrites.set(scope, list.filter((e) => e.id !== stagedId))
+    this.persistStaged()
+    return updated
+  }
+  /** Owner rejects a staged write — drop it; profile untouched. */
+  rejectStagedWrite(scope: string, stagedId: string): boolean {
+    const list = this.stagedWrites.get(scope) ?? []
+    const next = list.filter((e) => e.id !== stagedId)
+    if (next.length === list.length) return false
+    this.stagedWrites.set(scope, next)
+    this.persistStaged()
+    return true
+  }
+  /** Owner edits a staged write — apply the owner-modified patch and drop the staged one. */
+  editStagedWrite(scope: string, stagedId: string, modifiedPatch: Partial<ContactProfile>): ContactProfile | null {
+    const list = this.stagedWrites.get(scope) ?? []
+    const entry = list.find((e) => e.id === stagedId)
+    if (!entry) return null
+    const updated = this.updateProfile(scope, { ...entry.patch, ...modifiedPatch })
+    this.stagedWrites.set(scope, list.filter((e) => e.id !== stagedId))
+    this.persistStaged()
+    return updated
+  }
+  /** List staged writes for a scope — owner-only view (the UI is not the phone). */
+  listStagedWrites(scope: string): Array<{ id: string; patch: Partial<ContactProfile>; provenance: string; stagedAt: number }> {
+    return [...(this.stagedWrites.get(scope) ?? [])].slice(-50).reverse()
+  }
+  private persistStaged(): void {
+    const out: Record<string, Array<{ id: string; patch: Partial<ContactProfile>; provenance: string; stagedAt: number }>> = {}
+    for (const [scope, list] of this.stagedWrites.entries()) {
+      if (list.length > 0) out[scope] = list
+    }
+    try { this.writeJson(this.stagedFile, out) } catch { /* best-effort */ }
   }
 
   // ── rolling conversation summary ────────────────────────────────────────────
@@ -481,6 +549,28 @@ export class IdentityService implements IIdentityService {
       if (owner.callMe) lines.push(`- Prefers to be called: ${owner.callMe}`)
       if (showAbout) lines.push(`- About: ${owner.about}`)
       parts.push(lines.join('\n'))
+    }
+
+    // Today's date, local time, and calendar events — pulled from the
+    // module-level snapshot in `../welcome/calendar` which the welcome IPC
+    // handler refreshes on this process's first call of the day and which
+    // the React layer reads when the window opens. contextFor is synchronous
+    // so this reads the cached snapshot — never a network call in the ReAct
+    // loop. The block IS volatile (lives in the per-turn suffix) so it never
+    // enters the cached stable prefix.
+    //
+    // Skipped on an external WhatsApp surface — owner's calendar is private.
+    if (!external) {
+      const today = peekToday()
+      if (today) {
+        parts.push(formatTodayBlock(today))
+      } else {
+        const now = new Date()
+        const weekday = now.toLocaleDateString('en-US', { weekday: 'long' })
+        const monthDay = now.toLocaleDateString('en-US', { month: 'long', day: 'numeric' })
+        const time = now.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
+        parts.push(`## Today\n- Date: ${weekday}, ${monthDay}\n- Local time: ${time}\n- Calendar: (no fresh snapshot this turn)`)
+      }
     }
 
     // Durable free-form memories. In every OWNER workspace (assistant / code /

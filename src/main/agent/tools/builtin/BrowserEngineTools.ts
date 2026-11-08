@@ -37,6 +37,22 @@ export function createBrowserEngineTools(browserOs: BrowserOsEngine): Tool[] {
     run: async (): Promise<ToolResult> => {
       const res = await browserOs.ensureStarted()
       return { text: res.detail, isError: !res.ok }
+    },
+    /**
+     * Observe-before-assert for `browser_engine_start`. The claim "browser is
+     * open and its mcp__browseros__* tools exist" is checkable against the
+     * engine's own status: the MCP server must be connected for the success
+     * text to be true. A start that silently half-failed (launched but MCP
+     * never connected) is exactly the false-completion case this gate exists
+     * for. An observation that errors passes (fail-loud), per the readBack
+     * contract.
+     */
+    async readBack() {
+      const s = browserOs.status()
+      if (!s.mcpConnected) {
+        return { observed: false, detail: 'ensureStarted reported success but BrowserOS MCP tools are not registered/connected' }
+      }
+      return { observed: true }
     }
   }
 
@@ -56,6 +72,18 @@ export function createBrowserEngineTools(browserOs: BrowserOsEngine): Tool[] {
     run: async (): Promise<ToolResult> => {
       const res = await browserOs.shutdown()
       return { text: res.detail, isError: !res.ok }
+    },
+    /**
+     * Observe-before-assert for `browser_engine_stop`. "Closed" must be true in
+     * the engine: the MCP tools must be unregistered and the engine no longer
+     * running. If it reports success but is still connected, do not advance.
+     */
+    async readBack() {
+      const s = browserOs.status()
+      if (s.mcpConnected || s.running) {
+        return { observed: false, detail: 'shutdown reported success but BrowserOS is still running/connected' }
+      }
+      return { observed: true }
     }
   }
 

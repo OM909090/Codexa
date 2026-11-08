@@ -304,7 +304,7 @@ describe('WhatsApp media — arrival prefetch + full-kind attach', () => {
     expect(seen).toContain('919000000001@s.whatsapp.net|vid-1')
   })
 
-  // Video bytes are NOT attached (the attachment gateway rejects video/*). What
++  // Video bytes are NOT attached (the attachment gateway rejects video/*). What
   // matters is that the agent still SEES a still frame when one can be extracted,
   // and otherwise gets told exactly which saved file to open.
   it('prepareInboundMedia attaches a video STILL frame when ffmpeg produces one', async () => {
@@ -404,6 +404,62 @@ describe('WhatsApp media — arrival prefetch + full-kind attach', () => {
     expect(out.labels[0]?.label).toContain('clip.mp4')
     // …but NOT attached, so the turn cannot be rejected by the attachment gateway.
     expect(out.attachments).toHaveLength(0)
+  })
+  it('does not attach the owner\'s OWN media as "recent media" for the counterpart', async () => {
+    const store = new FakeStore()
+    const { b } = bridgeWithReader(
+      store,
+      fakeReader([], {
+        // Om shared his OWN baby-clothes photo from his phone; the contact only
+        // ever SAID "👋🏻". The photo is Om's, not the contact's — feeding it as
+        // "recent media in this chat" makes the agent treat Om's photo as the
+        // counterpart's contribution (exactly the 2026-11-08 failure where the
+        // agent invented baby-clothes advice for a greeting).
+        '919000000001@s.whatsapp.net': [
+          { ...mediaMsg('m-owner-photo', 'image', 'baby.jpg', T0, true), origin: 'owner' },
+          { ...mediaMsg('m-contact-hi', 'text' as string, '' as string, T0 + 1, false) } as unknown as WaStoreMessage,
+        ]
+      })
+    )
+    b.fetchMedia = async (): Promise<unknown> => ({
+      path: '/tmp/wa-test-baby.jpg',
+      relPath: 'media/m-owner-photo_baby.jpg',
+      name: 'baby.jpg',
+      kind: 'image',
+      size: 1000,
+      preview: 'data:image/png;base64,AAAA',
+      previewMime: 'image/png'
+    })
+    const out = await b.collectRecentMedia('919000000001@s.whatsapp.net', 'm-contact-hi')
+    // The owner's photo must NOT ride along as the counterpart's context…
+    expect(out.attachments).toHaveLength(0)
+    expect(out.labels).toHaveLength(0)
+    // …but the prompt must still be able to say, honestly, that the OWNER shared it
+    // when the turn envelope mentions it; nothing here fabricates a contact share.
+    expect(out.labels.join(' ')).not.toMatch(/LOOK at it/i)
+  })
+  it('keeps a genuinely INBOUND image as recent media, labelled from the counterpart', async () => {
+    const store = new FakeStore()
+    const { b } = bridgeWithReader(
+      store,
+      fakeReader([], {
+        '919000000001@s.whatsapp.net': [
+          { ...mediaMsg('m-contact-photo', 'image', 'baby.jpg', T0, false), origin: '' }
+        ]
+      })
+    )
+    b.fetchMedia = async (): Promise<unknown> => ({
+      path: '/tmp/wa-test-contact.jpg',
+      relPath: 'media/m-contact-photo_baby.jpg',
+      name: 'baby.jpg',
+      kind: 'image',
+      size: 1000,
+      preview: 'data:image/png;base64,AAAA',
+      previewMime: 'image/png'
+    })
+    const out = await b.collectRecentMedia('919000000001@s.whatsapp.net', 'some-other-id')
+    expect(out.attachments).toHaveLength(1)
+    expect(out.labels[0]?.label).toMatch(/attached below/i)
   })
 })
 

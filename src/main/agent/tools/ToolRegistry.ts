@@ -209,7 +209,7 @@ export class ToolRegistry implements IToolRegistry {
       // reports success must have its effect OBSERVED in the system of record
       // before the loop advances on it. Tools that declare `readBack` get it
       // enforced here — the single dispatch choke point every caller (typed
-      // turns, subagents, swarm, channels) passes through, so no path can skip
+      // turns, helper agents, channels) passes through, so no path can skip
       // the gate. Unobserved success becomes a VISIBLE error, never a silent
       // advance: that conversion is the whole point (failure must be visible).
       if (!result.isError && tool.readBack) {
@@ -354,7 +354,7 @@ const WHATSAPP_WITHHELD = new Set([
 
 function isWhatsAppWithheld(name: string): boolean {
   const group = toolGroupOf(name)
-  return group === 'computer' || group === 'swarm' || WHATSAPP_WITHHELD.has(name)
+  return group === 'computer' || WHATSAPP_WITHHELD.has(name)
 }
 
 function errorMessage(err: unknown): string {

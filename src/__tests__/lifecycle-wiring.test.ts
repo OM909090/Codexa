@@ -60,26 +60,6 @@ describe('composition-root lifecycle wiring', () => {
   it('registers IPC rollback before the first handler can be installed', () => {
     expectInOrder(ipcSource, ["c.registerDisposable('ipc-handlers'", 'const handle: typeof ipcMain.handle'])
   })
-
-  it('keeps swarm teardown ordered before IPC (or deletes both)', () => {
-    // The swarm was removed on this branch (audit branch). When swarm wiring is
-    // present it must register immediately before registerIpc with the
-    // quiescence drain; when absent, neither stray references nor a half-wired
-    // cancel may exist.
-    const present = createBackendSource.includes("registerDisposable(KEYS.swarm")
-    if (!present) {
-      expect(createBackendSource).not.toContain("registerDisposable('swarm'")
-      expect(createBackendSource).not.toContain("registerDisposable(KEYS.swarm")
-      return
-    }
-    const registration = 'container.registerDisposable(KEYS.swarm, () => swarm.cancelAndDrain())'
-    expect(createBackendSource.match(/registerDisposable\(KEYS\.swarm/g)).toHaveLength(1)
-    expectInOrder(createBackendSource, ["container.registerDisposable('agent.control'", registration, 'registerIpc(container)'])
-    expect(createBackendSource).toMatch(
-      /container\.registerDisposable\(KEYS\.swarm, \(\) => swarm\.cancelAndDrain\(\)\)\s*registerIpc\(container\)/
-    )
-    expect(createBackendSource).not.toContain('container.registerDisposable(KEYS.swarm, () => swarm.cancel())')
-  })
 })
 
 describe('main-process lifecycle wiring', () => {

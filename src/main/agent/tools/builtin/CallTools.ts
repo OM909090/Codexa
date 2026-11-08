@@ -32,21 +32,13 @@ export function createCallTools(bus: IEventBus, orchestrator: CallOrchestrator):
   const requestCall: Tool = {
     name: 'request_human_voice_call',
     description:
-      'Ring the owner\'s phone for a real voice conversation, then continue the task with their answer. ' +
-      'Use it when you are genuinely BLOCKED and cannot safely decide alone: a decision that changes ' +
-      'the outcome, approval for something consequential, an ambiguity with two defensible readings, ' +
-      'or a failure you cannot retry safely. Do NOT use it for ordinary tool errors you can retry, ' +
-      'for progress updates, or to ask a question you can answer from the workspace yourself — a call ' +
-      'interrupts whatever the owner is doing. The owner may be unavailable, be in quiet hours, or ' +
-      'decline; all three come back to you as an explanation, so handle the refusal and carry on ' +
-      'rather than calling again in a loop. `summary` is what appears on their lock screen — write it ' +
-      'for them, not for you. ' +
-      'HONESTY RULE — never state as fact anything you do not actually know. If the answer is not in ' +
-      'the conversation, the workspace, or a tool result you just read, say you do not know instead of ' +
-      'guessing — on the call and in the task. A guessed fact that turns out wrong costs the owner ' +
-      'far more than an admitted gap. This applies to every workspace, including WhatsApp chats with ' +
-      'any person, group, or agent: no invented opinions, promises, plans, prices, availability, or ' +
-      'commitments, ever.',
+      'Ring the owner\'s phone for a real voice conversation, then continue with their answer. ' +
+      'Use ONLY when genuinely BLOCKED and cannot safely decide alone (outcome-changing decision, ' +
+      'consequential approval, two-defensible-readings ambiguity, unretryable failure). Do NOT use it ' +
+      'for retryable errors, progress updates, or questions answerable from the workspace — it ' +
+      'interrupts the owner (may be unavailable/quiet-hours/decline; handle the refusal, never loop). ' +
+      '`summary` appears on their lock screen. HONESTY: never guess — say unknowns plainly, in every ' +
+      'workspace, no invented opinions/promises/prices/availability.',
     workspaces: ['assistant', 'code', 'whatsapp'],
     destructive: false,
     longRunning: true,
@@ -58,31 +50,24 @@ export function createCallTools(bus: IEventBus, orchestrator: CallOrchestrator):
         summary: {
           type: 'string',
           description:
-            'ONE short line, shown on the owner\'s lock screen. Say what you need from them, e.g. ' +
-            '"Approve dropping 12k obsolete customer rows?" Keep it under ~120 characters.'
+            'ONE short line for the lock screen, e.g. "Approve dropping 12k rows?" (~120 chars).'
         },
         detail: {
           type: 'string',
-          description:
-            'The fuller explanation you will read out when they answer: what you tried, what the ' +
-            'options are, and what each would cost. Cap a few sentences.'
+          description: 'Fuller read-out: what you tried, the options, and each cost. A few sentences.'
         },
         priority: {
           type: 'string',
           enum: ['low', 'normal', 'high', 'urgent'],
-          description:
-            'How urgent this is. ADVISORY ONLY — the owner\'s settings (quiet hours, rate limits) ' +
-            'can refuse any priority, and calling "urgent" to escape them will not work.'
+          description: 'ADVISORY ONLY — owner settings can refuse any priority.'
         },
         agentId: {
           type: 'string',
-          description:
-            'Optional: the agent placing this call. Verified against backend state; omit to use the ' +
-            'agent running this turn.'
+          description: 'Optional: placing agent (verified). Omit = this turn\'s agent.'
         },
         deviceId: {
           type: 'string',
-          description: 'Optional: a specific paired phone. Omit to use the most recently active one.'
+          description: 'Optional: specific paired phone. Omit = most recently active.'
         }
       },
       required: ['summary']

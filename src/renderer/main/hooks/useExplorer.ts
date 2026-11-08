@@ -146,7 +146,10 @@ function baseName(p: string): string {
 export function useExplorer(
   root: string | null,
   onOpenFile: (path: string) => void,
-  onRenamed?: (from: string, to: string) => void
+  onRenamed?: (from: string, to: string) => void,
+  /** Invoked (debounced by the caller's effect cadence) whenever the expansion
+   *  set changes — lets the owner mirror it into the project's workspace doc. */
+  onExpandedChange?: (paths: string[]) => void
 ): ExplorerApi {
   // Directory listings, keyed by absolute path.
   const [dirs, setDirs] = useState<Record<string, DirListing>>({})
@@ -252,7 +255,8 @@ export function useExplorer(
       // Storage full or unavailable — expansion still works for this session.
       swallow(err, 'ui.explorer_expanded_save_failed', { root: rootKey }, 'warn')
     }
-  }, [expanded, rootKey])
+    onExpandedChange?.(paths)
+  }, [expanded, rootKey, onExpandedChange])
 
   // Re-list the deepest loaded directory that contains a changed path.
   const pendingRelists = useRef(new Set<string>())

@@ -37,10 +37,11 @@ import { launchGuidanceFor, agentDataGuidance, composeSystemPrompt } from '../ma
  *    private folder per agent and a shared folder whose MANIFEST.jsonl records who
  *    produced what, when, and why.
  *
- * 2. The shared prompt advertised the `swarm` lazy group to EVERY workspace even
- *    though swarm tools are `workspaces: ['code']`. Asked to "launch a subagent",
- *    a non-code agent would try an empty group or relay a message asking the code
- *    workspace to run a swarm for it — neither of which is what the owner meant.
+ * 2. The shared prompt must never advertise a capability a workspace does not
+ *    hold. Asked to "launch a subagent", an agent must know whether it can
+ *    dispatch anything at all; otherwise it relays a message asking some other
+ *    workspace to spawn agents on its behalf — neither of which is what the
+ *    owner meant.
  *
  * The path math is pure, so containment (the security-relevant part) is tested
  * directly rather than inferred.
@@ -199,65 +200,12 @@ describe('shared manifest — provenance is round-trippable', () => {
   })
 })
 
-describe('launchGuidanceFor — SUBAGENTS and the SWARM are distinct capabilities', () => {
-  it('teaches the code workspace BOTH, as separate things', () => {
+describe('launchGuidanceFor — the per-workspace launch answer', () => {
+  it('tells the code workspace no parallel agents exist and to work inline', () => {
     const g = launchGuidanceFor('code')
-    expect(g).toMatch(/SUBAGENTS/)
-    expect(g).toMatch(/SWARM WORKING STYLE/i)
-    expect(g).toMatch(/DO NOT CONFLATE/i)
+    expect(g).toMatch(/no parallel agents/i)
+    expect(g).toMatch(/step by step/i)
   })
-
-  it('frames subagents as CONTEXT PROTECTION, launchable in any number', () => {
-    const g = launchGuidanceFor('code')
-    expect(g).toMatch(/PROTECT\s+YOUR\s+CONTEXT/i)
-    expect(g).toMatch(/OWN context/i)
-    // The owner's point: as many as the work needs, not a fixed few.
-    expect(g).toMatch(/1, 2, 10, 20/)
-  })
-
-  it('gives a SIZE-based rule for choosing subagents vs the swarm', () => {
-    const g = launchGuidanceFor('code')
-    expect(g).toMatch(/CHOOSE BY SIZE/i)
-    // Smallest case is "no agents at all"; largest is map-then-scope.
-    expect(g).toMatch(/single file/i)
-    expect(g).toMatch(/swarm_map` FIRST/i)
-  })
-
-  it('stops the reported misfire in every non-code workspace', () => {
-    for (const ws of ['assistant', 'telegram', 'whatsapp']) {
-      // The guarantee shared by EVERY non-code branch: never get another
-      // workspace to spawn agents for you (the reported misfire was relaying to
-      // code asking it to start a swarm). Ask for the OUTCOME instead.
-      expect(launchGuidanceFor(ws), ws).toMatch(/Never instruct another workspace to spawn agents/i)
-    }
-    // The non-code OWNER surfaces additionally name the swarm explicitly, since they
-    // DO have dispatch and could otherwise conflate the two capabilities.
-    for (const ws of ['assistant', 'telegram']) {
-      expect(launchGuidanceFor(ws), ws).toMatch(/NOT message it asking for a swarm/i)
-    }
-  })
-
-  it('tells every OWNER workspace it CAN launch subagents (context protection)', () => {
-    for (const ws of ['assistant', 'telegram']) {
-      const g = launchGuidanceFor(ws)
-      expect(g, ws).toMatch(/CAN launch SUBAGENTS/i)
-      expect(g, ws).toMatch(/swarm_dispatch/)
-      // Any number, and their reading stays out of the master's context.
-      expect(g, ws).toMatch(/1, 2, 10, 20/)
-      expect(g, ws).toMatch(/never enters yours/i)
-      // No code project ⇒ no scope; they run in this workspace's own data area.
-      expect(g, ws).toMatch(/Omit `scope`/i)
-    }
-  })
-
-  it('gives the EXTERNAL contact surface (whatsapp) no dispatch at all', () => {
-    // That agent acts for a third party; a contact must not trigger agent fan-out.
-    const g = launchGuidanceFor('whatsapp')
-    expect(g).toMatch(/nothing parallel/i)
-    expect(g).not.toMatch(/swarm_dispatch/)
-    expect(g).toMatch(/Never tell the person you have spawned agents/i)
-  })
-
   it('always points at the legitimate cross-workspace path (the relay)', () => {
     for (const ws of ['assistant', 'code', 'telegram']) {
       // The relay is the real tool `message_agent` (there is no `ln` tool — that
@@ -265,8 +213,23 @@ describe('launchGuidanceFor — SUBAGENTS and the SWARM are distinct capabilitie
       expect(launchGuidanceFor(ws), ws).toMatch(/`message_agent`/)
     }
   })
+  it('stops the reported misfire in every non-code workspace', () => {
+    for (const ws of ['assistant', 'telegram']) {
+      // The guarantee shared by the OWNER non-code branches: never get another
+      // workspace to spawn agents for you. Ask for the OUTCOME instead.
+      expect(launchGuidanceFor(ws), ws).toMatch(/Never instruct another workspace to spawn agents/i)
+    }
+    // whatsapp has no relay tool at all, so it gets the WhatsApp-specific
+    // wording instead — the guarantee is the same, the mechanism is absent.
+    expect(launchGuidanceFor('whatsapp')).toMatch(/Never instruct another workspace to spawn an agent for you/i)
+  })
+  it('gives the EXTERNAL contact surface (whatsapp) no dispatch at all', () => {
+    // That agent acts for a third party; a contact must not trigger agent fan-out.
+    const g = launchGuidanceFor('whatsapp')
+    expect(g).toMatch(/nothing parallel/i)
+    expect(g).toMatch(/Never tell the person you have spawned an agent/i)
+  })
 })
-
 describe('vision wording — never an absolute claim about the model', () => {
   const base = { workspace: 'code' as const, voice: false, island: false }
 
@@ -349,14 +312,13 @@ describe('composed system prompt ??? the guidance actually reaches the model', (
       agentSharedDir: '/home/om/.codexa/workspaces/code/sessions/code/shared'
     })
     expect(stable).toContain('WHAT YOU CAN LAUNCH')
-    expect(stable).toContain('swarm_dispatch')
     expect(stable).toContain('YOUR OWN FILE AREA')
     expect(stable).toContain('/agents/main')
     expect(stable).toContain('MANIFEST.jsonl')
     expect(stable).toContain("OWNER'S CODEBASE")
   })
 
-  it('assistant workspace gets the no-swarm guidance and its own dirs', () => {
+  it('assistant workspace gets the no-launch guidance and its own dirs', () => {
     const { stable } = composeSystemPrompt({
       workspace: 'assistant',
       voice: false,
@@ -365,11 +327,8 @@ describe('composed system prompt ??? the guidance actually reaches the model', (
       agentPrivateDir: '/home/om/.codexa/workspaces/assistant/sessions/assistant/agents/main',
       agentSharedDir: '/home/om/.codexa/workspaces/assistant/sessions/assistant/shared'
     })
-    // assistant NOW has subagents (context protection) but not the codebase swarm.
-    expect(stable).toMatch(/CAN launch SUBAGENTS/i)
-    expect(stable).toContain('swarm_dispatch')
-    expect(stable).not.toContain('swarm_map` FIRST')
-    expect(stable).toMatch(/NOT message it asking for a swarm/i)
+    // assistant has no launch surface and must not claim one.
+    expect(stable).toMatch(/no parallel agents/i)
     expect(stable).toContain('/workspaces/assistant/')
   })
 })

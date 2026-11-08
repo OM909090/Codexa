@@ -10,6 +10,17 @@ import type { PathValidator } from '../security/PathValidator'
 
 const log = createLogger('services:file')
 
+/** Log a readdir failure at the right level: ENOENT (missing folder) is an
+ *  expected probe and must not spam the log at WARN with a stack. */
+function logReaddirFailure(dir: string, err: unknown, path: string): void {
+  const code = (err as NodeJS.ErrnoException)?.code
+  if (code === 'ENOENT') {
+    log.debug('readdir missing (ENOENT)', path)
+    return
+  }
+  log.warn('readdir failed', dir, err)
+}
+
 /** Directory names never descended into when building a tree. */
 const SKIP_DIRS = new Set([
   'node_modules', '.git', '.hg', '.svn',
@@ -165,7 +176,7 @@ export class FileService implements IFileService {
       entries = await readdir(safe, { withFileTypes: true })
     } catch (err) {
       const message = describeFsError(err)
-      log.warn('readdir failed', safe, err)
+      logReaddirFailure(safe, err, safe)
       return { path: safe, nodes: [], error: message }
     }
 
@@ -285,7 +296,7 @@ export class FileService implements IFileService {
     try {
       entries = await readdir(dir, { withFileTypes: true })
     } catch (err) {
-      log.warn('readdir failed', dir, err)
+      logReaddirFailure(dir, err, dir)
       return { nodes: [], truncated: false }
     }
 

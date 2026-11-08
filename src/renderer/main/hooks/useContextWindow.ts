@@ -139,6 +139,11 @@ export interface ContextBreakdown {
   skills: number
   tools: number
   mcp: number
+  /** Per-source tool cost: `mcp:<server>` for MCP servers, `builtin` otherwise.
+   *  Lets the popover name the offender instead of one aggregate `tools` figure. */
+  toolSources?: Record<string, number>
+  /** The lazy groups / MCP selectors active for this conversation right now. */
+  activeGroups?: string[]
 }
 
 const ZERO_BREAKDOWN: ContextBreakdown = { systemPrompt: 0, memory: 0, skills: 0, tools: 0, mcp: 0 }
@@ -365,7 +370,15 @@ export function useContextWindow(workspace: WorkspaceId): ContextWindowInfo {
           setCompactionCount((n) => n + 1)
         }
       } else if (e.type === 'context_breakdown' && e.workspace === workspace) {
-        setBreakdown({ systemPrompt: e.systemPrompt, memory: e.memory, skills: e.skills, tools: e.tools, mcp: e.mcp })
+        setBreakdown({
+          systemPrompt: e.systemPrompt,
+          memory: e.memory,
+          skills: e.skills,
+          tools: e.tools,
+          mcp: e.mcp,
+          ...(e.toolSources ? { toolSources: e.toolSources } : {}),
+          ...(e.activeGroups ? { activeGroups: e.activeGroups } : {})
+        })
         if (e.contextWindow > 0) setReportedWindow(e.contextWindow)
         if (e.compactionThreshold > 0) setReportedThreshold(e.compactionThreshold)
         if (typeof e.historyTokens === 'number' && e.historyTokens >= 0) {

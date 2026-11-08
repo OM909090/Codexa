@@ -1,6 +1,5 @@
 import { useEffect } from 'react'
 import type { AgentEvent } from '@shared/types'
-import type { SwarmEvent } from '@shared/swarm'
 import { swallow } from '@shared/swallow'
 import { codexa, hasBridge } from '../lib/api'
 import { pushToast } from '../components/Toast'
@@ -25,44 +24,16 @@ const STOP_TOAST: Partial<Record<DoneReason, string>> = {
 
 /**
  * Surfaces BACKGROUND main-process work in the frontend so nothing runs
- * silently. Several subsystems do real, impactful work (Swarm edits + commits
- * code, sub-agents get blocked waiting on approval, MCP servers connect/crash,
- * the knowledge graph reindexes) but only render inside their own dedicated
- * view — invisible everywhere else. This hook subscribes to the already-
+ * silently. Several subsystems do real, impactful work (a delegated task gets
+ * blocked waiting on approval, MCP servers connect/crash, the knowledge graph
+ * reindexes) but only render inside their own dedicated view — invisible
+ * everywhere else. This hook subscribes to the already-
  * forwarded bus events and raises a global toast for the significant ones.
  *
  * High-frequency signals (knowledge reindex, MCP tool refresh) are COALESCED
  * so background chatter never spams the notification region.
  */
 export function useBackgroundActivity(): void {
-  // The swarm works the Code workspace's project in the background, and its
-  // agents can EDIT files. Toast only the milestones that change something or
-  // need attention — a run starting, an agent that can write finishing, and hard
-  // errors. Per-agent progress belongs in the Swarm panel, not the toast region.
-  useEffect(() => {
-    if (!hasBridge) return
-    return codexa.onSwarmEvent((e: SwarmEvent) => {
-      if (e.type === 'run') {
-        if (e.run.status === 'mapping') pushToast(`Swarm started on ${shortPath(e.run.root)}`, 'info', 5000)
-        else if (e.run.status === 'done') pushToast('Swarm finished', 'success', 5000)
-        else if (e.run.status === 'failed') pushToast('Swarm finished with failures', 'warning', 6000)
-        return
-      }
-      if (e.type === 'agent') {
-        const canWrite = e.agent.capabilities.includes('write') || e.agent.capabilities.includes('shell')
-        if (e.agent.status === 'running' && canWrite) {
-          pushToast(`Swarm agent "${e.agent.role}" may edit ${e.agent.scope}`, 'warning', 6000)
-        }
-        return
-      }
-      if (e.type === 'log' && e.entry.level === 'error') pushToast(e.entry.text, 'error', 7000)
-    })
-  }, [])
-
-  // Sub-agents: a spawned/working agent is visible in the chat timeline, but a
-  // `blocked` agent (parked up to 10 min waiting on approval) has no attention
-  // signal anywhere. Surface exactly that.
-  //
   // Agent errors + abnormal stops (S5/S6): an `error` event and a non-normal
   // `done` reason are only rendered inside the AFFECTED workspace's timeline —
   // invisible when the user is on another view. Raise a global toast so a
@@ -76,10 +47,7 @@ export function useBackgroundActivity(): void {
   useEffect(() => {
     if (!hasBridge) return
     return codexa.onAgentEvent((ev) => {
-      if (ev.type === 'subagent' && ev.status === 'blocked') {
-        const what = ev.detail || ev.title
-        pushToast(`Sub-agent blocked${what ? `: ${what}` : ' — waiting for approval'}`, 'warning', 8000)
-      } else if (ev.type === 'error') {
+      if (ev.type === 'error') {
         pushToast(ev.message || 'The agent hit an error.', 'error', 8000)
       } else if (ev.type === 'done') {
         if (ev.reason === 'max_steps') {
@@ -204,7 +172,3 @@ export function useBackgroundActivity(): void {
 }
 
 /** Last two path segments — enough to identify a project without the full path. */
-function shortPath(p: string): string {
-  const parts = (p || '').split(/[\\/]/).filter(Boolean)
-  return parts.slice(-2).join('/') || p
-}

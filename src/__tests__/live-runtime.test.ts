@@ -605,7 +605,7 @@ describe('live policy and prompts', () => {
     expect(workerMayUse('mcp__cua-driver__click', ['computer'])).toBe(true)
     expect(workerMayUse('whatsapp_send_message', [])).toBe(false)
     expect(workerMayUse('whatsapp_send_message', ['messaging'])).toBe(true)
-    for (const never of ['ask_questions', 'swarm_dispatch', 'delegate_task', 'schedule_wake', 'install_mcp_server']) {
+    for (const never of ['ask_questions', 'delegate_task', 'schedule_wake', 'install_mcp_server']) {
       expect(workerMayUse(never, ['computer', 'messaging', 'project_write'])).toBe(false)
     }
     expect(isLiveOnlyTool('report_progress')).toBe(true)
@@ -636,7 +636,7 @@ describe('live policy and prompts', () => {
       live: { role: 'main', base: mainAssistantPrompt(buildCapabilityManifest([], [])), volatile: 'TASKS: • #1 "x" — running' }
     })
     expect(main.stable).toMatch(/<safety_floor>/)
-    expect(main.stable).not.toMatch(/<planning>|swarm_dispatch|<device_control>|message_agent/)
+    expect(main.stable).not.toMatch(/<planning>|<device_control>|message_agent/)
     expect(main.volatile).toMatch(/source="task-report"/)
     const worker = composeSystemPrompt({
       workspace: 'assistant',

@@ -18,7 +18,7 @@
 /**
  * Hard ceiling on the WAIT QUEUE, independent of the slot count.
  *
- * A swarm fan-out enqueues one waiter per agent, so an unbounded FIFO put dozens
+ * A wide fan-out enqueues one waiter per concurrent call, so an unbounded FIFO put dozens
  * of entries ahead of the user's next turn. The bound turns that into an
  * immediate, explainable rejection; the per-wait deadline below bounds the rest.
  */

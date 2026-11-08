@@ -313,7 +313,7 @@ describe('MULTI_SESSION_WORKSPACES', () => {
   })
 
   it('agrees with what sessionIdFromScopeKey will attribute', () => {
-    // The two rules have to line up: the swarm mirror gates on the SET while the
+    // The two rules have to line up: the event mirror gates on the SET while the
     // orchestrator gates on the KEY, and a disagreement would stamp some of a
     // task's events and not others — which reads to the reducer as a mismatch.
     for (const ws of MULTI_SESSION_WORKSPACES) {

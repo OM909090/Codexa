@@ -21,7 +21,7 @@ import type { Tool } from '../main/agent/types'
  * produces by accident.
  *
  * The workspace is read from the orchestrator-injected `__workspace`. Both real
- * callers (`Orchestrator.execCall` and the swarm's `AgentRunner`) strip every
+ * callers (`Orchestrator.execCall`) strip every
  * model-supplied `__` key BEFORE injecting it, so it cannot be forged from model
  * output — that is what makes it a trustworthy channel, and it is asserted below.
  */
@@ -162,9 +162,4 @@ describe('the __workspace channel cannot be forged from model output', () => {
     expect(src).toContain('__workspace: workspace')
   })
 
-  it('the swarm AgentRunner does the same', () => {
-    const src = readFileSync(join(__dirname, '../main/swarm/AgentRunner.ts'), 'utf8')
-    expect(src).toMatch(/startsWith\('__'\)/)
-    expect(src).toContain("__workspace: 'code'")
-  })
 })

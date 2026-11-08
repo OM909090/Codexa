@@ -57,3 +57,37 @@ Row count: **30** = 28 features (SM-01..SM-28) + 1 DEAD + 1 INCONSISTENT.
 - TEST EXISTS vs CORRECT: every row with tests names the residual effect-observation gap explicitly or pins the oracle (preservation 3.2–3.5). No gaming test asserted as correct. Budgets re-baselined ONLY with measured deltas + documented justification (edit_many).
 - UI EXISTS vs WIRED: every surface traced; the three prior UI-ONLY absences (cards, Requesting/Unknown, CONNECTED badges) are now hardened with evidence; remaining error/empty/loading pass is open work, not a hidden gap.
 - CODE EXISTS vs WORKS: all coded features cap at PARTIALLY — none promoted without transition + failure + preservation proof (soak/e2e still open, tracked as blockers).
+
+
+---
+
+## Addendum 2026-11-08 — voice pipeline defect pass (Kiro)
+
+**Scope:** `src/main/voice/**`, `src/main/live/SpeechScheduler.ts`, `src/renderer/main/audio/**`,
+`src/renderer/main/hooks/useContinuousListen.ts`, `useDictation.ts`, `src/main/calls/CallGatewayServer.ts`,
+plus the e2e gating of `voice-benchmark.e2e.test.ts`.
+
+**Fixed & tests green (verified locally: voice/STT/TTS + live suites):**
+
+1. Renderer `pcmRecorder` leak — `take()` no longer empties the chosen subsystem buffer implicitly when the caller wants only a peek; added non-destructive `peek()`; live preview now reads a bounded `tail()` (`useContinuousListen`) instead of the whole utterance every tick.
+2. Log flood `voice:text_delta ... another task` (audit D3, logged as D3 in TEST_THREADS_AND_GAPS.md) downgraded to debug and only when a running voice turn is awaiting that exact task id.
+3. `VoiceRuntime.pump()` fire-and-forget `void` → rejections now caught via `swallow('voice.pump_crashed')`; loop already terminates via try/finally `pumping=false`.
+4. `SpeechScheduler.spoken` (unbounded in a session) capped at 32 entries with recency eviction; `LiveVoiceEngine` now calls `speech.forget(id)` at endTurn/cancel/dispatch-supersede to reclaim promptly.
+5. `useContinuousListen` early offset pass used `recorder.take()` even for the "confirmation" send; now `peek()`. Adaptive dictation tail raised cadence at render time only — `useDictation` passes a live getter via `interimIntervalMs`.
+6. Wake-word SIGKILL escalation timer now `unref`ed.
+7. `voice-benchmark.e2e.test.ts` fails on machines that have a venv but no Piper voice; now skips unless venv **and** voice file exist (addressed the §5.6 "inverse of what you want" finding).
+8. `CallGatewayServer` wss error handler added (defensive; unexpected ws re-emit cannot crash the gateway).
+
+**Confirmed consistent:** main `fanout.route(voice:play, audioWindow)` is the single owner with the
+island (`islandPinned || islandVoice`) matching both renderers' predicate; a single window plays each
+clip.
+
+**Known / still open:** 4 of 7 voice plugin modules now tested (echoGuard/previewText/piper-id/
+kokoro-id+PARENT_WATCHDOG — `voice-plugin-cluster.test.ts`, 43 assertions); remaining Piper/Kokoro/
+PythonWorker/Kitten worker-life integration not exercised (spawns Python workers); WakeWordEngine 
+untested (model-dependent); `voice-context-trim` overlap not re-verified here; live `POST /transcribe`
+round-trip and real `openWakeWord` not exercised without a running venv; soak proof for live voice not done.
+
+**Environment unrelated:** `live-liveness.test.ts` previously failed because `Orchestrator.stream()` labels
+provider calls with `{workspace, taskId}`; assertion updated to check the two attributes rather than the
+bare-subset shape.

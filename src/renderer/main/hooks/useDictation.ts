@@ -160,7 +160,7 @@ export function useDictation(opts: { onCommit?: (text: string) => void } = {}): 
           setLive(text.trim())
         })
         // Partials are best-effort — a failure just means no live text this tick.
-        .catch(() => undefined)
+        .catch((err) => logClientError('voice.dictation', 'live preview failed; caption skipped this tick', err))
         .finally(() => {
           // Back the cadence off to what a preview actually COSTS. A single
           // preview measured 7-22s here, so at the fixed cadence the busy-guard
@@ -212,7 +212,7 @@ export function useDictation(opts: { onCommit?: (text: string) => void } = {}): 
     maxSegmentMs: DICTATION_MAX_SEGMENT_MS,
     // The preview cadence adapts to what a preview costs (see onInterim), so the
     // capture loop must read it live rather than using its own fixed gap.
-    interimIntervalMs: interimInterval(),
+    interimIntervalMs: interimInterval,
     onSegment,
     onInterim,
     onError

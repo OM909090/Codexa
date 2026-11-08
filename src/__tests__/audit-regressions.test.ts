@@ -1,12 +1,9 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import { SwarmService } from '../main/swarm/SwarmService'
-import { assignIds } from '../main/swarm/dag'
-import { inScope, normalizeScope, OUT_OF_TREE } from '../main/swarm/repoIndex'
-import { EventBus } from '../main/core/EventBus'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { flushPreSinkErrors, reportError } from '../main/core/ErrorReporter'
+import { EventBus } from '../main/core/EventBus'
 import { redactSecretsInText } from '../main/security/EnvScrubber'
 import { createShellTools } from '../main/agent/tools/builtin/ShellTools'
 import { isBlockedImageHost } from '../main/provider/image'
@@ -22,7 +19,6 @@ import {
   retryDelayMs
 } from '../main/provider/wire'
 import { KEYS } from '../main/contracts'
-import type { IProviderService, IToolRegistry } from '../main/contracts'
 import type { AppError, WorkspaceId } from '@shared/types'
 
 /**
@@ -45,162 +41,6 @@ afterAll(() => {
   rmSync(root, { recursive: true, force: true })
 })
 
-function limits(over: Partial<{ maxParallel: number; maxSteps: number; tokenBudget: number }> = {}) {
-  return () => ({ maxParallel: 4, maxSteps: 8, tokenBudget: 1_000_000, ...over })
-}
-
-function registry(): IToolRegistry {
-  return {
-    listFor: () => [{ type: 'function', function: { name: 'read_file', description: 'r', parameters: {} } }],
-    has: () => true,
-    execute: vi.fn(async () => ({ text: 'ok' }))
-  } as unknown as IToolRegistry
-}
-
-/** A provider that always reports usage, so the token budget is actually spent. */
-function usageProvider(tokensPerTurn: number) {
-  const stream = vi.fn(async function* () {
-    yield { type: 'usage' as const, usage: { inputTokens: tokensPerTurn, outputTokens: 0 } }
-    yield { type: 'text' as const, text: 'done reporting' }
-    yield { type: 'stop' as const }
-  })
-  return { stream, listModels: async () => [], modelVision: () => 'no' as const, contextWindowFor: () => 128_000 } as unknown as IProviderService
-}
-
-/** A provider that never finishes on its own — it just waits for the abort. */
-function hangingProvider() {
-  const stream = vi.fn(async function* (
-    _m: unknown,
-    _t: unknown,
-    signal: AbortSignal
-  ) {
-    yield { type: 'text' as const, text: 'starting' }
-    await new Promise<void>((resolve) => {
-      if (signal.aborted) return resolve()
-      signal.addEventListener('abort', () => resolve(), { once: true })
-    })
-    yield { type: 'stop' as const }
-  })
-  return { stream, listModels: async () => [], modelVision: () => 'no' as const, contextWindowFor: () => 128_000 } as unknown as IProviderService
-}
-
-const ctx = { taskId: 'task-1', goal: 'audit the project' }
-
-// ── swarm: the dispatch promise must always settle ───────────────────────────
-describe('swarm scheduler always settles its dispatch promise', () => {
-  it('resolves when the token budget is already exhausted (used to hang forever)', async () => {
-    // A tiny budget with a provider that spends more than it on the first agent.
-    // The budget branch failed the pending agents and `break`ed WITHOUT resolving,
-    // so `swarm_dispatch` never returned and the orchestrator's turn hung.
-    const svc = new SwarmService(new EventBus(), usageProvider(500), registry(), () => root, limits({ tokenBudget: 100, maxParallel: 1 }))
-    const out = await Promise.race([
-      svc.dispatch(
-        [
-          { id: 'a1', role: 'One', task: 'first', scope: 'src/auth', capabilities: ['read'] },
-          { id: 'a2', role: 'Two', task: 'second', scope: 'src/auth', capabilities: ['read'] },
-          { id: 'a3', role: 'Three', task: 'third', scope: 'src/auth', capabilities: ['read'] }
-        ],
-        new AbortController().signal,
-        ctx
-      ),
-      new Promise<string>((_r, reject) => setTimeout(() => reject(new Error('dispatch hung')), 4_000))
-    ])
-    expect(out).toContain('a1')
-    const exhausted = svc.state().agents.filter((a) => a.error?.includes('token budget'))
-    expect(exhausted.length).toBeGreaterThan(0)
-  })
-
-  it('a SECOND dispatch on the same project starts with a fresh budget', async () => {
-    // `tokensSpent` was only reset when a RUN was created, so dispatch #2 against
-    // the same root began already over budget and every agent failed before running.
-    const svc = new SwarmService(new EventBus(), usageProvider(60), registry(), () => root, limits({ tokenBudget: 100, maxParallel: 1 }))
-    await svc.dispatch([{ id: 'a1', role: 'One', task: 'first', scope: 'src/auth', capabilities: ['read'] }], new AbortController().signal, ctx)
-    await svc.dispatch([{ id: 'b1', role: 'Two', task: 'second', scope: 'src/auth', capabilities: ['read'] }], new AbortController().signal, ctx)
-    const b1 = svc.state().agents.find((a) => a.id === 'b1')
-    expect(b1?.status).toBe('done')
-    expect(b1?.error).toBeUndefined()
-  })
-})
-
-// ── swarm: cancel actually reaches the agents ───────────────────────────────
-describe('swarm cancel', () => {
-  it('aborts the running agents and does not let them re-settle as done', async () => {
-    // `cancel()` aborted a controller that only gated the repo scan, so agents kept
-    // streaming and `runAgent` later overwrote `failed` with `done`.
-    const svc = new SwarmService(new EventBus(), hangingProvider(), registry(), () => root, limits())
-    const dispatched = svc.dispatch(
-      [{ id: 'a1', role: 'Worker', task: 'work', scope: 'src/auth', capabilities: ['read'] }],
-      new AbortController().signal,
-      ctx
-    )
-    // Let the agent get into its stream, then stop the swarm.
-    await new Promise((r) => setTimeout(r, 60))
-    svc.cancel()
-    await Promise.race([dispatched, new Promise((_r, reject) => setTimeout(() => reject(new Error('cancel did not settle')), 4_000))])
-    const a1 = svc.state().agents.find((a) => a.id === 'a1')
-    expect(a1?.status).toBe('failed')
-    expect(a1?.error).toContain('cancelled')
-    expect(svc.state().run?.status).toBe('cancelled')
-  })
-})
-
-// ── swarm: agent ids must not collide across dispatches ─────────────────────
-describe('swarm agent id allocation', () => {
-  it('assignIds does not reuse an id that is already taken', () => {
-    const first = assignIds([{}, {}], 'a')
-    expect(first.map((s) => s.id)).toEqual(['a1', 'a2'])
-    const second = assignIds([{}], 'a', new Set(first.map((s) => s.id)))
-    expect(second[0]?.id).not.toBe('a1')
-    expect(first.map((s) => s.id)).not.toContain(second[0]?.id)
-  })
-
-  it('a second dispatch does not clobber the agents from the first', async () => {
-    const svc = new SwarmService(new EventBus(), usageProvider(1), registry(), () => root, limits())
-    // No explicit ids, so the generator picks them — this is where a1 was reissued.
-    await svc.dispatch([{ role: 'First', task: 'one', scope: 'src/auth', capabilities: ['read'] }], new AbortController().signal, ctx)
-    await svc.dispatch([{ role: 'Second', task: 'two', scope: 'src/auth', capabilities: ['read'] }], new AbortController().signal, ctx)
-    const agents = svc.state().agents
-    expect(agents).toHaveLength(2)
-    expect(new Set(agents.map((a) => a.id)).size).toBe(2)
-    expect(agents.map((a) => a.role).sort()).toEqual(['First', 'Second'])
-  })
-})
-
-// ── swarm: scope containment ────────────────────────────────────────────────
-describe('normalizeScope / inScope reject paths outside the repo', () => {
-  it('an escaping path is NOT collapsed to the whole-repo sentinel', () => {
-    // '../../etc/passwd' used to normalise to '.', which means "the entire repo",
-    // so an escape attempt was WIDENED into the broadest possible grant.
-    expect(normalizeScope('../../etc/passwd')).toBe(OUT_OF_TREE)
-    expect(normalizeScope('..')).toBe(OUT_OF_TREE)
-    expect(normalizeScope('../sibling')).toBe(OUT_OF_TREE)
-  })
-
-  it('an absolute path is out of tree, not silently made relative', () => {
-    // The leading separator used to be stripped, turning '/etc/passwd' into the
-    // plausible repo path 'etc/passwd'.
-    expect(normalizeScope('/etc/passwd')).toBe(OUT_OF_TREE)
-    expect(normalizeScope('C:\\Windows\\System32')).toBe(OUT_OF_TREE)
-  })
-
-  it('legitimate scopes still normalise', () => {
-    expect(normalizeScope('src/auth')).toBe('src/auth')
-    expect(normalizeScope('./src/auth/')).toBe('src/auth')
-    expect(normalizeScope('src\\auth')).toBe('src/auth')
-    expect(normalizeScope(undefined)).toBe('.')
-    expect(normalizeScope('.')).toBe('.')
-  })
-
-  it('an out-of-tree path is outside EVERY scope, including the whole repo', () => {
-    // `inScope(x, '.')` returned true unconditionally, which made the scope check
-    // a no-op for precisely the paths it existed to catch.
-    expect(inScope(OUT_OF_TREE, '.')).toBe(false)
-    expect(inScope(OUT_OF_TREE, 'src/auth')).toBe(false)
-    expect(inScope('src/auth/login.ts', '.')).toBe(true)
-    expect(inScope('src/auth/login.ts', 'src/auth')).toBe(true)
-    expect(inScope('src/ui/view.ts', 'src/auth')).toBe(false)
-  })
-})
 
 // ── security: the credential deny-scan on remote surfaces ──────────────────
 describe('run_command credential deny-scan', () => {

@@ -173,6 +173,25 @@ export function ContextMeter({ workspace }: { workspace: WorkspaceId }) {
           <Row label="Skills" value={formatTokens(breakdown.skills)} />
           <Row label="Tools" value={formatTokens(breakdown.tools)} />
           {breakdown.mcp > 0 && <Row label="of which MCP" value={formatTokens(breakdown.mcp)} dim indent />}
+          {/* WHICH sources carry the weight — the offender is one select away
+              from the aggregate figure. Non-core groups and MCP servers are
+              listed; `core` (always offered) is omitted because it is the floor
+              everyone pays. */}
+          {breakdown.toolSources &&
+            Object.entries(breakdown.toolSources)
+              .filter(([src, toks]) => src !== 'core' && toks > 0)
+              .sort((a, b) => b[1] - a[1])
+              .slice(0, 6)
+              .map(([src, toks]) => <Row key={src} label={`  • ${src}`} value={formatTokens(toks)} dim indent />)}
+          {breakdown.activeGroups && breakdown.activeGroups.length > 0 && (
+            <div
+              className="cdx-ctxmeter__row cdx-ctxmeter__row--dim"
+              title="The lazy groups / MCP selectors the model may call THIS conversation, with an idle-expiry clock. MCP selectors drop after one run without a matching call."
+            >
+              <span className="cdx-ctxmeter__rowlabel">Active groups</span>
+              <span className="cdx-ctxmeter__rowvalue">{breakdown.activeGroups.join(', ')}</span>
+            </div>
+          )}
           {overhead === 0 && <Row label="(runs after the next message)" value="" dim />}
 
           <div className="cdx-ctxmeter__tiptitle">Last turn</div>

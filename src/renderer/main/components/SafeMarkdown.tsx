@@ -1,4 +1,5 @@
 import ReactMarkdown, { type Components } from 'react-markdown'
+import { useState } from 'react'
 import remarkGfm from 'remark-gfm'
 import { sanitizeHref, sanitizeImageSrc } from '@shared/href'
 import './SafeMarkdown.css'
@@ -41,6 +42,38 @@ function urlTransform(url: string, key: string): string {
   return safe ?? ''
 }
 
+/**
+ * An allowed image with a load-failure state: a blocked or dead URL previously
+ * rendered as an empty box with no explanation. State lives here (module
+ * level) so a failed image stays failed across transcript re-renders instead
+ * of refetching and re-breaking.
+ */
+function SafeImg({ src, alt }: { src: string; alt?: string }) {
+  const [failed, setFailed] = useState(false)
+  if (failed) {
+    return (
+      <span className="cdx-md__deadimg" title="Image failed to load">
+        {alt || '[image]'} (failed to load)
+      </span>
+    )
+  }
+  return (
+    // `loading=lazy` + `referrerPolicy=no-referrer`: a remote image in model
+    // output is a tracking pixel that reports when the owner read the message
+    // and from which page. Lazy loading also stops a long transcript from
+    // firing hundreds of requests at once.
+    <img
+      src={src}
+      alt={alt ?? ''}
+      loading="lazy"
+      decoding="async"
+      referrerPolicy="no-referrer"
+      className="cdx-md__img"
+      onError={() => setFailed(true)}
+    />
+  )
+}
+
 const components: Components = {
   a: ({ href, children, ...rest }) => {
     const safe = sanitizeHref(href)
@@ -67,21 +100,8 @@ const components: Components = {
     if (!safe) {
       return <span className="cdx-md__deadimg" title="Image removed: unsupported or unsafe source">{alt || '[image]'}</span>
     }
-    return (
-      // `loading=lazy` + `referrerPolicy=no-referrer`: a remote image in model
-      // output is a tracking pixel that reports when the owner read the message
-      // and from which page. Lazy loading also stops a long transcript from
-      // firing hundreds of requests at once.
-      <img
-        {...rest}
-        src={safe}
-        alt={alt ?? ''}
-        loading="lazy"
-        decoding="async"
-        referrerPolicy="no-referrer"
-        className="cdx-md__img"
-      />
-    )
+    void rest
+    return <SafeImg src={safe} alt={alt} />
   }
 }
 

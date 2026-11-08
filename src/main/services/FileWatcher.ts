@@ -82,6 +82,11 @@ export class FileWatcher {
       this.bus.emit('file:changed', { path: join(root, rel) })
     })
     watcher.on('error', (err) => {
+      const code = (err as NodeJS.ErrnoException)?.code
+      // EACCES on systemd-private subdirs of /tmp (and similar) is expected OS
+      // noise — watching them can never work, and logging a stack per dir floods
+      // the log. Swallow EACCES/EPERM silently; other errors still surface.
+      if (code === 'EACCES' || code === 'EPERM') return
       log.warn('watch error for', root, err)
     })
     return watcher

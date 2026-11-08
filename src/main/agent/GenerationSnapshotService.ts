@@ -4,6 +4,7 @@ import path from 'node:path'
 import { createLogger } from '@shared/logger'
 import type { WorkspaceId } from '@shared/types'
 import type { RevertableGeneration, RevertConflict, RevertResult } from '@shared/ipc'
+import type { ReviewDecision } from '@shared/reviewDecisions'
 import type { PathValidator } from '../security/PathValidator'
 
 const log = createLogger('generation-snapshots')
@@ -63,6 +64,12 @@ interface CapturedFile {
   after: string | null
   /** sha256 of `after` — used to detect a post-generation change (a conflict). */
   afterHash: string
+  /**
+   * REVIEW DECISION for this file — the human's verdict on the agent's edit.
+   * Stored alongside the capture so decisions survive app restarts and are
+   * attributable to the generation that made them. Absent ⇒ 'pending'.
+   */
+  review?: ReviewDecision
   /**
    * How `before` is encoded. `'utf8'` is text (the overwhelming majority);
    * `'base64'` is a file whose pre-image was NOT valid UTF-8 (a PNG, zip, .so,
@@ -341,6 +348,161 @@ export class GenerationSnapshotService {
       .map((r) => this.summary(r))
   }
 
+  /**
+   * Set the review decision for ONE file in a generation. Persisted atomically.
+   * Returns the updated generation summary, or null when not found.
+   */
+  async setReviewFile(
+    generationId: string,
+    absPath: string,
+    decision: ReviewDecision
+  ): Promise<boolean> {
+    await this.init()
+    const rec = this.records.get(generationId)
+    if (!rec) return false
+    const target =
+      rec.files[absPath] ??
+      Object.values(rec.files).find((f) => f.path === absPath || f.rel === absPath)
+    if (!target) return false
+    target.review = { ...decision, decidedAt: Date.now() }
+    await this.persist(rec)
+    return true
+  }
+  /**
+   * Apply hunk-level decisions for one file: revert ONLY the rejected hunks to
+   * the pre-generation text, keeping approved hunks as written. Conflict-checked
+   * against current disk content, like a whole-file revert — aborts if the file
+   * changed since the generation unless `force` is set.
+   *
+   * Rejected hunks are marked in `decision.hunks`; approved hunks keep the
+   * generation's bytes. The file's `after`/`afterHash` advance to the new
+   * content, so a later `apply()` revert restores the ORIGINAL pre-generation
+   * state, not some intermediate mix.
+   *
+   * Returns the number of rejected hunks that were reverted, or -1 on failure.
+   */
+  async applyHunks(
+    generationId: string,
+    absPath: string,
+    rejected: readonly number[],
+    force = false
+  ): Promise<{ applied: number; conflicts: RevertConflict[]; message: string }> {
+    await this.init()
+    const rec = this.records.get(generationId)
+    if (!rec) return { applied: -1, conflicts: [], message: 'Generation not found.' }
+    const target =
+      rec.files[absPath] ??
+      Object.values(rec.files).find((f) => f.path === absPath || f.rel === absPath)
+    if (!target) return { applied: -1, conflicts: [], message: 'File not found in this generation.' }
+    const before = target.before
+    const after = target.after
+    if (before === null || after === null) {
+      // A created file (before === null) cannot be hunk-reverted line-wise — the
+      // whole file is the hunk; per-hunk would delete it, same as file-level
+      // reject already does. Refuse honestly.
+      return { applied: -1, conflicts: [], message: 'File was created by this generation — use file reject instead.' }
+    }
+    // Conflict check: the file on disk must still hold the generation's final
+    // `after` bytes (or its UTF-8-tolerant encoding). Otherwise the user (or a
+    // later agent run) edited it and we refuse to guess which hunks are safe.
+    const disk = await this.readRaw(absPath)
+    const curAfterHash = disk.kind === 'bytes' ? sha256(disk.buf.toString('utf8')) : null
+    if (disk.kind === 'missing' || curAfterHash !== target.afterHash) {
+      if (!force) {
+        return {
+          applied: -1,
+          conflicts: [{ path: target.rel, reason: 'was changed after this generation.' }],
+          message: 'The file changed since this generation was captured — hunk revert aborted.'
+        }
+      }
+    }
+    // Build the patched text: rejected hunks take the before-version, others stay.
+    const { applyHunkDecisions } = await import('@shared/reviewHunks')
+    const patched = applyHunkDecisions(before, after, rejected)
+    let safePath = target.path
+    if (this.paths) {
+      try {
+        safePath = this.paths.validate(target.path)
+      } catch {
+        return {
+          applied: -1,
+          conflicts: [{ path: target.rel, reason: 'is outside the workspace or blocked.' }],
+          message: 'The file is outside the allowed workspace — hunk revert refused.'
+        }
+      }
+    }
+    await fs.writeFile(safePath, patched, 'utf8')
+    // Advance the record's after-state so a later full revert restores the
+    // ORIGINAL before, and so subsequent review sees the patched bytes.
+    target.after = patched
+    target.afterHash = sha256(patched)
+    // Persist the hunk-level decision.
+    const hunkDecisions = rejected.map((index) => ({ index, status: 'rejected' as const }))
+    target.review = { status: 'pending', decidedAt: Date.now(), hunks: [...(target.review?.hunks ?? []), ...hunkDecisions] }
+    await this.persist(rec)
+    return { applied: rejected.length, conflicts: [], message: `Reverted ${rejected.length} hunk${rejected.length === 1 ? '' : 's'}.` }
+  }
+  /**
+   * List every generation with review state as wire summaries — the renderer
+   * gets per-file before/after text only on demand (getReviewFile) to keep the
+   * IPC payload small.
+   */
+  listReview(workspace?: WorkspaceId): Array<{
+    generationId: string
+    createdAt: number
+    status: 'pending' | 'approved' | 'rejected' | 'partial'
+    incomplete: boolean
+    files: Array<{ absPath: string; rel: string; status: 'pending' | 'approved' | 'rejected' }>
+  }> {
+    const out: Array<{
+      generationId: string
+      createdAt: number
+      status: 'pending' | 'approved' | 'rejected' | 'partial'
+      incomplete: boolean
+      files: Array<{ absPath: string; rel: string; status: 'pending' | 'approved' | 'rejected' }>
+    }> = []
+    for (const r of this.records.values()) {
+      if (Object.keys(r.files).length === 0) continue
+      if (workspace && r.workspace !== workspace) continue
+      const files = Object.values(r.files).map((f) => ({
+        absPath: f.path,
+        rel: f.rel,
+        status: (f.review?.status ?? 'pending') as 'pending' | 'approved' | 'rejected'
+      }))
+      const counts = { pending: 0, approved: 0, rejected: 0 }
+      for (const f of files) counts[f.status]++
+      const status: 'pending' | 'approved' | 'rejected' | 'partial' =
+        counts.pending === files.length ? 'pending'
+        : counts.approved === files.length ? 'approved'
+        : counts.rejected === files.length ? 'rejected'
+        : 'partial'
+      out.push({
+        generationId: r.generationId,
+        createdAt: r.createdAt,
+        status,
+        incomplete: Boolean(r.truncated),
+        files
+      })
+    }
+    return out.sort((a, b) => b.createdAt - a.createdAt)
+  }
+  /** Read one file's full before/after + computed hunks for the diff view. */
+  getReviewFile(
+    generationId: string,
+    absPath: string
+  ): { before: string | null; after: string | null; rel: string; review: ReviewDecision | undefined; beforeState: string | undefined } | null {
+    const rec = this.records.get(generationId)
+    if (!rec) return null
+    const f = rec.files[absPath] ?? Object.values(rec.files).find((x) => x.path === absPath || x.rel === absPath)
+    if (!f) return null
+    return {
+      before: f.before,
+      after: f.after,
+      rel: f.rel,
+      review: f.review,
+      beforeState: f.beforeState
+    }
+  }
   get(generationId: string): RevertableGeneration | null {
     const r = this.records.get(generationId)
     return r && Object.keys(r.files).length > 0 ? this.summary(r) : null

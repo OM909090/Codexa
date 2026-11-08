@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { IPC, type WindowControl, type VoiceControl, type ChatAttachment, type KgFilter, type AddMcpInput, type KnowledgeHealth } from '@shared/ipc'
+import { refreshToday, isEventOngoing, isEventSoon, formatEventTime } from '../welcome/calendar'
 import type { GenerationSnapshotService } from '../agent/GenerationSnapshotService'
 import type { DeepPartialSettings } from '@shared/settings'
 import { autonomyFor, isWorkspaceId, type WorkspaceId } from '@shared/types'
@@ -14,7 +15,7 @@ import {
   type IMcpService, type IProviderService, type ISessionService, type ITerminalService, type IVoiceEngine,
   type IWorkspaceService, type IAppIndexer, type IApprovalService, type IAskService, type IKnowledgeService,
   type IEpisodeService, type ArtifactPersistence, type IMarketplaceService,
-  type ISwarmService, type IMemoryService, type IOrchestrator,
+  type IMemoryService, type IOrchestrator,
   type IKnowledgeFabric, type IKnowledgeFabricIngestor, type IEmbeddingService
 } from '../contracts'
 import type { Container } from '../di/Container'
@@ -187,7 +188,7 @@ export function registerIpc(c: Container): void {
    *
    * Rate limiting used to be opt-in: a handler called `rl(...)` or it did not,
    * and roughly 40% did not — including `permissions:set`, `toolApprovalRespond`,
-   * `swarmCancel`, `voiceControl`, `terminalResize` and `terminalKill`. An opt-in
+   * `voiceControl`, `terminalResize` and `terminalKill`. An opt-in
    * control that is missing from the privileged handlers is the wrong way round.
    *
    * This is a ceiling, not a policy: it is high enough that no interactive use
@@ -259,7 +260,19 @@ export function registerIpc(c: Container): void {
         try {
           return await listener(e, ...args)
         } catch (err) {
-          log.error(`ipc "${channel}" failed:`, err)
+          // Expected 'missing file' on read paths is NOT an error worth a stack
+          // trace: the renderer reconciles it itself and shows a targeted toast
+          // only when the user actually asked for that file. Downgrade to debug.
+          const isNotFound =
+            err instanceof Error &&
+            (/ENOENT|ENOTDIR/.test(err.message) ||
+              (typeof (err as NodeJS.ErrnoException).code === 'string' &&
+                /^(ENOENT|ENOTDIR)$/.test((err as NodeJS.ErrnoException).code as string)))
+          if (isNotFound && (channel === 'file:read' || channel === 'file:tree' || channel === 'file:list-dir')) {
+            log.debug(`ipc "${channel}": file gone`)
+          } else {
+            log.error(`ipc "${channel}" failed:`, err)
+          }
           throw new Error(err instanceof Error ? err.message : String(err))
         }
       })
@@ -1286,103 +1299,155 @@ export function registerIpc(c: Container): void {
     return c.resolveOptional<import('../documents/FileViewer').FileViewer>(KEYS.fileViewer)?.open(str(p), scope) ?? undefined
   })
 
+  // ── Welcome greeting & suggestions — real Google Calendar via REST ─────────
+  // Served as IPC rather than injected into the stable system prompt: the stable
+  // prefix is cache-frozen and the model would pay for the calendar bytes on
+  // every step. Instead the welcome screen calls this handler directly — same
+  // data, same freshness, no cache cost. The volatile "Today …" injection in
+  // IdentityService.contextFor tracks the same calendar so the agent knows
+  // what day and meetings the owner sees.
   let cachedWelcomeGreeting: { dateKey: string; data: import('@shared/ipc').WelcomeGreeting } | null = null
+  let cachedWelcomeSuggestions: { dateKey: string; suggestions: string[] } | null = null
+
+  const localDateKey = (): string => {
+    const d = new Date()
+    const p = (n: number): string => String(n).padStart(2, '0')
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+  }
+
   handle(IPC.welcomeGreeting, async (e) => {
     rl(e, 'welcome:greeting', 30)
-    const now = new Date()
-    const dateKey = now.toISOString().slice(0, 10)
+    const dateKey = localDateKey()
     if (cachedWelcomeGreeting && cachedWelcomeGreeting.dateKey === dateKey) {
       return cachedWelcomeGreeting.data
     }
 
     const identity = c.resolveOptional<import('../identity/IdentityService').IdentityService>(KEYS.identity)
     const owner = identity?.getOwner()
-    const name = owner?.callMe || owner?.name || 'Om'
-    const hours = now.getHours()
-    const month = now.getMonth() // 0-indexed: 10 = Nov
+    const name = owner?.callMe?.trim() || owner?.name?.trim() || 'Om'
+    const today = await refreshToday()
+    const hours = new Date().getHours()
+    const slot = hours < 5 ? 'late night' : hours < 12 ? 'morning' : hours < 17 ? 'afternoon' : hours < 21 ? 'evening' : 'night'
+    const weekday = (today?.weekday) ?? new Date().toLocaleDateString('en-US', { weekday: 'long' })
+    const monthDay = (today?.monthDay) ?? new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric' })
 
-    // Festive / Diwali check (Nov in India) or time-of-day:
-    let greeting = ''
-    if (month === 10) {
-      greeting = `Happy Diwali, ${name.toUpperCase()}!`
-    } else if (hours < 12) {
-      greeting = `Good morning, ${name}!`
-    } else if (hours < 17) {
-      greeting = `Good afternoon, ${name}!`
-    } else {
-      greeting = `Good evening, ${name}!`
-    }
-
-    const dateStr = now.toLocaleDateString('en-US', {
-      weekday: 'long',
-      month: 'long',
-      day: 'numeric'
-    })
-
+    let greeting = `Good ${slot}, ${name}`
+    let subtext = `${weekday}, ${monthDay}`
     let calendarSummary = ''
-    try {
-      const credPath = '/home/om/.google_workspace_mcp/credentials/os4558966@gmail.com.json'
-      if (existsSync(credPath)) {
-        calendarSummary = 'Google Calendar synced'
+    let eventsCount = 0
+    let events: import('@shared/ipc').WelcomeEvent[] | undefined
+    if (today && today.events.length > 0) {
+      eventsCount = today.events.length
+      events = today.events.map((v) => ({ startMs: v.start, endMs: v.end, summary: v.summary }))
+      const ongoing = today.events.find((e2) => isEventOngoing(e2))
+      const nextOne = today.events.find((e2) => e2.start > Date.now())
+      if (ongoing) {
+        const meta = `In progress: ${ongoing.summary} (${formatEventTime(ongoing.start)})`
+        subtext = `${weekday}, ${monthDay} · ${meta}`
+        calendarSummary = 'In progress'
+      } else if (nextOne) {
+        const meta = `Next: ${nextOne.summary} (${formatEventTime(nextOne.start)})`
+        subtext = `${weekday}, ${monthDay} · ${meta}`
+        calendarSummary = 'Upcoming event'
+      } else {
+        subtext = `${weekday}, ${monthDay}`
+        calendarSummary = `${eventsCount} event${eventsCount === 1 ? '' : 's'} today`
       }
-    } catch {
-      // best effort
+    } else if (today && today.synced) {
+      subtext = `${weekday}, ${monthDay} · Calendar synced — free today`
+      calendarSummary = 'Calendar synced'
+    } else {
+      subtext = `${weekday}, ${monthDay}`
     }
 
     const result: import('@shared/ipc').WelcomeGreeting = {
       greeting,
-      date: dateStr,
-      subtext: calendarSummary ? `${dateStr} · ${calendarSummary}` : dateStr,
-      eventsCount: 0,
-      calendarSummary
+      date: `${weekday}, ${monthDay}`,
+      subtext,
+      eventsCount,
+      calendarSummary,
+      ...(events ? { events } : {})
     }
-
     cachedWelcomeGreeting = { dateKey, data: result }
     return result
   })
 
   handle(IPC.welcomeSuggestions, async (e) => {
     rl(e, 'welcome:suggestions', 30)
-    const suggestions: string[] = []
+    const dateKey = localDateKey()
+    if (cachedWelcomeSuggestions && cachedWelcomeSuggestions.dateKey === dateKey) {
+      return cachedWelcomeSuggestions.suggestions
+    }
 
-    // 1. Dynamic suggestions from recent tasks / episodes
+    const today = await refreshToday()
+    const identity = c.resolveOptional<import('../identity/IdentityService').IdentityService>(KEYS.identity)
+    const owner = identity?.getOwner()
+    const ownerName = owner?.callMe?.trim() || owner?.name?.trim() || 'Om'
+    const hourNow = new Date().getHours()
+
+    const suggestions: string[] = []
+    const push = (text: string): void => {
+      const t = text.trim()
+      if (t && !suggestions.includes(t)) suggestions.push(t)
+    }
+
+    // 1. Today's calendar — concrete, personalized starters.
+    if (today && today.events.length > 0) {
+      const ongoing = today.events.find((e2) => isEventOngoing(e2))
+      if (ongoing) {
+        push(`Help me from the ${ongoing.summary} meeting — capture notes and decisions`)
+      }
+      const nextSoon = today.events.find((e2) => e2.start > Date.now() && isEventSoon(e2, 6 * 60))
+      if (nextSoon) {
+        push(`Help me prepare for the ${nextSoon.summary} meeting at ${formatEventTime(nextSoon.start)}`)
+      }
+      const laterToday = today.events.find((e2) => e2.start > Date.now() + 6 * 60_000)
+      if (laterToday) {
+        push(`Brief me on ${laterToday.summary} at ${formatEventTime(laterToday.start)}`)
+      }
+      if (today.events.length > 1) {
+        push(`Summarize today's ${today.events.length} meetings and what's expected of me`)
+      }
+    } else if (today && today.synced) {
+      if (hourNow < 11) push('Help me lay out my morning and prioritize the day')
+      else if (hourNow < 15) push('What is left on my plate today — a quick check')
+      else push('Wrap up — help me close today cleanly')
+    } else {
+      if (hourNow < 11) push('Help me start the day with a clear plan')
+      else push('Help me plan the rest of today')
+    }
+
+    // 2. Cross-workspace continuity from episodes.
     const episodes = c.resolveOptional<import('../contracts').IEpisodeService>(KEYS.episodes)
     if (episodes) {
       try {
-        const recent = episodes.recent(undefined, 4)
+        const recent = episodes.recent(undefined, 6)
         for (const ep of recent) {
-          if (ep.goal && ep.goal.trim().length > 4) {
-            const clean = ep.goal.trim().replace(/^Continue:\s*/i, '')
-            const candidate = `Continue: ${clean.slice(0, 48)}`
-            if (!suggestions.includes(candidate)) {
-              suggestions.push(candidate)
-              if (suggestions.length >= 2) break
-            }
-          }
+          if (suggestions.length >= 3) break
+          const g = (ep.goal ?? '').trim()
+          if (g.length < 4) continue
+          const clean = g.replace(/^Continue:\s*/i, '').trim().slice(0, 64)
+          if (clean) push(`Continue: ${clean}`)
         }
       } catch {
-        // best effort
+        // best-effort — episodes unavailable on a fresh workspace
       }
     }
 
-    // 2. Google Calendar check
-    const credPath = '/home/om/.google_workspace_mcp/credentials/os4558966@gmail.com.json'
-    if (existsSync(credPath)) {
-      suggestions.push("Check today's calendar schedule and events")
+    // 3. Time-of-day flavour — only if we need more suggestions.
+    if (suggestions.length < 3) {
+      if (hourNow < 6) push('Help me set up tomorrow — quiet, focused, one thing first')
+      else if (hourNow < 11) push('Write a short status update for whoever needs it today')
+      else if (hourNow < 15) push('Pick the next thing — small win or deep work?')
+      else if (hourNow < 19) push('Pick one thing to ship before end of day')
+      else push("Unwind — list what's left and I'll help you triage")
     }
 
-    // 3. Cross-workspace / smart assistance starters
-    if (suggestions.length < 3) {
-      suggestions.push('Summarize recent activity across my workspaces')
-    }
-    if (suggestions.length < 3) {
-      suggestions.push('Search project files for recent updates and TODOs')
-    }
-    if (suggestions.length < 3) {
-      suggestions.push('Help me plan my day and prioritize tasks')
-    }
+    if (suggestions.length < 3) push(`Help ${ownerName} plan the day`)
 
-    return suggestions.slice(0, 3)
+    const result = suggestions.slice(0, 3)
+    cachedWelcomeSuggestions = { dateKey, suggestions: result }
+    return result
   })
 
   // ── generation revert / undo ────────────────────────────────────────────────
@@ -1411,6 +1476,13 @@ export function registerIpc(c: Container): void {
   handle(IPC.generationReviewFile, (_e, id: unknown, absPath: unknown) => {
     if (!generationSnapshots) return null
     return generationSnapshots.getReviewFile(str(id), str(absPath))
+  })
+  // Hunk-level review apply: reverts ONLY the rejected hunks, conflicted-checked.
+  handle(IPC.generationReviewApplyHunks, async (e, id: unknown, absPath: unknown, rejected: unknown, force: unknown) => {
+    rl(e, 'git:repo-apply-patch', 120)
+    if (!generationSnapshots) return { applied: -1, conflicts: [], message: 'Review unavailable.' }
+    const list = Array.isArray(rejected) ? rejected.filter((n): n is number => typeof n === 'number' && Number.isFinite(n)) : []
+    return generationSnapshots.applyHunks(str(id), str(absPath), list, force === true)
   })
   handle(IPC.generationReviewSet, async (_e, id: unknown, absPath: unknown, decision: unknown) => {
     if (!generationSnapshots) return false
@@ -1711,6 +1783,12 @@ export function registerIpc(c: Container): void {
         }))
       } catch { return [] }
     })()
+    // Staged (pending) profile writes — owner hasn't accepted yet. Bounded
+    // to 8 rows so the panel doesn't grow unwieldy. Each carries provenance
+    // and stagedAt so the UI can render a sortable queue.
+    const staged = (() => {
+      try { return identity.listStagedWrites(scope).slice(0, 8) } catch { return [] }
+    })()
     return {
       jid: j,
       ...(profile ? { profile: {
@@ -1722,8 +1800,30 @@ export function registerIpc(c: Container): void {
       } } : {}),
       notes: notes.slice(-32).map((n) => ({ id: n.id, label: n.label, text: n.text, createdAt: n.createdAt })),
       books,
+      staged,
       lastLearned: last
     }
+  })
+  // Owner accepts a staged profile write for ONE contact. Scoped exactly; no
+  // cross-contact reach. Returns the applied profile (or null if rejected).
+  handle(IPC.whatsappAcceptStagedWrite, (e, jid: unknown, stagedId: unknown) => {
+    rl(e, 'whatsapp:accept-staged', 30)
+    const j = security.clamp(str(jid), 128)
+    const id = str(stagedId)
+    const scope = `whatsapp#${j}`
+    const identity = c.resolveOptional<import('../identity/IdentityService').IdentityService>(KEYS.identity)
+    if (!identity) return null
+    try { return identity.acceptStagedWrite(scope, id) ?? null } catch { return null }
+  })
+  // Owner rejects a staged profile write. No mutation to the contact profile.
+  handle(IPC.whatsappRejectStagedWrite, (e, jid: unknown, stagedId: unknown) => {
+    rl(e, 'whatsapp:reject-staged', 30)
+    const j = security.clamp(str(jid), 128)
+    const id = str(stagedId)
+    const scope = `whatsapp#${j}`
+    const identity = c.resolveOptional<import('../identity/IdentityService').IdentityService>(KEYS.identity)
+    if (!identity) return false
+    try { return identity.rejectStagedWrite(scope, id) } catch { return false }
   })
   // Owner-only hard forget for ONE contact — notes scoped to THIS chat,
   // the per-contact profile, and the scoped memory-book entries all go. After
@@ -1884,45 +1984,6 @@ export function registerIpc(c: Container): void {
     }
     session.deleteSession(sid)
   })
-
-  // ── swarm (multi-agent work on the Code workspace's open project) ───────────
-  // Read-only getters plus two control verbs. There is no "start" channel on
-  // purpose: the swarm is launched by the CODE AGENT via its `swarm_dispatch`
-  // tool, so the panel's Run button just sends that agent a directive through the
-  // existing chat path. That keeps one orchestrator (a real agent making real
-  // decisions) instead of a second, hardcoded pipeline behind an IPC call.
-  const swarm = c.resolve<ISwarmService>(KEYS.swarm)
-  handle(IPC.swarmState, (e) => {
-    rl(e, 'swarm:state', 120)
-    return swarm.state()
-  })
-  handle(IPC.swarmMap, (e) => {
-    rl(e, 'swarm:map', 12, 60_000)
-    return swarm.map()
-  })
-  handle(IPC.swarmTrace, (e, agentId: unknown) => {
-    rl(e, 'swarm:trace', 200)
-    return swarm.trace(security.clamp(str(agentId), 80))
-  })
-  handle(IPC.swarmSteer, (e, agentId: unknown, text: unknown) => {
-    rl(e, 'swarm:steer', 60)
-    return swarm.steer(security.clamp(str(agentId), 80), security.clamp(str(text), 8_000))
-  })
-  handle(IPC.swarmNote, (e, raw: unknown) => {
-    rl(e, 'swarm:note', 60)
-    const o = (typeof raw === 'object' && raw !== null ? security.sanitize(raw) : {}) as Record<string, unknown>
-    const refs = Array.isArray(o.refs)
-      ? o.refs.filter((r): r is string => typeof r === 'string').map((r) => security.clamp(r, 300)).slice(0, 24)
-      : []
-    return swarm.note(
-      security.clamp(str(o.section) || 'progress', 40),
-      security.clamp(str(o.title) || 'note', 160),
-      security.clamp(str(o.body), 4_000),
-      refs
-    )
-  })
-  handle(IPC.swarmCancel, () => swarm.cancel())
-  handle(IPC.swarmClear, () => swarm.clear())
 
   // ── agent workspaces (parallel-task isolation + the integration pipeline) ──
   // The controlled path a completed coding task's changes take into the

@@ -405,7 +405,7 @@ describe('Settings schema', () => {
 //
 // Task 6.2 / defect 1.21 + 1.22 / §2.21 + §2.22. Several REAL, backend-consumed
 // settings had NO UI control, and whole Settings tabs were missing entirely
-// (`search`, `whatsapp`, `limits`, `swarm/subagents`). The fix is PURE UI WIRING
+// (`search`, `whatsapp`, `limits`, `subagents`). The fix is PURE UI WIRING
 // to EXISTING, already-consumed zod fields through the existing save loop
 // (useSettings.save → settings:save → ConfigService.save → settings:changed):
 // NO new schema field and NO new backend consumer — the fields are already
@@ -445,7 +445,7 @@ describe('Settings reachability — previously-unbacked tabs & controls (Propert
     { group: 'search', field: 'maxResults' },
     { group: 'search', field: 'extractEndpoint' },
     { group: 'search', field: 'extractToken' },
-    // NOTE: the Limits and Swarm tabs were removed by user request — their
+    // NOTE: the Limits tab was removed by user request — its
     // OperationalLimits / subagent ProviderSettings fields remain in the schema
     // at their defaults (still validated elsewhere) but no longer have UI
     // controls, so they are intentionally not asserted as wired here.
@@ -458,7 +458,7 @@ describe('Settings reachability — previously-unbacked tabs & controls (Propert
     { group: 'telegram', field: 'allowedChatIds' },
     { group: 'telegram', field: 'allowAll' },
     // provider prompt-caching (cost lever) — consumed by the anthropic wire path.
-    // Distinct from the removed Limits/Swarm tabs: these were never wired before.
+    // Distinct from the removed Limits tab: these were never wired before.
     { group: 'provider', field: 'promptCache' },
     { group: 'provider', field: 'promptCacheTtl' },
     // voice STT source (local Whisper vs cloud GPU) — consumed by LiveVoiceEngine's STT port
@@ -475,7 +475,7 @@ describe('Settings reachability — previously-unbacked tabs & controls (Propert
   ]
 
   // The tabs that were entirely missing before this fix (§2.22). The Limits and
-  // Swarm tabs were later removed by user request, so only these two remain.
+  // The Swarm tab was also removed earlier by user request, so only these two remain.
   const NEW_TABS = ['search', 'whatsapp'] as const
 
   it('(a) every wired control targets a REAL backing field in the parsed settings model', () => {

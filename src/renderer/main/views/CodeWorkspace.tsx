@@ -1,9 +1,11 @@
 import { swallow } from '@shared/swallow'
 import { splitWaves, BATCH_READ_CONCURRENCY } from '@shared/batchRead'
 import { languageForPath, mediaKindForPath } from '@shared/fileKind'
-import { useCallback, useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
-import Editor, { DiffEditor, type OnMount } from '@monaco-editor/react'
-import { disposeEditorModel, disposeModelAt, editorModelPath, replaceModelText } from '../lib/monacoSetup'
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
+import Editor, { type OnMount } from '@monaco-editor/react'
+import { DiffPane } from './code/DiffPane'
+import { ChangeReview } from './code/ChangeReview'
+import { disposeEditorModel, editorModelPath, replaceModelText } from '../lib/monacoSetup'
 import { cleanBuffer, externalChange, isDirty, saveAction, type FileBuffer } from '../lib/editorBuffers'
 import {
   FolderOpen,
@@ -15,15 +17,12 @@ import {
   Save,
   GitCompare,
   GitBranch,
-  RotateCcw,
   Bot,
   Globe,
   X,
   Plus,
   Loader2,
   PenTool,
-  Boxes,
-  RefreshCw,
   History
 } from 'lucide-react'
 import type { RevertResult, SessionEntry } from '@shared/ipc'
@@ -43,14 +42,41 @@ import { BackgroundCommandsStrip } from '../components/BackgroundCommands'
 import { WhiteboardPane } from './WhiteboardPane'
 import { Composer } from '../components/Composer'
 import { MessageList } from '../components/MessageList'
-import { useDrillIn } from '../hooks/useDrillIn'
 import { useRevert } from '../hooks/useRevert'
 import { ArtifactsBar } from '../components/ArtifactsBar'
 import { Button } from '../components/Button'
 import { pushToast } from '../components/Toast'
-import { TerminalPane } from '../components/TerminalPane'
+import { TerminalTabs } from '../components/TerminalTabs'
 import { BrowserView } from './BrowserView'
-import { SwarmPanel } from './swarm/SwarmPanel'
+import { GitPane } from './code/GitPane'
+import { LayoutMenu } from './code/LayoutMenu'
+import { ActivityRail } from './code/ActivityRail'
+import {
+  AgentSidePanel,
+  DevicesSidePanel,
+  ExtensionsSidePanel,
+  GitSidePanel,
+  ProblemsSidePanel,
+  SearchSidePanel
+} from './code/SidePanels'
+import { hasPersistedWorkspaceLayout, readWorkspaceState, writeWorkspaceState } from '../lib/workspacePersistence'
+import { layoutForPreset, type SidebarView, type WorkspaceLayoutPreset, type WorkspaceStateV1 } from '@shared/workspaceState'
+import {
+  clampW,
+  parentDir,
+  basename,
+  epochOf,
+  bumpEpoch,
+  RECONCILE_DEBOUNCE_MS,
+  MAX_PENDING_WRITES,
+  MAX_PENDING_WRITE_BYTES,
+  MAX_TASK_ROOTS,
+  totalPendingWriteBytes,
+  evictOldestPendingWrite,
+  dropOldestPendingWriteText,
+  type PendingWrite
+} from './code/helpers'
+import { capOpenFiles } from './code/capOpenFiles'
 import './CodeWorkspace.css'
 
 export function CodeWorkspace() {
@@ -79,8 +105,33 @@ export function CodeWorkspace() {
   // project the user has already opened this session.
   const autoOpenedRef = useRef(false)
   // Resizable panel widths (agent panel + file tree), persisted across sessions.
-  const [agentW, setAgentW] = useState(() => clampW(Number(localStorage.getItem('cdx.code.agentW')) || 340, 260, 620))
-  const [treeW, setTreeW] = useState(() => clampW(Number(localStorage.getItem('cdx.code.treeW')) || 220, 160, 520))
+  // Defaults until a project is adopted (applyRoot applies the persisted
+  // per-project layout). The old window-wide keys are migrated inside the
+  // persistence layer on first read.
+  const [agentW, setAgentW] = useState(340)
+  const [treeW, setTreeW] = useState(220)
+  // Which view the left pane shows — Explorer by default; restored from the
+  // workspace document on project open.
+  const [sidebarView, setSidebarView] = useState<SidebarView>('explorer')
+  // Which primary areas are visible (rail / sidebar / agent / terminal) and
+  // which layout preset was last picked — restored from the workspace document.
+  const [railVisible, setRailVisible] = useState(true)
+  const [sidebarVisible, setSidebarVisible] = useState(true)
+  const [agentVisible, setAgentVisible] = useState(true)
+  const [layoutPreset, setLayoutPreset] = useState<WorkspaceLayoutPreset>('default')
+  const [searchQuery, setSearchQuery] = useState('')
+  // The persisted document for the currently-open project; re-read on every
+  // applyRoot. Held in a ref so the save effect can mutate it without
+  // re-rendering.
+  const wsStateRef = useRef<WorkspaceStateV1 | null>(null)
+  /** Global default layout applied only to projects with no saved document; set on mount from settings. */
+  const defaultLayoutRef = useRef<'default' | 'developer' | 'agent'>('default')
+  // Debounce timer for batched persists of the workspace document.
+  const wsSaveRef = useRef<number | null>(null)
+  // The persisted document is only written when it CHANGES — the first write
+  // right after applyRoot would otherwise clobber the migrated document
+  // before the restore effect runs.
+  const wsDirtyRef = useRef(false)
   // The explorer owns the tree itself (it lists a folder when it is opened).
   // This token is the ONLY handle the workspace has on it: bumping it makes the
   // explorer re-list the project and every open folder.
@@ -88,7 +139,7 @@ export function CodeWorkspace() {
   const explorerRef = useRef<ExplorerHandle>(null)
   const [activePath, setActivePath] = useState<string | null>(null)
   const [openFiles, setOpenFiles] = useState<string[]>([])
-  const [activeTab, setActiveTab] = useState<'browser' | 'file' | 'diff' | 'files' | 'whiteboard' | 'swarm' | 'git'>('file')
+  const [activeTab, setActiveTab] = useState<'browser' | 'file' | 'diff' | 'files' | 'whiteboard' | 'git'>('file')
   const [gitStatus, setGitStatus] = useState<{ isRepo: boolean; branch: string; clean: boolean; files: Array<{ path: string; status: 'modified' | 'added' | 'deleted' | 'untracked' | 'renamed'; staged: boolean }> } | null>(null)
   // Text the editor was last given for the active file. NOT updated per
   // keystroke (the editor owns the live text; `buffersRef` mirrors it), so it can
@@ -98,27 +149,11 @@ export function CodeWorkspace() {
   // red/green gutters when the agent writes a file.
   const [diff, setDiff] = useState<{ id: number; path: string; before: string; after: string } | null>(null)
   const diffSeqRef = useRef(0)
-  // Release a diff's two models once nothing shows it any more. The wrapper is
-  // told to KEEP them (see the <DiffEditor>): left to itself it disposes them
-  // BEFORE the widget that holds them, which Monaco reports as "TextModel got
-  // disposed before DiffEditorWidget model got reset" — an uncaught error, and an
-  // error toast, on every switch away from the diff tab. Deferred a tick so the
-  // widget of this very commit is gone first.
-  useEffect(() => {
-    if (!diff) return
-    const paths = diffModelPaths(diff.id)
-    return () => {
-      setTimeout(() => {
-        disposeModelAt(paths.original)
-        disposeModelAt(paths.modified)
-      }, 0)
-    }
-  }, [diff])
   // Pending write_file calls awaiting their result, keyed by toolId, so we can
   // snapshot "before" at call time (race-free) and show the diff on success.
-  const pendingWritesRef = useRef<Map<string, { path: string; after: string; reread: boolean }>>(new Map())
+  const pendingWritesRef = useRef<Map<string, PendingWrite>>(new Map())
   // In-flight tool calls that may change files without a write_file (run_command,
-  // swarm_*), by toolId — their results trigger a re-check of the open tabs.
+  // delegated agent tools), by toolId — their results trigger a re-check of the open tabs.
   const fsTouchingCallsRef = useRef<Set<string>>(new Set())
   const activePathRef = useRef<string | null>(null)
   // The authoritative open-tab list. Every change goes through `updateOpenFiles`,
@@ -134,19 +169,22 @@ export function CodeWorkspace() {
   const dirty = activePath !== null && dirtyPaths.has(activePath)
   const dirtyCount = dirtyPaths.size
   const [showTerminal, setShowTerminal] = useState(true)
+  // Problems count from Monaco's language services — feeds the rail badge.
+  const [problemsCount, setProblemsCount] = useState(0)
+  const [showReview, setShowReview] = useState(false)
   const fileLang = languageForPath(activePath)
   const diffLang = languageForPath(diff?.path ?? null)
   // A media file (image/video/audio) previews instead of opening as text.
   const mediaKind = mediaKindForPath(activePath)
-  const codeTasks = tasks.filter((t) => t.workspace === 'code')
+  // useMemo: tasks is a fresh array reference only when it changes, so this
+  // re-derives only then — MessageList's memo is not defeated by a new array.
+  const codeTasks = useMemo(() => tasks.filter((t) => t.workspace === 'code'), [tasks])
   const agentStreamRef = useStickToBottom(codeTasks)
   // The task currently in flight — its live phase is surfaced INSIDE the
   // composer as the input placeholder (e.g. "Responding…"), so it never adds a
   // row that grows the input box height.
-  const runningTask = codeTasks.find((t) => t.status === 'running')
-  const agentActivity = deriveAgentActivity(runningTask)
-  // True while a subagent is drilled into — the drill-in owns the agent column.
-  const subOpen = Boolean(useDrillIn('code'))
+  const runningTask = useMemo(() => codeTasks.find((t) => t.status === 'running'), [codeTasks])
+  const agentActivity = useMemo(() => deriveAgentActivity(runningTask), [runningTask])
   // Per-path edit buffers so switching tabs keeps unsaved changes in memory
   // instead of reloading from disk and discarding edits. The buffer is the
   // source of truth for a file's text: the editor's onChange keeps it in sync,
@@ -334,14 +372,24 @@ export function CodeWorkspace() {
     setContent('')
   }, [])
 
-  const loadGitStatus = useCallback(async () => {
+  // Throttle git:status to at most once per 1500ms — loadGitStatus is called
+  // on EVERY tree refresh (which happens on every agent file write) and every
+  // agent event, so without a throttle it alone can exceed the git:status
+  // rate budget and lock the renderer out entirely (the IpcGuard lockout is
+  // per-window and cascades into file:list-dir and background:list too).
+  const gitStatusThrottleRef = useRef<number | null>(null)
+  const loadGitStatus = useCallback((): void => {
     if (!hasBridge || !rootRef.current || typeof codexa.gitStatus !== 'function') return
-    try {
-      const res = await codexa.gitStatus(rootRef.current)
-      setGitStatus(res)
-    } catch {
-      // not a git repo or git unavailable
-    }
+    if (gitStatusThrottleRef.current !== null) return
+    gitStatusThrottleRef.current = window.setTimeout(() => {
+      gitStatusThrottleRef.current = null
+      void codexa
+        .gitStatus(rootRef.current!)
+        .then((res) => setGitStatus(res))
+        .catch(() => {
+          // not a git repo or git unavailable
+        })
+    }, 1500)
   }, [])
 
   // Re-read the project tree. `quiet` is for background refreshes (after every
@@ -355,13 +403,28 @@ export function CodeWorkspace() {
     void loadGitStatus()
   }, [loadGitStatus])
 
-  const handleGitRestoreFile = async (filePath: string) => {
+  // "Restore" on an untracked file: `git checkout HEAD -- <path>` fails with a
+  // pathspec error, so the old button was a dead end. Give untracked files a
+  // destructive-but-explicit delete instead, with the same confirm.
+  const handleGitRestoreFile = async (file: { path: string; status: string }) => {
     if (!rootRef.current || typeof codexa.gitRestore !== 'function') return
+    const filePath = file.path
     try {
+      if (file.status === 'untracked') {
+        if (!window.confirm(`Delete untracked file ${filePath}? This cannot be undone.`)) return
+        await codexa.deleteFile(`${rootRef.current}/${filePath}`)
+        pushToast(`Deleted untracked ${filePath}`, 'info')
+        void loadGitStatus()
+        refreshTree()
+        // The file's buffer no longer matches disk — reconcile drops it.
+        scheduleReconcile([`${rootRef.current}/${filePath}`])
+        return
+      }
+      if (!window.confirm(`Restore ${filePath} from HEAD? Your uncommitted changes to it are lost.`)) return
       const res = await codexa.gitRestore(rootRef.current, filePath)
       if (res.success) {
         pushToast(`Restored ${filePath}`, 'info')
-        await loadGitStatus()
+        void loadGitStatus()
         refreshTree()
         scheduleReconcile([`${rootRef.current}/${filePath}`])
       } else {
@@ -374,12 +437,12 @@ export function CodeWorkspace() {
 
   const handleGitRestoreAll = async () => {
     if (!rootRef.current || typeof codexa.gitRestore !== 'function') return
-    if (!window.confirm('Discard all local uncommitted changes in this repository?')) return
+    if (!window.confirm('Discard all tracked local uncommitted changes in this repository? Untracked files are kept.')) return
     try {
       const res = await codexa.gitRestore(rootRef.current)
       if (res.success) {
         pushToast('Restored all files from HEAD', 'info')
-        await loadGitStatus()
+        void loadGitStatus()
         refreshTree()
       } else {
         pushToast(res.message, 'error')
@@ -389,22 +452,76 @@ export function CodeWorkspace() {
     }
   }
 
-  const handleViewGitDiff = async (filePath: string) => {
-    if (!rootRef.current || typeof codexa.gitDiff !== 'function') return
-    try {
-      const absPath = `${rootRef.current}/${filePath}`
-      // The HEAD version as the "before" side: comparing against an empty
-      // string rendered the WHOLE file as added (all green) instead of the
-      // region that actually changed.
-      const head = await codexa.gitHeadContent(rootRef.current, filePath).catch(() => '')
-      const diskContent = await codexa.readFile(absPath).catch(() => '')
-      setDiff({ id: ++diffSeqRef.current, path: absPath, before: head, after: diskContent })
-      setActiveTab('diff')
-    } catch {
-      void openFile(`${rootRef.current}/${filePath}`)
-    }
-  }
 
+
+  // ── Workspace-state persistence ──────────────────────────────────────────
+  // Read the document for `r` (migrating any legacy fragment once) and adopt
+  // its layout. Returns the applied document so applyRoot can restore tabs.
+  const loadWorkspaceState = useCallback((r: string): WorkspaceStateV1 => {
+    const doc = readWorkspaceState(r)
+    wsStateRef.current = doc
+    wsDirtyRef.current = false
+    // A fresh document (v0/legacy/empty) has never had a layout chosen — honour
+    // the global default from CodeWorkspaceSettings. Per-project documents
+    // restore their own layout instead.
+    if (doc.layout.preset === 'default' && !hasPersistedWorkspaceLayout(r)) {
+      const def = defaultLayoutRef.current
+      if (def !== 'default') doc.layout = layoutForPreset(def)
+    }
+    setAgentW(doc.layout.agentWidth)
+    setTreeW(doc.layout.sidebarWidth)
+    setSidebarView(doc.layout.panels.sidebarView)
+    const p = doc.layout.panels
+    setRailVisible(p.rail)
+    setSidebarVisible(p.sidebar)
+    setAgentVisible(p.agent)
+    setShowTerminal(p.terminal)
+    setLayoutPreset(doc.layout.preset)
+    return doc
+  }, [])
+  // Batched, debounced write. Always starts from the current document so a
+  // burst of keystrokes/agent events coalesces into one localStorage write.
+  const persistWorkspaceState = useCallback((mutate: (doc: WorkspaceStateV1) => void) => {
+    const doc = wsStateRef.current
+    if (!doc) return
+    try {
+      mutate(doc)
+    } catch (err) {
+      swallow(err, 'ui.workspace_state_mutate_failed', {}, 'warn')
+      return
+    }
+    wsDirtyRef.current = true
+    if (wsSaveRef.current !== null) window.clearTimeout(wsSaveRef.current)
+    wsSaveRef.current = window.setTimeout(() => {
+      wsSaveRef.current = null
+      if (!wsDirtyRef.current) return
+      wsDirtyRef.current = false
+      if (!wsStateRef.current) return
+      wsStateRef.current.updatedAt = Date.now()
+      writeWorkspaceState(wsStateRef.current)
+    }, 150)
+  }, [])
+  // Apply a saved layout preset (Developer / Agent / Default) across the
+  // whole view: panels, widths, sidebar view. Unknown presets fall back to
+  // 'default'. The document is the source — the effect above writes it.
+  const applyLayoutPreset = useCallback((preset: WorkspaceLayoutPreset) => {
+    setLayoutPreset(preset)
+    persistWorkspaceState((doc) => {
+      doc.layout.preset = preset
+      const applied = layoutForPreset(preset)
+      doc.layout.agentWidth = applied.agentWidth
+      doc.layout.sidebarWidth = applied.sidebarWidth
+      doc.layout.terminalHeight = applied.terminalHeight
+      doc.layout.panels = { ...doc.layout.panels, ...applied.panels }
+    })
+    setAgentW(layoutForPreset(preset).agentWidth)
+    setTreeW(layoutForPreset(preset).sidebarWidth)
+    setSidebarVisible(layoutForPreset(preset).panels.sidebar)
+    setRailVisible(layoutForPreset(preset).panels.rail)
+    setAgentVisible(layoutForPreset(preset).panels.agent)
+    setShowTerminal(layoutForPreset(preset).panels.terminal)
+    setSidebarView(layoutForPreset(preset).panels.sidebarView)
+  }, [persistWorkspaceState])
   // A project switch throws away every open buffer, so ask first when any of
   // them hold unsaved edits. Asked BEFORE the backend switch: once the agent's
   // tools point at the new folder, "cancel" could no longer mean "stay here".
@@ -417,6 +534,9 @@ export function CodeWorkspace() {
     )
   }, [])
 
+  // Document awaiting tab restoration after a project switch — opened by the
+  // effect below once `openFile` is declared.
+  const [restoredDoc, setRestoredDoc] = useState<WorkspaceStateV1 | null>(null)
   // Adopt a freshly-opened project root. A new root invalidates every open
   // tab/buffer from the old one — their absolute paths belong to the previous
   // project, and a later save would write into it behind the user's back. Reset
@@ -445,10 +565,15 @@ export function CodeWorkspace() {
       setActiveTab('file')
       rootRef.current = r
       setRoot(r)
+      // Restore the layout persisted last time this project was opened — but
+      // tabs are opened by an effect AFTER openFile exists (declaration order),
+      // so this just hands the document off through a state slot.
+      const doc = loadWorkspaceState(r)
+      setRestoredDoc(doc)
       // The explorer re-lists on its own when the root changes.
       refreshTree()
     },
-    [refreshTree, updateOpenFiles, clearDoc]
+    [refreshTree, updateOpenFiles, clearDoc, loadWorkspaceState]
   )
 
   const openProject = useCallback(async () => {
@@ -531,6 +656,18 @@ export function CodeWorkspace() {
       cancelled = true
     }
   }, [reopenProject])
+  // Load the global default layout once on mount. A project with its own
+  // persisted document keeps its own layout; projects without one adopt this.
+  useEffect(() => {
+    if (!hasBridge) return
+    void codexa
+      .getSettings()
+      .then((s) => {
+        const v = s?.code?.defaultLayout
+        if (v === 'developer' || v === 'agent' || v === 'default') defaultLayoutRef.current = v
+      })
+      .catch((err) => swallow(err, 'ui.default_layout_load_failed', {}, 'warn'))
+  }, [])
 
   const openFile = useCallback(
     async (path: string) => {
@@ -591,6 +728,84 @@ export function CodeWorkspace() {
     },
     [updateOpenFiles, showDoc, clearDoc, scheduleReconcile]
   )
+  // The pending "reveal this line" — set when a file is opened from a tool
+  // card, applied once the editor has the file's model (the Monaco wrapper
+  // mounts asynchronously, so the line cannot be set at the moment of the open).
+  const pendingReveal = useRef<{ path: string; line: number } | null>(null)
+
+  // Restore the persisted tabs/cursors for a freshly adopted project. Runs
+  // AFTER openFile is declared, because it calls it. Buffers were just
+  // dropped, so every restored tab re-reads from disk — this is "restore what
+  // was open last time", not "resume the agent".
+  useEffect(() => {
+    if (!restoredDoc) return
+    const doc = restoredDoc
+    // Consume it synchronously so a later effect run can't double-apply.
+    setRestoredDoc(null)
+    const root = rootRef.current
+    if (!root || doc.projectRoot !== root) return
+    const persisted = doc.editor.openFiles
+      // Only files that still live under this project make sense to restore.
+      .filter((p) => p === root || p.startsWith(`${root.replace(/[\\/]$/, '')}/`))
+      .filter((p) => {
+        const media = mediaKindForPath(p)
+        return !media // media tabs remount fine, but opening them on restore surprises nobody as much as a 4 GB video; skip
+      })
+    // The explorer restores its own expansion from this key — mirror the
+    // workspace document into it so a project opened on a machine that had it
+    // collapsed comes back expanded exactly as before. One-way handoff: after
+    // mount the explorer owns the key and the doc mirrors it.
+    if (doc.expandedFolders.length > 0) {
+      try {
+        localStorage.setItem(`cdx.explorer.expanded:${root}`, JSON.stringify(doc.expandedFolders))
+      } catch (err) {
+        swallow(err, 'ui.workspace_expanded_seed_failed', {}, 'warn')
+      }
+    }
+    for (const p of persisted) void openFile(p)
+    // Restore where the editor was for the FIRST file, once its model exists.
+    const firstPath = doc.editor.activePath
+    if (firstPath) {
+      const cursor = doc.editor.cursors[firstPath]
+      const scroll = doc.editor.scrolls[firstPath]
+      if (cursor || scroll !== undefined) {
+        pendingReveal.current = { path: firstPath, line: Math.max(1, cursor?.line ?? 1) }
+      }
+    }
+    if (doc.editor.activeTab && doc.editor.activeTab !== 'file') {
+      setActiveTab(doc.editor.activeTab as typeof activeTab)
+    }
+  }, [restoredDoc, openFile])
+
+  // Diff of a working-tree file against HEAD (the git pane's Diff button).
+  // Defined AFTER openFile — its failure path calls openFile, which would be a
+  // TDZ ReferenceError if this were declared earlier in the body.
+  const handleViewGitDiff = useCallback(async (filePath: string, status?: 'modified' | 'added' | 'deleted' | 'untracked' | 'renamed' | 'copied' | 'typechange') => {
+    if (!rootRef.current) return
+    const absPath = `${rootRef.current}/${filePath}`
+    try {
+      // HEAD version as the "before" side: comparing against an empty string
+      // rendered the WHOLE file as added instead of the changed region. Untracked
+      // files have no HEAD: fall back to an empty original, which is the truth.
+      const head = await codexa.gitHeadContent(rootRef.current, filePath).catch(() => '')
+      // For a file the user deleted in this worktree there is nothing on disk to
+      // read — `codexa.readFile` rejects with ENOENT. A bare `.catch(() => '')`
+      // here left the Diff pane looking like the file had just been emptied,
+      // which the user could not distinguish from a legitimate "remove all its
+      // contents" edit. Tell the owner plainly: it is gone, here is HEAD.
+      let diskContent: string
+      if (status === 'deleted') {
+        diskContent = '' // the after side is genuinely empty: the file is gone
+        pushToast(`${basename(absPath)} was deleted in your working tree — showing HEAD vs nothing`, 'info')
+      } else {
+        diskContent = await codexa.readFile(absPath).catch(() => '')
+      }
+      setDiff({ id: ++diffSeqRef.current, path: absPath, before: head, after: diskContent })
+      setActiveTab('diff')
+    } catch {
+      void openFile(absPath)
+    }
+  }, [openFile])
 
   // Show a file in the OS file manager (the explorer's "reveal" action).
   const revealInFolder = useCallback((path: string) => {
@@ -688,16 +903,27 @@ export function CodeWorkspace() {
   // (`activePathRef` is written by showDoc/clearDoc together with the state —
   // syncing it from an effect afterwards could briefly put an older path back.)
 
-  // Resolve an agent-supplied path (relative to the project root) to the
-  // absolute path the editor/tree use.
-  const resolveAbs = useCallback(
-    (p: string): string => {
+  // taskId → the project root that turn is PINNED to. The backend pins
+  // `projectRoot` into the run's correlation scope before the agent starts and
+  // emits it on the `started` event; the live view root can change at any time
+  // (the user opens another folder), so agent-supplied relative paths must be
+  // resolved against the turn's root, not the view's.
+  const taskRootsRef = useRef<Map<string, string>>(new Map())
+  // Resolve an agent-supplied path (relative to a project root) to the absolute
+  // path the editor/tree use. `taskId`, when given, selects that turn's pinned
+  // root; otherwise the view root is used (user-clicked paths).
+  const resolveAbsFor = useCallback(
+    (p: string, taskId?: string): string => {
       if (!p) return p
       if (p.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(p)) return p
-      return root ? `${root.replace(/[\\/]$/, '')}/${p}` : p
+      const base = (taskId ? taskRootsRef.current.get(taskId) : undefined) ?? rootRef.current
+      if (!base) return p
+      return `${base.replace(/[\\/]$/, '')}/${p}`
     },
-    [root]
+    []
   )
+  // Back-compat: the common case (user actions) resolves against the view root.
+  const resolveAbs = useCallback((p: string): string => resolveAbsFor(p), [resolveAbsFor])
 
   // After a successful generation revert, resync the editor with the restored
   // files: drop cached buffers (and models) so a reopen reads fresh from disk,
@@ -742,11 +968,25 @@ export function CodeWorkspace() {
     if (!hasBridge) return
     return codexa.onAgentEvent((e) => {
       if (!('workspace' in e) || e.workspace !== 'code') return
+      // Record this turn's pinned root as soon as the run starts, so every
+      // relative path the agent reports for this turn resolves against it —
+      // even if the user opens a different folder mid-run.
+      if (e.type === 'started' && e.taskId) {
+        if (e.projectRoot) {
+          if (taskRootsRef.current.size >= MAX_TASK_ROOTS) {
+            const oldest = taskRootsRef.current.keys().next().value
+            if (oldest !== undefined) taskRootsRef.current.delete(oldest)
+          }
+          taskRootsRef.current.set(e.taskId, e.projectRoot)
+        }
+        return
+      }
+      if (e.type === 'done' && e.taskId) taskRootsRef.current.delete(e.taskId)
       // A tool that can change files WITHOUT a write_file call (the shell, a
       // subagent) is remembered by call id, so its result can re-check the open
       // tabs against disk. Bounded like the pending writes: a result that never
       // arrives must not pin its id forever.
-      if (e.type === 'tool_call' && (e.name === 'run_command' || e.name.startsWith('swarm_'))) {
+      if (e.type === 'tool_call' && e.name === 'run_command') {
         if (fsTouchingCallsRef.current.size >= MAX_PENDING_WRITES) {
           const oldest = fsTouchingCallsRef.current.values().next().value
           if (oldest !== undefined) fsTouchingCallsRef.current.delete(oldest)
@@ -763,25 +1003,31 @@ export function CodeWorkspace() {
       // new content in its input; edit_file is a surgical patch, so we re-read
       // the file after it succeeds to compute the real "after".
       if (e.type === 'tool_call' && (e.name === 'write_file' || e.name === 'edit_file') && typeof e.input?.path === 'string') {
-        const abs = resolveAbs(e.input.path)
+        const abs = resolveAbsFor(e.input.path, e.taskId)
         // NOTE: the pre-write content is NOT read here. By the time this event
         // reaches the renderer the write has usually already landed, so a
         // renderer-side read returns the NEW content (which is why the diff
         // used to be empty and every click said "no recorded change"). The
         // tool carries the real "before" in its diff event instead.
         const reread = e.name === 'edit_file'
-        const after = !reread && typeof e.input.content === 'string' ? e.input.content : ''
-        // BOUNDED. Each entry holds the file's FULL text (after) and it is
-        // only released when the matching `tool_result` arrives — so every
-        // write whose result never came (cancelled turn, crashed task, dropped
-        // event) pinned a copy of a file in memory for the life of the window.
-        // Evicting the oldest is safe: a diff we never got a result for is one we
-        // are never going to render.
-        if (pendingWritesRef.current.size >= MAX_PENDING_WRITES) {
-          const oldest = pendingWritesRef.current.keys().next().value
-          if (oldest !== undefined) pendingWritesRef.current.delete(oldest)
+        const fullAfter = !reread && typeof e.input.content === 'string' ? e.input.content : ''
+        // BOUNDED BY COUNT AND BY BYTES. Each entry can hold the file's full text
+        // and only gets released when the matching `tool_result` arrives. A count
+        // cap alone allows 40 × 10 MiB = 400 MB. The byte budget drops the buffered
+        // text (never the path/flag) when the budget would be exceeded — the diff
+        // "after" for the review flow rides on the `diff` event, not this buffer.
+        let after = fullAfter
+        let afterBytes = new TextEncoder().encode(after).length
+        while (pendingWritesRef.current.size >= MAX_PENDING_WRITES) evictOldestPendingWrite(pendingWritesRef.current)
+        while (afterBytes > 0 && totalPendingWriteBytes(pendingWritesRef.current) + afterBytes > MAX_PENDING_WRITE_BYTES) {
+          if (!dropOldestPendingWriteText(pendingWritesRef.current)) {
+            // No droppable text left — this entry itself exceeds the budget.
+            after = ''
+            afterBytes = 0
+            break
+          }
         }
-        pendingWritesRef.current.set(e.toolId, { path: abs, after, reread })
+        pendingWritesRef.current.set(e.toolId, { path: abs, after, afterBytes, reread })
       } else if (e.type === 'tool_result') {
         const pend = pendingWritesRef.current.get(e.toolId)
         if (!pend) return
@@ -821,12 +1067,8 @@ export function CodeWorkspace() {
         scheduleReconcile(openFilesRef.current)
       }
     })
-  }, [resolveAbs, refreshTree, takeDiskVersion, scheduleReconcile, updateOpenFiles])
+  }, [resolveAbsFor, refreshTree, takeDiskVersion, scheduleReconcile, updateOpenFiles])
 
-  // The pending "reveal this line" — set when a file is opened from a tool
-  // card, applied once the editor has the file's model (the Monaco wrapper
-  // mounts asynchronously, so the line cannot be set at the moment of the open).
-  const pendingReveal = useRef<{ path: string; line: number } | null>(null)
 
   // Put the cursor on a pending line and centre it.
   //
@@ -876,8 +1118,8 @@ export function CodeWorkspace() {
   // Reveal a file the agent is working on (invoked from the tool rows). When
   // the card knows WHICH line the agent changed, the editor lands on it.
   const revealAgentFile = useCallback(
-    (p: string, line?: number) => {
-      const abs = resolveAbs(p)
+    (p: string, line?: number, taskId?: string) => {
+      const abs = resolveAbsFor(p, taskId)
       if (line && line > 0) {
         pendingReveal.current = { path: abs, line }
         // The file may already be the ACTIVE one (the editor is mounted) —
@@ -887,7 +1129,7 @@ export function CodeWorkspace() {
       }
       void openFile(abs)
     },
-    [openFile, resolveAbs, applyPendingReveal]
+    [openFile, resolveAbsFor, applyPendingReveal]
   )
 
   // The past code sessions (for the Migrate action).
@@ -989,8 +1231,8 @@ export function CodeWorkspace() {
   // Open the REAL change behind a tool card's +N / -M badge — the diff of what
   // the agent did to that file, on demand (it is never shown automatically).
   const showAgentDiff = useCallback(
-    (p: string, toolId?: string) => {
-      const abs = resolveAbs(p)
+    (p: string, toolId?: string, taskId?: string) => {
+      const abs = resolveAbsFor(p, taskId)
       // Find the recorded change FOR THIS EDIT. The same file can be edited
       // several times in a session and every edit has its own before/after, so
       // looking it up by path alone opened the FIRST edit of that file — the
@@ -1006,7 +1248,7 @@ export function CodeWorkspace() {
         for (const item of task.items) {
           if (item.kind !== 'tool') continue
           if (toolId && item.toolId !== toolId) continue
-          const hit = item.diffs.find((d) => resolveAbs(d.path) === abs)
+          const hit = item.diffs.find((d) => resolveAbsFor(d.path, taskId) === abs)
           if (hit) {
             record = hit
             break
@@ -1051,7 +1293,7 @@ export function CodeWorkspace() {
         .then(show)
         .catch((err) => pushToast(`Couldn't read ${basename(abs)}: ${errorText(err, 'failed')}`, 'error'))
     },
-    [codeTasks, resolveAbs]
+    [codeTasks, resolveAbsFor]
   )
 
   // Write ONE open file to disk (conflict-checked). Shared by Save and Save All,
@@ -1256,8 +1498,42 @@ export function CodeWorkspace() {
   }, [])
 
   // Persist panel widths whenever they change.
-  useEffect(() => { localStorage.setItem('cdx.code.agentW', String(agentW)) }, [agentW])
-  useEffect(() => { localStorage.setItem('cdx.code.treeW', String(treeW)) }, [treeW])
+  // Persist the workspace document whenever any of its parts change. Every
+  // field is a separate dependency so the batched writer can mutate just that
+  // section — Monaco cursor/scroll writes dominate, everything else is cheap.
+  useEffect(() => {
+    persistWorkspaceState((doc) => {
+      doc.layout.agentWidth = clampW(agentW, 260, 620)
+      doc.layout.sidebarWidth = clampW(treeW, 160, 520)
+    })
+  }, [agentW, treeW, persistWorkspaceState])
+  useEffect(() => {
+    persistWorkspaceState((doc) => {
+      doc.editor.openFiles = openFiles.slice(0, 60)
+      doc.editor.activePath = activePath
+      doc.editor.activeTab = activeTab
+    })
+  }, [openFiles, activePath, activeTab, persistWorkspaceState])
+  useEffect(() => {
+    persistWorkspaceState((doc) => {
+      doc.gitBranch = gitStatus?.isRepo ? gitStatus.branch : ''
+    })
+  }, [gitStatus, persistWorkspaceState])
+  useEffect(() => {
+    persistWorkspaceState((doc) => {
+      doc.layout.panels.sidebarView = sidebarView
+    })
+  }, [sidebarView, persistWorkspaceState])
+  // Persist panel visibility whenever the rail/sidebar/agent/terminal toggle.
+  useEffect(() => {
+    persistWorkspaceState((doc) => {
+      doc.layout.panels.rail = railVisible
+      doc.layout.panels.sidebar = sidebarVisible
+      doc.layout.panels.agent = agentVisible
+      doc.layout.panels.terminal = showTerminal
+    })
+  }, [railVisible, sidebarVisible, agentVisible, showTerminal, persistWorkspaceState])
+
 
   // Active drag-resize teardown, so a mid-drag unmount still removes the global
   // window listeners — onUp only fires on mouseup, which never arrives if the
@@ -1334,29 +1610,51 @@ export function CodeWorkspace() {
   // Remove any in-progress drag listeners if the view unmounts mid-drag.
   useEffect(() => () => resizeTeardownRef.current?.(), [])
 
+  // Stable callback for the Source Control panel — passed instead of a fresh
+  // inline closure so the panel's refresh effect doesn't re-fire every render.
+  const handleGitStatusChanged = useCallback(() => void loadGitStatus(), [loadGitStatus])
+
   return (
     <div
       ref={viewRef}
-      className="cdx-code"
+      className={[
+        'cdx-code',
+        !railVisible ? 'cdx-code--no-rail' : '',
+        !sidebarVisible ? 'cdx-code--no-sidebar' : '',
+        !agentVisible ? 'cdx-code--no-agent' : '',
+        !showTerminal ? 'cdx-code--no-terminal' : ''
+      ]
+        .filter(Boolean)
+        .join(' ')}
       style={{ ['--code-agent-w' as string]: `${agentW}px`, ['--code-tree-w' as string]: `${treeW}px` }}
     >
-      <div
-        className="cdx-code__rz cdx-code__rz--agent"
-        role="separator"
-        aria-orientation="vertical"
-        aria-label="Resize agent panel"
-        onMouseDown={(e) => startResize('agent', e)}
-      />
-      <div
-        className="cdx-code__rz cdx-code__rz--tree"
-        role="separator"
-        aria-orientation="vertical"
-        aria-label="Resize file tree"
-        onMouseDown={(e) => startResize('tree', e)}
-      />
+      <div className="cdx-code__rail">
+        <ActivityRail
+          active={sidebarView}
+          onSelect={(view) => setSidebarView(view)}
+          problemsCount={problemsCount}
+          onOpenSettings={() => window.dispatchEvent(new CustomEvent('codexa:goto-settings'))}
+        />
+      </div>
       <aside className="cdx-code__sidebar">
         <div className="cdx-code__sidebar-head">
-          <span className="cdx-code__sidebar-title">{root ? basename(root) : 'Explorer'}</span>
+          <span className="cdx-code__sidebar-title">
+            {sidebarView === 'explorer'
+              ? root
+                ? basename(root)
+                : 'Explorer'
+              : sidebarView === 'git'
+                ? 'Source Control'
+                : sidebarView === 'search'
+                  ? 'Search'
+                  : sidebarView === 'problems'
+                    ? 'Problems'
+                    : sidebarView === 'devices'
+                      ? 'Devices'
+                      : sidebarView === 'extensions'
+                        ? 'Extensions'
+                        : 'Agent'}
+          </span>
           <div className="cdx-code__sidebar-actions">
             {/* One NAMED control. Everything else (new file, new folder,
                 refresh, hidden files, details, collapse/expand, the recent
@@ -1368,6 +1666,7 @@ export function CodeWorkspace() {
             </Button>
           </div>
         </div>
+        {sidebarView === 'explorer' ? (
         <Explorer
           ref={explorerRef}
           root={root}
@@ -1378,6 +1677,7 @@ export function CodeWorkspace() {
           onOpenRecent={(dir) => void reopenProject(dir)}
           onOpenProject={() => void openProject()}
           refreshToken={treeToken}
+          onExpandedChange={(paths) => persistWorkspaceState((doc) => { doc.expandedFolders = paths })}
           emptyExtra={
             recents.length > 0 ? (
               <div className="cdx-code__recents-empty">
@@ -1402,9 +1702,64 @@ export function CodeWorkspace() {
             ) : null
           }
         />
+      ) : sidebarView === 'git' ? (
+        <GitSidePanel
+          root={root}
+          onViewDiff={(p, s) => void handleViewGitDiff(p, s)}
+          onStatusChanged={handleGitStatusChanged}
+          onTreeRefresh={refreshTree}
+          onOpenRepo={() => void openProject()}
+        />
+      ) : sidebarView === 'search' ? (
+        <SearchSidePanel
+          query={searchQuery}
+          setQuery={setSearchQuery}
+        />
+      ) : sidebarView === 'problems' ? (
+        <ProblemsSidePanel
+          onCountChange={setProblemsCount}
+          onOpenAt={(path, line) => {
+            pendingReveal.current = { path, line }
+            void openFile(path)
+          }}
+        />
+      ) : sidebarView === 'devices' ? (
+        <DevicesSidePanel />
+      ) : sidebarView === 'extensions' ? (
+        <ExtensionsSidePanel />
+      ) : sidebarView === 'agent' ? (
+        <AgentSidePanel />
+      ) : (
+        <Explorer
+          ref={explorerRef}
+          root={root}
+          activePath={activePath}
+          onOpenFile={(p) => void openFile(p)}
+          onRenamed={handleRenamed}
+          recents={recents}
+          onOpenRecent={(dir) => void reopenProject(dir)}
+          onOpenProject={() => void openProject()}
+          refreshToken={treeToken}
+          onExpandedChange={(paths) => persistWorkspaceState((doc) => { doc.expandedFolders = paths })}
+        />
+      )}
       </aside>
-
+      <div
+        className="cdx-code__rz cdx-code__rz--tree"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize sidebar panel"
+        onMouseDown={(e) => startResize('tree', e)}
+      />
       <main className="cdx-code__main">
+        {showReview && (
+          <ChangeReview
+            onChange={() => {
+              refreshTree()
+              void loadGitStatus()
+            }}
+          />
+        )}
         <div className="cdx-code__tabs" role="tablist">
           {openFiles.map((p) => (
             <div
@@ -1509,23 +1864,6 @@ export function CodeWorkspace() {
               </button>
             </div>
           )}
-          {/* The swarm lives HERE, not as a top-level view: it operates on the
-              directory this workspace has open, so it belongs beside the editor
-              rather than in a page of its own with no project context. Permanent
-              (never closable) because it is a workspace capability, not an
-              artifact the agent opened. */}
-          <div
-            role="tab"
-            tabIndex={0}
-            aria-selected={activeTab === 'swarm'}
-            className={`cdx-code__tab cdx-code__tab--browser ${activeTab === 'swarm' ? 'active' : ''}`}
-            onClick={() => setActiveTab('swarm')}
-            onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setActiveTab('swarm') } }}
-            title="Swarm — put several agents on this project at once"
-          >
-            <Boxes size={12} />
-            <span className="cdx-code__tab-name">Swarm</span>
-          </div>
           {gitStatus?.isRepo && (
             <div
               role="tab"
@@ -1572,8 +1910,6 @@ export function CodeWorkspace() {
           <span className="cdx-code__filename">
             {activeTab === 'browser'
               ? 'Agent Browser'
-              : activeTab === 'swarm'
-                ? 'Swarm'
                 : activeTab === 'git'
                   ? `Git Changes (${gitStatus?.branch || 'HEAD'})`
                   : activeTab === 'diff' && diff
@@ -1592,6 +1928,13 @@ export function CodeWorkspace() {
               onClick={() => setActiveTab('browser')}
             >
               <Globe size={13} />
+            </Button>
+            <Button
+              size="xs"
+              variant={showReview ? 'solid' : 'ghost'}
+              onClick={() => setShowReview((v) => !v)}
+            >
+              Review
             </Button>
             <Button
               size="xs"
@@ -1621,128 +1964,31 @@ export function CodeWorkspace() {
         </div>
 
         <div className="cdx-code__editor">
-          {activeTab === 'swarm' ? (
-            <SwarmPanel root={root} />
-          ) : activeTab === 'browser' ? (
+          {activeTab === 'browser' ? (
             <BrowserView workspace="code" />
           ) : activeTab === 'git' && gitStatus ? (
-            <div className="cdx-code__git-pane" style={{ padding: 20, overflowY: 'auto', height: '100%', color: 'var(--cdx-text-primary)' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <GitBranch size={16} color="var(--cdx-accent-400, #7aa2f7)" />
-                  <span style={{ fontWeight: 600, fontSize: 14 }}>Branch: {gitStatus.branch}</span>
-                  <span style={{ fontSize: 12, opacity: 0.7 }}>
-                    ({gitStatus.clean ? 'clean working tree' : `${gitStatus.files.length} changed file${gitStatus.files.length === 1 ? '' : 's'}`})
-                  </span>
-                </div>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <Button size="xs" variant="ghost" onClick={() => void loadGitStatus()}>
-                    <RefreshCw size={12} /> Refresh
-                  </Button>
-                  {!gitStatus.clean && (
-                    <Button size="xs" variant="outline" onClick={() => void handleGitRestoreAll()}>
-                      <RotateCcw size={12} /> Restore All
-                    </Button>
-                  )}
-                </div>
-              </div>
-
-              {gitStatus.clean ? (
-                <div style={{ padding: 32, textAlign: 'center', opacity: 0.6, fontSize: 13 }}>
-                  No uncommitted changes in working tree.
-                </div>
-              ) : (
-                <ul style={{ listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  {gitStatus.files.map((f) => (
-                    <li
-                      key={f.path}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        padding: '8px 12px',
-                        borderRadius: 6,
-                        background: 'rgba(255, 255, 255, 0.04)',
-                        border: '1px solid rgba(255, 255, 255, 0.06)'
-                      }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }} onClick={() => void handleViewGitDiff(f.path)}>
-                        <span
-                          style={{
-                            fontSize: 10,
-                            fontWeight: 700,
-                            padding: '2px 5px',
-                            borderRadius: 3,
-                            background: f.status === 'modified' ? 'rgba(234, 179, 8, 0.2)' : f.status === 'added' ? 'rgba(34, 197, 94, 0.2)' : f.status === 'deleted' ? 'rgba(239, 68, 68, 0.2)' : 'rgba(59, 130, 246, 0.2)',
-                            color: f.status === 'modified' ? '#eab308' : f.status === 'added' ? '#22c55e' : f.status === 'deleted' ? '#ef4444' : '#3b82f6'
-                          }}
-                        >
-                          {f.status.toUpperCase().slice(0, 1)}
-                        </span>
-                        <span style={{ fontSize: 12, fontFamily: 'monospace' }}>{f.path}</span>
-                      </div>
-                      <div style={{ display: 'flex', gap: 6 }}>
-                        <Button size="xs" variant="ghost" onClick={() => void handleViewGitDiff(f.path)}>
-                          <GitCompare size={12} /> Diff
-                        </Button>
-                        <Button size="xs" variant="ghost" onClick={() => void handleGitRestoreFile(f.path)}>
-                          <RotateCcw size={12} /> Restore
-                        </Button>
-                      </div>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
+            <GitPane
+              branch={gitStatus.branch}
+              clean={gitStatus.clean}
+              files={gitStatus.files}
+              onRefresh={() => void loadGitStatus()}
+              onRestoreAll={() => void handleGitRestoreAll()}
+              onViewDiff={(p, s) => void handleViewGitDiff(p, s)}
+              onRestoreFile={(f) => void handleGitRestoreFile(f)}
+            />
           ) : activeTab === 'files' && fileCtrl.file ? (
             <FileViewerPane file={fileCtrl.file} onClose={fileCtrl.close} workspace="code" />
           ) : activeTab === 'whiteboard' ? (
             <WhiteboardPane workspace="code" prompt={whiteboardCtrl.prompt} onClose={whiteboardCtrl.close} />
           ) : activeTab === 'diff' && diff ? (
-            <DiffEditor
-              // A new diff is a new widget with its own models (never a swap of
-              // models under a live widget); the effect on `diff` releases them.
+            <DiffPane
               key={diff.id}
-              originalModelPath={diffModelPaths(diff.id).original}
-              modifiedModelPath={diffModelPaths(diff.id).modified}
-              keepCurrentOriginalModel
-              keepCurrentModifiedModel
-              theme="vs-dark"
+              diffId={diff.id}
+              path={diff.path}
+              before={diff.before}
+              after={diff.after}
               language={diffLang}
-              original={diff.before}
-              modified={diff.after}
-              loading={<div className="cdx-code__editor-empty"><Loader2 size={20} className="cdx-spin" /><p>Loading diff…</p></div>}
-              onMount={(editor) => {
-                // REVEAL THE CHANGE. The diff widget opens at the top of the
-                // file, so the owner had to hunt for the lines the agent
-                // touched. Jump both sides to the first changed line.
-                const revealFirst = (): void => {
-                  const changes = editor.getLineChanges?.() ?? []
-                  const first = changes[0]
-                  if (!first) return
-                  const original = editor.getOriginalEditor?.()
-                  const modified = editor.getModifiedEditor?.()
-                  original?.revealLineInCenter(first.originalStartLineNumber)
-                  modified?.revealLineInCenter(first.modifiedStartLineNumber)
-                  original?.setPosition({ lineNumber: first.originalStartLineNumber, column: 1 })
-                  modified?.setPosition({ lineNumber: first.modifiedStartLineNumber, column: 1 })
-                }
-                // The diff is computed asynchronously — reveal once it lands.
-                revealFirst()
-                const sub = editor.onDidUpdateDiff(() => revealFirst())
-                return () => sub.dispose()
-              }}
-              options={{
-                readOnly: true,
-                renderSideBySide: false,
-                fontFamily: '"JetBrains Mono", "Fira Code", "SF Mono", Menlo, Consolas, monospace',
-                fontSize: 13.5,
-                lineHeight: 21,
-                minimap: { enabled: false },
-                scrollBeyondLastLine: false,
-                automaticLayout: true,
-                renderWhitespace: 'selection'
-              }}
+              onClose={() => { setDiff(null); setActiveTab('file') }}
             />
           ) : activePath && mediaKind ? (
             <MediaPreview path={activePath} kind={mediaKind} onReveal={revealInFolder} />
@@ -1770,7 +2016,33 @@ export function CodeWorkspace() {
                 // applied when the shown file changes (a model swap), so this
                 // only has to cover the FIRST mount.
                 applyPendingReveal(ed)
+                // Persist the cursor/scroll for THIS FILE as the user moves —
+                // batched, so the localStorage write happens once a second at
+                // most during a drag.
+                let saveTimer: number | null = null
+                const persistEditorPosition = () => {
+                  const path = activePathRef.current
+                  if (!path) return
+                  const pos = ed.getPosition()
+                  const scrollTop = ed.getScrollTop()
+                  persistWorkspaceState((doc) => {
+                    if (pos) doc.editor.cursors[path] = { line: pos.lineNumber, column: pos.column }
+                    if (scrollTop !== null) doc.editor.scrolls[path] = scrollTop
+                  })
+                }
+                const scheduleSave = () => {
+                  if (saveTimer !== null) window.clearTimeout(saveTimer)
+                  saveTimer = window.setTimeout(() => {
+                    saveTimer = null
+                    persistEditorPosition()
+                  }, 400)
+                }
+                const subCursor = ed.onDidChangeCursorPosition(() => scheduleSave())
+                const subScroll = ed.onDidScrollChange(() => scheduleSave())
                 ed.onDidDispose(() => {
+                  subCursor.dispose()
+                  subScroll.dispose()
+                  if (saveTimer !== null) window.clearTimeout(saveTimer)
                   if (editorRef.current === ed) editorRef.current = null
                 })
               }}
@@ -1816,11 +2088,11 @@ export function CodeWorkspace() {
         </div>
 
         {/* Kept mounted (just hidden) while toggled off: unmounting would run
-            TerminalPane's cleanup effect and kill the backend PTY, silently
-            terminating whatever's running in it (a dev server, `npm install`)
+            TerminalTabs' cleanup and kill the backend PTYs, silently
+            terminating whatever's running in them (a dev server, `npm install`)
             just because the user hid the panel. */}
         <div className="cdx-code__terminal" style={showTerminal ? undefined : { display: 'none' }}>
-          <TerminalPane cwd={root ?? undefined} />
+          <TerminalTabs cwd={root ?? undefined} />
         </div>
 
         <footer className="cdx-code__statusbar">
@@ -1830,9 +2102,27 @@ export function CodeWorkspace() {
           </span>
           <span className="cdx-code__status-spacer" />
           <span className="cdx-code__status-item">{root ? basename(root) : 'no workspace'}</span>
+          <LayoutMenu
+            preset={layoutPreset}
+            onApplyPreset={applyLayoutPreset}
+            railVisible={railVisible}
+            sidebarVisible={sidebarVisible}
+            agentVisible={agentVisible}
+            terminalVisible={showTerminal}
+            onToggleRail={() => setRailVisible((v) => !v)}
+            onToggleSidebar={() => setSidebarVisible((v) => !v)}
+            onToggleAgent={() => setAgentVisible((v) => !v)}
+            onToggleTerminal={() => setShowTerminal((v) => !v)}
+          />
         </footer>
       </main>
-
+      <div
+        className="cdx-code__rz cdx-code__rz--agent"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize agent panel"
+        onMouseDown={(e) => startResize('agent', e)}
+      />
       <aside className="cdx-code__agent">
         <header className="cdx-code__agent-head">
           <Bot size={14} />
@@ -1901,10 +2191,7 @@ export function CodeWorkspace() {
             <MessageList tasks={codeTasks} onOpenFile={revealAgentFile} onShowDiff={showAgentDiff} revertState={revertState} onRevert={onRevert} turnOffset={turnOffset} />
           )}
         </div>
-        {/* Suppressed while drilled into a subagent — its session owns the whole
-            column and carries its own scoped composer (avoids a double input). */}
-        {!subOpen && (
-          <>
+        <>
             <ArtifactsBar scope="code" />
             <div className="cdx-code__agent-composer">
               <BackgroundCommandsStrip taskId={codeTasks[codeTasks.length - 1]?.taskId} />
@@ -1913,8 +2200,6 @@ export function CodeWorkspace() {
                 placeholder="Ask the code agent…"
                 compact
                 workspace="code"
-                onBrowser={browserCtrl.open}
-                onWhiteboard={whiteboardCtrl.open}
                 busy={codeTasks.some((t) => t.status === 'running')}
                 onCancel={() => {
                   // Only the shown session's running work (codeTasks is scoped
@@ -1934,8 +2219,7 @@ export function CodeWorkspace() {
                 activity={agentActivity}
               />
             </div>
-          </>
-        )}
+        </>
       </aside>
     </div>
   )
@@ -1943,22 +2227,8 @@ export function CodeWorkspace() {
 
 // Parent directory of a path (the segment before the basename), shown dimmed
 // under each recents entry so two same-named folders are distinguishable.
-function parentDir(p: string): string {
-  const trimmed = p.replace(/[\\/]+$/, '')
-  const cut = trimmed.search(/[\\/][^\\/]*$/)
-  return cut > 0 ? trimmed.slice(0, cut) : ''
-}
 
-function basename(p: string): string {
-  const parts = p.split(/[\\/]/).filter(Boolean)
-  return parts[parts.length - 1] ?? p
-}
 
-/** Clamp a panel width to sane min/max bounds. */
-function clampW(v: number, min: number, max: number): number {
-  if (!Number.isFinite(v)) return min
-  return Math.max(min, Math.min(max, v))
-}
 
 /** The icon on an editor tab — a media file shows its kind, not a generic page. */
 function FileTabIcon({ path }: { path: string }) {
@@ -1969,56 +2239,3 @@ function FileTabIcon({ path }: { path: string }) {
   return <FileIcon size={12} />
 }
 
-/** Open editor tabs retained. */
-const MAX_OPEN_FILES = 40
-/** Coalescing window for re-checking open tabs against disk (see scheduleReconcile). */
-const RECONCILE_DEBOUNCE_MS = 150
-/** A path's buffer-base epoch (see baseEpochRef in CodeWorkspace). */
-function epochOf(epochs: Map<string, number>, path: string): number {
-  return epochs.get(path) ?? 0
-}
-function bumpEpoch(epochs: Map<string, number>, path: string): void {
-  epochs.set(path, epochOf(epochs, path) + 1)
-}
-/** Monaco model URIs for one agent-diff's two sides (see the diff tab). */
-function diffModelPaths(id: number): { original: string; modified: string } {
-  return { original: `inmemory://codexa-diff/${id}/original`, modified: `inmemory://codexa-diff/${id}/modified` }
-}
-/** Pending agent writes retained (each holds a file's full text twice). */
-const MAX_PENDING_WRITES = 40
-
-/**
- * Cap the open-tab list, dropping the OLDEST tabs and releasing their buffers.
- *
- * Neither the tab list nor `buffersRef` was bounded, and the agent adds a tab for
- * every file it writes — so a long run could open hundreds of tabs and hold every
- * one of those files' contents in memory for the life of the window.
- *
- * Two things are never dropped: a tab with UNSAVED edits (losing the user's work
- * to reclaim memory is not a trade worth making) and the ACTIVE tab. If every tab
- * is protected the list simply exceeds the cap, which is the correct outcome.
- */
-function capOpenFiles(
-  paths: string[],
-  buffers: Map<string, FileBuffer>,
-  // The tab on screen and the one being opened: dropping the new tab would
-  // leave the editor showing a file with no tab (and no buffer to save from).
-  keep: ReadonlyArray<string | null>
-): string[] {
-  if (paths.length <= MAX_OPEN_FILES) return paths
-  let excess = paths.length - MAX_OPEN_FILES
-  const out: string[] = []
-  for (const p of paths) {
-    const protectedTab = keep.includes(p) || isDirty(buffers.get(p))
-    if (excess > 0 && !protectedTab) {
-      excess--
-      // Release the cached contents (and editor model) with the tab; reopening
-      // re-reads from disk.
-      buffers.delete(p)
-      disposeEditorModel(p)
-      continue
-    }
-    out.push(p)
-  }
-  return out
-}

@@ -62,3 +62,17 @@ monitor_log.txt
 # under kaggle/ is tracked; its artifacts are not.
 kaggle/out/
 
+
+# ── hireflow-site/ is a standalone project (own git repo + remote); not part
+# ── of the Codexa codebase. Kept on disk, never tracked here.
+hireflow-site/
+
+# ── Local capture dumps (2026-11-09, first-call capture). These contain an
+# ── embedded Google API key and must not enter git history. Kept on disk only.
+artifacts/first-call-capture.jsonl
+artifacts/full-assistant.json
+artifacts/full-code.json
+artifacts/full-telegram.json
+artifacts/system-assistant.txt
+artifacts/system-code.txt
+artifacts/system-telegram.txt

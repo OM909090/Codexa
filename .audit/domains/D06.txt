@@ -1,5 +1,0 @@
-src/main/agent/tools/builtin/McpDiscoveryTools.ts
-src/main/agent/tools/builtin/SkillDiscoveryTools.ts
-src/main/agent/tools/builtin/SkillMarketplaceTools.ts
-src/main/agent/tools/builtin/SkillTools.ts
-src/main/agent/tools/builtin/WebSearchTools.ts

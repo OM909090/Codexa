@@ -20,7 +20,7 @@ export interface CompleteOnceResult {
  * Run ONE non-streaming completion and return the accumulated text.
  *
  * `IProviderService` only exposes `stream()`, so every caller that wants a plain
- * string has to drain the async iterable itself — the Orchestrator and the swarm
+ * string has to drain the async iterable itself — the Orchestrator and any
  * runner each do it inline. This is that drain, factored out, for the callers
  * that want a short internal answer rather than a user-visible agent turn
  * (transcript cleanup, summarization, classification).

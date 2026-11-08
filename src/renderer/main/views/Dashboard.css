@@ -1,50 +1,35 @@
 .cdx-dash {
-  /* ── Premium accent, scoped to the Assistant workspace only ──────────────
-     Overriding these design tokens on .cdx-dash re-tints every accented
-     element INSIDE the dashboard (usage bars, context fill, composer send,
-     focus glow) toward a violet→indigo→blue premium palette — without
-     touching the global theme, the sidebar, the titlebar, or any other
-     workspace. */
   --cdx-accent-400: #818cf8;
   --cdx-accent-500: #6366f1;
   --cdx-accent-600: #4f46e5;
   --cdx-accent-soft: rgba(99, 102, 241, 0.14);
   --dash-accent-grad: linear-gradient(135deg, #a78bfa 0%, #6366f1 52%, #38bdf8 100%);
-  --dash-glow-violet: rgba(139, 92, 246, 0.45);
-  --dash-glow-blue: rgba(59, 130, 246, 0.28);
 
   position: relative;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) clamp(288px, 24vw, 360px);
-  grid-template-rows: minmax(0, 1fr);
-  gap: var(--cdx-space-5);
   height: 100%;
   min-height: 0;
-  padding: var(--cdx-space-5) var(--cdx-space-6);
+  padding: var(--cdx-space-4) var(--cdx-space-6);
   overflow: hidden;
+  background: #0d0e12;
+  gap: var(--cdx-space-5);
+  grid-template-rows: minmax(0, 1fr);
 }
-/* Soft aurora glow bleeding from the top-center, echoing the inspiration's
-   purple horizon. Purely decorative; never intercepts pointer events. */
-.cdx-dash::before {
-  content: '';
-  position: absolute;
-  top: -220px;
-  left: 50%;
-  transform: translateX(-50%);
-  width: min(1100px, 120%);
-  height: 560px;
-  background: radial-gradient(
-    ellipse 50% 62% at 50% 0%,
-    var(--dash-glow-violet),
-    var(--dash-glow-blue) 42%,
-    transparent 72%
-  );
-  filter: blur(24px);
-  opacity: 0.4;
-  pointer-events: none;
-  z-index: 0;
+
+/* Full chat view when right panel is hidden */
+.cdx-dash--full {
+  grid-template-columns: 1fr;
 }
-/* Keep real content above the aurora. */
+
+/* Split layout when right dock / side rail is visible.
+   The right column is sized to be a REAL render area, not a narrow rail:
+   the conversation yields a generous column (1fr) and the dock gets
+   minmax(560px, 1.35fr) so it can comfortable frame the browser / files. */
+.cdx-dash--with-right {
+  grid-template-columns: minmax(0, 1fr) minmax(560px, 1.35fr);
+}
+
+/* Keep real content above the aura */
 .cdx-dash__primary,
 .cdx-dash__secondary,
 .cdx-dash__right,
@@ -52,44 +37,320 @@
   position: relative;
   z-index: 1;
 }
-/* Roomy screens: let the side rail breathe a little wider. */
-@media (min-width: 1700px) {
-  .cdx-dash { grid-template-columns: minmax(0, 1fr) 380px; }
-}
-/* Medium windows: keep the rail but tighten it and the outer padding so the
-   conversation keeps the space it needs. */
-@media (max-width: 1120px) {
-  .cdx-dash {
-    grid-template-columns: minmax(0, 1fr) 260px;
-    padding: var(--cdx-space-4);
-    gap: var(--cdx-space-3);
-  }
-}
-/* Narrow windows: drop the rail entirely so the chat stays fully usable. */
-@media (max-width: 900px) {
-  .cdx-dash { grid-template-columns: 1fr; }
-  .cdx-dash__secondary { display: none; }
-}
 
+/* Primary conversation column — ALWAYS a full-height flex column that fills.
+   The empty state centers its content via .cdx-dash__empty-container's own
+   margin:auto, NOT by centering the column (which would swallow the stream
+   and composer in active-chat mode). */
 .cdx-dash__primary {
   display: flex;
   flex-direction: column;
-  gap: var(--cdx-space-5);
   min-height: 0;
-  /* Centered, clean conversation column — neutral, unbordered as it was */
   width: 100%;
-  max-width: 880px;
+  height: 100%;
+  max-width: 880px;   /* Narrow centered reading column when panel hidden */
   margin-inline: auto;
 }
+.cdx-dash--with-right .cdx-dash__primary {
+  max-width: none;    /* Fill the split column when panel is open */
+  margin-inline: 0;
+}
 .cdx-dash__stream {
-  flex: 1;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
   overflow-y: auto;
   padding-right: var(--cdx-space-2);
-  min-height: 0;
 }
-/* Empty conversation: intentionally blank (no welcome hero / animation). */
-.cdx-dash__empty { flex: 1; }
-.cdx-dash__composer { flex-shrink: 0; }
+.cdx-dash__composer {
+  flex-shrink: 0;
+  width: 100%;
+}
+
+/* Ambient warm brand violet-indigo radial aura behind the centered empty hero */
+.cdx-dash::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -52%);
+  width: min(840px, 88vw);
+  height: 540px;
+  background: radial-gradient(
+    ellipse 50% 44% at 50% 46%,
+    rgba(99, 102, 241, 0.28) 0%,
+    rgba(139, 92, 246, 0.18) 30%,
+    rgba(56, 189, 248, 0.09) 58%,
+    transparent 78%
+  );
+  filter: blur(44px);
+  opacity: 1;
+  pointer-events: none;
+  z-index: 0;
+}
+
+/* Sleek Floating Quick Action Bar on Top Right (only when right panel is hidden) */
+.cdx-dash__floating-bar {
+  position: absolute;
+  top: 14px;
+  right: 24px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  z-index: 25;
+}
+.cdx-dash__quick-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 9999px;
+  background: rgba(22, 22, 28, 0.7);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  color: rgba(255, 255, 255, 0.82);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+  transition: all 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.cdx-dash__quick-btn:hover {
+  background: rgba(34, 34, 42, 0.85);
+  border-color: rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+  transform: translateY(-1px);
+}
+.cdx-dash__quick-btn.active {
+  background: rgba(99, 102, 241, 0.22);
+  border-color: rgba(99, 102, 241, 0.4);
+  color: #c7d2fe;
+}
+.cdx-dash__quick-btn--icon {
+  width: 32px;
+  padding: 0;
+  justify-content: center;
+}
+
+/* ── Empty state (Codexa Branded Focus Center) ────────────────────────────── */
+.cdx-dash__empty-container {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  max-width: 760px;
+  margin: auto;
+  padding: var(--cdx-space-4) var(--cdx-space-4);
+  gap: 24px;
+  min-height: 0;
+  position: relative;
+  z-index: 1;
+}
+.cdx-welcome__hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  text-align: center;
+  max-width: min(720px, 100%);
+}
+.cdx-welcome__greeting-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+.cdx-codexa-sparkle {
+  filter: drop-shadow(0 0 18px rgba(99, 102, 241, 0.55));
+  animation: cdx-sparkle-float 4s ease-in-out infinite;
+}
+@keyframes cdx-sparkle-float {
+  0%, 100% { transform: translateY(0) scale(1); }
+  50% { transform: translateY(-4px) scale(1.05); }
+}
+.cdx-welcome__title {
+  margin: 0;
+  font-family: var(--cdx-font-sans);
+  font-size: 30px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: #ffffff;
+  text-shadow: 0 4px 16px rgba(0, 0, 0, 0.6);
+}
+.cdx-welcome__sub {
+  margin: 0;
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.52);
+  font-weight: 400;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(720px, 90vw);
+  text-align: center;
+}
+
+/* ── Calendar events strip shown below the greeting ──────────────────── */
+.cdx-welcome__events {
+  list-style: none;
+  margin: 2px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  max-width: min(560px, 90vw);
+  text-align: left;
+}
+.cdx-welcome__event {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 4px 10px;
+  border-radius: var(--cdx-radius-md, 8px);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  color: rgba(255, 255, 255, 0.88);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+.cdx-welcome__event-time {
+  color: rgba(255, 255, 255, 0.55);
+  flex-shrink: 0;
+  min-width: 54px;
+}
+.cdx-welcome__event-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cdx-welcome__event--more {
+  color: rgba(255, 255, 255, 0.55);
+  justify-content: center;
+  background: transparent;
+  border-color: transparent;
+  padding: 2px 8px;
+}
+
+/* YouTube-style shimmer skeleton loader */
+.cdx-welcome__skeleton-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  max-width: 420px;
+  margin-bottom: 8px;
+}
+.cdx-welcome__skeleton-sparkle {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0.03) 0%, rgba(99, 102, 241, 0.18) 50%, rgba(255, 255, 255, 0.03) 100%);
+  background-size: 200% 100%;
+  animation: cdx-shimmer-sweep 1.6s ease-in-out infinite;
+}
+.cdx-welcome__skeleton-line {
+  border-radius: 9999px;
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0.03) 0%, rgba(255, 255, 255, 0.13) 50%, rgba(255, 255, 255, 0.03) 100%);
+  background-size: 200% 100%;
+  animation: cdx-shimmer-sweep 1.6s ease-in-out infinite;
+}
+.cdx-welcome__skeleton-line--title {
+  width: 260px;
+  height: 30px;
+}
+.cdx-welcome__skeleton-line--sub {
+  width: 190px;
+  height: 16px;
+}
+@keyframes cdx-shimmer-sweep {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.cdx-dash__composer--hero {
+  width: 100%;
+}
+
+/* Dynamic Agent-Generated Starter Suggestions (minimal inline text pills) */
+.cdx-dash__suggestions-list {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+  max-width: 720px;
+  margin-top: 2px;
+}
+.cdx-dash__suggestion-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.065);
+  color: rgba(255, 255, 255, 0.78);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: all 180ms cubic-bezier(0.16, 1, 0.3, 1);
+  user-select: none;
+  max-width: 480px;
+}
+.cdx-dash__suggestion-item:hover {
+  background: rgba(255, 255, 255, 0.075);
+  border-color: rgba(255, 255, 255, 0.13);
+  color: #ffffff;
+  transform: translateY(-1px);
+}
+.cdx-dash__suggestion-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cdx-dash__suggestion-ic {
+  display: inline-flex;
+  color: rgba(167, 139, 250, 0.7);
+  flex-shrink: 0;
+}
+.cdx-dash__suggestion-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border-radius: 50%;
+  background: transparent;
+  border: none;
+  color: rgba(255, 255, 255, 0.35);
+  cursor: pointer;
+  transition: all 140ms ease;
+  margin-left: 2px;
+  flex-shrink: 0;
+}
+.cdx-dash__suggestion-dismiss:hover {
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.cdx-dash__disclaimer {
+  margin: 10px 0 0;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.38);
+  text-align: center;
+}
 
 /* ── Unified Floating Right Panel (Sidebar Style) ──────────────────────────
    Combines Activity, Sessions, Agent Comm, Recent Tasks, and Files into
@@ -139,11 +400,12 @@
   background: transparent;
 }
 .cdx-dash__secondary::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.12);
+      background: transparent;
   border-radius: 9999px;
+  transition: background 0.28s ease;
 }
 .cdx-dash__secondary::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.22);
+    background: rgba(255, 255, 255, 0.28);
 }
 .cdx-dash__muted {
   margin: 0;
@@ -419,32 +681,83 @@
 }
 
 /* ── Agent browser / file-viewer split ────────────────────────────────────── */
-.cdx-dash--browser,
-.cdx-dash--files {
-  grid-template-columns: minmax(360px, 1fr) minmax(440px, 1.25fr);
-}
-/* Widen the right column whenever the render dock is present (browser /
-   whiteboard / file / artifact) so it always uses the full right side instead
-   of the narrow default rail width. */
-.cdx-dash:has(.cdx-dock) {
-  grid-template-columns: minmax(360px, 1fr) minmax(440px, 1.25fr);
-}
+/* Right column width is controlled ONLY by .cdx-dash--with-right / --full
+   (the isRightVisible flag in the TSX) — no :has() override here, which used
+   to yank the grid to 1fr/1.25fr even when the dock was hidden. */
 
-/* ── Right column: render dock stacked ABOVE the side-rail panels ───────────
-   The dock (browser / whiteboard / files / artifacts) and the panels rail now
-   live in ONE grid cell (.cdx-dash__right), so the grid always has exactly two
-   children — the panels can no longer wrap into an implicit row over the chat.
-   Without a dock the rail fills the column; with a dock open the panels drop
-   into the free space beneath it and scroll (fixes the overlap + uses the empty
-   space under the Files box). */
+/* Right column: the header control bar is ALWAYS the first row of the right
+   column when it is visible, so it never overlaps the chat (which is what the
+   earlier absolute-positioned top-right bar caused when the panel was hidden). */
 .cdx-dash__right {
   grid-column: 2;
   display: flex;
   flex-direction: column;
-  gap: var(--cdx-space-5);
+  gap: 10px;
   min-width: 0;
   min-height: 0;
   overflow: hidden;
+}
+
+/* Header row inside the right column (only rendered when the column is open) */
+.cdx-dash__right-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex: 0 0 auto;
+  padding: 8px 12px;
+  border-radius: 14px;
+  background: rgba(22, 22, 30, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+}
+.cdx-dash__right-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--cdx-text-tertiary, #8b949e);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+.cdx-dash__right-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.cdx-dash__dock-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: var(--cdx-text-secondary, #b1bac4);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 160ms ease;
+}
+.cdx-dash__dock-btn:hover {
+  background: rgba(255, 255, 255, 0.11);
+  color: #ffffff;
+}
+.cdx-dash__dock-btn.active {
+  background: rgba(99, 102, 241, 0.22);
+  border-color: rgba(99, 102, 241, 0.4);
+  color: #c7d2fe;
+}
+.cdx-dash__dock-btn--close {
+  width: 28px;
+  padding: 0;
+  justify-content: center;
+  background: transparent;
+  border-color: transparent;
+}
+.cdx-dash__dock-btn--close:hover {
+  background: rgba(239, 68, 68, 0.15);
+  color: #f87171;
 }
 /* No dock present → the rail owns the whole column. */
 .cdx-dash__right > .cdx-dash__secondary {
@@ -595,44 +908,6 @@
 .cdx-dash--browser .cdx-dash__primary {
   max-width: none;
   margin-inline: 0;
-}
-
-/* ── Premium prompt input ──────────────────────────────────────────────────
-   A floating, softly-glowing composer with a larger radius and a violet focus
-   halo — the premium input the design calls for. */
-.cdx-dash__composer .cdx-composer {
-  border-radius: var(--cdx-radius-2xl);
-  background: linear-gradient(180deg, rgba(32, 33, 44, 0.72), rgba(22, 22, 30, 0.62));
-  border-color: var(--cdx-border-default);
-  /* Ambient violet glow at rest — the input is the centerpiece, so it emits a
-     little light even before focus. */
-  box-shadow:
-    0 18px 50px rgba(0, 0, 0, 0.5),
-    0 0 40px rgba(139, 92, 246, 0.10),
-    inset 0 1px 0 rgba(255, 255, 255, 0.05);
-}
-.cdx-dash__composer .cdx-composer:focus-within {
-  border-color: transparent;
-  box-shadow:
-    0 0 0 1px color-mix(in srgb, var(--cdx-accent-500) 55%, transparent),
-    0 0 26px rgba(99, 102, 241, 0.26),
-    0 14px 44px rgba(0, 0, 0, 0.5);
-}
-/* Glowing gradient send button (matches the inspiration's accent orb). */
-.cdx-dash__composer .cdx-composer__send:not(.cdx-composer__send--stop) {
-  background: var(--dash-accent-grad);
-  box-shadow: 0 4px 18px rgba(99, 102, 241, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.25);
-}
-.cdx-dash__composer .cdx-composer__send:not(.cdx-composer__send--stop):hover:not(:disabled) {
-  filter: brightness(1.05);
-}
-/* Softer, rounder suggestion pills. */
-.cdx-dash__composer .cdx-composer__suggestion {
-  border-radius: var(--cdx-radius-full);
-  background: color-mix(in srgb, var(--cdx-accent-500) 8%, var(--cdx-bg-surface));
-}
-.cdx-dash__composer .cdx-composer__suggestion:hover {
-  border-color: color-mix(in srgb, var(--cdx-accent-500) 40%, transparent);
 }
 
 /* ── Unified Side-Rail Sections (Sidebar Style) ───────────────────────────
@@ -944,3 +1219,9 @@
 }
 .cdx-comm__intent { color: var(--cdx-text-muted); }
 .cdx-comm__detail { color: var(--cdx-text-secondary); }
+
+/* Auto-hide scrollbar for Dashboard.css panels — reveal on hover only */
+
+.cdx-dash__secondary:hover::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.22);
+}

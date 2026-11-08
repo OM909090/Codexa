@@ -558,8 +558,8 @@ export interface ContextState {
  * strip across contacts, so narrowing their events to one session would blank it.
  *
  * Lives in `shared/` because three layers need the SAME answer: `ChatService`
- * derives the conversation key from it, `SwarmService` decides whether to stamp a
- * mirrored subagent row with it, and the renderer's timeline reducer relies on the
+ * derives the conversation key from it, the persistence layer decides whether to stamp a
+ * mirrored task row with it, and the renderer's timeline reducer relies on the
  * resulting stamp being present for exactly these workspaces.
  */
 export const MULTI_SESSION_WORKSPACES: ReadonlySet<WorkspaceId> = new Set<WorkspaceId>(['assistant', 'code'])
@@ -669,6 +669,15 @@ export type AgentEvent = AgentEventOrigin &
       tools: number
       /** The MCP-server subset of `tools`. */
       mcp: number
+      /** Per-source token cost of the tools offered this turn — lets the owner
+       *  see which lazy group or MCP server is consuming the window instead of
+       *  one opaque `tools` figure. Keyed by source name (e.g. `builtin`,
+       *  `mcp:rea`, `mcp:ws-gmail`, `computer`). Local estimate. Optional so
+       *  older/lightweight emitters stay valid. */
+      toolSources?: Record<string, number>
+      /** The currently-active lazy groups / MCP selectors for this conversation,
+       *  mirrored so the meter can say "why is this still here". */
+      activeGroups?: string[]
       /** Model context window (tokens), for the % gauge. */
       contextWindow: number
       /** TOTAL-input tokens at which this turn compacts (history trigger + fixed
@@ -762,29 +771,9 @@ export type AgentEvent = AgentEventOrigin &
       source: 'model' | 'digest'
     }
   | { type: 'session_status'; workspace: WorkspaceId; status: 'idle' | 'running' | 'error'; title?: string; toolCount?: number }
-  // Progress of a subagent spawned by the parent orchestrator (assistant/code
-  // only). Multiplexed on the same stream, keyed by `subAgentId`, so the UI can
-  // render each subagent's live work as its own row/window under the parent task.
-  | {
-      type: 'subagent'
-      taskId: string
-      workspace: WorkspaceId
-      subAgentId: string
-      role: string
-      title: string
-      status: SubAgentStatus
-      /** Human-readable current activity (e.g. "Reading SettingsPage.tsx"). */
-      detail?: string
-      /** The tool the subagent is currently running, when applicable. */
-      toolName?: string
-      /** Populated on `blocked`/`failed`: what went wrong. */
-      error?: string
-    })
+)
 
 export type AgentEventType = AgentEvent['type']
-
-/** Lifecycle status of a spawned subagent (parent-orchestrated work unit). */
-export type SubAgentStatus = 'spawned' | 'working' | 'blocked' | 'completed' | 'failed'
 
 /** One item in the agent's live task checklist (plan). */
 export interface TodoItem {
@@ -1321,6 +1310,35 @@ export interface OpenFile {
   html?: string
   text?: string
   bytes?: number
+}
+
+export interface ContactProfile {
+  scope: string
+  name?: string
+  callThem?: string
+  relation?: string
+  notes?: string
+  firstSeenAt?: number
+  updatedAt?: number
+}
+
+export interface WhatsAppContactLearning {
+  jid: string
+  profile?: { name?: string; callThem?: string; relation?: string; notes?: string; updatedAt?: number }
+  notes: Array<{ id: string; label?: string; text: string; createdAt: number }>
+  /** Memory-book TOC for the selected contact. Empty when the proxy has no
+   *  scoped books for this chat yet (the most common starting state). */
+  books: Array<{
+    title: string
+    kind: string
+    entryCount: number
+    chapterCount?: number
+    chapters: Array<{ title: string; entryCount: number }>
+  }>
+  /** Agent-proposed profile writes awaiting the owner's accept/reject. */
+  staged: Array<{ id: string; patch: Record<string, unknown>; provenance: string; stagedAt: number }>
+  /** ISO timestamp (ms, 0 when none) of the newest captured fact. */
+  lastLearned?: number
 }
 
 // ── WhatsApp workspace ──────────────────────────────────────────────────────

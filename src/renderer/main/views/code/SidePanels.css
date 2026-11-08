@@ -1,0 +1,57 @@
+.cdx-side {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  color: var(--cdx-text-secondary);
+}
+.cdx-side__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 12px 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  background: rgba(255, 255, 255, 0.02);
+}
+.cdx-side__icon { color: var(--cdx-accent-300, #c4b5fd); }
+.cdx-side__title { font-size: 12px; font-weight: 700; letter-spacing: 0.03em; text-transform: uppercase; color: var(--cdx-text-tertiary); }
+.cdx-side__actions { margin-left: auto; }
+.cdx-side__body { flex: 1; min-height: 0; overflow: auto; }
+.cdx-search { display: flex; flex-direction: column; gap: 12px; padding: 14px; }
+.cdx-search__box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+.cdx-search__icon { color: var(--cdx-text-muted); flex: 0 0 auto; }
+.cdx-search__input {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: 0;
+  color: var(--cdx-text-primary);
+  font-size: 13px;
+  outline: none;
+}
+.cdx-search__hint { font-size: 11px; line-height: 1.45; color: var(--cdx-text-tertiary); margin: 0; }
+.cdx-search__hint code { font-size: 11px; background: rgba(255,255,255,0.08); padding: 1px 4px; border-radius: 3px; }
+.cdx-search__results { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.cdx-search__result { font-size: 12px; padding: 4px 6px; border-radius: 6px; background: rgba(255,255,255,0.03); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cdx-placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 10px;
+  padding: 28px 20px;
+  height: 100%;
+  color: var(--cdx-text-tertiary);
+}
+.cdx-placeholder p { margin: 0; font-size: 13px; font-weight: 600; color: var(--cdx-text-secondary); }
+.cdx-placeholder__icon { opacity: 0.4; color: var(--cdx-text-muted); }
+.cdx-placeholder__hint { font-size: 11px; line-height: 1.5; color: var(--cdx-text-muted); max-width: 320px; }

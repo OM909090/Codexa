@@ -65,10 +65,12 @@ const LONG_SPEECH_TAIL_MS = 300
 const POLL_MS = 20
 /** Don't emit interim captions more often than this, or before this much speech. */
 const INTERIM_MIN_GAP_MS = 900
-/** How much of the utterance the live preview re-reads, in ms of audio. Bounded so
+/** How much of the utterance the live preview reads, in ms of audio. Bounded so
  *  each preview tick costs the same regardless of how long the owner has been
  *  speaking (see emitInterim). ~6 s covers the words currently being spoken. */
 const INTERIM_TAIL_MS = 6_000
+/** Samples in the interim tail window. */
+const INTERIM_TAIL_SAMPLES = Math.round((PCM_SAMPLE_RATE * INTERIM_TAIL_MS) / 1000)
 
 /**
  * Silence after speech at which the utterance is submitted for transcription
@@ -116,13 +118,16 @@ export interface ContinuousListenOptions {
   /** Partial, mid-utterance clip for live captions (best-effort). */
   onInterim?: (base64: string) => void
   /**
-   * Minimum gap between live previews, in ms. Supplied live by the caller (which
-   * RAISES it as previews get slower) rather than fixed here: a preview
-   * transcribes audio, so when it is slow, re-requesting one every fixed cadence
-   * only ever queues stale work and the caption arrives in a lump at the end.
-   * Defaults to the historical 900 ms when the caller does not say.
+   * Minimum gap between live previews, in ms, or a getter for it. Supplied live
+   * by the caller (which RAISES it as previews get slower) rather than fixed
+   * here: a preview transcribes audio, so when it is slow, re-requesting one
+   * every fixed cadence only ever queues stale work and the caption arrives in
+   * a lump at the end. A getter is read fresh on EVERY tick — a number is
+   * frozen at the render it came from, which defeats the adaptation during
+   * steady speech (refs don't re-render). Defaults to the historical 900 ms
+   * when the caller does not say.
    */
-  interimIntervalMs?: number
+  interimIntervalMs?: number | (() => number)
   /**
    * The owner started talking (a segment began). `duringPlayback`: it passed the
    * barge-in gate while the assistant was speaking.
@@ -203,10 +208,14 @@ export function useContinuousListen(opts: ContinuousListenOptions): void {
      * The captured utterance with trailing silence trimmed to a fixed pad. Used
      * for BOTH the early offset clip and the final one, which is what makes them
      * identical audio and lets main serve the second from the first.
+     *
+     * `consume` controls whether the buffer is drained: the early offset pass
+     * must NOT consume, or the final clip would lose everything spoken before it.
      */
-    const utteranceWav = (): string | null => {
+    const utteranceWav = (consume: boolean): string | null => {
       if (!recorder || recorder.size() === 0) return null
-      const trimmed = trimTrailingSilence(recorder.take(), PCM_SAMPLE_RATE, SPEECH_OFF_RMS, TRIM_KEEP_MS)
+      const samples = consume ? recorder.take() : recorder.peek()
+      const trimmed = trimTrailingSilence(samples, PCM_SAMPLE_RATE, SPEECH_OFF_RMS, TRIM_KEEP_MS)
       if (trimmed.length === 0) return null
       return samplesToWavBase64(trimmed)
     }
@@ -223,9 +232,7 @@ export function useContinuousListen(opts: ContinuousListenOptions): void {
       // words anyway, so cap it to a short tail: constant work per tick, and the
       // caption keeps up. The FULL clip is still what the final transcribes, so
       // nothing is lost from what actually gets committed.
-      const all = recorder.take()
-      const cap = INTERIM_TAIL_MS * (PCM_SAMPLE_RATE / 1000) * 2 // bytes, 16-bit mono
-      cb(samplesToWavBase64(all.length > cap ? all.subarray(all.length - cap) : all))
+      cb(samplesToWavBase64(recorder.tail(INTERIM_TAIL_SAMPLES)))
     }
 
     const startSegment = (asBargeIn: boolean): void => {
@@ -244,7 +251,7 @@ export function useContinuousListen(opts: ContinuousListenOptions): void {
     const stopSegment = (keep: boolean): void => {
       if (!recording) return
       recording = false
-      const wav = keep ? utteranceWav() : null
+      const wav = keep ? utteranceWav(true) : null
       recorder?.reset()
       if (disposed) return
       // The clip first, then the end: the engine must learn a clip is coming
@@ -255,6 +262,9 @@ export function useContinuousListen(opts: ContinuousListenOptions): void {
 
     const tick = (): void => {
       const { speaking, bargeIn, endpointMs, maxSegmentMs, interimIntervalMs } = ref.current
+      // Read the adaptive cadence once per tick so a caller raising (or lowering)
+      // it mid-sentence takes effect immediately, not only after a re-render.
+      const adaptiveGap = typeof interimIntervalMs === 'function' ? interimIntervalMs() : interimIntervalMs
       const level = rms()
 
       if (!recording) {
@@ -309,7 +319,7 @@ export function useContinuousListen(opts: ContinuousListenOptions): void {
         // The gap is the CALLER's current advice, not a fixed constant: dictation
         // raises it whenever a preview proved slow, so the loop stops asking for
         // captions it cannot keep up with.
-        const interimGap = Math.max(INTERIM_MIN_GAP_MS, interimIntervalMs ?? INTERIM_MIN_GAP_MS)
+        const interimGap = Math.max(INTERIM_MIN_GAP_MS, adaptiveGap ?? INTERIM_MIN_GAP_MS)
         if (speechMs >= interimGap && segMs - lastInterimAt >= interimGap) {
           lastInterimAt = segMs
           emitInterim()
@@ -322,7 +332,7 @@ export function useContinuousListen(opts: ContinuousListenOptions): void {
         // recognizes it as the same audio and never transcribes it twice.
         if (!offsetSubmitted && speechMs >= MIN_SPEECH_MS && silenceMs >= OFFSET_SETTLE_MS) {
           offsetSubmitted = true
-          const wav = utteranceWav()
+          const wav = utteranceWav(false)
           if (wav) ref.current.onInterim?.(wav)
         }
       }

@@ -115,8 +115,11 @@ export interface WhatsAppMediaSender {
 export interface TelegramMediaSender {
   isConnected(): boolean
   sendMedia(chatId: number, opts: { type: MediaType; source: string; caption?: string }): Promise<void>
-  /** Plain TEXT outbound send to a chat id. */
-  sendMessage(chatId: number, text: string): Promise<void>
+  /** Plain TEXT outbound send to a chat id. Resolves to 'delivered' when the
+   *  message went out, or 'queued' when it is waiting in the durable outbox.
+   *  Implementations may return void/undefined for fire-and-forget senders;
+   *  an undefined result is treated as 'delivered'. */
+  sendMessage(chatId: number, text: string): Promise<'delivered' | 'queued' | void>
   /** Default recipient (the last chat we heard from) when none is specified. */
   currentChatId(): number | null
   /** Note that a RELAYED message was delivered to `chatId` during agent task
@@ -570,7 +573,7 @@ export function createMessagingTools(
         return { text: 'No valid recipient — pass an integer `to` chat id, or send a message to the bot first.', isError: true }
       }
       try {
-        await tg.sendMessage(chatId, message)
+        const outcome = await tg.sendMessage(chatId, message)
         // If this send is part of an owner relay, pin the recipient so their
         // later reply is reported back to the originating workspace (best-effort).
         try {
@@ -578,10 +581,30 @@ export function createMessagingTools(
         } catch (err) {
           swallow(err, 'messaging.note_relay_failed', { channel: 'telegram' }, 'warn')
         }
-        return { text: `Sent Telegram message to chat ${chatId}.` }
+        return {
+          text:
+            outcome === 'queued'
+              ? `Telegram is offline — the message to chat ${chatId} was queued and will be sent on reconnect.`
+              : `Sent Telegram message to chat ${chatId}.`
+        }
       } catch (err) {
         return { text: `Telegram send failed: ${msg(err)}`, isError: true }
       }
+    },
+    /**
+     * Observe-before-assert for `telegram_send_message`. "Sent" must be true in
+     * the system of record — Telegram's own delivery path. A message whose
+     * chunks exhausted their retries is waiting in the durable outbox, NOT
+     * delivered; the tool's success text says so, and this gate converts that
+     * into a visible non-observed result so the agent cannot advance as if the
+     * message landed (F-12). Enqueued-but-not-delivered therefore fails the
+     * gate — which is the honest answer.
+     */
+    async readBack(_input, result) {
+      if (typeof result.text === 'string' && result.text.startsWith('Telegram is offline —')) {
+        return { observed: false, detail: 'message is queued in the durable outbox, not delivered to Telegram' }
+      }
+      return { observed: true }
     }
   }
 

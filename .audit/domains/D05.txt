@@ -1,3 +1,0 @@
-src/main/agent/tools/builtin/FileTools.ts
-src/main/agent/tools/builtin/SearchTools.ts
-src/main/agent/tools/builtin/ShellTools.ts

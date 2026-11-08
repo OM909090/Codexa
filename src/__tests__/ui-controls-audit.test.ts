@@ -146,15 +146,20 @@ describe('Code editor — one model per file, no cross-file text', () => {
     expect(save).toMatch(/saveAction\(buf, onDisk\)/)
     expect(save.indexOf('codexa.readFile(path)')).toBeLessThan(save.indexOf('codexa.writeFile(path, text)'))
     expect(save).toMatch(/window\.confirm\(/)
-    // Shell commands and subagents change files without write_file: their results
-    // re-check the open tabs against disk.
-    expect(code).toMatch(/e\.name === 'run_command' \|\| e\.name\.startsWith\('swarm_'\)/)
+    // Shell commands change files without write_file: their results re-check the
+    // open tabs against disk.
+    expect(code).toMatch(/e\.name === 'run_command'/)
     expect(code).toMatch(/scheduleReconcile\(openFilesRef\.current\)/)
   })
 
   it('keeps diff models alive until their widget is gone', () => {
-    expect(code).toMatch(/keepCurrentOriginalModel\s*\n\s*keepCurrentModifiedModel/)
-    expect(code).toMatch(/key=\{diff\.id\}/)
+    // The DiffEditor now renders inside DiffPane; the models are kept (and
+    // released by the pane on unmount). The audit points at the extracted file.
+    const pane = src('../renderer/main/views/code/DiffPane.tsx')
+    expect(pane).toMatch(/keepCurrentOriginalModel/)
+    expect(pane).toMatch(/keepCurrentModifiedModel/)
+    expect(pane).toMatch(/<DiffEditor\s*\n\s*key=\{diffId\}/)
+    expect(code).toMatch(/<DiffPane/)
   })
 
   it('asks before a project switch discards unsaved edits, before the backend switches', () => {
@@ -248,11 +253,6 @@ describe('Workspace controls report failure instead of pretending', () => {
     expect(hook).toMatch(/if \(hasBridge\) await codexa\.whatsappDisconnect\(\)/)
   })
 
-  it('a subagent steer only says "Sent" once it was delivered', () => {
-    const list = src('../renderer/main/components/MessageList.tsx')
-    expect(list).toMatch(/\.then\(\(delivered\) => \{/)
-    expect(list).toMatch(/no longer running — your message was not delivered/)
-  })
 
   it('the Control Room never shows a green 0 for diagnostics it could not read', () => {
     const cr = src('../renderer/main/views/ControlRoomView.tsx')

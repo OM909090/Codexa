@@ -148,7 +148,7 @@ describe('Orchestrator — the offered load_tools menu is per workspace', () => 
     const loader = loaderOf(offered[0]!)
     expect(loader).toBeDefined()
     expect(enumOf(loader!)).toEqual(['browser', 'video'])
-    expect(loader!.function.description).not.toContain('• swarm')
+    expect(loader!.function.description).not.toContain('• computer')
     expect(loader!.function.description).not.toContain('• mcp')
   })
 
@@ -157,8 +157,8 @@ describe('Orchestrator — the offered load_tools menu is per workspace', () => 
     reg.registerAll([
       tool('read_file'),
       tool('browser_engine_start'),
-      // Registered, but only for `code` — so `swarm` loads nothing in `assistant`.
-      tool('swarm_map', ['code']),
+      // Registered, but only for `code` — so `computer` loads nothing in `assistant`.
+      tool('computer_use_start', ['code']),
       ...createToolLoaderTools()
     ])
     const offered: unknown[][] = []
@@ -167,7 +167,7 @@ describe('Orchestrator — the offered load_tools menu is per workspace', () => 
 
     const offeredCode: unknown[][] = []
     await runTurn(new Orchestrator(recordingProvider(offeredCode), reg, new EventBus()), 'code', 'menu-3')
-    expect(enumOf(loaderOf(offeredCode[0]!)!)).toEqual(['browser', 'swarm'])
+    expect(enumOf(loaderOf(offeredCode[0]!)!)).toEqual(['browser', 'computer'])
   })
 
   it('drops the loader when the workspace has no lazy group at all', async () => {

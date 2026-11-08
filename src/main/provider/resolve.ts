@@ -3,19 +3,22 @@
  * provider layer. For each capability we walk an ordered pipeline and stop at
  * the first layer that has an opinion, tagging WHICH layer won:
  *
- *   provider metadata  →  curated registry  →  name heuristic  →  safe default
+ *   routed-endpoint exact row → provider metadata → curated registry/name heuristic → default
  *
- * This generalizes across every provider: an endpoint that advertises rich
- * metadata (OpenRouter) is honored first; one that advertises nothing (NVIDIA
- * NIM, the tokenrouter/kiro proxy) still gets accurate capabilities from the
- * curated registry and name heuristics, rather than silently defaulting to
- * "text-only, 128K". The heuristics are the SAME detectors used before, so this
- * only ever ADDS correct positives — never a new false negative.
+ * A ROUTED id (`oc/<id>`, `opencode-go/<id>`, …) resolves against the catalog of
+ * the endpoint that serves it — that row describes the SERVING endpoint's caps,
+ * so it wins over anything the id could also match. A provider that advertises
+ * its own metadata (OpenRouter, OpenCode's inference endpoint) has that honored
+ * next; one that advertises nothing (NVIDIA NIM, the tokenrouter/kiro proxy)
+ * still gets accurate capabilities from the curated registry and name
+ * heuristics, rather than silently defaulting to "text-only, 128K". The
+ * heuristics are the SAME detectors used before, so this only ever ADDS correct
+ * positives — never a new false negative.
  */
 import type { ProviderType } from '@shared/settings'
 import type { OpenAIModel } from './types'
 import type { Capability, ModelProfile } from './profile'
-import { curatedCapabilities, exactOpenCodeCaps } from './registry.data'
+import { curatedCapabilities, exactOpenCodeCapsWithRoute } from './registry.data'
 import {
   detectVision,
   detectInputModality,
@@ -36,27 +39,32 @@ function haystack(m: OpenAIModel): string {
   return `${m.id} ${m.name ?? ''}`
 }
 
-/** Context window: provider-reported (any known key) → curated(NVIDIA) → name
- *  token/family → URL-family floor (Layer 5, cloud hosts only) → default. */
+/** Context window: routed-endpoint exact row → provider-reported (any known key)
+ *  → OpenCode catalog exact row → curated(NVIDIA) → name token/family → URL-family
+ *  floor (Layer 5, cloud hosts only) → default. */
 export function resolveContextWindow(
   m: OpenAIModel,
   type: ProviderType = 'nvidia',
   baseURL?: string
 ): Capability<number> {
-  // For models with an EXACT catalog entry (OpenCode / 9Router), the catalog
-  // is authoritative — the gateway's reported window is often stale/wrong, so
-  // prefer the catalog value over the provider-reported one.
-  const exact = exactOpenCodeCaps(m.id, type)
-  if (exact?.contextWindow !== undefined) {
-    return { value: exact.contextWindow, source: 'registry' }
+  const exactRoute = exactOpenCodeCapsWithRoute(m.id, type)
+  // A ROUTED id (`oc/…`, `opencode-go/…`) resolves against the catalog of the
+  // endpoint that serves it — its OWN caps, which outrank anything the id could
+  // also match, including a provider that happens to report a number.
+  if (exactRoute?.routed && exactRoute.caps.contextWindow !== undefined) {
+    return { value: exactRoute.caps.contextWindow, source: 'registry' }
   }
   // Probe EVERY primary window key the provider might use (context_length,
-  // vLLM's max_model_len, OpenRouter's top_provider.context_length, …) so a
-  // custom provider that DOES advertise its real window is honored verbatim
-  // instead of falling through to the 200K default.
+  // vLLM's max_model_len, OpenRouter's top_provider.context_length, OpenCode's
+  // limit.context, …) so a provider that DOES advertise its real window is
+  // honored verbatim instead of falling through to a curated guess.
   const reported = readContextLength(m)
   if (reported !== undefined) {
     return { value: reported, source: 'provider' }
+  }
+  // Bare `opencode` catalog row: fills what the endpoint didn't say.
+  if (exactRoute?.caps.contextWindow !== undefined) {
+    return { value: exactRoute.caps.contextWindow, source: 'registry' }
   }
   const curated = curatedCapabilities(m.id, type).contextWindow
   if (curated !== undefined) return { value: curated, source: 'registry' }
@@ -159,12 +167,12 @@ function isLocalBaseURL(baseURL: string): boolean {
   )
 }
 
-/** Vision: provider flag/architecture → curated → name heuristic → default(false). */
+/** Vision: routed-endpoint exact row → provider flag/architecture → OpenCode
+ *  catalog exact row → curated → name heuristic → default(false). */
 export function resolveVision(m: OpenAIModel, type: ProviderType = 'nvidia'): Capability<boolean> {
-  // Exact catalog entry is authoritative (gateway-reported flags are often wrong).
-  const exact = exactOpenCodeCaps(m.id, type)
-  if (exact?.vision !== undefined) {
-    return { value: exact.vision, source: 'registry' }
+  const exactRoute = exactOpenCodeCapsWithRoute(m.id, type)
+  if (exactRoute?.routed && exactRoute.caps.vision !== undefined) {
+    return { value: exactRoute.caps.vision, source: 'registry' }
   }
   // A provider that publishes an explicit `capabilities.vision` flag knows its
   // own model best — honor it above every inference layer.
@@ -173,6 +181,9 @@ export function resolveVision(m: OpenAIModel, type: ProviderType = 'nvidia'): Ca
   }
   const provider = detectVision(m)
   if (provider !== undefined) return { value: provider, source: 'provider' }
+  if (exactRoute?.caps.vision !== undefined) {
+    return { value: exactRoute.caps.vision, source: 'registry' }
+  }
   const curated = curatedCapabilities(m.id, type).vision
   if (curated !== undefined) return { value: curated, source: 'registry' }
   const heuristic = detectModalityByName(haystack(m), 'image')
@@ -180,12 +191,12 @@ export function resolveVision(m: OpenAIModel, type: ProviderType = 'nvidia'): Ca
   return { value: false, source: 'default' }
 }
 
-/** Reasoning: provider flag/params → curated → name heuristic → default(false). */
+/** Reasoning: routed-endpoint exact row → provider flag/params → OpenCode
+ *  catalog exact row → curated → name heuristic → default(false). */
 export function resolveReasoning(m: OpenAIModel, type: ProviderType = 'nvidia'): Capability<boolean> {
-  // Exact catalog entry is authoritative.
-  const exact = exactOpenCodeCaps(m.id, type)
-  if (exact?.reasoning !== undefined) {
-    return { value: exact.reasoning, source: 'registry' }
+  const exactRoute = exactOpenCodeCapsWithRoute(m.id, type)
+  if (exactRoute?.routed && exactRoute.caps.reasoning !== undefined) {
+    return { value: exactRoute.caps.reasoning, source: 'registry' }
   }
   // The tokenrouter/kiro proxy advertises a per-model `capabilities.thinking`
   // flag. It distinguishes the `-thinking` variant from its non-thinking sibling
@@ -195,6 +206,9 @@ export function resolveReasoning(m: OpenAIModel, type: ProviderType = 'nvidia'):
   }
   const provider = detectReasoning(m)
   if (provider !== undefined) return { value: provider, source: 'provider' }
+  if (exactRoute?.caps.reasoning !== undefined) {
+    return { value: exactRoute.caps.reasoning, source: 'registry' }
+  }
   const curated = curatedCapabilities(m.id, type).reasoning
   if (curated !== undefined) return { value: curated, source: 'registry' }
   const heuristic = detectReasoningByName(haystack(m))
@@ -203,15 +217,19 @@ export function resolveReasoning(m: OpenAIModel, type: ProviderType = 'nvidia'):
   return heuristic ? { value: true, source: 'heuristic' } : { value: false, source: 'default' }
 }
 
-/** Audio/video input: provider architecture → curated → name heuristic → unknown. */
+/** Audio/video input: routed-endpoint exact row → provider architecture/
+ *  modalities → OpenCode catalog exact row → curated → name heuristic → unknown. */
 export function resolveModality(m: OpenAIModel, kind: 'audio' | 'video', type: ProviderType = 'nvidia'): Capability<boolean> | undefined {
-  const exact = exactOpenCodeCaps(m.id, type)
-  const exactVal = kind === 'audio' ? exact?.audio : exact?.video
-  if (exactVal !== undefined) {
+  const exactRoute = exactOpenCodeCapsWithRoute(m.id, type)
+  const exactVal = kind === 'audio' ? exactRoute?.caps.audio : exactRoute?.caps.video
+  if (exactRoute?.routed && exactVal !== undefined) {
     return { value: exactVal, source: 'registry' }
   }
   const provider = detectInputModality(m, kind)
   if (provider !== undefined) return { value: provider, source: 'provider' }
+  if (exactVal !== undefined) {
+    return { value: exactVal, source: 'registry' }
+  }
   const curated = curatedCapabilities(m.id, type)[kind]
   if (curated !== undefined) return { value: curated, source: 'registry' }
   const heuristic = detectModalityByName(haystack(m), kind)

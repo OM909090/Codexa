@@ -49,6 +49,7 @@ import { ProviderGateway, summarizeWireBody, type VisionCapability } from './gat
 import { effortsFor, thinkingBudget } from './reasoning'
 import { buildAnthropicBody, parseAnthropicStream } from './anthropic'
 import { buildOpenAIBody as buildOpenAIWireBody, parseOpenAIStream } from './openai'
+import { captureWireBody } from './capture'
 
 export type { ModelCapabilities }
 
@@ -505,8 +506,8 @@ export class ProviderService implements IProviderService {
     const ownerType = p.type
     // Model discovery needs a key — EXCEPT opencode, whose catalog endpoint is
     // public (verified: `GET https://opencode.ai/inference/v1/models` → 200
-    // keyless, bare records). An empty Bearer is worse than none there
-    // ("Invalid credential"), so the gateway omits the header when empty.
+    // keyless, full capability metadata). An empty Bearer is worse than none
+    // there ("Invalid credential"), so the gateway omits the header when empty.
     if (!apiKey && ownerType !== 'opencode') return []
 
     // Providers host /models at different paths relative to the chat base URL
@@ -923,6 +924,60 @@ export class ProviderService implements IProviderService {
       }
       const safeBody = pf.body
       const bodyJson = JSON.stringify(safeBody)
+
+      // Debug capture: dump the EXACT wire body (post-fit, post-sanitize) when
+      // CODEXA_CAPTURE=1 — this is what the model actually receives.
+      {
+        const wireMessages = Array.isArray((safeBody as { messages?: unknown }).messages)
+          ? ((safeBody as { messages?: unknown[] }).messages as Record<string, unknown>[])
+          : []
+        const wireTools = Array.isArray((safeBody as { tools?: unknown }).tools)
+          ? ((safeBody as { tools?: unknown[] }).tools as unknown[])
+          : []
+        const sysTexts = wireMessages
+          .filter((m) => m.role === 'system' || m.role === 'developer')
+          .map((m) =>
+            Array.isArray(m.content)
+              ? m.content.map((c) => String((c as { text?: unknown }).text ?? '')).join('\n')
+              : String(m.content ?? '')
+          )
+        captureWireBody({
+          layer: 'wire',
+          timestamp: new Date().toISOString(),
+          workspace: opts?.workspace ?? 'unknown',
+          taskId: opts?.taskId ?? null,
+          model,
+          format,
+          url,
+          host: hostOf(url),
+          priority,
+          patience: opts?.patience ?? 'interactive',
+          messagesHanded: convo.length,
+          sentMessages: countBodyMessages(safeBody),
+          toolCount: Array.isArray(tools) ? tools.length : 0,
+          toolNames: Array.isArray(tools)
+            ? tools
+                .map((t) => (t as { function?: { name?: unknown }; name?: unknown })?.function?.name ?? (t as { name?: unknown })?.name)
+                .filter((n): n is string => typeof n === 'string')
+            : [],
+          messagesHandedDetailed: convo.map((m, i) => ({
+            index: i,
+            role: m.role,
+            chars:
+              typeof m.content === 'string'
+                ? m.content.length
+                : JSON.stringify(m.content ?? '').length,
+            toolResults: Array.isArray(m.toolResults) ? m.toolResults.length : 0,
+            images: Array.isArray(m.images) ? m.images.length : 0,
+            content: m.content
+          })),
+          wireMessages,
+          systemPrompt: sysTexts.join('\n\n--- SYSTEM SPLIT ---\n\n'),
+          wireToolTokensEstimate: estimateToolTokens(wireTools),
+          wireToolChars: JSON.stringify(wireTools).length,
+          body: safeBody
+        })
+      }
 
       // Trace the outbound request SHAPE only — model, wire format, host, and
       // message/tool COUNTS. Never the prompt/messages, tool arguments, or the

@@ -11,7 +11,7 @@ import { sanitizeHref, isSafeHref, sanitizeImageSrc, isSafeImageSrc } from '../s
  * window. That interception does NOT fire for `javascript:` — those URLs execute
  * in the page, and this page holds the `window.codexa` IPC bridge. So a single
  * `[click](javascript:...)` in a streamed reply, a retrieved web page, a shared
- * swarm document or a previewed file reached the whole IPC surface.
+ * shared document or a previewed file reached the whole IPC surface.
  *
  * The backend strips `javascript:` from STORED markdown and has a test pinning
  * it, which is why the gap survived: every dangerous path in practice is content

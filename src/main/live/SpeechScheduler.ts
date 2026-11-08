@@ -163,6 +163,12 @@ interface Stream {
 export class SpeechScheduler {
   private readonly streams = new Map<string, Stream>()
   private current: string | null = null
+  /** Upper bound on remembered spoken-text entries. */
+  private static readonly SPOKEN_CAP = 32
+  /** Recent spoken text per stream id, for the echo guard + interrupted-reply capture.
+   *  Bounded: entries are evicted least-recently-set-first once SPOKEN_CAP is reached,
+   *  because `forget()` is never called — keeping the map unbounded leaks every
+   *  sentence of every spoken reply for the process lifetime. */
   private readonly spoken = new Map<string, string>()
 
   constructor(
@@ -288,7 +294,15 @@ export class SpeechScheduler {
   private say(s: Stream, piece: string): void {
     s.text = s.text ? `${s.text} ${piece}` : piece
     s.spoke++
+    // Re-set (rather than set once) so Map insertion order reflects recency.
+    this.spoken.delete(s.id)
     this.spoken.set(s.id, s.text)
+    // Evict oldest beyond SPOKEN_CAP so a long-running voice session cannot leak.
+    while (this.spoken.size > SpeechScheduler.SPOKEN_CAP) {
+      const oldest = this.spoken.keys().next().value
+      if (oldest === undefined) break
+      this.spoken.delete(oldest)
+    }
     this.log?.remember(piece, this.now())
     this.sink.speak(piece)
     this.onSpoke?.(s.id, piece)

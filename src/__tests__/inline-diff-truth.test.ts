@@ -249,6 +249,6 @@ describe('the renderer wiring (source-level — this repo has no jsdom)', () => 
 
   it('looks the change up by TOOL id first, so the right edit is shown', () => {
     expect(workspace).toMatch(/if \(toolId && item\.toolId !== toolId\) continue/)
-    expect(workspace).toMatch(/item\.diffs\.find\(\(d\) => resolveAbs\(d\.path\) === abs\)/)
+    expect(workspace).toMatch(/item\.diffs\.find\(\(d\) => resolveAbs(For\(d\.path, taskId\)|\(d\.path\)) === abs\)/)
   })
 })

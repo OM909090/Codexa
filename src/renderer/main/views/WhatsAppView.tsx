@@ -98,7 +98,7 @@ const BUCKET_LABEL: Record<WhatsAppContact['status'], string> = {
 }
 
 export function WhatsAppView() {
-  const { state, contacts, messages, connect, disconnect, setPaused, setAutoReply, refresh, loadHistory, getContactLearning, forgetContact } = useWhatsApp()
+  const { state, contacts, messages, connect, disconnect, setPaused, setAutoReply, refresh, loadHistory, getContactLearning, forgetContact, acceptStagedWrite, rejectStagedWrite } = useWhatsApp()
   const { settings, save } = useSettings()
   const channelHealth = useChannelHealth()
   // Agent activity for this workspace — surfaced as a persistent in-view strip
@@ -580,6 +580,48 @@ export function WhatsAppView() {
                               </ul>
                             )}
                           </section>
+                          {learning.staged && learning.staged.length > 0 && (
+                            <section>
+                              <h4>Pending <small>(staged by the proxy — owner decides)</small></h4>
+                              <ul className="cdx-wa__learning-list">
+                                {learning.staged.map((entry) => (
+                                  <li key={entry.id}>
+                                    <div className="cdx-wa__learning-staged-row">
+                                      <div className="cdx-wa__learning-staged-meta">
+                                        <span className="cdx-wa__learning-staged-tag">{entry.provenance}</span>
+                                        <span className="cdx-wa__learning-staged-time">{new Date(entry.stagedAt).toLocaleString()}</span>
+                                      </div>
+                                      <dl className="cdx-wa__learning-staged-patch">
+                                        {Object.entries(entry.patch).filter(([k]) => k !== 'scope').map(([k, v]) => (
+                                          <div key={k}><dt>{k}</dt><dd>{String(v ?? '')}</dd></div>
+                                        ))}
+                                      </dl>
+                                      <div className="cdx-wa__learning-staged-actions">
+                                        <button
+                                          type="button"
+                                          className="cdx-wa__learning-accept"
+                                          onClick={() => {
+                                            acceptStagedWrite(selectedContact.jid, entry.id)
+                                              .then(() => { setLearning(null); pushToast('Applied to this contact.', 'success') })
+                                              .catch((err) => pushToast(`Couldn't apply: ${errorText(err, 'failed')}`, 'error'))
+                                          }}
+                                        >Apply</button>
+                                        <button
+                                          type="button"
+                                          className="cdx-wa__learning-reject"
+                                          onClick={() => {
+                                            rejectStagedWrite(selectedContact.jid, entry.id)
+                                              .then(() => { setLearning(null); pushToast('Discarded.', 'info') })
+                                              .catch((err) => pushToast(`Couldn't discard: ${errorText(err, 'failed')}`, 'error'))
+                                          }}
+                                        >Discard</button>
+                                      </div>
+                                    </div>
+                                  </li>
+                                ))}
+                              </ul>
+                            </section>
+                          )}
                           {learning.lastLearned ? (
                             <p className="cdx-wa__learning-meta">Last learned {new Date(learning.lastLearned).toLocaleString()}</p>
                           ) : null}

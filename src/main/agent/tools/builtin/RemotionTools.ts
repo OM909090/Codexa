@@ -26,6 +26,19 @@ export function createRemotionTools(engine: RemotionEngine): Tool[] {
     run: async (): Promise<ToolResult> => {
       const res = await engine.ensureStarted()
       return { text: res.detail, isError: !res.ok }
+    },
+    /**
+     * Observe-before-assert for `remotion_start`. The whole point of the start
+     * is that its mcp__remotion-studio__* tools exist; if the engine reports
+     * success but the MCP server is not connected, advancing would leave the
+     * agent calling tools that do not exist.
+     */
+    async readBack() {
+      const s = engine.status()
+      if (!s.mcpConnected) {
+        return { observed: false, detail: 'ensureStarted reported success but Remotion MCP tools are not registered/connected' }
+      }
+      return { observed: true }
     }
   }
 
@@ -40,6 +53,17 @@ export function createRemotionTools(engine: RemotionEngine): Tool[] {
     run: async (): Promise<ToolResult> => {
       const res = await engine.shutdown()
       return { text: res.detail, isError: !res.ok }
+    },
+    /**
+     * Observe-before-assert for `remotion_stop`. "Stopped" must be true in the
+     * engine: the MCP tools unregistered and the server no longer running.
+     */
+    async readBack() {
+      const s = engine.status()
+      if (s.mcpConnected || s.running) {
+        return { observed: false, detail: 'shutdown reported success but Remotion is still running/connected' }
+      }
+      return { observed: true }
     }
   }
 

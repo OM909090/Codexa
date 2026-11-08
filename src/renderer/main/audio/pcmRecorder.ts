@@ -23,10 +23,23 @@ import pcmWorkletUrl from './pcmCollector.worklet.js?url'
 export interface PcmRecorder {
   /** Discard everything captured so far (i.e. begin a new utterance). */
   reset(): void
-  /** Samples captured since the last {@link reset}, at 16 kHz mono. */
+  /**
+   * The same samples {@link PcmRecorder.take} would return, but WITHOUT clearing
+   * the buffer. Used when the caller needs the audio more than once (the early
+   * "offset" transcription pass) and intends to consume it properly later.
+   */
+  peek(): Float32Array
+  /** Samples captured since the last {@link reset}, at 16 kHz mono. Clears the buffer. */
   take(): Float32Array
   /** Samples currently buffered — cheap, for gating without copying. */
   size(): number
+  /**
+   * The most recent `maxSamples` samples (at 16 kHz mono), copying only that
+   * window — not the whole buffer. Used for live previews, where re-reading the
+   * entire growing utterance every tick makes the preview cost grow with the
+   * sentence. Does NOT clear the buffer.
+   */
+  tail(maxSamples: number): Float32Array
   /**
    * Drop the oldest audio, keeping at most `maxSamples` — turning the buffer into
    * a ring while idle.
@@ -73,7 +86,7 @@ export function openCaptureContext(): AudioContext | null {
     }
   }
   if (ctx && ctx.state === 'suspended') {
-    void ctx.resume().catch(() => undefined)
+    void ctx.resume().catch((err) => logClientError('voice.capture', 'capture AudioContext resume failed', err))
   }
   return ctx
 }
@@ -134,6 +147,17 @@ export async function createPcmRecorder(
   node.connect(silent)
   silent.connect(ctx.destination)
 
+  const flatten = (): Float32Array => {
+    const flat = new Float32Array(total)
+    let offset = 0
+    for (const c of chunks) {
+      flat.set(c, offset)
+      offset += c.length
+    }
+    // Only pays a cost on the fallback path where 16 kHz was refused.
+    return resampleLinear(flat, ctx.sampleRate, PCM_SAMPLE_RATE)
+  }
+
   return {
     reset(): void {
       chunks = []
@@ -142,6 +166,35 @@ export async function createPcmRecorder(
     },
     size(): number {
       return total
+    },
+    tail(maxSamples: number): Float32Array {
+      const cap = Math.max(0, Math.floor(maxSamples))
+      // Walk chunks from the newest backwards until the window is filled, so the
+      // copied work is bounded by the window — not by how long the owner has
+      // been talking.
+      const picked: Float32Array[] = []
+      let pickedLen = 0
+      for (let i = chunks.length - 1; i >= 0 && pickedLen < cap; i--) {
+        const c = chunks[i] as Float32Array
+        const need = cap - pickedLen
+        if (c.length <= need) {
+          picked.unshift(c)
+          pickedLen += c.length
+        } else {
+          picked.unshift(c.subarray(c.length - need))
+          pickedLen += need
+        }
+      }
+      if (picked.length === 0) return new Float32Array(0)
+      const flat = new Float32Array(pickedLen)
+      let offset = 0
+      for (const c of picked) {
+        flat.set(c, offset)
+        offset += c.length
+      }
+      // Chunks are held at the capture rate; resample only the window when the
+      // platform refused 16 kHz.
+      return resampleLinear(flat, ctx.sampleRate, PCM_SAMPLE_RATE)
     },
     keepLast(maxSamples: number): void {
       const cap = Math.max(0, maxSamples)
@@ -153,15 +206,15 @@ export async function createPcmRecorder(
       }
       if (total <= cap) overflowed = false
     },
+    peek(): Float32Array {
+      return flatten()
+    },
     take(): Float32Array {
-      const flat = new Float32Array(total)
-      let offset = 0
-      for (const c of chunks) {
-        flat.set(c, offset)
-        offset += c.length
-      }
-      // Only pays a cost on the fallback path where 16 kHz was refused.
-      return resampleLinear(flat, ctx.sampleRate, PCM_SAMPLE_RATE)
+      const out = flatten()
+      chunks = []
+      total = 0
+      overflowed = false
+      return out
     },
     dispose(): void {
       node.port.onmessage = null

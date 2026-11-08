@@ -57,7 +57,7 @@ export type AgentWorkspaceReviewStage =
 
 /** A task's workspace, as the renderer sees it. */
 export interface AgentWorkspaceView {
-  /** The task id (the swarm agent id, or a top-level task id). */
+  /** The task id (a delegated task id, or a top-level task id). */
   taskId: string
   /** The agent within the task (empty for a top-level task). */
   agentId: string

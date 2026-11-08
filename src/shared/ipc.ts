@@ -1,7 +1,6 @@
-import type { AgentEvent, AppError, IslandState, VoiceState, VoiceOption, VoiceEngineInfo, WorkspaceId, PlatformId, Rect, BrowserFrame, AgentControl, WhatsAppState, WhatsAppContact, WhatsAppMessage, WhatsAppMediaBlob, KgNodeType, KgEdgeType, ToolUseBlock, ToolResultPayload, ChannelHealth, ToolFailure, ActivitySnapshot, AgentCommRecord, OpenFile, ArtifactKind, WhiteboardDrawSpec, DiagnosticsSnapshot, ReportedIssue, CompactionReport, ContextState, BenchRequest, BenchResult } from './types'
+import type { AgentEvent, AppError, IslandState, VoiceState, VoiceOption, VoiceEngineInfo, WorkspaceId, PlatformId, Rect, BrowserFrame, AgentControl, WhatsAppContactLearning, ContactProfile, WhatsAppState, WhatsAppContact, WhatsAppMessage, WhatsAppMediaBlob, KgNodeType, KgEdgeType, ToolUseBlock, ToolResultPayload, ChannelHealth, ToolFailure, ActivitySnapshot, AgentCommRecord, OpenFile, ArtifactKind, WhiteboardDrawSpec, DiagnosticsSnapshot, ReportedIssue, CompactionReport, ContextState, BenchRequest, BenchResult } from './types'
 import type { Settings, ReasoningEffort } from './settings'
 import type { MediaKind } from './fileKind'
-import type { SwarmDocEntry, SwarmEvent, SwarmScope, SwarmState, SwarmTraceEntry } from './swarm'
 import type {
   AgentWorkspaceCheckResult,
   AgentWorkspacePromotion,
@@ -131,6 +130,8 @@ export const IPC = {
   generationReviewFile: 'generation:review-file',
   /** Set the review decision for ONE file in a generation. */
   generationReviewSet: 'generation:review-set',
+  /** Apply hunk-level decisions: rejecting a hunk restores ONLY that hunk's old lines, leaving approved hunks in place. */
+  generationReviewApplyHunks: 'generation:review-apply-hunks',
   // files / project
   projectOpen: 'project:open',
   /** Re-open a KNOWN folder by absolute path (recents click) — no native picker. */
@@ -275,6 +276,8 @@ export const IPC = {
   whatsappMessage: 'whatsapp:message',
   whatsappGetContactLearning: 'whatsapp:get-contact-learning',
   whatsappForgetContact: 'whatsapp:forget-contact',
+  whatsappAcceptStagedWrite: 'whatsapp:accept-staged',
+  whatsappRejectStagedWrite: 'whatsapp:reject-staged',
   /** Per-conversation context-window fill for the WhatsApp context bar. */
   whatsappContextUsage: 'whatsapp:context-usage',
   /**
@@ -295,15 +298,6 @@ export const IPC = {
   knowledgeHealth: 'knowledge:health',
   /** Clear backoffs and re-run the knowledge ingest now. */
   knowledgeRetryIngest: 'knowledge:retry-ingest',
-  // swarm (multi-agent work on the Code workspace's open project)
-  swarmState: 'swarm:state',
-  swarmMap: 'swarm:map',
-  swarmTrace: 'swarm:trace',
-  swarmSteer: 'swarm:steer',
-  swarmNote: 'swarm:note',
-  swarmCancel: 'swarm:cancel',
-  swarmClear: 'swarm:clear',
-  swarmEvent: 'swarm:event',
   // agent workspaces (the parallel-task isolation + integration pipeline).
   // `workspaces:list` seeds the panel; the rest act on one task.
   agentWorkspaces: 'agent-workspaces:list',
@@ -407,7 +401,7 @@ export interface SessionEntry {
    * agent runs twenty subagents underneath it.
    */
   parentSessionId?: string
-  /** The subagent's id within its swarm run (child sessions only). */
+  /** The subagent's id within its run (child sessions only). */
   agentId?: string
   /** The subagent's role label, e.g. "Auth reader" (child sessions only). */
   agentRole?: string
@@ -519,22 +513,7 @@ export interface WhatsAppContextUsage {
  *  profile lines the agent has saved about them and the notes it wrote scoped to
  *  this chat (`whatsapp#<jid>`). Empty notes list + `profile: undefined` means
  *  the proxy has not yet learned anything about this person (honest default). */
-export interface WhatsAppContactLearning {
-  jid: string
-  profile?: { name?: string; callThem?: string; relation?: string; notes?: string; updatedAt?: number }
-  notes: Array<{ id: string; label?: string; text: string; createdAt: number }>
-  /** Memory-book TOC for the selected contact. Empty when the proxy has no
-   *  scoped books for this chat yet (the most common starting state). */
-  books: Array<{
-    title: string
-    kind: string
-    entryCount: number
-    chapterCount?: number
-    chapters: Array<{ title: string; entryCount: number }>
-  }>
-  /** ISO timestamp (ms, 0 when none) of the newest captured fact. */
-  lastLearned?: number
-}
+export type { WhatsAppContactLearning } from './types'
 
 /**
  * Owner-only observability for ONE WhatsApp conversation's most recent turn.
@@ -916,6 +895,14 @@ export interface WelcomeGreeting {
   subtext?: string
   eventsCount?: number
   calendarSummary?: string
+  /** Today's Google Calendar events fetched by the welcome handler (empty array when none / when the fetch fails). */
+  events?: WelcomeEvent[]
+}
+/** A single Google Calendar entry surfaced to the welcome screen. */
+export interface WelcomeEvent {
+  startMs: number
+  endMs: number
+  summary: string
 }
 
 /** Persisted token/cost totals for one workspace within a bucket (e.g. a month). */
@@ -1735,6 +1722,14 @@ export interface CodexaApi {
   getReviewFile(generationId: string, absPath: string): Promise<{ before: string | null; after: string | null; rel: string; beforeState?: string; review?: import('./reviewDecisions').ReviewDecision } | null>
   /** Set a file's review decision. Returns true when the generation was found. */
   setReviewFile(generationId: string, absPath: string, decision: import('./reviewDecisions').ReviewDecision): Promise<boolean>
+  /**
+   * Apply per-hunk decisions: for the given file, revert ONLY the rejected
+   * hunks (approved hunks stay), persist the hunk-level decision, and write the
+   * patched file back conflict-checked against the post-generation disk state.
+   * Returns `{ applied, conflicts, message }` — `applied` is the number of
+   * hunks reverted, or -1 on failure (file missing / generation not found).
+   */
+  applyReviewHunks(generationId: string, absPath: string, rejected: number[], force?: boolean): Promise<{ applied: number; conflicts: Array<{ path: string; reason: string }>; message: string }>
   // files
   openProject(): Promise<string | null>
   /** Re-open a KNOWN project folder by absolute path (a recents click): grants
@@ -1972,6 +1967,10 @@ export interface CodexaApi {
   /** Owner-only hard forget: wipes the contact's per-scope notes/profile
    *  (the proxy is re-anchored to the first message next time it sees them). */
   whatsappForgetContact(jid: string): Promise<void>
+  /** Owner accepts a staged profile write for ONE contact. Applies it to the profile. */
+  whatsappAcceptStagedWrite(jid: string, stagedId: string): Promise<ContactProfile | null>
+  /** Owner rejects a staged profile write — profile untouched. */
+  whatsappRejectStagedWrite(jid: string, stagedId: string): Promise<boolean>
   onWhatsAppState(cb: (s: WhatsAppState) => void): Unsub
   onWhatsAppContacts(cb: (c: WhatsAppContact[]) => void): Unsub
   onWhatsAppMessage(cb: (m: WhatsAppMessage) => void): Unsub
@@ -1994,25 +1993,6 @@ export interface CodexaApi {
   getKnowledgeHealth(): Promise<KnowledgeHealth>
   /** Clear every backoff and run the knowledge ingest now; resolves with fresh health. */
   retryKnowledgeIngest(): Promise<KnowledgeHealth>
-  // swarm — multi-agent work on the Code workspace's open project. The swarm is
-  // scoped to that ONE directory, so every method here is only meaningful while
-  // the Code workspace has a project open.
-  /** Full snapshot of the live swarm (seeds the panel before it goes live). */
-  getSwarmState(): Promise<SwarmState>
-  /** Rebuild the deterministic repo index; resolves with the ranked scopes. */
-  mapSwarmRepo(): Promise<SwarmScope[]>
-  /** One agent's private transcript (its own chat panel). */
-  getSwarmTrace(agentId: string): Promise<SwarmTraceEntry[]>
-  /** Send guidance to a running agent — unblock or steer it. False when gone. */
-  steerSwarmAgent(agentId: string, text: string): Promise<boolean>
-  /** Write an operator entry into the shared progress document. */
-  addSwarmNote(input: { section: string; title: string; body: string; refs?: string[] }): Promise<SwarmDocEntry | null>
-  /** Abort every in-flight agent. */
-  cancelSwarm(): Promise<void>
-  /** Forget the run entirely. */
-  clearSwarm(): Promise<void>
-  /** Live streaming updates for the Swarm panel. */
-  onSwarmEvent(cb: (e: SwarmEvent) => void): Unsub
   // agent workspaces — the parallel coding tasks, their isolation, and the
   // controlled path their changes take into the owner's branch.
   /**

@@ -44,21 +44,6 @@ describe('AgentControlCoordinator — whiteboard surface', () => {
     expect(controls.filter((c) => c.surface === 'whiteboard')).toHaveLength(1) // revealed once
   })
 
-  it('routes a subagent whiteboard tool through the same reveal path', () => {
-    bus.emit('agent:event', started('t3'))
-    bus.emit('agent:event', {
-      type: 'subagent',
-      taskId: 't3',
-      workspace: 'code',
-      subAgentId: 's1',
-      role: 'worker',
-      title: 'draw',
-      status: 'working',
-      toolName: 'whiteboard_draw'
-    } as AgentEvent)
-    expect(controls.filter((c) => c.surface === 'whiteboard')).toHaveLength(1)
-  })
-
   it('does NOT reveal the whiteboard for unrelated tools', () => {
     bus.emit('agent:event', started('t4'))
     bus.emit('agent:event', toolCall('t4', 'read_file'))

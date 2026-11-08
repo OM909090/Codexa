@@ -619,3 +619,18 @@
 .cdx-wa__learning-sublist { list-style: none; margin: 4px 0 0 10px; padding: 0; display: flex; flex-direction: column; gap: 2px; }
 .cdx-wa__learning-sublist li { font-size: var(--cdx-text-micro); color: var(--cdx-text-tertiary); background: transparent; padding: 2px 4px; }
 .cdx-wa__learning-sublist li em { font-style: normal; color: var(--cdx-text-secondary); }
+
+.cdx-wa__learning-staged-row { display: flex; flex-direction: column; gap: 6px; }
+.cdx-wa__learning-staged-meta { display: flex; justify-content: space-between; gap: 8px; font-size: 10px; color: var(--cdx-text-tertiary); }
+.cdx-wa__learning-staged-tag { text-transform: uppercase; letter-spacing: 0.06em; font-weight: 600; }
+.cdx-wa__learning-staged-time { font-variant-numeric: tabular-nums; }
+.cdx-wa__learning-staged-patch { display: grid; grid-template-columns: minmax(80px, max-content) 1fr; gap: 2px 10px; margin: 0; padding: 6px 8px; border-radius: 8px; background: rgba(255, 255, 255, 0.03); font-size: var(--cdx-text-micro); }
+.cdx-wa__learning-staged-patch div { display: contents; }
+.cdx-wa__learning-staged-patch dt { color: var(--cdx-text-tertiary); text-transform: uppercase; letter-spacing: 0.05em; font-size: 9.5px; align-self: start; }
+.cdx-wa__learning-staged-patch dd { margin: 0; color: var(--cdx-text-secondary); }
+.cdx-wa__learning-staged-actions { display: flex; gap: 8px; justify-content: flex-end; }
+.cdx-wa__learning-accept, .cdx-wa__learning-reject { padding: 4px 10px; font-size: var(--cdx-text-micro); font-weight: 600; border-radius: 6px; border: 1px solid transparent; cursor: pointer; letter-spacing: 0.04em; }
+.cdx-wa__learning-accept { color: #4ade80; background: rgba(74, 222, 128, 0.10); border-color: rgba(74, 222, 128, 0.3); }
+.cdx-wa__learning-accept:hover { background: rgba(74, 222, 128, 0.18); border-color: rgba(74, 222, 128, 0.45); }
+.cdx-wa__learning-reject { color: #f87171; background: rgba(248, 113, 113, 0.10); border-color: rgba(248, 113, 113, 0.3); }
+.cdx-wa__learning-reject:hover { background: rgba(248, 113, 113, 0.18); border-color: rgba(248, 113, 113, 0.45); }

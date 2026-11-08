@@ -1,4 +1,0 @@
-src/main/core/DatabaseService.ts
-src/main/core/migrations/retireStudioWorkspace.ts
-src/main/db/repositories/rowGuard.ts
-src/main/db/sqlChunk.ts

@@ -59,6 +59,10 @@ const ASSISTANT_HALLUCINATION_PATTERNS = [
  * multilingual STT model is selected, nothing the user says in Hindi could reach
  * the agent at all.
  *
+ * `\p{M}` is kept alongside `\p{L}\p{N}` so combining matras/virama survive the
+ * strip; without them Devanagari words collapse onto their consonant skeletons
+ * (काम ≡ कम), which breaks every downstream exact/noise check in Hindi.
+ *
  * The noise list and hallucination patterns below stay English by nature and
  * simply won't match other scripts. That is correct: they exist to drop known
  * English filler, not to decide which languages are allowed through.
@@ -66,7 +70,7 @@ const ASSISTANT_HALLUCINATION_PATTERNS = [
 export function normalizeTranscript(text: string): string {
   return text
     .toLowerCase()
-    .replace(/[^\p{L}\p{N}' ]/gu, ' ')
+    .replace(/[^\p{L}\p{N}\p{M}' ]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim()
 }

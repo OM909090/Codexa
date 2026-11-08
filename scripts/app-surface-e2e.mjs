@@ -393,8 +393,8 @@ async function runThreads(cdp, provider, project, pageErrors) {
       'voiceControl','sendVoiceAudio','sendVoiceInterim','dictate','applyCloudVoice',
       'previewVoice','benchmarkVoice','refineDictation','notifyVoicePlaybackIdle',
       'whatsappConnect','whatsappDisconnect','whatsappSyncNow','whatsappPauseContact',
-      'whatsappSetAutoReply','whatsappDownloadMedia','mapSwarmRepo','steerSwarmAgent',
-      'cancelSwarm','clearSwarm','addSwarmNote','promoteAgentWorkspace','releaseAgentWorkspace',
+      'whatsappSetAutoReply','whatsappDownloadMedia',
+      'promoteAgentWorkspace','releaseAgentWorkspace',
       'testEmbeddings','listDir','readFile','getFileTree','readMediaFile','revealInFolder',
       'fetchRemoteMedia','gitStatus','gitDiff','gitHeadContent','watchProject','unwatchProject'
     ])
@@ -449,7 +449,6 @@ async function runThreads(cdp, provider, project, pageErrors) {
       whatsappListMessages: ['nope'],
       whatsappContextUsage: [],
       getRecentProjects: [],
-      getSwarmState: [],
       listAgentWorkspaces: []
     }
     const names = Object.keys(api).filter((k) => typeof api[k] === 'function' && !/^on/.test(k) && !skip.has(k))

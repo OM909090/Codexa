@@ -290,7 +290,7 @@ describe('Property 13 — preservation: code-scope read/first-write + monotonic 
     for (let iter = 0; iter < 60; iter++) {
       const rng = makeRng(0x5100 + iter * 2654435761)
       const store = new FakeArtifactStore()
-      const scope = (['code', 'assistant', 'swarm', 'code#sub-1'] as const)[randInt(rng, 0, 3)]!
+      const scope = (['code', 'assistant', 'task', 'code#sub-1'] as const)[randInt(rng, 0, 3)]!
       const name = `artifact-${randInt(rng, 0, 3)}.txt`
       const writes = randInt(rng, 1, 8)
 

@@ -37,6 +37,25 @@ import {
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { perUserSubdir, workspaceRootDirs } from '../tools/workspaceRoots'
+import { renderDossier } from '../../services/whatsapp/contactDossier'
+
+/**
+ * Annotate absolute paths in remembered memory that sit OUTSIDE this
+ * workspace's relative-path base: the jailed file/search tools will refuse
+ * them, and a model that tries read_file first wastes a turn probing. One
+ * appended note (not inline edits — the block is fenced untrusted data) says
+ * to verify via run_command instead. Exported for tests.
+ */
+export function annotateOutOfJailPaths(text: string, cwd: string): string {
+  if (!text.trim() || !cwd || !cwd.startsWith('/')) return text
+  const abs = [...new Set((text.match(/\/(?:[\w.-]+\/)+[\w.-]*/g) ?? []))]
+    .filter((p) => p !== cwd && !p.startsWith(cwd.endsWith('/') ? cwd : cwd + '/'))
+  if (abs.length === 0) return text
+  return (
+    text +
+    `\n\n[path note: memory names ${abs.length > 3 ? 'several absolute paths' : `path(s) ${abs.join(', ')}`} outside your working folder \`${cwd}\` — jailed file/search tools will refuse them. Verify with run_command "test -f" before claiming they exist; ask the owner to open that folder if you need first-class file access.]`
+  )
+}
 
 /** The per-chat folder of a WhatsApp conversation (same derivation as the file
  *  tools' `rootFor`), or null for every other surface. */
@@ -223,6 +242,19 @@ export function compactTargetFor(contextWindow: number, fixedOverhead: number, o
  */
 const COMPACT_NEW_SESSION_HARD_RATIO = 0.9
 
+/**
+ * Fraction of {@link COMPACT_TRIGGER_RATIO} at which the provider-reported
+ * overflow BACKSTOP may fire. The backstop cannot distinguish a transient one-off
+ * payload (screenshot, full tool result) from a genuinely mis-estimated thread by
+ * looking at the last request's real input alone, so it is allowed to act on the
+ * estimate's *proximity* to the line instead. 0.75 keeps the safety net armed for
+ * a real under-count (within a quarter of the trigger, a mis-estimate this size
+ * is plausible) while never letting a healthy thread be folded by one spike.
+ * NOT a calibration dial — the calibration ratio (contextLedger) is the primary
+ * correction for that; this is a backstop-only guard.
+ */
+const BACKSTOP_ESTIMATE_FRACTION = 0.75
+
 // REMOVED: COMPACT_HARD_OVERFLOW_RATIO (0.92 of the RAW window). The backstop on
 // the provider's real input is now measured against the USABLE capacity — the same
 // denominator as everything else — and fires only when the real input reached it,
@@ -336,6 +368,19 @@ export interface AssembledContext {
    * larger than the prompt.
    */
   compactPrompt: boolean
+  /** Effective relative-path base for this turn's workspace (same resolver the
+   * file/shell/search tools use). Optional in fakes. */
+  workingDirectory?: string
+  /** This session's agent-private + shared dirs (absolute). Optional in fakes. */
+  agentPrivateDir?: string
+  agentSharedDir?: string
+  /** Volatile blocks that were admitted this turn (their text is in the volatile
+   *  system message). */
+  admittedBlocks?: string[]
+  /** Volatile blocks that had content but lost the budget race. */
+  omittedBlocks?: string[]
+  /** Admitted volatile blocks with exact text + token/char sizes (debug/capture). */
+  memoryBlocks?: Array<{ kind: string; tokens: number; chars: number; text: string }>
 }
 
 /** Per-turn inputs the assembler needs (a projection of the run's RunOptions). */
@@ -420,13 +465,13 @@ export interface ContextAssemblerDeps {
    */
   memoryBook?: {
     bootstrap(opts: { workspace: WorkspaceId | string; contactId?: string; groupId?: string }): { scope: string } | null
-    renderIndex(scope: string): string
+    renderIndex(scope: string, opts?: { maxBooks?: number }): string
   }
   /** Optional LOCAL semantic-recall service. When enabled + a model is loaded,
    *  the assembler embeds the query once and passes the vector to the retrieval
    *  blocks for a hybrid (lexical + semantic) ranking. Absent ⇒ pure lexical. */
   embeddings?: IEmbeddingService
-  getCwd?: () => string
+  getCwd?: (workspace?: WorkspaceId) => string | undefined
   /**
    * Tier-0 skill disclosure: the category census plus any skill matching THIS
    * turn's prompt. Takes the prompt so matching is relevance-based — the previous
@@ -515,7 +560,52 @@ export class ContextAssembler {
    * the agent is told continuity is unavailable so it treats it as missing
    * rather than inventing it. Fail-open for the TURN (never throws).
    */
-  private memoryBookIndexFor(memKey: string, workspace: WorkspaceId): string {
+  /**
+   * Contact dossier for the external WhatsApp surface — bounded (≤ ~320 tokens),
+   * scope-exact, fenced. Empty on every other surface or when identity has no
+   * contact-visible material for this scope. Never leaks the owner's about/
+   * global notes into a third-party chat.
+   */
+  /**
+   * Owner-published shared projection — read by the external WhatsApp proxy
+   * surface (and only by it). Returns `''` on owner workspaces (they already
+   * read KG_OWNER directly, and this block would be noise there) and on
+   * trivial turns (the proxy does not need it to say "hi").
+   */
+  private sharedProxyFor(externalSurface: boolean, trivial: boolean): string {
+    if (!externalSurface || trivial) return ''
+    const svc = this.deps.memoryBook as { renderSharedProxyIndex?: () => string } | undefined
+    if (!svc || typeof svc.renderSharedProxyIndex !== 'function') return ''
+    try {
+      return svc.renderSharedProxyIndex()
+    } catch {
+      return ''
+    }
+  }
+  private contactDossierFor(memKey: string, externalSurface: boolean): string {
+    if (!externalSurface) return ''
+    const identity = this.deps.identity
+    if (!identity) return ''
+    try {
+      // Whatsapp conversation keys are `whatsapp#<jid>`; scope the lookup by the
+      // exact memKey so another chat's notes can never bleed in.
+      const wsScope = memKey // contextFor-style key, e.g. 'whatsapp#1234@…'
+      const profile = identity.getProfile(wsScope)
+      // listMemories takes a scope filter; thread exactly this scope in so a
+      // contact never reads the owner's global notes nor another chat's work.
+      const notes = identity.listMemories(wsScope) ?? []
+      return renderDossier({
+        ownerName: identity.getOwner().callMe?.trim() || identity.getOwner().name?.trim() || 'your owner',
+        profile,
+        notes
+      }).text
+    } catch {
+      // Fail-open: a bad store must not take down the turn.
+      return ''
+    }
+  }
+
+  private memoryBookIndexFor(memKey: string, workspace: WorkspaceId, trivial = false): string {
     const svc = this.deps.memoryBook
     if (!svc) return ''
     try {
@@ -529,7 +619,9 @@ export class ContextAssembler {
       if (!loaded) {
         return '## Memory library\n(unavailable this turn — index load failed; treat durable continuity as missing, do not invent it)'
       }
-      return svc.renderIndex(loaded.scope)
+      // Greeting turns get the busiest 8 books only (TOC_MAX_BOOKS_TRIVIAL in
+      // MemoryBookService) — the full 40-book TOC cost ~981 tokens on "hi".
+      return svc.renderIndex(loaded.scope, trivial ? { maxBooks: 8 } : undefined)
     } catch {
       return ''
     }
@@ -569,7 +661,13 @@ export class ContextAssembler {
     const contextWindow = hasWindow ? this.provider.contextWindowFor() : DEFAULT_CONTEXT_WINDOW
     const k = clampCalibration(input.calibration)
     const vision = this.provider.modelVision()
-    const cwd = this.deps.getCwd?.()
+    // Effective tool root FOR THIS WORKSPACE — the same resolver the file/
+    // shell/search tools use (resolveWorkspaceRoot). Passing raw projectRoot
+    // here made the prompt claim every workspace resolves relative to the open
+    // project, while assistant/telegram/whatsapp actually resolve to their own
+    // data folders — the mismatch that made models probe list_dir and misspell
+    // paths for awareness questions.
+    const cwd = this.deps.getCwd?.(workspace)
     // The agent's OWN file area for this conversation. Derived from the workspace
     // + conversation key (never the open project), so agent notes/artifacts have a
     // designated home and stop landing inside the owner's codebase.
@@ -622,19 +720,36 @@ export class ContextAssembler {
     // cheap / in-memory and matter even for a short turn ("continue").
     const trivial = isTrivialTurn(prompt)
     const effectiveWs: WorkspaceId = input.ownerRelay ? 'assistant' : workspace
+    // The external (contact-driven) WhatsApp surface is not the owner's
+    // workbench: it gets the identity block + the per-contact memory book and
+    // its scoped recall, and NOTHING owner-derived. The blocks below
+    // (`profile` — the owner's "how you work", `skill` — the owner's installed
+    // playbooks, `recipe` — the owner's saved procedures) are owner workspaces'
+    // personal context, and a contact must never be a third reader of them.
+    // An owner-relayed WhatsApp turn is handled as the assistant workspace, so
+    // it keeps them.
+    const externalSurface = workspace === 'whatsapp' && !input.ownerRelay
     const identityBlock = this.deps.identity?.contextFor(memKey, effectiveWs) ?? ''
+    // Contact dossier for the EXTERNAL surface — the proxy's own bounded,
+    // scoped notes for THIS counterparty. Only the external surface needs it
+    // (relayed turns carry owner context instead), and only this scope. The
+    // render is hard-capped and fenced inside contactDossier.ts.
+    const dossierBlock = this.contactDossierFor(memKey, externalSurface)
     const planBlock = this.deps.workingMemory?.planFor(memKey) ?? ''
     // The durable NOTES scratchpad (update_notes) — continuity-critical: it is the
     // note-taking lever that must survive a compaction.
     const notesBlock = this.deps.workingMemory?.notesBlockFor(memKey) ?? ''
     // INDEX-FIRST MEMORY-BOOK BOOTSTRAP (§5.4): load the scope's memory-book
-    // index BEFORE the first model response — including greetings. Deliberately
-    // NOT gated on `trivial`: a "hi" still needs identity/preference continuity.
+    // index BEFORE the first model response — including greetings. NOT gated
+    // OFF on `trivial` (a "hi" still needs identity/preference continuity),
+    // but SHRUNK on trivial turns to the busiest 8 books (measured 981 tok
+    // for the full 40-book TOC — a greeting never opens 30 of them).
     // Cheap by design (one bounded indexed read + in-memory render, no LLM, no
     // embeddings), fail-open (any error ⇒ ''), and scope-exact: the memKey
     // (`whatsapp#<jid>`) resolves to that contact's isolated scope — never a
     // global fallback when the scope lookup fails.
-    const memoryBookBlock = this.memoryBookIndexFor(memKey, effectiveWs)
+    const memoryBookBlock = this.memoryBookIndexFor(memKey, effectiveWs, trivial)
+    const sharedProxyBlock = this.sharedProxyFor(externalSurface, trivial)
     // Embed the query ONCE (async, LOCAL model) so knowledge recall can blend a
     // semantic score. Skipped on trivial turns, when semantic recall is off or the
     // model isn't loaded, and on the external whatsapp surface (kept light).
@@ -645,10 +760,20 @@ export class ContextAssembler {
         ? await embedQueryWithin(this.deps.embeddings, prompt, QUERY_EMBED_DEADLINE_MS, input.signal)
         : undefined
     const knowledgeBlock = trivial ? '' : (this.deps.knowledge?.contextFor(memKey, effectiveWs, prompt, queryVector) ?? '')
-    const profileBlock = trivial ? '' : (this.deps.getProfileContext?.(effectiveWs) ?? '')
-    const skillBlock = trivial ? '' : (this.deps.getSkillContext?.(workspace, prompt) ?? '')
+    const profileBlock =
+      trivial || externalSurface ? '' : (this.deps.getProfileContext?.(effectiveWs) ?? '')
+    const skillBlock =
+      trivial || externalSurface ? '' : (this.deps.getSkillContext?.(effectiveWs, prompt) ?? '')
     const experienceBlock = trivial ? '' : (this.deps.episodes?.experienceFor(memKey, effectiveWs, prompt, queryVector) ?? '')
-    const recipeBlock = trivial ? '' : (this.deps.getRecipeContext?.(effectiveWs) ?? '')
+    const recipeBlock =
+      trivial || externalSurface ? '' : (this.deps.getRecipeContext?.(effectiveWs) ?? '')
+
+    // Out-of-jail remembered paths: identity/knowledge memory often names an
+    // ABSOLUTE path outside this workspace's relative base (e.g. a notebook the
+    // owner saved under a different project). The jailed file/search tools will
+    // refuse it — the model then loops probing. Annotate once, up front, so it
+    // goes straight to run_command verification instead of read_file retries.
+    const annotatedIdentity = annotateOutOfJailPaths(identityBlock, cwd ?? '')
 
     const tk = (s: string): number => (s && s.trim() ? this.tokens.countText(s) : 0)
     // Budget + compose for a given digest. Called once, and again after a
@@ -665,10 +790,12 @@ export class ContextAssembler {
       // dropped. Either way the session's continuity reaches the model.
       const reserveDigest = !compactPrompt
       const others: VolatileBlock[] = [
-        { kind: 'identity', text: identityBlock },
+        { kind: 'identity', text: annotatedIdentity },
         { kind: 'plan', text: planBlock },
         { kind: 'notes', text: notesBlock },
         { kind: 'memorybook', text: memoryBookBlock },
+        { kind: 'dossier', text: dossierBlock },
+        { kind: 'sharedproxy', text: sharedProxyBlock },
         { kind: 'knowledge', text: knowledgeBlock },
         { kind: 'profile', text: profileBlock },
         { kind: 'skill', text: skillBlock },
@@ -708,9 +835,11 @@ export class ContextAssembler {
         vision,
         agentPrivateDir,
         agentSharedDir,
-        identityBlock: admitted.has('identity') ? identityBlock : '',
+        identityBlock: admitted.has('identity') ? annotatedIdentity : '',
         planBlock: admitted.has('plan') ? planBlock : '',
         notesBlock: admitted.has('notes') ? notesBlock : '',
+        dossierBlock: admitted.has('dossier') ? dossierBlock : '',
+        sharedProxyBlock: admitted.has('sharedproxy') ? sharedProxyBlock : '',
         memoryBookBlock: admitted.has('memorybook') ? memoryBookBlock : '',
         skillBlock: admitted.has('skill') ? skillBlock : '',
         knowledgeBlock: admitted.has('knowledge') ? knowledgeBlock : '',
@@ -726,10 +855,29 @@ export class ContextAssembler {
       // carries the provider's prompt-cache breakpoint.
       const systemMessages: ChatMessage[] = [{ role: 'system', content: stable }]
       if (volatile) systemMessages.push({ role: 'system', content: volatile })
+      const blockText: Record<string, string> = {
+        identity: annotatedIdentity,
+        plan: planBlock,
+        notes: notesBlock,
+        dossier: dossierBlock,
+        sharedproxy: sharedProxyBlock,
+        memorybook: memoryBookBlock,
+        knowledge: knowledgeBlock,
+        profile: profileBlock,
+        skill: skillBlock,
+        experience: experienceBlock,
+        recipe: recipeBlock,
+        digest
+      }
+      const memoryBlocks = [...admitted]
+        .map((kind) => ({ kind: String(kind), tokens: tk(blockText[String(kind)] ?? ''), chars: (blockText[String(kind)] ?? '').length, text: blockText[String(kind)] ?? '' }))
+        .filter((b) => b.text.trim().length > 0)
       const memoryTokens =
-        (admitted.has('identity') ? tk(identityBlock) : 0) +
+        (admitted.has('identity') ? tk(annotatedIdentity) : 0) +
         (admitted.has('plan') ? tk(planBlock) : 0) +
         (admitted.has('notes') ? tk(notesBlock) : 0) +
+        (admitted.has('dossier') ? tk(dossierBlock) : 0) +
+        (admitted.has('sharedproxy') ? tk(sharedProxyBlock) : 0) +
         (admitted.has('memorybook') ? tk(memoryBookBlock) : 0) +
         tk(digest) +
         (admitted.has('knowledge') ? tk(knowledgeBlock) : 0) +
@@ -744,7 +892,10 @@ export class ContextAssembler {
           systemPrompt: tk(stable),
           memory: memoryTokens,
           skills: admitted.has('skill') ? tk(skillBlock) : 0
-        }
+        },
+        admittedBlocks: [...admitted].map(String),
+        omittedBlocks,
+        memoryBlocks
       }
     }
 
@@ -764,14 +915,28 @@ export class ContextAssembler {
     const contextBefore = Math.round(k * (overheadBefore + liveHistoryTokens))
     // The provider's REAL input from the conversation's last request. It includes
     // one-off payloads (screenshots, full tool results) that the persistent
-    // context rightly excludes, so it is only a BACKSTOP: it fires when the wire
-    // really reached the usable capacity — i.e. the estimate under-counted badly
-    // enough that the next request would not fit — never on a mid-window spike.
+    // context rightly excludes. That makes it UNSAFE to use as a sole trigger for
+    // FOLDING history: the two cases are indistinguishable locally
+    //   • the estimate under-counts (wrong tokenizer, mis-measured tools), so the
+    //     thread really is at capacity even though the persistent estimate says "fine"
+    //   • a transient payload filled the last request, persistent context is healthy
+    // Folding in case 2 is exactly the "unnecessary context / unusual compaction"
+    // symptom: a one-off spike evicts turns the user never asked to drop.
+    // The transient case is already handled losslessly by the mid-run seam
+    // (rebuild from durable memory at ~0.95×usable — drops the one-off and keeps
+    // full history) and the genuinely-full case is recovered on the real provider
+    // rejection (`force = 'context_exhausted'`, carryover halved). So this path
+    // keeps its BACKSTOP ROLE — forcing a fold when the thread is actually full —
+    // by requiring the persistent estimate to be at the line too, which is the
+    // only thing the local estimate can contribute to the discrimination.
+    // Without that gate the backstop is a single number with no other constraint,
+    // and one one-off payload can wipe the carryover.
     const reportedInput = input.lastInputTokens ?? 0
+    const estimateSaysNear = contextBefore >= Math.floor(compactionThreshold * BACKSTOP_ESTIMATE_FRACTION)
     let reason: CompactionReason | undefined
     if (input.force) reason = input.force
     else if (contextBefore >= compactionThreshold) reason = 'threshold'
-    else if (reportedInput > 0 && reportedInput >= usableContext) reason = 'overflow'
+    else if (estimateSaysNear && reportedInput > 0 && reportedInput >= usableContext) reason = 'overflow'
 
     // The carryover target, in LOCAL-estimate units (the memory window is sized
     // with the local estimator, so a calibrated target is divided back by k):
@@ -877,7 +1042,13 @@ export class ContextAssembler {
       overheadTokens,
       calibration: k,
       contextBefore,
-      contextAfter
+      contextAfter,
+      workingDirectory: cwd || '',
+      agentPrivateDir,
+      agentSharedDir,
+      admittedBlocks: built.admittedBlocks,
+      omittedBlocks: built.omittedBlocks,
+      memoryBlocks: built.memoryBlocks
     }
   }
 

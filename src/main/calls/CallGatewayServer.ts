@@ -510,6 +510,12 @@ export class CallGatewayServer {
       })
     })
     this.wss = new WebSocketServer({ server: this.http, path: '/v1/stream' })
+    // `ws` attaches an internal listener to the HTTP server that RE-EMITS its
+    // 'error' on the wss. Without an error listener here, the re-emit throws,
+    // which unwinds the HTTP server's emit('error') before the promise's own
+    // once('error', reject) can run — so a port conflict reached the process-wide
+    // uncaughtException handler instead of the graceful degradation path.
+    this.wss.on('error', (err) => swallow(err, 'calls.gateway_websocket_error', { host: this.host, port: this.port }))
     this.wss.on('connection', (socket, req) => this.onSocket(socket, req))
 
     // Bridge orchestrator transitions onto the live stream. Subscribing here

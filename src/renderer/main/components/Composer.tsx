@@ -10,7 +10,7 @@ import {
   type CSSProperties
 } from 'react'
 import { createPortal } from 'react-dom'
-import { Shield, ShieldOff, Mic, Plus, ArrowUp, Square, ChevronDown, Cpu, Gauge, X, Image as ImageIcon, FileText, PanelRight, PenTool, EyeOff, UploadCloud } from 'lucide-react'
+import { Mic, Plus, ArrowUp, Square, ChevronDown, Gauge, X, Image as ImageIcon, FileText, EyeOff, UploadCloud, Shield, ShieldOff } from 'lucide-react'
 import type { ModelInfo, ChatAttachment } from '@shared/ipc'
 import type { WorkspaceId } from '@shared/types'
 import type { ReasoningEffort } from '@shared/settings'
@@ -148,6 +148,19 @@ function effortLabel(e: ReasoningEffort): string {
   return e.charAt(0).toUpperCase() + e.slice(1)
 }
 
+/** Humanize model name for the compact pill (e.g. "Flash", "Pro", "Sonnet"). */
+function formatModelPillName(raw: string): string {
+  if (!raw || raw === 'Auto') return 'Flash'
+  const clean = raw.includes('/') ? raw.split('/').pop()! : raw
+  if (/flash/i.test(clean)) return 'Flash'
+  if (/pro/i.test(clean)) return 'Pro'
+  if (/sonnet/i.test(clean)) return 'Sonnet'
+  if (/haiku/i.test(clean)) return 'Haiku'
+  if (/opus/i.test(clean)) return 'Opus'
+  if (/crouton/i.test(clean)) return 'Flash'
+  return clean.length > 10 ? `${clean.slice(0, 9)}…` : clean
+}
+
 /** The input modalities a model supports, for the dropdown capability badges.
  *  Text is universal; image/audio/video are shown only when the provider
  *  reported that modality (so we never claim an unverified capability). */
@@ -193,12 +206,6 @@ interface ComposerProps {
 
   /** Compact single-row layout for narrow panels (e.g. the code agent panel). */
   compact?: boolean
-  /** Opens this workspace's embedded browser pane (the reserved right-side render region). */
-  onBrowser?: () => void
-  /** Opens this workspace's whiteboard pane (tldraw, full manual tools) so the
-   *  user can draw/design by hand — the escape hatch when the agent's auto-
-   *  diagram isn't enough (or fails). */
-  onWhiteboard?: () => void
   /** Live agent phase surfaced INSIDE the input as its placeholder (e.g.
    *  "Responding…", "Reading files…") while the agent works — so the working
    *  state never adds a row that grows the composer's height. When `active` is
@@ -223,8 +230,6 @@ export function Composer({
   supportsReasoning = false,
   efforts = [],
   compact = false,
-  onBrowser,
-  onWhiteboard,
   activity
 }: ComposerProps) {
   const [value, setValue] = useState('')
@@ -246,7 +251,7 @@ export function Composer({
   // ↑/↓ prompt recall, scoped to THIS workspace's conversation and persisted, so
   // every chat panel gets the same shell-style history independently.
   const promptHistory = usePromptHistory(workspace ?? 'global')
-  // Ask/Full-access toggle (owner surfaces only). Full = the agent acts without
+  // Ask / Full-access toggle (owner surfaces only). Full = the agent acts without
   // approval prompts and outside the workspace jail for this workspace.
   const { full: fullAccess, toggle: toggleFullAccess } = useFullAccess(workspace)
   const [modelOpen, setModelOpen] = useState(false)
@@ -364,11 +369,19 @@ export function Composer({
     return all.filter((m) => `${m.id} ${m.name ?? ''}`.toLowerCase().includes(q))
   })()
 
+  const [expanded, setExpanded] = useState(false)
+
   useLayoutEffect(() => {
     const el = ref.current
     if (!el) return
+    // Mirror the CSS max-height (200px) so JS and CSS never disagree.
     el.style.height = 'auto'
-    el.style.height = `${Math.min(el.scrollHeight, 192)}px`
+    const h = Math.min(el.scrollHeight, 200)
+    el.style.height = `${h}px`
+    // Gemini base look is ONE row. The shaft becomes the expanded stacked
+    // rectangle once the draft spills past a single line (attachments always
+    // force expanded mode regardless of line count).
+    setExpanded(h > 34)
   }, [value])
 
   // Revoke any object URLs on unmount so image previews don't leak memory.
@@ -776,7 +789,7 @@ export function Composer({
 
   return (
     <div
-      className={`cdx-composer cdx-glow-field ${busy ? 'cdx-composer--busy' : ''} ${dragOver ? 'cdx-composer--drag' : ''} ${compact ? 'cdx-composer--compact' : ''}`}
+      className={`cdx-composer ${busy ? 'cdx-composer--busy' : ''} ${dragOver ? 'cdx-composer--drag' : ''} ${compact ? 'cdx-composer--compact cdx-composer--expanded' : ''}${expanded || attachments.length > 0 ? ' cdx-composer--expanded' : ''}`}
       onDragOver={(e) => { e.preventDefault(); setDragOver(true) }}
       onDragLeave={() => setDragOver(false)}
       onDrop={onDrop}
@@ -799,10 +812,16 @@ export function Composer({
         </div>
       )}
 
-      {attachments.length > 0 && (
-        <div className="cdx-composer__attachments" role="list" aria-label="Attachments">
-          {attachments.map((a) =>
-            a.isPaste ? (
+      {/* Gemini-style input box: ONE collapsed pill row for single-line drafts
+          (`+ | textarea | Flash… mic send`), which grows into the stacked box —
+          attachments on top, full-width textarea, toolbar row below — as soon as
+          the draft is multiline or a file is attached. Text never renders behind
+          the buttons. */}
+      <div className="cdx-composer__shaft">
+        {attachments.length > 0 && (
+          <div className="cdx-composer__attachments cdx-composer__attachments--in-shaft" role="list" aria-label="Attachments">
+            {attachments.map((a) =>
+              a.isPaste ? (
               // Large paste → compact card (the full text is sent via `prebuilt`).
               <div key={a.id} className="cdx-composer__paste-card" role="listitem">
                 <FileText size={15} className="cdx-composer__paste-glyph" />
@@ -899,17 +918,30 @@ export function Composer({
         </div>
       )}
 
-      <div className="cdx-composer__input">
+      <div className="cdx-composer__input-row">
+        <Tooltip
+          label={
+            activeVision === false
+              ? 'Attach a text file — this model can’t see images'
+              : 'Attach image or file'
+          }
+        >
+          {/* Collapsed (single-line) Gemini base look: "+" lives inline, to the
+              LEFT of the draft — hidden once the box switches to stacked mode. */}
+          <button
+            type="button"
+            className="cdx-composer__add-btn cdx-composer__add--collapsed"
+            onClick={() => fileRef.current?.click()}
+            aria-label="Attach file or image"
+          >
+            <Plus size={18} />
+          </button>
+        </Tooltip>
         <textarea
           ref={ref}
           className="cdx-composer__textarea"
           value={value}
           rows={1}
-          /* Dictation outranks agent activity here. It describes what is
-             happening to THIS box, it lasts seconds, and the agent's state has
-             its own dedicated readout plus the stop button. The other order
-             would suppress the dictation state entirely whenever the user
-             dictates a follow-up while a turn is still running. */
           placeholder={
             dictationStatus
               ? `${dictationStatus}\u2026`
@@ -919,96 +951,62 @@ export function Composer({
           }
           onChange={(e) => {
             setValue(e.target.value)
-            // Typing leaves history-navigation mode, so the next ↑ starts from
-            // the newest prompt again instead of continuing an old walk.
             promptHistory.noteEdit()
           }}
           onKeyDown={onKeyDown}
           onPaste={onPaste}
-          aria-label="Message Codexa"
+          aria-label="Message"
         />
       </div>
 
-      {/* A capture failure used to be swallowed entirely (the old hook’s `error`
-          was never rendered anywhere), so a denied or missing microphone looked
-          exactly like a microphone that was listening and hearing nothing. */}
-      {dictation.error && (
-        <div className="cdx-composer__mic-error" role="alert">
-          {dictation.error}
-        </div>
-      )}
-
-      {empty && suggestions.length > 0 && (
-        <div className="cdx-composer__suggestions" role="list">
-          {suggestions.map((s) => (
-            <button
-              key={s.id}
-              type="button"
-              className="cdx-composer__suggestion"
-              role="listitem"
-              onClick={() => {
-                setValue(s.prompt)
-                ref.current?.focus()
-              }}
-            >
-              <span className="cdx-composer__suggestion-icon">{s.icon}</span>
-              {s.label}
-            </button>
-          ))}
-        </div>
-      )}
-
-      <div className="cdx-composer__toolbar">
-        <div className="cdx-composer__group">
+      <div className="cdx-composer__pill">
+        <div className="cdx-composer__actions cdx-composer__actions--left">
+          {/* Expanded (multiline / attachments) mode: "+" anchors the bottom-left
+              toolbar, exactly where Gemini puts it once the box grows. */}
           <Tooltip
             label={
               activeVision === false
-                ? 'Attach a text file — this model can\u2019t see images'
+                ? 'Attach a text file — this model can’t see images'
                 : 'Attach image or file'
             }
           >
             <button
               type="button"
-              className="cdx-composer__add"
+              className="cdx-composer__add-btn cdx-composer__add--expanded"
               onClick={() => fileRef.current?.click()}
-              aria-label={
-                activeVision === false
-                  ? 'Attach a text file (this model cannot see images)'
-                  : 'Attach image or file'
-              }
+              aria-label="Attach file or image"
             >
-              <Plus size={16} />
+              <Plus size={18} />
             </button>
           </Tooltip>
-
           {models && onModelChange && (
             <div className="cdx-composer__picker">
               <button
                 ref={modelBtnRef}
                 type="button"
-                className="cdx-composer__chip"
+                className="cdx-composer__model-btn"
                 onClick={toggleModel}
                 aria-haspopup="listbox"
                 aria-expanded={modelOpen}
+                title="Select model"
               >
-                <Cpu size={13} />
-                <span className="cdx-composer__chip-text">{activeModelName}</span>
+                <span className="cdx-composer__model-name">{formatModelPillName(activeModelName)}</span>
                 {supportsReasoning && effort !== 'off' && (
-                  <span className="cdx-composer__chip-effort" title={`Reasoning effort: ${effortLabel(effort)}`}>
+                  <span className="cdx-composer__chip-effort" title={`Reasoning: ${effortLabel(effort)}`}>
                     {effortLabel(effort)}
                   </span>
                 )}
                 {activeVision === false && (
                   <span
                     className="cdx-composer__chip-novision"
-                    title={'This model can\u2019t see images \u2014 you can attach text files only'}
+                    title="No image support on this model"
                     role="img"
                     aria-label="No image support"
                   >
-                    <EyeOff size={12} />
+                    <EyeOff size={11} />
                   </span>
                 )}
-                <ChevronDown size={12} />
+                <ChevronDown size={12} className="cdx-composer__model-chev" />
               </button>
               {modelOpen && createPortal(
                 <div className="cdx-composer__menu" role="listbox" style={menuStyle}>
@@ -1022,81 +1020,56 @@ export function Composer({
                       value={modelQuery}
                       placeholder={`Search ${models.length} models…`}
                       aria-label="Search models"
-                      // Keep clicks/keys inside the menu from bubbling to the
-                      // outside-click / Escape handlers that close it.
                       onClick={(e) => e.stopPropagation()}
                       onMouseDown={(e) => e.stopPropagation()}
                       onKeyDown={(e) => e.stopPropagation()}
                       onChange={(e) => setModelQuery(e.target.value)}
-                      style={{
-                        width: '100%',
-                        boxSizing: 'border-box',
-                        padding: '7px 10px',
-                        margin: '0 0 4px',
-                        fontSize: 12,
-                        color: 'inherit',
-                        background: 'var(--cdx-surface-2, rgba(255,255,255,0.06))',
-                        border: '1px solid var(--cdx-border, rgba(255,255,255,0.12))',
-                        borderRadius: 6,
-                        outline: 'none'
-                      }}
                     />
                   )}
                   {models.length === 0 && (
                     <div
                       className="cdx-composer__menu-empty"
                       role="note"
-                      style={{ padding: '10px 12px', fontSize: 12, lineHeight: 1.4, color: 'var(--cdx-text-muted, #8a8a8a)', maxWidth: 240 }}
                     >
-                      No models available. Add your provider API key in Settings, then Refresh.
+                      No models available. Add your provider API key in Settings.
                     </div>
                   )}
                   {models.length > 0 && shownModels.length === 0 && (
                     <div
                       className="cdx-composer__menu-empty"
                       role="note"
-                      style={{ padding: '10px 12px', fontSize: 12, lineHeight: 1.4, color: 'var(--cdx-text-muted, #8a8a8a)', maxWidth: 240 }}
                     >
-                      No model matches “{modelQuery}”. Clear the search to see all {models.length}.
+                      No model matches “{modelQuery}”.
                     </div>
                   )}
-                  {shownModels.map((m) => (
-                    <button
-                      key={m.id}
-                      role="option"
-                      aria-selected={m.id === activeModel}
-                      className={`cdx-composer__menu-item ${m.id === activeModel ? 'active' : ''}`}
-                      // Stay open after picking a model so the effort row below can
-                      // be set in the same pass ("choose the model, then the effort").
-                      onClick={() => onModelChange(m.id)}
-                    >
-                      <span className="cdx-composer__menu-name">{m.name}</span>
-                      <span className="cdx-composer__menu-caps">
-                        {modelCapabilities(m).map((cap) => (
-                          <span key={cap} className={`cdx-composer__cap cdx-composer__cap--${cap}`} title={cap === 'thinking' ? 'reasoning / thinking' : cap === 'text' ? 'text input' : `${cap} input`}>
-                            {cap}
+                  <div className="cdx-composer__menu-list">
+                    {shownModels.map((m) => (
+                      <button
+                        key={m.id}
+                        role="option"
+                        aria-selected={m.id === activeModel}
+                        className={`cdx-composer__menu-item ${m.id === activeModel ? 'active' : ''}`}
+                        onClick={() => onModelChange(m.id)}
+                      >
+                        <div className="cdx-composer__menu-item-info">
+                          <span className="cdx-composer__menu-name">{m.name}</span>
+                          <span className="cdx-composer__menu-caps">
+                            {modelCapabilities(m).map((cap) => (
+                              <span key={cap} className={`cdx-composer__cap cdx-composer__cap--${cap}`}>
+                                {cap}
+                              </span>
+                            ))}
                           </span>
-                        ))}
-                      </span>
-                      {m.contextLength ? (
-                        <span
-                          className="cdx-composer__menu-meta"
-                          title={m.contextInferred ? 'Estimated context window (not reported by the provider)' : 'Context window reported by the provider'}
-                        >
-                          {m.contextInferred ? '~' : ''}{Math.round(m.contextLength / 1000)}K
-                        </span>
-                      ) : null}
-                    </button>
-                  ))}
+                        </div>
+                        {m.id === activeModel && <span className="cdx-composer__menu-check">✓</span>}
+                      </button>
+                    ))}
+                  </div>
 
-                  {/* Reasoning effort lives INSIDE the model menu: the two settings
-                      belong together (effort is a property OF the chosen model, and
-                      which levels exist depends on it), so picking a model and then
-                      its effort is one flow instead of two separate chips. */}
                   {onEffortChange && supportsReasoning && efforts.length > 0 && (
                     <div className="cdx-composer__menu-section">
                       <span className="cdx-composer__menu-section-label">
-                        <Gauge size={11} /> Reasoning effort
+                        <Gauge size={11} /> Thinking level
                       </span>
                       <div className="cdx-composer__effort-row">
                         {efforts.map((e) => (
@@ -1134,100 +1107,101 @@ export function Composer({
                 aria-pressed={fullAccess}
                 onClick={toggleFullAccess}
               >
-                {fullAccess ? <ShieldOff size={15} /> : <Shield size={15} />}
-                <span className="cdx-composer__access-label">{fullAccess ? 'Full access' : 'Ask'}</span>
+                {fullAccess ? <ShieldOff size={13} /> : <Shield size={13} />}
+                <span className="cdx-composer__access-label">{fullAccess ? 'Full' : 'Ask'}</span>
               </button>
             </Tooltip>
           )}
-        </div>
+        </div>{/* /actions--left */}
 
         <div className="cdx-composer__spacer" />
 
-        {onBrowser && (
-          <Tooltip label="Open browser">
+        <div className="cdx-composer__actions cdx-composer__actions--right">
+          {workspace && <ContextGauge workspace={workspace} />}
+
+          {mic && (
+            <Tooltip
+              label={
+                dictation.refining
+                  ? 'Cleaning up what you said…'
+                  : dictation.listening
+                    ? 'Stop dictation'
+                    : 'Use microphone'
+              }
+            >
+              <button
+                type="button"
+                className={`cdx-composer__mic-btn ${dictation.listening ? 'listening' : ''} ${
+                  dictation.refining ? 'refining' : ''
+                }`}
+                onClick={toggleDictation}
+                disabled={dictation.refining}
+                aria-label={dictation.listening ? 'Stop dictation' : 'Start dictation'}
+                aria-pressed={dictation.listening}
+              >
+                {dictation.listening || dictation.refining ? (
+                  <Spokes size={16} />
+                ) : (
+                  <Mic size={17} />
+                )}
+                <span className="cdx-sr-only" role="status" aria-live="polite">
+                  {dictationStatus}
+                </span>
+              </button>
+            </Tooltip>
+          )}
+
+          {busy ? (
             <button
               type="button"
-              className="cdx-composer__tool"
-              onClick={onBrowser}
-              aria-label="Open browser"
+              className="cdx-composer__action-btn cdx-composer__action-btn--stop"
+              onClick={onCancel}
+              aria-label="Stop"
             >
-              <PanelRight size={16} />
+              <Square size={13} fill="currentColor" />
             </button>
-          </Tooltip>
-        )}
-
-        {onWhiteboard && (
-          <Tooltip label="Open whiteboard">
+          ) : !empty || attachments.length > 0 ? (
             <button
               type="button"
-              className="cdx-composer__tool"
-              onClick={onWhiteboard}
-              aria-label="Open whiteboard"
+              className="cdx-composer__action-btn cdx-composer__action-btn--send"
+              onClick={submit}
+              aria-label="Send"
             >
-              <PenTool size={16} />
+              <ArrowUp size={16} strokeWidth={2.5} />
             </button>
-          </Tooltip>
-        )}
-
-        {workspace && <ContextGauge workspace={workspace} />}
-
-        {mic && (
-          <Tooltip
-            label={
-              dictation.refining
-                ? 'Cleaning up what you said…'
-                : dictation.listening
-                  ? 'Stop dictation'
-                  : 'Dictate — speak, then click to stop'
-            }
-          >
-            <button
-              type="button"
-              className={`cdx-composer__mic ${dictation.listening ? 'listening' : ''} ${
-                dictation.refining ? 'refining' : ''
-              }`}
-              onClick={toggleDictation}
-              disabled={dictation.refining}
-              aria-label={dictation.listening ? 'Stop dictation' : 'Start dictation'}
-              aria-pressed={dictation.listening}
-            >
-              {dictation.listening || dictation.refining ? (
-                /* The rolling spokes indicator, in the mic glyph's own 16px box so
-                   the button keeps its 32px tool footprint and opening the mic
-                   never reflows the toolbar. It reads the same whether listening or
-                   refining — both are "busy, tap to stop" — and the exact state is
-                   spelled out in the placeholder + the live region below. */
-                <Spokes size={16} />
-              ) : (
-                <Mic size={16} />
-              )}
-              {/* The state WORD is rendered in the placeholder (see `dictationStatus`),
-                  not here. A screen reader still needs it announced, and an
-                  `aria-live` placeholder change is not reliably spoken — so keep the
-                  live region, just with no visual footprint. */}
-              <span className="cdx-sr-only" role="status" aria-live="polite">
-                {dictationStatus}
-              </span>
-            </button>
-          </Tooltip>
-        )}
-
-        {busy ? (
-          <button type="button" className="cdx-composer__send cdx-composer__send--stop" onClick={onCancel} aria-label="Stop">
-            <Square size={13} fill="currentColor" />
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="cdx-composer__send"
-            onClick={submit}
-            disabled={empty && attachments.length === 0}
-            aria-label="Send"
-          >
-            <ArrowUp size={17} strokeWidth={2.4} />
-          </button>
-        )}
+          ) : null}
+        </div>
       </div>
+      </div>{/* /cdx-composer__shaft */}
+
+      {/* A capture failure used to be swallowed entirely (the hook’s `error`
+          was never rendered anywhere), so a denied or missing microphone looked
+          exactly like a microphone that was listening and hearing nothing. */}
+      {dictation.error && (
+        <div className="cdx-composer__mic-error" role="alert">
+          {dictation.error}
+        </div>
+      )}
+
+      {empty && suggestions.length > 0 && (
+        <div className="cdx-composer__suggestions" role="list">
+          {suggestions.map((s) => (
+            <button
+              key={s.id}
+              type="button"
+              className="cdx-composer__suggestion"
+              role="listitem"
+              onClick={() => {
+                setValue(s.prompt)
+                ref.current?.focus()
+              }}
+            >
+              <span className="cdx-composer__suggestion-icon">{s.icon}</span>
+              {s.label}
+            </button>
+          ))}
+        </div>
+      )}
 
       {marking && marking.url && (
         <ImageMarkerModal

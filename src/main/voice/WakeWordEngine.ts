@@ -252,11 +252,14 @@ export class WakeWordEngine {
       // Escalate if it's still alive shortly after (bounded so a wedged
       // PortAudio close can't keep the mic held).
       const pid = proc.pid
-      setTimeout(() => {
+      const timer = setTimeout(() => {
         try {
           if (pid && proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL')
         } catch { /* already gone */ }
       }, 1_500)
+      // This timer is a safety net, not awaited work — don't keep the process
+      // alive for it at shutdown.
+      if (typeof timer.unref === 'function') timer.unref()
     }
     if (this.workDir) {
       await rm(this.workDir, { recursive: true, force: true }).catch((err) =>

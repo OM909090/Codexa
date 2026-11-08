@@ -1,322 +1,298 @@
+/* ── Gemini-style unified input box (shared by Assistant, Code, Telegram) ───── */
 .cdx-composer {
-  background: var(--cdx-glass-l1-bg);
-  backdrop-filter: var(--cdx-glass-l1-blur) var(--cdx-glass-saturate);
-  -webkit-backdrop-filter: var(--cdx-glass-l1-blur) var(--cdx-glass-saturate);
-  border: 1px solid var(--cdx-border-default);
-  border-radius: var(--cdx-radius-xl);
-  box-shadow: var(--cdx-shadow-float);
-  transition: border-color var(--cdx-duration-moderate) var(--cdx-ease-default),
-    box-shadow var(--cdx-duration-moderate) var(--cdx-ease-default);
-}
-.cdx-composer:focus-within {
-  /* The animated .cdx-glow-field ring is now the primary focus indicator, so we
-     drop the hard --cdx-focus-ring here to avoid a doubled outline. Keep the
-     border tint + float shadow for depth. */
-  border-color: var(--cdx-border-strong);
-  box-shadow: var(--cdx-shadow-float);
+  position: relative;
+  width: 100%;
+  max-width: 700px;
+  margin-inline: auto;
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  display: flex;
+  flex-direction: column;
+  transition: opacity var(--cdx-duration-moderate) var(--cdx-ease-default),
+    transform var(--cdx-duration-moderate) var(--cdx-ease-default);
 }
 
-.cdx-composer__input {
+/* ── SHAFT: Gemini base look ───────────────────────────────────────────────
+   Collapsed (single-line, no attachments): ONE horizontal row, full 9999px
+   pill — `+ | textarea | …controls` inline, exactly the real Gemini box.
+   Attachments force expanded mode (see TSX). When the draft grows to multiple
+   lines the shaft becomes the expanded stacked rounded rectangle (attachments on top,
+   full-width textarea, toolbar row below) — same box, expanded state. */
+.cdx-composer__shaft {
   display: flex;
-  padding: var(--cdx-space-4) var(--cdx-space-4) var(--cdx-space-2);
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  /* Collapsed single-line base = Gemini's 54px pill height. */
+  min-height: 54px;
+  width: 100%;
+  max-width: inherit;
+  background: #1e1f22;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 9999px;
+  box-shadow: 0 4px 28px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.3);
+  /* NOT hidden: the context-gauge hover popover (and the model menu, via its
+     portal) rise above the top edge of the shaft; clipping here is what hid
+     the context meter. Every child that needs corner clipping carries its own
+     border-radius (dropzone uses border-radius: inherit; attachments clip
+     themselves with max-height + overflow:auto). */
+  overflow: visible;
+  transition: border-color 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    background 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-radius 200ms cubic-bezier(0.16, 1, 0.3, 1);
 }
+/* When attachments are present they take their own full-width row on top. */
+.cdx-composer__shaft > .cdx-composer__attachments {
+  flex: 0 0 100%;
+}
+/* ── EXPANDED: multiline draft (or multiline + attachments) ─────────────── */
+.cdx-composer--expanded .cdx-composer__shaft {
+  flex-direction: column;
+  align-items: stretch;
+  min-height: 0;
+  border-radius: 22px;
+}
+.cdx-composer__shaft:focus-within {
+  border-color: rgba(255, 255, 255, 0.20);
+  background: #23252a;
+  box-shadow: 0 8px 36px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.12);
+}
+
+/* The textarea row: in collapsed mode it's the flexible middle of the pill
+   (vertically aligned like Gemini's base box); in expanded mode it becomes
+   the full-width text block on top (bottom-aligned). */
+.cdx-composer__input-row {
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 0 2px;
+  transition: padding 200ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.cdx-composer--expanded .cdx-composer__input-row {
+  align-items: flex-end;
+  flex: none;
+  width: 100%;
+  padding: 10px 14px 0;
+}
+
+/* In collapsed (single-line) mode the pill is the inline controls cluster
+   at the right end of the Gemini pill — not a separate row. */
+.cdx-composer__pill {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  min-height: 44px;
+  padding: 4px 6px 4px 0;
+  background: transparent;
+  border: none;
+  border-radius: inherit;
+  box-shadow: none;
+  transition: min-height 200ms cubic-bezier(0.16, 1, 0.3, 1), padding 200ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+/* Expanded: the toolbar returns as its own bottom row, mirroring Gemini's
+   grown input — plus/model/access on the left, gauge/mic/send on the right. */
+.cdx-composer--expanded .cdx-composer__pill {
+  flex: none;
+  width: 100%;
+  min-height: 46px;
+  padding: 4px 10px 8px 12px;
+}
+
+.cdx-composer .cdx-ctxgauge__pct {
+  display: none;
+}
+
+.cdx-composer__add-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  color: var(--cdx-text-secondary, #b1bac4);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: all 160ms ease;
+}
+.cdx-composer__add-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #ffffff;
+}
+/* Collapsed (single-line): the "+" anchored at the far left of the pill. */
+.cdx-composer__add--collapsed { display: inline-flex; }
+/* Expanded (multiline / attachments): the left-anchored "+" is hidden, the
+   toolbar row below carries it instead. */
+.cdx-composer--expanded .cdx-composer__add--collapsed { display: none; }
+.cdx-composer__add--expanded { display: none; }
+.cdx-composer--expanded .cdx-composer__add--expanded { display: inline-flex; }
+
 .cdx-composer__textarea {
   flex: 1;
-  /* Shrink below the textarea's intrinsic (~20ch) min-content width so a narrow
-     composer / compact code-agent panel never forces the input row wider than
-     its cell. No-op at wide widths — flex:1 still fills the row (Req 2.28). */
   min-width: 0;
   max-width: 100%;
-  background: none;
+  background: transparent;
   border: none;
   outline: none;
   resize: none;
-  color: var(--cdx-text-primary);
+  color: #ffffff;
   font-family: var(--cdx-font-sans);
-  font-size: var(--cdx-text-body-lg);
-  line-height: 24px;
-  min-height: 24px;
-  max-height: 192px;
-  padding: 0;
+  font-size: 15px;
+  line-height: 22px;
+  min-height: 22px;
+  max-height: 200px;
+  padding: 4px 6px;
+  box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+  /* Smooth expand/shrink — this is the actual expand/shrink animation the box runs through. */
+  transition: height 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    max-height 180ms cubic-bezier(0.16, 1, 0.3, 1);
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+.cdx-composer__textarea::-webkit-scrollbar {
+  width: 4px;
+}
+.cdx-composer__textarea::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.18);
+  border-radius: 9999px;
 }
 .cdx-composer__textarea::placeholder {
-  color: var(--cdx-text-muted);
+  color: rgba(255, 255, 255, 0.42);
 }
 
-.cdx-composer__suggestions {
-  display: flex;
-  gap: var(--cdx-space-2);
-  padding: var(--cdx-space-2) var(--cdx-space-4) var(--cdx-space-3);
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-.cdx-composer__suggestions::-webkit-scrollbar { display: none; }
-
-.cdx-composer__suggestion {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--cdx-space-2);
-  padding: 6px 12px;
-  background: var(--cdx-bg-surface);
-  border: 1px solid var(--cdx-border-subtle);
-  border-radius: var(--cdx-radius-full);
-  color: var(--cdx-text-secondary);
-  font-size: var(--cdx-text-body-sm);
-  font-weight: 500;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: all var(--cdx-duration-normal) var(--cdx-ease-default);
-}
-.cdx-composer__suggestion:hover {
-  background: var(--cdx-interactive-hover);
-  border-color: var(--cdx-border-strong);
-  color: var(--cdx-text-primary);
-}
-.cdx-composer__suggestion:active { transform: scale(0.97); }
-.cdx-composer__suggestion-icon { display: inline-flex; color: var(--cdx-text-accent); }
-
-.cdx-composer__toolbar {
+.cdx-composer__actions {
   display: flex;
   align-items: center;
-  gap: var(--cdx-space-2);
-  padding: var(--cdx-space-2) var(--cdx-space-3) var(--cdx-space-3);
-  border-top: 1px solid var(--cdx-border-subtle);
-  flex-wrap: wrap;
-  row-gap: var(--cdx-space-2);
-  min-width: 0;
-}
-.cdx-composer__group {
-  display: flex;
-  align-items: center;
-  gap: var(--cdx-space-1);
-  min-width: 0;
-  flex: 1 1 auto;
-  flex-wrap: wrap;
-  row-gap: var(--cdx-space-1);
-}
-.cdx-composer__spacer { flex: 1 1 0; min-width: 0; }
-
-.cdx-composer__tool {
-  width: 32px;
-  height: 32px;
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: transparent;
-  border: 1px solid transparent;
-  border-radius: var(--cdx-radius-md);
-  color: var(--cdx-text-tertiary);
-  cursor: pointer;
-  transition: all var(--cdx-duration-normal) var(--cdx-ease-default);
-}
-.cdx-composer__tool:hover:not(:disabled) {
-  background: var(--cdx-interactive-hover);
-  color: var(--cdx-text-primary);
-}
-.cdx-composer__tool:disabled { opacity: var(--cdx-interactive-disabled); cursor: not-allowed; }
-.cdx-composer__tool.active {
-  background: var(--cdx-interactive-selected);
-  color: var(--cdx-text-accent);
-  border-color: var(--cdx-border-accent);
-}
-/* ── dictation mic ────────────────────────────────────────────────────────────
-   Icon-only, and the SAME 32px box as `.cdx-composer__tool` — the mic is one of
-   the toolbar's tool buttons and must look like one. An earlier revision grew a
-   "Listening" text label inside the button, which shoved every neighbouring
-   control sideways the moment the mic opened. The state WORD now rides the
-   textarea placeholder instead (the same channel the agent's
-   working/thinking/responding readout uses), so the box never reflows. */
-.cdx-composer__mic {
-  width: 32px;
-  height: 32px;
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: transparent;
-  border: 1px solid transparent;
-  border-radius: var(--cdx-radius-md);
-  color: var(--cdx-text-tertiary);
-  cursor: pointer;
-  transition: all var(--cdx-duration-normal) var(--cdx-ease-default);
-}
-.cdx-composer__mic:hover:not(:disabled) {
-  background: var(--cdx-interactive-hover);
-  color: var(--cdx-text-primary);
-}
-/* Deliberately NOT `.cdx-composer__tool:disabled`'s dimming: the only time this
-   button is disabled is while refining, which is busy, not unavailable. Fading it
-   out would contradict the spinner running inside it. */
-.cdx-composer__mic:disabled { cursor: default; }
-.cdx-composer__mic:focus-visible { box-shadow: var(--cdx-focus-ring); }
-/* ACTIVE (listening or refining) — the accent tint of `.cdx-composer__tool.active`,
-   because an engaged mic is an engaged tool, not a fault. Red is reserved for
-   `.cdx-composer__mic-error`, where something has actually gone wrong. */
-.cdx-composer__mic.listening,
-.cdx-composer__mic.refining {
-  background: var(--cdx-interactive-selected);
-  border-color: var(--cdx-border-accent);
-  color: var(--cdx-text-accent);
-}
-/* The busy indicator itself is the shared <Spokes> component (its own 16px box +
-   `cdx-spin`), so the mic button only owns the active TINT here. Spinning is the
-   whole "busy" signal, so under reduced motion — where Spokes stops — fall back
-   to an opacity pulse on the button so the active state stays visible. */
-@media (prefers-reduced-motion: reduce) {
-  .cdx-composer__mic.listening,
-  .cdx-composer__mic.refining { animation: cdx-pulse 1.4s ease-in-out infinite; }
-}
-.cdx-composer__mic-error {
-  margin: var(--cdx-space-1, 4px) var(--cdx-space-2, 8px) 0;
-  font-size: var(--cdx-text-caption, 11.5px);
-  color: var(--cdx-state-error);
-}
-
-/* ── Compact variant (narrow code agent panel) ────────────────────────────── */
-/* Keep every control on ONE row: the model/effort chips shrink and truncate,
-   the mic + send sit inline on the right (matches the reference composer). */
-.cdx-composer--compact .cdx-composer__toolbar {
-  /* Wrap (not nowrap): the code agent panel can be as narrow as ~260px, so
-     controls must REFLOW onto extra rows instead of overlapping or being
-     clipped. Chips still truncate; nothing overlaps at any width. */
-  flex-wrap: wrap;
-  gap: var(--cdx-space-1);
-  padding: var(--cdx-space-1-5) var(--cdx-space-2) var(--cdx-space-2);
-}
-.cdx-composer--compact .cdx-composer__group {
-  flex-wrap: wrap;
-  min-width: 0;
-}
-.cdx-composer--compact .cdx-composer__chip {
-  min-width: 0;
-  padding: 4px 6px;
-}
-.cdx-composer--compact .cdx-composer__chip-text {
-  max-width: 90px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.cdx-composer--compact .cdx-composer__tool,
-.cdx-composer--compact .cdx-composer__mic {
-  width: 28px;
-  height: 28px;
+  gap: 6px;
   flex-shrink: 0;
 }
-.cdx-composer--compact .cdx-composer__add { flex-shrink: 0; }
-.cdx-composer--compact .cdx-composer__send {
-  width: 30px;
-  height: 30px;
-}
-.cdx-composer--compact .cdx-composer__input { padding-bottom: var(--cdx-space-1); }
+.cdx-composer__actions--left { gap: 4px; min-width: 0; flex: 0 1 auto; }
+.cdx-composer__actions--right { gap: 6px; flex: 0 0 auto; }
+.cdx-composer__spacer { flex: 1 1 auto; min-width: 8px; }
 
-.cdx-composer__send {
-  width: 34px;
-  height: 34px;
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--cdx-btn-solid-bg);
-  border: none;
-  border-radius: var(--cdx-radius-full, 999px);
-  color: var(--cdx-btn-solid-fg);
-  cursor: pointer;
-  box-shadow: var(--cdx-btn-solid-shadow);
-  transition: transform var(--cdx-duration-normal) var(--cdx-spring-snappy),
-    filter var(--cdx-duration-normal) var(--cdx-ease-default),
-    opacity var(--cdx-duration-normal) var(--cdx-ease-default);
-}
-.cdx-composer__send:hover:not(:disabled) { filter: brightness(0.92); transform: translateY(-1px); }
-.cdx-composer__send:active:not(:disabled) { transform: scale(0.92); }
-.cdx-composer__send:disabled { opacity: 0.4; cursor: not-allowed; }
-/* Stop keeps the same pill shape (no jarring red), with a soft ring that
-   pulses so it reads as "working — tap to interrupt". */
-.cdx-composer__send--stop {
-  background: var(--cdx-btn-solid-bg);
-  color: var(--cdx-btn-solid-fg);
-  animation: cdx-stop-pulse 1.6s ease-in-out infinite;
-}
-@keyframes cdx-stop-pulse {
-  0%, 100% { box-shadow: 0 0 0 0 rgba(255, 255, 255, 0.35); }
-  50% { box-shadow: 0 0 0 5px rgba(255, 255, 255, 0); }
-}
-
-/* ── Agent-panel model + reasoning controls ───────────────────────────────── */
-.cdx-composer__picker {
-  position: relative;
-  min-width: 0;
-  flex-shrink: 1;
-}
-.cdx-composer__chip {
+.cdx-composer__model-btn {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 28px;
-  padding: 0 6px;
-  min-width: 0;
-  flex-shrink: 1;
-  border: 1px solid transparent;
-  border-radius: var(--cdx-radius-md, 8px);
-  background: transparent;
-  color: var(--cdx-text-secondary, #b1bac4);
-  font-size: 12px;
+  padding: 4px 11px;
+  height: 32px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: #e5e7eb;
+  font-size: 13px;
   font-weight: 500;
   cursor: pointer;
   max-width: 160px;
-  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+  transition: all 160ms ease;
 }
-.cdx-composer__chip:hover {
-  background: var(--cdx-interactive-hover, rgba(255, 255, 255, 0.06));
-  color: var(--cdx-text-primary, #e6edf3);
+.cdx-composer__model-btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+  border-color: rgba(255, 255, 255, 0.14);
 }
-.cdx-composer__chip.active {
-  color: var(--cdx-text-primary, #e6edf3);
-  border-color: transparent;
+.cdx-composer__model-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-/* Leading "+" add-context button (Cursor-style). */
-.cdx-composer__add {
-  width: 30px;
-  height: 30px;
+.cdx-composer__model-chev {
+  color: rgba(255, 255, 255, 0.5);
   flex-shrink: 0;
+}
+
+.cdx-composer__mic-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   background: transparent;
-  border: 1px solid var(--cdx-border-default, rgba(255, 255, 255, 0.1));
-  border-radius: var(--cdx-radius-full, 999px);
+  border: none;
   color: var(--cdx-text-secondary, #b1bac4);
   cursor: pointer;
-  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+  flex-shrink: 0;
+  transition: all 160ms ease;
 }
-.cdx-composer__add:hover {
-  background: var(--cdx-interactive-hover, rgba(255, 255, 255, 0.06));
-  color: var(--cdx-text-primary, #e6edf3);
-  border-color: var(--cdx-border-strong, rgba(255, 255, 255, 0.18));
+.cdx-composer__mic-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+  color: #ffffff;
 }
-.cdx-composer__chip-text {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  text-transform: capitalize;
-  min-width: 0;
-  flex-shrink: 1;
+.cdx-composer__mic-btn.listening,
+.cdx-composer__mic-btn.refining {
+  background: rgba(139, 92, 246, 0.25);
+  color: #c4b5fd;
 }
-.cdx-composer__chip > svg { flex-shrink: 0; }
+
+.cdx-composer__action-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: all 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.cdx-composer__action-btn--send {
+  background: #ffffff;
+  color: #0d0e12;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
+}
+.cdx-composer__action-btn--send:hover {
+  filter: brightness(0.92);
+  transform: scale(1.05);
+}
+.cdx-composer__action-btn--send:active {
+  transform: scale(0.95);
+}
+.cdx-composer__action-btn--stop {
+  background: #ffffff;
+  color: #0d0e12;
+  animation: cdx-stop-pulse 1.6s ease-in-out infinite;
+}
+
 .cdx-composer__menu {
-  position: absolute;
-  bottom: calc(100% + 6px);
-  left: 0;
-  z-index: 40;
-  min-width: 220px;
-  max-height: 300px;
+  position: fixed;
+  z-index: 1000;
+  min-width: 250px;
+  max-height: 380px;
   overflow-y: auto;
-  padding: 4px;
-  background: var(--cdx-bg-elevated, #21262d);
-  border: 1px solid var(--cdx-border-default, rgba(255, 255, 255, 0.1));
-  border-radius: var(--cdx-radius-md, 8px);
-  box-shadow: var(--cdx-shadow-lg, 0 8px 24px rgba(0, 0, 0, 0.4));
+  padding: 8px;
+  background: #1e1f25;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 18px;
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.65), 0 0 1px rgba(255, 255, 255, 0.12);
+}
+.cdx-composer__menu-search {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 12px;
+  margin-bottom: 6px;
+  font-size: 12.5px;
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 10px;
+  outline: none;
+}
+.cdx-composer__menu-search:focus {
+  border-color: rgba(255, 255, 255, 0.25);
+}
+.cdx-composer__menu-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 .cdx-composer__menu-item {
   display: flex;
@@ -324,93 +300,54 @@
   justify-content: space-between;
   gap: 10px;
   width: 100%;
-  padding: 7px 9px;
+  padding: 8px 12px;
   border: none;
-  border-radius: var(--cdx-radius-sm, 6px);
+  border-radius: 10px;
   background: transparent;
-  color: var(--cdx-text-secondary, #b1bac4);
-  font-size: var(--cdx-text-body-sm);
+  color: #b1bac4;
+  font-size: 13px;
   text-align: left;
   cursor: pointer;
+  transition: all 140ms ease;
 }
 .cdx-composer__menu-item:hover {
-  background: var(--cdx-interactive-hover, rgba(255, 255, 255, 0.06));
-  color: var(--cdx-text-primary, #e6edf3);
+  background: rgba(255, 255, 255, 0.07);
+  color: #ffffff;
 }
 .cdx-composer__menu-item.active {
-  color: var(--cdx-text-primary);
+  background: rgba(255, 255, 255, 0.09);
+  color: #ffffff;
 }
-.cdx-composer__menu-name {
-  flex: 1;
+.cdx-composer__menu-check {
+  font-size: 14px;
+  color: #ffffff;
+  font-weight: 700;
+}
+.cdx-composer__menu-item-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  text-transform: capitalize;
-}
-.cdx-composer__menu-caps {
-  display: inline-flex;
-  gap: 4px;
-  flex-shrink: 0;
-}
-.cdx-composer__cap {
-  font-size: 9px;
-  line-height: 1;
-  text-transform: uppercase;
-  letter-spacing: 0.03em;
-  padding: 2px 5px;
-  border-radius: var(--cdx-radius-full, 999px);
-  border: 1px solid var(--cdx-border-subtle);
-  color: var(--cdx-text-tertiary);
-  background: var(--cdx-bg-base);
-}
-.cdx-composer__cap--vision { color: var(--cdx-state-info); border-color: color-mix(in srgb, var(--cdx-state-info) 40%, transparent); }
-.cdx-composer__cap--audio { color: var(--cdx-state-success); border-color: color-mix(in srgb, var(--cdx-state-success) 40%, transparent); }
-.cdx-composer__cap--video { color: var(--cdx-state-warning); border-color: color-mix(in srgb, var(--cdx-state-warning) 40%, transparent); }
-
-/* Persistent "this model can't see images" flag on the active-model chip, so
-   the no-vision state is legible at a glance (not just a transient toast). */
-.cdx-composer__chip-novision {
-  display: inline-flex;
-  align-items: center;
-  color: var(--cdx-state-warning, #fbbf24);
-  cursor: help;
-}
-.cdx-composer__menu-meta {
-  flex-shrink: 0;
-  font-size: var(--cdx-text-overline);
-  color: var(--cdx-text-tertiary, #8b949e);
-  font-variant-numeric: tabular-nums;
-}
-
-/* ── Busy / drag states ───────────────────────────────────────────────────── */
-.cdx-composer--busy {
-  border-color: color-mix(in srgb, var(--cdx-accent-500) 45%, transparent);
-}
-.cdx-composer--drag {
-  /* Active drop-zone: a clear dashed accent outline + tinted wash so dragging a
-     file over the panel unmistakably reads as “drop here”. Uses the workspace/
-     accent tokens so it stays on-brand and theme-aware. */
-  border-color: transparent;
-  outline: 2px dashed var(--cdx-accent, var(--cdx-violet-500, #8b5cf6));
-  outline-offset: -4px;
-  background:
-    linear-gradient(
-      0deg,
-      color-mix(in srgb, var(--cdx-accent, var(--cdx-violet-500, #8b5cf6)) 12%, transparent),
-      color-mix(in srgb, var(--cdx-accent, var(--cdx-violet-500, #8b5cf6)) 12%, transparent)
-    ),
-    var(--cdx-glass-l1-bg);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--cdx-accent, var(--cdx-violet-500, #8b5cf6)) 30%, transparent), var(--cdx-shadow-float);
 }
 
 /* ── Multi-type input: staged attachment chips ────────────────────────────── */
 .cdx-composer__attachments {
   display: flex;
+  flex-direction: row;
   flex-wrap: wrap;
+  align-items: center;
   gap: var(--cdx-space-2);
-  padding: var(--cdx-space-3) var(--cdx-space-4) 0;
+  padding: var(--cdx-space-3) var(--cdx-space-3) var(--cdx-space-1);
+  width: 100%;
+  box-sizing: border-box;
+  max-height: 168px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: none;
 }
+.cdx-composer__attachments::-webkit-scrollbar { display: none; }
+/* Inside the shaft the chips sit flush with the textarea's left edge. */
+.cdx-composer__attachments--in-shaft { padding: var(--cdx-space-3) var(--cdx-space-4) var(--cdx-space-1); }
 /* Staged items animate in when pasted/dropped/picked (smart-paste entrance). */
 .cdx-composer__attachments > * {
   animation: cdx-attach-in var(--cdx-duration-moderate, 200ms) var(--cdx-ease-out, cubic-bezier(0.22, 1, 0.36, 1)) both;
@@ -839,4 +776,151 @@
   font-size: var(--cdx-text-body-sm);
   line-height: 1.5;
   color: var(--cdx-text-primary);
+}
+
+/* Shared empty states for the portaled model picker. */
+.cdx-composer__menu-empty {
+  max-width: 240px;
+  padding: 10px 12px;
+  color: var(--cdx-text-muted, #8a8a8a);
+  font-size: var(--cdx-text-body-sm);
+  line-height: 1.4;
+}
+
+/* Dictation errors remain visible in every workspace. */
+.cdx-composer__mic-error {
+  margin: 4px var(--cdx-space-2) 0;
+  color: var(--cdx-state-error, #f87171);
+  font-size: var(--cdx-text-caption, 11.5px);
+}
+
+/* Suggested prompts must exist even though Dashboard currently passes none. */
+.cdx-composer__suggestions {
+  display: flex;
+  gap: var(--cdx-space-2);
+  padding: var(--cdx-space-2) var(--cdx-space-4) var(--cdx-space-3);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.cdx-composer__suggestions::-webkit-scrollbar { display: none; }
+.cdx-composer__suggestion {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  padding: 6px 12px;
+  color: var(--cdx-text-secondary);
+  font-size: var(--cdx-text-body-sm);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  background: var(--cdx-bg-surface);
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-full);
+  transition: all var(--cdx-duration-normal) var(--cdx-ease-default);
+}
+.cdx-composer__suggestion:hover {
+  color: var(--cdx-text-primary);
+  background: var(--cdx-interactive-hover);
+  border-color: var(--cdx-border-strong);
+}
+.cdx-composer__suggestion:active { transform: scale(.97); }
+.cdx-composer__suggestion-icon {
+  display: inline-flex;
+  color: var(--cdx-text-accent);
+}
+
+/* Narrow Code agent panel: compact controls reflow rather than overflow. */
+.cdx-composer--compact .cdx-composer__pill {
+  gap: 4px;
+  min-height: 40px;
+  padding: 2px 6px 6px;
+}
+.cdx-composer--compact .cdx-composer__input-row {
+  padding: 8px 8px 0;
+}
+.cdx-composer--compact .cdx-composer__textarea {
+  font-size: var(--cdx-text-body-sm);
+  padding: 2px 2px 2px;
+}
+.cdx-composer--compact .cdx-composer__add-btn { width: 30px; height: 30px; }
+.cdx-composer--compact .cdx-composer__action-btn,
+.cdx-composer--compact .cdx-composer__mic-btn {
+  width: 30px;
+  height: 30px;
+}
+.cdx-composer--compact .cdx-composer__model-btn {
+  height: 28px;
+  padding: 2px 7px;
+}
+.cdx-composer--compact .cdx-composer__model-name {
+  max-width: 64px;
+}
+.cdx-composer--compact .cdx-composer__access {
+  width: 30px;
+  padding: 0;
+  justify-content: center;
+}
+.cdx-composer--compact .cdx-composer__access-label { display: none; }
+/* The context ring stays visible in compact mode too (the % label is already
+   hidden for every workspace — only the 15px ring shows). The previous rule
+   hid the whole gauge here, which silently dropped the live context readout
+   from the Code agent panel even though `workspace="code"` mounts it. */
+
+/* ── Model picker: capability badges & names ─────────────────────────────── */
+.cdx-composer__picker {
+  position: relative;
+  min-width: 0;
+  flex-shrink: 1;
+}
+.cdx-composer__menu-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--cdx-text-secondary, #b1bac4);
+  font-size: var(--cdx-text-body-sm);
+  text-transform: capitalize;
+}
+.cdx-composer__menu-item.active .cdx-composer__menu-name,
+.cdx-composer__menu-item:hover .cdx-composer__menu-name {
+  color: #ffffff;
+}
+.cdx-composer__menu-caps {
+  display: inline-flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.cdx-composer__cap {
+  font-size: 9px;
+  line-height: 1;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  padding: 2px 5px;
+  border-radius: var(--cdx-radius-full, 999px);
+  border: 1px solid var(--cdx-border-subtle);
+  color: var(--cdx-text-tertiary);
+  background: var(--cdx-bg-base);
+}
+.cdx-composer__cap--vision { color: var(--cdx-state-info); border-color: color-mix(in srgb, var(--cdx-state-info) 40%, transparent); }
+.cdx-composer__cap--audio { color: var(--cdx-state-success); border-color: color-mix(in srgb, var(--cdx-state-success) 40%, transparent); }
+.cdx-composer__cap--video { color: var(--cdx-state-warning); border-color: color-mix(in srgb, var(--cdx-state-warning) 40%, transparent); }
+.cdx-composer__cap--thinking { color: var(--cdx-violet-400); border-color: color-mix(in srgb, var(--cdx-violet-400) 40%, transparent); }
+.cdx-composer__chip-novision {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--cdx-state-warning, #fbbf24);
+  font-size: var(--cdx-text-micro);
+  cursor: help;
+}
+
+/* ── Busy / drag states (restored) ────────────────────────────────────────── */
+.cdx-composer--busy .cdx-composer__shaft {
+  border-color: color-mix(in srgb, var(--cdx-accent, #8b5cf6) 45%, transparent);
+}
+.cdx-composer--drag .cdx-composer__shaft {
+  outline: 2px dashed var(--cdx-accent, var(--cdx-violet-500, #8b5cf6));
+  outline-offset: -4px;
+  border-color: transparent;
 }

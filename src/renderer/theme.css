@@ -467,9 +467,17 @@ a {
   text-decoration: none;
 }
 
-/* Scrollbars */
+/* Scrollbars — AUTO-HIDE: thumb is transparent by default and only fades in when the
+   container (or the thumb itself) is hovered. This stops a permanently-visible
+   right-edge scrollbar from competing with content. */
 * {
   scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+  transition: scrollbar-color 0.28s ease;
+}
+*:hover,
+*:focus-within,
+*:focus-visible {
   scrollbar-color: var(--cdx-scrollbar-thumb) transparent;
 }
 *::-webkit-scrollbar {
@@ -477,18 +485,29 @@ a {
   height: var(--cdx-scrollbar-width);
 }
 *::-webkit-scrollbar-track {
-  background: var(--cdx-scrollbar-track);
+  background: transparent;
 }
 *::-webkit-scrollbar-thumb {
-  background: var(--cdx-scrollbar-thumb);
+  background: transparent;
   border-radius: var(--cdx-scrollbar-radius);
   border: 2px solid transparent;
+  background-clip: content-box;
+  transition: background 0.28s ease;
+}
+*:hover::-webkit-scrollbar-thumb,
+*:focus-within::-webkit-scrollbar-thumb {
+  background: var(--cdx-scrollbar-thumb);
   background-clip: content-box;
 }
 *::-webkit-scrollbar-thumb:hover {
   background: var(--cdx-scrollbar-thumb-hover);
   background-clip: content-box;
 }
+/* Hidden scrollbar containers — explicit opt-out helpers for panels that never want one */
+.cdx-scroll-none {
+  scrollbar-width: none;
+}
+.cdx-scroll-none::-webkit-scrollbar { display: none; }
 
 /* =============================================================================
  * Glass utility classes

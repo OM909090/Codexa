@@ -11,7 +11,7 @@
  *   • give a workspace BOTH tone modules (they contradict each other — prose-only
  *     at the workstation vs. bullet-per-line on a phone),
  *   • document a tool a workspace has not been offered (WhatsApp has no desktop,
- *     browser, or relay tools; only `code` has the swarm),
+ *     browser, or relay tools),
  *   • or let one surface's identity leak into another's.
  *
  * Companion to system-prompt-compose.test.ts, which covers the stable/volatile
@@ -39,8 +39,7 @@ const LAYER = {
   // prefix rather than the full sentence.
   toneChat: 'write for a phone screen',
   device: 'COMPUTER / DESKTOP (Cua Driver)',
-  network: 'AGENT NETWORK (message_agent)',
-  swarm: 'SWARM:'
+  network: 'AGENT NETWORK (message_agent)'
 } as const
 
 type Surface = { label: string; workspace: WorkspaceId; voice?: boolean; island?: boolean }
@@ -131,12 +130,6 @@ describe('system prompt — capability guidance matches the tools a workspace ho
     expect(stableFor({ label: 'whatsapp', workspace: 'whatsapp' })).not.toContain(LAYER.network)
   })
 
-  it('documents the swarm only for the code workspace', () => {
-    expect(stableFor({ label: 'code', workspace: 'code' })).toContain(LAYER.swarm)
-    for (const workspace of ['assistant', 'telegram', 'whatsapp'] as WorkspaceId[]) {
-      expect(stableFor({ label: workspace, workspace }), workspace).not.toContain(LAYER.swarm)
-    }
-  })
 })
 
 describe('system prompt — spoken turns (the live main assistant) stay compact', () => {

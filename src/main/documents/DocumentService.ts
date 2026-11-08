@@ -1,4 +1,4 @@
-import { promises as fs } from 'node:fs'
+import { promises as fs, existsSync } from 'node:fs'
 import { swallow } from '@shared/swallow'
 import path from 'node:path'
 import { PDFParse } from 'pdf-parse'
@@ -32,10 +32,26 @@ const MAX_BATCH_TOTAL_BYTES = 5 * 1024 * 1024
  *  is testable without Electron (the real one uses webContents.printToPDF). */
 export type PdfRenderer = (html: string) => Promise<Buffer>
 
-export type DocumentKind = 'pdf' | 'docx' | 'markdown' | 'text' | 'image' | 'html' | 'audio' | 'video' | 'other'
+export type DocumentKind = 'pdf' | 'docx' | 'markdown' | 'text' | 'image' | 'html' | 'audio' | 'video' | 'code' | 'other'
+
+const CODE_EXTS = new Set([
+  '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs',
+  '.py', '.pyw',
+  '.rs', '.go', '.java', '.kt', '.kts',
+  '.c', '.cpp', '.cc', '.cxx', '.h', '.hpp',
+  '.cs', '.rb', '.php', '.swift',
+  '.sh', '.bash', '.zsh', '.fish',
+  '.sql', '.json', '.yaml', '.yml', '.toml', '.xml',
+  '.css', '.scss', '.sass', '.less',
+  '.vue', '.svelte', '.astro',
+  '.graphql', '.gql', '.proto',
+  '.diff', '.patch', '.env', '.gitignore'
+])
 
 /** Classify a path by extension — drives extraction + how the viewer renders it. */
 export function documentKind(p: string): DocumentKind {
+  const filename = path.basename(String(p ?? '')).toLowerCase()
+  if (filename === 'dockerfile' || filename === 'makefile') return 'code'
   const ext = path.extname(String(p ?? '')).toLowerCase()
   if (ext === '.pdf') return 'pdf'
   if (ext === '.docx') return 'docx'
@@ -44,7 +60,8 @@ export function documentKind(p: string): DocumentKind {
   if (ext === '.html' || ext === '.htm') return 'html'
   if (['.mp3', '.wav', '.ogg', '.oga', '.m4a', '.flac', '.aac'].includes(ext)) return 'audio'
   if (['.mp4', '.webm', '.mov', '.mkv', '.avi', '.m4v'].includes(ext)) return 'video'
-  if (['.txt', '.text', '.log', '.json', '.csv', '.xml', '.yaml', '.yml', ''].includes(ext)) return 'text'
+  if (CODE_EXTS.has(ext)) return 'code'
+  if (['.txt', '.text', '.log', '.csv', ''].includes(ext)) return 'text'
   return 'other'
 }
 
@@ -104,11 +121,20 @@ export class DocumentService {
     if (typeof rel !== 'string' || rel.length === 0) {
       throw new Error('path must be a non-empty string, e.g. "report.pdf".')
     }
+    // If the path is absolute and exists on disk, allow reading it
+    if (path.isAbsolute(rel) && existsSync(rel)) {
+      return this.deps.paths ? this.deps.paths.validate(rel) : rel
+    }
     const base = this.baseFor(ws, conversationId)
     const resolved = path.resolve(base, rel)
-    if (full) return resolved
+    if (full || existsSync(resolved)) return resolved
     const relToBase = path.relative(base, resolved)
     if (relToBase.startsWith('..') || path.isAbsolute(relToBase)) {
+      // If it exists in process cwd or project workspace, resolve safely
+      const inCwd = path.resolve(process.cwd(), rel)
+      if (existsSync(inCwd)) {
+        return this.deps.paths ? this.deps.paths.validate(inCwd) : inCwd
+      }
       throw new Error(
         `path "${rel}" escapes the workspace root. Pass a path INSIDE the project (e.g. "report.pdf"), or turn on "Full access".`
       )

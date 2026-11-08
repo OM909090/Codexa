@@ -8,7 +8,6 @@ import {
   ChevronRight,
   HelpCircle,
   PanelTop,
-  Globe,
   Network,
   Blocks,
   Activity,
@@ -283,22 +282,6 @@ export function Sidebar({
       </div>
 
       <div className="cdx-sidebar__bottom">
-        <Tooltip label="Browser" shortcut="⌘3" side="right">
-          <motion.button
-            className={`cdx-nav-row ${view === 'browser' ? 'selected' : ''}`}
-            onClick={() => onNavigate('browser')}
-            whileHover={{ x: collapsed ? 0 : 3, scale: collapsed ? 1.05 : 1 }}
-            whileTap={{ scale: 0.98 }}
-            transition={SPRING_SNAPPY}
-          >
-            <span className="cdx-nav-row__icon">
-              <Globe size={14} />
-            </span>
-            <span className="cdx-sidebar__label">Browser</span>
-            <kbd className="cdx-sidebar__kbd">⌘3</kbd>
-          </motion.button>
-        </Tooltip>
-
         <Tooltip label="Knowledge" shortcut="⌘6" side="right">
           <motion.button
             className={`cdx-nav-row ${view === 'knowledge' ? 'selected' : ''}`}

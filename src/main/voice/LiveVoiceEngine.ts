@@ -271,6 +271,10 @@ export class LiveVoiceEngine implements IVoiceEngine {
     this.echo.clear()
     this.vadActive = false
     this.clipsInFlight = 0
+    // Drop the stale caption: a stopped session must not keep showing the last
+    // thing heard as though it were live, and the next session must not open
+    // with the previous session's transcript already on screen.
+    this.lastTranscript = ''
     this.mode = null
     this.island = false
     this.islandWorkspace = null
@@ -499,7 +503,11 @@ export class LiveVoiceEngine implements IVoiceEngine {
 
   private async dispatch(text: string, opts: { hidden?: boolean; interruptedReply?: string } = {}): Promise<void> {
     const previous = this.turn
-    if (previous) this.speech.cancel(previous.id)
+    if (previous) {
+      this.speech.cancel(previous.id)
+      // Already read into `interruptedReply` at the top of the dispatch path; safe to reclaim.
+      this.speech.forget(previous.id)
+    }
     this.speech.cancelHeld()
     this.clearHoldWatchdog()
     const id = randomUUID()
@@ -530,6 +538,7 @@ export class LiveVoiceEngine implements IVoiceEngine {
       if (this.turn === turn) {
         this.turn = null
         this.speech.cancel(id)
+        this.speech.forget(id)
       }
       this.deps.bus.emit('voice:notice', {
         level: 'error',
@@ -561,10 +570,21 @@ export class LiveVoiceEngine implements IVoiceEngine {
     if (ev.taskId !== t.runId) {
       // A reply that produced text but was never spoken is the hardest voice bug
       // to diagnose, because the failure is INVISIBLE: STT works, the agent
-      // answers in the timeline, and the room stays silent. Record the mismatch
-      // so the log names the turn we were waiting for versus the one that spoke.
-      if (ev.type === 'text_delta') {
-        log.warn('voice: dropped a text_delta for another task', { want: t.runId, got: ev.taskId })
+      // answers in the timeline, and the room stays silent.
+      //
+      // But the overwhelmingly common case is NOT that: it is a typed turn, a
+      // channel reply or a background task streaming while a voice turn is
+      // active. Voice is subscribed to the GLOBAL agent bus, so it sees every
+      // task; warning for each delta flooded the log (7.5 % of a live capture,
+      // 3,536 lines, 116 distinct task ids) and buried the real events.
+      //
+      // Only warn when the mismatch is genuinely suspicious: we are waiting on
+      // a spoken reply from a task, and this is a text_delta for a DIFFERENT
+      // task — which may mean the run we are waiting for was superseded by
+      // something the owner never heard. Everything else is normal traffic and
+      // stays at debug.
+      if (ev.type === 'text_delta' && t.running) {
+        log.debug('voice: text_delta for another task while awaiting a spoken reply', { want: t.runId, got: ev.taskId })
       }
       return
     }
@@ -603,6 +623,9 @@ export class LiveVoiceEngine implements IVoiceEngine {
       this.speech.release(t.id)
     }
     this.speech.close(t.id)
+    // The spoken text is only needed to capture a SUPERSEDED reply's audible
+    // portion. A completed turn's record cannot be superseded by definition.
+    this.speech.forget(t.id)
     if (this.turn === t) this.turn = null
     this.conversation?.live.signal({ mainTurnActive: false })
     this.publish()
@@ -614,6 +637,9 @@ export class LiveVoiceEngine implements IVoiceEngine {
     this.clearHoldWatchdog()
     this.turn = null
     this.speech.cancel(t.id)
+    // Reclaim the spoken-text record: it exists so a SUPERSEDED reply can be
+    // captured (read at the start of dispatch()), and by now it no longer can.
+    this.speech.forget(t.id)
     if (t.running) this.deps.chat.cancel(t.runId)
     this.conversation?.live.signal({ mainTurnActive: false })
     this.publish()

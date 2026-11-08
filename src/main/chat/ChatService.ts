@@ -153,7 +153,7 @@ export class ChatService implements IChatService {
    * (`whatsapp#<jid>`) by its bridge — re-keying either by session id would split
    * a channel's continuity between the device and the desktop view.
    *
-   * The set itself now lives in `@shared/types` because the swarm mirror and the
+   * The set itself now lives in `@shared/types` because the event mirror and the
    * renderer's timeline reducer have to agree with this exact membership; this
    * alias keeps the existing call sites in this file reading unchanged.
    */

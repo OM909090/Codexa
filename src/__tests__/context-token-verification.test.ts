@@ -94,7 +94,7 @@ function representativeTools(): unknown[] {
     'search_workspace', 'parallel_web_search', 'web_extract', 'browser_navigate',
     'browser_snapshot', 'browser_extract_text', 'browser_click_ref', 'browser_fill',
     'desktop_screenshot', 'desktop_click', 'desktop_key', 'remember', 'forget',
-    'write_todos', 'spawn_subagents', 'run_swarm', 'read_artifact', 'write_artifact'
+    'write_todos', 'read_artifact', 'write_artifact'
   ]
   return names.map((name) => ({
     type: 'function',

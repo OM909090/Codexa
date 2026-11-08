@@ -28,14 +28,11 @@ export function createAgentCommTools(comm: IAgentCommService): Tool[] {
   const messageAgent: Tool = {
     name: 'message_agent',
     description:
-      'Hand a task to ANOTHER workspace agent — a ONE-SHOT SEND. Use this to reach across workspaces — ' +
-      'e.g. ask the "whatsapp" agent to message a contact (give it the person + what to say; it resolves + ' +
-      'sends), ask the "telegram" agent to message a Telegram chat, ask the "code" agent to do an ' +
-      'engineering subtask, or ask the "assistant" agent to research something. You do NOT wait for it: this returns ' +
-      'IMMEDIATELY once the task is handed off, and the target agent — WHEN IT FINISHES — replies back to you ' +
-      'as a separate message (you are woken with its result). Do NOT call it again to "check"; just continue ' +
-      'your own work. For a specific WhatsApp contact you may pass their JID (or Telegram chat id) as ' +
-      '`conversationId`; otherwise the target agent resolves the recipient itself.',
+      'Hand a task to ANOTHER workspace agent — ONE-SHOT SEND: returns IMMEDIATELY; the target ' +
+      'replies later as a separate message (you are woken with its result). Never re-call to "check" — ' +
+      'continue your own work. E.g. ask "whatsapp" to message a contact (name + what to say), ' +
+      '"telegram" to message a chat, "code" for engineering, "assistant" to research. Optional ' +
+      '`conversationId` = specific WhatsApp JID / Telegram chat id; otherwise the target resolves it.',
     // Owner-trusted initiators only. A whatsapp contact's agent is a TARGET, not
     // an initiator (guarded again in the service).
     workspaces: ['assistant', 'code', 'telegram'],
@@ -61,16 +58,12 @@ export function createAgentCommTools(comm: IAgentCommService): Tool[] {
         toSession: {
           type: 'string',
           description:
-            'Optional EXACT target session id ("ws:<workspace>-<uuid>") for an assistant/code agent — ' +
-            'delivers the task into precisely that session instead of the target\'s currently-open one. Use it ' +
-            'when you were given a specific session to continue; it must belong to `to` or it is ignored. ' +
-            'Ignored for whatsapp/telegram (use conversationId there).'
+            'Optional EXACT session id ("ws:<workspace>-<uuid>") for assistant/code targets; must belong to `to`. Ignored for whatsapp/telegram.'
         },
         newProject: {
           type: 'boolean',
           description:
-            'Start a NEW target session (e.g. a new reel) instead of reusing the ongoing per-requester thread. ' +
-            'Default false reuses. Assistant/code only; ignored for telegram/whatsapp.'
+            'Start a NEW target session instead of reusing the thread. Default false. Assistant/code only.'
         }
       },
       required: ['to', 'message']

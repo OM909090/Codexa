@@ -43,7 +43,6 @@ const FORWARDS: ReadonlyArray<readonly [BusEventName, string]> = [
   ['whatsapp:message', IPC.whatsappMessage],
   ['knowledge:changed', IPC.knowledgeChanged],
   ['marketplace:changed', IPC.marketplaceChanged],
-  ['swarm:event', IPC.swarmEvent],
   // system-stability spine — new renderer-facing signals (additive; existing pairs unchanged).
   ['tool:failed', IPC.toolFailed],
   ['channel:health', IPC.channelHealth],

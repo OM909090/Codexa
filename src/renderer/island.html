@@ -8,8 +8,8 @@
         script-src 'self';
         style-src 'self' 'unsafe-inline' https://fonts.googleapis.com;
         font-src 'self' https://fonts.gstatic.com;
-        img-src 'self' data: blob:;
-        media-src 'self' data: blob:;
+        img-src 'self' data: blob: https:;
+        media-src 'self' blob: data:;
         connect-src 'self' data: blob: https://openrouter.ai ws://127.0.0.1:8881 http://127.0.0.1:8880 http://127.0.0.1:8881;
         object-src 'none';
         base-uri 'self';"

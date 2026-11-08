@@ -1,9 +1,0 @@
-src/main/agent/agentWorkspace.ts
-src/main/agent/context/ContextAssembler.ts
-src/main/agent/context/compactionSummarizer.ts
-src/main/agent/context/contextLedger.ts
-src/main/agent/context/handoff.ts
-src/main/agent/context/index.ts
-src/main/agent/context/systemPrompt.ts
-src/main/agent/context/triviality.ts
-src/main/agent/context/volatileBudget.ts

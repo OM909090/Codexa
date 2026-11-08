@@ -126,7 +126,7 @@ describe('compact prompt tier — drops the optional layers, keeps the doctrine'
       const lean = tk(compose(ws, true).stable)
       expect(lean, ws).toBeLessThan(full)
       // The compact tier drops the whole optional doctrine block (device/computer
-      // control, agent-network relay, self-wake, swarm). That block is worth
+      // control, agent-network relay, self-wake). That block is worth
       // several hundred tokens even after the device guidance was slimmed to the
       // two external MCP engines (BrowserOS + Cua Driver) — so a real cut
       // must remain. A near-zero delta means a layer silently stopped being gated.
@@ -134,12 +134,11 @@ describe('compact prompt tier — drops the optional layers, keeps the doctrine'
     }
   })
 
-  it('drops device / relay / self-wake / swarm guidance', () => {
+  it('drops device / relay / self-wake guidance', () => {
     const s = compose('code', true).stable
     expect(s).not.toContain('DESKTOP \u2014 ALWAYS BACKGROUND')
     expect(s).not.toContain('AGENT NETWORK (message_agent)')
     expect(s).not.toContain('SELF-WAKE (schedule_wake)')
-    expect(s).not.toContain('SWARM: you can put several agents')
   })
 
   it('KEEPS the safety floor and the operating doctrine — never traded for tokens', () => {
@@ -168,7 +167,7 @@ describe('compact prompt tier — drops the optional layers, keeps the doctrine'
   })
 
   it('does NOT add the pointer for whatsapp, which never had those layers', () => {
-    // WhatsApp has no desktop/browser/relay/schedule/swarm tools, so pointing at
+    // WhatsApp has no desktop/browser/relay/schedule tools, so pointing at
     // them would advertise capabilities it genuinely does not have.
     expect(compose('whatsapp', true).stable).not.toContain(COMPACT_CAPABILITY_POINTER)
   })
@@ -348,7 +347,6 @@ function registryWithGroups(): ToolRegistry {
     tool('run_command'),
     tool('browser_navigate'),
     tool('remotion_start'),
-    tool('swarm_dispatch'),
     tool('create_pdf'),
     tool('mcp__github__create_issue'),
     ...createToolLoaderTools()
@@ -371,7 +369,7 @@ async function runTurn(
 }
 
 describe('voice/island no longer ship the full tool catalog', () => {
-  it('a VOICE turn gets browser but NOT video/swarm/documents/mcp', async () => {
+  it('a VOICE turn gets browser but NOT video/documents/mcp', async () => {
     const offered: string[][] = []
     const orch = new Orchestrator(recordingProvider(offered), registryWithGroups(), new EventBus())
     await runTurn(orch, { taskId: 'v1', voice: true })
@@ -379,9 +377,8 @@ describe('voice/island no longer ship the full tool catalog', () => {
     const first = offered[0]!
     expect(first).toContain('read_file') // core
     expect(first).toContain('browser_navigate') // voice default
-    // The catalogs a spoken turn can never use (video render, swarm, documents, external MCP).
+    // The catalogs a spoken turn can never use (video render, documents, external MCP).
     expect(first).not.toContain('remotion_start')
-    expect(first).not.toContain('swarm_dispatch')
     expect(first).not.toContain('create_pdf')
     expect(first).not.toContain('mcp__github__create_issue')
   })

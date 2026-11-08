@@ -18,8 +18,12 @@ describe('9router opencode models', () => {
   it('space-bunny 1M', () => {
     expect(curatedCapabilities('oc/space-bunny-free', 'custom')).toMatchObject({ contextWindow: 1_048_576, vision: true, video: true })
   })
-  it('mimo free w/ inputs (the gateway serves the 1M variant)', () => {
-    expect(curatedCapabilities('oc/mimo-v2.5-free', 'custom')).toMatchObject({ contextWindow: 1_048_576, vision: true, audio: true, video: true })
+  it('mimo free w/ inputs (re-verified 2026-11-09)', () => {
+    // The gateway mirror (synced 2026-11-08) reports mimo-v2.6-flash-free at
+    // 200 000 — the 1M window is gone; every source agrees on 200 000 now.
+    expect(curatedCapabilities('oc/mimo-v2.6-flash-free', 'custom')).toMatchObject({ contextWindow: 200_000, vision: true, audio: true, video: true })
+    // The catalog rows still answer for the rest of the family.
+    expect(curatedCapabilities('oc/mimo-v2.5-free', 'custom')).toMatchObject({ contextWindow: 200_000, vision: true, audio: true, video: true })
     expect(curatedCapabilities('oc/mimo-v2-pro-free', 'custom').contextWindow).toBe(1_048_576)
   })
   it('glm/kimi/deepseek/minimax/nemotron', () => {
@@ -27,10 +31,49 @@ describe('9router opencode models', () => {
     expect(curatedCapabilities('oc/glm-5-free', 'custom').contextWindow).toBe(204_800)
     expect(curatedCapabilities('oc/kimi-k3', 'custom').contextWindow).toBe(1_048_576)
     expect(curatedCapabilities('oc/kimi-k2.5-free', 'custom').contextWindow).toBe(262_144)
+    // deepseek-v4-flash-free left the gateway's live zen listing (re-verified
+    // 2026-11-05); the gateway mirror still routes it, at its own 200 000.
     expect(curatedCapabilities('oc/deepseek-v4-flash-free', 'custom').contextWindow).toBe(200_000)
     expect(curatedCapabilities('oc/deepseek-v4-flash', 'custom').contextWindow).toBe(1_000_000)
     expect(curatedCapabilities('oc/minimax-m2.5-free', 'custom').contextWindow).toBe(204_800)
-    expect(curatedCapabilities('oc/nemotron-3-ultra-free', 'custom').contextWindow).toBe(128_000)
+    // nemotron-3-ultra-free — the gateway mirror (2026-11-08) reports 1 000 000
+    // now, matching models.dev; the earlier 128 000 was stale.
+    expect(curatedCapabilities('oc/nemotron-3-ultra-free', 'custom').contextWindow).toBe(1_000_000)
+  })
+  it('oc/ free tier re-verified 2026-11-09 (gateway mirror + live inference endpoint agree)', () => {
+    // Every `oc/` row below is the ENDPOINT's own report — the gateway mirror
+    // (`~/.9router/model-catalog-raw.json`, provider `opencode`: c=window,
+    // r=reasoning, i=input modalities, synced 2026-11-08) cross-checked against
+    // https://opencode.ai/inference/v1/models the same day. Where an older curated
+    // value disagreed, the live endpoint won; `jev-1.13-free` was REMOVED
+    // entirely (no longer served anywhere).
+    expect(curatedCapabilities('oc/big-pickle', 'custom')).toMatchObject({
+      contextWindow: 200_000, vision: false, reasoning: true
+    })
+    expect(curatedCapabilities('oc/deepseek-v4.1-flash-free', 'custom')).toMatchObject({
+      contextWindow: 200_000, vision: true, video: false, reasoning: true
+    })
+    expect(curatedCapabilities('oc/beam-free', 'custom')).toMatchObject({
+      contextWindow: 1_048_576, vision: false, reasoning: true
+    })
+    expect(curatedCapabilities('oc/nemotron-3.5-super-vl-free', 'custom')).toMatchObject({
+      contextWindow: 1_048_576, vision: true, reasoning: true
+    })
+    expect(curatedCapabilities('oc/glm-5.3-flash-free', 'custom')).toMatchObject({
+      contextWindow: 200_000, vision: true, video: true, reasoning: true
+    })
+    expect(curatedCapabilities('oc/flint-40b-free', 'custom')).toMatchObject({
+      contextWindow: 262_144, vision: false, reasoning: true
+    })
+    expect(curatedCapabilities('oc/pulse-alpha-free', 'custom')).toMatchObject({
+      contextWindow: 1_048_576, vision: true, reasoning: true
+    })
+    expect(curatedCapabilities('oc/crouton-alpha-free', 'custom')).toMatchObject({
+      contextWindow: 1_048_576, vision: true, video: true, reasoning: true
+    })
+    expect(curatedCapabilities('oc/deepseek-v4-flash-free', 'custom')).toMatchObject({
+      contextWindow: 200_000, vision: false, reasoning: true
+    })
   })
   it('gpt-6 1050k, codex-spark 128k, claude-sonnet-4 1M', () => {
     expect(curatedCapabilities('oc/gpt-6-sol', 'custom').contextWindow).toBe(1_050_000)
@@ -39,9 +82,9 @@ describe('9router opencode models', () => {
     expect(curatedCapabilities('oc/gpt-5.4-nano', 'custom').contextWindow).toBe(400_000)
   })
   it('exo + step-5 free families (added 2026-10-10)', () => {
+    // Neither is on the gateway's `oc/` tier any more — the catalog rows answer.
     expect(curatedCapabilities('oc/exo-free', 'custom')).toMatchObject({ contextWindow: 1_048_576, vision: true, reasoning: true })
-    // The 9Router gateway runs step-5 on a 128K cap of its own.
-    expect(curatedCapabilities('oc/step-5-preview-free', 'custom')).toMatchObject({ contextWindow: 128_000, vision: true, video: true, reasoning: true })
+    expect(curatedCapabilities('oc/step-5-preview-free', 'custom')).toMatchObject({ contextWindow: 1_000_000, vision: true, video: true, reasoning: true })
   })
   it('ling-2.6-flash-free is text-only, 262100, no reasoning', () => {
     const c = curatedCapabilities('oc/ling-2.6-flash-free', 'custom')
@@ -49,8 +92,9 @@ describe('9router opencode models', () => {
     // The catalog states "no reasoning mode" for this model, so the registry
     // answers false instead of leaving the field unknown.
     expect(c.reasoning).toBe(false)
-    // the other ling-3.x free models carry the gateway's own 128K cap
-    expect(curatedCapabilities('oc/ling-3.1-flash-free', 'custom')).toMatchObject({ contextWindow: 128_000, reasoning: true })
+    // the ling models are no longer on the gateway's `oc/` tier, so the
+    // catalog window answers for them
+    expect(curatedCapabilities('oc/ling-3.1-flash-free', 'custom')).toMatchObject({ contextWindow: 262_144, reasoning: true })
   })
   it('grok-code is text-only; grok-build keeps vision', () => {
     // The catalog lists grok-code as text-only, so vision is known-false.
@@ -136,11 +180,11 @@ describe('opencode exact model rows (no family guessing)', () => {
 
   it('serves the exact rows for every routing prefix the catalogs are exposed under', () => {
     // `oc/` is the 9Router gateway's own tier (its caps), the rest are the
-    // OpenCode catalog (its windows).
-    for (const id of ['opencode/beam-free', 'ocz/beam-free', 'opencode:beam-free']) {
+    // OpenCode catalog (its windows). Re-verified 2026-11-05: the gateway now
+    // serves beam-free at its full 1 048 576 window, matching the catalog.
+    for (const id of ['opencode/beam-free', 'ocz/beam-free', 'opencode:beam-free', 'oc/beam-free']) {
       expect(curatedCapabilities(id, 'custom').contextWindow, id).toBe(1_048_576)
     }
-    expect(curatedCapabilities('oc/beam-free', 'custom').contextWindow).toBe(200_000)
     // The bare id is only an OpenCode catalog id on the opencode provider; for a
     // generic custom endpoint it stays with the family tables.
     expect(curatedCapabilities('beam-free', 'custom').contextWindow).toBeUndefined()
@@ -149,13 +193,22 @@ describe('opencode exact model rows (no family guessing)', () => {
   it('uses the SERVING endpoint for a routed id (the gateway caps free models tighter)', () => {
     // The gateway runs the free tier at its own windows — often tighter than
     // the catalog's advertised one. Sizing from the catalog would overflow.
-    expect(curatedCapabilities('oc/step-5-preview-free', 'custom').contextWindow).toBe(128_000)
+    // Rows re-verified 2026-11-09 against the gateway mirror (synced
+    // 2026-11-08) AND the live opencode.ai/inference/v1/models endpoint —
+    // mimo-v2.6-flash-free dropped to 200 000 and nemotron-3-ultra-free
+    // rose to 1 000 000 since the 2026-11-05 pass.
     expect(curatedCapabilities('oc/nemotron-3.5-super-vl-free', 'custom')).toMatchObject({
-      contextWindow: 128_000,
-      vision: true
+      contextWindow: 1_048_576,
+      vision: true,
+      reasoning: true
+    })
+    expect(curatedCapabilities('oc/flint-40b-free', 'custom')).toMatchObject({
+      contextWindow: 262_144,
+      vision: false,
+      reasoning: true
     })
     expect(curatedCapabilities('oc/beam-free', 'custom')).toMatchObject({
-      contextWindow: 200_000,
+      contextWindow: 1_048_576,
       vision: false,
       reasoning: true
     })
@@ -181,11 +234,44 @@ describe('opencode exact model rows (no family guessing)', () => {
 
   it('leaves a model outside the catalogs unknown (never fabricates)', () => {
     expect(curatedCapabilities('jev-1.13', 'opencode').contextWindow).toBeUndefined()
+    expect(curatedCapabilities('oc/jev-1.13-free', 'custom').contextWindow).toBeUndefined() // dropped 2026-11-09 — no longer served anywhere
     expect(curatedCapabilities('meta/llama-3.1-8b', 'opencode').contextWindow).toBeUndefined()
-    // …except where the gateway itself lists it.
-    expect(curatedCapabilities('oc/jev-1.13-free', 'custom')).toMatchObject({
-      contextWindow: 200_000,
-      vision: false
+  })
+})
+
+describe('opencode new free-tier models (2026-11-05…08)', () => {
+  it('tracks the three stealth/machine releases on the opencode catalog', () => {
+    // models.dev release dates: inkling-2-small-free 11-05, iceman-free 11-06,
+    // frantic-ferret-free 11-08. All free (cost 0), all reasoning.
+    expect(curatedCapabilities('frantic-ferret-free', 'opencode')).toMatchObject({
+      contextWindow: 1_048_576, vision: true, video: true, reasoning: true
+    })
+    expect(curatedCapabilities('iceman-free', 'opencode')).toMatchObject({
+      contextWindow: 262_144, vision: false, reasoning: true
+    })
+    expect(curatedCapabilities('inkling-2-small-free', 'opencode')).toMatchObject({
+      contextWindow: 1_048_576, vision: true, video: false, reasoning: true
+    })
+  })
+
+  it('serves the same rows through the prefixed routes', () => {
+    expect(curatedCapabilities('opencode/frantic-ferret-free', 'custom').contextWindow).toBe(1_048_576)
+    // Unknown id → no row, never a fabrication ({} = no opinion on any field).
+    expect(curatedCapabilities('ocz/inky-2-small-free', 'custom').contextWindow).toBeUndefined()
+    expect(curatedCapabilities('opencode/inkling-2-small-free', 'custom').contextWindow).toBe(1_048_576)
+    // Not on the gateway's oc/ tier — but the `oc/` route falls back to the
+    // catalog row when the gateway doesn't list the model, so it still resolves.
+    expect(curatedCapabilities('oc/frantic-ferret-free', 'custom')).toMatchObject({ contextWindow: 1_048_576 })
+    expect(curatedCapabilities('oc/iceman-free', 'custom')).toMatchObject({ contextWindow: 262_144 })
+    expect(curatedCapabilities('oc/inkling-2-small-free', 'custom')).toMatchObject({ contextWindow: 1_048_576, vision: true })
+    expect(curatedCapabilities('oc/nemotron-3.5-lightning-free', 'custom')).toMatchObject({
+      contextWindow: 262_144, vision: false, reasoning: true
+    })
+  })
+
+  it('adds crouton-alpha-free to the "go" tier', () => {
+    expect(curatedCapabilities('opencode-go/crouton-alpha-free', 'custom')).toMatchObject({
+      contextWindow: 1_048_576, vision: true, video: true, reasoning: true
     })
   })
 })
@@ -222,11 +308,16 @@ describe('opencode provider type (direct inference endpoint)', () => {
   })
 })
 
-/** Bare inference-catalog records (verified shape: no capability metadata). */
-const OPENCODE_BARE = [
-  { id: 'muse-spark-1.3-contributor-free' },
-  { id: 'space-bunny-free' },
-  { id: 'big-pickle' }
+/**
+ * Live inference-catalog records (verified shape 2026-11-09: FULL capability
+ * metadata — limit/modalities/reasoning/cost — not the bare `{id}` records the
+ * endpoint used to return). Kept minimal here: only the fields the parser
+ * probes.
+ */
+const OPENCODE_LIVE = [
+  { id: 'muse-spark-1.3-contributor-free', limit: { context: 1_048_576, output: 131_072 }, modalities: { input: ['text', 'image', 'video', 'audio', 'pdf'] }, capabilities: { reasoning: { supported: true } }, cost: { input: 0, output: 0 } },
+  { id: 'space-bunny-free', limit: { context: 1_048_576, output: 524_288 }, modalities: { input: ['text', 'image', 'video'] }, capabilities: { reasoning: { supported: true } }, cost: { input: 0, output: 0 } },
+  { id: 'big-pickle', limit: { context: 200_000, output: 32_000 }, modalities: { input: ['text'] }, capabilities: { reasoning: { supported: true } }, cost: { input: 0, output: 0 } }
 ]
 
 function opencodeConfig(model = ''): IConfigService {
@@ -249,24 +340,42 @@ describe('opencode keyless discovery (public catalog)', () => {
     seen = []
     vi.stubGlobal('fetch', async (url: unknown, init?: { headers?: Record<string, string> }) => {
       seen.push({ url: String(url), headers: { ...(init?.headers as Record<string, string>) } })
-      return { ok: true, status: 200, json: async () => ({ data: OPENCODE_BARE }) }
+      return { ok: true, status: 200, json: async () => ({ data: OPENCODE_LIVE }) }
     })
   })
 
   afterEach(() => vi.unstubAllGlobals())
 
-  it('lists bare records WITHOUT a key and enriches them from FRONTIER', async () => {
+  it('lists the catalog WITHOUT a key and reads the endpoint\'s own specs', async () => {
     const svc = new ProviderService(opencodeConfig())
     const listed = await svc.listModels()
     expect(listed.map((m) => m.id).sort()).toEqual(['big-pickle', 'muse-spark-1.3-contributor-free', 'space-bunny-free'])
-    // Registry (not provider) provenance → rendered as an inferred `~` size.
+    // The live catalog advertises limit.context / modalities / reasoning / cost,
+    // so a fetched model card now carries PROVIDER provenance (no `~`), not a
+    // registry guess.
     const spark = listed.find((m) => m.id === 'muse-spark-1.3-contributor-free')!
     expect(spark.contextLength).toBe(1_048_576)
-    expect(spark.contextInferred).toBe(true)
+    expect(spark.contextInferred).toBeUndefined()
     expect(spark.vision).toBe(true)
+    expect(spark.audio).toBe(true)
+    expect(spark.video).toBe(true)
+    expect(spark.reasoning).toBe(true)
     // No empty-Bearer: the endpoint rejects `Authorization: Bearer ` as invalid.
     for (const r of seen) expect(r.headers['Authorization']).toBeUndefined()
     expect(seen[0]!.url).toBe(`${OPENCODE_BASE_URL}/models`)
+  })
+
+  it('a bare catalog record with NO metadata still falls back to the registry rows', async () => {
+    vi.stubGlobal('fetch', async () => ({
+      ok: true, status: 200,
+      json: async () => ({ data: [{ id: 'muse-spark-1.3-contributor-free' }, { id: 'big-pickle' }] })
+    }))
+    const svc = new ProviderService(opencodeConfig())
+    const listed = await svc.listModels()
+    const spark = listed.find((m) => m.id === 'muse-spark-1.3-contributor-free')!
+    expect(spark.contextLength).toBe(1_048_576)
+    expect(spark.contextInferred).toBe(true) // registry provenance → `~`
+    expect(spark.vision).toBe(true)
   })
 
   it('custom/nvidia with an empty key still list nothing (guard preserved)', async () => {
@@ -289,7 +398,7 @@ describe('opencode keyless discovery (public catalog)', () => {
       'data: [DONE]\n\n'
     vi.stubGlobal('fetch', async (url: unknown) => {
       if (String(url).includes('/models')) {
-        return { ok: true, status: 200, json: async () => ({ data: OPENCODE_BARE }) }
+        return { ok: true, status: 200, json: async () => ({ data: OPENCODE_LIVE }) }
       }
       return new Response(new ReadableStream({
         start(c) {

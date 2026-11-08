@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
-import { FileText, Pencil, X } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { FileText, Pencil, X, Copy, Check, Code2 } from 'lucide-react'
 import type { OpenFile, WorkspaceId } from '@shared/types'
 import { PaneClip } from '../components/PaneClip'
 import { SafeMarkdown } from '../components/SafeMarkdown'
@@ -113,6 +113,8 @@ function FileBody({
       )
     case 'docx':
       return <iframe className="cdx-fileview__frame" sandbox="" srcDoc={wrapDocHtml(file.html ?? '')} title={file.name} />
+    case 'code':
+      return <CodeBody file={file} />
     case 'markdown':
       return (
         // Hardened renderer: this Markdown is FILE content — it can be a file the
@@ -173,3 +175,52 @@ function wrapDocHtml(body: string): string {
     h1,h2,h3{line-height:1.25;} img{max-width:100%;} table{border-collapse:collapse;} td,th{border:1px solid #ddd;padding:6px 10px;}
   </style></head><body>${body}</body></html>`
 }
+
+/** Rich code viewer for source files with line numbers and copy affordance. */
+function CodeBody({ file }: { file: OpenFile }) {
+  const [copied, setCopied] = useState(false)
+  const code = file.text ?? ''
+  const lines = useMemo(() => code.split('\n'), [code])
+  const ext = file.name.includes('.') ? file.name.split('.').pop()?.toUpperCase() : 'CODE'
+
+  const copyCode = () => {
+    void navigator.clipboard.writeText(code).then(() => {
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1800)
+    })
+  }
+
+  return (
+    <div className="cdx-fileview__code-container">
+      <div className="cdx-fileview__code-bar">
+        <div className="cdx-fileview__code-meta">
+          <Code2 size={13} className="cdx-fileview__code-icon" />
+          <span className="cdx-fileview__code-ext">{ext}</span>
+          <span className="cdx-fileview__code-lines">{lines.length} lines</span>
+        </div>
+        <button
+          type="button"
+          className="cdx-fileview__code-copy"
+          onClick={copyCode}
+          title="Copy full code"
+        >
+          {copied ? <Check size={12} /> : <Copy size={12} />}
+          <span>{copied ? 'Copied' : 'Copy'}</span>
+        </button>
+      </div>
+      <div className="cdx-fileview__code-scroll">
+        <table className="cdx-fileview__code-table">
+          <tbody>
+            {lines.map((line, idx) => (
+              <tr key={idx} className="cdx-fileview__code-row">
+                <td className="cdx-fileview__line-num">{idx + 1}</td>
+                <td className="cdx-fileview__code-content">{line || ' '}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  )
+}
+

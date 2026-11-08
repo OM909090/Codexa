@@ -691,6 +691,15 @@ export class McpDiscoveryService implements IMcpDiscoveryService {
       }
 
       const health = await this.mcp.health(rec.id)
+      if (health.pending) {
+        // The server is still handshaking (the reconnect pass fires at 16s; a cold
+        // `uvx` first-run or a `npx -y` package download legitimately takes far
+        // longer). A pending check carries no verdict — do NOT spend a strike, and
+        // do NOT disconnect a server that may be about to connect. The next audit
+        // (or the user toggling it off/on) re-checks with a settled client.
+        log.info(`health audit skipped ${rec.id}: ${health.error ?? 'still connecting'}`)
+        continue
+      }
       if (health.ok) {
         // APPROVED ARTIFACT = EXECUTED ARTIFACT. A healthy server whose tool
         // surface no longer matches the hash recorded at approval has gained,

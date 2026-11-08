@@ -129,8 +129,8 @@ export function App() {
   }, [])
   // Main window plays the reply UNLESS the island currently owns audio.
   useVoicePlayback(!islandOwnsAudio)
-  // Surface background work (Swarm edits/commits, blocked sub-agents, MCP
-  // changes, knowledge reindex) as toasts so nothing runs invisibly.
+  // Surface background work (a blocked delegated task, MCP changes,
+  // knowledge reindex) as toasts so nothing runs invisibly.
   useBackgroundActivity()
   // DEV-ONLY: enumerate per-view horizontal clipping (scrollWidth > clientWidth)
   // on resize so Task 8.2 fixes the specific offenders (no guess-fix). Fully
@@ -241,7 +241,7 @@ export function App() {
     void refresh()
     const unsubCreated = codexa.onSessionCreated(() => void refresh())
     // Refresh on ANY deletion (this window, another window, or a backend cascade
-    // like deleting a master that removes its subagent sessions), so the sidebar
+    // like deleting a master that removes its child sessions), so the sidebar
     // never shows a session that no longer exists.
     const unsubDeleted = codexa.onSessionDeleted(() => void refresh())
     return () => {
@@ -353,6 +353,13 @@ export function App() {
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [navigate])
+  // Views (e.g. the Code workspace's activity rail) can request Settings
+  // without importing the router — one global event, handled here.
+  useEffect(() => {
+    const onGotoSettings = (): void => navigate('settings')
+    window.addEventListener('codexa:goto-settings', onGotoSettings)
+    return () => window.removeEventListener('codexa:goto-settings', onGotoSettings)
   }, [navigate])
 
   const restoreSession = useCallback((id: string) => {

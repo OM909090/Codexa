@@ -17,8 +17,8 @@ import { useWorkspaceFiles } from '../hooks/useWorkspaceFiles'
 import { Toggle } from '../components/Toggle'
 import { Composer } from '../components/Composer'
 import { MessageList } from '../components/MessageList'
-import { useDrillIn } from '../hooks/useDrillIn'
 import { RenderDock } from './RenderDock'
+import { BackgroundCommandsStrip } from '../components/BackgroundCommands'
 import { WorkspaceFilesPane } from './WorkspaceFilesPane'
 import { pushToast } from '../components/Toast'
 import { formatRelativeTime } from '../lib/format'
@@ -98,8 +98,6 @@ export function TelegramView() {
     if (running.length === 0) return
     void Promise.all(running.map((id) => codexa.cancelTask(id))).catch(() => pushToast('Failed to stop the task', 'error'))
   }
-  // True while a subagent is drilled into — its session owns the chat column.
-  const subOpen = Boolean(useDrillIn('telegram'))
   const status = statuses['telegram']?.status ?? 'idle'
   const enabled = settings?.telegram.enabled ?? false
   // The renderer only ever receives a REDACTED copy of settings, so this is a
@@ -155,22 +153,17 @@ export function TelegramView() {
           )}
         </div>
 
-        {/* Hidden while drilled into a subagent — the drill-in supplies the
-            scoped composer, so the telegram composer would be a second input. */}
-        {!subOpen && (
-          <div className="cdx-tg__composer">
+        <div className="cdx-tg__composer">
+            <BackgroundCommandsStrip taskId={tgTasks[tgTasks.length - 1]?.taskId} />
             <Composer
               workspace="telegram"
               onSend={(t, _ctx, atts) => send(t, atts)}
-              onBrowser={browserCtrl.open}
-              onWhiteboard={whiteboardCtrl.open}
               placeholder="Send a message through the Telegram workspace…"
               activity={activity}
               busy={runningTask !== undefined}
               onCancel={stopRunning}
             />
-          </div>
-        )}
+        </div>
       </section>
 
       <aside className="cdx-tg__side">

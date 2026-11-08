@@ -54,11 +54,13 @@ describe('agent workspace IPC wiring', () => {
     }
   })
 
-  it('the panel is reachable from the swarm surface', () => {
-    const panel = read('../renderer/main/views/swarm/SwarmPanel.tsx')
-    expect(panel).toContain('WorkspacePanel')
-    // The toggle that switches between the live graph and the workspaces.
-    expect(panel).toMatch(/surface/)
+  it('the workspaces panel is wired into the preload bridge', () => {
+    // The panel component was removed with the swarm surface; the IPC bridge
+    // that feeds it remains so the next surface can mount it unchanged.
+    const preload = read('../preload/index.ts')
+    expect(preload).toContain('listAgentWorkspaces')
+    expect(preload).toContain('promoteAgentWorkspace')
+    expect(preload).toContain('releaseAgentWorkspace')
   })
 
   it('the renderer view never carries an absolute filesystem path', () => {
@@ -139,14 +141,6 @@ describe('the loop detector, as the runtime uses it', () => {
     expect(orchestrator).toContain('FILE_SCOPE_VIOLATION')
   })
 
-  it('is passed to the swarm runner so the parallel path is guarded too', () => {
-    const swarm = read('../main/swarm/SwarmService.ts')
-    expect(swarm).toContain('loopDetector')
-    const runner = read('../main/swarm/AgentRunner.ts')
-    expect(runner).toContain('loopDetector')
-    // A blocked agent must mark its workspace blocked.
-    expect(swarm).toContain('onBlocked')
-  })
 })
 
 describe('the desktop call contract survives the android rebuild', () => {

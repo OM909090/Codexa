@@ -148,12 +148,13 @@
 }
 .cdx-mkt__body::-webkit-scrollbar-thumb,
 .cdx-mkt__list::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.12);
+      background: transparent;
   border-radius: 9999px;
+  transition: background 0.28s ease;
 }
 .cdx-mkt__body::-webkit-scrollbar-thumb:hover,
 .cdx-mkt__list::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.22);
+    background: rgba(255, 255, 255, 0.28);
 }
 
 .cdx-mkt__bar {
@@ -683,4 +684,11 @@
   white-space: nowrap;
   max-width: 46%;
   font-family: var(--cdx-font-mono, monospace);
+}
+
+/* Auto-hide scrollbar for MarketplaceView.css panels — reveal on hover only */
+
+.cdx-mkt__body,
+.cdx-mkt__list:hover::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.22);
 }

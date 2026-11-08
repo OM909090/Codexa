@@ -29,8 +29,11 @@ export const NVIDIA_BASE_URL = 'https://integrate.api.nvidia.com/v1'
 
 /**
  * OpenCode (Console/inference) default endpoint. The official model catalog
- * (`GET /models`, keyless, bare `{id, created, owned_by}` records — 84 models,
- * 10 `*-free` at last probe) and per-family chat paths (`/chat/completions`,
+ * (`GET /models`, keyless — 82 models on 2026-11-09, 11 of them `*-free`)
+ * carries full capability metadata (`limit.context`, `modalities.input`,
+ * `capabilities.reasoning`, `cost`) which Codexa's parser reads directly
+ * (see modelRegistry.ts); models.dev lists a wider 51 free models including
+ * the stealth-tier ids. Per-family chat paths (`/chat/completions`,
  * `/messages`, `/responses`, `/systemone`) live under this base. Chat requires
  * a Console Bearer key (free models bill $0); keyless chat is rejected with
  * `FreeTierError` (free tier only from within OpenCode). Model ids are bare
@@ -43,8 +46,10 @@ export const OPENCODE_BASE_URL = 'https://opencode.ai/inference/v1'
  * Provider kind. 'nvidia' pins the base URL to NVIDIA NIM and permits curated
  * per-model context/capabilities (NIM advertises none over /models).
  * 'opencode' targets OpenCode's inference endpoint directly: the keyless
- * `/models` catalog returns bare records, so the shared FRONTIER registry
- * fills vision/reasoning/context — never hardcoded per-model windows. 'custom'
+ * `/models` catalog advertises limit/modalities/reasoning/cost, which Codexa
+ * reads directly; the shared FRONTIER registry only fills what the endpoint
+ * doesn't report (and answers for the `oc/` gateway tier, which sets its own
+ * caps) — never hardcoded per-model windows. 'custom'
  * is any other OpenAI/Anthropic-compatible endpoint whose real model data is
  * FETCHED, never hardcoded, falling back to 200K when unknown.
  */
@@ -74,10 +79,10 @@ export const ProviderSettings = z.object({
   temperature: z.number().min(0).max(2).default(0.7),
   reasoningEffort: ReasoningEffort.default('off'),
   /**
-   * Optional cheaper/faster model for SUBAGENTS (mapper/analyzer/fixer/verifier
-   * swarm agents). Empty = use the main `model`. Tiering lets the
-   * orchestrator keep a strong model for planning/synthesis while focused,
-   * tool-driven subagents run on something faster/cheaper.
+   * Optional cheaper/faster model for delegated helper agents. Empty = use the
+   * main `model`. Tiering lets the orchestrator keep a strong model for
+   * planning/synthesis while focused, tool-driven helpers run on something
+   * faster/cheaper.
    */
   subAgentModel: z.string().default(''),
   /**

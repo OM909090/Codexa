@@ -642,17 +642,11 @@ export function createWebSearchTools(
   const webSearch: Tool = {
     name: 'parallel_web_search',
     description:
-      'Search the live web over 70+ engines (Google, Bing, DuckDuckGo, Brave, GitHub, Reddit, YouTube, …) via ' +
-      'a self-hosted SearXNG instance — free and unlimited. WHEN: you need current or external information; run ' +
-      'as many searches as the task needs. Pass an array to `queries` to run several IN PARALLEL; use `query` ' +
-      'for a single one. Results are RE-RANKED by relevance + recency boost and tagged with publication dates, ' +
-      'thumbnails, and categories ("general", "news", "images", "videos", "science", "it"). ' +
-      'When presenting findings to the user, format them as a structured, rich multimedia deck with direct links, ' +
-      'image/thumbnail previews, dates, and concise summaries rather than raw text. ' +
-      'RETURNS: per query, a ranked, de-duplicated deck (title, date, thumbnail, source, URL, snippet). ' +
-      'Each visual hit also carries the FULL image on an "Image:" line — post that URL with `post_media` to ' +
-      'SHOW the picture in your answer instead of only linking to it. ' +
-      'Snippets are summaries — call web_extract on a promising URL for the exact page content.',
+      'Search the live web via self-hosted SearXNG (free, unlimited). Use for current/external info. ' +
+      'Pass `queries` array for parallel searches (`query` = single). Re-ranked + tagged with dates ' +
+      'and categories (general/news/images/videos/science/it). Present findings as a structured deck ' +
+      'with links + previews, not raw text; post visual hits via `post_media`. Call `web_extract` ' +
+      'for exact page content.',
     workspaces: 'all',
     destructive: false,
     parallelSafe: true,

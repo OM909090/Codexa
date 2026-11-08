@@ -43,13 +43,15 @@ const MAX_REMEMBERED = 12
  * reply could come back through the microphone and be answered as though the user
  * had said it.
  *
- * `\p{L}\p{N}` keeps letters and digits of every script and drops punctuation,
- * which is what the guard wanted in the first place.
+ * `\p{L}\p{N}\p{M}` keeps letters, digits of every script AND the combining marks
+ * (matras, virama, accents) that are part of a letter in abugidas like Devanagari.
+ * Stripping those marks is not cosmetic: "काम" (work) and "कम" (less) both
+ * collapse to "कम", so the assistant's "काम" would silence the user's "कम".
  */
 export function normalizeForEcho(s: string): string {
   return s
     .toLowerCase()
-    .replace(/[^\p{L}\p{N}' ]/gu, '')
+    .replace(/[^\p{L}\p{N}\p{M}' ]/gu, '')
     .replace(/\s+/g, ' ')
     .trim()
 }

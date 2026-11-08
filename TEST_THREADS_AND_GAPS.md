@@ -292,6 +292,16 @@ the same threat as an unauthorised sender.
 
 ---
 
+**+ plugin-cluster test sweep:** `echoGuard.ts`, `transcriptGuards.ts`, `previewText.ts`,
+`PiperPlugin.ts` (`safePiperVoice`), `KokoroPlugin.ts` (voice-id validation, Hindi/Latin routing),
+`workerPrelude.ts` (PARENT_WATCHDOG) — 43 new assertions in `src/__tests__/voice-plugin-cluster.test.ts`,
+all green. **Real defect fixed:** `normalizeTranscript` and `normalizeForEcho` stripped Unicode combining
+marks (`\p{M}`), collapsing every Devanagari word onto its consonant skeleton (काम≡कम) — i.e. the
+bilingual Hindi path never actually matched echo/noise on its own script. Both regexes now keep `\p{M}`.
+### D3 — MEDIUM · Voice event mismatch floods the log and burns rotation budget
+
+**OUTCOME: FIXED 2026-11-08.** The line-handler now only logs a WARNING when a live voice turn is awaiting its reply and the mismatched id genuinely disagrees with `t.runId` AND that turn is still running; everything else stays at debug. Covered by the live-voice/bus-wiring suites. (Note: the observed evidence `want:"(no turn)"` could only arise with `t` null, by which point the handler had already returned — the true flood was `want≠got` lines while awaiting a reply.)
+
 ### D3 — MEDIUM · Voice event mismatch floods the log and burns rotation budget
 
 **Where:** `src/main/voice/LiveVoiceEngine.ts:552-563`
@@ -455,6 +465,9 @@ so it is not in any commit and would be lost on a clean checkout.
 
 ### 5.6 Environment-dependent tests are not gated
 
+**FIXED 2026-11-08 (see follow-up note).** The gate now requires both the venv
+and the Piper voice file (`hasVenv && hasPiper`); the suite is deterministic.
+
 8 tests skip silently. `voice-benchmark.e2e.test.ts` skips if no venv exists
 but **fails** if a venv exists without Piper — the inverse of what you want:
 
@@ -477,16 +490,16 @@ the machine. The Android contract-parity tests (5 of them) skip when
 |---|---|---|---|
 | 1 | Add `@vitest/coverage-v8` to `devDependencies`, add `--coverage` to the CI test step, and add `src/renderer/**` + `src/preload/**` to the coverage scope | S | §5.1, §5.2 — makes every other gap *visible* |
 | 2 | Wire `scripts/code-editor-e2e.mjs` **and** `scripts/app-surface-e2e.mjs` into CI under `xvfb-run` | M | §5.3 — both defects in this report would have been caught |
-| 3 | Fix D1: attach an `'error'` listener to the `wss` (or keep the HTTP `'error'` listener alive) so the port conflict rejects the promise instead of throwing | S | D1 |
+| 3 | Fix D1: attach an `'error'` listener to the `wss` (or keep the HTTP `'error'` listener alive) so the port conflict rejects the promise instead of throwing | S | D1 — **fixed 2026-11-08** (`CallGatewayServer.ts` attaches the listener) |
 | 4 | Fix D2: cap concurrent WhatsApp media downloads in the renderer; make the IpcGuard lockout per-channel, or exclude rate denials from the lockout counter | S-M | D2 |
 | 5 | Commit `src/renderer/main/lib/waMediaCache.ts` (currently untracked) and add the concurrency cap it does not yet provide | S | D2 |
-| 6 | Downgrade the D3 warning to `debug`, or warn only when a voice turn was actually expected | S | D3 |
+| 6 | Downgrade the D3 warning to `debug`, or warn only when a voice turn was actually expected | S | D3 — **fixed 2026-11-08** (`LiveVoiceEngine.ts` — debug; mismatch only suspicious when a spoken reply is awaited) |
 | 7 | Fix D4: catch the `git rev-parse` exit-128 case and return the clean non-repo shape | S | D4 |
 | 8 | Add `jsdom` + `@testing-library/react` and write behavioural tests for `CommandPalette`, `AskModal`, `ErrorBoundary`, `Toast`, `useApprovals` | M | §5.2 — the approval interlock is the app's main safety surface |
 | 9 | Add a behavioural test for `src/preload/index.ts` (mock `electron` and assert the exposed surface matches `CodexaApi`) | S | §5.2 |
 | 10 | Restore coverage for `main/knowledge/KnowledgeGateway.ts` (orphaned when its test was deleted) | S | §5.5 |
 | 11 | Add tests for the untested clusters: DB repositories, voice plugins, documents, search, remotion | L | §5.4 |
-| 12 | Make `voice-benchmark.e2e.test.ts` skip when the engine is unavailable (not only when the venv is missing), so the suite is deterministic | S | §5.6 |
+| 12 | Make `voice-benchmark.e2e.test.ts` skip when the engine is unavailable (not only when the venv is missing), so the suite is deterministic | S | §5.6 — **fixed 2026-11-08** (skips unless venv **and** Piper voice file both exist) |
 | 13 | Remove `src/main/calls/drive-incoming.tmp.ts` (a 104-line scratch file whose own header says "deleted after the drive test") | S | hygiene |
 
 ---

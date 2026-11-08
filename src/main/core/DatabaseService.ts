@@ -236,9 +236,8 @@ export class DatabaseService implements IDatabaseService {
     // (messages(session_id, created_at), sessions(workspace, created_at),
     // usage_events(session_id)). The shared `IF NOT EXISTS` block only runs when the
     // version is behind, so the bump is what applies them to an existing install.
-    // 28: SUBAGENT SESSIONS — `sessions.parent_session_id/agent_id/agent_role` plus
-    // the `swarm_trace` table, so a subagent has a real (nested) session identity
-    // and its transcript, including the model's thinking, survives a restart.
+    // 28: CHILD SESSIONS — `sessions.parent_session_id/agent_id/agent_role`, so
+    // a delegated task has a real (nested) session identity that survives a restart.
     // 29: MCP CAPABILITY DISCOVERY — the `mcp_registry` + `mcp_registry_sync`
     // cache (so discovery is offline-capable and the registry is never a live
     // dependency of an agent turn) plus per-install health/provenance columns on
@@ -270,7 +269,15 @@ export class DatabaseService implements IDatabaseService {
     // and embedding-job queue for the unified KG/memory-book/multimodal/cloud
     // embeddings architecture. All tables are new; no existing table is
     // altered, so upgrading never touches chat history or the existing graph.
-    const SCHEMA_VERSION = 37
+    // 40: REMOVE THE RETIRED MULTI-AGENT ORCHESTRATION TABLES. The swarm runtime
+    // and the earlier orchestration snapshot store behind it are gone from the
+    // codebase; their tables are DROPPED here (`swarm_runs`, `swarm_agents`,
+    // `swarm_doc`, `swarm_messages`, `swarm_trace`, `subagent_results`, and
+    // `orch_runs`/`orch_slices`/`orch_edges`/`orch_findings`). Child sessions
+    // were excluded from every list path, so they were already unreachable;
+    // dropping removes the dead rows cleanly. Nothing else is touched — chat
+    // history, KG, episodes and usage are preserved.
+    const SCHEMA_VERSION = 40
     /**
      * Schema version the one-off post-migration VACUUM belongs to.
      *
@@ -677,7 +684,7 @@ export class DatabaseService implements IDatabaseService {
       );
 
       -- Shared artifact store (v7, additive): the durable hand-off surface for
-      -- subagents. Instead of dumping large text between agents, work is written
+      -- helper agents. Instead of dumping large text between agents, work is written
       -- once as a named artifact (latest version kept) and referenced by name,
       -- scoped to the conversation. Purely additive — never touches history.
       CREATE TABLE IF NOT EXISTS artifacts (
@@ -711,24 +718,6 @@ export class DatabaseService implements IDatabaseService {
         superseded_at INTEGER NOT NULL
       );
 
-      -- Per-subagent results (v13, section 2.18). One row per subagent's FINAL
-      -- outcome from a settled spawn_subagents batch, keyed by parent_task_id so
-      -- a parent's individual per-node results survive beyond the aggregate
-      -- summary string and can be audited later. files_touched holds a JSON
-      -- array. Purely additive -- empty on upgrade; the aggregate summary +
-      -- spawnBatchDetailed results are unchanged (this store is in ADDITION).
-      CREATE TABLE IF NOT EXISTS subagent_results (
-        id             TEXT PRIMARY KEY,
-        parent_task_id TEXT NOT NULL,
-        sub_agent_id   TEXT NOT NULL,
-        role           TEXT,
-        title          TEXT,
-        status         TEXT,
-        summary        TEXT,
-        files_touched  TEXT,
-        error          TEXT,
-        created_at     INTEGER NOT NULL
-      );
 
       CREATE INDEX IF NOT EXISTS idx_messages_session ON messages (session_id);
       CREATE INDEX IF NOT EXISTS idx_sessions_created ON sessions (created_at);
@@ -750,7 +739,6 @@ export class DatabaseService implements IDatabaseService {
       CREATE UNIQUE INDEX IF NOT EXISTS idx_artifacts_scope_name ON artifacts (scope, name);
       CREATE INDEX IF NOT EXISTS idx_artifacts_scope ON artifacts (scope, updated_at);
       CREATE INDEX IF NOT EXISTS idx_artifact_versions_scope_name ON artifact_versions (scope, name, version);
-      CREATE INDEX IF NOT EXISTS idx_subagent_results_parent ON subagent_results (parent_task_id, id);
 
       -- Marketplace registry (v8, additive): installed MCP servers + skills.
       -- Metadata store only — installing an MCP server records its launch spec
@@ -909,15 +897,15 @@ export class DatabaseService implements IDatabaseService {
     // load as plain text (back-compat).
     this.addColumnIfMissing('messages', 'meta', 'TEXT')
 
-    // 27 → 28: SUBAGENT SESSIONS. A subagent is no longer an anonymous in-memory
-    // record — it owns a real session row parented to the master session that
-    // launched it, so it can be navigated into, resumed, and restored after a
-    // restart.
+    // 27 → 28: CHILD SESSIONS. A delegated task is no longer an anonymous
+    // in-memory record — it owns a real session row parented to the master
+    // session that launched it, so it can be navigated into, resumed, and
+    // restored after a restart.
     //
     // `parent_session_id` is what keeps this from leaking everywhere else: the
     // sidebar, `latestForWorkspace`, and the boot restore all filter on
     // `parent_session_id IS NULL`, so a workspace still has exactly ONE top-level
-    // session and a busy subagent can never win the "resume this on restart" race
+    // session and a busy child can never win the "resume this on restart" race
     // against the master that owns it.
     //
     // Deliberately NOT a foreign key with ON DELETE CASCADE via ALTER TABLE:
@@ -926,7 +914,7 @@ export class DatabaseService implements IDatabaseService {
     // copy-and-swap for a nullable pointer. Deleting a master instead cascades in
     // `SessionService.deleteSession`, which already owns the multi-table cleanup.
     this.addColumnIfMissing('sessions', 'parent_session_id', 'TEXT')
-    // The subagent's id within its swarm run, and its role label. Stored on the
+    // The delegated task's id within its run, and its role label. Stored on the
     // session so the drill-in breadcrumb and the resume path can identify the
     // agent WITHOUT a live run in memory — which is exactly the post-restart case.
     this.addColumnIfMissing('sessions', 'agent_id', 'TEXT')
@@ -1126,73 +1114,6 @@ export class DatabaseService implements IDatabaseService {
       log.warn('kg_nodes_fts unavailable (fts5 not compiled in); using LIKE fallback', err)
     }
 
-    // 8 → 9: multi-agent orchestration knowledge base (v9, additive). One
-    // run row per Swarm analysis over a project root, plus its slices,
-    // dependency edges, and findings. Purely additive — a run is a disposable
-    // snapshot the user can clear at will; nothing here touches chat history.
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS orch_runs (
-        id            TEXT PRIMARY KEY,
-        workspace     TEXT,
-        root          TEXT,
-        goal          TEXT,
-        phase         TEXT,
-        total_files   INTEGER DEFAULT 0,
-        total_loc     INTEGER DEFAULT 0,
-        slice_count   INTEGER DEFAULT 0,
-        finding_count INTEGER DEFAULT 0,
-        report        TEXT,
-        created_at    INTEGER,
-        updated_at    INTEGER
-      );
-
-      CREATE TABLE IF NOT EXISTS orch_slices (
-        id         TEXT PRIMARY KEY,
-        run_id     TEXT,
-        name       TEXT,
-        path       TEXT,
-        file_count INTEGER DEFAULT 0,
-        loc        INTEGER DEFAULT 0,
-        fan_in     INTEGER DEFAULT 0,
-        status     TEXT,
-        summary    TEXT
-      );
-
-      CREATE TABLE IF NOT EXISTS orch_edges (
-        run_id TEXT,
-        src    TEXT,
-        dst    TEXT,
-        weight INTEGER DEFAULT 1
-      );
-
-      CREATE TABLE IF NOT EXISTS orch_findings (
-        id         TEXT PRIMARY KEY,
-        run_id     TEXT,
-        slice_id   TEXT,
-        severity   TEXT,
-        category   TEXT,
-        title      TEXT,
-        file       TEXT,
-        line       INTEGER,
-        status     TEXT,
-        created_at INTEGER
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_orch_slices_run   ON orch_slices (run_id);
-      CREATE INDEX IF NOT EXISTS idx_orch_edges_run    ON orch_edges (run_id);
-      -- Composite lookup/dedupe index on the edge identity tuple. Intentionally
-      -- NON-unique: OrchestrationRepository.saveEdges does a plain INSERT (no
-      -- OR IGNORE / UPSERT) after DELETE-by-run, so a run legitimately may hold
-      -- repeated (run_id,src,dst) tuples with different weights — a UNIQUE index
-      -- would throw and break existing inserts. See CROSS_TERRITORY_NEEDS for
-      -- the UNIQUE/PK gap that requires a repository-side OR IGNORE change first.
-      CREATE INDEX IF NOT EXISTS idx_orch_edges_run_src_dst ON orch_edges (run_id, src, dst);
-      CREATE INDEX IF NOT EXISTS idx_orch_findings_run ON orch_findings (run_id);
-      -- orch_runs.latestRun() sorts by created_at; per-workspace filtering and
-      -- the workspace column both benefit from this composite index.
-      CREATE INDEX IF NOT EXISTS idx_orch_runs_workspace ON orch_runs (workspace, created_at);
-    `)
-
     // 16 → 17: knowledge-graph provenance uniqueness. The idle extractor
     // re-mirrors unchanged entities every pass, so kg_node_sources had grown
     // ~400× with byte-identical rows (one per pass per contact/memory). Collapse
@@ -1245,112 +1166,28 @@ export class DatabaseService implements IDatabaseService {
       CREATE INDEX IF NOT EXISTS idx_agent_comm_created ON agent_comm (created_at);
     `)
 
-    // 25 → 26: the swarm. Multi-agent work on the Code workspace's open project:
-    // one run row per project directory worked, one row per agent, the shared
-    // append-only progress document, and the message log the panel animates.
-    // Purely additive — empty on upgrade, and never touches chat history. The
-    // live run is authoritative in memory; these tables exist so a reopened panel
-    // can still answer "what did the swarm do and why" after a restart.
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS swarm_runs (
-        id         TEXT PRIMARY KEY,
-        root       TEXT,
-        goal       TEXT,
-        status     TEXT,
-        task_id    TEXT,
-        file_count INTEGER DEFAULT 0,
-        loc        INTEGER DEFAULT 0,
-        created_at INTEGER,
-        updated_at INTEGER
-      );
-
-      CREATE TABLE IF NOT EXISTS swarm_agents (
-        id            TEXT PRIMARY KEY,
-        run_id        TEXT NOT NULL,
-        -- The agent's own nested chat session (v28). A swarm agent id is only
-        -- unique WITHIN its run ('a1', 'a2', ...), so the link is stored here
-        -- rather than resolved by agent id, which would collide across runs.
-        session_id    TEXT,
-        role          TEXT,
-        task          TEXT,
-        scope         TEXT,
-        status        TEXT,
-        depends_on    TEXT,
-        capabilities  TEXT,
-        tools         TEXT,
-        steps         INTEGER DEFAULT 0,
-        tokens_in     INTEGER DEFAULT 0,
-        tokens_out    INTEGER DEFAULT 0,
-        cost_usd      REAL    DEFAULT 0,
-        files_read    TEXT,
-        files_written TEXT,
-        doc_writes    INTEGER DEFAULT 0,
-        summary       TEXT,
-        error         TEXT,
-        started_at    INTEGER,
-        ended_at      INTEGER
-      );
-
-      -- The shared progress document. Append-only by design: a mutable document
-      -- shared by concurrent agents is a lost-update bug, and the history IS the
-      -- progress record. (run_id, rev) is UNIQUE: rev is one monotonic counter
-      -- per run and is what every agent awareness cursor compares against, so a
-      -- duplicate would make "what have I not seen yet" ambiguous. Writes use
-      -- INSERT OR IGNORE, so the constraint dedupes rather than throwing.
-      CREATE TABLE IF NOT EXISTS swarm_doc (
-        id      TEXT PRIMARY KEY,
-        run_id  TEXT NOT NULL,
-        section TEXT,
-        author  TEXT,
-        title   TEXT,
-        body    TEXT,
-        refs    TEXT,
-        rev     INTEGER NOT NULL,
-        at      INTEGER
-      );
-
-      CREATE TABLE IF NOT EXISTS swarm_messages (
-        id      TEXT PRIMARY KEY,
-        run_id  TEXT NOT NULL,
-        from_id TEXT,
-        to_id   TEXT,
-        kind    TEXT,
-        text    TEXT,
-        at      INTEGER
-      );
-
-      -- One agent's own transcript (v28). Previously the ONLY copy of a
-      -- subagent's reasoning, tool calls and results lived in an in-memory Map
-      -- capped at 300 entries — so a restart erased everything the agent had
-      -- thought and done, and drilling into it afterwards showed an empty panel.
-      -- The 'thought' rows are what makes the model's THINKING survive a restart.
-      --
-      -- Append-only and keyed by (agent_id, at): a transcript is a history, and
-      -- the panel reads it in time order for exactly one agent.
-      CREATE TABLE IF NOT EXISTS swarm_trace (
-        id       TEXT PRIMARY KEY,
-        run_id   TEXT NOT NULL,
-        agent_id TEXT NOT NULL,
-        kind     TEXT,
-        text     TEXT,
-        tool     TEXT,
-        is_error INTEGER DEFAULT 0,
-        at       INTEGER
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_swarm_agents_run   ON swarm_agents (run_id);
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_swarm_doc_run_rev ON swarm_doc (run_id, rev);
-      CREATE INDEX IF NOT EXISTS idx_swarm_messages_run ON swarm_messages (run_id, at);
-      CREATE INDEX IF NOT EXISTS idx_swarm_runs_created ON swarm_runs (created_at);
-      CREATE INDEX IF NOT EXISTS idx_swarm_trace_agent  ON swarm_trace (agent_id, at);
-      CREATE INDEX IF NOT EXISTS idx_swarm_trace_run    ON swarm_trace (run_id);
-    `)
-
-      // 27 → 28 for installs that already had `swarm_agents` from v26. Placed
-      // AFTER the CREATE above so a fresh install has the table to alter — an
-      // ALTER against a missing table throws, and `addColumnIfMissing` rethrows to
-      // roll the migration back, which would have made boot fail outright.
-      this.addColumnIfMissing('swarm_agents', 'session_id', 'TEXT')
+    // 25 → 28: RETIRED in v40 — the swarm DDL (25→26) and its v28 session_id
+    // link were removed with the runtime; the v40 step below drops the tables
+    // from existing installs.
+      // 39 → 40: DROP THE RETIRED ORCHESTRATION TABLES. The old multi-agent
+      // runtime (and the even older orchestration snapshot store behind it) is
+      // gone from the codebase; leaving its tables behind would be a schema that
+      // only exists to confuse. `DROP TABLE IF EXISTS` is safe in both
+      // directions — on a fresh install these never existed, so it is a no-op.
+      if (current < 40) {
+        this.db.exec(`
+          DROP TABLE IF EXISTS swarm_trace;
+          DROP TABLE IF EXISTS swarm_messages;
+          DROP TABLE IF EXISTS swarm_doc;
+          DROP TABLE IF EXISTS swarm_agents;
+          DROP TABLE IF EXISTS swarm_runs;
+          DROP TABLE IF EXISTS subagent_results;
+          DROP TABLE IF EXISTS orch_findings;
+          DROP TABLE IF EXISTS orch_edges;
+          DROP TABLE IF EXISTS orch_slices;
+          DROP TABLE IF EXISTS orch_runs;
+        `)
+      }
 
       // 30 → 31: RETIRE THE CONTENT STUDIO WORKSPACE. Its rows are relabelled to
       // `assistant` (never deleted): the conversations, knowledge, episodes and
@@ -1617,6 +1454,20 @@ export class DatabaseService implements IDatabaseService {
         ON ukg_embed_jobs (record_kind, record_ref, provider, model, dim);
       CREATE INDEX IF NOT EXISTS idx_ukg_embed_status ON ukg_embed_jobs (status, next_run_at);
 
+      -- Telegram's relay outbox (v38, additive). The WhatsApp bridge has a
+      -- durable outbox; Telegram's was in-memory only, so a restart mid-outage
+      -- silently dropped replies that had already exhausted their retries.
+      -- Chat ids are numeric Telegram ids (not contacts), so a per-chat FIFO
+      -- queue is keyed by chat_id. Purely additive — empty on upgrade.
+      CREATE TABLE IF NOT EXISTS telegram_outbox (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        chat_id    TEXT NOT NULL,
+        text       TEXT NOT NULL,
+        position   INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_telegram_outbox_chat_id ON telegram_outbox (chat_id, position, id);
+
       -- Agent workspace allocations (v37, additive): one row per coding task
       -- that received a dedicated Git worktree for parallel agent isolation.
       -- Persisted so worktree state survives an app restart and the integration
@@ -1651,7 +1502,32 @@ export class DatabaseService implements IDatabaseService {
       // install. An entry filed inside a BRANCH (a contested alternative reading)
       // rather than on its canonical line; NULL means an ordinary entry.
       this.addColumnIfMissing('ukg_ml_entries', 'branch_id', 'TEXT')
-
+      // 38 -> 39: WHATSAPP PROXY ATTRIBUTION (spec .kiro/specs/whatsapp-proxy §2.1).
+      // `whatsapp_messages` previously stored the sender implicitly (agent vs owner
+      // via `origin`, everyone else via the `text` prefix) — the proxy could not tell
+      // its own sends from the owner's phone-typed words on legacy rows, and group
+      // member server (@lid vs @s.whatsapp.net) was re-guessed per turn. These columns
+      // record the fact once, at write time, so restart rehydration is exact.
+      this.addColumnIfMissing('whatsapp_messages', 'sender_jid', 'TEXT')
+      this.addColumnIfMissing('whatsapp_messages', 'sender_name', 'TEXT')
+      this.addColumnIfMissing('whatsapp_messages', 'author_kind', "TEXT DEFAULT 'unknown'")
+      this.db.exec(
+        `CREATE INDEX IF NOT EXISTS idx_wa_messages_author
+           ON whatsapp_messages (jid, author_kind)`
+      )
+      // Group roster (subject + participant JSON) persisted so member resolution and
+      // cards survive restart without a network round-trip.
+      this.addColumnIfMissing('whatsapp_contacts', 'roster_json', 'TEXT')
+      // Extraction high-water mark for the deterministic capture pass (§2.4). One row
+      // per thread; replay on boot only touches rows past the cursor.
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS wa_capture_cursor (
+          jid        TEXT PRIMARY KEY,
+          last_wa_id TEXT,
+          last_ts    INTEGER NOT NULL DEFAULT 0,
+          updated_at INTEGER NOT NULL
+        );
+      `)
       this.db.pragma(`user_version = ${SCHEMA_VERSION}`)
     }
     })

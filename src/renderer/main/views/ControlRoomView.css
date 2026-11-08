@@ -28,12 +28,13 @@
 }
 .cdx-cr::-webkit-scrollbar-thumb,
 .cdx-cr__list::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.12);
+      background: transparent;
   border-radius: 9999px;
+  transition: background 0.28s ease;
 }
 .cdx-cr::-webkit-scrollbar-thumb:hover,
 .cdx-cr__list::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.22);
+    background: rgba(255, 255, 255, 0.28);
 }
 
 /* ── Floating Header Bar ─────────────────────────────────────────────────── */
@@ -466,4 +467,11 @@ button.cdx-cr__sched-ws:hover {
 .cdx-cr__sched-ws--active {
   border-color: rgba(167, 139, 250, 0.6);
   background: rgba(167, 139, 250, 0.12);
+}
+
+/* Auto-hide scrollbar for ControlRoomView.css panels — reveal on hover only */
+
+.cdx-cr,
+.cdx-cr__list:hover::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.22);
 }

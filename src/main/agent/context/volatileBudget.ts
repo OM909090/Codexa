@@ -175,7 +175,7 @@ export function initialContextBudgetFor(contextWindow: number): number {
  * {@link initialContextBudgetFor} stops binding (32_000 × 0.35 = 11.2k, above the
  * 10k target), i.e. exactly the point where the full prompt + lean tools fit
  * without crowding out history. Below it, the optional guidance layers
- * (device control, agent relay, self-wake, swarm) are replaced by one-line
+ * (device control, agent relay, self-wake) are replaced by one-line
  * pointers — the capabilities still exist and are still reachable via
  * `load_tools`, they are simply not documented up front.
  */

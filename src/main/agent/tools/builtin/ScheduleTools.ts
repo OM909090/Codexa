@@ -47,15 +47,11 @@ export function createScheduleTools(scheduler: IScheduler): Tool[] {
       const conversationId =
         typeof input.__conversationId === 'string' && input.__conversationId ? input.__conversationId : undefined
       // Who scheduled this wake (the scheduling turn) — the Control Room "who" audit.
-      // Injected by the Orchestrator as __taskId; absent for swarm subagents (which
-      // carry __swarmAgentId instead) — both are recorded when present.
+      // Injected by the Orchestrator as __taskId — recorded when present.
       const creatorTaskId =
         typeof input.__taskId === 'string' && input.__taskId
           ? input.__taskId
-          : typeof (input as Record<string, unknown>).__swarmAgentId === 'string' &&
-              (input as Record<string, unknown>).__swarmAgentId
-            ? String((input as Record<string, unknown>).__swarmAgentId)
-            : undefined
+          : undefined
 
       if (action === 'list') {
         const wakes = scheduler.list(workspace)

@@ -12,8 +12,8 @@ import { pushToast } from './Toast'
  *
  * This is the long-term home of the timeline's tool card (moved here from
  * `MessageList`, which re-exports it so existing importers keep working).
- * One component renders every tool row in the main chat AND the subagent
- * drill-in, so a card can never drift between surfaces.
+ * One component renders every tool row in the main chat timeline, so a card
+ * can never drift between surfaces.
  *
  * Batch coverage: a multi-file `read_file` (`paths`) lists EVERY filename; a
  * batched `edit_many` (`edits: [{path,…}]`) lists every edited file the same
@@ -52,22 +52,21 @@ export const ToolCard = memo(function ToolCard({
    * Open the file the tool touched. The line (when known) is where the change
    * is, so the editor lands on it.
    */
-  onOpenFile?: (path: string, line?: number) => void
+  onOpenFile?: (path: string, line?: number, taskId?: string) => void
   /**
    * Open the REAL change behind a +N / -M badge. The tool id travels with the
    * request: the SAME file can be edited several times in one session, and
    * each edit has its own before/after — looking the change up by path alone
    * opens the FIRST edit of that file.
    */
-  onShowDiff?: (path: string, toolId?: string) => void
+  onShowDiff?: (path: string, toolId?: string, taskId?: string) => void
   taskId?: string
 }) {
   const [open, setOpen] = useState(false)
   const [reverting, setReverting] = useState(false)
   const [reverted, setReverted] = useState(false)
   const pending = item.result === undefined
-  // A subagent trace carries a pre-formatted label (its lines have no structured
-  // input to derive one from); everything else derives it from name + input.
+  // A pre-formatted label wins when present; otherwise derive from name + input.
   const { verb, target } = item.label ?? describeTool(item.name, item.input)
   const hasDetail = Object.keys(item.input).length > 0 || item.result !== undefined || (item.images?.length ?? 0) > 0
   // A batch `read_file` carries a `paths` array — surface EVERY filename in the
@@ -123,7 +122,7 @@ export const ToolCard = memo(function ToolCard({
       <button
         className="cdx-row__line"
         onClick={() => {
-          if (filePath && onOpenFile) onOpenFile(filePath, changedLine)
+          if (filePath && onOpenFile) onOpenFile(filePath, changedLine, taskId)
           if (hasDetail) setOpen((v) => !v)
         }}
         aria-expanded={open}
@@ -144,10 +143,11 @@ export const ToolCard = memo(function ToolCard({
               path={item.diffs[0]?.path ?? ''}
               toolId={item.toolId}
               onShowDiff={onShowDiff}
+              taskId={taskId}
             />
           ) : (
             // A batch: the row carries the total, each file carries its own.
-            <DiffBadge added={totalAdded} removed={totalRemoved} path="" toolId={item.toolId} onShowDiff={onShowDiff} />
+            <DiffBadge added={totalAdded} removed={totalRemoved} path="" toolId={item.toolId} onShowDiff={onShowDiff} taskId={taskId} />
           ))}
         {canRevertFile && !pending && (
           <span
@@ -196,6 +196,7 @@ export const ToolCard = memo(function ToolCard({
                         path={d.path}
                         toolId={item.toolId}
                         onShowDiff={onShowDiff}
+                        taskId={taskId}
                       />
                     )}
                   </li>
@@ -239,13 +240,15 @@ function DiffBadge({
   removed,
   path,
   toolId,
-  onShowDiff
+  onShowDiff,
+  taskId
 }: {
   added: number
   removed: number
   path: string
   toolId?: string
-  onShowDiff?: (path: string, toolId?: string) => void
+  onShowDiff?: (path: string, toolId?: string, taskId?: string) => void
+  taskId?: string
 }) {
   const body = (
     <>
@@ -261,7 +264,7 @@ function DiffBadge({
       title={`Show what changed in ${basename(path)}`}
       onClick={(e) => {
         e.stopPropagation()
-        onShowDiff(path, toolId)
+        onShowDiff(path, toolId, taskId)
       }}
     >
       {body}
@@ -272,7 +275,7 @@ function DiffBadge({
 /**
  * Back-compat alias: `ToolRow` was the card's name when it lived in
  * `MessageList`. New code imports `ToolCard`; the alias keeps existing
- * importers (SubAgentSession) working until they migrate.
+ * importers working until they migrate.
  */
 export const ToolRow = ToolCard
 

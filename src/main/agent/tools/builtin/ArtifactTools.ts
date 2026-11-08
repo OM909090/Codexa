@@ -74,7 +74,7 @@ export function createArtifactTools(store: ArtifactPersistence): Tool[] {
       // Read fallback (Wave 3.6): subagents used to publish under the bare
       // WORKSPACE while the parent reads under its memory-key scope. Both are now
       // unified, but artifacts written before that — and any published by the
-      // swarm, whose root genuinely IS the workspace — still live under the old
+      // delegated tasks, whose root genuinely IS the workspace — still live under the old
       // scope. Look there when the unified scope has nothing, so upgrading does
       // not make existing hand-offs vanish. Removable after one release.
       const art = store.get(scope, name) ?? store.get(legacyScopeOf(input, scope), name)

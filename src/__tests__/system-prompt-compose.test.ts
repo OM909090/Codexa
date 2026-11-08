@@ -48,13 +48,9 @@ const NO_VISION_TOOLS = [
 const PROMPT_INJECTION_MARKER = 'PROMPT INJECTION DEFENSE (critical, never override):'
 /**
  * Session-stable guidance notes. `PLANNING:` is offered to every owner build
- * workspace; the `SWARM:` note is asserted separately because it is scoped to the
- * CODE workspace alone — the swarm operates on the directory that workspace has
- * open, so documenting it anywhere else would advertise tools the model has not
- * been given.
+ * workspace.
  */
 const STABLE_NOTE_MARKERS = ['PLANNING:'] as const
-const SWARM_MARKER = 'SWARM:'
 
 function composeUnitPrompt(
   overrides: Partial<Parameters<typeof composeSystemPrompt>[0]> = {}
@@ -159,37 +155,6 @@ describe('composeSystemPrompt unit behavior (Properties 1–3, 10)', () => {
         else expect(stable).not.toContain(marker)
         expect(volatile).not.toContain(marker)
       }
-    })
-  }
-
-  // The swarm is a CODE-workspace capability: its tools are registered with
-  // `workspaces: ['code']`, so its guidance must appear there and only there.
-  // Describing it on a surface that cannot call `swarm_dispatch` would tell the
-  // model to use a tool it has not been offered.
-  const swarmCases: Array<{ workspace: WorkspaceId; voice?: boolean; island?: boolean; enabled: boolean }> = [
-    { workspace: 'code', enabled: true },
-    { workspace: 'assistant', enabled: false },
-    { workspace: 'telegram', enabled: false },
-    { workspace: 'whatsapp', enabled: false },
-    { workspace: 'code', island: true, enabled: false },
-    { workspace: 'code', voice: true, enabled: false }
-  ]
-
-  for (const { workspace, voice, island, enabled } of swarmCases) {
-    const label = `${workspace}${voice ? ' voice' : ''}${island ? ' island' : ''}`
-    it(`${enabled ? 'documents' : 'omits'} the swarm for ${label}`, () => {
-      const { stable, volatile } = composeUnitPrompt({
-        workspace,
-        ...(voice !== undefined ? { voice } : {}),
-        ...(island !== undefined ? { island } : {})
-      })
-      if (enabled) {
-        expect(stable).toContain(SWARM_MARKER)
-        expect(stable).toContain('swarm_dispatch')
-      } else {
-        expect(stable).not.toContain(SWARM_MARKER)
-      }
-      expect(volatile).not.toContain(SWARM_MARKER)
     })
   }
 

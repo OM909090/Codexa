@@ -6,7 +6,7 @@ import { LAZY_GROUPS } from '../tools/toolGroups'
  * The lazy tool groups as the prompt names them, GENERATED from {@link LAZY_GROUPS}
  * so the prompt cannot drift from the ids `load_tools` accepts. The hand-written
  * lists these replace had drifted: the full prompt named five of the eight groups
- * (never swarm, extras or skills), and the compact tier told small-window models
+ * (never extras or skills), and the compact tier told small-window models
  * to load a `desktop` group that does not exist — the id is `computer` — so a model
  * that followed it was refused.
  */
@@ -72,7 +72,7 @@ const LAZY_GROUP_IDS = LAZY_GROUPS.map((g) => g.id).join(', ')
  *                           voice. This is the layer that differs most per
  *                           surface, because the right answer genuinely inverts
  *                           between a desktop report and a WhatsApp reply.
- *  10. Capability layers (device / network / schedule / swarm / launch / data) —
+ *  10. Capability layers (device / network / schedule / launch / data) —
  *                           gated on tool presence.
  *
  * The rule that keeps this honest: NEVER document a tool a workspace has not
@@ -1266,7 +1266,7 @@ export interface ComposeSystemPromptInput {
    * in the ContextAssembler — never guessed here.
    *
    * The layers this drops are exactly the ones that DOCUMENT tools which are
-   * themselves lazily loaded (device control, agent relay, self-wake, swarm), so
+   * themselves lazily loaded (device control, agent relay, self-wake), so
    * nothing becomes unreachable: the tools still appear the moment `load_tools`
    * activates their group. What is lost is only the up-front description, which
    * on an 8K-window model is unaffordable — the full prompt plus the core tool
@@ -1283,7 +1283,7 @@ export interface ComposeSystemPromptInput {
    * the stable prompt — the voice main assistant's character + generated
    * capability manifest, or a background task's sandbox + reporting contract —
    * with the safety floor appended. The typed layers (workspace role, device
-   * guidance, planning, swarm, relay, …) are NOT composed: each documents tools
+   * guidance, planning, relay, …) are NOT composed: each documents tools
    * or conduct these roles do not have, and a prompt must never describe a tool
    * its reader cannot call. `volatile` (the main's TASKS block) leads the
    * per-turn suffix; the memory blocks follow as usual.
@@ -1315,15 +1315,14 @@ with its own instructions. Never tell your owner you cannot do something before 
  * WHAT THIS WORKSPACE CAN LAUNCH — the authoritative, per-workspace answer.
  *
  * WHY: the shared prompt necessarily describes capabilities generically, and the
- * lazy-group example used to name `swarm` for EVERY workspace even though swarm
- * tools are `workspaces: ['code']`. Asked to "launch a subagent", a non-code agent
- * would therefore either try an empty group or — worse — relay a message to the
- * code workspace asking IT to start a swarm, which is not what the owner meant and
- * is not that workspace's job. Contradictory instructions like that are exactly
- * what must not be taught to a workspace that cannot act on them.
+ * lazy-group example used to name `swarm` for EVERY workspace, teaching the model
+ * a capability it does not hold and — worse — encouraging it to relay a message
+ * asking some other workspace to spawn agents on its behalf, which is not what
+ * the owner meant. Contradictory instructions like that are exactly what must
+ * not be taught to a workspace that cannot act on them.
  *
- * So each workspace is told plainly: what parallel help it can start itself, what
- * it must NOT claim, and how to legitimately involve another workspace.
+ * So each workspace is told plainly: what it does itself, what it must NOT claim,
+ * and how to legitimately involve another workspace.
  *
  * The "do it yourself" clause in every branch is deliberate damping. Current models
  * delegate readily and will spawn an agent to run a search that a single grep would
@@ -1335,25 +1334,10 @@ peer-to-peer delegation, and the target decides how to do the work. Never instru
 
   if (workspace === 'code') {
     return `<parallel_work>
-WHAT YOU CAN LAUNCH — TWO DISTINCT THINGS, DO NOT CONFLATE THEM:
-
-  • SUBAGENTS — \`swarm_dispatch\` with a \`role\` plus \`task\` per agent. Each runs in ITS OWN context with its own
-    tool grant and its own private folder, and reports back to you. Their purpose is to PROTECT YOUR CONTEXT:
-    hand off focused investigation ("map how auth flows", "find every caller of X") so their reading never
-    enters your window and you receive only the findings. Launch as many as the work needs (1, 2, 10, 20);
-    several narrow agents beat one broad one.
-
-  • THE SWARM WORKING STYLE — the same dispatch, but preceded by \`swarm_map\` and driven by SCOPES (directory
-    clusters), with each agent owning one scope and writing only inside it. This is for a codebase far too
-    large to hold in one context.
-
-CHOOSE BY SIZE: a single file or a small change — do it yourself, no agents. A task spanning a few modules, or
-research you do not want to read in full — a handful of SUBAGENTS by role plus task. A repo-wide audit or
-migration, or an unfamiliar large codebase — \`swarm_map\` FIRST, then dispatch scope-owning agents.
-
-Delegation is not free: an agent costs a full round trip and returns a summary rather than the detail. If one
-search or one file read would answer the question, do that instead. When the owner says "launch a subagent",
-that means dispatch it YOURSELF; never ask another workspace to. ${relay}
+WHAT YOU CAN LAUNCH: no parallel agents right now. Do the work yourself, step by step — read the files, make the
+change, verify it. If a step fails, read the error and fix it rather than handing off.
+If the work ever outgrows one context, say so plainly and let the owner decide how to proceed rather than
+reaching for a tool you do not have. ${relay}
 </parallel_work>`
   }
 
@@ -1364,29 +1348,19 @@ that means dispatch it YOURSELF; never ask another workspace to. ${relay}
     // relay line is deliberately NOT appended: it documents a tool this surface
     // does not hold.
     return `<parallel_work>
-WHAT YOU CAN LAUNCH: nothing parallel — no subagents and no hand-offs to the owner's other agents here. Do the
-work yourself, step by step. Never tell the person you have spawned agents or started a swarm.
-Never instruct another workspace to spawn agents for you — you have no way to reach one from WhatsApp.
+WHAT YOU CAN LAUNCH: nothing parallel — no helper agents and no hand-offs to the owner's other agents here. Do the
+work yourself, step by step. Never tell the person you have spawned an agent.
+Never instruct another workspace to spawn an agent for you — you have no way to reach one from WhatsApp.
 </parallel_work>`
   }
 
   return `<parallel_work>
-WHAT YOU CAN LAUNCH: you CAN launch SUBAGENTS — \`swarm_dispatch\` with a \`role\` plus \`task\` per agent (load the
-\`swarm\` group first if its tools are not in your catalog yet). Each runs in ITS OWN context and reports back, so
-their reading never enters yours: hand off focused research or investigation and receive only the findings. That
-is how you take on work bigger than your context window. Launch as many as the work needs (1, 2, 10, 20);
-several narrow agents beat one broad one. Omit \`scope\` — you have no code project, so they run in this
-workspace's own data area.
-
-Delegation is not free: for a small task, or when one search or one file read would answer the question, just do
-it yourself.
-
-The SWARM WORKING STYLE is different: \`swarm_map\` plus scope-owning agents over a large CODEBASE. That belongs
-to the code workspace, and you must NOT message it asking for a swarm on your behalf — its agents target ITS
-codebase, not your work. ${relay}
+WHAT YOU CAN LAUNCH: no parallel agents right now. Do the work yourself, step by step. For a small task, or when
+one search or one file read would answer the question, just do it — delegation is never free.
+If the work genuinely needs several independent threads, say so plainly and ask the owner how they want it
+handled rather than claiming a capability you do not have. ${relay}
 </parallel_work>`
 }
-
 /**
  * HOW TO USE THE AGENT DATA AREA — taught to every workspace.
  *
@@ -1439,7 +1413,7 @@ Everything that must cross an agent boundary goes through SHARED so the handoff 
  * `{ stable, volatile }` split (context-optimization / KV-cache):
  *
  *   • `stable`   = the isolated per-workspace base (`promptFor`) + working-
- *     directory / planning / subagent / swarm notes. All depend ONLY on
+ *     directory / planning / notes. All depend ONLY on
  *     `(workspace, voice, island, cwd, compact)`, so `stable` does not change
  *     turn-to-turn and can carry the provider's prompt-cache breakpoint.
  *   • `volatile` = the per-turn capability note + the identity / skill /
@@ -1526,23 +1500,6 @@ results, task status) as JSON so the shape is unambiguous, progress notes as pla
 checkpoints you can return to.
 </planning>`
 
-  // The SWARM is documented ONLY for the code workspace, because that is the only
-  // place its tools exist: it operates on the directory the Code workspace has
-  // open. Describing it anywhere else would advertise tools the model cannot call.
-  const swarmNote =
-    workspace === 'code' && !voice && !island && !compact
-      ? `\n\n<swarm>
-SWARM: you can put several agents on this project at once when the work is too large to hold in one context — a
-repo-wide audit, an upgrade touching many modules, understanding an unfamiliar codebase. Call \`swarm_map\` first
-to see the project as SCOPES (directory clusters ranked by how many other scopes depend on them), then
-\`swarm_dispatch\` with 2–5 agents: give each ONE scope, ONE concrete task, and only the capabilities it needs
-(\`read\` and \`search\` by default; add \`write\` only if it must edit, \`shell\` only if it must run commands). Use
-\`dependsOn\` when an agent genuinely needs another's result. The agents coordinate through a shared progress
-document, not through you — you get each outcome with evidence of what it actually read and wrote. Anything
-small or single-file, do yourself.
-</swarm>`
-      : ''
-
   // Device-control guidance is appended for typed turns in workspaces that actually
   // have those tools. Owner surfaces (assistant/code/telegram) get the FULL
   // DEVICE_GUIDANCE (browser + desktop). WhatsApp has the embedded BROWSER but NOT
@@ -1576,15 +1533,15 @@ small or single-file, do yourself.
   // never concludes it lacks a capability it actually holds.
   //
   // Only added when something WAS dropped. The four compact-gated layers (device /
-  // relay / schedule / swarm) are all gated on `!voice && !island`, and every one of
-  // them excludes whatsapp — which has no desktop, relay, schedule or swarm tools —
+  // relay / schedule) are all gated on `!voice && !island`, and every one of them
+  // excludes whatsapp — which has no desktop, relay or schedule tools —
   // so those three surfaces drop nothing and must not be handed a pointer to
   // capabilities they do not have.
   const droppedAnyLayer = !voice && !island && workspace !== 'whatsapp'
   const compactPointer = compact && droppedAnyLayer ? `\n\n${COMPACT_CAPABILITY_POINTER}` : ''
 
-  // WHAT YOU CAN LAUNCH — per-workspace and authoritative, so "launch a subagent"
-  // resolves to the right capability instead of a cross-workspace misfire. Kept even
+  // WHAT YOU CAN LAUNCH — per-workspace and authoritative, so the owner's wording
+  // resolves to the right action instead of a cross-workspace misfire. Kept even
   // on the compact tier: it PREVENTS wasted turns, so it pays for itself.
   const launchNote = !voice && !island ? `\n\n${launchGuidanceFor(workspace)}` : ''
 
@@ -1616,7 +1573,6 @@ small or single-file, do yourself.
     deviceGuidance +
     cwdNote +
     planNote +
-    swarmNote +
     launchNote +
     dataNote +
     networkNote +

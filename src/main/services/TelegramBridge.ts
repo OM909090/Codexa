@@ -9,7 +9,7 @@ import { createLogger, logEvent } from '@shared/logger'
 import type { AgentEvent, ChannelHealth } from '@shared/types'
 import type { ChatAttachment } from '@shared/ipc'
 import { transcribe, DEFAULT_STT_MODEL } from '../voice/stt/SpeechToText'
-import type { IChatService, IConfigService, IEventBus, IProviderService, ITelegramService } from '../contracts'
+import type { IChatService, IConfigService, IEventBus, IProviderService, ITelegramService, TelegramPersistence } from '../contracts'
 import {
   handleModelCommand,
   renderContextReport,
@@ -439,7 +439,12 @@ export class TelegramBotService implements ITelegramService {
      *  `/context` commands. OPTIONAL so existing test doubles that construct the
      *  bridge with four arguments keep compiling; the commands degrade to a clear
      *  "not available" reply when it is absent rather than throwing mid-handler. */
-    private readonly provider?: IProviderService
+    private readonly provider?: IProviderService,
+    /** Durable relay outbox (F-12). When present, queued replies — the ones that
+     *  already exhausted their retries mid-outage — are persisted per chat and
+     *  restored on start, so a restart no longer silently drops them. Null/absent
+     *  keeps the pre-existing in-memory-only behaviour for tests/null-db builds. */
+    private readonly outboxStore?: TelegramPersistence | null
   ) {}
 
   /**
@@ -468,6 +473,11 @@ export class TelegramBotService implements ITelegramService {
   }
 
   async start(): Promise<void> {
+    // Restore the durable relay outbox FIRST, before any enabled/token checks —
+    // a restart mid-outage must not silently drop a reply the owner was waiting
+    // on (F-12). The in-memory outbox is restored from the store; flushing still
+    // waits for a live bot.
+    this.restoreOutbox()
     const tg = this.config.get().telegram
     if (!tg.enabled || !tg.botToken) {
       log.info('telegram disabled or no token; not starting')
@@ -487,6 +497,10 @@ export class TelegramBotService implements ITelegramService {
     // Issue a fresh pairing code when nothing is authorised yet (replaces the old
     // trust-on-first-use pairing — see `authorize`).
     this.ensurePairingCode()
+    // Re-seed any replies stranded by a previous outage BEFORE the first send so
+    // a restart mid-outage re-delivers them (F-12). No-op when the durable store
+    // is absent (tests/null-db) or the in-memory outbox already holds entries.
+    this.restoreOutbox()
 
     // Force the Telegram API client onto IPv4. On some networks the IPv6 route
     // to api.telegram.org is dead (verified: `curl -6` gets no connection while
@@ -1283,6 +1297,11 @@ export class TelegramBotService implements ITelegramService {
     // Invalidate any `start()` still awaiting its receive probe, so it discards
     // its bot instead of publishing a runner over the top of this teardown.
     this.startGen++
+    // Flush whatever is queued to the durable store before tearing the bot down,
+    // so a stop mid-outage never loses a pending reply (F-12).
+    if (this.outbox.size > 0 && this.outboxStore) {
+      for (const chatId of this.outbox.keys()) this.persistOutboxChat(chatId)
+    }
     if (this.restartTimer) { clearTimeout(this.restartTimer); this.restartTimer = null }
     if (this.confirmTimer) { clearTimeout(this.confirmTimer); this.confirmTimer = null }
     // Stop the liveness monitor so it never probes (or reschedules) after stop.
@@ -1447,11 +1466,22 @@ export class TelegramBotService implements ITelegramService {
    * Agent-initiated OUTBOUND text send. Delivers a plain message to `chatId`
    * over the same retry/chunk path as reply delivery, so the assistant/gateway
    * can proactively message a Telegram chat (not just reply to an inbound turn).
+   * Returns 'delivered' when every chunk made it out, 'queued' when at least
+   * one chunk is now waiting in the outbox for the outage to clear. Callers that
+   * only need fire-and-forget can ignore the outcome.
    */
-  async sendMessage(chatId: number, text: string): Promise<void> {
+  async sendMessage(chatId: number, text: string): Promise<'delivered' | 'queued'> {
     const body = text.trim()
-    if (!body) return
+    if (!body) return 'delivered'
+    const before = this.pendingCount(chatId)
     await this.send(chatId, body)
+    const after = this.pendingCount(chatId)
+    return after > before ? 'queued' : 'delivered'
+  }
+
+  /** Number of chunks awaiting retry in the outbox for `chatId`. */
+  private pendingCount(chatId: number): number {
+    return this.outbox.get(chatId)?.length ?? 0
   }
 
   /** Signal that a RELAYED message was delivered to `chatId` during agent task
@@ -1853,6 +1883,8 @@ export class TelegramBotService implements ITelegramService {
         skills: ev.skills,
         tools: ev.tools,
         mcp: ev.mcp,
+        ...(ev.toolSources ? { toolSources: ev.toolSources } : {}),
+        ...(ev.activeGroups ? { activeGroups: ev.activeGroups } : {}),
         at: Date.now()
       })
       if (this.contextByChat.size > MAX_STYLE_CHATS) {
@@ -2159,6 +2191,64 @@ export class TelegramBotService implements ITelegramService {
   }
 
   /** Append an undelivered chunk to the bounded per-chat outbox and arm the retry. */
+  /**
+   * Persist the queued replies for ONE chat to the durable store, replacing its
+   * stored list atomically. No-op when no store is wired (tests/null-db builds).
+   * A persistence failure is reported but must never take down the send path.
+   */
+  private persistOutboxChat(chatId: number): void {
+    if (!this.outboxStore) return
+    try {
+      this.outboxStore.replaceOutbound(String(chatId), this.outbox.get(chatId) ?? [])
+    } catch (err) {
+      swallow(err, 'telegram.outbox_persist_failed', { chatId }, 'warn')
+      reportError(this.bus, {
+        code: 'telegram.outbox_persist_failed',
+        source: 'telegram',
+        severity: 'warning',
+        userMessage: 'A pending Telegram reply could not be saved to the durable outbox.',
+        error: err,
+        recoverable: true,
+        notify: false
+      })
+    }
+  }
+
+  /** Restore persisted queued replies (per chat, FIFO) into the in-memory
+   *  outbox and arm the retry. Called once per start() BEFORE the first send so
+   *  a reply stranded by a restart mid-outage is re-delivered. No-op without a
+   *  store, and never clobbers replies already queued in-memory this run. */
+  private restoreOutbox(): void {
+    if (!this.outboxStore) return
+    if (this.outbox.size > 0) return
+    try {
+      let restored = 0
+      for (const { chatId, texts } of this.outboxStore.listOutbound()) {
+        const id = Number(chatId)
+        if (!Number.isInteger(id)) continue
+        const capped = texts.slice(0, TelegramBotService.MAX_QUEUED_PER_CHAT)
+        if (capped.length === 0) continue
+        this.outbox.set(id, [...capped])
+        restored += capped.length
+      }
+      if (restored > 0) {
+        logEvent('telegram', 'outbox_restored', { chunks: restored }, 'info')
+        this.armOutboxFlush()
+      }
+    } catch (err) {
+      swallow(err, 'telegram.outbox_restore_failed', undefined, 'warn')
+      reportError(this.bus, {
+        code: 'telegram.outbox_restore_failed',
+        source: 'telegram',
+        severity: 'warning',
+        userMessage: 'Pending Telegram replies could not be restored from the durable outbox.',
+        error: err,
+        recoverable: true,
+        notify: false
+      })
+    }
+  }
+
   private queueOutbound(chatId: number, part: string): void {
     const q = this.outbox.get(chatId) ?? []
     q.push(part)
@@ -2168,6 +2258,7 @@ export class TelegramBotService implements ITelegramService {
       dropped++
     }
     this.outbox.set(chatId, q)
+    this.persistOutboxChat(chatId)
     log.warn(`telegram reply queued for ${chatId} (${q.length} pending, ${dropped} dropped)`)
     if (dropped > 0) {
       reportError(this.bus, {
@@ -2231,6 +2322,8 @@ export class TelegramBotService implements ITelegramService {
           if (!(await this.sendChunk(chatId, head, true))) break
           parts.shift()
         }
+        // Persist whatever remains (drained chats are written as empty rows).
+        this.persistOutboxChat(chatId)
         if (parts.length === 0) this.outbox.delete(chatId)
       }
     } finally {

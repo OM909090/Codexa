@@ -422,6 +422,7 @@ const libraryFor = (scope: string): MemoryLibrary => {
             .join('\n')
         )
       },
+      renderSharedProxyIndex: () => '',
       bootstrap: (opts) => {
         let scope = 'KG_OWNER'
         if (opts.workspace === 'whatsapp') {

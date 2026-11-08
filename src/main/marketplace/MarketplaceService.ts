@@ -564,19 +564,25 @@ export class MarketplaceService implements IMarketplaceService {
         }
         return true
       })
-    // One server failing to reconnect must not abort the others, so each is
-    // isolated — but the failure is now recorded per server instead of being
-    // deleted. Previously EVERY boot-time MCP reconnect failure was silent, so a
-    // server the user had enabled simply had no tools and nothing said why.
-    // `connectRecord` already sets the record's status to 'error' for the
-    // marketplace UI; this makes it diagnosable from the log too.
-    await Promise.all(
-      records.map((r) =>
-        this.connectRecord(r).catch((err) =>
-          swallow(err, 'mcp.reconnect_failed', { id: r.id, name: r.name }, 'warn')
-        )
+    // SEQUENTIAL reconnect. The fleet is ~22 cold `uvx`/`npx` spawns: if they
+    // happen even three-at-a-time they still land within ~2s of each other and
+    // the host CPU spikes for tens of seconds while every child resolves its
+    // package and starts — which is what froze the UI. One spawn at a time with
+    // a spacing keeps the per-second CPU cost at near-idle and lets the window
+    // stay interactive; a server connecting late is harmless (it fails loudly
+    // per server, then retries behind its own tooling).
+    // Each server is isolated — one failure does not abort the others.
+    // `connectRecord` records status='error' per record for the marketplace UI;
+    // this makes it diagnosable from the log too.
+    const SPACING_MS = 700
+    for (const rec of records) {
+      await this.connectRecord(rec).catch((err) =>
+        swallow(err, 'mcp.reconnect_failed', { id: rec.id, name: rec.name }, 'warn')
       )
-    )
+      if (records.indexOf(rec) < records.length - 1) {
+        await new Promise((resolve) => setTimeout(resolve, SPACING_MS))
+      }
+    }
   }
 
   // ── internals ────────────────────────────────────────────────────────────────

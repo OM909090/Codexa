@@ -164,6 +164,38 @@ export function selectContextLines(
   const lines = fresh.slice(-cap)
   return { mode: 'delta', lines, omitted: fresh.length - lines.length, newestTs, full: false }
 }
+/**
+ * Is this DM turn one where Om did NOT address the assistant at all, so a
+ * contact's bare greeting / reaction / photo must not be treated as work to do?
+ *
+ * The same rule groups already run (handle; a bare ping is not a request):
+ * the entire ask must be inferred from the contact's words, and a greeting is
+ * not an ask — replying is a choice, not a duty. Treating an image as an
+ * instruction to discuss it is exactly the class of invention this workspace
+ * keeps producing. Returns true when:
+ *   • the sender is NOT the owner (an owner-typed turn IS addressed work),
+ *   • the text carries no question / request signal,
+ *   • the only content is a greeting / media marker / trivial ack (or empty).
+ *
+ * Fail-closed on classification: an unparseable or ambiguous body is treated
+ * as ambient (no answer unless genuinely useful) — for a third-party witnessing
+ * Om's own bubble, guessing less aggressively costs the contact nothing.
+ */
+export function isAmbientDm(input: { isOwner: boolean; text: string; engagement?: string }): boolean {
+  if (input.engagement === 'owner-instruction' || input.engagement === 'mentioned') return false
+  if (input.isOwner) return false
+  const t = (input.text ?? '').trim().toLowerCase()
+  if (!t) return true
+  // A question anywhere in the body means they may actually be asking — stay open.
+  if (/[?¿﹖？]/.test(t)) return false
+  // Explicit imperative verbs in the contact's mouth — treat as actionable.
+  if (/\b(tell|show|send|give|explain|describe|look|check|find|get|play|call|order|book|read|what|who|why|how|when|where|which|can you|could you|please|help|send me|share|tell me)\b/i.test(t)) return false
+  // A reply longer than a greeting rarely is small talk; leave it open.
+  if (t.split(/\s+/).length > 8) return false
+  // Only characters outside the smalltalk/media-marker set mean we act unsure → stay open.
+  const stripped = t.replace(/\[[^\]]*\]/g, '').replace(/[👋🙂🙏😊😄👍👌😆🥹😀😁😂🤣✨❤️❤️‍🔥🦁🍼🐱🐶😮‍💨]/g, '').trim()
+  return stripped.length === 0
+}
 
 /** Who wrote the message a turn is answering. */
 export interface WaTurnSender {

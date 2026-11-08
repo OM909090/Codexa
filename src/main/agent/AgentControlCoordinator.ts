@@ -62,13 +62,6 @@ export class AgentControlCoordinator {
       return
     }
 
-    // A SUBAGENT drives the same surfaces as its parent task (one task id / one
-    // window) but reports tool use as a `subagent` event carrying `toolName`, not
-    // a top-level `tool_call`. Route it through the SAME reveal path.
-    if (ev.type === 'subagent') {
-      if (ev.toolName) this.applyToolActivity(ev.taskId, ev.toolName)
-      return
-    }
 
     // ONLY `done` releases the task. `error` is NOT terminal (the orchestrator
     // auto-resumes). The BrowserOS mirror + whiteboard are deliberately NOT
@@ -81,7 +74,6 @@ export class AgentControlCoordinator {
 
   /**
    * Apply a tool's render-area side effects for a task, keyed off the tool name.
-   * Shared by top-level `tool_call` events and subagent `toolName` activity.
    * Idempotent per task via the browser/whiteboard flags on the task record.
    */
   private applyToolActivity(taskId: string, name: string): void {

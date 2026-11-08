@@ -121,8 +121,25 @@ const MAX_SCHEMA_BYTES = 64 * 1024
 
 // ── Hardening constants ──────────────────────────────────────────────────────
 
-/** Maximum number of concurrent MCP server connections. */
-const MAX_SERVERS = 20
+/** Maximum number of concurrent MCP server connections.
+ *  The fleet (22+ enabled servers plus the three on-demand engines) used to
+ *  saturate this, locking on-demand capabilities out of the cap. 50 leaves
+ *  ample headroom for every enabled server; the boot loader staggers spawns so
+ *  a large fleet never lands at once (see MarketplaceService.initEnabled). */
+const MAX_SERVERS = 50
+/**
+ * Server ids the app launches on demand when the agent asks for a device /
+ * browser / video capability. These are RESERVED slots: the count for `MAX_SERVERS`
+ * excludes them, so a full marketplace fleet can never starve the agent out of
+ * the one server it could not call without that capability. (Twenty-two enabled
+ * marketplace records saturated the old cap and made `browser_engine_start`
+ * fail with "maximum server count reached" while BrowserOS itself was healthy.)
+ */
+const RESERVED_ON_DEMAND_IDS: ReadonlySet<string> = new Set([
+  'browseros',
+  'cua-driver',
+  'remotion-studio'
+])
 
 /** Maximum tools a single MCP server may register. */
 const MAX_TOOLS_PER_SERVER = 100
@@ -660,10 +677,29 @@ export class McpService implements IMcpService {
     const started = Date.now()
     const live = this.servers.get(id)
     if (!live?.client) {
+      // A server we have NO live record for is neither up nor down: the reconnect
+      // pass (or the tooling path) hasn't spawned it yet, or it was spawned and
+      // its client has not been registered. That used to return a hard failure —
+      // which the audit charged as a strike, quarantining a perfectly healthy
+      // fleet after three boots (the last_resort
+      // "server is connecting" storm — REA, ws-slides, ws-chat were all live
+      // and listening on their ports while the audit read it as broken).
+      // `pending: true` now covers the entire "not ready to be judged" space:
+      // no record, record with pending client, or an in-flight connect.
+      if (!live || live.status === 'connecting') {
+        return {
+          ok: false,
+          toolCount: 0,
+          error: live ? 'server is connecting' : 'server not connected',
+          latencyMs: 0,
+          surfaceHash: '',
+          pending: true
+        }
+      }
       return {
         ok: false,
         toolCount: 0,
-        error: live ? `server is ${live.status}` : 'server not connected',
+        error: `server is ${live.status}`,
         latencyMs: 0,
         surfaceHash: ''
       }
@@ -785,14 +821,24 @@ export class McpService implements IMcpService {
     if (abandoned?.()) await bail()
     const defs: McpToolDef[] = Array.isArray(listed?.tools) ? listed.tools : []
     if (defs.length > MAX_TOOLS_PER_SERVER) {
-      log.warn(`MCP server exposes ${defs.length} tools — capping at ${MAX_TOOLS_PER_SERVER}`)
+      // Intentional cap (context protection) — INFO, not WARN: this is by
+      // design, not a failure. REA ships 207 tools; we keep the first 100.
+      log.info(`MCP server exposes ${defs.length} tools — capping at ${MAX_TOOLS_PER_SERVER}`)
     }
     return { client, defs: defs.slice(0, MAX_TOOLS_PER_SERVER) }
   }
 
   async connect(id: string, name: string, spec: McpConnectSpec): Promise<void> {
     // --- Hardening: server count cap ---
-    if (!this.servers.has(id) && this.servers.size >= MAX_SERVERS) {
+    // On-demand engine ids (browseros / cua-driver / remotion-studio) are
+    // RESERVED slots and do not count toward MAX_SERVERS: the marketplace fleet
+    // is what fills the cap, and it must never lock the agent out of the device
+    // / browser / video capability it was always allowed to start.
+    if (
+      !this.servers.has(id) &&
+      !RESERVED_ON_DEMAND_IDS.has(id) &&
+      [...this.servers.keys()].filter((k) => !RESERVED_ON_DEMAND_IDS.has(k)).length >= MAX_SERVERS
+    ) {
       throw new Error(`McpService: maximum server count (${MAX_SERVERS}) reached — disconnect one first`)
     }
 

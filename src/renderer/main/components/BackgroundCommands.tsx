@@ -1,32 +1,34 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { ChevronDown, ChevronRight, Loader2, Square } from 'lucide-react'
+import { ChevronDown, TerminalSquare, Square } from 'lucide-react'
 import type { BackgroundCommandView } from '@shared/ipc'
 import { codexa, hasBridge } from '../lib/api'
 import { swallow } from '@shared/swallow'
 import './BackgroundCommands.css'
 
 /**
- * THE BACKGROUND COMMANDS STRIP.
+ * THE BACKGROUND COMMANDS STRIP — shared across assistant & code.
  *
- * A command that passes its timeout is no longer killed — it is handed over and
- * keeps running. The owner must always be able to see that (a build that is
- * still going, a dev server that never ends) and to stop it, so the strip sits
- * directly above the chat input.
+ * A command that passes its timeout is handed over instead of killed, so the
+ * owner can see a build still running, a dev server that never ends, or a
+ * leaked process — and stop it. Used identically by the assistant and the
+ * code workspaces: it only shows the commands of the session the owner is
+ * looking at.
  *
- * It is deliberately tiny: a single collapsed line ("2 running") that expands
- * into the list on demand — the chat column is already the shortest panel in
- * the workspace, and this strip only exists while something is actually running.
- *
- * It only shows the commands of the session the owner is looking at: a command
- * left over from another session must not appear in this one's chat.
+ * Design:
+ *  • a compact collapsed pill with a live pulsing dot + count + longest elapsed;
+ *  • click to expand the list: one self-contained row per command with a status
+ *    pip, the command (mono, ellipsised, full text on hover via title), elapsed
+ *    clock, output-tail preview, and a stop button;
+ *  • nothing renders until something is actually running in the background.
  */
 export function BackgroundCommandsStrip({ taskId }: { taskId?: string }) {
   const [all, setAll] = useState<BackgroundCommandView[]>([])
   const [open, setOpen] = useState(false)
   const [now, setNow] = useState(() => Date.now())
 
-  // Only the commands of THIS session (plus any with no known run, which would
-  // otherwise be stranded with no way to stop them).
+  // Only this session's commands — a leftover from another session must not
+  // appear here (with one exception: commands with no known run id, which would
+  // otherwise strand the owner with no way to stop them).
   const commands = useMemo(
     () => (taskId ? all.filter((c) => !c.taskId || c.taskId === taskId) : all),
     [all, taskId]
@@ -46,8 +48,6 @@ export function BackgroundCommandsStrip({ taskId }: { taskId?: string }) {
       typeof codexa.onBackgroundChanged === 'function'
         ? codexa.onBackgroundChanged((p) => setAll(Array.isArray(p?.commands) ? p.commands : []))
         : undefined
-    // The elapsed clock ticks on its own; the LIST only changes when a command
-    // starts, finishes or is stopped (the push event).
     const tick = window.setInterval(() => setNow(Date.now()), 1000)
     const refresh = window.setInterval(load, 15000)
     return () => {
@@ -67,43 +67,60 @@ export function BackgroundCommandsStrip({ taskId }: { taskId?: string }) {
 
   if (commands.length === 0) return null
 
+  const longestElapsed = commands.reduce(
+    (max, c) => Math.max(max, now - c.startedAt),
+    0
+  )
+
   return (
     <div className="cdx-bgcmds" role="status" aria-label="Commands running in the background">
       <button
         type="button"
-        className="cdx-bgcmds__toggle"
+        className="cdx-bgcmds__pill"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
+        aria-controls="cdx-bgcmds-list"
         title={open ? 'Hide the background commands' : 'Show the background commands'}
       >
-        {open ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
-        <Loader2 size={11} className="cdx-spin cdx-bgcmds__spin" />
-        <span>
-          {commands.length} running in the background
+        <span className="cdx-bgcmds__pulse" aria-hidden="true" />
+        <TerminalSquare size={12} className="cdx-bgcmds__glyph" aria-hidden="true" />
+        <span className="cdx-bgcmds__pill-label">
+          {commands.length} background command{commands.length === 1 ? '' : 's'}
         </span>
-        <span className="cdx-bgcmds__time">{formatElapsed(now - (commands[0]?.startedAt ?? now))}</span>
+        <span className="cdx-bgcmds__pill-time">{formatElapsed(longestElapsed)}</span>
+        <ChevronDown size={12} className={`cdx-bgcmds__chevron ${open ? 'is-open' : ''}`} aria-hidden="true" />
       </button>
-      {open &&
-        commands.map((c) => (
-          <div key={c.id} className="cdx-bgcmds__item" title={c.tail || c.command}>
-            <span className="cdx-bgcmds__cmd">{c.command}</span>
-            <span className="cdx-bgcmds__time">{formatElapsed(now - c.startedAt)}</span>
-            <button
-              type="button"
-              className="cdx-bgcmds__stop"
-              onClick={() => stop(c.id)}
-              aria-label={`Stop ${c.command}`}
-              title="Stop this command"
+
+      {open && (
+        <div id="cdx-bgcmds-list" className="cdx-bgcmds__list">
+          {commands.map((c) => (
+            <div
+              key={c.id}
+              className={`cdx-bgcmds__item ${c.running ? 'is-running' : ''} ${c.killed ? 'is-killed' : ''}`}
+              title={c.tail?.trim() ? c.tail.trim() : c.command}
             >
-              <Square size={9} fill="currentColor" />
-            </button>
-          </div>
-        ))}
+              <span className="cdx-bgcmds__pip" aria-hidden="true" />
+              <span className="cdx-bgcmds__cmd">{c.command}</span>
+              <span className="cdx-bgcmds__cwd">{shortenPath(c.cwd)}</span>
+              <span className="cdx-bgcmds__time">{formatElapsed(now - c.startedAt)}</span>
+              <button
+                type="button"
+                className="cdx-bgcmds__stop"
+                onClick={() => stop(c.id)}
+                aria-label={`Stop ${c.command}`}
+                title="Stop this command"
+              >
+                <Square size={9} fill="currentColor" />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   )
 }
 
-/** `1m 12s` — short enough for a strip. */
+/** `1m 12s` — short enough for a pill. */
 function formatElapsed(ms: number): string {
   const total = Math.max(0, Math.round(ms / 1000))
   if (total < 60) return `${total}s`
@@ -112,3 +129,12 @@ function formatElapsed(ms: number): string {
   if (m < 60) return s ? `${m}m ${s}s` : `${m}m`
   return `${Math.floor(m / 60)}h ${m % 60}m`
 }
+
+/** Show only the last two path segments — enough to tell two sibling dirs of the same name apart. */
+function shortenPath(p: string): string {
+  if (!p) return ''
+  const parts = p.replace(/\\/g, '/').split('/').filter(Boolean)
+  if (parts.length <= 2) return p.replace(/\\/g, '/')
+  return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`
+}
+

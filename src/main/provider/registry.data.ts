@@ -17,9 +17,13 @@
  *   • {@link OPENCODE_EXACT} / {@link OPENCODE_GO_EXACT} / {@link ROUTER_EXACT} —
  *     EXACT model names from the OpenCode catalogs and from the 9Router
  *     gateway's own OpenCode free tier, one row per model id (never a family
- *     pattern). They state EVERY field per model, so an OpenCode model card
- *     shows that model's real window and real input modalities instead of a
- *     family guess — and they take priority over the family tables below.
+ *     pattern). They state EVERY field per model. A ROUTED id (`oc/<id>`,
+ *     `opencode-go/<id>`, …) resolves against the catalog of the endpoint that
+ *     serves it, and that row outranks provider-reported metadata (the gateway
+ *     sets its own caps). A BARE id on the `opencode` provider is a fallback for
+ *     fields the endpoint doesn't report — the endpoint advertises
+ *     `limit.context` / `modalities` / `reasoning` / `cost` since 2026-11 and
+ *     is honored ahead of these rows.
  *   • {@link FRONTIER} — proprietary families (Claude, GPT/o-series, Gemini,
  *     Grok). Applied for EVERY provider type, because these are routinely served
  *     over CUSTOM proxies (tokenrouter/kiro, LiteLLM, one-api) that advertise
@@ -34,6 +38,10 @@
  *     the answer, so these family rows only serve the OTHER providers.
  *   • {@link CURATED} — NVIDIA-hosted OPEN families (Llama, Qwen, Mistral,
  *     DeepSeek, Nemotron, …). Applied for the `nvidia` provider only.
+ *
+ * Exact rows last re-verified 2026-11-09 against models.dev, the live
+ * `https://opencode.ai/inference/v1/models` endpoint, and the 9Router mirror
+ * `~/.9router/model-catalog-raw.json` (synced 2026-11-08).
  */
 
 /** Capabilities a curated row may assert. All optional: absent = "no opinion". */
@@ -55,11 +63,12 @@ export interface CuratedCaps {
  * model id, keyed by the id the endpoint returns (bare, e.g.
  * `muse-spark-1.3-contributor-free`).
  *
- * Source: the OpenCode model registry (the `opencode` provider of the registry
- * OpenCode's own clients use) — 128 models — cross-checked model-by-model
- * against the 9Router gateway's mirror (`~/.9router/model-catalog-raw.json`,
- * provider `opencode`): context window, reasoning flag and input modalities
- * agree on EVERY model, so these rows are the catalog's own numbers.
+ * Source: models.dev (the catalog the OpenCode CLI itself serves — provider
+ * `opencode`, re-synced 2026-11-09), cross-checked against the 9Router
+ * gateway's mirror (`~/.9router/model-catalog-raw.json`, provider `opencode`,
+ * synced 2026-11-08) and the live `https://opencode.ai/inference/v1/models`
+ * endpoint the same day: context window, reasoning flag and input modalities
+ * agree on every model, so these rows are the catalog's own numbers.
  *
  * Every field is asserted per model (the negative ones included), so a model
  * card can say "text-only, no reasoning" instead of "unknown".
@@ -85,6 +94,7 @@ const OPENCODE_EXACT: Record<string, CuratedCaps> = {
   'claude-sonnet-4-6': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
   'claude-sonnet-5': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
   'claude-sonnet-5-5': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
+  'crouton-alpha-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_048_576 },
   'deepseek-v4-flash': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
   'deepseek-v4-flash-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 200_000 },
   'deepseek-v4-flash-vision-exp': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
@@ -94,6 +104,10 @@ const OPENCODE_EXACT: Record<string, CuratedCaps> = {
   'exo-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_048_576 },
   'fledge-alpha-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_048_576 },
   'flint-40b-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 262_144 },
+  // Frantic Ferret Free — stealth reasoning model, released 2026-11-08
+  // (models.dev + live inference endpoint agree): 1M ctx, 270K out,
+  // text+image+video+PDF in.
+  'frantic-ferret-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_048_576 },
   'gemini-3-flash': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
   'gemini-3-pro': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
   'gemini-3.1-pro': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
@@ -103,16 +117,16 @@ const OPENCODE_EXACT: Record<string, CuratedCaps> = {
   'gemini-3.7-flash': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
   'gemini-3.8-flash': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
   'gemini-4-argon': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
-  'glm-4.6': { vision: false, audio: false, video: false, reasoning: false, contextWindow: 204_800 },
-  'glm-4.7': { vision: false, audio: false, video: false, reasoning: false, contextWindow: 204_800 },
-  'glm-4.7-free': { vision: false, audio: false, video: false, reasoning: false, contextWindow: 204_800 },
-  'glm-5': { vision: false, audio: false, video: false, reasoning: false, contextWindow: 204_800 },
-  'glm-5-free': { vision: false, audio: false, video: false, reasoning: false, contextWindow: 204_800 },
-  'glm-5.1': { vision: false, audio: false, video: false, reasoning: false, contextWindow: 204_800 },
-  'glm-5.2': { vision: false, audio: false, video: false, reasoning: false, contextWindow: 1_000_000 },
-  'glm-5.3': { vision: false, audio: false, video: false, reasoning: false, contextWindow: 1_000_000 },
-  'glm-5.3-flash': { vision: true, audio: false, video: true, reasoning: false, contextWindow: 1_000_000 },
-  'glm-5.3-flash-free': { vision: true, audio: false, video: true, reasoning: false, contextWindow: 200_000 },
+  'glm-4.6': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 204_800 },
+  'glm-4.7': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 204_800 },
+  'glm-4.7-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 204_800 },
+  'glm-5': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 204_800 },
+  'glm-5-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 204_800 },
+  'glm-5.1': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 204_800 },
+  'glm-5.2': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
+  'glm-5.3': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
+  'glm-5.3-flash': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000 },
+  'glm-5.3-flash-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 200_000 },
   'gpt-5': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 400_000 },
   'gpt-5-codex': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 400_000 },
   'gpt-5-nano': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 400_000 },
@@ -144,6 +158,12 @@ const OPENCODE_EXACT: Record<string, CuratedCaps> = {
   'grok-code': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 256_000 },
   'hy3-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 190_000 },
   'hy3-preview-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 256_000 },
+  // Iceman Free — stealth reasoning model, released 2026-11-06 (models.dev +
+  // live endpoint + gateway mirror all agree): text-only, 262K ctx / 131K out.
+  'iceman-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 262_144 },
+  // Inkling 2 Small Free (Thinking Machines, 2026-11-05): 594B total / 17B active
+  // MoE, text+image in, 1M ctx / 131K out, variable effort.
+  'inkling-2-small-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_048_576 },
   'kimi-k2': { vision: false, audio: false, video: false, reasoning: false, contextWindow: 262_144 },
   'kimi-k2-thinking': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 262_144 },
   'kimi-k2.5': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 262_144 },
@@ -184,6 +204,7 @@ const OPENCODE_EXACT: Record<string, CuratedCaps> = {
   'nemotron-3.5-lightning-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 262_144 },
   'nemotron-3.5-super-vl-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_048_576 },
   'north-mini-code-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 256_000 },
+  'pulse-alpha-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_048_576 },
   'qwen3-coder': { vision: false, audio: false, video: false, reasoning: false, contextWindow: 262_144 },
   'qwen3.5-plus': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 262_144 },
   'qwen3.6-plus': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 262_144 },
@@ -201,25 +222,32 @@ const OPENCODE_EXACT: Record<string, CuratedCaps> = {
  * EXACT capability rows for the OpenCode "go" tier — a SEPARATE catalog, kept
  * as its own table because a few ids carry a different window there
  * (`qwen3.8-max` 1M here vs 262 144 in the main catalog, `minimax-m3` 1M vs
- * 512 000). Cross-checked against the 9Router mirror the same way.
+ * 512 000). Source: models.dev, provider `opencode-go`.
  */
 const OPENCODE_GO_EXACT: Record<string, CuratedCaps> = {
   'beam-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_048_576 },
   'cat-jam-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_048_576 },
+  // Crouton Alpha Free is also served on the go tier (models.dev provider
+  // `opencode-go`, cost 0, released 2026-11-03) — same specs as the main catalog.
+  'crouton-alpha-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_048_576 },
   'claude-haiku-5-5': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
   'deepseek-v4-pro': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
   'deepseek-v4.1-flash': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
+  'gemini-4-argon': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
   'gemini-4-argon-contributor': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
-  'glm-5.2': { vision: false, audio: false, video: false, reasoning: false, contextWindow: 1_000_000 },
-  'glm-5.3': { vision: false, audio: false, video: false, reasoning: false, contextWindow: 1_000_000 },
-  'glm-5.3-flash': { vision: true, audio: false, video: true, reasoning: false, contextWindow: 1_000_000 },
+  'glm-5.2': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
+  'glm-5.3': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
+  'glm-5.3-flash': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000 },
   'gpt-5.6-luna': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_050_000 },
   'gpt-6-luna': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_050_000 },
   'grok-4.7': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 500_000 },
   'hy3': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 256_000 },
+  'hy4': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_048_576 },
   'hy4-preview': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_024_000 },
+  'iceman-contributor-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 262_144 },
   'kimi-k2.7-code': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 262_144 },
   'kimi-k3': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_048_576 },
+  'kimi-k3.1-pro': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_048_576 },
   'longcat-2.0': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
   'longcat-2.5-preview-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
   'mimo-v2.5': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_000_000 },
@@ -228,6 +256,7 @@ const OPENCODE_GO_EXACT: Record<string, CuratedCaps> = {
   'mimo-v2.6-pro': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
   'minimax-m2.7': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 204_800 },
   'minimax-m3': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000 },
+  'minimax-m3.1-flash': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000 },
   'minimax-m3.1-flash-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000 },
   'muse-spark-1.2-contributor': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
   'muse-spark-1.3-contributor': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
@@ -242,46 +271,47 @@ const OPENCODE_GO_EXACT: Record<string, CuratedCaps> = {
 /**
  * EXACT capability rows for the OpenCode FREE tier as the 9Router gateway
  * actually serves it — the gateway's OWN report for every `oc/<id>` it routes
- * to OpenCode (fetched from its `/v1/models`, 27 free models).
+ * to OpenCode. Re-verified 2026-11-09 against BOTH the gateway mirror
+ * `~/.9router/model-catalog-raw.json` (provider `opencode`, `c`=window,
+ * `o`=max output, `r`=reasoning, `i`=input modalities; synced 2026-11-08)
+ * AND the live `https://opencode.ai/inference/v1/models` endpoint. Where the
+ * gateway mirror and the catalog disagree the MIRROR wins for `oc/` ids —
+ * it is the endpoint that actually serves them.
  *
  * Why a third table: the gateway enforces its own caps on the free tier, and
- * they are often TIGHTER than the catalog's advertised window (e.g.
- * `step-5-preview-free` and the nemotron/ling free models run at 128 000
- * there, `beam-free`/`cat-jam-free` at 200 000). Sizing a request from the
- * catalog instead of the endpoint that serves it is how a 1M-window model ends
- * up hard-400ing at 128K — so the row has to describe the ENDPOINT, not just
+ * they are often TIGHTER than the catalog's advertised window (`beam-free`
+ * serves 1M on the catalog AND the gateway today, but the free-tier WINDOW the
+ * gateway reports can change per sync — `deepseek-v4.1-flash-free` was 330 000
+ * in an earlier sync and is 200 000 now). Sizing a request from the catalog
+ * instead of the endpoint that serves it is how a 1M-window model ends up
+ * hard-400ing at 128K — so the row has to describe the ENDPOINT, not just
  * the model. The gateway still reports these itself, so this table is the
- * fallback for when it does not.
+ * fallback for when it does not. `oc/` ids the gateway no longer serves are
+ * REMOVED rather than left to rot — a stale row pins a cap that no longer
+ * exists (`jev-1.13-free` was dropped 2026-11-09 for that reason).
  */
 const ROUTER_EXACT: Record<string, CuratedCaps> = {
-  'beam-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 200_000 },
+  'beam-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_048_576 },
   'big-pickle': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 200_000 },
-  'cat-jam-free': { vision: false, audio: false, video: false, reasoning: false, contextWindow: 200_000 },
+  'crouton-alpha-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_048_576 },
   'deepseek-v4-flash-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 200_000 },
-  'deepseek-v4.1-flash-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
-  'exo-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_048_576 },
-  'fledge-alpha-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_048_576 },
-  'flint-40b-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 200_000 },
-  'glm-5.3-flash-free': { vision: true, audio: false, video: true, reasoning: false, contextWindow: 1_000_000 },
-  'jev-1.13-free': { vision: false, audio: false, video: false, reasoning: false, contextWindow: 200_000 },
-  'laguna-s-2.1-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 200_000 },
-  'ling-3.0-flash-fin-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 128_000 },
-  'ling-3.1-flash-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 128_000 },
-  'longcat-2.5-preview-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
-  'mimo-v2.5-free': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
-  'mimo-v2.6-flash-free': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
-  'minimax-m2.5-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 204_800 },
-  'minimax-m3.1-flash-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000 },
-  'muse-spark-1.2-contributor-free': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
-  'muse-spark-1.3-contributor-free': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
-  'nemotron-3-super-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 128_000 },
-  'nemotron-3-ultra-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 128_000 },
-  'nemotron-3.5-lightning-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 128_000 },
-  'nemotron-3.5-super-vl-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 128_000 },
-  'qwen3.6-plus-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000 },
-  'space-bunny-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_048_576 },
-  'step-5-preview-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 128_000 },
-  'union-alpha': { vision: true, audio: false, video: false, reasoning: false, contextWindow: 262_144 },
+  'deepseek-v4.1-flash-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 200_000 },
+  'flint-40b-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 262_144 },
+  'glm-5.3-flash-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 200_000 },
+  // Re-verified 2026-11-09: the gateway mirror reports 200 000 (was 1_048_576),
+  // matching the catalog — the gateway no longer runs the 1M window.
+  'mimo-v2.6-flash-free': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 200_000 },
+  // Re-verified 2026-11-09: the gateway mirror reports 1_000_000 (was 128_000).
+  'nemotron-3-ultra-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
+  // Iceman Free joined the free tier 2026-11-06 (262K ctx, text-only) — the
+  // gateway mirror reports it, so the row belongs here too.
+  'iceman-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 262_144 },
+  // Nemotron 3.5 Lightning Free — 262K ctx, fills to the max_tokens cap (262144).
+  'nemotron-3.5-lightning-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 262_144 },
+  // Inkling 2 Small Free — the gateway lists it (image in, 1M ctx).
+  'inkling-2-small-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_048_576 },
+  'nemotron-3.5-super-vl-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_048_576 },
+  'pulse-alpha-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_048_576 },
 }
 
 /**
@@ -314,6 +344,23 @@ export function exactOpenCodeCaps(
   model: string,
   type: 'nvidia' | 'opencode' | 'custom'
 ): CuratedCaps | undefined {
+  const route = exactOpenCodeCapsWithRoute(model, type)
+  return route?.caps
+}
+
+/**
+ * The exact row AND which catalog it came from. `routed` is true when the id
+ * carried an explicit prefix (`oc/`, `opencode-go/`, `opencode/`, `ocz/`,
+ * including the `provider:model` form), meaning the row describes the ENDPOINT
+ * that serves it and must outrank provider-reported metadata (the gateway sets
+ * its own caps). A BARE id on the `opencode` provider describes the model, not
+ * a separately-capped endpoint — so the endpoint's own reported numbers win and
+ * the row is only a fallback for fields it doesn't report.
+ */
+export function exactOpenCodeCapsWithRoute(
+  model: string,
+  type: 'nvidia' | 'opencode' | 'custom'
+): { caps: CuratedCaps; routed: boolean } | undefined {
   const id = model.toLowerCase()
   const routed = id.match(OPENCODE_ROUTE)
   if (routed) {
@@ -321,12 +368,17 @@ export function exactOpenCodeCaps(
     if (prefix === 'oc') {
       // The gateway's own caps first; the catalog row covers the models the
       // gateway does not list (older/paid ids) so nothing falls to a guess.
-      return ROUTER_EXACT[bare!] ?? OPENCODE_EXACT[bare!]
+      const caps = ROUTER_EXACT[bare!] ?? OPENCODE_EXACT[bare!]
+      return caps ? { caps, routed: true } : undefined
     }
     const tier = prefix === 'opencode-go' ? OPENCODE_GO_EXACT : OPENCODE_EXACT
-    return tier[bare!]
+    const caps = tier[bare!]
+    return caps ? { caps, routed: true } : undefined
   }
-  if (type === 'opencode') return OPENCODE_EXACT[id]
+  if (type === 'opencode') {
+    const caps = OPENCODE_EXACT[id]
+    return caps ? { caps, routed: false } : undefined
+  }
   return undefined
 }
 
@@ -341,12 +393,13 @@ export function exactOpenCodeCaps(
  */
 const FRONTIER: Array<{ match: RegExp; caps: CuratedCaps }> = [
   // ═══ 9Router / OpenCode Zen open models (oc/*, opencode-go/*, ocz/*, bare inference ids) ═════════
-  // These endpoints return bare `{id}` records for most models (no
-  // contextWindow / modalities — verified on both the 9Router gateway and
-  // `https://opencode.ai/inference/v1/models`), so without this block they all
-  // fell through to the shared 200K default. Values come from the 9Router catalog
-  // (`~/.9router/model-catalog-raw.json`, provider "opencode") and OpenCode's
-  // published pricing/docs. Matched against
+  // Values come from the 9Router catalog (`~/.9router/model-catalog-raw.json`,
+  // provider "opencode", synced 2026-11-08) and the live
+  // `https://opencode.ai/inference/v1/models` endpoint (2026-11-09). These rows
+  // remain the answer for the `oc/` gateway tier (whose caps the gateway sets,
+  // not OpenCode) and for proxies that strip metadata; the opencode endpoint
+  // itself now advertises limit/modalities/reasoning/cost, which are honored
+  // ahead of this block. Matched against
   // lowercased ids with any provider prefix included ("oc/...",
   // "opencode/...", or bare), so patterns hit
   // the bare family substring. First-defined-wins per field — specifics first.
@@ -359,6 +412,13 @@ const FRONTIER: Array<{ match: RegExp; caps: CuratedCaps }> = [
   // exo / step-5 — newer opencode-zen free families (models.dev, 2026-10-10).
   { match: /exo/, caps: { vision: true, reasoning: true, contextWindow: 1_048_576 } },
   { match: /step-5/, caps: { vision: true, video: true, reasoning: true, contextWindow: 1_000_000 } },
+  // Stealth free families added 2026-11-03…2026-11-08 (models.dev release_date).
+  // Crouton Alpha/Frantic Ferret are the same shape: 1M ctx / 270K out,
+  // text+image+video+PDF, reasoning. Inkling 2 Small and Iceman are 1M/262K
+  // respectively; inkling is image-capable, iceman is text-only.
+  { match: /crouton-alpha|frantic-ferret/, caps: { vision: true, video: true, reasoning: true, contextWindow: 1_048_576 } },
+  { match: /inkling-2-small/, caps: { vision: true, reasoning: true, contextWindow: 1_048_576 } },
+  { match: /iceman/, caps: { reasoning: true, contextWindow: 262_144 } },
   { match: /deepseek-v4-flash-free/, caps: { reasoning: true, contextWindow: 200_000 } },
   { match: /deepseek-v4\.1-flash|deepseek-v4-flash-vision-exp/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000 } },
   { match: /deepseek-v4/, caps: { reasoning: true, contextWindow: 1_000_000 } },

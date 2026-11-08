@@ -425,11 +425,12 @@
   background: transparent;
 }
 .cdx-sidebar__scroll::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.12);
+      background: transparent;
   border-radius: 9999px;
+  transition: background 0.28s ease;
 }
 .cdx-sidebar__scroll::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.22);
+    background: rgba(255, 255, 255, 0.28);
 }
 
 .cdx-sidebar__empty {
@@ -625,4 +626,10 @@
   background: rgba(255, 255, 255, 0.08);
   border-color: rgba(255, 255, 255, 0.12);
   color: #ffffff;
+}
+
+/* Auto-hide scrollbar for Sidebar.css panels — reveal on hover only */
+
+.cdx-sidebar__scroll:hover::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.22);
 }

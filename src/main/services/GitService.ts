@@ -92,8 +92,16 @@ export class GitService {
 
       return { isRepo: true, branch, clean: files.length === 0, files }
     } catch (err) {
+      // A folder that simply is not a git repo is the COMMON case (a freshly
+      // opened project, /tmp, a downloaded archive) — logging a full stack per
+      // status poll flooded the log. Treat "not a git repository" as a quiet
+      // isRepo:false; only surface genuine failures.
+      const msg = String(err)
+      if (msg.includes('not a git repository')) {
+        return { isRepo: false, branch: '', clean: true, files: [] }
+      }
       log.warn('git status check failed:', err)
-      return { isRepo: false, branch: '', clean: true, files: [], error: String(err) }
+      return { isRepo: false, branch: '', clean: true, files: [], error: msg }
     }
   }
 

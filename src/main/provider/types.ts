@@ -45,12 +45,40 @@ export interface OpenAIModel {
     input_modalities?: string[]
     output_modalities?: string[]
   }
+  /**
+   * OpenCode's inference/zen catalog (and models.dev, which it mirrors)
+   * advertises richer, NON-OpenAI-compatible keys:
+   *   modalities.input  — e.g. ["text","image","video","audio","pdf"]
+   *   limit.context     — context window in tokens
+   *   limit.output      — max output tokens
+   *   capabilities.reasoning.supported — boolean
+   *   cost.input/output — USD per MILLION tokens (0 == free tier)
+   * Probed alongside the OpenAI-style keys so an opencode-served model's card
+   * shows the endpoint's OWN numbers instead of a curated guess.
+   */
+  modalities?: {
+    input?: string[]
+    output?: string[]
+  }
+  limit?: {
+    context?: number
+    output?: number
+    input?: number
+  }
+  cost?: {
+    input?: number
+    output?: number
+    cache_read?: number
+    cache_write?: number
+  }
   /** Provider-advertised capability flags (e.g. the tokenrouter/kiro proxy).
    *  When present, these are the provider's OWN signal and win over heuristics. */
   capabilities?: {
     thinking?: boolean
     agentic?: boolean
     vision?: boolean
+    /** OpenCode/models.dev: `capabilities.reasoning.supported`. */
+    reasoning?: { supported?: boolean } | boolean
   }
 }
 

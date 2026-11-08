@@ -98,6 +98,16 @@ export function useWhatsApp() {
     if (!hasBridge) return
     await codexa.whatsappForgetContact(jid)
   }, [])
+  /** Owner accepts a staged profile write for ONE contact. Applies it. */
+  const acceptStagedWrite = useCallback(async (jid: string, stagedId: string) => {
+    if (!hasBridge) return null
+    return codexa.whatsappAcceptStagedWrite(jid, stagedId)
+  }, [])
+  /** Owner rejects a staged profile write — profile stays as-is. */
+  const rejectStagedWrite = useCallback(async (jid: string, stagedId: string) => {
+    if (!hasBridge) return false
+    return codexa.whatsappRejectStagedWrite(jid, stagedId)
+  }, [])
 
   /**
    * Load a thread's persisted history from disk and merge it under the live
@@ -112,5 +122,5 @@ export function useWhatsApp() {
     setMessages((prev) => ({ ...prev, [jid]: history.slice(-MAX_PER_JID) }))
   }, [])
 
-  return { state, contacts, messages, connect, disconnect, setPaused, setAutoReply, refresh, loadHistory, getContactLearning, forgetContact }
+  return { state, contacts, messages, connect, disconnect, setPaused, setAutoReply, refresh, loadHistory, getContactLearning, forgetContact, acceptStagedWrite, rejectStagedWrite }
 }

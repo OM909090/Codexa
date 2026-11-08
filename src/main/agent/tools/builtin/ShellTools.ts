@@ -529,7 +529,6 @@ export function createShellTools(
           }
           return { text: parts.join('\n\n') || '(no output)' }
         }
-
         // Best-effort group kill (negative pid = whole process group); on
         // Windows fall back to the direct child. ESRCH ("already gone") is the
         // normal, expected case and is swallowed.
@@ -639,6 +638,22 @@ export function createShellTools(
           resolve({ text: `failed to spawn command: ${err.message}`, isError: true })
         })
       })
+    },
+    /**
+     * Observe-before-assert for `run_command`. The system of record for a shell
+     * command is its exit code, which `run` already observes before returning —
+     * a non-error result means the shell exited 0 (or handed off to the
+     * background). The registry only calls this on non-error results, so the
+     * remaining failure mode worth catching is a success carrying no evidence
+     * at all (an empty payload), which would let the loop advance on an
+     * unverifiable effect. Anything else passes; we do not invent a check we
+     * cannot perform on arbitrary commands.
+     */
+    async readBack(_input, result) {
+      if (typeof result.text !== 'string' || result.text.trim().length === 0) {
+        return { observed: false, detail: 'run_command reported success with an empty payload — nothing was observed' }
+      }
+      return { observed: true }
     }
   }
 

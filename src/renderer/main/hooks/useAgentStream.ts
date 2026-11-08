@@ -148,8 +148,8 @@ export function useAgentStream(scope?: WorkspaceId) {
       // assistant/code, which hold several sessions at once: a task
       // streaming in session B passed it and rendered into whichever session's
       // transcript was open — text, tool rows and `started` titles from a
-      // conversation the user was not looking at, and (because `subagent`/`notice`
-      // are task-creating events) phantom "Task" rows with no user message.
+      // conversation the user was not looking at, and (because `notice` is a
+      // task-creating event) phantom "Task" rows with no user message.
       //
       // FAILS OPEN on purpose, in both directions:
       //  • no `sessionId` on the event — the single-session surfaces (voice, the
@@ -219,7 +219,7 @@ export function useAgentStream(scope?: WorkspaceId) {
         // `diff` landing after the task was cleared. Only genuine task-opening
         // events may create one; otherwise the timeline gets a blank "Task" row.
         const CREATOR = new Set<AgentEvent['type']>([
-          'started', 'user_message', 'text_delta', 'thought', 'tool_call', 'subagent', 'notice', 'error', 'todos', 'media'
+          'started', 'user_message', 'text_delta', 'thought', 'tool_call', 'notice', 'error', 'todos', 'media'
         ])
         if (idx < 0 && !CREATOR.has(e.type)) return prev
         const draft = [...prev]
@@ -337,26 +337,6 @@ export function useAgentStream(scope?: WorkspaceId) {
                 : it
             )
             break
-          case 'subagent': {
-            // Break any open text/thinking run so later parent narration starts
-            // a fresh item below the subagent rows.
-            lastTextId.current[e.taskId] = ''
-            lastThinkId.current[e.taskId] = ''
-            const idx = task.items.findIndex((it) => it.kind === 'subagent' && it.subAgentId === e.subAgentId)
-            const row: TimelineItem = {
-              id: idx >= 0 ? task.items[idx]!.id : nextId(),
-              kind: 'subagent',
-              subAgentId: e.subAgentId,
-              role: e.role,
-              title: e.title,
-              status: e.status,
-              ...(e.detail !== undefined ? { detail: e.detail } : {}),
-              ...(e.error !== undefined ? { error: e.error } : {}),
-              ...(e.toolName !== undefined ? { toolName: e.toolName } : {})
-            }
-            task.items = idx >= 0 ? task.items.map((it, i) => (i === idx ? row : it)) : [...task.items, row]
-            break
-          }
           case 'usage':
             task.usage = {
               inputTokens: task.usage.inputTokens + e.inputTokens,

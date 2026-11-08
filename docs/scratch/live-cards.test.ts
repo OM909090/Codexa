@@ -41,7 +41,11 @@ describe('live opencode catalog → model card data', () => {
       'mimo-v2.5-free',
       'gpt-5.4',
       'deepseek-v4.1-flash-free',
-      'big-pickle'
+      'big-pickle',
+      'frantic-ferret-free',
+      'iceman-free',
+      'inkling-2-small-free',
+      'crouton-alpha-free'
     ]
     for (const id of want) {
       const m = models.find((x) => x.id === id)

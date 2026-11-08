@@ -153,6 +153,10 @@ export interface BusEvents {
    *  lets the agent-comm layer pin the recipient so their later reply can be
    *  reported back to the workspace agent that asked (the async round-trip). */
   'whatsapp:relay-sent': (p: { taskId: string; jid: string }) => void
+  /** An owner-side contact wipe erased a contact's notes + profile file — the
+   *  renderer invalidates its dossier cache so a stale snapshot never
+   *  resurfaces after a "forget". */
+  'whatsapp:contact-forgotten': (p: { jid: string }) => void
   /** Telegram equivalents: a relay delivered to a chat (`jid` = the chat id as a
    *  string), and an inbound message arrived from a chat — together they drive
    *  the Telegram relay reply round-trip (symmetric with WhatsApp). */
@@ -168,13 +172,6 @@ export interface BusEvents {
   'episode:recorded': (episode: import('./ipc').Episode) => void
   /** The marketplace changed (install/uninstall/enable/status) → renderer refresh. */
   'marketplace:changed': () => void
-  /**
-   * The swarm (multi-agent work on the Code workspace's open project) emitted a
-   * state change: a run/agent transition, a message between participants, a
-   * shared-document entry, a knowledge-graph link, or one line of an agent's
-   * private trace. The Swarm panel reduces this stream into its whole view.
-   */
-  'swarm:event': (event: import('./swarm').SwarmEvent) => void
   /**
    * A tool result came back with `isError`. Emitted in ADDITION to — never a
    * replacement for — the existing `agent:event` `tool_result { isError }`

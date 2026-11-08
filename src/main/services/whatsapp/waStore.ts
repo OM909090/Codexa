@@ -220,6 +220,19 @@ export class WhatsAppStoreReader {
     })
   }
 
+  /** Distinct full sender JIDs observed in the synced store for one bare user
+   *  (group participants carry a user part only). Read-only, per call. */
+  lookupSenderJidsByUser(user: string, limit = 4): string[] {
+    const u = (user ?? '').trim()
+    if (!u) return []
+    return this.withDb([], 'lookupSenderJidsByUser', (db) => {
+      const rows = db
+        .prepare(`SELECT DISTINCT sender FROM messages WHERE sender LIKE ? LIMIT ?`)
+        .all(`${u}@%`, limit) as Array<{ sender: string | null }>
+      return rows.map((r) => (r.sender ?? '').trim()).filter(Boolean)
+    })
+  }
+
   /** How many messages the store holds for one chat. */
   countMessages(chatJid: string): number {
     return this.withDb(0, 'countMessages', (db) => {

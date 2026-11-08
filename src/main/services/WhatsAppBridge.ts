@@ -4,16 +4,16 @@ import { homedir } from 'node:os'
 import { createHash } from 'node:crypto'
 import QRCode from 'qrcode'
 import { createLogger, logEvent } from '@shared/logger'
-import type {
-  AgentEvent,
-  WhatsAppContact,
-  WhatsAppMediaBlob,
-  WhatsAppMessage,
-  WhatsAppState,
-  WhatsAppStatus,
-  WorkspaceId
+import {
+  WORKSPACE_AUTONOMY,
+  type AgentEvent,
+  type WhatsAppContact,
+  type WhatsAppMediaBlob,
+  type WhatsAppMessage,
+  type WhatsAppState,
+  type WhatsAppStatus,
+  type WorkspaceId
 } from '@shared/types'
-import { WORKSPACE_AUTONOMY } from '@shared/types'
 import type {
   IChatService,
   IConfigService,
@@ -2396,6 +2396,14 @@ export class WhatsAppBridge implements IWhatsAppService {
         const m = rows[i]
         if (!m || !m.id || m.id === excludeId || seen.has(m.id)) continue
         if (!m.mediaType) continue
+        // The external (contact-facing) surface must never carry the OWNER's own
+        // phone-typed media back in as "recent media in this chat" — that would
+        // tell the agent the counterparty sent something the owner sent (the
+        // 2026-11-08 failure: Om's baby-clothes photo was reattached as the
+        // contact's contribution and answered with invented baby-shopping advice).
+        // Owner-typed media may still travel through `prepareInboundMedia` for
+        // the triggering turn itself; it may not be swept in as grounding.
+        if (m.fromMe && m.origin !== 'agent') continue
         seen.add(m.id)
         ids.push(m.id)
         if (ids.length >= 3) break
@@ -2461,6 +2469,8 @@ export class WhatsAppBridge implements IWhatsAppService {
         skills: ev.skills,
         tools: ev.tools,
         mcp: ev.mcp,
+        ...(ev.toolSources ? { toolSources: ev.toolSources } : {}),
+        ...(ev.activeGroups ? { activeGroups: ev.activeGroups } : {}),
         at: Date.now()
       })
       if (probe) {

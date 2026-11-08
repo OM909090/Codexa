@@ -37,6 +37,7 @@ import type {
 import { isLiveOnlyTool } from '../live/policy'
 import { resourceLabel } from '../live/ResourceBroker'
 import { relationshipsPreserved } from '../state/ownership'
+import { pinnedProjectRoot } from '../core/correlation'
 import { ContextAssembler } from './context'
 import type { AssembledContext } from './context/ContextAssembler'
 import { ContextLedger } from './context/contextLedger'
@@ -44,9 +45,11 @@ import { digestBudgetFor, needsCompactPrompt, needsMinimalTools } from './contex
 import { isTrivialTurn, CORE_TOOL_NAMES } from './context/triviality'
 import { summarizeForCompaction } from './context/compactionSummarizer'
 import { isImageContentRejection, isPermanentProviderError } from '../provider/wire'
+import { captureWireBody } from '../provider/capture'
 import { estimateMessageTokens, estimateToolTokens } from '../provider/TokenService'
 import { warmModelWithin } from '../provider/warmWithin'
 import { LoopDetector, loopRefusalText, type LoopVerdict } from './loopDetector'
+import { dispatchDecision } from './capabilities/whatsappDispatch'
 import {
   LOAD_TOOLS_NAME,
   LAZY_GROUPS,
@@ -69,7 +72,7 @@ const NO_TOOL_GROUPS: ReadonlySet<string> = new Set<string>()
  *
  * Voice used to pass `undefined` here, which means "no gating at all" — so the
  * two most latency-sensitive surfaces in the app shipped the FULL ~17.7k-token
- * tool catalog on every step, including the video and swarm tools,
+ * tool catalog on every step, including the video tools,
  * none of which a spoken turn can use. Their own system prompts are only ~1k
  * tokens, so the schemas were ~94% of the fixed overhead.
  *
@@ -104,13 +107,48 @@ const WORKER_CALL_OPTIONS: ProviderCallOptions = Object.freeze({ patience: 'back
  * touched again. Groups accumulated until the "lean" catalog was effectively the
  * full one (the observed ~13k tool overhead on telegram).
  *
- * 3 runs is deliberately forgiving: a group stays warm across a follow-up or two
- * ("now try the other page"), so the common multi-turn flow never pays a
- * re-`load_tools` round-trip, while a group used once and abandoned decays.
- * Re-activation is always one cheap `load_tools` call away, so the cost of
- * expiring too eagerly is bounded and self-correcting.
+ * 3 runs is deliberately forgiving for GENERAL lazy groups: a group stays warm
+ * across a follow-up or two ("now try the other page"), so the common multi-turn
+ * flow never pays a re-`load_tools` round-trip, while a group used once and
+ * abandoned decays. Re-activation is always one cheap `load_tools` call away, so
+ * the cost of expiring too eagerly is bounded and self-correcting.
+ *
+ * MCP capabilities (`mcp` blanket + `mcp:<server>[:<domain>]` selectors) expire
+ * on a SHORTER clock, TOOL_GROUP_IDLE_RUNS_MCP (1). MCP schemas dominate the
+ * on-the-wire tool catalog — wire traces show 300+ tools with ~260 of them MCP —
+ * so keeping "enabled once and never touched again" on the forgiving general
+ * clock made the context window bleed tokens on every step. One idle run of
+ * non-MCP-use now drops MCP selectors; the agent re-activates on the next turn
+ * when it actually needs the tool. Explicit-selector MCP loads (the big
+ * REA/IDA/agent-device catalogs and the twelve `ws-*` splits) are exactly the
+ * ones that survive the `load_tools` round-trip; a run that never references
+ * them will not re-send their schemas next step.
  */
 const TOOL_GROUP_IDLE_RUNS = 3
+/** MCP selectors expire fast: one run with zero calls referencing the selector. */
+const TOOL_GROUP_IDLE_RUNS_MCP = 1
+
+/** True for the blanket `mcp` group and any `mcp:<server>[:<domain>]` selector. */
+function isMcpSelector(group: string): boolean {
+  return group === 'mcp' || group.startsWith('mcp:')
+}
+
+/**
+ * Which source a tool belongs to — the unit the per-source overhead breakdown
+ * uses (see the context meter and `context_breakdown.toolSources`).
+ * `mcp:<server>` for `mcp__<server>__<tool>` (the unit the on-the-wire floods
+ * come from); otherwise the lazy group the tool lives in, or `core` when the
+ * tool is always offered. This lets the owner see — in the popover, or via
+ * WhatsApp/Telegram `/context` — exactly which group ("computer", "browser",
+ * "documents") or MCP server owns the tokens, not just a single aggregate
+ * `tools` figure.
+ */
+export function toolSourceOf(name: string): string {
+  const m = /^mcp__([^_](?:[^_]|_(?!_))*)__/.exec(name)
+  if (m) return `mcp:${m[1]}`
+  const group = toolGroupOf(name)
+  return group ?? 'core'
+}
 
 // The pure system-prompt composer now lives in the context engine
 // (src/main/agent/context/). Re-exported here so existing importers and tests
@@ -373,7 +411,7 @@ class TokenBudget {
  */
 interface DestructiveAware {
   /** `input` is optional: pass it so a tool whose danger depends on its
-   *  arguments (e.g. `swarm_dispatch` with a `write`-granted agent) is
+   *  arguments (e.g. a write-granted helper agent) is
    *  classified correctly. */
   isDestructive(name: string, input?: Record<string, unknown>): boolean
   /** Optional per-input approval reason. */
@@ -651,8 +689,12 @@ export class Orchestrator implements IOrchestrator {
     private readonly approval?: IApprovalService,
     private readonly memory?: IMemoryService,
     private readonly identity?: IIdentityService,
-    /** Live workspace root so the agent knows its current working directory. */
-    private readonly getCwd?: () => string,
+    /**
+     * Live EFFECTIVE root for a workspace — the same resolver the tools use
+     * (resolveWorkspaceRoot), so the prompt's working directory matches real
+     * relative-path resolution. Called with the turn's workspace.
+     */
+    private readonly getCwd?: (workspace?: WorkspaceId) => string | undefined,
     /** Cross-session knowledge graph — pins a durable-recall block into the
      *  system prompt right after the identity block. Optional (no-op when the
      *  graph is disabled / no database). */
@@ -924,6 +966,11 @@ export class Orchestrator implements IOrchestrator {
     return scope ? this.ledger.latest(scope) : null
   }
 
+  /** Growth accounting for the live-context ledger (P4-1). */
+  ledgerAccounting(): { live: number; evicted: number; cap: number } | null {
+    return this.ledger.accounting()
+  }
+
   async run(opts: RunOptions): Promise<void> {
     const { taskId, workspace, prompt, signal } = opts
     const memKey = opts.memoryKey ?? workspace
@@ -986,11 +1033,16 @@ export class Orchestrator implements IOrchestrator {
       })
     }
 
+    const startedProjectRoot = pinnedProjectRoot()
     this.emit({
       type: 'started',
       taskId,
       workspace,
       title: deriveTitle(cleanPrompt),
+      // The project root this turn is PINNED to (the shared holder can change
+      // at any time). The renderer uses it to resolve agent-supplied relative
+      // paths instead of the live view root, which may have moved on.
+      ...(startedProjectRoot ? { projectRoot: startedProjectRoot } : {}),
       // ephemeralPrompt (set by ChatService for internally-generated turns —
       // e.g. the island's spoken welcome cue) means this turn has no real user
       // message: don't surface it as a visible chat task in any window.
@@ -1019,7 +1071,17 @@ export class Orchestrator implements IOrchestrator {
     // warm below becomes a no-op once this has run. Bounded: a provider that
     // hangs on `/models` must not hold the turn before it has even started.
     await warmModelWithin(this.provider)
-    const turnTools = this.measureTurnTools(workspace, memKey, voiceTurn, live, toolAllowed)
+    // Trivial FRESH first turn — computed HERE (before measuring tools) so the
+    // reserve matches step 0's CORE-only catalog (see streamTurn). Previously
+    // the reserve used the full 39/40-tool catalog (~11.6k tok) while step 0
+    // sent 10 core tools (~3.5k) — inflating overhead by ~8k tokens, making the
+    // compaction trigger fire early and the meter over-report tools on greetings.
+    const trivialFreshForReserve =
+      !live &&
+      !opts.ephemeralPrompt &&
+      isTrivialTurn(cleanPrompt) &&
+      (this.memory?.recall(memKey)?.length ?? 0) <= 1
+    const turnTools = this.measureTurnTools(workspace, memKey, voiceTurn, live, toolAllowed, trivialFreshForReserve)
     // One assembly input for the turn start AND for any forced re-assembly later
     // in the run (mid-run compaction, provider overflow) — the only differences are
     // `force` and the calibration/backstop readings, which are re-read each time.
@@ -1127,6 +1189,22 @@ export class Orchestrator implements IOrchestrator {
           const n = (d as { function?: { name?: unknown } })?.function?.name
           return typeof n === 'string' && n.startsWith('mcp__')
         }
+        // Per-source overhead: which lazy group / MCP server the tool schemas
+        // belong to. MCP servers get `mcp:<server>` (the unit the on-the-wire
+        // floods come from); everything else folds into `builtin` (core +
+        // narrow built-in groups). One-line attribution so the owner can see
+        // "why is the meter at 112k" — REA/IDE/ws-*/etc. — instead of one
+        // aggregate figure.
+        const sourceOf = (d: unknown): string => {
+          const n = (d as { function?: { name?: unknown } })?.function?.name
+          return typeof n === 'string' ? toolSourceOf(n) : 'builtin'
+        }
+        const toolSources: Record<string, number> = {}
+        for (const d of turnTools.defs) {
+          const src = sourceOf(d)
+          toolSources[src] = (toolSources[src] ?? 0) + estimateToolTokens([d])
+        }
+        const activeGroups = this.activeGroupsFor(memKey, voiceTurn, live)
         this.emit({
           type: 'context_breakdown',
           taskId,
@@ -1136,6 +1214,8 @@ export class Orchestrator implements IOrchestrator {
           skills: ctx.breakdown.skills,
           tools: turnTools.reserve,
           mcp: estimateToolTokens(turnTools.defs.filter(isMcpDef)),
+          toolSources,
+          activeGroups: activeGroups ? [...activeGroups] : [],
           contextWindow: ctx.contextWindow,
           compactionThreshold: ctx.compactionThreshold,
           // The LIVE history (what the request carries), not the durable
@@ -1194,11 +1274,9 @@ export class Orchestrator implements IOrchestrator {
     // (ephemeral) turns and any conversation that already has history, so a
     // real task is never starved of tools. This is the tool half of the
     // "a bare 'hi' shouldn't cost 30–40k input tokens" fix (the memory half is
-    // in ContextAssembler).
-    const trivialFresh =
-      !opts.ephemeralPrompt &&
-      isTrivialTurn(cleanPrompt) &&
-      (this.memory?.recall(memKey)?.length ?? 0) <= 1
+    // in ContextAssembler). Computed before measureTurnTools so the reserve
+    // matches step 0 — see its const above (same predicate, already evaluated).
+    const trivialFresh = trivialFreshForReserve
 
     // Build (and, on an auto-resume, REBUILD) the request from the durable
     // memory window + the system prefix. Rebuilding after a context-exhaustion
@@ -1221,6 +1299,48 @@ export class Orchestrator implements IOrchestrator {
       return [...systemMessages, ...tail, ...promptTurn]
     }
     let messages: ChatMessage[] = rebuildMessages()
+
+    // Debug capture: full turn-start context (system prompt, tool schemas,
+    // per-block memory + token breakdown) — the orchestrator half of the
+    // initial-context dump. The wire half (post-fit body) is captured in
+    // ProviderService; both land in the same JSONL file, one line per layer.
+    captureWireBody({
+      layer: 'orchestrator',
+      timestamp: new Date().toISOString(),
+      workspace,
+      taskId,
+      memKey,
+      sessionId: opts.sessionId ?? null,
+      isFreshFirstCall: (this.memory?.recall(memKey)?.length ?? 0) <= 1,
+      trivialFresh,
+      prompt,
+      workingDirectory: ctx.workingDirectory ?? '',
+      agentPrivateDir: ctx.agentPrivateDir ?? '',
+      agentSharedDir: ctx.agentSharedDir ?? '',
+      systemPromptStable: ctx.systemMessages[0] ? String((ctx.systemMessages[0] as { content?: unknown }).content ?? '') : '',
+      systemPromptVolatile: ctx.systemMessages[1] ? String((ctx.systemMessages[1] as { content?: unknown }).content ?? '') : '',
+      messages,
+      tools: turnTools.defs,
+      toolNames: (turnTools.defs as Array<{ function?: { name?: unknown }; name?: unknown }>)
+        .map((d) => d?.function?.name ?? d?.name)
+        .filter((n): n is string => typeof n === 'string'),
+      toolCount: turnTools.defs.length,
+      toolTokens: turnTools.reserve,
+      breakdown: ctx.breakdown,
+      systemTokens: ctx.systemTokens,
+      admittedBlocks: ctx.admittedBlocks ?? [],
+      omittedBlocks: ctx.omittedBlocks ?? [],
+      memoryBlocks: ctx.memoryBlocks ?? [],
+      historyTokens: ctx.historyTokens,
+      historyBudget: ctx.historyBudget,
+      overheadTokens: ctx.overheadTokens,
+      contextWindow: ctx.contextWindow,
+      usableContext: ctx.usableContext,
+      compactionThreshold: ctx.compactionThreshold,
+      initialContextBudget: ctx.initialContextBudget,
+      compactPrompt: ctx.compactPrompt,
+      minimalTools: ctx.minimalTools
+    })
 
     // FORCED COMPACTION — mid-run (the context crossed the threshold between two
     // steps) or after a provider overflow. The same pipeline as the turn-start
@@ -1271,6 +1391,32 @@ export class Orchestrator implements IOrchestrator {
     const doneWith = (reason: DoneReason): void => {
       if (finished) return
       finished = true
+      // RUN-END SWEEP: an MCP selector activated during this owner-message but
+      // never actually called must not go on re-sending its schemas on the next
+      // turn. Drop it now; the agent can always re-load it (one load_tools round
+      // trip, cheaper than re-sending hundreds of schema tokens every step
+      // until the idle counter noticed). General lazy groups keep the forgiving
+      // clock — they are cheap; MCP selectors are the ones that cost 100k+.
+      const groups = this.toolGroups.get(memKey)
+      if (groups && groups.size > 0) {
+        const called = [...toolsUsed]
+        const dropped: string[] = []
+        for (const group of [...groups.keys()]) {
+          if (!isMcpSelector(group) || group === 'mcp') continue
+          const [, selServer, selDomain] = group.split(':')
+          const touched = called.some((name) => {
+            const sel = mcpSelectorOf(name)
+            if (!sel) return false
+            return sel.server === selServer && (!selDomain || sel.domain === selDomain)
+          })
+          if (!touched) dropped.push(group)
+        }
+        if (dropped.length > 0) {
+          for (const g of dropped) groups.delete(g)
+          if (groups.size === 0) this.toolGroups.delete(memKey)
+          log.info('dropped MCP selectors unused this run', { memKey, dropped })
+        }
+      }
       const draft: EpisodeDraft = {
         taskId,
         workspace,
@@ -2200,9 +2346,8 @@ export class Orchestrator implements IOrchestrator {
       textBuf = ''
     }
 
-    const stream = callOpts
-      ? this.provider.stream(messages, toolDefs, signal, callOpts)
-      : this.provider.stream(messages, toolDefs, signal)
+    const labeledOpts: ProviderCallOptions = { ...callOpts, workspace, taskId }
+    const stream = this.provider.stream(messages, toolDefs, signal, labeledOpts)
     for await (const event of stream) {
       if (signal.aborted) break
 
@@ -2448,7 +2593,7 @@ export class Orchestrator implements IOrchestrator {
    * start from {@link VOICE_DEFAULT_GROUPS} (browser + desktop) UNIONED with
    * whatever the conversation has since activated — so a spoken turn keeps its
    * device-control tools without a load round-trip, but no longer pays for the
-   * video/swarm/document/MCP catalogs it can never use.
+   * video/document/MCP catalogs it can never use.
    *
    * Never returns `undefined`: that value disables gating entirely and is now
    * reserved for subagents (which hold their own allowlist) and tests.
@@ -2473,7 +2618,10 @@ export class Orchestrator implements IOrchestrator {
     memKey: string,
     voiceTurn: boolean,
     live?: LiveRunRef,
-    toolAllowed?: (name: string) => boolean
+    toolAllowed?: (name: string) => boolean,
+    /** Trivial fresh first turn — step 0 offers CORE only (see streamTurn). The
+     *  reserve must match what step 0 actually sends, not the full catalog. */
+    trivialFresh = false
   ): { defs: unknown[]; reserve: number } {
     try {
       const window = typeof this.provider.contextWindowFor === 'function' ? this.provider.contextWindowFor() : 0
@@ -2482,7 +2630,7 @@ export class Orchestrator implements IOrchestrator {
         ? null
         : needsMinimalTools(window)
           ? MINIMAL_TOOL_NAMES
-          : needsCompactPrompt(window)
+          : needsCompactPrompt(window) || trivialFresh
             ? CORE_TOOL_NAMES
             : null
       const noVision = typeof this.provider.modelVision === 'function' && this.provider.modelVision() === 'no'
@@ -2596,12 +2744,13 @@ export class Orchestrator implements IOrchestrator {
     if (!groups || groups.size === 0) return
     const expired: string[] = []
     for (const [group, lastUsedRun] of groups) {
-      if (run - lastUsedRun > TOOL_GROUP_IDLE_RUNS) expired.push(group)
+      const idleLimit = isMcpSelector(group) ? TOOL_GROUP_IDLE_RUNS_MCP : TOOL_GROUP_IDLE_RUNS
+      if (run - lastUsedRun > idleLimit) expired.push(group)
     }
     for (const group of expired) groups.delete(group)
     if (groups.size === 0) this.toolGroups.delete(memKey)
     if (expired.length > 0) {
-      log.debug('unloaded idle tool group(s)', { memKey, expired, run, idleAfter: TOOL_GROUP_IDLE_RUNS })
+      log.info('unloaded idle tool group(s)', { memKey, expired, run })
     }
   }
 
@@ -2609,13 +2758,29 @@ export class Orchestrator implements IOrchestrator {
    * Mark the group owning `toolName` as USED in the current run, so actively-used
    * capabilities never expire out from under a working agent. Ungrouped (core)
    * tools have no group and are always available, so they are ignored.
+   *
+   * A namespaced MCP tool (`mcp__<server>__<tool>`) marks BOTH the blanket `mcp`
+   * group (if activated) and every matching `mcp:<server>` / `mcp:<server>:<domain>`
+   * selector — the selector is what most callers use, so without this it would
+   * expire after a single idle run even while the agent was actively calling it.
    */
   private noteToolGroupUse(memKey: string, toolName: string): void {
     const group = toolGroupOf(toolName)
     if (!group) return
     const groups = this.toolGroups.get(memKey)
-    if (!groups?.has(group)) return
-    groups.set(group, this.toolRuns.get(memKey) ?? 0)
+    if (!groups || groups.size === 0) return
+    const run = this.toolRuns.get(memKey) ?? 0
+    if (groups.has(group)) groups.set(group, run)
+    // Stamp every matching MCP selector against the tool's server + domain.
+    const sel = mcpSelectorOf(toolName)
+    if (sel) {
+      for (const key of [...groups.keys()]) {
+        if (!key.startsWith('mcp:')) continue
+        if (key === `mcp:${sel.server}` || key === `mcp:${sel.server}:${sel.domain}`) {
+          groups.set(key, run)
+        }
+      }
+    }
   }
 
   /**
@@ -2881,7 +3046,7 @@ export class Orchestrator implements IOrchestrator {
 
     // Re-check abort AFTER approval resolves: a task cancelled during the
     // tool_call emit / approval wait must not still execute a (possibly
-    // destructive) tool in the gap. (The swarm's AgentRunner already does this.)
+    // destructive) tool in the gap.
     if (signal.aborted) {
       const text = `Tool ${call.name} aborted.`
       this.emit({ type: 'tool_result', taskId, workspace, toolId: call.id, result: text, isError: true })
@@ -2924,6 +3089,24 @@ export class Orchestrator implements IOrchestrator {
       }
     }
 
+    // WhatsApp capability dispatch — the explicit, independent denylist for the
+    // third-party surface. The registry already enforces `visibleIn`; this is
+    // belt-and-braces against a tool slipping in registered for whatsapp when
+    // it must not run on an external contact's say-so. Fail-closed.
+    const dispatch = dispatchDecision(call.name, workspace)
+    if (!dispatch.ok) {
+      const text = dispatch.reason ?? `Tool ${call.name} is not available in this workspace.`
+      this.emit({ type: 'tool_result', taskId, workspace, toolId: call.id, result: text, isError: true })
+      reportError(this.bus, {
+        code: 'whatsapp.dispatch_refused',
+        source: 'whatsapp',
+        severity: 'warning',
+        userMessage: 'A WhatsApp contact tried to use a tool this surface cannot run. The agent was told no.',
+        error: `tool=${call.name} workspace=${workspace}`,
+        recoverable: true
+      })
+      return { text, isError: true }
+    }
     const rawResult = await this.tools.execute(call.name, input, signal)
     // The LOOP GUARD. A structured tool failure carries a `code` — the file
     // tools report `STALE_REVISION` and `FILE_SCOPE_VIOLATION` — and a task

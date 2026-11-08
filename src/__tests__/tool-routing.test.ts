@@ -12,7 +12,6 @@ import { createDocumentTools } from '../main/agent/tools/builtin/DocumentTools'
 import { createRenderDocumentTools } from '../main/agent/tools/builtin/RenderDocumentTools'
 import { createArtifactTools } from '../main/agent/tools/builtin/ArtifactTools'
 import { createTodoTools } from '../main/agent/tools/builtin/TodoTools'
-import { createSwarmTools } from '../main/agent/tools/builtin/SwarmTools'
 import { createSkillTools } from '../main/agent/tools/builtin/SkillTools'
 import { createSkillDiscoveryTools } from '../main/agent/tools/builtin/SkillDiscoveryTools'
 import { createSkillMarketplaceTools } from '../main/agent/tools/builtin/SkillMarketplaceTools'
@@ -76,7 +75,6 @@ function groups(): Array<{ group: string; tools: Tool[]; error?: string }> {
     g('RenderDocument', () => createRenderDocumentTools({ persist: any$ })),
     g('Artifact', () => createArtifactTools(any$)),
     g('Todo', () => createTodoTools(any$, any$)),
-    g('Swarm', () => createSwarmTools(any$)),
     g('Skill', () => createSkillTools(any$)),
     g('SkillDiscovery', () => createSkillDiscoveryTools(any$)),
     g('SkillMarketplace', () => createSkillMarketplaceTools(any$)),
@@ -213,61 +211,6 @@ describe('tool routing — device control never reaches the external-contact sur
     }
   })
 
-  /**
-   * SUBAGENTS vs the SWARM WORKING STYLE — two different capabilities that used
-   * to be gated as one.
-   *
-   * Launching subagents is how ANY master agent protects its own context: hand off
-   * focused investigation, receive only the findings. That is as useful in
-   * assistant/studio/telegram as in code, and gating it to `code` meant every other
-   * workspace either tried an empty tool group or relayed a message asking the code
-   * workspace to swarm on its behalf.
-   *
-   * Only `swarm_map` is inherently about a codebase (it ranks directory clusters by
-   * fan-in), so it stays code-only. The coordination tools — dispatch, note,
-   * read_doc, handoff — are workspace-agnostic and available everywhere; with no
-   * project open the run is rooted in that workspace's own agent data area.
-   */
-  it('keeps the codebase-specific swarm MAP confined to the code workspace', () => {
-    for (const { tools } of groups()) {
-      for (const tool of tools) {
-        if (tool.name !== 'swarm_map') continue
-        for (const ws of WORKSPACE_IDS) {
-          if (ws === 'code') continue
-          expect(visible(tool, ws), `${tool.name} must not be visible in ${ws}`).toBe(false)
-        }
-      }
-    }
-  })
-
-  it('exposes SUBAGENT dispatch + coordination on every OWNER surface', () => {
-    const subagentTools = ['swarm_dispatch', 'swarm_note', 'swarm_read_doc', 'swarm_handoff']
-    const owner: WorkspaceId[] = ['assistant', 'code', 'telegram']
-    const seen = new Set<string>()
-    for (const { tools } of groups()) {
-      for (const tool of tools) {
-        if (!subagentTools.includes(tool.name)) continue
-        seen.add(tool.name)
-        for (const ws of owner) {
-          expect(visible(tool, ws), `${tool.name} must be visible in ${ws}`).toBe(true)
-        }
-      }
-    }
-    // Guard against the tools being renamed out from under this assertion.
-    expect([...seen].sort()).toEqual([...subagentTools].sort())
-  })
-
-  it('gives whatsapp the same subagent dispatch as the assistant (owner opt-in)', () => {
-    // whatsapp inherits the assistant's subagent tools (dispatch/note/read_doc/
-    // handoff). swarm_map stays code-only, so it is NOT visible in whatsapp — the
-    // per-tool routing still holds; whatsapp just mirrors the assistant.
-    for (const { tools } of groups()) {
-      for (const tool of tools) {
-        if (!tool.name.startsWith('swarm_')) continue
-        expect(visible(tool, 'whatsapp'), `${tool.name}`).toBe(visible(tool, 'assistant'))
-      }
-    }
-  })
 })
 
 describe('tool routing — per-workspace schema budget', () => {
@@ -275,14 +218,7 @@ describe('tool routing — per-workspace schema budget', () => {
   // whole misrouted GROUP (the failure mode that actually happens) trips it.
   // Measured after the token-reduction pass (schema descriptions trimmed): assistant
   // 12388, code 13429, studio 17361, telegram 11844, whatsapp 6370.
-  // Raised for assistant/studio/telegram when SUBAGENT dispatch + coordination
-  // (swarm_dispatch/note/read_doc/handoff, ~1k of schema) became available on every
-  // OWNER surface rather than code alone. That is a real new capability on those
-  // surfaces, which is exactly the "genuine new tool" case this guard is meant to
-  // allow; it still trips on a whole misrouted group. NOTE these are FULL-catalog
-  // ceilings — the tools sit in the lazy `swarm` group, so the per-turn core-only
-  // cost (asserted separately below) is unchanged. `whatsapp` is deliberately NOT
-  // raised: it is the external-contact surface and does not get subagents.
+  // These are FULL-catalog ceilings. The per-turn core-only cost is asserted separately.
   // Raised again by ~130-290 for the OWNER surfaces when `report_issue` (the
   // Control Room self-report tool, ControlRoom group, ~288 tok) became available
   // on assistant/code/studio/telegram — another genuine new capability. `report_issue`
@@ -291,7 +227,7 @@ describe('tool routing — per-workspace schema budget', () => {
   // WhatsApp agent (explicit opt-in for autonomous work), so the whole Browser
   // group (~1.6k of schema) is now visible there. This is a genuine, owner-chosen
   // new capability on that surface — still hard-bounded, and whatsapp stays by far
-  // the leanest surface (asserted below) since it still has no desktop/video/swarm.
+  // the leanest surface (asserted below) since it still has no desktop/video tools.
   // Raised once more (+~360, whatsapp already fit under 8800) for the built-in
   // LOCAL speech tools `transcribe_audio` + `synthesize_speech` (Speech group),
   // offered to EVERY workspace so any agent can read a voice note or reply by
@@ -421,7 +357,7 @@ function coreCost(ws: WorkspaceId): number {
 
 describe('tool routing — lazy baseline (CORE-only) is small on every workspace', () => {
   // The token lever: only CORE tools ship every step; the lazy groups (browser,
-  // computer, video, swarm, documents, extras, skills, mcp) load on demand via
+  // computer, video, documents, extras, skills, mcp) load on demand via
   // `load_tools`. This pins the per-step core cost, and fails loudly if a heavy
   // tool is ever mistagged as core (which would silently re-inflate every turn).
   //
@@ -442,7 +378,7 @@ describe('tool routing — lazy baseline (CORE-only) is small on every workspace
   }
 
   it('the lean baseline is a large cut on the heavy owner workspaces', () => {
-    // whatsapp now has the (lazy) browser group but still no desktop/video/swarm,
+    // whatsapp now has the (lazy) browser group but still no desktop/video,
     // so its CORE-only cost stays small — its lean is well below its full, and the
     // biggest cut still shows up on the tool-heavy owner surfaces.
     const cost = (ws: WorkspaceId, coreOnly: boolean): number => {

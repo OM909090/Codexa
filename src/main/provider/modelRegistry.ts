@@ -48,14 +48,21 @@ export interface ModelCapabilities {
  */
 export function detectInputModality(m: OpenAIModel, kind: 'image' | 'audio' | 'video'): boolean | undefined {
   const arch = m.architecture
-  if (!arch) return undefined
-  if (Array.isArray(arch.input_modalities)) {
-    return arch.input_modalities.some((x) => x.toLowerCase() === kind)
+  if (arch) {
+    if (Array.isArray(arch.input_modalities)) {
+      return arch.input_modalities.some((x) => x.toLowerCase() === kind)
+    }
+    if (typeof arch.modality === 'string') {
+      // e.g. "text+image->text" — inspect the INPUT side (before "->").
+      const input = arch.modality.split('->')[0] ?? ''
+      return input.toLowerCase().includes(kind)
+    }
   }
-  if (typeof arch.modality === 'string') {
-    // e.g. "text+image->text" — inspect the INPUT side (before "->").
-    const input = arch.modality.split('->')[0] ?? ''
-    return input.toLowerCase().includes(kind)
+  // OpenCode / models.dev shape: `modalities.input: ["text","image","video","audio","pdf"]`
+  // (values may be bare kinds or MIME-ish like `image/png`, `audio/mpeg`).
+  const mod = m.modalities?.input
+  if (Array.isArray(mod)) {
+    return mod.some((x) => typeof x === 'string' && x.toLowerCase().split('/')[0] === kind)
   }
   return undefined
 }
@@ -142,17 +149,29 @@ export function detectModelKind(m: OpenAIModel): ModelKind {
   if (hay.includes('rerank')) return 'rerank'
   if (EMBED_HINTS.some((h) => hay.includes(h))) return 'embedding'
   if (IMAGE_HINTS.some((h) => hay.includes(h))) return 'image'
-  const out = m.architecture?.output_modalities
+  const out = m.architecture?.output_modalities ?? m.modalities?.output
   if (Array.isArray(out) && out.length > 0 && out.every((x) => x.toLowerCase() === 'image')) return 'image'
   return 'chat'
 }
 
 /**
- * Parse OpenRouter per-token USD pricing. Values are strings like "0.000003"
- * (USD per token). Returns null when absent or non-positive so we don't record
- * a bogus zero price that would mask a real cost.
+ * Per-token USD pricing. Two shapes are accepted:
+ *   • OpenRouter — `pricing.prompt`/`pricing.completion` as strings of USD per
+ *     TOKEN, e.g. "0.000003".
+ *   • OpenCode / models.dev — `cost.input`/`cost.output` as NUMBERS of USD per
+ *     MILLION tokens, e.g. 0 for the free tier or 2.5 for a paid model. A
+ *     reported ZERO is real information (the free tier) and is preserved —
+ *     unlike the OpenRouter path, where a non-positive pair means "absent".
+ * Returns null when nothing usable is reported.
  */
 export function parsePricing(m: OpenAIModel): { prompt: number; completion: number } | null {
+  // OpenCode / models.dev first: it is unambiguous (numbers, per-million).
+  const c = m.cost
+  if (c && typeof c.input === 'number' && typeof c.output === 'number'
+      && Number.isFinite(c.input) && Number.isFinite(c.output) && c.input >= 0 && c.output >= 0) {
+    // 0 == the free tier; keep it so usage events cost out at $0, not "unknown".
+    return { prompt: c.input / 1_000_000, completion: c.output / 1_000_000 }
+  }
   const p = m.pricing
   if (!p) return null
   const prompt = Number(p.prompt)
@@ -190,6 +209,7 @@ function coerceWindow(v: unknown): number | undefined {
  *   max_context_window_tokens / max_context_length / context_window — gateways
  *   max_model_len               — vLLM (the most common self-hosted custom server)
  *   max_input_tokens            — gateways that expose only the input budget
+ *   limit.context               — OpenCode inference/zen + models.dev
  *
  * When OpenRouter reports BOTH the top-level and the routed-provider window, the
  * SMALLER is returned — the conservative window fitting must respect so a request
@@ -201,7 +221,7 @@ function coerceWindow(v: unknown): number | undefined {
  * placeholder, without hardcoding anything per model.
  */
 export function readContextLength(m: OpenAIModel): number | undefined {
-  const topLevel = coerceWindow(m.context_length)
+  const topLevel = coerceWindow(m.context_length) ?? coerceWindow(m.limit?.context)
   const routed = coerceWindow(m.top_provider?.context_length)
   if (topLevel !== undefined && routed !== undefined) return Math.min(topLevel, routed)
   if (routed !== undefined) return routed
@@ -211,7 +231,8 @@ export function readContextLength(m: OpenAIModel): number | undefined {
     coerceWindow(m.max_context_length) ??
     coerceWindow(m.context_window) ??
     coerceWindow(m.max_model_len) ??
-    coerceWindow(m.max_input_tokens)
+    coerceWindow(m.max_input_tokens) ??
+    coerceWindow(m.limit?.input)
   )
 }
 

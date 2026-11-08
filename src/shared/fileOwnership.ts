@@ -172,7 +172,7 @@ export function checkOwnership(
         path,
         message:
           `Refused: "${path}" is outside your write scope — it is reserved for another task. ` +
-          'Do not modify it. Record what needs to change there (e.g. with swarm_note) and let the ' +
+          'Do not modify it. Record what needs to change there and let the ' +
           'integration owner apply it.'
       }
     }
@@ -192,7 +192,7 @@ export function checkOwnership(
     message:
       `Refused: "${path}" is outside your write scope. You may modify only: ` +
       `${ownership.allowedPaths.join(', ')}. ` +
-      'Record what needs to change there (e.g. with swarm_note) and let the integration owner apply it.'
+      'Record what needs to change there and let the integration owner apply it.'
   }
 }
 

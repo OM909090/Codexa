@@ -36,7 +36,6 @@ describe('toolGroupOf — heavy families are grouped, everything else is core', 
     expect(toolGroupOf('remotion_start')).toBe('video')
     expect(toolGroupOf('mcp__remotion-studio__render_reel')).toBe('video')
     expect(toolGroupOf('computer_use_start')).toBe('computer')
-    expect(toolGroupOf('swarm_dispatch')).toBe('swarm')
     expect(toolGroupOf('mcp__github__create_issue')).toBe('mcp')
   })
 
@@ -69,7 +68,6 @@ describe('toolVisibleForGroups — the gating predicate', () => {
   it('empty set = CORE only', () => {
     const none = new Set<string>()
     expect(toolVisibleForGroups('read_file', none)).toBe(true)
-    expect(toolVisibleForGroups('swarm_dispatch', none)).toBe(false)
     expect(toolVisibleForGroups('remotion_start', none)).toBe(false)
   })
   it('a group in the set unlocks exactly that group', () => {

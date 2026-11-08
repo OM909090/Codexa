@@ -157,6 +157,11 @@ export interface ContextSnapshot {
   skills: number
   tools: number
   mcp: number
+  /** Per-source tool cost (e.g. `mcp:rea`), from `context_breakdown`. Optional so
+   *  older snapshots stay valid. */
+  toolSources?: Record<string, number>
+  /** The lazy groups / MCP selectors currently active for this conversation. */
+  activeGroups?: string[]
   /** When this snapshot was captured, for the "as of" note. */
   at: number
 }
@@ -189,6 +194,18 @@ export function renderContextReport(snapshot: ContextSnapshot | undefined, model
     `Fixed overhead ${fmt(overhead)} — prompt ${fmt(snapshot.systemPrompt)}, memory ${fmt(snapshot.memory)}, ` +
       `skills ${fmt(snapshot.skills)}, tools ${fmt(snapshot.tools)}` +
       (snapshot.mcp > 0 ? ` (MCP ${fmt(snapshot.mcp)})` : ''),
+    ...(snapshot.toolSources && Object.keys(snapshot.toolSources).length > 0
+      ? [
+          'Tools by source: ' +
+            Object.entries(snapshot.toolSources)
+              .filter(([, t]) => t > 0)
+              .sort((a, b) => b[1] - a[1])
+              .slice(0, 6)
+              .map(([src, t]) => `${src} ${fmt(t)}`)
+              .join(', '),
+        ]
+      : []),
+    ...(snapshot.activeGroups && snapshot.activeGroups.length > 0 ? [`Active: ${snapshot.activeGroups.join(', ')}`] : []),
     `Model ${model || 'not set'}.`,
     pct >= 90
       ? 'Nearly full — the oldest turns will be summarised soon. Send /reset for a clean start.'

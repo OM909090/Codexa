@@ -49,7 +49,7 @@ describe('isTrivialTurn', () => {
     for (const name of ['read_file', 'list_dir', 'search_files', 'run_command', 'parallel_web_search']) {
       expect(CORE_TOOL_NAMES.has(name), `core should include ${name}`).toBe(true)
     }
-    for (const name of ['desktop_click', 'desktop_screenshot', 'browser_navigate', 'whatsapp_send_message', 'telegram_send_media', 'run_swarm', 'spawn_subagents', 'create_pdf', 'say']) {
+    for (const name of ['desktop_click', 'desktop_screenshot', 'browser_navigate', 'whatsapp_send_message', 'telegram_send_media', 'create_pdf', 'say']) {
       expect(CORE_TOOL_NAMES.has(name), `core should EXCLUDE ${name}`).toBe(false)
     }
   })

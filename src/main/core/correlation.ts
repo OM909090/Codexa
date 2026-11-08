@@ -61,7 +61,7 @@ export interface CorrelationContext {
   /**
    * The Git WORKTREE a parallel coding agent works in.
    *
-   * A swarm agent that shares the user's project directory with its peers can
+   * A delegated agent that shares the user's project directory with its peers can
    * overwrite their in-flight edits: two agents writing the same file resolve
    * to the same path, and whichever write lands last wins. Giving each agent
    * its own worktree makes the paths distinct, so the collision cannot happen

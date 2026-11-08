@@ -1,6 +1,5 @@
-import type { AgentEvent, ChatMediaItem, SubAgentStatus, TodoItem, WorkspaceId } from '@shared/types'
+import type { AgentEvent, ChatMediaItem, TodoItem, WorkspaceId } from '@shared/types'
 import type { SessionMessage } from '@shared/ipc'
-import type { SwarmTraceEntry } from '@shared/swarm'
 
 /**
  * The chat timeline's data model, plus the pure rebuild that reconstructs it
@@ -48,24 +47,9 @@ export type TimelineItem =
       isError?: boolean
       images?: string[]
       diffs: TimelineDiff[]
-      /**
-       * Pre-computed "verb + target" label. Only a SUBAGENT trace sets this (its
-       * lines are already human-formatted and carry no structured input); the
-       * main timeline leaves it undefined and ToolRow derives the label from the
-       * tool name + input as before.
-       */
+      /** Optional pre-computed "verb + target" label. When absent, ToolRow
+       * derives the label from the tool name + input. */
       label?: { verb: string; target: string }
-    }
-  | {
-      id: string
-      kind: 'subagent'
-      subAgentId: string
-      role: string
-      title: string
-      status: SubAgentStatus
-      detail?: string
-      error?: string
-      toolName?: string
     }
   | { id: string; kind: 'notice'; text: string; level?: 'info' | 'warn' }
   /**
@@ -345,127 +329,4 @@ export function userTurnIndices(tasks: TimelineTask[], offset = 0): number[] {
     const hasUser = t.userText !== undefined || (t.userImages?.length ?? 0) > 0
     return hasUser ? ++seq : -1
   })
-}
-
-/**
- * Fold a SUBAGENT's transcript (`SwarmTraceEntry[]`) into the same
- * {@link TimelineItem} model the main chat renders.
- *
- * WHY: the drill-in used to render trace lines with a bespoke row that showed
- * none of what the main chat shows — no collapsible thinking, no expandable tool
- * calls with results, no Markdown (so tables/code/diagrams arrived as raw text).
- * Converting to `TimelineItem[]` lets the drill-in reuse the EXACT renderers, so
- * a subagent session looks and behaves like the main one.
- *
- * Mapping:
- *   • 'thought'            → thinking (collapsible in the UI)
- *   • 'text'              → text (rendered as Markdown)
- *   • 'tool'              → a tool item; the NEXT 'result' is paired onto it
- *   • 'result' (unpaired) → a text item (a result with no preceding tool call)
- *   • 'notice'/'awareness'→ notice
- *
- * The swarm trace has no `toolUseId`, so a result is paired positionally onto the
- * most recent tool item still awaiting one — which is correct because the runner
- * emits a tool line immediately followed by its result line, in order.
- *
- * The tool label is split from the trace text, which the runtime already formats
- * as "verb noun: target" (e.g. "read file: src/auth/login.ts"). That split is
- * returned on the item as `label` so the shared ToolRow can render the real
- * target without re-deriving it from structured input the trace does not carry.
- */
-export function foldSubAgentTrace(trace: SwarmTraceEntry[], nextId: () => string): TimelineItem[] {
-  const items: TimelineItem[] = []
-  // The most recent tool item still missing its result (positional pairing).
-  let openTool: Extract<TimelineItem, { kind: 'tool' }> | null = null
-  // The thinking block currently being accumulated. The runner flushes reasoning
-  // in 240-char chunks as SEPARATE `thought` entries, so without this every chunk
-  // rendered as its own "Thought for a moment" row, with sentences split across
-  // rows. Consecutive thoughts are re-joined into ONE block (broken only by a
-  // non-thought entry — real output that came after the model stopped thinking).
-  let openThought: Extract<TimelineItem, { kind: 'thinking' }> | null = null
-
-  for (const entry of trace) {
-    if (entry.kind !== 'thought') openThought = null
-    switch (entry.kind) {
-      case 'thought':
-        if (entry.text.trim() || openThought) {
-          if (openThought) {
-            // Chunks are stored untrimmed by the runner, so a raw concatenation
-            // reconstructs the original stream exactly.
-            openThought.text += entry.text
-          } else {
-            openThought = { id: entry.id, kind: 'thinking', text: entry.text }
-            items.push(openThought)
-          }
-        }
-        openTool = null
-        break
-      case 'text':
-        if (entry.text.trim()) items.push({ id: entry.id, kind: 'text', text: entry.text })
-        openTool = null
-        break
-      case 'tool': {
-        const { verb, target } = splitToolLabel(entry.text, entry.tool)
-        const item: Extract<TimelineItem, { kind: 'tool' }> = {
-          id: entry.id,
-          kind: 'tool',
-          toolId: entry.id,
-          name: entry.tool ?? 'tool',
-          input: {},
-          diffs: [],
-          label: { verb, target }
-        }
-        items.push(item)
-        openTool = item
-        break
-      }
-      case 'result':
-        // Pair onto the tool call it belongs to; if somehow orphaned, surface it
-        // as text so a real result is never silently dropped.
-        if (openTool) {
-          openTool.result = entry.text
-          if (entry.isError) openTool.isError = true
-          openTool = null
-        } else if (entry.text.trim()) {
-          items.push({ id: entry.id, kind: 'text', text: entry.text })
-        }
-        break
-      case 'notice':
-      case 'awareness':
-        if (entry.text.trim()) items.push({ id: entry.id, kind: 'notice', text: entry.text, level: 'info' })
-        openTool = null
-        break
-      default:
-        // Unknown kind: keep it visible as text rather than dropping it.
-        if (entry.text.trim()) items.push({ id: entry.id, kind: 'text', text: entry.text })
-        openTool = null
-    }
-  }
-  // Trim the merged thinking blocks for display (chunks were kept untrimmed so
-  // the concatenation above is exact; the whole block is trimmed once here).
-  for (const it of items) if (it.kind === 'thinking') it.text = it.text.trim()
-  void nextId // ids come from the stable trace entry ids; kept for signature parity
-  return items
-}
-
-/**
- * Split a runtime-formatted trace line ("verb noun: target") into the verb/target
- * the shared ToolRow shows. Falls back to a humanized tool name when the text has
- * no "target" half, so an unknown tool still reads cleanly.
- */
-export function splitToolLabel(text: string, tool?: string): { verb: string; target: string } {
-  const idx = text.indexOf(':')
-  if (idx > 0) {
-    const verb = text.slice(0, idx).trim()
-    const target = text.slice(idx + 1).trim()
-    if (verb) return { verb: capitalize(verb), target }
-  }
-  // No colon: the whole line is the verb, unless we can humanize the tool name.
-  if (text.trim()) return { verb: capitalize(text.trim()), target: '' }
-  const name = (tool ?? 'tool').replace(/_/g, ' ')
-  return { verb: capitalize(name), target: '' }
-}
-
-function capitalize(s: string): string {
-  return s.length > 0 ? s.charAt(0).toUpperCase() + s.slice(1) : s
 }

@@ -64,16 +64,6 @@ import type {
   DirListing
 } from '@shared/ipc'
 import type { MediaKind } from '@shared/fileKind'
-import type {
-  SwarmAgent,
-  SwarmAgentSpec,
-  SwarmDocEntry,
-  SwarmMessage,
-  SwarmRun,
-  SwarmScope,
-  SwarmState,
-  SwarmTraceEntry
-} from '@shared/swarm'
 
 // ── Container keys (typed registry of every service) ────────────────────────
 export const KEYS = {
@@ -97,7 +87,6 @@ export const KEYS = {
   access: 'security.access-mode',
   toolRegistry: 'agent.toolRegistry',
   orchestrator: 'agent.orchestrator',
-  swarm: 'agent.swarm',
   artifacts: 'agent.artifacts',
   provider: 'agent.provider',
   mcp: 'agent.mcp',
@@ -722,105 +711,6 @@ export interface ArtifactPersistence {
   getVersion(scope: string, name: string, version: number): ArtifactVersion | undefined
 }
 
-// ── Swarm (multi-agent work on the Code workspace's open project) ────────────
-
-/** Context the swarm tool passes through when the Code agent dispatches. */
-export interface SwarmDispatchContext {
-  /** The parent chat task id, so swarm events bind to a real transcript. */
-  taskId: string
-  /** One sentence stating what the swarm is for. */
-  goal: string
-  /** Any agent asked for the `write` capability — the ceiling for the whole run. */
-  allowWrite?: boolean
-  /** Any agent asked for the `shell` capability — the ceiling for the whole run. */
-  allowShell?: boolean
-  /**
-   * Calling workspace + conversation key.
-   *
-   * Used ONLY to pick a fallback root when no project folder is open, so a
-   * SUBAGENT dispatch works in every workspace instead of being refused. The
-   * fallback is that workspace's own agent data area — where agent files belong
-   * anyway — never a code project.
-   */
-  workspace?: WorkspaceId
-  sessionKey?: string
-}
-
-/**
- * Persistence seam for the swarm (built over `SwarmRepository` at the
- * composition root). Null = no database ⇒ the swarm runs fully in memory and
- * simply does not survive a restart.
- */
-export interface SwarmPersistence {
-  saveRun(run: SwarmRun): void
-  saveAgent(agent: SwarmAgent): void
-  appendEntry(entry: SwarmDocEntry): void
-  saveMessage(message: SwarmMessage): void
-  latestRun(): SwarmRun | null
-  agentsFor(runId: string): SwarmAgent[]
-  entriesFor(runId: string, limit: number): SwarmDocEntry[]
-  messagesFor(runId: string, limit: number): SwarmMessage[]
-  /** Append one line of an agent's own transcript (survives a restart). */
-  appendTrace(runId: string, agentId: string, entry: SwarmTraceEntry): void
-  /** One agent's persisted transcript, oldest first. */
-  traceFor(agentId: string, limit: number): SwarmTraceEntry[]
-  clearAll(): void
-}
-
-/**
- * The swarm: a multi-agent runtime bound to ONE directory — whatever project the
- * Code workspace has open. The Code agent is the orchestrator; this service owns
- * the repo index, the shared progress document, per-agent tool isolation, the
- * message log the UI animates, and the knowledge-graph links.
- *
- * Nothing here throws to a caller. A structural error fails the affected agent
- * loudly (via the error contract) and the rest of the run continues.
- */
-export interface ISwarmService {
-  // ── orchestrator surface (the `code` agent's tools) ────────────────────
-  /** Rebuild the deterministic repo index; returns the ranked scope table. */
-  map(): Promise<SwarmScope[]>
-  /** The ranked scope table as text, for the orchestrator's tool result. */
-  repoMap(): string
-  /** Launch a batch of agents over a dependency DAG; resolves with the report. */
-  dispatch(specs: SwarmAgentSpec[], signal: AbortSignal, ctx: SwarmDispatchContext): Promise<string>
-
-  // ── agent surface (coordination tools every agent has) ───────────────
-  /** Append to the shared progress document. Null when no swarm is active. */
-  writeDoc(input: {
-    author: string
-    section: string
-    title: string
-    body: string
-    refs?: string[]
-  }): SwarmDocEntry | null
-  /** The shared document as text, optionally one section. */
-  readDoc(section?: string, limit?: number): string
-  /** Hand work to a named peer. False when that agent id does not exist. */
-  handoff(from: string, to: string, text: string): boolean
-
-  // ── renderer surface (the Swarm panel) ──────────────────────────
-  /** Full snapshot for a panel that just mounted. */
-  state(): SwarmState
-  /** One agent's private transcript. */
-  trace(agentId: string): SwarmTraceEntry[]
-  /** Queue operator guidance for a running agent. False when it is gone. */
-  steer(agentId: string, text: string): boolean
-  /** An operator note written straight into the shared document. */
-  note(section: string, title: string, body: string, refs?: string[]): SwarmDocEntry | null
-  /** Abort every in-flight agent without waiting (renderer/UI control path). */
-  cancel(): void
-  /**
-   * Permanently stop accepting work, abort the run, and resolve only after every
-   * active execution has unwound (process-shutdown path).
-   */
-  cancelAndDrain(): Promise<void>
-  /** Forget the run entirely. */
-  clear(): void
-  /** True while a run exists and has not been cancelled. */
-  hasActiveRun(): boolean
-}
-
 // ── MCP ─────────────────────────────────────────────────────────────────────
 export interface McpConnectSpec {
   command?: string
@@ -906,6 +796,13 @@ export interface McpHealth {
    * expanding its permissions. Empty when the surface could not be read.
    */
   surfaceHash: string
+  /**
+   * True when the server is still handshaking (or was never connected this boot)
+   * and its liveness simply cannot be judged yet. This is NOT a failure — the
+   * caller must retry later rather than count it toward the circuit breaker.
+   * Optional so pre-existing doubles still satisfy the contract.
+   */
+  pending?: boolean
 }
 export interface IMcpService {
   list(): McpServerInfo[]
@@ -1977,7 +1874,7 @@ export interface ISessionService {
  */
 export interface NewSessionOptions {
   parentSessionId?: string
-  /** The subagent's id within its swarm run. */
+  /** The subagent's id within its run. */
   agentId?: string
   /** The subagent's role label, shown in the drill-in breadcrumb. */
   agentRole?: string

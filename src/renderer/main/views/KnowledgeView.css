@@ -471,12 +471,13 @@
 }
 .cdx-kg__inspector::-webkit-scrollbar-thumb,
 .cdx-kg__tree::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.12);
+      background: transparent;
   border-radius: 9999px;
+  transition: background 0.28s ease;
 }
 .cdx-kg__inspector::-webkit-scrollbar-thumb:hover,
 .cdx-kg__tree::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.22);
+    background: rgba(255, 255, 255, 0.28);
 }
 
 .cdx-kg__inspector--empty {
@@ -580,3 +581,10 @@
   color: #ffffff;
 }
 .cdx-kg__insp-quote { margin: 6px 0 0; font-size: 12px; line-height: 1.45; color: var(--cdx-text-tertiary); font-style: italic; }
+
+/* Auto-hide scrollbar for KnowledgeView.css panels — reveal on hover only */
+
+.cdx-kg__inspector,
+.cdx-kg__tree:hover::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.22);
+}

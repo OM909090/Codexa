@@ -171,3 +171,47 @@ describe('ContextLedger — readings, compactions, persistence', () => {
     expect(() => l.persist('s')).not.toThrow()
   })
 })
+
+describe('ContextLedger — growth accounting (P4-1)', () => {
+  it('accounts for live entries and reports the cap', () => {
+    const l = new ContextLedger()
+    l.measure('a', parts(1_000, 1_000))
+    l.measure('b', parts(1_000, 1_000))
+    const acc = l.accounting()
+    expect(acc.live).toBe(2)
+    expect(acc.evicted).toBe(0)
+    expect(acc.cap).toBe(ContextLedger.ENTRY_CAP)
+  })
+
+  it('evicts least-recently-used entries past the cap and persists them first', () => {
+    const store = new MemStore()
+    const l = new ContextLedger(store)
+    // Fill the working set to the cap.
+    for (let i = 0; i < ContextLedger.ENTRY_CAP; i++) {
+      l.measure(`scope-${i}`, parts(1_000, 1_000))
+      l.persist(`scope-${i}`)
+    }
+    expect(l.accounting().live).toBe(ContextLedger.ENTRY_CAP)
+    // One more scope must evict the least-recently-used (`scope-0`).
+    l.measure('scope-new', parts(1_000, 1_000))
+    const acc = l.accounting()
+    expect(acc.live).toBe(ContextLedger.ENTRY_CAP)
+    expect(acc.evicted).toBe(1)
+    // The evicted scope was written through to the store before eviction.
+    expect(store.ledgers.has('scope-0')).toBe(true)
+  })
+
+  it('rehydrates an evicted scope from the store on next use', () => {
+    const store = new MemStore()
+    const l = new ContextLedger(store)
+    // Fill + evict scope-0.
+    for (let i = 0; i <= ContextLedger.ENTRY_CAP; i++) {
+      l.measure(`scope-${i}`, parts(1_000, 1_000))
+      l.persist(`scope-${i}`)
+    }
+    // scope-0 is out of memory but in the store: a fresh entry must rehydrate.
+    const state = l.measure('scope-0', parts(1_000, 1_000))
+    expect(state.scope).toBe('scope-0')
+    expect(store.ledgers.has('scope-0')).toBe(true)
+  })
+})

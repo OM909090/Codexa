@@ -39,10 +39,18 @@ export function thinkingBudget(e: ReasoningEffort): number {
 
 /**
  * Detect reasoning/effort support from a model's `supported_parameters`
- * (OpenRouter). Returns undefined when the provider doesn't report params, so a
- * caller can fall back to the name hint rather than wrongly hiding the control.
+ * (OpenRouter) or its `capabilities.reasoning` flag (OpenCode / models.dev).
+ * Returns undefined when the provider doesn't report params, so a caller can
+ * fall back to the name hint rather than wrongly hiding the control.
  */
 export function detectReasoning(m: OpenAIModel): boolean | undefined {
+  // OpenCode / models.dev: `capabilities.reasoning: { supported: true }`
+  // (older rows wrote a bare boolean).
+  const r = m.capabilities?.reasoning
+  if (r !== undefined && r !== null) {
+    if (typeof r === 'boolean') return r
+    if (typeof r.supported === 'boolean') return r.supported
+  }
   const params = m.supported_parameters
   if (!Array.isArray(params)) return undefined
   return params.some((p) => {

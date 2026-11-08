@@ -92,6 +92,100 @@ export function replaceModelText(fsPath: string, text: string): boolean {
 }
 
 /** Dispose the model at a URI string (e.g. a diff side's `inmemory://…` path). */
+
+// ── Live Monaco diagnostics (Problems panel) ─────────────────────────────────
+// Monaco's bundled TS/JS/CSS/HTML language services already produce markers in
+// the model — the same data shown as squiggles. The Problems panel subscribes
+// to marker changes and renders them; nothing external is required.
+export type WorkspaceProblem = {
+  /** Absolute fs path (derived from the model URI). */
+  path: string
+  /** 1-based line. */
+  line: number
+  /** 1-based column. */
+  column: number
+  /** 'error' | 'warning' | 'info' | 'hint' */
+  severity: 'error' | 'warning' | 'info' | 'hint'
+  message: string
+  source?: string
+  code?: string
+}
+export interface ProblemsHandle {
+  /** Current snapshot (only markers for models with an on-disk path). */
+  snapshot(): WorkspaceProblem[]
+  /** Subscribe to marker changes. Returns an unsubscribe function. */
+  subscribe(cb: () => void): () => void
+  /** Stop watching markers entirely and release the subscription. */
+  dispose(): void
+}
+const markerSeverity = (s: monaco.MarkerSeverity): WorkspaceProblem['severity'] => {
+  switch (s) {
+    case monaco.MarkerSeverity.Error: return 'error'
+    case monaco.MarkerSeverity.Warning: return 'warning'
+    case monaco.MarkerSeverity.Info: return 'info'
+    default: return 'hint'
+  }
+}
+/**
+ * Watch markers across all models. Only models whose URI maps to an absolute
+ * fs path are reported (in-memory diff/preview models are skipped).
+ */
+export function watchWorkspaceProblems(): ProblemsHandle {
+  const listeners = new Set<() => void>()
+  let disposing = false
+  const fromModel = (m: monaco.editor.ITextModel): WorkspaceProblem[] => {
+    const uri = m.uri
+    if (uri.scheme !== 'file') return []
+    const markers = monaco.editor.getModelMarkers({ resource: uri })
+    const out: WorkspaceProblem[] = []
+    for (const mk of markers) {
+      out.push({
+        path: uri.fsPath,
+        line: Math.max(1, mk.startLineNumber),
+        column: Math.max(1, mk.startColumn),
+        severity: markerSeverity(mk.severity),
+        message: mk.message,
+        ...(mk.source ? { source: mk.source } : {}),
+        ...(mk.code ? { code: String(mk.code) } : {})
+      })
+    }
+    return out
+  }
+  const snapshot = (): WorkspaceProblem[] => {
+    if (disposing) return []
+    return monaco.editor.getModels().flatMap(fromModel)
+  }
+  const emit = (): void => {
+    for (const l of listeners) {
+      try {
+        l()
+      } catch {
+        // One bad listener must not break the rest.
+      }
+    }
+  }
+  const sub = monaco.editor.onDidChangeMarkers(() => emit())
+  let disposed = false
+  return {
+    snapshot,
+    subscribe(cb) {
+      if (disposed) return () => undefined
+      listeners.add(cb)
+      // Deliver the current state immediately so the panel fills in on mount.
+      queueMicrotask(() => {
+        try { cb() } catch { /* listener failures don't hurt the watcher */ }
+      })
+      return () => listeners.delete(cb)
+    },
+    dispose() {
+      if (disposed) return
+      disposed = true
+      disposing = true
+      sub.dispose()
+      listeners.clear()
+    }
+  }
+}
 export function disposeModelAt(uri: string): void {
   try {
     monaco.editor.getModel(monaco.Uri.parse(uri))?.dispose()

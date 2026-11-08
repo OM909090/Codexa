@@ -68,11 +68,6 @@ export function deriveAgentActivity(task?: TimelineTask): AgentActivityState {
     }
     if (it.kind === 'thinking') return { active: true, label: 'Thinking' }
     if (it.kind === 'text') return { active: true, label: 'Responding' }
-    if (it.kind === 'subagent') {
-      return it.status === 'spawned' || it.status === 'working'
-        ? { active: true, label: 'Coordinating subagents' }
-        : { active: true, label: 'Working' }
-    }
   }
   // Running, but nothing streamed yet (just started).
   return { active: true, label: 'Working' }

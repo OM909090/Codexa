@@ -7,7 +7,7 @@ import { swallow } from '@shared/swallow'
  * Live view of the shared artifacts for a scope (a workspace, or
  * `workspace#conversation`). Refreshes on mount and — primarily — whenever the
  * backend emits `artifact:changed(scope)` for THIS scope (the real write signal,
- * fired for the parent's `write_artifact`, subagents' writes, and swarm output
+ * fired for the parent's `write_artifact`, helper agents' writes, and delegated-task output
  * alike). The prior `done`/tool-result heuristic is kept as a back-compat
  * fallback so refresh still works if the `artifact:changed` signal is ever
  * unavailable (e.g. an older preload). Debounced so a burst of events coalesces
@@ -65,12 +65,12 @@ export function useArtifacts(scope: string): { artifacts: Artifact[]; refresh: (
       if (e.type === 'tool_result' && artifactCallsRef.current.has(e.toolId)) {
         artifactCallsRef.current.delete(e.toolId)
         // The parent itself can call write_artifact directly (not just via a
-        // subagent) — without this, its artifact wouldn't appear until the
+        // helper agent) — without this, its artifact wouldn't appear until the
         // whole task finishes, which could be minutes into a long-running turn.
         if (!e.isError) schedule()
         return
       }
-      if (e.type === 'done' || (e.type === 'subagent' && e.status === 'completed')) schedule()
+      if (e.type === 'done') schedule()
     })
     return () => { if (timer) clearTimeout(timer); unsubArtifact(); unsubAgent() }
   }, [refresh, scope])

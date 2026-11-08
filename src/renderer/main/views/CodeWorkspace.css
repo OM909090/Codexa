@@ -1,13 +1,40 @@
 .cdx-code {
   display: grid;
-  grid-template-columns: var(--code-agent-w, 340px) 4px var(--code-tree-w, 220px) 4px 1fr;
-  grid-template-areas: 'agent aresize tree tresize editor';
+  grid-template-columns: 68px var(--code-tree-w, 220px) 4px 1fr 4px var(--code-agent-w, 340px);
+  grid-template-areas: 'rail tree tresize editor aresize agent';
   height: 100%;
   overflow: hidden;
   background: transparent;
   padding: 8px 10px 12px 6px;
   gap: 8px;
   box-sizing: border-box;
+}
+/* The rail is a full-height nav strip — a floating glass card would be noisy. */
+.cdx-code__rail {
+  grid-area: rail;
+  align-self: stretch;
+  min-height: 0;
+}
+.cdx-code--no-rail {
+  grid-template-columns: var(--code-tree-w, 220px) 4px 1fr 4px var(--code-agent-w, 340px);
+  grid-template-areas: 'tree tresize editor aresize agent';
+}
+.cdx-code--no-rail .cdx-code__rail { display: none; }
+
+/* ── Panel visibility overrides (layout engine) ─────────────────────────────
+   Each class hides one area and re-flows the remaining columns. The display:
+   none is on the grid item; its resizer is hidden too. */
+.cdx-code--no-sidebar { grid-template-columns: 68px 1fr 4px var(--code-agent-w, 340px); grid-template-areas: 'rail editor aresize agent'; }
+.cdx-code--no-sidebar .cdx-code__sidebar, .cdx-code--no-sidebar .cdx-code__rz--tree { display: none; }
+.cdx-code--no-agent { grid-template-columns: 68px var(--code-tree-w, 220px) 4px 1fr; grid-template-areas: 'rail tree tresize editor'; }
+.cdx-code--no-agent .cdx-code__agent, .cdx-code--no-agent .cdx-code__rz--agent { display: none; }
+.cdx-code--no-rail.cdx-code--no-sidebar { grid-template-columns: 1fr 4px var(--code-agent-w, 340px); grid-template-areas: 'editor aresize agent'; }
+.cdx-code--no-rail.cdx-code--no-agent { grid-template-columns: var(--code-tree-w, 220px) 4px 1fr; grid-template-areas: 'tree tresize editor'; }
+.cdx-code--no-sidebar.cdx-code--no-agent { grid-template-columns: 68px 1fr; grid-template-areas: 'rail editor'; }
+.cdx-code--no-rail.cdx-code--no-sidebar.cdx-code--no-agent { grid-template-columns: 1fr; grid-template-areas: 'editor'; }
+.cdx-code--no-terminal .cdx-code__terminal { display: none; }
+@media (max-width: 1200px) {
+  .cdx-code--no-rail { grid-template-columns: var(--code-agent-w, 320px) 4px 1fr; grid-template-areas: 'agent aresize editor'; }
 }
 
 /* While resizing, disable pointer-events on children so Monaco/iframes don't steal mouse events */
@@ -440,35 +467,6 @@
   display: flex;
   align-items: center;
   gap: var(--cdx-space-1);
-}
-.cdx-code__recents-wrap {
-  position: relative;
-  display: inline-flex;
-}
-/* Full-viewport transparent catcher so a click anywhere closes the menu. Sits
-   below the menu (overlay 500 < popover 1500) but above the rest of the UI. */
-.cdx-code__recents-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: var(--cdx-z-overlay);
-}
-.cdx-code__recents-menu {
-  position: absolute;
-  top: calc(100% + var(--cdx-space-1));
-  right: 0;
-  z-index: var(--cdx-z-popover);
-  display: flex;
-  flex-direction: column;
-  gap: var(--cdx-space-1);
-  min-width: 240px;
-  max-width: 340px;
-  max-height: 360px;
-  overflow-y: auto;
-  padding: var(--cdx-space-2);
-  background: var(--cdx-bg-base);
-  border: 1px solid var(--cdx-border-subtle);
-  border-radius: var(--cdx-radius-md);
-  box-shadow: var(--cdx-shadow-xl);
 }
 .cdx-code__recents-empty {
   width: 100%;

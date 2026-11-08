@@ -8,9 +8,7 @@
  */
 import { describe, it, expect } from 'vitest'
 import { renderDossier, DOSSIER_TOKEN_BUDGET, DOSSIER_MAX_NOTES } from '../main/services/whatsapp/contactDossier'
-import { tokenService } from '../main/provider/TokenService'
 
-const Y_PREFIX_LEN = 11 // "## Your owner" stands for prefix in the fenced block
 function makeInput() {
   return {
     ownerName: 'Om',

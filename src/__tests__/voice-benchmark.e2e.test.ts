@@ -23,8 +23,14 @@ const piperVoice = join(
   'en_US-amy-medium.onnx'
 )
 const hasVenv = existsSync(venvPy)
+const hasPiper = existsSync(piperVoice)
+// Skip when the required pieces are missing, rather than fail: the venv can
+// exist without piper installed (a STT-only setup, or a partial `setup:voice`),
+// and failing in that case made the whole suite red for an environment gap,
+// not a code defect.
+const hasPiperSetup = hasVenv && hasPiper
 
-describe.skipIf(!hasVenv)('runBenchmark — against the real models', () => {
+describe.skipIf(!hasPiperSetup)('runBenchmark — against the real models', () => {
   it('measures Piper and lands in the same ballpark as the manual bench', async () => {
     const r = await runBenchmark({
       kind: 'tts',

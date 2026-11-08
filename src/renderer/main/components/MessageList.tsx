@@ -1,21 +1,17 @@
-import { memo, useCallback, useMemo, useState } from 'react'
 import { motion } from 'framer-motion'
-import { Loader2, CheckCircle2, AlertTriangle, Bot, SendHorizonal, Clock, ListChecks, Circle, ShieldAlert, Check, X, Mic, Undo2, RotateCcw, User, Copy, Pencil, Image as ImageIcon, History } from 'lucide-react'
+import { memo, useMemo, useState } from 'react'
+import { Loader2, CheckCircle2, AlertTriangle, Clock, ListChecks, Circle, ShieldAlert, Check, X, Mic, Undo2, RotateCcw, Copy, Pencil, Image as ImageIcon, History } from 'lucide-react'
 import type { ToolApprovalRequest } from '@shared/ipc'
 import type { TodoItem, WorkspaceId } from '@shared/types'
 import type { TimelineItem, TimelineTask } from '../hooks/useAgentStream'
 import { userTurnIndices as computeUserTurnIndices } from '../lib/restoreTimeline'
 import type { RevertEntry } from '../hooks/useRevert'
 import { useApprovals, approvalKey } from '../hooks/useApprovals'
-import { useSubAgentSessions } from '../hooks/useSubAgentSessions'
-import { useDrillIn, setDrillIn } from '../hooks/useDrillIn'
-import { errorText } from '../lib/format'
 import { listItem, listStagger } from '../lib/motion'
 import { openImage } from '../lib/imageViewer'
 import { composerSeed } from '../lib/composerSeed'
 import { pushToast } from './Toast'
 import { codexa, hasBridge } from '../lib/api'
-import { SubAgentSession } from './SubAgentSession'
 import { SafeMarkdown } from './SafeMarkdown'
 import { MediaDeck } from './MediaBubble'
 import { CompactionCheckpoint } from './CompactionCheckpoint'
@@ -54,7 +50,7 @@ export function Thinking({ text }: { text: string }) {
 
 /**
  * The agent's Markdown reply block — GFM (tables, task lists), with link
- * hardening. Exported so the subagent drill-in renders its text and reports with
+ * hardening. Exported so every timeline surface renders its text with
  * the SAME formatting as the main chat instead of raw text.
  */
 export function Markdown({ children }: { children: string }) {
@@ -89,125 +85,6 @@ export const STOP_LABEL: Record<string, string> = {
 // `./ToolCard` directly.
 import { ToolCard, ToolRow } from './ToolCard'
 export { ToolCard, ToolRow }
-
-const SubAgentRow = memo(function SubAgentRow({
-  item,
-  workspace,
-  onOpen
-}: {
-  item: Extract<TimelineItem, { kind: 'subagent' }>
-  /** Owning workspace, used for the directory-style identity path. */
-  workspace?: string
-  /** Drill into this subagent's own session. Absent ⇒ the path is inert. */
-  onOpen?: (subAgentId: string) => void
-}) {
-  const [draft, setDraft] = useState('')
-  const [sent, setSent] = useState(false)
-  const [sending, setSending] = useState(false)
-  const active = item.status === 'spawned' || item.status === 'working'
-  const blocked = item.status === 'blocked'
-  const settled = item.status === 'completed' || item.status === 'failed'
-
-  const icon =
-    active ? <Loader2 size={13} className="cdx-spin cdx-sa__spin" />
-      : item.status === 'completed' ? <CheckCircle2 size={13} className="cdx-sa__ok" />
-        : <AlertTriangle size={13} className="cdx-sa__warn" />
-
-  // "Sent" only once the agent actually took the message. The input used to
-  // clear and say "Sent" immediately — even when the call resolved `false`
-  // (the agent was gone) or failed — so the message silently vanished.
-  const send = (): void => {
-    const text = draft.trim()
-    if (!text || !hasBridge || sending) return
-    setSending(true)
-    codexa
-      .steerSwarmAgent(item.subAgentId, text)
-      .then((delivered) => {
-        if (delivered) {
-          // Keep anything typed while the call was in flight.
-          setDraft((d) => (d.trim() === text ? '' : d))
-          setSent(true)
-        } else {
-          pushToast('That subagent is no longer running — your message was not delivered.', 'error')
-        }
-      })
-      .catch((err: unknown) => {
-        swallow(err, 'ui.subagent_steer_failed', { agentId: item.subAgentId })
-        pushToast(`Couldn't reach the subagent: ${errorText(err, 'send failed')}`, 'error')
-      })
-      .finally(() => setSending(false))
-  }
-
-  return (
-    <div className={`cdx-sa cdx-sa--${item.status}`}>
-      <div className="cdx-sa__line">
-        <Bot size={13} className="cdx-sa__bot" />
-        {/*
-          DIRECTORY-STYLE IDENTITY: `<workspace>/main/<subagentId>`.
-          With several subagents running at once, "Subagent · Reviewer" alone does
-          not say WHICH one a row belongs to, and it does not connect the row to
-          anything on disk. This path mirrors the agent data layout exactly
-          (workspace → session → agents → <id>), so the label doubles as the
-          location of that agent's private folder and its entries in the shared
-          MANIFEST — making a run traceable from the transcript to its files.
-        */}
-        <button
-          type="button"
-          className="cdx-sa__path"
-          onClick={() => onOpen?.(item.subAgentId)}
-          disabled={!onOpen}
-          title={
-            onOpen
-              ? `Open ${item.subAgentId}'s own session — its full transcript and a scoped input`
-              : `${workspace ?? 'workspace'} / main / ${item.subAgentId}`
-          }
-        >
-          <span className="cdx-sa__path-seg">{workspace ?? 'workspace'}</span>
-          <span className="cdx-sa__path-sep">/</span>
-          <span className="cdx-sa__path-seg">main</span>
-          <span className="cdx-sa__path-sep">/</span>
-          <span className="cdx-sa__path-seg cdx-sa__path-seg--self">{item.subAgentId}</span>
-        </button>
-        <span className="cdx-sa__role">{item.role}</span>
-        <span className="cdx-sa__title">{item.title}</span>
-        <span className="cdx-sa__status">{icon}</span>
-      </div>
-      {(item.detail || item.error) && (
-        <div className="cdx-sa__detail">
-          {item.error ? <span className="cdx-sa__err">{item.error}</span> : item.detail}
-        </div>
-      )}
-      {/*
-        Promptable in EVERY state. A running agent is steered at its next step
-        boundary; a settled one is RESUMED with a fresh turn seeded from what it
-        already established (SwarmService.steer picks the path). This used to be
-        hidden for terminal states, which removed the input at exactly the moment
-        the owner had finished reading the result and wanted to ask one more thing.
-      */}
-      <div className="cdx-sa__prompt">
-        <input
-          className="cdx-sa__input"
-          aria-label="Message sub-agent"
-          placeholder={
-            sent
-              ? 'Sent — you can send more…'
-              : blocked
-                ? 'Tell this subagent how to proceed…'
-                : settled
-                  ? 'Ask a follow-up — this resumes it…'
-                  : 'Steer this subagent…'
-          }
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) send() }}
-        />
-        <button className="cdx-sa__send" onClick={send} disabled={!draft.trim() || sending} aria-label="Send to sub-agent">
-          <SendHorizonal size={13} />
-        </button>
-      </div>
-    </div>
-  )
-})
 
 const TodoCard = memo(function TodoCard({ todos }: { todos: TodoItem[] }) {
   const [collapsed, setCollapsed] = useState(false)
@@ -529,19 +406,12 @@ function UserMessage({
   return (
     <div className="cdx-usermsg-wrap">
       <div className="cdx-usermsg" style={{ ['--cdx-usermsg-accent' as string]: accent }}>
-        <div className="cdx-usermsg__head">
-          <span className="cdx-usermsg__avatar" aria-hidden="true">
-            <User size={12} strokeWidth={2.4} />
-          </span>
-          <span className="cdx-usermsg__who">You</span>
-        </div>
-        {hasText && <div className="cdx-usermsg__text">{cleanText}</div>}
         {hasImages && (
           <div className="cdx-usermsg__images">
-            {images!.map((src, i) =>
+            {images!.slice(0, 3).map((src, i) =>
               failed.has(i) ? (
                 <span key={i} className="cdx-usermsg__thumb cdx-usermsg__thumb--err" title="Image could not be loaded">
-                  <AlertTriangle size={14} />
+                  <AlertTriangle size={12} />
                 </span>
               ) : (
                 <button
@@ -560,36 +430,39 @@ function UserMessage({
                 </button>
               )
             )}
+            {images!.length > 3 && (
+              <span className="cdx-usermsg__more">+{images!.length - 3}</span>
+            )}
           </div>
         )}
-      </div>
-      {/* Icon-only controls, revealed on hover, BELOW the card. */}
-      <div className="cdx-usermsg__actions">
-        {hasText && (
-          <button type="button" className="cdx-usermsg__action" onClick={copyText} title="Copy prompt" aria-label="Copy user prompt">
-            {copied === 'text' ? <Check size={14} /> : <Copy size={14} />}
+        {hasText && <div className="cdx-usermsg__text">{cleanText}</div>}
+        <div className="cdx-usermsg__actions">
+          {hasText && (
+            <button type="button" className="cdx-usermsg__action" onClick={copyText} title="Copy prompt" aria-label="Copy user prompt">
+              {copied === 'text' ? <Check size={13} /> : <Copy size={13} />}
+            </button>
+          )}
+          {hasImages && (
+            <button type="button" className="cdx-usermsg__action" onClick={copyImage} title="Copy attached image" aria-label="Copy attached image">
+              {copied === 'image' ? <Check size={13} /> : <ImageIcon size={13} />}
+            </button>
+          )}
+          <button type="button" className="cdx-usermsg__action" onClick={edit} title="Edit in composer (keeps the conversation)" aria-label="Edit this prompt in the composer">
+            <Pencil size={13} />
           </button>
-        )}
-        {hasImages && (
-          <button type="button" className="cdx-usermsg__action" onClick={copyImage} title="Copy attached image" aria-label="Copy attached image">
-            {copied === 'image' ? <Check size={14} /> : <ImageIcon size={14} />}
-          </button>
-        )}
-        <button type="button" className="cdx-usermsg__action" onClick={edit} title="Edit in composer (keeps the conversation)" aria-label="Edit this prompt in the composer">
-          <Pencil size={14} />
-        </button>
-        {revertable && (
-          <button
-            type="button"
-            className="cdx-usermsg__action cdx-usermsg__action--revert"
-            onClick={handleRevertClick}
-            disabled={reverting}
-            title="Revert: return this prompt to the composer and remove it and everything after it — the assistant forgets those turns"
-            aria-label="Revert to this prompt"
-          >
-            {reverting ? <Loader2 size={14} className="cdx-spin" /> : <Undo2 size={14} />}
-          </button>
-        )}
+          {revertable && (
+            <button
+              type="button"
+              className="cdx-usermsg__action cdx-usermsg__action--revert"
+              onClick={handleRevertClick}
+              disabled={reverting}
+              title="Revert: return this prompt to the composer and remove it and everything after it — the assistant forgets those turns"
+              aria-label="Revert to this prompt"
+            >
+              {reverting ? <Loader2 size={13} className="cdx-spin" /> : <Undo2 size={13} />}
+            </button>
+          )}
+        </div>
       </div>
       {showConfirm && (
         <div
@@ -647,17 +520,14 @@ function Item({
   onOpenFile,
   onShowDiff,
   workspace,
-  onOpenSubAgent,
   taskId
 }: {
   item: TimelineItem
-  onOpenFile?: (path: string, line?: number) => void
+  onOpenFile?: (path: string, line?: number, taskId?: string) => void
   /** Open the REAL change behind a +N / -M badge. */
-  onShowDiff?: (path: string, toolId?: string) => void
-  /** Owning workspace, threaded down so a subagent row can show its identity path. */
+  onShowDiff?: (path: string, toolId?: string, taskId?: string) => void
+  /** Owning workspace. */
   workspace?: WorkspaceId
-  /** Drill into a subagent's own session from its row. */
-  onOpenSubAgent?: (subAgentId: string) => void
   taskId?: string
 }) {
   if (item.kind === 'thinking') return <Thinking text={item.text} />
@@ -671,7 +541,6 @@ function Item({
     if (item.name === 'post_media' && !item.isError) return null
     return <ToolCard item={item} onOpenFile={onOpenFile} onShowDiff={onShowDiff} taskId={taskId} />
   }
-  if (item.kind === 'subagent') return <SubAgentRow item={item} workspace={workspace} onOpen={onOpenSubAgent} />
   if (item.kind === 'notice') return <NoticeRow item={item} />
   // A MIGRATED session's handover — a labelled block, not a message.
   if (item.kind === 'migration') return <MigrationRow item={item} />
@@ -698,9 +567,9 @@ export const MessageList = memo(function MessageList({
 }: {
   tasks: TimelineTask[]
   /** When set, clicking a file-tool row opens that file in the code editor. */
-  onOpenFile?: (path: string, line?: number) => void
+  onOpenFile?: (path: string, line?: number, taskId?: string) => void
   /** When set, clicking a tool card's +N/-M badge opens the REAL change. */
-  onShowDiff?: (path: string, toolId?: string) => void
+  onShowDiff?: (path: string, toolId?: string, taskId?: string) => void
   /** Suppress the inline per-task to-do card — used where a workspace pins the
    *  live plan elsewhere (e.g. pinned above the chat). */
   hideTodos?: boolean
@@ -722,49 +591,6 @@ export const MessageList = memo(function MessageList({
    */
   turnOffset?: number
 }) {
-  /**
-   * SUBAGENT DRILL-IN.
-   *
-   * Held here — in the SHARED transcript component — rather than in each
-   * workspace view or the router, so every workspace gets the capability from one
-   * implementation and no routing has to change. When set, this replaces the
-   * master timeline with that subagent's own session (see SubAgentSession).
-   *
-   * Persisted per workspace so a restart (or switching away and back) returns you
-   * to the agent you were reading, which is the whole point of it being a place
-   * you can navigate INTO rather than a transient popover.
-   */
-  const workspaceId = tasks[0]?.workspace
-  // Drill-in open-state lives in a SHARED store (see useDrillIn) rather than
-  // local state, so the workspace view can hide its own composer while a
-  // subagent is open — otherwise the subagent's scoped composer and the view's
-  // master composer both render (the "conflicting input box" bug).
-  const openAgent = useDrillIn(workspaceId)
-
-  /**
-   * The workspace's subagent sessions, from the database.
-   *
-   * Needed because a RESTORED timeline is rebuilt from persisted chat messages,
-   * which contain no live agent events — so after a restart the subagents existed
-   * (session row, transcript, thinking) with no way to reach them. Rendered ONLY
-   * for agents that are not already present as live rows below, so a live session
-   * shows each agent exactly once.
-   */
-  const childSessions = useSubAgentSessions(workspaceId)
-  const restoredAgents = useMemo(() => {
-    const live = new Set<string>()
-    for (const task of tasks) {
-      for (const item of task.items) if (item.kind === 'subagent') live.add(item.subAgentId)
-    }
-    return childSessions.filter((s) => s.agentId && !live.has(s.agentId))
-  }, [childSessions, tasks])
-
-  const openSubAgent = useCallback(
-    (id: string | null): void => {
-      setDrillIn(workspaceId, id)
-    },
-    [workspaceId]
-  )
   // Browser click-map staleness (§2.33): a navigation invalidated the last
   const { approvals, respond } = useApprovals()
 
@@ -779,50 +605,9 @@ export const MessageList = memo(function MessageList({
   // oldest visible prompt truncates the session from its first prompt.
   const userTurnIndices = useMemo(() => computeUserTurnIndices(tasks, turnOffset), [tasks, turnOffset])
 
-  // Drilled INTO a subagent: its own session replaces the master timeline. The
-  // transcript is not unmounted-and-lost — `tasks` is owned by the caller, so
-  // going Back re-renders it exactly as it was, and live events keep flowing.
-  if (openAgent) {
-    return (
-      <div className="cdx-msglist cdx-msglist--subagent">
-        <SubAgentSession agentId={openAgent} workspace={workspaceId} onBack={() => openSubAgent(null)} />
-      </div>
-    )
-  }
 
   return (
     <div className="cdx-msglist">
-      {restoredAgents.length > 0 && (
-        <section className="cdx-subroster" aria-label="Subagents from earlier in this session">
-          <header className="cdx-subroster__head">
-            <Bot size={12} />
-            <span>Subagents</span>
-            <span className="cdx-subroster__count">{restoredAgents.length}</span>
-          </header>
-          <ul className="cdx-subroster__list">
-            {restoredAgents.map((s) => (
-              <li key={s.id}>
-                <button
-                  type="button"
-                  className="cdx-subroster__item"
-                  onClick={() => openSubAgent(s.agentId ?? null)}
-                  title={`Open ${s.agentId}'s own session — its transcript and a scoped input`}
-                >
-                  <span className="cdx-subroster__path">
-                    <span>{s.workspace}</span>
-                    <span className="cdx-subroster__sep">/</span>
-                    <span>main</span>
-                    <span className="cdx-subroster__sep">/</span>
-                    <span className="cdx-subroster__self">{s.agentId}</span>
-                  </span>
-                  {s.agentRole && <span className="cdx-subroster__role">{s.agentRole}</span>}
-                  <span className="cdx-subroster__title">{s.title}</span>
-                </button>
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
       {tasks.map((task, i) => (
         <motion.section
           key={task.taskId}
@@ -867,7 +652,6 @@ export const MessageList = memo(function MessageList({
                     onOpenFile={onOpenFile}
                     onShowDiff={onShowDiff}
                     workspace={task.workspace}
-                    onOpenSubAgent={openSubAgent}
                     taskId={task.taskId}
                   />
                   {pending && (

@@ -175,7 +175,7 @@ export function effectiveMaxTokens(
  * wait are bounded by config at the call site so a persistently-failing
  * provider fails fast instead of hanging the task for minutes.
  *
- * JITTERED (±20%). The orchestrator plus a swarm fan-out share one endpoint, so
+ * JITTERED (±20%). The orchestrator plus its parallel calls share one endpoint, so
  * several streams routinely hit the same 429 in the same instant. With a purely
  * deterministic delay they all slept for exactly 3s and retried together,
  * re-triggering the rate limit in lockstep — a self-inflicted thundering herd

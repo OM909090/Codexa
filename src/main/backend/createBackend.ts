@@ -24,7 +24,6 @@ import {
   type ProfilePersistence,
   type MarketplacePersistence,
   type McpDiscoveryPersistence,
-  type SwarmPersistence,
   type IMarketplaceService,
   type ISessionService,
   type IApprovalService,
@@ -58,7 +57,6 @@ import { RecipeRepository } from '../db/repositories/RecipeRepository'
 import { ProfileRepository } from '../db/repositories/ProfileRepository'
 import { MarketplaceRepository } from '../db/repositories/MarketplaceRepository'
 import { McpRegistryRepository } from '../db/repositories/McpRegistryRepository'
-import { SwarmRepository } from '../db/repositories/SwarmRepository'
 import { buildArtifactStore } from './artifactStore'
 import { registerDatabaseOwnership } from './databaseOwnership'
 
@@ -71,7 +69,6 @@ import { GenerationSnapshotService } from '../agent/GenerationSnapshotService'
 import { createToolLoaderTools } from '../agent/tools/toolGroups'
 import { workspaceRootDirs, resolveWorkspaceRoot, workspacesRoot, perUserSubdir } from '../agent/tools/workspaceRoots'
 import { currentSandbox, currentWorktreeRoot, pinnedProjectRoot } from '../core/correlation'
-import { createSwarmTools } from '../agent/tools/builtin/SwarmTools'
 import { createAgentCommTools } from '../agent/tools/builtin/AgentCommTools'
 import { createAskTools } from '../agent/tools/builtin/AskTools'
 import { createControlRoomTools } from '../agent/tools/builtin/ControlRoomTools'
@@ -92,8 +89,6 @@ import { GatewayDelivery } from '../calls/GatewayDelivery'
 import { CallGatewayServer } from '../calls/CallGatewayServer'
 import { CallRepository } from '../calls/CallRepository'
 import { Orchestrator } from '../agent/Orchestrator'
-import { SwarmService } from '../swarm/SwarmService'
-import { selectSubAgentModel, inferRequiresVision } from '../swarm/modelSelect'
 import { McpService } from '../agent/mcp/McpService'
 import { AgentControlCoordinator } from '../agent/AgentControlCoordinator'
 import { SearchEngineService } from '../search/SearchEngineService'
@@ -274,7 +269,7 @@ export async function createBackend(container = new Container()): Promise<Backen
   // commands are issued (and where they can be audited).
   const gitService = container.register(KEYS.git, new GitService(pathValidator))
   // The worktree manager allocates an isolated Git worktree + branch per coding
-  // task, so concurrent swarm agents write to separate directories and can never
+  // task, so concurrent coding agents write to separate directories and can never
   // overwrite each other's files. Optional at runtime: without a database the
   // manager still works in memory (it just cannot survive a restart).
   const agentWorkspaces = container.register(
@@ -297,13 +292,8 @@ export async function createBackend(container = new Container()): Promise<Backen
   //      owner's branch is only touched at the very last step.
   //   2. A failed promotion PRESERVES the candidate. Nothing is reset, and the
   //      agent's own branch still holds every commit.
-  // The CONFLICT / EDIT-LOOP DETECTOR — shared by the orchestrator (typed
-  // turns) and the swarm runner (parallel agents), so a loop is detected the
-  // same way wherever it happens.
-  //
-  // It is attached to the orchestrator AFTER it is constructed (the
-  // orchestrator owns the typed-turn path) and passed to the swarm service
-  // (which owns the parallel-agent path).
+  // The CONFLICT / EDIT-LOOP DETECTOR — attached to the orchestrator so a run
+  // that is going nowhere is stopped rather than burning its step budget.
   const loopDetector = container.register(KEYS.loopDetector, new ConflictLoopDetector())
 
   container.register(
@@ -882,93 +872,6 @@ export async function createBackend(container = new Container()): Promise<Backen
         log.warn(`voice gateway did not start: ${err instanceof Error ? err.message : String(err)}`)
       )
   }
-  // The SWARM — multi-agent work on the CODE workspace's open project, and
-  // nowhere else. `projectRoot.path` IS that directory (project:open re-points
-  // it), so the swarm's root always tracks what the Code workspace has loaded.
-  //
-  // The orchestrator is the real Code agent: it calls `swarm_map` to see the
-  // project's shape and `swarm_dispatch` to launch agents over a dependency DAG.
-  // This service owns everything they share — the deterministic repo index (so no
-  // agent ever needs the whole tree in context), the append-only shared progress
-  // document with per-agent awareness cursors, per-agent tool isolation, the
-  // message log the panel animates, and the knowledge-graph links. Its tools are
-  // `workspaces: ['code']`, so no other surface can reach it.
-  const swarm = container.register(
-    KEYS.swarm,
-    new SwarmService(
-      bus,
-      provider,
-      tools,
-      () => projectRoot.path,
-      () => {
-        const limits = config.get().limits
-        return {
-          maxParallel: limits.subAgentMaxParallel,
-          maxSteps: limits.subAgentMaxSteps,
-          tokenBudget: limits.subAgentTokenBudget
-        }
-      },
-      buildSwarmStore(db),
-      // Lazy: KnowledgeService is constructed below. Agents are linked to the
-      // graph nodes they actually touched — existing nodes only.
-      () => container.resolveOptional<import('../contracts').IKnowledgeService>(KEYS.knowledge),
-      (agent) => {
-        // Per-agent model + effort.
-        //
-        // DEFAULT: a subagent INHERITS the master agent's model and reasoning
-        // effort. It is the same assistant doing a delegated piece of the same
-        // task, so it must not silently run on a different brain with different
-        // capabilities — that produced subagents whose answers, vision support and
-        // context window disagreed with the master that launched them, which is
-        // impossible to reason about from the UI.
-        //
-        // Two explicit opt-outs remain, both owner-driven:
-        //   • `provider.subAgentModel`          — pin a specific model verbatim;
-        //   • `provider.subAgentModelAuto`      — re-enable the task-shape tier
-        //     heuristic (cheaper model for read/summarize work, stronger for
-        //     build work) for owners who want to optimise cost over uniformity.
-        // Returning no `model` makes the runner fall back to the main model, which
-        // is exactly "inherit the master".
-        const prov = config.get().provider
-        const text = `${agent.role} ${agent.task}`
-        const model =
-          prov.subAgentModel?.trim() || prov.subAgentModelAuto
-            ? selectSubAgentModel({
-                override: prov.subAgentModel,
-                role: agent.role,
-                task: agent.task,
-                requiresVision: inferRequiresVision(text),
-                models: provider.cachedModels()
-              })
-            : undefined
-        // Effort: inherit the master's unless the owner set a subagent-specific
-        // one. `''` (the schema default) ⇒ inherit.
-        const sub = prov.subAgentReasoningEffort
-        const effort = sub && sub.trim().length > 0 ? sub : prov.reasoningEffort
-        return {
-          ...(model && model.trim() ? { model } : {}),
-          reasoningEffort: effort
-        }
-      },
-      // Lazy: EpisodeService is constructed below. A settled agent's outcome is
-      // recorded as an episode, so what worked and what failed feeds the
-      // "relevant past experience" block later runs are given.
-      () => container.resolveOptional<import('../contracts').IEpisodeService>(KEYS.episodes),
-      // Lazy: SessionService is constructed below. Each agent gets its OWN nested
-      // session, parented to the master session that dispatched it, so the owner
-      // can navigate into it, read what it thought, and send it a follow-up.
-      () => container.resolveOptional<import('../contracts').ISessionService>(KEYS.session),
-      // The worktree manager: each swarm agent gets its OWN Git worktree +
-      // branch, so concurrent agents write to isolated directories and cannot
-      // overwrite each other's files. Best-effort — a failure falls back to the
-      // shared project root rather than failing the run.
-      agentWorkspaces,
-      // The shared conflict / edit-loop detector, so a looping agent is
-      // stopped in the swarm exactly as it would be in a typed turn.
-      loopDetector
-    )
-  )
-  tools.registerAll(createSwarmTools(swarm))
   // Fully-OFFLINE semantic recall (Tier 3). Owns a LOCAL embedding model + a
   // SQLite vector cache; NEVER the chat provider. Inert unless the owner enables
   // `limits.semanticRecall` AND a local model is installed — otherwise every
@@ -1423,9 +1326,7 @@ export async function createBackend(container = new Container()): Promise<Backen
   // attached. Resolved lazily — the memory-book service is constructed after
   // the Orchestrator; absent (null-db builds) ⇒ no index block.
   orchestrator.attachMemoryBook(container.resolveOptional<MemoryBookService>(KEYS.memoryBook))
-  // The shared conflict / edit-loop detector. Attached to the ORCHESTRATOR
-  // (the typed-turn path) — the swarm runner gets the same instance through
-  // the swarm service, so a loop is detected identically wherever it happens.
+  // The shared conflict / edit-loop detector, attached to the orchestrator.
   orchestrator.attachLoopDetector(loopDetector)
   // Compaction promotion (§7.2): on every compaction cycle, archive the
   // scope's working notes, promote durable candidates into the KG, and seed
@@ -1903,14 +1804,6 @@ export async function createBackend(container = new Container()): Promise<Backen
   // generations right after a restart. Capture also lazy-inits on first write, so
   // this is purely to make the list available immediately. Non-blocking disk read.
   lifecycle.onDetached('post-init', 'generation-snapshots.load', () => generationSnapshots.init())
-  // Restore the last swarm run so subagent SESSIONS survive a restart. Without
-  // this the persisted swarm tables were write-only: a subagent's session row and
-  // transcript were still on disk, but the runtime had forgotten the agent, so
-  // drilling into it reported an agent that was "no longer part of the live run"
-  // and it could not be resumed. Runs AFTER sessions.restore so the parent
-  // sessions those agents hang off are already registered. Synchronous, one
-  // indexed read of the latest run.
-  lifecycle.on('post-init', 'swarm.hydrate', () => swarm.hydrate())
   // ── Telegram HIGH-PRIORITY lane ──────────────────────────────────────────
   // Proven by log forensics (Oct 2026): Codexa shares its Telegram bot token
   // with the OpenClaw gateway (@CLAWD_SPECIAL_BOT), so both fight over the ONE
@@ -1969,11 +1862,15 @@ export async function createBackend(container = new Container()): Promise<Backen
   // — `onclose` only catches a NOISY death, not a wedged one), and quarantine one
   // whose tool surface no longer matches what the owner approved. Deliberately
   // detached and late: it is a background integrity check, never on the boot path.
+  // The audit itself treats a not-yet-connected server as `pending` (not a strike),
+  // so this ordering no longer affects correctness — but we still defer it well past
+  // the cold-spawn window (first `uvx`/`npx` on a fresh boot routinely exceeds 45s):
+  // 95s, matching createBackend's other late-settling hooks.
   lifecycle.onDetached(
     'post-init',
     'mcp.audit',
     () => container.resolve<McpDiscoveryService>(KEYS.mcpDiscovery).auditInstalled(),
-    20_000
+    95_000
   )
   // Warm the registry mirror in the background so the FIRST `discover_mcp_servers`
   // is instant and offline-capable. Failure is fine and expected (the registry
@@ -2084,9 +1981,8 @@ export async function createBackend(container = new Container()): Promise<Backen
 
   // Register this after every agent-visible dependency/window and immediately
   // before IPC. Container disposal is LIFO: registerIpc adds its handler cleanup
-  // last, so ingress closes first; the swarm then aborts and fully drains before
+  // last, so ingress closes first and every in-flight run drains before
   // provider/tool/MCP/memory/persistence services can be disposed.
-  container.registerDisposable(KEYS.swarm, () => swarm.cancelAndDrain())
   registerIpc(container)
 
   await lifecycle.boot()
@@ -2322,30 +2218,6 @@ function buildMarketplaceStore(db: DatabaseService | null): MarketplacePersisten
     setEnabled: (id, enabled) => repo.setEnabled(id, enabled),
     remove: (id) => repo.remove(id),
     getBody: (id) => repo.getBody(id)
-  }
-}
-
-/**
- * Builds the SQLite-backed swarm store (null → no db → the swarm runs fully in
- * memory and simply does not survive a restart). Delegates every seam method to
- * the prepared-statement repository so {@link SwarmService} stays decoupled from
- * the SQLite layer.
- */
-function buildSwarmStore(db: DatabaseService | null): SwarmPersistence | null {
-  if (!db) return null
-  const repo = new SwarmRepository(db)
-  return {
-    saveRun: (run) => repo.saveRun(run),
-    saveAgent: (agent) => repo.saveAgent(agent),
-    appendEntry: (entry) => repo.appendEntry(entry),
-    saveMessage: (message) => repo.saveMessage(message),
-    latestRun: () => repo.latestRun(),
-    agentsFor: (runId) => repo.agentsFor(runId),
-    entriesFor: (runId, limit) => repo.entriesFor(runId, limit),
-    messagesFor: (runId, limit) => repo.messagesFor(runId, limit),
-    appendTrace: (runId, agentId, entry) => repo.appendTrace(runId, agentId, entry),
-    traceFor: (agentId, limit) => repo.traceFor(agentId, limit),
-    clearAll: () => repo.clearAll()
   }
 }
 

@@ -51,18 +51,18 @@ describe('Domain G preservation — panels stay bound to LIVE sources (Requireme
   const contextMeter = src('../renderer/main/components/ContextMeter.tsx')
   const sidebar = src('../renderer/main/components/Sidebar.tsx')
   const activityPanel = src('../renderer/main/components/ActivityPanel.tsx')
-  const swarmPanel = src('../renderer/main/views/swarm/SwarmPanel.tsx')
 
   it('Dashboard reserves the right side for the agent render dock (usage/fleet/activity panels removed)', () => {
     // The right-side usage-by-workspace / monthly-usage / activity / fleet
     // panels were removed so the right side renders only the agent render dock
     // (the tabbed <RenderDock> that hosts the browser / whiteboard / file
-    // surfaces — it superseded the single AgentBrowserPane). The Dashboard hands
-    // the composer an onBrowser handler that opens the browser surface in place,
-    // and mounts the dock itself — the live surface is the composer gauge
-    // (asserted below), never a static right-side stat block.
-    expect(dashboard).toMatch(/onBrowser=/)
+    // surfaces — it superseded the single AgentBrowserPane). The Dashboard mounts
+    // that dock itself; the Browser/Whiteboard open/close control lives in the
+    // dock header / the hidden-panel floating bar (moved out of the composer so
+    // the shared input stays minimal across all four workspaces); the live block
+    // is the composer gauge (asserted below), never a static right-side stat block.
     expect(dashboard).toMatch(/<RenderDock/)
+    expect(dashboard).toMatch(/browserCtrl\.open/)
   })
 
   it('ContextGauge — the in-composer live usage surface — binds to the live useContextWindow hook', () => {
@@ -109,27 +109,6 @@ describe('Domain G preservation — panels stay bound to LIVE sources (Requireme
     expect(activityPanel).toMatch(/useChannelHealth\s*\(/)
   })
 
-  it('SwarmPanel stays bound to the live useSwarm state (not static agent data)', () => {
-    expect(swarmPanel).toMatch(/useSwarm\s*\(/)
-  })
-
-  it('the swarm lives inside the Code workspace, bound to the directory it has open', () => {
-    // The swarm operates on the project the Code workspace loaded, so it must be
-    // mounted there and handed that root — not exposed as a standalone page with
-    // no project behind it (which is what the previous top-level Swarm view was).
-    const code = src('../renderer/main/views/CodeWorkspace.tsx')
-    expect(code).toMatch(/<SwarmPanel\s+root=\{root\}/)
-    // And it must NOT be reachable as its own route any more.
-    const routes = src('../renderer/main/lib/routes.ts')
-    expect(routes).not.toMatch(/'orchestrator'/)
-  })
-
-  it("each swarm agent's render area mounts its OWN browser scope, not the shared one", () => {
-    // Per-agent isolation is the point: `code#<agentId>` resolves to a dedicated
-    // WebContentsView in main, so watching one agent never disturbs another.
-    const inspector = src('../renderer/main/views/swarm/AgentInspector.tsx')
-    expect(inspector).toMatch(/code#\$\{agent\.id\}/)
-  })
 })
 
 describe('Domain G preservation — no cron surface exists to regress (Requirement 2.29 tie-in)', () => {

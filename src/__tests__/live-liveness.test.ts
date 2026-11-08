@@ -328,7 +328,14 @@ describe('provider patience by role', () => {
     const main = seen.filter((s) => !s.worker)
     expect(worker.length).toBeGreaterThan(0)
     expect(main.length).toBeGreaterThan(0)
-    for (const s of worker) expect(s.opts).toEqual({ patience: 'background' })
+    for (const s of worker) {
+      expect(s.opts?.patience).toBe('background')
+      // The orchestrator labels every provider call with capture attribution
+      // (workspace + taskId) — see Orchestrator's `labeledOpts`. Exact-match on
+      // the whole options object is an artifact of the pre-labeling contract, not
+      // of the patience rule this test names; assert the attribute, not the bag.
+      expect(s.opts?.taskId).toBeTruthy()
+    }
     for (const s of main) expect(s.opts?.patience).toBeUndefined()
     supervisor.shutdown()
   })

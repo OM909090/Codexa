@@ -318,17 +318,22 @@ export async function captureFromTurn(input: CaptureInput): Promise<CaptureResul
   }
   result.notes = notes
   result.factKinds = [...kinds]
-  // Light surface update only on actual new writes; don't churns the on-disk profile on every turn.
-  if (result.wrote > 0) {
+  // Every agent-proposed profile change goes to the owner-staged queue —
+  // NEVER applied. The owner reviews each one in the Learning drawer; a single
+  // accepted row lands on the contact profile, briefly. Preserves the
+  // "owner sees everything the proxy writes" boundary without gating the
+  // deterministic capture pipeline.
+  if (result.wrote > 0 && typeof (input.identity as unknown as { stageProfileWrite?: (scope: string, patch: Record<string, unknown>, provenance: string) => string }).stageProfileWrite === 'function') {
     try {
-      const name = input.existingProfile?.name?.trim()
-      input.identity.updateProfile(scope, { notes: `learned ${result.factKinds.slice(0, 4).join(', ')}` })
-      // Persist the names captured this turn so the next one doesn't re-derive them.
+      const observed = (input.existingProfile?.name?.trim()) ?? ''
+      const stage = (input.identity as unknown as { stageProfileWrite: (scope: string, patch: Record<string, unknown>, provenance: string) => string }).stageProfileWrite.bind(input.identity)
+      const summary = `learned ${result.factKinds.slice(0, 4).join(', ')}`
+      if (summary.length <= 200) stage(scope, { notes: summary }, `agent:turn:${input.waId ?? 'unknown'}`)
       const head = (extracted.raw.facts ?? []).map((f) => (f.text ?? '').trim()).filter(Boolean).slice(0, 3).join(' / ')
-      if (head && !name) input.identity.updateProfile(scope, { name: head })
+      if (head && !observed) stage(scope, { name: head.slice(0, 120) }, `agent:turn:${input.waId ?? 'unknown'}`)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
-      log.warn('whatsapp capture profile patch failed', msg)
+      log.warn('whatsapp capture staged-profile patch failed', msg)
     }
   }
   logEvent('whatsapp', 'capture.done', { jidSuffix: input.jid.slice(-6), wrote: result.wrote, kinds: result.factKinds.join(','), tokensIn: extracted.tokens }, 'info')

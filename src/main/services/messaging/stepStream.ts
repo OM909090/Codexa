@@ -58,15 +58,6 @@ export function summarizeToolCall(name: string, input: Record<string, unknown> =
       return 'Sending WhatsApp media'
     case 'telegram_send_message':
       return 'Sending a Telegram message'
-    case 'swarm_map':
-      return 'Mapping the project'
-    case 'swarm_dispatch':
-      return 'Putting a swarm of agents on the project'
-    case 'swarm_note':
-    case 'swarm_handoff':
-      return 'Coordinating with the swarm'
-    case 'swarm_read_doc':
-      return 'Reading the swarm progress document'
     case 'remember':
     case 'write_artifact':
       return 'Saving a note'

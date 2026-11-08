@@ -1,9 +1,10 @@
 import { useMemo, useState } from 'react'
-import { AlertTriangle, Activity, RefreshCw, Radio, Coins, Bug, Network, Clock, ChevronDown, ChevronRight, History } from 'lucide-react'
+import { AlertTriangle, Activity, RefreshCw, Radio, Coins, Bug, Network, Clock, ChevronDown, ChevronRight, History, MonitorSmartphone } from 'lucide-react'
 import type { AgentCommRecord, AppError, ReportedIssue, WorkspaceId } from '@shared/types'
 import type { Episode, MonthlyUsage, ScheduleRunInfo, ScheduleWakeInfo, UsageSummary } from '@shared/ipc'
 import { useControlRoom } from '../hooks/useControlRoom'
 import { useDiagnostics } from '../hooks/useDiagnostics'
+import { useComputerUseStatus } from '../hooks/useComputerUseStatus'
 import { formatCost, formatDuration, formatRelativeTime, formatTokens, truncate } from '../lib/format'
 import './ControlRoomView.css'
 
@@ -19,6 +20,7 @@ import './ControlRoomView.css'
 export function ControlRoomView() {
   const { data, refresh } = useControlRoom()
   const { data: diag, failed: diagFailed, refresh: refreshDiag } = useDiagnostics()
+  const { data: computerUse, failed: computerUseFailed, refresh: refreshComputerUse } = useComputerUseStatus()
 
   const totals = diag?.metrics.totals
   const allTime = data.usage?.allTime
@@ -75,6 +77,7 @@ export function ControlRoomView() {
   const refreshAll = (): void => {
     refresh()
     refreshDiag()
+    refreshComputerUse()
   }
 
   return (
@@ -124,6 +127,7 @@ export function ControlRoomView() {
           loading={data.loading}
         />
         <UsagePanel month={month} allTime={allTime} failed={data.failed.usage} loading={data.loading} />
+        <DesktopControlPanel status={computerUse} failed={computerUseFailed} loading={computerUse === null && !computerUseFailed} />
         <CountersPanel
           title="Failure counters"
           failed={diagFailed}
@@ -603,6 +607,78 @@ function AgentRunsPanel({
             })}
           </ul>
         </>
+      )}
+    </section>
+  )
+}
+
+/**
+ * Native desktop-control engine (Cua Driver) status. Read-only; the lifecycle
+ * tools own the engine. `null` = unknown (legacy preload / bridge missing) —
+ * never rendered as an all-clear. A failed fetch says "could not check".
+ */
+function DesktopControlPanel({
+  status,
+  failed,
+  loading
+}: {
+  status: { enabled: boolean; running: boolean; mcpConnected: boolean; driverVersion: string } | null
+  failed: boolean
+  loading: boolean
+}) {
+  const tone = (ok: boolean, warn = false): string => (ok ? 'ok' : warn ? 'warn' : 'bad')
+  return (
+    <section className="cdx-cr__panel">
+      <h2 className="cdx-cr__panel-title">
+        <MonitorSmartphone size={14} /> Desktop control
+      </h2>
+      {failed ? (
+        <PanelUnavailable what="the desktop-control engine status" />
+      ) : loading ? (
+        <PanelLoading />
+      ) : status === null ? (
+        <p className="cdx-cr__empty">Desktop-control status is unknown (this build does not expose it).</p>
+      ) : (
+        <div className="cdx-cr__list">
+          <div className="cdx-cr__item">
+            <span className={`cdx-cr__badge cdx-cr__badge--${tone(status.enabled)}`}>
+              {status.enabled ? 'enabled' : 'disabled'}
+            </span>
+            <div className="cdx-cr__item-body">
+              <div className="cdx-cr__summary">Native desktop control (Cua Driver)</div>
+              <div className="cdx-cr__detail">
+                {status.enabled ? 'The agent may launch the driver with computer_use_start.' : 'Disabled in Settings → computerUse.enabled.'}
+              </div>
+            </div>
+          </div>
+          <div className="cdx-cr__item">
+            <span className={`cdx-cr__badge cdx-cr__badge--${tone(status.running, true)}`}>
+              {status.running ? 'running' : 'stopped'}
+            </span>
+            <div className="cdx-cr__item-body">
+              <div className="cdx-cr__summary">Engine process</div>
+              <div className="cdx-cr__detail">
+                {status.running
+                  ? 'Cua Driver is up; the agent can drive desktop apps.'
+                  : 'Not running. The agent opens it on demand when a task needs the desktop.'}
+              </div>
+            </div>
+          </div>
+          <div className="cdx-cr__item">
+            <span className={`cdx-cr__badge cdx-cr__badge--${tone(status.mcpConnected, true)}`}>
+              {status.mcpConnected ? 'tools up' : 'tools down'}
+            </span>
+            <div className="cdx-cr__item-body">
+              <div className="cdx-cr__summary">mcp__cua-driver__* registered</div>
+              <div className="cdx-cr__detail">
+                {status.mcpConnected
+                  ? 'Driving tools are available to the agent.'
+                  : 'The agent cannot see desktop tools until the driver connects.'}
+                {status.driverVersion ? ` Driver ${status.driverVersion}.` : ''}
+              </div>
+            </div>
+          </div>
+        </div>
       )}
     </section>
   )

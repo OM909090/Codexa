@@ -2,6 +2,7 @@ import type {
   AppError,
   ChannelHealth,
   DiagnosticsSnapshot,
+  LedgerAccountingSnapshot,
   MetricCount,
   MetricsSnapshot,
   ToolFailure
@@ -165,9 +166,14 @@ export class MetricsRegistry implements IMetricsRegistry {
  */
 export function diagnosticsSnapshot(
   errorLog: IErrorLogRegistry,
-  metrics: IMetricsRegistry
+  metrics: IMetricsRegistry,
+  ledgerAccounting?: LedgerAccountingSnapshot
 ): DiagnosticsSnapshot {
-  return { errors: errorLog.snapshot(), metrics: metrics.snapshot() }
+  return {
+    errors: errorLog.snapshot(),
+    metrics: metrics.snapshot(),
+    ...(ledgerAccounting ? { ledgerAccounting } : {})
+  }
 }
 
 /** Increment a counter, refusing new keys past the cap so an unbounded key

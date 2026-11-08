@@ -81,6 +81,10 @@ interface LedgerEntry extends PersistedContextLedger {
   lastInputTokens: number
   latest?: ContextState
   sessionId?: string
+  /** Monotonic tick of the last touch — used by the bounded in-memory cache to
+   *  evict least-recently-used scopes when the working set exceeds
+   *  {@link ContextLedger.ENTRY_CAP}. */
+  lastTouched?: number
 }
 
 /** Clamp a calibration ratio into the accepted band (non-finite → 1). */
@@ -90,6 +94,22 @@ export function clampCalibration(v: number | undefined): number {
 }
 
 export class ContextLedger {
+  /**
+   * Bounded in-memory working set. Each scope is one entry (a few hundred bytes
+   * of calibration state + the last reading). Long-running processes that mint a
+   * scope per conversation key could otherwise grow this Map without bound — the
+   * exact unbounded-growth class the verification matrix is tracking (P4-1 /
+   * F-09). Entries are evicted least-recently-used first; anything worth keeping
+   * for a restored session is already written through to the persisted store on
+   * every `persist()` call, so eviction never loses data the gauge needs.
+   */
+  static readonly ENTRY_CAP = 256
+  /** Monotonic touch counter (Date.now() is fine too, but a counter avoids
+   *  ties on fast machines and is cheap). */
+  private touchSeq = 1
+  /** Evictions since construction — the growth accounting this class was
+   *  missing. Exposed via {@link accounting} for the diagnostics/ledger gauge. */
+  private evictions = 0
   private readonly entries = new Map<string, LedgerEntry>()
   /** Per-model ratio learned across scopes — seeds a scope that has no samples
    *  yet, so a brand-new conversation on a known model starts calibrated. */
@@ -183,6 +203,15 @@ export class ContextLedger {
   /** Write a scope's ledger + latest reading through to the store. Best-effort. */
   persist(scope: string, sessionId?: string): void {
     const e = this.entries.get(scope)
+    this.persistEntry(scope, e, sessionId)
+  }
+
+  /**
+   * Write one entry through to the store (shared by {@link persist} and the
+   * eviction path, so an evicted scope is durable BEFORE it leaves memory).
+   * Best-effort: a failed write is logged, never thrown.
+   */
+  private persistEntry(scope: string, e: LedgerEntry | undefined, sessionId?: string): void {
     if (!e || !this.store) return
     if (sessionId) e.sessionId = sessionId
     try {
@@ -248,7 +277,10 @@ export class ContextLedger {
   /** Lazily load (or create) a scope's entry. */
   private entry(scope: string): LedgerEntry {
     let e = this.entries.get(scope)
-    if (e) return e
+    if (e) {
+      this.touch(e)
+      return e
+    }
     let persisted: PersistedContextLedger | null = null
     let snapshot: ContextState | null = null
     try {
@@ -279,8 +311,52 @@ export class ContextLedger {
           compactions: 0,
           lastInputTokens: 0
         }
+    e.lastTouched = this.touchSeq++
     this.entries.set(scope, e)
+    this.evictIfNeeded()
     return e
+  }
+
+  /** Bump the LRU touch for an entry. */
+  private touch(e: LedgerEntry): void {
+    e.lastTouched = this.touchSeq++
+  }
+
+  /**
+   * Evict least-recently-used entries once the working set exceeds
+   * {@link ENTRY_CAP}. An evicted entry is FIRST written through to the
+   * persisted store (when wired), then dropped from memory — so eviction never
+   * loses a reading the gauge needs. The oldest entry is found by scanning —
+   * the cap is 256, this is cheap.
+   */
+  private evictIfNeeded(): void {
+    while (this.entries.size > ContextLedger.ENTRY_CAP) {
+      let oldestKey: string | null = null
+      let oldestTick = Infinity
+      for (const [key, entry] of this.entries) {
+        const tick = entry.lastTouched ?? 0
+        if (tick < oldestTick) {
+          oldestTick = tick
+          oldestKey = key
+        }
+      }
+      if (oldestKey === null) break
+      // Persist BEFORE dropping from memory: this is what keeps a long-running
+      // process safe against unbounded growth without discarding data.
+      const victim = this.entries.get(oldestKey)
+      this.persistEntry(oldestKey, victim)
+      this.entries.delete(oldestKey)
+      this.evictions += 1
+    }
+  }
+
+  /**
+   * Growth accounting for the diagnostics/ledger gauge: how many scopes are
+   * held in memory, how many were evicted since boot, and the cap. Safe to
+   * expose to the renderer (no content, just counters).
+   */
+  accounting(): { live: number; evicted: number; cap: number } {
+    return { live: this.entries.size, evicted: this.evictions, cap: ContextLedger.ENTRY_CAP }
   }
 }
 

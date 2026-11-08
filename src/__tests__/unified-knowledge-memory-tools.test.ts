@@ -550,7 +550,7 @@ describe('Unified Knowledge & Memory Tools Suite', () => {
         removeMemory: () => false,
         forget: () => {},
         forgetProfile: () => false,
-        stageProfileWrite: (scope: string, patch: Record<string, string>, provenance: string) => {
+        stageProfileWrite: (scope: string, patch: Record<string, string>) => {
           const id = `staged:${staged.length + 1}`
           staged.push({ scope, patch, id })
           return id
