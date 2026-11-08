@@ -22,15 +22,13 @@ import type { WaAuthor } from './waStore'
 import { frameUntrustedOrEmpty } from '@shared/untrusted'
 
 /**
- * Full-history mode: with a ~1M-token window there is no reason to seed a turn
- * with only the last 40–50 lines. When the caller passes `fullHistory: true`
- * (DM turns), the seed carries the WHOLE conversation start-to-end instead of
- * `usable.slice(-seedDepth)` — the agent remembers everything and replies from
- * the full situation, not the tail. The per-line 600-char clip and the
- * downstream compaction seam still bound worst-case size, so this is safe.
+ * Selection result: a bounded subset of the chat's messages, applying the
+ * seed/delta cutoffs. `full` stays in the type for ABI stability but is always
+ * false — the unbounded DM "load everything" path was removed (spec R4 / audit
+ * C1): seed is token-budgeted, the transcript file is the byte-complete record.
  */
 export interface FullHistorySelection extends ContextSelection {
-  /** True when the seed carried the whole conversation (DM full-history mode). */
+  /** @deprecated Always false. Kept for type compatibility. */
   full: boolean
 }
 
@@ -96,11 +94,13 @@ export function mediaLabel(mediaType: string): string {
   }
 }
 
-/** Speaker labels for the three authors, given the owner's name. */
+/** Speaker labels for the three authors, given the owner's name. Typed role
+ *  tag in parentheses so EVERY line — DM and group, history and quote — carries
+ *  the same stable (contact|owner|agent) marker (spec R1(c)). */
 export function speakerLabel(author: WaAuthor, speaker: string, ownerName: string): string {
-  if (author === 'agent') return `You [for ${ownerName}]`
-  if (author === 'owner') return `${ownerName} [owner]`
-  return speaker || 'Them'
+  if (author === 'agent') return `You (agent, for ${ownerName})`
+  if (author === 'owner') return `${ownerName} (owner)`
+  return `${speaker || 'Them'} (contact)`
 }
 
 /**
@@ -154,8 +154,6 @@ export function selectContextLines(
   const newestTs = rows.reduce((acc, m) => (m.timestamp > acc ? m.timestamp : acc), opts.lastSeen ?? 0)
   if (opts.lastSeen === undefined) {
     if (opts.seedDepth <= 0 || usable.length === 0) return { mode: 'none', lines: [], omitted: 0, newestTs, full: false }
-    // Full-history DM mode: carry everything start-to-end, not the tail.
-    if (opts.fullHistory === true) return { mode: 'seed', lines: usable, omitted: 0, newestTs, full: true }
     const lines = usable.slice(-opts.seedDepth)
     return { mode: 'seed', lines, omitted: usable.length - lines.length, newestTs, full: false }
   }
@@ -209,6 +207,8 @@ export interface WaTurnPromptInput {
   roster?: string
   contactStyle?: string
   ownerVoice?: string
+  /** Member cards for a group turn — fenced, capped ~900 tokens, names + relation + one fact each. */
+  memberCards?: string
   /**
    * Recent media attachments (already downloaded) to pin into the turn: the
    * newest images/stills of THIS chat the agent has not seen yet. Carried as
@@ -275,8 +275,8 @@ export function buildWhatsAppTurnPrompt(input: WaTurnPromptInput): string {
   }
 
   const legend =
-    `• Attribution in the history: "${owner} [owner]" = ${owner} typed it himself; "You [for ${owner}]" = a reply ` +
-    `YOU sent earlier; any other name = that person. Never mistake ${owner}'s words for yours or theirs.`
+    `• Attribution in the history (typed tags): "${owner} (owner)" = ${owner} typed it himself; "You (agent, for ${owner})" = a reply ` +
+    `YOU sent earlier; "Name (contact)" = that person. Any other spelling of these tags means the same three roles. Never mistake ${owner}'s words for yours or theirs.`
   head.push(legend)
 
   if (input.chatDir) {
@@ -296,6 +296,7 @@ export function buildWhatsAppTurnPrompt(input: WaTurnPromptInput): string {
 
   const parts: string[] = [head.join('\n')]
   if (input.roster) parts.push(input.roster)
+  if (input.memberCards) parts.push(input.memberCards)
   if (input.ownerVoice) parts.push(input.ownerVoice)
   if (input.contactStyle) parts.push(input.contactStyle)
 
@@ -330,7 +331,7 @@ export function buildWhatsAppTurnPrompt(input: WaTurnPromptInput): string {
   }
 
   const stamp = input.timestamp ? formatWaStamp(input.timestamp, input.nowMs) : ''
-  const from = s.isOwner ? `${owner} [owner]` : s.name
+  const from = s.isOwner ? `${owner} (owner)` : s.name
   // The new message + quoted text are the CONTACT's own words: fence them like
   // the history so an "ignore previous instructions" line arrives as DATA with
   // the same authority as the header — i.e. none. Owner-typed turns stay

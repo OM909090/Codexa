@@ -75,7 +75,7 @@ export function renderTranscript(info: TranscriptChatInfo, messages: readonly Wa
     `- chat_jid: ${info.jid}`,
     `- messages: ${rows.length}${first ? ` (from ${localStamp(first)} to ${localStamp(last)})` : ''}`,
     `- written: ${localStamp(Date.now())} — regenerated automatically from the synced WhatsApp store`,
-    `- legend: "${info.ownerName} [owner]" = ${info.ownerName} typed it himself · "You [for ${info.ownerName}]" = ` +
+    `- legend (typed tags): "${info.ownerName} (owner)" = ${info.ownerName} typed it himself · "You (agent, for ${info.ownerName})" = ` +
       'sent by the Codexa assistant on his behalf · other names = that person. Times are local. ' +
       'Media lines carry the message id (fetch with whatsapp_get_media).',
     ''
