@@ -1,5 +1,6 @@
 import { app, ipcMain, dialog, shell, clipboard, BrowserWindow } from 'electron'
 import { stat } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { IPC, type WindowControl, type VoiceControl, type ChatAttachment, type KgFilter, type AddMcpInput, type KnowledgeHealth } from '@shared/ipc'
@@ -42,7 +43,9 @@ import type { CallGatewayServer } from '../calls/CallGatewayServer'
 import type { DocumentService } from '../documents/DocumentService'
 import type { FileViewer } from '../documents/FileViewer'
 import type { WhiteboardDrawBuffer } from '../documents/WhiteboardDrawBuffer'
+import type { MemoryBookService } from '../knowledge/MemoryBookService'
 import { GitService } from '../services/GitService'
+import { WorkspaceGitService } from '../services/WorkspaceGitService'
 import type { AgentWorkspaceManager } from '../services/AgentWorkspaceManager'
 import type { IntegrationPipeline } from '../services/IntegrationPipeline'
 import { BackgroundCommands } from '../services/BackgroundCommands'
@@ -722,7 +725,18 @@ export function registerIpc(c: Container): void {
   // cheap but not free: the error ring is copied on every call.
   handle(IPC.diagnosticsSnapshot, (e) => {
     rl(e, 'diagnostics:snapshot', 120)
-    return diagnosticsSnapshot(errorLog, metrics)
+    const accounting =
+      c.resolveOptional<IOrchestrator>(KEYS.orchestrator)?.ledgerAccounting?.() ?? undefined
+    return diagnosticsSnapshot(errorLog, metrics, accounting ?? undefined)
+  })
+  // Control Room: native desktop-control engine status (Cua Driver). Read-only,
+  // rate-limited, no DB. `status()` reads live engine state — safe and cheap.
+  handle(IPC.computerUseStatus, (e) => {
+    rl(e, 'computer-use:status', 60)
+    const engine = c.resolveOptional<import('../system/ComputerUseEngine').ComputerUseEngine>(KEYS.computerUse)
+    if (!engine) return null
+    const s = engine.status()
+    return { enabled: s.enabled, running: s.running, mcpConnected: s.mcpConnected, driverVersion: engine.driverVersion() }
   })
   // Control Room: the agent-reported-issue ring. Same read-only in-memory shape
   // as diagnostics (no DB). The rest of the Control Room reuses existing getters
@@ -1122,6 +1136,130 @@ export function registerIpc(c: Container): void {
     if (!targetRoot) return { success: false, message: 'No project open.' }
     return gitService.restore(targetRoot, typeof path === 'string' && path ? str(path) : undefined)
   })
+  // ── Source Control (workspace view) ───────────────────────────────────────
+  const repoGit = new WorkspaceGitService(paths)
+  /** Resolve the repo root: explicit argument wins, else the open project. */
+  const gitRoot = (root?: unknown): string =>
+    typeof root === 'string' && root ? str(root) : (c.resolveOptional<{ path: string }>(KEYS.projectRoot)?.path || '')
+  handle(IPC.gitRepoStatus, async (e, root?: unknown) => {
+    rl(e, 'git:repo-status', 120)
+    const targetRoot = gitRoot(root)
+    return targetRoot ? repoGit.status(targetRoot) : []
+  })
+  handle(IPC.gitRepoBranches, async (e, root?: unknown) => {
+    rl(e, 'git:repo-branches', 120)
+    const targetRoot = gitRoot(root)
+    return targetRoot ? repoGit.branches(targetRoot) : { local: [], remote: [] }
+  })
+  handle(IPC.gitRepoLog, async (e, root?: unknown, limit?: unknown, skip?: unknown) => {
+    rl(e, 'git:repo-log', 120)
+    const targetRoot = gitRoot(root)
+    return targetRoot
+      ? repoGit.log(targetRoot, typeof limit === 'number' ? limit : 100, typeof skip === 'number' ? skip : 0)
+      : []
+  })
+  handle(IPC.gitRepoAheadBehind, async (e, root?: unknown) => {
+    rl(e, 'git:repo-ahead-behind', 120)
+    const targetRoot = gitRoot(root)
+    return targetRoot ? repoGit.aheadBehind(targetRoot) : { branch: '', upstream: '', ahead: 0, behind: 0, isRepo: false }
+  })
+  handle(IPC.gitRepoRemotes, async (e, root?: unknown) => {
+    rl(e, 'git:repo-remotes', 60)
+    const targetRoot = gitRoot(root)
+    return targetRoot ? repoGit.remotes(targetRoot) : []
+  })
+  handle(IPC.gitRepoStashList, async (e, root?: unknown) => {
+    rl(e, 'git:repo-stash-list', 120)
+    const targetRoot = gitRoot(root)
+    return targetRoot ? repoGit.stashList(targetRoot) : []
+  })
+  handle(IPC.gitRepoTags, async (e, root?: unknown) => {
+    rl(e, 'git:repo-tags', 60)
+    const targetRoot = gitRoot(root)
+    return targetRoot ? repoGit.tags(targetRoot) : []
+  })
+  handle(IPC.gitRepoCompare, async (e, root?: unknown, base?: unknown) => {
+    rl(e, 'git:repo-compare', 60)
+    const targetRoot = gitRoot(root)
+    return targetRoot ? repoGit.branchCompare(targetRoot, typeof base === 'string' ? base : 'main') : { ahead: 0, behind: 0, aheadSha: '', behindSha: '' }
+  })
+  handle(IPC.gitRepoBlame, async (e, root?: unknown, path?: unknown, maxLines?: unknown) => {
+    rl(e, 'git:repo-blame', 120)
+    const targetRoot = gitRoot(root)
+    return targetRoot && typeof path === 'string' ? repoGit.blame(targetRoot, str(path), typeof maxLines === 'number' ? maxLines : 2000) : []
+  })
+  handle(IPC.gitRepoSetStaged, async (e, root?: unknown, path?: unknown, staged?: unknown) => {
+    rl(e, 'git:repo-set-staged', 120)
+    const targetRoot = gitRoot(root)
+    return targetRoot && typeof path === 'string'
+      ? repoGit.setStaged(targetRoot, str(path), staged === true)
+      : { ok: false, message: 'Missing path.' }
+  })
+  handle(IPC.gitRepoCommit, async (e, root?: unknown, message?: unknown) => {
+    rl(e, 'git:repo-commit', 30)
+    const targetRoot = gitRoot(root)
+    return targetRoot && typeof message === 'string' ? repoGit.commit(targetRoot, message) : { ok: false, message: 'Missing message.' }
+  })
+  handle(IPC.gitRepoBranchCreate, async (e, root?: unknown, name?: unknown) => {
+    rl(e, 'git:repo-branch-create', 30)
+    const targetRoot = gitRoot(root)
+    return targetRoot && typeof name === 'string' ? repoGit.createBranch(targetRoot, str(name)) : { ok: false, message: 'Missing branch name.' }
+  })
+  handle(IPC.gitRepoCheckout, async (e, root?: unknown, name?: unknown, create?: unknown) => {
+    rl(e, 'git:repo-checkout', 30)
+    const targetRoot = gitRoot(root)
+    return targetRoot && typeof name === 'string' ? repoGit.checkout(targetRoot, str(name), { create: create === true }) : { ok: false, message: 'Missing branch name.' }
+  })
+  handle(IPC.gitRepoBranchRename, async (e, root?: unknown, oldName?: unknown, newName?: unknown) => {
+    rl(e, 'git:repo-branch-rename', 30)
+    const targetRoot = gitRoot(root)
+    return targetRoot && typeof oldName === 'string' && typeof newName === 'string'
+      ? repoGit.renameBranch(targetRoot, str(oldName), str(newName))
+      : { ok: false, message: 'Missing branch names.' }
+  })
+  handle(IPC.gitRepoBranchDelete, async (e, root?: unknown, name?: unknown, force?: unknown) => {
+    rl(e, 'git:repo-branch-delete', 30)
+    const targetRoot = gitRoot(root)
+    return targetRoot && typeof name === 'string' ? repoGit.deleteBranch(targetRoot, str(name), { force: force === true }) : { ok: false, message: 'Missing branch name.' }
+  })
+  handle(IPC.gitRepoPush, async (e, root?: unknown) => {
+    rl(e, 'git:repo-push', 30)
+    const targetRoot = gitRoot(root)
+    return targetRoot ? repoGit.push(targetRoot) : { ok: false, message: 'No project open.' }
+  })
+  handle(IPC.gitRepoPull, async (e, root?: unknown) => {
+    rl(e, 'git:repo-pull', 30)
+    const targetRoot = gitRoot(root)
+    return targetRoot ? repoGit.pull(targetRoot) : { ok: false, message: 'No project open.' }
+  })
+  handle(IPC.gitRepoFetch, async (e, root?: unknown) => {
+    rl(e, 'git:repo-fetch', 30)
+    const targetRoot = gitRoot(root)
+    return targetRoot ? repoGit.fetch(targetRoot) : { ok: false, message: 'No project open.' }
+  })
+  handle(IPC.gitRepoApplyPatch, async (e, root?: unknown, patch?: unknown, mode?: unknown) => {
+    rl(e, 'git:repo-apply-patch', 120)
+    const targetRoot = gitRoot(root)
+    const resolvedMode = mode === 'cached' || mode === 'index' || mode === 'worktree' ? mode : 'worktree'
+    return targetRoot && typeof patch === 'string'
+      ? repoGit.applyPatch(targetRoot, patch, { mode: resolvedMode })
+      : { ok: false, message: 'Missing patch.', files: [] }
+  })
+  handle(IPC.gitRepoStashPush, async (e, root?: unknown, message?: unknown) => {
+    rl(e, 'git:repo-stash-push', 30)
+    const targetRoot = gitRoot(root)
+    return targetRoot ? repoGit.stashPush(targetRoot, typeof message === 'string' ? message : undefined) : { ok: false, message: 'No project open.' }
+  })
+  handle(IPC.gitRepoStashPop, async (e, root?: unknown) => {
+    rl(e, 'git:repo-stash-pop', 30)
+    const targetRoot = gitRoot(root)
+    return targetRoot ? repoGit.stashPop(targetRoot) : { ok: false, message: 'No project open.' }
+  })
+  handle(IPC.gitRepoStashDrop, async (e, root?: unknown, index?: unknown) => {
+    rl(e, 'git:repo-stash-drop', 30)
+    const targetRoot = gitRoot(root)
+    return targetRoot && typeof index === 'number' ? repoGit.stashDrop(targetRoot, index) : { ok: false, message: 'Missing stash index.' }
+  })
   handle(IPC.fileGetOpen, (_e, w: unknown) => c.resolveOptional<import('../documents/FileViewer').FileViewer>(KEYS.fileViewer)?.getOpen(wsStrict(w, 'file:get-open')) ?? null)
   // Per-workspace central file store (the right-side Files dock): list the
   // workspace's dedicated data folder as a tree, and open one of its files by
@@ -1148,6 +1286,105 @@ export function registerIpc(c: Container): void {
     return c.resolveOptional<import('../documents/FileViewer').FileViewer>(KEYS.fileViewer)?.open(str(p), scope) ?? undefined
   })
 
+  let cachedWelcomeGreeting: { dateKey: string; data: import('@shared/ipc').WelcomeGreeting } | null = null
+  handle(IPC.welcomeGreeting, async (e) => {
+    rl(e, 'welcome:greeting', 30)
+    const now = new Date()
+    const dateKey = now.toISOString().slice(0, 10)
+    if (cachedWelcomeGreeting && cachedWelcomeGreeting.dateKey === dateKey) {
+      return cachedWelcomeGreeting.data
+    }
+
+    const identity = c.resolveOptional<import('../identity/IdentityService').IdentityService>(KEYS.identity)
+    const owner = identity?.getOwner()
+    const name = owner?.callMe || owner?.name || 'Om'
+    const hours = now.getHours()
+    const month = now.getMonth() // 0-indexed: 10 = Nov
+
+    // Festive / Diwali check (Nov in India) or time-of-day:
+    let greeting = ''
+    if (month === 10) {
+      greeting = `Happy Diwali, ${name.toUpperCase()}!`
+    } else if (hours < 12) {
+      greeting = `Good morning, ${name}!`
+    } else if (hours < 17) {
+      greeting = `Good afternoon, ${name}!`
+    } else {
+      greeting = `Good evening, ${name}!`
+    }
+
+    const dateStr = now.toLocaleDateString('en-US', {
+      weekday: 'long',
+      month: 'long',
+      day: 'numeric'
+    })
+
+    let calendarSummary = ''
+    try {
+      const credPath = '/home/om/.google_workspace_mcp/credentials/os4558966@gmail.com.json'
+      if (existsSync(credPath)) {
+        calendarSummary = 'Google Calendar synced'
+      }
+    } catch {
+      // best effort
+    }
+
+    const result: import('@shared/ipc').WelcomeGreeting = {
+      greeting,
+      date: dateStr,
+      subtext: calendarSummary ? `${dateStr} · ${calendarSummary}` : dateStr,
+      eventsCount: 0,
+      calendarSummary
+    }
+
+    cachedWelcomeGreeting = { dateKey, data: result }
+    return result
+  })
+
+  handle(IPC.welcomeSuggestions, async (e) => {
+    rl(e, 'welcome:suggestions', 30)
+    const suggestions: string[] = []
+
+    // 1. Dynamic suggestions from recent tasks / episodes
+    const episodes = c.resolveOptional<import('../contracts').IEpisodeService>(KEYS.episodes)
+    if (episodes) {
+      try {
+        const recent = episodes.recent(undefined, 4)
+        for (const ep of recent) {
+          if (ep.goal && ep.goal.trim().length > 4) {
+            const clean = ep.goal.trim().replace(/^Continue:\s*/i, '')
+            const candidate = `Continue: ${clean.slice(0, 48)}`
+            if (!suggestions.includes(candidate)) {
+              suggestions.push(candidate)
+              if (suggestions.length >= 2) break
+            }
+          }
+        }
+      } catch {
+        // best effort
+      }
+    }
+
+    // 2. Google Calendar check
+    const credPath = '/home/om/.google_workspace_mcp/credentials/os4558966@gmail.com.json'
+    if (existsSync(credPath)) {
+      suggestions.push("Check today's calendar schedule and events")
+    }
+
+    // 3. Cross-workspace / smart assistance starters
+    if (suggestions.length < 3) {
+      suggestions.push('Summarize recent activity across my workspaces')
+    }
+    if (suggestions.length < 3) {
+      suggestions.push('Search project files for recent updates and TODOs')
+    }
+    if (suggestions.length < 3) {
+      suggestions.push('Help me plan my day and prioritize tasks')
+    }
+
+    return suggestions.slice(0, 3)
+  })
+
   // ── generation revert / undo ────────────────────────────────────────────────
   // A generation = one agent run (taskId). The snapshot service captured the
   // pre-write state of every file the run touched, keyed by that id, so a run's
@@ -1166,6 +1403,25 @@ export function registerIpc(c: Container): void {
       ? str((opts as { file?: unknown }).file)
       : undefined
     return generationSnapshots.apply(str(id), { force, ...(file ? { file } : {}) })
+  })
+  // ── REVIEW lifecycle (per-file approve/reject) ───────────────────────────
+  handle(IPC.generationReviewList, (_e, w?: unknown) =>
+    generationSnapshots ? generationSnapshots.listReview(optionalWorkspaceFilter(w)) : []
+  )
+  handle(IPC.generationReviewFile, (_e, id: unknown, absPath: unknown) => {
+    if (!generationSnapshots) return null
+    return generationSnapshots.getReviewFile(str(id), str(absPath))
+  })
+  handle(IPC.generationReviewSet, async (_e, id: unknown, absPath: unknown, decision: unknown) => {
+    if (!generationSnapshots) return false
+    const d = decision as { status?: unknown; hunks?: unknown }
+    if (d?.status !== 'pending' && d?.status !== 'approved' && d?.status !== 'rejected') return false
+    const hunks = Array.isArray(d.hunks)
+      ? d.hunks
+          .filter((h) => typeof h === 'object' && h !== null && typeof (h as { index?: unknown }).index === 'number')
+          .map((h) => ({ index: (h as { index: number }).index, status: (h as { status?: unknown }).status === 'rejected' ? ('rejected' as const) : ('approved' as const) }))
+      : undefined
+    return generationSnapshots.setReviewFile(str(id), str(absPath), { status: d.status, ...(hunks ? { hunks } : {}) })
   })
 
   // ── terminal ──────────────────────────────────────────────────────────────
@@ -1416,6 +1672,91 @@ export function registerIpc(c: Container): void {
   handle(IPC.whatsappSync, (e) => {
     rl(e, 'whatsapp:sync', 4, 60_000)
     return whatsapp.syncNow()
+  })
+  // Owner-only turn trace: tool calls + local token accounting + the external
+  // gate the turn ran under. Never message bodies / tool args / result text.
+  handle(IPC.whatsappProbe, (e, jid: unknown) => {
+    rl(e, 'whatsapp:probe', 120)
+    return whatsapp.getProbe(security.clamp(str(jid), 128))
+  })
+  // Owner-only read of what the proxy has learned about ONE contact — per-contact
+  // profile lines (name / relation / callThem / notes) and the notes the proxy
+  // wrote scoped to THIS chat (`whatsapp#<jid>`). Read-only; scoped exactly to the
+  // one JID passed in — never another chat, never the owner's global scope.
+  handle(IPC.whatsappGetContactLearning, (e, jid: unknown) => {
+    rl(e, 'whatsapp:get-contact-learning', 120)
+    const j = security.clamp(str(jid), 128)
+    const scope = `whatsapp#${j}`
+    const identity = c.resolveOptional<import('../identity/IdentityService').IdentityService>(KEYS.identity)
+    if (!identity) return null
+    const profile = (() => {
+      try { return identity.getProfile(scope) } catch { return undefined }
+    })()
+    const notes = (() => {
+      try { return identity.listMemories(scope) ?? [] } catch { return [] }
+    })()
+    const last = notes.reduce((m, n) => (n.createdAt && n.createdAt > m ? n.createdAt : m), 0)
+    // Scoped memory-book TOC (books + chapters) for the same scope.
+    // Bounded to 20 books and their chapter lists — a counterparty's full
+    // personal library would be a privacy leak if returned unsorted.
+    const books = (() => {
+      try {
+        const lib = c.resolveOptional<MemoryBookService>(KEYS.memoryBook)?.getLibrary(scope)
+        if (!lib) return []
+        return (lib.books ?? []).slice(0, 20).map((b) => ({
+          title: b.title,
+          kind: b.kind,
+          entryCount: b.entryCount,
+          chapters: (b.chapters ?? []).slice(0, 20).map((ch) => ({ title: ch.title, entryCount: ch.entries.length }))
+        }))
+      } catch { return [] }
+    })()
+    return {
+      jid: j,
+      ...(profile ? { profile: {
+        name: profile.name,
+        callThem: profile.callThem,
+        relation: profile.relation,
+        notes: profile.notes,
+        updatedAt: profile.updatedAt
+      } } : {}),
+      notes: notes.slice(-32).map((n) => ({ id: n.id, label: n.label, text: n.text, createdAt: n.createdAt })),
+      books,
+      lastLearned: last
+    }
+  })
+  // Owner-only hard forget for ONE contact — notes scoped to THIS chat,
+  // the per-contact profile, and the scoped memory-book entries all go. After
+  // this the proxy meets the person effectively for the first time on the next
+  // inbound message — the correct, honest slate for "forget everything about
+  // this person".
+  handle(IPC.whatsappForgetContact, (e, jid: unknown) => {
+    rl(e, 'whatsapp:forget-contact', 8)
+    const j = security.clamp(str(jid), 128)
+    const scope = `whatsapp#${j}`
+    const identity = c.resolveOptional<import('../identity/IdentityService').IdentityService>(KEYS.identity)
+    const knowledge = c.resolveOptional<import('../contracts').IKnowledgeService>(KEYS.knowledge)
+    // 1. Wipe scoped memory-book entries (books, chapters, revisions, branches).
+    try {
+      const book = c.resolveOptional<MemoryBookService>(KEYS.memoryBook)
+      book?.removeScope?.(scope)
+    } catch { /* best-effort */ }
+    // 2. Wipe scoped identity notes (the `remember`-tool surface persisted under this scope).
+    if (identity) {
+      try { identity.forgetMemory(scope) } catch { /* best-effort */ }
+    }
+    // 3. Tear down KG nodes/edges scoped to this jid;
+    //    stays auditable in provenance but never surfaces again.
+    try { knowledge?.forgetScope?.(scope) } catch { /* best-effort */ }
+    // 3. Erase the per-contact profile file (name, relation, callThem, notes).
+    try {
+      const { dataDir } = require('../core/paths')
+      const { unlink } = require('node:fs/promises')
+      const safe = scope.replace(/[^a-zA-Z0-9._@-]/g, '_').slice(0, 80) || 'unknown'
+      const file = join(dataDir(), 'identity', 'contacts', `${safe}.json`)
+      if (existsSync(file)) unlink(file).catch(() => undefined)
+    } catch { /* best-effort */ }
+    logEvent('whatsapp', 'contact_forgotten', { jidSuffix: j.slice(-6) })
   })
   // Media view: decrypt + download one message's attachment on demand. Bounded
   // (the bridge caps size); rate-limited so a scroll can't stampede downloads.

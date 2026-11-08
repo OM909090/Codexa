@@ -125,6 +125,12 @@ export const IPC = {
   generationList: 'generation:list',
   /** Revert (or re-apply) one generation's file changes. */
   generationRevert: 'generation:revert',
+  /** List generations with per-file REVIEW state (pending/approved/rejected). */
+  generationReviewList: 'generation:review-list',
+  /** Read ONE file's before/after + review decision, for the diff view. */
+  generationReviewFile: 'generation:review-file',
+  /** Set the review decision for ONE file in a generation. */
+  generationReviewSet: 'generation:review-set',
   // files / project
   projectOpen: 'project:open',
   /** Re-open a KNOWN folder by absolute path (recents click) — no native picker. */
@@ -517,6 +523,15 @@ export interface WhatsAppContactLearning {
   jid: string
   profile?: { name?: string; callThem?: string; relation?: string; notes?: string; updatedAt?: number }
   notes: Array<{ id: string; label?: string; text: string; createdAt: number }>
+  /** Memory-book TOC for the selected contact. Empty when the proxy has no
+   *  scoped books for this chat yet (the most common starting state). */
+  books: Array<{
+    title: string
+    kind: string
+    entryCount: number
+    chapterCount?: number
+    chapters: Array<{ title: string; entryCount: number }>
+  }>
   /** ISO timestamp (ms, 0 when none) of the newest captured fact. */
   lastLearned?: number
 }
@@ -1689,6 +1704,18 @@ export interface CodexaApi {
    *  if already reverted, re-apply them). Aborts safely on a conflict unless
    *  `force` is set — see {@link RevertResult}. */
   revertGeneration(generationId: string, opts?: { force?: boolean; file?: string }): Promise<RevertResult>
+  /** REVIEW lifecycle: list generations with per-file decisions (plus HUNKS on demand). */
+  listReviewGenerations(workspace?: WorkspaceId): Promise<Array<{
+    generationId: string
+    createdAt: number
+    status: 'pending' | 'approved' | 'rejected' | 'partial'
+    incomplete: boolean
+    files: Array<{ absPath: string; rel: string; status: 'pending' | 'approved' | 'rejected' }>
+  }>>
+  /** One file's before/after text + review decision (heavy; on demand). */
+  getReviewFile(generationId: string, absPath: string): Promise<{ before: string | null; after: string | null; rel: string; beforeState?: string; review?: import('./reviewDecisions').ReviewDecision } | null>
+  /** Set a file's review decision. Returns true when the generation was found. */
+  setReviewFile(generationId: string, absPath: string, decision: import('./reviewDecisions').ReviewDecision): Promise<boolean>
   // files
   openProject(): Promise<string | null>
   /** Re-open a KNOWN project folder by absolute path (a recents click): grants

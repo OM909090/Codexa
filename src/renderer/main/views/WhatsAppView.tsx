@@ -558,6 +558,28 @@ export function WhatsAppView() {
                               </ul>
                             )}
                           </section>
+                          <section>
+                            <h4>Books <small>(TOC only — entries not shown)</small></h4>
+                            {learning.books.length === 0 ? (
+                              <p className="cdx-wa__learning-empty">No scoped books yet — the proxy writes them on first fact it learns about this person.</p>
+                            ) : (
+                              <ul className="cdx-wa__learning-list">
+                                {learning.books.map((b) => (
+                                  <li key={b.title}>
+                                    <span>{b.kind}:</span>
+                                    {b.title} ({b.entryCount})
+                                    {b.chapters.length > 0 && (
+                                      <ul className="cdx-wa__learning-sublist">
+                                        {b.chapters.map((ch) => (
+                                          <li key={ch.title}><em>{ch.title}</em> · {ch.entryCount}</li>
+                                        ))}
+                                      </ul>
+                                    )}
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </section>
                           {learning.lastLearned ? (
                             <p className="cdx-wa__learning-meta">Last learned {new Date(learning.lastLearned).toLocaleString()}</p>
                           ) : null}

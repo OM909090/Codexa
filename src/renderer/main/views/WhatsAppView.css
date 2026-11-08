@@ -616,3 +616,6 @@
 
 .cdx-wa-steps__col { display: flex; flex-direction: column; align-items: flex-start; gap: 1px; line-height: 1.1; }
 .cdx-wa-steps__phase { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 9.5px; font-weight: 500; color: var(--cdx-text-tertiary); }
+.cdx-wa__learning-sublist { list-style: none; margin: 4px 0 0 10px; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.cdx-wa__learning-sublist li { font-size: var(--cdx-text-micro); color: var(--cdx-text-tertiary); background: transparent; padding: 2px 4px; }
+.cdx-wa__learning-sublist li em { font-style: normal; color: var(--cdx-text-secondary); }
