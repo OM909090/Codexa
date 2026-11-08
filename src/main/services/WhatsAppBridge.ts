@@ -1883,15 +1883,32 @@ export class WhatsAppBridge implements IWhatsAppService {
    *  a participant is recognised in a group the same way as in their DM. */
   private knownAbout(personJid: string): string | undefined {
     if (!personJid || !this.identity) return undefined
-    const p = this.identity.getProfile(`whatsapp#${normalizeJid(personJid)}`)
-    if (!p) return undefined
+    const scope = `whatsapp#${normalizeJid(personJid)}`
+    const p = this.identity.getProfile(scope)
     const bits = [
-      p.name && `name ${p.name}`,
-      p.callThem && `call them ${p.callThem}`,
-      p.relation && `relation to ${this.ownerName()}: ${p.relation}`,
-      p.notes && `notes: ${p.notes}`
+      p?.name && `name ${p.name}`,
+      p?.callThem && `call them ${p.callThem}`,
+      p?.relation && `relation to ${this.ownerName()}: ${p.relation}`,
+      p?.notes && `notes ${p.notes}`
     ].filter(Boolean)
-    return bits.length > 0 ? bits.join('; ').slice(0, 400) : undefined
+    // Scoped book entries — newest first, capped at 3. This is the DM-side
+    // equivalent of the group's member cards: "what the proxy knows about this
+    // person, not what it infers." Bounded to 280 chars below so the brief
+    // stays tight even for a contact with many facts recorded.
+    let bookBullets: string[] = []
+    try {
+      const notes = this.identity.listMemories(scope) ?? []
+      bookBullets = notes
+        .filter((n) => (n.text ?? '').trim().length > 0)
+        .slice()
+        .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))
+        .slice(0, 3)
+        .map((n) => `book ${(n.label ?? 'fact')}: ${(n.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 160)}`)
+    } catch {
+      bookBullets = []
+    }
+    const all = [...bits, ...bookBullets]
+    return all.length > 0 ? all.join(' · ').slice(0, 420) : undefined
   }
   /**
    * Bounded, fenced "who's in the room" cards for a group turn: one line per
