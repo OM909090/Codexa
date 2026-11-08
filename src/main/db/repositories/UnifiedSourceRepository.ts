@@ -18,11 +18,16 @@ export interface MemoryIndexRow {
 }
 
 /**
- * Canonical durable SOURCE-EVENT store (ukg_sources) + ingestion queue,
- * cursors, dead-letters, asset registry, memory-book index, embed jobs.
+ * Canonical durable SOURCE-EVENT store (ukg_sources) + asset registry +
+ * memory-book index.
  *
  * ARCHIVE FIRST: `insertSource` persists the COMPLETE original content with NO
  * truncation. Retrieval-time chunking/budgets must never modify this row.
+ *
+ * The (previously) ingestion-queue/cursor/dead-letter/embed-jobs tables are
+ * retained in the schema (additive, inert) but this repository no longer
+ * writes to them: the queue was never a real worker — rows were flipped to
+ * `done` without doing any work, and nothing ever read them.
  */
 
 export interface SourceEventDraft {
@@ -64,21 +69,12 @@ export class UnifiedSourceRepository {
   private readonly getSourceStmt: Statement
   private readonly byEventStmt: Statement
   private readonly bySessionStmt: Statement
-  private readonly markStatusStmt: Statement
-  private readonly enqueueStmt: Statement
-  private readonly dueJobsStmt: Statement
-  private readonly jobDoneStmt: Statement
-  private readonly jobFailStmt: Statement
-  private readonly getCursorStmt: Statement
-  private readonly setCursorStmt: Statement
-  private readonly deadLetterStmt: Statement
   private readonly upsertAssetStmt: Statement
   private readonly getAssetStmt: Statement
   private readonly upsertIndexStmt: Statement
   private readonly listIndexStmt: Statement
   private readonly deleteIndexStmt: Statement
   private readonly deleteIndexScopeStmt: Statement
-  private readonly enqueueEmbedStmt: Statement
 
   constructor(db: DatabaseService) {
     const raw = db.raw
@@ -99,34 +95,6 @@ export class UnifiedSourceRepository {
     this.byEventStmt = raw.prepare(`SELECT * FROM ukg_sources WHERE event_id = ? LIMIT 1`)
     this.bySessionStmt = raw.prepare(
       `SELECT * FROM ukg_sources WHERE session_id = ? ORDER BY timestamp ASC, rowid ASC LIMIT ?`
-    )
-    this.markStatusStmt = raw.prepare(
-      `UPDATE ukg_sources SET ingestion_status = ?, updated_at = ? WHERE source_id = ?`
-    )
-    this.enqueueStmt = raw.prepare(
-      `INSERT INTO ukg_ingest_queue (source_id, job_kind, status, attempts, next_run_at, created_at, updated_at)
-       VALUES (@sourceId, @jobKind, 'pending', 0, @nextRunAt, @createdAt, @updatedAt)`
-    )
-    this.dueJobsStmt = raw.prepare(
-      `SELECT * FROM ukg_ingest_queue WHERE status IN ('pending','retry') AND next_run_at <= ? ORDER BY next_run_at ASC LIMIT ?`
-    )
-    this.jobDoneStmt = raw.prepare(
-      `UPDATE ukg_ingest_queue SET status = 'done', updated_at = ? WHERE id = ?`
-    )
-    this.jobFailStmt = raw.prepare(
-      `UPDATE ukg_ingest_queue SET status = @status, attempts = attempts + 1, next_run_at = @nextRunAt,
-         last_error = @lastError, updated_at = @updatedAt WHERE id = @id`
-    )
-    this.getCursorStmt = raw.prepare(`SELECT scope, last_source_seq AS lastSeq FROM ukg_ingest_cursors WHERE scope = ?`)
-    this.setCursorStmt = raw.prepare(
-      `INSERT INTO ukg_ingest_cursors (scope, last_source_seq, updated_at)
-       VALUES (@scope, @lastSeq, @updatedAt)
-       ON CONFLICT(scope) DO UPDATE SET last_source_seq = MAX(last_source_seq, excluded.last_source_seq),
-         updated_at = excluded.updated_at`
-    )
-    this.deadLetterStmt = raw.prepare(
-      `INSERT INTO ukg_dead_letters (source_id, job_kind, reason, attempts, created_at)
-       VALUES (@sourceId, @jobKind, @reason, @attempts, @createdAt)`
     )
     this.upsertAssetStmt = raw.prepare(
       `INSERT INTO ukg_assets
@@ -160,15 +128,6 @@ export class UnifiedSourceRepository {
     )
     this.deleteIndexStmt = raw.prepare(`DELETE FROM ukg_memory_index WHERE id = ?`)
     this.deleteIndexScopeStmt = raw.prepare(`DELETE FROM ukg_memory_index WHERE scope = ?`)
-    this.enqueueEmbedStmt = raw.prepare(
-      `INSERT INTO ukg_embed_jobs
-         (record_kind, record_ref, provider, model, dim, content_hash, status, attempts, next_run_at, created_at, updated_at)
-       VALUES (@recordKind, @recordRef, @provider, @model, @dim, @contentHash, 'pending', 0, @nextRunAt, @createdAt, @updatedAt)
-       ON CONFLICT(record_kind, record_ref, provider, model, dim) DO UPDATE SET
-         content_hash = excluded.content_hash,
-         status = CASE WHEN content_hash != excluded.content_hash THEN 'pending' ELSE status END,
-         updated_at = excluded.updated_at`
-    )
   }
 
   /** Archive one source event idempotently. Returns the canonical row. */
@@ -225,41 +184,13 @@ export class UnifiedSourceRepository {
     return (this.bySessionStmt.all(sessionId, limit) as Record<string, unknown>[]).map(mapSourceRow)
   }
 
-  markStatus(sourceId: string, status: string): void {
-    this.markStatusStmt.run(status, Date.now(), sourceId)
-  }
 
-  enqueue(sourceId: string, jobKind: string): void {
-    const now = Date.now()
-    this.enqueueStmt.run({ sourceId, jobKind, nextRunAt: now, createdAt: now, updatedAt: now })
-  }
 
-  dueJobs(now = Date.now(), limit = 50): Array<Record<string, unknown>> {
-    return this.dueJobsStmt.all(now, limit) as Array<Record<string, unknown>>
-  }
 
-  jobDone(id: number): void {
-    this.jobDoneStmt.run(Date.now(), id)
-  }
 
-  jobFailed(id: number, err: string, attempts: number): void {
-    const backoff = Math.min(30 * 60_000, 5_000 * 2 ** Math.min(attempts, 8))
-    const status = attempts + 1 >= 6 ? 'dead' : 'retry'
-    this.jobFailStmt.run({ id, status, nextRunAt: Date.now() + backoff, lastError: err.slice(0, 500), updatedAt: Date.now() })
-  }
 
-  deadLetter(sourceId: string | null, jobKind: string, reason: string, attempts: number): void {
-    this.deadLetterStmt.run({ sourceId, jobKind, reason: reason.slice(0, 500), attempts, createdAt: Date.now() })
-  }
 
-  cursor(scope: string): number {
-    const r = this.getCursorStmt.get(scope) as { lastSeq?: number } | undefined
-    return typeof r?.lastSeq === 'number' ? r.lastSeq : 0
-  }
 
-  advanceCursor(scope: string, lastSeq: number): void {
-    this.setCursorStmt.run({ scope, lastSeq, updatedAt: Date.now() })
-  }
 
   upsertAsset(a: Record<string, unknown>): void {
     this.upsertAssetStmt.run(a)
@@ -306,9 +237,6 @@ export class UnifiedSourceRepository {
     this.deleteIndexScopeStmt.run(scope)
   }
 
-  enqueueEmbed(job: Record<string, unknown>): void {
-    this.enqueueEmbedStmt.run(job)
-  }
 }
 
 function mapSourceRow(r: Record<string, unknown>): SourceEventRow {

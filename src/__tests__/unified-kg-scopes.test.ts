@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import {
   OWNER_GRAPH,
+  SHARED_PROXY,
   personScope,
   groupScope,
   permittedScopes,
@@ -40,22 +41,24 @@ describe('scope constructors', () => {
 })
 
 describe('permittedScopes — fail-closed resolution', () => {
-  it('owner workspaces resolve to KG_OWNER', () => {
+  it('owner workspaces resolve to KG_OWNER plus the shared projection', () => {
     for (const ws of ['assistant', 'code', 'telegram']) {
-      expect(permittedScopes({ workspace: ws })).toEqual([OWNER_GRAPH])
+      expect(permittedScopes({ workspace: ws })).toEqual([OWNER_GRAPH, SHARED_PROXY])
     }
   })
   it('a whatsapp contact resolves to exactly its scope', () => {
     expect(permittedScopes({ workspace: 'whatsapp', contactId: 'a@s.whatsapp.net' })).toEqual([
       personScope('a@s.whatsapp.net'),
+      SHARED_PROXY,
     ])
   })
   it('a whatsapp group resolves to exactly its scope', () => {
-    expect(permittedScopes({ workspace: 'whatsapp', groupId: 'g@g.us' })).toEqual([groupScope('g@g.us')])
+    expect(permittedScopes({ workspace: 'whatsapp', groupId: 'g@g.us' })).toEqual([groupScope('g@g.us'), SHARED_PROXY])
   })
   it('group wins over contact when both are present', () => {
     expect(permittedScopes({ workspace: 'whatsapp', contactId: 'a@s.whatsapp.net', groupId: 'g@g.us' })).toEqual([
       groupScope('g@g.us'),
+      SHARED_PROXY,
     ])
   })
   it('bare whatsapp with no contact/group resolves to nothing (no global fallback)', () => {

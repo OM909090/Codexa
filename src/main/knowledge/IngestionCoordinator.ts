@@ -17,14 +17,17 @@ const log = createLogger('knowledge:ingestion')
  *
  * Contract:
  *   1. Archive first   — complete original content, NO truncation.
- *   2. Enqueue second  — idempotent job-queue entry for downstream work.
- *   3. Never block UI  — all heavy work happens off the hot path.
- *   4. Decouple stages — embedding outage must not lose a message.
- *   5. Fail-safe       — any error here is logged and reported; it never
+ *   2. Never block UI  — all heavy work happens off the hot path.
+ *   3. Fail-safe       — any error here is logged and reported; it never
  *                        throws to the caller.
  *
- * Per-scope cursors let the extraction layer process events incrementally
- * without re-reading the whole store on every pass.
+ * Downstream work (KG extraction, embeddings) is owned by KnowledgeExtractor
+ * and EmbeddingService on their own scheduled passes — there is no separate
+ * "ingest queue". An earlier draft enqueued a `ukg_ingest_queue` row per
+ * archive and a 10s drain flipped it straight to `done` without doing any
+ * work; nothing ever read those rows, so the queue was pure overhead on every
+ * archived message. The table is left in place (additive schema; inert) but
+ * nothing writes to it.
  */
 
 export interface IngestEvent {
@@ -90,33 +93,14 @@ export interface IIngestionCoordinator {
   registerAsset(asset: IngestAsset): string
   /** Retrieve asset by id. */
   getAsset(assetId: string): Record<string, unknown> | undefined
-  /** Advance the per-scope cursor after the extraction layer has processed up to lastSeq. */
-  advanceCursor(scope: string, lastSeq: number): void
-  /** Current cursor position for a scope. */
-  cursor(scope: string): number
-  /** Process any due ingestion queue jobs (called periodically by the extractor). */
-  drainQueue(limit?: number): void
-  /** Enqueue an embedding job for a record. */
-  enqueueEmbed(job: Record<string, unknown>): void
   dispose(): void
 }
 
-const DRAIN_INTERVAL_MS = 10_000
-const DRAIN_LIMIT = 50
-
 export class IngestionCoordinator implements IIngestionCoordinator {
   private readonly repo: UnifiedSourceRepository
-  private drainTimer: ReturnType<typeof setInterval> | null = null
 
   constructor(db: DatabaseService) {
     this.repo = new UnifiedSourceRepository(db)
-    // Periodic drain of the ingestion queue (extract/index jobs).
-    // The heavy lifting (KG extraction, embedding) runs in KnowledgeService
-    // and EmbeddingService; we just call markStatus to advance cursors here.
-    this.drainTimer = setInterval(() => {
-      this.drainQueue(DRAIN_LIMIT)
-    }, DRAIN_INTERVAL_MS)
-    if (this.drainTimer.unref) this.drainTimer.unref()
     log.info('IngestionCoordinator ready')
   }
 
@@ -172,13 +156,6 @@ export class IngestionCoordinator implements IIngestionCoordinator {
       return { sourceId: `err:${randomUUID()}`, alreadyArchived: false }
     }
 
-    // Enqueue the extraction/indexing job (non-blocking).
-    try {
-      this.repo.enqueue(row.sourceId, 'extract')
-    } catch (err) {
-      log.warn('enqueue failed (source still archived):', err)
-    }
-
     return { sourceId: row.sourceId, eventId: row.eventId, alreadyArchived: false }
   }
 
@@ -231,67 +208,7 @@ export class IngestionCoordinator implements IIngestionCoordinator {
     }
   }
 
-  advanceCursor(scope: string, lastSeq: number): void {
-    try {
-      this.repo.advanceCursor(scope, lastSeq)
-    } catch (err) {
-      log.warn('advanceCursor failed:', err)
-    }
-  }
-
-  cursor(scope: string): number {
-    try {
-      return this.repo.cursor(scope)
-    } catch {
-      return 0
-    }
-  }
-
-  /**
-   * Process due ingestion queue jobs. Jobs that succeed are marked done;
-   * failures get exponential backoff. Dead-lettered after 6 attempts.
-   *
-   * NOTE: actual extraction logic (KG write, embedding) is owned by
-   * KnowledgeExtractor + EmbeddingService. This just advances the queue
-   * state — the real work is triggered on the KnowledgeService scheduled pass.
-   */
-  drainQueue(limit = DRAIN_LIMIT): void {
-    let jobs: Array<Record<string, unknown>>
-    try {
-      jobs = this.repo.dueJobs(Date.now(), limit)
-    } catch {
-      return
-    }
-    for (const job of jobs) {
-      const id = job['id'] as number
-      const attempts = (job['attempts'] as number) ?? 0
-      try {
-        // Mark as acknowledged — actual extraction is handled by KnowledgeService
-        // on its own schedule. We flip to 'done' once confirmed by the extractor.
-        // Here we just ensure the record is surfaced for the extraction pass.
-        this.repo.jobDone(id)
-      } catch (err) {
-        try {
-          this.repo.jobFailed(id, String(err), attempts)
-        } catch {
-          // ignore
-        }
-      }
-    }
-  }
-
-  enqueueEmbed(job: Record<string, unknown>): void {
-    try {
-      this.repo.enqueueEmbed(job)
-    } catch (err) {
-      log.warn('enqueueEmbed failed:', err)
-    }
-  }
-
   dispose(): void {
-    if (this.drainTimer) {
-      clearInterval(this.drainTimer)
-      this.drainTimer = null
-    }
+    // No background timers — archive is a synchronous SQLite write.
   }
 }
