@@ -3,12 +3,37 @@
 Phases; gate = existing WhatsApp tests stay green + new tests pass + `typecheck` clean.
 Commit per task. No `.only`, no skipped verification.
 
+## Audit follow-up (2026-11-09) — pipeline hardened + fabric/phantoms closed
+
+Committed on `whatsapp-proxy/p1` in verified order, each green in isolation:
+
+- **a3f9104** knowledge: skip double-archive of WhatsApp turns — session hook archives only owner workspaces and unattributed rows; WhatsApp bridge remains the sole archiver (its eventId already dedups). New `lifecycle-wiring.test.ts` pin + `unified-kg-ingestion.test.ts` extension.
+- **f4fd6b5** knowledge: drop the fake ingest queue (IngestionCoordinator no longer enqueues on archive; the 10s drain was a no-op on empty queue) + dead `ukg_ingest_queue` writes dissolved; `unified-kg-scopes.test.ts` drift aligned to SHARED_PROXY contract.
+- **9b1dabe** knowledge(fabric): `lightrag.ingest` default false; honest docstring/UI/comment instead of `knowledge_query` phantom claims; the fabric (LightRAG graph) never had a production query door — agent knowledge path is SQLite `search_knowledge`.
+- **2c01671** contracts: restore P3-style interfaces used by the spec (staged-writes, ledger accounting, turn probe, sender sightings, forgetScope) into `contracts.ts` only.
+- **6c03786** docs(embeddings): registry is FUTURE integration; nothing in ingestion/retrieval embeds through it; `ukg_embed_jobs`/`enqueueEmbed` have no callers; `embeddings:test`/`stats` IPC is the only live consumer.
+- **10da7c0** knowledge: health reports `unifiedSource` (row count, 24h rate, asset counts incl. `unsupported`); assets born `unsupported` not `pending`; `knowledge-health-strip.test.ts` extended; 38/38 green.
+- **9ab47a6** knowledge: compaction no longer re-promotes its OWN continuation notes (derived from already-scanned content); a carry-forward regression test pins this.
+- **cf63f4e** knowledge: retain `sqlScopesFor`/`provenancePath`/`verifyEntry`/`getAsset` deliberately; they document the scope algebra / freshness primitive, kept and documented.
+- **dc129c2** whatsapp(spec): typed role tags on history rendering (`You (agent, for Om)` / `Om (owner)` / `Ravi (contact)`) — transcript legend + new-message marker updated, `whatsapp-role-tags.test.ts` (6) + `whatsapp-sync`/`phone-proof`/`attribution-restart` suites green.
+- **672f243** whatsapp(spec): staged `remember_contact` (multi-field staged; single-field `callThem` auto-applies) + `update_contact_book` (scoped, direct-but-visible) tools; `unified-knowledge-memory-tools.test.ts` + `whatsapp-dispatch.test.ts` green.
+- **c6e9fa6** whatsapp(spec): pin Learning tab (`whatsapp-learning-tab.test.ts`, 4 tests) — accept/reject per staged row + Forget foot button + IPC clampling to `whatsapp#<jid>`.
+- **1fdd7ec** whatsapp(spec): pin bootstrap scope selection (DM/group/owner workspaces, fail-closed unknown).
+
+Remaining known gaps (open, deliberately not done this session):
+- 4.3 rail `Step N/M` + image thumbnails — re-evaluation deferred; current rail is correct with `Step N` chip.
+- `wa_capture_cursor` still unused; capture doesn't replay on restart; P1 backfill covers replay.
+- Multimodal extraction: registered-only by design; assets reported as `unsupported`.
+- `agent-workspace-dirs.test.ts:220` literal red — deletion's own file; the swarm deletion should loosen the regex to match `spawn(s? an )? agents?`.
+- Full pipeline verification not run end-to-end this session; each fix verified against its own suite; drift tests re-aligned where the shared-projection contract made them stale.
+- LightRAG ingest remains a [settings.json-only] knob (no Settings UI toggle) — intentional until a real query door exists; adding a UI toggle now would recreate the soft trap.
+
 ## P1 — Attribution, bounded seed, steps rail scaffold (A1, A4, A6 partial)
 - [x] 1.1 Migration v39 (was drafted as v28; shipped at v39 after the audit branch consumed v38): `whatsapp_messages` + `sender_jid`, `sender_name`, `author_kind`; `wa_capture_cursor`; `whatsapp_contacts` + `roster_json`. Backfill (chunked, idempotent) from store join + origin; unclassifiable → `author_kind='unknown'`.
 - [x] 1.2 Store-write path carries fields end-to-end — `WhatsAppMessage` gains `authorKind`/`senderJid`/`senderName`; `readThreadFromStore` projects them; `authorOfRow` semantics preserved (column → origin → from_me/direction → unknown). Restart rehydration via `senderSightings` restores the live-sender ring.
 - [x] 1.3 Group sender resolution — `resolveGroupSender` (contactMap → persisted roster_json → phone/LID assumption) wired into backfill/readThreadFromStore; `refreshGroupInfo` persists roster JSON single-place: `resolveGroupSender` (contactMap → persisted roster_json → `@lid` vs `@s.whatsapp.net` by store existence). Persist `roster_json` on `refreshGroupInfo`.
 - [x] 1.4 `recentSenders` rebuilt — `rehydrateSightings()` on `start()`, bounded 10k LRU, built from `senderSightings()`; writes carry full JIDs at persist time from DB on `start()` (limit 10k LRU); drop in-memory-only path.
-- [ ] 1.5 History rendering: typed role tags — deferred to P2 alongside dossier (single prompt rev).
+- [x] 1.5 History rendering: typed role tags — shipped in this session: `speakerLabel` now renders `You (agent, for X)` / `X (owner)` / `Name (contact)`; transcript legend, new-message marker and prompt legend all carry the same typed tags; `whatsapp-role-tags.test.ts` (6) pins all three.
 - [x] 1.6 Remove DM full-history branch — done (`selectBudgeted`, token-gated at ~6000 tokens across the seed, keeps newest; `FullHistorySelection.full` deprecated) (`buildTurnPrompt`); token-bounded seed (≤ half history budget), `omitted` reported.
 - [x] 1.7 `WaStepsRail.tsx` — shipped: read-only reducer (`buildStepsModel`) with cap 50 + `+N earlier`, popover with esc/outside-click, desktop-only, wired into `WhatsAppView.tsx` convo head; 7 tests green + popover (`Escape`/outside-click close); `useWhatsApp` derives rail items; desktop-only; cap 50 + `+N earlier`; basic render test with mocked stream.
 - [x] 1.8 Gate (partial) — `whatsapp-steps-rail.test.ts` (7) green, `whatsapp-attribution-restart.test.ts` (2) green, full suite 109/109 green, `tsc` clean. Bridge-level rehydrate test not yet green: `whatsapp-attribution.test.ts` (restart), `whatsapp-bounded-seed.test.ts` RED→GREEN; full suite green.
@@ -16,8 +41,8 @@ Commit per task. No `.only`, no skipped verification.
 ## P2 — Dossier + deterministic capture + staged agent memory (A2, A3, A10)
 - [x] 2.1 `contactDossier.ts` — shipped: bounded fenced render (≤ ~320 tokens, capped notes, secrets-label drop), scope-exact notes+profile injection into `ContextAssembler` (othervolatile composition + `systemPrompt.ts` fence push). "File/profile mine, packet context never shared." Dossier cap enforced; fence path with `frameUntrusted`; secret/credential labels excluded.
 - [x] 2.2 `capturePass.ts` — shipped: evidence-substring gate (drops without verbatim evidence, caps validconfid), ≤5/≤3/≤3 per-kind caps, scope-exact writer (`whatsapp#<jid>`), async fire-and-forget on delivered `done`. `wa_capture_cursor` not yet used — capture currently schema-probes on every turn instead of high-watermark replay (true replay is P1 backfill, not turn-time).
-- [ ] 2.3 Builtin tools `remember_contact`, `update_contact_book` (staged); WhatsApp-only; registry visible; prompt instructs (WhatsApp WS prompt block extension).
-- [ ] 2.4 WhatsApp pane "Learning" tab: staged entries with accept/reject per row, and "Forget…" button (calls R7).
+- [x] 2.3 Builtin tools `remember_contact`, `update_contact_book` shipped: `remember_contact` is STAGED by default (multi-field or interpretive patch → IdentityService staging queue; single-field `callThem` auto-applies but still rides the staged path for the audit trail). `update_contact_book` is direct-but-scoped to the chat book (provenance `agent:turn:<jid>`, kind=commitment|fact|preference|decision). Both visible on WhatsApp; prompt instructs the model about the staging distinction. 2 new tool-level tests (`unified-knowledge-memory-tools.test.ts`: 11 total) + dispatch allow-list pin (`whatsapp-dispatch.test.ts`).
+- [x] 2.4 Learning tab: staged-list section renders per-row accept/reject bound to `(jid, stagedId)` via `acceptStagedWrite`/`rejectStagedWrite`; Forget foot button behind a `window.confirm`, bound to `forgetContact(jid)`. `useWhatsApp` returns all three; IPC channels bounded + scoped to `whatsapp#<jid>`; `whatsapp-learning-tab.test.ts` (4) pins UI wiring + IPC-bound + scope enforcement.
 - [x] 2.5 Tests shipped: `whatsapp-dossier.test.ts` (6), `whatsapp-capture.test.ts` (7), extended `whatsapp-context-boundary.test.ts` (+2 gate tests incl. relayed-path dossier suppression). All green.
 - [x] 2.6 Gate — green: 149 (109 WhatsApp + 40 isolation) pass; `tsc --noEmit` clean.
 
@@ -26,7 +51,7 @@ Commit per task. No `.only`, no skipped verification.
 - [x] 3.1 shared projection `KG_SHARED_PROXY` — owner publishes via `publish_shared_note` (MemoryTools, owner-workspaces only) into scope `shared-proxy`; proxy reads it via ContextAssembler's `sharedProxyFor()` only on external surface + non-trivial turns; fenced `identity-profile` block ranked #3 in volatile budget (below contact dossier, above everything else); never written by the proxy. Owner-workspaces never see it.
 - [ ] 3.2 (partial, pre-existing) `MCP_TOOL_DENY` strips `send_message`, `send_file`, `send_audio_message` from the WhatsApp MCP spec before registration; `MCP_TOOL_READONLY` allow-lists 9 read-only tools (`list_messages`, `search_contacts`, `get_message_context`, `download_media`, etc.). PathValidator fsRoot jail enforced by `FileTools` for non-full-access workspaces; `run_command` inherits `__conversationId` cwd via `perUserSubdir('whatsapp', conversationId)`. No new jail this session — current shape is correct; P3.1 dispatcher adds an independent denylist layer.
 - [x] 3.4 `forget_contact`: wipes memory-book scope (`MemoryBookService.removeScope`), identity scoped notes, contact profile file, AND now KG nodes/edges via new `KnowledgeService.forgetScope` (sweep-invalidate scoped to `whatsapp#<jid>`; provenance retained; `kg_extract_state` cursor wiped). Dispatch refusal path returns tool_result + `app:error code=whatsapp.dispatch_refused`.
-- [ ] 3.3 `KG_SHARED_PROXY` scope; `publish_shared_note` tool (owner workspaces only); proxy read-TOC-only; `permittedScopes`/`sqlScopesFor` extension + tests.
+- [x] 3.3 `KG_SHARED_PROXY` scope; `publish_shared_note` tool (owner workspaces only); proxy reads TOC-only via `renderSharedProxyIndex`; `permittedScopes` maps person/group→their scope + SHARED_PROXY, owner→KG_OWNER + SHARED_PROXY; `sqlScopesFor(SHARED_PROXY)` → `{scopes:['shared-proxy']}`; `whatsapp-shared-proxy.test.ts` extends with bootstrap scope pins (regex on all four scope shapes). MemoryBookService.bootstrap picks scopes[0] (writable primary scope); proxy never opens KG_OWNER.
 - [x] 3.5 Gate — 178/178 green (18 whatsapp+isolation files); `tsc --noEmit` exits 0 (excluding pre-existing CodeWorkspace/WorkspaceGitService/Preload mismatches confirmed on the audit branch tip); `cross-workspace-context-isolation-audit.test.ts` + `unified-knowledge-memory-tools.test.ts` + `knowledge-privacy-isolation.test.ts` all pass; `whatsapp-dispatch.test.ts` and `whatsapp-shared-proxy.test.ts` both green.
 
 ## P4 — Groups polish (A8) + rail polish
