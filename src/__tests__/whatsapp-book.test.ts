@@ -39,7 +39,7 @@ function makeIdentity() {
 }
 
 interface BookEntryWrite { scope: string; chapterId: string; title: string; provenance?: string | null }
-interface BookWrite { bookId: string; title: string; chapterId: string }
+
 function makeBook() {
   const books = new Map<string, { id: string; scope: string; title: string; kind: string }>()
   const entries: BookEntryWrite[] = []

@@ -613,3 +613,6 @@
 .cdx-wa__learning-forget { width: 100%; height: 30px; border-radius: 8px; font-size: var(--cdx-text-micro); font-weight: 600; letter-spacing: 0.04em; cursor: pointer; border: 1px solid rgba(248, 113, 113, 0.35); color: #fca5a5; background: rgba(248, 113, 113, 0.10); transition: background 120ms, border-color 120ms; }
 .cdx-wa__learning-forget:hover:not(:disabled) { background: rgba(248, 113, 113, 0.18); border-color: rgba(248, 113, 113, 0.5); }
 .cdx-wa__learning-forget:disabled { opacity: 0.6; cursor: default; }
+
+.cdx-wa-steps__col { display: flex; flex-direction: column; align-items: flex-start; gap: 1px; line-height: 1.1; }
+.cdx-wa-steps__phase { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 9.5px; font-weight: 500; color: var(--cdx-text-tertiary); }

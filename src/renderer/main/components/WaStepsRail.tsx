@@ -71,6 +71,17 @@ function describe(name: string, input: Record<string, unknown>): { verb: string;
   if (name.startsWith('browser_')) return { verb: 'Browser', target: name.slice(8).replace(/_/g, ' ') }
   return { verb: 'Tool', target: name.replace(/_/g, ' ') }
 }
+/** Best-effort phase label for the chip while a turn is live: the first
+ *  in-progress todo, else the count of completed todos. Falls back to undefined
+ *  for turns with no todos hooked up — avoids inventing a phase no one wrote. */
+function derivePhase(task: TimelineTask | undefined): string | undefined {
+  if (!task?.todos || task.todos.length === 0) return undefined
+  const current = task.todos.find((t) => t.status === 'in_progress')
+  if (current?.text) return current.text
+  const completed = task.todos.filter((t) => t.status === 'completed').length
+  return completed > 0 ? `${completed}/${task.todos.length} todos` : undefined
+}
+
 type Tool = Extract<TimelineItem, { kind: 'tool' }>
 /** Reduce the latest task's timeline items to the ordered steps rail model. */
 export function buildStepsModel(task: TimelineTask | undefined, limit = MAX_STEPS): WaStepsRailModel {
@@ -120,6 +131,7 @@ export function WaStepsRail({ task }: { task: TimelineTask | undefined }) {
   // A turn that issued no tool calls stays silent — no permanent UI clutter.
   if (model.total === 0) return null
   const inFlight = task?.status === 'running' || model.items.some((i) => i.pending)
+  const phase = derivePhase(task)
   return (
     <div className="cdx-wa-steps">
       <button
@@ -131,8 +143,11 @@ export function WaStepsRail({ task }: { task: TimelineTask | undefined }) {
         onClick={() => setOpen((v) => !v)}
       >
         <ListTree size={12} aria-hidden="true" />
-        <span className="cdx-wa-steps__count">
-          {inFlight ? `step ${model.total}` : model.total} <span className="cdx-wa-steps__unit">steps</span>
+        <span className="cdx-wa-steps__col">
+          <span className="cdx-wa-steps__count">
+            {inFlight ? `step ${model.total}` : model.total} <span className="cdx-wa-steps__unit">steps</span>
+          </span>
+          {phase ? <span className="cdx-wa-steps__phase" title={phase}>{phase}</span> : null}
         </span>
       </button>
       {open && (
