@@ -2675,13 +2675,16 @@ export interface ILightRagBackend {
 /**
  * THE KNOWLEDGE FABRIC — triple-write ingest + fused hybrid retrieval over
  * LightRAG (graph relationships) + Qdrant (dense+sparse vectors) + the SQLite
- * knowledge graph (durable evidence/provenance + offline fallback). This is the
- * engine the Knowledge Gateway's `knowledge_query` door drives.
+ * knowledge graph (durable evidence/provenance + offline fallback).
  *
- * `enabled()` is the owner's switch; `retrieve` answers from whichever backends
- * are reachable (always at least the SQLite graph) so the door never dead-ends.
- * Ingest is split into two independent LEGS (vector / graph) with classified
- * outcomes, so the ingestor can advance, skip, or back off each one separately.
+ * `enabled()` is the owner's switch. Nothing in production calls `retrieve()`
+ * yet — the agent's knowledge door is `search_knowledge`, which reads the
+ * SQLite graph. The fabric is therefore ingest-only today: it keeps Qdrant
+ * (free, local embeddings) fed for when a query door is wired, while the
+ * LightRAG graph leg (costly, runs on the connected model) is opt-in via
+ * `knowledgeFabric.lightrag.ingest`. Ingest is split into two independent
+ * LEGS (vector / graph) with classified outcomes, so the ingestor can
+ * advance, skip, or back off each one separately.
  */
 export interface IKnowledgeFabric {
   enabled(): boolean

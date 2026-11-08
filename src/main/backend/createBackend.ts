@@ -1143,15 +1143,16 @@ export async function createBackend(container = new Container()): Promise<Backen
     bus.on('settings:changed', applyEmbedConfig)
   }
 
-  // ── KNOWLEDGE FABRIC (LightRAG + Qdrant) behind the gateway ────────────────
+  // ── KNOWLEDGE FABRIC (LightRAG + Qdrant) ───────────────────────────────────
   // Strictly the LightRAG + Qdrant + SQLite stack: LightRAG (a managed local
   // Python sidecar) supplies graph-RAG relationships, Qdrant (local, dense +
   // sparse) supplies hybrid vectors, and the existing SQLite graph stays the
   // durable/provenance store + offline fallback. OFF by default and self-
   // disabling (settings.knowledgeFabric.enabled + reachability), so a machine
   // without the two out-of-process services is completely unaffected — recall
-  // stays on the built-in graph. Exposed to the agent as `knowledge_query`
-  // (+ knowledge_recent / knowledge_workspace).
+  // stays on the built-in graph. What works today is `search_knowledge` (the
+  // SQLite graph); the fabric path is ingest-only until a query door is wired
+  // for it, so its ingest is opt-in per leg.
   const fabricCfg = () => config.get().knowledgeFabric
   // The bridge exposes Codexa's OWN connected provider (LLM) + LOCAL embedding
   // model to the LightRAG sidecar over loopback, so LightRAG uses exactly the
@@ -1265,7 +1266,9 @@ export async function createBackend(container = new Container()): Promise<Backen
             eventId: `msg:${row.sessionId}:${row.messageId ?? 'noid'}`,
             workspace,
             sessionId: row.sessionId,
-            sourceChannel: workspace === 'telegram' ? 'telegram' : workspace === 'whatsapp' ? 'whatsapp' : 'desktop',
+            // whatsapp was handled above (the bridge is its archiver); what
+            // remains here is owner workspaces + unattributed rows.
+            sourceChannel: workspace === 'telegram' ? 'telegram' : 'desktop',
             sourceType: row.role === 'user' ? 'user_message' : row.role === 'assistant' ? 'assistant_response' : 'system',
             speakerType: row.role === 'user' ? 'user' : row.role === 'assistant' ? 'agent' : 'system',
             timestamp: Date.now(),

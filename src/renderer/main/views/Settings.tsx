@@ -21,7 +21,8 @@ import {
   Cpu,
   Video,
   Brain,
-  Sparkles
+  Sparkles,
+  Code2
 } from 'lucide-react'
 import type { ModelInfo, DeepPartial } from '@shared/ipc'
 import type { VoiceOption, VoiceEngineInfo, CloudTtsProbe } from '@shared/types'
@@ -50,6 +51,7 @@ type TabId =
   | 'search'
   | 'memory'
   | 'computer'
+  | 'code'
   | 'about'
 
 const TABS: { id: TabId; label: string; icon: typeof Key }[] = [
@@ -61,6 +63,7 @@ const TABS: { id: TabId; label: string; icon: typeof Key }[] = [
   { id: 'search', label: 'Search', icon: Search },
   { id: 'memory', label: 'Memory', icon: Info },
   { id: 'computer', label: 'Computer', icon: Cpu },
+  { id: 'code', label: 'Code', icon: Code2 },
   { id: 'about', label: 'About', icon: Info }
 ]
 
@@ -1109,8 +1112,8 @@ export function Settings() {
               onChange={(v) => commit({ limits: { semanticRecall: v } })}
             />
             <ToggleField
-              label="Knowledge fabric (LightRAG + Qdrant)"
-              hint="Graph-RAG + hybrid-vector retrieval behind the knowledge gateway. Off by default and self-disabling when Qdrant/LightRAG are unreachable (falls back to the built-in SQLite graph). Turn on after npm run setup:knowledge-fabric."
+              label="Knowledge fabric (Qdrant ingest)"
+              hint="Optional. Ingests conversation content into a LOCAL Qdrant vector index (free, local embeddings) — recall itself runs on the built-in SQLite graph either way. Off by default; self-disabling when unreachable. The LightRAG graph leg costs your connected model's tokens and has no query door wired yet, so it ships off (knowledgeFabric.lightrag.ingest in settings.json) and is only worth enabling with a cheap dedicated model. Turn the fabric on only after npm run setup:knowledge-fabric."
               checked={settings.knowledgeFabric.enabled}
               onChange={(v) => commit({ knowledgeFabric: { enabled: v } })}
             />
@@ -1308,6 +1311,38 @@ export function Settings() {
           </Section>
         )}
 
+        {tab === 'code' && (
+          <Section title="Code Workspace" subtitle="Layout defaults and change-review behaviour for the Code workspace.">
+            <Field label="Default layout">
+              <select
+                className="cdx-input"
+                value={settings.code.defaultLayout}
+                onChange={(e) => {
+                  const defaultLayout = e.target.value as typeof settings.code.defaultLayout
+                  void commit({ code: { defaultLayout } })
+                }}
+              >
+                <option value="default">Default — rail, sidebar, editor, agent, terminal</option>
+                <option value="developer">Developer — hide the agent panel</option>
+                <option value="agent">Agent — hide sidebar + terminal, widen the agent column</option>
+              </select>
+            </Field>
+            <p className="cdx-hint">Applied to projects that don&rsquo;t yet have their own saved layout. Per-project layouts always win.</p>
+            <Field label="Change review">
+              <select
+                className="cdx-input"
+                value={settings.code.reviewDefault}
+                onChange={(e) => {
+                  const reviewDefault = e.target.value as typeof settings.code.reviewDefault
+                  void commit({ code: { reviewDefault } })
+                }}
+              >
+                <option value="review">Always review agent changes (per-file approve/reject)</option>
+                <option value="auto-approved">Auto-approve (review UI remains available)</option>
+              </select>
+            </Field>
+          </Section>
+        )}
         {tab === 'about' && (
           <Section title="About Codexa" subtitle="Personal AI desktop assistant.">
             <p className="cdx-about__text">

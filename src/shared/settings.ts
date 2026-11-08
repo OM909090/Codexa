@@ -885,7 +885,20 @@ export const CodeWorkspaceSettings = z.object({
   /** Absolute path of the most recently opened project folder ('' = none). */
   lastProjectDir: z.string().default(''),
   /** Most-recent-first history of opened project folders (deduped, bounded). */
-  recentProjects: z.array(z.string()).default([])
+  recentProjects: z.array(z.string()).default([]),
+  /**
+   * Which layout preset the Code workspace opens with — 'developer' hides the
+   * agent panel; 'agent' hides sidebar+terminal and widens the agent column.
+   * The renderer persists per-project layout in its own versioned document; this
+   * is the global default applied when no per-project document exists yet.
+   */
+  defaultLayout: z.enum(['default', 'developer', 'agent']).default('default'),
+  /**
+   * Change-review behaviour: 'auto-approved' silently accepts agent changes on
+   * save/revert paths (NOT implemented for agent edits — the review pane always
+   * shows pending files; kept as a schema marker for a future auto-accept mode).
+   */
+  reviewDefault: z.enum(['review', 'auto-approved']).default('review')
 })
 export type CodeWorkspaceSettings = z.infer<typeof CodeWorkspaceSettings>
 
@@ -929,17 +942,23 @@ export const LightRagSettings = z.object({
   apiKey: z.string().default(''),
   /** Retrieval mode LightRAG uses for a query: local | global | hybrid | mix | naive. */
   mode: z.enum(['local', 'global', 'hybrid', 'mix', 'naive']).default('mix'),
-  /** Max time (ms) to wait for LightRAG's graph SYNTHESIS during a knowledge_query
-   *  before the query returns its structured evidence WITHOUT the synthesis. Kept
-   *  below the ReAct tool timeout so a slow (high-reasoning) model can't time out
-   *  the whole tool — the fast SQLite+Qdrant hits always come back. */
+  /** Max time (ms) to wait for LightRAG's graph SYNTHESIS during a retrieval
+   *  before returning the structured evidence without the synthesis. Kept
+   *  below the ReAct tool timeout so a slow (high-reasoning) model can't time
+   *  out the whole operation — the fast SQLite+Qdrant hits always come back. */
   queryTimeoutMs: z.number().int().min(1000).max(120000).default(20000),
   /** Feed conversation CONTENT into LightRAG's graph (entity/relationship
    *  extraction). This runs on the configured LLM binding — with `codexa` that is
    *  YOUR connected model, so a large backfill costs real tokens. Qdrant vector
    *  ingestion (local embeddings, free) is always on regardless; turning this off
-   *  keeps semantic recall working while skipping the costly graph build. */
-  ingest: z.boolean().default(true),
+   *  keeps the (free) vector leg working while skipping the costly graph build.
+   *
+   *  OFF by default: the agent's knowledge door is `search_knowledge`, which
+   *  reads the SQLite graph — NOT LightRAG — so with the fabric on, graph
+   *  ingest spent connected-model tokens on a leg nothing queried at recall
+   *  time. Turn it on only when the owner deliberately wants the graph built
+   *  (e.g. a dedicated low-cost `ollama` binding). */
+  ingest: z.boolean().default(false),
   /** LLM binding LightRAG uses for graph extraction + query synthesis.
    *   • `codexa` (DEFAULT) — routes through the loopback bridge to Codexa's OWN
    *     connected provider/model, so LightRAG uses exactly the LLM you configured
