@@ -1236,10 +1236,14 @@ export async function createBackend(container = new Container()): Promise<Backen
   // SQLite write + idempotent by eventId, so it cannot block the turn.
   //
   // Scope note: this path knows workspace + session but NOT the WhatsApp JID
-  // (the conversation key lives in ChatService, not SessionService), so
-  // whatsapp rows land without contact/group ids here and are RE-KEYED by the
-  // WhatsApp bridge hook below, which has the JID. Owner workspaces
-  // (assistant/code/telegram) share KG_OWNER; whatsapp stays per-contact.
+  // (the conversation key lives in ChatService, not SessionService). The
+  // WhatsApp bridge archives every WhatsApp message itself, with the exact
+  // contact/group scope and author attribution, via
+  // `WhatsAppBridge.archiveToUnifiedStore` — so this hook must NOT archive
+  // whatsapp turns a second time. It used to: those rows landed as `msg:<…>`
+  // with no contact/group id, unboundedly duplicating every WhatsApp turn in
+  // the unified store. Owner workspaces (assistant/code/telegram) share
+  // KG_OWNER; whatsapp stays per-contact via the bridge.
   // Set only when both session persistence and ingestion exist (db builds).
   if (db) {
     const ingestion = container.resolveOptional<IngestionCoordinator>(KEYS.ingestion)
@@ -1247,6 +1251,10 @@ export async function createBackend(container = new Container()): Promise<Backen
       session.onPersistedTurn = (row) => {
         try {
           const ws = session.workspaceForSession?.(row.sessionId)
+          // WhatsApp is archived by the bridge, with contact/group JID and
+          // author attribution — skip it here so every turn lands in the
+          // unified store exactly once, scoped.
+          if (ws === 'whatsapp') return
           // Ephemeral/internal rows (voice-island cues are still real turns and
           // ARE archived; only skip when we cannot attribute a workspace).
           const workspace = ws ?? 'assistant'

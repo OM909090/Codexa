@@ -94,3 +94,19 @@ describe('main-process lifecycle wiring', () => {
     expect(indexSource).toContain('await processLifecycle.shutdown(1)')
   })
 })
+
+
+describe('unified ingestion wiring (createBackend)', () => {
+  it('does not double-archive whatsapp turns — the bridge archives them with JID scope', () => {
+    // A WhatsApp turn must land in ukg_sources exactly once: via
+    // WhatsAppBridge.archiveToUnifiedStore (contact/group JID + attribution).
+    // The session hook may archive assistant/code/telegram only. A regression
+    // here re-opens unbounded duplicate rows for every WhatsApp message.
+    const block = createBackendSource.slice(
+      createBackendSource.indexOf('session.onPersistedTurn = '),
+      createBackendSource.indexOf('// `knowledge` is registered above')
+    )
+    expect(block).toContain("if (ws === 'whatsapp') return")
+    expect(block).not.toContain('const workspace = ws ?? \'whatsapp\'')
+  })
+})
