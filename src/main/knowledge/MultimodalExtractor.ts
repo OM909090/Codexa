@@ -111,7 +111,9 @@ export class MultimodalExtractor implements IMultimodalExtractor {
         ...(reg.contactId ? { contactId: reg.contactId } : {}),
         ...(reg.groupId ? { groupId: reg.groupId } : {}),
         capturedAt: Date.now(),
-        extractionStatus: 'pending',
+        // No extractor consumes this asset — multimodal extraction is
+        // registration-only. Report as 'unsupported', never as a pending item.
+        extractionStatus: 'unsupported',
         embeddingStatus: 'pending',
         ...(reg.caption ? { caption: reg.caption.slice(0, 500) } : {}),
       })

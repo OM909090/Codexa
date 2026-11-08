@@ -1,9 +1,9 @@
-import type { EmbeddingHealth, FabricBackendHealth, FabricIngestHealth, KnowledgeHealth } from '@shared/ipc'
+import type { EmbeddingHealth, FabricBackendHealth, FabricIngestHealth, KnowledgeHealth, UnifiedSourceHealth } from '@shared/ipc'
 
 export type HealthTone = 'ok' | 'busy' | 'warn' | 'error' | 'off'
 
 export interface HealthLine {
-  key: 'recall' | 'vector' | 'graph' | 'ingest'
+  key: 'recall' | 'vector' | 'graph' | 'ingest' | 'archive'
   title: string
   tone: HealthTone
   /** Short state word shown on the pill ("Ready", "Paused 2m"…). */
@@ -128,6 +128,25 @@ export function describeIngest(i: FabricIngestHealth | undefined, now = Date.now
   }
 }
 
+/** The unified source archive → one line. Pure. */
+export function describeArchive(u: UnifiedSourceHealth | undefined, now = Date.now()): HealthLine {
+  const title = 'Archive'
+  void now
+  if (!u) return { key: 'archive', title, tone: 'off', label: 'Off' }
+  const pending = u.assetsPending
+  const unsupported = u.assetsUnsupported
+  const assetParts: string[] = [`${count(u.assetsPending + u.assetsCompleted + unsupported + u.assetsOther)} assets`]
+  if (unsupported > 0) assetParts.push(`${count(unsupported)} unsupported`)
+  if (pending > 0) assetParts.push(`${count(pending)} unextracted`)
+  const detail = `${count(u.sourcesTotal)} sources (${count(u.sourcesLast24h)} in 24h) · ${assetParts.join(', ')} — no extractor runs`
+  return {
+    key: 'archive',
+    title,
+    tone: 'ok',
+    label: u.sourcesLast24h > 0 ? 'Recording' : u.sourcesTotal > 0 ? 'Idle' : 'Empty',
+    detail,
+  }
+}
 /** The whole strip, in display order. Pure. */
 export function describeKnowledgeHealth(h: KnowledgeHealth | null, now = Date.now()): HealthLine[] {
   if (!h) return []
@@ -137,5 +156,6 @@ export function describeKnowledgeHealth(h: KnowledgeHealth | null, now = Date.no
     lines.push(describeBackend('graph', 'Graph RAG', h.lightrag, now))
     lines.push(describeIngest(h.ingest, now))
   }
+  lines.push(describeArchive(h.unifiedSource, now))
   return lines
 }

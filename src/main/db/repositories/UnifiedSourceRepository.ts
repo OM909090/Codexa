@@ -75,6 +75,9 @@ export class UnifiedSourceRepository {
   private readonly listIndexStmt: Statement
   private readonly deleteIndexStmt: Statement
   private readonly deleteIndexScopeStmt: Statement
+  private readonly countSourcesStmt: Statement
+  private readonly countSourcesLast24hStmt: Statement
+  private readonly assetsExtractionStmt: Statement
 
   constructor(db: DatabaseService) {
     const raw = db.raw
@@ -128,6 +131,11 @@ export class UnifiedSourceRepository {
     )
     this.deleteIndexStmt = raw.prepare(`DELETE FROM ukg_memory_index WHERE id = ?`)
     this.deleteIndexScopeStmt = raw.prepare(`DELETE FROM ukg_memory_index WHERE scope = ?`)
+    this.countSourcesStmt = raw.prepare('SELECT COUNT(*) AS n FROM ukg_sources')
+    this.countSourcesLast24hStmt = raw.prepare('SELECT COUNT(*) AS n FROM ukg_sources WHERE created_at >= ?')
+    this.assetsExtractionStmt = raw.prepare(
+      'SELECT extraction_status AS s, COUNT(*) AS n FROM ukg_assets GROUP BY extraction_status'
+    )
   }
 
   /** Archive one source event idempotently. Returns the canonical row. */
@@ -167,6 +175,40 @@ export class UnifiedSourceRepository {
     const existing = this.byEventId(draft.eventId ?? '') ?? this.get(row.sourceId)
     if (existing) return existing
     return { ...draft, sourceId, contentHash, ingestionStatus: 'archived', createdAt: now, updatedAt: now }
+  }
+
+  stats(now = Date.now()): {
+    sourcesTotal: number
+    sourcesLast24h: number
+    assetsPending: number
+    assetsCompleted: number
+    /** Assets explicitly registered with no extractor (registration-only). */
+    assetsUnsupported: number
+    assetsOther: number
+    /** Always 'pending-only' — nothing consumes asset rows for extraction. */
+    assetsExtraction: 'pending-only'
+  } {
+    const day = now - 24 * 60 * 60 * 1000
+    const total = (this.countSourcesStmt.get() as { n: number } | undefined)?.n ?? 0
+    const last24h = (this.countSourcesLast24hStmt.get(day) as { n: number } | undefined)?.n ?? 0
+    const rows = this.assetsExtractionStmt.all() as Array<{ s: string; n: number }>
+    let pending = 0, completed = 0, unsupported = 0, other = 0
+    for (const r of rows) {
+      const n = Number(r.n) || 0
+      if (r.s === 'pending') pending += n
+      else if (r.s === 'unsupported') unsupported += n
+      else if (r.s === 'completed' || r.s === 'extracted' || r.s === 'done') completed += n
+      else other += n
+    }
+    return {
+      sourcesTotal: Number(total),
+      sourcesLast24h: Number(last24h),
+      assetsPending: pending,
+      assetsCompleted: completed,
+      assetsUnsupported: unsupported,
+      assetsOther: other,
+      assetsExtraction: 'pending-only'
+    }
   }
 
   get(sourceId: string): SourceEventRow | undefined {

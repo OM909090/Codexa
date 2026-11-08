@@ -1830,19 +1830,23 @@ export function registerIpc(c: Container): void {
     const { getEmbeddingProviderRegistry } = await import('../memory/embedding/EmbeddingProviderRegistry')
     return getEmbeddingProviderRegistry().stats()
   })
-  // RAG health: the embedder, both fabric backends and the ingest progress in
-  // one read, so the Knowledge view can say WHY recall is degraded (and when it
-  // will retry) instead of the failure being invisible.
+  // RAG health: the embedder, both fabric backends, the ingest progress and
+  // the unified source archive in one read, so the Knowledge view can say
+  // WHY recall is degraded (and when it will retry) instead of the failure
+  // being invisible.
   const knowledgeHealth = (): KnowledgeHealth => {
     const fabric = c.resolveOptional<IKnowledgeFabric>(KEYS.knowledgeFabric)
     const ingestor = c.resolveOptional<IKnowledgeFabricIngestor>(KEYS.knowledgeFabricIngestor)
     const embeddings = c.resolveOptional<IEmbeddingService>(KEYS.embeddings)
+    // Optional so non-db builds (tests, headless) compose without a source store.
+    const unifiedSource = c.resolveOptional<import('../db/repositories/UnifiedSourceRepository').UnifiedSourceRepository>(KEYS.unifiedSources)?.stats()
     const off = { configured: false, state: 'off' as const }
     const base: KnowledgeHealth = fabric?.status?.() ?? { enabled: false, qdrant: off, lightrag: off }
     return {
       ...base,
       ...(base.embeddings || !embeddings?.status ? {} : { embeddings: embeddings.status() }),
-      ...(ingestor ? { ingest: ingestor.status() } : {})
+      ...(ingestor ? { ingest: ingestor.status() } : {}),
+      ...(unifiedSource ? { unifiedSource } : {})
     }
   }
   handle(IPC.knowledgeHealth, (e) => {

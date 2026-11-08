@@ -1646,7 +1646,8 @@ export class TelegramBotService implements ITelegramService {
             mime: att.mime,
             workspace: 'telegram',
             capturedAt: Date.now(),
-            extractionStatus: 'pending',
+            // No extractor exists: multimodal extraction is registration-only.
+            extractionStatus: 'unsupported',
             embeddingStatus: 'pending',
           })
         } catch {

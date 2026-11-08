@@ -4,6 +4,7 @@ import {
   describeBackend,
   describeEmbedder,
   describeIngest,
+  describeArchive,
   describeKnowledgeHealth,
   untilLabel
 } from '../renderer/main/lib/knowledgeHealth'
@@ -78,14 +79,29 @@ describe('knowledge health descriptors', () => {
     expect(line.error).toBe('backlog full')
   })
 
+  it('reports the unified source archive honestly (extraction is reported-only)', () => {
+    const line = describeArchive(
+      { sourcesTotal: 1234, sourcesLast24h: 7, assetsPending: 3, assetsCompleted: 1, assetsUnsupported: 9, assetsOther: 0, assetsExtraction: 'pending-only' },
+      NOW
+    )
+    expect(line.key).toBe('archive')
+    expect(line.tone).toBe('ok')
+    expect(line.label).toBe('Recording')
+    expect(line.detail).toContain('1,234 sources')
+    expect(line.detail).toContain('7 in 24h')
+    expect(line.detail).toContain('9 unsupported')
+    expect(line.detail).toContain('3 unextracted')
+    expect(describeArchive(undefined, NOW)).toMatchObject({ key: 'archive', tone: 'off', label: 'Off' })
+  })
+
   it('hides the fabric pills when the fabric is switched off', () => {
     const h: KnowledgeHealth = {
       enabled: false,
       qdrant: { configured: false, state: 'off' },
       lightrag: { configured: false, state: 'off' }
     }
-    expect(describeKnowledgeHealth(h, NOW).map((l) => l.key)).toEqual(['recall'])
-    expect(describeKnowledgeHealth({ ...h, enabled: true }, NOW).map((l) => l.key)).toEqual(['recall', 'vector', 'graph', 'ingest'])
+    expect(describeKnowledgeHealth(h, NOW).map((l) => l.key)).toEqual(['recall', 'archive'])
+    expect(describeKnowledgeHealth({ ...h, enabled: true }, NOW).map((l) => l.key)).toEqual(['recall', 'vector', 'graph', 'ingest', 'archive'])
     expect(describeKnowledgeHealth(null, NOW)).toEqual([])
   })
 })

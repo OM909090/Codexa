@@ -2361,7 +2361,9 @@ export class WhatsAppBridge implements IWhatsAppService {
       workspace: 'whatsapp',
       ...(group ? { groupId: jid } : { contactId: jid }),
       capturedAt: Date.now(),
-      extractionStatus: 'pending',
+      // No extractor exists: multimodal extraction is registration-only.
+      // Reported as 'unsupported', never as a pending queue item (there is no queue).
+      extractionStatus: 'unsupported',
       embeddingStatus: 'pending',
       ...(got.previewMime ? { caption: `[${got.kind} preview available]` } : {}),
     })

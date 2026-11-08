@@ -1471,6 +1471,23 @@ export interface FabricIngestHealth {
   }
 }
 
+/** Health of the unified source-event archive (ukg_sources/ukg_assets). */
+export interface UnifiedSourceHealth {
+  /** Total rows archived (complete original content). */
+  sourcesTotal: number
+  /** Rows archived in the last 24h. */
+  sourcesLast24h: number
+  /** Assets left at the legacy default with no extractor to advance them. */
+  assetsPending: number
+  /** Assets marked completed/extracted by some extractor (none exists today). */
+  assetsCompleted: number
+  /** Assets explicitly registered with no extractor (registration-only). */
+  assetsUnsupported: number
+  /** Assets in any other status. */
+  assetsOther: number
+  /** Always 'pending-only' — extraction is registered-only, no worker/consumer. */
+  assetsExtraction: 'pending-only'
+}
 /** Everything the Knowledge view needs to explain the RAG stack's health. */
 export interface KnowledgeHealth {
   /** The knowledge fabric (Qdrant + LightRAG) master switch. */
@@ -1479,6 +1496,8 @@ export interface KnowledgeHealth {
   lightrag: FabricBackendHealth
   embeddings?: EmbeddingHealth
   ingest?: FabricIngestHealth
+  /** The unified source-event archive — present when the db is available. */
+  unifiedSource?: UnifiedSourceHealth
 }
 
 export type WindowControl = 'close' | 'minimize' | 'maximize' | 'to-island' | 'restore'
