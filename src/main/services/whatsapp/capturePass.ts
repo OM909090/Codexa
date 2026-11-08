@@ -26,6 +26,7 @@ import { createLogger, logEvent } from '@shared/logger'
 import type { IProviderService } from '../../contracts'
 import type { ContactProfile, MemoryNote } from '../../contracts'
 import type { IIdentityService } from '../../contracts'
+import type { IMemoryBookService } from '../../knowledge/MemoryBookService'
 import type { ChatMessage } from '@shared/types'
 const log = createLogger('whatsapp:capture')
 export const MAX_FACTS_PER_TURN = 5
@@ -51,6 +52,10 @@ export interface CaptureInput {
   provider: IProviderService
   /** Access to the scoped memory store. */
   identity: IIdentityService
+  /** Optional memory-book service — when present, each extracted fact ALSO
+   *  files into the scoped memory book (`whatsapp#<jid>`) using the same dedup
+   *  key as the identity store, so both surfaces see the same continuity. */
+  memoryBook?: IMemoryBookService
 }
 export interface CaptureResult {
   wrote: number
@@ -167,6 +172,33 @@ async function extractFromModel(
   return { raw, tokens }
 }
 /** Add a dedup-keyed memory note to the scope; returns the created note or null (duplicate). */
+function bookWrite(
+  bookSvc: IMemoryBookService,
+  jid: string,
+  kind: string,
+  text: string,
+  provenance: string
+): void {
+  const scope = `whatsapp#${jid}`
+  const bookSlug = kind.replace(/[^a-z0-9_-]/gi, '-').slice(0, 40) || 'general'
+  try {
+    const book = bookSvc.ensureBook(scope, `WhatsApp · ${bookSlug}`, { kind: 'person', summary: 'Auto-captured from this chat' })
+    const chapter = bookSvc.ensureChapter(book.id, 'General')
+    bookSvc.addEntry({
+      scope,
+      chapterId: chapter.id,
+      title: text.slice(0, 200),
+      recordKind: kind,
+      provenance,
+      confidence: 0.8,
+      importance: 0.5
+    })
+  } catch (err) {
+    // Best-effort: capture errors must never break the delivery path.
+    log.warn?.('bookWrite failed', { err: err instanceof Error ? err.message : String(err), scope })
+  }
+}
+
 function rememberDedup(
   identity: IIdentityService,
   jid: string,
@@ -247,6 +279,7 @@ export async function captureFromTurn(input: CaptureInput): Promise<CaptureResul
       notes.push(note)
       kinds.add(kind)
       if (!duplicate) result.wrote += 1
+      if (!duplicate && input.memoryBook) bookWrite(input.memoryBook, input.jid, kind, text, `turn:${input.waId ?? 'unknown'}`)
     }
   }
   // PREFERENCES
@@ -262,6 +295,7 @@ export async function captureFromTurn(input: CaptureInput): Promise<CaptureResul
       notes.push(note)
       kinds.add('preference')
       if (!duplicate) result.wrote += 1
+      if (!duplicate && input.memoryBook) bookWrite(input.memoryBook, input.jid, 'preference', text, `turn:${input.waId ?? 'unknown'}`)
     }
   }
   // COMMITMENTS
@@ -279,6 +313,7 @@ export async function captureFromTurn(input: CaptureInput): Promise<CaptureResul
       notes.push(note)
       kinds.add(`commitment:${by}`)
       if (!duplicate) result.wrote += 1
+      if (!duplicate && input.memoryBook) bookWrite(input.memoryBook, input.jid, `commitment:${by}`, text, `turn:${input.waId ?? 'unknown'}`)
     }
   }
   result.notes = notes

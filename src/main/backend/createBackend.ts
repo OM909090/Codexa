@@ -12,6 +12,7 @@ import {
   KEYS,
   type SessionPersistence,
   type WhatsAppPersistence,
+  type TelegramPersistence,
   type AgentCommPersistence,
   type KnowledgePersistence,
   type EpisodePersistence,
@@ -46,6 +47,7 @@ import { MessageRepository } from '../db/repositories/MessageRepository'
 import { AttachmentStore, offloadMessageImages, rehydrateMessageImages } from '../chat/AttachmentStore'
 import { UsageRepository } from '../db/repositories/UsageRepository'
 import { WhatsAppRepository } from '../db/repositories/WhatsAppRepository'
+import { TelegramRepository } from '../db/repositories/TelegramRepository'
 import { AgentCommRepository } from '../db/repositories/AgentCommRepository'
 import { KnowledgeRepository } from '../db/repositories/KnowledgeRepository'
 import { EpisodeRepository } from '../db/repositories/EpisodeRepository'
@@ -401,10 +403,18 @@ export async function createBackend(container = new Container()): Promise<Backen
   // only if it still exists; a deleted/renamed folder is skipped here and pruned
   // lazily when the user next clicks it in the recents list. Sessions restore
   // separately (post-init 'sessions.restore').
+  // System/temp dirs are never a useful "project": restoring /tmp (or /) makes
+  // the file watcher recurse into systemd-private dirs (EACCES floods), git
+  // probes fail, and the code workspace lists system files. Skip them.
+  const isUnusableProjectRoot = (p: string): boolean => {
+    const n = p.replace(/\/+$/, '')
+    return n === '' || n === '/' || n === '/tmp' || n.startsWith('/tmp/systemd-private-')
+  }
   try {
     const lastProjectDir = config.get().code.lastProjectDir
     if (
       lastProjectDir &&
+      !isUnusableProjectRoot(lastProjectDir) &&
       lastProjectDir !== homedir() &&
       existsSync(lastProjectDir) &&
       statSync(lastProjectDir).isDirectory()
@@ -412,6 +422,8 @@ export async function createBackend(container = new Container()): Promise<Backen
       pathValidator.grantRoot(lastProjectDir)
       projectRoot.path = lastProjectDir
       log.info('restored last project root:', lastProjectDir)
+    } else if (lastProjectDir && isUnusableProjectRoot(lastProjectDir)) {
+      log.info('skipping unusable last project root (system dir):', lastProjectDir)
     }
   } catch (err) {
     log.warn('could not restore last project root:', (err as Error).message)
@@ -1197,7 +1209,7 @@ export async function createBackend(container = new Container()): Promise<Backen
   const orchestrator = container.register(
     KEYS.orchestrator,
     new Orchestrator(
-      provider, tools, bus, approval, memory, identity, () => projectRoot.path, knowledge, episodes, persistTurn,
+      provider, tools, bus, approval, memory, identity, (ws) => workspaceRoot(ws), knowledge, episodes, persistTurn,
       // Lazy: marketplace is constructed just below; installed skills' playbooks
       // are injected into the system prompt at run time.
       (w, prompt) => container.resolveOptional<IMarketplaceService>(KEYS.marketplace)?.skillContextFor(w, prompt) ?? '',
@@ -1445,6 +1457,7 @@ export async function createBackend(container = new Container()): Promise<Backen
   // stdio child process (spawned as `node <shim> mcp`, which execs the
   // owner-installed `cua-driver` binary — see ComputerUseEngine).
   const computerUse = new ComputerUseEngine(config, mcp)
+  container.register(KEYS.computerUse, computerUse)
   container.registerDisposable('computer-use', () => computerUse.dispose())
   tools.registerAll(createComputerUseTools(computerUse))
   // Remotion Studio (opt-in via settings.remotion.enabled): a bundled Remotion
@@ -1581,7 +1594,7 @@ export async function createBackend(container = new Container()): Promise<Backen
   // `provider` powers the in-chat `/model` and `/context` commands: the model
   // registry to switch between, and the context-window authority the report is
   // measured against (so it agrees with what the agent actually budgets).
-  const telegram = container.register(KEYS.telegram, new TelegramBotService(config, chat, bus, pathValidator, provider))
+  const telegram = container.register(KEYS.telegram, new TelegramBotService(config, chat, bus, pathValidator, provider, buildTelegramStore(db)))
   // Telegram unified-ingestion dep (§9, E2): asset registration under KG_OWNER.
   // Message text itself flows through chat.start → SessionService hook (Task #1).
   {
@@ -1609,6 +1622,7 @@ export async function createBackend(container = new Container()): Promise<Backen
       // Unified-ingestion entry point (E1): lazily resolved so bridge
       // construction never depends on ingestion existing (null-db builds).
       ingestion: container.resolveOptional<IngestionCoordinator>(KEYS.ingestion) ?? undefined,
+      memoryBook: container.resolveOptional<MemoryBookService>(KEYS.memoryBook) ?? undefined,
     })
   )
   container.registerDisposable('whatsapp', () => whatsapp.stop())
@@ -2388,6 +2402,17 @@ function buildProfileStore(db: DatabaseService | null): ProfilePersistence | nul
   }
 }
 
+/** Builds the SQLite-backed Telegram relay-outbox adapter (null when no db).
+ *  Mirrors {@link buildWhatsAppStore}: queued replies survive a restart. */
+function buildTelegramStore(db: DatabaseService | null): TelegramPersistence | null {
+  if (!db) return null
+  const repo = new TelegramRepository(db)
+  return {
+    listOutbound: () => repo.listOutbound(),
+    replaceOutbound: (chatId, texts) => repo.replaceOutbound(chatId, texts)
+  }
+}
+
 /** Builds the SQLite-backed WhatsApp persistence adapter (null when no db). */
 function buildWhatsAppStore(db: DatabaseService | null): WhatsAppPersistence | null {
   if (!db) return null
@@ -2398,6 +2423,7 @@ function buildWhatsAppStore(db: DatabaseService | null): WhatsAppPersistence | n
     insertMessage: (m, waId) => repo.insertMessage(m, waId),
     listMessages: (jid) => repo.listMessages(jid),
     historyAnchors: (limit) => repo.historyAnchors(limit),
+    senderSightings: (limit) => repo.senderSightings(limit),
     listOutbound: () => repo.listOutbound(),
     replaceOutbound: (jid, texts) => repo.replaceOutbound(jid, texts),
     insertDeadLetter: (entry) => repo.insertDeadLetter(entry),

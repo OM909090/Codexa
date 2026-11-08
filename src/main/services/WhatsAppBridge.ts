@@ -1,7 +1,6 @@
 import { readFile, writeFile, mkdir, copyFile, stat, readdir } from 'node:fs/promises'
 import { join, basename } from 'node:path'
 import { homedir } from 'node:os'
-import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import QRCode from 'qrcode'
 import { createLogger, logEvent } from '@shared/logger'
@@ -9,12 +8,12 @@ import type {
   AgentEvent,
   WhatsAppContact,
   WhatsAppMediaBlob,
-  WhatsAppMediaKind,
   WhatsAppMessage,
   WhatsAppState,
   WhatsAppStatus,
   WorkspaceId
 } from '@shared/types'
+import { WORKSPACE_AUTONOMY } from '@shared/types'
 import type {
   IChatService,
   IConfigService,
@@ -34,6 +33,8 @@ import {
   type WaContextMessage,
   type WaTurnSender
 } from './whatsapp/waContext'
+import { renderMemberCards, type RenderedMember } from './whatsapp/memberCards'
+import type { MemoryBookService } from '../knowledge/MemoryBookService'
 import { TRANSCRIPT_FILE, WaTranscriptWriter } from './whatsapp/waTranscripts'
 import {
   handleModelCommand,
@@ -42,7 +43,7 @@ import {
   renderContextReport,
   type ContextSnapshot
 } from './messaging/chatCommands'
-import type { ChatAttachment } from '@shared/ipc'
+import type { ChatAttachment, WhatsAppTurnProbe } from '@shared/ipc'
 import { dataSubdir } from '../core/paths'
 import { transcribe, DEFAULT_STT_MODEL } from '../voice/stt/SpeechToText'
 import { jidMeta } from './phoneCountry'
@@ -53,7 +54,6 @@ import {
   isLidJid,
   isPhoneJid,
   phoneDigits,
-  displayJid,
   jidUser,
   parseAgentDirective
 } from './waJid'
@@ -67,6 +67,38 @@ import { deriveReplyStyle, renderReplyStyleBlock } from '@shared/replyStyle'
 import { extractMentionJids, formatGroupRoster } from './messaging/waMentions'
 import { WhatsAppMcpRuntime, isStaleMediaDecline, type WaRuntimeEvent, type WaRuntimeMessage, type WaSendMediaType } from './whatsapp/waRuntime'
 import { authorOf, type WaAuthor, type WhatsAppStoreReader, type WaStoreMessage } from './whatsapp/waStore'
+import {
+  TurnProbeLog,
+  emptyProbe,
+  probeContextBreakdown,
+  probeProviderUsage,
+  probeToolCall,
+  probeToolResult,
+  markProbeSkipped,
+  markProbeTerminal,
+  drainPendingTools,
+  probeForWire,
+  type TurnGateContext
+} from './whatsapp/turnProbe'
+import {
+  MAX_INBOUND_MEDIA_BYTES,
+  MAX_VIEW_MEDIA_BYTES,
+  MAX_INBOUND_AUDIO_BYTES,
+  MAX_SWEEP_MEDIA_AGE_MS,
+  MAX_SWEEP_CONSECUTIVE_FAILURES,
+  ASSET_HASH_SAMPLE_BYTES,
+  mapMediaKind,
+  mediaArticle,
+  extractStillFrame,
+  isForwardableWhatsAppDoc,
+  guessMediaMime,
+  kindFromMime,
+  guessMime
+} from './whatsapp/mediaPipeline'
+import { chunkByCodepoints } from './whatsapp/waText'
+import { captureFromTurn } from './whatsapp/capturePass'
+import { computeDisplay as computeContactDisplay, isNumericName, keptRealName } from './whatsapp/contactRegistry'
+import { tokenService } from '../provider/TokenService'
 
 const log = createLogger('whatsapp')
 
@@ -78,29 +110,6 @@ const THINKING_TEXT = '💭 Thinking…'
 const TAKEOVER_COOLDOWN_MS = 5 * 60_000
 /** Upper bound on inbound text handed to a turn (inbound bypasses IPC clamp). */
 const MAX_INBOUND_CHARS = 8000
-/** Cap on an inbound image/doc we download + forward to the model. */
-const MAX_INBOUND_MEDIA_BYTES = 16 * 1024 * 1024
-/** Cap on media downloaded for INLINE VIEWING in the workspace (as a data URL).
- *  Larger than the model cap — the owner explicitly asked to see it — but still
- *  bounded so a huge video can't be base64'd into the renderer. */
-const MAX_VIEW_MEDIA_BYTES = 48 * 1024 * 1024
-/** Cap on an inbound voice note / audio clip we download + transcribe. */
-const MAX_INBOUND_AUDIO_BYTES = 25 * 1024 * 1024
-/** Max age of messages swept for background auto-downloading media (7 days). */
-const MAX_SWEEP_MEDIA_AGE_MS = 7 * 24 * 60 * 60_000
-/** Max consecutive media download failures in one chat before stopping sweep on it. */
-const MAX_SWEEP_CONSECUTIVE_FAILURES = 2
-/**
- * Bytes of a media file hashed into its `ukg_assets.content_hash`.
- *
- * `ukg_assets.content_hash` is `NOT NULL`, and an asset row is only useful for
- * dedup/lookup if the hash identifies the CONTENT — so it must be computed from
- * bytes. A large video hashed whole would be slow for no benefit, so a head
- * sample is hashed instead (the same trade `MultimodalExtractor.hashBytes`
- * makes). Mirrored here rather than imported so the bridge does not take a
- * dependency on the extraction pipeline for one hash.
- */
-const ASSET_HASH_SAMPLE_BYTES = 1024 * 1024
 /** Idle (not hard) per-task watchdog: fires only when a turn goes fully silent. */
 const LANE_WATCHDOG_MS = 5 * 60_000
 /** Consecutive turn failures that mark a JID suspect / quarantine it. */
@@ -192,6 +201,12 @@ export interface WhatsAppBridgeDeps {
    *  When provided, the bridge also WRITES there: full transcripts, inbound
    *  media, and captured screenshots. Omitted in tests → nothing is written. */
   chatDir?: (jid: string) => string
+  /** Optional memory-book service — when present, the capture pass ALSO files
+   *  every durable fact into the scope-exact memory book (`whatsapp#<jid>`),
+   *  so the agent's own recall surface (read_memory_book / bootstrap) is
+   *  grounded in compiled provenance, not just identity notes.
+   *  Absent in tests; absent values simply skip book writes (no-op). */
+  memoryBook?: MemoryBookService
   /**
    * Unified-ingestion entry point (E1, §4 + §8). When provided by the
    * composition root, every inbound/outbound message archived to the WhatsApp
@@ -346,6 +361,8 @@ export class WhatsAppBridge implements IWhatsAppService {
   private deepHistoryRunning = false
   private lastTranscriptSweep = 0
   private transcripts: WaTranscriptWriter | null = null
+  /** Owner-only observability: the last few turns per JID (in memory). */
+  private readonly probes = new TurnProbeLog()
 
   constructor(
     private readonly config: IConfigService,
@@ -366,6 +383,38 @@ export class WhatsAppBridge implements IWhatsAppService {
 
   private get identity(): IIdentityService | undefined {
     return this.deps.identity
+  }
+
+  /** The posture the WhatsApp turn runs under. Owner-only, for the probe. */
+  private gateContext(
+    kind: 'dm' | 'group',
+    origin: 'contact' | 'owner' | 'owner-instruction' | 'relay',
+    allowlisted: boolean,
+    externalSurface: boolean
+  ): TurnGateContext {
+    const autonomy = WORKSPACE_AUTONOMY.whatsapp
+    return {
+      autonomy,
+      noHumanInTheLoop: autonomy !== 'prompt',
+      allowlisted,
+      externalSurface,
+      origin,
+      kind
+    }
+  }
+
+  /** Owner-only observability of the LAST turn in this chat. Never carries bodies or arguments. */
+  getProbe(jid: string): WhatsAppTurnProbe {
+    const wa = this.config.get().whatsapp
+    const resolved = normalizeJid(jid)
+    const existing = this.probes.latest(resolved)
+    if (existing) return probeForWire(existing)
+    const kind = isGroupJid(resolved) ? 'group' : 'dm'
+    const allowlisted = !isEmptyAllowlist(wa) && isJidAllowed(wa, resolved)
+    return emptyProbe(
+      resolved,
+      this.gateContext(kind, 'contact', wa.allowAll || allowlisted, kind === 'group' || kind === 'dm')
+    )
   }
 
   /** A chat's workspace folder — the per-chat directory the agent's file tools
@@ -403,6 +452,10 @@ export class WhatsAppBridge implements IWhatsAppService {
     this.activeEnabled = this.config.get().whatsapp.enabled
     this.loadPersistedContacts()
     this.loadPersistedOutbound()
+    // WhatsApp proxy (R1d): restart must resurrect the sender→wa_id map from
+    // SQLite, not lose it for the life of this process. Without this the first
+    // turn after a reboot cannot attribute a legacy group row to a member server.
+    this.rehydrateSightings()
     if (this.deps.chatDir && !this.transcripts) {
       this.transcripts = new WaTranscriptWriter({
         dirFor: (jid) => this.chatFolder(jid),
@@ -422,6 +475,35 @@ export class WhatsAppBridge implements IWhatsAppService {
     if (this.activeEnabled) {
       this.armSyncTimer()
       await this.connect().catch((err) => log.error('whatsapp auto-connect failed', err))
+    }
+  }
+
+  /**
+   * Rebuild the in-memory wa_id → sender-JID map from the local SQLite table so
+   * post-restart turns know who wrote legacy group rows without a store probe.
+   * Bounded at 10k newest rows. Best-effort: a failure only degrades attribution
+   * for pre-v28 rows, never correctness of what's stored.
+   */
+  private rehydrateSightings(): void {
+    try {
+      const rows = this.store?.senderSightings?.(MAX_RECENT_SENDERS) ?? []
+      if (rows.length === 0) return
+      const map = new Map<string, string>()
+      const live = new Map<string, string>()
+      for (const r of rows) {
+        map.set(r.waId, r.senderJid)
+        // user part → full JID, for the group-sender resolver (LID vs phone).
+        // Last-write wins across the bounded window — fine for resolution order.
+        const s = r.senderJid
+        const at = s.indexOf('@')
+        if (at > 0) live.set(s.slice(0, at), normalizeJid(s))
+      }
+      this.recentSenders.clear()
+      for (const [k, v] of [...map.entries()]) this.recentSenders.set(k, v)
+      this.liveSightings = live
+      log.info('whatsapp: rehydrated', map.size, 'sender sightings from local store')
+    } catch (err) {
+      log.warn('whatsapp: could not rehydrate sender sightings — attribution of pre-v28 rows degraded', err)
     }
   }
 
@@ -926,7 +1008,7 @@ export class WhatsAppBridge implements IWhatsAppService {
         }
         const meta = jidMeta(jid)
         const existing = this.contactMap.get(jid)
-        const keptName = existing?.name && !isNumericName(existing.name) ? existing.name : undefined
+        const keptName = keptRealName(existing?.name)
         const name = chat.name || keptName || this.computeDisplay(jid, meta.isLid ? undefined : meta.display)
         const contact: WhatsAppContact = {
           jid,
@@ -989,7 +1071,15 @@ export class WhatsAppBridge implements IWhatsAppService {
           }
           if (
             this.persistMessage(
-              { jid, direction: m.fromMe ? 'outbound' : 'inbound', text, createdAt: m.timestamp || Date.now() },
+              {
+                jid,
+                direction: m.fromMe ? 'outbound' : 'inbound',
+                text,
+                createdAt: m.timestamp || Date.now(),
+                authorKind: m.fromMe ? (m.origin === 'agent' ? 'agent' : 'owner') : 'contact',
+                senderJid: m.fromMe ? undefined : this.resolveGroupSender(jid, m.sender),
+                senderName: m.fromMe ? undefined : this.storedSenderName(jid, m.sender)
+              },
               m.id
             )
           ) {
@@ -1057,7 +1147,10 @@ export class WhatsAppBridge implements IWhatsAppService {
       const wa = this.config.get().whatsapp
       const directive = text ? parseAgentDirective(text, (wa.agentTag ?? '').trim(), false) : null
       if (directive?.mentioned && !directive.hold && wa.enabled && wa.autoReply && !this.quarantined.has(jid)) {
-        this.emitMessage({ jid, direction: 'outbound', text, createdAt: evt.timestamp || Date.now() }, evt.id)
+        this.emitMessage(
+          { jid, direction: 'outbound', text, createdAt: evt.timestamp || Date.now(), authorKind: 'owner' },
+          evt.id
+        )
         this.takeoverUntil.delete(jid)
         const request = directive.cleaned || text
         this.runOnLane(jid, () => this.process(jid, request, evt, { ownerInstruction: true }), text)
@@ -1065,7 +1158,10 @@ export class WhatsAppBridge implements IWhatsAppService {
       }
       if (text) {
         this.takeoverUntil.set(jid, Date.now() + TAKEOVER_COOLDOWN_MS)
-        this.emitMessage({ jid, direction: 'outbound', text, createdAt: evt.timestamp || Date.now() }, evt.id)
+        this.emitMessage(
+          { jid, direction: 'outbound', text, createdAt: evt.timestamp || Date.now(), authorKind: 'owner' },
+          evt.id
+        )
       }
       return
     }
@@ -1112,6 +1208,9 @@ export class WhatsAppBridge implements IWhatsAppService {
         // while the media-aware UI hides the label and renders the attachment.
         text: text || (media ? `[${media}]` : ''),
         createdAt: evt.timestamp || Date.now(),
+        authorKind: 'contact',
+        ...(evt.sender ? { senderJid: normalizeJid(evt.sender) } : {}),
+        ...(evt.senderName ? { senderName: evt.senderName.trim() } : {}),
         ...(evt.id ? { waId: evt.id } : {}),
         ...(media ? { media } : {}),
         ...(evt.filename ? { mediaFilename: evt.filename } : {})
@@ -1170,6 +1269,9 @@ export class WhatsAppBridge implements IWhatsAppService {
         direction: fromMe ? 'outbound' : 'inbound',
         text: `${who}: ${text || (media ? `[${media}]` : '')}`,
         createdAt: evt.timestamp || Date.now(),
+        authorKind: fromMe ? 'owner' : 'contact',
+        ...(!fromMe && evt.sender ? { senderJid: normalizeJid(evt.sender) } : {}),
+        ...(!fromMe && evt.senderName ? { senderName: evt.senderName.trim() } : {}),
         ...(evt.id ? { waId: evt.id } : {}),
         ...(media ? { media } : {}),
         ...(evt.filename ? { mediaFilename: evt.filename } : {})
@@ -1333,6 +1435,12 @@ export class WhatsAppBridge implements IWhatsAppService {
             ? 'quarantined'
             : 'owner_takeover'
       logEvent('whatsapp', 'reply.held', { jid: redactJid(jid), reason }, 'info')
+      if (!ownerTurn) {
+        markProbeSkipped(
+          this.probes.begin(jid, '', this.gateContext('dm', 'contact', isJidAllowed(wa, jid), true)),
+          reason
+        )
+      }
       return
     }
     if (!isEmptyAllowlist(wa)) this.warnedEmptyAllowlist = false
@@ -1349,6 +1457,10 @@ export class WhatsAppBridge implements IWhatsAppService {
         })
       }
       logEvent('whatsapp', 'reply.held', { jid: redactJid(jid), reason: 'not_allowlisted', allowed: wa.allowedJids.length }, 'info')
+      markProbeSkipped(
+        this.probes.begin(jid, '', this.gateContext('dm', 'contact', false, true)),
+        'not_allowlisted'
+      )
       return
     }
 
@@ -1357,6 +1469,12 @@ export class WhatsAppBridge implements IWhatsAppService {
     if (recent.length >= MAX_REPLIES_PER_WINDOW) {
       log.warn('whatsapp auto-reply rate cap hit; auto-pausing', redactJid(jid))
       logEvent('whatsapp', 'reply.held', { jid: redactJid(jid), reason: 'rate_capped', replies: recent.length }, 'warn')
+      if (!ownerTurn) {
+        markProbeSkipped(
+          this.probes.begin(jid, '', this.gateContext('dm', 'contact', isJidAllowed(wa, jid), true)),
+          'rate_capped'
+        )
+      }
       this.paused.add(jid)
       this.replyTimes.delete(jid)
       return
@@ -1404,10 +1522,6 @@ export class WhatsAppBridge implements IWhatsAppService {
       // "short" or for "sounds like Om".
       contactStyle: ownerTurn ? '' : this.replyStyleBlock(jid, contactName),
       depth: wa.dmContextDepth ?? 40,
-      // DM documentary mode: the seed below carries the WHOLE conversation
-      // start-to-end (~1M window), so the agent replies from everything it
-      // knows about this person — never from the tail alone.
-      fullHistory: true,
       ...(recentMedia.labels.length > 0 ? { recentMedia: recentMedia.labels } : {}),
       ...(ownerTurn ? { engagement: 'owner-instruction' as const } : {})
     })
@@ -1418,6 +1532,17 @@ export class WhatsAppBridge implements IWhatsAppService {
         ? { attachments: (media.attachment ? [media.attachment] : []).concat(recentMedia.attachments) }
         : {})
     })
+    const dmOrigin: 'contact' | 'owner' | 'owner-instruction' = ownerTurn
+      ? opts.ownerInstruction
+        ? 'owner-instruction'
+        : 'owner'
+      : 'contact'
+    const dmProbe = this.probes.begin(
+      jid,
+      taskId,
+      this.gateContext('dm', dmOrigin, isEmptyAllowlist(wa) ? false : isJidAllowed(wa, jid), !ownerTurn)
+    )
+    dmProbe.taskId = taskId
     this.taskChat.set(taskId, jid)
     this.taskBuf.set(taskId, '')
     if (wa.thinkingIndicator !== 'none') await this.sendThinkingPlaceholder(jid, taskId)
@@ -1440,10 +1565,9 @@ export class WhatsAppBridge implements IWhatsAppService {
     contactStyle: string
     depth: number
     roster?: string
+    memberCards?: string
     memberCount?: number
     engagement?: 'mentioned' | 'ambient' | 'owner-instruction'
-    /** DM turns: seed the whole conversation start-to-end (1M window). */
-    fullHistory?: boolean
     /** Recent on-disk media of this chat to name in the turn. */
     recentMedia?: Array<{ id: string; label: string }>
   }): string {
@@ -1464,32 +1588,17 @@ export class WhatsAppBridge implements IWhatsAppService {
     // No store yet (first seconds after linking): fall back to the local table
     // so the first reply is still grounded.
     if (ctxRows.length === 0) ctxRows.push(...this.localContextRows(jid, input.chatName))
-    // DM full-history mode: the seed read widens to the whole thread so the
-    // selection below CAN carry start-to-end (still 600-char/line clipped).
-    const fullHistory = input.fullHistory === true && input.kind === 'dm'
-    if (fullHistory) {
-      const all = this.reader?.listAllMessages(jid) ?? []
-      if (all.length > 0) {
-        ctxRows.length = 0
-        for (const m of all) {
-          ctxRows.push({
-            id: m.id,
-            timestamp: m.timestamp,
-            content: m.content,
-            mediaType: m.mediaType,
-            filename: m.filename,
-            author: this.authorOfRow(m, legacy),
-            speaker: input.chatName
-          })
-        }
-      }
-    }
-    const selection = selectContextLines(ctxRows, {
+    // BOUNDED SEED (R4): the old DM "full history" branch pushed start-to-end of a
+    // thread into the prompt, unbounded — a 10k-line thread was ~10k×600 chars on
+    // top of everything else. The context window can't carry that, and a big
+    // window is not a license to spend it here: compaction is the correct tool
+    // for tail depth, the transcript file is the correct overflow. The seed is
+    // now capped by tokens (see `selectBudgeted`), not full-history argv.
+    const selection = this.selectBudgeted(ctxRows, {
       currentId: evt?.id,
       lastSeen: this.lastSeen.get(jid),
       seedDepth: input.depth,
-      maxDelta: MAX_DELTA_LINES,
-      ...(fullHistory ? { fullHistory: true } : {})
+      maxDelta: MAX_DELTA_LINES
     })
     const newest = Math.max(selection.newestTs, evt?.timestamp ?? 0)
     if (newest > 0) this.lastSeen.set(jid, newest)
@@ -1523,6 +1632,7 @@ export class WhatsAppBridge implements IWhatsAppService {
       totalMessages: this.reader?.countMessages(jid) || undefined,
       context: selection,
       roster: input.roster,
+      memberCards: input.memberCards,
       contactStyle: input.contactStyle,
       ownerVoice: this.ownerVoiceBlock(jid, ownerName),
       ...(input.recentMedia && input.recentMedia.length > 0 ? { recentMedia: input.recentMedia } : {})
@@ -1537,12 +1647,23 @@ export class WhatsAppBridge implements IWhatsAppService {
     engagement: 'mentioned' | 'ambient'
   ): Promise<void> {
     const wa = this.config.get().whatsapp
-    if (!wa.autoReply || this.paused.has(groupJid) || this.quarantined.has(groupJid)) return
+    // A gate drop means this turn produced no probe: mark skip explicitly.
+    if (!wa.autoReply || this.paused.has(groupJid) || this.quarantined.has(groupJid)) {
+      markProbeSkipped(
+        this.probes.begin(groupJid, '', this.gateContext('group', evt?.fromMe ? 'owner' : 'contact', isJidAllowed(wa, groupJid), evt?.fromMe !== true)),
+        !wa.autoReply ? 'autoreply_off' : this.paused.has(groupJid) ? 'paused' : 'quarantined'
+      )
+      return
+    }
 
     const now = Date.now()
     const recent = (this.replyTimes.get(groupJid) ?? []).filter((t) => now - t < RATE_WINDOW_MS)
     if (recent.length >= MAX_REPLIES_PER_WINDOW) {
       log.warn('whatsapp group reply rate cap hit; auto-holding', redactJid(groupJid))
+      markProbeSkipped(
+        this.probes.begin(groupJid, '', this.gateContext('group', evt?.fromMe ? 'owner' : 'contact', isJidAllowed(wa, groupJid), evt?.fromMe !== true)),
+        'rate_capped'
+      )
       this.setPaused(groupJid, true)
       this.replyTimes.delete(groupJid)
       void this.send(groupJid, "I'll step back for a moment — mention me again when you need me.")
@@ -1554,6 +1675,11 @@ export class WhatsAppBridge implements IWhatsAppService {
     const subject = this.contactMap.get(groupJid)?.name ?? 'this group'
     const info = this.groupInfo(groupJid)
     const roster = info ? formatGroupRoster(info.subject, info.count, info.participants) : ''
+    // Member cards carry the same scope-exact "who is this person to the owner"
+    // the DM surface has — one bounded fenced line per member the owner has actually
+    // learned something about. No additional privacy exposure: every field is
+    // already in `this.identity.getProfile`/`listMemories` for this contact.
+    const memberCards = info ? this.memberCardsBlock(info.participants) : ''
     const spokenReq = evt ? await this.transcribeInboundVoice(evt) : null
     const effectiveReq = spokenReq ? `[voice message, transcribed] ${spokenReq}` : request
     const clampedReq = effectiveReq.length > MAX_INBOUND_CHARS ? effectiveReq.slice(0, MAX_INBOUND_CHARS) : effectiveReq
@@ -1592,6 +1718,7 @@ export class WhatsAppBridge implements IWhatsAppService {
       // the agent should remember everything and respond from the whole room.
       depth: wa.groupContextDepth ?? 500,
       roster,
+      ...(memberCards ? { memberCards } : {}),
       engagement,
       ...(recentMedia.labels.length > 0 ? { recentMedia: recentMedia.labels } : {})
     })
@@ -1603,6 +1730,16 @@ export class WhatsAppBridge implements IWhatsAppService {
         ? { attachments: (media.attachment ? [media.attachment] : []).concat(recentMedia.attachments) }
         : {})
     })
+    this.probes.begin(
+      groupJid,
+      taskId,
+      this.gateContext(
+        'group',
+        fromOwner ? (engagement === 'mentioned' ? 'owner-instruction' : 'owner') : 'contact',
+        isEmptyAllowlist(wa) ? false : isJidAllowed(wa, groupJid),
+        !fromOwner
+      )
+    )
     this.taskChat.set(taskId, groupJid)
     this.taskBuf.set(taskId, '')
     // Ambient participation must not flash a "Thinking…" bubble at the whole group
@@ -1648,19 +1785,61 @@ export class WhatsAppBridge implements IWhatsAppService {
   }
 
   /** Full sender JID of a stored row (the store keeps only the user part for
-   *  live group messages). */
+   *  live group messages). Resolution order: live sighting → stored contact
+   *  roster (LID vs phone) → a single store probe (cached) → phone assumption. */
   private senderJidOf(m: WaStoreMessage, chatJid: string): string {
     if (m.fromMe) return this.me?.jid ?? ''
     const known = this.recentSenders.get(m.id)
     if (known) return normalizeJid(known)
-    const raw = (m.sender ?? '').trim()
-    if (!raw) return isGroupJid(chatJid) ? '' : chatJid
-    if (raw.includes('@')) return normalizeJid(raw)
-    const phone = `${raw}@s.whatsapp.net`
-    if (this.contactMap.has(phone)) return phone
-    const lid = `${raw}@lid`
-    if (this.contactMap.has(lid)) return lid
-    return phone
+    return this.resolveGroupSender(chatJid, m.sender)
+  }
+  /**
+   * Resolve a group message's bare sender user to the full JID, once, and cache
+   * it in `groupSenderAliases` for the life of this process so the turn path and
+   * restart rehydration agree. A liveSightings cache (built at boot) wins; store
+   * probe only runs when both caches miss.
+   */
+  private readonly groupSenderAliases = new Map<string, string>()
+  private liveSightings: Map<string, string> | null = null
+  private resolveGroupSender(chatJid: string, raw: string | undefined): string {
+    const s = (raw ?? '').trim()
+    if (!s) return isGroupJid(chatJid) ? '' : normalizeJid(chatJid)
+    if (s.includes('@')) return normalizeJid(s)
+    const cached = this.groupSenderAliases.get(s)
+    if (cached) return cached
+    const phone = `${s}@s.whatsapp.net`
+    const lid = `${s}@lid`
+    if (this.contactMap.has(phone)) return this.rememberGroupSender(s, phone)
+    if (this.contactMap.has(lid)) return this.rememberGroupSender(s, lid)
+    // Boot-time sighting map from the local table
+    if (this.liveSightings?.has(s)) return this.rememberGroupSender(s, this.liveSightings.get(s)!)
+    const probed = this.runtime?.messagesDbPath ? this.probeSenderJid(s) : undefined
+    if (probed) return this.rememberGroupSender(s, probed)
+    return this.rememberGroupSender(s, phone)
+  }
+  private rememberGroupSender(user: string, jid: string): string {
+    this.groupSenderAliases.set(user, jid)
+    return jid
+  }
+  /** One-off query of a full sender JID for a bare user, via the read-only store.
+   *  Only reached when contactMap can't settle LID-vs-phone — keeps restarts cheap. */
+  private probeSenderJid(user: string): string | undefined {
+    try {
+      const reader = this.reader
+      if (!reader) return undefined
+      const hits = reader.lookupSenderJidsByUser(user)
+      // A user part resolves to at most one host in practice; take the first.
+      return hits[0]?.split(':')[0] ? normalizeJid(hits[0]!.split(':')[0]) : hits[0]
+    } catch {
+      return undefined
+    }
+  }
+  /** Display name for a row whose senderName column is unset — falls back to the
+   *  contact registry / bare-user fallback. Used at write time and for legacy rows. */
+  private storedSenderName(_chatJid: string, raw: string | undefined): string | undefined {
+    if (!raw) return undefined
+    if (raw.includes('@')) return this.senderName(normalizeJid(raw)) || undefined
+    return this.senderName(`${raw}@s.whatsapp.net`) ?? this.senderName(`${raw}@lid`) ?? undefined
   }
 
   /** Speaker label for a group row in the local table / UI. */
@@ -1713,6 +1892,38 @@ export class WhatsAppBridge implements IWhatsAppService {
       p.notes && `notes: ${p.notes}`
     ].filter(Boolean)
     return bits.length > 0 ? bits.join('; ').slice(0, 400) : undefined
+  }
+  /**
+   * Bounded, fenced "who's in the room" cards for a group turn: one line per
+   * member the owner knows something about (name + relation + one fact),
+   * recency-ranked, admins first. No-op on DMs (single counterpart already
+   * carries their own dossier). Returns '' when nothing survives the budget.
+   */
+  private memberCardsBlock(participants: ReadonlyArray<{ jid: string; name: string; admin?: boolean }>): string {
+    if (!this.identity) return ''
+    const rendered: RenderedMember[] = []
+    for (const p of participants) {
+      const memberJid = normalizeJid(p.jid)
+      if (!memberJid) continue
+      const profile = this.identity.getProfile(`whatsapp#${memberJid}`)
+      // Scoped notes for THIS member — same set the DM surface reads.
+      const notes = (() => {
+        try { return this.identity.listMemories(`whatsapp#${memberJid}`) ?? [] } catch { return [] }
+      })()
+      // Recency: use last-active if the contact registry has it (group-member),
+      // else fall back to 0 (forces alphabetical tiebreak among unknowns).
+      const contact = this.contactMap.get(memberJid)
+      rendered.push({
+        name: profile?.name?.trim() || p.name?.trim() || this.senderName(memberJid).trim() || memberJid,
+        jid: memberJid,
+        profile,
+        notes: notes.map((n) => ({ id: n.id, text: n.text, label: n.label, scope: n.scope, createdAt: n.createdAt })),
+        isAdmin: p.admin,
+        lastSeen: contact?.lastActiveAt ?? 0
+      })
+    }
+    const { text } = renderMemberCards({ ownerName: this.ownerName(), members: rendered })
+    return text
   }
 
   /**
@@ -1770,6 +1981,38 @@ export class WhatsAppBridge implements IWhatsAppService {
     }
     this.styleCache.set(jid, { at: Date.now(), block })
     return block
+  }
+
+  /**
+   * Token-bounded selection: pick the candidate lines, then walk them
+   * newest-first and keep only what fits a rough per-line budget, so the agent
+   * opens the chat with the *conversation*, not a log dump. The transcript file
+   * remains the byte-complete fallback (the prompt names it explicitly).
+   *
+   * Budget constants: each rendered line ~150 tokens after the 600-char clip —
+   * the clip dominates, so this is stable across chat shapes. Overshooting is
+   * cheaper than undershooting (a too-small seed reads as amnesia), but unbounded
+   * was the actual bug, so we hold the sum of line-tokens under a fixed ceiling.
+   */
+  private selectBudgeted(
+    rows: readonly WaContextMessage[],
+    opts: { currentId?: string; lastSeen?: number; seedDepth: number; maxDelta: number }
+  ): ReturnType<typeof selectContextLines> {
+    const base = selectContextLines(rows, opts)
+    if (base.lines.length === 0) return base
+    // ~150 tokens/line capped at the whole selection: walk newest-first, keep
+    // the front of the array (= newest, since spliced with slice(-N)).
+    const LINE_TOKENS = 150
+    const MAX_SEED_TOKENS = 6000
+    let used = 0
+    const kept: WaContextMessage[] = []
+    for (let i = base.lines.length - 1; i >= 0; i--) {
+      const cost = Math.min(LINE_TOKENS, Math.max(20, tokenService.countText(base.lines[i]!.content)))
+      if (used + cost > MAX_SEED_TOKENS) break
+      kept.unshift(base.lines[i]!)
+      used += cost
+    }
+    return { ...base, lines: kept, omitted: base.omitted + (base.lines.length - kept.length) }
   }
 
   /**
@@ -2181,8 +2424,10 @@ export class WhatsAppBridge implements IWhatsAppService {
     if (!('taskId' in ev)) return
     const jid = this.taskChat.get(ev.taskId)
     if (jid === undefined) return
+    const probe = this.probes.findByTaskId(ev.taskId)
+    const taskId = ev.taskId
 
-    if (ev.type !== 'done' && ev.type !== 'error') this.bumpWatchdog(ev.taskId)
+    if (ev.type !== 'done' && ev.type !== 'error') this.bumpWatchdog(taskId)
 
     // Keep the turn's token budget so `/context` can answer between turns — this is
     // the only place the figures the agent actually budgets against cross the bus.
@@ -2199,10 +2444,18 @@ export class WhatsAppBridge implements IWhatsAppService {
         mcp: ev.mcp,
         at: Date.now()
       })
+      if (probe) {
+        probeContextBreakdown(probe, ev)
+      }
       if (this.contextByJid.size > MAX_STYLE_CACHE) {
         const oldest = this.contextByJid.keys().next().value
         if (oldest !== undefined) this.contextByJid.delete(oldest)
       }
+      return
+    }
+
+    if (ev.type === 'usage' && probe) {
+      probeProviderUsage(probe, ev)
       return
     }
 
@@ -2219,12 +2472,19 @@ export class WhatsAppBridge implements IWhatsAppService {
         })
         this.capturePending.set(key, pending)
       }
+      if (probe) probeToolResult(probe, ev.toolId, typeof ev.result === 'string' ? ev.result : null, ev.isError, ev.images)
       return
     }
 
     if (ev.type === 'tool_call') {
+      if (probe) probeToolCall(probe, ev.toolId, ev.name)
       // Discard intermediate working narration so only the final answer after tool completion is delivered
-      this.taskBuf.set(ev.taskId, '')
+      this.taskBuf.set(taskId, '')
+      return
+    }
+
+    if (ev.type === 'tool_result') {
+      if (probe) probeToolResult(probe, ev.toolId, typeof ev.result === 'string' ? ev.result : null, ev.isError, ev.images)
       return
     }
 
@@ -2238,13 +2498,42 @@ export class WhatsAppBridge implements IWhatsAppService {
         )
       }
     } else if (ev.type === 'done') {
-      const buffered = (this.taskBuf.get(ev.taskId) ?? '').trim()
+      const buffered = (this.taskBuf.get(taskId) ?? '').trim()
       const finalText = buffered || contactStopNotice(ev.reason) || ''
       this.recordTurnSuccess(jid)
-      void this.deliverReply(ev.taskId, jid, finalText).finally(() => this.finishTask(ev.taskId))
+      if (probe) {
+        probe.delivered = isNoReply(finalText) ? false : true
+        markProbeTerminal(probe, 'done')
+        drainPendingTools(probe)
+      }
+      void this.deliverReply(taskId, jid, finalText).finally(() => {
+        // After the reply is actually delivered, run a lightweight extraction
+        // that distills durable facts about the counterparty. Fire-and-forget —
+        // a failed extraction never blocks anything and logs its own reason.
+        if (!isNoReply(finalText) && this.deps.provider && this.deps.identity) {
+          const userLine = this.taskOriginal.get(taskId) ?? ''
+          if (userLine.trim().length > 0) {
+            void captureFromTurn({
+              jid,
+              waId: undefined,
+              userLine,
+              agentReply: finalText,
+              provider: this.deps.provider,
+              identity: this.deps.identity,
+              ...(this.deps.memoryBook ? { memoryBook: this.deps.memoryBook } : {}),
+              existingProfile: this.deps.identity?.getProfile(`whatsapp#${jid}`)
+            }).catch((err) => log.warn('whatsapp capture pass failed', redactJid(jid), err))
+          }
+        }
+        this.finishTask(taskId)
+      })
     } else if (ev.type === 'error') {
       this.recordTurnFailure(jid, ev.message)
-      void this.deliverReply(ev.taskId, jid, CONTACT_ERROR_MESSAGE).finally(() => this.finishTask(ev.taskId))
+      if (probe) {
+        markProbeTerminal(probe, 'error')
+        drainPendingTools(probe)
+      }
+      void this.deliverReply(taskId, jid, CONTACT_ERROR_MESSAGE).finally(() => this.finishTask(taskId))
     }
   }
 
@@ -2285,6 +2574,11 @@ export class WhatsAppBridge implements IWhatsAppService {
         recoverable: true
       })
       this.recordTurnFailure(jid, 'turn stalled (no progress)')
+      const staleProbe = this.probes.findByTaskId(taskId)
+      if (staleProbe) {
+        markProbeTerminal(staleProbe, 'watchdog')
+        drainPendingTools(staleProbe)
+      }
       try {
         this.chat.cancel(taskId)
       } catch {
@@ -2346,7 +2640,10 @@ export class WhatsAppBridge implements IWhatsAppService {
       // The edit keeps the PLACEHOLDER's id — that is the message the chat shows.
       this.trackSent(ph.id)
       if (res.id) this.trackSent(res.id)
-      this.emitMessage({ jid, direction: 'outbound', text: first, createdAt: Date.now(), byAgent: true, waId: ph.id }, ph.id)
+      this.emitMessage(
+        { jid, direction: 'outbound', text: first, createdAt: Date.now(), byAgent: true, authorKind: 'agent', waId: ph.id },
+        ph.id
+      )
       for (let i = 1; i < chunks.length; i++) {
         const c = chunks[i]
         if (c) await this.send(jid, c)
@@ -2481,8 +2778,9 @@ export class WhatsAppBridge implements IWhatsAppService {
   private async send(
     jid: string,
     text: string,
-    opts: { replyTo?: string; replyToSender?: string } = {}
+    opts: { replyTo?: string; replyToSender?: string; origin?: 'agent' | 'owner' } = {}
   ): Promise<boolean> {
+    const origin = opts.origin ?? 'agent'
     const body = text.trim()
     if (!body) return false
     if (!this.isConnected() || !this.runtime) {
@@ -2497,7 +2795,7 @@ export class WhatsAppBridge implements IWhatsAppService {
       const res = await this.runtime.send({
         recipient: jid,
         message: c,
-        origin: 'agent',
+        origin,
         // Only the first chunk quotes; the rest follow it.
         ...(i === 0 && opts.replyTo ? { replyTo: opts.replyTo, ...(opts.replyToSender ? { replyToSender: opts.replyToSender } : {}) } : {})
       })
@@ -2510,7 +2808,15 @@ export class WhatsAppBridge implements IWhatsAppService {
       // The Go bridge turns "@<number>" tokens into real, notifying mentions.
       if (mentions.length > 0) logEvent('whatsapp', 'outbound.mentions', { jid: redactJid(jid), count: mentions.length }, 'debug')
       this.emitMessage(
-        { jid, direction: 'outbound', text: c, createdAt: Date.now(), byAgent: true, ...(res.id ? { waId: res.id } : {}) },
+        {
+          jid,
+          direction: 'outbound',
+          text: c,
+          createdAt: Date.now(),
+          byAgent: origin === 'agent',
+          authorKind: origin,
+          ...(res.id ? { waId: res.id } : {})
+        },
         res.id
       )
     }
@@ -2600,7 +2906,8 @@ export class WhatsAppBridge implements IWhatsAppService {
     return rows.filter((m) => (m.content ?? '').trim() !== THINKING_TEXT).map((m) => {
       const media = mapMediaKind(m.mediaType)
       const caption = m.content || ''
-      const byAgent = m.fromMe && this.authorOfRow(m, legacy) === 'agent'
+      const author = this.authorOfRow(m, legacy)
+      const byAgent = author === 'agent'
       let text = caption
       if (group) {
         const who = this.groupSpeakerLabel(m, jid)
@@ -2608,11 +2915,17 @@ export class WhatsAppBridge implements IWhatsAppService {
         // stays attributable; a bare media message shows "Name:" + the chip.
         text = caption ? `${who}: ${caption}` : media ? `${who}:` : ''
       }
+      // Sender attribution persisted at write time (v39): contact rows carry the
+      // sender JID/name so a restart needs no re-resolution. Owner/agent rows
+      // carry their authored kind for the UI badge without inference.
+      const senderJid = m.fromMe ? undefined : m.sender
       return {
         jid,
         direction: m.fromMe ? ('outbound' as const) : ('inbound' as const),
         text,
         createdAt: m.timestamp || Date.now(),
+        authorKind: author,
+        ...(senderJid ? { senderJid: senderJid.includes('@') ? senderJid : this.resolveGroupSender(jid, senderJid) } : {}),
         ...(byAgent ? { byAgent: true } : {}),
         ...(m.id ? { waId: m.id } : {}),
         ...(media ? { media } : {}),
@@ -2684,13 +2997,21 @@ export class WhatsAppBridge implements IWhatsAppService {
     return this.statusValue === 'connected' && this.runtime !== null && this.runtime.isRunning()
   }
 
+  /**
+   * Owner-authored text sent through the WhatsApp workspace (desktop composer).
+   * NOTE: this is NOT the agent relay path — an owner relay is an owner
+   * instruction to the agent, and the reply the agent then produces is agent-origin,
+   * which is what the interface contract wants (the contact must not read it as the
+   * owner typing).
+   */
   async sendMessage(jid: string, text: string, opts: { replyTo?: string } = {}): Promise<boolean> {
     const body = text.trim()
     if (!body) return false
     const resolved = normalizeJid(jid)
     const replyToSender = opts.replyTo ? this.recentSenders.get(opts.replyTo) : undefined
     return this.send(resolved, this.withSignature(body), {
-      ...(opts.replyTo ? { replyTo: opts.replyTo, ...(replyToSender ? { replyToSender } : {}) } : {})
+      ...(opts.replyTo ? { replyTo: opts.replyTo, ...(replyToSender ? { replyToSender } : {}) } : {}),
+      origin: 'owner'
     })
   }
 
@@ -2822,7 +3143,7 @@ export class WhatsAppBridge implements IWhatsAppService {
       const info = await this.runtime.groupInfo(gjid)
       if (!info) return
       this.groupInfoCache.set(gjid, info)
-      this.upsertGroupContact(gjid, info.subject, info.count)
+      this.upsertGroupContact(gjid, info.subject, info.count, undefined, JSON.stringify(info))
       this.emitContacts()
     } catch (err) {
       log.warn('group info refresh failed', err)
@@ -2886,7 +3207,7 @@ export class WhatsAppBridge implements IWhatsAppService {
     if (isGroupJid(resolved) || isBroadcastJid(resolved)) return
     const meta = jidMeta(resolved)
     const existing = this.contactMap.get(resolved)
-    const keptName = existing?.name && !isNumericName(existing.name) ? existing.name : undefined
+    const keptName = keptRealName(existing?.name)
     const cleanName = name && !isNumericName(name) ? name : undefined
     const finalName = cleanName || keptName || this.computeDisplay(resolved, meta.isLid ? undefined : meta.display)
     const contact: WhatsAppContact = {
@@ -2908,13 +3229,24 @@ export class WhatsAppBridge implements IWhatsAppService {
     this.emitContacts()
   }
 
-  private upsertGroupContact(groupJid: string, subject?: string, participantCount?: number, lastActiveAt?: number): boolean {
+  private upsertGroupContact(
+    groupJid: string,
+    subject?: string,
+    participantCount?: number,
+    lastActiveAt?: number,
+    rosterJson?: string
+  ): boolean {
     if (!isGroupJid(groupJid)) return false
     const existing = this.contactMap.get(groupJid)
     // A group is INACTIVE (held) by default (paused ⇔ not active) so the agent
     // stays silent until summoned. A NEW group starts held.
     if (!existing && !this.paused.has(groupJid)) this.paused.add(groupJid)
     const name = subject?.trim() || existing?.name || 'Group chat'
+    // Roster: prefer fresh JSON from this call, else reuse whatever the last
+    // refresh cached, so a periodic contact re-sync (subject/name only) never
+    // wipes the roster the attribution index rehydrates from.
+    const cached = this.groupInfoCache.get(groupJid)
+    const roster: string | undefined = rosterJson ?? (cached ? JSON.stringify(cached) : existing?.rosterJson)
     const contact: WhatsAppContact = {
       jid: groupJid,
       name,
@@ -2924,7 +3256,8 @@ export class WhatsAppBridge implements IWhatsAppService {
       quarantined: this.quarantined.has(groupJid),
       kind: 'group',
       participantCount: participantCount ?? existing?.participantCount,
-      display: participantCount ? `${participantCount} members` : existing?.display ?? 'Group'
+      display: participantCount ? `${participantCount} members` : existing?.display ?? 'Group',
+      ...(roster ? { rosterJson: roster } : {})
     }
     this.contactMap.set(groupJid, contact)
     this.persistContact(contact)
@@ -2942,7 +3275,7 @@ export class WhatsAppBridge implements IWhatsAppService {
     const jid = normalizeJid(rawJid)
     if (!isLidJid(jid)) return false
     const existing = this.contactMap.get(jid)
-    const keptName = existing?.name && !isNumericName(existing.name) ? existing.name : undefined
+    const keptName = keptRealName(existing?.name)
     const cleanStore = storeName && !isNumericName(storeName) ? storeName.trim() : undefined
     const name = cleanStore || keptName || this.computeDisplay(jid)
     const at = lastActiveAt || existing?.lastActiveAt || Date.now()
@@ -3000,9 +3333,7 @@ export class WhatsAppBridge implements IWhatsAppService {
   }
 
   private computeDisplay(jid: string, name?: string): string {
-    const n = name?.trim()
-    if (n && !isNumericName(n)) return n
-    return displayJid(jid)
+    return computeContactDisplay(jid, name)
   }
 
   // ── persistence + bus emits ──────────────────────────────────────────────────
@@ -3202,179 +3533,3 @@ function redactJid(jid: string): string {
   return `***${user.slice(-3)}${host}`
 }
 
-/** Normalize the bridge's `media_type` string into our display kind (or
- *  undefined for a plain-text message). */
-function mapMediaKind(mediaType: string): WhatsAppMediaKind | undefined {
-  switch ((mediaType || '').toLowerCase()) {
-    case 'image':
-      return 'image'
-    case 'video':
-    case 'gif':
-      return 'video'
-    case 'audio':
-    case 'ptt':
-    case 'voice':
-      return 'audio'
-    case 'document':
-      return 'document'
-    case 'sticker':
-      return 'sticker'
-    default:
-      return undefined
-  }
-}
-
-/** "a photo", "a voice note", "a GIF", … for a bridge media type. */
-function mediaArticle(kind: string): string {
-  switch (kind) {
-    case 'image':
-      return 'a photo'
-    case 'audio':
-    case 'ptt':
-      return 'a voice note'
-    case 'gif':
-      return 'a GIF'
-    case 'sticker':
-      return 'a sticker'
-    case 'video':
-      return 'a video'
-    case 'document':
-      return 'a document'
-    default:
-      return `a ${kind}`
-  }
-}
-
-/**
- * One still frame (PNG) of a video, GIF or (animated) sticker, via ffmpeg, so a
- * vision model can SEE what was sent. Null when ffmpeg is missing or fails —
- * callers then fall back to describing the attachment.
- */
-function extractStillFrame(input: string): Promise<Buffer | null> {
-  return new Promise((resolve) => {
-    const out = `${input}.still.png`
-    execFile(
-      'ffmpeg',
-      ['-y', '-loglevel', 'error', '-i', input, '-frames:v', '1', '-vf', 'scale=min(1024\\,iw):-2', out],
-      { timeout: 20_000 },
-      (err) => {
-        if (err) {
-          resolve(null)
-          return
-        }
-        readFile(out).then(
-          (b) => resolve(b.length > 0 ? b : null),
-          () => resolve(null)
-        )
-      }
-    )
-  })
-}
-
-/** True when a "name" is really just a phone number / digits, not a real name. */
-function isNumericName(name: string): boolean {
-  const s = (name ?? '').trim()
-  if (!s) return true
-  return /^[+\d\s().-]+$/.test(s)
-}
-
-const FORWARDABLE_DOC_MIME =
-  /^(application\/pdf|text\/|application\/(json|xml|javascript|typescript|x-yaml|yaml|x-sh)|application\/[a-z0-9.+-]*\+(json|xml))/i
-
-/** Whether a document should be forwarded to the model (PDF/text-like only). */
-function isForwardableWhatsAppDoc(mime: string, name: string): boolean {
-  const m = mime.split(';')[0]?.trim().toLowerCase() ?? ''
-  if (m) return FORWARDABLE_DOC_MIME.test(m)
-  return /\.(pdf|txt|md|csv|json|xml|ya?ml|log|tsv)$/i.test(name || '')
-}
-
-/** Guess a mime type for VIEWING a downloaded attachment — covers image, video,
- *  audio and common document types, falling back to the media kind. */
-function guessMediaMime(fileName: string, kind?: WhatsAppMediaKind): string {
-  const ext = (fileName.split('.').pop() ?? '').toLowerCase()
-  const map: Record<string, string> = {
-    jpg: 'image/jpeg',
-    jpeg: 'image/jpeg',
-    png: 'image/png',
-    webp: 'image/webp',
-    gif: 'image/gif',
-    mp4: 'video/mp4',
-    webm: 'video/webm',
-    mov: 'video/quicktime',
-    '3gp': 'video/3gpp',
-    mkv: 'video/x-matroska',
-    ogg: 'audio/ogg',
-    opus: 'audio/ogg',
-    mp3: 'audio/mpeg',
-    m4a: 'audio/mp4',
-    aac: 'audio/aac',
-    wav: 'audio/wav',
-    amr: 'audio/amr',
-    pdf: 'application/pdf',
-    txt: 'text/plain',
-    csv: 'text/csv',
-    json: 'application/json',
-    doc: 'application/msword',
-    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    xls: 'application/vnd.ms-excel',
-    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    ppt: 'application/vnd.ms-powerpoint',
-    pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-    zip: 'application/zip'
-  }
-  if (map[ext]) return map[ext]
-  switch (kind) {
-    case 'image':
-      return 'image/jpeg'
-    case 'video':
-      return 'video/mp4'
-    case 'audio':
-      return 'audio/ogg'
-    case 'sticker':
-      return 'image/webp'
-    default:
-      return 'application/octet-stream'
-  }
-}
-
-/** Coarse media kind from a mime type (for a row we couldn't look up). */
-function kindFromMime(mime: string): WhatsAppMediaKind {
-  if (mime.startsWith('image/')) return 'image'
-  if (mime.startsWith('video/')) return 'video'
-  if (mime.startsWith('audio/')) return 'audio'
-  return 'document'
-}
-
-/** Guess a mime type from a filename (defaulting sensibly for images/docs). */
-function guessMime(fileName: string, isImage: boolean): string {
-  const ext = (fileName.split('.').pop() ?? '').toLowerCase()
-  const map: Record<string, string> = {
-    jpg: 'image/jpeg',
-    jpeg: 'image/jpeg',
-    png: 'image/png',
-    webp: 'image/webp',
-    gif: 'image/gif',
-    pdf: 'application/pdf',
-    txt: 'text/plain',
-    md: 'text/markdown',
-    csv: 'text/csv',
-    json: 'application/json'
-  }
-  return map[ext] ?? (isImage ? 'image/jpeg' : 'application/octet-stream')
-}
-
-/** Split into ≤max UTF-16 chunks without splitting a surrogate pair. */
-function chunkByCodepoints(text: string, max: number): string[] {
-  if (text.length <= max) return text ? [text] : []
-  const chunks: string[] = []
-  let current = ''
-  for (const ch of text) {
-    if (current.length + ch.length > max) {
-      chunks.push(current)
-      current = ''
-    }
-    current += ch
-  }
-  if (current) chunks.push(current)
-  return chunks
-}
