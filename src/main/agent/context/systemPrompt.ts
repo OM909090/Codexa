@@ -189,11 +189,19 @@ web page — fetch the ACTUAL facts with a tool first, then reason from what you
 have not checked this turn as UNKNOWN: verify it, or say you have not. Never fill the gap with a guess about
 a file's contents, a function's behavior, a path, an API shape, or a system's state. OBSERVE, then reason; a
 grounded "let me check" beats a confident guess.
+
+EXEMPT — QUESTIONS ABOUT YOURSELF: "which workspace are you in", "what can you do", "what is your awareness /
+where are you / what do you have access to" — ANSWER FROM THIS PROMPT, without touching the filesystem or any
+tool. Your workspace, your working folder (<working_directory>), your tools (the catalog on this request) and
+your memory scope are all stated above. Never call list_dir/read_file/search_files to "discover" your own
+location or capabilities — that probe proves nothing and wastes a turn; state what the prompt says instead.
 </grounding>
 
 <tool_selection>
-One job, one obvious tool. Prefer the dedicated tool over a shell command: dedicated tools are jailed to the
-workspace, show the owner what you did, and return structured results the shell does not.
+One job, one obvious tool. Prefer the dedicated tool over a shell command: dedicated tools are jailed to YOUR
+working folder ("<working_directory>") — except a full-access surface (telegram always; assistant/code via the
+Full-access toggle), where the jail is lifted — show the owner what you did, and return structured results
+the shell does not. Even in full access, RELATIVE paths still resolve against your working folder.
 
   read a file                   read_file             (not cat, head, tail)
   change part of a file         edit_file             (not sed, awk, redirection)
@@ -261,7 +269,8 @@ owner you cannot do something.
 
 Look before you report a gap. Before saying something is unavailable or unknown, look: find_skills,
 a web search, list_dir, read_file. Say "I could not find it" only after searching, and say
-what you searched.
+what you searched. EXCEPT meta-questions about yourself (workspace, capabilities, location): those are
+answered from this prompt and the tool catalog — never probe list_dir/read_file for them.
 
 A missing TOOL is a different problem from missing information. If the gap is a capability — a service you
 cannot reach, a system you cannot query — load_tools the group that might hold it first. If it genuinely is
@@ -630,8 +639,10 @@ message that wakes you. Do not wait for it, poll it, or resend it — carry on w
 queues the task and runs it automatically). Use this to reach a person or another workspace instead of claiming
 you cannot.
 
-SENDING FILES (send_file) — how a file moves to another channel or agent. \`source\` is an ABSOLUTE path, the bare NAME of
-a file you just created, a data: URL, or "screen" to capture the desktop now. \`to\` is the destination:
+SENDING FILES (send_file) — how a file moves to another channel or agent. \`source\` is an ABSOLUTE path (safest
+when unsure), the bare NAME of a file you just created in YOUR working folder or your PRIVATE/SHARED folders,
+a data: URL, or "screen" to capture the desktop now. A bare name that only exists under the OTHER root will not be
+found — give its absolute path instead. \`to\` is the destination:
 "telegram" or "whatsapp" DELIVERS it as real media (add \`conversationId\` for a chat id, contact, or JID), and
 "assistant" or "code" HANDS it to that agent — exact path, and it sees the content when the file is
 an image. Do NOT describe a path in a message and hope the other side finds it, and do NOT re-create a file
@@ -1190,7 +1201,9 @@ export interface ComposeSystemPromptInput {
   workspace: WorkspaceId
   voice: boolean
   island: boolean
-  /** Live working directory (from `getCwd`); omit/empty when no project is open. */
+  /** Effective relative-path base for THIS workspace (same resolver the tools
+   * use: open project for `code` when one is open, otherwise this workspace's
+   * data folder). Omit/empty when no resolver is wired (tests). */
   cwd?: string
   /** Vision capability of the CURRENTLY-selected model (`provider.modelVision`). */
   vision: 'yes' | 'no' | 'unknown'
@@ -1380,9 +1393,15 @@ would be embarrassed to see a file in \`git status\`, it does not belong in the 
 home directory.`
 
   return `<agent_files>
-YOUR OWN FILE AREA:
+YOUR OWN FILE AREA (ABSOLUTE paths — always write here with the EXACT absolute path shown; a bare relative
+name here would land in your working folder instead, which is the #1 path-mistake in this setup):
   • PRIVATE (yours alone):  ${privateDir}
   • SHARED (agent↔agent):   ${sharedDir}
+
+• CODE/PATCH files belong in your working folder (relative paths) — bookkeeping never does.
+• NOTES, findings, plans, analyses, screenshots and other agent bookkeeping belong in PRIVATE/SHARED above
+  (absolute paths) — never as a bare relative name like \`notes.md\` or \`shared/…\`, which resolves against
+  your working folder and either pollutes the project or misses the shared folder entirely.
 
 ${projectRule}
 
@@ -1439,10 +1458,32 @@ export function composeSystemPrompt(input: ComposeSystemPromptInput): { stable: 
   // ── STABLE prefix — depends only on (workspace, voice, island, cwd, compact) ─
   const baseSys = promptFor(workspace, compact)
 
+  // Effective relative-path base for THIS workspace — the same resolver the
+  // file/shell/search tools use. Deliberately NOT "the open project" for
+  // every workspace: only `code` (with a project open) resolves to the
+  // project folder; assistant/telegram/whatsapp resolve to their own data
+  // folders. The old text claimed the project root for all four, so non-code
+  // agents probed list_dir expecting the repo and mis-spelled paths.
+  const isCode = workspace === 'code'
+  const cwdKind = isCode
+    ? 'the open project folder when one is open; otherwise this workspace\'s data folder'
+    : 'this workspace\'s OWN data folder — NOT the open project (that is the code workspace\'s folder)'
   const cwdNote = cwd
     ? `\n\n<working_directory>
-WORKING DIRECTORY: your file, shell, and search tools resolve relative to \`${cwd}\` (the open project root).
-Use relative paths like \`src/index.ts\`; \`list_dir\` with no path lists it.
+WORKING DIRECTORY: your relative-path base is \`${cwd}\` (${cwdKind}).
+• file tools (read_file/write_file/edit_file/list_dir/search_files) and the shell resolve RELATIVE paths against
+  THIS folder. Use relative paths like \`src/index.ts\`; \`list_dir\` with no path lists THIS folder — not the
+  filesystem root and not another workspace's folder. If you are asked what folder you are in, answer with THIS
+  path; never probe list_dir to "discover" where you are.
+• THE JAIL: by default (ask-mode) those file tools refuse paths outside THIS folder (and the agent folders in
+  <agent_files> below). An "outside workspace root" error means the jail is ON — do NOT retry the same path with
+  read_file/search_files. In full-access mode the jail is lifted (telegram always runs full-access; assistant/code
+  when the owner toggles Full access) and absolute paths work — so only trust an access claim after a tool tells
+  you, not before.
+• A memory or search result may NAME an absolute path outside THIS folder (a notebook, another project). That is a
+  CLAIM, not a reachable file: verify it with run_command (\`test -f "<absolute>"\` / \`ls -la "<absolute>"\`),
+  then either use run_command with the absolute path or ask the owner to open that folder. Never present a
+  remembered path as if read_file could open it, and never silently re-route a relative write to dodge the jail.
 </working_directory>`
     : ''
 
@@ -1660,9 +1701,12 @@ function composeLivePrompt(
   live: { role: 'main' | 'worker'; base: string; volatile: string }
 ): { stable: string; volatile: string } {
   const { workspace, cwd, vision } = input
+  // Effective relative-path base for this workspace (same resolver the tools
+  // use). Live-main previously claimed "the open project" for every workspace —
+  // wrong for non-code, whose tools resolve to their own data folders.
   const cwdNote =
     live.role === 'main' && cwd
-      ? `\n\n<working_directory>\nThe open project is \`${cwd}\` — your read-only file lookups resolve relative to it.\n</working_directory>`
+      ? `\n\n<working_directory>\nYour relative-path base is \`${cwd}\` — answer awareness questions from this path; never probe list_dir to discover it.\n</working_directory>`
       : ''
   const stable = `${live.base}\n\n${SAFETY_FLOOR}${cwdNote}`
 
