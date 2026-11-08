@@ -535,5 +535,71 @@ describe('Unified Knowledge & Memory Tools Suite', () => {
       }, new AbortController().signal)
       expect(fakeWm.notesFor('assistant#task-1')).toBe('')
     })
+    it('remember_contact stages multi-field writes and auto-applies single-field callThem', async () => {
+      const staged: Array<{ scope: string; patch: Record<string, string>; id: string }> = []
+      const accepted: Array<{ scope: string; id: string }> = []
+      const fakeIdentity = {
+        contextFor: () => '',
+        getProfile: () => null,
+        listMemories: () => [],
+        getOwner: () => ({}),
+        updateProfile: () => {
+          throw new Error('direct writes are not permitted for remember_contact')
+        },
+        addMemory: () => ({}),
+        removeMemory: () => false,
+        forget: () => {},
+        forgetProfile: () => false,
+        stageProfileWrite: (scope: string, patch: Record<string, string>, provenance: string) => {
+          const id = `staged:${staged.length + 1}`
+          staged.push({ scope, patch, id })
+          return id
+        },
+        acceptStagedWrite: (scope: string, stagedId: string) => {
+          accepted.push({ scope, id: stagedId })
+          return { ...staged.find((s) => s.id === stagedId)!.patch, scope }
+        },
+        rejectStagedWrite: () => true,
+        listStagedWrites: () => [],
+        forgetScope: () => 0
+      } as never
+      const tools = createMemoryTools({ identity: fakeIdentity })
+      const remember = tools.find((t) => t.name === 'remember_contact')!
+      // Single callThem → auto-applied (staged then immediately accepted).
+      const r1 = await remember.run({ __workspace: 'whatsapp', __conversationId: 'alice@s.whatsapp.net', callThem: 'Alice' }, new AbortController().signal)
+      expect(r1.text).toContain('callThem: Alice')
+      expect(accepted).toEqual([{ scope: 'whatsapp#alice@s.whatsapp.net', id: 'staged:1' }])
+      // Multi-field → staged, NOT applied.
+      const r2 = await remember.run({ __workspace: 'whatsapp', __conversationId: 'bob@s.whatsapp.net', relation: "Om's designer", notes: 'Prefers concise updates' }, new AbortController().signal)
+      expect(r2.text).toContain('Staged for owner review')
+      expect(staged.find((s) => s.id === 'staged:2')?.scope).toBe('whatsapp#bob@s.whatsapp.net')
+      expect(accepted).toHaveLength(1)
+    })
+
+    it('update_contact_book writes directly to the scoped book with agent provenance', async () => {
+      const written: Array<Record<string, unknown>> = []
+      const fakeBook = {
+        ensureBook: () => ({ id: 'book-1', slug: 'book-for-x', title: 'Book for x', kind: 'collection' }),
+        ensureChapter: () => ({ id: 'ch-1', title: 'General' }),
+        addEntry: (input: Record<string, unknown>) => {
+          written.push(input)
+          return { id: 'entry:1', ...input }
+        }
+      } as unknown as IMemoryBookService
+      const tools = createMemoryTools({ memoryBook: fakeBook })
+      const update = tools.find((t) => t.name === 'update_contact_book')!
+      const res = await update.run({
+        __workspace: 'whatsapp',
+        __conversationId: 'alice@s.whatsapp.net',
+        title: 'Moved to Bengaluru next week',
+        kind: 'commitment',
+        importance: 0.8
+      }, new AbortController().signal)
+      expect(res.text).toContain('Filed')
+      expect(written).toHaveLength(1)
+      expect(written[0]!.scope).toBe('whatsapp#alice@s.whatsapp.net')
+      expect(written[0]!.recordKind).toBe('commitment')
+      expect(String(written[0]!.provenance)).toContain('alice@s.whatsapp.net')
+    })
   })
 })

@@ -798,50 +798,134 @@ export function createMemoryTools(deps: MemoryToolsDeps): Tool[] {
       }
     })
   }
-  // ── 5. remember_contact ──────────────────────────────────────────────────
-  if (deps.identity) {
-    const ident = deps.identity
+  // ── 5b. update_contact_book (WhatsApp-only scoped book write) ─────────────
+  // Direct-but-scoped library write for the CURRENT conversation's contact or
+  // group. Visible immediately in the Learning tab TOC (books + recent entries);
+  // unlike remember_contact this does NOT stage — book content is the low-risk,
+  // high-utility tier (design R3c). Undo path = the Learning tab Forget button.
+  if (deps.memoryBook) {
+    const book = deps.memoryBook
     tools.push({
-      name: 'remember_contact',
+      name: 'update_contact_book',
       description:
-        'Save or update learned information about the person in this conversation (their name, what they prefer to be called, ' +
-        'their relationship to your owner, their preferences, behavioral traits, and key facts). ' +
-        'Use this to continuously learn about this private WhatsApp user as you converse with them, so you remember their ' +
-        'style and background across sessions.',
-      workspaces: ['whatsapp', 'telegram', 'assistant'],
+        'Write ONE durable fact/update into the per-contact (or per-group) memory book for THIS conversation. ' +
+        'One call = one entry. Use \`kind\` = fact|preference|commitment|decision. The owner can see what you write in the Learning tab. ' +
+        'Do NOT duplicate what remember_contact stages; this tool is for book-structured detail, not the profile header.',
+      workspaces: ['whatsapp'],
       destructive: false,
       parallelSafe: false,
       timeoutMs: 5_000,
       inputSchema: {
         type: 'object',
         properties: {
-          name: { type: 'string', description: 'The contact’s real or preferred full name.' },
-          callThem: { type: 'string', description: 'What to call them (nickname or formal title).' },
-          relation: { type: 'string', description: 'Relationship to the owner (e.g. "brother", "client", "designer on team").' },
-          notes: { type: 'string', description: 'Learned facts, behavior patterns, preferences, or important notes about this user.' }
+          title: { type: 'string', description: 'The fact, stated once, ≤120 chars.' },
+          detail: { type: 'string', description: 'Optional narrow evidence/context, ≤240 chars.' },
+          kind: { type: 'string', enum: ['fact', 'preference', 'commitment', 'decision'], description: 'Nature of the entry (default fact).' },
+          importance: { type: 'number', description: '0–1; higher shows first in the TOC (default 0.5).' }
+        },
+        required: ['title']
+      },
+      async run(input): Promise<ToolResult> {
+        const { conversationId } = resolveScope(input)
+        const scope = conversationId ? `whatsapp#${conversationId}` : undefined
+        if (!scope) {
+          return { text: 'update_contact_book needs a per-conversation scope; none resolved for this turn.', isError: true }
+        }
+        const title = typeof input.title === 'string' ? input.title.trim() : ''
+        if (!title) return { text: 'Provide a non-empty `title`.', isError: true }
+        if (title.length > 120) return { text: '`title` too long — keep it ≤ 120 chars; use `detail`.', isError: true }
+        const kind = (typeof input.kind === 'string' ? input.kind.trim().toLowerCase() : 'fact') as 'fact' | 'preference' | 'commitment' | 'decision'
+        const safeKind = ['fact', 'preference', 'commitment', 'decision'].includes(kind) ? kind : 'fact'
+        try {
+          const cfg = book.ensureBook(scope, `Book for ${conversationId}`, {
+            kind: 'collection',
+            summary: 'Auto-filed from this chat by the assistant.'
+          })
+          const ch = book.ensureChapter(cfg.id, 'General')
+          const entry = book.addEntry({
+            scope,
+            chapterId: ch.id,
+            title,
+            detail: typeof input.detail === 'string' && input.detail.trim() ? input.detail.trim().slice(0, 240) : undefined,
+            provenance: `agent:turn:${conversationId}`,
+            confidence: 0.8,
+            importance:
+              typeof input.importance === 'number' ? Math.min(1, Math.max(0, input.importance)) : 0.5,
+            recordKind: safeKind
+          })
+          return {
+            text: `Filed [${scope}] ${safeKind}: ${entry.title} (id=${entry.id}). Written to this chat's book; owner can see it in the Learning tab.`
+          }
+        } catch (err) {
+          return { text: `Failed to update the contact book: ${err instanceof Error ? err.message : String(err)}`, isError: true }
+        }
+      }
+    })
+  }
+  // ── 5. remember_contact (staged for owner review) ───────────────────────────
+  // Writes land in the staged-writes queue (identity `stageProfileWrite`), NOT
+  // the live profile — the owner approves or rejects each in the WhatsApp
+  // Learning tab (acceptStagedWrite/rejectStagedWrite). Auto-apply ONLY a
+  // single-field callThem/language delta (design R3c, O1); everything else —
+  // any multi-field or interpretive patch — is staged.
+  if (deps.identity) {
+    const ident = deps.identity
+    tools.push({
+      name: 'remember_contact',
+      description:
+        'Stage a learned fact about the person in THIS conversation for the owner to accept or reject later ' +
+        '(name, how they want to be addressed, relationship to the owner, a preference, a durable trait). ' +
+        'Single-field high-value deltas (what to call them) may apply instantly; everything else reaches the owner first. ' +
+        'Use this freely during the conversation — do NOT wait to be told twice.',
+      workspaces: ['whatsapp'],
+      destructive: false,
+      parallelSafe: false,
+      timeoutMs: 5_000,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: 'Their real or preferred full name.' },
+          callThem: { type: 'string', description: 'How they want to be addressed (nickname/title).' },
+          relation: { type: 'string', description: 'Relationship to the owner (e.g. "brother", "client").' },
+          notes: { type: 'string', description: 'One durable fact or preference about this person.' }
         }
       },
       async run(input): Promise<ToolResult> {
-        const { conversationId, scope } = resolveScope(input)
-        const targetScope = conversationId ? `whatsapp#${conversationId}` : scope
+        const { conversationId } = resolveScope(input)
+        const targetScope = conversationId ? `whatsapp#${conversationId}` : undefined
+        if (!targetScope) {
+          return { text: 'remember_contact needs a per-contact scope; no conversation id was resolved for this turn.', isError: true }
+        }
         try {
           const patch: Record<string, string> = {}
           if (typeof input.name === 'string' && input.name.trim()) patch.name = input.name.trim()
           if (typeof input.callThem === 'string' && input.callThem.trim()) patch.callThem = input.callThem.trim()
           if (typeof input.relation === 'string' && input.relation.trim()) patch.relation = input.relation.trim()
           if (typeof input.notes === 'string' && input.notes.trim()) patch.notes = input.notes.trim()
-
-          const updated = ident.updateProfile(targetScope, patch)
+          const keys = Object.keys(patch)
+          if (keys.length === 0) {
+            return { text: 'Nothing to stage — provide at least one of name, callThem, relation, notes.', isError: true }
+          }
+          // Auto-apply only the single simplest delta (what to call them).
+          if (keys.length === 1 && keys[0] === 'callThem') {
+            // Single-field safe write: stage, then immediately accept through the
+            // staged path so the audit trail is preserved.
+            const id = ident.stageProfileWrite(targetScope, patch, 'agent:remember_contact')
+            const accepted = ident.acceptStagedWrite(targetScope, id)
+            return accepted
+              ? { text: `Applied [${targetScope}] callThem: ${accepted.callThem ?? patch.callThem} (single-field auto-apply).` }
+              : { text: `Staged [${targetScope}] — the owner will confirm.`, }
+          }
+          const id = ident.stageProfileWrite(targetScope, patch, 'agent:remember_contact')
           return {
-            text: `Updated profile for [${targetScope}]: ` +
-              [updated.name && `name: ${updated.name}`, updated.callThem && `call them: ${updated.callThem}`, updated.relation && `relation: ${updated.relation}`, updated.notes && `notes: ${updated.notes}`].filter(Boolean).join('; ')
+            text: `Staged for owner review [${targetScope}]: ` + keys.map((k) => `${k}=${patch[k]}`).join('; ') +
+              `. The owner accepts or rejects it in the WhatsApp Learning tab. stagedId=${id}`
           }
         } catch (err) {
-          return { text: `Failed to update contact profile: ${err instanceof Error ? err.message : String(err)}`, isError: true }
+          return { text: `Failed to stage contact fact: ${err instanceof Error ? err.message : String(err)}`, isError: true }
         }
       }
     })
-
     // ── 6. remember_note ─────────────────────────────────────────────────────
     tools.push({
       name: 'remember_note',

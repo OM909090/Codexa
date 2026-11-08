@@ -4,7 +4,7 @@
  * The registry enforces `visibleIn` (a tool must declare 'whatsapp' to appear or
  * execute). This module is belt-and-braces: even a tool that IS registered for
  * whatsapp must not run if it sits in a prefix family this surface must never
- * invoke (swarm fan-out, inter-agent relay, schedule, desktop control, bulk
+ * invoke (agent fan-out, inter-agent relay, schedule, desktop control, bulk
  * egress, deletion). Every test pins one invariant of the contract.
  */
 import { describe, it, expect } from 'vitest'
@@ -13,7 +13,7 @@ import { dispatchDecision } from '../main/agent/capabilities/whatsappDispatch'
 const W = 'whatsapp'
 
 describe('WhatsApp capability dispatch', () => {
-  it('refuses swarm fan-out on a contact turn', () => {
+  it('refuses agent fan-out on a contact turn', () => {
     for (const name of ['swarm_map', 'swarm_dispatch', 'swarm_note', 'swarm_handoff']) {
       const d = dispatchDecision(name, W)
       expect(d.ok).toBe(false)
@@ -62,7 +62,7 @@ describe('WhatsApp capability dispatch', () => {
       'whatsapp_get_media', 'whatsapp_group_info',
       'read_file', 'search_files', 'list_dir', 'web_search', 'web_fetch',
       'search_memory', 'search_knowledge', 'read_memory_book',
-      'update_notes', 'remember_contact', 'remember_note',
+      'update_notes', 'remember_contact', 'remember_note', 'update_contact_book',
       'create_pdf', 'create_docx'
     ]) {
       expect(dispatchDecision(name, W).ok).toBe(true)
