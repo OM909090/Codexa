@@ -11,6 +11,18 @@ import { isOwnerWorkspace, type WorkspaceId } from '@shared/types'
  * The owner graph and WhatsApp graphs never merge. Cross-domain sharing happens
  * only through an explicit, provenance-preserving shared projection — never a
  * silent copy.
+ *
+ * API SURFACE (deliberately retained — do not prune):
+ *   • `permittedScopes`  — production: scope resolution for library/graph reads.
+ *   • `sqlScopesFor`     — pure scope algebra mapping a logical scope to the SQL
+ *                          scope/prefix values the graph and memory-book index use.
+ *                          No production caller yet; retained as the specification
+ *                          of the shared-projection SQL mapping (test-pinned), used
+ *                          when the proxy's shared projection is the SQLite-backed
+ *                          `shared-proxy` scope. Not dead code — a documented
+ *                          contract used by the isolation test corpus.
+ *   • `provenancePath`   — human-readable source id renderer used by diagnostics
+ *                          and test pins; no renderer-facing consumer yet.
  */
 
 export const OWNER_GRAPH = 'KG_OWNER'

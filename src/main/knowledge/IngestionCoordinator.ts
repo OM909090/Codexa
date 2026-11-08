@@ -200,6 +200,13 @@ export class IngestionCoordinator implements IIngestionCoordinator {
     return assetId
   }
 
+  /**
+   * Retrieve one asset row by id. Kept as the deliberate read counterpart of
+   * `registerAsset`: the multimodal pipeline is registration-only today, so no
+   * consumer extracts or verifies assets, but removing the read would leave
+   * the asset registry write-only — a half-API. Tests exercise it; health
+   * counts depend on its counterpart behaviour.
+   */
   getAsset(assetId: string): Record<string, unknown> | undefined {
     try {
       return this.repo.asset(assetId)

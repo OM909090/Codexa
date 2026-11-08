@@ -125,6 +125,14 @@ export interface IMemoryBookService {
   bootstrap(opts: { workspace: WorkspaceId | string; contactId?: string; groupId?: string }): MemoryLibrary | null
 
   // ── maintenance ────────────────────────────────────────────────────────────
+  /**
+   * Mark an entry as freshly confirmed (refreshes `verified_at`). Kept as a
+   * deliberate part of the service contract: the library is the curated layer,
+   * and expiry-salience ranking needs the "last confirmed by the agent/owner"
+   * signal to avoid recalling stale facts forever. Not currently bound to an
+   * IPC control — verification happens implicitly on re-encounter; this is the
+   * explicit owner/agent primitive for the cases that need it.
+   */
   verifyEntry(id: string): void
   removeScope(scope: string): void
   listRevisions(scope: string, limit?: number): ReturnType<MemoryLibraryRepository['listRevisions']>
