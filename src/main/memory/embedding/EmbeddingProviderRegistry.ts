@@ -13,8 +13,14 @@ const log = createLogger('memory:embed-registry')
  * EMBEDDING PROVIDER REGISTRY
  *
  * Manages the configured cloud embedding provider plus the local fallback.
- * All ingestion, re-indexing, and retrieval pipelines use this registry so
- * the provider can be swapped without touching graph logic.
+ *
+ * STATUS — FUTURE INTEGRATION: no retrieval or ingestion path embeds through
+ * this registry today. Semantic recall in the knowledge graph runs on the
+ * LOCAL embedder; the only live consumers are the `embeddings:test` and
+ * `embeddings:stats` IPC channels (Settings → "Test connection"). The registry
+ * is kept wired and settings-aware so a future integration is a call-site
+ * change here — NOT a config flip on its own, since cloud dimensions differ
+ * from the local 384-dim index and require a re-index.
  *
  * Security (§10.2):
  *   • API keys are injected at runtime from the secure credential store.

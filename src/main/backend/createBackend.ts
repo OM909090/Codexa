@@ -1114,9 +1114,14 @@ export async function createBackend(container = new Container()): Promise<Backen
   }
 
   // ── CLOUD EMBEDDING PROVIDER REGISTRY ────────────────────────────────────────
-  // Reads the embedding provider settings and wires the registry so the
-  // IngestionCoordinator and KnowledgeService can use cloud embeddings when
-  // configured. Falls back to the local embedder transparently.
+  // Reads the embedding provider settings and configures the shared registry.
+  // NOTHING embeds through it yet: no retrieval/ingestion path calls the
+  // registry (the local embedder does that work today), and no caller writes
+  // ukg_embed_jobs. The only live consumers are the `embeddings:test` /
+  // `embeddings:stats` IPC channels (Settings → Test connection). Kept wired
+  // so a future integration is a one-line call-site change — not a config
+  // flip; see the EmbeddingsSettings doc comment. Falls back to the local
+  // embedder transparently.
   {
     // Typed read of the `embeddings` settings section (§10.1). 'local' (the
     // default) leaves the registry unconfigured — retrieval stays on the local

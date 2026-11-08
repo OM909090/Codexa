@@ -1159,8 +1159,8 @@ export function Settings() {
             />
           </Section>
           <Section
-            title="Cloud embeddings"
-            subtitle="Vector embeddings for the unified knowledge graph (ingestion, re-indexing, retrieval). Local is the default offline path; a cloud provider adds higher-quality vectors at API cost. Sources are always archived first — an embedding outage never loses a message (lexical fallback)."
+            title="Cloud embeddings (future)"
+            subtitle="Reserved for a future integration. Today semantic recall runs on the LOCAL offline embedder (384-dim); no ingestion or retrieval path embeds through a cloud provider yet — this section configures the shared registry (and the Test connection button exercises it) but changing the provider here alone does NOT affect recall and does not re-index. Sources are always archived first — an embedding outage never loses a message."
           >
             <Field label="Embedding provider" hint="Local = built-in offline model (384-dim, no key, no cost). Cloud providers need a key + matching dimension.">
               <select

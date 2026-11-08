@@ -997,6 +997,13 @@ export type LightRagSettings = z.infer<typeof LightRagSettings>
  * it is unreachable. All fields are optional-with-defaults so existing
  * installs parse unchanged (provider 'local' = prior behaviour).
  *
+ * STATUS — FUTURE INTEGRATION: today the registry is only exercised by the
+ * `embeddings:test`/`embeddings:stats` IPC channels (the "Test connection"
+ * button in Settings). No retrieval or ingestion path embeds through it yet —
+ * semantic recall runs on the LOCAL embedder. Do not rely on a cloud dim here
+ * matching the local 384-dim index; wiring the registry in requires a
+ * re-index, which is a deliberate future change, not a config flip.
+ *
  * SECURITY (§10.2): `apiKey` is a SECRET_PATH — encrypted at rest, redacted in
  * the renderer DTO + diagnostics trace, never logged. `allowInsecure` defaults
  * false: remote providers require HTTPS unless the owner explicitly opts a
