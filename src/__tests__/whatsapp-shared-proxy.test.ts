@@ -114,3 +114,36 @@ describe('MemoryBookService.renderSharedProxyIndex', () => {
     expect(sqlScopesFor(SHARED_PROXY)).toEqual({ scopes: ['shared-proxy'], prefixes: [] })
   })
 })
+/**
+ * The proxy's bootstrap MUST return its own scope — never KG_OWNER, never
+ * shared-proxy as the writable root. shared-proxy is read-only collateral the
+ * assembler renders via renderSharedProxyIndex, not a writable library.
+ */
+describe('bootstrap — proxy reads its own scope first', () => {
+  it('resolves to the person scope, never KG_OWNER, never shared-proxy for writes', () => {
+    const scopes = permittedScopes({ workspace: 'whatsapp', contactId: 'alice@s.whatsapp.net' })
+    expect(scopes[0]).toBe('KG_WHATSAPP_PERSON/alice@s.whatsapp.net')
+    expect(scopes).toContain('KG_SHARED_PROXY')
+    expect(scopes).not.toContain('KG_OWNER')
+    expect(scopes).toHaveLength(2)
+  })
+
+  it('group bootstraps to the group scope first, never KG_OWNER', () => {
+    const scopes = permittedScopes({ workspace: 'whatsapp', groupId: 'team@g.us' })
+    expect(scopes[0]).toBe('KG_WHATSAPP_GROUP/team@g.us')
+    expect(scopes).not.toContain('KG_OWNER')
+  })
+
+  it('owner workspaces bootstrap to KG_OWNER, never a contact scope', () => {
+    for (const ws of ['assistant', 'code', 'telegram'] as const) {
+      const scopes = permittedScopes({ workspace: ws })
+      expect(scopes[0]).toBe('KG_OWNER')
+      expect(scopes).toHaveLength(2)
+      expect(scopes[1]).toBe('KG_SHARED_PROXY')
+    }
+  })
+
+  it('unknown workspace is fail-closed (no scope, never KG_OWNER)', () => {
+    expect(permittedScopes({ workspace: 'mars' as never })).toEqual([])
+  })
+})
