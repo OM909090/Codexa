@@ -17,8 +17,9 @@ export interface ProviderControls {
 }
 
 const REASONING_HINTS = [
-  'o1', 'o3', 'o4', 'gpt-5', 'reason', 'think', 'deepseek-r', 'qwq',
-  'claude-3.7', 'claude-sonnet-4', 'claude-opus-4', 'grok-3', 'gemini-2.5', 'gemini-3'
+  'o1', 'o3', 'o4', 'gpt-5', 'gpt-6', 'reason', 'think', 'deepseek-r', 'qwq',
+  'claude-3.7', 'claude-sonnet-4', 'claude-opus-4', 'claude-4', 'claude-5', 'claude-fable', 'claude-mythos',
+  'grok-3', 'grok-4', 'gemini-2.5', 'gemini-3'
 ]
 
 /**

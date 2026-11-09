@@ -122,6 +122,28 @@ describe('WorkspaceGitService — Source Control backend', () => {
     expect(entries.map((e) => e.subject)).toContain('second commit')
     expect(entries[0]?.sha).toMatch(/^[0-9a-f]{40}$/)
   })
+  it('log carries refs (HEAD -> branch, tag) and per-commit stats', async () => {
+    await fs.writeFile(path.join(dir, 'y.txt'), 'y\n')
+    await svc.setStaged(dir, 'y.txt', true)
+    await svc.commit(dir, 'commit with refs')
+    await execFileAsync('git', ['tag', 'v0.1'], { cwd: dir })
+    const entries = await svc.log(dir, 10)
+    const y = entries.find((e) => e.subject === 'commit with refs')!
+    expect(y.refs.some((r) => r.startsWith('HEAD -> '))).toBe(true)
+    expect(y.refs).toContain('tag: v0.1')
+    expect(y.filesChanged).toBeGreaterThanOrEqual(1)
+    expect(y.added).toBeGreaterThanOrEqual(1)
+  })
+  it('commitStat returns per-file numstat for a non-merge commit', async () => {
+    await fs.writeFile(path.join(dir, 'z.txt'), 'one\ntwo\nthree\n')
+    await svc.setStaged(dir, 'z.txt', true)
+    const c = await svc.commit(dir, 'stat commit')
+    expect(c.ok).toBe(true)
+    const stat = await svc.commitStat(dir, c.commit ?? '')
+    expect(stat.files.some((f) => f.path === 'z.txt')).toBe(true)
+    expect(stat.files.find((f) => f.path === 'z.txt')?.added).toBe(3)
+    expect(stat.added).toBeGreaterThanOrEqual(3)
+  })
   it('setStaged unstages a staged file', async () => {
     await fs.writeFile(path.join(dir, 'u.txt'), 'u\n')
     await svc.setStaged(dir, 'u.txt', true)

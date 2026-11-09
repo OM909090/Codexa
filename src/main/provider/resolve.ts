@@ -15,7 +15,7 @@
  * heuristics are the SAME detectors used before, so this only ever ADDS correct
  * positives — never a new false negative.
  */
-import type { ProviderType } from '@shared/settings'
+import type { ProviderType, ReasoningEffort } from '@shared/settings'
 import type { OpenAIModel } from './types'
 import type { Capability, ModelProfile } from './profile'
 import { curatedCapabilities, exactOpenCodeCapsWithRoute } from './registry.data'
@@ -31,7 +31,7 @@ import {
   familyContextFloor,
   type ProviderFamily
 } from './modelRegistry'
-import { detectReasoning, detectReasoningByName, effortsFor } from './reasoning'
+import { detectReasoning, detectReasoningByName, detectProviderEfforts, providerEffortsUnavailable, effortsFor } from './reasoning'
 import { DEFAULT_CONTEXT_WINDOW, LOCAL_CONTEXT_WINDOW } from './wire'
 
 /** The lowercased id+name haystack the name heuristics match against. */
@@ -237,6 +237,38 @@ export function resolveModality(m: OpenAIModel, kind: 'audio' | 'video', type: P
   return undefined
 }
 
+/**
+ * Assemble the effort ladder the model will actually accept, first hit wins:
+ *   1. a ROUTED exact row (`oc/<id>`, …) asserting its own ladder — the
+ *      endpoint that SERVES the id reports its caps, exactly like the other
+ *      capability fields;
+ *   2. provider `/models` effort metadata (OpenRouter `reasoning.supported_efforts`,
+ *      OpenCode `capabilities.reasoning.effort`) — authoritative, already mapped
+ *      to Codexa's vocabulary and sorted ascending;
+ *   3. provider metadata that advertises reasoning but NO effort selection at
+ *      all (toggle-only) → [] (the control hides — send nothing);
+ *   4. the resolved reasoning capability: false → [] (a known non-reasoning
+ *      model never offered effort, whatever a family table guessed);
+ *   5. the curated registry's per-model `efforts` assertion (including an
+ *      explicit `[]` to hide the control);
+ *   6. the conservative four-level ladder (we know it reasons, not which levels).
+ */
+function resolveEfforts(
+  m: OpenAIModel,
+  type: ProviderType = 'nvidia',
+  reasoning: Capability<boolean>
+): ReasoningEffort[] {
+  const exactRoute = exactOpenCodeCapsWithRoute(m.id, type)
+  if (exactRoute?.routed && exactRoute.caps.efforts !== undefined) return exactRoute.caps.efforts
+  const provider = detectProviderEfforts(m)
+  if (provider !== undefined) return provider
+  if (providerEffortsUnavailable(m)) return []
+  if (reasoning.value === false) return []
+  const curated = curatedCapabilities(m.id, type).efforts
+  if (curated !== undefined) return curated
+  return effortsFor(reasoning.value)
+}
+
 /** Assemble a full {@link ModelProfile} from a raw provider `/models` record. */
 export function buildProfile(
   m: OpenAIModel & { display_name?: string },
@@ -259,10 +291,9 @@ export function buildProfile(
     reasoning,
     ...(audio ? { audio } : {}),
     ...(video ? { video } : {}),
-    // Preserve prior permissive behavior: when NO layer had an opinion on
-    // reasoning (default provenance), offer the standard effort ladder (old code
-    // treated unknown reasoning as "offer it"); a KNOWN non-reasoning model hides it.
-    efforts: reasoning.source === 'default' ? effortsFor(undefined) : effortsFor(reasoning.value),
+    // The ladder the model actually accepts — provider metadata first, then
+    // the curated registry, then the conservative default (see resolveEfforts).
+    efforts: resolveEfforts(m, type, reasoning),
     ...(pricing ? { pricing } : {}),
     // Any reasoning-capable model needs its thinking replayed on tool turns so an
     // OpenAI→Anthropic proxy can reconstruct the thinking block (fixes the 400).

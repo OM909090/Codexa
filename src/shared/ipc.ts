@@ -177,6 +177,7 @@ export const IPC = {
   gitRepoStatus: 'git:repo-status',
   gitRepoBranches: 'git:repo-branches',
   gitRepoLog: 'git:repo-log',
+  gitRepoCommitStat: 'git:repo-commit-stat',
   gitRepoAheadBehind: 'git:repo-ahead-behind',
   gitRepoRemotes: 'git:repo-remotes',
   gitRepoStashList: 'git:repo-stash-list',
@@ -1787,6 +1788,8 @@ export interface CodexaApi {
   gitRepoStatus(root?: string): Promise<import('./gitTypes').GitStatusEntry[]>
   gitRepoBranches(root?: string): Promise<import('./gitTypes').GitBranches>
   gitRepoLog(root?: string, limit?: number, skip?: number): Promise<import('./gitTypes').GitLogEntry[]>
+  /** Per-commit file stats for the graph drill-down. */
+  gitRepoCommitStat(root: string, sha: string): Promise<import('./gitTypes').GitCommitStat>
   gitRepoAheadBehind(root?: string): Promise<import('./gitTypes').GitAheadBehind>
   gitRepoRemotes(root?: string): Promise<import('./gitTypes').GitRemoteInfo[]>
   gitRepoStashList(root?: string): Promise<import('./gitTypes').GitStashEntry[]>

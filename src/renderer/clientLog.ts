@@ -134,7 +134,14 @@ export function installClientLogging(
     if (api) void api.logClient(`${surface}.crash`, kind, { m: text, ...extra }).catch(() => undefined)
     // Keep the console line too — it is the only signal in a dev browser tab.
     console.error(`[codexa:${surface}] ${kind}:`, detail)
-    onUserVisible?.(kind === 'unhandled_rejection' ? 'An operation failed unexpectedly.' : 'A UI error occurred.')
+    // The toast names the actual failure (first line, bounded) instead of a
+    // bare "operation failed" — Om asked for the toast to say WHAT broke.
+    const firstLine = text.split('\n')[0]?.slice(0, 120) ?? ''
+    onUserVisible?.(
+      kind === 'unhandled_rejection'
+        ? `An operation failed unexpectedly${firstLine ? `: ${firstLine}` : ''}`
+        : 'A UI error occurred.'
+    )
   }
 
   window.addEventListener('error', (e: ErrorEvent) => {

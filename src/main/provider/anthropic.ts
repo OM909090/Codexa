@@ -16,7 +16,7 @@ import type { ProviderSettings } from '@shared/settings'
 import type { ProviderStreamEvent } from '../contracts'
 import { tokenService, estimateToolTokens, estimateMessageTokens } from './TokenService'
 import { normalizeConvo, fitToContext } from './conversation'
-import { normalizeEffort, thinkingBudget } from './reasoning'
+import { effortWireValue, thinkingBudget } from './reasoning'
 import { effectiveMaxTokens, isNativeAnthropic } from './wire'
 import { dataUrlToProviderImage } from './image'
 import { parseSSE } from './stream'
@@ -157,7 +157,7 @@ export function buildAnthropicBody(
   // Temperature is omitted while reasoning is on (many reasoning models reject it).
   if (reasoningOn) {
     if (nativeAnthropic) body.thinking = { type: 'enabled', budget_tokens: thinkBudget }
-    else body.reasoning = { effort: normalizeEffort(reasoningEffort) }
+    else body.reasoning = { effort: effortWireValue(reasoningEffort) }
   } else {
     body.temperature = temperature
   }

@@ -23,6 +23,7 @@ import type {
   GitBranchCompare,
   GitBranches,
   GitCommitResult,
+  GitCommitStat,
   GitLogEntry,
   GitRemoteInfo,
   GitStashEntry,
@@ -157,15 +158,35 @@ export class WorkspaceGitService {
       const n = Math.max(1, Math.min(500, Math.floor(limit)))
       const s = Math.max(0, Math.floor(skip))
       // Record separators: %x1e between records, %x1f between fields.
+      // --shortstat yields one ` N files changed, X insertions(+), Y deletions(-)`
+      // line AFTER each record line (absent on merge commits).
       const fmt = ['%H', '%P', '%an', '%ae', '%at', '%s', '%D'].join('%x1f') + '%x1e'
-      const { stdout } = await this.git(root, ['log', `--max-count=${n}`, `--skip=${s}`, '--date-order', `--format=${fmt}`], 15000)
+      const { stdout } = await this.git(root, ['log', `--max-count=${n}`, `--skip=${s}`, '--date-order', `--format=${fmt}`, '--shortstat'], 15000)
       const out: GitLogEntry[] = []
-      for (const raw of stdout.split('\x1e')) {
-        const rec = raw.trim()
-        if (!rec) continue
-        const [sha = '', parents = '', author = '', email = '', at = '', subject = ''] = rec.split('\x1f')
+      // git prints `<record>\x1e\n\n <shortstat>\n` — the stat for a commit
+      // lands AFTER its delimiter and BEFORE the next record, so splitting on
+      // \x1e alone cannot pair them. Walk the stream LINE BY LINE instead: a
+      // line with \x1f is a record, a shortstat line patches the PREVIOUS
+      // record, and anything else is noise.
+      const statRe = /(\d+) files? changed(?:, (\d+) insertions?\(\+\))?(?:, (\d+) deletions?\(-\))?/
+      for (const rawLine of stdout.split('\n')) {
+        const line = rawLine.trim()
+        if (!line) continue
+        const m = statRe.exec(line)
+        if (m && !line.includes('\x1f')) {
+          const last = out[out.length - 1]
+          if (last) {
+            last.filesChanged = parseInt(m[1] ?? '0', 10) || 0
+            last.added = parseInt(m[2] ?? '0', 10) || 0
+            last.removed = parseInt(m[3] ?? '0', 10) || 0
+          }
+          continue
+        }
+        if (!line.includes('\x1f')) continue
+        const [sha = '', parents = '', author = '', email = '', at = '', subject = '', refsRaw = ''] = line.replace(/\x1e$/, '').split('\x1f')
         if (!sha) continue
         const ts = parseInt(at ?? '0', 10) || 0
+        const refs = (refsRaw ?? '').split(',').map((r) => r.trim()).filter(Boolean)
         out.push({
           sha,
           shortSha: sha.slice(0, 7),
@@ -174,13 +195,50 @@ export class WorkspaceGitService {
           email: email ?? '',
           timestamp: ts * 1000,
           subject: subject ?? '',
-          reachableFromHead: true
+          reachableFromHead: true,
+          refs,
+          added: 0,
+          removed: 0,
+          filesChanged: 0
         })
       }
       return out
     } catch (err) {
       log.warn('git log failed:', err)
       return []
+    }
+  }
+  /**
+   * Per-commit file stats (numstat) for the graph drill-down.
+   * `git diff-tree -r --root --numstat --no-commit-id <sha>` is arg-array only;
+   * the sha is validated as hex so it can never become a flag.
+   */
+  async commitStat(root: string, sha: string): Promise<GitCommitStat> {
+    const empty = { sha: '', shortSha: '', added: 0, removed: 0, files: [] as GitCommitStat['files'] }
+    try {
+      if (!(await this.isRepo(root))) return empty
+      const clean = String(sha ?? '').trim().toLowerCase()
+      if (!/^[0-9a-f]{4,40}$/.test(clean)) return empty
+      const { stdout } = await this.git(root, ['diff-tree', '-r', '--root', '--no-commit-id', '--numstat', clean], 10000)
+      const files: GitCommitStat['files'] = []
+      let added = 0
+      let removed = 0
+      for (const line of stdout.split('\n')) {
+        if (!line.trim()) continue
+        const m = /^(\d+|-)\t(\d+|-)\t(.+)$/.exec(line)
+        if (!m) continue
+        const a = m[1] === '-' ? 0 : parseInt(m[1] ?? '0', 10) || 0
+        const d = m[2] === '-' ? 0 : parseInt(m[2] ?? '0', 10) || 0
+        // Rename entries look like `dir/{old => new}/file` or `old => new`;
+        // keep the tail as-is — it names both sides.
+        files.push({ path: m[3] ?? '', added: a, removed: d })
+        added += a
+        removed += d
+      }
+      return { sha: clean, shortSha: clean.slice(0, 7), added, removed, files }
+    } catch (err) {
+      log.warn('git commit stat failed:', err)
+      return empty
     }
   }
   /** ahead/behind vs the upstream of the current branch. */

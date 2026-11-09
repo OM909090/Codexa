@@ -35,6 +35,21 @@ export interface GitLogEntry {
   subject: string
   /** True when this commit is reachable from HEAD (first-parent walk). */
   reachableFromHead: boolean
+  /** Ref decorations parsed from `%D`, e.g. ['HEAD -> main', 'v1.0', 'tag: v1.3']. */
+  refs: string[]
+  /** Per-commit diff stats (insertions/deletions); absent on merge commits. */
+  added: number
+  removed: number
+  filesChanged: number
+}
+/** Per-commit file stats (numstat) for the drill-down view. */
+export interface GitCommitStat {
+  sha: string
+  shortSha: string
+  /** Total added/removed across the commit. */
+  added: number
+  removed: number
+  files: Array<{ path: string; added: number; removed: number }>
 }
 export interface GitRemoteInfo {
   name: string

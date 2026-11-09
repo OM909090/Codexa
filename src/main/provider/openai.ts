@@ -10,7 +10,7 @@ import type { ProviderSettings } from '@shared/settings'
 import type { ProviderStreamEvent } from '../contracts'
 import { tokenService, estimateToolTokens } from './TokenService'
 import { normalizeConvo, fitToContext } from './conversation'
-import { normalizeEffort } from './reasoning'
+import { effortWireValue } from './reasoning'
 import { effectiveMaxTokens, isOpenRouter } from './wire'
 import { providerImageUrlSync } from './image'
 import { parseSSE } from './stream'
@@ -79,10 +79,11 @@ export function buildOpenAIBody(
     body.tool_choice = 'auto'
   }
   // Reasoning: OpenRouter understands top-level `reasoning.effort`; native
-  // OpenAI-compatible endpoints use `reasoning_effort`. Either way the level is
-  // normalized to one the provider accepts (low/medium/high).
+  // OpenAI-compatible endpoints use `reasoning_effort`. The level is sent
+  // verbatim — the UI only offers levels this model advertised, and the
+  // provider service clamps stale settings before they get here.
   if (reasoningOn) {
-    const level = normalizeEffort(reasoningEffort)
+    const level = effortWireValue(reasoningEffort)
     if (isOpenRouter(p.baseURL)) body.reasoning = { effort: level }
     else body.reasoning_effort = level
   } else {

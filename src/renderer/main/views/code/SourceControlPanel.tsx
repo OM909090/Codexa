@@ -6,8 +6,7 @@ import {
   ChevronRight,
   GitBranch,
   GitCommit,
-  GitMerge,
-  History,
+  GitGraph,
   RefreshCw,
   Plus,
   Trash2,
@@ -19,14 +18,16 @@ import {
 import type { GitBranches, GitStatusEntry, GitLogEntry, GitAheadBehind, GitStashEntry, GitTag, GitRemoteInfo } from '@shared/gitTypes'
 import { codexa, hasBridge } from '../../lib/api'
 import { pushToast } from '../../components/Toast'
+import { CommitGraph } from './CommitGraph'
 import './SourceControlPanel.css'
 type Section = 'changes' | 'branches' | 'history' | 'remotes'
 const SECTIONS: ReadonlyArray<{ id: Section; label: string; icon: typeof GitBranch }> = [
   { id: 'changes', label: 'Changes', icon: GitCommit },
   { id: 'branches', label: 'Branches', icon: GitBranch },
-  { id: 'history', label: 'History', icon: History },
+  { id: 'history', label: 'Graph', icon: GitGraph },
   { id: 'remotes', label: 'Remotes', icon: Cloud }
 ]
+const LOG_PAGE = 50
 export interface SourceControlPanelProps {
   root: string | null
   /** Fired after every mutation (stage/commit/branch) so the editor reconciles. */
@@ -61,6 +62,26 @@ export function SourceControlPanel({ root, onTreeRefresh, onViewDiff, onStatusCh
   const [aheadBehind, setAheadBehind] = useState<GitAheadBehind>({ branch: '', upstream: '', ahead: 0, behind: 0, isRepo: false })
   const [log, setLog] = useState<GitLogEntry[]>([])
   const [logLoading, setLogLoading] = useState(false)
+  const [hasMoreLog, setHasMoreLog] = useState(false)
+  const logLenRef = useRef(0)
+  useEffect(() => { logLenRef.current = log.length }, [log.length])
+  // Page the history in stable, ref-driven slices — a reset replaces the
+  // list (used on tab entry / refresh), a load-more appends.
+  const loadLog = useCallback(async (reset: boolean) => {
+    if (!hasBridge || !root) return
+    setLogLoading(true)
+    try {
+      const skip = reset ? 0 : logLenRef.current
+      const entries = await codexa.gitRepoLog(root, LOG_PAGE, skip)
+      setLog((prev) => (reset ? entries : [...prev, ...entries]))
+      setHasMoreLog(entries.length === LOG_PAGE)
+    } catch {
+      if (reset) setLog([])
+      setHasMoreLog(false)
+    } finally {
+      setLogLoading(false)
+    }
+  }, [root])
   const [stashes, setStashes] = useState<GitStashEntry[]>([])
   const [tags, setTags] = useState<GitTag[]>([])
   const [remotes, setRemotes] = useState<GitRemoteInfo[]>([])
@@ -100,24 +121,12 @@ export function SourceControlPanel({ root, onTreeRefresh, onViewDiff, onStatusCh
     setAheadBehind(ab)
     onStatusChangedRef.current?.()
   }, [root])
-  const refreshLog = useCallback(async () => {
-    if (!hasBridge || !root) return
-    setLogLoading(true)
-    try {
-      const entries = await codexa.gitRepoLog(root, 60)
-      setLog(entries)
-    } catch {
-      setLog([])
-    } finally {
-      setLogLoading(false)
-    }
-  }, [root])
   useEffect(() => {
     void refresh()
   }, [refresh])
   useEffect(() => {
-    if (section === 'history') void refreshLog()
-  }, [section, refreshLog])
+    if (section === 'history') void loadLog(true)
+  }, [section, loadLog])
   const staged = useMemo(() => status.filter((s) => s.staged), [status])
   const unstaged = useMemo(() => status.filter((s) => !s.staged && s.status !== 'untracked'), [status])
   const untracked = useMemo(() => status.filter((s) => s.status === 'untracked'), [status])
@@ -237,13 +246,6 @@ export function SourceControlPanel({ root, onTreeRefresh, onViewDiff, onStatusCh
     pushToast(res.message, res.ok ? 'success' : 'error', res.ok ? 2500 : 6000)
     await refresh(); onTreeRefresh?.()
   }, [root, refresh, onTreeRefresh])
-  const doCherryPick = useCallback(async (sha: string) => {
-    if (!root) return
-    // cherry-pick is not an IPC of its own; do it via applyPatch with the
-    // commit's patch, or as a no-op for now. Keep the button honest: report
-    // that cherry-pick is not yet exposed, rather than lie.
-    pushToast(`Cherry-pick ${sha.slice(0, 7)} is not wired to an IPC yet — use the CLI for now`, 'info', 6000)
-  }, [root])
   if (!root) {
     return (
       <div className="cdx-sc__empty">
@@ -405,22 +407,17 @@ export function SourceControlPanel({ root, onTreeRefresh, onViewDiff, onStatusCh
         </div>
       )}
       {section === 'history' && (
-        <div className="cdx-sc__section">
-          {logLoading ? <div className="cdx-sc__empty">Loading history…</div> : (
-            <ul className="cdx-sc__log">
-              {log.map((e) => (
-                <li key={e.sha} className="cdx-sc__log-row">
-                  <div className="cdx-sc__log-head">
-                    <span className="cdx-sc__sha" title={e.sha}>{e.shortSha}</span>
-                    <span className="cdx-sc__log-subject" title={e.subject}>{e.subject || '(no subject)'}</span>
-                    <button type="button" className="cdx-sc__mini" onClick={() => void doCherryPick(e.sha)} title="Cherry-pick (not yet exposed)"><GitMerge size={11} /></button>
-                  </div>
-                  <div className="cdx-sc__log-meta">{e.author} · {new Date(e.timestamp).toLocaleDateString()}</div>
-                </li>
-              ))}
-              {log.length === 0 && <li className="cdx-sc__empty">No commits yet.</li>}
-            </ul>
-          )}
+        <div className="cdx-sc__section cdx-sc__section--flush">
+          <CommitGraph
+            root={root}
+            entries={log}
+            loading={logLoading}
+            hasMore={hasMoreLog}
+            onLoadMore={() => void loadLog(false)}
+            onRefresh={() => void loadLog(true)}
+            wipCount={staged.length + unstaged.length + untracked.length}
+            onShowChanges={() => setSection('changes')}
+          />
         </div>
       )}
       {section === 'remotes' && (

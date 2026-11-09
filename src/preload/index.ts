@@ -131,6 +131,7 @@ const api: CodexaApi = {
   gitRepoStatus: (root) => invoke(IPC.gitRepoStatus, root),
   gitRepoBranches: (root) => invoke(IPC.gitRepoBranches, root),
   gitRepoLog: (root, limit, skip) => invoke(IPC.gitRepoLog, root, limit, skip),
+  gitRepoCommitStat: (root, sha) => invoke(IPC.gitRepoCommitStat, root, sha),
   gitRepoAheadBehind: (root) => invoke(IPC.gitRepoAheadBehind, root),
   gitRepoRemotes: (root) => invoke(IPC.gitRepoRemotes, root),
   gitRepoStashList: (root) => invoke(IPC.gitRepoStashList, root),

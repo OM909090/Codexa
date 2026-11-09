@@ -42,7 +42,14 @@
  * Exact rows last re-verified 2026-11-09 against models.dev, the live
  * `https://opencode.ai/inference/v1/models` endpoint, and the 9Router mirror
  * `~/.9router/model-catalog-raw.json` (synced 2026-11-08).
+ *
+ * Effort ladders ({@link CuratedCaps.efforts}) come from the live OpenCode
+ * catalog's per-model `capabilities.reasoning.effort` arrays (fetched
+ * 2026-11-09; `none`→`off`, Codexa does not offer `minimal`) and, for the
+ * family rows, from OpenRouter's live `/models` `supported_efforts` per family.
+ * A provider that reports its own effort list always wins these rows.
  */
+import type { ReasoningEffort } from '@shared/settings'
 
 /** Capabilities a curated row may assert. All optional: absent = "no opinion". */
 export interface CuratedCaps {
@@ -56,6 +63,14 @@ export interface CuratedCaps {
   audio?: boolean
   /** Accepts video input. */
   video?: boolean
+  /**
+   * Effort levels the model accepts (Codexa vocabulary; `off` first when the
+   * model can disable reasoning). Assert from live catalog data where possible.
+   * `[]` asserts EXPLICITLY that no effort selection exists (toggle-only
+   * thinking) so the UI hides the control instead of sending a level the model
+   * would reject; an absent field means "no opinion, fall back".
+   */
+  efforts?: ReasoningEffort[]
 }
 
 /**
@@ -74,36 +89,36 @@ export interface CuratedCaps {
  * card can say "text-only, no reasoning" instead of "unknown".
  */
 const OPENCODE_EXACT: Record<string, CuratedCaps> = {
-  'beam-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_048_576 },
-  'big-pickle': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 200_000 },
+  'beam-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_048_576, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+  'big-pickle': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 200_000, efforts: [] },
   'cat-jam-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_048_576 },
   'claude-3-5-haiku': { vision: true, audio: false, video: false, reasoning: false, contextWindow: 200_000 },
-  'claude-fable-5': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
-  'claude-fable-5-1': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
+  'claude-fable-5': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+  'claude-fable-5-1': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
   'claude-haiku-4-5': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 200_000 },
-  'claude-haiku-5-5': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
+  'claude-haiku-5-5': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
   'claude-opus-4-1': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 200_000 },
-  'claude-opus-4-5': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 200_000 },
-  'claude-opus-4-6': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
-  'claude-opus-4-7': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
-  'claude-opus-4-8': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
-  'claude-opus-5': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
-  'claude-opus-5-5': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
+  'claude-opus-4-5': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 200_000, efforts: ['low', 'medium', 'high'] },
+  'claude-opus-4-6': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'high', 'max'] },
+  'claude-opus-4-7': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+  'claude-opus-4-8': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+  'claude-opus-5': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+  'claude-opus-5-5': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
   'claude-sonnet-4': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
   'claude-sonnet-4-5': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
-  'claude-sonnet-4-6': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
-  'claude-sonnet-5': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
-  'claude-sonnet-5-5': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
-  'crouton-alpha-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_048_576 },
+  'claude-sonnet-4-6': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'high', 'max'] },
+  'claude-sonnet-5': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+  'claude-sonnet-5-5': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+  'crouton-alpha-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_048_576, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
   'deepseek-v4-flash': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
   'deepseek-v4-flash-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 200_000 },
   'deepseek-v4-flash-vision-exp': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
-  'deepseek-v4-pro': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
-  'deepseek-v4.1-flash': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
-  'deepseek-v4.1-flash-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 200_000 },
+  'deepseek-v4-pro': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_000_000, efforts: ['high', 'max'] },
+  'deepseek-v4.1-flash': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'high', 'max'] },
+  'deepseek-v4.1-flash-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 200_000, efforts: ['low', 'high', 'max'] },
   'exo-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_048_576 },
   'fledge-alpha-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_048_576 },
-  'flint-40b-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 262_144 },
+  'flint-40b-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 262_144, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
   // Frantic Ferret Free — stealth reasoning model, released 2026-11-08
   // (models.dev + live inference endpoint agree): 1M ctx, 270K out,
   // text+image+video+PDF in.
@@ -111,50 +126,50 @@ const OPENCODE_EXACT: Record<string, CuratedCaps> = {
   'gemini-3-flash': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
   'gemini-3-pro': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
   'gemini-3.1-pro': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
-  'gemini-3.5-flash': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
-  'gemini-3.5-flash-lite': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
-  'gemini-3.6-flash': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
-  'gemini-3.7-flash': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
-  'gemini-3.8-flash': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
-  'gemini-4-argon': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
+  'gemini-3.5-flash': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576, efforts: ['low', 'medium', 'high'] },
+  'gemini-3.5-flash-lite': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576, efforts: ['low', 'medium', 'high'] },
+  'gemini-3.6-flash': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576, efforts: ['low', 'medium', 'high'] },
+  'gemini-3.7-flash': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576, efforts: ['low', 'medium', 'high'] },
+  'gemini-3.8-flash': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576, efforts: ['low', 'medium', 'high'] },
+  'gemini-4-argon': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576, efforts: ['low', 'medium', 'high'] },
   'glm-4.6': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 204_800 },
   'glm-4.7': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 204_800 },
   'glm-4.7-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 204_800 },
-  'glm-5': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 204_800 },
+  'glm-5': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 204_800, efforts: [] },
   'glm-5-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 204_800 },
-  'glm-5.1': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 204_800 },
-  'glm-5.2': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
-  'glm-5.3': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
-  'glm-5.3-flash': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000 },
-  'glm-5.3-flash-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 200_000 },
-  'gpt-5': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 400_000 },
-  'gpt-5-codex': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 400_000 },
-  'gpt-5-nano': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 400_000 },
-  'gpt-5.1': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 400_000 },
-  'gpt-5.1-codex': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 400_000 },
-  'gpt-5.1-codex-max': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 400_000 },
-  'gpt-5.1-codex-mini': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 400_000 },
-  'gpt-5.2': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 400_000 },
-  'gpt-5.2-codex': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 400_000 },
-  'gpt-5.3-codex': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 400_000 },
-  'gpt-5.3-codex-spark': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 128_000 },
-  'gpt-5.4': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_050_000 },
-  'gpt-5.4-mini': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 400_000 },
-  'gpt-5.4-nano': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 400_000 },
-  'gpt-5.4-pro': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_050_000 },
-  'gpt-5.5': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_050_000 },
-  'gpt-5.5-pro': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_050_000 },
-  'gpt-5.6-luna': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_050_000 },
-  'gpt-5.6-sol': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_050_000 },
-  'gpt-5.6-terra': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_050_000 },
-  'gpt-6-astra': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_050_000 },
-  'gpt-6-luna': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_050_000 },
-  'gpt-6-sol': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_050_000 },
-  'gpt-6.1-sol': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_050_000 },
-  'grok-4.5': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 500_000 },
-  'grok-4.6': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 500_000 },
-  'grok-4.7': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 500_000 },
-  'grok-build-0.1': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 256_000 },
+  'glm-5.1': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 204_800, efforts: [] },
+  'glm-5.2': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_000_000, efforts: ['high', 'max'] },
+  'glm-5.3': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'high', 'max'] },
+  'glm-5.3-flash': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'high', 'max'] },
+  'glm-5.3-flash-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 200_000, efforts: ['low', 'high', 'max'] },
+  'gpt-5': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 400_000, efforts: ['low', 'medium', 'high'] },
+  'gpt-5-codex': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 400_000, efforts: ['low', 'medium', 'high'] },
+  'gpt-5-nano': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 400_000, efforts: ['low', 'medium', 'high'] },
+  'gpt-5.1': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 400_000, efforts: ['off', 'low', 'medium', 'high'] },
+  'gpt-5.1-codex': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 400_000, efforts: ['low', 'medium', 'high'] },
+  'gpt-5.1-codex-max': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 400_000, efforts: ['low', 'medium', 'high', 'xhigh'] },
+  'gpt-5.1-codex-mini': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 400_000, efforts: ['low', 'medium', 'high'] },
+  'gpt-5.2': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 400_000, efforts: ['off', 'low', 'medium', 'high', 'xhigh'] },
+  'gpt-5.2-codex': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 400_000, efforts: ['low', 'medium', 'high', 'xhigh'] },
+  'gpt-5.3-codex': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 400_000, efforts: ['off', 'low', 'medium', 'high', 'xhigh'] },
+  'gpt-5.3-codex-spark': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 128_000, efforts: ['low', 'medium', 'high', 'xhigh'] },
+  'gpt-5.4': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_050_000, efforts: ['off', 'low', 'medium', 'high', 'xhigh'] },
+  'gpt-5.4-mini': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 400_000, efforts: ['off', 'low', 'medium', 'high', 'xhigh'] },
+  'gpt-5.4-nano': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 400_000, efforts: ['off', 'low', 'medium', 'high', 'xhigh'] },
+  'gpt-5.4-pro': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_050_000, efforts: ['medium', 'high', 'xhigh'] },
+  'gpt-5.5': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_050_000, efforts: ['off', 'low', 'medium', 'high', 'xhigh'] },
+  'gpt-5.5-pro': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_050_000, efforts: ['medium', 'high', 'xhigh'] },
+  'gpt-5.6-luna': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_050_000, efforts: ['off', 'low', 'medium', 'high', 'xhigh', 'max'] },
+  'gpt-5.6-sol': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_050_000, efforts: ['off', 'low', 'medium', 'high', 'xhigh', 'max'] },
+  'gpt-5.6-terra': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_050_000, efforts: ['off', 'low', 'medium', 'high', 'xhigh', 'max'] },
+  'gpt-6-astra': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_050_000, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+  'gpt-6-luna': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_050_000, efforts: ['off', 'low', 'medium', 'high', 'xhigh', 'max'] },
+  'gpt-6-sol': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_050_000, efforts: ['off', 'low', 'medium', 'high', 'xhigh', 'max'] },
+  'gpt-6.1-sol': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_050_000, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+  'grok-4.5': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 500_000, efforts: ['low', 'medium', 'high'] },
+  'grok-4.6': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 500_000, efforts: ['low', 'medium', 'high', 'xhigh'] },
+  'grok-4.7': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 500_000, efforts: ['low', 'medium', 'high', 'xhigh'] },
+  'grok-build-0.1': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 256_000, efforts: [] },
   'grok-code': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 256_000 },
   'hy3-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 190_000 },
   'hy3-preview-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 256_000 },
@@ -163,14 +178,14 @@ const OPENCODE_EXACT: Record<string, CuratedCaps> = {
   'iceman-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 262_144 },
   // Inkling 2 Small Free (Thinking Machines, 2026-11-05): 594B total / 17B active
   // MoE, text+image in, 1M ctx / 131K out, variable effort.
-  'inkling-2-small-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_048_576 },
+  'inkling-2-small-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_048_576, efforts: ['off', 'low', 'medium', 'high', 'max'] },
   'kimi-k2': { vision: false, audio: false, video: false, reasoning: false, contextWindow: 262_144 },
   'kimi-k2-thinking': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 262_144 },
-  'kimi-k2.5': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 262_144 },
+  'kimi-k2.5': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 262_144, efforts: [] },
   'kimi-k2.5-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 262_144 },
-  'kimi-k2.6': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 262_144 },
-  'kimi-k2.7-code': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 262_144 },
-  'kimi-k3': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_048_576 },
+  'kimi-k2.6': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 262_144, efforts: [] },
+  'kimi-k2.7-code': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 262_144, efforts: [] },
+  'kimi-k3': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_048_576, efforts: ['low', 'high', 'max'] },
   'laguna-s-2.1-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 256_000 },
   'ling-2.6-flash-free': { vision: false, audio: false, video: false, reasoning: false, contextWindow: 262_100 },
   'ling-3.0-flash-fin-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 262_144 },
@@ -189,31 +204,31 @@ const OPENCODE_EXACT: Record<string, CuratedCaps> = {
   'minimax-m2.1-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 204_800 },
   'minimax-m2.5': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 204_800 },
   'minimax-m2.5-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 204_800 },
-  'minimax-m2.7': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 204_800 },
-  'minimax-m3': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 512_000 },
+  'minimax-m2.7': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 204_800, efforts: [] },
+  'minimax-m3': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 512_000, efforts: [] },
   'minimax-m3-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 200_000 },
   'minimax-m3.1-flash-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000 },
-  'mistral-large-4': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 524_288 },
-  'muse-spark-1.2': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
+  'mistral-large-4': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 524_288, efforts: ['off', 'high'] },
+  'muse-spark-1.2': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576, efforts: ['low', 'medium', 'high', 'xhigh'] },
   'muse-spark-1.2-contributor-free': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
-  'muse-spark-1.3': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
+  'muse-spark-1.3': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576, efforts: ['low', 'medium', 'high', 'xhigh'] },
   'muse-spark-1.3-contributor-free': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
-  'muse-wonder-1.0': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
+  'muse-wonder-1.0': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
   'nemotron-3-super-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 204_800 },
   'nemotron-3-ultra-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
-  'nemotron-3.5-lightning-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 262_144 },
-  'nemotron-3.5-super-vl-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_048_576 },
+  'nemotron-3.5-lightning-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 262_144, efforts: [] },
+  'nemotron-3.5-super-vl-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_048_576, efforts: ['off', 'low', 'medium', 'high', 'xhigh'] },
   'north-mini-code-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 256_000 },
   'pulse-alpha-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_048_576 },
   'qwen3-coder': { vision: false, audio: false, video: false, reasoning: false, contextWindow: 262_144 },
   'qwen3.5-plus': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 262_144 },
   'qwen3.6-plus': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 262_144 },
   'qwen3.6-plus-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 262_144 },
-  'qwen3.8-flash': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000 },
-  'qwen3.8-max': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 262_144 },
+  'qwen3.8-flash': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'xhigh'] },
+  'qwen3.8-max': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 262_144, efforts: ['low', 'medium', 'xhigh'] },
   'ring-2.6-1t-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 262_000 },
   'space-bunny-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_048_576 },
-  'step-5-preview-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000 },
+  'step-5-preview-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'high'] },
   'trinity-large-preview-free': { vision: false, audio: false, video: false, reasoning: false, contextWindow: 131_072 },
   'x-preview-f-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000 },
 }
@@ -225,47 +240,47 @@ const OPENCODE_EXACT: Record<string, CuratedCaps> = {
  * 512 000). Source: models.dev, provider `opencode-go`.
  */
 const OPENCODE_GO_EXACT: Record<string, CuratedCaps> = {
-  'beam-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_048_576 },
+  'beam-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_048_576, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
   'cat-jam-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_048_576 },
   // Crouton Alpha Free is also served on the go tier (models.dev provider
   // `opencode-go`, cost 0, released 2026-11-03) — same specs as the main catalog.
-  'crouton-alpha-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_048_576 },
-  'claude-haiku-5-5': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
-  'deepseek-v4-pro': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
-  'deepseek-v4.1-flash': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
-  'gemini-4-argon': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
-  'gemini-4-argon-contributor': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
-  'glm-5.2': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
-  'glm-5.3': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
-  'glm-5.3-flash': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000 },
-  'gpt-5.6-luna': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_050_000 },
-  'gpt-6-luna': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_050_000 },
-  'grok-4.7': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 500_000 },
+  'crouton-alpha-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_048_576, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+  'claude-haiku-5-5': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+  'deepseek-v4-pro': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_000_000, efforts: ['high', 'max'] },
+  'deepseek-v4.1-flash': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'high', 'max'] },
+  'gemini-4-argon': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576, efforts: ['low', 'medium', 'high'] },
+  'gemini-4-argon-contributor': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576, efforts: ['low', 'medium', 'high'] },
+  'glm-5.2': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_000_000, efforts: ['high', 'max'] },
+  'glm-5.3': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'high', 'max'] },
+  'glm-5.3-flash': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'high', 'max'] },
+  'gpt-5.6-luna': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_050_000, efforts: ['off', 'low', 'medium', 'high', 'xhigh', 'max'] },
+  'gpt-6-luna': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_050_000, efforts: ['off', 'low', 'medium', 'high', 'xhigh', 'max'] },
+  'grok-4.7': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 500_000, efforts: ['low', 'medium', 'high', 'xhigh'] },
   'hy3': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 256_000 },
-  'hy4': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_048_576 },
+  'hy4': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_048_576, efforts: ['off', 'low', 'high'] },
   'hy4-preview': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_024_000 },
   'iceman-contributor-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 262_144 },
-  'kimi-k2.7-code': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 262_144 },
-  'kimi-k3': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_048_576 },
-  'kimi-k3.1-pro': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_048_576 },
+  'kimi-k2.7-code': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 262_144, efforts: [] },
+  'kimi-k3': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_048_576, efforts: ['low', 'high', 'max'] },
+  'kimi-k3.1-pro': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_048_576, efforts: ['off', 'low', 'high', 'max'] },
   'longcat-2.0': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
   'longcat-2.5-preview-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_000_000 },
   'mimo-v2.5': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_000_000 },
   'mimo-v2.5-pro': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_048_576 },
   'mimo-v2.6-flash': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
   'mimo-v2.6-pro': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
-  'minimax-m2.7': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 204_800 },
-  'minimax-m3': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000 },
+  'minimax-m2.7': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 204_800, efforts: [] },
+  'minimax-m3': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000, efforts: [] },
   'minimax-m3.1-flash': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000 },
   'minimax-m3.1-flash-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000 },
-  'muse-spark-1.2-contributor': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
-  'muse-spark-1.3-contributor': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 },
+  'muse-spark-1.2-contributor': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576, efforts: ['low', 'medium', 'high', 'xhigh'] },
+  'muse-spark-1.3-contributor': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576, efforts: ['low', 'medium', 'high', 'xhigh'] },
   'qwen3.7-plus': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000 },
-  'qwen3.8-flash': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000 },
-  'qwen3.8-max': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000 },
+  'qwen3.8-flash': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'xhigh'] },
+  'qwen3.8-max': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'xhigh'] },
   'space-bunny': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_048_576 },
-  'step-5-preview': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000 },
-  'step-5-preview-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000 },
+  'step-5-preview': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'high'] },
+  'step-5-preview-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'high'] },
 }
 
 /**
@@ -291,13 +306,13 @@ const OPENCODE_GO_EXACT: Record<string, CuratedCaps> = {
  * exists (`jev-1.13-free` was dropped 2026-11-09 for that reason).
  */
 const ROUTER_EXACT: Record<string, CuratedCaps> = {
-  'beam-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_048_576 },
-  'big-pickle': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 200_000 },
-  'crouton-alpha-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_048_576 },
+  'beam-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_048_576, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+  'big-pickle': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 200_000, efforts: [] },
+  'crouton-alpha-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_048_576, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
   'deepseek-v4-flash-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 200_000 },
-  'deepseek-v4.1-flash-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 200_000 },
-  'flint-40b-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 262_144 },
-  'glm-5.3-flash-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 200_000 },
+  'deepseek-v4.1-flash-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 200_000, efforts: ['low', 'high', 'max'] },
+  'flint-40b-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 262_144, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+  'glm-5.3-flash-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 200_000, efforts: ['low', 'high', 'max'] },
   // Re-verified 2026-11-09: the gateway mirror reports 200 000 (was 1_048_576),
   // matching the catalog — the gateway no longer runs the 1M window.
   'mimo-v2.6-flash-free': { vision: true, audio: true, video: true, reasoning: true, contextWindow: 200_000 },
@@ -307,10 +322,10 @@ const ROUTER_EXACT: Record<string, CuratedCaps> = {
   // gateway mirror reports it, so the row belongs here too.
   'iceman-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 262_144 },
   // Nemotron 3.5 Lightning Free — 262K ctx, fills to the max_tokens cap (262144).
-  'nemotron-3.5-lightning-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 262_144 },
+  'nemotron-3.5-lightning-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 262_144, efforts: [] },
   // Inkling 2 Small Free — the gateway lists it (image in, 1M ctx).
-  'inkling-2-small-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_048_576 },
-  'nemotron-3.5-super-vl-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_048_576 },
+  'inkling-2-small-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_048_576, efforts: ['off', 'low', 'medium', 'high', 'max'] },
+  'nemotron-3.5-super-vl-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_048_576, efforts: ['off', 'low', 'medium', 'high', 'xhigh'] },
   'pulse-alpha-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_048_576 },
 }
 
@@ -403,7 +418,8 @@ const FRONTIER: Array<{ match: RegExp; caps: CuratedCaps }> = [
   // lowercased ids with any provider prefix included ("oc/...",
   // "opencode/...", or bare), so patterns hit
   // the bare family substring. First-defined-wins per field — specifics first.
-  { match: /muse-spark/, caps: { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576 } },
+  { match: /muse-wonder/, caps: { vision: true, reasoning: true, contextWindow: 1_048_576, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] } },
+  { match: /muse-spark/, caps: { vision: true, audio: true, video: true, reasoning: true, contextWindow: 1_048_576, efforts: ['low', 'medium', 'high', 'xhigh'] } },
   { match: /longcat-2\.5/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000 } },
   { match: /longcat/, caps: { reasoning: true, contextWindow: 1_000_000 } },
   { match: /space-bunny/, caps: { vision: true, video: true, reasoning: true, contextWindow: 1_048_576 } },
@@ -411,31 +427,33 @@ const FRONTIER: Array<{ match: RegExp; caps: CuratedCaps }> = [
   { match: /x-preview-f/, caps: { vision: true, video: true, reasoning: true, contextWindow: 1_000_000 } },
   // exo / step-5 — newer opencode-zen free families (models.dev, 2026-10-10).
   { match: /exo/, caps: { vision: true, reasoning: true, contextWindow: 1_048_576 } },
-  { match: /step-5/, caps: { vision: true, video: true, reasoning: true, contextWindow: 1_000_000 } },
+  { match: /step-5/, caps: { vision: true, video: true, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'high'] } },
   // Stealth free families added 2026-11-03…2026-11-08 (models.dev release_date).
   // Crouton Alpha/Frantic Ferret are the same shape: 1M ctx / 270K out,
   // text+image+video+PDF, reasoning. Inkling 2 Small and Iceman are 1M/262K
   // respectively; inkling is image-capable, iceman is text-only.
-  { match: /crouton-alpha|frantic-ferret/, caps: { vision: true, video: true, reasoning: true, contextWindow: 1_048_576 } },
-  { match: /inkling-2-small/, caps: { vision: true, reasoning: true, contextWindow: 1_048_576 } },
-  { match: /iceman/, caps: { reasoning: true, contextWindow: 262_144 } },
+  { match: /crouton-alpha|frantic-ferret/, caps: { vision: true, video: true, reasoning: true, contextWindow: 1_048_576, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] } },
+  { match: /inkling-2-small/, caps: { vision: true, reasoning: true, contextWindow: 1_048_576, efforts: ['off', 'low', 'medium', 'high', 'max'] } },
+  { match: /iceman/, caps: { reasoning: true, contextWindow: 262_144, efforts: [] } },
   { match: /deepseek-v4-flash-free/, caps: { reasoning: true, contextWindow: 200_000 } },
-  { match: /deepseek-v4\.1-flash|deepseek-v4-flash-vision-exp/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000 } },
-  { match: /deepseek-v4/, caps: { reasoning: true, contextWindow: 1_000_000 } },
-  { match: /glm-5\.3-flash/, caps: { vision: true, video: true, reasoning: false, contextWindow: 1_000_000 } },
-  { match: /glm-?5\.[23]/, caps: { reasoning: false, contextWindow: 1_000_000 } },
+  { match: /deepseek-v4\.1-flash|deepseek-v4-flash-vision-exp/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'high', 'max'] } },
+  { match: /deepseek-v4/, caps: { reasoning: true, contextWindow: 1_000_000, efforts: ['high', 'max'] } },
+  // models.dev / the live catalog list effort for GLM-5.2/5.3 (2026-11-09) —
+  // reasoning:false was stale for these; enrichment only (provider metadata wins).
+  { match: /glm-5\.3-flash/, caps: { vision: true, video: true, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'high', 'max'] } },
+  { match: /glm-?5\.[23]/, caps: { reasoning: true, contextWindow: 1_000_000, efforts: ['high', 'max'] } },
   { match: /glm/, caps: { reasoning: false, contextWindow: 204_800 } },
-  { match: /kimi-k3/, caps: { vision: true, video: true, reasoning: true, contextWindow: 1_048_576 } },
-  { match: /kimi-k2\.(5|6)|kimi-k2\.7/, caps: { vision: true, video: true, reasoning: true, contextWindow: 262_144 } },
-  { match: /kimi-k2/, caps: { reasoning: true, contextWindow: 262_144 } },
+  { match: /kimi-k3/, caps: { vision: true, video: true, reasoning: true, contextWindow: 1_048_576, efforts: ['low', 'high', 'max'] } },
+  { match: /kimi-k2\.(5|6)|kimi-k2\.7/, caps: { vision: true, video: true, reasoning: true, contextWindow: 262_144, efforts: [] } },
+  { match: /kimi-k2/, caps: { reasoning: true, contextWindow: 262_144, efforts: [] } },
   { match: /mimo-v2-pro-free/, caps: { reasoning: true, contextWindow: 1_048_576 } },
   { match: /mimo-v2\.[56]-flash-free|mimo-v2\.5-free/, caps: { vision: true, audio: true, video: true, reasoning: true, contextWindow: 200_000 } },
   { match: /mimo-v2-omni/, caps: { vision: true, audio: true, reasoning: true, contextWindow: 262_144 } },
-  { match: /mimo-v2/, caps: { reasoning: true, contextWindow: 262_144 } },
+  { match: /mimo-v2/, caps: { reasoning: true, contextWindow: 262_144, efforts: [] } },
   { match: /minimax-?m3-free/, caps: { vision: true, video: true, reasoning: true, contextWindow: 200_000 } },
-  { match: /minimax-?m3/, caps: { vision: true, video: true, reasoning: true, contextWindow: 512_000 } },
+  { match: /minimax-?m3/, caps: { vision: true, video: true, reasoning: true, contextWindow: 512_000, efforts: [] } },
   { match: /minimax/, caps: { reasoning: true, contextWindow: 204_800 } },
-  { match: /nemotron-?3\.5-lightning/, caps: { reasoning: true, contextWindow: 262_144 } },
+  { match: /nemotron-?3\.5-lightning/, caps: { reasoning: true, contextWindow: 262_144, efforts: [] } },
   { match: /nemotron-?3-ultra/, caps: { reasoning: true, contextWindow: 1_000_000 } },
   { match: /nemotron-?3-super/, caps: { reasoning: true, contextWindow: 204_800 } },
   // ling-2.6-flash-free is TEXT-ONLY with no reasoning mode (models.dev) — the
@@ -445,48 +463,54 @@ const FRONTIER: Array<{ match: RegExp; caps: CuratedCaps }> = [
   { match: /ling-3/, caps: { reasoning: true, contextWindow: 262_144 } },
   { match: /trinity-large-preview/, caps: { contextWindow: 131_072 } },
   { match: /laguna/, caps: { reasoning: true, contextWindow: 256_000 } },
-  { match: /grok-4\.[567]|grok-4-[567]/, caps: { vision: true, reasoning: true, contextWindow: 500_000 } },
+  { match: /grok-4\.[67]|grok-4-[67]/, caps: { vision: true, reasoning: true, contextWindow: 500_000, efforts: ['low', 'medium', 'high', 'xhigh'] } },
   // grok-code is TEXT-ONLY (models.dev); grok-build-0.1 accepts images.
-  { match: /grok-code/, caps: { reasoning: true, contextWindow: 256_000 } },
-  { match: /grok-build/, caps: { vision: true, reasoning: true, contextWindow: 256_000 } },
-  { match: /qwen3\.8-flash/, caps: { vision: true, video: true, reasoning: true, contextWindow: 1_000_000 } },
-  { match: /qwen3\.8-max|qwen3\.[56]|qwen3-coder/, caps: { vision: true, video: true, reasoning: true, contextWindow: 262_144 } },
-  { match: /big-pickle/, caps: { reasoning: true, contextWindow: 200_000 } },
+  { match: /grok-code/, caps: { reasoning: true, contextWindow: 256_000, efforts: [] } },
+  { match: /grok-build/, caps: { vision: true, reasoning: true, contextWindow: 256_000, efforts: [] } },
+  { match: /qwen3\.8-flash/, caps: { vision: true, video: true, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'xhigh'] } },
+  { match: /qwen3\.8-max/, caps: { vision: true, video: true, reasoning: true, contextWindow: 262_144, efforts: ['low', 'medium', 'xhigh'] } },
+  { match: /qwen3\.[56]|qwen3-coder/, caps: { vision: true, video: true, reasoning: true, contextWindow: 262_144 } },
+  { match: /big-pickle/, caps: { reasoning: true, contextWindow: 200_000, efforts: [] } },
   { match: /hy3-free/, caps: { reasoning: true, contextWindow: 190_000 } },
   { match: /hy3-preview/, caps: { reasoning: true, contextWindow: 256_000 } },
   { match: /north-mini-code/, caps: { reasoning: true, contextWindow: 256_000 } },
   { match: /ring-2\.6/, caps: { reasoning: true, contextWindow: 262_000 } },
   { match: /union-alpha/, caps: { reasoning: true, contextWindow: 262_144 } },
-  { match: /gpt-?5\.3-codex-spark/, caps: { reasoning: true, contextWindow: 128_000 } },
-  { match: /gpt-?5\.(4-nano|4-mini|[23]-codex|5-codex|-codex)/, caps: { vision: true, reasoning: true, contextWindow: 400_000 } },
-  { match: /gpt-?6/, caps: { vision: true, reasoning: true, contextWindow: 1_050_000 } },
-  { match: /claude-sonnet-4\b/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000 } },
-
-  // ═══ Anthropic Claude (2025–2026) — all vision + extended-thinking ══════════
-  // Claude 5 line (Sonnet 5 / Fable 5 / Mythos 5) — 1M context.
-  { match: /claude-(sonnet|opus|haiku|fable|mythos)-5|claude-5/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000 } },
-  // Opus 4.6 / 4.7 / 4.8 (incl. "-thinking"/"-agentic" variants) — 1M context.
-  { match: /claude-opus-4[.\-][6-9]/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000 } },
-  // Sonnet 4.5 — 1M context (GA long-context).
-  { match: /claude-sonnet-4[.\-]5/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000 } },
-  // Opus 4.5 / Haiku 4.5 — 200K context.
-  { match: /claude-(opus|haiku)-4[.\-]5/, caps: { vision: true, reasoning: true, contextWindow: 200_000 } },
-  // Any other Claude 4.x (Opus/Sonnet/Haiku 4, 4.1–4.4) — 200K context.
-  { match: /claude-(opus|sonnet|haiku)-4|claude-4/, caps: { vision: true, reasoning: true, contextWindow: 200_000 } },
-
-  // ═══ OpenAI GPT-5 family (2025–2026) — vision + reasoning ════════════════════
-  // GPT-5.4 / 5.5 / 5.6 (incl. "Sol") — 1M context. Tolerates `gpt5.6`/`gpt-5.6`.
-  { match: /gpt-?5[.\-]?[4-9]/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000 } },
-  // GPT-5 / 5.1 / 5.2 / 5.3 (incl. mini/nano) — 400K context.
-  { match: /gpt-?5/, caps: { vision: true, reasoning: true, contextWindow: 400_000 } },
+  // ═══ GPT effort ladders (live OpenCode/OpenRouter catalogs, 2026-11-09) ════════
+  // Specific → general; first-defined-wins per field, so these precede the
+  // family rows. `off` is only asserted where members advertise `none`.
+  { match: /gpt-?5\.1-codex-max/, caps: { vision: true, reasoning: true, contextWindow: 400_000, efforts: ['low', 'medium', 'high', 'xhigh'] } },
+  { match: /gpt-?5\.1/, caps: { vision: true, reasoning: true, contextWindow: 400_000, efforts: ['off', 'low', 'medium', 'high'] } },
+  { match: /gpt-?5\.6.*pro/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000, efforts: ['medium', 'high', 'xhigh'] } },
+  { match: /gpt-?5\.6/, caps: { vision: true, reasoning: true, contextWindow: 1_050_000, efforts: ['off', 'low', 'medium', 'high', 'xhigh', 'max'] } },
+  { match: /gpt-?5\.[45]-pro/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000, efforts: ['medium', 'high', 'xhigh'] } },
+  { match: /gpt-?5\.[45]/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000, efforts: ['off', 'low', 'medium', 'high', 'xhigh'] } },
+  { match: /gpt-?5\.3-codex-spark/, caps: { reasoning: true, contextWindow: 128_000, efforts: ['low', 'medium', 'high', 'xhigh'] } },
+  { match: /gpt-?5\.(4-nano|4-mini|[23]-codex|5-codex|-codex)/, caps: { vision: true, reasoning: true, contextWindow: 400_000, efforts: ['low', 'medium', 'high', 'xhigh'] } },
+  { match: /gpt-?5[.\-]?[4-9]/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'high', 'xhigh'] } },
+  { match: /gpt-?5/, caps: { vision: true, reasoning: true, contextWindow: 400_000, efforts: ['low', 'medium', 'high'] } },
+  { match: /gpt-?6/, caps: { vision: true, reasoning: true, contextWindow: 1_050_000, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] } },
   // OpenAI o-series reasoners (o3 / o4) — 200K context, vision.
   { match: /(^|[/\-])o[34]([.\-]|$)/, caps: { vision: true, reasoning: true, contextWindow: 200_000 } },
 
+  // ═══ Anthropic Claude (2025–2026) — all vision + extended-thinking ══════════
+  // Claude 5 line (Sonnet 5 / Fable 5 / Mythos 5) — 1M context.
+  { match: /claude-sonnet-4\b/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'high'] } },
+  { match: /claude-(sonnet|opus|haiku|fable|mythos)-5|claude-5/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] } },
+  // Opus 4.6 / 4.7 / 4.8 (incl. "-thinking"/"-agentic" variants) — 1M context.
+  { match: /claude-opus-4[.\-][6-9]/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] } },
+  // Sonnet 4.5 — 1M context (GA long-context).
+  { match: /claude-sonnet-4[.\-]5/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'high'] } },
+  // Opus 4.5 / Haiku 4.5 — 200K context.
+  { match: /claude-(opus|haiku)-4[.\-]5/, caps: { vision: true, reasoning: true, contextWindow: 200_000, efforts: ['low', 'medium', 'high'] } },
+  // Any other Claude 4.x (Opus/Sonnet/Haiku 4, 4.1–4.4) — 200K context.
+  { match: /claude-(opus|sonnet|haiku)-4|claude-4/, caps: { vision: true, reasoning: true, contextWindow: 200_000, efforts: ['low', 'medium', 'high'] } },
+
   // ═══ Google Gemini 3.x (2025–2026) — multimodal + thinking ═══════════════════
   // Gemini 3.5 Pro — 2M context (Deep Think).
-  { match: /gemini-3[.\-]5-pro/, caps: { vision: true, reasoning: true, contextWindow: 2_000_000 } },
+  { match: /gemini-3[.\-]5-pro/, caps: { vision: true, reasoning: true, contextWindow: 2_000_000, efforts: ['low', 'medium', 'high'] } },
   // Gemini 3 Pro / 3.1 Pro / 3 Flash / 3.5 Flash — 1M context.
-  { match: /gemini-3/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000 } },
+  { match: /gemini-3/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'high'] } },
 
   // ═══ xAI Grok 4.x (2025–2026) — multimodal + reasoning ═══════════════════════
   // Grok 4 Fast / 4.1 Fast — 2M context (largest publicly available).
@@ -494,7 +518,7 @@ const FRONTIER: Array<{ match: RegExp; caps: CuratedCaps }> = [
   // Grok 4.3 — 1M context.
   { match: /grok-4[.\-]3/, caps: { vision: true, reasoning: true, contextWindow: 1_000_000 } },
   // Grok 4 / 4.1 / 4.2 — 256K context.
-  { match: /grok-4/, caps: { vision: true, reasoning: true, contextWindow: 256_000 } }
+  { match: /grok-4/, caps: { vision: true, reasoning: true, contextWindow: 256_000, efforts: ['low', 'medium', 'high'] } }
 ]
 
 /**
@@ -519,11 +543,11 @@ const CURATED: Array<{ match: RegExp; caps: CuratedCaps }> = [
 
   // ── Qwen ───────────────────────────────────────────────────────────────────────
   { match: /qwen-?2\.?5?-vl|qwen-?3-vl|qwen-vl/, caps: { vision: true, contextWindow: 128_000 } },
-  { match: /qwq/, caps: { reasoning: true, contextWindow: 128_000 } },
+  { match: /qwq/, caps: { reasoning: true, contextWindow: 128_000, efforts: [] } },
   { match: /qwen-?[23]/, caps: { contextWindow: 128_000 } },
 
   // ── DeepSeek ─────────────────────────────────────────────────────────────────
-  { match: /deepseek-(r1|reasoner)/, caps: { reasoning: true, contextWindow: 128_000 } },
+  { match: /deepseek-(r1|reasoner)/, caps: { reasoning: true, contextWindow: 128_000, efforts: [] } },
   { match: /deepseek-(v3|chat)/, caps: { contextWindow: 128_000 } },
 
   // ── NVIDIA Nemotron (user-pinned) ────────────────────────────────────────────
@@ -566,6 +590,7 @@ export function curatedCapabilities(model: string, type: 'nvidia' | 'opencode' |
     if (out.contextWindow === undefined && caps.contextWindow !== undefined) out.contextWindow = caps.contextWindow
     if (out.audio === undefined && caps.audio !== undefined) out.audio = caps.audio
     if (out.video === undefined && caps.video !== undefined) out.video = caps.video
+    if (out.efforts === undefined && caps.efforts !== undefined) out.efforts = caps.efforts
   }
   return out
 }

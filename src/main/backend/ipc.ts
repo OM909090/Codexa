@@ -443,7 +443,12 @@ export function registerIpc(c: Container): void {
         }
       }
     }
-    logEvent('renderer', ev ? `${cat}.${ev}` : cat, safeFields)
+    // Crash lines (unhandled_rejection / script_error) surface at ERROR level —
+    // they must be impossible to miss in the persisted trace, not buried at
+    // debug (which is how "logs looked clean while the UI was broken" happened).
+    const full = ev ? `${cat}.${ev}` : cat
+    const level = /crash(\.|_|$)|error/i.test(full) ? 'error' : 'debug'
+    logEvent('renderer', full, safeFields, level)
   })
 
   // Persist a rasterized whiteboard PNG (data URL from the mounted tldraw editor,
@@ -1170,6 +1175,13 @@ export function registerIpc(c: Container): void {
     return targetRoot
       ? repoGit.log(targetRoot, typeof limit === 'number' ? limit : 100, typeof skip === 'number' ? skip : 0)
       : []
+  })
+  handle(IPC.gitRepoCommitStat, async (e, root?: unknown, sha?: unknown) => {
+    rl(e, 'git:repo-commit-stat', 120)
+    const targetRoot = gitRoot(root)
+    return targetRoot && typeof sha === 'string'
+      ? repoGit.commitStat(targetRoot, str(sha))
+      : { sha: '', shortSha: '', added: 0, removed: 0, files: [] }
   })
   handle(IPC.gitRepoAheadBehind, async (e, root?: unknown) => {
     rl(e, 'git:repo-ahead-behind', 120)

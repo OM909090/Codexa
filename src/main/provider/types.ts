@@ -39,6 +39,19 @@ export interface OpenAIModel {
     prompt?: string
     completion?: string
   }
+  /**
+   * OpenRouter's per-model `reasoning` object — the authoritative
+   * description of which effort levels the model accepts. When present,
+   * `supported_efforts` (a gateway-wide token set: none/minimal/low/medium/
+   * high/xhigh/max, highest-first) is what the UI must offer; `mandatory`
+   * means the model cannot disable reasoning at all.
+   */
+  reasoning?: {
+    supported_efforts?: string[]
+    default_effort?: string
+    default_enabled?: boolean
+    mandatory?: boolean
+  }
   /** OpenRouter capability metadata (used to detect image/vision support). */
   architecture?: {
     modality?: string
@@ -77,8 +90,17 @@ export interface OpenAIModel {
     thinking?: boolean
     agentic?: boolean
     vision?: boolean
-    /** OpenCode/models.dev: `capabilities.reasoning.supported`. */
-    reasoning?: { supported?: boolean } | boolean
+    /** OpenCode/models.dev: `capabilities.reasoning`. `supported` gates the
+     *  capability; `effort` (when present) lists the levels the model takes;
+     *  `toggle` means thinking on/off only (no levels); `budget` means only a
+     *  token budget is accepted (no effort selection). */
+    reasoning?: { supported?: boolean; effort?: string[]; toggle?: boolean; budget?: { min?: number } } | boolean
+    /** 9Router proxy: explicit `false` means the endpoint cannot honor ANY
+     *  effort level for this model (its own clamp mangles unsupported tokens
+     *  and the upstream rejects them) — hide the control and send nothing. */
+    thinkingEffortSupported?: boolean
+    /** 9Router proxy: `false` means thinking cannot be disabled (mandatory). */
+    thinkingCanDisable?: boolean
   }
 }
 

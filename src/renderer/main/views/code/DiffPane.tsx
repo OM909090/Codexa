@@ -48,7 +48,12 @@ export function DiffPane({ diffId, path, before, after, language, onClose }: Dif
   const diffLang = language ?? guessLanguage(path)
   const binary = before.includes('\0') || after.includes('\0')
 
-  // Release both models once this widget is done.
+  // Release both models once this widget is gone. The wrapper's own unmount
+  // cleanup runs BEFORE this one (child cleanups run before parent cleanups)
+  // and disposes the DiffEditor itself while KEEPING its models, so disposing
+  // them here — synchronously — cannot race a live diff. A setTimeout(0) here
+  // used to fire AFTER the next DiffPane's mount and dispose the models it
+  // had just adopted, leaving the diff with "no diff result available".
   useEffect(() => {
     const paths = diffModelPaths(diffId)
     aliveRef.current = true
@@ -57,11 +62,8 @@ export function DiffPane({ diffId, path, before, after, language, onClose }: Dif
       subRef.current?.dispose()
       subRef.current = null
       editorRef.current = null
-      // Defer so the widget of this very commit is gone first.
-      setTimeout(() => {
-        disposeModelAt(paths.original)
-        disposeModelAt(paths.modified)
-      }, 0)
+      disposeModelAt(paths.original)
+      disposeModelAt(paths.modified)
     }
   }, [diffId])
 

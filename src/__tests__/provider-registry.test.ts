@@ -282,6 +282,32 @@ const MODELS = [
     context_length: 32_000,
     architecture: { input_modalities: ['text', 'audio'] },
     supported_parameters: ['temperature']
+  },
+  {
+    // OpenRouter-style per-model effort metadata: full ladder advertised.
+    id: 'vendor/full-effort',
+    context_length: 200_000,
+    supported_parameters: ['reasoning'],
+    reasoning: { supported_efforts: ['max', 'xhigh', 'high', 'medium', 'low', 'none'], default_effort: 'high', mandatory: false }
+  },
+  {
+    // Mandatory reasoning (no 'none' advertised): the control must NOT offer 'off'.
+    id: 'vendor/mandatory-max',
+    context_length: 200_000,
+    supported_parameters: ['reasoning'],
+    reasoning: { supported_efforts: ['max', 'xhigh', 'high', 'medium', 'low'], default_effort: 'high', mandatory: true }
+  },
+  {
+    // OpenCode-style effort list (subset ladder).
+    id: 'vendor/opencode-effort',
+    context_length: 128_000,
+    capabilities: { reasoning: { supported: true, effort: ['low', 'medium', 'high'] } }
+  },
+  {
+    // Toggle-only thinking (no levels): no effort control at all.
+    id: 'vendor/toggle-only',
+    context_length: 128_000,
+    capabilities: { reasoning: { supported: true, toggle: true } }
   }
 ]
 
@@ -373,6 +399,35 @@ describe('ProviderService.capabilitiesFor — single authoritative registry (Pro
   it('offers the standard effort set for a reasoning model, none for a non-reasoning one', () => {
     expect(svc.capabilitiesFor('vendor/vision-reasoner').efforts).toEqual(['off', 'low', 'medium', 'high'])
     expect(svc.capabilitiesFor('vendor/plain-small').efforts).toEqual([])
+  })
+
+  it('offers the PROVIDER-ADVERTISED ladder verbatim (full ladder incl. xhigh/max)', () => {
+    expect(svc.capabilitiesFor('vendor/full-effort').efforts).toEqual([
+      'off',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max'
+    ])
+  })
+
+  it('drops OFF for mandatory-reasoning models (they cannot disable thinking)', () => {
+    expect(svc.capabilitiesFor('vendor/mandatory-max').efforts).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max'
+    ])
+  })
+
+  it('honors an OpenCode-style effort subset', () => {
+    expect(svc.capabilitiesFor('vendor/opencode-effort').efforts).toEqual(['low', 'medium', 'high'])
+  })
+
+  it('hides the control for toggle-only thinking models (no effort selection exists)', () => {
+    expect(svc.capabilitiesFor('vendor/toggle-only').efforts).toEqual([])
   })
 
   // ── default-model resolution: no-arg reads the configured model ─────────────
@@ -544,7 +599,7 @@ describe('Frontier capability DB (Layer 2) — custom proxies get real caps', ()
     expect(curatedCapabilities('claude-sonnet-5', 'custom')).toMatchObject({ vision: true, contextWindow: 1_000_000 })
     expect(curatedCapabilities('claude-haiku-4.5', 'custom')).toMatchObject({ vision: true, contextWindow: 200_000 })
     expect(curatedCapabilities('claude-opus-4-5', 'custom')).toMatchObject({ vision: true, contextWindow: 200_000 })
-    expect(curatedCapabilities('gpt-5.6-sol', 'custom')).toMatchObject({ vision: true, reasoning: true, contextWindow: 1_000_000 })
+    expect(curatedCapabilities('gpt-5.6-sol', 'custom')).toMatchObject({ vision: true, reasoning: true, contextWindow: 1_050_000 })
     expect(curatedCapabilities('gpt-5.1', 'custom')).toMatchObject({ vision: true, contextWindow: 400_000 })
     expect(curatedCapabilities('gemini-3-pro', 'custom')).toMatchObject({ vision: true, contextWindow: 1_000_000 })
     expect(curatedCapabilities('gemini-3.5-pro', 'custom')).toMatchObject({ vision: true, contextWindow: 2_000_000 })

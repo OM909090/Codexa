@@ -47,13 +47,6 @@
 .cdx-sc__mini:hover { background: var(--cdx-interactive-hover); color: var(--cdx-text-primary); }
 .cdx-sc__mini:disabled { opacity: 0.3; }
 .cdx-sc__emptyhint { padding: 6px 8px; font-size: 11px; opacity: 0.5; }
-.cdx-sc__log { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
-.cdx-sc__log-row { padding: 5px 6px; border-radius: 6px; border-left: 2px solid var(--cdx-border-subtle); }
-.cdx-sc__log-row:hover { background: var(--cdx-interactive-hover); }
-.cdx-sc__log-head { display: flex; align-items: baseline; gap: 8px; }
-.cdx-sc__sha { font-family: var(--cdx-font-mono, monospace); font-size: 10px; color: var(--cdx-accent-400, #a78bfa); }
-.cdx-sc__log-subject { flex: 1; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--cdx-text-primary); }
-.cdx-sc__log-meta { font-size: 10px; opacity: 0.5; padding-left: 0; margin-top: 2px; }
 .cdx-sc__remote { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .cdx-sc__remote-name { font-weight: 600; font-size: 11px; color: var(--cdx-text-primary); }
 .cdx-sc__remote-url { font-family: var(--cdx-font-mono, monospace); font-size: 10px; opacity: 0.6; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -61,3 +54,4 @@
 .cdx-sc__aheaditem { flex: 1; display: flex; flex-direction: column; align-items: center; padding: 10px; border: 1px solid var(--cdx-border-subtle); border-radius: 8px; }
 .cdx-sc__aheadnum { font-size: 22px; font-weight: 700; color: var(--cdx-text-primary); }
 .cdx-sc__aheadlabel { font-size: 10px; opacity: 0.6; text-align: center; }
+.cdx-sc__section--flush { padding: 0; overflow: hidden; gap: 0; }

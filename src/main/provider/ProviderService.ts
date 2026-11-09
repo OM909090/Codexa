@@ -46,7 +46,7 @@ import {
 import { usageCostUsd } from './cost'
 import { normalizeImageUrl } from './image'
 import { ProviderGateway, summarizeWireBody, type VisionCapability } from './gateway'
-import { effortsFor, thinkingBudget } from './reasoning'
+import { clampEffort, effortsFor, thinkingBudget } from './reasoning'
 import { buildAnthropicBody, parseAnthropicStream } from './anthropic'
 import { buildOpenAIBody as buildOpenAIWireBody, parseOpenAIStream } from './openai'
 import { captureWireBody } from './capture'
@@ -738,11 +738,15 @@ export class ProviderService implements IProviderService {
       return
     }
 
-    // Per-call overrides (subagents run a cheaper model / lower effort).
+    // Per-call overrides (subagents run a cheaper model / lower effort). The
+    // effort is clamped to what THIS model advertises — a stored 'xhigh' for a
+    // model whose ladder tops out at 'high' would be rejected by strict
+    // backends, and a level it never offered must not reach the wire.
+    const supported = this.capabilitiesFor(model).efforts ?? []
     const p: ProviderSettings = {
       ...base,
       model,
-      reasoningEffort: opts?.reasoningEffort ?? base.reasoningEffort
+      reasoningEffort: clampEffort(opts?.reasoningEffort ?? base.reasoningEffort, supported)
     }
     // Resolve the base URL through the SAME contract every other consumer uses
     // (providerKey, listModels, resolvedProfile). For pinned provider types

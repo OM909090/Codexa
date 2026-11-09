@@ -699,6 +699,10 @@ export function createFileTools(
         const updated = content.replace(oldText, newText)
         await captureBeforeWrite(target, updated, input)
         await fs.writeFile(target, updated, 'utf8')
+        // Keep the seen-revision registry in step with OUR OWN write, or the
+        // next edit in this conversation (which the read never re-recorded) is
+        // refused as "stale" and the agent loops through pointless re-reads.
+        recordRevision(scopeKeyOf(input), input.path, updated)
         // The counts are the FILE's real line diff (the same arithmetic the
         // +N/-M badge and the diff view use). They used to be the size of the
         // REPLACED SNIPPET (newText lines vs oldText lines), which is a
@@ -914,6 +918,10 @@ export function createFileTools(
             await captureBeforeWrite(p.target, updated, input)
             await fs.writeFile(p.target, updated, 'utf8')
             written.set(p.target, updated)
+            // Same seen-revision bookkeeping as write_file/edit_file: without
+            // it the batch's OWN edits look like a foreign modification on the
+            // next call, and the conversation loops through re-reads.
+            recordRevision(scopeKeyOf(input), p.path, updated)
             const lineSpan = p.lineEnd > p.lineStart ? `lines ${p.lineStart}–${p.lineEnd}` : `line ${p.lineStart}`
             // The FILE's real line diff — the same number the +N/-M badge and
             // the diff view show (see `edit_file` above).
