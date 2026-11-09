@@ -42,6 +42,7 @@ import { Button } from '../components/Button'
 import { Toggle } from '../components/Toggle'
 import { AgentActivity } from '../components/AgentActivity'
 import { WaStepsRail } from '../components/WaStepsRail'
+import { WaContextPanel } from '../components/WaContextPanel'
 import { STOP_LABEL } from '../components/MessageList'
 import { RenderDock } from './RenderDock'
 import { pushToast } from '../components/Toast'
@@ -497,6 +498,12 @@ export function WhatsAppView() {
                     <span className="cdx-wa__convo-jid">{selectedContact.display ?? prettyJid(selectedContact.jid)}</span>
                   </div>
                   <WaStepsRail task={latestWaTask} />
+                  <WaContextPanel
+                    jid={selectedContact.jid}
+                    usage={ctxUsage[selectedContact.jid]}
+                    contextWindow={ctxWindow.contextWindow}
+                    contextKnown={ctxWindow.contextKnown}
+                  />
                   <button
                     type="button"
                     className="cdx-wa__learning-chip"
@@ -671,13 +678,26 @@ export function WhatsAppView() {
                   ) : (
                     selectedMsgs.map((m, i) => {
                       const caption = mediaCaption(m)
+                      const authorKind =
+                        m.authorKind ??
+                        (m.byAgent ? 'agent' : m.direction === 'outbound' ? 'owner' : 'contact')
+                      const authorLabel =
+                        authorKind === 'agent'
+                          ? 'Agent'
+                          : authorKind === 'owner'
+                            ? 'You'
+                            : authorKind === 'unknown'
+                              ? 'Unknown'
+                              : (m.senderName || 'Contact')
                       return (
                         <motion.div
                           key={`${m.jid}-${m.createdAt}-${i}`}
-                          className={`cdx-wa__msg ${m.direction}`}
+                          className={`cdx-wa__msg ${m.direction} cdx-wa__msg--${authorKind}`}
+                          data-author={authorKind}
                           initial={{ opacity: 0, y: 4 }}
                           animate={{ opacity: 1, y: 0 }}
                         >
+                          <span className="cdx-wa__msg-author">{authorLabel}</span>
                           {m.media && m.waId ? (
                             <WaMedia
                               jid={m.jid}

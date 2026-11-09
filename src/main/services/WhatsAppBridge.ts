@@ -97,6 +97,7 @@ import {
 } from './whatsapp/mediaPipeline'
 import { chunkByCodepoints } from './whatsapp/waText'
 import { captureFromTurn } from './whatsapp/capturePass'
+import { alreadyCaptured, nextCaptureCursor } from './whatsapp/captureCursor'
 import { computeDisplay as computeContactDisplay, isNumericName, keptRealName } from './whatsapp/contactRegistry'
 import { tokenService } from '../provider/TokenService'
 
@@ -2539,19 +2540,36 @@ export class WhatsAppBridge implements IWhatsAppService {
         // After the reply is actually delivered, run a lightweight extraction
         // that distills durable facts about the counterparty. Fire-and-forget —
         // a failed extraction never blocks anything and logs its own reason.
+        // High-water (`wa_capture_cursor`) skips an already-captured waId so a
+        // double-done / restart cannot re-LLM the same inbound turn.
         if (!isNoReply(finalText) && this.deps.provider && this.deps.identity) {
           const userLine = this.taskOriginal.get(taskId) ?? ''
-          if (userLine.trim().length > 0) {
+          const turn = this.turnInfo.get(normalizeJid(jid))
+          const waId = turn?.messageId
+          const ts = Date.now()
+          const cursor = this.store?.getCaptureCursor?.(jid) ?? null
+          if (alreadyCaptured(cursor, waId, ts)) {
+            logEvent('whatsapp', 'capture.skipped', { jidSuffix: jid.slice(-6), reason: 'cursor' }, 'info')
+          } else if (userLine.trim().length > 0) {
             void captureFromTurn({
               jid,
-              waId: undefined,
+              waId,
               userLine,
               agentReply: finalText,
               provider: this.deps.provider,
               identity: this.deps.identity,
               ...(this.deps.memoryBook ? { memoryBook: this.deps.memoryBook } : {}),
               existingProfile: this.deps.identity?.getProfile(`whatsapp#${jid}`)
-            }).catch((err) => log.warn('whatsapp capture pass failed', redactJid(jid), err))
+            })
+              .catch((err) => log.warn('whatsapp capture pass failed', redactJid(jid), err))
+              .finally(() => {
+                const next = nextCaptureCursor(jid, waId, ts, cursor)
+                try {
+                  this.store?.advanceCaptureCursor?.(next.jid, next.lastWaId, next.lastTs)
+                } catch (err) {
+                  log.warn('whatsapp capture cursor advance failed', redactJid(jid), err)
+                }
+              })
           }
         }
         this.finishTask(taskId)

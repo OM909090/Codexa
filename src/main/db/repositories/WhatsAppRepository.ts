@@ -104,6 +104,9 @@ export class WhatsAppRepository {
   private readonly listDeadLettersStmt: Statement
   private readonly clearDeadLettersStmt: Statement
   private readonly senderSightingsStmt: Statement
+  private readonly getCaptureCursorStmt: Statement
+  private readonly upsertCaptureCursorStmt: Statement
+  private readonly clearCaptureCursorStmt: Statement
   private readonly insertMessageTxn: Transaction
   private readonly insertDeadLetterTxn: Transaction
   private readonly replaceOutboundTxn: Transaction
@@ -229,6 +232,19 @@ export class WhatsAppRepository {
        ORDER BY id DESC
        LIMIT ?`
     )
+    this.getCaptureCursorStmt = db.raw.prepare(
+      `SELECT jid, last_wa_id AS lastWaId, last_ts AS lastTs
+       FROM wa_capture_cursor WHERE jid = ?`
+    )
+    this.upsertCaptureCursorStmt = db.raw.prepare(
+      `INSERT INTO wa_capture_cursor (jid, last_wa_id, last_ts, updated_at)
+       VALUES (@jid, @lastWaId, @lastTs, @updatedAt)
+       ON CONFLICT(jid) DO UPDATE SET
+         last_wa_id = excluded.last_wa_id,
+         last_ts = excluded.last_ts,
+         updated_at = excluded.updated_at`
+    )
+    this.clearCaptureCursorStmt = db.raw.prepare(`DELETE FROM wa_capture_cursor`)
     // Insert + ring-buffer prune atomically (a prune failure must not leave the
     // row written under a thrown error).
     this.insertMessageTxn = db.raw.transaction((m: WhatsAppMessage, waId: string | null) => {
@@ -272,6 +288,7 @@ export class WhatsAppRepository {
       this.clearOutboundStmt.run()
       this.clearDeadLettersStmt.run()
       this.clearContactsStmt.run()
+      this.clearCaptureCursorStmt.run()
     })
   }
 
@@ -384,6 +401,25 @@ export class WhatsAppRepository {
   senderSightings(limit = 10_000): Array<{ waId: string; senderJid: string }> {
     const rows = this.senderSightingsStmt.all(limit) as Array<{ waId: string | null; senderJid: string | null }>
     return rows.filter((r): r is { waId: string; senderJid: string } => Boolean(r.waId && r.senderJid))
+  }
+
+  /** Capture high-water for one thread (null when never captured). */
+  getCaptureCursor(jid: string): { jid: string; lastWaId: string | null; lastTs: number } | null {
+    const row = this.getCaptureCursorStmt.get(jid) as
+      | { jid: string; lastWaId: string | null; lastTs: number | null }
+      | undefined
+    if (!row) return null
+    return { jid: row.jid, lastWaId: row.lastWaId ?? null, lastTs: row.lastTs ?? 0 }
+  }
+
+  /** Advance the capture high-water after a turn was offered to capture. */
+  advanceCaptureCursor(jid: string, lastWaId: string | null, lastTs: number): void {
+    this.upsertCaptureCursorStmt.run({
+      jid,
+      lastWaId,
+      lastTs: lastTs > 0 ? lastTs : Date.now(),
+      updatedAt: Date.now()
+    })
   }
 
   /** All dead-lettered inbound turns (oldest → newest) for inspection/retry. */

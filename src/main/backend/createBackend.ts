@@ -2312,6 +2312,8 @@ function buildWhatsAppStore(db: DatabaseService | null): WhatsAppPersistence | n
     listMessages: (jid) => repo.listMessages(jid),
     historyAnchors: (limit) => repo.historyAnchors(limit),
     senderSightings: (limit) => repo.senderSightings(limit),
+    getCaptureCursor: (jid) => repo.getCaptureCursor(jid),
+    advanceCaptureCursor: (jid, lastWaId, lastTs) => repo.advanceCaptureCursor(jid, lastWaId, lastTs),
     listOutbound: () => repo.listOutbound(),
     replaceOutbound: (jid, texts) => repo.replaceOutbound(jid, texts),
     insertDeadLetter: (entry) => repo.insertDeadLetter(entry),

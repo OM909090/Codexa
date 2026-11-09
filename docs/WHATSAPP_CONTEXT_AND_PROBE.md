@@ -83,10 +83,14 @@ sehen, **keine** versteckten Hooks und **kein** Request-Rewriting. Sie protokoll
 - **Privacy**: keine Nachrichtenbodies, keine Argumente, keine Out-Logs; Provider-Tokens wie in `usage`.
 - **Skip-Reasons**: `autoreply_off|paused|quarantined|owner_takeover|not_allowlisted|rate_capped` werden geloggt.
 
-### 4.4 Offen / nächstes
+### 4.4 UI (wired) / next
 
-- Optional: `bus('whatsapp:probe')` für live-Streaming (getOut nur reaktiv + Pull, kontrollfähig).
-- UI-Anbindung (WhatsApp-Details / Control Room): Probe nur lesebasiert, kein Ausführungs-Gate.  
+- **UI:** selected-chat `WaContextPanel` in `WhatsAppView` pulls `getWhatsAppProbe(jid)` +
+  `whatsappContextUsage` for that JID — fill %, overhead split, tools, policy, omittedBlocks.
+  Message bubbles render `authorKind` / `byAgent` / `senderName`. Probe stays read-only
+  (counts only; no bodies / args).
+- Optional next: `bus('whatsapp:probe')` for live push (today: pull on select + inbound message).
+
 
 ## 5. Warum diese Grenzen richtig sind (kurz)
 

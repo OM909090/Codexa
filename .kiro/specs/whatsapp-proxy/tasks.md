@@ -22,11 +22,17 @@ Committed on `whatsapp-proxy/p1` in verified order, each green in isolation:
 
 Remaining known gaps (open, deliberately not done this session):
 - 4.3 rail `Step N/M` + image thumbnails — re-evaluation deferred; current rail is correct with `Step N` chip.
-- `wa_capture_cursor` still unused; capture doesn't replay on restart; P1 backfill covers replay.
+- `wa_capture_cursor` live skip/advance wired (exact waId + ts high-water); boot-time replay of uncursor'd history still open (P1 backfill covers attribution replay).
 - Multimodal extraction: registered-only by design; assets reported as `unsupported`.
 - `agent-workspace-dirs.test.ts:220` literal red — deletion's own file; the swarm deletion should loosen the regex to match `spawn(s? an )? agents?`.
 - Full pipeline verification not run end-to-end this session; each fix verified against its own suite; drift tests re-aligned where the shared-projection contract made them stale.
 - LightRAG ingest remains a [settings.json-only] knob (no Settings UI toggle) — intentional until a real query door exists; adding a UI toggle now would recreate the soft trap.
+
+## Continuity (2026-11-09) — DiffPane harden + WhatsApp transparency UI
+
+- DiffPane: dispose `onDidUpdateDiff` via `useEffect`/`aliveRef` (onMount return was ignored); refuse NUL/binary content; `GitService.headContent` + `handleViewGitDiff` refuse binary instead of feeding Monaco; path join via `joinPath`.
+- WhatsApp: `WaContextPanel` (per-JID fill + `getWhatsAppProbe`) mounted in convo head; bubbles show `authorKind`/`byAgent`/`senderName`; docs §4.4 marked wired; `whatsapp-context-panel.test.ts` pins.
+- Capture cursor: `captureCursor.ts` + repo get/advance; bridge skips already-captured `waId`, advances after capture, passes real `turn.messageId` (was `undefined`); `whatsapp-capture-cursor.test.ts` pins.
 
 ## P1 — Attribution, bounded seed, steps rail scaffold (A1, A4, A6 partial)
 - [x] 1.1 Migration v39 (was drafted as v28; shipped at v39 after the audit branch consumed v38): `whatsapp_messages` + `sender_jid`, `sender_name`, `author_kind`; `wa_capture_cursor`; `whatsapp_contacts` + `roster_json`. Backfill (chunked, idempotent) from store join + origin; unclassifiable → `author_kind='unknown'`.

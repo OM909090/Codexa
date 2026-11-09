@@ -29,3 +29,17 @@
 .cdx-diff__modebtn:hover { background: rgba(255, 255, 255, 0.06); color: var(--cdx-text-primary); }
 .cdx-diff__modebtn.active { background: rgba(167, 139, 250, 0.18); color: var(--cdx-accent-300, #c4b5fd); }
 .cdx-diff__body { flex: 1; min-height: 0; }
+.cdx-diff__binary {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  height: 100%;
+  min-height: 160px;
+  color: var(--cdx-text-tertiary);
+  font-size: 13px;
+  text-align: center;
+  padding: 24px;
+}
+.cdx-diff__binary p { margin: 0; max-width: 36ch; }

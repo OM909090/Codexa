@@ -158,8 +158,17 @@ describe('Code editor — one model per file, no cross-file text', () => {
     const pane = src('../renderer/main/views/code/DiffPane.tsx')
     expect(pane).toMatch(/keepCurrentOriginalModel/)
     expect(pane).toMatch(/keepCurrentModifiedModel/)
-    expect(pane).toMatch(/<DiffEditor\s*\n\s*key=\{diffId\}/)
+    expect(pane).toMatch(/<DiffEditor[\s\S]*?key=\{diffId\}/)
+    // onDidUpdateDiff must dispose via useEffect — onMount returns are ignored
+    // by @monaco-editor/react and leaked into "A UI error occurred." toasts.
+    expect(pane).toMatch(/onDidUpdateDiff/)
+    expect(pane).toMatch(/subRef\.current\?\.dispose\(\)/)
+    expect(pane).toMatch(/aliveRef/)
+    expect(pane).toMatch(/includes\('\\0'\)/)
     expect(code).toMatch(/<DiffPane/)
+    // Git path refuses binary HEAD/disk instead of feeding NULs to Monaco.
+    expect(code).toMatch(/looks binary/)
+    expect(code).toMatch(/joinPath\(rootRef\.current, filePath\)/)
   })
 
   it('asks before a project switch discards unsaved edits, before the backend switches', () => {

@@ -126,8 +126,15 @@ export class GitService {
         timeout: 15000,
         maxBuffer: 16 * 1024 * 1024
       })
+      // Match FileService.read: refuse binary so DiffPane never gets NULs that
+      // crash Monaco and surface as the global "A UI error occurred." toast.
+      if (stdout.includes('\0')) {
+        throw new Error('file appears to be binary; refusing to read as text')
+      }
       return stdout
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (/binary/i.test(msg)) throw err instanceof Error ? err : new Error(msg)
       log.warn('git show HEAD failed:', filePath, err)
       return ''
     }

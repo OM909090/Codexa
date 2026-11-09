@@ -2091,6 +2091,10 @@ export interface WhatsAppPersistence {
    *  from nothing, and restart attribution falls back to written-time sender_jid
    *  alone (still exact for post-v28 rows — this exists to accelerate legacy rows). */
   senderSightings?(limit: number): Array<{ waId: string; senderJid: string }>
+  /** Capture high-water (optional — absent ⇒ capture always runs, no skip). */
+  getCaptureCursor?(jid: string): { jid: string; lastWaId: string | null; lastTs: number } | null
+  /** Advance the capture high-water after a turn has been offered to capture. */
+  advanceCaptureCursor?(jid: string, lastWaId: string | null, lastTs: number): void
   /** Pending replies grouped by contact, in FIFO order. */
   listOutbound(): Array<{ jid: string; texts: string[] }>
   /** Replace one contact's durable pending-reply queue atomically. */

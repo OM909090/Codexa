@@ -1,6 +1,7 @@
 import { swallow } from '@shared/swallow'
 import { splitWaves, BATCH_READ_CONCURRENCY } from '@shared/batchRead'
 import { languageForPath, mediaKindForPath } from '@shared/fileKind'
+import { joinPath } from '@shared/fileTree'
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import Editor, { type OnMount } from '@monaco-editor/react'
 import { DiffPane } from './code/DiffPane'
@@ -782,12 +783,24 @@ export function CodeWorkspace() {
   // TDZ ReferenceError if this were declared earlier in the body.
   const handleViewGitDiff = useCallback(async (filePath: string, status?: 'modified' | 'added' | 'deleted' | 'untracked' | 'renamed' | 'copied' | 'typechange') => {
     if (!rootRef.current) return
-    const absPath = `${rootRef.current}/${filePath}`
+    const absPath = joinPath(rootRef.current, filePath)
+    const isBinaryRefusal = (err: unknown): boolean => /binary/i.test(errorText(err, ''))
     try {
       // HEAD version as the "before" side: comparing against an empty string
       // rendered the WHOLE file as added instead of the changed region. Untracked
       // files have no HEAD: fall back to an empty original, which is the truth.
-      const head = await codexa.gitHeadContent(rootRef.current, filePath).catch(() => '')
+      // Binary HEAD must NOT collapse to '' — that fed NULs (or an empty original
+      // paired with a refused disk read) into Monaco and toasted "A UI error occurred."
+      let head = ''
+      try {
+        head = await codexa.gitHeadContent(rootRef.current, filePath)
+      } catch (err) {
+        if (isBinaryRefusal(err)) {
+          pushToast(`${basename(absPath)} looks binary — can’t show a line diff`, 'info')
+          return
+        }
+        head = ''
+      }
       // For a file the user deleted in this worktree there is nothing on disk to
       // read — `codexa.readFile` rejects with ENOENT. A bare `.catch(() => '')`
       // here left the Diff pane looking like the file had just been emptied,
@@ -798,7 +811,19 @@ export function CodeWorkspace() {
         diskContent = '' // the after side is genuinely empty: the file is gone
         pushToast(`${basename(absPath)} was deleted in your working tree — showing HEAD vs nothing`, 'info')
       } else {
-        diskContent = await codexa.readFile(absPath).catch(() => '')
+        try {
+          diskContent = await codexa.readFile(absPath)
+        } catch (err) {
+          if (isBinaryRefusal(err)) {
+            pushToast(`${basename(absPath)} looks binary — can’t show a line diff`, 'info')
+            return
+          }
+          diskContent = ''
+        }
+      }
+      if (head.includes('\0') || diskContent.includes('\0')) {
+        pushToast(`${basename(absPath)} looks binary — can’t show a line diff`, 'info')
+        return
       }
       setDiff({ id: ++diffSeqRef.current, path: absPath, before: head, after: diskContent })
       setActiveTab('diff')

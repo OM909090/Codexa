@@ -370,6 +370,18 @@
   flex-direction: column;
   gap: 2px;
 }
+.cdx-wa__msg-author {
+  font-size: var(--cdx-text-micro);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--cdx-text-tertiary);
+  align-self: flex-start;
+}
+.cdx-wa__msg--agent { border: 1px solid rgba(167, 139, 250, 0.28); }
+.cdx-wa__msg--agent .cdx-wa__msg-author { color: rgba(196, 181, 253, 0.95); }
+.cdx-wa__msg--owner .cdx-wa__msg-author { color: rgba(134, 239, 172, 0.95); }
+.cdx-wa__msg--contact .cdx-wa__msg-author { color: rgba(147, 197, 253, 0.95); }
+.cdx-wa__msg--unknown .cdx-wa__msg-author { color: var(--cdx-text-faint); }
 .cdx-wa__msg.inbound { align-self: flex-start; background: var(--cdx-bg-surface); color: var(--cdx-text-primary); }
 .cdx-wa__msg.outbound {
   align-self: flex-end;
