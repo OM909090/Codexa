@@ -148,7 +148,7 @@ export interface TeamPrivateFile {
   dir: boolean
 }
 
-export const TEAM_MAX_MEMBERS = 8
+export const TEAM_MAX_MEMBERS = Infinity
 
 /** Tool names — one definition for the registry, the gate, the UI and the WhatsApp denylist. */
 export const SPAWN_SUBAGENTS_TOOL = 'spawn_subagents'

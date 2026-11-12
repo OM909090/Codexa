@@ -7,7 +7,6 @@ import { swallow } from '@shared/swallow'
 import { matchesPattern, normalizeOwnershipPath, type FileOwnership } from '@shared/fileOwnership'
 import {
   SPAWN_SUBAGENTS_TOOL,
-  TEAM_MAX_MEMBERS,
   isResumableMemberStatus,
   isTeamLeadTool,
   isTeamMemberTool,
@@ -268,7 +267,6 @@ export class TeamService implements ITeamRunHooks {
     if (!goal) return { ok: false, error: 'Give the team a goal: what the combined work must achieve.' }
     const rawSpecs = parseObjectArray(input.agents)
     if (rawSpecs.length === 0) return { ok: false, error: 'List at least one agent.' }
-    if (rawSpecs.length > TEAM_MAX_MEMBERS) return { ok: false, error: `At most ${TEAM_MAX_MEMBERS} agents per team.` }
 
     const isolation: TeamIsolation = input.isolation === 'worktree' ? 'worktree' : 'shared'
     const project = input.workspace === 'code' ? this.projectRoot() : ''
@@ -444,7 +442,7 @@ export class TeamService implements ITeamRunHooks {
 
   private maxParallel(): number {
     const n = this.deps.maxParallel?.() ?? 4
-    return Math.max(1, Math.min(16, Math.floor(n) || 4))
+    return Math.max(1, Math.min(64, Math.floor(n) || 4))
   }
 
   private pump(rec: TeamRec): void {

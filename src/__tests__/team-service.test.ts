@@ -389,6 +389,28 @@ describe('subagent team runtime', () => {
     expect(svc.allows('not-a-member', 'spawn_subagents')).toBe(true)
   })
 
+  it('allows launching more than 8 agents with no artificial limit', async () => {
+    const svc = build(() => 'end_turn')
+    const manyAgents = Array.from({ length: 12 }, (_, i) => ({
+      name: `Agent-${i + 1}`,
+      task: `Task for agent ${i + 1}`,
+      owns: [`src/module-${i + 1}/**`]
+    }))
+    const res = await svc.launch({
+      parentRunId: 'parent-many',
+      memKey: 'code#ws:code-parent',
+      workspace: 'code',
+      title: 'Many Agents Team',
+      goal: 'Launch 12 agents',
+      wait: true,
+      agents: manyAgents
+    })
+    expect(res.ok).toBe(true)
+    if (res.ok) {
+      expect(res.team.members).toHaveLength(12)
+    }
+  })
+
   it('accepts XML-wrapped or object-shaped agents array ({ item: [...] }) without failing', async () => {
     let ran = false
     const svc = build((opts) => {

@@ -1,5 +1,5 @@
 import type { WorkspaceId } from '@shared/types'
-import { SPAWN_SUBAGENTS_TOOL, TEAM_MAX_MEMBERS, parseObjectArray, parseStringArray } from '@shared/team'
+import { SPAWN_SUBAGENTS_TOOL, parseObjectArray, parseStringArray } from '@shared/team'
 import type { Tool } from '../agent/types'
 import { TEAM_WORKSPACES, type TeamService } from './TeamService'
 
@@ -47,7 +47,6 @@ export function createTeamTools(teams: TeamService): Tool[] {
           agents: {
             type: 'array',
             minItems: 1,
-            maxItems: TEAM_MAX_MEMBERS,
             items: {
               type: 'object',
               properties: {
