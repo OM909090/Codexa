@@ -1,5 +1,6 @@
 import type { SearchSettings } from '@shared/settings'
 import { createLogger } from '@shared/logger'
+import { swallow } from '@shared/swallow'
 import { safeFetch, assertPublicHost, SafeFetchError } from '../../../security/SafeFetch'
 import type { ToolResult } from '../../../contracts'
 import type { Tool } from '../../types'
@@ -133,7 +134,7 @@ function htmlToText(html: string): string {
  * respected and never overridden — this set applies only when the query is
  * unpinned, or to RECOVER an empty result.
  */
-const RELIABLE_FALLBACK_ENGINES = 'bing,yandex,yep'
+const RELIABLE_FALLBACK_ENGINES = 'bing'
 /** Engines used for the primary pass of an unpinned query — identical to the
  *  fallback set: there is no point spending a round-trip on SearXNG's default
  *  routing when live probes show it returns empty for most queries. */
@@ -219,6 +220,16 @@ function recencyBoost(hit: SearchHit, query: string): number {
   return 0
 }
 
+const ADULT_SPAM_DOMAINS = /\b(xhamster|inxxx|xnxx|xvideos|pussyspace|spankbang|sexvid|hdhole|pornhub|redtube|youporn|brazzers|bangbros|onlyfans|hdtube|desiholes?|iwank|desitales|xahani|xxxindianstories|letsporn)\b/i
+const ADULT_SPAM_TITLES = /\b(porn|xxx|sexxxx|chut|chudai|sexy chut|blue film|nude video|sex videos?)\b/i
+
+function isAdultSpam(hit: SearchHit, query: string): boolean {
+  const q = query.toLowerCase()
+  if (/\b(porn|xxx|sex|erotic|nude|nsfw)\b/i.test(q)) return false
+  const text = `${hit.url} ${hit.title} ${hit.snippet}`.toLowerCase()
+  return ADULT_SPAM_DOMAINS.test(hit.url) || ADULT_SPAM_TITLES.test(text)
+}
+
 /**
  * RE-RANK merged hits by SearXNG relevance score + recency boost (desc), then by
  * QUERY OVERLAP (desc — the hit that actually names the query terms leads), then
@@ -228,7 +239,8 @@ function recencyBoost(hit: SearchHit, query: string): number {
  */
 export function rankHits(hits: SearchHit[], query?: string): SearchHit[] {
   const q = (query ?? '').trim()
-  return hits
+  const cleaned = hits.filter((h) => !isAdultSpam(h, q))
+  return cleaned
     .map((h, i) => ({ h, i, overlap: q ? queryOverlap(q, h) : 0, recency: q ? recencyBoost(h, q) : 0 }))
     .sort(
       (a, b) =>
@@ -259,7 +271,7 @@ async function runSearxngPages(
   base: string,
   query: string,
   engines: string,
-  opts: { categories?: string; timeRange?: string; limit: number },
+  opts: { categories?: string; timeRange?: string; limit: number; safeSearch?: 0 | 1 | 2 },
   signal: AbortSignal
 ): Promise<{ hits: SearchHit[]; lastErr: unknown }> {
   const maxPages = Math.min(4, Math.max(1, Math.ceil(opts.limit / 10)))
@@ -273,6 +285,7 @@ async function runSearxngPages(
     if (engines) params.set('engines', engines)
     if (opts.categories) params.set('categories', opts.categories)
     if (opts.timeRange) params.set('time_range', opts.timeRange)
+    if (opts.safeSearch !== undefined) params.set('safesearch', String(opts.safeSearch))
     if (page > 1) params.set('pageno', String(page))
 
     let res
@@ -302,10 +315,32 @@ async function runSearxngPages(
       break
     }
     const raw = (parsed as { results?: unknown[] }).results
-    if (!Array.isArray(raw) || raw.length === 0) break
+    const infoboxes = (parsed as { infoboxes?: unknown[] }).infoboxes
+    if ((!Array.isArray(raw) || raw.length === 0) && (!Array.isArray(infoboxes) || infoboxes.length === 0)) break
 
     let added = 0
-    for (const r of raw) {
+    if (Array.isArray(infoboxes)) {
+      for (const ib of infoboxes) {
+        const o = ib as Record<string, unknown>
+        const urls = Array.isArray(o.urls) ? (o.urls as Array<{ url?: string }>) : []
+        const url = (typeof o.id === 'string' && o.id.startsWith('http') ? o.id : undefined) ?? (typeof urls[0]?.url === 'string' ? urls[0].url : '')
+        if (!url) continue
+        const key = normalizeUrl(url)
+        if (!byUrl.has(key)) {
+          byUrl.set(key, {
+            title: typeof o.infobox === 'string' ? o.infobox : typeof o.title === 'string' ? o.title : 'Overview',
+            url,
+            snippet: typeof o.content === 'string' ? o.content : '',
+            engine: typeof o.engine === 'string' ? o.engine : 'wikipedia',
+            score: 1.5,
+            category: 'general'
+          })
+          order.push(key)
+          added++
+        }
+      }
+    }
+    if (Array.isArray(raw)) for (const r of raw) {
       const o = r as Record<string, unknown>
       const url = typeof o.url === 'string' ? o.url : ''
       if (!url) continue
@@ -358,6 +393,20 @@ async function runSearxngPages(
   return { hits, lastErr }
 }
 
+function simplifyQuery(q: string): string | null {
+  const words = q.split(/\s+/).filter(Boolean)
+  if (words.length <= 5) return null
+  const stopWords = new Set([
+    'a', 'an', 'the', 'in', 'on', 'at', 'for', 'to', 'of', 'and', 'or', 'with', 'by',
+    'apply', 'online', 'notification', 'details', 'hiring', 'link', 'pdf'
+  ])
+  const filtered = words.filter((w) => !stopWords.has(w.toLowerCase()))
+  if (filtered.length >= 3 && filtered.length < words.length) {
+    return filtered.slice(0, 6).join(' ')
+  }
+  return words.slice(0, 5).join(' ')
+}
+
 /**
  * Run a SearXNG JSON query, paging until `limit` results are collected. Throws on
  * transport errors (unreachable endpoint / non-200 / non-JSON).
@@ -374,7 +423,7 @@ async function runSearxngPages(
 async function searxngQuery(
   query: string,
   cfg: SearchSettings,
-  opts: { engines?: string; categories?: string; timeRange?: string; limit: number },
+  opts: { engines?: string; categories?: string; timeRange?: string; limit: number; safeSearch?: 0 | 1 | 2 },
   signal: AbortSignal
 ): Promise<SearchHit[]> {
   const base = cfg.endpoint.replace(/\/+$/, '')
@@ -385,7 +434,7 @@ async function searxngQuery(
   // ONE search pass at a given recency, with the empty→reliable-engines recovery
   // and relevance re-ranking applied to whatever it returns.
   const attempt = async (timeRange: string | undefined): Promise<{ hits: SearchHit[]; lastErr: unknown }> => {
-    const pageOpts = { categories: opts.categories, timeRange, limit: opts.limit }
+    const pageOpts = { categories: opts.categories, timeRange, limit: opts.limit, ...(opts.safeSearch !== undefined ? { safeSearch: opts.safeSearch } : {}) }
     const primary = await runSearxngPages(base, query, primaryEngines, pageOpts, signal)
     if (primary.hits.length > 0) return { hits: rankHits(primary.hits, query), lastErr: null }
     // Only recover an error-free empty result — never mask a transport failure
@@ -411,12 +460,114 @@ async function searxngQuery(
     if (broadened.lastErr) first.lastErr = broadened.lastErr
   }
 
+  // If a verbose multi-word query returned 0 results, relax to salient keywords
+  const simplified = simplifyQuery(query)
+  if (simplified && !first.lastErr && !signal.aborted) {
+    const relaxed = await runSearxngPages(base, simplified, primaryEngines, { categories: opts.categories, limit: opts.limit, safeSearch: opts.safeSearch }, signal)
+    if (relaxed.hits.length > 0) return rankHits(relaxed.hits, simplified)
+  }
+
+  // Fallback to direct search (DuckDuckGo instant answers + Wikipedia OpenSearch)
+  // so queries never return empty or fail when SearXNG has no results or errors.
+  if (!signal.aborted) {
+    const direct = await directSearchFallback(query, signal)
+    if (direct.length > 0) return rankHits(direct, query)
+  }
+
   // Normalize to a real Error: a non-Error throw reaches catches that read
   // `.message`/`.stack` and would surface as "[object Object]" to the model.
   if (first.lastErr) {
     throw first.lastErr instanceof Error ? first.lastErr : new Error(String(first.lastErr))
   }
   return []
+}
+
+async function directSearchFallback(query: string, signal: AbortSignal): Promise<SearchHit[]> {
+  const hits: SearchHit[] = []
+  const cleanQ = query.trim()
+  if (!cleanQ) return hits
+
+  // 1. DuckDuckGo Instant Answer API
+  try {
+    const res = await safeFetch(
+      `https://api.duckduckgo.com/?q=${encodeURIComponent(cleanQ)}&format=json&no_redirect=1&no_html=1`,
+      {
+        signal,
+        timeoutMs: 6_000,
+        headers: {
+          'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+        }
+      }
+    )
+    if (res.status === 200) {
+      const data = JSON.parse(res.body) as Record<string, unknown>
+      if (typeof data.AbstractURL === 'string' && data.AbstractURL) {
+        hits.push({
+          title: typeof data.Heading === 'string' && data.Heading ? data.Heading : cleanQ,
+          url: data.AbstractURL,
+          snippet: typeof data.AbstractText === 'string' && data.AbstractText ? data.AbstractText : String(data.Abstract ?? ''),
+          engine: 'duckduckgo',
+          score: 1.2,
+          category: 'general'
+        })
+      }
+      if (Array.isArray(data.RelatedTopics)) {
+        for (const rt of data.RelatedTopics.slice(0, 6)) {
+          const item = rt as Record<string, unknown>
+          if (typeof item.FirstURL === 'string' && item.FirstURL && typeof item.Text === 'string') {
+            hits.push({
+              title: item.Text.split(' - ')[0] || item.Text.slice(0, 60),
+              url: item.FirstURL,
+              snippet: item.Text,
+              engine: 'duckduckgo',
+              score: 0.9,
+              category: 'general'
+            })
+          }
+        }
+      }
+    }
+  } catch (err) {
+    swallow(err, 'search.ddg_fallback_failed')
+  }
+
+  // 2. Wikipedia OpenSearch API
+  try {
+    const res = await safeFetch(
+      `https://en.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(cleanQ)}&limit=6&namespace=0&format=json`,
+      {
+        signal,
+        timeoutMs: 6_000,
+        headers: {
+          'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+        }
+      }
+    )
+    if (res.status === 200) {
+      const data = JSON.parse(res.body) as unknown[]
+      const titles = Array.isArray(data[1]) ? (data[1] as string[]) : []
+      const snippets = Array.isArray(data[2]) ? (data[2] as string[]) : []
+      const urls = Array.isArray(data[3]) ? (data[3] as string[]) : []
+      for (let i = 0; i < titles.length; i++) {
+        const u = urls[i]
+        const t = titles[i]
+        if (u && t) {
+          hits.push({
+            title: t,
+            url: u,
+            snippet: snippets[i] || '',
+            engine: 'wikipedia',
+            score: 0.8,
+            category: 'general'
+          })
+        }
+      }
+    }
+  } catch (err) {
+    swallow(err, 'search.wikipedia_fallback_failed')
+  }
+
+  return hits
 }
 
 function formatHits(query: string, hits: SearchHit[]): string {
@@ -500,13 +651,20 @@ interface CrawlResultItem {
 /** Prefer `fit_markdown` (boilerplate-pruned) over raw markdown over plain text. */
 function pickCrawlText(item: CrawlResultItem): string {
   const md = item.markdown
-  if (typeof md === 'string') return md
+  if (typeof md === 'string' && md.trim().length > 40) return md
   if (md && typeof md === 'object') {
     const o = md as Record<string, unknown>
     for (const key of ['fit_markdown', 'raw_markdown', 'markdown_with_citations']) {
       const v = o[key]
-      if (typeof v === 'string' && v.trim()) return v
+      if (typeof v === 'string' && v.trim().length > 40) return v
     }
+  }
+  const o = item as Record<string, unknown>
+  if (typeof o.cleaned_html === 'string' && o.cleaned_html.trim().length > 40) {
+    return htmlToText(o.cleaned_html)
+  }
+  if (typeof o.html === 'string' && o.html.trim().length > 40) {
+    return htmlToText(o.html)
   }
   return ''
 }
@@ -712,8 +870,11 @@ export function createWebSearchTools(
       // still broadens itself if it comes back empty (see searxngQuery).
       const timeRange = typeof input.time_range === 'string' ? input.time_range : undefined
 
+      // Use moderate safeSearch (1) by default across all workspaces to prevent adult/porn spam,
+      // and strict (2) for WhatsApp where results can be forwarded to external contacts.
+      const safeSearch = input.__workspace === 'whatsapp' ? (2 as const) : (1 as const)
       const settled = await Promise.allSettled(
-        queries.map((q) => searxngQuery(q, cfg, { engines, categories, timeRange, limit }, signal))
+        queries.map((q) => searxngQuery(q, cfg, { engines, categories, timeRange, limit, ...(safeSearch !== undefined ? { safeSearch } : {}) }, signal))
       )
 
       const sections: string[] = []
@@ -809,12 +970,26 @@ export function createWebSearchTools(
           // Throws through on SSRF-blocked targets (the fallback would block
           // them identically); returns null on engine failure → legacy path.
           const crawled = await tryCrawl4ai(u, cfg, signal)
-          if (crawled) return { url: u, status: crawled.status, truncated: false, text: crawled.text.slice(0, cap) }
-          // FALLBACK: legacy direct fetch + coarse text strip (engine down or
-          // unconfigured — page still readable, just noisier).
-          const res = await safeFetch(u, { signal, timeoutMs: EXTRACT_TIMEOUT_MS, maxBytes: 4 * 1024 * 1024 })
+          if (crawled && crawled.text.trim().length > 40) {
+            return { url: u, status: crawled.status, truncated: false, text: crawled.text.slice(0, cap) }
+          }
+          // FALLBACK: legacy direct fetch with modern desktop browser headers
+          // (engine down, unconfigured, or returned empty pruned content).
+          const res = await safeFetch(u, {
+            signal,
+            timeoutMs: EXTRACT_TIMEOUT_MS,
+            maxBytes: 4 * 1024 * 1024,
+            headers: {
+              'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+              accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+              'accept-language': 'en-US,en;q=0.9'
+            }
+          })
           const isJson = res.contentType.includes('json')
-          const text = isJson ? res.body : htmlToText(res.body)
+          let text = isJson ? res.body : htmlToText(res.body)
+          if ((res.status === 403 || res.status === 404 || !text.trim()) && res.status !== 200) {
+            text = `[HTTP ${res.status}] Page could not be directly extracted (may require browser rendering, JavaScript execution, or login). Use browser_engine_start and mcp__browseros__* tools to open and view this page in the browser.`
+          }
           return { url: u, status: res.status, truncated: res.truncated, text: text.slice(0, cap) }
         })
       )

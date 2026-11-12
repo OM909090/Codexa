@@ -136,15 +136,20 @@ describe('send_file — channel delivery', () => {
     expect(tgSends).toHaveLength(0)
   })
 
-  it('resolves a WhatsApp contact NAME to a JID and sends there', async () => {
-    const { run, waSends } = harness()
+  it('resolves a WhatsApp contact NAME to a JID and hands the file to the master for that chat', async () => {
+    const { run, waSends, relays } = harness()
     writeFileSync(join(root, 'pic.jpg'), Buffer.from([1, 2, 3]))
     const res = await run({ to: 'whatsapp', source: 'pic.jpg', conversationId: 'John', __workspace: 'assistant' })
 
     expect(res.isError).toBeUndefined()
-    expect(waSends[0]!.jid).toBe('99@s.whatsapp.net')
-    expect(waSends[0]!.opts.type).toBe('image')
-    expect(waSends[0]!.opts.fileName).toBe('pic.jpg')
+    // The file goes through the WhatsApp master, never straight to the bridge.
+    expect(waSends).toHaveLength(0)
+    expect(relays).toHaveLength(1)
+    expect(relays[0]!.toWorkspace).toBe('whatsapp')
+    expect(relays[0]!.toConversation).toBe('99@s.whatsapp.net')
+    expect(relays[0]!.files?.[0]?.name).toBe('pic.jpg')
+    expect(relays[0]!.files?.[0]?.path).toBe(join(root, 'pic.jpg'))
+    expect(res.text).toContain('WhatsApp master')
   })
 
   it('refuses an UNKNOWN WhatsApp contact without sending', async () => {

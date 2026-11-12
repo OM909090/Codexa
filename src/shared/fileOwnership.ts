@@ -56,6 +56,17 @@ export interface FileOwnership {
    * that touches them is flagged for integration review.
    */
   allowSharedInterfaceChanges: boolean
+  /**
+   * Absolute folders the scope never restricts (a team member's private folder
+   * and its team's shared folder). Checked by the file tools on the RESOLVED
+   * absolute path, before the project-relative patterns.
+   */
+  exemptRoots?: readonly string[]
+  /**
+   * What to do instead, stated in the refusal of a RESTRICTED path (e.g. which
+   * subagent still owns it). Absent ⇒ the generic integration-owner advice.
+   */
+  note?: string
 }
 
 /**
@@ -170,10 +181,11 @@ export function checkOwnership(
         allowed: false,
         reason: 'restricted',
         path,
-        message:
-          `Refused: "${path}" is outside your write scope — it is reserved for another task. ` +
-          'Do not modify it. Record what needs to change there and let the ' +
-          'integration owner apply it.'
+        message: ownership.note
+          ? `Refused: "${path}" is outside your write scope right now. ${ownership.note}`
+          : `Refused: "${path}" is outside your write scope — it is reserved for another task. ` +
+            'Do not modify it. Record what needs to change there and let the ' +
+            'integration owner apply it.'
       }
     }
   }

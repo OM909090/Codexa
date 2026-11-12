@@ -1,5 +1,6 @@
 import type { AgentEvent, ChatMediaItem, TodoItem, WorkspaceId } from '@shared/types'
 import type { SessionMessage } from '@shared/ipc'
+import { parseTeamUpdate } from '@shared/team'
 
 /**
  * The chat timeline's data model, plus the pure rebuild that reconstructs it
@@ -80,6 +81,10 @@ export type TimelineItem =
    */
   | { id: string; kind: 'media'; media: ChatMediaItem[] }
   /**
+   * Team progress reports, finished briefs, or subagent issues delivered to the lead.
+   */
+  | { id: string; kind: 'team_update'; title: string; text: string; teamId?: string }
+  /**
    * A context-compaction CHECKPOINT: the inline marker in the transcript at the
    * point older turns were folded into the durable summary, carrying the summary
    * itself for an expandable dropdown.
@@ -145,6 +150,8 @@ export interface TimelineTask {
    *  user-message block. Live: from the `user_message` event; restore: the
    *  persisted (rehydrated) `images`. */
   userImages?: string[]
+  /** The conversation this task belongs to (a WhatsApp chat JID, or the master console). */
+  conversationId?: string
 }
 
 /**
@@ -213,6 +220,25 @@ export function buildRestored(
           cur.items = [...cur.items, item]
         } else {
           cur = fresh(`Migrated session: ${title}`)
+          cur.items = [item]
+          tasks.push(cur)
+        }
+        continue
+      }
+      if (m.source === 'team-update' || m.source === 'team-note') {
+        const parsed = parseTeamUpdate(m.content)
+        const title = parsed?.title ?? 'Subagents'
+        const text = parsed?.body ?? m.content
+        const item: TimelineItem = {
+          id: nextId(),
+          kind: 'team_update',
+          title,
+          text
+        }
+        if (cur) {
+          cur.items = [...cur.items, item]
+        } else {
+          cur = fresh(`Team update: ${title}`)
           cur.items = [item]
           tasks.push(cur)
         }

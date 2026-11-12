@@ -1,13 +1,13 @@
 .cdx-toasts {
   position: fixed;
-  bottom: var(--cdx-space-5);
-  right: var(--cdx-space-5);
+  bottom: 84px;
+  right: var(--cdx-space-4, 16px);
   z-index: var(--cdx-z-toast);
   display: flex;
   flex-direction: column;
-  gap: var(--cdx-space-2-5);
-  width: 380px;
-  max-width: calc(100vw - 40px);
+  gap: var(--cdx-space-2, 8px);
+  width: 320px;
+  max-width: calc(100vw - 32px);
   pointer-events: none;
 }
 

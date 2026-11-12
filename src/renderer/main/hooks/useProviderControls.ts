@@ -102,16 +102,17 @@ export function useProviderControls(): ProviderControls {
   // (OpenRouter `supported_parameters`), the backend already returns the exact
   // effort set for that model ([] when it has no reasoning → control hidden).
   // When capability is unknown (providers that don't expose it), fall back to a
-  // name hint with the standard level set. The control is shown iff there are
-  // levels to offer, so options never appear for a model that ignores them.
+  // name hint or the model's reasoning flag with the standard level set.
   const active = models.find((m) => m.id === activeModel)
   const nameHint = REASONING_HINTS.some((h) => activeModel.toLowerCase().includes(h))
-  const efforts: ReasoningEffort[] = active
-    ? active.efforts ?? []
-    : nameHint
-      ? ['off', 'low', 'medium', 'high']
-      : []
-  const supportsReasoning = efforts.length > 0
+  const isReasoning = Boolean(active?.reasoning) || nameHint || Boolean(active?.efforts && active.efforts.length > 0)
+  const efforts: ReasoningEffort[] =
+    active?.efforts && active.efforts.length > 0
+      ? active.efforts
+      : isReasoning
+        ? ['off', 'low', 'medium', 'high']
+        : []
+  const supportsReasoning = efforts.length > 0 || isReasoning
 
   // The composer model picker lists CHAT models only — a provider like NVIDIA
   // NIM returns embedding/image/rerank models in the same /models list, and

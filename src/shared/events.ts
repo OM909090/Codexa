@@ -157,6 +157,9 @@ export interface BusEvents {
    *  renderer invalidates its dossier cache so a stale snapshot never
    *  resurfaces after a "forget". */
   'whatsapp:contact-forgotten': (p: { jid: string }) => void
+  /** The WhatsApp master–worker state changed (worker, task, relay, instruction
+   *  or timeline). Payload is a hint only — the renderer re-pulls the snapshot. */
+  'whatsapp:master': (p: { at: number; kind: string; workerJid?: string; relayId?: string }) => void
   /** Telegram equivalents: a relay delivered to a chat (`jid` = the chat id as a
    *  string), and an inbound message arrived from a chat — together they drive
    *  the Telegram relay reply round-trip (symmetric with WhatsApp). */
@@ -223,6 +226,18 @@ export interface BusEvents {
    * for a manual reload.
    */
   'file:changed': (payload: { path: string }) => void
+  /**
+   * A watched repository changed — its index, HEAD, refs, an in-progress
+   * operation, a fetch, or working-tree files (see GitWatcher). Forwarded so the
+   * Git workspace refreshes exactly what moved instead of polling.
+   */
+  'git:changed': (payload: import('./gitTypes').GitChangedEvent) => void
+  /**
+   * A subagent team changed (launched, a member moved stage, posted to the
+   * board, changed a file, finished). Forwarded so the launch card, the
+   * drill-in header and the Agent Territory page update live.
+   */
+  'team:changed': (payload: import('./team').TeamSummary) => void
   /**
    * The set of commands running in the BACKGROUND changed (one was handed over
    * after its timeout, finished, or was terminated). The renderer keeps a

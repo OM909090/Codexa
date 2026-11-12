@@ -596,12 +596,14 @@ export type AgentEvent = AgentEventOrigin &
   // flows over the SAME bus so VoiceEngine/SessionService see it as before,
   // but the renderer's timeline reducer (useAgentStream) skips rendering any
   // task whose `started` event carried this flag.
-  ({ type: 'started'; taskId: string; workspace: WorkspaceId; title: string; hidden?: boolean; projectRoot?: string }
+  ({ type: 'started'; taskId: string; workspace: WorkspaceId; title: string; hidden?: boolean; projectRoot?: string; conversationId?: string }
   // The user message that OPENED this task — the exact prompt text plus any
   // uploaded image data-URLs — so the timeline renders it as a real user message
   // (with its images), not just a derived task title. Emitted by ChatService
   // right before the run starts; skipped for hidden/ephemeral (e.g. voice-cue) turns.
-  | { type: 'user_message'; taskId: string; workspace: WorkspaceId; text: string; images?: string[] }
+  // `source` tags a turn the owner did not type (e.g. `team-update`: the subagent
+  // runtime delivering reports), so the timeline renders it as what it is.
+  | { type: 'user_message'; taskId: string; workspace: WorkspaceId; text: string; images?: string[]; source?: string }
   | { type: 'thought'; taskId: string; workspace: WorkspaceId; text: string }
   | { type: 'text_delta'; taskId: string; workspace: WorkspaceId; text: string }
   | { type: 'tool_call'; taskId: string; workspace: WorkspaceId; toolId: string; name: string; input: Record<string, unknown> }
@@ -707,6 +709,10 @@ export type AgentEvent = AgentEventOrigin &
   // chat timeline reducer ignores it.
   | ({ type: 'compaction_report'; taskId: string } & CompactionReport)
   | { type: 'error'; taskId: string; workspace: WorkspaceId; message: string }
+  // Reports from a subagent team that joined this RUNNING turn (the orchestrator
+  // kept working after it launched the team). Persisted in the transcript as a
+  // `team-note` turn; rendered as a team-update block, not as an owner message.
+  | { type: 'team_update'; taskId: string; workspace: WorkspaceId; teamId: string; title: string; text: string }
   // Transient, non-fatal status the user should see (e.g. "rate limited —
   // retrying in 10s…"). Surfaced as a subtle timeline row, not an error.
   | { type: 'notice'; taskId: string; workspace: WorkspaceId; text: string; level?: 'info' | 'warn' }
@@ -1399,6 +1405,16 @@ export interface WhatsAppState {
   me?: { jid: string; name: string }
   autoReply: boolean
   contactCount: number
+  /**
+   * Transport health beyond `status`: `healthy` only when the supervised
+   * heartbeat is fresh AND the bridge reports its socket connected. `unproven`
+   * = connected per the last transition but no heartbeat-capable bridge yet.
+   */
+  health?: 'healthy' | 'degraded' | 'reconnecting' | 'stalled' | 'offline' | 'auth_required' | 'unproven'
+  /** Why the transport is degraded right now (human-readable). */
+  healthDetail?: string
+  /** Last heartbeat from the bridge process (epoch ms). */
+  lastHeartbeatAt?: number
 }
 
 /** A single live message in a WhatsApp conversation (for the inspector). */

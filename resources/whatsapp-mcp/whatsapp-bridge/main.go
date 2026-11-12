@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -52,6 +53,85 @@ import (
 // ─────────────────────────────────────────────────────────────────────────────
 
 // evtMu serialises event writes so a concurrent emit can never interleave two
+// Codexa: event-handler liveness. whatsmeow delivers events through our handler;
+// a handler call that blocks (e.g. a network lookup on a wedged socket) stalls
+// every later event while keepalives keep the socket looking alive. We track
+// in-flight handler calls so the heartbeat can report how long the oldest has
+// been busy, and the desktop supervisor can restart a wedged process.
+var (
+	inflightMu  sync.Mutex
+	inflight    = map[int64]int64{}
+	inflightSeq int64
+	lastEventMs atomic.Int64
+)
+
+func handlerEnter() int64 {
+	now := time.Now().UnixMilli()
+	inflightMu.Lock()
+	inflightSeq++
+	token := inflightSeq
+	inflight[token] = now
+	inflightMu.Unlock()
+	lastEventMs.Store(now)
+	return token
+}
+
+func handlerExit(token int64) {
+	inflightMu.Lock()
+	delete(inflight, token)
+	inflightMu.Unlock()
+}
+
+func handlerBusyMs() int64 {
+	inflightMu.Lock()
+	defer inflightMu.Unlock()
+	var oldest int64
+	for _, start := range inflight {
+		if oldest == 0 || start < oldest {
+			oldest = start
+		}
+	}
+	if oldest == 0 {
+		return 0
+	}
+	return time.Now().UnixMilli() - oldest
+}
+
+// emitConnection reports a whatsmeow connection transition to the desktop app.
+// Before this, only Connected/LoggedOut were surfaced, so a dropped, replaced or
+// failed connection left the app showing "connected" indefinitely.
+func emitConnection(state string, detail string) {
+	emitEvent(map[string]interface{}{"type": "connection", "state": state, "detail": detail})
+}
+
+// startHeartbeat emits a proof-of-life line every 20s for the whole process
+// lifetime: the client's own view of the socket, auth, the last event time and
+// how long the oldest in-flight event handler has been busy.
+func startHeartbeat(client *whatsmeow.Client) {
+	go func() {
+		ticker := time.NewTicker(20 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			emitEvent(map[string]interface{}{
+				"type":            "heartbeat",
+				"connected":       client.IsConnected(),
+				"logged_in":       client.IsLoggedIn(),
+				"last_event_ms":   lastEventMs.Load(),
+				"handler_busy_ms": handlerBusyMs(),
+			})
+		}
+	}()
+}
+
+// exitForRestart ends the process after the event line has flushed, so the
+// desktop supervisor restarts it with backoff. Used where whatsmeow itself does
+// NOT reconnect (stream replaced, connect failure): staying alive there means an
+// idle process with a live REST port and a dead WhatsApp connection.
+func exitForRestart(code int, why string) {
+	fmt.Fprintf(os.Stderr, "exiting for supervised restart: %s\n", why)
+	time.AfterFunc(750*time.Millisecond, func() { os.Exit(code) })
+}
+
 // JSON lines on stdout (each emit is a single newline-terminated Printf).
 var evtMu sync.Mutex
 
@@ -1815,9 +1895,50 @@ func main() {
 	}
 	defer messageStore.Close()
 
+	// Codexa: proof of life for the desktop supervisor, for the whole process life.
+	startHeartbeat(client)
+
 	// Setup event handling for messages and history sync
 	client.AddEventHandler(func(evt interface{}) {
+		token := handlerEnter()
+		defer handlerExit(token)
 		switch v := evt.(type) {
+		case *events.Disconnected:
+			// whatsmeow auto-reconnects; the app shows "reconnecting" meanwhile.
+			emitConnection("disconnected", "socket closed; auto-reconnecting")
+
+		case *events.KeepAliveTimeout:
+			emitConnection("keepalive_timeout", fmt.Sprintf("errors=%d last_success=%s", v.ErrorCount, v.LastSuccess.Format(time.RFC3339)))
+
+		case *events.KeepAliveRestored:
+			emitConnection("keepalive_restored", "")
+
+		case *events.StreamReplaced:
+			// Another client with THIS device's keys connected (often a leftover
+			// bridge process). whatsmeow does not reconnect after this.
+			emitConnection("stream_replaced", "another session with the same device keys connected")
+			exitForRestart(3, "stream replaced")
+
+		case *events.StreamError:
+			emitConnection("stream_error", v.Code)
+
+		case *events.ConnectFailure:
+			emitConnection("connect_failure", fmt.Sprintf("%d %s", int(v.Reason), v.Message))
+			// Auth, ban and version rejections are not transient: a restart cannot fix
+			// them, so the desktop shows the reason instead of looping restarts.
+			switch v.Reason {
+			case events.ConnectFailureLoggedOut, events.ConnectFailureTempBanned,
+				events.ConnectFailureClientOutdated, events.ConnectFailureBadUserAgent:
+			default:
+				exitForRestart(4, "connect failure")
+			}
+
+		case *events.TemporaryBan:
+			emitConnection("temporary_ban", v.String())
+
+		case *events.ClientOutdated:
+			emitConnection("client_outdated", "WhatsApp rejected this client version — the bridge needs a whatsmeow update")
+
 		case *events.Message:
 			// Process regular messages
 			handleMessage(client, messageStore, v, logger)

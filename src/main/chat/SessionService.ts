@@ -305,9 +305,9 @@ export class SessionService implements ISessionService {
     return [...ids]
   }
 
-  ensure(sessionId: string, workspace: WorkspaceId): void {
+  ensure(sessionId: string, workspace: WorkspaceId, activate = true): void {
     if (this.records.has(sessionId)) {
-      this.activeByWorkspace.set(workspace, sessionId)
+      if (activate) this.activeByWorkspace.set(workspace, sessionId)
       // Seed the expected-persisted baseline if we somehow don't have one yet,
       // so the divergence check starts in sync with the existing transcript.
       if (!this.expectedPersisted.has(sessionId)) {
@@ -331,7 +331,7 @@ export class SessionService implements ISessionService {
         // Restored transcript IS the persisted state — start the divergence
         // check perfectly in sync so later appends compare against a true baseline.
         this.expectedPersisted.set(sessionId, messages.length)
-        this.activeByWorkspace.set(workspace, sessionId)
+        if (activate) this.activeByWorkspace.set(workspace, sessionId)
         return
       }
     }
@@ -340,7 +340,7 @@ export class SessionService implements ISessionService {
     const entry: SessionEntry = { id: sessionId, title: 'Voice', workspace, createdAt: Date.now() }
     this.records.set(sessionId, { entry, messages: [], status: 'idle', toolCount: 0, usage: zeroUsage() })
     this.expectedPersisted.set(sessionId, 0)
-    this.activeByWorkspace.set(workspace, sessionId)
+    if (activate) this.activeByWorkspace.set(workspace, sessionId)
     this.store?.insertSession({ id: sessionId, title: entry.title, workspace, createdAt: entry.createdAt })
   }
 
@@ -366,10 +366,10 @@ export class SessionService implements ISessionService {
    * left off. Always updates the in-memory transcript; persists to the store
    * when one is wired. No-op if the task has no bound session.
    */
-  appendForTask(taskId: string, message: ChatMessage): MessageRef | undefined {
+  appendForTask(taskId: string, message: ChatMessage, sourceOverride?: string): MessageRef | undefined {
     const sid = this.taskSession.get(taskId)
     if (!sid) return undefined
-    const source = this.islandTasks.has(taskId) ? 'voice-island' : undefined
+    const source = sourceOverride ?? (this.islandTasks.has(taskId) ? 'voice-island' : undefined)
     const rec = this.records.get(sid)
     const sm: SessionMessage = { role: message.role, content: message.content, createdAt: Date.now() }
     if (message.images && message.images.length > 0) sm.images = message.images

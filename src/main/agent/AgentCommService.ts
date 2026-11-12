@@ -22,6 +22,33 @@ import type {
  * as a value so a relay arriving while its target is busy can be QUEUED and later
  * dispatched through exactly the same path, instead of being refused.
  */
+/**
+ * The WhatsApp relay gateway as this service sees it. Structural, so the agent
+ * network never imports the WhatsApp runtime.
+ */
+export interface WhatsAppRelayPort {
+  submit(req: {
+    fromWorkspace: string
+    fromSession?: string
+    fromTaskId?: string
+    requestedBy?: string
+    intent: string
+    files?: Array<{ name: string; path?: string }>
+    recipientJid?: string
+    recipientName?: string
+    commId?: string
+  }): Promise<
+    | {
+        kind: 'running'
+        relay: { id: string; status: string }
+        finished: Promise<{ id: string; status: string; result?: string; error?: string }>
+      }
+    | { kind: 'held'; relay: { id: string }; reason: string }
+    | { kind: 'duplicate'; relay: { id: string; status: string } }
+    | { kind: 'failed'; relay: { id: string }; error: string }
+  >
+}
+
 interface RelayJob {
   base: AgentCommRecord
   id: string
@@ -245,7 +272,13 @@ export class AgentCommService implements IAgentCommService {
      * contact map, never a network call. Null/omitted = hub disabled, prior
      * behaviour.
      */
-    private readonly resolveWhatsAppContact?: () => Array<{ jid: string; name: string; phone?: string }>
+    private readonly resolveWhatsAppContact?: () => Array<{ jid: string; name: string; phone?: string }>,
+    /**
+     * The WhatsApp relay gateway. When present, every relay addressed to WhatsApp
+     * goes through the master (persisted, idempotent, approval-checked, routed to
+     * the chat's worker or to the master console). Absent = the previous direct path.
+     */
+    private readonly whatsappGateway?: WhatsAppRelayPort
   ) {
     // Seed the in-memory ring from durable storage. The store returns newest
     // first; reverse to oldest-first so it matches the append order push() uses
@@ -516,6 +549,7 @@ export class AgentCommService implements IAgentCommService {
    * code path (see {@link drainTarget}).
    */
   private async dispatch(job: RelayJob): Promise<AgentCommResult> {
+    if (job.toWorkspace === 'whatsapp' && this.whatsappGateway) return this.dispatchWhatsApp(job)
     const { base, id, intent, provenance, files, toWorkspace, toConversation, targetKey } = job
     this.inFlight++
     this.inFlightTargets.add(targetKey)
@@ -686,6 +720,84 @@ export class AgentCommService implements IAgentCommService {
       response:
         `Delivered to the ${toWorkspace} agent — it will handle the task and reply back to you when it finishes. ` +
         'Do NOT wait; continue your work. Its reply arrives later as a separate message.'
+    }
+  }
+
+  /**
+   * A relay to WhatsApp goes through the WhatsApp MASTER. The gateway persists it
+   * (a retry returns the existing relay), applies the approval policy, and routes
+   * it to the named chat's worker or to the master console. The requesting
+   * workspace receives the same outcome the Master panel shows.
+   */
+  private async dispatchWhatsApp(job: RelayJob): Promise<AgentCommResult> {
+    const { base, id, intent, files, targetKey } = job
+    const gateway = this.whatsappGateway
+    if (!gateway) return this.settle(base, 'failed', { error: 'The WhatsApp gateway is not available.' })
+    this.inFlight++
+    this.inFlightTargets.add(targetKey)
+    let released = false
+    const release = (): void => {
+      if (released) return
+      released = true
+      this.inFlight = Math.max(0, this.inFlight - 1)
+      this.inFlightTargets.delete(targetKey)
+      this.drainTarget(targetKey)
+    }
+    try {
+      const admission = await gateway.submit({
+        fromWorkspace: job.fromWorkspace,
+        requestedBy: isOwnerWorkspace(job.fromWorkspace) ? 'owner' : job.fromWorkspace,
+        intent,
+        files: files.map((f) => ({ name: f.name, ...(f.path ? { path: f.path } : {}) })),
+        ...(job.fromTaskId ? { fromTaskId: job.fromTaskId } : {}),
+        ...(job.fromConversation ? { fromSession: job.fromConversation } : {}),
+        ...(job.toConversation?.includes('@') ? { recipientJid: job.toConversation } : {}),
+        ...(job.hubDelegated?.name ? { recipientName: job.hubDelegated.name } : {}),
+        commId: id
+      })
+      if (admission.kind === 'duplicate') {
+        release()
+        return this.settle(base, 'sent', {
+          response: `This request was already handled as WhatsApp relay ${admission.relay.id} (${admission.relay.status}). Nothing was sent again.`
+        })
+      }
+      if (admission.kind === 'held') {
+        release()
+        return this.settle(base, 'sent', {
+          response: `Held for the owner's approval (${admission.reason}). Nothing was sent. The owner decides in WhatsApp > Master.`
+        })
+      }
+      if (admission.kind === 'failed') {
+        release()
+        return this.settle(base, 'failed', { error: admission.error })
+      }
+      const relayId = admission.relay.id
+      void admission.finished
+        .then((relay) => {
+          if (relay.status === 'completed') {
+            const text = relay.result ?? ''
+            this.recordKnowledge(base, text)
+            this.settle(base, 'responded', { response: text })
+            if (job.expectReply) this.reportAgentReply(job.fromWorkspace, 'whatsapp', text, [], job.fromConversation)
+          } else {
+            this.settle(base, 'failed', { error: relay.error ?? 'the WhatsApp worker did not finish' })
+            if (job.expectReply) {
+              this.reportAgentFailure(job.fromWorkspace, 'whatsapp', 'failed', relay.error, job.fromConversation)
+            }
+          }
+        })
+        .catch((err) => swallow(err, 'agent_comm.whatsapp_relay_failed', { relayId }, 'warn'))
+        .finally(release)
+      return {
+        id,
+        status: 'sent',
+        response:
+          'Delivered to the WhatsApp master, which routes it to the right chat. It replies back to you when it finishes. ' +
+          'Do NOT wait; continue your work.'
+      }
+    } catch (err) {
+      release()
+      return this.settle(base, 'failed', { error: err instanceof Error ? err.message : String(err) })
     }
   }
 

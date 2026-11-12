@@ -1,4 +1,4 @@
-import type { ChatMessage, CompactionReason, WorkspaceId } from '@shared/types'
+import { sessionIdForScopeKey, type ChatMessage, type CompactionReason, type WorkspaceId } from '@shared/types'
 import type {
   IEmbeddingService,
   IEpisodeService,
@@ -446,6 +446,10 @@ export interface ContextAssemblyInput {
   live?: { role: 'main' | 'worker'; base: string; volatile: string }
   /** True when this turn was relayed from an owner workspace (assistant/code/telegram). */
   ownerRelay?: boolean
+  /** A subagent team member's role + coordination contract (stable for the run). */
+  teamBlock?: string
+  /** A team member's own private folder + its team's shared folder (overrides the session defaults). */
+  agentDirs?: { privateDir: string; sharedDir: string }
   signal: AbortSignal
 }
 
@@ -676,8 +680,15 @@ export class ContextAssembler {
     // media. Pointing the agent at the generic sessions/ area sent it to write
     // where its own file tools could not reach.
     const waChatDir = whatsAppChatDir(workspace, memKey)
-    const agentPrivateDir = waChatDir ?? agentPrivateDirFor(workspace, memKey, MAIN_AGENT_ID)
-    const agentSharedDir = waChatDir ? join(waChatDir, 'shared') : sharedArtifactDir(workspace, memKey)
+    // ONE folder key per session: the SESSION id (`ws:<ws>-<uuid>`) when the
+    // scope names one — the same key the team runtime and background tasks use —
+    // so a session's main agent and its helpers share one `shared/` folder. The
+    // memory key (`<ws>#<session>`) used to be the key here, which split every
+    // session into two sibling folders that never saw each other's handoffs.
+    const sessionKey = sessionIdForScopeKey(memKey) ?? memKey
+    const agentPrivateDir = input.agentDirs?.privateDir ?? waChatDir ?? agentPrivateDirFor(workspace, sessionKey, MAIN_AGENT_ID)
+    const agentSharedDir =
+      input.agentDirs?.sharedDir ?? (waChatDir ? join(waChatDir, 'shared') : sharedArtifactDir(workspace, sessionKey))
     const initialContextBudget = initialContextBudgetFor(contextWindow)
     const compactPrompt = needsCompactPrompt(contextWindow)
     // Measure the prompt WITHOUT any memory so the volatile allowance is enforced
@@ -692,7 +703,8 @@ export class ContextAssembler {
         compact: compactPrompt,
         agentPrivateDir,
         agentSharedDir,
-        ...(input.live ? { live: input.live } : {})
+        ...(input.live ? { live: input.live } : {}),
+        ...(input.teamBlock ? { teamBlock: input.teamBlock } : {})
       }).stable
     )
     const blockBudgetSum = this.deps.getVolatileBlockBudgetSum?.() ?? 0
@@ -849,7 +861,8 @@ export class ContextAssembler {
         digest,
         omittedBlocks,
         compact: compactPrompt,
-        ...(input.live ? { live: input.live } : {})
+        ...(input.live ? { live: input.live } : {}),
+        ...(input.teamBlock ? { teamBlock: input.teamBlock } : {})
       })
       // Stable + volatile as separate system messages so only the stable prefix
       // carries the provider's prompt-cache breakpoint.

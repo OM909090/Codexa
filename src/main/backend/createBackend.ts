@@ -95,6 +95,12 @@ import { SearchEngineService } from '../search/SearchEngineService'
 import { ExtractEngineService } from '../search/ExtractEngineService'
 import { UpdateService } from '../services/UpdateService'
 import { GitService } from '../services/GitService'
+import { WorkspaceGitService } from '../services/WorkspaceGitService'
+import { GitWatcher } from '../services/GitWatcher'
+import { ChangeAttribution } from '../services/ChangeAttribution'
+import { TeamService } from '../team/TeamService'
+import { createTeamTools } from '../team/TeamTools'
+import { normalizeSessionDirs } from '../agent/sessionDirMigration'
 import { AgentWorkspaceManager } from '../services/AgentWorkspaceManager'
 import { IntegrationPipeline, type ValidationCommand } from '../services/IntegrationPipeline'
 import { ConflictLoopDetector } from '../services/ConflictLoopDetector'
@@ -163,7 +169,13 @@ import { KnowledgeFabricIngestor } from '../knowledge/fabric/KnowledgeFabricInge
 import { createSkillTools } from '../agent/tools/builtin/SkillTools'
 import { createSkillDiscoveryTools } from '../agent/tools/builtin/SkillDiscoveryTools'
 import { createSkillMarketplaceTools } from '../agent/tools/builtin/SkillMarketplaceTools'
-import { createMessagingTools } from '../agent/tools/builtin/MessagingTools'
+import { createMessagingTools, resolveWaRecipient } from '../agent/tools/builtin/MessagingTools'
+import { createWhatsAppMasterTools, createWhatsAppHistoryTools } from '../agent/tools/builtin/WhatsAppMasterTools'
+import { WhatsAppMasterService } from '../services/whatsapp/master/WhatsAppMasterService'
+import { WhatsAppMasterRepository } from '../db/repositories/WhatsAppMasterRepository'
+import { WhatsAppRelayGateway, createWaRelayTransport } from '../services/whatsapp/master/relayGateway'
+import { WhatsAppMasterFacade } from '../services/whatsapp/master/WhatsAppMasterFacade'
+import { swallow } from '@shared/swallow'
 import { createWebSearchTools } from '../agent/tools/builtin/WebSearchTools'
 import { FileService } from '../services/FileService'
 import { FileWatcher } from '../services/FileWatcher'
@@ -268,6 +280,25 @@ export async function createBackend(container = new Container()): Promise<Backen
   // the agent-worktree manager share it, so there is a single place where Git
   // commands are issued (and where they can be audited).
   const gitService = container.register(KEYS.git, new GitService(pathValidator))
+  // The Git workspace's service (graph, working tree, the serialized op channel)
+  // — ONE instance shared by the IPC handlers, the watcher and the team runtime.
+  const workspaceGit = container.register(KEYS.workspaceGit, new WorkspaceGitService(pathValidator))
+  // Keeps every open Git view in step with the repository without polling.
+  const gitWatcher = container.register(KEYS.gitWatcher, new GitWatcher(bus, (root) => workspaceGit.gitDirs(root)))
+  container.registerDisposable(KEYS.gitWatcher, () => gitWatcher.dispose())
+  // Who wrote each working-tree change — agent file tools and the editor's own
+  // save only; everything else stays unattributed (never guessed from timing).
+  const changeAttribution = container.register(
+    KEYS.changeAttribution,
+    new ChangeAttribution(
+      bus,
+      (taskId, ws) =>
+        container.resolveOptional<TeamService>(KEYS.teams)?.labelForRun(taskId) ??
+        (ws === 'code' ? 'Code agent' : `${ws.charAt(0).toUpperCase()}${ws.slice(1)} agent`),
+      () => container.resolveOptional<{ path: string }>(KEYS.projectRoot)?.path
+    )
+  )
+  container.registerDisposable(KEYS.changeAttribution, () => changeAttribution.dispose())
   // The worktree manager allocates an isolated Git worktree + branch per coding
   // task, so concurrent coding agents write to separate directories and can never
   // overwrite each other's files. Optional at runtime: without a database the
@@ -466,6 +497,9 @@ export async function createBackend(container = new Container()): Promise<Backen
   // `~/.codexa/workspaces` (the same root the dock shows). Carry any legacy
   // content across once so in-progress work and its provenance survive.
   migrateLegacyWorkspaceData(join(dataDir(), 'workspaces'), workspacesRoot(homeDefault))
+  // Fold the old memory-scope-keyed session folders into their session-id
+  // folders (one folder per session — see sessionDirMigration.ts).
+  normalizeSessionDirs(workspacesRoot(homeDefault), ['assistant', 'code', 'telegram'])
   const wsRootDirs = workspaceRootDirs(homeDefault)
   for (const dir of Object.values(wsRootDirs)) {
     try {
@@ -530,10 +564,12 @@ export async function createBackend(container = new Container()): Promise<Backen
       (info) => generationSnapshots.onFileWrite(info),
       () => currentSandbox(),
       backgroundCommands,
-      // The FILE OWNERSHIP scope of the calling run. A concurrent coding task
-      // declares the paths it may modify; the file tools refuse a write
-      // outside that scope. Absent scope ⇒ unrestricted (prior behaviour).
-      (input) => agentWorkspaces.ownershipFor(input)
+      // The FILE OWNERSHIP scope of the calling run: a subagent team member may
+      // write only the paths it owns (plus declared cross-file edits). Resolved
+      // lazily — the team runtime is constructed after the tools. Absent scope
+      // ⇒ unrestricted (every ordinary run).
+      (input) =>
+        container.resolveOptional<TeamService>(KEYS.teams)?.ownershipFor(input) ?? agentWorkspaces.ownershipFor(input)
     )
   )
   // `load_tools` — the lazy tool-group loader. CORE tools ship every step; the
@@ -1113,8 +1149,8 @@ export async function createBackend(container = new Container()): Promise<Backen
   // agent's actions/results survive a restart. Lazy resolve for the same reason.
   // Returns the row reference so the orchestrator's memory entry carries it (the
   // compaction watermark's anchor).
-  const persistTurn = (taskId: string, message: ChatMessage): MessageRef | undefined =>
-    container.resolveOptional<ISessionService>(KEYS.session)?.appendForTask(taskId, message) || undefined
+  const persistTurn = (taskId: string, message: ChatMessage, source?: string): MessageRef | undefined =>
+    container.resolveOptional<ISessionService>(KEYS.session)?.appendForTask(taskId, message, source) || undefined
   const orchestrator = container.register(
     KEYS.orchestrator,
     new Orchestrator(
@@ -1470,6 +1506,47 @@ export async function createBackend(container = new Container()): Promise<Backen
   orchestrator.attachLive({ hooks: supervisor, leases: resourceBroker })
   supervisor.init()
   container.registerDisposable(KEYS.liveSupervisor, () => supervisor.shutdown())
+
+  // ── subagent teams (spawn_subagents) ─────────────────────────────────────
+  // A typed orchestrator run (code / assistant / telegram) plans a team; each
+  // member is an ordinary Orchestrator run in its own CHILD session, with its
+  // role prompt, tool gate, folders and board inbox supplied through the team
+  // hooks, and its file writes ownership-enforced (see createBuiltinTools'
+  // ownership resolver above, which consults this service first).
+  const teams = container.register(
+    KEYS.teams,
+    new TeamService({
+      bus,
+      orchestrator,
+      session,
+      memory,
+      getProjectRoot: () => projectRoot.path,
+      homeDir: homeDefault,
+      maxParallel: () => config.get().limits.subAgentMaxParallel,
+      createWorktree: async (repoRoot, branch) => {
+        const res = await workspaceGit.createWorktree(repoRoot, { branch })
+        return { ok: res.ok, message: res.message, ...(res.path ? { path: res.path } : {}), ...(res.branch ? { branch: res.branch } : {}) }
+      },
+      review: (generationId, absPath) => {
+        const r = generationSnapshots.getReviewFile(generationId, absPath)
+        return r ? { before: r.before, after: r.after } : null
+      },
+      isParentActive: (sid) => chat.isSessionActive(sid),
+      wakeLead: async (ws, sid, text, meta) => {
+        void meta
+        const res = await chat.start(ws, text, {
+          sessionId: sid,
+          displayText: text,
+          source: 'team-update'
+        })
+        return { ok: true, taskId: res.taskId }
+      },
+      rehydrateScope: (key, sid) => chat.rehydrateScope(key, sid)
+    })
+  )
+  tools.registerAll(createTeamTools(teams))
+  orchestrator.attachTeam(teams)
+  container.registerDisposable(KEYS.teams, () => teams.dispose())
   // The live voice engine (src/main/voice/LiveVoiceEngine.ts): every spoken turn
   // runs as the live MAIN assistant of the workspace the owner is in; it delegates
   // real work to background tasks and keeps talking. No aggregation window — an
@@ -1523,6 +1600,19 @@ export async function createBackend(container = new Container()): Promise<Backen
   // Restart the bot when telegram settings change (no-op if unchanged).
   bus.on('settings:changed', () => { void telegram.reconfigure() })
 
+  // ── WhatsApp master–worker system ────────────────────────────────────────
+  // One master, one persistent worker per chat. The registry, the instruction
+  // log and the relay envelopes are durable (schema v41). Absent without a
+  // database: the bridge then runs exactly as before (no workers, no relays).
+  const waMaster = db
+    ? container.register(KEYS.whatsappMaster, new WhatsAppMasterService(new WhatsAppMasterRepository(db), { bus }))
+    : null
+  try {
+    // Work a previous run left "running" can never finish: fail it honestly on boot.
+    waMaster?.recoverInterrupted()
+  } catch (err) {
+    swallow(err, 'whatsapp.master_recover_failed', {}, 'warn')
+  }
   const whatsapp = container.register(
     KEYS.whatsapp,
     // `mcp` (registered above) lets the bridge register the vendored whatsapp-mcp
@@ -1540,9 +1630,46 @@ export async function createBackend(container = new Container()): Promise<Backen
       // construction never depends on ingestion existing (null-db builds).
       ingestion: container.resolveOptional<IngestionCoordinator>(KEYS.ingestion) ?? undefined,
       memoryBook: container.resolveOptional<MemoryBookService>(KEYS.memoryBook) ?? undefined,
+      master: waMaster ?? undefined
     })
   )
   container.registerDisposable('whatsapp', () => whatsapp.stop())
+  // Every workspace request toward WhatsApp enters through this gateway: persisted
+  // (idempotent), approval-checked, routed to a chat's worker or to the master console.
+  const waRelayGateway = waMaster
+    ? container.register(
+        KEYS.whatsappRelayGateway,
+        new WhatsAppRelayGateway(waMaster, createWaRelayTransport(whatsapp), {
+          ownerName: () => whatsapp.ownerName(),
+          approvalPolicy: () => config.get().whatsapp.masterApproval ?? 'sensitive'
+        })
+      )
+    : null
+  if (waMaster && waRelayGateway) {
+    container.register(
+      KEYS.whatsappMasterFacade,
+      new WhatsAppMasterFacade({
+        master: waMaster,
+        bridge: whatsapp,
+        gateway: waRelayGateway,
+        ownerName: () => whatsapp.ownerName()
+      })
+    )
+    // The master console's tools (wa_master_*) and each worker's chat-bound history
+    // tools. Both refuse outside their conversation; the dispatch gate refuses them earlier.
+    tools.registerAll(
+      createWhatsAppMasterTools({
+        master: waMaster,
+        archive: whatsapp.archive(),
+        control: whatsapp,
+        resolveRecipient: (text) => resolveWaRecipient(text, whatsapp),
+        chatName: (jid) => whatsapp.contacts().find((c) => c.jid === jid)?.name,
+        ownerName: () => whatsapp.ownerName(),
+        fetchMedia: (chatJid, id, opts) => whatsapp.fetchMedia(chatJid, id, opts)
+      })
+    )
+    tools.registerAll(createWhatsAppHistoryTools({ archive: whatsapp.archive(), ownerName: () => whatsapp.ownerName() }))
+  }
   // Connect/disconnect WhatsApp when its enabled flag changes.
   bus.on('settings:changed', () => { void whatsapp.reconfigure() })
   // Re-arm the update re-check when its interval is changed in Settings (a
@@ -1614,7 +1741,8 @@ export async function createBackend(container = new Container()): Promise<Backen
   const agentComm = container.register(
     KEYS.agentComm,
     new AgentCommService(chat, bus, () => knowledge, buildAgentCommStore(db), () =>
-      (whatsapp?.contacts?.() ?? []).map((c) => ({ jid: c.jid, name: c.name, ...(c.phone ? { phone: c.phone } : {}) }))
+      (whatsapp?.contacts?.() ?? []).map((c) => ({ jid: c.jid, name: c.name, ...(c.phone ? { phone: c.phone } : {}) })),
+      waRelayGateway ?? undefined
     )
   )
   tools.registerAll(createAgentCommTools(agentComm))

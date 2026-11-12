@@ -719,3 +719,72 @@
   gap: var(--cdx-space-2);
   margin: var(--cdx-space-2) 0;
 }
+/* ── Team update row (injected into running turn) ────────────────────────── */
+.cdx-team-update {
+  margin: 6px 0;
+  border: 1px solid var(--cdx-border-subtle, rgba(255, 255, 255, 0.08));
+  border-left: 3px solid var(--cdx-accent, #7aa2f7);
+  border-radius: var(--cdx-radius-md, 8px);
+  background: var(--cdx-surface-raised, rgba(255, 255, 255, 0.03));
+  padding: var(--cdx-space-2) var(--cdx-space-3);
+  font-size: var(--cdx-text-body-sm);
+}
+.cdx-team-update__head {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  color: var(--cdx-text-secondary);
+  font-size: var(--cdx-text-body-sm);
+}
+.cdx-team-update__icon {
+  color: var(--cdx-accent, #7aa2f7);
+  flex-shrink: 0;
+}
+.cdx-team-update__title {
+  font-weight: 600;
+  color: var(--cdx-text-primary);
+}
+.cdx-team-update__link {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  background: none;
+  border: none;
+  color: var(--cdx-text-accent, #9ec1ff);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.cdx-team-update__link:hover { text-decoration: underline; }
+.cdx-team-update__body {
+  margin-top: var(--cdx-space-2);
+  color: var(--cdx-text-primary);
+  line-height: 1.5;
+}
+
+/* ── Team update banner (task opened by auto-wake for lead reports) ──────── */
+.cdx-team-update-banner {
+  margin: var(--cdx-space-1) 0 var(--cdx-space-2);
+  border: 1px solid var(--cdx-border-subtle, rgba(255, 255, 255, 0.08));
+  border-left: 3px solid var(--cdx-accent, #7aa2f7);
+  border-radius: var(--cdx-radius-md, 8px);
+  background: var(--cdx-surface-raised, rgba(255, 255, 255, 0.03));
+  padding: 8px 12px;
+}
+.cdx-team-update-banner__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--cdx-accent, #7aa2f7);
+  margin-bottom: 6px;
+}
+.cdx-team-update-banner__body {
+  font-size: var(--cdx-text-body-sm);
+  color: var(--cdx-text-primary);
+  line-height: 1.5;
+}

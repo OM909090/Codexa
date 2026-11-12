@@ -34,7 +34,17 @@ const MAX_ITEMS_PER_TASK = 800
  * ordered list of tasks, each holding text / thinking / tool items. Also tracks
  * per-workspace session status for the fleet view.
  */
-export function useAgentStream(scope?: WorkspaceId) {
+export interface AgentStreamOptions {
+  /**
+   * Pin the timeline to ONE session (a subagent's child session). The workspace's
+   * active session is then ignored: the transcript is loaded from that session and
+   * only its own live events are folded in. `null` = pinned with nothing selected
+   * yet, which renders empty rather than another session's activity.
+   */
+  sessionId: string | null
+}
+
+export function useAgentStream(scope?: WorkspaceId, opts?: AgentStreamOptions) {
   const [tasks, setTasks] = useState<TimelineTask[]>([])
   const [statuses, setStatuses] = useState<Record<string, SessionStatus>>({})
   // Track the latest text item per task so deltas append in place.
@@ -58,6 +68,37 @@ export function useAgentStream(scope?: WorkspaceId) {
    * wiped, reported as success. The offset restores the missing count.
    */
   const droppedTurns = useRef(0)
+  // Pinned mode (see AgentStreamOptions). Read from refs by the long-lived listeners.
+  const pinnedRef = useRef(false)
+  pinnedRef.current = opts !== undefined
+
+  // Pinned mode: load the pinned session's own transcript — never the active one.
+  useEffect(() => {
+    if (!opts || !hasBridge) return
+    const id = opts.sessionId
+    shownSessionId.current = id
+    lastTextId.current = {}
+    lastThinkId.current = {}
+    droppedTurns.current = 0
+    if (!id) {
+      setTasks([])
+      return
+    }
+    let alive = true
+    void codexa
+      .getSessionMessages(id)
+      .then((messages) => {
+        if (!alive) return
+        const ws = parseSessionWorkspace(id) ?? scope ?? 'assistant'
+        setTasks(buildRestored(messages as SessionMessage[], ws, () => `r${++seq.current}`))
+      })
+      .catch(() => undefined)
+    return () => {
+      alive = false
+    }
+    // Keyed on the id, not the options object (callers pass a fresh literal each render).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [opts?.sessionId, scope])
 
   // Restore: when a session's history arrives, rebuild the timeline from it
   // (scoped to this hook's workspace so the code/assistant panels stay isolated).
@@ -66,6 +107,8 @@ export function useAgentStream(scope?: WorkspaceId) {
   useEffect(() => {
     if (!hasBridge) return
     return codexa.onSessionHistory((sessionId, messages) => {
+      // A pinned timeline never follows the workspace's active session.
+      if (pinnedRef.current) return
       const ws = parseSessionWorkspace(sessionId)
       if (scope && ws !== scope) return
       // A history payload whose session id carries no recognizable workspace is
@@ -86,6 +129,7 @@ export function useAgentStream(scope?: WorkspaceId) {
   useEffect(() => {
     if (!hasBridge) return
     return codexa.onSessionCreated((sessionId) => {
+      if (pinnedRef.current) return
       if (scope && parseSessionWorkspace(sessionId) !== scope) return
       shownSessionId.current = sessionId
     })
@@ -97,6 +141,7 @@ export function useAgentStream(scope?: WorkspaceId) {
   useEffect(() => {
     if (!hasBridge) return
     return codexa.onSessionDeleted((sessionId) => {
+      if (pinnedRef.current) return
       if (scope && parseSessionWorkspace(sessionId) !== scope) return
       if (shownSessionId.current && sessionId !== shownSessionId.current) return
       shownSessionId.current = null
@@ -160,7 +205,12 @@ export function useAgentStream(scope?: WorkspaceId) {
       // Only a genuine, known mismatch drops the event. The predicate is pure and
       // lives in `shared/` so this rule has one definition (and is testable in
       // Node, where importing this hook would pull in `window`).
-      if (!agentEventIsForShownSession(e.sessionId, shownSessionId.current)) return
+      // A pinned timeline admits ONLY its own session's events (no fail-open: an
+      // unstamped event must not paint into a subagent's transcript).
+      const admitted = pinnedRef.current
+        ? e.sessionId !== undefined && e.sessionId === shownSessionId.current
+        : agentEventIsForShownSession(e.sessionId, shownSessionId.current)
+      if (!admitted) return
 
       // A MIGRATED session's handover. It is a WORKSPACE-level event (no task),
       // so it is handled before the task lookup below and joins the LAST task
@@ -219,7 +269,7 @@ export function useAgentStream(scope?: WorkspaceId) {
         // `diff` landing after the task was cleared. Only genuine task-opening
         // events may create one; otherwise the timeline gets a blank "Task" row.
         const CREATOR = new Set<AgentEvent['type']>([
-          'started', 'user_message', 'text_delta', 'thought', 'tool_call', 'notice', 'error', 'todos', 'media'
+          'started', 'user_message', 'text_delta', 'thought', 'tool_call', 'notice', 'error', 'todos', 'media', 'team_update'
         ])
         if (idx < 0 && !CREATOR.has(e.type)) return prev
         const draft = [...prev]
@@ -246,11 +296,13 @@ export function useAgentStream(scope?: WorkspaceId) {
           case 'started':
             task.title = e.title || task.title
             task.status = 'running'
+            if (e.conversationId) task.conversationId = e.conversationId
             break
           case 'user_message':
             // The opening user message: render its exact text + images as a real
             // message block (see MessageList), not just the derived title.
             task.userText = e.text
+            if (e.source) task.source = e.source
             if (e.images && e.images.length > 0) task.userImages = e.images
             break
           case 'text_delta': {
@@ -336,6 +388,18 @@ export function useAgentStream(scope?: WorkspaceId) {
                   }
                 : it
             )
+            break
+          case 'team_update':
+            task.items = [
+              ...task.items,
+              {
+                id: nextId(),
+                kind: 'team_update',
+                teamId: e.teamId,
+                title: e.title,
+                text: e.text
+              }
+            ]
             break
           case 'usage':
             task.usage = {

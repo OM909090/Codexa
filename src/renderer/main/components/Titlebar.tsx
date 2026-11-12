@@ -1,6 +1,7 @@
 import { Minus, Square, X, PanelTop, Command } from 'lucide-react'
 import { codexa } from '../lib/api'
 import { Tooltip } from './Tooltip'
+import { NotificationBell } from './NotificationBell'
 import './Titlebar.css'
 
 interface TitlebarProps {
@@ -31,6 +32,7 @@ export function Titlebar({ title, onOpenPalette }: TitlebarProps) {
       </div>
 
       <div className="cdx-titlebar__controls">
+        <NotificationBell />
         <Tooltip label="Minimize to island">
           <button className="cdx-titlebar__btn" onClick={() => control('to-island')} aria-label="Minimize to island">
             <PanelTop size={14} />

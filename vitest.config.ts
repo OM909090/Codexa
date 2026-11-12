@@ -2,6 +2,9 @@ import { resolve } from 'node:path'
 import { defineConfig } from 'vitest/config'
 
 export default defineConfig({
+  server: {
+    host: '127.0.0.1'
+  },
   resolve: {
     alias: { '@shared': resolve(__dirname, 'src/shared') }
   },

@@ -201,10 +201,12 @@ describe('shared manifest — provenance is round-trippable', () => {
 })
 
 describe('launchGuidanceFor — the per-workspace launch answer', () => {
-  it('tells the code workspace no parallel agents exist and to work inline', () => {
+  it('tells the code workspace it can launch a team: load the tool first, and split only independent work', () => {
     const g = launchGuidanceFor('code')
-    expect(g).toMatch(/no parallel agents/i)
-    expect(g).toMatch(/step by step/i)
+    expect(g).toMatch(/spawn_subagents/)
+    expect(g).toMatch(/load_tools\(groups:\["extras"\]\)/)
+    expect(g).toMatch(/ONLY when the work splits into independent parts/)
+    expect(g).toMatch(/Default to doing the work yourself/)
   })
   it('always points at the legitimate cross-workspace path (the relay)', () => {
     for (const ws of ['assistant', 'code', 'telegram']) {
@@ -318,7 +320,7 @@ describe('composed system prompt ??? the guidance actually reaches the model', (
     expect(stable).toContain("OWNER'S CODEBASE")
   })
 
-  it('assistant workspace gets the no-launch guidance and its own dirs', () => {
+  it('assistant workspace gets the team launch guidance and its own dirs', () => {
     const { stable } = composeSystemPrompt({
       workspace: 'assistant',
       voice: false,
@@ -327,8 +329,9 @@ describe('composed system prompt ??? the guidance actually reaches the model', (
       agentPrivateDir: '/home/om/.codexa/workspaces/assistant/sessions/assistant/agents/main',
       agentSharedDir: '/home/om/.codexa/workspaces/assistant/sessions/assistant/shared'
     })
-    // assistant has no launch surface and must not claim one.
-    expect(stable).toMatch(/no parallel agents/i)
+    // assistant launches teams with spawn_subagents, and the extras group loads first.
+    expect(stable).toMatch(/spawn_subagents/)
+    expect(stable).toMatch(/load_tools\(groups:\["extras"\]\)/)
     expect(stable).toContain('/workspaces/assistant/')
   })
 })

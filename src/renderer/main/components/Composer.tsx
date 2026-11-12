@@ -35,6 +35,7 @@ import {
 } from '@shared/attachmentLimits'
 import { ImageMarkerModal } from './ImageMarkerModal'
 import { Spokes } from './Spokes'
+import { ComposerGitPicker, type ComposerGitPickerProps } from './ComposerGitPicker'
 import { joinDictated } from '../lib/dictationText'
 import './Composer.css'
 
@@ -206,6 +207,8 @@ interface ComposerProps {
 
   /** Compact single-row layout for narrow panels (e.g. the code agent panel). */
   compact?: boolean
+  /** Optional git target picker for the left toolbar (code workspace). */
+  gitTarget?: ComposerGitPickerProps
   /** Live agent phase surfaced INSIDE the input as its placeholder (e.g.
    *  "Responding…", "Reading files…") while the agent works — so the working
    *  state never adds a row that grows the composer's height. When `active` is
@@ -230,7 +233,8 @@ export function Composer({
   supportsReasoning = false,
   efforts = [],
   compact = false,
-  activity
+  activity,
+  gitTarget
 }: ComposerProps) {
   const [value, setValue] = useState('')
   /**
@@ -290,13 +294,29 @@ export function Composer({
   const menuPosFor = (btn: HTMLButtonElement | null): CSSProperties | undefined => {
     if (!btn) return undefined
     const r = btn.getBoundingClientRect()
-    const MENU_W = 240
+    const MENU_W = 280
+    // If the button is positioned in the right half of the screen or close to the right edge,
+    // anchor by `right` so the dropdown expands leftward and is never clipped by the viewport edge.
+    const isRightHalf = r.left + r.width / 2 > window.innerWidth / 2 || window.innerWidth - r.left < 340
+    if (isRightHalf) {
+      return {
+        position: 'fixed',
+        right: Math.max(8, window.innerWidth - r.right),
+        left: 'auto',
+        bottom: Math.max(8, window.innerHeight - r.top + 6),
+        top: 'auto',
+        minWidth: Math.max(r.width, 220),
+        maxWidth: 'min(360px, calc(100vw - 16px))'
+      }
+    }
     return {
       position: 'fixed',
       left: Math.max(8, Math.min(r.left, window.innerWidth - MENU_W - 8)),
+      right: 'auto',
       bottom: Math.max(8, window.innerHeight - r.top + 6),
       top: 'auto',
-      minWidth: Math.max(r.width, 200)
+      minWidth: Math.max(r.width, 220),
+      maxWidth: 'min(360px, calc(100vw - 16px))'
     }
   }
 
@@ -374,15 +394,26 @@ export function Composer({
   useLayoutEffect(() => {
     const el = ref.current
     if (!el) return
+    // An empty box is always ONE line. An empty textarea measures its placeholder,
+    // so in a narrow panel a wrapped placeholder opened the box at two lines before
+    // the owner typed anything.
+    if (value.length === 0) {
+      el.style.height = ''
+      setExpanded(false)
+      return
+    }
     // Mirror the CSS max-height (200px) so JS and CSS never disagree.
     el.style.height = 'auto'
     const h = Math.min(el.scrollHeight, 200)
     el.style.height = `${h}px`
     // Gemini base look is ONE row. The shaft becomes the expanded stacked
     // rectangle once the draft spills past a single line (attachments always
-    // force expanded mode regardless of line count).
-    setExpanded(h > 34)
-  }, [value])
+    // force expanded mode regardless of line count). In the narrow compact panel
+    // the stacked field is much wider than the one-line row's, so a draft near the
+    // wrap point would flip layouts on every key; there it stays expanded until
+    // the draft is cleared.
+    setExpanded((cur) => (compact ? cur || h > 34 : h > 34))
+  }, [value, compact])
 
   // Revoke any object URLs on unmount so image previews don't leak memory.
   // Reads from a ref (kept in sync below) rather than closing over `attachments`
@@ -789,7 +820,7 @@ export function Composer({
 
   return (
     <div
-      className={`cdx-composer ${busy ? 'cdx-composer--busy' : ''} ${dragOver ? 'cdx-composer--drag' : ''} ${compact ? 'cdx-composer--compact cdx-composer--expanded' : ''}${expanded || attachments.length > 0 ? ' cdx-composer--expanded' : ''}`}
+      className={`cdx-composer ${busy ? 'cdx-composer--busy' : ''} ${dragOver ? 'cdx-composer--drag' : ''} ${compact ? 'cdx-composer--compact' : ''}${expanded || attachments.length > 0 ? ' cdx-composer--expanded' : ''}`}
       onDragOver={(e) => { e.preventDefault(); setDragOver(true) }}
       onDragLeave={() => setDragOver(false)}
       onDrop={onDrop}
@@ -961,8 +992,9 @@ export function Composer({
 
       <div className="cdx-composer__pill">
         <div className="cdx-composer__actions cdx-composer__actions--left">
-          {/* Expanded (multiline / attachments) mode: "+" anchors the bottom-left
-              toolbar, exactly where Gemini puts it once the box grows. */}
+          {/* "+" anchors the bottom-left corner of the toolbar, exactly where Gemini
+              keeps it once the box is the full toolbar row — so its position never
+              moves when the composer grows. */}
           <Tooltip
             label={
               activeVision === false
@@ -979,6 +1011,7 @@ export function Composer({
               <Plus size={18} />
             </button>
           </Tooltip>
+          {gitTarget && <ComposerGitPicker {...gitTarget} />}
           {models && onModelChange && (
             <div className="cdx-composer__picker">
               <button
@@ -988,14 +1021,9 @@ export function Composer({
                 onClick={toggleModel}
                 aria-haspopup="listbox"
                 aria-expanded={modelOpen}
-                title="Select model"
+                title={`Select model (${activeModelName}${supportsReasoning && effort !== 'off' ? ` · Thinking: ${effortLabel(effort)}` : ''})`}
               >
                 <span className="cdx-composer__model-name">{formatModelPillName(activeModelName)}</span>
-                {supportsReasoning && effort !== 'off' && (
-                  <span className="cdx-composer__chip-effort" title={`Reasoning: ${effortLabel(effort)}`}>
-                    {effortLabel(effort)}
-                  </span>
-                )}
                 {activeVision === false && (
                   <span
                     className="cdx-composer__chip-novision"

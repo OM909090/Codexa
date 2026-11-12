@@ -106,6 +106,9 @@
 .cdx-composer .cdx-ctxgauge__pct {
   display: none;
 }
+.cdx-composer .cdx-ctxgauge__pop {
+  right: -72px;
+}
 
 .cdx-composer__add-btn {
   width: 38px;
@@ -265,9 +268,12 @@
 .cdx-composer__menu {
   position: fixed;
   z-index: 1000;
-  min-width: 250px;
+  min-width: 240px;
+  max-width: min(360px, calc(100vw - 16px));
+  box-sizing: border-box;
   max-height: 380px;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 8px;
   background: #1e1f25;
   border: 1px solid rgba(255, 255, 255, 0.1);
@@ -861,6 +867,30 @@
   justify-content: center;
 }
 .cdx-composer--compact .cdx-composer__access-label { display: none; }
+/* Compact + one line (empty, or a short draft without attachments): a single row
+   that fits the narrow agent panel. The draft field gives way first, then the model
+   name ellipsizes; the row never wraps (attachments always use the stacked box). */
+.cdx-composer--compact:not(.cdx-composer--expanded) .cdx-composer__shaft {
+  flex-wrap: nowrap;
+  min-height: 44px;
+}
+.cdx-composer--compact:not(.cdx-composer--expanded) .cdx-composer__input-row {
+  flex: 1 1 0;
+  min-width: 96px;
+  padding: 0 0 0 4px;
+}
+.cdx-composer--compact:not(.cdx-composer--expanded) .cdx-composer__pill {
+  flex: 0 1 auto;
+  min-width: 0;
+  min-height: 0;
+  gap: 2px;
+  padding: 0 4px 0 0;
+}
+.cdx-composer--compact:not(.cdx-composer--expanded) .cdx-composer__model-btn {
+  max-width: 100%;
+  min-width: 0;
+}
+.cdx-composer--compact:not(.cdx-composer--expanded) .cdx-composer__chip-effort { display: none; }
 /* The context ring stays visible in compact mode too (the % label is already
    hidden for every workspace — only the 15px ring shows). The previous rule
    hid the whole gauge here, which silently dropped the live context readout

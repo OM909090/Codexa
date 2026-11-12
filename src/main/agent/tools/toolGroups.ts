@@ -115,7 +115,16 @@ const SKILL_GROWTH_TOOLS: ReadonlySet<string> = new Set([
  */
 const EXTRAS_TOOLS: ReadonlySet<string> = new Set([
   'report_issue',
-  'schedule_wake'
+  'schedule_wake',
+  // Subagent teams: launched rarely, so disclosed just in time like the rest.
+  'spawn_subagents',
+  // The orchestrator's controls over the team it launched — they arrive with
+  // the same group as `spawn_subagents`, so a conversation that has no team
+  // never pays for their schemas.
+  'check_subagents',
+  'message_subagents',
+  'resume_subagents',
+  'stop_subagents'
 ])
 
 /**

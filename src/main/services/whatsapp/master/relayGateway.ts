@@ -1,0 +1,211 @@
+/**
+ * The workspace → WhatsApp relay gateway.
+ *
+ * Every request another Codexa workspace makes toward WhatsApp enters through
+ * {@link WhatsAppRelayGateway.submit}. The request is persisted first (its
+ * idempotency key makes a retry return the existing relay instead of running
+ * again), held for the owner when the approval policy says so, and then routed:
+ *
+ *   • to one chat's worker when the request names a chat (`recipientJid`);
+ *   • to the master console otherwise, where the master resolves the chat or
+ *     reports the candidates back instead of guessing.
+ *
+ * The relay row is updated at every step, so the Master panel shows the same
+ * lifecycle the requesting workspace was told about.
+ */
+import type { WaRelay, WaRelayTaskType } from '@shared/waMaster'
+import type { WhatsAppMasterService } from './WhatsAppMasterService'
+import { buildRelayPrompt } from './masterPrompts'
+
+export interface RelayRunResult {
+  ok: boolean
+  text: string
+  error?: string
+}
+
+/** How the gateway starts work. {@link createWaRelayTransport} implements it over the
+ *  WhatsApp bridge; tests supply a fake. `started` resolves with the agent task id. */
+export interface WaRelayTransport {
+  assignWorker(
+    jid: string,
+    instruction: string,
+    opts: { relayId: string; origin: string }
+  ): { started: Promise<string>; done: Promise<RelayRunResult> }
+  runMaster(
+    prompt: string,
+    opts: { relayId: string; displayText: string }
+  ): { started: Promise<string>; done: Promise<RelayRunResult> }
+}
+
+export interface RelaySubmission {
+  fromWorkspace: string
+  fromSession?: string
+  fromTaskId?: string
+  requestedBy?: string
+  intent: string
+  files?: Array<{ name: string; path?: string }>
+  /** The chat this request is for (explicit, or adopted by the hub). */
+  recipientJid?: string
+  recipientName?: string
+  taskType?: WaRelayTaskType
+  commId?: string
+  idempotencyKey?: string
+  priority?: 'low' | 'normal' | 'high'
+}
+
+export type RelayAdmission =
+  | { kind: 'running'; relay: WaRelay; finished: Promise<WaRelay> }
+  | { kind: 'held'; relay: WaRelay; reason: string }
+  | { kind: 'duplicate'; relay: WaRelay }
+  | { kind: 'failed'; relay: WaRelay; error: string }
+
+export interface WhatsAppRelayGatewayDeps {
+  ownerName: () => string
+  approvalPolicy?: () => 'sensitive' | 'always' | 'never'
+}
+
+export class WhatsAppRelayGateway {
+  constructor(
+    private readonly master: WhatsAppMasterService,
+    private readonly transport: WaRelayTransport,
+    private readonly deps: WhatsAppRelayGatewayDeps
+  ) {}
+
+  /** Admit one workspace request. Never runs a duplicate and never sends a held one. */
+  async submit(req: RelaySubmission): Promise<RelayAdmission> {
+    const { relay, duplicate } = this.master.admitRelay({
+      fromWorkspace: req.fromWorkspace,
+      ...(req.fromSession ? { fromSession: req.fromSession } : {}),
+      ...(req.fromTaskId ? { fromTaskId: req.fromTaskId } : {}),
+      requestedBy: req.requestedBy ?? 'owner',
+      ...(req.recipientJid ? { recipientJid: req.recipientJid } : {}),
+      ...(req.recipientName ? { recipientName: req.recipientName } : {}),
+      taskType: req.taskType ?? 'message',
+      instruction: req.intent,
+      files: req.files ?? [],
+      ...(req.priority ? { priority: req.priority } : {}),
+      ...(req.commId ? { commId: req.commId } : {}),
+      ...(req.idempotencyKey ? { idempotencyKey: req.idempotencyKey } : {}),
+      approvalPolicy: this.deps.approvalPolicy?.() ?? 'sensitive'
+    })
+    if (duplicate) return { kind: 'duplicate', relay }
+    if (relay.requiresApproval) {
+      const held = this.master.updateRelay(relay.id, 'awaiting_approval') ?? relay
+      return { kind: 'held', relay: held, reason: relay.approvalReason ?? 'owner approval required' }
+    }
+    return this.start(relay)
+  }
+
+  /** The owner's decision on a held relay. Null when it is not awaiting approval. */
+  async decide(relayId: string, approve: boolean): Promise<RelayAdmission | null> {
+    const relay = this.master.getRelay(relayId)
+    if (!relay || relay.status !== 'awaiting_approval') return null
+    if (!approve) {
+      const cancelled = this.master.updateRelay(relayId, 'cancelled', { error: 'rejected by the owner' }) ?? relay
+      return { kind: 'failed', relay: cancelled, error: 'rejected by the owner' }
+    }
+    const accepted = this.master.updateRelay(relayId, 'accepted') ?? relay
+    return this.start(accepted)
+  }
+
+  private start(relay: WaRelay): RelayAdmission {
+    const relayId = relay.id
+    if (relay.recipientJid) {
+      const jid = relay.recipientJid
+      this.master.updateRelay(relayId, 'routed', {
+        route: 'worker',
+        recipientJid: jid,
+        ...(relay.recipientName ? { recipientName: relay.recipientName } : {})
+      })
+      const run = this.transport.assignWorker(jid, workerInstruction(relay), {
+        relayId,
+        origin: `relay:${relay.fromWorkspace}`
+      })
+      this.master.updateRelay(relayId, 'assigned')
+      return this.track(relay, run)
+    }
+    this.master.updateRelay(relayId, 'routed', { route: 'master' })
+    const prompt = buildRelayPrompt({
+      ownerName: this.deps.ownerName(),
+      fromWorkspace: relay.fromWorkspace,
+      relayId,
+      instruction: relay.instruction,
+      files: relay.files,
+      route: 'master'
+    })
+    const run = this.transport.runMaster(prompt, {
+      relayId,
+      displayText: `[relay from ${relay.fromWorkspace}] ${relay.instruction.slice(0, 200)}`
+    })
+    return this.track(relay, run)
+  }
+
+  private track(
+    relay: WaRelay,
+    run: { started: Promise<string>; done: Promise<RelayRunResult> }
+  ): RelayAdmission {
+    const relayId = relay.id
+    run.started
+      .then((agentTaskId) => this.master.updateRelay(relayId, 'processing', { agentTaskId }))
+      .catch(() => undefined)
+    const finished = run.done.then((r) => this.settle(relay, r))
+    return { kind: 'running', relay: this.master.getRelay(relayId) ?? relay, finished }
+  }
+
+  private settle(relay: WaRelay, r: RelayRunResult): WaRelay {
+    const next = this.master.updateRelay(
+      relay.id,
+      r.ok ? 'completed' : 'failed',
+      r.ok
+        ? { result: r.text || '(the worker finished without a report)' }
+        : { error: r.error ?? 'did not finish', ...(r.text ? { result: r.text } : {}) }
+    )
+    return next ?? relay
+  }
+}
+
+/** The instruction a worker receives: the request plus the exact file paths to send. */
+export function workerInstruction(relay: WaRelay): string {
+  if (relay.files.length === 0) return relay.instruction
+  const files = relay.files.map((f) => `• ${f.name}${f.path ? ` — ${f.path}` : ''}`).join('\n')
+  return `${relay.instruction}\nFiles to send (whatsapp_send_media, each once, to this chat):\n${files}`
+}
+
+/** Adapter from the WhatsApp bridge's task API to the gateway's transport. */
+export function createWaRelayTransport(bridge: {
+  assignWorkerTask(
+    jid: string,
+    instruction: string,
+    opts: { origin?: string; relayId?: string }
+  ): {
+    started: Promise<string>
+    done: Promise<{ status: string; result?: string; error?: string } | null>
+  }
+  runMasterTask(
+    prompt: string,
+    opts: { displayText: string }
+  ): {
+    started: Promise<string>
+    done: Promise<{ status: 'done' | 'error' | 'timeout'; text: string; error?: string }>
+  }
+}): WaRelayTransport {
+  return {
+    assignWorker(jid, instruction, opts) {
+      const r = bridge.assignWorkerTask(jid, instruction, { origin: opts.origin, relayId: opts.relayId })
+      return {
+        started: r.started,
+        done: r.done.then((t) => {
+          const ok = t?.status === 'completed'
+          return { ok, text: t?.result ?? '', ...(ok ? {} : { error: t?.error ?? 'the worker did not complete the task' }) }
+        })
+      }
+    },
+    runMaster(prompt, opts) {
+      const r = bridge.runMasterTask(prompt, { displayText: opts.displayText })
+      return {
+        started: r.started,
+        done: r.done.then((o) => ({ ok: o.status === 'done', text: o.text, ...(o.error ? { error: o.error } : {}) }))
+      }
+    }
+  }
+}

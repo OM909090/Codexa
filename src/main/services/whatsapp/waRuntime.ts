@@ -15,7 +15,7 @@ const log = createLogger('whatsapp:runtime')
  * Bumped whenever the vendored Go/Python source changes so the runtime re-copies
  * the sources into the writable data dir and rebuilds the Go bridge binary.
  */
-const RUNTIME_VERSION = '2026.10-whatsmeow-current-7-fix-group-media-directpath'
+const RUNTIME_VERSION = '2026.11-whatsmeow-current-8-heartbeat-connection-events'
 
 /** The stdout sentinel the patched Go bridge prefixes every structured event with. */
 const EVENT_PREFIX = '@@WA_EVT@@ '
@@ -65,8 +65,31 @@ export type WaRuntimeEvent =
   | { type: 'process_exit'; code: number | null }
   | { type: 'message_edit'; id: string; chatJid: string; content: string }
   | { type: 'message_revoke'; id: string; chatJid: string }
+  /** Periodic proof of life from the Go process (supervised liveness). */
+  | { type: 'heartbeat'; connected: boolean; loggedIn: boolean; lastEventAt: number; handlerBusyMs: number }
+  /** A whatsmeow connection transition the bridge used to swallow silently. */
+  | { type: 'connection'; state: WaConnectionState; detail: string }
+  /** The runtime's own watchdog decided the process is wedged and restarted it. */
+  | { type: 'stalled'; reason: string }
   | WaRuntimeReaction
   | WaRuntimeMessage
+
+export type WaConnectionState =
+  | 'disconnected'
+  | 'keepalive_timeout'
+  | 'keepalive_restored'
+  | 'stream_replaced'
+  | 'stream_error'
+  | 'connect_failure'
+  | 'temporary_ban'
+  | 'client_outdated'
+
+/** No heartbeat for this long from a heartbeat-capable bridge ⇒ wedged. */
+export const HEARTBEAT_STALE_MS = 90_000
+/** A whatsmeow event handler busy this long blocks every later event ⇒ wedged. */
+export const HANDLER_WEDGED_MS = 150_000
+/** The Go client reporting "not connected" this long while alive ⇒ reconnect by restart. */
+export const DISCONNECTED_RESTART_MS = 10 * 60_000
 
 /** How a media file is presented in the chat. Overrides the bridge's
  *  extension-based guess (see `SendMessageRequest.MediaType` in main.go). */
@@ -228,6 +251,16 @@ export class WhatsAppMcpRuntime {
   private restartTimer: ReturnType<typeof setTimeout> | null = null
   private restartDelay = 2_000
   private prepared: Promise<WaRuntimeReadiness> | null = null
+  // ── supervised liveness (the "connected but dead after a day" fix) ──────────
+  /** Last heartbeat line from the CURRENT process. */
+  private lastHeartbeatAt = 0
+  /** This process has sent at least one heartbeat — only then may the watchdog
+   *  judge it (an older bridge build without heartbeats is never killed for it). */
+  private heartbeatCapable = false
+  /** When the Go client last started reporting `connected: false` (0 = connected). */
+  private disconnectedSince = 0
+  private lastHandlerBusyMs = 0
+  private watchdogTimer: ReturnType<typeof setInterval> | null = null
   private readonly root = dataSubdir('whatsapp-mcp')
 
   constructor(private readonly onEvent: (e: WaRuntimeEvent) => void) {}
@@ -366,9 +399,64 @@ export class WhatsAppMcpRuntime {
     }
   }
 
+  /**
+   * Liveness watchdog. Before this the ONLY supervision was "restart when the
+   * process exits" — but the failure mode in the field is a process that stays
+   * alive while its WhatsApp socket or event handler is dead (stream replaced,
+   * connect failure after a network change, a handler blocked on a network
+   * call). The Go bridge now emits a heartbeat every 20 s carrying its own
+   * `IsConnected()` and how long its event handler has been busy; this loop
+   * restarts the process (single-flight, backed-off) when that proof goes stale.
+   */
+  private ensureWatchdog(): void {
+    if (this.watchdogTimer) return
+    this.watchdogTimer = setInterval(() => this.checkLiveness(), 30_000)
+    this.watchdogTimer.unref?.()
+  }
+
+  /** Exposed for tests; called by the interval. */
+  checkLiveness(now = Date.now()): string | null {
+    const proc = this.proc
+    if (!proc || this.stopped || !this.heartbeatCapable) return null
+    let reason: string | null = null
+    if (now - this.lastHeartbeatAt > HEARTBEAT_STALE_MS) {
+      reason = `no heartbeat for ${Math.round((now - this.lastHeartbeatAt) / 1000)}s`
+    } else if (this.lastHandlerBusyMs > HANDLER_WEDGED_MS) {
+      reason = `event handler blocked for ${Math.round(this.lastHandlerBusyMs / 1000)}s`
+    } else if (this.disconnectedSince > 0 && now - this.disconnectedSince > DISCONNECTED_RESTART_MS) {
+      reason = `socket not connected for ${Math.round((now - this.disconnectedSince) / 60_000)} min`
+    }
+    if (!reason) return null
+    log.warn('whatsapp bridge wedged — restarting process:', reason)
+    this.onEvent({ type: 'stalled', reason })
+    this.heartbeatCapable = false
+    this.disconnectedSince = 0
+    try {
+      proc.kill('SIGKILL')
+    } catch {
+      /* the exit handler schedules the restart */
+    }
+    return reason
+  }
+
+  /** Liveness facts for the bridge's health report. */
+  liveness(): { lastHeartbeatAt: number; supervised: boolean; disconnectedSince: number; handlerBusyMs: number } {
+    return {
+      lastHeartbeatAt: this.lastHeartbeatAt,
+      supervised: this.heartbeatCapable,
+      disconnectedSince: this.disconnectedSince,
+      handlerBusyMs: this.lastHandlerBusyMs
+    }
+  }
+
   private spawnProcess(): void {
     if (this.proc) return
     log.info('starting whatsapp bridge process on port', this.port)
+    this.heartbeatCapable = false
+    this.lastHeartbeatAt = Date.now()
+    this.disconnectedSince = 0
+    this.lastHandlerBusyMs = 0
+    this.ensureWatchdog()
     const proc = spawn(this.binPath, [], {
       cwd: this.bridgeDir,
       env: { ...process.env, WA_REST_PORT: String(this.port) },
@@ -431,6 +519,28 @@ export class WhatsAppMcpRuntime {
       case 'disconnected':
         this.onEvent({ type: 'disconnected' })
         break
+      case 'heartbeat': {
+        const connected = Boolean(obj.connected)
+        this.heartbeatCapable = true
+        this.lastHeartbeatAt = Date.now()
+        this.lastHandlerBusyMs = Number(obj.handler_busy_ms ?? 0) || 0
+        if (connected) this.disconnectedSince = 0
+        else if (this.disconnectedSince === 0) this.disconnectedSince = Date.now()
+        this.onEvent({
+          type: 'heartbeat',
+          connected,
+          loggedIn: Boolean(obj.logged_in),
+          lastEventAt: Number(obj.last_event_ms ?? 0) || 0,
+          handlerBusyMs: this.lastHandlerBusyMs
+        })
+        break
+      }
+      case 'connection': {
+        const state = String(obj.state ?? '') as WaConnectionState
+        if (state === 'keepalive_restored') this.disconnectedSince = 0
+        this.onEvent({ type: 'connection', state, detail: String(obj.detail ?? '').slice(0, 300) })
+        break
+      }
       case 'history_synced':
         this.onEvent({ type: 'history_synced', count: Number(obj.count ?? 0) })
         break
@@ -502,6 +612,11 @@ export class WhatsAppMcpRuntime {
       clearTimeout(this.restartTimer)
       this.restartTimer = null
     }
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer)
+      this.watchdogTimer = null
+    }
+    this.heartbeatCapable = false
     const proc = this.proc
     this.proc = null
     if (proc) {

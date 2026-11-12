@@ -136,6 +136,10 @@ export class SearchEngineService {
           '-d',
           '--name',
           CONTAINER,
+          '--dns',
+          '8.8.8.8',
+          '--dns',
+          '1.1.1.1',
           '-p',
           `127.0.0.1:${port}:8080`,
           '-v',
@@ -167,13 +171,24 @@ export class SearchEngineService {
     log.warn('search engine did not become ready in time; it may still be pulling/booting')
   }
 
-  /** Write a minimal JSON-enabled SearXNG config (limiter off for programmatic use). */
+  /** Write a JSON-enabled SearXNG config with reliable engines, infoboxes, and outgoing timeouts. */
   private writeSettings(): void {
     fs.mkdirSync(this.configDir, { recursive: true })
     const file = path.join(this.configDir, 'settings.yml')
-    // Preserve an existing config (may hold the user's tweaks + secret key).
-    if (fs.existsSync(file)) return
-    const secret = crypto.randomBytes(32).toString('hex')
+    let secret = crypto.randomBytes(32).toString('hex')
+    if (fs.existsSync(file)) {
+      try {
+        const existing = fs.readFileSync(file, 'utf8')
+        const m = /secret_key:\s*["']([^"']+)["']/.exec(existing)
+        if (m?.[1]) secret = m[1]
+        // If config already has outgoing timeout and enabled bing engine, keep it
+        if (existing.includes('request_timeout') && existing.includes('name: bing')) {
+          return
+        }
+      } catch {
+        // Can't read existing, proceed to rewrite
+      }
+    }
     const yml = [
       'use_default_settings: true',
       'general:',
@@ -186,16 +201,41 @@ export class SearchEngineService {
       '  public_instance: false',
       '  image_proxy: false',
       'search:',
+      '  safe_search: 1',
       '  formats:',
       '    - html',
       '    - json',
+      'outgoing:',
+      '  request_timeout: 10.0',
+      '  max_request_timeout: 15.0',
+      '  useragent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"',
+      'engines:',
+      '  - name: wikipedia',
+      '    display_type: ["infobox", "list"]',
+      '  - name: bing',
+      '    engine: bing',
+      '    disabled: false',
+      '    request_timeout: 10.0',
+      '  - name: duckduckgo',
+      '    engine: duckduckgo',
+      '    request_timeout: 10.0',
+      '  - name: npm',
+      '    engine: npm',
+      '  - name: github',
+      '    engine: github',
+      '  - name: stackoverflow',
+      '    engine: stackoverflow',
       'ui:',
       '  static_use_hash: true',
       ''
     ].join('\n')
-    fs.writeFileSync(file, yml, 'utf8')
-    fs.chmodSync(file, 0o644)
-    log.info('wrote SearXNG settings to', file)
+    try {
+      fs.writeFileSync(file, yml, 'utf8')
+      fs.chmodSync(file, 0o644)
+      log.info('wrote SearXNG settings to', file)
+    } catch (err) {
+      log.warn('could not write SearXNG settings on host (permissions), container will use internal config', err)
+    }
   }
 
   /** Prefer Podman (rootless, no daemon), fall back to Docker. */

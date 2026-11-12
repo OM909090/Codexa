@@ -429,7 +429,27 @@ export const WhatsAppSettings = z.object({
    * While the agent works on a reply: 'placeholder' posts "💭 Thinking…" and
    * edits it into the answer; 'none' posts nothing until the answer is ready.
    */
-  thinkingIndicator: z.enum(['placeholder', 'none']).default('placeholder')
+  thinkingIndicator: z.enum(['placeholder', 'none']).default('placeholder'),
+  /**
+   * When a group's worker may answer. 'mention-only' (default): ONLY when the
+   * agent is tagged, natively @-mentioned, or a participant replies to one of
+   * its own messages — never to the group's unrelated conversation. 'active':
+   * the previous behaviour — once summoned it sees every message and decides
+   * (NO_REPLY allowed) whether to speak.
+   */
+  groupResponsePolicy: z.enum(['mention-only', 'active']).default('mention-only'),
+  /**
+   * Owner approval for requests OTHER workspaces relay to WhatsApp through the
+   * master: 'sensitive' (default) holds financial / legal / credential /
+   * irreversible requests, 'always' holds every relayed send, 'never' holds none.
+   */
+  masterApproval: z.enum(['sensitive', 'always', 'never']).default('sensitive'),
+  /**
+   * Hold a worker's drafted reply for the owner when it would COMMIT him
+   * (payment, purchase, booking, signature, money amount, banking data). The
+   * draft waits in the master's approval queue instead of being sent.
+   */
+  holdSensitiveReplies: z.boolean().default(true)
 })
 export type WhatsAppSettings = z.infer<typeof WhatsAppSettings>
 

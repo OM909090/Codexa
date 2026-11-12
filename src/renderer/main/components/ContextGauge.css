@@ -29,6 +29,9 @@
   right: 0;
   z-index: 40;
   min-width: 208px;
+  max-width: 290px;
+  width: max-content;
+  box-sizing: border-box;
   padding: 10px 11px;
   display: flex;
   flex-direction: column;
@@ -104,10 +107,18 @@
   gap: 10px;
   font-size: 11px;
 }
-.cdx-ctxgauge__row-label { color: var(--cdx-text-tertiary); }
+.cdx-ctxgauge__row-label {
+  color: var(--cdx-text-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 175px;
+}
 .cdx-ctxgauge__row-val {
   color: var(--cdx-text-secondary, #c7c7cf);
   font-weight: 600;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 /* Section subtitle inside the popover (Session total / Per-turn overhead / Last turn). */
 .cdx-ctxgauge__sub {

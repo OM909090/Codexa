@@ -130,22 +130,27 @@ export function createTransferTools(deps: TransferToolsDeps): Tool[] {
     return confirm(file, `chat ${chatId} on Telegram`)
   }
 
-  /** Deliver to a WhatsApp contact as real media. */
+  /**
+   * Deliver to a WhatsApp chat. The file never goes straight to the bridge: it is
+   * handed to the WhatsApp MASTER as a relay, which routes it to the chat's own
+   * worker to send (idempotent, approval-checked, and tracked in the Master panel).
+   */
   const toWhatsApp = async (
     file: MaterializedFile,
     target: string,
-    caption: string | undefined
+    caption: string | undefined,
+    fromWorkspace: WorkspaceId,
+    taskId: string
   ): Promise<ToolResult> => {
     const wa = deps.wa
     if (!wa || !wa.isConnected()) {
       return { text: 'WhatsApp is not connected, so the file cannot be delivered there.', isError: true }
     }
     if (!target) {
-      return { text: 'Pass `conversationId` — a WhatsApp contact name, phone number, or JID to send the file to.', isError: true }
+      return { text: 'Pass `conversationId`: a WhatsApp contact name, phone number, or JID to send the file to.', isError: true }
     }
-    // Reuse the SAME recipient resolution the whatsapp tools use, so a name, a
-    // phone number, or a JID all work — and an ambiguous name is REFUSED rather
-    // than guessed (a private file to the wrong person is unrecoverable).
+    // Recipient resolution is a read: name, number or JID; an ambiguous name is
+    // REFUSED rather than guessed (a private file to the wrong person is unrecoverable).
     let jid = target
     let who = target
     if (!target.includes('@')) {
@@ -156,12 +161,23 @@ export function createTransferTools(deps: TransferToolsDeps): Tool[] {
       jid = hit.jid
       who = hit.label ?? hit.jid
     }
-    try {
-      await wa.sendMedia(jid, { type: file.kind, source: file.path, ...(caption ? { caption } : {}), fileName: file.name })
-    } catch (err) {
-      return { text: `WhatsApp delivery failed: ${errText(err)}`, isError: true }
+    const relayFile: RelayFile = { path: file.path, name: file.name, mime: file.mime, size: file.size, kind: file.kind }
+    const result = await deps.comm.relay({
+      fromWorkspace,
+      fromTaskId: taskId,
+      toWorkspace: 'whatsapp',
+      toConversation: jid,
+      intent: caption ?? `Send the attached file ${file.name} to ${who}.`,
+      files: [relayFile]
+    })
+    if (result.status === 'sent' || result.status === 'responded') {
+      return {
+        text:
+          `Handed ${file.name} to the WhatsApp master for delivery to ${who}. The chat's worker sends it and the ` +
+          'outcome is reported back to you.'
+      }
     }
-    return confirm(file, `${who} on WhatsApp`)
+    return { text: `Could not hand the file to WhatsApp: ${result.error ?? 'unknown error'}`, isError: true }
   }
 
   /** Hand the file to another WORKSPACE agent over the relay. */
@@ -269,7 +285,9 @@ export function createTransferTools(deps: TransferToolsDeps): Tool[] {
 
       const target = typeof input.conversationId === 'string' ? input.conversationId.trim() : ''
       if (to === 'telegram') return toTelegram(file, target, caption, callerConversation)
-      if (to === 'whatsapp') return toWhatsApp(file, target, caption)
+      if (to === 'whatsapp') {
+        return toWhatsApp(file, target, caption, fromWorkspace, typeof input.__taskId === 'string' ? input.__taskId : '')
+      }
       return toAgent(
         file,
         to as WorkspaceId,

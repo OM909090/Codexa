@@ -249,6 +249,11 @@ export interface WaTurnPromptInput {
    */
   recentMedia?: Array<{ id: string; label: string }>
   nowMs?: number
+  /** The WhatsApp master's standing instructions for this chat's worker
+   *  (owner-authored via the master — rendered unfenced, after the situation). */
+  masterDirectives?: string
+  /** The worker can search its chat's COMPLETE archive with whatsapp_search_history. */
+  historySearch?: boolean
 }
 
 /**
@@ -319,6 +324,14 @@ export function buildWhatsAppTurnPrompt(input: WaTurnPromptInput): string {
         `for anything older than what is shown below.`
     )
   }
+  if (input.historySearch) {
+    head.push(
+      `• You are this chat's personal worker and keep its COMPLETE history: whatsapp_search_history finds any earlier ` +
+        `message here (keyword and/or date range, any age) and whatsapp_message_context shows what surrounds one. When the ` +
+        `new message refers to something not shown below ("as we discussed", a name, a decision, a file), look it up before ` +
+        `answering — never guess, and ask if it is still unclear.`
+    )
+  }
   if (input.messageId) {
     head.push(
       `• New message id: ${input.messageId}${input.kind === 'group' && !s.isOwner ? ` (sender ${s.jid})` : ''} — ` +
@@ -327,6 +340,7 @@ export function buildWhatsAppTurnPrompt(input: WaTurnPromptInput): string {
   }
 
   const parts: string[] = [head.join('\n')]
+  if (input.masterDirectives) parts.push(input.masterDirectives)
   if (input.roster) parts.push(input.roster)
   if (input.memberCards) parts.push(input.memberCards)
   if (input.ownerVoice) parts.push(input.ownerVoice)

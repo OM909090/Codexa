@@ -1,0 +1,153 @@
+/* ── Composer git target picker (branch / worktree) ───────────────────────── */
+.cdx-gitpick { position: relative; display: inline-flex; flex: 0 0 auto; min-width: 0; }
+
+.cdx-gitpick__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 32px;
+  padding: 0 9px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: #e5e7eb;
+  cursor: pointer;
+  transition: all 160ms ease;
+}
+.cdx-gitpick__btn:hover:not(:disabled),
+.cdx-gitpick__btn.is-open {
+  background: rgba(255, 255, 255, 0.1);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+.cdx-gitpick__btn.is-disabled { opacity: 0.45; cursor: default; }
+.cdx-gitpick__btn svg { flex: 0 0 auto; }
+.cdx-gitpick__chev { color: rgba(255, 255, 255, 0.5); }
+/* A tiny dot on the trigger meaning "this branch has unpushed/unpulled commits". */
+.cdx-gitpick__trackdot {
+  position: absolute; top: 2px; right: 2px;
+  width: 8px; height: 8px; border-radius: 50%;
+  background: #fbbf24; border: 1px solid #16161d;
+}
+
+/* ── Portaled menu ───────────────────────────────────────────────────────── */
+.cdx-gitpick__menu {
+  position: fixed;
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: #1e1f25;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 14px;
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.65), 0 0 1px rgba(255, 255, 255, 0.12);
+  color: #e6e2f2;
+  font-size: 12px;
+}
+
+.cdx-gitpick__head {
+  display: flex; align-items: center; gap: 6px;
+  padding: 8px 8px 6px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.02);
+}
+.cdx-gitpick__search {
+  flex: 1; display: flex; align-items: center; gap: 6px;
+  height: 28px; padding: 0 8px; border-radius: 8px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+.cdx-gitpick__search svg { color: rgba(230, 226, 242, 0.45); flex: 0 0 auto; }
+.cdx-gitpick__search input { flex: 1; min-width: 0; background: transparent; border: 0; outline: none; color: inherit; font-size: 11px; }
+.cdx-gitpick__clear, .cdx-gitpick__iconbtn {
+  border: 0; background: transparent; color: rgba(230,226,242,0.5);
+  cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+  width: 22px; height: 22px; border-radius: 6px;
+}
+.cdx-gitpick__clear:hover, .cdx-gitpick__iconbtn:hover { color: #fff; background: rgba(255,255,255,0.07); }
+.cdx-gitpick__iconbtn { border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.04); }
+
+.cdx-gitpick__error {
+  display: flex; align-items: center; gap: 6px;
+  padding: 6px 10px; font-size: 11px; color: #fca5a5;
+  background: rgba(239, 68, 68, 0.1);
+  border-bottom: 1px solid rgba(239, 68, 68, 0.25);
+}
+
+.cdx-gitpick__lists { overflow-y: auto; padding: 6px 6px 4px; display: flex; flex-direction: column; gap: 6px; }
+
+.cdx-gitpick__section-label {
+  display: flex; align-items: center; gap: 5px;
+  font-size: 9px; font-weight: 700; letter-spacing: 0.07em; text-transform: uppercase;
+  color: rgba(230, 226, 242, 0.45); padding: 2px 6px;
+}
+.cdx-gitpick__count { margin-left: auto; font-family: var(--cdx-font-mono, monospace); color: rgba(230,226,242,0.35); }
+.cdx-gitpick__list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 1px; }
+
+.cdx-gitpick__item {
+  display: flex; align-items: center; gap: 6px; width: 100%;
+  border: 0; border-radius: 8px; background: transparent; color: inherit; font: inherit;
+  text-align: left; cursor: pointer; padding: 5px 6px;
+}
+.cdx-gitpick__item:hover:not(:disabled) { background: rgba(255, 255, 255, 0.08); }
+.cdx-gitpick__item:disabled { cursor: default; }
+.cdx-gitpick__item.is-current { background: rgba(122, 162, 247, 0.16); }
+.cdx-gitpick__item--static { cursor: default; opacity: 0.75; }
+.cdx-gitpick__item-main { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+.cdx-gitpick__item-stack { display: flex; flex-direction: column; min-width: 0; }
+.cdx-gitpick__item-name { font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 170px; }
+.cdx-gitpick__item-name--dim { color: rgba(230,226,242,0.55); font-family: var(--cdx-font-mono, monospace); font-size: 10px; }
+.cdx-gitpick__item-path { font-size: 9px; font-family: var(--cdx-font-mono, monospace); color: rgba(230,226,242,0.4); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 170px; }
+.cdx-gitpick__item-meta { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+.cdx-gitpick__wt-icon { color: var(--cdx-accent, #7aa2f7); opacity: 0.85; flex: 0 0 auto; }
+.cdx-gitpick__dot { width: 6px; height: 6px; border-radius: 50%; background: var(--cdx-accent, #7aa2f7); opacity: 0.7; flex: 0 0 auto; }
+.is-current .cdx-gitpick__dot { background: var(--cdx-accent, #7aa2f7); box-shadow: 0 0 6px rgba(122, 162, 247, 0.6); }
+.cdx-gitpick__check { color: #86efac; }
+.cdx-gitpick__stat { font-size: 9px; font-family: var(--cdx-font-mono, monospace); font-weight: 700; padding: 1px 3px; border-radius: 3px; }
+.cdx-gitpick__stat--ahead { color: #86efac; }
+.cdx-gitpick__stat--behind { color: #fcd34d; }
+.cdx-gitpick__badge { font-size: 8px; font-weight: 800; letter-spacing: 0.05em; padding: 1px 4px; border-radius: 3px; background: rgba(122, 162, 247, 0.25); color: #e6edf3; }
+.cdx-gitpick__badge--warn { background: rgba(239,68,68,0.3); color: #fecaca; }
+.cdx-gitpick__empty { padding: 6px 8px; font-size: 10px; color: rgba(230,226,242,0.35); font-style: italic; }
+
+.cdx-gitpick__section--remotes .cdx-gitpick__list { max-height: 90px; overflow-y: auto; }
+
+/* ── Footer actions ──────────────────────────────────────────────────────── */
+.cdx-gitpick__footer {
+  display: flex; gap: 8px; padding: 8px;
+  border-top: 1px solid rgba(255,255,255,0.08);
+  background: rgba(255,255,255,0.02);
+}
+.cdx-gitpick__foot-btn {
+  flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  height: 28px; border-radius: 8px; cursor: pointer; font-size: 11px; font-weight: 500;
+  color: var(--cdx-text-secondary, #b6c0cc); background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08);
+  transition: all 140ms ease;
+}
+.cdx-gitpick__foot-btn:hover { background: rgba(255,255,255,0.1); border-color: rgba(255,255,255,0.14); color: #fff; }
+
+/* ── Create form ─────────────────────────────────────────────────────────── */
+.cdx-gitpick__create { display: flex; flex-direction: column; gap: 8px; padding: 10px; }
+.cdx-gitpick__create-title { display: flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 600; color: #fff; }
+.cdx-gitpick__field { display: flex; flex-direction: column; gap: 4px; }
+.cdx-gitpick__field-label { font-size: 9px; text-transform: uppercase; letter-spacing: 0.05em; color: rgba(230,226,242,0.45); }
+.cdx-gitpick__field input {
+  height: 30px; padding: 0 8px; border-radius: 7px; font-size: 12px; color: inherit;
+  background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.1); outline: none;
+  font-family: var(--cdx-font-mono, monospace);
+}
+.cdx-gitpick__field input:focus { border-color: rgba(122, 162, 247, 0.5); background: rgba(122, 162, 247, 0.08); }
+.cdx-gitpick__create-actions { display: flex; justify-content: space-between; gap: 8px; margin-top: 2px; }
+.cdx-gitpick__ghost, .cdx-gitpick__primary {
+  display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 12px;
+  border-radius: 8px; cursor: pointer; font-size: 11px; font-weight: 600; border: 1px solid transparent;
+}
+.cdx-gitpick__ghost { background: transparent; color: rgba(230,226,242,0.6); border-color: rgba(255,255,255,0.12); }
+.cdx-gitpick__ghost:hover { color: #fff; background: rgba(255,255,255,0.06); }
+.cdx-gitpick__primary { background: var(--cdx-accent, #7aa2f7); color: #0d0e12; border-color: var(--cdx-accent, #7aa2f7); }
+.cdx-gitpick__primary:hover:not(:disabled) { filter: brightness(1.1); }
+.cdx-gitpick__primary:disabled { opacity: 0.5; cursor: default; }
+
+/* Compact (code panel) */
+.cdx-composer--compact .cdx-gitpick__btn { height: 28px; padding: 0 7px; }

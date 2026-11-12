@@ -64,7 +64,9 @@ export function RenderDock({
   onCloseFile,
   artifacts,
   onCloseArtifact,
-  leadingTabs = []
+  leadingTabs = [],
+  focusLeading = null,
+  onCloseLeading
 }: {
   workspace: WorkspaceId
   browser: SurfaceCtrl
@@ -75,6 +77,13 @@ export function RenderDock({
   onCloseArtifact: (id: string) => void
   /** Permanent, non-closable tabs shown first (e.g. a Preview pane). */
   leadingTabs?: DockLeadingTab[]
+  /**
+   * A request to show one leading tab (e.g. "open Agent Territory"). Each request is a
+   * new object, so asking for the same tab again still brings it to the front.
+   */
+  focusLeading?: { id: string; nonce: number } | null
+  /** Dismisses a leading tab. Absent ⇒ leading tabs have no close control (the host closes the dock). */
+  onCloseLeading?: (id: string) => void
 }) {
   const tabs = useMemo<TabDesc[]>(() => {
     const t: TabDesc[] = []
@@ -89,6 +98,11 @@ export function RenderDock({
   const leadingIds = useMemo(() => new Set(leadingTabs.map((l) => l.id)), [leadingTabs])
 
   const [activeTab, setActiveTab] = useState<TabId | null>(null)
+
+  // An explicit request to show one leading tab (the open-territory event).
+  useEffect(() => {
+    if (focusLeading) setActiveTab(focusLeading.id)
+  }, [focusLeading])
 
   // Focus a surface the moment it opens (agent- or user-initiated), so a new
   // browser/whiteboard/file jumps to the front like opening a file in an editor.
@@ -149,12 +163,13 @@ export function RenderDock({
           >
             {t.icon}
             <span className="cdx-dock__tab-name">{t.label}</span>
-            {!leadingIds.has(t.id) && (
+            {(!leadingIds.has(t.id) || onCloseLeading) && (
               <button
                 className="cdx-dock__tab-close"
                 onClick={(e) => {
                   e.stopPropagation()
-                  closeTab(t.id)
+                  if (leadingIds.has(t.id)) onCloseLeading?.(t.id)
+                  else closeTab(t.id)
                 }}
                 aria-label={`Close ${t.label}`}
               >

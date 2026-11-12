@@ -106,14 +106,13 @@ export function useBackgroundActivity(): void {
   }, [])
 
   // MCP servers connecting/disconnecting/crashing change the available tool set
-  // silently. Coalesce bursts (a server exposes many tools at once) into one
-  // notice.
+  // silently. Recorded in the Notification Center without firing a popup banner.
   useEffect(() => {
     if (!hasBridge) return
     let timer: ReturnType<typeof setTimeout> | null = null
     const unsub = codexa.onMcpToolsChanged(() => {
       if (timer) clearTimeout(timer)
-      timer = setTimeout(() => pushToast('MCP tools updated', 'info', 3500), 800)
+      timer = setTimeout(() => pushToast('MCP tools updated', 'info', 0, true), 800)
     })
     return () => {
       if (timer) clearTimeout(timer)
@@ -122,14 +121,13 @@ export function useBackgroundActivity(): void {
   }, [])
 
   // Knowledge graph reindex runs on nearly every tool call (debounced in the
-  // backend). Coalesce aggressively so the background graph writes are visible
-  // without flooding the user.
+  // backend). Recorded in the Notification Center without firing a popup banner.
   useEffect(() => {
     if (!hasBridge) return
     let timer: ReturnType<typeof setTimeout> | null = null
     const unsub = codexa.onKnowledgeChanged(() => {
       if (timer) clearTimeout(timer)
-      timer = setTimeout(() => pushToast('Knowledge graph updated', 'info', 2500), 2000)
+      timer = setTimeout(() => pushToast('Knowledge graph updated', 'info', 0, true), 2000)
     })
     return () => {
       if (timer) clearTimeout(timer)

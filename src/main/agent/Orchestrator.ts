@@ -1,5 +1,6 @@
 import { COMPACTION_NOTICE_PREFIX, isHardIsolatedWorkspace, sessionIdForScopeKey, type AgentEvent, type ChatMediaItem, type ChatMessage, type CompactionReport, type ContextState, type ToolResultPayload, type WorkspaceId } from '@shared/types'
 import { MAX_CHAT_MEDIA_PER_MESSAGE } from '@shared/attachmentLimits'
+import { TEAM_NOTE_SOURCE } from '@shared/team'
 import type { EpisodeOutcome, ToolApprovalRequest } from '@shared/ipc'
 import { createLogger, logEvent } from '@shared/logger'
 import { redactSecretsInText } from '../security/EnvScrubber'
@@ -20,6 +21,7 @@ import type {
   IIdentityService,
   IKnowledgeService,
   ILiveRunHooks,
+  ITeamRunHooks,
   IMemoryService,
   IOrchestrator,
   IProviderService,
@@ -37,7 +39,7 @@ import type {
 import { isLiveOnlyTool } from '../live/policy'
 import { resourceLabel } from '../live/ResourceBroker'
 import { relationshipsPreserved } from '../state/ownership'
-import { pinnedProjectRoot } from '../core/correlation'
+import { currentWorktreeRoot, pinnedProjectRoot } from '../core/correlation'
 import { ContextAssembler } from './context'
 import type { AssembledContext } from './context/ContextAssembler'
 import { ContextLedger } from './context/contextLedger'
@@ -705,8 +707,10 @@ export class Orchestrator implements IOrchestrator {
     private readonly episodes?: IEpisodeService,
     /** Persists each remembered turn (assistant tool_use turn + compact
      *  tool_result turn) to the active session's transcript WITH its tool trail,
-     *  so the agent's actions/results survive a restart. Optional. */
-    private readonly persistTurn?: (taskId: string, message: ChatMessage) => MessageRef | undefined | void,
+     *  so the agent's actions/results survive a restart. Optional.
+     *  `source` tags the turn's origin (e.g. `team-note` for a subagent report
+     *  that joined this run) so the transcript shows what it really is. */
+    private readonly persistTurn?: (taskId: string, message: ChatMessage, source?: string) => MessageRef | undefined | void,
     /** Installed marketplace skills' combined playbook for a workspace, pinned
      *  into the system prompt. Optional (no-op when the marketplace is empty). */
     private readonly getSkillContext?: (workspace: WorkspaceId, prompt: string) => string,
@@ -800,6 +804,15 @@ export class Orchestrator implements IOrchestrator {
   attachLive(live: { hooks?: ILiveRunHooks; leases?: IResourceLeases }): void {
     if (live.hooks) this.liveHooks = live.hooks
     if (live.leases) this.leases = live.leases
+  }
+  /**
+   * The subagent-team runtime. A team member is an ordinary run; these hooks give
+   * it its role prompt, its folders, its tool gate and its board inbox. Absent ⇒
+   * no teams (tests, lightweight wiring) and nothing changes.
+   */
+  private teamHooks?: ITeamRunHooks
+  attachTeam(hooks: ITeamRunHooks): void {
+    this.teamHooks = hooks
   }
 
   /**
@@ -998,7 +1011,13 @@ export class Orchestrator implements IOrchestrator {
     // it the run is an ordinary turn, never a half-configured live one.
     const live: LiveRunRef | undefined = opts.live && this.liveHooks ? opts.live : undefined
     if (opts.live && !live) log.warn('live run requested but no live runtime is attached — running as a normal turn', { taskId })
-    const toolAllowed = this.toolGateFor(live)
+    const liveGate = this.toolGateFor(live)
+    // Team gate on top: a member never spawns its own team, and member-only
+    // coordination tools stay out of every other run's catalog.
+    const teamHooks = this.teamHooks
+    const toolAllowed = teamHooks ? (name: string): boolean => liveGate(name) && teamHooks.allows(taskId, name) : liveGate
+    const teamBlock = teamHooks?.promptBlockFor({ taskId, workspace }) ?? ''
+    const teamDirs = teamHooks?.dirsFor(taskId) ?? null
 
     // Bind this run to its SESSION before anything is emitted, so even the first
     // `started` event carries it. The voice scope maps to its permanent session
@@ -1033,12 +1052,18 @@ export class Orchestrator implements IOrchestrator {
       })
     }
 
-    const startedProjectRoot = pinnedProjectRoot()
+    // A run inside its own git worktree (an isolated subagent) resolves relative
+    // paths against the worktree — report THAT root, so the editor and the change
+    // attribution open the file the agent actually wrote.
+    const startedProjectRoot = currentWorktreeRoot() ?? pinnedProjectRoot()
     this.emit({
       type: 'started',
       taskId,
       workspace,
       title: deriveTitle(cleanPrompt),
+      // The conversation this run belongs to (a WhatsApp chat JID, or the master
+      // console). Lets the renderer keep one chat's timeline out of another's.
+      ...(memKey.includes('#') ? { conversationId: memKey.slice(memKey.indexOf('#') + 1) } : {}),
       // The project root this turn is PINNED to (the shared holder can change
       // at any time). The renderer uses it to resolve agent-supplied relative
       // paths instead of the live view root, which may have moved on.
@@ -1109,6 +1134,9 @@ export class Orchestrator implements IOrchestrator {
         // fresh on every assembly: the main assistant's TASKS block changes as
         // background tasks report.
         ...(live && this.liveHooks ? { live: { role: live.role, ...this.liveHooks.promptFor(live, { workspace, memKey, taskId }) } } : {}),
+        // A team member's role + coordination contract, and its own folders.
+        ...(teamBlock ? { teamBlock } : {}),
+        ...(teamDirs ? { agentDirs: teamDirs } : {}),
         signal
       })
     let ctx = await assemble()
@@ -1288,7 +1316,8 @@ export class Orchestrator implements IOrchestrator {
       // rebuild must not leave a vision model with a transcript that says it
       // captured the screen but carries no image.
       const hist = reattachRetainedFrame(this.memory?.recall(memKey) ?? [], this.retainedFrames.get(memKey))
-      const tail: ChatMessage[] = hist.length > 0 ? hist : []
+      // The stored turn is the display text; the model gets this turn's full prompt.
+      const tail: ChatMessage[] = hist.length > 0 ? (opts.ephemeralPrompt ? hist : withTurnPrompt(hist, prompt, opts.displayPrompt)) : []
       const promptTurn: ChatMessage[] =
         opts.ephemeralPrompt || hist.length === 0 ? [{ role: 'user' as const, content: prompt }] : []
       // The request now carries EXACTLY this history — recount it. A rebuild
@@ -1603,6 +1632,43 @@ export class Orchestrator implements IOrchestrator {
         // turn before the next model step. The durable history is balanced here
         // (the previous step's results turn has landed), so a worker's steer is
         // persisted like any other user turn and survives a rebuild.
+        // TEAM: board messages addressed to this member since its last step join
+        // the conversation the same way (persisted, so they survive a rebuild).
+        if (teamHooks) {
+          for (const note of teamHooks.takeInbox(taskId)) {
+            const msg: ChatMessage = { role: 'user', content: note }
+            messages.push(msg)
+            liveHistoryTokens += estimateMessageTokens(msg)
+            if (!opts.ephemeralPrompt) {
+              const ref = this.persistTurn?.(taskId, msg)
+              this.memory?.remember(memKey, msg, ref || undefined)
+            }
+          }
+          // TEAM (LEAD): reports from the team this run launched. The team works
+          // in the BACKGROUND while the orchestrator keeps working, so a report
+          // that lands now joins THIS turn — the orchestrator reads it and acts
+          // on it without the owner having to re-ask. The turn is persisted with
+          // the `team-note` source, so a restart keeps the report in context.
+          const leadUpdates = teamHooks.takeLeadInbox?.(taskId) ?? []
+          for (const upd of leadUpdates) {
+            const msg: ChatMessage = { role: 'user', content: upd.content }
+            messages.push(msg)
+            liveHistoryTokens += estimateMessageTokens(msg)
+            if (!opts.ephemeralPrompt) {
+              const ref = this.persistTurn?.(taskId, msg, TEAM_NOTE_SOURCE)
+              this.memory?.remember(memKey, msg, ref || undefined)
+            }
+            this.emit({
+              type: 'team_update',
+              taskId,
+              workspace,
+              teamId: upd.teamId,
+              title: upd.title,
+              text: upd.content
+            })
+          }
+          if (leadUpdates.length) teamHooks.markLeadDelivered?.(taskId, leadUpdates.map((u) => u.teamId))
+        }
         if (live && this.liveHooks) {
           for (const note of this.liveHooks.takeGuidance(live)) {
             const steer: ChatMessage = { role: 'user', content: note }
@@ -2953,6 +3019,9 @@ export class Orchestrator implements IOrchestrator {
       __workspace: workspace,
       __conversationId: conversationId,
       __taskId: taskId,
+      // The call's own id — lets a tool link what it creates back to the exact
+      // transcript row that created it (a launched team ↔ its launch card).
+      __toolId: call.id,
       __seeMcpTools: seesMcpTools,
       ...(ownerRelay ? { __ownerRelay: true } : {})
     }
@@ -2978,6 +3047,15 @@ export class Orchestrator implements IOrchestrator {
             : `Tool ${call.name} is only available in a live voice session.`
       this.emit({ type: 'tool_result', taskId, workspace, toolId: call.id, result: text, isError: true })
       return { text, isError: true }
+    }
+
+    // A team member's per-call policy (e.g. no history-rewriting git from a
+    // subagent). Refused BEFORE approval, so the owner is never asked to approve
+    // a call the team contract forbids anyway.
+    const veto = this.teamHooks?.vetCall(taskId, call.name, modelInput) ?? null
+    if (veto) {
+      this.emit({ type: 'tool_result', taskId, workspace, toolId: call.id, result: veto, isError: true })
+      return { text: veto, isError: true }
     }
 
     if (!this.tools.has(call.name)) {
@@ -3093,7 +3171,7 @@ export class Orchestrator implements IOrchestrator {
     // third-party surface. The registry already enforces `visibleIn`; this is
     // belt-and-braces against a tool slipping in registered for whatsapp when
     // it must not run on an external contact's say-so. Fail-closed.
-    const dispatch = dispatchDecision(call.name, workspace)
+    const dispatch = dispatchDecision(call.name, workspace, conversationId, modelInput)
     if (!dispatch.ok) {
       const text = dispatch.reason ?? `Tool ${call.name} is not available in this workspace.`
       this.emit({ type: 'tool_result', taskId, workspace, toolId: call.id, result: text, isError: true })
@@ -3108,6 +3186,14 @@ export class Orchestrator implements IOrchestrator {
       return { text, isError: true }
     }
     const rawResult = await this.tools.execute(call.name, input, signal)
+    // If the agent opened the browser, automatically activate the 'browser' tool group
+    // for this conversation so all mcp__browseros__* driving tools are offered on the next step.
+    if (call.name === 'browser_engine_start' && !rawResult.isError) {
+      const set = this.toolGroups.get(memoryKey) ?? new Map<string, number>()
+      const run = this.toolRuns.get(memoryKey) ?? 0
+      set.set('browser', run)
+      this.toolGroups.set(memoryKey, set)
+    }
     // The LOOP GUARD. A structured tool failure carries a `code` — the file
     // tools report `STALE_REVISION` and `FILE_SCOPE_VIOLATION` — and a task
     // that keeps making the SAME failing call is not making progress. The
@@ -3799,6 +3885,35 @@ function truncateErr(text: string): string {
 function deriveTitle(prompt: string): string {
   const trimmed = stripInternalSteering(prompt).trim().replace(/\s+/g, ' ')
   return trimmed.length > 60 ? `${trimmed.slice(0, 57)}…` : trimmed || 'New task'
+}
+
+/**
+ * The CURRENT turn reaches the model with its full prompt.
+ *
+ * ChatService stores a turn's display text (what the person typed) in the
+ * transcript and the memory window, so history stays free of envelopes. The
+ * newest stored user message is also what the model reads as this turn, so
+ * without this swap the envelope never reached the model: a WhatsApp turn lost
+ * its header (who wrote it, owner or contact, the group lines), the WhatsApp
+ * master console lost its owner and tool block, relays and worker tasks lost
+ * their instructions, and a Telegram turn lost its style block.
+ *
+ * Swaps the newest plain user message whose text is the display text for the
+ * full prompt, in the request only; memory keeps the display text. Tool-result
+ * turns are never touched. No-op when the prompt is the display text.
+ */
+export function withTurnPrompt(history: ChatMessage[], prompt: string, displayPrompt: string | undefined): ChatMessage[] {
+  const display = displayPrompt?.trim()
+  if (!display || prompt.trim() === display) return history
+  for (let i = history.length - 1; i >= 0; i--) {
+    const m = history[i]
+    if (!m || m.role !== 'user' || (m.toolResults?.length ?? 0) > 0) continue
+    if (m.content.trim() !== display) continue
+    const out = history.slice()
+    out[i] = { ...m, content: prompt }
+    return out
+  }
+  return history
 }
 
 /**

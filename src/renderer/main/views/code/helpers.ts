@@ -66,3 +66,14 @@ export function dropOldestPendingWriteText(map: Map<string, PendingWrite>): bool
   }
   return false
 }
+
+/**
+ * Monaco diff ids for the Git and team views. The Code workspace counts its own
+ * diffs from 0, so these draw from a separate range: two live DiffPanes can never
+ * share the same `inmemory://codexa-diff/<id>/…` model URIs.
+ */
+let diffIdSeq = 1_000_000
+export function nextDiffId(): number {
+  diffIdSeq += 1
+  return diffIdSeq
+}

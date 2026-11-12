@@ -135,6 +135,14 @@ export const KEYS = {
   fileViewer: 'services.fileViewer',
   /** Git operations (status, diff, worktrees, branches) for the Code workspace. */
   git: 'services.git',
+  /** The Git workspace service (graph, working tree, the serialized op channel). */
+  workspaceGit: 'services.workspaceGit',
+  /** Watches repositories and pushes `git:changed`. */
+  gitWatcher: 'services.gitWatcher',
+  /** Who wrote each working-tree change, when it is known. */
+  changeAttribution: 'services.changeAttribution',
+  /** Subagent teams (spawn_subagents) — runs, ownership, shared docs. */
+  teams: 'agent.teams',
   /** Per-task Git worktree allocation for parallel agent isolation. */
   agentWorkspaces: 'services.agentWorkspaces',
   /** The controlled review → validate → promote pipeline for task changes. */
@@ -144,6 +152,12 @@ export const KEYS = {
   terminal: 'services.terminal',
   telegram: 'services.telegram',
   whatsapp: 'services.whatsapp',
+  /** The WhatsApp master: worker registry, instructions, tasks, relays, timeline. */
+  whatsappMaster: 'services.whatsapp.master',
+  /** The workspace → WhatsApp relay gateway (the only path into WhatsApp from other workspaces). */
+  whatsappRelayGateway: 'services.whatsapp.relayGateway',
+  /** The master's UI/IPC facade. */
+  whatsappMasterFacade: 'services.whatsapp.masterFacade',
   knowledge: 'knowledge.service',
   /** Canonical unified source-event store (durable archive of every event). */
   unifiedSources: 'knowledge.unifiedSources',
@@ -652,6 +666,37 @@ export interface IResourceLeases {
   ): Promise<{ ok: true } | { ok: false; reason: string }>
   releaseAll(holderId: string): void
 }
+/**
+ * The subagent-team runtime's hooks into the agent loop (see `main/team/`).
+ *
+ * Every member of a team is an ordinary Orchestrator run; these hooks are how a
+ * run learns it IS a member — its role prompt, its tool gate (no nested spawns,
+ * no history-rewriting git), its private/shared folders, and the board messages
+ * addressed to it, delivered between steps. A run that is not a member gets
+ * only the tool gate (member-only tools stay hidden from it).
+ */
+export interface ITeamRunHooks {
+  /** A stable prompt block for this run ('' when none). */
+  promptBlockFor(ctx: { taskId: string; workspace: WorkspaceId }): string
+  /** Whether this run may see / call a tool. */
+  allows(taskId: string, toolName: string): boolean
+  /** A refusal message for one specific call (e.g. a destructive git command), or null. */
+  vetCall(taskId: string, toolName: string, input: Record<string, unknown>): string | null
+  /** Board messages for this member since the last step (delivered as user turns). */
+  takeInbox(taskId: string): string[]
+  /**
+   * Team updates (reports, questions) for an ORCHESTRATOR run — a run whose
+   * conversation launched a team that keeps working in the background. Drained:
+   * each update is handed out once, then persisted by the caller as a
+   * `team-note` turn. Members and conversations without a team get none.
+   */
+  takeLeadInbox?(taskId: string): Array<{ teamId: string; title: string; content: string }>
+  /** Mark lead updates as delivered so they are not re-drained. */
+  markLeadDelivered?(taskId: string, teamIds: string[]): void
+  /** The member's own folders (overrides the session defaults), or null. */
+  dirsFor(taskId: string): { privateDir: string; sharedDir: string } | null
+}
+
 export interface IOrchestrator {
   run(opts: RunOptions): Promise<void>
   /**
@@ -681,6 +726,8 @@ export interface IOrchestrator {
    * shared-engine lease broker. Optional so lightweight doubles remain valid.
    */
   attachLive?(live: { hooks?: ILiveRunHooks; leases?: IResourceLeases }): void
+  /** Attach the subagent-team runtime (prompts, tool gate, inbox for member runs). */
+  attachTeam?(hooks: ITeamRunHooks): void
   /**
    * The newest image any tool returned in this conversation scope.
    *
@@ -1523,6 +1570,16 @@ export interface ChatStartOptions {
   interruptedReply?: string
   /** True when this turn was relayed from an owner workspace (assistant/code/telegram). */
   ownerRelay?: boolean
+  /**
+   * Run in THIS session of a multi-session workspace (assistant/code) without
+   * making it the workspace's active session — a background runtime continuing
+   * a known conversation (the subagent team waking its orchestrator) must not
+   * redirect the owner's next prompt into it.
+   */
+  sessionId?: string
+  /** Origin tag persisted with the user turn and carried on `user_message`
+   *  (e.g. `team-update`): a turn the owner did not type. */
+  source?: string
 }
 
 /** What `IChatService.start` hands back: the run, and the conversation it joined. */
@@ -1551,6 +1608,16 @@ export interface IChatService {
    * poison the baseline those writes are captured against.
    */
   isTaskActive(taskId: string): boolean
+  /** Is any task currently active or settling in `sessionId`? */
+  isSessionActive?(sessionId: string): boolean
+  /**
+   * Rebuild a conversation scope's live window from its session transcript
+   * (honouring the compaction watermark) WITHOUT adopting the session as its
+   * workspace's active one. The subagent runtime calls it before resuming a
+   * member whose window is empty (after a restart), so the member continues with
+   * its whole history. Optional so lightweight doubles stay valid.
+   */
+  rehydrateScope?(key: string, sessionId: string): void
   clearSessionMemory(workspace: WorkspaceId): void
   /**
    * Start a genuinely fresh conversation for a workspace (optionally a specific
@@ -1801,7 +1868,7 @@ export interface ISessionService {
    * conversations like the single voice session — unlike {@link create} it does
    * NOT emit `session:created` (so it won't reset a workspace's live memory).
    */
-  ensure(sessionId: string, workspace: WorkspaceId): void
+  ensure(sessionId: string, workspace: WorkspaceId, activate?: boolean): void
   /** Bind a running task to the session that should record its output. */
   bindTask(taskId: string, sessionId: string): void
   /** Mark a running task as originating from the hands-free voice island, so the
@@ -1821,7 +1888,7 @@ export interface ISessionService {
    * memory on restore. No-op when the task has no bound session. Returns the
    * durable row reference when the row was written.
    */
-  appendForTask(taskId: string, message: ChatMessage): MessageRef | undefined | void
+  appendForTask(taskId: string, message: ChatMessage, source?: string): MessageRef | undefined | void
   restore(sessionId: string): Promise<void>
   /**
    * Restore a workspace's CONTINUING conversation (its attached active session,

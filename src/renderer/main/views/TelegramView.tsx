@@ -14,12 +14,15 @@ import { useRenderArtifacts } from '../hooks/useRenderArtifacts'
 import { useChannelHealth } from '../hooks/useChannelHealth'
 import { useStickToBottom } from '../hooks/useStickToBottom'
 import { useWorkspaceFiles } from '../hooks/useWorkspaceFiles'
+import { useProviderControls } from '../hooks/useProviderControls'
 import { Toggle } from '../components/Toggle'
 import { Composer } from '../components/Composer'
 import { MessageList } from '../components/MessageList'
 import { RenderDock } from './RenderDock'
 import { BackgroundCommandsStrip } from '../components/BackgroundCommands'
 import { WorkspaceFilesPane } from './WorkspaceFilesPane'
+import { SubagentFocusSwitch } from './team/SubagentDrillIn'
+import { TERRITORY_TAB, useTerritoryDock } from './team/territoryDock'
 import { pushToast } from '../components/Toast'
 import { formatRelativeTime } from '../lib/format'
 import { fadeUp } from '../lib/motion'
@@ -41,6 +44,11 @@ export function TelegramView() {
   const wsFiles = useWorkspaceFiles('telegram')
   // Agent whiteboard (tldraw), right-docked in-place like the browser/file panes.
   const whiteboardCtrl = useAgentControl('telegram', 'whiteboard')
+  // Agent Territory: the subagent teams of this workspace. The dock shows its tab only
+  // while the page is open, and an open page switches the layout to the dock's columns.
+  const [territoryOpen, setTerritoryOpen] = useState(false)
+  const territory = useTerritoryDock('telegram', () => setTerritoryOpen(true))
+  const provider = useProviderControls()
   const [sessions, setSessions] = useState<SessionEntry[]>([])
 
   // Load the Conversations list, and refresh it when a session is created (a
@@ -116,14 +124,21 @@ export function TelegramView() {
   // token) — surfaced explicitly so the page never looks mysteriously silent.
   const inactive = !enabled || !hasToken
 
+  // A file a subagent's drill-in names opens in this workspace's render dock.
+  const openFileInDock = (path: string): void => {
+    if (!hasBridge) return
+    void codexa.openWorkspaceFile('telegram', path).catch(() => pushToast('Could not open that file', 'error'))
+  }
+
   const send = (text: string, attachments?: import('@shared/ipc').ChatAttachment[]) => {
     if (!hasBridge) return
     void codexa.sendTaskToWorkspace('telegram', text, attachments).catch(() => pushToast('Failed to send', 'error'))
   }
 
   return (
-    <div className={`cdx-tg ${browserCtrl.active || fileTabs.files.length > 0 || artifacts.artifacts.length > 0 || whiteboardCtrl.active ? 'cdx-tg--browser' : ''}`}>
+    <div className={`cdx-tg ${browserCtrl.active || fileTabs.files.length > 0 || artifacts.artifacts.length > 0 || whiteboardCtrl.active || territoryOpen ? 'cdx-tg--browser' : ''}`}>
       <section className="cdx-tg__main">
+        <SubagentFocusSwitch workspace="telegram" onOpenFile={openFileInDock}>
         <motion.header className="cdx-tg__header" variants={fadeUp} initial="hidden" animate="visible">
           <div className="cdx-tg__header-icon">
             <Send size={20} />
@@ -162,8 +177,16 @@ export function TelegramView() {
               activity={activity}
               busy={runningTask !== undefined}
               onCancel={stopRunning}
+              models={provider.models}
+              activeModel={provider.activeModel}
+              onModelChange={provider.setModel}
+              effort={provider.effort}
+              onEffortChange={provider.setEffort}
+              supportsReasoning={provider.supportsReasoning}
+              efforts={provider.efforts}
             />
         </div>
+        </SubagentFocusSwitch>
       </section>
 
       <aside className="cdx-tg__side">
@@ -261,6 +284,11 @@ export function TelegramView() {
         onCloseFile={fileTabs.close}
         artifacts={artifacts.artifacts}
         onCloseArtifact={artifacts.close}
+        leadingTabs={territoryOpen ? territory.leadingTabs : []}
+        focusLeading={territory.focusLeading}
+        onCloseLeading={(id) => {
+          if (id === TERRITORY_TAB) setTerritoryOpen(false)
+        }}
       />
     </div>
   )

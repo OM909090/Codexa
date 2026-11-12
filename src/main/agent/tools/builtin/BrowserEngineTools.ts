@@ -34,8 +34,15 @@ export function createBrowserEngineTools(browserOs: BrowserOsEngine): Tool[] {
     // (plus MCP connect), or a genuinely stuck launch still surfaces as an error.
     timeoutMs: 180_000,
     inputSchema: { type: 'object', properties: {} },
-    run: async (): Promise<ToolResult> => {
-      const res = await browserOs.ensureStarted()
+    run: async (input): Promise<ToolResult> => {
+      const taskId = typeof input.__taskId === 'string' && input.__taskId ? input.__taskId : 'orchestrator'
+      const name =
+        typeof input.__subAgentName === 'string' && input.__subAgentName
+          ? input.__subAgentName
+          : typeof input.__subAgentId === 'string' && input.__subAgentId
+            ? input.__subAgentId
+            : 'agent'
+      const res = await browserOs.ensureStarted({ id: taskId, name })
       return { text: res.detail, isError: !res.ok }
     },
     /**
@@ -69,16 +76,25 @@ export function createBrowserEngineTools(browserOs: BrowserOsEngine): Tool[] {
     // enough sequential work to pass the 30 s default on a loaded machine.
     timeoutMs: 60_000,
     inputSchema: { type: 'object', properties: {} },
-    run: async (): Promise<ToolResult> => {
-      const res = await browserOs.shutdown()
+    run: async (input): Promise<ToolResult> => {
+      const taskId = typeof input.__taskId === 'string' && input.__taskId ? input.__taskId : 'orchestrator'
+      const name =
+        typeof input.__subAgentName === 'string' && input.__subAgentName
+          ? input.__subAgentName
+          : typeof input.__subAgentId === 'string' && input.__subAgentId
+            ? input.__subAgentId
+            : 'agent'
+      const res = await browserOs.stopForUser({ id: taskId, name })
       return { text: res.detail, isError: !res.ok }
     },
     /**
-     * Observe-before-assert for `browser_engine_stop`. "Closed" must be true in
-     * the engine: the MCP tools must be unregistered and the engine no longer
-     * running. If it reports success but is still connected, do not advance.
+     * Observe-before-assert for `browser_engine_stop`. If the tool call succeeded
+     * without error (either shutting down or unregistering while teammates continue),
+     * the effect is observed. Only fail if the tool reported error and BrowserOS is
+     * still connected.
      */
-    async readBack() {
+    async readBack(_input, res) {
+      if (!res.isError) return { observed: true }
       const s = browserOs.status()
       if (s.mcpConnected || s.running) {
         return { observed: false, detail: 'shutdown reported success but BrowserOS is still running/connected' }
@@ -106,10 +122,13 @@ export function createBrowserEngineTools(browserOs: BrowserOsEngine): Tool[] {
       // it" — which is how a browser-capable agent concluded it had no browser at
       // all. Naming the gap (and the way out) is the useful answer.
       const visible = canCallerSeeBrowserTools(input, s.mcpConnected)
+      const activeList = browserOs.activeUserList()
+      const activeText =
+        activeList.length > 0 ? `; Active agents on browser: ${activeList.map((u) => `${u.name} (user #${u.serial})`).join(', ')}` : ''
       const state = `BrowserOS — ${s.enabled ? 'enabled' : 'DISABLED in settings'}; ${s.running ? 'running' : 'not running'}; ` +
         `MCP tools ${s.mcpConnected ? 'registered (mcp__browseros__*)' : 'not registered'}; mirror ${
           s.mirroring ? 'live' : 'off'
-        }. Owner’s real logins + 40+ app integrations.`
+        }${activeText}. Owner’s real logins + 40+ app integrations.`
       if (!s.mcpConnected) return { text: `${state} Start it with browser_engine_start.` }
       if (visible) return { text: `${state} The mcp__browseros__* tools are in your catalog — drive it with them.` }
       return {

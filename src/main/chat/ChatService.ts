@@ -308,7 +308,9 @@ export class ChatService implements IChatService {
     // turns of the SAME conversation landed in different single-flight slots and a
     // resend could no longer take over its predecessor.
     let resolvedSessionId: string | undefined
-    if (!conversationId && ChatService.MULTI_SESSION_WORKSPACES.has(workspace) && typeof this.session.activeFor === 'function') {
+    if (opts?.sessionId) {
+      resolvedSessionId = opts.sessionId
+    } else if (!conversationId && ChatService.MULTI_SESSION_WORKSPACES.has(workspace) && typeof this.session.activeFor === 'function') {
       const active = this.session.activeFor(workspace)
       if (active) resolvedSessionId = active
       // The open session was deleted: this prompt starts a new conversation
@@ -485,7 +487,8 @@ export class ChatService implements IChatService {
     if (!hidden) {
       // Persist FIRST so the live-window entry carries its durable row id — the
       // anchor a later compaction records as its watermark.
-      const ref = this.session.append(sessionId, userMessage, opts?.island ? 'voice-island' : undefined)
+      const sourceTag = opts?.source ?? (opts?.island ? 'voice-island' : undefined)
+      const ref = this.session.append(sessionId, userMessage, sourceTag)
       this.memory.remember(key, userMessage, ref || undefined)
     }
 
@@ -511,6 +514,7 @@ export class ChatService implements IChatService {
         workspace,
         text: opts?.displayText ?? text,
         ...stamp,
+        ...(opts?.source ? { source: opts.source } : {}),
         ...(images.length > 0 ? { images } : {})
       })
     }
@@ -694,6 +698,27 @@ export class ChatService implements IChatService {
     return this.tasks.has(taskId) || this.settling.has(taskId)
   }
 
+  /** Is any task currently active/settling in `sessionId`? */
+  isSessionActive(sessionId: string): boolean {
+    for (const [key, taskId] of this.activeTaskByKey) {
+      if (this.sessionByKey.get(key) === sessionId || key.endsWith(`#${sessionId}`)) {
+        if (this.isTaskActive(taskId)) return true
+      }
+    }
+    return false
+  }
+
+  /**
+   * Rehydrate a conversation scope's live window from its session transcript
+   * without activating the session on the workspace.
+   */
+  rehydrateScope(key: string, sessionId: string): void {
+    const ws = parseSessionWorkspace(sessionId) ?? 'code'
+    this.session.ensure(sessionId, ws, false)
+    this.sessionByKey.set(key, sessionId)
+    this.rehydrateWindow(key, sessionId, this.session.messages(sessionId))
+  }
+
   /** Does the conversation `key` have a run that has not finished unwinding? */
   private hasRunInFlight(key: string): boolean {
     const taskId = this.activeTaskByKey.get(key) ?? this.lastTaskByKey.get(key)
@@ -869,7 +894,14 @@ export class ChatService implements IChatService {
     let target = -1
     for (let i = 0; i < msgs.length; i++) {
       const m = msgs[i]
-      if (m && m.role === 'user' && !(m.toolResults && m.toolResults.length > 0)) {
+      if (
+        m &&
+        m.role === 'user' &&
+        !(m.toolResults && m.toolResults.length > 0) &&
+        !m.source?.startsWith('migrated-session') &&
+        m.source !== 'team-update' &&
+        m.source !== 'team-note'
+      ) {
         seen++
         if (seen === idx) {
           target = i

@@ -98,11 +98,45 @@ export class BrowserOsEngine {
   private started = false
   private disposed = false
 
+  /** Active agents registered as using the browser (reference counted). */
+  private readonly activeUsers = new Map<string, { id: string; name: string; serial: number; startedAt: number }>()
+  private userSerialCounter = 0
+
   constructor(
     private readonly bus: IEventBus,
     private readonly config: IConfigService,
     private readonly mcp: IMcpService
-  ) {}
+  ) {
+    this.bus.on('agent:event', (ev: unknown) => {
+      const e = ev as { type?: string; taskId?: string }
+      if (e?.type === 'done' && typeof e?.taskId === 'string') {
+        this.unregisterUser(e.taskId)
+      }
+    })
+  }
+
+  registerUser(caller: { id: string; name: string }): { serial: number; activeCount: number; isFirst: boolean } {
+    const existing = this.activeUsers.get(caller.id)
+    if (existing) {
+      return { serial: existing.serial, activeCount: this.activeUsers.size, isFirst: false }
+    }
+    this.userSerialCounter++
+    const serial = this.userSerialCounter
+    this.activeUsers.set(caller.id, { id: caller.id, name: caller.name, serial, startedAt: Date.now() })
+    return { serial, activeCount: this.activeUsers.size, isFirst: this.activeUsers.size === 1 }
+  }
+
+  unregisterUser(callerId: string): { remaining: number; user?: { id: string; name: string; serial: number } } {
+    const user = this.activeUsers.get(callerId)
+    if (user) {
+      this.activeUsers.delete(callerId)
+    }
+    return { remaining: this.activeUsers.size, user }
+  }
+
+  activeUserList(): Array<{ id: string; name: string; serial: number }> {
+    return [...this.activeUsers.values()]
+  }
 
   /** True when the engine is selectable at all (settings gate). */
   enabled(): boolean {
@@ -137,9 +171,10 @@ export class BrowserOsEngine {
   /**
    * Bring BrowserOS up (launching it if needed), register its MCP tools, and
    * start the live mirror. Idempotent + single-flight. Returns a short report the
-   * agent can read.
+   * agent can read. If already running, returns immediately and registers the caller
+   * as a concurrent user.
    */
-  async ensureStarted(): Promise<{ ok: boolean; detail: string }> {
+  async ensureStarted(caller?: { id: string; name: string }): Promise<{ ok: boolean; detail: string; serial?: number }> {
     if (this.disposed) return { ok: false, detail: 'Codexa is shutting down.' }
     if (!this.enabled()) {
       return {
@@ -148,14 +183,60 @@ export class BrowserOsEngine {
           'BrowserOS is disabled. Enable it in Settings (browser.engine = "browseros" or "both") to use it.'
       }
     }
+
+    const reg = caller ? this.registerUser(caller) : undefined
+    const activeList = [...this.activeUsers.values()]
+    const userCount = activeList.length
+    const activeNames = activeList.map((u) => `${u.name} (user #${u.serial})`).join(', ')
+
+    // If browser is already running and connected, return immediately with zero wait!
     if (this.started && this.mcp.serverStatus(BROWSEROS_MCP_ID)?.status === 'connected') {
-      return { ok: true, detail: 'BrowserOS already running and connected.' }
+      const serialInfo = reg ? `Registered as browser user #${reg.serial} (${caller?.name}). ` : ''
+      const parallelGuidance =
+        userCount > 1
+          ? `\n\nPARALLEL BROWSER ACTIVE (${userCount} concurrent agents: ${activeNames}):\n` +
+            `• You are running concurrently with other agents. Work in your own tabs; remember your URLs.\n` +
+            `• If other tabs are open, they belong to your teammates. Do not close or navigate away from them.\n` +
+            `• When you finish, call browser_engine_stop to release your hold. The browser stays open until the last active agent finishes.`
+          : ''
+      return {
+        ok: true,
+        serial: reg?.serial,
+        detail: `BrowserOS already running and connected. ${serialInfo}All mcp__browseros__* tools are available to you immediately.${parallelGuidance}`
+      }
     }
-    if (this.starting) return this.starting
+
+    if (this.starting) {
+      const res = await this.starting
+      if (res.ok && reg) {
+        return {
+          ...res,
+          serial: reg.serial,
+          detail: `${res.detail}\nRegistered as browser user #${reg.serial} (${caller?.name}).`
+        }
+      }
+      return res
+    }
+
     this.starting = this.startInner().finally(() => {
       this.starting = null
     })
-    return this.starting
+    const res = await this.starting
+    if (res.ok && reg) {
+      const parallelGuidance =
+        userCount > 1
+          ? `\n\nPARALLEL BROWSER ACTIVE (${userCount} concurrent agents: ${activeNames}):\n` +
+            `• Work in your own tabs; remember your URLs.\n` +
+            `• Do not close tabs opened by your teammates.\n` +
+            `• Only the last active agent will close the browser.`
+          : ''
+      return {
+        ...res,
+        serial: reg.serial,
+        detail: `${res.detail}\nRegistered as browser user #${reg.serial} (${caller?.name}).${parallelGuidance}`
+      }
+    }
+    return res
   }
 
   private async startInner(): Promise<{ ok: boolean; detail: string }> {
@@ -278,17 +359,56 @@ export class BrowserOsEngine {
   }
 
   /**
+   * Stop using BrowserOS for a specific agent/task.
+   * If other agents are still active on the browser, unregisters this caller and leaves
+   * the browser open so teammates can continue without interruption.
+   * If this was the last active agent (or no agents remain), cleanly shuts down BrowserOS.
+   */
+  async stopForUser(caller?: { id: string; name: string }): Promise<{ ok: boolean; detail: string; closed: boolean }> {
+    if (caller) {
+      this.unregisterUser(caller.id)
+    }
+    const remaining = [...this.activeUsers.values()]
+    if (remaining.length > 0) {
+      const names = remaining.map((u) => `${u.name} (user #${u.serial})`).join(', ')
+      return {
+        ok: true,
+        closed: false,
+        detail:
+          `Unregistered "${caller?.name ?? 'agent'}" from BrowserOS. ` +
+          `The browser remains open because ${remaining.length} other agent(s) are actively using it: ${names}. ` +
+          `The last active agent will close BrowserOS when finished.`
+      }
+    }
+
+    const res = await this.shutdown()
+    return { ok: res.ok, detail: res.detail, closed: true }
+  }
+
+  /**
    * Close BrowserOS down: stop the mirror, unregister its MCP tools (so the agent
    * stops being offered a dead tool set), and terminate the process if WE started
-   * it. A user-started instance is left alone.
+   * it. A user-started instance is left alone. Bounded with timeouts so it never hangs.
    */
   async shutdown(): Promise<{ ok: boolean; detail: string }> {
     const wasRunning = this.started
+    this.activeUsers.clear()
     this.stopMirror()
-    await this.mcp.disconnect(BROWSEROS_MCP_ID).catch((err) => swallow(err, 'browseros.mcp_disconnect_failed'))
+
+    // Bounded disconnect (8s timeout) so a hanging MCP connection never locks the tool
+    await Promise.race([
+      this.mcp.disconnect(BROWSEROS_MCP_ID),
+      new Promise((resolve) => setTimeout(resolve, 8_000))
+    ]).catch((err) => swallow(err, 'browseros.mcp_disconnect_failed'))
+
     const browser = this.browser
     this.browser = null
-    if (browser) await browser.close().catch((err) => swallow(err, 'browseros.cdp_close_failed'))
+    if (browser) {
+      await Promise.race([
+        browser.close(),
+        new Promise((resolve) => setTimeout(resolve, 5_000))
+      ]).catch((err) => swallow(err, 'browseros.cdp_close_failed'))
+    }
 
     let killed = false
     if (this.launchedPid !== null) {

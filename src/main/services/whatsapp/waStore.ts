@@ -37,6 +37,55 @@ export interface WaStoreMessage {
  */
 export type WaAuthor = 'agent' | 'owner' | 'contact'
 
+/** Archive search filters (see {@link WhatsAppStoreReader.searchMessages}). */
+export interface WaStoreSearch {
+  /** One chat only (a worker's scope). Omitted = all chats (master scope). */
+  chatJid?: string
+  query?: string
+  /** Sender JID / user fragment (group participant, contact). */
+  sender?: string
+  author?: WaAuthor
+  /** Epoch ms bounds (inclusive). */
+  after?: number
+  before?: number
+  /** 'image' | 'video' | 'audio' | 'document' | 'sticker' | 'any'. */
+  mediaType?: string
+  limit?: number
+  oldestFirst?: boolean
+}
+
+export interface WaStoreHit extends WaStoreMessage {
+  chatJid: string
+  chatName?: string
+}
+
+/**
+ * The read-only archive the master and the workers search. Implemented by
+ * {@link WhatsAppStoreReader} over the bridge's synced messages.db; an empty
+ * implementation answers "no archive yet" when WhatsApp has never been linked.
+ */
+export interface WaArchive {
+  search(opts: WaStoreSearch): WaStoreHit[]
+  window(chatJid: string, id: string, before: number, after: number): WaStoreMessage[]
+  heads(limit: number): Array<{ chatJid: string; chatName?: string; last: WaStoreMessage }>
+  /** Every chat that has messages, with its name (for finding a chat by name, at any age). */
+  chats(): WaStoreChat[]
+}
+
+/**
+ * The {@link WaArchive} view over the bridge's store reader. The reader is created
+ * lazily, only once the store file exists, so the lookup happens on every call: an
+ * archive handed out before the store opens answers empty, then fills in.
+ */
+export function archiveOver(reader: () => WhatsAppStoreReader | null): WaArchive {
+  return {
+    search: (opts) => reader()?.searchMessages(opts) ?? [],
+    window: (chatJid, id, before, after) => reader()?.messageWindow(chatJid, id, before, after) ?? [],
+    heads: (limit) => reader()?.chatHeads(limit) ?? [],
+    chats: () => reader()?.listChats({ withMessagesOnly: true }) ?? []
+  }
+}
+
 export function authorOf(m: Pick<WaStoreMessage, 'fromMe' | 'origin'>): WaAuthor {
   if (!m.fromMe) return 'contact'
   return m.origin === 'agent' ? 'agent' : 'owner'
@@ -233,6 +282,137 @@ export class WhatsAppStoreReader {
     })
   }
 
+  /**
+   * Search the COMPLETE archive. With `chatJid` it is one chat's history (a
+   * worker's scope); without, every chat (the master's scope). Keywords are
+   * AND-matched against text and media filenames; dates are epoch ms. Results
+   * carry their chat and are newest-first unless `oldestFirst`.
+   */
+  searchMessages(opts: WaStoreSearch): WaStoreHit[] {
+    return this.withDb([] as WaStoreHit[], 'searchMessages', (db) => {
+      const cols = this.columns(db)
+        .split(',')
+        .map((c) => `m.${c.trim()}`)
+        .join(', ')
+      const where: string[] = []
+      const params: unknown[] = []
+      if (opts.chatJid) {
+        where.push('m.chat_jid = ?')
+        params.push(opts.chatJid)
+      }
+      const terms = (opts.query ?? '')
+        .split(/\s+/)
+        .map((t) => t.trim())
+        .filter((t) => t.length > 0)
+        .slice(0, 8)
+      for (const t of terms) {
+        const like = `%${t.replace(/[\\%_]/g, (c) => `\\${c}`)}%`
+        where.push(`(COALESCE(m.content, '') LIKE ? ESCAPE '\\' OR COALESCE(m.filename, '') LIKE ? ESCAPE '\\')`)
+        params.push(like, like)
+      }
+      if (opts.sender) {
+        where.push('m.sender LIKE ?')
+        params.push(`%${opts.sender.replace(/[%_]/g, '')}%`)
+      }
+      if (opts.author === 'contact') where.push('m.is_from_me = 0')
+      else if (opts.author === 'owner' || opts.author === 'agent') {
+        where.push('m.is_from_me = 1')
+        if (cols.includes('origin')) where.push(opts.author === 'agent' ? "COALESCE(m.origin, '') = 'agent'" : "COALESCE(m.origin, '') != 'agent'")
+      }
+      if (opts.mediaType) {
+        if (opts.mediaType === 'any') where.push("COALESCE(m.media_type, '') != ''")
+        else {
+          where.push('m.media_type = ?')
+          params.push(opts.mediaType)
+        }
+      }
+      // Dates: go-sqlite3 writes "YYYY-MM-DD HH:MM:SS.fffffffff±HH:MM", which
+      // SQLite's julianday() parses (offset-normalized). Rows it cannot parse are
+      // kept here and decided by the exact JS check below.
+      const epoch = "((julianday(m.timestamp) - 2440587.5) * 86400000.0)"
+      if (opts.after) {
+        where.push(`(julianday(m.timestamp) IS NULL OR ${epoch} >= ?)`)
+        params.push(opts.after)
+      }
+      if (opts.before) {
+        where.push(`(julianday(m.timestamp) IS NULL OR ${epoch} <= ?)`)
+        params.push(opts.before)
+      }
+      const limit = Math.max(1, Math.min(opts.limit ?? 30, 500))
+      params.push(limit * 2)
+      const rows = db
+        .prepare(
+          `SELECT ${cols}, m.chat_jid AS chat_jid, c.name AS chat_name
+             FROM messages m LEFT JOIN chats c ON c.jid = m.chat_jid
+            ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+            ORDER BY m.timestamp ${opts.oldestFirst ? 'ASC' : 'DESC'} LIMIT ?`
+        )
+        .all(...params) as Array<MessageRow & { chat_jid: string; chat_name: string | null }>
+      const out: WaStoreHit[] = []
+      for (const r of rows) {
+        const m = mapRow(r)
+        if (opts.after && m.timestamp > 0 && m.timestamp < opts.after) continue
+        if (opts.before && m.timestamp > 0 && m.timestamp > opts.before) continue
+        out.push({ ...m, chatJid: r.chat_jid, ...(r.chat_name ? { chatName: r.chat_name } : {}) })
+        if (out.length >= limit) break
+      }
+      return out
+    })
+  }
+
+  /** The messages around one message of a chat, oldest → newest. */
+  messageWindow(chatJid: string, id: string, before = 6, after = 6): WaStoreMessage[] {
+    return this.withDb([] as WaStoreMessage[], 'messageWindow', (db) => {
+      const cols = this.columns(db)
+      const anchor = db.prepare(`SELECT timestamp FROM messages WHERE chat_jid = ? AND id = ?`).get(chatJid, id) as
+        | { timestamp: unknown }
+        | undefined
+      if (!anchor) return []
+      const b = Math.max(0, Math.min(before, 50))
+      const a = Math.max(0, Math.min(after, 50))
+      const older = db
+        .prepare(`SELECT ${cols} FROM messages WHERE chat_jid = ? AND timestamp < ? ORDER BY timestamp DESC LIMIT ?`)
+        .all(chatJid, anchor.timestamp, b) as MessageRow[]
+      const self = db.prepare(`SELECT ${cols} FROM messages WHERE chat_jid = ? AND id = ?`).all(chatJid, id) as MessageRow[]
+      const newer = db
+        .prepare(`SELECT ${cols} FROM messages WHERE chat_jid = ? AND timestamp > ? ORDER BY timestamp ASC LIMIT ?`)
+        .all(chatJid, anchor.timestamp, a) as MessageRow[]
+      return [...older.reverse(), ...self, ...newer].map(mapRow)
+    })
+  }
+
+  /**
+   * The latest message of every chat (newest chat first) — the master's
+   * "who is waiting for me" view: a chat whose latest message is the CONTACT's
+   * has an unanswered message.
+   */
+  chatHeads(limit = 200): Array<{ chatJid: string; chatName?: string; last: WaStoreMessage }> {
+    return this.withDb([] as Array<{ chatJid: string; chatName?: string; last: WaStoreMessage }>, 'chatHeads', (db) => {
+      const cols = this.columns(db)
+        .split(',')
+        .map((c) => `m.${c.trim()}`)
+        .join(', ')
+      const rows = db
+        .prepare(
+          `SELECT ${cols}, m.chat_jid AS chat_jid, c.name AS chat_name
+             FROM messages m
+             JOIN (SELECT chat_jid, MAX(timestamp) AS ts FROM messages GROUP BY chat_jid) last
+               ON last.chat_jid = m.chat_jid AND last.ts = m.timestamp
+             LEFT JOIN chats c ON c.jid = m.chat_jid
+            ORDER BY m.timestamp DESC LIMIT ?`
+        )
+        .all(Math.max(1, Math.min(limit, 2000))) as Array<MessageRow & { chat_jid: string; chat_name: string | null }>
+      const seen = new Set<string>()
+      const out: Array<{ chatJid: string; chatName?: string; last: WaStoreMessage }> = []
+      for (const r of rows) {
+        if (seen.has(r.chat_jid)) continue
+        seen.add(r.chat_jid)
+        out.push({ chatJid: r.chat_jid, ...(r.chat_name ? { chatName: r.chat_name } : {}), last: mapRow(r) })
+      }
+      return out
+    })
+  }
+
   /** How many messages the store holds for one chat. */
   countMessages(chatJid: string): number {
     return this.withDb(0, 'countMessages', (db) => {
@@ -241,15 +421,15 @@ export class WhatsAppStoreReader {
     })
   }
 
-  /** One message by id, or null. */
+  /**
+   * One message of THIS chat, by id, or null. A message id that belongs to another
+   * chat is never returned: callers scope media and history reads by chat.
+   */
   getMessage(chatJid: string, id: string): WaStoreMessage | null {
     return this.withDb(null as WaStoreMessage | null, 'getMessage', (db) => {
-      let row = db.prepare(`SELECT ${this.columns(db)} FROM messages WHERE chat_jid = ? AND id = ?`).get(chatJid, id) as
+      const row = db.prepare(`SELECT ${this.columns(db)} FROM messages WHERE chat_jid = ? AND id = ?`).get(chatJid, id) as
         | MessageRow
         | undefined
-      if (!row) {
-        row = db.prepare(`SELECT ${this.columns(db)} FROM messages WHERE id = ? LIMIT 1`).get(id) as MessageRow | undefined
-      }
       return row ? mapRow(row) : null
     })
   }

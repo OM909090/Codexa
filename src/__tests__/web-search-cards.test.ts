@@ -11,7 +11,32 @@
  */
 import { describe, it, expect } from 'vitest'
 import { parseWebSearchResult } from '../renderer/main/lib/parseWebSearch'
-import { mediaUrlsFrom } from '../main/agent/tools/builtin/WebSearchTools'
+import { mediaUrlsFrom, rankHits } from '../main/agent/tools/builtin/WebSearchTools'
+
+describe('rankHits — adult spam filtering', () => {
+  it('filters out adult tube sites and porn titles for non-adult queries', () => {
+    const hits = [
+      { title: 'Free Hollywood Movie Scene Porn Videos', url: 'https://xhamster19.com/video', snippet: 'porn clips' },
+      { title: 'Utkal University Placement Details 2026', url: 'https://collegedekho.com/utkal-placement', snippet: 'Campus placement records' },
+      { title: 'Indian blue film Porn Videos', url: 'https://iporntv.net/video', snippet: 'xxx scenes' },
+      { title: 'Utkal University Official Portal', url: 'https://utkaluniversity.ac.in', snippet: 'Official university website' }
+    ]
+    const ranked = rankHits(hits, 'Utkal University placement cell 2026')
+    expect(ranked).toHaveLength(2)
+    expect(ranked.map((h) => h.url)).toEqual([
+      'https://collegedekho.com/utkal-placement',
+      'https://utkaluniversity.ac.in'
+    ])
+  })
+
+  it('preserves results if user query explicitly asked for adult terms', () => {
+    const hits = [
+      { title: 'Research on adult video industry', url: 'https://xhamster.com/info', snippet: 'porn industry analytics' }
+    ]
+    const ranked = rankHits(hits, 'history of internet porn')
+    expect(ranked).toHaveLength(1)
+  })
+})
 
 describe('mediaUrlsFrom — the media a search result carries', () => {
   it('takes the real image when the engine sends an EMPTY thumbnail', () => {

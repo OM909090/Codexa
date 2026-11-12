@@ -1,3 +1,4 @@
+import type { WhatsAppMasterFacade } from '../services/whatsapp/master/WhatsAppMasterFacade'
 import { app, ipcMain, dialog, shell, clipboard, BrowserWindow } from 'electron'
 import { stat } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
@@ -46,7 +47,13 @@ import type { FileViewer } from '../documents/FileViewer'
 import type { WhiteboardDrawBuffer } from '../documents/WhiteboardDrawBuffer'
 import type { MemoryBookService } from '../knowledge/MemoryBookService'
 import { GitService } from '../services/GitService'
-import { WorkspaceGitService } from '../services/WorkspaceGitService'
+import { WorkspaceGitService, emptyRepoState } from '../services/WorkspaceGitService'
+import { sanitizeGraphQuery } from '../services/gitParsers'
+import type { GitWatcher } from '../services/GitWatcher'
+import type { ChangeAttribution } from '../services/ChangeAttribution'
+import type { TeamService } from '../team/TeamService'
+import type { GitOperation } from '@shared/gitTypes'
+import type { TeamDocName } from '@shared/team'
 import type { AgentWorkspaceManager } from '../services/AgentWorkspaceManager'
 import type { IntegrationPipeline } from '../services/IntegrationPipeline'
 import { BackgroundCommands } from '../services/BackgroundCommands'
@@ -1063,7 +1070,12 @@ export function registerIpc(c: Container): void {
     return { recent: recentProjects, last: lastProjectDir || null }
   })
   handle(IPC.fileRead, (e, p: string) => { rl(e, 'file:read', 240); return file.read(str(p)) })
-  handle(IPC.fileWrite, (e, p: string, content: string) => { rl(e, 'file:write', 120); return file.write(str(p), body(content)) })
+  handle(IPC.fileWrite, async (e, p: string, content: string) => {
+    rl(e, 'file:write', 120)
+    await file.write(str(p), body(content))
+    // The editor's own save is the owner's edit — attributed as such, never guessed.
+    c.resolveOptional<ChangeAttribution>(KEYS.changeAttribution)?.recordUser(str(p))
+  })
   handle(IPC.fileTree, (e, root: string) => { rl(e, 'file:tree', 120); return file.tree(str(root)) })
   handle(IPC.fileListDir, (e, p: string, opts?: unknown) => {
     rl(e, 'file:list-dir', 600)
@@ -1155,7 +1167,9 @@ export function registerIpc(c: Container): void {
     return gitService.restore(targetRoot, typeof path === 'string' && path ? str(path) : undefined)
   })
   // ── Source Control (workspace view) ───────────────────────────────────────
-  const repoGit = new WorkspaceGitService(paths)
+  // ONE WorkspaceGitService for the whole app (created in createBackend): the
+  // per-repository operation queue only serializes writers that share it.
+  const repoGit = c.resolve<WorkspaceGitService>(KEYS.workspaceGit)
   /** Resolve the repo root: explicit argument wins, else the open project. */
   const gitRoot = (root?: unknown): string =>
     typeof root === 'string' && root ? str(root) : (c.resolveOptional<{ path: string }>(KEYS.projectRoot)?.path || '')
@@ -1225,10 +1239,12 @@ export function registerIpc(c: Container): void {
     const targetRoot = gitRoot(root)
     return targetRoot && typeof message === 'string' ? repoGit.commit(targetRoot, message) : { ok: false, message: 'Missing message.' }
   })
-  handle(IPC.gitRepoBranchCreate, async (e, root?: unknown, name?: unknown) => {
+  handle(IPC.gitRepoBranchCreate, async (e, root?: unknown, name?: unknown, baseRef?: unknown) => {
     rl(e, 'git:repo-branch-create', 30)
     const targetRoot = gitRoot(root)
-    return targetRoot && typeof name === 'string' ? repoGit.createBranch(targetRoot, str(name)) : { ok: false, message: 'Missing branch name.' }
+    return targetRoot && typeof name === 'string'
+      ? repoGit.createBranch(targetRoot, str(name), typeof baseRef === 'string' && baseRef.trim() ? baseRef : undefined)
+      : { ok: false, message: 'Missing branch name.' }
   })
   handle(IPC.gitRepoCheckout, async (e, root?: unknown, name?: unknown, create?: unknown) => {
     rl(e, 'git:repo-checkout', 30)
@@ -1284,6 +1300,146 @@ export function registerIpc(c: Container): void {
     rl(e, 'git:repo-stash-drop', 30)
     const targetRoot = gitRoot(root)
     return targetRoot && typeof index === 'number' ? repoGit.stashDrop(targetRoot, index) : { ok: false, message: 'Missing stash index.' }
+  })
+  handle(IPC.gitRepoWorktrees, async (e, root?: unknown) => {
+    rl(e, 'git:repo-worktrees', 60)
+    const targetRoot = gitRoot(root)
+    return targetRoot ? repoGit.worktrees(targetRoot) : []
+  })
+  handle(IPC.gitRepoWorktreeCreate, async (e, root?: unknown, req?: unknown) => {
+    rl(e, 'git:repo-worktree-create', 30)
+    const targetRoot = gitRoot(root)
+    if (!targetRoot) return { ok: false, message: 'No project open.' }
+    const r = (typeof req === 'object' && req !== null ? req : {}) as { branch?: unknown; baseRef?: unknown; existingBranch?: unknown }
+    const branch = typeof r.branch === 'string' ? r.branch : ''
+    if (!branch.trim()) return { ok: false, message: 'A branch name is required.' }
+    return repoGit.createWorktree(targetRoot, {
+      branch,
+      baseRef: typeof r.baseRef === 'string' && r.baseRef.trim() ? r.baseRef : undefined,
+      existingBranch: r.existingBranch === true
+    })
+  })
+  // ── Git workspace: typed reads, ONE serialized operation channel, the watcher,
+  //    and change attribution. The renderer never receives raw git output.
+  const gitWatcherSvc = c.resolve<GitWatcher>(KEYS.gitWatcher)
+  const attributionSvc = c.resolve<ChangeAttribution>(KEYS.changeAttribution)
+  const teamSvc = c.resolve<TeamService>(KEYS.teams)
+  handle(IPC.gitRepoState, async (e, root?: unknown) => {
+    rl(e, 'git:repo-state', 120)
+    const r = gitRoot(root)
+    return r ? repoGit.repoState(r) : emptyRepoState()
+  })
+  handle(IPC.gitGraph, async (e, root?: unknown, query?: unknown) => {
+    rl(e, 'git:graph', 120)
+    const r = gitRoot(root)
+    if (!r) return { commits: [], hasMore: false, headSha: '', argsPreview: '' }
+    const q = typeof query === 'object' && query !== null ? (query as Record<string, unknown>) : {}
+    return repoGit.graph(r, sanitizeGraphQuery(q))
+  })
+  handle(IPC.gitCommitDetails, async (e, root?: unknown, sha?: unknown) => {
+    rl(e, 'git:commit-details', 120)
+    const r = gitRoot(root)
+    return r && typeof sha === 'string' ? repoGit.commitDetails(r, str(sha)) : null
+  })
+  handle(IPC.gitWorkingTree, async (e, root?: unknown) => {
+    rl(e, 'git:working-tree', 120)
+    const r = gitRoot(root)
+    return r ? repoGit.workingTree(r) : { isRepo: false, files: [] }
+  })
+  handle(IPC.gitDiffSides, async (e, root?: unknown, target?: unknown) => {
+    rl(e, 'git:diff-sides', 120)
+    const r = gitRoot(root)
+    if (!r || typeof target !== 'object' || target === null) return null
+    return repoGit.diffSides(r, target as Parameters<WorkspaceGitService['diffSides']>[1])
+  })
+  handle(IPC.gitFilePatch, async (e, root?: unknown, path?: unknown, staged?: unknown) => {
+    rl(e, 'git:file-patch', 120)
+    const r = gitRoot(root)
+    return r && typeof path === 'string' ? repoGit.filePatch(r, str(path), staged === true) : null
+  })
+  handle(IPC.gitCompareRefs, async (e, root?: unknown, from?: unknown, to?: unknown) => {
+    rl(e, 'git:compare-refs', 60)
+    const r = gitRoot(root)
+    return r && typeof from === 'string' && typeof to === 'string' ? repoGit.compareRefs(r, str(from), str(to)) : null
+  })
+  handle(IPC.gitStashDetails, async (e, root?: unknown, index?: unknown) => {
+    rl(e, 'git:stash-details', 60)
+    const r = gitRoot(root)
+    return r && typeof index === 'number' ? repoGit.stashDetails(r, index) : null
+  })
+  handle(IPC.gitAttribution, async (e, root?: unknown) => {
+    rl(e, 'git:attribution', 120)
+    const r = gitRoot(root)
+    if (!r) return []
+    const top = await repoGit.toplevel(r)
+    return top ? attributionSvc.forRepo(top) : []
+  })
+  handle(IPC.gitOp, async (e, root?: unknown, op?: unknown) => {
+    rl(e, 'git:op', 60)
+    const r = gitRoot(root)
+    if (!r) return { ok: false, code: 'not_repo' as const, message: 'No project is open.' }
+    if (typeof op !== 'object' || op === null || typeof (op as { op?: unknown }).op !== 'string') {
+      return { ok: false, code: 'invalid' as const, message: 'Malformed Git operation.' }
+    }
+    const result = await repoGit.runOp(r, op as GitOperation)
+    if (result.ok) {
+      const top = await repoGit.toplevel(r)
+      if (top) gitWatcherSvc.notify(top, 'operation')
+    }
+    return result
+  })
+  handle(IPC.gitWatch, async (e, root?: unknown) => {
+    rl(e, 'git:watch', 60)
+    const r = gitRoot(root)
+    return r ? gitWatcherSvc.watch(r) : null
+  })
+  handle(IPC.gitUnwatch, async (e, root?: unknown) => {
+    rl(e, 'git:unwatch', 60)
+    const r = gitRoot(root)
+    if (r) await gitWatcherSvc.unwatch(r)
+  })
+  // ── Subagent teams ───────────────────────────────────────────────────────
+  handle(IPC.teamList, (e, filter?: unknown) => {
+    rl(e, 'team:list', 120)
+    const f = (typeof filter === 'object' && filter !== null ? filter : {}) as { parentSessionId?: unknown; workspace?: unknown }
+    return teamSvc.list({
+      ...(typeof f.parentSessionId === 'string' && f.parentSessionId ? { parentSessionId: str(f.parentSessionId) } : {}),
+      ...(isWorkspaceId(f.workspace) ? { workspace: f.workspace } : {})
+    })
+  })
+  handle(IPC.teamGet, (e, teamId: unknown) => {
+    rl(e, 'team:get', 120)
+    return teamSvc.get(str(teamId))
+  })
+  handle(IPC.teamCancel, (e, teamId: unknown, agentId?: unknown) => {
+    rl(e, 'team:cancel', 30)
+    return teamSvc.cancel(str(teamId), typeof agentId === 'string' ? str(agentId) : undefined, 'stopped by the owner')
+  })
+  handle(IPC.teamResume, (e, teamId: unknown, agentId?: unknown, instruction?: unknown) => {
+    rl(e, 'team:resume', 30)
+    return teamSvc.resume({
+      teamId: str(teamId),
+      agentId: typeof agentId === 'string' && agentId.trim() ? str(agentId) : undefined,
+      instruction: typeof instruction === 'string' && instruction.trim() ? str(instruction) : undefined,
+      by: 'owner'
+    })
+  })
+  handle(IPC.teamDoc, (e, teamId: unknown, doc: unknown) => {
+    rl(e, 'team:doc', 120)
+    const d: TeamDocName | null = doc === 'tasks' || doc === 'ownership' || doc === 'board' || doc === 'changes' ? doc : null
+    return d ? teamSvc.doc(str(teamId), d) : ''
+  })
+  handle(IPC.teamPrivateFiles, (e, teamId: unknown, agentId: unknown) => {
+    rl(e, 'team:private-files', 60)
+    return teamSvc.privateFiles(str(teamId), str(agentId))
+  })
+  handle(IPC.teamReadPrivate, (e, teamId: unknown, agentId: unknown, rel: unknown) => {
+    rl(e, 'team:read-private', 120)
+    return teamSvc.readPrivate(str(teamId), str(agentId), str(rel))
+  })
+  handle(IPC.teamFileDiff, (e, teamId: unknown, agentId: unknown, p: unknown) => {
+    rl(e, 'team:file-diff', 120)
+    return teamSvc.fileDiff(str(teamId), str(agentId), str(p))
   })
   handle(IPC.fileGetOpen, (_e, w: unknown) => c.resolveOptional<import('../documents/FileViewer').FileViewer>(KEYS.fileViewer)?.getOpen(wsStrict(w, 'file:get-open')) ?? null)
   // Per-workspace central file store (the right-side Files dock): list the
@@ -1735,6 +1891,71 @@ export function registerIpc(c: Container): void {
     ask.respond(str(id), clean)
   })
 
+  // ── WhatsApp master–worker control surface ─────────────────────────────────
+  // Every action is a thin, bounded call into the facade. The facade owns the
+  // rules (scope, approval, idempotency), so this layer only shapes the input.
+  const waMaster = c.resolve<WhatsAppMasterFacade>(KEYS.whatsappMasterFacade)
+  const priorityOf = (v: unknown): 'low' | 'normal' | 'high' => (v === 'high' || v === 'low' ? v : 'normal')
+  handle(IPC.whatsappMasterSnapshot, (e) => {
+    rl(e, 'whatsapp:master:snapshot', 120)
+    return waMaster.snapshot()
+  })
+  handle(IPC.whatsappMasterWorker, (e, jid: unknown) => {
+    rl(e, 'whatsapp:master:worker', 120)
+    return waMaster.workerDetail(str(jid))
+  })
+  handle(IPC.whatsappMasterInstruct, (e, scope: unknown, jid: unknown, text: unknown) => {
+    rl(e, 'whatsapp:master:instruct', 60)
+    return waMaster.addInstruction(scope === 'worker' ? 'worker' : 'all', typeof jid === 'string' ? jid : undefined, str(text))
+  })
+  handle(IPC.whatsappMasterRevoke, (e, id: unknown) => {
+    rl(e, 'whatsapp:master:revoke', 60)
+    return waMaster.revokeInstruction(str(id))
+  })
+  handle(IPC.whatsappMasterAssign, (e, jid: unknown, text: unknown, priority: unknown) => {
+    rl(e, 'whatsapp:master:assign', 60)
+    return waMaster.assignTask(str(jid), str(text), priorityOf(priority))
+  })
+  handle(IPC.whatsappMasterCancelTask, (e, taskId: unknown) => {
+    rl(e, 'whatsapp:master:cancel-task', 60)
+    return waMaster.cancelTask(str(taskId))
+  })
+  handle(IPC.whatsappMasterControl, (e, jid: unknown, action: unknown) => {
+    rl(e, 'whatsapp:master:control', 60)
+    if (action !== 'pause' && action !== 'resume' && action !== 'restart') throw new Error('Unknown worker action.')
+    return waMaster.control(str(jid), action)
+  })
+  handle(IPC.whatsappMasterDecideReply, (e, taskId: unknown, approve: unknown) => {
+    rl(e, 'whatsapp:master:decide-reply', 60)
+    return waMaster.decideReply(str(taskId), approve === true)
+  })
+  handle(IPC.whatsappMasterDecideRelay, async (e, relayId: unknown, approve: unknown) => {
+    rl(e, 'whatsapp:master:decide-relay', 60)
+    const r = await waMaster.decideRelay(str(relayId), approve === true)
+    return r ? { kind: r.kind, relay: r.relay } : null
+  })
+  handle(IPC.whatsappMasterArchive, (e, q: unknown) => {
+    rl(e, 'whatsapp:master:archive', 120)
+    const o = q && typeof q === 'object' ? (q as Record<string, unknown>) : {}
+    return waMaster.archiveSearch({
+      query: str(o.query),
+      ...(typeof o.chatJid === 'string' ? { chatJid: o.chatJid } : {}),
+      ...(o.author === 'contact' || o.author === 'owner' || o.author === 'agent' ? { author: o.author } : {}),
+      ...(typeof o.mediaType === 'string' ? { mediaType: o.mediaType } : {}),
+      ...(typeof o.after === 'number' ? { after: o.after } : {}),
+      ...(typeof o.before === 'number' ? { before: o.before } : {}),
+      ...(typeof o.limit === 'number' ? { limit: o.limit } : {})
+    })
+  })
+  handle(IPC.whatsappMasterChat, (e, text: unknown, atts: unknown) => {
+    rl(e, 'whatsapp:master:chat', 40)
+    return waMaster.masterChat(str(text), attachments(atts))
+  })
+  handle(IPC.whatsappOwnerSend, (e, jid: unknown, text: unknown) => {
+    rl(e, 'whatsapp:owner-send', 60)
+    return waMaster.ownerSend(str(jid), str(text))
+  })
+
   // ── whatsapp workspace ────────────────────────────────────────────────────
   const whatsapp = c.resolve<import('../contracts').IWhatsAppService>(KEYS.whatsapp)
   // Connect/disconnect drive a real socket handshake and an auth-state teardown;
@@ -1867,6 +2088,12 @@ export function registerIpc(c: Container): void {
       const safe = scope.replace(/[^a-zA-Z0-9._@-]/g, '_').slice(0, 80) || 'unknown'
       const file = join(dataDir(), 'identity', 'contacts', `${safe}.json`)
       if (existsSync(file)) unlink(file).catch(() => undefined)
+    } catch { /* best-effort */ }
+    // 4. The WhatsApp master forgets this chat's worker: its identity, its own
+    //    standing instructions, tasks and events. Global instructions and the
+    //    message archive are not touched.
+    try {
+      c.resolveOptional<import('../services/whatsapp/master/WhatsAppMasterService').WhatsAppMasterService>(KEYS.whatsappMaster)?.forgetWorker(j)
     } catch { /* best-effort */ }
     logEvent('whatsapp', 'contact_forgotten', { jidSuffix: j.slice(-6) })
   })

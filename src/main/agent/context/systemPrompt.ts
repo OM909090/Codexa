@@ -861,18 +861,18 @@ reply, never several messages.`
 const WHATSAPP_READ_TOOLS = `YOUR WHATSAPP TOOLKIT — WHAT EACH TOOL IS FOR, AND WHEN. All of these are loaded and ready (no load_tools
 needed). "chat_jid" is always the one printed in the turn header.
 
-LOOK THINGS UP (free, instant, read-only) — only when the reply depends on more than the header shows:
+LOOK THINGS UP (free, instant, read-only) — only when the reply depends on more than the header shows. Lookups cover THIS chat only:
   search_files / read_file on chat-history.md
       The COMPLETE history of THIS chat, in this chat's folder (every synced message, dated, attributed). The
       best source for "what did we decide", "when did they say", "what was that address".
   mcp__whatsapp__list_messages(chat_jid, query?, limit, after?, before?)
       Search or page the synced thread. Keep \`limit\` 10-30; \`query\` searches ("invoice", "the link");
       \`after\`/\`before\` take ISO dates.
-  mcp__whatsapp__get_message_context(message_id, before, after)
-      The messages around one hit.
-  mcp__whatsapp__search_contacts(query), get_direct_chat_by_contact(sender_phone_number), get_contact_chats(jid),
-  get_chat(chat_jid), list_chats(query, limit), get_last_interaction(jid)
-      Resolve a person or chat. Try these before ever saying you do not know who someone is.
+  whatsapp_search_history(query?, from?, to?, author?, media_type?, limit?)
+      The whole archive of this chat, by words and dates, from the first message to today, even after an app
+      restart. Dates are YYYY-MM-DD. Each hit names its message id.
+  whatsapp_message_context(message_id, before?, after?)
+      The messages around one hit, oldest first.
   whatsapp_group_info
       A group's subject, members (name, number, admin). Write @<their-number> to really mention someone.
   whatsapp_get_media(message_id)
@@ -1289,6 +1289,13 @@ export interface ComposeSystemPromptInput {
    * per-turn suffix; the memory blocks follow as usual.
    */
   live?: { role: 'main' | 'worker'; base: string; volatile: string }
+  /**
+   * SUBAGENT TEAM MEMBER role (built by `src/main/team/teamPrompts.ts`): the
+   * member's task, owned files, teammates and coordination contract. Appended to
+   * the STABLE prefix (constant for the member's run, so it caches) and REPLACES
+   * the "what you can launch" layer — a member cannot launch a team of its own.
+   */
+  teamBlock?: string
 }
 
 /** Heading the rolling session digest is pinned under (kept stable for tests). */
@@ -1332,14 +1339,20 @@ export function launchGuidanceFor(workspace: string): string {
   const relay = `To involve ANOTHER workspace, use the agent relay (\`message_agent\`) to hand it a task — that is a
 peer-to-peer delegation, and the target decides how to do the work. Never instruct another workspace to spawn agents on your behalf; ask for the OUTCOME you need.`
 
-  if (workspace === 'code') {
-    return `<parallel_work>
-WHAT YOU CAN LAUNCH: no parallel agents right now. Do the work yourself, step by step — read the files, make the
-change, verify it. If a step fails, read the error and fix it rather than handing off.
-If the work ever outgrows one context, say so plainly and let the owner decide how to proceed rather than
-reaching for a tool you do not have. ${relay}
+  // Code, assistant and telegram can orchestrate a team of subagents.
+  // Only the decision ("when") ships on every step. The how-to (briefs, ownership,
+  // TASKS.md, no commits) is in the spawn_subagents description, which arrives with
+  // the extras group at the moment the agent is about to launch.
+  const team = (unit: string): string => `<parallel_work>
+WHAT YOU CAN LAUNCH: a team of subagents, with \`spawn_subagents\` (load it first: load_tools(groups:["extras"])).
+Default to doing the work yourself. Launch a team ONLY when the work splits into independent parts that can run at
+the same time; divide it by ${unit}, with one owner per path. One search or one edit never needs a team. Subagents
+work in parallel while you continue; review their reports and changed files before answering.
+${relay}
 </parallel_work>`
-  }
+
+  if (workspace === 'code') return team('file')
+  if (workspace === 'assistant' || workspace === 'telegram') return team('deliverable')
 
   if (workspace === 'whatsapp') {
     // The external-contact surface: a contact drives it, so it has no
@@ -1413,7 +1426,7 @@ Everything that must cross an agent boundary goes through SHARED so the handoff 
  * `{ stable, volatile }` split (context-optimization / KV-cache):
  *
  *   • `stable`   = the isolated per-workspace base (`promptFor`) + working-
- *     directory / planning / notes. All depend ONLY on
+ *     directorursely / planning / notes. All depend ONLY on
  *     `(workspace, voice, island, cwd, compact)`, so `stable` does not change
  *     turn-to-turn and can carry the provider's prompt-cache breakpoint.
  *   • `volatile` = the per-turn capability note + the identity / skill /
@@ -1543,7 +1556,11 @@ checkpoints you can return to.
   // WHAT YOU CAN LAUNCH — per-workspace and authoritative, so the owner's wording
   // resolves to the right action instead of a cross-workspace misfire. Kept even
   // on the compact tier: it PREVENTS wasted turns, so it pays for itself.
-  const launchNote = !voice && !island ? `\n\n${launchGuidanceFor(workspace)}` : ''
+  const launchNote = input.teamBlock
+    ? `\n\n${input.teamBlock}`
+    : !voice && !island
+      ? `\n\n${launchGuidanceFor(workspace)}`
+      : ''
 
   // AGENT FILE AREA — where the agent's own files belong (never the codebase). Only
   // rendered when the caller supplied the resolved paths; a caller that does not

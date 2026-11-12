@@ -24,7 +24,8 @@ import {
   Plus,
   Loader2,
   PenTool,
-  History
+  History,
+  Users
 } from 'lucide-react'
 import type { RevertResult, SessionEntry } from '@shared/ipc'
 import { parseSessionWorkspace } from '@shared/types'
@@ -49,7 +50,10 @@ import { Button } from '../components/Button'
 import { pushToast } from '../components/Toast'
 import { TerminalTabs } from '../components/TerminalTabs'
 import { BrowserView } from './BrowserView'
-import { GitPane } from './code/GitPane'
+import { GitWorkspace } from './git/GitWorkspace'
+import { AgentTerritory } from './team/AgentTerritory'
+import { SubagentFocusSwitch } from './team/SubagentDrillIn'
+import { useTeams } from '../lib/teamStore'
 import { LayoutMenu } from './code/LayoutMenu'
 import { ActivityRail } from './code/ActivityRail'
 import {
@@ -93,6 +97,15 @@ export function CodeWorkspace() {
   // Mirror of `root`, set in the same place, for callbacks that must see the
   // current project without being re-created (and re-subscribed) on a switch.
   const rootRef = useRef<string | null>(null)
+  // Git target state for the composer picker — branches and registered
+  // worktrees of the open repo, plus ahead/behind for the badge. Refreshed
+  // whenever the root changes or a git action completes.
+  const [gitBranches, setGitBranches] = useState<import('@shared/gitTypes').GitBranches | null>(null)
+  const [gitWorktrees, setGitWorktrees] = useState<import('@shared/gitTypes').GitWorktreeInfo[] | null>(null)
+  const [gitAheadBehind, setGitAheadBehind] = useState<import('@shared/gitTypes').GitAheadBehind>({ branch: '', upstream: '', ahead: 0, behind: 0, isRepo: false })
+  const [gitLoading, setGitLoading] = useState(false)
+  const [gitBusy, setGitBusy] = useState(false)
+  const gitLoadSeqRef = useRef(0)
   // Recently-opened project folders (most-recent-first), seeded from persisted
   // settings on mount. They are listed in the explorer's Actions menu (and in
   // its empty state) — the sidebar header stays free of extra controls.
@@ -140,8 +153,24 @@ export function CodeWorkspace() {
   const explorerRef = useRef<ExplorerHandle>(null)
   const [activePath, setActivePath] = useState<string | null>(null)
   const [openFiles, setOpenFiles] = useState<string[]>([])
-  const [activeTab, setActiveTab] = useState<'browser' | 'file' | 'diff' | 'files' | 'whiteboard' | 'git'>('file')
+  const [activeTab, setActiveTab] = useState<'browser' | 'file' | 'diff' | 'files' | 'whiteboard' | 'git' | 'territory'>('file')
   const [gitStatus, setGitStatus] = useState<{ isRepo: boolean; branch: string; clean: boolean; files: Array<{ path: string; status: 'modified' | 'added' | 'deleted' | 'untracked' | 'renamed'; staged: boolean }> } | null>(null)
+  // Agent Territory: the subagent teams of this project. The tab appears once a team
+  // exists here, and a launch card's "open territory" event selects the team.
+  const allTeams = useTeams()
+  const codeTeamCount = useMemo(() => allTeams.filter((t) => t.workspace === 'code').length, [allTeams])
+  const [territoryTeamId, setTerritoryTeamId] = useState<string | undefined>(undefined)
+  useEffect(() => {
+    const onOpen = (e: Event): void => {
+      const detail = (e as CustomEvent<{ teamId?: string; workspace?: string }>).detail
+      if (detail?.workspace !== 'code') return
+      setTerritoryTeamId(detail.teamId)
+      setActiveTab('territory')
+    }
+    window.addEventListener('codexa:open-territory', onOpen)
+    return () => window.removeEventListener('codexa:open-territory', onOpen)
+  }, [])
+
   // Text the editor was last given for the active file. NOT updated per
   // keystroke (the editor owns the live text; `buffersRef` mirrors it), so it can
   // lag behind what is on screen — see `setDisplayedText`.
@@ -404,54 +433,6 @@ export function CodeWorkspace() {
     void loadGitStatus()
   }, [loadGitStatus])
 
-  // "Restore" on an untracked file: `git checkout HEAD -- <path>` fails with a
-  // pathspec error, so the old button was a dead end. Give untracked files a
-  // destructive-but-explicit delete instead, with the same confirm.
-  const handleGitRestoreFile = async (file: { path: string; status: string }) => {
-    if (!rootRef.current || typeof codexa.gitRestore !== 'function') return
-    const filePath = file.path
-    try {
-      if (file.status === 'untracked') {
-        if (!window.confirm(`Delete untracked file ${filePath}? This cannot be undone.`)) return
-        await codexa.deleteFile(`${rootRef.current}/${filePath}`)
-        pushToast(`Deleted untracked ${filePath}`, 'info')
-        void loadGitStatus()
-        refreshTree()
-        // The file's buffer no longer matches disk — reconcile drops it.
-        scheduleReconcile([`${rootRef.current}/${filePath}`])
-        return
-      }
-      if (!window.confirm(`Restore ${filePath} from HEAD? Your uncommitted changes to it are lost.`)) return
-      const res = await codexa.gitRestore(rootRef.current, filePath)
-      if (res.success) {
-        pushToast(`Restored ${filePath}`, 'info')
-        void loadGitStatus()
-        refreshTree()
-        scheduleReconcile([`${rootRef.current}/${filePath}`])
-      } else {
-        pushToast(res.message, 'error')
-      }
-    } catch (err) {
-      pushToast(`Restore failed: ${err instanceof Error ? err.message : String(err)}`, 'error')
-    }
-  }
-
-  const handleGitRestoreAll = async () => {
-    if (!rootRef.current || typeof codexa.gitRestore !== 'function') return
-    if (!window.confirm('Discard all tracked local uncommitted changes in this repository? Untracked files are kept.')) return
-    try {
-      const res = await codexa.gitRestore(rootRef.current)
-      if (res.success) {
-        pushToast('Restored all files from HEAD', 'info')
-        void loadGitStatus()
-        refreshTree()
-      } else {
-        pushToast(res.message, 'error')
-      }
-    } catch (err) {
-      pushToast(`Restore failed: ${err instanceof Error ? err.message : String(err)}`, 'error')
-    }
-  }
 
 
 
@@ -576,6 +557,122 @@ export function CodeWorkspace() {
     },
     [refreshTree, updateOpenFiles, clearDoc, loadWorkspaceState]
   )
+
+  /** Reload branches, worktrees and ahead/behind for `r` (defaults to the open root). */
+  const refreshGitState = useCallback(async (r?: string | null) => {
+    const target = r ?? rootRef.current
+    if (!hasBridge || !target) {
+      setGitBranches(null)
+      setGitWorktrees(null)
+      setGitAheadBehind({ branch: '', upstream: '', ahead: 0, behind: 0, isRepo: false })
+      return
+    }
+    const seq = ++gitLoadSeqRef.current
+    setGitLoading(true)
+    try {
+      const [br, wt, ab] = await Promise.all([
+        codexa.gitRepoBranches(target).catch(() => ({ local: [], remote: [] }) as import('@shared/gitTypes').GitBranches),
+        codexa.gitRepoWorktrees(target).catch(() => [] as import('@shared/gitTypes').GitWorktreeInfo[]),
+        codexa.gitRepoAheadBehind(target).catch(() => ({ branch: '', upstream: '', ahead: 0, behind: 0, isRepo: false }) as import('@shared/gitTypes').GitAheadBehind)
+      ])
+      if (seq !== gitLoadSeqRef.current) return // a newer refresh superseded this one
+      setGitBranches(br)
+      setGitWorktrees(wt)
+      setGitAheadBehind(ab)
+    } finally {
+      if (seq === gitLoadSeqRef.current) setGitLoading(false)
+    }
+  }, [])
+
+  /** Switch the open project to a different checkout (a worktree path). */
+  const switchToPath = useCallback(
+    async (path: string) => {
+      if (!hasBridge) return
+      if (!confirmDiscardEdits()) return
+      try {
+        const r = await codexa.openProjectPath(path)
+        if (!r) {
+          pushToast('That worktree is no longer available', 'error')
+          await refreshGitState()
+          return
+        }
+        setRecents((prev) => [r, ...prev.filter((p) => p !== r)])
+        await applyRoot(r)
+        await refreshGitState(r)
+      } catch (err) {
+        pushToast(`Failed to open worktree: ${errorText(err, 'unknown error')}`, 'error')
+      }
+    },
+    [applyRoot, confirmDiscardEdits, refreshGitState]
+  )
+
+  const gitCheckoutBranch = useCallback(
+    async (name: string) => {
+      const r = rootRef.current
+      if (!r) return
+      setGitBusy(true)
+      try {
+        const res = await codexa.gitRepoCheckout(r, name)
+        pushToast(res.message, res.ok ? 'success' : 'error', res.ok ? 2500 : 6000)
+        if (res.ok) {
+          refreshTree()
+          await refreshGitState(r)
+        }
+      } finally {
+        setGitBusy(false)
+      }
+    },
+    [refreshGitState, refreshTree]
+  )
+
+  const gitCreateBranch = useCallback(
+    async (name: string, baseRef?: string) => {
+      const r = rootRef.current
+      if (!r) return
+      setGitBusy(true)
+      try {
+        const res = await codexa.gitRepoBranchCreate(r, name, baseRef)
+        if (!res.ok) {
+          pushToast(res.message, 'error', 6000)
+          return
+        }
+        // Creating a branch is not switching — check it out so the session works on it.
+        const checkout = await codexa.gitRepoCheckout(r, name)
+        pushToast(checkout.ok ? `Created and switched to ${name}` : res.message, checkout.ok ? 'success' : 'error', 3000)
+        refreshTree()
+        await refreshGitState(r)
+      } finally {
+        setGitBusy(false)
+      }
+    },
+    [refreshGitState, refreshTree]
+  )
+
+  const gitCreateWorktree = useCallback(
+    async (name: string, baseRef?: string) => {
+      const r = rootRef.current
+      if (!r) return
+      setGitBusy(true)
+      try {
+        const res = await codexa.gitRepoWorktreeCreate(r, { branch: name, baseRef })
+        if (!res.ok || !res.path) {
+          pushToast(res.message, 'error', 6000)
+          return
+        }
+        pushToast(res.message, 'success', 2500)
+        // The new worktree is a first-class checkout: open it as the session root.
+        await switchToPath(res.path)
+      } finally {
+        setGitBusy(false)
+      }
+    },
+    [switchToPath]
+  )
+
+  // Load git state whenever the open root changes (and on mount once known).
+  useEffect(() => {
+    void refreshGitState(root)
+  }, [root, refreshGitState])
 
   const openProject = useCallback(async () => {
     if (!hasBridge) return
@@ -1536,7 +1633,8 @@ export function CodeWorkspace() {
     persistWorkspaceState((doc) => {
       doc.editor.openFiles = openFiles.slice(0, 60)
       doc.editor.activePath = activePath
-      doc.editor.activeTab = activeTab
+      // The territory tab shows live teams, so it is not persisted; it restores as the editor.
+      doc.editor.activeTab = activeTab === 'territory' ? 'file' : activeTab
     })
   }, [openFiles, activePath, activeTab, persistWorkspaceState])
   useEffect(() => {
@@ -1635,9 +1733,12 @@ export function CodeWorkspace() {
   // Remove any in-progress drag listeners if the view unmounts mid-drag.
   useEffect(() => () => resizeTeardownRef.current?.(), [])
 
-  // Stable callback for the Source Control panel — passed instead of a fresh
-  // inline closure so the panel's refresh effect doesn't re-fire every render.
-  const handleGitStatusChanged = useCallback(() => void loadGitStatus(), [loadGitStatus])
+  // Stable callback for every Source Control view: a repository change reconciles the
+  // editor (tree and status bar) and the composer picker's branch and worktree lists.
+  const handleGitTreeChanged = useCallback(() => {
+    refreshTree()
+    void refreshGitState()
+  }, [refreshTree, refreshGitState])
 
   return (
     <div
@@ -1731,9 +1832,9 @@ export function CodeWorkspace() {
         <GitSidePanel
           root={root}
           onViewDiff={(p, s) => void handleViewGitDiff(p, s)}
-          onStatusChanged={handleGitStatusChanged}
-          onTreeRefresh={refreshTree}
+          onTreeRefresh={handleGitTreeChanged}
           onOpenRepo={() => void openProject()}
+          onOpenWorkspace={() => setActiveTab('git')}
         />
       ) : sidebarView === 'search' ? (
         <SearchSidePanel
@@ -1905,6 +2006,20 @@ export function CodeWorkspace() {
               </span>
             </div>
           )}
+          {codeTeamCount > 0 && (
+            <div
+              role="tab"
+              tabIndex={0}
+              aria-selected={activeTab === 'territory'}
+              className={`cdx-code__tab cdx-code__tab--browser ${activeTab === 'territory' ? 'active' : ''}`}
+              onClick={() => setActiveTab('territory')}
+              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setActiveTab('territory') } }}
+              title="Agent Territory: the subagent teams working in this project"
+            >
+              <Users size={12} />
+              <span className="cdx-code__tab-name">Agent Territory ({codeTeamCount})</span>
+            </div>
+          )}
           {/* Bulk tab actions: a long agent run opens dozens of tabs — one click
               back to one tab (dirty tabs still confirm first, see close helpers). */}
           {openFiles.length > 1 && (
@@ -1936,8 +2051,10 @@ export function CodeWorkspace() {
             {activeTab === 'browser'
               ? 'Agent Browser'
                 : activeTab === 'git'
-                  ? `Git Changes (${gitStatus?.branch || 'HEAD'})`
-                  : activeTab === 'diff' && diff
+                  ? `Git · ${gitStatus?.branch || 'HEAD'}`
+                  : activeTab === 'territory'
+                    ? 'Agent Territory'
+                    : activeTab === 'diff' && diff
                     ? `${basename(diff.path)} — agent changes`
                     : activePath ? basename(activePath) : 'No file'}
             {activeTab === 'file' && dirty && <span className="cdx-code__dirty" aria-label="Unsaved changes" />}
@@ -1991,16 +2108,15 @@ export function CodeWorkspace() {
         <div className="cdx-code__editor">
           {activeTab === 'browser' ? (
             <BrowserView workspace="code" />
-          ) : activeTab === 'git' && gitStatus ? (
-            <GitPane
-              branch={gitStatus.branch}
-              clean={gitStatus.clean}
-              files={gitStatus.files}
-              onRefresh={() => void loadGitStatus()}
-              onRestoreAll={() => void handleGitRestoreAll()}
-              onViewDiff={(p, s) => void handleViewGitDiff(p, s)}
-              onRestoreFile={(f) => void handleGitRestoreFile(f)}
+          ) : activeTab === 'git' ? (
+            <GitWorkspace
+              root={root}
+              onRepoChanged={handleGitTreeChanged}
+              onOpenProject={(p) => void switchToPath(p)}
+              onOpenFile={(p) => void openFile(p)}
             />
+          ) : activeTab === 'territory' ? (
+            <AgentTerritory key={territoryTeamId ?? 'auto'} workspace="code" initialTeamId={territoryTeamId} />
           ) : activeTab === 'files' && fileCtrl.file ? (
             <FileViewerPane file={fileCtrl.file} onClose={fileCtrl.close} workspace="code" />
           ) : activeTab === 'whiteboard' ? (
@@ -2149,6 +2265,7 @@ export function CodeWorkspace() {
         onMouseDown={(e) => startResize('agent', e)}
       />
       <aside className="cdx-code__agent">
+        <SubagentFocusSwitch workspace="code" onOpenFile={revealAgentFile} onShowDiff={showAgentDiff}>
         <header className="cdx-code__agent-head">
           <Bot size={14} />
           <span>Agent</span>
@@ -2242,9 +2359,25 @@ export function CodeWorkspace() {
                 supportsReasoning={provider.supportsReasoning}
                 efforts={provider.efforts}
                 activity={agentActivity}
+                gitTarget={{
+                  root,
+                  loading: gitLoading,
+                  branches: gitBranches,
+                  worktrees: gitWorktrees,
+                  ahead: gitAheadBehind.ahead,
+                  behind: gitAheadBehind.behind,
+                  upstream: gitAheadBehind.upstream || undefined,
+                  onCheckoutBranch: (name) => void gitCheckoutBranch(name),
+                  onSwitchWorktree: (path) => void switchToPath(path),
+                  onCreateBranch: (name) => void gitCreateBranch(name),
+                  onCreateWorktree: (name, base) => void gitCreateWorktree(name, base),
+                  onRefresh: () => refreshGitState(),
+                  busy: gitBusy
+                }}
               />
             </div>
         </>
+        </SubagentFocusSwitch>
       </aside>
     </div>
   )

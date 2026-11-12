@@ -65,8 +65,15 @@ import { CONTACT_ERROR_MESSAGE, contactStopNotice } from './contactMessages'
 import { swallow } from '@shared/swallow'
 import { deriveReplyStyle, renderReplyStyleBlock } from '@shared/replyStyle'
 import { extractMentionJids, formatGroupRoster } from './messaging/waMentions'
-import { WhatsAppMcpRuntime, isStaleMediaDecline, type WaRuntimeEvent, type WaRuntimeMessage, type WaSendMediaType } from './whatsapp/waRuntime'
-import { authorOf, type WaAuthor, type WhatsAppStoreReader, type WaStoreMessage } from './whatsapp/waStore'
+import {
+  HEARTBEAT_STALE_MS,
+  WhatsAppMcpRuntime,
+  isStaleMediaDecline,
+  type WaRuntimeEvent,
+  type WaRuntimeMessage,
+  type WaSendMediaType
+} from './whatsapp/waRuntime'
+import { archiveOver, authorOf, type WaArchive, type WaAuthor, type WhatsAppStoreReader, type WaStoreMessage } from './whatsapp/waStore'
 import {
   TurnProbeLog,
   emptyProbe,
@@ -100,6 +107,16 @@ import { captureFromTurn } from './whatsapp/capturePass'
 import { alreadyCaptured, nextCaptureCursor } from './whatsapp/captureCursor'
 import { computeDisplay as computeContactDisplay, isNumericName, keptRealName } from './whatsapp/contactRegistry'
 import { tokenService } from '../provider/TokenService'
+import type { WhatsAppMasterService } from './whatsapp/master/WhatsAppMasterService'
+import { groupDecision, replyApprovalReason, sendHash } from './whatsapp/master/policies'
+import {
+  WA_MASTER_CONVERSATION_ID,
+  type WaMasterSnapshot,
+  type WaWorker,
+  type WaWorkerDetail,
+  type WaWorkerTask
+} from '@shared/waMaster'
+import { buildMasterTurnPrompt, buildWorkerTaskPrompt } from './whatsapp/master/masterPrompts'
 
 const log = createLogger('whatsapp')
 
@@ -209,6 +226,13 @@ export interface WhatsAppBridgeDeps {
    *  Absent in tests; absent values simply skip book writes (no-op). */
   memoryBook?: MemoryBookService
   /**
+   * The WhatsApp MASTER (worker registry, instruction hierarchy, tasks, relays,
+   * approvals, timeline). When present every chat gets ONE durable personal
+   * worker whose lifecycle the bridge reports at each turn, and the master's
+   * standing instructions ride every worker turn. Absent in older tests (no-op).
+   */
+  master?: WhatsAppMasterService
+  /**
    * Unified-ingestion entry point (E1, §4 + §8). When provided by the
    * composition root, every inbound/outbound message archived to the WhatsApp
    * store is ALSO archived (complete, untruncated) into the canonical
@@ -252,6 +276,18 @@ export interface WhatsAppBridgeDeps {
     }): string
   }
 }
+
+/** Outcome of an owner-authorized lane task (master task / relay / master chat). */
+export interface OwnerTaskResult {
+  status: 'done' | 'error' | 'timeout'
+  /** The agent's final text — a report to the master, never sent to a contact. */
+  text: string
+  error?: string
+  taskId?: string
+}
+
+/** Upper bound for one owner-authorized lane task before it is cancelled. */
+const OWNER_TASK_TIMEOUT_MS = 15 * 60_000
 
 /** What the bridge knows about the turn currently running in a chat. Tools read
  *  it to act on "the message I am answering" and "the person who wrote it". */
@@ -306,6 +342,8 @@ export class WhatsAppBridge implements IWhatsAppService {
   // Per-JID serialization lanes + in-flight task bookkeeping.
   private readonly lanes = new Map<string, Promise<void>>()
   private readonly taskChat = new Map<string, string>()
+  /** Last reply hash delivered per chat — the duplicate-response guard. */
+  private readonly lastReplyHash = new Map<string, { hash: string; at: number }>()
   private readonly taskBuf = new Map<string, string>()
   private readonly taskResolve = new Map<string, () => void>()
   private readonly taskThinking = new Map<string, { id: string; jid: string }>()
@@ -319,6 +357,8 @@ export class WhatsAppBridge implements IWhatsAppService {
   private activeEnabled = false
   private warnedEmptyAllowlist = false
   private lastHealthKey = ''
+  private lastHealthStatus: WhatsAppStatus | '' = ''
+  private lastHealthEmitAt = 0
   /**
    * Liveness proof for the `ChannelHealth.liveness` evidence (probe 3).
    * Heartbeat = last transport event of any kind (the socket is provably
@@ -327,6 +367,13 @@ export class WhatsAppBridge implements IWhatsAppService {
    */
   private lastTransportAt = 0
   private lastInboundAt = 0
+  /** SUPERVISED liveness from the Go bridge heartbeat (every 20 s): the process
+   *  is alive AND reports its own socket state. Absent on an older bridge build. */
+  private heartbeatSupervised = false
+  private lastHeartbeatAt = 0
+  private socketConnected: boolean | undefined
+  /** Why the transport is degraded right now ('' = no known problem). */
+  private healthDetail = ''
   private reconnectCount = 0
   private backfilling = false
   private lastBackfillAt = 0
@@ -427,6 +474,19 @@ export class WhatsAppBridge implements IWhatsAppService {
       : join(workspaceRootDirs(homedir()).whatsapp, perUserSubdir('whatsapp', resolved))
   }
 
+  /** The master console's private workspace folder (~/.codexa/workspaces/whatsapp/wa-master). */
+  masterFolder(): string {
+    return this.chatFolder(WA_MASTER_CONVERSATION_ID)
+  }
+
+  async ensureMasterDir(): Promise<void> {
+    try {
+      await mkdir(this.masterFolder(), { recursive: true })
+    } catch (err) {
+      swallow(err, 'whatsapp.master_dir_mkdir_failed')
+    }
+  }
+
   /** The owner's name as the agent should use it: his saved profile first, then
    *  his WhatsApp push name. */
   ownerName(): string {
@@ -451,6 +511,7 @@ export class WhatsAppBridge implements IWhatsAppService {
   // ── lifecycle ──────────────────────────────────────────────────────────────
   async start(): Promise<void> {
     this.activeEnabled = this.config.get().whatsapp.enabled
+    await this.ensureMasterDir()
     this.loadPersistedContacts()
     this.loadPersistedOutbound()
     // WhatsApp proxy (R1d): restart must resurrect the sender→wa_id map from
@@ -740,6 +801,8 @@ export class WhatsAppBridge implements IWhatsAppService {
         break
       case 'connected':
         this.qr = undefined
+        this.healthDetail = ''
+        this.socketConnected = true
         this.me = { jid: normalizeJid(e.jid), name: e.pushName?.trim() || 'WhatsApp' }
         this.meLid = e.lid ? normalizeJid(e.lid) : undefined
         if (this.statusValue !== 'connected') {
@@ -760,7 +823,65 @@ export class WhatsAppBridge implements IWhatsAppService {
         if (this.statusValue === 'connected') this.setStatus('connecting')
         break
       case 'process_exit':
+        this.heartbeatSupervised = false
+        this.socketConnected = undefined
         if (this.activeEnabled && this.statusValue === 'connected') this.setStatus('connecting')
+        break
+      case 'heartbeat': {
+        const wasSupervised = this.heartbeatSupervised
+        this.heartbeatSupervised = true
+        this.lastHeartbeatAt = Date.now()
+        const prev = this.socketConnected
+        this.socketConnected = e.connected
+        if (e.connected && this.healthDetail.startsWith('socket')) this.healthDetail = ''
+        if (!e.connected && e.loggedIn && this.statusValue === 'connected') {
+          this.healthDetail = 'socket not connected — whatsmeow is reconnecting'
+          this.setStatus('connecting')
+        } else if (e.connected && e.loggedIn && this.statusValue === 'connecting' && this.me) {
+          // Auto-reconnect succeeded without a fresh Connected event reaching us.
+          this.setStatus('connected')
+        } else if (prev !== e.connected || !wasSupervised) {
+          this.healthChanged()
+        } else {
+          // Unchanged: keep the cached liveness fresh (re-emits ≤ once a minute).
+          this.publishHealth(true)
+        }
+        break
+      }
+      case 'connection': {
+        this.withMaster('connection', (m) => m.record('connection', `${e.state}${e.detail ? ` — ${e.detail}` : ''}`))
+        if (e.state === 'keepalive_restored') {
+          this.healthDetail = ''
+          if (this.statusValue === 'connecting' && this.me) this.setStatus('connected')
+          else this.healthChanged()
+          break
+        }
+        this.healthDetail =
+          e.state === 'stream_replaced'
+            ? 'another session with the same device keys took over — restarting the bridge'
+            : e.state === 'temporary_ban'
+              ? `WhatsApp temporarily banned this device (${e.detail})`
+              : e.state === 'client_outdated'
+                ? 'WhatsApp rejected the bridge version — update needed'
+                : e.state === 'connect_failure'
+                  ? `connect failure (${e.detail}) — restarting the bridge`
+                  : `${e.state.replace(/_/g, ' ')}${e.detail ? ` (${e.detail})` : ''}`
+        if (this.statusValue === 'connected' && e.state !== 'stream_error') this.setStatus('connecting')
+        else this.healthChanged()
+        break
+      }
+      case 'stalled':
+        this.healthDetail = `bridge restarted by the liveness watchdog: ${e.reason}`
+        this.withMaster('connection', (m) => m.record('connection', this.healthDetail))
+        reportError(this.bus, {
+          code: 'whatsapp.transport_stalled',
+          source: 'whatsapp',
+          severity: 'warning',
+          userMessage: `WhatsApp stopped responding (${e.reason}); the bridge is being restarted automatically.`,
+          recoverable: true
+        })
+        if (this.statusValue === 'connected') this.setStatus('connecting')
+        else this.healthChanged()
         break
       case 'history_synced':
         // One serialized pass (not three racing ones): contacts first so the
@@ -792,6 +913,7 @@ export class WhatsAppBridge implements IWhatsAppService {
   private async onConnected(): Promise<void> {
     this.flushOutbound()
     await this.runStoreSync('connected')
+    this.ensureWorkersForKnownChats()
     void this.deepHistorySync()
     void this.sweepRecentMedia().catch((err) => log.warn('whatsapp media auto-download sweep failed', err))
   }
@@ -1141,22 +1263,13 @@ export class WhatsAppBridge implements IWhatsAppService {
       // TAKEOVER: the owner was talking to Codexa, not stepping into the
       // conversation, so auto-reply must not go on cooldown.
       if (text && this.tryOwnerCommand(jid, text)) return
-      // OWNER INSTRUCTION: the owner tagging the agent inside a DM ("@jarvis tell
-      // her the price is 400") — or in his own "Message yourself" chat — is him
-      // talking TO the agent, not taking the conversation over. Run a turn that
-      // knows the words are the owner's, instead of going silent for 5 minutes.
-      const wa = this.config.get().whatsapp
-      const directive = text ? parseAgentDirective(text, (wa.agentTag ?? '').trim(), false) : null
-      if (directive?.mentioned && !directive.hold && wa.enabled && wa.autoReply && !this.quarantined.has(jid)) {
-        this.emitMessage(
-          { jid, direction: 'outbound', text, createdAt: evt.timestamp || Date.now(), authorKind: 'owner' },
-          evt.id
-        )
-        this.takeoverUntil.delete(jid)
-        const request = directive.cleaned || text
-        this.runOnLane(jid, () => this.process(jid, request, evt, { ownerInstruction: true }), text)
-        return
-      }
+      // NO MENTION HANDLING IN 1:1 CHATS. The agent tag ("@jarvis …") is the GROUP
+      // summon. It used to also fire here — the owner's "@jarvis tell her…" in a
+      // personal chat ran an agent turn the contact could see — which is exactly
+      // the group behaviour leaking into DMs. An owner-typed message in a DM is
+      // the owner taking the conversation over; to direct a contact's worker he
+      // uses the WhatsApp master (desktop) instead. Enforced HERE, server-side,
+      // regardless of what any UI offers.
       if (text) {
         this.takeoverUntil.set(jid, Date.now() + TAKEOVER_COOLDOWN_MS)
         this.emitMessage(
@@ -1222,9 +1335,73 @@ export class WhatsAppBridge implements IWhatsAppService {
       logEvent('whatsapp', 'inbound.skipped', { jid: redactJid(jid), reason: 'duplicate' }, 'info')
       return
     }
+    // ONE durable personal worker per contact — created on first contact,
+    // reused forever after (stable id, survives restarts).
+    this.touchWorker(jid, 'dm', this.contactMap.get(jid)?.name || evt.senderName)
     // The raw text goes to the turn (the envelope renders the media note itself);
     // the combined text is what a dead letter keeps.
     this.runOnLane(jid, () => this.process(jid, text ?? '', evt), promptText)
+  }
+
+  // ── personal workers (master registry) ──────────────────────────────────────
+  /**
+   * Resolve (or create, exactly once) the chat's personal worker and attach its
+   * archive coverage on creation. No-op without a master. Never throws: worker
+   * bookkeeping must not stop a message from being answered.
+   */
+  private touchWorker(jid: string, kind: 'dm' | 'group', name?: string): void {
+    const master = this.deps.master
+    if (!master || !jid || jid === WA_MASTER_CONVERSATION_ID) return
+    try {
+      const { created, worker } = master.ensureWorker(jid, { kind, name: name?.trim() || '', paused: this.paused.has(jid) })
+      if (created || worker.status === 'hydrating' || worker.status === 'initializing') {
+        master.markHydrated(jid, this.archiveCount(jid))
+      }
+    } catch (err) {
+      swallow(err, 'whatsapp.worker_touch_failed', { kind }, 'warn')
+    }
+  }
+
+  /** One personal worker for every chat the bridge already knows (idempotent). */
+  private ensureWorkersForKnownChats(): void {
+    for (const c of this.contactMap.values()) {
+      if (isBroadcastJid(c.jid) || c.jid === WA_MASTER_CONVERSATION_ID) continue
+      this.touchWorker(c.jid, c.kind === 'group' ? 'group' : 'dm', c.name)
+    }
+  }
+
+  /** Messages the complete archive holds for one chat (Go store, else local mirror). */
+  private archiveCount(jid: string): number {
+    try {
+      const n = this.reader?.countMessages(jid) ?? 0
+      if (n > 0) return n
+      return this.store?.listMessages(jid).length ?? 0
+    } catch {
+      return 0
+    }
+  }
+
+  /** Master bookkeeping wrapper — failures are logged, never thrown into a turn. */
+  private withMaster(label: string, fn: (m: WhatsAppMasterService) => void): void {
+    const master = this.deps.master
+    if (!master) return
+    try {
+      fn(master)
+    } catch (err) {
+      swallow(err, `whatsapp.master_${label}_failed`, {}, 'warn')
+    }
+  }
+
+  /** The master's directive block for a worker's turn ('' when none / no master). */
+  private workerDirectives(jid: string): string {
+    const master = this.deps.master
+    if (!master) return ''
+    try {
+      return master.directivesFor(jid, this.ownerName()).text
+    } catch (err) {
+      swallow(err, 'whatsapp.master_directives_failed', {}, 'warn')
+      return ''
+    }
   }
 
   private onGroupMessage(evt: WaRuntimeMessage): void {
@@ -1309,13 +1486,47 @@ export class WhatsAppBridge implements IWhatsAppService {
           ? '(they tagged you with _resume — you are active in this group again; acknowledge briefly)'
           : '(they tagged you without a message — greet briefly and ask what they need)')
       void this.refreshGroupInfo(gjid)
+      this.touchWorker(gjid, 'group', evt.chatName || this.contactMap.get(gjid)?.name)
       this.enqueueGroup(gjid, request, who, text || request, evt, 'mentioned')
       return
     }
 
-    if (!active || fromMe) return
+    // Not tagged and not natively mentioned. A participant REPLYING to one of the
+    // agent's own messages in a group where the owner activated it is still
+    // talking to the agent. Anything else is the group's own conversation: under
+    // the default 'mention-only' policy it never produces an agent turn at all —
+    // the agent used to see (and answer) every message once activated, which is
+    // where its unrelated group replies came from.
+    const replyToAgent = !fromMe && active && this.quotesAgentMessage(gjid, evt.quotedId)
+    const decision = groupDecision({
+      policy: wa.groupResponsePolicy ?? 'mention-only',
+      addressed: false,
+      replyToAgent,
+      fromOwner: fromMe,
+      active
+    })
+    if (decision === 'ignore') {
+      logEvent('whatsapp', 'group.ignored', { jid: redactJid(gjid), reason: active ? 'not_addressed' : 'held' }, 'debug')
+      return
+    }
     void this.refreshGroupInfo(gjid)
-    this.enqueueGroup(gjid, text, who, text || `[${media ?? 'message'}]`, evt, 'ambient')
+    this.touchWorker(gjid, 'group', evt.chatName || this.contactMap.get(gjid)?.name)
+    this.enqueueGroup(gjid, text, who, text || `[${media ?? 'message'}]`, evt, decision === 'respond' ? 'mentioned' : 'ambient')
+  }
+
+  /** Does `quotedId` name a message the AGENT sent in this chat? Read from the
+   *  synced store's `origin` (survives restarts), else the local mirror. */
+  private quotesAgentMessage(chatJid: string, quotedId?: string): boolean {
+    const id = (quotedId ?? '').trim()
+    if (!id) return false
+    try {
+      const m = this.reader?.getMessage(chatJid, id)
+      if (m) return authorOf(m) === 'agent'
+      const local = this.store?.listMessages(chatJid) ?? []
+      return local.some((r) => r.waId === id && (r.authorKind === 'agent' || r.byAgent === true))
+    } catch {
+      return false
+    }
   }
 
   /**
@@ -1377,9 +1588,10 @@ export class WhatsAppBridge implements IWhatsAppService {
     sender: string,
     original: string,
     evt: WaRuntimeMessage | undefined,
-    engagement: 'mentioned' | 'ambient'
+    engagement: 'mentioned' | 'ambient',
+    opts: { ownerDesktop?: boolean } = {}
   ): void {
-    this.runOnLane(groupJid, () => this.processGroup(groupJid, request, sender, evt, engagement), original)
+    this.runOnLane(groupJid, () => this.processGroup(groupJid, request, sender, evt, engagement, opts), original)
   }
 
   /** Per-JID FIFO lane: same contact serializes, different contacts parallelize. */
@@ -1441,6 +1653,7 @@ export class WhatsAppBridge implements IWhatsAppService {
           this.probes.begin(jid, '', this.gateContext('dm', 'contact', isJidAllowed(wa, jid), true)),
           reason
         )
+        this.withMaster('skip', (m) => m.noteSkipped(jid, reason.replace(/_/g, ' '), text))
       }
       return
     }
@@ -1462,6 +1675,7 @@ export class WhatsAppBridge implements IWhatsAppService {
         this.probes.begin(jid, '', this.gateContext('dm', 'contact', false, true)),
         'not_allowlisted'
       )
+      this.withMaster('skip', (m) => m.noteSkipped(jid, 'not on the allowlist', text))
       return
     }
 
@@ -1523,6 +1737,7 @@ export class WhatsAppBridge implements IWhatsAppService {
       // "short" or for "sounds like Om".
       contactStyle: ownerTurn ? '' : this.replyStyleBlock(jid, contactName),
       depth: wa.dmContextDepth ?? 40,
+      masterDirectives: this.workerDirectives(jid),
       ...(recentMedia.labels.length > 0 ? { recentMedia: recentMedia.labels } : {}),
       ...(ownerTurn ? { engagement: 'owner-instruction' as const } : {})
     })
@@ -1533,6 +1748,9 @@ export class WhatsAppBridge implements IWhatsAppService {
         ? { attachments: (media.attachment ? [media.attachment] : []).concat(recentMedia.attachments) }
         : {})
     })
+    this.withMaster('begin', (m) =>
+      m.beginTurn(jid, { agentTaskId: taskId, inbound: forAgent, ...(evt?.timestamp ? { at: evt.timestamp } : {}), source: ownerTurn ? 'owner' : 'contact' })
+    )
     const dmOrigin: 'contact' | 'owner' | 'owner-instruction' = ownerTurn
       ? opts.ownerInstruction
         ? 'owner-instruction'
@@ -1571,6 +1789,8 @@ export class WhatsAppBridge implements IWhatsAppService {
     engagement?: 'mentioned' | 'ambient' | 'owner-instruction'
     /** Recent on-disk media of this chat to name in the turn. */
     recentMedia?: Array<{ id: string; label: string }>
+    /** The master's standing instructions for this chat's worker ('' = none). */
+    masterDirectives?: string
   }): string {
     const { jid, evt } = input
     const ownerName = this.ownerName()
@@ -1636,7 +1856,11 @@ export class WhatsAppBridge implements IWhatsAppService {
       memberCards: input.memberCards,
       contactStyle: input.contactStyle,
       ownerVoice: this.ownerVoiceBlock(jid, ownerName),
-      ...(input.recentMedia && input.recentMedia.length > 0 ? { recentMedia: input.recentMedia } : {})
+      ...(input.recentMedia && input.recentMedia.length > 0 ? { recentMedia: input.recentMedia } : {}),
+      ...(input.masterDirectives ? { masterDirectives: input.masterDirectives } : {}),
+      // The worker can always reach its chat's COMPLETE archive (any date) with
+      // whatsapp_search_history — the seed above is a window, not the memory.
+      historySearch: true
     })
   }
 
@@ -1645,7 +1869,8 @@ export class WhatsAppBridge implements IWhatsAppService {
     request: string,
     sender: string,
     evt: WaRuntimeMessage | undefined,
-    engagement: 'mentioned' | 'ambient'
+    engagement: 'mentioned' | 'ambient',
+    opts: { ownerDesktop?: boolean } = {}
   ): Promise<void> {
     const wa = this.config.get().whatsapp
     // A gate drop means this turn produced no probe: mark skip explicitly.
@@ -1653,6 +1878,9 @@ export class WhatsAppBridge implements IWhatsAppService {
       markProbeSkipped(
         this.probes.begin(groupJid, '', this.gateContext('group', evt?.fromMe ? 'owner' : 'contact', isJidAllowed(wa, groupJid), evt?.fromMe !== true)),
         !wa.autoReply ? 'autoreply_off' : this.paused.has(groupJid) ? 'paused' : 'quarantined'
+      )
+      this.withMaster('skip', (m) =>
+        m.noteSkipped(groupJid, !wa.autoReply ? 'auto-reply off' : this.paused.has(groupJid) ? 'paused' : 'quarantined', request)
       )
       return
     }
@@ -1684,7 +1912,9 @@ export class WhatsAppBridge implements IWhatsAppService {
     const spokenReq = evt ? await this.transcribeInboundVoice(evt) : null
     const effectiveReq = spokenReq ? `[voice message, transcribed] ${spokenReq}` : request
     const clampedReq = effectiveReq.length > MAX_INBOUND_CHARS ? effectiveReq.slice(0, MAX_INBOUND_CHARS) : effectiveReq
-    const fromOwner = evt?.fromMe === true
+    // The owner typing in the Codexa desktop composer has no WhatsApp event (his
+    // send's echo is suppressed) — `ownerDesktop` carries that proof instead.
+    const fromOwner = evt?.fromMe === true || opts.ownerDesktop === true
     const senderJid = fromOwner ? (this.me?.jid ?? '') : normalizeJid(evt?.sender || '')
     const turnSender: WaTurnSender = {
       name: fromOwner ? this.ownerName() : sender,
@@ -1721,6 +1951,7 @@ export class WhatsAppBridge implements IWhatsAppService {
       roster,
       ...(memberCards ? { memberCards } : {}),
       engagement,
+      masterDirectives: this.workerDirectives(groupJid),
       ...(recentMedia.labels.length > 0 ? { recentMedia: recentMedia.labels } : {})
     })
 
@@ -1731,6 +1962,14 @@ export class WhatsAppBridge implements IWhatsAppService {
         ? { attachments: (media.attachment ? [media.attachment] : []).concat(recentMedia.attachments) }
         : {})
     })
+    this.withMaster('begin', (m) =>
+      m.beginTurn(groupJid, {
+        agentTaskId: taskId,
+        inbound: `${turnSender.name}: ${effectiveReq}`,
+        ...(evt?.timestamp ? { at: evt.timestamp } : {}),
+        source: fromOwner ? 'owner' : 'contact'
+      })
+    )
     this.probes.begin(
       groupJid,
       taskId,
@@ -2200,7 +2439,7 @@ export class WhatsAppBridge implements IWhatsAppService {
   async fetchMedia(
     chatJid: string,
     messageId: string,
-    hint: { kind?: string; filename?: string; force?: boolean } = {}
+    hint: { kind?: string; filename?: string; force?: boolean; chatScoped?: boolean } = {}
   ): Promise<{
     path: string
     relPath?: string
@@ -2213,56 +2452,69 @@ export class WhatsAppBridge implements IWhatsAppService {
     if (!messageId) return null
     const jid = normalizeJid(chatJid)
     const row = hint.kind ? null : (this.reader?.getMessage(jid, messageId) ?? null)
+    // A worker's tool call (chatScoped) may fetch only media that is in THIS chat's
+    // own archive. The Go side resolves a message id without its chat, so an id from
+    // another chat would otherwise download that chat's file into this one. The
+    // owner's own media view is not scoped this way.
+    if (hint.chatScoped && !row) return null
     const kind = (hint.kind || row?.mediaType || '').toLowerCase()
     const safeMsgId = messageId.replace(/[^\w-]/g, '_')
     const prefix = `${safeMsgId}_`
 
-    // 1. Check if already downloaded and maintained in this chat's folder
+    // 1. Check if already downloaded and maintained in this chat's folder (or alias LID/phone folder)
     if (this.deps.chatDir) {
-      const dir = join(this.chatFolder(jid), 'media')
-      try {
-        const entries = await readdir(dir).catch(() => [])
-        const existing = entries.find((e) => e.startsWith(prefix))
-        if (existing) {
-          const target = join(dir, existing)
-          const st = await stat(target).catch(() => null)
-          if (st && st.size > 0) {
-            const name = existing.slice(prefix.length) || hint.filename || row?.filename || existing
-            const path = target
-            const relPath = `media/${existing}`
-            const size = st.size
-            let preview: string | undefined
-            let previewMime: string | undefined
-            if (size > 0 && size <= MAX_INBOUND_MEDIA_BYTES) {
-              if (kind === 'image') {
-                const mime = guessMime(name, true)
-                preview = `data:${mime};base64,${(await readFile(path)).toString('base64')}`
-                previewMime = mime
-              } else if (kind === 'sticker' || kind === 'gif' || kind === 'video') {
-                const still = await extractStillFrame(path)
-                if (still) {
-                  preview = `data:image/png;base64,${still.toString('base64')}`
-                  previewMime = 'image/png'
-                } else if (kind === 'sticker') {
-                  preview = `data:image/webp;base64,${(await readFile(path)).toString('base64')}`
-                  previewMime = 'image/webp'
+      const candidateJids = [jid]
+      const contact = this.contactMap.get(jid) || [...this.contactMap.values()].find((c) => c.lid === jid || c.jid === jid)
+      if (contact?.lid && normalizeJid(contact.lid) !== jid) candidateJids.push(normalizeJid(contact.lid))
+      if (contact?.jid && normalizeJid(contact.jid) !== jid) candidateJids.push(normalizeJid(contact.jid))
+
+      for (const candJid of candidateJids) {
+        const dir = join(this.chatFolder(candJid), 'media')
+        try {
+          const entries = await readdir(dir).catch(() => [])
+          const existing = entries.find((e) => e.startsWith(prefix))
+          if (existing) {
+            const target = join(dir, existing)
+            const st = await stat(target).catch(() => null)
+            if (st && st.size > 0) {
+              const name = existing.slice(prefix.length) || hint.filename || row?.filename || existing
+              const path = target
+              const relPath = `media/${existing}`
+              const size = st.size
+              let preview: string | undefined
+              let previewMime: string | undefined
+              if (size > 0 && size <= MAX_INBOUND_MEDIA_BYTES) {
+                if (kind === 'image') {
+                  const mime = guessMime(name, true)
+                  preview = `data:${mime};base64,${(await readFile(path)).toString('base64')}`
+                  previewMime = mime
+                } else if (kind === 'sticker' || kind === 'gif' || kind === 'video') {
+                  const still = await extractStillFrame(path)
+                  if (still) {
+                    preview = `data:image/png;base64,${still.toString('base64')}`
+                    previewMime = 'image/png'
+                  } else if (kind === 'sticker') {
+                    preview = `data:image/webp;base64,${(await readFile(path)).toString('base64')}`
+                    previewMime = 'image/webp'
+                  }
                 }
               }
+              return { path, relPath, name, kind, size, ...(preview ? { preview, previewMime } : {}) }
             }
-            return { path, relPath, name, kind, size, ...(preview ? { preview, previewMime } : {}) }
           }
+        } catch {
+          /* proceed to next candidate */
         }
-      } catch {
-        /* proceed to network download */
       }
     }
 
-    if (!hint.force && this.isMediaFailed(jid, messageId)) {
+    const forceFetch = Boolean(hint.force || hint.chatScoped)
+    if (!forceFetch && this.isMediaFailed(jid, messageId)) {
       return null
     }
 
     if (!this.runtime) return null
-    const src = await this.runtime.download(messageId, jid, hint.force)
+    const src = await this.runtime.download(messageId, jid, forceFetch)
     if (!src) return null
     const name = basename(hint.filename || row?.filename || src)
     let path = src
@@ -2450,6 +2702,9 @@ export class WhatsAppBridge implements IWhatsAppService {
   // ── agent reply → outbound ─────────────────────────────────────────────────
   private onAgentEvent(ev: AgentEvent): void {
     if (!('taskId' in ev)) return
+    // Owner-authorized lane tasks (see runOwnerTask) are never in `taskChat`, so
+    // they fall through here untouched: their final text is a report to the
+    // master, never a message to the contact.
     const jid = this.taskChat.get(ev.taskId)
     if (jid === undefined) return
     const probe = this.probes.findByTaskId(ev.taskId)
@@ -2531,18 +2786,29 @@ export class WhatsAppBridge implements IWhatsAppService {
       const buffered = (this.taskBuf.get(taskId) ?? '').trim()
       const finalText = buffered || contactStopNotice(ev.reason) || ''
       this.recordTurnSuccess(jid)
+      // RESPONSE VALIDATION before anything reaches the contact: suppress an
+      // exact repeat of the previous reply, and HOLD a reply that would commit
+      // the owner (money, purchase, signature, banking data) for his approval.
+      const verdict = isNoReply(finalText) ? ({ action: 'send' } as const) : this.validateReply(jid, finalText)
       if (probe) {
-        probe.delivered = isNoReply(finalText) ? false : true
+        probe.delivered = isNoReply(finalText) || verdict.action !== 'send' ? false : true
         markProbeTerminal(probe, 'done')
         drainPendingTools(probe)
       }
-      void this.deliverReply(taskId, jid, finalText).finally(() => {
+      const delivery =
+        verdict.action === 'send'
+          ? this.deliverReply(taskId, jid, finalText)
+          : this.withholdReply(taskId, jid, finalText, verdict.action, verdict.reason)
+      void delivery.finally(() => {
+        const decision = verdict.action === 'hold' ? 'held' : verdict.action === 'silent' || isNoReply(finalText) ? 'silent' : 'replied'
+        this.withMaster('end', (m) => m.endTurn(jid, { decision, ...(decision === 'replied' ? { response: finalText } : {}) }))
+        if (decision === 'replied') this.lastReplyHash.set(jid, { hash: sendHash(jid, finalText), at: Date.now() })
         // After the reply is actually delivered, run a lightweight extraction
         // that distills durable facts about the counterparty. Fire-and-forget —
         // a failed extraction never blocks anything and logs its own reason.
         // High-water (`wa_capture_cursor`) skips an already-captured waId so a
         // double-done / restart cannot re-LLM the same inbound turn.
-        if (!isNoReply(finalText) && this.deps.provider && this.deps.identity) {
+        if (decision === 'replied' && this.deps.provider && this.deps.identity) {
           const userLine = this.taskOriginal.get(taskId) ?? ''
           const turn = this.turnInfo.get(normalizeJid(jid))
           const waId = turn?.messageId
@@ -2580,7 +2846,69 @@ export class WhatsAppBridge implements IWhatsAppService {
         markProbeTerminal(probe, 'error')
         drainPendingTools(probe)
       }
+      this.withMaster('end', (m) => m.endTurn(jid, { decision: 'error', error: ev.message || 'turn failed' }))
       void this.deliverReply(taskId, jid, CONTACT_ERROR_MESSAGE).finally(() => this.finishTask(taskId))
+    }
+  }
+
+  /**
+   * Decide whether a finished worker reply may be sent as-is. Pure apart from
+   * reading settings and the per-chat last-reply hash.
+   */
+  private validateReply(jid: string, text: string): { action: 'send' } | { action: 'silent' | 'hold'; reason: string } {
+    const last = this.lastReplyHash.get(jid)
+    if (last && last.hash === sendHash(jid, text) && Date.now() - last.at < 10 * 60_000) {
+      return { action: 'silent', reason: 'identical to the previous reply' }
+    }
+    const wa = this.config.get().whatsapp
+    const turn = this.turnInfo.get(jid)
+    // The owner's own instruction (he asked for exactly this) is never held.
+    if (wa.holdSensitiveReplies !== false && this.deps.master && turn && !turn.isOwner) {
+      const reason = replyApprovalReason(text)
+      if (reason) return { action: 'hold', reason }
+    }
+    return { action: 'send' }
+  }
+
+  /** Do NOT send `text`: withdraw the thinking bubble and (hold) park the draft
+   *  in the master's approval queue for the owner. */
+  private async withholdReply(taskId: string, jid: string, text: string, action: 'silent' | 'hold', reason: string): Promise<void> {
+    await this.deliverReply(taskId, jid, '')
+    logEvent('whatsapp', action === 'hold' ? 'reply.held_for_approval' : 'reply.suppressed', { jid: redactJid(jid), reason }, 'info')
+    if (action !== 'hold') return
+    this.withMaster('hold', (m) => {
+      m.holdReply(jid, { inbound: this.taskOriginal.get(taskId) ?? '', draft: text, reason })
+    })
+    reportError(this.bus, {
+      code: 'whatsapp.reply_held',
+      source: 'whatsapp',
+      severity: 'info',
+      userMessage: `A WhatsApp reply to ${this.contactMap.get(jid)?.name ?? 'a contact'} is waiting for your approval (${reason}). Review it in WhatsApp → Master.`,
+      recoverable: true
+    })
+  }
+
+  /**
+   * The owner approved or rejected a held reply. Approval sends the drafted text
+   * as the agent; rejection discards it. Returns the resolved task.
+   */
+  async resolveHeldReply(taskId: string, approve: boolean): Promise<WaWorkerTask | null> {
+    const master = this.deps.master
+    if (!master) return null
+    const task = master.resolveApproval(taskId, approve, 'owner')
+    if (!task) return null
+    if (!approve) return task
+    const draft = (task.result ?? '').trim()
+    if (!draft) return master.updateTask(taskId, { status: 'failed', error: 'held reply had no text' })
+    try {
+      const delivered = await this.send(task.workerJid, this.withSignature(draft))
+      this.lastReplyHash.set(task.workerJid, { hash: sendHash(task.workerJid, draft), at: Date.now() })
+      return master.updateTask(taskId, {
+        status: 'completed',
+        result: delivered ? draft : `${draft}\n(queued — WhatsApp offline, sends on reconnect)`
+      })
+    } catch (err) {
+      return master.updateTask(taskId, { status: 'failed', error: err instanceof Error ? err.message : String(err) })
     }
   }
 
@@ -2621,6 +2949,7 @@ export class WhatsAppBridge implements IWhatsAppService {
         recoverable: true
       })
       this.recordTurnFailure(jid, 'turn stalled (no progress)')
+      this.withMaster('watchdog', (m) => m.endTurn(jid, { decision: 'error', error: 'turn stalled (no progress) — cancelled by the watchdog' }))
       const staleProbe = this.probes.findByTaskId(taskId)
       if (staleProbe) {
         markProbeTerminal(staleProbe, 'watchdog')
@@ -2776,6 +3105,7 @@ export class WhatsAppBridge implements IWhatsAppService {
     this.quarantined.add(jid)
     this.failStreak.delete(jid)
     this.markQuarantined(jid, true)
+    this.withMaster('quarantine', (m) => m.markFailed(jid, 'quarantined after repeated failures — auto-reply held until it recovers'))
     const detail = reason instanceof Error ? reason.message : typeof reason === 'string' ? reason : undefined
     reportError(this.bus, {
       code: 'whatsapp.quarantined',
@@ -2905,13 +3235,352 @@ export class WhatsAppBridge implements IWhatsAppService {
       qr: this.qr,
       me: this.me,
       autoReply: this.config.get().whatsapp.autoReply,
-      contactCount: this.contactMap.size
+      contactCount: this.contactMap.size,
+      health: this.transportHealth(),
+      ...(this.healthDetail ? { healthDetail: this.healthDetail } : {}),
+      ...(this.lastHeartbeatAt > 0 ? { lastHeartbeatAt: this.lastHeartbeatAt } : {})
     }
   }
 
   noteRelaySend(taskId: string, jid: string): void {
     if (!taskId || !jid) return
     this.bus.emit('whatsapp:relay-sent', { taskId, jid: normalizeJid(jid) })
+  }
+
+  // ── master control surface ──────────────────────────────────────────────────
+  get master(): WhatsAppMasterService | undefined {
+    return this.deps.master
+  }
+
+  /** The master snapshot plus the live connection facts only the bridge has. */
+  masterSnapshot(): WaMasterSnapshot | null {
+    const master = this.deps.master
+    if (!master) return null
+    const all = this.contacts()
+    return master.snapshot({
+      connection: this.connectionFacts(),
+      contacts: all.filter((c) => c.kind !== 'group').length,
+      groups: all.filter((c) => c.kind === 'group').length
+    })
+  }
+
+  workerDetail(jid: string): WaWorkerDetail | null {
+    return this.deps.master?.workerDetail(normalizeJid(jid), this.ownerName()) ?? null
+  }
+
+  /** Connection status + transport liveness for the overview (never "healthy" by assumption). */
+  connectionFacts(): WaMasterSnapshot['overview']['connection'] {
+    return {
+      status: this.statusValue,
+      health: this.transportHealth(),
+      ...(this.healthDetail ? { healthDetail: this.healthDetail } : {}),
+      ...(this.lastTransportAt > 0 ? { lastHeartbeatAt: this.lastTransportAt } : {})
+    }
+  }
+
+  /**
+   * Run an OWNER-AUTHORIZED turn — a master task or a workspace relay — on a
+   * chat's own lane. It queues behind (never supersedes) a contact turn already
+   * running there, continues the chat's own session (`whatsapp#<jid>`, its full
+   * history and memory scope) and runs with owner authority. Its final text is a
+   * REPORT returned to the caller and is never delivered to the contact: a worker
+   * messages the contact only through an explicit whatsapp_send_* call.
+   */
+  runOwnerTask(
+    jid: string,
+    prompt: string,
+    opts: { displayText: string; attachments?: ChatAttachment[]; timeoutMs?: number; ownerRelay?: boolean }
+  ): { taskId: Promise<string>; done: Promise<OwnerTaskResult> } {
+    let resolveId!: (id: string) => void
+    let rejectId!: (err: unknown) => void
+    const taskId = new Promise<string>((res, rej) => {
+      resolveId = res
+      rejectId = rej
+    })
+    taskId.catch(() => undefined)
+    let settle!: (r: OwnerTaskResult) => void
+    const done = new Promise<OwnerTaskResult>((res) => {
+      settle = res
+    })
+    const target = jid === WA_MASTER_CONVERSATION_ID ? jid : normalizeJid(jid)
+    this.runOnLane(
+      target,
+      async () => {
+        // Subscribe BEFORE starting: ChatService launches the run before start()
+        // resolves, so a fast `done` would otherwise be missed (and the lane held).
+        let id: string | undefined
+        let buf = ''
+        const early: AgentEvent[] = []
+        let finish!: (r: OwnerTaskResult) => void
+        const finished = new Promise<OwnerTaskResult>((res) => {
+          finish = res
+        })
+        const onEv = (ev: AgentEvent): void => {
+          if (!('taskId' in ev)) return
+          if (id === undefined) {
+            if (early.length < 4000) early.push(ev)
+            return
+          }
+          if (ev.taskId !== id) return
+          if (ev.type === 'text_delta') buf = (buf + ev.text).slice(-20_000)
+          else if (ev.type === 'tool_call') buf = ''
+          else if (ev.type === 'done') finish({ status: 'done', text: buf.trim(), taskId: id })
+          else if (ev.type === 'error') finish({ status: 'error', text: buf.trim(), error: ev.message, taskId: id })
+        }
+        const off = this.bus.on('agent:event', (ev) => onEv(ev as AgentEvent))
+        try {
+          const started = await this.chat.start('whatsapp', prompt, {
+            conversationId: target,
+            displayText: opts.displayText,
+            // Owner authority (the master console) is opt-in. A worker task keeps
+            // its chat's own scope: no owner-wide memory, no other chat.
+            ownerRelay: opts.ownerRelay === true,
+            ...(opts.attachments && opts.attachments.length > 0 ? { attachments: opts.attachments } : {})
+          })
+          id = started.taskId
+        } catch (err) {
+          off()
+          const message = err instanceof Error ? err.message : String(err)
+          rejectId(err)
+          settle({ status: 'error', text: '', error: message })
+          return
+        }
+        resolveId(id)
+        for (const ev of early.splice(0)) onEv(ev)
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const timeout = new Promise<OwnerTaskResult>((res) => {
+          timer = setTimeout(
+            () => res({ status: 'timeout', text: buf.trim(), error: 'did not finish in time', taskId: id }),
+            opts.timeoutMs ?? OWNER_TASK_TIMEOUT_MS
+          )
+          timer.unref?.()
+        })
+        const result = await Promise.race([finished, timeout])
+        if (timer) clearTimeout(timer)
+        off()
+        if (result.status === 'timeout' && id) {
+          try {
+            this.chat.cancel(id)
+          } catch {
+            /* best-effort */
+          }
+        }
+        settle(result)
+      },
+      opts.displayText
+    )
+    return { taskId, done }
+  }
+
+  /**
+   * The owner talking to the WhatsApp MASTER from the desktop. Runs in the
+   * master's own conversation (`whatsapp#wa-master`) with owner authority and the
+   * master tool set; it never reaches a contact unless the master assigns a task.
+   */
+  masterChat(text: string, attachments?: ChatAttachment[]): Promise<{ taskId: string }> {
+    const body = text.trim()
+    if (!body && !(attachments && attachments.length > 0)) return Promise.reject(new Error('Type a message for the master.'))
+    void this.ensureMasterDir()
+    const workers = this.deps.master?.listWorkers() ?? []
+    const prompt = buildMasterTurnPrompt({
+      ownerName: this.ownerName(),
+      text: body,
+      connection: this.statusValue,
+      health: this.transportHealth(),
+      workers: workers.length,
+      waitingApproval: this.deps.master?.pendingApprovals().length ?? 0
+    })
+    const run = this.runOwnerTask(WA_MASTER_CONVERSATION_ID, prompt, {
+      ownerRelay: true,
+      displayText: body || '(attachment)',
+      ...(attachments && attachments.length > 0 ? { attachments } : {})
+    })
+    return run.taskId.then((taskId) => ({ taskId }))
+  }
+
+  /**
+   * The master hands a chat's worker a task ("ask Amit whether he reviewed the
+   * doc"). Persisted first, then run on that chat's lane as an owner-authorized
+   * turn; the returned promise settles with the task's final state.
+   */
+  /**
+   * The master hands a chat's worker a task ("ask Amit whether he reviewed the
+   * doc"). The task is persisted first, then runs on that chat's lane as an
+   * owner-authorized turn that KEEPS the worker's own scope: owner authority is
+   * off, so a task can never reach owner-wide memory or another chat. `started`
+   * resolves with the agent task id; `done` settles with the task row.
+   */
+  assignWorkerTask(
+    jid: string,
+    instruction: string,
+    opts: { origin?: string; relayId?: string; priority?: 'low' | 'normal' | 'high' } = {}
+  ): { task: WaWorkerTask; started: Promise<string>; done: Promise<WaWorkerTask | null> } {
+    const master = this.deps.master
+    if (!master) throw new Error('The WhatsApp master is not available.')
+    const target = normalizeJid(jid)
+    if (!target || target === WA_MASTER_CONVERSATION_ID || isBroadcastJid(target)) {
+      throw new Error('A worker task needs a WhatsApp chat.')
+    }
+    const body = instruction.trim()
+    if (!body) throw new Error('The task is empty.')
+    const contact = this.contactMap.get(target)
+    const group = isGroupJid(target)
+    this.touchWorker(target, group ? 'group' : 'dm', contact?.name)
+    // Directives are read BEFORE the task row exists, so the task never echoes into itself.
+    const directives = this.workerDirectives(target)
+    const task = master.createTask(target, {
+      kind: opts.relayId ? 'relay' : 'message',
+      instruction: body,
+      origin: opts.origin ?? 'master',
+      ...(opts.relayId ? { relayId: opts.relayId } : {}),
+      ...(opts.priority ? { priority: opts.priority } : {})
+    })
+    const prompt = buildWorkerTaskPrompt({
+      ownerName: this.ownerName(),
+      contactName: contact?.name || this.computeDisplay(target),
+      chatJid: target,
+      kind: group ? 'group' : 'dm',
+      taskId: task.id,
+      instruction: body,
+      directives,
+      ...(opts.relayId ? { relayId: opts.relayId } : {})
+    })
+    const run = this.runOwnerTask(target, prompt, { displayText: `[master task] ${body}` })
+    const started = run.taskId
+    void started
+      .then((agentTaskId) => {
+        master.updateTask(task.id, { status: 'running', agentTaskId })
+        master.beginTurn(target, { agentTaskId, inbound: body, source: opts.relayId ? 'relay' : 'master' })
+      })
+      .catch((err) => swallow(err, 'whatsapp.worker_task_start_failed', {}, 'warn'))
+    const done = run.done.then((r) => {
+      const ok = r.status === 'done'
+      master.finishOwnerTask(target, ok ? undefined : r.error ?? r.status)
+      return master.updateTask(
+        task.id,
+        ok
+          ? { status: 'completed', result: r.text || '(the worker finished without a report)' }
+          : { status: 'failed', error: r.error ?? r.status, ...(r.text ? { result: r.text } : {}) }
+      )
+    })
+    return { task, started, done }
+  }
+
+  /**
+   * Run the master console on a relayed request that names no single chat. The
+   * console is owner-facing, so it keeps owner authority (`ownerRelay`).
+   */
+  runMasterTask(prompt: string, opts: { displayText: string }): { started: Promise<string>; done: Promise<OwnerTaskResult> } {
+    const run = this.runOwnerTask(WA_MASTER_CONVERSATION_ID, prompt, { displayText: opts.displayText, ownerRelay: true })
+    run.taskId.catch(() => undefined)
+    return { started: run.taskId, done: run.done }
+  }
+
+  /** The complete archive as the master and workers read it (empty until the store is open). */
+  archive(): WaArchive {
+    return archiveOver(() => this.reader)
+  }
+
+  /** Relay idempotency for a worker's own sends: has this relay already sent `text` to `jid`? */
+  relaySendDuplicate(agentTaskId: string, jid: string, text: string): boolean {
+    const master = this.deps.master
+    if (!master || !agentTaskId) return false
+    const relay = master.relayForAgentTask(agentTaskId)
+    return relay ? master.hasRelaySend(relay.id, normalizeJid(jid), text) : false
+  }
+
+  /** Record a successful send made for a relayed task (see {@link relaySendDuplicate}). */
+  recordRelaySend(agentTaskId: string, jid: string, text: string): void {
+    const master = this.deps.master
+    if (!master || !agentTaskId) return
+    const relay = master.relayForAgentTask(agentTaskId)
+    if (relay) master.noteRelaySend(relay.id, normalizeJid(jid), text)
+  }
+
+  /** Cancel a pending/running master task (a running turn is cancelled too). */
+  cancelWorkerTask(taskId: string): WaWorkerTask | null {
+    const master = this.deps.master
+    const t = master?.getTask(taskId)
+    if (!master || !t) return null
+    if (t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled') return t
+    if (t.agentTaskId) {
+      try {
+        this.chat.cancel(t.agentTaskId)
+      } catch {
+        /* best-effort */
+      }
+    }
+    return master.updateTask(taskId, { status: 'cancelled', error: 'cancelled by the owner' })
+  }
+
+  /**
+   * SAFE restart of one worker: stop its in-flight turn, clear its failure
+   * streak/quarantine and reset its conversation SESSION. The archive (Go store,
+   * transcript, memory book, KG) is untouched; the next turn re-seeds from it.
+   */
+  restartWorker(jid: string): WaWorker | null {
+    const master = this.deps.master
+    if (!master) return null
+    const target = normalizeJid(jid)
+    if (!master.beginRestart(target, 'owner')) return null
+    for (const [taskId, chatJid] of [...this.taskChat]) {
+      if (chatJid !== target) continue
+      try {
+        this.chat.cancel(taskId)
+      } catch {
+        /* best-effort */
+      }
+      this.finishTask(taskId)
+    }
+    this.failStreak.delete(target)
+    this.clearQuarantine(target)
+    try {
+      this.chat.resetConversation('whatsapp', target)
+    } catch (err) {
+      log.warn('worker session reset failed', redactJid(target), err)
+    }
+    this.lastReplyHash.delete(target)
+    // Next turn must re-seed the bounded history (the session no longer holds it).
+    this.lastSeen.delete(target)
+    return master.finishRestart(target, this.archiveCount(target))
+  }
+
+  /**
+   * The owner typing in the desktop WhatsApp composer. A 1:1 chat is a plain
+   * owner message (and a takeover — the worker stands back); the agent tag is
+   * honoured ONLY in groups, where it summons the group's worker exactly like a
+   * tag from the owner's phone. Server-side rule: a "mention" in a DM is text.
+   */
+  async ownerSend(jid: string, text: string): Promise<{ delivered: boolean; mention: boolean }> {
+    const target = normalizeJid(jid)
+    const body = text.trim()
+    if (!target || target === WA_MASTER_CONVERSATION_ID || isBroadcastJid(target)) throw new Error('Pick a WhatsApp chat to send to.')
+    if (!body) throw new Error('Type a message first.')
+    if (body.length > 16_000) throw new Error('That message is too long for WhatsApp.')
+    const group = isGroupJid(target)
+    const delivered = await this.send(target, body, { origin: 'owner' })
+    this.scheduleTranscript(target)
+    if (!group) {
+      this.takeoverUntil.set(target, Date.now() + TAKEOVER_COOLDOWN_MS)
+      return { delivered, mention: false }
+    }
+    const wa = this.config.get().whatsapp
+    const dir = parseAgentDirective(body, (wa.agentTag ?? '').trim(), false)
+    if (!dir.mentioned || !wa.enabled || !wa.autoReply || this.quarantined.has(target)) return { delivered, mention: false }
+    if (dir.hold) {
+      this.setPaused(target, true)
+      return { delivered, mention: true }
+    }
+    if (this.paused.has(target)) this.setPaused(target, false)
+    const request =
+      dir.cleaned ||
+      (dir.resume
+        ? '(you were resumed in this group — acknowledge briefly)'
+        : '(they tagged you without a message — greet briefly and ask what they need)')
+    void this.refreshGroupInfo(target)
+    this.touchWorker(target, 'group', this.contactMap.get(target)?.name)
+    this.enqueueGroup(target, request, this.ownerName(), body, undefined, 'mentioned', { ownerDesktop: true })
+    return { delivered, mention: true }
   }
 
   contacts(): WhatsAppContact[] {
@@ -3205,6 +3874,8 @@ export class WhatsAppBridge implements IWhatsAppService {
       this.quarantined.delete(jid)
       this.failStreak.delete(jid)
     }
+    // The bridge's pause set is the single source of truth; the worker mirrors it.
+    this.withMaster('pause', (m) => m.setPaused(jid, paused, 'owner'))
     const c = this.contactMap.get(jid)
     if (c) {
       const next = { ...c, paused, ...(paused ? {} : { quarantined: false }) }
@@ -3418,26 +4089,60 @@ export class WhatsAppBridge implements IWhatsAppService {
     this.publishHealth()
   }
 
-  private publishHealth(): void {
-    const status = whatsAppStatusToHealth(this.statusValue)
-    const key = `${status}|${this.statusValue}`
-    if (key === this.lastHealthKey) return
-    this.lastHealthKey = key
-    // A `connecting` transition is a (re)connect attempt — the flap signal.
+  /**
+   * Transport health beyond the coarse status. `connected` is only HEALTHY when
+   * the supervised heartbeat is fresh and the Go client itself reports its
+   * socket connected; a bridge build without heartbeats reads as UNPROVEN.
+   */
+  transportHealth(now = Date.now()): 'healthy' | 'degraded' | 'reconnecting' | 'stalled' | 'offline' | 'auth_required' | 'unproven' {
+    if (this.statusValue === 'logged_out' || this.statusValue === 'qr') return 'auth_required'
+    if (this.statusValue === 'connecting') return 'reconnecting'
+    if (this.statusValue !== 'connected') return 'offline'
+    if (!this.heartbeatSupervised) return 'unproven'
+    if (now - this.lastHeartbeatAt > HEARTBEAT_STALE_MS) return 'stalled'
+    if (this.socketConnected === false) return 'reconnecting'
+    if (this.healthDetail) return 'degraded'
+    return 'healthy'
+  }
+
+  /** Liveness changed without a status transition: refresh UI state + health. */
+  private healthChanged(): void {
+    this.bus.emit('whatsapp:state', this.state())
+    this.publishHealth(true)
+  }
+
+  private publishHealth(force = false): void {
+    const health = this.transportHealth()
+    const base = whatsAppStatusToHealth(this.statusValue)
+    // Never report a bare `connected` the liveness evidence contradicts.
+    const status =
+      base === 'connected' && (health === 'stalled' || health === 'degraded')
+        ? 'degraded'
+        : base === 'connected' && health === 'reconnecting'
+          ? 'retrying'
+          : base
+    const key = `${status}|${this.statusValue}|${health}|${this.healthDetail}`
+    const now = Date.now()
+    // Re-emit an unchanged state at most once a minute (keeps liveness fresh).
+    if (key === this.lastHealthKey && !(force && now - this.lastHealthEmitAt > 60_000)) return
+    // A transition INTO `connecting` is a (re)connect attempt — the flap signal.
     // Counted here (not in connect()) so manual + automatic + retry paths all count.
-    if (this.statusValue === 'connecting') this.reconnectCount++
+    if (this.statusValue === 'connecting' && this.lastHealthStatus !== 'connecting') this.reconnectCount++
+    this.lastHealthKey = key
+    this.lastHealthStatus = this.statusValue
+    this.lastHealthEmitAt = now
     emitChannelHealth(this.bus, {
       channel: 'whatsapp',
       status,
-      detail: this.statusValue,
+      detail: this.healthDetail ? `${this.statusValue} — ${this.healthDetail}` : `${this.statusValue}${health !== 'healthy' ? ` (${health})` : ''}`,
       liveness: {
         ...(this.lastTransportAt > 0 ? { lastHeartbeatAt: this.lastTransportAt } : {}),
         ...(this.lastInboundAt > 0 ? { lastMediaAt: this.lastInboundAt } : {}),
         reconnects: this.reconnectCount,
-        // No dedicated monitor loop watches this socket (unlike Telegram's 60s
-        // tick): the runtime's own events are the supervision. Stated plainly
-        // so `connected` without events reads as unproven, not healthy.
-        supervised: false
+        // Supervised once the Go bridge sends heartbeats (and the runtime's
+        // watchdog restarts a wedged process); before that, `connected` is a
+        // claim from the last transition, stated as unsupervised.
+        supervised: this.heartbeatSupervised
       }
     })
   }

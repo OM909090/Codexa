@@ -7,6 +7,8 @@ import type { ToolResult } from '../../../contracts'
 import type { Tool } from '../../types'
 import type { PathValidator } from '../../../security/PathValidator'
 import { perUserSubdir } from '../workspaceRoots'
+import { isChatConversation } from '../../capabilities/whatsappDispatch'
+import { normalizeJid } from '../../../services/waJid'
 
 type MediaType = 'image' | 'video' | 'document' | 'audio' | 'sticker'
 const MEDIA_TYPES: MediaType[] = ['image', 'video', 'document', 'audio', 'sticker']
@@ -63,6 +65,18 @@ export function guardMediaSource(
   }
 }
 
+/**
+ * A chat's worker may write only to its own chat. Checked after the recipient is
+ * resolved, so a contact name, a number or a JID all count the same. Returns the
+ * refusal text, or null when the send may proceed.
+ */
+function workerChatError(input: Record<string, unknown>, jid: string): string | null {
+  const conv = String(input.__conversationId ?? '').trim()
+  if (!isChatConversation(conv)) return null
+  if (normalizeJid(jid) === normalizeJid(conv)) return null
+  return 'This chat\u2019s worker may only write to its own chat. To reach someone else, the owner asks the WhatsApp master, which assigns that chat\u2019s worker.'
+}
+
 /** Minimal surfaces the messaging tools need (implemented by the bridges). */
 export interface WhatsAppMediaSender {
   isConnected(): boolean
@@ -81,7 +95,8 @@ export interface WhatsAppMediaSender {
    *  for images / stickers / GIF+video frames. */
   fetchMedia?(
     jid: string,
-    messageId: string
+    messageId: string,
+    hint?: { chatScoped?: boolean }
   ): Promise<{ path: string; relPath?: string; name: string; kind: string; size: number; preview?: string } | null>
   /** Newest image a tool returned during this chat's turns, saved to disk. */
   lastCapturedImage?(jid: string): Promise<string | null>
@@ -110,6 +125,10 @@ export interface WhatsAppMediaSender {
    *  `taskId`, so the agent-comm layer can report the contact's later reply back
    *  to the originating workspace. Optional (tests/other senders may omit it). */
   noteRelaySend?(taskId: string, jid: string): void
+  /** Relay idempotency: true when the relay that owns this agent task already sent `text` to `jid`. */
+  relaySendDuplicate?(agentTaskId: string, jid: string, text: string): boolean
+  /** Relay idempotency: record a successful send made for a relayed agent task. */
+  recordRelaySend?(agentTaskId: string, jid: string, text: string): void
 }
 
 export interface TelegramMediaSender {
@@ -341,6 +360,8 @@ export function createMessagingTools(
         jid = recipient.jid!
         who = recipient.label ?? jid
       }
+      const scopeError = workerChatError(input, jid)
+      if (scopeError) return { text: scopeError, isError: true }
       const type = waMediaType(input.type)
       if (!type) return { text: `Invalid media type. Use one of: ${WA_MEDIA_TYPES.join(', ')}.`, isError: true }
       let sourceIn = String(input.source ?? '')
@@ -374,6 +395,11 @@ export function createMessagingTools(
       // the approved/validated one (TOCTOU / classification mismatch). Remote/data
       // sources (incl. captured screenshots) pass through unchanged.
       const sentSource = guard.resolvedPath ?? finalSource
+      const mediaTask = typeof input.__taskId === 'string' ? input.__taskId : ''
+      const mediaKey = `media:${type}:${sentSource}:${opt(input.caption) ?? ''}`
+      if (mediaTask && wa.relaySendDuplicate?.(mediaTask, jid, mediaKey)) {
+        return { text: `This relayed task already sent that media to ${who} — not sent again.` }
+      }
       try {
         await wa.sendMedia(jid, {
           type,
@@ -382,6 +408,13 @@ export function createMessagingTools(
           fileName: opt(input.fileName),
           ...(opt(input.reply_to) ? { replyTo: opt(input.reply_to) } : {})
         })
+        if (mediaTask) {
+          try {
+            wa.recordRelaySend?.(mediaTask, jid, mediaKey)
+          } catch (err) {
+            swallow(err, 'messaging.record_relay_send_failed', { channel: 'whatsapp-media' }, 'warn')
+          }
+        }
         // Pin the recipient for the agent-comm round-trip (same as text sends):
         // without this the contact's later reply is never reported back to the
         // workspace agent that asked for the delivery.
@@ -514,9 +547,22 @@ export function createMessagingTools(
       if (recipient.error) return { text: recipient.error, isError: true }
       const jid = recipient.jid!
       const who = recipient.label ?? jid
+      const scopeError = workerChatError(input, jid)
+      if (scopeError) return { text: scopeError, isError: true }
+      const relayTask = typeof input.__taskId === 'string' ? input.__taskId : ''
+      if (relayTask && wa.relaySendDuplicate?.(relayTask, jid, message)) {
+        return { text: `This relayed task already sent that exact message to ${who} — not sent again.` }
+      }
       const replyTo = opt(input.reply_to)
       try {
         const delivered = await wa.sendMessage(jid, message, replyTo ? { replyTo } : undefined)
+        if (relayTask) {
+          try {
+            wa.recordRelaySend?.(relayTask, jid, message)
+          } catch (err) {
+            swallow(err, 'messaging.record_relay_send_failed', { channel: 'whatsapp' }, 'warn')
+          }
+        }
         // If this send is part of an owner relay, pin the recipient so their
         // later reply is reported back to the originating workspace (best-effort).
         // If this pin fails the recipient's later reply is never reported back to
@@ -751,8 +797,13 @@ export function createMessagingTools(
       const id = opt(input.message_id)
       if (!id) return { text: 'Pass the `message_id` of the media message.', isError: true }
       try {
-        const got = await wa.fetchMedia(chat, id)
-        if (!got) return { text: `Could not download the media of ${id} (not a media message, or it expired on the sender\u2019s phone).`, isError: true }
+        const got = await wa.fetchMedia(chat, id, { chatScoped: true })
+        if (!got) {
+          return {
+            text: `Could not fetch media ${id}: it is not a media message in this chat, or it expired on the sender\u2019s phone.`,
+            isError: true
+          }
+        }
         const where = got.relPath ? `${got.relPath} (in this chat\u2019s folder; absolute: ${got.path})` : got.path
         return {
           text: `Saved ${got.kind || 'media'} "${got.name}" (${Math.round(got.size / 1024)} KB) → ${where}.` +

@@ -1,3 +1,4 @@
+import type { WaArchiveHit, WaInstruction, WaMasterSnapshot, WaRelay, WaWorker, WaWorkerDetail, WaWorkerTask } from './waMaster'
 import type { AgentEvent, AppError, IslandState, VoiceState, VoiceOption, VoiceEngineInfo, WorkspaceId, PlatformId, Rect, BrowserFrame, AgentControl, WhatsAppContactLearning, ContactProfile, WhatsAppState, WhatsAppContact, WhatsAppMessage, WhatsAppMediaBlob, KgNodeType, KgEdgeType, ToolUseBlock, ToolResultPayload, ChannelHealth, ToolFailure, ActivitySnapshot, AgentCommRecord, OpenFile, ArtifactKind, WhiteboardDrawSpec, DiagnosticsSnapshot, ReportedIssue, CompactionReport, ContextState, BenchRequest, BenchResult } from './types'
 import type { Settings, ReasoningEffort } from './settings'
 import type { MediaKind } from './fileKind'
@@ -197,6 +198,38 @@ export const IPC = {
   gitRepoStashPush: 'git:repo-stash-push',
   gitRepoStashPop: 'git:repo-stash-pop',
   gitRepoStashDrop: 'git:repo-stash-drop',
+  /** List registered worktrees of the repo (read-only). */
+  gitRepoWorktrees: 'git:repo-worktrees',
+  /** Create a linked worktree (new branch from baseRef, or an existing branch). */
+  gitRepoWorktreeCreate: 'git:repo-worktree-create',
+  // Git workspace (GitLens-style graph + working tree): structured reads, ONE
+  // mutating channel (`git:op`, destructive ops need `confirmed`), the watcher
+  // and its push signal.
+  gitRepoState: 'git:state',
+  gitGraph: 'git:graph',
+  gitCommitDetails: 'git:commit-details',
+  gitWorkingTree: 'git:working-tree',
+  gitDiffSides: 'git:diff-sides',
+  gitFilePatch: 'git:file-patch',
+  gitCompareRefs: 'git:compare-refs',
+  gitStashDetails: 'git:stash-details',
+  gitAttribution: 'git:attribution',
+  gitOp: 'git:op',
+  gitWatch: 'git:watch',
+  gitUnwatch: 'git:unwatch',
+  /** Push: a watched repository changed (index/HEAD/refs/files). */
+  gitChanged: 'git:changed',
+  // Subagent teams (spawn_subagents): the launch card, drill-in and Agent Territory.
+  teamList: 'team:list',
+  teamGet: 'team:get',
+  teamCancel: 'team:cancel',
+  teamResume: 'team:resume',
+  teamDoc: 'team:doc',
+  teamPrivateFiles: 'team:private-files',
+  teamReadPrivate: 'team:read-private',
+  teamFileDiff: 'team:file-diff',
+  /** Push: a team changed (status, stage, board, files). */
+  teamChanged: 'team:changed',
   // per-workspace file store: list the workspace's central folder tree, and open
   // one of its files by path in the render pane (the right-side Files dock).
   workspaceFilesList: 'workspace:files-list',
@@ -287,6 +320,21 @@ export const IPC = {
    * Never carries message bodies, tool arguments or result text.
    */
   whatsappProbe: 'whatsapp:probe',
+  // WhatsApp master–worker control surface
+  whatsappMasterSnapshot: 'whatsapp:master:snapshot',
+  whatsappMasterWorker: 'whatsapp:master:worker',
+  whatsappMasterInstruct: 'whatsapp:master:instruct',
+  whatsappMasterRevoke: 'whatsapp:master:revoke',
+  whatsappMasterAssign: 'whatsapp:master:assign',
+  whatsappMasterCancelTask: 'whatsapp:master:cancel-task',
+  whatsappMasterControl: 'whatsapp:master:control',
+  whatsappMasterDecideReply: 'whatsapp:master:decide-reply',
+  whatsappMasterDecideRelay: 'whatsapp:master:decide-relay',
+  whatsappMasterArchive: 'whatsapp:master:archive',
+  whatsappMasterChat: 'whatsapp:master:chat',
+  whatsappOwnerSend: 'whatsapp:owner-send',
+  /** Push: the master state changed (a hint; the renderer re-pulls the snapshot). */
+  whatsappMasterChanged: 'whatsapp:master-changed',
   // knowledge graph
   knowledgeGraph: 'knowledge:graph',
   knowledgeNode: 'knowledge:node',
@@ -1499,6 +1547,18 @@ export interface PingResult {
 // ── The window.codexa surface ───────────────────────────────────────────────
 type Unsub = () => void
 
+/** Filters for the WhatsApp archive search (all optional). */
+export interface WaArchiveQuery {
+  query?: string
+  chatJid?: string
+  author?: 'contact' | 'owner' | 'agent'
+  mediaType?: string
+  /** Epoch ms bounds. */
+  after?: number
+  before?: number
+  limit?: number
+}
+
 export interface CodexaApi {
   // app
   ping(): Promise<PingResult>
@@ -1798,7 +1858,7 @@ export interface CodexaApi {
   gitRepoBlame(root: string, path: string, maxLines?: number): Promise<import('./gitTypes').GitBlameLine[]>
   gitRepoSetStaged(root: string, path: string, staged: boolean): Promise<import('./gitTypes').GitCommitResult>
   gitRepoCommit(root: string, message: string): Promise<import('./gitTypes').GitCommitResult>
-  gitRepoBranchCreate(root: string, name: string): Promise<import('./gitTypes').GitCommitResult>
+  gitRepoBranchCreate(root: string, name: string, baseRef?: string): Promise<import('./gitTypes').GitCommitResult>
   gitRepoCheckout(root: string, name: string, create?: boolean): Promise<import('./gitTypes').GitCommitResult>
   gitRepoBranchRename(root: string, oldName: string, newName: string): Promise<import('./gitTypes').GitCommitResult>
   gitRepoBranchDelete(root: string, name: string, force?: boolean): Promise<import('./gitTypes').GitCommitResult>
@@ -1810,6 +1870,36 @@ export interface CodexaApi {
   gitRepoStashPush(root: string, message?: string): Promise<import('./gitTypes').GitCommitResult>
   gitRepoStashPop(root: string): Promise<import('./gitTypes').GitCommitResult>
   gitRepoStashDrop(root: string, index: number): Promise<import('./gitTypes').GitCommitResult>
+  /** Registered worktrees of the repo. `current` marks the one matching `root`. */
+  gitRepoWorktrees(root?: string): Promise<import('./gitTypes').GitWorktreeInfo[]>
+  /** Create a linked worktree for a new branch (from baseRef, default HEAD) or an existing branch. */
+  gitRepoWorktreeCreate(root: string, req: import('./gitTypes').GitWorktreeCreateRequest): Promise<import('./gitTypes').GitWorktreeCreateResult>
+  // ── Git workspace ──
+  gitRepoState(root: string): Promise<import('./gitTypes').GitRepoState>
+  gitGraph(root: string, query: import('./gitTypes').GitGraphQuery): Promise<import('./gitTypes').GitGraphPage>
+  gitCommitDetails(root: string, sha: string): Promise<import('./gitTypes').GitCommitDetails | null>
+  gitWorkingTree(root: string): Promise<import('./gitTypes').GitWorkingTree>
+  gitDiffSides(root: string, target: import('./gitTypes').GitDiffTarget): Promise<import('./gitTypes').GitDiffSides | null>
+  gitFilePatch(root: string, path: string, staged: boolean): Promise<import('./gitTypes').GitFilePatch | null>
+  gitCompareRefs(root: string, from: string, to: string): Promise<import('./gitTypes').GitComparison | null>
+  gitStashDetails(root: string, index: number): Promise<import('./gitTypes').GitStashDetails | null>
+  /** Who wrote each changed path, when that is KNOWN (agent file tools / the editor's own save). */
+  gitAttribution(root: string): Promise<import('./gitTypes').GitAttribution[]>
+  gitOp(root: string, op: import('./gitTypes').GitOperation): Promise<import('./gitTypes').GitOpResult>
+  /** Start watching a repository; resolves to its top-level (or null when not a repo). */
+  gitWatch(root: string): Promise<string | null>
+  gitUnwatch(root: string): Promise<void>
+  onGitChanged(cb: (e: import('./gitTypes').GitChangedEvent) => void): Unsub
+  // ── Subagent teams ──
+  teamList(filter: { parentSessionId?: string; workspace?: WorkspaceId }): Promise<import('./team').TeamView[]>
+  teamGet(teamId: string): Promise<import('./team').TeamView | null>
+  teamCancel(teamId: string, agentId?: string): Promise<{ ok: boolean; message: string }>
+  teamResume(teamId: string, agentId?: string, instruction?: string): Promise<{ ok: boolean; message: string; resumedCount: number }>
+  teamDoc(teamId: string, doc: import('./team').TeamDocName): Promise<string>
+  teamPrivateFiles(teamId: string, agentId: string): Promise<import('./team').TeamPrivateFile[]>
+  teamReadPrivate(teamId: string, agentId: string, rel: string): Promise<{ content: string; truncated: boolean } | null>
+  teamFileDiff(teamId: string, agentId: string, path: string): Promise<{ path: string; before: string; after: string } | null>
+  onTeamChanged(cb: (team: import('./team').TeamView) => void): Unsub
   /** List the per-workspace central file store (the workspace's dedicated data
    *  folder) as a tree — powers the right-side Files dock. Resolved server-side
    *  so the renderer never needs the absolute root. */
@@ -1974,6 +2064,20 @@ export interface CodexaApi {
   whatsappAcceptStagedWrite(jid: string, stagedId: string): Promise<ContactProfile | null>
   /** Owner rejects a staged profile write — profile untouched. */
   whatsappRejectStagedWrite(jid: string, stagedId: string): Promise<boolean>
+  // WhatsApp master–worker control surface
+  whatsappMasterSnapshot(): Promise<WaMasterSnapshot>
+  whatsappMasterWorker(jid: string): Promise<WaWorkerDetail | null>
+  whatsappMasterInstruct(scope: 'all' | 'worker', jid: string | null, text: string): Promise<WaInstruction>
+  whatsappMasterRevoke(id: string): Promise<WaInstruction | null>
+  whatsappMasterAssign(jid: string, text: string, priority?: 'low' | 'normal' | 'high'): Promise<WaWorkerTask>
+  whatsappMasterCancelTask(taskId: string): Promise<WaWorkerTask | null>
+  whatsappMasterControl(jid: string, action: 'pause' | 'resume' | 'restart'): Promise<WaWorker | null>
+  whatsappMasterDecideReply(taskId: string, approve: boolean): Promise<WaWorkerTask | null>
+  whatsappMasterDecideRelay(relayId: string, approve: boolean): Promise<{ kind: string; relay: WaRelay } | null>
+  whatsappMasterArchive(q: WaArchiveQuery): Promise<WaArchiveHit[]>
+  whatsappMasterChat(text: string, attachments?: ChatAttachment[]): Promise<{ taskId: string }>
+  whatsappOwnerSend(jid: string, text: string): Promise<{ delivered: boolean; mention: boolean }>
+  onWhatsAppMaster(cb: (p: { at: number; kind: string; workerJid?: string; relayId?: string }) => void): Unsub
   onWhatsAppState(cb: (s: WhatsAppState) => void): Unsub
   onWhatsAppContacts(cb: (c: WhatsAppContact[]) => void): Unsub
   onWhatsAppMessage(cb: (m: WhatsAppMessage) => void): Unsub

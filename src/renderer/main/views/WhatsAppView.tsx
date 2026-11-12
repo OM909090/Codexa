@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { WhatsAppMaster } from './WhatsAppMaster'
+import { WaOwnerComposer } from '../components/WaOwnerComposer'
+import { WA_MASTER_CONVERSATION_ID } from '@shared/waMaster'
 import { motion } from 'framer-motion'
 import {
   MessageCircle,
@@ -119,6 +122,9 @@ export function WhatsAppView() {
   // Learning drawer — owner-only read of what the proxy knows about the
   // selected contact (profile + scoped notes) with an owner-facing Forget.
   const [learningOpen, setLearningOpen] = useState(false)
+  // Chats (per-contact conversations) or Master (the control surface over every worker).
+  const [mode, setMode] = useState<'chats' | 'master'>('chats')
+  const masterTasks = tasks.filter((t) => t.workspace === 'whatsapp' && t.conversationId === WA_MASTER_CONVERSATION_ID)
   const [learning, setLearning] = useState<WhatsAppContactLearning | null>(null)
   const [learningLoading, setLearningLoading] = useState(false)
   const [forgetting, setForgetting] = useState(false)
@@ -350,6 +356,14 @@ export function WhatsAppView() {
           </div>
         </div>
         <div className="cdx-wa__actions">
+          <div className="cdx-wa__mode" role="tablist" aria-label="WhatsApp view">
+            <button type="button" role="tab" aria-selected={mode === 'chats'} className={`cdx-wa__mode-tab${mode === 'chats' ? ' cdx-wa__mode-tab--on' : ''}`} onClick={() => setMode('chats')}>
+              Chats
+            </button>
+            <button type="button" role="tab" aria-selected={mode === 'master'} className={`cdx-wa__mode-tab${mode === 'master' ? ' cdx-wa__mode-tab--on' : ''}`} onClick={() => setMode('master')}>
+              Master
+            </button>
+          </div>
           <label className="cdx-wa__auto">
             <span>Auto-reply</span>
             <Toggle checked={state.autoReply} onChange={changeAutoReply} label="Auto-reply" />
@@ -395,7 +409,9 @@ export function WhatsAppView() {
         </div>
       )}
 
-      {!connected ? (
+      {mode === 'master' ? (
+        <WhatsAppMaster masterTasks={masterTasks} />
+      ) : !connected ? (
         <Pairing status={state.status} qr={state.qr} onConnect={handleConnect} enabled={settings?.whatsapp.enabled ?? false} />
       ) : (
         <div className="cdx-wa__main">
@@ -725,6 +741,14 @@ export function WhatsAppView() {
                 <p>Select a contact to watch the live conversation.</p>
               </div>
             )}
+            {selectedContact ? (
+              <WaOwnerComposer
+                jid={selectedContact.jid}
+                kind={selectedContact.kind === 'group' ? 'group' : 'dm'}
+                name={selectedContact.name}
+                agentTag={settings?.whatsapp.agentTag ?? 'jarvis'}
+              />
+            ) : null}
           </main>
         </div>
       )}

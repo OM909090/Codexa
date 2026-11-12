@@ -1,6 +1,6 @@
 import { motion } from 'framer-motion'
 import { memo, useMemo, useState } from 'react'
-import { Loader2, CheckCircle2, AlertTriangle, Clock, ListChecks, Circle, ShieldAlert, Check, X, Mic, Undo2, RotateCcw, Copy, Pencil, Image as ImageIcon, History } from 'lucide-react'
+import { Loader2, CheckCircle2, AlertTriangle, Clock, ListChecks, Circle, ShieldAlert, Check, X, Mic, Undo2, RotateCcw, Copy, Pencil, Image as ImageIcon, History, Users, ArrowUpRight } from 'lucide-react'
 import type { ToolApprovalRequest } from '@shared/ipc'
 import type { TodoItem, WorkspaceId } from '@shared/types'
 import type { TimelineItem, TimelineTask } from '../hooks/useAgentStream'
@@ -17,6 +17,8 @@ import { MediaDeck } from './MediaBubble'
 import { CompactionCheckpoint } from './CompactionCheckpoint'
 import { swallow } from '@shared/swallow'
 import { WebSearchActivity } from './WebSearchActivity'
+import { SPAWN_SUBAGENTS_TOOL } from '@shared/team'
+import { TeamLaunchCard } from '../views/team/TeamLaunchCard'
 import './MessageList.css'
 
 /** Tools rendered with the rich live web-search animation instead of a plain row. */
@@ -145,6 +147,36 @@ export function NoticeRow({ item }: { item: Extract<TimelineItem, { kind: 'notic
     <div className={`cdx-notice ${item.level === 'warn' ? 'warn' : ''}`}>
       <Clock size={12} className="cdx-notice__icon" />
       <span className="cdx-notice__text">{item.text}</span>
+    </div>
+  )
+}
+
+export function TeamUpdateRow({
+  item,
+  workspace
+}: {
+  item: Extract<TimelineItem, { kind: 'team_update' }>
+  workspace?: WorkspaceId
+}) {
+  const openTerritory = (): void => {
+    if (!workspace) return
+    window.dispatchEvent(new CustomEvent('codexa:open-territory', { detail: { teamId: item.teamId, workspace } }))
+  }
+  return (
+    <div className="cdx-team-update">
+      <div className="cdx-team-update__head">
+        <Users size={12} className="cdx-team-update__icon" />
+        <span className="cdx-team-update__title">Team update · {item.title}</span>
+        {item.teamId && workspace && workspace !== 'telegram' && (
+          <button type="button" className="cdx-team-update__link" onClick={openTerritory} title="Open Agent Territory">
+            Territory
+            <ArrowUpRight size={10} />
+          </button>
+        )}
+      </div>
+      <div className="cdx-team-update__body">
+        <SafeMarkdown>{item.text}</SafeMarkdown>
+      </div>
     </div>
   )
 }
@@ -534,6 +566,9 @@ function Item({
   if (item.kind === 'tool') {
     // Web search / extract get the rich live animation (real queries + ranked
     // results); every other tool keeps the compact single-line row.
+    // A subagent team launch is a status card with its own live page, not a tool row.
+    // Without a known workspace it falls back to the plain row below.
+    if (item.name === SPAWN_SUBAGENTS_TOOL && workspace) return <TeamLaunchCard item={item} workspace={workspace} />
     if (WEB_SEARCH_TOOLS.has(item.name)) return <WebSearchActivity item={item} />
     // A SUCCESSFUL `post_media` is shown by the media deck right below it — the
     // row itself would only repeat "Post media" in the transcript. A failed one
@@ -544,6 +579,7 @@ function Item({
   if (item.kind === 'notice') return <NoticeRow item={item} />
   // A MIGRATED session's handover — a labelled block, not a message.
   if (item.kind === 'migration') return <MigrationRow item={item} />
+  if (item.kind === 'team_update') return <TeamUpdateRow item={item} workspace={workspace} />
   // Media the agent POSTED into the conversation — drawn inline, in the answer.
   // ONE deck per turn: the media of a turn is collected into a single grid of
   // tiles instead of stacking full-width bubbles down the transcript.
@@ -626,8 +662,23 @@ export const MessageList = memo(function MessageList({
                 <Mic size={11} /> Voice
               </span>
             )}
+            {task.source === 'team-update' && (
+              <span className="cdx-task__source" title="Automated progress report from subagents">
+                <Users size={11} /> Subagent Report
+              </span>
+            )}
           </header>
-          {(task.userText || (task.userImages && task.userImages.length)) ? (
+          {task.source === 'team-update' ? (
+            <div className="cdx-team-update-banner">
+              <div className="cdx-team-update-banner__head">
+                <Users size={12} />
+                <span>Subagent progress report</span>
+              </div>
+              <div className="cdx-team-update-banner__body">
+                <SafeMarkdown>{task.userText ?? task.title}</SafeMarkdown>
+              </div>
+            </div>
+          ) : (task.userText || (task.userImages && task.userImages.length)) ? (
             <UserMessage
               text={task.userText ?? task.title}
               images={task.userImages}

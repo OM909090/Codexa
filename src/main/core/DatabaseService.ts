@@ -277,7 +277,7 @@ export class DatabaseService implements IDatabaseService {
     // were excluded from every list path, so they were already unreachable;
     // dropping removes the dead rows cleanly. Nothing else is touched — chat
     // history, KG, episodes and usage are preserved.
-    const SCHEMA_VERSION = 40
+    const SCHEMA_VERSION = 41
     /**
      * Schema version the one-off post-migration VACUUM belongs to.
      *
@@ -1527,6 +1527,113 @@ export class DatabaseService implements IDatabaseService {
           last_ts    INTEGER NOT NULL DEFAULT 0,
           updated_at INTEGER NOT NULL
         );
+      `)
+      // 40 -> 41: WHATSAPP MASTER–WORKER SYSTEM. One durable worker per chat
+      // (UNIQUE jid — concurrent first messages cannot create two), the master's
+      // append-only versioned instruction log (global and per-worker scopes kept
+      // apart by scope_key, so a global change can never overwrite a worker's
+      // own line), master-assigned worker tasks (also held replies awaiting the
+      // owner), typed relay envelopes from other workspaces (UNIQUE idempotency
+      // key — a retried request returns the existing relay instead of sending
+      // twice) and the activity timeline. All additive.
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS wa_workers (
+          id                  TEXT PRIMARY KEY,
+          jid                 TEXT NOT NULL UNIQUE,
+          kind                TEXT NOT NULL DEFAULT 'dm',
+          display_name        TEXT NOT NULL DEFAULT '',
+          status              TEXT NOT NULL DEFAULT 'initializing',
+          status_detail       TEXT NOT NULL DEFAULT '',
+          paused              INTEGER NOT NULL DEFAULT 0,
+          created_at          INTEGER NOT NULL,
+          updated_at          INTEGER NOT NULL,
+          last_active_at      INTEGER,
+          last_inbound_at     INTEGER,
+          last_inbound_text   TEXT,
+          last_outbound_at    INTEGER,
+          last_response       TEXT,
+          last_decision       TEXT,
+          history_messages    INTEGER NOT NULL DEFAULT 0,
+          hydrated_at         INTEGER,
+          turns               INTEGER NOT NULL DEFAULT 0,
+          error_count         INTEGER NOT NULL DEFAULT 0,
+          consecutive_errors  INTEGER NOT NULL DEFAULT 0,
+          last_error          TEXT,
+          last_error_at       INTEGER,
+          current_task_id     TEXT,
+          global_version_seen INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_wa_workers_status ON wa_workers (status);
+        CREATE TABLE IF NOT EXISTS wa_instructions (
+          id         TEXT PRIMARY KEY,
+          scope_key  TEXT NOT NULL,
+          version    INTEGER NOT NULL,
+          action     TEXT NOT NULL DEFAULT 'add',
+          target_id  TEXT,
+          text       TEXT NOT NULL DEFAULT '',
+          author     TEXT NOT NULL DEFAULT 'owner',
+          origin     TEXT NOT NULL DEFAULT '',
+          created_at INTEGER NOT NULL,
+          UNIQUE (scope_key, version)
+        );
+        CREATE TABLE IF NOT EXISTS wa_worker_tasks (
+          id              TEXT PRIMARY KEY,
+          worker_jid      TEXT NOT NULL,
+          relay_id        TEXT,
+          kind            TEXT NOT NULL DEFAULT 'message',
+          instruction     TEXT NOT NULL,
+          status          TEXT NOT NULL DEFAULT 'pending',
+          priority        TEXT NOT NULL DEFAULT 'normal',
+          origin          TEXT NOT NULL DEFAULT 'master',
+          approval_reason TEXT,
+          created_at      INTEGER NOT NULL,
+          updated_at      INTEGER NOT NULL,
+          started_at      INTEGER,
+          finished_at     INTEGER,
+          result          TEXT,
+          error           TEXT,
+          agent_task_id   TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_wa_worker_tasks_worker ON wa_worker_tasks (worker_jid, status);
+        CREATE TABLE IF NOT EXISTS wa_relays (
+          id                TEXT PRIMARY KEY,
+          idempotency_key   TEXT NOT NULL UNIQUE,
+          from_workspace    TEXT NOT NULL,
+          from_session      TEXT,
+          from_task_id      TEXT,
+          requested_by      TEXT NOT NULL DEFAULT 'owner',
+          recipient_jid     TEXT,
+          recipient_name    TEXT,
+          task_type         TEXT NOT NULL DEFAULT 'message',
+          instruction       TEXT NOT NULL,
+          context           TEXT NOT NULL DEFAULT '',
+          files_json        TEXT NOT NULL DEFAULT '[]',
+          priority          TEXT NOT NULL DEFAULT 'normal',
+          requires_approval INTEGER NOT NULL DEFAULT 0,
+          approval_reason   TEXT,
+          status            TEXT NOT NULL DEFAULT 'created',
+          worker_id         TEXT,
+          route             TEXT,
+          agent_task_id     TEXT,
+          comm_id           TEXT,
+          created_at        INTEGER NOT NULL,
+          updated_at        INTEGER NOT NULL,
+          result            TEXT,
+          error             TEXT,
+          sends_json        TEXT NOT NULL DEFAULT '[]'
+        );
+        CREATE INDEX IF NOT EXISTS idx_wa_relays_status ON wa_relays (status, updated_at);
+        CREATE INDEX IF NOT EXISTS idx_wa_relays_task ON wa_relays (agent_task_id);
+        CREATE TABLE IF NOT EXISTS wa_master_events (
+          id         INTEGER PRIMARY KEY AUTOINCREMENT,
+          at         INTEGER NOT NULL,
+          kind       TEXT NOT NULL,
+          worker_jid TEXT,
+          relay_id   TEXT,
+          task_id    TEXT,
+          detail     TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_wa_master_events_worker ON wa_master_events (worker_jid, id);
       `)
       this.db.pragma(`user_version = ${SCHEMA_VERSION}`)
     }

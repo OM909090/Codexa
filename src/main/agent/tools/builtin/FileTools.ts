@@ -15,6 +15,7 @@ import {
 import { countLineChanges } from '@shared/lineDiff'
 import { checkRevision, revisionOf, staleRevisionError, MISSING_REVISION } from '@shared/fileRevision'
 import { checkOwnership, type FileOwnership } from '@shared/fileOwnership'
+import { isWithin } from '../../agentWorkspace'
 
 const MAX_READ_BYTES = 10 * 1024 * 1024 // 10 MiB cap on file reads
 const MAX_WRITE_BYTES = 10 * 1024 * 1024 // 10 MiB cap on file writes (OOM guard)
@@ -340,10 +341,14 @@ export function createFileTools(
    */
   function ownershipGuard(
     input: Record<string, unknown>,
-    relPath: string
+    relPath: string,
+    absPath?: string
   ): { error: string; code: string } | null {
     const scope = ownershipOf(input)
     if (!scope) return null
+    // Ownership partitions the PROJECT between team members. A member's own
+    // private folder and its team's shared folder are always its to write.
+    if (absPath && scope.exemptRoots?.some((r) => isWithin(r, absPath))) return null
     const check = checkOwnership(scope, relPath)
     if (check.allowed) return null
     return {      error: check.message ?? `"${relPath}" is outside your write scope.`,
@@ -563,7 +568,7 @@ export function createFileTools(
         // lands on, not against a spelling the model chose. A path like
         // `src/other/../core/secret.ts` resolves to `src/core/secret.ts`,
         // which is exactly what is checked.
-        const scope = ownershipGuard(input, relativeTo(rootFor(input), String(input.path ?? '')))
+        const scope = ownershipGuard(input, relativeTo(rootFor(input), String(input.path ?? '')), path.resolve(rootFor(input), String(input.path ?? '')))
         if (scope) return { text: scope.error, isError: true, code: scope.code }
         const target = resolveJailed(input.path, rootFor(input), fullAccessFor(input), 'write')
         // STALE-REVISION GUARD: refuse to overwrite a file that changed since
@@ -666,7 +671,7 @@ export function createFileTools(
     async run(input): Promise<ToolResult> {
       try {
         // FILE-OWNERSHIP GUARD (see write_file).
-        const scope = ownershipGuard(input, relativeTo(rootFor(input), String(input.path ?? '')))
+        const scope = ownershipGuard(input, relativeTo(rootFor(input), String(input.path ?? '')), path.resolve(rootFor(input), String(input.path ?? '')))
         if (scope) return { text: scope.error, isError: true, code: scope.code }
         const target = resolveJailed(input.path, rootFor(input), fullAccessFor(input), 'write')
         // STALE-REVISION GUARD: the file may have changed since the agent read
@@ -824,7 +829,7 @@ export function createFileTools(
           // is a VALIDATION failure, so the whole batch is refused and nothing
           // is written. The path is resolved first, so the scope is enforced
           // against the file the edit would actually land on.
-          const scope = ownershipGuard(input, relativeTo(baseDir, p))
+          const scope = ownershipGuard(input, relativeTo(baseDir, p), path.resolve(baseDir, p))
           if (scope) {
             failures.push(`edit #${i + 1} (${p}): ${scope.error}`)
             continue

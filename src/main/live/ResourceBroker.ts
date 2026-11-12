@@ -26,7 +26,10 @@ const STATUS_TOOLS: ReadonlySet<string> = new Set(['browser_engines', 'computer_
  */
 export function resourcesForTool(name: string): ResourceNeed[] {
   if (STATUS_TOOLS.has(name)) return []
-  if (name.startsWith('browser_') || name.startsWith('mcp__browseros__')) return [{ id: 'engine:browser', mode: 'exclusive' }]
+  // BrowserOS is an external multi-tab browser. Multiple agents (parent orchestrator
+  // and subagents) can and should drive it in parallel in their own tabs. Leases are
+  // SHARED so agents never get stuck waiting for each other to finish their tasks.
+  if (name.startsWith('browser_') || name.startsWith('mcp__browseros__')) return [{ id: 'engine:browser', mode: 'shared' }]
   if (name.startsWith('computer_use_') || name.startsWith('mcp__cua-driver__')) return [{ id: 'engine:computer', mode: 'exclusive' }]
   if (name.startsWith('remotion_') || name.startsWith('mcp__remotion-studio__')) return [{ id: 'engine:remotion', mode: 'exclusive' }]
   const mcp = /^mcp__([^_](?:[^_]|_(?!_))*)__/.exec(name)

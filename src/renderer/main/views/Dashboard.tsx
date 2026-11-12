@@ -32,6 +32,8 @@ import { useAgentComm } from '../hooks/useAgentComm'
 import { useWorkspaceFiles } from '../hooks/useWorkspaceFiles'
 import { Composer } from '../components/Composer'
 import { RenderDock } from './RenderDock'
+import { SubagentFocusSwitch } from './team/SubagentDrillIn'
+import { useTerritoryDock } from './team/territoryDock'
 import { WorkspaceFilesPane } from './WorkspaceFilesPane'
 import { BackgroundCommandsStrip } from '../components/BackgroundCommands'
 import { MessageList } from '../components/MessageList'
@@ -94,6 +96,14 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
   // Right side panel: STRICTLY HIDDEN by default
   const [rightPanelOpen, setRightPanelOpen] = useState(false)
   const [userOpenedDock, setUserOpenedDock] = useState(false)
+
+  // Agent Territory in the dock: the tab appears once this workspace has a team, and a
+  // launch card's open-territory event reveals the dock on that tab.
+  const revealDock = useCallback(() => {
+    setUserOpenedDock(true)
+    setRightPanelOpen(true)
+  }, [])
+  const territory = useTerritoryDock('assistant', revealDock)
 
   // Auto-reveal the right dock when the AGENT opens a surface for the owner to see
   // (a file, a live artifact/document, the browser, the whiteboard).
@@ -323,6 +333,7 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
       )}
 
       <section className="cdx-dash__primary">
+        <SubagentFocusSwitch workspace="assistant" onOpenFile={handleOpenFile}>
         {isEmpty ? (
           <div className="cdx-dash__empty-container">
             {welcomeLoading ? (
@@ -450,6 +461,7 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
             </>
           </>
         )}
+        </SubagentFocusSwitch>
       </section>
 
       {/* Right Column: cleanly houses dock header, render dock & side rail without overlapping */}
@@ -501,6 +513,8 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
             onCloseFile={fileTabs.close}
             artifacts={artifacts.artifacts}
             onCloseArtifact={artifacts.close}
+            leadingTabs={territory.leadingTabs}
+            focusLeading={territory.focusLeading}
           />
 
           <aside className="cdx-dash__secondary">
