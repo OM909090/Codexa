@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { groupOutboundRows } from '../main/db/repositories/WhatsAppRepository'
 import { EventBus } from '../main/core/EventBus'
 import { WhatsAppBridge } from '../main/services/WhatsAppBridge'
@@ -332,6 +332,19 @@ describe('WhatsApp corrupted-session quarantine', () => {
 // code the message is apologized-for then dropped (nothing dead-lettered), so
 // these fail until the bridge dead-letters at both sites.
 describe('WhatsApp inbound dead-letter', () => {
+  // A timed-out test leaves its async body RUNNING (vitest abandons the await,
+  // it does not cancel it), so the `finally { vi.useRealTimers() }` at the end
+  // of a hanging test never executes — and the fake clock stays installed for
+  // every test that follows. The next test then waits on a real `setTimeout`
+  // that will never fire and times out, and the failure cascades down the
+  // file: one hung test becomes six unrelated ones.
+  //
+  // Restoring the real clock after EVERY test makes that cascade impossible —
+  // a future hang fails as one failure instead of poisoning its neighbours.
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
   it('dead-letters an inbound turn that crashes, in addition to the Phase-1 apology', async () => {
     const bus = new EventBus()
     const appErrors: AppError[] = []
@@ -363,23 +376,45 @@ describe('WhatsApp inbound dead-letter', () => {
   })
 
   it('dead-letters an inbound turn that times out via the lane watchdog', async () => {
+    const bus = new EventBus()
+    const appErrors: AppError[] = []
+    bus.on('app:error', (e) => appErrors.push(e as AppError))
+    const store = new FakeStore()
+    // A hung turn (task minted, no terminal event) forces the watchdog to fire.
+    const chat = new FakeChat(bus, () => 'hang')
+    const bridge = new WhatsAppBridge(makeConfig(), chat as unknown as IChatService, bus, store)
+    // START ON THE REAL CLOCK, THEN FREEZE IT.
+    //
+    // `bridge.start()` resolves the runtime (`ensureRuntime` → `rt.start()`),
+    // which awaits timers of its own — the bridge's readiness wait, the
+    // reconnect backoff. Installing the fake clock BEFORE that await means the
+    // clock never reaches those timers, so `start()` never settles, the test
+    // times out at 30s, and its `finally` never runs — leaving the fake clock
+    // installed for every test that follows (six failures from one hang).
+    //
+    // Freezing AFTER startup means only the TURN is under the fake clock,
+    // which is the part this test actually wants to control.
+    await bridge.start()
     vi.useFakeTimers()
     try {
-      const bus = new EventBus()
-      const appErrors: AppError[] = []
-      bus.on('app:error', (e) => appErrors.push(e as AppError))
-      const store = new FakeStore()
-      // A hung turn (task minted, no terminal event) forces the watchdog to fire.
-      const chat = new FakeChat(bus, () => 'hang')
-      const bridge = new WhatsAppBridge(makeConfig(), chat as unknown as IChatService, bus, store)
-      await bridge.start()
-
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const b = bridge as any
       b.onInbound(inbound(JID_GOOD, 'slow one', 'm-timeout-1'))
       const lane = b.lanes.get(JID_GOOD) as Promise<void> | undefined
-      // Let process() reach + register the watchdog before advancing the clock.
-      for (let i = 0; i < 10; i++) await Promise.resolve()
+      // Wait until the lane watchdog is actually ARMED before advancing the
+      // clock.
+      //
+      // The inbound chain (lane → process → persistence → chat.start →
+      // thinking placeholder → awaitTaskWithWatchdog) spans an OPEN-ENDED
+      // number of awaits, so pumping a fixed number of microtask ticks is a
+      // guess. Advance too early and the watchdog is scheduled AFTER the
+      // advance, landing past the advanced time — so it never fires, the lane
+      // waits forever, and the test times out. Waiting for the observable
+      // condition (the watchdog is registered) is exact and does not care how
+      // many awaits the chain takes.
+      await vi.waitFor(() => {
+        expect(b.laneWatchdogs.size).toBeGreaterThan(0)
+      })
       // Advance past the lane watchdog window so the hung turn is force-released.
       await vi.advanceTimersByTimeAsync(5 * 60_000)
       if (lane) await lane

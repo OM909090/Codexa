@@ -248,6 +248,16 @@ export async function* parseOpenAIStream(
   let usageCached = 0
   let usageReasoning = 0
   let sawUsage = false
+  /**
+   * The model the SERVER says produced this response (`chunk.model`).
+   *
+   * The request asked for one model; the response may name another (a gateway
+   * re-routing under load). The two disagreeing is the ONLY evidence of a
+   * silent swap — and a swap means the reply comes from a different model, on
+   * a possibly different context window, so it must never be attributed to the
+   * requested one. See {@link ProviderStreamEvent.servedModel}.
+   */
+  let servedModel: string | undefined
   /** Last `finish_reason` seen. Kept so a turn that did NOT end normally can say
    *  so instead of looking identical to one that did — see the notice at `stop`. */
   let finishReason: string | null = null
@@ -285,6 +295,12 @@ export async function* parseOpenAIStream(
       }
       const choice = chunk.choices?.[0]
       if (typeof choice?.finish_reason === 'string' && choice.finish_reason) finishReason = choice.finish_reason
+      // The served model, as the SERVER names it. First one wins (the id is
+      // repeated on every chunk; a later chunk naming something else would be
+      // noise, not a second swap).
+      if (!servedModel && typeof chunk.model === 'string' && chunk.model.trim()) {
+        servedModel = chunk.model.trim()
+      }
       const delta = choice?.delta
       if (delta) {
         if (typeof delta.content === 'string' && delta.content) yield { type: 'text', text: delta.content }
@@ -334,7 +350,8 @@ export async function* parseOpenAIStream(
     if (sawUsage) {
       yield {
         type: 'usage',
-        usage: { inputTokens: usageInput, outputTokens: usageOutput, cachedTokens: usageCached, reasoningTokens: usageReasoning }
+        usage: { inputTokens: usageInput, outputTokens: usageOutput, cachedTokens: usageCached, reasoningTokens: usageReasoning },
+        ...(servedModel ? { servedModel } : {})
       }
     }
     // A turn that did not end NORMALLY must say so. `stop` and `tool_calls` are
@@ -347,7 +364,10 @@ export async function* parseOpenAIStream(
     if (finishReason && finishReason !== 'stop' && finishReason !== 'tool_calls') {
       yield { type: 'notice', message: noticeForFinishReason(finishReason) }
     }
-    yield { type: 'stop' }
+    // The served model rides on the terminal event too, so it is available even
+    // when the provider reports NO usage (a gateway that drops the usage block
+    // must still be caught when it swaps the model).
+    yield { type: 'stop', ...(servedModel ? { servedModel } : {}) }
   } catch (err) {
     if (signal?.aborted || (err as Error)?.name === 'AbortError') {
       yield { type: 'stop' }

@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactElement } from 'react'
 import { codexa, hasBridge } from '../lib/api'
 import type { UpdateInfo } from '@shared/ipc'
+import { sanitizeHref } from '@shared/href'
 import './UpdateBanner.css'
 
 /**
@@ -23,7 +24,12 @@ export function UpdateBanner(): ReactElement | null {
   if (!info || !info.available) return null
   if (dismissed && dismissed === info.latestVersion) return null
 
-  const link = info.downloadUrl || info.url
+  // The update feed is REMOTE and operator-controlled, so the URL it hands us
+  // is untrusted input. It reaches `window.open`, which can open arbitrary
+  // schemes. Gate it with the same scheme allowlist every other link in the
+  // app uses (`@shared/href`) — an unsafe scheme simply renders no Download
+  // button rather than opening something unexpected.
+  const link = sanitizeHref(info.downloadUrl || info.url)
 
   return (
     <div className="cdx-update-banner" role="status" aria-live="polite">

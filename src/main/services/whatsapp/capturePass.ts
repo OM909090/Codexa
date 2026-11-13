@@ -23,9 +23,7 @@
  */
 import { createHash } from 'node:crypto'
 import { createLogger, logEvent } from '@shared/logger'
-import type { IProviderService } from '../../contracts'
-import type { ContactProfile, MemoryNote } from '../../contracts'
-import type { IIdentityService } from '../../contracts'
+import type { ContactProfile, IIdentityService, IProviderService, MemoryNote } from '../../contracts'
 import type { IMemoryBookService } from '../../knowledge/MemoryBookService'
 import type { ChatMessage } from '@shared/types'
 const log = createLogger('whatsapp:capture')

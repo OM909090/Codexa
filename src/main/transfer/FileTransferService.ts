@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, extname, isAbsolute, join } from 'node:path'
+import { basename, extname, isAbsolute, join, relative } from 'node:path'
 import { createLogger } from '@shared/logger'
 import type { WorkspaceId } from '@shared/types'
 import type { PathValidator } from '../security/PathValidator'
@@ -310,10 +310,47 @@ export class FileTransferService {
         p = p.replace(/^file:\/\//i, '')
       }
     }
-    if (isAbsolute(p)) return p
+    if (isAbsolute(p)) {
+      // WHATSAPP IS JAILED TO THE CONTACT'S OWN FOLDER.
+      //
+      // `~/.codexa/workspaces/whatsapp` is ONE granted root, so the firewall
+      // alone does not separate one contact's files from another's: a path
+      // naming a sibling contact's folder is inside a granted root and
+      // passes validation. Two escapes had to be closed here —
+      //
+      //   • an ABSOLUTE path was returned as-is, so a contact could name
+      //     `.../whatsapp/<other_jid>/file.pdf` outright;
+      //   • a RELATIVE path was probed against the BARE ROOT as well as the
+      //     contact's own folder, so `../<other_jid>/file.pdf` reached it too.
+      //
+      // Both now resolve inside the contact's folder, and anything that leaves
+      // it is refused.
+      const root = this.deps.resolveRoot?.(opts.workspace)
+      const sub = perUserSubdir(opts.workspace, opts.conversationId)
+      if (opts.workspace === 'whatsapp' && root) {
+        const jailRoot = sub ? join(root, sub) : root
+        const rel = relative(jailRoot, p)
+        if (rel.startsWith('..') || isAbsolute(rel)) {
+          throw new TransferError('Refused: path escapes the isolated WhatsApp contact folder.')
+        }
+        return p
+      }
+      return p
+    }
     const root = this.deps.resolveRoot?.(opts.workspace)
     if (!root) return p
     const sub = perUserSubdir(opts.workspace, opts.conversationId)
+    // Same jail for a RELATIVE name: the bare root is not a valid target for a
+    // WhatsApp contact, because it holds every OTHER contact's folder too.
+    if (opts.workspace === 'whatsapp' && sub) {
+      const jailRoot = join(root, sub)
+      const candidate = join(jailRoot, p)
+      const rel = relative(jailRoot, candidate)
+      if (rel.startsWith('..') || isAbsolute(rel)) {
+        throw new TransferError('Refused: path escapes the isolated WhatsApp contact folder.')
+      }
+      return candidate
+    }
     const candidates = sub ? [join(root, sub, p), join(root, p)] : [join(root, p)]
     for (const c of candidates) {
       try {

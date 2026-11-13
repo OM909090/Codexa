@@ -7,7 +7,7 @@ import type { IConfigService, IProviderService, ProviderStreamEvent, ProviderCal
 
 import { resolveDefaultModel } from './resolveDefaultModel'
 import type { OpenAIModel } from './types'
-import { readContextLength, type ModelCapabilities } from './modelRegistry'
+import { readContextLength, sameModelId, type ModelCapabilities } from './modelRegistry'
 import type { ModelProfile } from './profile'
 import { buildProfile } from './resolve'
 import {
@@ -54,6 +54,27 @@ import { captureWireBody } from './capture'
 export type { ModelCapabilities }
 
 const log = createLogger('provider')
+
+/**
+ * Wait for `work`, but no longer than `ms` (and not past `signal`).
+ *
+ * `Promise.race([work, sleep(ms, signal)])` left the losing sleep's timer and its
+ * abort listener on the turn's signal for the full `ms` after `work` won — one
+ * leaked timer + listener per turn. This cancels the sleep as soon as the race
+ * settles. Rejections of `work` propagate exactly as they did through the race.
+ */
+async function waitAtMost(work: Promise<unknown>, ms: number, signal: AbortSignal): Promise<void> {
+  const local = new AbortController()
+  const onAbort = (): void => local.abort()
+  if (signal.aborted) local.abort()
+  else signal.addEventListener('abort', onAbort, { once: true })
+  try {
+    await Promise.race([work, sleep(ms, local.signal)])
+  } finally {
+    signal.removeEventListener('abort', onAbort)
+    local.abort()
+  }
+}
 
 /**
  * Minimum gap between {@link ProviderService.warmModel} discovery attempts for the
@@ -709,7 +730,7 @@ export class ProviderService implements IProviderService {
     // which is precisely the failure this avoids.
     let model = this.resolveModel(opts?.model)
     if (!model) {
-      await Promise.race([this.ensurePricing(), sleep(4_000, signal)])
+      await waitAtMost(this.ensurePricing(), 4_000, signal)
       if (signal.aborted) {
         yield { type: 'stop' }
         return
@@ -743,8 +764,13 @@ export class ProviderService implements IProviderService {
     // model whose ladder tops out at 'high' would be rejected by strict
     // backends, and a level it never offered must not reach the wire.
     const supported = this.capabilitiesFor(model).efforts ?? []
+    // `baseURL` is the EFFECTIVE one on `p` too: the wire builders decide which
+    // dialect to emit (native-Anthropic thinking, OpenRouter reasoning) from
+    // `p.baseURL`, so a stale stored URL from a previous provider preset sent
+    // that vendor's payload shape to the host actually being called.
     const p: ProviderSettings = {
       ...base,
+      baseURL: effectiveBaseURL(base),
       model,
       reasoningEffort: clampEffort(opts?.reasoningEffort ?? base.reasoningEffort, supported)
     }
@@ -841,7 +867,7 @@ export class ProviderService implements IProviderService {
       // (bounded, signal-aware so a user cancel bails immediately) up front, so
       // the gateway below sees the most-informed vision capability.
       if (!this.profiles.has(model)) {
-        await Promise.race([this.ensurePricing(), sleep(4_000, signal)])
+        await waitAtMost(this.ensurePricing(), 4_000, signal)
       }
 
       // ── Preflight gateway ──────────────────────────────────────────────────
@@ -1121,7 +1147,10 @@ export class ProviderService implements IProviderService {
             type: 'error',
             message: `${why}. Gave up after ${attempt + 1} attempt(s) — check the provider base URL/API key and your connection.`,
             kind: 'network',
-            retriesExhausted: attempt > 0
+            // Exhausted also when the FIRST attempt's backoff already overran the
+            // wall-clock budget: the ladder cannot continue, so the Orchestrator
+            // must not run it again via auto-resume.
+            retriesExhausted: attempt > 0 || Date.now() + delay > retryDeadline
           }
           return
         }
@@ -1196,7 +1225,9 @@ export class ProviderService implements IProviderService {
         // A transient failure that is terminal only because the attempts or the
         // budget ran out: the ladder already ran, so the Orchestrator must not
         // run it again by auto-resuming.
-        const exhausted = transient && attempt > 0
+        // Includes a first attempt whose server-directed wait (a long Retry-After)
+        // or backoff overruns the budget — auto-resuming would hammer it anyway.
+        const exhausted = transient && (attempt > 0 || Date.now() + delay > retryDeadline)
 
         // Permanent error (or retries/budget exhausted) → surface it with an
         // actionable hint. When an image we sent was the cause, say so plainly
@@ -1286,6 +1317,20 @@ export class ProviderService implements IProviderService {
       let sawUsage = false
       let streamedText = 0
       let cleanEnd = false
+      /**
+       * The model the SERVER says produced this response, when it reports one.
+       *
+       * The request asked for `model`; the response may name a DIFFERENT one (a
+       * gateway re-routing under load — a free tier swapping in another model and
+       * serving a trimmed prompt). That mismatch means the reply came from a
+       * different brain on a possibly different context window, so it must be
+       * ATTRIBUTED to the served model and surfaced — never silently filed under
+       * the requested one, which is what this code used to do.
+       */
+      let servedModel: string | undefined
+      /** The provider-measured token counts of this response (for the trace). */
+      let lastUsageInput = 0
+      let lastUsageOutput = 0
       // Count the tool calls actually PARSED from the response, and how much text
       // came back. Logged at stream end so the trace answers "did the model call
       // tools?" — the exact question that was invisible before (a request showing
@@ -1328,12 +1373,29 @@ export class ProviderService implements IProviderService {
         if (ev.type === 'text' && typeof ev.text === 'string') streamedText += ev.text.length
         if (ev.type === 'tool_use') toolUses++
         if (ev.type === 'error') sawError = true
+        // Capture the served model wherever the adapter reported it (the usage
+        // event and the terminal stop both carry it — the stop so it survives a
+        // response with no usage block at all).
+        if (!servedModel && typeof ev.servedModel === 'string' && ev.servedModel.trim()) {
+          servedModel = ev.servedModel.trim()
+        }
         if (ev.type === 'usage' && ev.usage) {
           sawUsage = true
-          const pr = this.profiles.get(model)?.pricing
+          // Price with the SERVED model's profile when we know it (a swapped
+          // model bills differently); fall back to the requested model's.
+          const servedProfile = servedModel ? this.profiles.get(servedModel) : undefined
+          const pr = servedProfile?.pricing ?? this.profiles.get(model)?.pricing
           if (pr) ev.usage.costUsd = usageCostUsd(ev.usage, pr)
-          ev.usage.model = model
+          // The usage belongs to the model that PRODUCED it. Filing a swapped
+          // model's tokens under the requested model poisoned the per-model
+          // window evidence (the swapped model may have a far smaller window)
+          // and the per-model cost/metrics. Keep the served id when the
+          // provider reported one; fall back to the requested id when it did
+          // not, which is the pre-existing behaviour.
+          ev.usage.model = servedModel ?? model
           ev.usage.latencyMs = Date.now() - streamStartedAt
+          lastUsageInput = ev.usage.inputTokens ?? 0
+          lastUsageOutput = ev.usage.outputTokens ?? 0
           // ACCEPTANCE EVIDENCE: this prompt size was actually served, so the real
           // window is at least this large. Both wire adapters normalize
           // `inputTokens` to the FULL prompt (cache reads included), which is
@@ -1342,7 +1404,10 @@ export class ProviderService implements IProviderService {
           // to reality instead of permanently trimming the conversation.
           const prompt = ev.usage.inputTokens
           if (typeof prompt === 'number' && prompt > 0) {
-            adaptiveWindows.observeAccepted(this.windowKey(model), prompt)
+            // Key the evidence on the SERVED model: what was accepted is a fact
+            // about the model that actually served the prompt, and a swapped-in
+            // model may have a much smaller window than the requested one.
+            adaptiveWindows.observeAccepted(this.windowKey(servedModel ?? model), prompt)
           }
         }
         // OVERFLOW EVIDENCE from a mid-stream error (some providers report the
@@ -1445,6 +1510,11 @@ export class ProviderService implements IProviderService {
           })
           const escRes = await this.gateway.fetchChat(url, headers, escalatedJson, signal, headerTimeoutMs)
           if (escRes.ok && escRes.body) {
+            // The forced attempt's prose is HELD until it actually produces a tool
+            // call. Streaming it immediately meant an attempt that still answered
+            // in prose was shown AND the original buffered reply was flushed after
+            // it below — the user saw two answers concatenated.
+            const escBuffered: ProviderStreamEvent[] = []
             for await (const ev of parseOpenAIStream(escRes.body, signal)) {
               if (signal.aborted) break
               // Forward the forced attempt's OWN output — its (brief, directed)
@@ -1452,11 +1522,23 @@ export class ProviderService implements IProviderService {
               // the dropped deferral. Its `stop`/`error` are dropped; the single
               // terminal stop is emitted below.
               if (ev.type === 'text') {
-                if (typeof ev.text === 'string') streamedText += ev.text.length
-                yield ev
+                if (toolUses > 0) {
+                  if (typeof ev.text === 'string') streamedText += ev.text.length
+                  yield ev
+                } else {
+                  escBuffered.push(ev)
+                }
               } else if (ev.type === 'reasoning') {
-                yield ev
+                if (toolUses > 0) yield ev
+                else escBuffered.push(ev)
               } else if (ev.type === 'tool_use') {
+                if (toolUses === 0) {
+                  for (const b of escBuffered) {
+                    if (b.type === 'text' && typeof b.text === 'string') streamedText += b.text.length
+                    yield b
+                  }
+                  escBuffered.length = 0
+                }
                 toolUses++
                 yield ev
               } else if (ev.type === 'tool_input') {
@@ -1476,6 +1558,9 @@ export class ProviderService implements IProviderService {
             }
             recovered = toolUses > 0
             if (recovered) logEvent('provider', 'escalate_recovered', { model, toolCalls: toolUses })
+          } else {
+            // Release the connection of a refused/bodiless forced attempt.
+            await escRes.body?.cancel().catch(() => {})
           }
         } catch (err) {
           // Best-effort enhancement — on ANY failure (network, abort, non-OK)
@@ -1491,6 +1576,31 @@ export class ProviderService implements IProviderService {
         // Not escalating — the turn already called a tool, reported usage, or the
         // reply was short. Flush what we held back, in original order.
         for (const b of buffered) yield b
+      }
+
+      // ── SERVED-MODEL CHECK ──────────────────────────────────────────────────
+      // The response named a model, and it is not the one we asked for: the
+      // gateway re-routed the request. The reply therefore comes from a
+      // different brain — and, in the wild, on a TRIMMED prompt: the swapped
+      // model answered the first request in the conversation instead of the
+      // current one, which reads to the user as a hallucination.
+      //
+      // This is the ONLY place the app can see that happen: the requested model
+      // was echoed everywhere else. So it is logged, surfaced to the user as a
+      // warning notice, and (for the non-streaming path) recorded on the
+      // terminal event. It is NOT an error — the request did succeed — but it
+      // must never be invisible.
+      if (servedModel && !sameModelId(model, servedModel)) {
+        logEvent('provider', 'model_mismatch', {
+          requested: model,
+          served: servedModel,
+          inputTokens: lastUsageInput,
+          outputTokens: lastUsageOutput
+        })
+        yield {
+          type: 'notice',
+          message: `Served by a different model than requested (${servedModel} instead of ${model}). The reply may not reflect your current request.`
+        }
       }
 
       // FALLBACK USAGE: the turn ended cleanly but the provider reported no

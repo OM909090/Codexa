@@ -216,12 +216,26 @@ export function checkOwnership(
  * in isolation, and their changes will conflict at merge time.
  */
 export function overlappingScopes(a: FileOwnership, b: FileOwnership): string[] {
+  // An EMPTY allowed list means UNRESTRICTED (see checkOwnership), so it overlaps
+  // everything the other task claims. Treating it as "claims nothing" reported
+  // two unscoped tasks — the riskiest pair — as conflict-free.
+  if (a.allowedPaths.length === 0 || b.allowedPaths.length === 0) return ['*']
+  /** A pattern reduced to the directory/file prefix `matchesPattern` tests
+   *  against: normalized, with a trailing `/*` or `/**` removed. '' = everything. */
+  const base = (pattern: string): string => {
+    const p = normalizeOwnershipPath(pattern)
+    if (p === '*' || p === '**') return ''
+    if (p.endsWith('/*') || p.endsWith('/**')) return p.slice(0, p.lastIndexOf('/'))
+    return p
+  }
   const out = new Set<string>()
   for (const pa of a.allowedPaths) {
     for (const pb of b.allowedPaths) {
-      if (pa === '*' || pb === '*' || pa === '**' || pb === '**') return ['*']
+      const ba = base(pa)
+      const bb = base(pb)
+      if (ba === '' || bb === '') return ['*']
       // Two patterns overlap when one is a prefix of the other.
-      if (pa.startsWith(pb + '/') || pb.startsWith(pa + '/') || pa === pb) {
+      if (ba.startsWith(bb + '/') || bb.startsWith(ba + '/') || ba === bb) {
         out.add(pa === pb ? pa : `${pa} ∩ ${pb}`)
       }
     }

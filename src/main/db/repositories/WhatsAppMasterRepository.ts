@@ -14,6 +14,7 @@ import type {
   WaWorkerTask
 } from '@shared/waMaster'
 import type { DatabaseService } from '../../core/DatabaseService'
+import { swallow } from '@shared/swallow'
 
 /**
  * Persistence for the WhatsApp master–worker system (schema v41). Every write
@@ -124,7 +125,9 @@ function parseJson<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback
   try {
     return JSON.parse(raw) as T
-  } catch {
+  } catch (err) {
+    // A corrupt JSON column degrades to the fallback rather than failing the read.
+    swallow(err, 'wa_master.json_parse_failed')
     return fallback
   }
 }

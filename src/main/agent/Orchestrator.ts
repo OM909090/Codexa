@@ -541,6 +541,9 @@ function loopKindOf(
   }
 }
 
+/** Every loop-detector kind — a success on a target clears all of them. */
+const LOOP_KINDS = ['patch_rejected', 'stale_revision', 'scope_violation', 'merge_conflict', 'reverted_peer'] as const
+
 /**
  * The file a tool call targeted — the thing the loop detector counts per.
  *
@@ -903,15 +906,23 @@ export class Orchestrator implements IOrchestrator {
     taskId: string,
     toolName: string,
     input: Record<string, unknown>,
-    result: { text: string; isError?: boolean; code?: string; revision?: string }
+    result: { text: string; isError?: boolean; code?: string; revision?: string },
+    workspace: WorkspaceId
   ): string | undefined {
     const detector = this.loopDetector
     if (!detector) return undefined
     if (!result.isError) {
       // A success clears the counter for the target: the task moved on, so the
       // previous failures no longer describe its behaviour.
+      //
+      // EVERY counted kind is cleared. Only `patch_rejected` was — a kind no tool
+      // reports — so the counters that ARE recorded (stale revision, scope
+      // violation) were never reset by a success, and a task that recovered from
+      // two stale reads got blocked on its next unrelated one.
       const target = loopTargetOf(toolName, input)
-      if (target) detector.recordSuccess(taskId, 'patch_rejected', target)
+      if (target) {
+        for (const kind of LOOP_KINDS) detector.recordSuccess(taskId, kind, target)
+      }
       // The change this task produced, so a later write that restores a
       // PEER's version of the same file is spotted as a revert.
       if (target && result.revision) {
@@ -920,7 +931,7 @@ export class Orchestrator implements IOrchestrator {
           this.emit({
             type: 'tool_result',
             taskId,
-            workspace: 'code',
+            workspace,
             toolId: 'note',
             result: verdict.message,
             isError: false
@@ -1867,8 +1878,11 @@ export class Orchestrator implements IOrchestrator {
               })
               // Short, cancellable backoff. A no-op turn must not consume a step
               // from the runaway ceiling, so step back one before `continue`.
+              // `steps` (the run's PRODUCTIVE step count — the Live main nudge
+              // and the episode record key off it) is stepped back with it.
               if (!(await orchestratorSleep(EMPTY_TURN_RETRY_BACKOFF_MS, signal))) return 'cancelled'
               step--
+              steps--
               continue
             }
 
@@ -2617,12 +2631,19 @@ export class Orchestrator implements IOrchestrator {
         `(${pending.length} calls were open and the provider did not label the arguments). ` +
         'No tool was run. Retry with ONE tool call at a time.'
       log.warn(`tool arguments were unattributable across ${pending.length} parallel calls — refusing to execute`)
+      // Emitted HERE: `runReactLoop` relies on streamTurn having already emitted
+      // the error for every `errored` turn, so without this the user saw the turn
+      // simply stop. Typed `permanent` because an auto-resume replays the same
+      // durable history (which never contains this refusal) and the model emits
+      // the same unlabelled parallel calls again.
+      this.emit({ type: 'error', taskId, workspace, message: detail })
       return {
         text,
         reasoning,
         toolCalls: [],
         errored: true,
         errorMessage: detail,
+        errorKind: 'permanent',
         tokenUsage,
         // The request DID happen and its usage is real — keep the ledger fed.
         lastCallInput,
@@ -2631,6 +2652,43 @@ export class Orchestrator implements IOrchestrator {
         sentTokens,
         sentImages,
         toolTokens
+      }
+    }
+
+    // ── CONTEXT-TRIM CHECK ──────────────────────────────────────────────────
+    // The provider measured a MUCH smaller prompt than we sent. That means the
+    // conversation was trimmed on the way out — the model read a PARTIAL
+    // history and answered whatever it could still see.
+    //
+    // This is the failure that reads as a hallucination: a gateway that serves
+    // a trimmed prompt (and often a different model) produces a confident
+    // reply to the FIRST request in the session instead of the current one.
+    // It is not a provider ERROR — the call succeeded — so nothing upstream
+    // flags it. The only evidence is the size gap, and it was recorded in the
+    // usage table and never compared with what we sent.
+    //
+    // Guard rails: only provider-MEASURED usage (never a local estimate), only
+    // when the prompt was big enough for the gap to mean something, and a
+    // generous 25% band — the local estimator over-counts images, so a small
+    // shortfall is noise, not damage.
+    if (!usageEstimated && lastCallInput > 0 && sentTokens >= 4_000) {
+      const received = lastCallInput / sentTokens
+      if (received < 0.75) {
+        log.warn('provider received a trimmed prompt — the model may have answered a partial conversation', {
+          taskId,
+          workspace,
+          sentTokens,
+          receivedTokens: lastCallInput,
+          ratio: Math.round(received * 100) / 100,
+          model: usageModel
+        })
+        this.emit({
+          type: 'notice',
+          taskId,
+          workspace,
+          text: `The provider received only ${Math.round(received * 100)}% of the conversation that was sent (${lastCallInput} of ~${sentTokens} tokens). The reply may answer an earlier part of the chat.`,
+          level: 'warn'
+        })
       }
     }
 
@@ -3204,7 +3262,7 @@ export class Orchestrator implements IOrchestrator {
     // A SUCCESSFUL write also reports the revision it produced, so the
     // detector can spot one task reverting a PEER's change — a conflict no
     // per-file check can see, because each write is individually valid.
-    const loopOutcome = this.noteLoopAttempt(taskId, call.name, input, rawResult)
+    const loopOutcome = this.noteLoopAttempt(taskId, call.name, input, rawResult, workspace)
     if (loopOutcome) {
       // The detector says this task is looping. The result is REPLACED with
       // the detector's message, so the model is told to change approach or
@@ -3336,6 +3394,9 @@ export class Orchestrator implements IOrchestrator {
     this.sessionByTask.delete(taskId)
     // The per-message media counter dies with the run.
     this.mediaPostedByTask.delete(taskId)
+    // The loop detector's per-task counters die with it too — they were never
+    // released, so a long-lived process accumulated one entry set per run.
+    this.loopDetector?.forget?.(taskId)
   }
 
   /**

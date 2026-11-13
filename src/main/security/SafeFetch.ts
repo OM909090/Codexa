@@ -57,13 +57,45 @@ const DEFAULT_TIMEOUT_MS = 15_000
 const DEFAULT_MAX_BYTES = 4 * 1024 * 1024 // 4 MiB body cap
 const DEFAULT_MAX_REDIRECTS = 4
 
+/**
+ * Method for one hop. The FIRST hop uses the caller's method (and body). A
+ * redirect follow-up is always a body-less GET — the documented contract — so a
+ * POST is never replayed WITHOUT its body (a malformed request the target sees as
+ * an empty submission). HEAD stays HEAD.
+ */
+function methodForHop(hop: number, method: string | undefined): string {
+  if (hop === 0) return method ?? 'GET'
+  return (method ?? 'GET').toUpperCase() === 'HEAD' ? 'HEAD' : 'GET'
+}
+
+const BODY_HEADERS: readonly string[] = ['content-type', 'content-length', 'content-encoding']
+
+/** Drop the headers that describe a request BODY once the body itself is dropped. */
+function stripBodyHeaders(headers: Record<string, string>, hop: number): Record<string, string> {
+  if (hop === 0) return headers
+  for (const key of Object.keys(headers)) {
+    if (BODY_HEADERS.includes(key.toLowerCase())) delete headers[key]
+  }
+  return headers
+}
+
+/**
+ * A URL hostname as the IP checks need it. WHATWG `URL.hostname` keeps the
+ * brackets on an IPv6 literal (`[::1]`), which `net.isIP` does not recognise —
+ * so a literal was handed to `dns.lookup` instead of being judged as an IP.
+ */
+function bareHost(hostname: string): string {
+  return hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname
+}
+
 export interface SafeFetchOptions {
   method?: string
   headers?: Record<string, string>
   /**
    * Optional request body (e.g. a JSON payload POSTed to a loopback engine
    * such as Crawl4AI). Dropped on redirect — a body is never replayed to a
-   * redirect target (the follow-up hop becomes a GET).
+   * redirect target (the follow-up hop becomes a GET). Honoured by both
+   * {@link safeFetch} and {@link safeFetchBinary}.
    */
   body?: string
   /** Caller cancellation (composed with the internal timeout). */
@@ -145,16 +177,19 @@ export async function safeFetch(rawUrl: string, opts: SafeFetchOptions = {}): Pr
     let res: Response
     try {
       res = await fetch(url.toString(), {
-        method: opts.method ?? 'GET',
-        headers: headersForHop(
-          {
-            // A neutral desktop UA — some engines reject empty UAs.
-            'user-agent': 'Mozilla/5.0 (compatible; CodexaAgent/1.0)',
-            accept: 'text/html,application/json,application/xhtml+xml,*/*;q=0.8'
-          },
-          opts.headers,
-          url.origin,
-          initialOrigin
+        method: methodForHop(hop, opts.method),
+        headers: stripBodyHeaders(
+          headersForHop(
+            {
+              // A neutral desktop UA — some engines reject empty UAs.
+              'user-agent': 'Mozilla/5.0 (compatible; CodexaAgent/1.0)',
+              accept: 'text/html,application/json,application/xhtml+xml,*/*;q=0.8'
+            },
+            opts.headers,
+            url.origin,
+            initialOrigin
+          ),
+          hop
         ),
         // A body is only ever sent on the FIRST hop. Redirect follow-ups are
         // plain GETs: replaying a caller's payload (e.g. a Crawl4AI crawl
@@ -332,8 +367,9 @@ function isInternalServicePort(port: number): boolean {
  * literal-string-only check that DNS rebinding would bypass.
  */
 export async function assertPublicHost(hostname: string, allow: Set<string> = new Set()): Promise<string | null> {
-  const host = hostname.toLowerCase()
-  if (allow.has(host)) return null // trusted by name; don't pin
+  const host = bareHost(hostname.toLowerCase())
+  // An allow-list entry may be written either way (`[::1]` or `::1`).
+  if (allow.has(host) || allow.has(`[${host}]`)) return null // trusted by name; don't pin
 
   if (net.isIP(host)) {
     if (isPrivateAddress(host)) throw new SafeFetchError(`blocked private address: ${host}`, 'ssrf')
@@ -430,6 +466,12 @@ function isPrivateV4(ip: string): boolean {
   if (a === 192 && b === 168) return true // private
   if (a === 169 && b === 254) return true // link-local (incl. cloud metadata 169.254.169.254)
   if (a === 100 && b >= 64 && b <= 127) return true // CGNAT
+  const c = parts[2] as number
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true // IETF protocol assignments / TEST-NET-1
+  if (a === 192 && b === 88 && c === 99) return true // 6to4 relay anycast (deprecated)
+  if (a === 198 && (b === 18 || b === 19)) return true // benchmarking range (common for lab/internal nets)
+  if (a === 198 && b === 51 && c === 100) return true // TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true // TEST-NET-3
   if (a >= 224) return true // multicast / reserved
   return false
 }
@@ -510,10 +552,17 @@ function isPrivateV6(ip: string): boolean {
   if ((g0 & 0xff00) === 0xff00) return true // ff00::/8 multicast
   if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true // 100::/64 discard-only
   if (topZero && g5 === 0xffff) return isPrivateEmbeddedV4(g6, g7) // ::ffff:0:0/96 IPv4-mapped
+  // ::ffff:0:0:0/96 IPv4-TRANSLATED (SIIT): a stateless translator turns it into
+  // a plain v4 connection exactly like the mapped form.
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) return isPrivateEmbeddedV4(g6, g7)
   // 64:ff9b::/96 NAT64 — a translator turns this into a plain v4 connection.
   if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
     return isPrivateEmbeddedV4(g6, g7)
   }
+  // 64:ff9b:1::/48 LOCAL-USE NAT64 (RFC 8215): a site's own translator, by
+  // definition pointing into that site's network — never a public target.
+  if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0x0001) return true
+  if (g0 === 0x2001 && g1 === 0x0db8) return true // 2001:db8::/32 documentation
   if (g0 === 0x2002) return isPrivateEmbeddedV4(g1, g2) // 2002::/16 6to4
   // 2001::/32 Teredo — the tunnelled v4 client address is stored ONE'S-COMPLEMENT.
   if (g0 === 0x2001 && g1 === 0) return isPrivateEmbeddedV4(~g6 & 0xffff, ~g7 & 0xffff)
@@ -621,13 +670,18 @@ export async function safeFetchBinary(rawUrl: string, opts: SafeFetchOptions = {
     let res: Response
     try {
       res = await fetch(url.toString(), {
-        method: opts.method ?? 'GET',
-        headers: headersForHop(
-          { 'user-agent': 'Mozilla/5.0 (compatible; CodexaAgent/1.0)', accept: '*/*' },
-          opts.headers,
-          url.origin,
-          initialOrigin
+        method: methodForHop(hop, opts.method),
+        headers: stripBodyHeaders(
+          headersForHop(
+            { 'user-agent': 'Mozilla/5.0 (compatible; CodexaAgent/1.0)', accept: '*/*' },
+            opts.headers,
+            url.origin,
+            initialOrigin
+          ),
+          hop
         ),
+        // Same body contract as safeFetch: first hop only, never replayed.
+        ...(hop === 0 && opts.body !== undefined ? { body: opts.body } : {}),
         redirect: 'manual',
         signal: ctl.signal,
         // Fail-closed pin (see safeFetch): never fetch un-pinned when a pin is required.

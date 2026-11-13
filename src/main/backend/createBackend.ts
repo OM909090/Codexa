@@ -62,6 +62,7 @@ import { registerDatabaseOwnership } from './databaseOwnership'
 
 import { PathValidator } from '../security/PathValidator'
 import { SecurityGateway } from '../security/SecurityGateway'
+import { scrubSecretEnv } from '../security/EnvScrubber'
 
 import { ProviderService } from '../provider/ProviderService'
 import { ToolRegistry, createBuiltinTools, createKnowledgeTools, createMemoryTools } from '../agent/tools'
@@ -2173,9 +2174,16 @@ function validationCommandsFor(repoRoot: string): ValidationCommand[] {
  */
 async function runValidationCommand(cmd: ValidationCommand): Promise<{ ok: boolean; output: string }> {
   return new Promise((resolve) => {
+    // The check runs the PROJECT's own scripts (tests the agent may just have
+    // written), so it gets the same secret-scrubbed environment as run_command —
+    // never the app's provider keys / bot tokens. It is also a process-group
+    // leader on posix, so a timeout reaps the whole tree (npm → node → workers),
+    // not just the direct child.
+    const detached = process.platform !== 'win32'
     const child = spawn(cmd.argv[0]!, cmd.argv.slice(1), {
       cwd: cmd.cwd,
-      env: { ...process.env, CI: '1' },
+      env: { ...scrubSecretEnv(process.env), CI: '1' },
+      detached,
       stdio: ['ignore', 'pipe', 'pipe']
     })
     let output = ''
@@ -2190,9 +2198,15 @@ async function runValidationCommand(cmd: ValidationCommand): Promise<{ ok: boole
       // A hung check is a FAILED check, not a hang: the pipeline must not
       // wait forever for a command that will never finish.
       try {
-        child.kill('SIGKILL')
+        if (detached && child.pid) process.kill(-child.pid, 'SIGKILL')
+        else child.kill('SIGKILL')
       } catch {
-        /* the process may have exited between the timeout and the kill */
+        // The group may already be gone; fall back to the direct child.
+        try {
+          child.kill('SIGKILL')
+        } catch {
+          /* the process may have exited between the timeout and the kill */
+        }
       }
       resolve({ ok: false, output: `${output}\n[the check timed out and was stopped]` })
     }, 15 * 60_000)
@@ -2279,6 +2293,10 @@ function buildKnowledgeStore(db: DatabaseService | null): KnowledgePersistence |
     insertNode: (draft) => repo.insertNode(draft),
     reinforceNode: (id, opts) => repo.reinforceNode(id, opts),
     invalidateNode: (id, supersededBy) => repo.invalidateNode(id, supersededBy),
+    // Forget-contact sweep. It was missing from this adapter, so
+    // `KnowledgeService.forgetScope` found no `invalidateScope` on the store and
+    // returned 0 — "forget this contact" left every learned fact live.
+    invalidateScope: (scope) => repo.invalidateScope(scope),
     findByProp: (type, field, value) => repo.findByProp(type, field, value),
     findByNormName: (type, norm, scope) => repo.findByNormName(type, norm, scope),
     getNode: (id) => repo.getNode(id),

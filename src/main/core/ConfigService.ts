@@ -96,7 +96,7 @@ function sealSecret(value: string, pathLabel: string): string {
 function openSecret(value: string, pathLabel: string): string | null {
   if (!value.startsWith(ENC_PREFIX)) return value
   const ss = getSafeStorage()
-  if (!ss) {
+  if (!ss || !ss.isEncryptionAvailable()) {
     log.warn(`${pathLabel} is encrypted but no OS keyring is available in this session — it will be preserved, not overwritten`)
     return null
   }
@@ -239,11 +239,16 @@ export class ConfigService implements IConfigService {
       // Boot-time migration (audit C1): a legacy PLAINTEXT secret is enveloped
       // on disk right away, so the at-rest upgrade needs no user action. The
       // in-memory copy stays plaintext; only the file changes.
+      //
+      // The check reads the ON-DISK form (`result.data`), not `loaded`: every
+      // secret in `loaded` has just been DECRYPTED to plaintext, so testing it
+      // reported "plaintext on disk" on every boot and rewrote settings.json each
+      // launch even though nothing needed migrating.
       const ss = getSafeStorage()
       const hasPlainSecret =
         ss?.isEncryptionAvailable() &&
         SECRET_PATHS.some((dotted) => {
-          const v = readPath(loaded, dotted.split('.'))
+          const v = readPath(result.data as unknown as Record<string, unknown>, dotted.split('.'))
           return typeof v === 'string' && v !== '' && !v.startsWith(ENC_PREFIX)
         })
       // Boot-time migration: clear the retired `search.engines` default. It pinned
@@ -347,7 +352,9 @@ export class ConfigService implements IConfigService {
     // The renderer holds a REDACTED copy (secrets blanked to ''). If it saves
     // that back, an empty secret must NOT overwrite the stored one — strip
     // empty secret leaves from the patch so existing secrets are preserved.
-    const cleaned = patch as unknown as Record<string, unknown>
+    // Stripped from a CLONE: the caller's object is not ours to mutate (a
+    // renderer-side or test patch reused after save would lose its keys).
+    const cleaned = (isPlainObject(patch) ? structuredClone(patch) : {}) as unknown as Record<string, unknown>
     for (const dotted of SECRET_PATHS) {
       dropEmptySecret(cleaned, dotted.split('.'))
     }

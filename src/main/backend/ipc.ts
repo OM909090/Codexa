@@ -874,13 +874,20 @@ export function registerIpc(c: Container): void {
               .map(([k, val]) => [security.clamp(k, 80), security.clamp(val as string, 2000)])
           )
         : undefined
+    // Add-time workspace scoping (AddMcpInput.workspaces). It was dropped here,
+    // so a server the owner scoped to one workspace was installed into ALL of
+    // them — every workspace's catalog (WhatsApp's included) got its tools.
+    const workspaces = Array.isArray(s.workspaces)
+      ? [...new Set(s.workspaces.filter(isWorkspaceId))]
+      : undefined
     return {
       name: typeof s.name === 'string' ? security.clamp(s.name, 80) : 'Custom MCP',
       ...(typeof s.command === 'string' ? { command: security.clamp(s.command, 200) } : {}),
       ...(args && args.length ? { args } : {}),
       ...(typeof s.cwd === 'string' ? { cwd: security.clamp(s.cwd, 500) } : {}),
       ...(typeof s.url === 'string' ? { url: security.clamp(s.url, 500) } : {}),
-      ...(env && Object.keys(env).length ? { env } : {})
+      ...(env && Object.keys(env).length ? { env } : {}),
+      ...(workspaces && workspaces.length ? { workspaces } : {})
     }
   }
   /**
@@ -1499,7 +1506,7 @@ export function registerIpc(c: Container): void {
     const weekday = (today?.weekday) ?? new Date().toLocaleDateString('en-US', { weekday: 'long' })
     const monthDay = (today?.monthDay) ?? new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric' })
 
-    let greeting = `Good ${slot}, ${name}`
+    const greeting = `Good ${slot}, ${name}`
     let subtext = `${weekday}, ${monthDay}`
     let calendarSummary = ''
     let eventsCount = 0

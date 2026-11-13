@@ -18,6 +18,7 @@ import { corruptRow } from './rowGuard'
 import { kgQueryTokens, rankKgNodes } from '../../knowledge/rank'
 import { mergeProps } from '../../knowledge/slots'
 import { createLogger } from '@shared/logger'
+import { swallow } from '@shared/swallow'
 
 const log = createLogger('kg:repo')
 
@@ -1180,16 +1181,23 @@ export class KnowledgeRepository {
        WHERE invalidated_at IS NULL AND scope = @scope`
     )
     const extractWipe = this.db.prepare(`DELETE FROM kg_extract_state WHERE scope = @scope`)
-    const n = nodeSweep.run({ now, scope }).changes
-    edgeSweep.run({ now, scope })
-    extractWipe.run({ scope })
+    // ONE transaction: a failure between the sweeps used to leave the nodes
+    // invalidated with their edges (or the extraction cursor) still live, so the
+    // next pass re-learned half of what was just forgotten.
+    const n = this.db.transaction((): number => {
+      const changed = nodeSweep.run({ now, scope }).changes
+      edgeSweep.run({ now, scope })
+      extractWipe.run({ scope })
+      return changed
+    })()
     // Drop FTS rows so search doesn't return stale facts.
     if (this.ftsAvailable && this.deleteFtsStmt) {
       const ids = this.db
         .prepare(`SELECT id FROM kg_nodes WHERE scope = @scope AND invalidated_at = @now`)
         .all({ scope, now }) as Array<{ id: string }>
       for (const row of ids) {
-        try { this.deleteFtsStmt.run(row.id) } catch { /* best-effort — evicting a stale FTS row can only ever be a correctness win */ }
+        // Best-effort: evicting a stale FTS row can only ever be a correctness win.
+        try { this.deleteFtsStmt.run(row.id) } catch (err) { swallow(err, 'kg.fts_evict_failed', { id: row.id }) }
       }
     }
     return n

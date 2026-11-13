@@ -64,16 +64,27 @@ const MAX_ARG_LENGTH = 4096
 const SHORT_EVAL_FLAG_RE = /^-[ecpr]/i
 
 /**
+ * CLUSTERED short flags. Python (and `uv run python`) accept several single-letter
+ * switches in ONE argument, so `-Ic "<code>"`, `-uc…`, `-BSc…` all execute inline
+ * code even though the argument does not START with `-c`. A cluster of Python's
+ * no-value switches followed by `c` is therefore the same payload.
+ */
+const CLUSTERED_EVAL_FLAG_RE = /^-[bBdEhiIOPqsSuvVxR]+c/
+
+/**
  * LONG inline-code and module-injection flags. These are spelled out, so the
  * value is either `=`-attached or the next argv entry — a terminator is correct
  * here and prevents `--experimental-specifier-resolution` style false positives.
+ *
+ * `--call` is npx's "run this shell command" switch and `--node-options` hands
+ * npx a NODE_OPTIONS string (so `--require=…` by another route).
  */
 const LONG_EVAL_FLAG_RE =
-  /^--(?:eval|command|print|require|import|loader|experimental-loader|experimental-vm-modules|experimental-network-imports)(?:=|$)/i
+  /^--(?:eval|command|print|require|import|loader|experimental-loader|experimental-vm-modules|experimental-network-imports|call|node-options)(?:=|$)/i
 
 /** True when `arg` is any form of "execute this code" / "inject this module". */
 function isEvalFlag(arg: string): boolean {
-  return SHORT_EVAL_FLAG_RE.test(arg) || LONG_EVAL_FLAG_RE.test(arg)
+  return SHORT_EVAL_FLAG_RE.test(arg) || CLUSTERED_EVAL_FLAG_RE.test(arg) || LONG_EVAL_FLAG_RE.test(arg)
 }
 
 /**
@@ -140,6 +151,19 @@ const DANGEROUS_ENV_KEYS: ReadonlySet<string> = new Set([
   // name, and it was not covered.
   'PYTHONUSERBASE',
   'PYTHONPLATLIBDIR',
+  // `breakpoint()` imports and calls whatever this names — code execution.
+  'PYTHONBREAKPOINT',
+  'PYTHONINSPECT',
+  // ── package-index redirection (the launcher downloads and runs the result) ──
+  'UV_INDEX_URL',
+  'UV_EXTRA_INDEX_URL',
+  'UV_DEFAULT_INDEX',
+  'UV_INDEX',
+  'PIP_INDEX_URL',
+  'PIP_EXTRA_INDEX_URL',
+  // ── shell startup file (bash sources it for every NON-interactive shell, and
+  //    npx runs package bins through a shell) ─────────────────────────────────
+  'BASH_ENV',
   // ── other runtimes with an "inject at startup" variable ────────────────────
   'RUBYOPT',
   'RUBYLIB',
@@ -171,7 +195,10 @@ const DANGEROUS_ENV_KEYS: ReadonlySet<string> = new Set([
 const DANGEROUS_ENV_PATTERNS: readonly RegExp[] = [
   /_OPTIONS$/i,
   /^(?:npm|yarn|pnpm)_config_/i,
-  /^GIT_(?:EXEC_PATH|TEMPLATE_DIR|SSH_COMMAND)$/i
+  /^GIT_(?:EXEC_PATH|TEMPLATE_DIR|SSH_COMMAND)$/i,
+  // Every dynamic-linker knob, not only the three spelled out above.
+  /^LD_/i,
+  /^DYLD_/i
 ]
 
 /**

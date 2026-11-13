@@ -52,7 +52,10 @@ export type UntrustedSource =
 
 /** Opening fence for `source`. Exported for tests and for the prompt builder. */
 export function untrustedOpen(source: UntrustedSource, label?: string): string {
-  const suffix = label ? ` label="${label.replace(/["\n\r]/g, '')}"` : ''
+  // The label is often attacker-influenced (a URL, a tool or file name). Angle
+  // brackets are removed along with quotes/newlines so a label cannot close the
+  // open tag early (`x">>>…`) or smuggle a marker-shaped string into the fence.
+  const suffix = label ? ` label="${label.replace(/["\n\r<>]/g, '')}"` : ''
   return `<<<UNTRUSTED_${NONCE} source="${source}"${suffix}>>>`
 }
 
@@ -67,7 +70,9 @@ export function untrustedClose(source: UntrustedSource): string {
  * still cannot terminate a block early.
  */
 export function stripFenceMarkers(text: string): string {
-  return text.replace(/<<<\/?(?:END_)?UNTRUSTED_[0-9a-f]*\b[^>]*>>>/gi, '[removed marker]')
+  // Tolerant of whitespace after `<<<` and of `>` inside the tag body (the old
+  // `[^>]*` stopped at the first `>`, so `source="a>b">>>` survived intact).
+  return text.replace(/<<<\s*\/?\s*(?:END_)?UNTRUSTED_[^\n]*?>>>/gi, '[removed marker]')
 }
 
 /**

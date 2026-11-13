@@ -13,8 +13,8 @@
  * Granted roots are themselves realpath-resolved so symlink games can't smuggle
  * a path "inside" a root that actually points elsewhere.
  */
-import { realpathSync, statSync } from 'node:fs'
-import { isAbsolute, resolve, sep, normalize } from 'node:path'
+import { lstatSync, readlinkSync, realpathSync, statSync } from 'node:fs'
+import { dirname, isAbsolute, resolve, sep, normalize } from 'node:path'
 import { homedir } from 'node:os'
 import { createLogger } from '@shared/logger'
 import { dataDir } from '../core/paths'
@@ -26,6 +26,10 @@ const MAX_PATH_LENGTH = 4096
 
 /** Maximum number of granted roots to prevent resource exhaustion. */
 const MAX_ROOTS = 32
+
+/** Symlink hops followed while resolving a not-yet-existing path (mirrors the
+ *  kernel's MAXSYMLINKS of 40) before the path is refused as a loop. */
+const MAX_SYMLINK_HOPS = 40
 
 /** Absolute POSIX system locations no operation may ever touch. */
 const PROTECTED_ABSOLUTE_POSIX: readonly string[] = [
@@ -126,6 +130,28 @@ function fold(s: string): string {
   return CASE_INSENSITIVE_FS ? s.toLowerCase() : s
 }
 
+/**
+ * Both spellings of a protected location: the lexical path AND its realpath.
+ *
+ * `validate()` compares REALPATH-resolved candidates, so a lexical-only list is
+ * bypassed wherever a protected location is itself reached through a symlink —
+ * `/etc` → `/private/etc` on macOS, `/home` → `/var/home` on Fedora Atomic, a
+ * symlinked `~/.ssh`. The lexical form is kept too, so nothing that matched
+ * before stops matching.
+ */
+function withRealpath(paths: readonly string[]): string[] {
+  const out = new Set<string>()
+  for (const p of paths) {
+    out.add(p)
+    try {
+      out.add(realpathSync(p))
+    } catch {
+      // Missing (or unreadable) protected locations keep their lexical form only.
+    }
+  }
+  return [...out]
+}
+
 export class PathValidator {
   private readonly roots = new Set<string>()
   private readonly protectedPaths: readonly string[]
@@ -133,7 +159,7 @@ export class PathValidator {
 
   constructor() {
     const home = homedir()
-    this.protectedPaths = [
+    this.protectedPaths = withRealpath([
       ...protectedAbsolute(),
       // The app's OWN data dir is a credential store (settings.json holds
       // provider.apiKey / telegram.botToken; it also contains whatsapp-auth and
@@ -142,7 +168,7 @@ export class PathValidator {
       // hardcoded posix path.
       dataDir(),
       ...PROTECTED_HOME_RELATIVE.map((rel) => resolve(home, rel))
-    ]
+    ])
   }
 
   /** Record an allowed project root (resolved to its realpath). */
@@ -241,8 +267,15 @@ export class PathValidator {
    * realpathSync when the target exists; otherwise resolve the deepest existing
    * ancestor and re-attach the non-existent tail. This lets us validate paths
    * for files that are about to be created while still defeating symlinks.
+   *
+   * A DANGLING symlink in the tail is followed, not re-attached verbatim:
+   * `realpathSync` fails with ENOENT for `root/link` when `link` points at a
+   * file that does not exist yet (`~/.ssh/authorized_keys`, `/etc/cron.d/x`),
+   * and a write to `root/link` would then CREATE that target through the link.
+   * Treating the link name as an ordinary not-yet-existing file is exactly the
+   * symlink game this resolver exists to defeat.
    */
-  private toRealPath(absPath: string): string {
+  private toRealPath(absPath: string, hops = 0): string {
     try {
       return realpathSync(absPath)
     } catch (err) {
@@ -271,17 +304,45 @@ export class PathValidator {
       const parts = absPath.split(sep)
       // Walk up until we find an existing ancestor we can realpath.
       for (let i = parts.length - 1; i > 0; i--) {
-        const ancestor = parts.slice(0, i).join(sep) || sep
+        // `parts[0]` is '' on posix (→ '/') and the drive ('C:') on Windows; a bare
+        // drive letter means "the CURRENT directory on that drive", so the root
+        // ancestor is always rebuilt with its separator.
+        const ancestor = i === 1 ? `${parts[0] ?? ''}${sep}` : parts.slice(0, i).join(sep)
+        let realAncestor: string
         try {
-          const realAncestor = realpathSync(ancestor)
-          const tail = parts.slice(i)
-          return tail.length > 0 ? resolve(realAncestor, ...tail) : realAncestor
+          realAncestor = realpathSync(ancestor)
         } catch (ancestorErr) {
           // A non-existent ancestor is expected — keep walking up. But the same
           // fail-open rule applies: an ancestor we cannot resolve for any OTHER
           // reason must stop the walk, not be stepped over.
           assertResolvable(ancestor, ancestorErr)
+          continue
         }
+        const tail = parts.slice(i)
+        if (tail.length === 0) return realAncestor
+        // The first tail component is the one realpath could not resolve. If it
+        // exists as a symlink it is DANGLING: follow it to wherever it points and
+        // resolve that instead, so the protected/root checks judge the real target.
+        const first = resolve(realAncestor, tail[0] ?? '')
+        let isLink = false
+        try {
+          isLink = lstatSync(first).isSymbolicLink()
+        } catch (lstatErr) {
+          assertResolvable(first, lstatErr)
+        }
+        if (isLink) {
+          if (hops >= MAX_SYMLINK_HOPS) this.deny(absPath, 'too many levels of symbolic links')
+          let target: string
+          try {
+            target = readlinkSync(first)
+          } catch (linkErr) {
+            assertResolvable(first, linkErr)
+            this.deny(absPath, 'symbolic link could not be read')
+          }
+          const followed = resolve(dirname(first), target)
+          return this.toRealPath(resolve(followed, ...tail.slice(1)), hops + 1)
+        }
+        return resolve(realAncestor, ...tail)
       }
       // Unreachable in practice ('/' always resolves). Reaching it would mean we
       // resolved nothing at all, so refuse rather than hand back an unresolved

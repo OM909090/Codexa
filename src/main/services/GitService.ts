@@ -458,7 +458,8 @@ export class GitService {
    * It is the agent's work being recorded — not the owner's branch being
    * touched, and not the user's working tree being written to.
    *
-   * Returns the new commit sha, or null when there was nothing to commit.
+   * Returns the new commit sha, the unchanged HEAD when there was nothing to
+   * commit, or null when git itself failed.
    */
   async commitAll(worktreePath: string, message: string): Promise<string | null> {
     try {
@@ -479,7 +480,11 @@ export class GitService {
         })
         return head.trim()
       }
-      await execFileAsync('git', ['commit', '-m', message, '--no-verify'], {
+      // Without a configured identity `git commit` refuses, the failure lands in
+      // the catch below, and promotion silently ships the base commit instead of
+      // the agent's work. Supply a labelled agent identity only where none exists.
+      const identity = await this.fallbackIdentityArgs(worktreePath)
+      await execFileAsync('git', [...identity, 'commit', '-m', message, '--no-verify'], {
         cwd: worktreePath,
         timeout: 30000
       })
@@ -492,6 +497,25 @@ export class GitService {
       log.warn('git commitAll failed:', err)
       return null
     }
+  }
+
+  /** `-c user.*` overrides for whichever of name/email the repo has no value for. */
+  private async fallbackIdentityArgs(cwd: string): Promise<string[]> {
+    const has = async (key: string): Promise<boolean> => {
+      try {
+        const { stdout } = await execFileAsync('git', ['config', '--get', key], { cwd, timeout: 5000 })
+        return stdout.trim().length > 0
+      } catch (err) {
+        // `git config --get` exits 1 when the key is unset — that is the answer.
+        log.debug(`git identity ${key} not configured:`, err instanceof Error ? err.message : err)
+        return false
+      }
+    }
+    const [name, email] = await Promise.all([has('user.name'), has('user.email')])
+    const args: string[] = []
+    if (!name && !process.env.GIT_AUTHOR_NAME) args.push('-c', 'user.name=Codexa Agent')
+    if (!email && !process.env.GIT_AUTHOR_EMAIL) args.push('-c', 'user.email=codexa-agent@localhost')
+    return args
   }
 
   /**

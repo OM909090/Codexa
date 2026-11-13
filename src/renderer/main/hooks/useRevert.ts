@@ -9,8 +9,22 @@ import { pushToast } from '../components/Toast'
 export interface RevertEntry {
   reverted: boolean
   fileCount: number
-  files?: Record<string, unknown>
-  /** A revert/restore is in flight for this generation. */
+  /**
+   * Whether this generation touched files at all.
+   *
+   * THIS IS THE ONLY FILE SIGNAL THE RENDERER GETS — on purpose.
+   *
+   * The per-file contents and pre-images live in the main process
+   * (GenerationSnapshotService) and are never shipped to the renderer: they
+   * are the heavy part of a snapshot, and the renderer does not need them —
+   * the revert itself is an IPC call.
+   *
+   * There used to be a `files?: Record<string, unknown>` field here instead,
+   * and NOTHING EVER POPULATED IT. The per-turn "Revert with file changes"
+   * modal was gated on that field's key count, so it was permanently false:
+   * the modal could never open, and the file-revert path was unreachable
+   * from the UI. `fileCount` is the truth the IPC already sends.
+   */
   busy?: boolean
   /**
    * The snapshot is known to be incomplete (a file exceeded the capture budget or

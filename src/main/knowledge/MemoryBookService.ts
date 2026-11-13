@@ -307,6 +307,23 @@ export class MemoryBookService implements IMemoryBookService {
    * history stays queryable. This is the routine path for "the project moved from
    * PostgreSQL to SQLite" — a normal update, versioned, no branch needed.
    */
+  /**
+   * The scope an entry belongs to, resolved through its chapter and book.
+   *
+   * ENTRIES CARRY NO SCOPE COLUMN — the scope lives on the BOOK, one level up.
+   * Every method that acts on an entry BY ID therefore has to walk
+   * `entry -> chapter -> book` to learn whose memory it is touching.
+   *
+   * This is the authorization primitive for a hard-isolated system: a WhatsApp
+   * contact's book is its own, and nothing that names an id may act on a row
+   * belonging to somebody else's scope.
+   */
+  private scopeOfEntry(entry: EntryRow): string | undefined {
+    const chapter = this.repo.getChapter(entry.chapterId)
+    if (!chapter) return undefined
+    return this.repo.getBook(chapter.bookId)?.scope
+  }
+
   supersedeEntry(
     scope: string,
     entryId: string,
@@ -315,6 +332,17 @@ export class MemoryBookService implements IMemoryBookService {
   ): { old: EntryRow; next: EntryRow } {
     const old = this.repo.getEntry(entryId)
     if (!old) throw new Error(`No memory entry with id "${entryId}".`)
+    // SCOPE CHECK — the entry must be the CALLER'S.
+    //
+    // The id alone is not authorization. Without this, a caller holding an id
+    // from another scope could retire that scope's canonical entry: the
+    // victim's memory was silently replaced by the caller's version, and the
+    // victim's book then served the wrong fact. The message deliberately
+    // matches the "no such entry" one, so a probe cannot tell "exists but not
+    // yours" from "does not exist".
+    if (this.scopeOfEntry(old) !== scope) {
+      throw new Error(`No memory entry with id "${entryId}" in this scope.`)
+    }
     const next = this.addEntry({
       scope,
       chapterId: old.chapterId,
@@ -448,6 +476,15 @@ export class MemoryBookService implements IMemoryBookService {
   }): { branch: BranchRow; entry: EntryRow } {
     const base = this.repo.getEntry(input.baseEntryId)
     if (!base) throw new Error(`No memory entry with id "${input.baseEntryId}" to branch from.`)
+    // SCOPE CHECK — you can only branch YOUR OWN memory.
+    //
+    // The branch is filed in the caller's scope, but it was forked from
+    // `base`, and the new entry inherits `base.chapterId` — a chapter in the
+    // other scope's book. So without this check a contact could branch off
+    // another contact's entry and pull its content into its own book.
+    if (this.scopeOfEntry(base) !== input.scope) {
+      throw new Error(`No memory entry with id "${input.baseEntryId}" in this scope.`)
+    }
     if (base.branchId) throw new Error('That entry is already inside a branch; branch the canonical entry instead.')
     const now = Date.now()
     const id = `br_${input.scope}_${now.toString(36)}_${Math.random().toString(36).slice(2, 7)}`
@@ -522,11 +559,29 @@ export class MemoryBookService implements IMemoryBookService {
   ): { branch: BranchRow; canonical: EntryRow } {
     const branch = this.repo.getBranch(branchId)
     if (!branch) throw new Error(`No branch with id "${branchId}".`)
+    // SCOPE CHECK — you can only resolve YOUR OWN branch.
+    //
+    // Resolving a branch MUTATES the canonical entry: `promote` supersedes the
+    // base entry with the winning alternative, `discard` supersedes the
+    // alternatives with the base. Acting on another scope's branch therefore
+    // rewrote another contact's canonical memory.
+    if (branch.scope !== scope) {
+      throw new Error(`No branch with id "${branchId}" in this scope.`)
+    }
     if (branch.status !== 'open') throw new Error(`Branch "${branchId}" is already ${branch.status}.`)
     const now = Date.now()
     const alternatives = this.repo.listBranchEntries(branchId)
     const base = this.repo.getEntry(branch.baseEntryId)
     if (!base) throw new Error('The entry this branch forked from no longer exists.')
+    // Every row this decision rewrites must belong to the caller's scope too.
+    if (this.scopeOfEntry(base) !== scope) {
+      throw new Error(`Branch "${branchId}" is based on an entry outside this scope.`)
+    }
+    for (const alt of alternatives) {
+      if (this.scopeOfEntry(alt) !== scope) {
+        throw new Error(`Branch "${branchId}" contains an entry outside this scope.`)
+      }
+    }
 
     if (decision === 'promote') {
       for (const alt of alternatives) {

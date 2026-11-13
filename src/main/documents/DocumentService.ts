@@ -121,16 +121,24 @@ export class DocumentService {
     if (typeof rel !== 'string' || rel.length === 0) {
       throw new Error('path must be a non-empty string, e.g. "report.pdf".')
     }
-    // If the path is absolute and exists on disk, allow reading it
-    if (path.isAbsolute(rel) && existsSync(rel)) {
-      return this.deps.paths ? this.deps.paths.validate(rel) : rel
-    }
     const base = this.baseFor(ws, conversationId)
     const resolved = path.resolve(base, rel)
-    if (full || existsSync(resolved)) return resolved
     const relToBase = path.relative(base, resolved)
-    if (relToBase.startsWith('..') || path.isAbsolute(relToBase)) {
-      // If it exists in process cwd or project workspace, resolve safely
+    const escapesBase = relToBase.startsWith('..') || path.isAbsolute(relToBase)
+
+    // EVERY PATH GOES THROUGH THE FIREWALL.
+    //
+    // Two early returns used to hand back a RAW path: an absolute path that
+    // happened to exist, and — the dangerous one — ANY existing path reached
+    // with `..`. `../../../../home/user/.ssh/id_rsa` exists, so it came back
+    // unvalidated: neither the workspace jail nor the credential firewall ever
+    // saw it, and this service is the app's sanctioned binary-WRITE path, so
+    // that also meant writing arbitrary bytes over a credential file.
+    //
+    // "Full access" widens the agent's reach to the whole granted root; it does
+    // not switch the firewall off.
+    if (!full && escapesBase) {
+      // The project workspace is a legitimate second home for a relative path.
       const inCwd = path.resolve(process.cwd(), rel)
       if (existsSync(inCwd)) {
         return this.deps.paths ? this.deps.paths.validate(inCwd) : inCwd

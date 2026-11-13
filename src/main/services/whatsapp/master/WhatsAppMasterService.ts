@@ -1,22 +1,22 @@
 import crypto from 'node:crypto'
 import { createLogger } from '@shared/logger'
-import type {
-  WaInstruction,
-  WaMasterEventKind,
-  WaMasterOverview,
-  WaMasterSnapshot,
-  WaRelay,
-  WaRelayStatus,
-  WaRelayTaskType,
-  WaTaskKind,
-  WaTaskStatus,
-  WaWorker,
-  WaWorkerDecision,
-  WaWorkerDetail,
-  WaWorkerKind,
-  WaWorkerTask
+import {
+  WA_RELAY_TERMINAL,
+  type WaInstruction,
+  type WaMasterEventKind,
+  type WaMasterOverview,
+  type WaMasterSnapshot,
+  type WaRelay,
+  type WaRelayStatus,
+  type WaRelayTaskType,
+  type WaTaskKind,
+  type WaTaskStatus,
+  type WaWorker,
+  type WaWorkerDecision,
+  type WaWorkerDetail,
+  type WaWorkerKind,
+  type WaWorkerTask
 } from '@shared/waMaster'
-import { WA_RELAY_TERMINAL } from '@shared/waMaster'
 import type { IEventBus } from '../../../contracts'
 import type { WhatsAppMasterRepository } from '../../../db/repositories/WhatsAppMasterRepository'
 import {

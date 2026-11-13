@@ -144,6 +144,16 @@ export interface ChatCompletionChunk {
   choices?: ChatCompletionChoice[]
   usage?: ChatCompletionUsage | null
   /**
+   * The model that produced this response.
+   *
+   * Every OpenAI-compatible server sends it, and it is the ONLY place the
+   * SERVED model can be seen: the requested id travels in the request body,
+   * but a gateway may answer with a different model entirely (free tiers
+   * re-route under load). Read it so a silent swap is detectable — see
+   * {@link import('../contracts').ProviderStreamEvent.servedModel}.
+   */
+  model?: string
+  /**
    * MID-STREAM error. OpenAI-compatible gateways (OpenRouter and friends) report
    * an upstream failure that happens AFTER the 200 response by emitting a normal
    * SSE data frame carrying this object instead of a `choices` delta — often with
@@ -165,7 +175,7 @@ export interface AnthropicStreamEvent {
   content_block?: { type?: string; id?: string; name?: string; input?: Record<string, unknown> }
   delta?: { type?: string; text?: string; thinking?: string; partial_json?: string; stop_reason?: string }
   usage?: AnthropicUsage
-  message?: { usage?: AnthropicUsage }
+  message?: { usage?: AnthropicUsage; model?: string }
   error?: { message?: string }
 }
 

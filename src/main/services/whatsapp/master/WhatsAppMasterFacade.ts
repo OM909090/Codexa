@@ -12,8 +12,7 @@ import {
   type WaWorkerDetail,
   type WaWorkerTask
 } from '@shared/waMaster'
-import type { WaArchive, WaStoreSearch } from '../waStore'
-import { authorOf, type WaStoreHit } from '../waStore'
+import { authorOf, type WaArchive, type WaStoreHit, type WaStoreSearch } from '../waStore'
 import { normalizeJid } from '../../waJid'
 import type { WhatsAppMasterService } from './WhatsAppMasterService'
 import type { RelayAdmission, WhatsAppRelayGateway } from './relayGateway'

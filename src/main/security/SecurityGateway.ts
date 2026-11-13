@@ -134,8 +134,15 @@ export class SecurityGateway {
   }
 
   /** Validate an MCP launcher command + args (+ env) against the allow-list. */
-  validateMcpCommand(command: string, args: string[], env?: Record<string, string>): McpValidationResult {
-    const result = this.mcpCommands.validate(command, args, env)
+  validateMcpCommand(
+    command: string,
+    args: string[],
+    env?: Record<string, string>,
+    cwd?: string
+  ): McpValidationResult {
+    // `cwd` is forwarded: the validator refuses a relative / traversal /
+    // world-writable working directory, and dropping it here skipped that check.
+    const result = this.mcpCommands.validate(command, args, env, cwd)
     this.recordAudit(
       result.ok ? 'allowed' : 'command_rejected',
       'mcp_command',

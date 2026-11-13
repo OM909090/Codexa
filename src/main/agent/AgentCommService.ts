@@ -881,8 +881,17 @@ export class AgentCommService implements IAgentCommService {
           // A turn that ENDED in error is a failure even if it streamed some
           // partial text first — otherwise a half-finished/aborted relay would be
           // mis-reported to the caller as a successful response.
+          //
+          // Every NON-normal stop is a failure, not only `error`: a run that was
+          // cancelled, crashed, hit its step/token ceiling, or died on a provider
+          // error after streaming a few words used to be reported as `responded`
+          // with that fragment as the "answer". The partial text is kept in the
+          // error so the caller can still see how far it got.
           if (ev.reason === 'error') finish({ status: 'failed', error: errored ?? 'the target agent errored' })
-          else if (errored && !text) finish({ status: 'failed', error: errored })
+          else if (ev.reason !== 'end_turn') {
+            const why = errored ?? `the target agent stopped before finishing (${ev.reason.replace(/_/g, ' ')})`
+            finish({ status: 'failed', error: text ? `${why}. Partial reply: ${text.slice(0, 2000)}` : why })
+          } else if (errored && !text) finish({ status: 'failed', error: errored })
           else finish({ status: 'responded', response: text || '(the agent completed without a textual reply)', artifacts: [...artifacts] })
         }
       }

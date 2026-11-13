@@ -331,6 +331,33 @@ export type ProviderFamily =
   | 'nvidia'
   | 'unknown'
 
+/**
+ * Reduce a model id to the part that identifies the MODEL, dropping the parts
+ * that are about the route rather than the brain: the provider prefix
+ * (`oc/inkling-2-small-free` vs `opencode/inkling-2-small-free`) and the
+ * free-tier suffix (`…-free`).
+ */
+function modelCore(id: string): string {
+  const trimmed = id.trim().toLowerCase()
+  const afterSlash = trimmed.includes('/') ? trimmed.slice(trimmed.lastIndexOf('/') + 1) : trimmed
+  return afterSlash.replace(/[:-]free$/, '')
+}
+
+/**
+ * Do the requested model and the SERVED model refer to the same brain?
+ *
+ * A gateway re-routing a request is only a PROBLEM when it lands on a
+ * different model — the ids then differ in substance (`inkling-2-small-free`
+ * served as `mimo-v2.6-flash-free`). They routinely differ cosmetically: the
+ * provider prefix (`oc/` vs `opencode/`) and the free-tier suffix are the same
+ * model wearing different labels, and flagging those would bury the real case
+ * in false alarms.
+ */
+export function sameModelId(requested: string, served: string): boolean {
+  if (!requested || !served) return true
+  return modelCore(requested) === modelCore(served)
+}
+
 /** Identify the provider family from a chat base URL (host + port). Best-effort:
  *  a malformed URL falls back to a substring match on the raw string. */
 export function detectProviderFamily(baseURL: string): ProviderFamily {

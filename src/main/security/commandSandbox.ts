@@ -36,7 +36,7 @@
  *   workspace (which lives under the app data dir) is never blinded.
  */
 import { spawnSync } from 'node:child_process'
-import { statSync } from 'node:fs'
+import { readdirSync, statSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createLogger } from '@shared/logger'
@@ -118,6 +118,7 @@ function isAncestorOrSelf(p: string, cwd: string): boolean {
 
 /** Credential directories to overlay with an empty tmpfs inside the sandbox. */
 function sensitiveDirs(home: string): string[] {
+  const data = dataDir()
   return [
     path.join(home, '.ssh'),
     path.join(home, '.aws'),
@@ -125,19 +126,47 @@ function sensitiveDirs(home: string): string[] {
     path.join(home, '.docker'),
     path.join(home, '.kube'),
     path.join(home, '.azure'),
-    path.join(home, '.config', 'gcloud')
+    path.join(home, '.config', 'gcloud'),
+    // The app's own private stores. The WhatsApp bridge dir holds the linked
+    // device's session keys (anyone holding them IS the owner's WhatsApp);
+    // identity holds the owner/contact profiles; generations holds the undo
+    // snapshots a command must not be able to tamper with.
+    path.join(data, 'whatsapp-mcp'),
+    path.join(data, 'identity'),
+    path.join(data, 'generations')
   ]
 }
 
 /** Secret FILES to overlay with /dev/null inside the sandbox. */
 function sensitiveFiles(home: string): string[] {
+  const data = dataDir()
   return [
-    path.join(dataDir(), 'settings.json'), // the app's own provider API keys
+    path.join(data, 'settings.json'), // the app's own provider API keys
+    // Corrupt-settings backups are full copies of settings.json (secrets included).
+    ...settingsBackups(data),
+    // The database (and its live WAL/SHM sidecars) holds every transcript,
+    // WhatsApp/Telegram history and knowledge-graph fact.
+    path.join(data, 'codexa.db'),
+    path.join(data, 'codexa.db-wal'),
+    path.join(data, 'codexa.db-shm'),
+    path.join(data, 'codexa.db-journal'),
     path.join(home, '.netrc'),
     path.join(home, '.git-credentials'),
     path.join(home, '.pgpass'),
     path.join(home, '.npmrc')
   ]
+}
+
+/** `settings.json.corrupt-<ts>` backups written by ConfigService's salvage path. */
+function settingsBackups(data: string): string[] {
+  try {
+    return readdirSync(data)
+      .filter((name) => name.startsWith('settings.json.corrupt-'))
+      .map((name) => path.join(data, name))
+  } catch (err) {
+    swallow(err, 'sandbox.readdir_failed', { path: data }, 'debug')
+    return []
+  }
 }
 
 /** Common writable build caches kept read/write in STRICT mode so installs work. */

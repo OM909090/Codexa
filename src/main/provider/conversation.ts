@@ -38,14 +38,34 @@ export function hasImages(messages: ChatMessage[]): boolean {
  *    screenshots don't balloon the context and 400 the request on size.
  */
 export function normalizeConvo(msgs: ChatMessage[]): ChatMessage[] {
-  const kept: ChatMessage[] = []
+  // 1. Drop empty turns and COPY every survivor (with its own toolUses /
+  //    toolResults arrays), so the repair below never mutates the caller's
+  //    persisted messages.
+  const cleaned: ChatMessage[] = []
   for (const m of msgs) {
     const hasContent = Boolean(m.content && m.content.trim())
     const hasImg = Boolean(m.images && m.images.length > 0)
     const hasUses = Boolean(m.toolUses && m.toolUses.length > 0)
     const hasResults = Boolean(m.toolResults && m.toolResults.length > 0)
     if (!hasContent && !hasImg && !hasUses && !hasResults) continue
-
+    cleaned.push({
+      ...m,
+      ...(m.toolUses ? { toolUses: [...m.toolUses] } : {}),
+      ...(m.toolResults ? { toolResults: [...m.toolResults] } : {})
+    })
+  }
+  // 2. Repair tool pairing FIRST. Repair can strip a turn's tool blocks or drop
+  //    it entirely — which leaves two same-role plain turns adjacent
+  //    ([user, user] once an assistant turn holding only an orphaned tool_use
+  //    disappears). Merging BEFORE the repair let those reach the wire, and
+  //    strict providers 400 on consecutive same-role messages.
+  const repaired = repairToolPairs(cleaned)
+  // 3. Merge consecutive PLAIN same-role turns on the repaired sequence.
+  const kept: ChatMessage[] = []
+  for (const m of repaired) {
+    const hasImg = Boolean(m.images && m.images.length > 0)
+    const hasUses = Boolean(m.toolUses && m.toolUses.length > 0)
+    const hasResults = Boolean(m.toolResults && m.toolResults.length > 0)
     const prev = kept[kept.length - 1]
     const mergeable =
       prev &&
@@ -61,9 +81,8 @@ export function normalizeConvo(msgs: ChatMessage[]): ChatMessage[] {
       kept.push({ ...m })
     }
   }
-  const paired = repairToolPairs(kept)
-  pruneOldImages(paired)
-  return paired
+  pruneOldImages(kept)
+  return kept
 }
 
 /**

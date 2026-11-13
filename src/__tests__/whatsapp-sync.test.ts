@@ -304,7 +304,7 @@ describe('WhatsApp media — arrival prefetch + full-kind attach', () => {
     expect(seen).toContain('919000000001@s.whatsapp.net|vid-1')
   })
 
-+  // Video bytes are NOT attached (the attachment gateway rejects video/*). What
+  // Video bytes are NOT attached (the attachment gateway rejects video/*). What
   // matters is that the agent still SEES a still frame when one can be extracted,
   // and otherwise gets told exactly which saved file to open.
   it('prepareInboundMedia attaches a video STILL frame when ffmpeg produces one', async () => {

@@ -718,12 +718,12 @@ export class KnowledgeService implements IKnowledgeService {
     const s = (scope ?? '').trim()
     if (!s) return 0
     try {
-      // The sweeps live on the concrete persistence type; a double (test/fake)
-      // may implement them or not — fall back to a surgical invalidateNode loop.
-      const anyStore = this.store as unknown as { invalidateScope?(s: string): number }
-      if (typeof anyStore.invalidateScope === 'function') {
-        return anyStore.invalidateScope(s)
+      // The sweep is part of the persistence contract (optional, so a minimal
+      // double may omit it — in which case there is nothing to forget).
+      if (typeof this.store.invalidateScope === 'function') {
+        return this.store.invalidateScope(s)
       }
+      log.warn('forgetScope: the knowledge store does not support scope invalidation', { scope: s })
       return 0
     } catch (err) {
       log.warn('forgetScope failed', { scope, err: err instanceof Error ? err.message : String(err) })

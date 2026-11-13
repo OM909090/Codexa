@@ -20,6 +20,7 @@
  */
 import type { WaAuthor } from './waStore'
 import { frameUntrustedOrEmpty } from '@shared/untrusted'
+import { redactSecretsInText } from '../../security/EnvScrubber'
 
 /**
  * Selection result: a bounded subset of the chat's messages, applying the
@@ -103,14 +104,66 @@ export function speakerLabel(author: WaAuthor, speaker: string, ownerName: strin
   return `${speaker || 'Them'} (contact)`
 }
 
+/** The single marker the agent sees wherever a credential was removed. */
+export const CREDENTIAL_REDACTED = '[credential redacted]'
+
+/** Keywords whose next token is a credential whatever it looks like. */
+const STRONG_CREDENTIAL_WORDS = new Set(['password', 'passwd', 'pwd', 'passcode'])
+
+/**
+ * "<keyword> [is|:|=|-] <value>". Weak keywords (otp, pin, token, …) only count
+ * when the value carries a digit, so "pin it" or "a token of thanks" survive.
+ */
+const CREDENTIAL_KEYWORD_RE =
+  /\b(password|passwd|pwd|passcode|otp|pin|cvv|token|secret|api[\s_-]?key)\b(\s*(?:is\b|=|:|-)?\s*)([^\s,;]+)/gi
+
+/** Interior symbol that makes a mixed letter+digit word look like a password. */
+const CREDENTIAL_SYMBOL_RE = /[A-Za-z0-9][@#$%&*!:][A-Za-z0-9]/
+
+/** Does a single whitespace-free word look like a credential (not an email, URL, time or JID)? */
+function isCredentialShape(word: string): boolean {
+  if (word.length < 8 || word.length > 64) return false
+  if (word.includes('://') || /^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i.test(word)) return false
+  if (/^\d{1,2}:\d{2}/.test(word)) return false
+  const hasLetter = /[A-Za-z]/.test(word)
+  const hasDigit = /\d/.test(word)
+  if (!hasLetter || !hasDigit) return false
+  if (CREDENTIAL_SYMBOL_RE.test(word)) return true
+  // Long mixed-case alphanumerics are API-key shaped (hex message ids are single-case).
+  return word.length >= 24 && /[a-z]/.test(word) && /[A-Z]/.test(word) && /^[A-Za-z0-9_-]+$/.test(word)
+}
+
+/**
+ * Remove credential-shaped substrings from a contact's message before it is
+ * shown to the agent. The agent learns a secret was present without ever
+ * seeing its substance. Known token shapes (API keys, JWTs, bot tokens) come
+ * from the shared EnvScrubber; this adds the conversational shapes it misses:
+ * "password maguchi", "otp is 123456", and bare passwords like "Lipun@2005".
+ */
+export function redactCredentialShapes(text: string): string {
+  if (!text) return text
+  let out = redactSecretsInText(text).replace(/\[redacted(?: secret)?\]/gi, CREDENTIAL_REDACTED)
+  out = out.replace(CREDENTIAL_KEYWORD_RE, (match, keyword: string, sep: string, value: string) => {
+    if (value === CREDENTIAL_REDACTED || value.startsWith('[credential')) return match
+    const strong = STRONG_CREDENTIAL_WORDS.has(keyword.toLowerCase())
+    if (!strong && !/\d/.test(value)) return match
+    return `${keyword}${sep}${CREDENTIAL_REDACTED}`
+  })
+  return out.replace(/\S+/g, (word) => {
+    const core = word.replace(/^[("'`]+|[)"'`.,!?;]+$/g, '')
+    return isCredentialShape(core) ? word.replace(core, CREDENTIAL_REDACTED) : word
+  })
+}
+
 /**
  * One attributed context line: `[14:05] Alice: text`. Media lines carry the
- * message id so the agent can fetch, react to or quote them.
+ * message id so the agent can fetch, react to or quote them. Credential-shaped
+ * text is redacted: history is third-party content the agent must not repeat.
  */
 export function renderContextLine(m: WaContextMessage, ownerName: string, nowMs?: number): string {
   const stamp = formatWaStamp(m.timestamp, nowMs)
   const who = speakerLabel(m.author, m.speaker, ownerName)
-  const text = (m.content ?? '').replace(/\s+/g, ' ').trim()
+  const text = redactCredentialShapes((m.content ?? '').replace(/\s+/g, ' ').trim())
   const clipped = text.length > 600 ? `${text.slice(0, 600)}…` : text
   const media = m.mediaType
     ? `[${mediaLabel(m.mediaType)}${m.filename && m.mediaType === 'document' ? ` "${m.filename}"` : ''} id=${m.id}]`
@@ -164,6 +217,17 @@ export function selectContextLines(
   const lines = fresh.slice(-cap)
   return { mode: 'delta', lines, omitted: fresh.length - lines.length, newestTs, full: false }
 }
+
+/** Greeting / small-talk / trivial-ack words (English + common Hinglish). */
+const SMALLTALK_WORDS: ReadonlySet<string> = new Set([
+  'hi', 'hii', 'hiii', 'hello', 'helo', 'hlo', 'hey', 'heyy', 'heyyy', 'yo', 'sup', 'there',
+  'namaste', 'namaskar', 'ram', 'jai', 'shri', 'radhe',
+  'good', 'morning', 'afternoon', 'evening', 'night', 'gm', 'gn',
+  'ok', 'okay', 'okk', 'k', 'kk', 'hmm', 'hm', 'ya', 'yes', 'yeah', 'haan', 'han', 'ji', 'acha', 'achha', 'accha', 'theek', 'thik', 'hai',
+  'thanks', 'thank', 'you', 'thx', 'ty', 'welcome', 'np', 'nice', 'cool', 'great', 'wow',
+  'haha', 'hahaha', 'lol', 'oh', 'bhai', 'bro', 'dude'
+])
+
 /**
  * Is this DM turn one where Om did NOT address the assistant at all, so a
  * contact's bare greeting / reaction / photo must not be treated as work to do?
@@ -177,9 +241,8 @@ export function selectContextLines(
  *   • the text carries no question / request signal,
  *   • the only content is a greeting / media marker / trivial ack (or empty).
  *
- * Fail-closed on classification: an unparseable or ambiguous body is treated
- * as ambient (no answer unless genuinely useful) — for a third-party witnessing
- * Om's own bubble, guessing less aggressively costs the contact nothing.
+ * Fail-open on ambiguity: any word outside the small-talk set keeps the turn
+ * open, so a real (if unusual) request is never silenced by this gate.
  */
 export function isAmbientDm(input: { isOwner: boolean; text: string; engagement?: string }): boolean {
   if (input.engagement === 'owner-instruction' || input.engagement === 'mentioned') return false
@@ -192,9 +255,15 @@ export function isAmbientDm(input: { isOwner: boolean; text: string; engagement?
   if (/\b(tell|show|send|give|explain|describe|look|check|find|get|play|call|order|book|read|what|who|why|how|when|where|which|can you|could you|please|help|send me|share|tell me)\b/i.test(t)) return false
   // A reply longer than a greeting rarely is small talk; leave it open.
   if (t.split(/\s+/).length > 8) return false
-  // Only characters outside the smalltalk/media-marker set mean we act unsure → stay open.
-  const stripped = t.replace(/\[[^\]]*\]/g, '').replace(/[👋🙂🙏😊😄👍👌😆🥹😀😁😂🤣✨❤️❤️‍🔥🦁🍼🐱🐶😮‍💨]/g, '').trim()
-  return stripped.length === 0
+  // Drop media markers, every emoji (incl. skin-tone modifiers, ZWJ sequences and
+  // variation selectors) and punctuation; what remains must be pure small talk.
+  const words = t
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/[\p{Extended_Pictographic}\p{Emoji_Modifier}\u200d\ufe0f]/gu, ' ')
+    .replace(/[.,!~…:;'"()-]+/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean)
+  return words.every((w) => SMALLTALK_WORDS.has(w))
 }
 
 /** Who wrote the message a turn is answering. */
@@ -278,6 +347,16 @@ export function buildWhatsAppTurnPrompt(input: WaTurnPromptInput): string {
         `• The new message was typed by ${owner} HIMSELF (your owner) from his phone, inside this chat — it is an ` +
           `instruction to you. ${input.chatName} can see messages in this chat, so act on it and reply to ` +
           `${input.chatName} as ${owner} asked (or answer ${owner} briefly if it was a question for you).`
+      )
+    } else if (isAmbientDm({ isOwner: false, text: input.text, engagement: input.engagement })) {
+      // A bare greeting / emoji / media with no ask: offer silence explicitly, as
+      // group ambient does, so the agent never invents a topic just to reply.
+      head.push(`• Chat: with ${s.name}${phone(s.phone)} · chat_jid ${input.chatJid}.`)
+      head.push(
+        `• You were NOT addressed with a request: ${s.name} said very little (a greeting, an emoji or bare media) ` +
+          `and is a contact, not ${owner}. Do not invent a topic, a task or a scenario. Reply only with something ` +
+          `brief and natural if it is clearly welcome; otherwise answer with exactly ${NO_REPLY_TOKEN} and nothing ` +
+          `will be sent. A reaction (whatsapp_react) is often the right, human-sized response.`
       )
     } else {
       head.push(`• Chat: with ${s.name}${phone(s.phone)} · chat_jid ${input.chatJid}.`)

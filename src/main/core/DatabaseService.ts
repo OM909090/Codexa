@@ -73,6 +73,18 @@ export class DatabaseService implements IDatabaseService {
       const message = err instanceof Error ? err.message : String(err)
       const corrupt = /malformed|not a database|corrupt|encrypted/i.test(message)
       if (corrupt) {
+        // The handle may already be OPEN (the file opened, then failed quick_check).
+        // Close it before moving the file: renaming an open database leaves this
+        // connection writing (and checkpointing its WAL) into the quarantined copy,
+        // and on Windows the rename itself fails while the handle is held.
+        const opened = (this as unknown as { db?: Database.Database }).db
+        if (opened?.open) {
+          try {
+            opened.close()
+          } catch (closeErr) {
+            log.warn('could not close the corrupt database before moving it aside:', closeErr)
+          }
+        }
         const moved = this.quarantineCorruptFile()
         if (moved) {
           log.error(`database at ${this.path} is corrupt — moved aside to ${moved}; starting with a fresh database`)

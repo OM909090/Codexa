@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { AlertTriangle, Download, ExternalLink, FileText, Loader2, Music, Video } from 'lucide-react'
 import type { ChatMediaItem, WorkspaceId } from '@shared/types'
+import { sanitizeHref } from '@shared/href'
 import { codexa, hasBridge } from '../lib/api'
 import { openImage } from '../lib/imageViewer'
 import { formatBytes } from '../lib/format'
@@ -76,7 +77,13 @@ function MediaBubble({ media, workspace }: { media: ChatMediaItem; workspace?: W
 
   // The SOURCE link — where the picture came from. It is what turns a gallery
   // of images into references the owner can actually follow.
-  const source = media.url
+  //
+  // It is MODEL-SUPPLIED text, so it goes through the same scheme gate as every
+  // other link in the app (`@shared/href`). Without it, a `post_media` card
+  // carrying `url: "javascript:…"` would execute in the privileged renderer —
+  // which holds the `window.codexa` bridge — the moment the owner clicked
+  // "source". An unsafe scheme renders as inert text instead of a link.
+  const source = sanitizeHref(media.url)
 
   if (media.kind === 'file') {
     return (

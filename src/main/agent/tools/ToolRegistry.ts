@@ -349,7 +349,31 @@ const WHATSAPP_WITHHELD = new Set([
   'send_file',
   'schedule_wake',
   'ask_questions',
-  'report_issue'
+  'report_issue',
+  // Subagent teams (TeamTools). The lead tools launch/steer owner-side agents
+  // that run with the full assistant toolset; the member tools only make sense
+  // inside such a team. TeamService refuses a WhatsApp team at spawn time, but a
+  // tool the agent can see and not use is still a tool it will try.
+  'spawn_subagents',
+  'check_subagents',
+  'message_subagents',
+  'resume_subagents',
+  'stop_subagents',
+  'team_update',
+  'team_post',
+  'team_read',
+  'team_declare',
+  // Live background tasks (LiveTools): unattended workers with shell/desktop/
+  // browser access, plus `open_app` on the owner's desktop — exactly the
+  // "runs work unattended on his behalf" class described above.
+  'delegate_task',
+  'check_tasks',
+  'answer_subagent',
+  'steer_task',
+  'cancel_task',
+  'report_progress',
+  'ask_parent',
+  'open_app'
 ])
 
 function isWhatsAppWithheld(name: string): boolean {

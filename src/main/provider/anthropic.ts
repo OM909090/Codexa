@@ -340,6 +340,14 @@ export async function* parseAnthropicStream(
    *  has always surfaced its `finish_reason`). */
   let stopReason: string | null = null
   /**
+   * The model the SERVER says produced this response (`message.model`).
+   *
+   * Same contract as the OpenAI path: the requested model and the served model
+   * are different facts, and only the served one says whose brain wrote the
+   * reply. See {@link ProviderStreamEvent.servedModel}.
+   */
+  let servedModel: string | undefined
+  /**
    * Anthropic reports `input_tokens` EXCLUDING both cache reads and cache
    * writes, while the shared `ProviderUsage` contract defines `inputTokens` as
    * the total with `cachedTokens`/`cacheWriteTokens` as subsets. Normalize here
@@ -352,7 +360,8 @@ export async function* parseAnthropicStream(
       outputTokens,
       cachedTokens,
       cacheWriteTokens
-    }
+    },
+    ...(servedModel ? { servedModel } : {})
   })
   try {
     for await (const parsed of parseSSE(body)) {
@@ -360,6 +369,10 @@ export async function* parseAnthropicStream(
       switch (ev.type) {
         case 'message_start':
           inputTokens = ev.message?.usage?.input_tokens ?? 0
+          // The served model, as the server names it (`message.model`).
+          if (!servedModel && typeof ev.message?.model === 'string' && ev.message.model.trim()) {
+            servedModel = ev.message.model.trim()
+          }
           if (typeof ev.message?.usage?.cache_read_input_tokens === 'number') {
             cachedTokens = ev.message.usage.cache_read_input_tokens
           }
@@ -464,7 +477,7 @@ export async function* parseAnthropicStream(
           const note = noticeForAnthropicStop(stopReason)
           if (note) yield { type: 'notice', message: note }
           if (inputTokens || outputTokens || cachedTokens || cacheWriteTokens) yield usageEvent()
-          yield { type: 'stop' }
+          yield { type: 'stop', ...(servedModel ? { servedModel } : {}) }
           return
         }
         default:
@@ -472,7 +485,9 @@ export async function* parseAnthropicStream(
       }
     }
     if (inputTokens || outputTokens || cachedTokens || cacheWriteTokens) yield usageEvent()
-    yield { type: 'stop' }
+    // The served model rides on the terminal event too, so it survives a
+    // response that reports no usage at all.
+    yield { type: 'stop', ...(servedModel ? { servedModel } : {}) }
   } catch (err) {
     // A caller abort (user cancel) surfaces here as an AbortError on the body
     // read — a clean stop, not a provider error worth logging/showing.

@@ -131,6 +131,9 @@ interface MemberRec extends TeamMemberView {
   tools: Map<string, string>
   /** Paths opened to this member by a declaration. */
   granted: string[]
+  /** A resume prompt waiting for a free parallel slot (set by `resume()` when the
+   *  team is at `maxParallel()`); `pump()` starts the member with it. */
+  queuedPrompt?: string
 }
 
 type TeamState = Omit<TeamView, 'members'> & { members: MemberRec[] }
@@ -143,6 +146,9 @@ interface TeamRec {
   emitTimer: ReturnType<typeof setTimeout> | null
   wakeTimer: ReturnType<typeof setTimeout> | null
   leadInbox: LeadNotice[]
+  /** Set once the team is torn down (its parent session was deleted): a run that
+   *  settles afterwards must not persist — that would recreate the deleted folder. */
+  deleted?: boolean
 }
 
 function slug(raw: string, max = 32): string {
@@ -447,12 +453,41 @@ export class TeamService implements ITeamRunHooks {
     return Math.max(1, Math.min(16, Math.floor(n) || 4))
   }
 
+  /**
+   * True while the member's CURRENT run is still executing. `status` alone is not
+   * enough: `team_update({ status: 'blocked' })` flips a member to `blocked`
+   * while its `orchestrator.run()` keeps going, and every lifecycle guard that
+   * keyed on `status === 'running'` then lost track of a live run (cancel could
+   * not abort it, resume started a SECOND run on the same session, the parallel
+   * cap and the file-ownership exclusion stopped counting it).
+   */
+  private isMemberRunActive(m: MemberRec): boolean {
+    return Boolean(m.runId && this.runs.has(m.runId))
+  }
+
+  private isMemberBusy(m: MemberRec): boolean {
+    return m.status === 'running' || this.isMemberRunActive(m)
+  }
+
   private pump(rec: TeamRec): void {
     if (rec.t.status !== 'running') return
     const members = rec.t.members
-    let running = members.filter((m) => m.status === 'running').length
+    let running = members.filter((m) => this.isMemberBusy(m)).length
     for (const m of members) {
       if (m.status !== 'pending') continue
+      if (m.queuedPrompt !== undefined) {
+        // An explicitly resumed member waiting only for capacity: the owner /
+        // orchestrator asked for it, so dependency gating does not apply again.
+        if (running >= this.maxParallel()) {
+          m.stage = 'queued'
+          continue
+        }
+        running++
+        const prompt = m.queuedPrompt
+        m.queuedPrompt = undefined
+        void this.startMember(rec, m, prompt)
+        continue
+      }
       const deps = m.dependsOn.map((id) => members.find((x) => x.agentId === id)).filter((d): d is MemberRec => Boolean(d))
       if (deps.some((d) => d.status === 'failed' || d.status === 'cancelled')) {
         m.status = 'cancelled'
@@ -478,6 +513,15 @@ export class TeamService implements ITeamRunHooks {
 
   private async startMember(rec: TeamRec, m: MemberRec, promptOverride?: string): Promise<void> {
     const t = rec.t
+    // Claim the run identity BEFORE any await. The worktree is created
+    // asynchronously, and with `runId`/`controllers` assigned only afterwards a
+    // cancel() in that window found no run to abort — and the run launched anyway.
+    const runId = randomUUID()
+    const controller = new AbortController()
+    m.runIds.push(runId)
+    m.runId = runId
+    this.runs.set(runId, { teamId: t.teamId, agentId: m.agentId })
+    this.controllers.set(runId, controller)
     m.status = 'running'
     m.stage = 'starting'
     m.startedAt = m.startedAt ?? this.now()
@@ -487,7 +531,15 @@ export class TeamService implements ITeamRunHooks {
     if (t.isolation === 'worktree' && !m.worktree) {
       const branch = `agent/${t.teamId}-${m.agentId}`
       const res = await this.deps.createWorktree?.(t.projectRoot ?? '', branch).catch((err: unknown) => ({ ok: false, message: String(err) }))
+      if (controller.signal.aborted || rec.deleted || m.runId !== runId) {
+        // Cancelled (or superseded) while the worktree was being created.
+        if (res?.ok && 'path' in res && res.path) m.worktree = { path: res.path, branch: res.branch ?? branch }
+        if (m.runId === runId) this.endRun(rec, m, runId, 'cancelled')
+        return
+      }
       if (!res?.ok || !('path' in res) || !res.path) {
+        this.runs.delete(runId)
+        this.controllers.delete(runId)
         m.status = 'failed'
         m.error = `Could not create its worktree: ${res?.message ?? 'unknown error'}`
         m.endedAt = this.now()
@@ -497,14 +549,8 @@ export class TeamService implements ITeamRunHooks {
       }
       m.worktree = { path: res.path, branch: res.branch ?? branch }
     }
-    const runId = randomUUID()
-    m.runIds.push(runId)
-    m.runId = runId
     m.lastText = ''
     m.tools.clear()
-    this.runs.set(runId, { teamId: t.teamId, agentId: m.agentId })
-    const controller = new AbortController()
-    this.controllers.set(runId, controller)
     const memKey = `${t.workspace}#${m.sessionId}`
     const prompt = promptOverride ?? memberBrief(t as unknown as TeamView, m)
     const userTurn: ChatMessage = { role: 'user', content: prompt }
@@ -541,7 +587,10 @@ export class TeamService implements ITeamRunHooks {
         log.warn(`team ${t.teamId}: ${m.agentId} run threw`, m.error)
       })
       .finally(() => {
-        if (m.runId === runId && m.status === 'running') this.endRun(rec, m, runId, controller.signal.aborted ? 'cancelled' : 'crashed')
+        // Keyed on the run still being registered, not on `status === 'running'`:
+        // a member that reported `blocked` and then threw/aborted must still be
+        // torn down, or its runs/controllers entries leak and the team never ends.
+        if (m.runId === runId && this.runs.has(runId)) this.endRun(rec, m, runId, controller.signal.aborted ? 'cancelled' : 'crashed')
       })
   }
 
@@ -607,7 +656,7 @@ export class TeamService implements ITeamRunHooks {
   }
 
   private scheduleLeadWake(rec: TeamRec): void {
-    if (rec.wakeTimer) return
+    if (rec.wakeTimer || rec.deleted) return
     rec.wakeTimer = setTimeout(() => {
       rec.wakeTimer = null
       void this.attemptLeadWake(rec)
@@ -673,13 +722,14 @@ export class TeamService implements ITeamRunHooks {
     }
 
     let resumedCount = 0
+    let busy = t.members.filter((x) => this.isMemberBusy(x)).length
     for (const m of targetAgents) {
-      if (m.status === 'running') continue
+      // A `blocked` member whose run is still executing is NOT stopped — starting
+      // it again would put two concurrent runs on one session.
+      if (this.isMemberBusy(m)) continue
       const oldStatus = m.status
       const oldError = m.error
 
-      m.status = 'running'
-      m.stage = 'resuming'
       m.error = undefined
       m.stopping = false
       if (t.status !== 'running') {
@@ -692,13 +742,27 @@ export class TeamService implements ITeamRunHooks {
       this.deps.rehydrateScope?.(memKey, m.sessionId)
 
       const resumePrompt = memberResumePrompt(this.view(rec), m, {
-        mode: isResumableMemberStatus(oldStatus) ? 'continue' : 'followup',
+        // A member that never ran (cancelled while pending) has an EMPTY session:
+        // "continue from where you stopped" would reach it with no task at all, so
+        // it gets its full brief instead.
+        mode: (m.runs ?? 0) === 0 ? 'fresh' : isResumableMemberStatus(oldStatus) ? 'continue' : 'followup',
         reason: oldError,
         instruction: input.instruction,
         by: input.by ?? 'owner'
       })
 
       resumedCount++
+      // Honour the team's parallel cap: past it, the member waits as `pending`
+      // with its prompt and `pump()` starts it when a slot frees up.
+      if (busy >= this.maxParallel()) {
+        m.status = 'pending'
+        m.stage = 'queued'
+        m.queuedPrompt = resumePrompt
+        continue
+      }
+      busy++
+      m.status = 'running'
+      m.stage = 'resuming'
       void this.startMember(rec, m, resumePrompt)
     }
 
@@ -720,8 +784,9 @@ export class TeamService implements ITeamRunHooks {
         m.stage = 'cancelled'
         m.error = `Cancelled: ${why}.`
         m.endedAt = this.now()
+        m.queuedPrompt = undefined
         n++
-      } else if (m.status === 'running' && m.runId) {
+      } else if (this.isMemberBusy(m) && m.runId) {
         m.stopping = true
         m.error = `Cancelled: ${why}.`
         this.controllers.get(m.runId)?.abort()
@@ -737,6 +802,17 @@ export class TeamService implements ITeamRunHooks {
     for (const [id, rec] of this.teams) {
       if (rec.t.parentSessionId === sessionId) {
         this.cancel(id, undefined, 'parent session deleted')
+        // Torn down: no further persistence/emits. Without this the cancel above
+        // (and every aborted run settling after it) re-armed the persist timer,
+        // and `flush()` recreated the just-deleted team folder on disk.
+        rec.deleted = true
+        if (rec.persistTimer) clearTimeout(rec.persistTimer)
+        if (rec.emitTimer) clearTimeout(rec.emitTimer)
+        if (rec.wakeTimer) clearTimeout(rec.wakeTimer)
+        rec.persistTimer = null
+        rec.emitTimer = null
+        rec.wakeTimer = null
+        for (const w of rec.waiters.splice(0)) w()
         this.teams.delete(id)
       }
     }
@@ -907,7 +983,7 @@ export class TeamService implements ITeamRunHooks {
     const sessionId = typeof input.__scope === 'string' ? sessionIdForScopeKey(input.__scope) : undefined
     if (sessionId) {
       const runningTeams = [...this.teams.values()].filter((r) => r.t.parentSessionId === sessionId && r.t.status === 'running')
-      const activeMembers = runningTeams.flatMap((r) => r.t.members.filter((m) => m.status === 'running'))
+      const activeMembers = runningTeams.flatMap((r) => r.t.members.filter((m) => this.isMemberBusy(m)))
       const restricted = activeMembers.flatMap((m) => m.owns).filter(Boolean)
       if (restricted.length > 0) {
         return {
@@ -1140,12 +1216,13 @@ export class TeamService implements ITeamRunHooks {
       pendingUpdates: rec.leadInbox.length,
       board: t.board.slice(-300),
       members: t.members.map((m) => {
-        const { runIds: _r, lastText: _l, inboxCursor: _i, tools: _t, granted: _g, ...view } = m
+        const { runIds: _r, lastText: _l, inboxCursor: _i, tools: _t, granted: _g, queuedPrompt: _q, ...view } = m
         void _r
         void _l
         void _i
         void _t
         void _g
+        void _q
         return {
           ...view,
           resumable: isResumableMemberStatus(m.status),
@@ -1156,6 +1233,7 @@ export class TeamService implements ITeamRunHooks {
   }
 
   private touch(rec: TeamRec): void {
+    if (rec.deleted) return
     if (!rec.emitTimer) {
       rec.emitTimer = setTimeout(() => {
         rec.emitTimer = null
@@ -1171,6 +1249,7 @@ export class TeamService implements ITeamRunHooks {
   }
 
   private emitNow(rec: TeamRec): void {
+    if (rec.deleted) return
     try {
       this.deps.bus.emit('team:changed', this.view(rec))
     } catch (err) {
@@ -1183,6 +1262,7 @@ export class TeamService implements ITeamRunHooks {
       clearTimeout(rec.persistTimer)
       rec.persistTimer = null
     }
+    if (rec.deleted) return
     const t = rec.t
     try {
       mkdirSync(t.dir, { recursive: true })

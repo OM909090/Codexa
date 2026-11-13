@@ -148,6 +148,25 @@ export class BackgroundCommands {
     if (!entry) return false
     entry.killed = true
     entry.running = false
+    // STOP THE PROCESS, NOT JUST THE REGISTRY ENTRY.
+    //
+    // The registry is bookkeeping; the PROCESS is the thing that burns CPU,
+    // holds the terminal, keeps its pipes open and keeps doing whatever it was
+    // told to do after the owner asked for it to stop. Deleting the map entry
+    // without calling the group-kill hook orphaned the whole process tree: it
+    // kept running, and the owner had no way left to stop it — the id that
+    // would have stopped it no longer resolved, and the UI strip (which lists
+    // `running`) showed it as gone while it was very much alive.
+    //
+    // `kill` is best-effort and must never throw: a command that exited
+    // between the lookup and the kill would otherwise turn "stop this" into
+    // "the stop button throws". `entry.running` is already false, so the
+    // child's own close/exit handler will not double-announce the finish.
+    try {
+      entry.kill?.()
+    } catch {
+      /* best-effort: the process may already be gone */
+    }
     this.running.delete(id)
     this.finished.unshift(entry)
     while (this.finished.length > MAX_FINISHED) this.finished.pop()

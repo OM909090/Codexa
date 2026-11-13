@@ -24,7 +24,7 @@ import { WORKSPACE_IDS, type WorkspaceId } from '@shared/types'
  * catch runaway growth, and must be raised deliberately (with a reason here)
  * rather than drift.
  *
- * Raised 32_768 → 34_000 → 35_000 → 36_000. The browser guidance now carries the
+ * Raised 32_768 → 34_000 → 35_000 → 36_000 → 40_000. The browser guidance now carries the
  * snapshot → act → run loop and the "not connected → point at the fix, don't
  * fall back" rule, which are load-bearing for BrowserOS. whatsapp — which gets
  * the browser block INSTEAD of the whole device block — is the largest surface;
@@ -33,8 +33,21 @@ import { WORKSPACE_IDS, type WorkspaceId } from '@shared/types'
  * (contact > owner-identity > static fallback), the NO_REPLY carve-out, and
  * the disclosure-over-mimicry line — the three collision resolutions that stop
  * the agent answering from the wrong voice or dropping group context.
+ *
+ * 36_000 → 40_000: the WhatsApp archive-lookup tools (`whatsapp_search_history`,
+ * `whatsapp_message_context`) and the team/subagent launch guidance added
+ * ~990 net bytes and pushed every workspace past the old ceiling — whatsapp to
+ * 39_401 bytes. Both blocks are load-bearing: the archive tools are the only
+ * way a WhatsApp agent can look anything up after a restart, and the launch
+ * guidance is the decision half of the subagent contract ("when" ships every
+ * step, the how-to ships with the tool). The old ceiling was caught by this
+ * guard rather than drifting silently, which is the guard doing its job.
+ *
+ * The headroom left is deliberately small (~600 bytes on the largest surface):
+ * the point of the ceiling is to make the NEXT growth visible, not to be
+ * comfortable.
  */
-const PROMPT_SIZE_CEILING_BYTES = 36_000
+const PROMPT_SIZE_CEILING_BYTES = 40_000
 
 function stableFor(workspace: WorkspaceId, compact: boolean): string {
   return composeSystemPrompt({

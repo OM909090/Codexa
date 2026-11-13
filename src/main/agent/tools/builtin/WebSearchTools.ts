@@ -648,25 +648,27 @@ interface CrawlResultItem {
   error_message?: unknown
 }
 
-/** Prefer `fit_markdown` (boilerplate-pruned) over raw markdown over plain text. */
+/**
+ * Prefer `fit_markdown` (boilerplate-pruned) over raw markdown over plain text.
+ * A substantial candidate wins in that order (so an over-pruned fit falls back
+ * to raw); otherwise the first non-empty one is kept, so a genuinely short
+ * page the engine already rendered is not discarded and re-fetched.
+ */
 function pickCrawlText(item: CrawlResultItem): string {
+  const candidates: string[] = []
   const md = item.markdown
-  if (typeof md === 'string' && md.trim().length > 40) return md
-  if (md && typeof md === 'object') {
+  if (typeof md === 'string') candidates.push(md)
+  else if (md && typeof md === 'object') {
     const o = md as Record<string, unknown>
     for (const key of ['fit_markdown', 'raw_markdown', 'markdown_with_citations']) {
       const v = o[key]
-      if (typeof v === 'string' && v.trim().length > 40) return v
+      if (typeof v === 'string') candidates.push(v)
     }
   }
   const o = item as Record<string, unknown>
-  if (typeof o.cleaned_html === 'string' && o.cleaned_html.trim().length > 40) {
-    return htmlToText(o.cleaned_html)
-  }
-  if (typeof o.html === 'string' && o.html.trim().length > 40) {
-    return htmlToText(o.html)
-  }
-  return ''
+  if (typeof o.cleaned_html === 'string' && o.cleaned_html.trim()) candidates.push(htmlToText(o.cleaned_html))
+  if (typeof o.html === 'string' && o.html.trim()) candidates.push(htmlToText(o.html))
+  return candidates.find((c) => c.trim().length > 40) ?? candidates.find((c) => c.trim()) ?? ''
 }
 
 /** `POST /crawl` payload: headless render + Pruning-filtered markdown. Shape
@@ -970,7 +972,7 @@ export function createWebSearchTools(
           // Throws through on SSRF-blocked targets (the fallback would block
           // them identically); returns null on engine failure → legacy path.
           const crawled = await tryCrawl4ai(u, cfg, signal)
-          if (crawled && crawled.text.trim().length > 40) {
+          if (crawled && crawled.text.trim()) {
             return { url: u, status: crawled.status, truncated: false, text: crawled.text.slice(0, cap) }
           }
           // FALLBACK: legacy direct fetch with modern desktop browser headers

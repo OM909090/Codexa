@@ -138,7 +138,7 @@ export function renderDossier(input: RenderDossierInput, tokens: ITokenService =
   let text = fenced
   let used = tokens.countText(text)
   if (used > DOSSIER_TOKEN_BUDGET && chosen.length > 0) {
-    let lines = [...body]
+    const lines = [...body]
     // The notes start after the "What you know" line. Find it; peel lines from the end.
     let cut = 0
     while (used > DOSSIER_TOKEN_BUDGET && lines[lines.length - 1]?.startsWith('- [')) {

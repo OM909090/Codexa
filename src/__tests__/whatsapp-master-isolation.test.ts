@@ -298,7 +298,8 @@ describe('chat-bound tools and archive scope (real SQLite archive)', () => {
 
     const own = await get.run({ message_id: 'p1', __conversationId: JID_ANA }, abort())
     expect(own.isError).toBeFalsy()
-    expect(download).toHaveBeenCalledWith('p1', JID_ANA, undefined)
+    // An explicit chat-scoped fetch bypasses the failed-download cache (forceFetch).
+    expect(download).toHaveBeenCalledWith('p1', JID_ANA, true)
   })
 })
 

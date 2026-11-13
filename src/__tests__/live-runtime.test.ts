@@ -435,8 +435,10 @@ describe('ResourceBroker', () => {
   const C = { id: 'c', label: 'your chat' }
 
   it('maps tools to engines and MCP servers', () => {
-    expect(resourcesForTool('mcp__browseros__navigate')).toEqual([{ id: 'engine:browser', mode: 'exclusive' }])
-    expect(resourcesForTool('browser_engine_start')).toEqual([{ id: 'engine:browser', mode: 'exclusive' }])
+    // BrowserOS is multi-tab: agents drive it in parallel in their own tabs, so
+    // its lease is SHARED (tracked, never waited on).
+    expect(resourcesForTool('mcp__browseros__navigate')).toEqual([{ id: 'engine:browser', mode: 'shared' }])
+    expect(resourcesForTool('browser_engine_start')).toEqual([{ id: 'engine:browser', mode: 'shared' }])
     expect(resourcesForTool('mcp__cua-driver__click')).toEqual([{ id: 'engine:computer', mode: 'exclusive' }])
     expect(resourcesForTool('remotion_start')).toEqual([{ id: 'engine:remotion', mode: 'exclusive' }])
     expect(resourcesForTool('mcp__github__create_issue')).toEqual([{ id: 'mcp:github', mode: 'shared' }])
@@ -447,12 +449,12 @@ describe('ResourceBroker', () => {
 
   it('an exclusive engine serves one holder; the next waits FIFO and is told who holds it', async () => {
     const b = new ResourceBroker()
-    expect(await b.acquireForTool(A, 'browser_engine_start', sig())).toEqual({ ok: true })
+    expect(await b.acquireForTool(A, 'computer_use_start', sig())).toEqual({ ok: true })
     // re-entrant for the same holder
-    expect(await b.acquireForTool(A, 'mcp__browseros__click', sig())).toEqual({ ok: true })
+    expect(await b.acquireForTool(A, 'mcp__cua-driver__click', sig())).toEqual({ ok: true })
     const waits: string[] = []
-    const pB = b.acquireForTool(B, 'mcp__browseros__navigate', sig(), (_r, h) => waits.push(`B waits on ${h.label}`))
-    const pC = b.acquireForTool(C, 'mcp__browseros__navigate', sig(), (_r, h) => waits.push(`C waits on ${h.label}`))
+    const pB = b.acquireForTool(B, 'mcp__cua-driver__type', sig(), (_r, h) => waits.push(`B waits on ${h.label}`))
+    const pC = b.acquireForTool(C, 'mcp__cua-driver__type', sig(), (_r, h) => waits.push(`C waits on ${h.label}`))
     expect(waits).toEqual(['B waits on task 1', 'C waits on task 1'])
     let bGot = false
     void pB.then(() => (bGot = true))
@@ -460,17 +462,17 @@ describe('ResourceBroker', () => {
     expect(bGot).toBe(false)
     b.releaseAll('a')
     expect(await pB).toEqual({ ok: true })
-    expect(b.heldBy('b')).toEqual(['engine:browser'])
+    expect(b.heldBy('b')).toEqual(['engine:computer'])
     b.releaseAll('b')
     expect(await pC).toEqual({ ok: true })
   })
 
   it('refuses a wait that would deadlock instead of hanging both runs', async () => {
     const b = new ResourceBroker()
-    await b.acquireForTool(A, 'browser_engine_start', sig())
+    await b.acquireForTool(A, 'remotion_start', sig())
     await b.acquireForTool(B, 'computer_use_start', sig())
     const aWaits = b.acquireForTool(A, 'computer_use_start', sig())
-    const bCycle = await b.acquireForTool(B, 'browser_engine_start', sig())
+    const bCycle = await b.acquireForTool(B, 'remotion_start', sig())
     expect(bCycle.ok).toBe(false)
     b.releaseAll('b')
     expect(await aWaits).toEqual({ ok: true })
@@ -478,13 +480,19 @@ describe('ResourceBroker', () => {
 
   it('a waiter whose run is cancelled leaves the queue', async () => {
     const b = new ResourceBroker()
-    await b.acquireForTool(A, 'browser_engine_start', sig())
+    await b.acquireForTool(A, 'computer_use_start', sig())
     const ctl = new AbortController()
-    const p = b.acquireForTool(B, 'browser_engine_start', ctl.signal)
+    const p = b.acquireForTool(B, 'computer_use_start', ctl.signal)
     ctl.abort()
     expect(await p).toEqual({ ok: false, reason: 'cancelled' })
     b.releaseAll('a')
     expect(b.snapshot()).toEqual([])
+  })
+
+  it('the browser is shared: a second agent never waits on it', async () => {
+    const b = new ResourceBroker()
+    await b.acquireForTool(A, 'browser_engine_start', sig())
+    expect(await b.acquireForTool(B, 'mcp__browseros__navigate', sig())).toEqual({ ok: true })
   })
 
   it('shared MCP servers never wait, but show who uses them', async () => {

@@ -46,14 +46,34 @@ const IMAGE_MIME = /^image\/(png|jpe?g|gif|webp|bmp|svg\+xml|avif)$/i
 const IMAGE_DATA_URL = /^data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+$/i
 const ANY_BASE64_DATA_URL = /^data:[a-z0-9.+-]+\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+$/i
 
+/** Decoded byte size of a base64 `data:` URL (what MAX_TOTAL_ATTACHMENT_BYTES is
+ *  stated in — pre-encode bytes, the same measure the composer applies). */
+function decodedBytes(dataUrl: string): number {
+  const comma = dataUrl.indexOf(',')
+  const b64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl
+  return Math.floor((b64.replace(/\s/g, '').length * 3) / 4)
+}
+
 /**
  * Coerce an untrusted attachment array into a bounded, well-formed
  * `ChatAttachment[]`. Malformed entries are skipped individually so ONE bad
  * attachment never discards the valid ones in the same batch.
+ *
+ * The per-message TOTAL budget is enforced here too. The composer applies it at
+ * staging time, but this is the authoritative enforcer: a renderer that skips the
+ * composer could otherwise send twelve near-cap files in one message. Entries
+ * that would push the running total past the budget are skipped (in order), so
+ * the earlier attachments still go through.
  */
 export function sanitizeAttachments(v: unknown, security: AttachmentSanitizer): ChatAttachment[] {
   if (!Array.isArray(v)) return []
   const out: ChatAttachment[] = []
+  let total = 0
+  const fits = (bytes: number): boolean => {
+    if (total + bytes > MAX_TOTAL_ATTACHMENT_BYTES) return false
+    total += bytes
+    return true
+  }
   for (const raw of v.slice(0, MAX_ATTACHMENTS)) {
     if (typeof raw !== 'object' || raw === null) continue
     const a = security.sanitize(raw) as Record<string, unknown>
@@ -64,6 +84,7 @@ export function sanitizeAttachments(v: unknown, security: AttachmentSanitizer): 
       const dataUrl = typeof a.dataUrl === 'string' ? a.dataUrl : ''
       if (!IMAGE_DATA_URL.test(dataUrl) || dataUrl.length > MAX_IMAGE_DATA_URL) continue
       if (mime && !IMAGE_MIME.test(mime)) continue
+      if (!fits(decodedBytes(dataUrl))) continue
       out.push({ name, mime: mime || 'image/png', kind: 'image', dataUrl })
       continue
     }
@@ -71,6 +92,7 @@ export function sanitizeAttachments(v: unknown, security: AttachmentSanitizer): 
     if (a.kind === 'text') {
       const text = typeof a.text === 'string' ? security.clamp(a.text, MAX_TEXT_CHARS) : ''
       if (!text) continue
+      if (!fits(Buffer.byteLength(text, 'utf8'))) continue
       out.push({ name, mime: mime || 'text/plain', kind: 'text', text })
       continue
     }
@@ -80,6 +102,7 @@ export function sanitizeAttachments(v: unknown, security: AttachmentSanitizer): 
       // Shape + size only. The gateway decodes, verifies magic bytes, extracts
       // PDF text, routes images, and flags unsupported media with a clear error.
       if (!ANY_BASE64_DATA_URL.test(dataUrl) || dataUrl.length > MAX_FILE_DATA_URL) continue
+      if (!fits(decodedBytes(dataUrl))) continue
       out.push({ name, mime: mime || 'application/octet-stream', kind: 'file', dataUrl })
       continue
     }

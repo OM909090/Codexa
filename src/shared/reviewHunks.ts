@@ -88,7 +88,7 @@ export function computeHunks(before: string, after: string): ComputedHunks {
     const keep = Math.min(trim, CONTEXT)
     const slice = cur.slice(0, lastChangeIdx + 1 + keep)
     // And drop leading context beyond CONTEXT before the first change.
-    let firstChange = slice.findIndex((o) => o.kind !== 'ctx')
+    const firstChange = slice.findIndex((o) => o.kind !== 'ctx')
     if (firstChange === -1) { cur = []; return }
     const drop = Math.max(0, firstChange - CONTEXT)
     const final = slice.slice(drop)

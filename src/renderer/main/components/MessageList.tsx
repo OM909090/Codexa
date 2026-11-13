@@ -686,7 +686,11 @@ export const MessageList = memo(function MessageList({
               userTurnIndex={userTurnIndices[i]}
               canRevert={task.workspace !== 'telegram' && task.workspace !== 'whatsapp'}
               taskId={task.taskId}
-              hasFileChanges={Boolean(revertState?.[task.taskId]?.files ? Object.keys(revertState[task.taskId]!.files!).length > 0 : false)}
+              // "Did this turn touch files?" — from `fileCount`, which the IPC
+              // actually sends. This used to read a `files` map that the hook
+              // never populated, so it was ALWAYS false and the per-turn
+              // "Revert with file changes" modal could never open.
+              hasFileChanges={(revertState?.[task.taskId]?.fileCount ?? 0) > 0}
               onRevertFiles={onRevert}
             />
           ) : null}

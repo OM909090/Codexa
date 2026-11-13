@@ -7,7 +7,9 @@
   "main": "./out/main/index.js",
   "scripts": {
     "dev": "electron-vite dev",
+    "predev": "node scripts/ensure-native-abi.mjs electron",
     "start": "electron-vite preview",
+    "prestart": "node scripts/ensure-native-abi.mjs electron",
     "build": "electron-vite build",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test:e2e:editor": "xvfb-run -a -s \"-screen 0 1600x1000x24\" node scripts/code-editor-e2e.mjs",
@@ -18,9 +20,13 @@
     "setup:embeddings": "bash scripts/setup-embeddings.sh",
     "setup:knowledge-fabric": "bash scripts/setup-knowledge-fabric.sh",
     "rebuild": "electron-rebuild -f -w better-sqlite3",
+    "rebuild:node": "node scripts/ensure-native-abi.mjs node --force",
     "postinstall": "node scripts/postinstall.mjs",
+    "prepackage": "node scripts/ensure-native-abi.mjs electron",
     "package": "electron-vite build && electron-builder --linux",
+    "prepackage:win": "node scripts/ensure-native-abi.mjs electron",
     "package:win": "electron-vite build && electron-builder --win",
+    "pretest": "node scripts/ensure-native-abi.mjs node",
     "test": "vitest run"
   },
   "dependencies": {

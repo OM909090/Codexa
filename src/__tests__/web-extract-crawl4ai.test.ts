@@ -18,7 +18,15 @@ import { SafeFetchError } from '../main/security/SafeFetch'
 
 vi.mock('../main/security/SafeFetch', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../main/security/SafeFetch')>()
-  return { ...actual, safeFetch: vi.fn() }
+  return {
+    ...actual,
+    safeFetch: vi.fn(),
+    // Hermetic: never hit real DNS (sandboxes resolve public names to private
+    // proxy addresses). Literal IPs and internal names still use the real guard.
+    assertPublicHost: vi.fn(async (hostname: string) =>
+      hostname.endsWith('example.com') ? null : actual.assertPublicHost(hostname)
+    )
+  }
 })
 
 const { safeFetch } = await import('../main/security/SafeFetch')

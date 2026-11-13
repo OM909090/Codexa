@@ -273,7 +273,10 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
     const q = sessionQuery.trim().toLowerCase()
     const scoped = sessions.filter((s) => s.workspace === 'assistant')
     const list = q ? scoped.filter((s) => s.title.toLowerCase().includes(q)) : scoped
-    return [...list].sort((a, b) => b.createdAt - a.createdAt).slice(20)
+    // Take the 20 MOST RECENT sessions. `slice(20)` would skip the first 20
+    // and return nothing — which made the dashboard read "No sessions" whenever
+    // the owner had 20 or fewer, i.e. exactly when the list was most useful.
+    return [...list].sort((a, b) => b.createdAt - a.createdAt).slice(0, 20)
   }, [sessions, sessionQuery])
 
   const isEmpty = tasks.length === 0

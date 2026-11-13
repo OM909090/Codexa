@@ -33,6 +33,14 @@ vi.mock('../main/voice/plugins/pythonRuntime', () => ({
 const spawnMock = vi.fn()
 vi.mock('node:child_process', () => ({ spawn: (...a: unknown[]) => spawnMock(...a) }))
 
+// Pin the core count: the load metric divides by it, so the assertions below
+// only hold on an 8-core box unless the machine is stubbed too.
+vi.mock('node:os', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:os')>()
+  const eight = (): ReturnType<typeof actual.cpus> => Array.from({ length: 8 }, () => actual.cpus()[0]!)
+  return { ...actual, cpus: eight, default: { ...actual, cpus: eight } }
+})
+
 /** Emit what the python script would print, on the fake child's streams. */
 function emit(result: Record<string, unknown>): void {
   spawnMock.mockImplementation(() => {

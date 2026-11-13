@@ -218,7 +218,7 @@ export class McpDiscoveryService implements IMcpDiscoveryService {
   private checkLaunch(spec: McpInstallSpec | undefined): { ok: boolean; reason?: string } {
     if (!spec) return { ok: false, reason: 'no launch spec could be derived' }
     if (spec.url) return { ok: true }
-    const res = this.validator.validate(spec.command ?? '', spec.args ?? [], spec.env)
+    const res = this.validator.validate(spec.command ?? '', spec.args ?? [], spec.env, spec.cwd)
     return res.ok ? { ok: true } : { ok: false, ...(res.reason ? { reason: res.reason } : {}) }
   }
 
@@ -775,5 +775,4 @@ function shortName(name: string): string {
 function slugify(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '').slice(0, 40) || 'server'
 }
-
 

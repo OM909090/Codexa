@@ -8,6 +8,7 @@
  */
 import { appendFileSync, existsSync, mkdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { swallow } from '@shared/swallow'
 
 export function captureFilePath(): string {
   const fromEnv = process.env.CODEXA_CAPTURE_FILE
@@ -26,7 +27,8 @@ export function captureWireBody(entry: Record<string, unknown>): void {
     const dir = dirname(file)
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
     appendFileSync(file, JSON.stringify(entry) + '\n', 'utf8')
-  } catch {
+  } catch (err) {
     // Capture is best-effort debugging — never fail the turn.
+    swallow(err, 'provider.capture_failed')
   }
 }

@@ -60,13 +60,20 @@ export class SettingsStt implements SttPort {
     const v = this.config.get().voice
     // An empty transcript is a FAILED transcription, not silence — the call
     // session treats "" as "no speech" and keeps the floor with the owner.
-    return (
-      (await transcribeWithSource(v.sttSource, pcmToWav(pcm, rate).toString('base64'), {
-        model: v.sttModel || DEFAULT_STT_MODEL,
-        timeoutMs: v.sttTimeoutMs,
-        cloud: { endpoint: v.cloud?.endpoint ?? '', token: v.cloud?.token ?? '' }
-      })) ?? ''
-    )
+    // A backend that THROWS (unreachable provider, missing binary) is the same
+    // failure and must never surface as anything the session could act on.
+    try {
+      return (
+        (await transcribeWithSource(v.sttSource, pcmToWav(pcm, rate).toString('base64'), {
+          model: v.sttModel || DEFAULT_STT_MODEL,
+          timeoutMs: v.sttTimeoutMs,
+          cloud: { endpoint: v.cloud?.endpoint ?? '', token: v.cloud?.token ?? '' }
+        })) ?? ''
+      )
+    } catch (err) {
+      log.warn(`call STT failed (${v.sttSource}):`, err instanceof Error ? err.message : err)
+      return ''
+    }
   }
 }
 

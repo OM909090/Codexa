@@ -332,6 +332,23 @@ export interface ProviderStreamEvent {
   /** HTTP status code for an `error` event, when the failure carried one. */
   status?: number
   /**
+   * The model id the PROVIDER says produced this response, when it reports one
+   * (OpenAI-compatible `model`, Anthropic `message.model`).
+   *
+   * WHY THIS EXISTS: a gateway can serve a DIFFERENT model than the one asked
+   * for — free tiers re-route under load — and the answer then comes from a
+   * different brain AND a different context window than the caller believes.
+   * Observed in the wild: a request for `inkling-2-small-free` was answered by
+   * `mimo-v2.6-flash-free` with a prompt truncated to ~56% of what was sent,
+   * and the model confidently answered the FIRST request in the session instead
+   * of the current one. That read as a hallucination; it was a silent model
+   * swap, and nothing in the app could see it because the REQUESTED model was
+   * echoed back everywhere instead of the served one.
+   *
+   * Optional: providers that do not report a model simply omit it.
+   */
+  servedModel?: string
+  /**
    * Set on an `error` event when the provider layer already retried this
    * request with backoff and gave up (or the shared endpoint breaker kept it
    * from being sent until its retry budget ran out). The Orchestrator does not
@@ -2301,6 +2318,10 @@ export interface KnowledgePersistence {
    *  `supersededBy` records WHICH node replaced it, so the successor stays
    *  discoverable instead of the old fact simply vanishing from every query. */
   invalidateNode(id: string, supersededBy?: string): void
+  /** Sweep-invalidate every live node + edge whose scope equals `scope` (the
+   *  forget-contact path) and reset its extraction cursor. Returns the number of
+   *  nodes invalidated. Optional so lightweight doubles still satisfy the type. */
+  invalidateScope?(scope: string): number
   findByProp(type: string, field: string, value: string): KgNode | undefined
   findByNormName(type: string, norm: string, scope?: string): KgNode | undefined
   getNode(id: string): KgNode | undefined
