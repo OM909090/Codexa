@@ -113,7 +113,7 @@ describe('tool group idle expiry', () => {
     expect(toolNamesOf(events)).toBeGreaterThan(baseline)
   })
 
-  it('UNLOADS the group after it goes unused for several runs (the telegram bloat fix)', async () => {
+  it('KEEPS the group active across runs until compaction or reset (persistent tool group lifetime)', async () => {
     await run('baseline')
     const baseline = toolNamesOf(events)
 
@@ -124,14 +124,21 @@ describe('tool group idle expiry', () => {
         call: { id: string; name: string; input: Record<string, unknown> },
         memKey: string
       ) => unknown
+      forgetScope: (memKey: string) => void
     }
     loader.handleLoadTools('t', 'telegram', { id: 'c1', name: 'load_tools', input: { groups: ['browser'] } }, 'telegram')
 
-    // Several runs that never call a browser tool → the group must decay away.
+    // Several runs that do not call a browser tool → the group PERSISTS and does NOT prematurely decay.
     for (let i = 0; i < 5; i++) {
       events.length = 0
       await run(`unrelated message ${i}`)
+      expect(toolNamesOf(events)).toBeGreaterThan(baseline)
     }
+
+    // A session reset or compaction releases the group.
+    loader.forgetScope('telegram')
+    events.length = 0
+    await run('after reset')
     expect(toolNamesOf(events)).toBe(baseline)
   })
 

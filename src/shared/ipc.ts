@@ -727,6 +727,8 @@ export interface McpInstallSpec {
   toolAllow?: string[]
   /** Tool names never registered from this server. Applied after `toolAllow`. */
   toolDeny?: string[]
+  /** Tool names to register as READ-ONLY (non-destructive) overrides. */
+  toolReadOnly?: string[]
   /**
    * Load ONLY by explicit selector (`mcp:<server>` / `mcp:<server>:<domain>`),
    * even when the server is small enough for blanket-`mcp` behavior. The twelve
@@ -825,6 +827,7 @@ export interface SkillRepoCandidate {
 
 /** User-supplied custom MCP server to add (stdio or remote). */
 export interface AddMcpInput {
+  id?: string
   name: string
   command?: string
   args?: string[]
@@ -833,6 +836,7 @@ export interface AddMcpInput {
    *  tldraw MCP server's `whiteboard.tldr` lands where the app renders it). */
   cwd?: string
   url?: string
+  headers?: Record<string, string>
   /** Workspaces the server's tools are offered to (omitted/empty = all four).
    *  Lets a custom server be scoped at add-time so it doesn't inflate every
    *  workspace's per-turn tool catalog. */

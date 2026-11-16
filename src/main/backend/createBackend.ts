@@ -116,6 +116,9 @@ import { EmbeddingService } from '../memory/EmbeddingService'
 import { MarketplaceService } from '../marketplace/MarketplaceService'
 import { McpDiscoveryService } from '../marketplace/McpDiscoveryService'
 import { createMcpDiscoveryTools } from '../agent/tools/builtin/McpDiscoveryTools'
+import { McpConfigWatcher, MCP_CONFIG_FILE } from '../marketplace/McpConfigWatcher'
+import { createRestartTools } from '../agent/tools/builtin/RestartTools'
+import { loadAndClearRestartCheckpoint } from '../core/restartResumption'
 import { IdentityService } from '../identity/IdentityService'
 import { KnowledgeService } from '../knowledge/KnowledgeService'
 import { KnowledgeGateway } from '../knowledge/KnowledgeGateway'
@@ -1390,6 +1393,16 @@ export async function createBackend(container = new Container()): Promise<Backen
       container.resolveOptional<McpDiscoveryService>(KEYS.mcpDiscovery)?.enableVerdict(id) ?? { ok: true }
     )
   )
+  const mcpConfigWatcher = new McpConfigWatcher(join(dataDir(), MCP_CONFIG_FILE), async () => {
+    if (typeof marketplace.reloadMcpConfigFile === 'function') {
+      const res = await marketplace.reloadMcpConfigFile()
+      if (res.imported.length > 0 || res.updated.length > 0) {
+        log.info(`mcp-servers.json re-import: ${res.imported.length} new, ${res.updated.length} updated, ${res.disabled.length} disconnected`)
+      }
+    }
+  })
+  mcpConfigWatcher.start()
+  container.registerDisposable('mcp-config-watcher', () => mcpConfigWatcher.dispose())
   // BrowserOS integration (opt-in via settings.browser.engine = 'browseros' |
   // 'both'): registers BrowserOS's own MCP server so the agent drives it with
   // BrowserOS's 53 tools + 40 app integrations, and streams a READ-ONLY live
@@ -1450,7 +1463,8 @@ export async function createBackend(container = new Container()): Promise<Backen
     KEYS.mcpDiscovery,
     new McpDiscoveryService(buildMcpDiscoveryStore(db), buildMarketplaceStore(db), mcp, bus)
   )
-  tools.registerAll(createMcpDiscoveryTools(mcpDiscovery))
+  tools.registerAll(createMcpDiscoveryTools(mcpDiscovery, marketplace))
+  tools.registerAll(createRestartTools({ chatService: chat }))
   // Register skills already present on disk, off the boot path. Best-effort: a
   // missing directory is normal and must never delay or fail startup.
   //
@@ -1929,6 +1943,27 @@ export async function createBackend(container = new Container()): Promise<Backen
   // before the channels start so an inbound message finds its session already
   // registered. Synchronous + cheap (indexed latest-per-workspace lookups).
   lifecycle.on('post-init', 'sessions.restore', () => session.restoreActiveSessions())
+
+  // Automatically continue workspace agents that were working before an auto-restart.
+  lifecycle.onDetached('post-init', 'agents.restart-resume', async () => {
+    const resumptions = loadAndClearRestartCheckpoint()
+    if (resumptions.length === 0) return
+    log.info(`agents.restart-resume: resuming ${resumptions.length} agent(s) after restart`)
+    await new Promise((r) => setTimeout(r, 600))
+    for (const item of resumptions) {
+      try {
+        const conversationId = item.key.includes('#') ? item.key.split('#')[1] : undefined
+        await chat.start(item.workspace, item.resumptionPrompt, {
+          sessionId: item.sessionId,
+          ...(conversationId ? { conversationId } : {}),
+          source: 'restart-resume'
+        })
+        log.info('auto-resumed workspace agent after restart', { workspace: item.workspace, sessionId: item.sessionId })
+      } catch (err) {
+        log.warn(`auto-resume failed for ${item.workspace}:`, err)
+      }
+    }
+  }, 1000)
   // Warm the persisted generation snapshots so the revert UI can list revertable
   // generations right after a restart. Capture also lazy-inits on first write, so
   // this is purely to make the list available immediately. Non-blocking disk read.

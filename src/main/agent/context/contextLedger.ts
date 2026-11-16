@@ -133,12 +133,27 @@ export class ContextLedger {
     const e = this.entry(scope)
     const real = Number.isFinite(sample.realInput) ? Math.floor(sample.realInput) : 0
     if (real > 0) e.lastInputTokens = real
-    if (sample.estimated || sample.hasImages) return false
+    if (sample.estimated) return false
+    // Skip image-carrying requests ONLY when prompt is small (< 10,000 tokens)
+    // where image tile variance can noticeably distort calibration. When >= 10,000 tokens,
+    // text overwhelmingly dominates (>95%), so image tile variance is negligible.
+    if (sample.hasImages && sample.estimatedSent < 10_000) return false
     if (!(real > 0) || !(sample.estimatedSent >= MIN_SAMPLE_TOKENS)) return false
     const ratio = real / sample.estimatedSent
     // An out-of-band ratio is rejected, not clamped: clamping would still move the
-    // EWMA toward a value that is known to be a measurement artefact.
-    if (!(ratio >= CALIBRATION_MIN && ratio <= CALIBRATION_MAX)) return false
+    // EWMA toward a value that is known to be a measurement artefact or upstream truncation.
+    if (ratio < CALIBRATION_MIN) {
+      if (sample.estimatedSent >= 8_000) {
+        log.warn('contextLedger: input token drop detected (likely upstream truncation)', {
+          scope,
+          real,
+          estimatedSent: sample.estimatedSent,
+          ratio
+        })
+      }
+      return false
+    }
+    if (ratio > CALIBRATION_MAX) return false
     const model = sample.model || undefined
     if (model && e.model && model !== e.model) {
       // A different model means a different tokenizer: the old ratio says nothing.

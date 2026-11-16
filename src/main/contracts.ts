@@ -316,6 +316,7 @@ export type ProviderErrorKind =
   | 'cooldown'
   | 'permanent'
   | 'busy'
+  | 'model_mismatch'
   | 'unknown'
 
 export interface ProviderStreamEvent {
@@ -423,6 +424,16 @@ export interface ProviderUsage {
    * mark the figure approximate rather than presenting a guess as measured.
    */
   estimated?: boolean
+  /** The model originally requested when different from served model. */
+  requestedModel?: string
+  /** The model reported by the server as having served the response. */
+  servedModel?: string
+  /** True when upstream provider truncated context (reportedInput << expectedTokens). */
+  upstreamTruncated?: boolean
+  /** Estimated tokens sent from Codexa when upstream truncation was detected. */
+  expectedTokens?: number
+  /** Drop percentage [0-100] when upstream truncation was detected. */
+  dropPercent?: number
 }
 
 /**
@@ -1092,6 +1103,10 @@ export interface IMarketplaceService {
   install(id: string): MarketplaceItem[]
   /** Add ANY MCP server (stdio command or remote URL) from anywhere. */
   addMcpServer(input: AddMcpInput): MarketplaceItem[]
+  /** Add ANY MCP server asynchronously, awaiting connection and returning registered tool names. */
+  addMcpServerAsync?(input: AddMcpInput): Promise<{ item: MarketplaceItem; tools: string[] }>
+  /** Reload hand-edited mcp-servers.json configuration file live. */
+  reloadMcpConfigFile?(): Promise<{ imported: string[]; updated: string[]; skipped: string[]; disabled: string[]; connected: string[]; errors: string[] }>
   /** Uninstall an item (disconnects MCP / drops skill). */
   uninstall(id: string): MarketplaceItem[]
   /** Enable/disable an installed item. */
@@ -1627,6 +1642,8 @@ export interface IChatService {
   isTaskActive(taskId: string): boolean
   /** Is any task currently active or settling in `sessionId`? */
   isSessionActive?(sessionId: string): boolean
+  /** Return every conversation currently running an in-flight task across all workspaces. */
+  getActiveConversations?(): Array<{ workspace: WorkspaceId; sessionId: string; key: string; taskId: string }>
   /**
    * Rebuild a conversation scope's live window from its session transcript
    * (honouring the compaction watermark) WITHOUT adopting the session as its

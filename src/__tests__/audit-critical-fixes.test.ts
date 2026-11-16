@@ -19,7 +19,7 @@
  * (extracted from `DatabaseService.ts`, not copied) — the same approach as
  * `memory-library-mechanics.test.ts`.
  */
-import { describe, expect, it, vi, afterEach } from 'vitest'
+import { describe, expect, it, vi, afterAll } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
@@ -84,7 +84,7 @@ const CONTACT_B = 'whatsapp#222@s.whatsapp.net'
 
 /** Temp directories created by these tests, removed after each one. */
 const tempDirs: string[] = []
-afterEach(() => {
+afterAll(() => {
   while (tempDirs.length) rmSync(tempDirs.pop()!, { recursive: true, force: true })
 })
 
@@ -333,7 +333,7 @@ describe('CallVoiceSession — silence is silence', () => {
   })
 
   it('a superseded turn does NOT talk over the turn that replaced it', async () => {
-    let releaseTts: (() => void) | null = null
+    let releaseTts: (() => void) | undefined
     let synthesisStarted: (() => void) | null = null
     const started = new Promise<void>((resolve) => {
       synthesisStarted = resolve

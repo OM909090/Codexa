@@ -341,6 +341,43 @@ function prefixDomainOf(tool: string): string {
 }
 
 /**
+ * Segment of a namespaced MCP tool for the SERVER id — the same rule the tool
+ * registry uses to namespace (`mcp__<segment>__<tool>`). Everything that can be
+ * compared against a `mcp:<server>` selector MUST pass through this, or a raw
+ * record id with dots/spaces never matches the tool name parsed by
+ * {@link mcpSelectorOf}.
+ */
+export function mcpServerSegment(id: string): string {
+  return (id ?? '').replace(/[^a-zA-Z0-9_-]/g, '_')
+}
+
+/**
+ * Every `mcp:<server>` (and `mcp:<server>:<domain>`) selector implied by a tool
+ * catalog — used to widen the `load_tools` enum so the agent may actually ask
+ * for the MCP servers it can see. Sorted, unique, bounded. Whole-server
+ * selectors sort before domain selectors so a caller truncating the list keeps
+ * the coarsest (most useful) entries.
+ */
+export const MAX_MCP_SELECTORS = 64
+
+export function collectMcpSelectors(toolNames: Iterable<string>): string[] {
+  const servers = new Set<string>()
+  const selectors = new Set<string>()
+  for (const name of toolNames) {
+    const sel = mcpSelectorOf(name)
+    if (!sel) continue
+    servers.add(sel.server)
+    selectors.add(`mcp:${sel.server}`)
+    selectors.add(`mcp:${sel.server}:${sel.domain}`)
+  }
+  const whole = [...servers].sort().map((s) => `mcp:${s}`)
+  const domains = [...selectors]
+    .filter((s) => s.split(':').length === 3)
+    .sort()
+  return [...whole, ...domains].slice(0, MAX_MCP_SELECTORS)
+}
+
+/**
  * Normalize a caller-supplied list into the set of KNOWN lazy group ids PLUS
  * MCP domain selectors (`mcp:<server>` / `mcp:<server>:<domain>`).
  */
@@ -379,31 +416,45 @@ function loadToolsDescription(groups: readonly LazyGroupId[]): string {
   )
 }
 
+/** A short menu line for one MCP selector (whole-server or domain). */
+function mcpSelectorMenuLine(selector: string): string {
+  const parts = selector.split(':')
+  const server = parts[1] ?? ''
+  const domain = parts[2]
+  return domain
+    ? `• ${selector} — the ${domain} tools of MCP server "${server}"`
+    : `• ${selector} — every tool of MCP server "${server}"`
+}
+
 /**
  * The `load_tools` definition for ONE workspace's turn: the menu and the enum list
  * only the groups that actually hold tools there. The static definition lists every
  * group, so a workspace was offered groups that load nothing for it (and paid for
  * their menu lines on every step). Built by the Orchestrator per turn.
+ *
+ * `mcpSelectors` widens the enum/menu with the `mcp:<server>[:<domain>]` selectors
+ * the workspace's catalog actually contains.
  */
-export function loadToolsDefinitionFor(groups: readonly LazyGroupId[]): ToolDefinition {
+export function loadToolsDefinitionFor(groups: readonly LazyGroupId[], mcpSelectors: readonly string[] = []): ToolDefinition {
+  const selectors = [...new Set(mcpSelectors.filter((s) => /^mcp:[a-z0-9_-]+(?::[a-z0-9-]+)?$/.test(s)))].slice(0, MAX_MCP_SELECTORS)
   return {
     type: 'function',
     function: {
       name: LOAD_TOOLS_NAME,
-      description: loadToolsDescription(groups),
-      parameters: loadToolsSchema(groups)
+      description: loadToolsDescription(groups) + (selectors.length ? `\nConfigured MCP servers (select with "mcp:<server>" or one domain):\n${selectors.map(mcpSelectorMenuLine).join('\n')}` : ''),
+      parameters: loadToolsSchema(groups, selectors)
     }
   }
 }
 
-function loadToolsSchema(groups: readonly LazyGroupId[]): Record<string, unknown> {
+function loadToolsSchema(groups: readonly LazyGroupId[], mcpSelectors: readonly string[] = []): Record<string, unknown> {
   return {
     type: 'object',
     properties: {
       groups: {
         type: 'array',
-        items: { type: 'string', enum: [...groups] },
-        description: 'Group ids to activate, e.g. ["browser"].'
+        items: { type: 'string', enum: [...groups, ...mcpSelectors] },
+        description: 'Group ids to activate, e.g. ["browser"]; "mcp:<server>" or "mcp:<server>:<domain>" for one MCP server.'
       }
     },
     required: ['groups']

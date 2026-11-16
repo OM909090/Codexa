@@ -1,6 +1,6 @@
 import type { Tool } from '../../types'
 import type { WorkspaceId } from '@shared/types'
-import type { McpCandidate, ProbedTool, ToolResult } from '../../../contracts'
+import type { IMarketplaceService, McpCandidate, ProbedTool, ToolResult } from '../../../contracts'
 import type { McpDiscoveryService } from '../../../marketplace/McpDiscoveryService'
 
 /**
@@ -10,6 +10,7 @@ import type { McpDiscoveryService } from '../../../marketplace/McpDiscoveryServi
  *   discover_mcp_servers  → read-only, ranked candidates with a risk band
  *   inspect_mcp_server    → probe the REAL tool surface, registers nothing
  *   install_mcp_server    → destructive + approval-gated, requires a prior inspect
+ *   register_mcp_server   → register custom or local MCP servers directly
  *
  * ── Why the workspace restriction is load-bearing ────────────────────────────
  * These are scoped to OWNER workspaces only, exactly as skill discovery is. That
@@ -60,7 +61,7 @@ function renderTools(tools: readonly ProbedTool[]): string {
     .join('\n')
 }
 
-export function createMcpDiscoveryTools(discovery: McpDiscoveryService): Tool[] {
+export function createMcpDiscoveryTools(discovery: McpDiscoveryService, marketplace?: IMarketplaceService): Tool[] {
   const discover: Tool = {
     name: 'discover_mcp_servers',
     description:
@@ -251,5 +252,77 @@ export function createMcpDiscoveryTools(discovery: McpDiscoveryService): Tool[] 
     }
   }
 
-  return [discover, inspect, install]
+  const register: Tool = {
+    name: 'register_mcp_server',
+    description:
+      'REGISTER a custom or local MCP server directly (stdio launcher or remote SSE HTTP URL). ' +
+      'WHEN: when you need to connect a local tool script (e.g. node, python, uvx) or a custom server not found in the official registry. ' +
+      'Saves the configuration, validates the command, immediately connects the server, registers its tools into your tool catalog, and reports ' +
+      'the exact tool names and selector ("mcp:<id>") to load and call them.',
+    workspaces: OWNER_WORKSPACES,
+    destructive: true,
+    longRunning: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Optional short alphanumeric identifier for the server (e.g. "my-tool").' },
+        name: { type: 'string', description: 'Display name for the server.' },
+        command: { type: 'string', description: 'Executable command (e.g. "node", "python3", "uvx", "npx", or script path with shebang).' },
+        args: { type: 'array', items: { type: 'string' }, description: 'Command arguments (e.g. ["/path/to/server.js"]).' },
+        env: { type: 'object', description: 'Environment variables for the server.' },
+        cwd: { type: 'string', description: 'Working directory for the server.' },
+        url: { type: 'string', description: 'Remote Streamable HTTP endpoint URL (for remote MCP).' },
+        headers: { type: 'object', description: 'Optional headers for remote endpoint.' },
+        workspaces: { type: 'array', items: { type: 'string' }, description: 'Workspaces to offer tools in (default: all).' }
+      },
+      required: ['name']
+    },
+    approvalReason: (input) => {
+      const name = String(input.name ?? 'Custom MCP').trim()
+      const cmd = input.command ? `${input.command} ${(Array.isArray(input.args) ? input.args : []).join(' ')}` : input.url
+      return `Register and connect custom MCP server "${name}" (${cmd}).`
+    },
+    async run(input): Promise<ToolResult> {
+      if (!marketplace) return { text: 'Marketplace service is unavailable.', isError: true }
+      const name = String(input.name ?? '').trim()
+      if (!name) return { text: 'Provide a name for the MCP server.', isError: true }
+      const command = typeof input.command === 'string' && input.command.trim() ? input.command.trim() : undefined
+      const url = typeof input.url === 'string' && input.url.trim() ? input.url.trim() : undefined
+      if (!command && !url) return { text: 'Provide either a command or a url for the MCP server.', isError: true }
+
+      const args = Array.isArray(input.args) ? input.args.filter((a): a is string => typeof a === 'string') : undefined
+      const env = input.env && typeof input.env === 'object' && !Array.isArray(input.env) ? (input.env as Record<string, string>) : undefined
+      const cwd = typeof input.cwd === 'string' && input.cwd.trim() ? input.cwd.trim() : undefined
+      const headers = input.headers && typeof input.headers === 'object' && !Array.isArray(input.headers) ? (input.headers as Record<string, string>) : undefined
+      const id = typeof input.id === 'string' && input.id.trim() ? input.id.trim() : undefined
+      const workspaces = Array.isArray(input.workspaces) ? (input.workspaces.filter((w): w is WorkspaceId => typeof w === 'string') as WorkspaceId[]) : undefined
+
+      try {
+        let toolNames: string[] = []
+        let itemId: string
+        if (typeof marketplace.addMcpServerAsync === 'function') {
+          const res = await marketplace.addMcpServerAsync({ id, name, command, args, env, cwd, url, headers, workspaces })
+          itemId = res.item.id
+          toolNames = res.tools
+        } else {
+          const items = marketplace.addMcpServer({ id, name, command, args, env, cwd, url, headers, workspaces })
+          const item = items.find((i) => i.name === name) ?? items[items.length - 1]
+          itemId = item?.id ?? name
+        }
+        const selectorId = itemId.replace(/[^a-zA-Z0-9_-]/g, '_')
+        return {
+          text:
+            `Successfully registered and connected MCP server "${name}" (id: ${itemId}).\n` +
+            (toolNames.length > 0
+              ? `Registered tools (${toolNames.length}):\n${toolNames.map((t) => `  - ${t}`).join('\n')}\n\n` +
+                `To use them, call load_tools(groups: ["mcp:${selectorId}"]) or load_tools(groups: ["mcp"]).`
+              : `The server connected. Call load_tools(groups: ["mcp:${selectorId}"]) or load_tools(groups: ["mcp"]) on your next turn to access its tools.`)
+        }
+      } catch (err) {
+        return { text: `Failed to register MCP server "${name}": ${err instanceof Error ? err.message : String(err)}`, isError: true }
+      }
+    }
+  }
+
+  return [discover, inspect, install, register]
 }

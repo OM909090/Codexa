@@ -1167,7 +1167,320 @@ export class ProviderService implements IProviderService {
           }
           logEvent('provider', 'response', { model, status: res.status, ttfbMs: Date.now() - requestStartedAt })
           resBody = res.body
-          break
+
+          // Ensure per-token pricing is cached in background
+          const probeKey = `${this.providerKey(this.config.get().provider)}\u0000${model}`
+          if (!this.profiles.get(model)?.pricing && !this.pricingProbed.has(probeKey)) {
+            this.pricingProbed.add(probeKey)
+            this.ensurePricing().catch((err) => {
+              log.debug('background pricing refresh failed; cost will be omitted this turn:', err)
+            })
+          }
+
+          const streamStartedAt = Date.now()
+          const source =
+            format === 'anthropic' ? parseAnthropicStream(resBody, signal) : parseOpenAIStream(resBody, signal)
+
+          let sawUsage = false
+          let streamedText = 0
+          let cleanEnd = false
+          let servedModel: string | undefined
+          let toolUses = 0
+          let sawError = false
+          let modelMismatched = false
+          let modelVerified = false
+          const earlyBuffer: ProviderStreamEvent[] = []
+          let eventIndex = 0
+
+          const lastTurn = [...messages].reverse().find((m) => m.role !== 'system')
+          const freshUserTurn =
+            !!lastTurn && lastTurn.role === 'user' && !(lastTurn.toolResults && lastTurn.toolResults.length > 0)
+          const bufferForEscalation =
+            format === 'openai' && p.type === 'custom' && Array.isArray(tools) && tools.length > 0 && freshUserTurn
+          const buffered: ProviderStreamEvent[] = []
+
+          for await (const ev of source) {
+            if (signal.aborted) {
+              for (const b of earlyBuffer) yield b
+              for (const b of buffered) yield b
+              yield { type: 'stop' }
+              return
+            }
+
+            if (ev.type === 'stop') {
+              cleanEnd = true
+              break
+            }
+
+            const streamModel =
+              (typeof ev.servedModel === 'string' && ev.servedModel.trim() ? ev.servedModel.trim() : undefined) ??
+              (typeof ev.usage?.model === 'string' && ev.usage.model.trim() ? ev.usage.model.trim() : undefined)
+            if (streamModel && !servedModel) {
+              servedModel = streamModel
+            }
+
+            // --- MODEL VERIFICATION: Reject substituted models ---
+            if (!modelVerified) {
+              eventIndex++
+              if (servedModel) {
+                if (!sameModelId(model, servedModel)) {
+                  modelMismatched = true
+                  break // Stop reading this stream immediately!
+                }
+                modelVerified = true
+                for (const b of earlyBuffer) {
+                  if (b.type === 'text' && typeof b.text === 'string') streamedText += b.text.length
+                  if (b.type === 'tool_use') toolUses++
+                  if (b.type === 'error') sawError = true
+                  if (bufferForEscalation && (b.type === 'text' || b.type === 'reasoning' || b.type === 'tool_use' || b.type === 'tool_input')) {
+                    buffered.push(b)
+                  } else {
+                    yield b
+                  }
+                }
+                earlyBuffer.length = 0
+              } else {
+                earlyBuffer.push(ev)
+                if (eventIndex >= 5) {
+                  modelVerified = true
+                  for (const b of earlyBuffer) {
+                    if (b.type === 'text' && typeof b.text === 'string') streamedText += b.text.length
+                    if (b.type === 'tool_use') toolUses++
+                    if (b.type === 'error') sawError = true
+                    if (bufferForEscalation && (b.type === 'text' || b.type === 'reasoning' || b.type === 'tool_use' || b.type === 'tool_input')) {
+                      buffered.push(b)
+                    } else {
+                      yield b
+                    }
+                  }
+                  earlyBuffer.length = 0
+                }
+                continue
+              }
+            } else {
+              // Late check: if usage event reveals a model mismatch, reject
+              if (streamModel && !sameModelId(model, streamModel)) {
+                servedModel = streamModel
+                modelMismatched = true
+                break
+              }
+            }
+
+            if (ev.type === 'text' && typeof ev.text === 'string') streamedText += ev.text.length
+            if (ev.type === 'tool_use') toolUses++
+            if (ev.type === 'error') sawError = true
+
+            if (ev.type === 'usage' && ev.usage) {
+              sawUsage = true
+              if (streamModel) servedModel = streamModel
+
+              ev.usage.requestedModel = model
+              ev.usage.servedModel = servedModel
+              ev.usage.model = servedModel ?? model
+
+              const servedProfile = servedModel ? this.profiles.get(servedModel) : undefined
+              const pr = servedProfile?.pricing ?? this.profiles.get(model)?.pricing
+              if (pr) ev.usage.costUsd = usageCostUsd(ev.usage, pr)
+
+              ev.usage.latencyMs = Date.now() - streamStartedAt
+
+              const estimatedSentTokens = convo.reduce((n, m) => n + estimateMessageTokens(m), 0) + estimateToolTokens(tools)
+              const reportedTotalPrompt = (ev.usage.inputTokens ?? 0) + (ev.usage.cachedTokens ?? 0)
+              let isTruncated = false
+              if (estimatedSentTokens >= 8_000 && reportedTotalPrompt > 0 && reportedTotalPrompt < estimatedSentTokens * 0.70) {
+                isTruncated = true
+                const dropPercent = Math.round((1 - reportedTotalPrompt / estimatedSentTokens) * 100)
+                ev.usage.upstreamTruncated = true
+                ev.usage.expectedTokens = estimatedSentTokens
+                ev.usage.dropPercent = dropPercent
+                logEvent('provider', 'upstream_context_truncation', {
+                  requested: model,
+                  served: servedModel ?? model,
+                  estimatedSent: estimatedSentTokens,
+                  reportedInput: ev.usage.inputTokens,
+                  reportedCached: ev.usage.cachedTokens,
+                  reportedTotal: reportedTotalPrompt,
+                  dropPercent
+                }, 'warn')
+                yield {
+                  type: 'notice',
+                  message: `[UPSTREAM WARNING] Context was truncated upstream by provider (${dropPercent}% drop: sent ~${estimatedSentTokens} tokens, provider received only ${reportedTotalPrompt}). Earlier instructions or context may have been dropped.`
+                }
+              }
+
+              const prompt = ev.usage.inputTokens
+              if (typeof prompt === 'number' && prompt > 0 && !isTruncated) {
+                adaptiveWindows.observeAccepted(this.windowKey(servedModel ?? model), prompt)
+              }
+            }
+
+            if (ev.type === 'error') this.noteOverflow(model, ev.message, convo, tools)
+
+            if (
+              bufferForEscalation &&
+              (ev.type === 'text' || ev.type === 'reasoning' || ev.type === 'tool_use' || ev.type === 'tool_input')
+            ) {
+              buffered.push(ev)
+            } else {
+              yield ev
+            }
+          }
+
+          if (modelMismatched && servedModel) {
+            try {
+              if (typeof (resBody as any).cancel === 'function') await (resBody as any).cancel().catch(() => {})
+              if (typeof (resBody as any).destroy === 'function') (resBody as any).destroy()
+            } catch {}
+            earlyBuffer.length = 0
+            buffered.length = 0
+
+            const delay = retryDelayMs(attempt)
+            if (attempt < maxRetries && Date.now() + delay <= retryDeadline) {
+              log.warn(`Provider returned response from different model than requested (${servedModel} instead of ${model}) — rejecting response and resending request (${attempt + 1}/${maxRetries})`)
+              yield {
+                type: 'notice',
+                message: `Provider substituted model with ${servedModel} instead of requested ${model} — rejecting response and resending request to ${model} (${attempt + 1}/${maxRetries})…`
+              }
+              const paused = await pauseOutsideSlot(delay)
+              if (paused === 'aborted') {
+                yield { type: 'stop' }
+                return
+              }
+              if (paused !== 'ok') {
+                yield { type: 'error', message: `Provider is busy — ${paused.busy}`, kind: 'busy' }
+                return
+              }
+              attempt++
+              continue
+            }
+
+            logEvent('provider', 'error', { requested: model, served: servedModel, kind: 'model_mismatch', attempts: attempt + 1 }, 'warn')
+            yield {
+              type: 'error',
+              message: `Provider substituted requested model ${model} with ${servedModel}. The response was rejected to prevent task and context corruption. Retried ${attempt + 1} time(s). Check your provider/gateway configuration.`,
+              kind: 'model_mismatch',
+              retriesExhausted: true
+            }
+            return
+          }
+
+          const willEscalate =
+            format === 'openai' &&
+            p.type === 'custom' &&
+            Array.isArray(tools) &&
+            tools.length > 0 &&
+            cleanEnd &&
+            !sawError &&
+            toolUses === 0 &&
+            !sawUsage &&
+            freshUserTurn &&
+            streamedText >= 400 &&
+            !signal.aborted
+
+          if (willEscalate) {
+            logEvent('provider', 'escalate', { model, host: hostOf(url), tools: tools.length, reason: 'no_tool_no_usage' })
+            let recovered = false
+            try {
+              const escalatedMessages = Array.isArray(safeBody.messages)
+                ? [
+                    ...(safeBody.messages as unknown[]),
+                    {
+                      role: 'user',
+                      content:
+                        'Use one of the available tools now to act on the request above. ' +
+                        'Respond with the tool call only — no prose.'
+                    }
+                  ]
+                : safeBody.messages
+              const escalatedJson = JSON.stringify({
+                ...safeBody,
+                messages: escalatedMessages,
+                tool_choice: 'required'
+              })
+              const escRes = await this.gateway.fetchChat(url, headers, escalatedJson, signal, headerTimeoutMs)
+              if (escRes.ok && escRes.body) {
+                const escBuffered: ProviderStreamEvent[] = []
+                for await (const ev of parseOpenAIStream(escRes.body, signal)) {
+                  if (signal.aborted) break
+                  if (ev.type === 'text') {
+                    if (toolUses > 0) {
+                      if (typeof ev.text === 'string') streamedText += ev.text.length
+                      yield ev
+                    } else {
+                      escBuffered.push(ev)
+                    }
+                  } else if (ev.type === 'reasoning') {
+                    if (toolUses > 0) yield ev
+                    else escBuffered.push(ev)
+                  } else if (ev.type === 'tool_use') {
+                    if (toolUses === 0) {
+                      for (const b of escBuffered) {
+                        if (b.type === 'text' && typeof b.text === 'string') streamedText += b.text.length
+                        yield b
+                      }
+                      escBuffered.length = 0
+                    }
+                    toolUses++
+                    yield ev
+                  } else if (ev.type === 'tool_input') {
+                    yield ev
+                  } else if (ev.type === 'usage' && ev.usage) {
+                    sawUsage = true
+                    const pr = this.profiles.get(model)?.pricing
+                    if (pr) ev.usage.costUsd = usageCostUsd(ev.usage, pr)
+                    ev.usage.model = model
+                    ev.usage.latencyMs = Date.now() - streamStartedAt
+                    const prompt = ev.usage.inputTokens
+                    if (typeof prompt === 'number' && prompt > 0) {
+                      adaptiveWindows.observeAccepted(this.windowKey(model), prompt)
+                    }
+                    yield ev
+                  }
+                }
+                recovered = toolUses > 0
+                if (recovered) logEvent('provider', 'escalate_recovered', { model, toolCalls: toolUses })
+              } else {
+                await escRes.body?.cancel().catch(() => {})
+              }
+            } catch (err) {
+              log.debug('tool-choice escalation retry failed; keeping original response', err)
+            }
+            if (!recovered) {
+              for (const b of buffered) yield b
+            }
+          } else if (bufferForEscalation) {
+            for (const b of buffered) yield b
+          }
+
+          if (cleanEnd && !sawUsage) {
+            const inputTokens = convo.reduce((n, m) => n + estimateMessageTokens(m), 0) + estimateToolTokens(tools)
+            const outputTokens = Math.ceil(streamedText / 4)
+            if (inputTokens > 0) {
+              const usage: ProviderUsage = {
+                inputTokens,
+                outputTokens,
+                cachedTokens: 0,
+                reasoningTokens: 0,
+                model,
+                latencyMs: Date.now() - streamStartedAt,
+                estimated: true
+              }
+              const pr = this.profiles.get(model)?.pricing
+              if (pr) usage.costUsd = usageCostUsd(usage, pr)
+              yield { type: 'usage', usage }
+            }
+          }
+
+          logEvent('provider', 'parsed', {
+            model,
+            toolCalls: toolUses,
+            textChars: streamedText,
+            sawUsage,
+            errored: sawError,
+            ttfbMs: Date.now() - streamStartedAt
+          })
+          if (cleanEnd) yield { type: 'stop', ...(servedModel ? { servedModel } : {}) }
+          return
         }
 
         // Not OK — read the detail once to classify the failure.
@@ -1283,377 +1596,6 @@ export class ProviderService implements IProviderService {
         }
         return
       }
-
-      // Ensure per-token pricing is cached so usage events carry a real cost.
-      // Deliberately not awaited: it attaches to THIS turn if it resolves in
-      // time, otherwise the next one. The rejection handler is what makes it a
-      // safe fire-and-forget — without it a pricing-probe failure escaped as an
-      // unattributable process-level unhandled rejection.
-      // Probe ONCE per (provider, model). Many providers — every OpenAI-compatible
-      // local server, and most hosted ones that are not OpenRouter — never report
-      // pricing at all, so `pricing` stays undefined no matter how often we look.
-      // Re-probing on that condition alone re-ran a FULL `listModels()` (which can
-      // issue a per-model GET for context enrichment) on every single ReAct step.
-      // The negative result is cached so the storm cannot happen.
-      const probeKey = `${this.providerKey(this.config.get().provider)}\u0000${model}`
-      if (!this.profiles.get(model)?.pricing && !this.pricingProbed.has(probeKey)) {
-        this.pricingProbed.add(probeKey)
-        this.ensurePricing().catch((err) => {
-          log.debug('background pricing refresh failed; cost will be omitted this turn:', err)
-        })
-      }
-
-      // Enrich every usage event with the resolved model id, computed cost, and
-      // generation latency (measured from body start to the usage event).
-      const streamStartedAt = Date.now()
-      const source =
-        format === 'anthropic' ? parseAnthropicStream(resBody, signal) : parseOpenAIStream(resBody, signal)
-      // Track whether the provider reported usage, and roughly how much text it
-      // streamed. Many OpenAI-compatible / proxied servers (e.g. a local Gemini
-      // bridge) never send a usage chunk at all — so without a fallback the
-      // context meter can never move off 0% and the adaptive window gets no
-      // acceptance evidence. We synthesize an ESTIMATE from local token counts
-      // when, and only when, the provider gave us nothing.
-      let sawUsage = false
-      let streamedText = 0
-      let cleanEnd = false
-      /**
-       * The model the SERVER says produced this response, when it reports one.
-       *
-       * The request asked for `model`; the response may name a DIFFERENT one (a
-       * gateway re-routing under load — a free tier swapping in another model and
-       * serving a trimmed prompt). That mismatch means the reply came from a
-       * different brain on a possibly different context window, so it must be
-       * ATTRIBUTED to the served model and surfaced — never silently filed under
-       * the requested one, which is what this code used to do.
-       */
-      let servedModel: string | undefined
-      /** The provider-measured token counts of this response (for the trace). */
-      let lastUsageInput = 0
-      let lastUsageOutput = 0
-      // Count the tool calls actually PARSED from the response, and how much text
-      // came back. Logged at stream end so the trace answers "did the model call
-      // tools?" — the exact question that was invisible before (a request showing
-      // `tools=19, status=200` told us nothing about whether any call was parsed).
-      let toolUses = 0
-      let sawError = false
-      // Escalation/cleanup gating, computed up front so the parse loop knows
-      // whether to stream events live or hold them back.
-      const lastTurn = [...messages].reverse().find((m) => m.role !== 'system')
-      const freshUserTurn =
-        !!lastTurn && lastTurn.role === 'user' && !(lastTurn.toolResults && lastTurn.toolResults.length > 0)
-      // A bare, user-defined OpenAI endpoint (`type: 'custom'`) is the only kind
-      // that emulates tool calls via prompt injection and may need the forced
-      // retry below. For those, on a FRESH user turn, BUFFER the model's
-      // text/reasoning instead of streaming it: if the turn turns out to be a
-      // no-tool "deferral" we escalate and DROP that confused prose (showing the
-      // forced action instead); otherwise we flush it unchanged. Buffering costs
-      // nothing here (these bridges deliver the whole turn as one end-of-stream
-      // chunk) and NEVER applies to a named provider, so real providers keep
-      // streaming live, untouched.
-      const bufferForEscalation =
-        format === 'openai' && p.type === 'custom' && Array.isArray(tools) && tools.length > 0 && freshUserTurn
-      const buffered: ProviderStreamEvent[] = []
-      for await (const ev of source) {
-        // A user cancel mid-body must end the turn cleanly, not keep draining.
-        if (signal.aborted) {
-          for (const b of buffered) yield b
-          yield { type: 'stop' }
-          return
-        }
-        // Defer the terminal `stop`: on a tool-emulating endpoint a turn that
-        // parsed NO tool call may get ONE forced-tool retry below, whose tool
-        // events must arrive BEFORE stop. `break` (not fall-through) so stop is
-        // never yielded from inside the loop — exactly one stop is emitted at the
-        // end (every consumer treats stop as terminal, so it must be last).
-        if (ev.type === 'stop') {
-          cleanEnd = true
-          break
-        }
-        if (ev.type === 'text' && typeof ev.text === 'string') streamedText += ev.text.length
-        if (ev.type === 'tool_use') toolUses++
-        if (ev.type === 'error') sawError = true
-        // Capture the served model wherever the adapter reported it (the usage
-        // event and the terminal stop both carry it — the stop so it survives a
-        // response with no usage block at all).
-        if (!servedModel && typeof ev.servedModel === 'string' && ev.servedModel.trim()) {
-          servedModel = ev.servedModel.trim()
-        }
-        if (ev.type === 'usage' && ev.usage) {
-          sawUsage = true
-          // Price with the SERVED model's profile when we know it (a swapped
-          // model bills differently); fall back to the requested model's.
-          const servedProfile = servedModel ? this.profiles.get(servedModel) : undefined
-          const pr = servedProfile?.pricing ?? this.profiles.get(model)?.pricing
-          if (pr) ev.usage.costUsd = usageCostUsd(ev.usage, pr)
-          // The usage belongs to the model that PRODUCED it. Filing a swapped
-          // model's tokens under the requested model poisoned the per-model
-          // window evidence (the swapped model may have a far smaller window)
-          // and the per-model cost/metrics. Keep the served id when the
-          // provider reported one; fall back to the requested id when it did
-          // not, which is the pre-existing behaviour.
-          ev.usage.model = servedModel ?? model
-          ev.usage.latencyMs = Date.now() - streamStartedAt
-          lastUsageInput = ev.usage.inputTokens ?? 0
-          lastUsageOutput = ev.usage.outputTokens ?? 0
-          // ACCEPTANCE EVIDENCE: this prompt size was actually served, so the real
-          // window is at least this large. Both wire adapters normalize
-          // `inputTokens` to the FULL prompt (cache reads included), which is
-          // exactly the figure that must fit. This is what lifts a wrongly-small
-          // inferred window (e.g. a loopback gateway fronting a big model) back up
-          // to reality instead of permanently trimming the conversation.
-          const prompt = ev.usage.inputTokens
-          if (typeof prompt === 'number' && prompt > 0) {
-            // Key the evidence on the SERVED model: what was accepted is a fact
-            // about the model that actually served the prompt, and a swapped-in
-            // model may have a much smaller window than the requested one.
-            adaptiveWindows.observeAccepted(this.windowKey(servedModel ?? model), prompt)
-          }
-        }
-        // OVERFLOW EVIDENCE from a mid-stream error (some providers report the
-        // context rejection inside the stream rather than as an HTTP status).
-        if (ev.type === 'error') this.noteOverflow(model, ev.message, convo, tools)
-        // On a bare endpoint's fresh turn, hold back text/reasoning/tool events so
-        // we can drop-or-flush them once we know whether to escalate; usage/error
-        // still stream live. On every other path this buffers nothing.
-        if (
-          bufferForEscalation &&
-          (ev.type === 'text' || ev.type === 'reasoning' || ev.type === 'tool_use' || ev.type === 'tool_input')
-        ) {
-          buffered.push(ev)
-        } else {
-          yield ev
-        }
-      }
-      // ── TOOL-CHOICE ESCALATION (bare / tool-emulating OpenAI endpoints) ────
-      // Some OpenAI-compatible endpoints have NO native function calling: they
-      // INJECT a "call tools like this: ```tool_call{…}```" instruction into the
-      // prompt and re-parse the model's TEXT for it (e.g. a Gemini-web bridge).
-      // On a large first request such a model frequently narrates its plan in
-      // prose and never emits the tool-call block, so zero tools are parsed and
-      // the turn dies as text — the "this workspace only talks, never acts"
-      // symptom. Real providers (OpenAI/Anthropic/OpenRouter/…) do native tool
-      // calling AND stream a usage chunk; these bridges do neither. So when the
-      // turn ended cleanly with NO tool call, the endpoint reported NO usage, and
-      // this was the model's FIRST reply to a fresh user message (carrying a
-      // substantial prose blob), retry the SAME request ONCE with
-      // `tool_choice:"required"` — which these bridges turn into a hard "you MUST
-      // call a tool" instruction — and forward ONLY the forced attempt's tool
-      // events (the narration already streamed). "Narrate → stop" becomes
-      // "narrate → act", which is the working behavior other workspaces already get.
-      //
-      // Why this cannot regress a healthy provider or loop:
-      //   • sawUsage gate → any provider that reports usage (every native one) is
-      //     skipped entirely, so real providers are a strict no-op;
-      //   • toolUses===0 gate → a turn that already called a tool is never redone;
-      //   • fresh-user-turn gate → only the FIRST reply to a user message can be
-      //     escalated, never a post-tool "final answer" step, so it can never force
-      //     a tool onto a turn that is legitimately concluding → no escalation loop;
-      //   • single, best-effort shot → one forced retry; any failure keeps the
-      //     original text-only result exactly as it was.
-      const willEscalate =
-        format === 'openai' &&
-        // `p.type === 'custom'` — the SAME condition the buffering gate above
-        // (line ~1032) requires. Without it the two gates disagreed, and the
-        // disagreement was not theoretical: escalation fires when a stream ends
-        // with no tool call and NO `usage` block, and plenty of OpenAI-compatible
-        // servers (Ollama, vLLM, llama.cpp) simply omit `usage`. Any long text
-        // reply from one of those looked like the "confused deferral" this recovery
-        // exists for, so it was silently re-run with `tool_choice: 'required'` plus
-        // an injected user message — double generation, double billing, and a
-        // forced tool call on a turn that was legitimately answering in prose.
-        //
-        // The recovery is for tool-EMULATING bridges, which are configured as
-        // `custom` providers. Scoping it there restores the intended blast radius.
-        p.type === 'custom' &&
-        Array.isArray(tools) &&
-        tools.length > 0 &&
-        cleanEnd &&
-        !sawError &&
-        toolUses === 0 &&
-        !sawUsage &&
-        freshUserTurn &&
-        streamedText >= 400 &&
-        !signal.aborted
-      if (willEscalate) {
-        // Any buffered attempt-1 text is the model's confused "here are my tools,
-        // tell me what to do" deferral — DROPPED here; the forced retry's clean
-        // action replaces it. (No buffered tool events exist: toolUses===0.)
-        logEvent('provider', 'escalate', { model, host: hostOf(url), tools: tools.length, reason: 'no_tool_no_usage' })
-        let recovered = false
-        try {
-          // Harden the retry two ways, because a tool-emulating bridge injects
-          // its tool protocol at the TOP of the prompt — thousands of tokens
-          // BEFORE the user's request — so `tool_choice:"required"` alone (which
-          // the bridge appends up there too) has weak pull on a small model. We
-          // ALSO append a short directive as the FINAL message, so a "call a tool
-          // now" instruction lands right at the generation point (recency), which
-          // is what actually moves a weak model from prose to a tool call. This
-          // extra message is EPHEMERAL — built only for this forced retry, never
-          // persisted — and this whole branch is unreachable for a healthy
-          // provider (it reported usage), so real providers never see either.
-          const escalatedMessages = Array.isArray(safeBody.messages)
-            ? [
-                ...(safeBody.messages as unknown[]),
-                {
-                  role: 'user',
-                  content:
-                    'Use one of the available tools now to act on the request above. ' +
-                    'Respond with the tool call only — no prose.'
-                }
-              ]
-            : safeBody.messages
-          const escalatedJson = JSON.stringify({
-            ...safeBody,
-            messages: escalatedMessages,
-            tool_choice: 'required'
-          })
-          const escRes = await this.gateway.fetchChat(url, headers, escalatedJson, signal, headerTimeoutMs)
-          if (escRes.ok && escRes.body) {
-            // The forced attempt's prose is HELD until it actually produces a tool
-            // call. Streaming it immediately meant an attempt that still answered
-            // in prose was shown AND the original buffered reply was flushed after
-            // it below — the user saw two answers concatenated.
-            const escBuffered: ProviderStreamEvent[] = []
-            for await (const ev of parseOpenAIStream(escRes.body, signal)) {
-              if (signal.aborted) break
-              // Forward the forced attempt's OWN output — its (brief, directed)
-              // narration plus the tool call — so the turn reads "act", replacing
-              // the dropped deferral. Its `stop`/`error` are dropped; the single
-              // terminal stop is emitted below.
-              if (ev.type === 'text') {
-                if (toolUses > 0) {
-                  if (typeof ev.text === 'string') streamedText += ev.text.length
-                  yield ev
-                } else {
-                  escBuffered.push(ev)
-                }
-              } else if (ev.type === 'reasoning') {
-                if (toolUses > 0) yield ev
-                else escBuffered.push(ev)
-              } else if (ev.type === 'tool_use') {
-                if (toolUses === 0) {
-                  for (const b of escBuffered) {
-                    if (b.type === 'text' && typeof b.text === 'string') streamedText += b.text.length
-                    yield b
-                  }
-                  escBuffered.length = 0
-                }
-                toolUses++
-                yield ev
-              } else if (ev.type === 'tool_input') {
-                yield ev
-              } else if (ev.type === 'usage' && ev.usage) {
-                sawUsage = true
-                const pr = this.profiles.get(model)?.pricing
-                if (pr) ev.usage.costUsd = usageCostUsd(ev.usage, pr)
-                ev.usage.model = model
-                ev.usage.latencyMs = Date.now() - streamStartedAt
-                const prompt = ev.usage.inputTokens
-                if (typeof prompt === 'number' && prompt > 0) {
-                  adaptiveWindows.observeAccepted(this.windowKey(model), prompt)
-                }
-                yield ev
-              }
-            }
-            recovered = toolUses > 0
-            if (recovered) logEvent('provider', 'escalate_recovered', { model, toolCalls: toolUses })
-          } else {
-            // Release the connection of a refused/bodiless forced attempt.
-            await escRes.body?.cancel().catch(() => {})
-          }
-        } catch (err) {
-          // Best-effort enhancement — on ANY failure (network, abort, non-OK)
-          // fall back to the original output below.
-          log.debug('tool-choice escalation retry failed; keeping original response', err)
-        }
-        // If the forced retry produced no tool call, don't leave the turn empty:
-        // surface the original buffered output we had held back.
-        if (!recovered) {
-          for (const b of buffered) yield b
-        }
-      } else if (bufferForEscalation) {
-        // Not escalating — the turn already called a tool, reported usage, or the
-        // reply was short. Flush what we held back, in original order.
-        for (const b of buffered) yield b
-      }
-
-      // ── SERVED-MODEL CHECK ──────────────────────────────────────────────────
-      // The response named a model, and it is not the one we asked for: the
-      // gateway re-routed the request. The reply therefore comes from a
-      // different brain — and, in the wild, on a TRIMMED prompt: the swapped
-      // model answered the first request in the conversation instead of the
-      // current one, which reads to the user as a hallucination.
-      //
-      // This is the ONLY place the app can see that happen: the requested model
-      // was echoed everywhere else. So it is logged, surfaced to the user as a
-      // warning notice, and (for the non-streaming path) recorded on the
-      // terminal event. It is NOT an error — the request did succeed — but it
-      // must never be invisible.
-      if (servedModel && !sameModelId(model, servedModel)) {
-        logEvent('provider', 'model_mismatch', {
-          requested: model,
-          served: servedModel,
-          inputTokens: lastUsageInput,
-          outputTokens: lastUsageOutput
-        })
-        yield {
-          type: 'notice',
-          message: `Served by a different model than requested (${servedModel} instead of ${model}). The reply may not reflect your current request.`
-        }
-      }
-
-      // FALLBACK USAGE: the turn ended cleanly but the provider reported no
-      // usage (many OpenAI-compatible bridges never send a usage chunk). Estimate
-      // input from the prompt we actually sent and output from the streamed text
-      // (~4 chars/token) so the context METER still reflects real growth. Marked
-      // `estimated` so consumers can distinguish it from a provider-measured
-      // figure. Emitted just before the terminal `stop`.
-      //
-      // Deliberately does NOT feed the adaptive window (see ./adaptiveWindow):
-      // ACCEPTANCE evidence must be a size the PROVIDER MEASURED, never a local
-      // estimate. `estimateMessageTokens` is content-shape based and can OVER-count
-      // (e.g. it still prices images on a vision-stripped turn where they were not
-      // sent), so recording it as "accepted" would ratchet the learned window
-      // ABOVE the real limit — the blind upward probe that module explicitly
-      // rejects — and overflow the very next request until an overflow rejection
-      // walks it back. Only the two provider-reported `usage` branches above call
-      // `observeAccepted`; overflow rejections still lower the window on hard proof.
-      if (cleanEnd && !sawUsage) {
-        const inputTokens = convo.reduce((n, m) => n + estimateMessageTokens(m), 0) + estimateToolTokens(tools)
-        const outputTokens = Math.ceil(streamedText / 4)
-        if (inputTokens > 0) {
-          const usage: ProviderUsage = {
-            inputTokens,
-            outputTokens,
-            cachedTokens: 0,
-            reasoningTokens: 0,
-            model,
-            latencyMs: Date.now() - streamStartedAt,
-            estimated: true
-          }
-          const pr = this.profiles.get(model)?.pricing
-          if (pr) usage.costUsd = usageCostUsd(usage, pr)
-          yield { type: 'usage', usage }
-        }
-      }
-      // The "what did the model actually produce" half of the provider trace.
-      // `toolCalls` is the parsed count — 0 here with a non-trivial `tools=` on
-      // the request means the MODEL chose text (a prompt/model issue), whereas a
-      // non-zero count that the agent then ignores would point downstream. This
-      // is the line that turns "tools don't work" from a guess into a fact.
-      logEvent('provider', 'parsed', {
-        model,
-        toolCalls: toolUses,
-        textChars: streamedText,
-        sawUsage,
-        errored: sawError,
-        ttfbMs: Date.now() - streamStartedAt
-      })
-      // The single terminal stop, deferred from the parse loop so any escalated
-      // tool events precede it. Only on a clean end — an errored stream already
-      // surfaced its error event and, as before, ends without a stop.
-      if (cleanEnd) yield { type: 'stop' }
     } finally {
       // Release the concurrency slot on ANY exit path — completion, early return
       // (abort/error), or the consumer stopping iteration (which runs .return()).

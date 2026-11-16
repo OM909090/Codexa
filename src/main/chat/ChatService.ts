@@ -708,6 +708,25 @@ export class ChatService implements IChatService {
     return false
   }
 
+  /** Return every conversation currently running an in-flight task across all workspaces. */
+  getActiveConversations(): Array<{ workspace: WorkspaceId; sessionId: string; key: string; taskId: string }> {
+    const result: Array<{ workspace: WorkspaceId; sessionId: string; key: string; taskId: string }> = []
+    for (const [key, taskId] of this.activeTaskByKey) {
+      if (!this.isTaskActive(taskId)) continue
+      const meta = this.taskMeta.get(taskId)
+      const rawWs = meta?.workspace ?? (key.split('#')[0] as WorkspaceId)
+      const sessionId =
+        meta?.stamp?.sessionId ??
+        this.sessionByKey.get(key) ??
+        this.session.activeFor?.(rawWs) ??
+        this.session.latestForWorkspace(rawWs)
+      if (sessionId && rawWs) {
+        result.push({ workspace: rawWs, sessionId, key, taskId })
+      }
+    }
+    return result
+  }
+
   /**
    * Rehydrate a conversation scope's live window from its session transcript
    * without activating the session on the workspace.

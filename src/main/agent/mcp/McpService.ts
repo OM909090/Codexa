@@ -20,7 +20,7 @@ import type { ToolRegistry } from '../tools/ToolRegistry'
 import { McpCommandValidator } from '../../security/McpCommandValidator'
 import { scrubSecretEnv } from '../../security/EnvScrubber'
 import { assertPublicHost } from '../../security/SafeFetch'
-import { serviceDomainOf } from '../tools/toolGroups'
+import { serviceDomainOf, mcpServerSegment } from '../tools/toolGroups'
 
 const log = createLogger('mcp')
 
@@ -105,14 +105,7 @@ export function isLoopbackHost(hostname: string): boolean {
 
 /** Namespace an MCP tool so servers never collide: `mcp__<id>__<tool>`. */
 function nsPrefix(id: string): string {
-  // The provider requires tool names match ^[a-zA-Z0-9_-]{1,64}$ — a DOT is
-  // illegal. Server ids like `mcp.github` would otherwise yield names such as
-  // `mcp__mcp.github__create_issue`, which makes the entire tools array (and
-  // thus EVERY request on that model) 400 with "Invalid tool use format". The
-  // tool portion is sanitized separately at registration; this closes the
-  // prefix half. register()/unregisterByPrefix() both call nsPrefix(id), so
-  // the prefix stays consistent, and the real MCP call still uses def.name.
-  return `mcp__${id.replace(/[^a-zA-Z0-9_-]/g, '_')}__`
+  return `mcp__${mcpServerSegment(id)}__`
 }
 
 /** Largest serialized inputSchema we accept from a server before falling back
@@ -586,7 +579,7 @@ export class McpService implements IMcpService {
         const domain = mcpToolDomain(local)
         domains[domain] = (domains[domain] ?? 0) + 1
       }
-      if (Object.keys(domains).length > 0) out[id] = domains
+      if (Object.keys(domains).length > 0) out[mcpServerSegment(id)] = domains
     }
     return out
   }
@@ -606,7 +599,9 @@ export class McpService implements IMcpService {
       return total > MCP_DOMAIN_PARTITION_THRESHOLD
     })
     for (const [id, s] of this.servers) {
-      if (s.status === 'connected' && s.explicitLoad && !out.includes(id)) out.push(id)
+      if (s.status !== 'connected' || !s.explicitLoad) continue
+      const segment = mcpServerSegment(id)
+      if (!out.includes(segment)) out.push(segment)
     }
     return out
   }

@@ -269,9 +269,9 @@ export async function* parseOpenAIStream(
     // Remember the id we ANNOUNCED, so every later delta for this call is
     // attributed to the same call even if `acc.id` was absent (Wave 3.2).
     acc.emittedId = toolId
-    yield { type: 'tool_use', toolId, toolName: acc.name }
+    yield { type: 'tool_use', toolId, toolName: acc.name, ...(servedModel ? { servedModel } : {}) }
     if (acc.argBuf) {
-      yield { type: 'tool_input', toolId, inputJson: acc.argBuf }
+      yield { type: 'tool_input', toolId, inputJson: acc.argBuf, ...(servedModel ? { servedModel } : {}) }
       acc.argBuf = ''
     }
   }
@@ -295,17 +295,27 @@ export async function* parseOpenAIStream(
       }
       const choice = chunk.choices?.[0]
       if (typeof choice?.finish_reason === 'string' && choice.finish_reason) finishReason = choice.finish_reason
-      // The served model, as the SERVER names it. First one wins (the id is
-      // repeated on every chunk; a later chunk naming something else would be
-      // noise, not a second swap).
-      if (!servedModel && typeof chunk.model === 'string' && chunk.model.trim()) {
-        servedModel = chunk.model.trim()
+      // The served model, as the SERVER names it. If a later chunk or usage chunk
+      // reports a downstream model (e.g. gateway swap), update servedModel so
+      // silent model substitutions upstream are structurally visible.
+      const chunkModel =
+        (typeof chunk.model === 'string' && chunk.model.trim() ? chunk.model.trim() : undefined) ??
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        (typeof (chunk as any).served_model === 'string' && (chunk as any).served_model.trim() ? (chunk as any).served_model.trim() : undefined) ??
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        (typeof (chunk.usage as any)?.model === 'string' && (chunk.usage as any).model.trim() ? (chunk.usage as any).model.trim() : undefined)
+      if (chunkModel) {
+        servedModel = chunkModel
       }
       const delta = choice?.delta
       if (delta) {
-        if (typeof delta.content === 'string' && delta.content) yield { type: 'text', text: delta.content }
+        if (typeof delta.content === 'string' && delta.content) {
+          yield { type: 'text', text: delta.content, ...(servedModel ? { servedModel } : {}) }
+        }
         const reasoning = delta.reasoning ?? delta.reasoning_content
-        if (typeof reasoning === 'string' && reasoning) yield { type: 'reasoning', text: reasoning }
+        if (typeof reasoning === 'string' && reasoning) {
+          yield { type: 'reasoning', text: reasoning, ...(servedModel ? { servedModel } : {}) }
+        }
         if (Array.isArray(delta.tool_calls)) {
           for (const tc of delta.tool_calls) {
             const key = keyFor(tc)
@@ -323,8 +333,11 @@ export async function* parseOpenAIStream(
               // THE interleaving case: the call's identity (index or id) tells us
               // which parallel call this fragment belongs to, so alternating
               // fragments never land on whichever tool started most recently.
-              if (acc.emitted) yield { type: 'tool_input', toolId: acc.emittedId ?? acc.id, inputJson: args }
-              else acc.argBuf += args
+              if (acc.emitted) {
+                yield { type: 'tool_input', toolId: acc.emittedId ?? acc.id, inputJson: args, ...(servedModel ? { servedModel } : {}) }
+              } else {
+                acc.argBuf += args
+              }
             }
           }
         }
@@ -343,14 +356,20 @@ export async function* parseOpenAIStream(
       if (acc.emitted) continue
       if (acc.id || acc.argBuf) {
         const toolId = acc.id ?? `tool_${key}`
-        yield { type: 'tool_use', toolId, toolName: acc.name ?? '' }
-        if (acc.argBuf) yield { type: 'tool_input', toolId, inputJson: acc.argBuf }
+        yield { type: 'tool_use', toolId, toolName: acc.name ?? '', ...(servedModel ? { servedModel } : {}) }
+        if (acc.argBuf) yield { type: 'tool_input', toolId, inputJson: acc.argBuf, ...(servedModel ? { servedModel } : {}) }
       }
     }
     if (sawUsage) {
       yield {
         type: 'usage',
-        usage: { inputTokens: usageInput, outputTokens: usageOutput, cachedTokens: usageCached, reasoningTokens: usageReasoning },
+        usage: {
+          inputTokens: usageInput,
+          outputTokens: usageOutput,
+          cachedTokens: usageCached,
+          reasoningTokens: usageReasoning,
+          ...(servedModel ? { model: servedModel } : {})
+        },
         ...(servedModel ? { servedModel } : {})
       }
     }
@@ -362,7 +381,7 @@ export async function* parseOpenAIStream(
     // Both previously ended in an unqualified `stop`, indistinguishable from a
     // complete answer, so a truncated reply looked finished.
     if (finishReason && finishReason !== 'stop' && finishReason !== 'tool_calls') {
-      yield { type: 'notice', message: noticeForFinishReason(finishReason) }
+      yield { type: 'notice', message: noticeForFinishReason(finishReason), ...(servedModel ? { servedModel } : {}) }
     }
     // The served model rides on the terminal event too, so it is available even
     // when the provider reports NO usage (a gateway that drops the usage block

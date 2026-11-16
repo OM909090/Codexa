@@ -29,6 +29,15 @@ import {
   scanSkillsDir,
   type DiscoveredSkill
 } from './skillSources'
+import {
+  aliasLaunchSignature,
+  DISABLED_CONFIG_PATH,
+  launchSignature,
+  mergeConfigSpec,
+  readMcpConfigFile,
+  specFingerprint,
+  normalizeConfigServerId
+} from './mcpConfigFile'
 
 const log = createLogger('marketplace')
 
@@ -61,7 +70,14 @@ export class MarketplaceService implements IMarketplaceService {
      * imported to keep this service free of a discovery dependency; omitted ⇒ no
      * gate (the pre-existing behaviour).
      */
-    private readonly canEnableMcp?: (id: string) => { ok: boolean; reason?: string }
+    private readonly canEnableMcp?: (id: string) => { ok: boolean; reason?: string },
+    /**
+     * Optional override for WHERE the hand-edited MCP config file is read from.
+     * Defaults to `<dataDir>/mcp-servers.json`; tests inject a temp file (or a
+     * non-existent path, i.e. "no config file") so a unit test never reads the
+     * machine's real file. Passing `null` disables the config-file import.
+     */
+    private readonly mcpConfigFileOverride?: string | null
   ) {}
 
   // ── catalog (MCP seeds + installed) ─────────────────────────────────────────
@@ -110,10 +126,10 @@ export class MarketplaceService implements IMarketplaceService {
     return this.catalog()
   }
 
-  addMcpServer(input: AddMcpInput): MarketplaceItem[] {
-    if (!this.store) return this.catalog()
+  async addMcpServerAsync(input: AddMcpInput): Promise<{ item: MarketplaceItem; tools: string[] }> {
+    if (!this.store) throw new Error('No marketplace database store available')
     const name = (input.name || 'Custom MCP').trim()
-    const id = `mcp.custom.${slugify(name)}.${randomUUID().slice(0, 6)}`
+    const id = input.id ? normalizeConfigServerId(input.id) : `mcp.custom.${slugify(name)}.${randomUUID().slice(0, 6)}`
     const rec: MarketplaceRecord = {
       id,
       type: 'mcp',
@@ -127,6 +143,7 @@ export class MarketplaceService implements IMarketplaceService {
           ...(input.env ? { env: input.env } : {}),
           ...(input.cwd ? { cwd: input.cwd } : {}),
           ...(input.url ? { url: input.url } : {}),
+          ...(input.headers ? { headers: input.headers } : {}),
           ...(input.workspaces && input.workspaces.length > 0 ? { workspaces: input.workspaces } : {})
         },
         category: 'Custom'
@@ -136,8 +153,15 @@ export class MarketplaceService implements IMarketplaceService {
       updatedAt: Date.now()
     }
     this.store.upsert(rec)
-    void this.connectRecord(rec).catch((err) => log.warn('connect failed', rec.id, err))
+    await this.connectRecord(rec)
     this.changed()
+    const list = this.mcp.list()
+    const tools = list.find((s) => s.id === id)?.tools ?? []
+    return { item: this.recordToItem(rec), tools }
+  }
+
+  addMcpServer(input: AddMcpInput): MarketplaceItem[] {
+    void this.addMcpServerAsync(input).catch((err) => log.warn('connect failed', input.name, err))
     return this.catalog()
   }
 
@@ -549,40 +573,219 @@ export class MarketplaceService implements IMarketplaceService {
     }
   }
 
+  /**
+   * Import `<dataDir>/mcp-servers.json` — the file a hand-edit or a previous
+   * agent used to "register" an MCP server. Until this ran it was read by NOTHING:
+   * the server was invisible to the Marketplace list, to `mcp:list`, to the boot
+   * reconnect and to `load_tools`, so "load it" always came back empty and the
+   * agent concluded the server was unavailable.
+   *
+   * Runs at the top of boot's MCP reconnect pass, off the UI thread. Never
+   * throws: a missing file is a no-op; a broken file reports ONE error and
+   * imports nothing (the owner-visible marketplace keeps working).
+   */
+  syncMcpConfigFile(parsed?: ReturnType<typeof readMcpConfigFile>): { imported: string[]; updated: string[]; skipped: string[]; errors: string[] } {
+    const result = { imported: [] as string[], updated: [] as string[], skipped: [] as string[], errors: [] as string[] }
+    const file = parsed ?? readMcpConfigFile(this.configFileOverride())
+    if (file.errors.length > 0) {
+      const nothingRead = file.entries.length === 0
+      for (const err of file.errors) log.warn('mcp-servers.json:', err)
+      reportError(this.bus, {
+        code: 'mcp.config_file_invalid',
+        source: 'mcp',
+        severity: 'warning',
+        userMessage: nothingRead
+          ? `${file.path} could not be read as MCP servers — ${file.errors[0]}`
+          : `${file.path}: ${file.errors.length} problem(s) — ${file.errors[0]}`,
+        error: file.errors.join('; '),
+        recoverable: true,
+        suggestedAction: nothingRead
+          ? 'Fix the JSON (it must be an array of server objects or { "mcpServers": [...] }) and restart, or remove the entry.'
+          : 'Fix or remove the offending entries in the file; the valid ones were kept.'
+      })
+    }
+    if (!this.store) {
+      result.errors = file.errors
+      log.warn('mcp-servers.json: no database — the config file was not imported')
+      return result
+    }
+    if (file.entries.length === 0 && file.errors.length === 0) return result
+
+    const records = this.store.list()
+    const byId = new Map(records.map((r) => [r.id, r]))
+    const launchSeen = new Map<string, string>()
+    const aliasSeen = new Map<string, string>()
+    for (const r of records) {
+      if (r.type !== 'mcp') continue
+      const sig = launchSignature(r.install.mcp)
+      if (sig) launchSeen.set(sig, r.id)
+      const alias = aliasLaunchSignature(r.install.mcp)
+      if (alias) aliasSeen.set(alias, r.id)
+    }
+
+    for (const entry of file.entries) {
+      const verdict = this.canEnableMcp?.(entry.id)
+      if (entry.enabled && verdict && !verdict.ok) {
+        result.skipped.push(entry.id)
+        log.warn(`mcp-servers.json: refusing to (re-)enable quarantined MCP ${entry.id}: ${verdict.reason ?? 'quarantined'}`)
+        continue
+      }
+      const current = byId.get(entry.id)
+      const signature = launchSignature({ command: entry.command, args: entry.args, url: entry.url })
+      const aliased = !current && signature ? launchSeen.get(signature) : undefined
+      const aliasSig = aliasLaunchSignature({ command: entry.command, args: entry.args, url: entry.url })
+      const aliasOf = !current && aliasSig ? aliasSeen.get(aliasSig) : undefined
+      const aliasedId = aliased ?? aliasOf
+      const overlayId = aliasedId && aliasedId !== entry.id ? aliasedId : undefined
+      const overlay = overlayId ? byId.get(overlayId) : current
+      if (overlay && overlay.type !== 'mcp') {
+        result.skipped.push(entry.id)
+        continue
+      }
+      const targetId = overlay?.id ?? entry.id
+      const spec = mergeConfigSpec(overlay?.install.mcp, entry)
+      const fingerprint = specFingerprint(spec)
+      const sameEnabled = overlay?.enabled === entry.enabled
+      const sameSpec = overlay ? specFingerprint(overlay.install.mcp ?? {}) === fingerprint : false
+      if (overlay && overlay.type === 'mcp' && sameEnabled && sameSpec && overlay.name === entry.name) {
+        continue
+      }
+      const now = Date.now()
+      const rec: MarketplaceRecord = {
+        id: targetId,
+        type: 'mcp',
+        name: entry.name,
+        description: entry.description ?? (entry.url ? `Remote MCP: ${entry.url}` : `${entry.command ?? ''} ${(entry.args ?? []).join(' ')}`.trim()),
+        source: overlay?.source ?? 'config-file',
+        install: {
+          ...(overlay?.install ?? {}),
+          mcp: spec,
+          category: overlay?.install.category ?? 'Config file'
+        },
+        enabled: entry.enabled,
+        installedAt: overlay?.installedAt ?? now,
+        updatedAt: now
+      }
+      try {
+        this.store.upsert(rec)
+      } catch (err) {
+        const msg = `mcp-servers.json: could not persist "${entry.rawId}": ${err instanceof Error ? err.message : String(err)}`
+        log.warn(msg)
+        result.errors.push(msg)
+        continue
+      }
+      launchSeen.set(signature, rec.id)
+      byId.set(rec.id, rec)
+      if (overlay) {
+        result.updated.push(rec.id)
+      } else {
+        result.imported.push(rec.id)
+      }
+    }
+    if (result.imported.length > 0 || result.updated.length > 0) {
+      log.info(
+        `mcp-servers.json: imported ${result.imported.length} new server(s)` +
+          (result.updated.length ? `, updated ${result.updated.length}` : '') +
+          (result.skipped.length ? `, skipped ${result.skipped.length} duplicate(s)` : '')
+      )
+      this.changed()
+    }
+    result.errors = [...file.errors, ...result.errors]
+    return result
+  }
+
   async initEnabled(): Promise<void> {
-    const records = (this.store?.list() ?? [])
-      .filter((r) => r.type === 'mcp' && r.enabled)
-      // Defense in depth: quarantining already clears `enabled`, so a row that is
-      // BOTH enabled and quarantined means the two writes diverged (a crash between
-      // them, or a hand-edited database). Boot must not be the thing that resurrects
-      // it — the gate is re-applied here rather than trusted to have held.
+    const file = readMcpConfigFile(this.configFileOverride())
+    try {
+      this.syncMcpConfigFile(file)
+    } catch (err) {
+      swallow(err, 'mcp.config_file_import_failed', {}, 'warn')
+    }
+    if (file.errors.length === 0) {
+      await this.disconnectFileDisabled(new Map(file.entries.map((e) => [e.id, e.enabled])))
+    }
+    const enabled = (this.store?.list() ?? []).filter((r) => r.type === 'mcp' && r.enabled)
+    const connected = await this.connectIdsSequential(enabled.map((r) => r.id))
+    log.info(`boot: reconnected ${connected.length} enabled MCP server(s)`)
+  }
+
+  async reloadMcpConfigFile(): Promise<{ imported: string[]; updated: string[]; skipped: string[]; disabled: string[]; connected: string[]; errors: string[] }> {
+    const file = readMcpConfigFile(this.configFileOverride())
+    let sync: { imported: string[]; updated: string[]; skipped: string[]; errors: string[] }
+    try {
+      sync = this.syncMcpConfigFile(file)
+    } catch (err) {
+      swallow(err, 'mcp.config_file_import_failed', {}, 'warn')
+      sync = { imported: [], updated: [], skipped: [], errors: [err instanceof Error ? err.message : String(err)] }
+    }
+    const changed = [...new Set([...sync.imported, ...sync.updated])]
+    let disabled: string[] = []
+    if (file.errors.length === 0) {
+      disabled = await this.disconnectFileDisabled(new Map(file.entries.map((e) => [e.id, e.enabled])))
+    }
+    const connected = await this.connectIdsSequential(changed)
+    return { ...sync, disabled, connected }
+  }
+
+  private async disconnectFileDisabled(fileEntries: ReadonlyMap<string, boolean>): Promise<string[]> {
+    if (!this.store) return []
+    const enabledById = fileEntries
+    const out: string[] = []
+    for (const rec of this.store.list()) {
+      if (rec.type !== 'mcp') continue
+      if (rec.source !== 'config-file') continue
+      const want = enabledById.get(rec.id)
+      if (want === undefined || want === false) {
+        if (!rec.enabled) continue
+        this.store.setEnabled(rec.id, false)
+        try {
+          await this.mcp.disconnect(rec.id)
+          out.push(rec.id)
+        } catch (err) {
+          swallow(err, 'mcp.config_file_disable_failed', { id: rec.id }, 'warn')
+        }
+      }
+    }
+    return out
+  }
+
+  private configFileOverride(): string | undefined {
+    if (this.mcpConfigFileOverride !== undefined) {
+      return this.mcpConfigFileOverride === null ? DISABLED_CONFIG_PATH : this.mcpConfigFileOverride
+    }
+    if (process.env.VITEST || process.env.NODE_ENV === 'test') {
+      return DISABLED_CONFIG_PATH
+    }
+    return undefined
+  }
+
+  private async connectIdsSequential(ids: readonly string[]): Promise<string[]> {
+    if (!this.store) return []
+    const records = ids
+      .map((id) => this.store!.get(id))
+      .filter((r): r is MarketplaceRecord => Boolean(r?.type === 'mcp' && r.enabled))
       .filter((r) => {
         const verdict = this.canEnableMcp?.(r.id)
         if (verdict && !verdict.ok) {
-          log.warn(`skipping quarantined MCP ${r.id} at boot: ${verdict.reason ?? 'quarantined'}`)
+          log.warn(`skipping quarantined MCP ${r.id}: ${verdict.reason ?? 'quarantined'}`)
           return false
         }
         return true
       })
-    // SEQUENTIAL reconnect. The fleet is ~22 cold `uvx`/`npx` spawns: if they
-    // happen even three-at-a-time they still land within ~2s of each other and
-    // the host CPU spikes for tens of seconds while every child resolves its
-    // package and starts — which is what froze the UI. One spawn at a time with
-    // a spacing keeps the per-second CPU cost at near-idle and lets the window
-    // stay interactive; a server connecting late is harmless (it fails loudly
-    // per server, then retries behind its own tooling).
-    // Each server is isolated — one failure does not abort the others.
-    // `connectRecord` records status='error' per record for the marketplace UI;
-    // this makes it diagnosable from the log too.
     const SPACING_MS = 700
-    for (const rec of records) {
-      await this.connectRecord(rec).catch((err) =>
+    const connected: string[] = []
+    for (const [index, rec] of records.entries()) {
+      try {
+        await this.connectRecord(rec)
+        connected.push(rec.id)
+      } catch (err) {
         swallow(err, 'mcp.reconnect_failed', { id: rec.id, name: rec.name }, 'warn')
-      )
-      if (records.indexOf(rec) < records.length - 1) {
+      }
+      if (index < records.length - 1) {
         await new Promise((resolve) => setTimeout(resolve, SPACING_MS))
       }
     }
+    return connected
   }
 
   // ── internals ────────────────────────────────────────────────────────────────

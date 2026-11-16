@@ -388,7 +388,7 @@ export async function* parseAnthropicStream(
             const toolId = ev.content_block.id ?? `tool_${ev.index ?? 0}`
             openBlocks.set(startKey, { toolId, inputComplete: false })
             lastBlockIndex = startKey
-            yield { type: 'tool_use', toolId, toolName: ev.content_block.name ?? '' }
+            yield { type: 'tool_use', toolId, toolName: ev.content_block.name ?? '', ...(servedModel ? { servedModel } : {}) }
             // Canonical Anthropic sends `input: {}` here and streams the real
             // arguments as `input_json_delta`. But some Anthropic-COMPATIBLE
             // gateways (a Claude-over-proxy /messages endpoint) deliver a tool's
@@ -403,7 +403,7 @@ export async function* parseAnthropicStream(
             if (inline && typeof inline === 'object' && !Array.isArray(inline) && Object.keys(inline).length > 0) {
               const entry = openBlocks.get(startKey)
               if (entry) entry.inputComplete = true
-              yield { type: 'tool_input', toolId, inputJson: JSON.stringify(inline) }
+              yield { type: 'tool_input', toolId, inputJson: JSON.stringify(inline), ...(servedModel ? { servedModel } : {}) }
             }
           } else {
             // A text/thinking block closes any tool block sharing this index and
@@ -425,8 +425,8 @@ export async function* parseAnthropicStream(
         }
         case 'content_block_delta': {
           const d = ev.delta
-          if (d?.type === 'text_delta' && d.text) yield { type: 'text', text: d.text }
-          else if (d?.type === 'thinking_delta' && d.thinking) yield { type: 'reasoning', text: d.thinking }
+          if (d?.type === 'text_delta' && d.text) yield { type: 'text', text: d.text, ...(servedModel ? { servedModel } : {}) }
+          else if (d?.type === 'thinking_delta' && d.thinking) yield { type: 'reasoning', text: d.thinking, ...(servedModel ? { servedModel } : {}) }
           // Anthropic streams one content block at a time, so the delta always
           // belongs to the block that most recently started — but the id is
           // carried anyway (Wave 3.2) so the consumer never has to rely on that.
@@ -444,7 +444,7 @@ export async function* parseAnthropicStream(
             // its (redundant) deltas — appending them would concatenate a second
             // copy into invalid JSON.
             if (entry && !entry.inputComplete) {
-              yield { type: 'tool_input', toolId: entry.toolId, inputJson: d.partial_json }
+              yield { type: 'tool_input', toolId: entry.toolId, inputJson: d.partial_json, ...(servedModel ? { servedModel } : {}) }
             }
           }
           break

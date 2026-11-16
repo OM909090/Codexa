@@ -50,6 +50,7 @@ import { isImageContentRejection, isPermanentProviderError } from '../provider/w
 import { captureWireBody } from '../provider/capture'
 import { estimateMessageTokens, estimateToolTokens } from '../provider/TokenService'
 import { warmModelWithin } from '../provider/warmWithin'
+import { sameModelId } from '../provider/modelRegistry'
 import { LoopDetector, loopRefusalText, type LoopVerdict } from './loopDetector'
 import { dispatchDecision } from './capabilities/whatsappDispatch'
 import {
@@ -58,6 +59,7 @@ import {
   MINIMAL_TOOL_NAMES,
   groupsPresent,
   loadToolsDefinitionFor,
+  collectMcpSelectors,
   mcpSelectorOf,
   normalizeGroups,
   toolGroupOf
@@ -68,6 +70,9 @@ import { MCP_DOMAIN_PARTITION_THRESHOLD } from './mcp/McpService'
  *  that has not activated any lazy group yet. (A distinct value from `undefined`,
  *  which means "no gating / full catalog" — used only by subagents and tests.) */
 const NO_TOOL_GROUPS: ReadonlySet<string> = new Set<string>()
+
+/** Maximum retries per step if a provider gateway substitutes a different model than requested. */
+const MAX_MODEL_SWAP_RETRIES = 2
 
 /**
  * Lazy groups a VOICE / island turn starts with.
@@ -127,13 +132,6 @@ const WORKER_CALL_OPTIONS: ProviderCallOptions = Object.freeze({ patience: 'back
  * them will not re-send their schemas next step.
  */
 const TOOL_GROUP_IDLE_RUNS = 3
-/** MCP selectors expire fast: one run with zero calls referencing the selector. */
-const TOOL_GROUP_IDLE_RUNS_MCP = 1
-
-/** True for the blanket `mcp` group and any `mcp:<server>[:<domain>]` selector. */
-function isMcpSelector(group: string): boolean {
-  return group === 'mcp' || group.startsWith('mcp:')
-}
 
 /**
  * Which source a tool belongs to — the unit the per-source overhead breakdown
@@ -242,6 +240,7 @@ export function classifyProviderError(message?: string, kind?: ProviderErrorKind
     case 'permanent':
     case 'cooldown':
     case 'image_rejected':
+    case 'model_mismatch':
     // No local slot: resuming would only queue again behind the same work.
     case 'busy':
       return 'error'
@@ -1168,6 +1167,7 @@ export class Orchestrator implements IOrchestrator {
       })
     }
     if (ctx.compaction && ctx.compaction.compactedMessages > 0) {
+      this.releaseToolGroupsOnCompaction(memKey)
       this.announceCompaction(taskId, workspace, memKey, ctx, opts.sessionId)
     }
     // A single-session channel (voice/island + the one continuing Telegram
@@ -1395,6 +1395,7 @@ export class Orchestrator implements IOrchestrator {
         ctx = next
         systemMessages = next.systemMessages
         if (next.compaction && next.compaction.compactedMessages > 0) {
+          this.releaseToolGroupsOnCompaction(memKey)
           this.announceCompaction(taskId, workspace, memKey, next, opts.sessionId)
         }
       } catch (err) {
@@ -1431,32 +1432,6 @@ export class Orchestrator implements IOrchestrator {
     const doneWith = (reason: DoneReason): void => {
       if (finished) return
       finished = true
-      // RUN-END SWEEP: an MCP selector activated during this owner-message but
-      // never actually called must not go on re-sending its schemas on the next
-      // turn. Drop it now; the agent can always re-load it (one load_tools round
-      // trip, cheaper than re-sending hundreds of schema tokens every step
-      // until the idle counter noticed). General lazy groups keep the forgiving
-      // clock — they are cheap; MCP selectors are the ones that cost 100k+.
-      const groups = this.toolGroups.get(memKey)
-      if (groups && groups.size > 0) {
-        const called = [...toolsUsed]
-        const dropped: string[] = []
-        for (const group of [...groups.keys()]) {
-          if (!isMcpSelector(group) || group === 'mcp') continue
-          const [, selServer, selDomain] = group.split(':')
-          const touched = called.some((name) => {
-            const sel = mcpSelectorOf(name)
-            if (!sel) return false
-            return sel.server === selServer && (!selDomain || sel.domain === selDomain)
-          })
-          if (!touched) dropped.push(group)
-        }
-        if (dropped.length > 0) {
-          for (const g of dropped) groups.delete(g)
-          if (groups.size === 0) this.toolGroups.delete(memKey)
-          log.info('dropped MCP selectors unused this run', { memKey, dropped })
-        }
-      }
       const draft: EpisodeDraft = {
         taskId,
         workspace,
@@ -1616,6 +1591,8 @@ export class Orchestrator implements IOrchestrator {
       // completion streak so it never silently ends the run (see
       // MAX_EMPTY_TURN_RETRIES). A fresh attempt (auto-resume) starts it at 0.
       let emptyTurnRetries = 0
+      let truncationAnchorRetried = false
+      let modelSwapRetries = 0
       for (let step = 0; step < maxSteps; step++) {
         if (signal.aborted) return 'cancelled'
 
@@ -1780,6 +1757,45 @@ export class Orchestrator implements IOrchestrator {
         }
         if (signal.aborted) return 'cancelled'
 
+        // --- GUARD AGAINST MODEL SUBSTITUTION ---
+        // A gateway (e.g. OpenCode via 9router) might substitute the requested
+        // model with a different model under load or on free tiers. The substitute
+        // model answers on a severed or different context.
+        // DO NOT accept the response from a different model!
+        const expectedModel = turn.requestedModel || this.provider.activeModelInfo?.()?.id
+        const actualModel = turn.servedModel || turn.model
+        const isSwapped = Boolean(expectedModel && actualModel && !sameModelId(expectedModel, actualModel))
+
+        if (isSwapped) {
+          log.warn('Orchestrator: response from substituted model rejected', {
+            requested: expectedModel,
+            served: actualModel,
+            step
+          })
+          if (modelSwapRetries < MAX_MODEL_SWAP_RETRIES) {
+            modelSwapRetries++
+            this.emit({
+              type: 'notice',
+              taskId,
+              workspace,
+              text: `Rejected response from substituted model (${actualModel} instead of requested ${expectedModel}) to protect task context. Resending request to ${expectedModel} (${modelSwapRetries}/${MAX_MODEL_SWAP_RETRIES})…`,
+              level: 'warn'
+            })
+            await orchestratorSleep(1000, signal)
+            step--
+            steps--
+            continue
+          }
+          this.emit({
+            type: 'error',
+            taskId,
+            workspace,
+            message: `The provider repeatedly substituted requested model ${expectedModel} with ${actualModel}. The response was rejected to prevent task and context corruption.`
+          })
+          errors.push({ tool: '', message: `model substitution rejected (${actualModel})` })
+          return 'error'
+        }
+
         // Parse each tool input once and reuse it for both the recorded
         // tool_use block and the actual execution, so history and reality match.
         const calls = turn.toolCalls.map((c) => ({
@@ -1903,6 +1919,24 @@ export class Orchestrator implements IOrchestrator {
             errors.push({ tool: '', message: 'empty model response' })
             return 'error'
           }
+          if (turn.upstreamTruncated && !truncationAnchorRetried && step === 0 && !opts.ephemeralPrompt && cleanPrompt.length > 10) {
+            truncationAnchorRetried = true
+            log.warn('model answered without tools on an upstream-truncated turn — re-anchoring owner prompt', { taskId, prompt: cleanPrompt })
+            const anchorMsg: ChatMessage = {
+              role: 'user',
+              content: `(Context note: earlier turns of this conversation were truncated upstream by the provider. The active request you are executing from the owner is: "${cleanPrompt.slice(0, 1500)}". Continue this task from where you left off, do not conclude prematurely.)`
+            }
+            messages.push(anchorMsg)
+            liveHistoryTokens += estimateMessageTokens(anchorMsg)
+            this.emit({
+              type: 'notice',
+              taskId,
+              workspace,
+              text: 'Re-stating active task to model due to upstream context truncation…',
+              level: 'warn'
+            })
+            continue
+          }
           // A real final answer (visible text) with no further tools — done.
           return 'end_turn'
         }
@@ -1910,6 +1944,7 @@ export class Orchestrator implements IOrchestrator {
         // A productive turn (tool calls) clears the empty-streak guard, so the
         // in-place retry budget always applies to CONSECUTIVE stalls only.
         emptyTurnRetries = 0
+        modelSwapRetries = 0
 
         // This turn's usage has now landed. If it blew the cap, stop BEFORE
         // executing the turn's tools (which may be expensive/destructive) —
@@ -2353,6 +2388,11 @@ export class Orchestrator implements IOrchestrator {
     sentImages: boolean
     /** Local estimate of the tool schemas this step sent. */
     toolTokens: number
+    /** True when upstream provider truncated context. */
+    upstreamTruncated?: boolean
+    requestedModel?: string
+    servedModel?: string
+    dropPercent?: number
   }> {
     // The step's catalog, through the same projection the pre-assembly reserve
     // used (see offeredToolDefs). Tier: a very small window narrows harder than a
@@ -2413,6 +2453,12 @@ export class Orchestrator implements IOrchestrator {
     let lastCallInput = 0
     let usageEstimated = false
     let usageModel: string | undefined
+    let upstreamTruncated = false
+
+    const labeledOpts: ProviderCallOptions = { ...callOpts, workspace, taskId }
+    let requestedModel: string | undefined = labeledOpts.model
+    let servedModel: string | undefined
+    let dropPercent: number | undefined
 
     // Coalesce streamed text: instead of one IPC broadcast (x every window) +
     // one immutable renderer state rebuild PER token chunk (which is ~quadratic
@@ -2426,7 +2472,6 @@ export class Orchestrator implements IOrchestrator {
       textBuf = ''
     }
 
-    const labeledOpts: ProviderCallOptions = { ...callOpts, workspace, taskId }
     const stream = this.provider.stream(messages, toolDefs, signal, labeledOpts)
     for await (const event of stream) {
       if (signal.aborted) break
@@ -2539,6 +2584,10 @@ export class Orchestrator implements IOrchestrator {
               lastCallInput = event.usage.inputTokens ?? 0
               usageEstimated = event.usage.estimated === true
             }
+            if (event.usage.upstreamTruncated) upstreamTruncated = true
+            if (event.usage.dropPercent !== undefined) dropPercent = event.usage.dropPercent
+            if (event.usage.requestedModel) requestedModel = event.usage.requestedModel
+            if (event.usage.servedModel) servedModel = event.usage.servedModel
             if (event.usage.model) usageModel = event.usage.model
             // Forward every dimension the provider surfaced. model/latency are
             // always present now; cached/reasoning are provider-conditional and
@@ -2674,6 +2723,7 @@ export class Orchestrator implements IOrchestrator {
     if (!usageEstimated && lastCallInput > 0 && sentTokens >= 4_000) {
       const received = lastCallInput / sentTokens
       if (received < 0.75) {
+        upstreamTruncated = true
         log.warn('provider received a trimmed prompt — the model may have answered a partial conversation', {
           taskId,
           workspace,
@@ -2704,9 +2754,13 @@ export class Orchestrator implements IOrchestrator {
       lastCallInput,
       usageEstimated,
       ...(usageModel ? { model: usageModel } : {}),
+      requestedModel,
+      servedModel,
+      dropPercent,
       sentTokens,
       sentImages,
-      toolTokens
+      toolTokens,
+      upstreamTruncated
     }
   }
 
@@ -2805,8 +2859,11 @@ export class Orchestrator implements IOrchestrator {
       // Presence is judged on the workspace's WHOLE catalog, not the gated view:
       // a group is worth offering exactly when loading it would add something.
       const catalog = activeGroups === undefined ? gated : (this.tools.listFor(workspace, undefined, partitioned) as Array<{ function?: { name?: string } }>).filter((d) => allow(toolName(d)))
-      const present = groupsPresent(catalog.map(toolName))
-      const loader = present.length > 0 ? loadToolsDefinitionFor(present) : null
+      const catalogNames = catalog.map(toolName)
+      const present = groupsPresent(catalogNames)
+      const mcpSelectors = collectMcpSelectors(catalogNames)
+      const loader =
+        present.length > 0 || mcpSelectors.length > 0 ? loadToolsDefinitionFor(present, mcpSelectors) : null
       defs = loader
         ? defs.map((d) => (toolName(d) === LOAD_TOOLS_NAME ? loader : d))
         : defs.filter((d) => toolName(d) !== LOAD_TOOLS_NAME)
@@ -2861,21 +2918,26 @@ export class Orchestrator implements IOrchestrator {
    * (telegram/whatsapp are one continuing session) monotonically accumulated
    * groups until it was paying for the whole catalog on every message.
    */
+  /**
+   * Open a new run for `memKey`: advance its run counter.
+   * Activated tool groups stay active for the session so that the agent and model
+   * have consistent access to loaded tools without premature auto-expiration.
+   * They are released only upon context compaction or session reset / restart.
+   */
   private beginToolRun(memKey: string): void {
     const run = (this.toolRuns.get(memKey) ?? 0) + 1
     this.toolRuns.set(memKey, run)
+  }
+
+  /**
+   * Release tool groups when a session compacts or resets so that folded older turns
+   * also fold their associated tool schemas if context headroom is needed.
+   */
+  private releaseToolGroupsOnCompaction(memKey: string): void {
     const groups = this.toolGroups.get(memKey)
     if (!groups || groups.size === 0) return
-    const expired: string[] = []
-    for (const [group, lastUsedRun] of groups) {
-      const idleLimit = isMcpSelector(group) ? TOOL_GROUP_IDLE_RUNS_MCP : TOOL_GROUP_IDLE_RUNS
-      if (run - lastUsedRun > idleLimit) expired.push(group)
-    }
-    for (const group of expired) groups.delete(group)
-    if (groups.size === 0) this.toolGroups.delete(memKey)
-    if (expired.length > 0) {
-      log.info('unloaded idle tool group(s)', { memKey, expired, run })
-    }
+    log.info('compaction released active tool group(s) to preserve window', { memKey, groups: [...groups.keys()] })
+    this.toolGroups.delete(memKey)
   }
 
   /**
@@ -2970,12 +3032,53 @@ export class Orchestrator implements IOrchestrator {
       const wantsMcp = requested.includes('mcp')
       const indexText = wantsMcp ? this.domainIndexText() : ''
       if (indexText) text += `\n\n${indexText}`
-      if (empties.length > 0) text += ` NOTE: ${empties.join(', ')} has no tools in the ${workspace} workspace.`
+      if (empties.length > 0) text += `\n\nNOTE: ${empties.join(', ')} gave you NO tools in the ${workspace} workspace. ` + this.mcpLoadDiagnosis(workspace, empties)
       if (already.length > 0) text += ` (${already.join(', ')} was already active.)`
       result = { text }
     }
     this.emit({ type: 'tool_result', taskId, workspace, toolId: call.id, result: result.text, isError: result.isError })
     return result
+  }
+
+  /**
+   * Why a requested MCP selector loaded ZERO tools — the answer the agent needs
+   * before it tells the owner "that MCP server isn't registered".
+   */
+  private mcpLoadDiagnosis(workspace: WorkspaceId, requested: readonly string[]): string {
+    const selectors = requested.filter((g) => g.startsWith('mcp:'))
+    if (selectors.length === 0) {
+      return `The group exists but offers nothing in the ${workspace} workspace.`
+    }
+    let catalogNames: string[] = []
+    try {
+      catalogNames = (this.tools.listFor(workspace, undefined) as Array<{ function?: { name?: string } }>)
+        .map((d) => d.function?.name ?? '')
+        .filter((name) => name.startsWith('mcp__'))
+    } catch {
+      return 'Could not enumerate the MCP catalog to explain the empty load.'
+    }
+    const whole = collectMcpSelectors(catalogNames).filter((s) => s.split(':').length === 2)
+    const parts: string[] = []
+    if (whole.length > 0) {
+      parts.push(`MCP server(s) this workspace CAN select: ${whole.join(', ')}.`)
+    } else {
+      parts.push('No MCP server is connected for this workspace at all.')
+    }
+    const missing = selectors.filter((selector) => {
+      const [, server, domain] = selector.split(':')
+      return !catalogNames.some((name) => {
+        const sel = mcpSelectorOf(name)
+        return sel !== undefined && sel.server === server && (!domain || sel.domain === domain)
+      })
+    })
+    if (missing.length > 0) {
+      parts.push(
+        `No connected server matches: ${missing.join(', ')}. A server listed in the Marketplace or in ` +
+          '`mcp-servers.json` only reaches your catalog after the app connects it on boot (or after the owner clicks Enable / adds it) — ' +
+          'check the Marketplace MCP tab or restart before telling the owner it cannot work.'
+      )
+    }
+    return parts.join(' ')
   }
 
   /**

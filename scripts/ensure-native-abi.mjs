@@ -134,17 +134,29 @@ function firstMeaningfulLine(text) {
 
 /** Rebuild the addon for the target runtime. */
 function rebuild() {
-  const cmd =
-    target === 'node'
-      ? { command: process.platform === 'win32' ? 'npm.cmd' : 'npm', args: ['rebuild', 'better-sqlite3'] }
-      : {
-          command: process.platform === 'win32' ? 'electron-rebuild.cmd' : 'electron-rebuild',
-          args: ['-f', '-w', 'better-sqlite3']
-        }
+  const binDir = join(ROOT, 'node_modules', '.bin')
+  const electronRebuildBin = join(binDir, process.platform === 'win32' ? 'electron-rebuild.cmd' : 'electron-rebuild')
+  const nodeGypBin = join(binDir, process.platform === 'win32' ? 'node-gyp.cmd' : 'node-gyp')
 
+  let cmd
+  if (target === 'node') {
+    if (existsSync(nodeGypBin)) {
+      cmd = { command: nodeGypBin, args: ['rebuild', '-C', 'node_modules/better-sqlite3'] }
+    } else {
+      cmd = { command: process.platform === 'win32' ? 'npm.cmd' : 'npm', args: ['rebuild', 'better-sqlite3'] }
+    }
+  } else {
+    cmd = {
+      command: existsSync(electronRebuildBin) ? electronRebuildBin : (process.platform === 'win32' ? 'electron-rebuild.cmd' : 'electron-rebuild'),
+      args: ['-f', '-w', 'better-sqlite3']
+    }
+  }
+
+  const env = { ...process.env, PATH: `${binDir}:${process.env.PATH || ''}` }
   const res = spawnSync(cmd.command, cmd.args, {
     cwd: ROOT,
     stdio: 'inherit',
+    env,
     shell: process.platform === 'win32'
   })
 
