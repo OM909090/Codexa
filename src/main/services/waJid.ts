@@ -182,5 +182,8 @@ export function parseAgentDirective(text: string, tag: string, nativeMention = f
   }
   // Collapse whitespace and strip leading punctuation left by the strip.
   cleaned = cleaned.replace(/\s+/g, ' ').replace(/^[\s,:;.!?@_-]+/, '').trim()
+  if (!mentioned && cleanTag.toLowerCase() !== 'codexa' && /(?:^|[^A-Za-z0-9])@codexa(?![A-Za-z0-9])/i.test(body)) {
+    return parseAgentDirective(text, 'codexa', nativeMention)
+  }
   return { mentioned, hold, resume, cleaned }
 }

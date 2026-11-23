@@ -1,5 +1,6 @@
 import { useEffect, useSyncExternalStore } from 'react'
 import type { TeamView } from '@shared/team'
+import type { WorkspaceId } from '@shared/types'
 import { codexa, hasBridge } from './api'
 
 /**
@@ -19,23 +20,77 @@ function publish(): void {
   for (const l of listeners) l()
 }
 
-function ensureLoaded(): void {
-  if (!hasBridge || subscribed) return
-  subscribed = true
-  codexa.onTeamChanged((team) => {
-    teams.set(team.teamId, team)
-    publish()
-  })
-  if (!loading) {
-    loading = true
-    void codexa
-      .teamList({})
-      .then((list) => {
-        for (const t of list) teams.set(t.teamId, t)
-        publish()
-      })
-      .catch(() => undefined)
+export function removeTeamFromStore(teamId: string): void {
+  if (teams.delete(teamId)) publish()
+}
+
+export async function deleteTeam(teamId: string): Promise<{ ok: boolean; message: string }> {
+  if (!hasBridge) return { ok: false, message: 'Bridge unavailable.' }
+  const res = await codexa.teamDelete(teamId)
+  if (res.ok) {
+    removeTeamFromStore(teamId)
+  } else {
+    refreshTeams()
   }
+  return res
+}
+
+export async function clearFinishedTeams(
+  workspace?: WorkspaceId
+): Promise<{ ok: boolean; deleted: number; message: string }> {
+  if (!hasBridge) return { ok: false, deleted: 0, message: 'Bridge unavailable.' }
+  const res = await codexa.teamClearFinished(workspace)
+  if (res.ok) {
+    let changed = false
+    for (const [id, t] of [...teams.entries()]) {
+      if (t.status !== 'running' && (!workspace || t.workspace === workspace)) {
+        teams.delete(id)
+        changed = true
+      }
+    }
+    if (changed) publish()
+    refreshTeams()
+  }
+  return res
+}
+
+export function refreshTeams(): void {
+  if (!hasBridge || loading) return
+  loading = true
+  void codexa
+    .teamList({})
+    .then((list) => {
+      const nextIds = new Set(list.map((t) => t.teamId))
+      for (const id of [...teams.keys()]) {
+        if (!nextIds.has(id)) teams.delete(id)
+      }
+      for (const t of list) teams.set(t.teamId, t)
+      publish()
+    })
+    .catch(() => undefined)
+    .finally(() => {
+      loading = false
+    })
+}
+
+function ensureLoaded(): void {
+  if (!hasBridge) return
+  if (!subscribed) {
+    subscribed = true
+    codexa.onTeamChanged((team) => {
+      teams.set(team.teamId, team)
+      publish()
+    })
+    const maybeDeleted = (
+      codexa as unknown as { onTeamDeleted?: (cb: (payload: { teamId: string }) => void) => () => void }
+    ).onTeamDeleted
+    if (typeof maybeDeleted === 'function') {
+      maybeDeleted((payload) => {
+        if (payload?.teamId) removeTeamFromStore(payload.teamId)
+      })
+    }
+  }
+  refreshTeams()
 }
 
 function subscribe(listener: () => void): () => void {
@@ -63,10 +118,25 @@ export function useTeam(teamId: string | undefined): TeamView | undefined {
   return teamId ? all.find((t) => t.teamId === teamId) : undefined
 }
 
-/** The team a `spawn_subagents` tool call launched (the call id is stored on the team). */
-export function useTeamForTool(toolId: string): TeamView | undefined {
+/**
+ * The team a `spawn_subagents` or `launch_collaborative_team` tool call launched.
+ * Matches by `parentToolId === toolId` first, or falls back to `parentRunId === taskId`
+ * and triggers an IPC store refresh if the team was just created so the card never
+ * hangs on "Launching subagents…".
+ */
+export function useTeamForTool(toolId: string, workspace?: WorkspaceId, taskId?: string): TeamView | undefined {
   const all = useTeams()
-  return all.find((t) => t.parentToolId === toolId)
+  const hit =
+    all.find((t) => t.parentToolId === toolId) ??
+    (taskId ? all.find((t) => t.parentRunId === taskId && (!workspace || t.workspace === workspace)) : undefined)
+
+  useEffect(() => {
+    if (!hit) {
+      refreshTeams()
+    }
+  }, [hit, toolId, taskId])
+
+  return hit
 }
 
 /**

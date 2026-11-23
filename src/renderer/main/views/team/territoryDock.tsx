@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Users } from 'lucide-react'
 import type { WorkspaceId } from '@shared/types'
 import { OPEN_TERRITORY_EVENT, useTeams } from '../../lib/teamStore'
@@ -9,20 +9,30 @@ import { AgentTerritory } from './AgentTerritory'
 export const TERRITORY_TAB = 'territory'
 
 export interface TerritoryDock {
-  /** The territory tab, present once this workspace has a team. */
+  /** The territory tab, present only while Territory is explicitly open. */
   leadingTabs: DockLeadingTab[]
   /** A request to show the territory tab; a new object each time, so repeats still focus it. */
   focusLeading: { id: string; nonce: number } | null
+  /** Total number of subagent teams belonging to this workspace. */
+  teamCount: number
+  /** Whether the Agent Territory tab is currently open. */
+  isOpen: boolean
+  /** Opens and focuses Agent Territory, optionally selecting a specific team. */
+  openTerritory: (teamId?: string) => void
+  /** Closes the Agent Territory tab. */
+  closeTerritory: () => void
 }
 
 /**
- * Agent Territory as a tab of one workspace's render dock. A launch card's "open
- * territory" event reveals the dock through `onReveal`, selects the team it names,
- * and focuses the tab. Other workspaces ignore the event.
+ * Agent Territory as an on-demand tab of one workspace's render dock.
+ * Hidden by default so historical teams never occlude workspace overview panels;
+ * opens when a launch card dispatches `codexa:open-territory` or the user toggles
+ * Territory explicitly.
  */
 export function useTerritoryDock(workspace: WorkspaceId, onReveal: () => void): TerritoryDock {
   const teams = useTeams()
   const teamCount = useMemo(() => teams.filter((t) => t.workspace === workspace).length, [teams, workspace])
+  const [isOpen, setIsOpen] = useState(false)
   const [teamId, setTeamId] = useState<string | undefined>(undefined)
   const [focus, setFocus] = useState<{ id: string; nonce: number } | null>(null)
 
@@ -30,11 +40,23 @@ export function useTerritoryDock(workspace: WorkspaceId, onReveal: () => void): 
   const revealRef = useRef(onReveal)
   revealRef.current = onReveal
 
+  const openTerritory = useCallback((nextTeamId?: string) => {
+    if (nextTeamId !== undefined) setTeamId(nextTeamId)
+    setIsOpen(true)
+    revealRef.current()
+    setFocus({ id: TERRITORY_TAB, nonce: Date.now() })
+  }, [])
+
+  const closeTerritory = useCallback(() => {
+    setIsOpen(false)
+  }, [])
+
   useEffect(() => {
     const onOpen = (e: Event): void => {
       const detail = (e as CustomEvent<{ teamId?: string; workspace?: string }>).detail
       if (detail?.workspace !== workspace) return
       setTeamId(detail.teamId)
+      setIsOpen(true)
       revealRef.current()
       setFocus({ id: TERRITORY_TAB, nonce: Date.now() })
     }
@@ -44,7 +66,7 @@ export function useTerritoryDock(workspace: WorkspaceId, onReveal: () => void): 
 
   const leadingTabs = useMemo<DockLeadingTab[]>(
     () =>
-      teamCount > 0
+      isOpen
         ? [
             {
               id: TERRITORY_TAB,
@@ -55,8 +77,15 @@ export function useTerritoryDock(workspace: WorkspaceId, onReveal: () => void): 
             }
           ]
         : [],
-    [teamCount, teamId, workspace]
+    [isOpen, teamId, workspace]
   )
 
-  return { leadingTabs, focusLeading: focus }
+  return {
+    leadingTabs,
+    focusLeading: focus,
+    teamCount,
+    isOpen,
+    openTerritory,
+    closeTerritory
+  }
 }

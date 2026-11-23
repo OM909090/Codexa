@@ -1,5 +1,6 @@
 import { createLogger } from '@shared/logger'
 import { isOwnerWorkspace, isWorkspaceId, type WorkspaceId } from '@shared/types'
+import { isMasterConversation } from '@shared/waMaster'
 import type {
   IIdentityService,
   IKnowledgeGateway,
@@ -11,11 +12,13 @@ import { BOOK_KINDS, type BookKind, type IMemoryBookService } from '../../../kno
 import type { UnifiedSourceRepository } from '../../../db/repositories/UnifiedSourceRepository'
 import type { Tool } from '../../types'
 import { OWNER_GRAPH, personScope, groupScope } from '../../../knowledge/scopeResolver'
+import { readEnumList } from '../toolInput'
 
 const log = createLogger('tools:memory')
 
 const MAX_RECALL_LIMIT = 20
 const DEFAULT_RECALL_LIMIT = 8
+const RECALL_STORES: readonly RecallStore[] = ['knowledge', 'experience', 'recipe', 'profile']
 
 function resolveScope(input: Record<string, unknown>): {
   scope: string
@@ -24,9 +27,20 @@ function resolveScope(input: Record<string, unknown>): {
   isOwner: boolean
 } {
   const rawWs = input.__workspace
-  const workspace: WorkspaceId = isWorkspaceId(rawWs) ? rawWs : 'assistant'
-  const isOwner = isOwnerWorkspace(workspace) || input.__ownerRelay === true
   const conversationId = typeof input.__conversationId === 'string' ? input.__conversationId.trim() : undefined
+  const scopeKey = typeof input.__scope === 'string' ? input.__scope.trim() : ''
+  // Fail closed when __workspace is missing/unknown — never default to owner 'assistant'.
+  if (!isWorkspaceId(rawWs)) {
+    return { scope: 'whatsapp:unattributed', workspace: 'whatsapp', conversationId, isOwner: false }
+  }
+  const workspace: WorkspaceId = rawWs
+  const isWaMaster =
+    workspace === 'whatsapp' &&
+    (isMasterConversation(conversationId) ||
+      scopeKey === 'whatsapp#wa-master' ||
+      scopeKey.endsWith('#wa-master') ||
+      input.__ownerRelay === true)
+  const isOwner = isOwnerWorkspace(workspace) || isWaMaster || input.__ownerRelay === true
 
   if (isOwner) {
     return { scope: OWNER_GRAPH, workspace, conversationId, isOwner: true }
@@ -104,7 +118,11 @@ export function createMemoryTools(deps: MemoryToolsDeps): Tool[] {
           MAX_RECALL_LIMIT,
           Math.max(1, typeof input.limit === 'number' ? Math.floor(input.limit) : DEFAULT_RECALL_LIMIT)
         )
-        const stores = Array.isArray(input.stores) ? (input.stores as RecallStore[]) : undefined
+        const parsedStores = readEnumList(input.stores, RECALL_STORES, 'stores')
+        if (!parsedStores.ok) {
+          return { text: parsedStores.error, isError: true }
+        }
+        const stores = parsedStores.value
 
         try {
           const result = await gateway.recall(query, {
@@ -949,8 +967,11 @@ export function createMemoryTools(deps: MemoryToolsDeps): Tool[] {
         const text = typeof input.text === 'string' ? input.text.trim() : ''
         if (!text) return { text: 'Provide a non-empty `text` to remember.', isError: true }
         const label = typeof input.label === 'string' ? input.label.trim() : undefined
-        const { isOwner, conversationId, scope } = resolveScope(input)
-        const targetScope = conversationId ? `whatsapp#${conversationId}` : (isOwner ? undefined : scope)
+        const { workspace, isOwner, conversationId, scope } = resolveScope(input)
+        const targetScope =
+          workspace === 'whatsapp' && !isOwner
+            ? (conversationId ? `whatsapp#${conversationId}` : scope)
+            : undefined
         try {
           const note = ident.addMemory(text, { scope: targetScope, label })
           return { text: `Saved memory note ${note.label ? `[${note.label}] ` : ''}"${note.text}" for scope [${targetScope ?? 'global'}].` }

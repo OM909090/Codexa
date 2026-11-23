@@ -6,12 +6,32 @@ function invoke<T>(channel: string, ...args: unknown[]): Promise<T> {
   return ipcRenderer.invoke(channel, ...args) as Promise<T>
 }
 
+/** Multiplexed push-channel subscribers: registers at most ONE ipcRenderer.on
+ *  listener per channel so persistent multi-workspace views never exceed
+ *  EventEmitter MaxListeners or duplicate contextBridge crossings. */
+const channelSubs = new Map<string, Set<(...args: unknown[]) => void>>()
+
 /** Subscribe to a push channel; returns an unsubscribe function. */
 function on(channel: string, cb: (...args: never[]) => void): () => void {
-  const listener = (_e: IpcRendererEvent, ...args: unknown[]): void =>
-    (cb as (...a: unknown[]) => void)(...args)
-  ipcRenderer.on(channel, listener)
-  return () => ipcRenderer.removeListener(channel, listener)
+  const fn = cb as (...a: unknown[]) => void
+  let subs = channelSubs.get(channel)
+  if (!subs) {
+    subs = new Set()
+    channelSubs.set(channel, subs)
+    ipcRenderer.on(channel, (_e: IpcRendererEvent, ...args: unknown[]) => {
+      for (const listener of [...(channelSubs.get(channel) ?? [])]) {
+        try {
+          listener(...args)
+        } catch (err) {
+          console.error(`[preload] listener error on ${channel}:`, err)
+        }
+      }
+    })
+  }
+  subs.add(fn)
+  return () => {
+    subs?.delete(fn)
+  }
 }
 
 const api: CodexaApi = {
@@ -39,7 +59,7 @@ const api: CodexaApi = {
   onIslandState: (cb) => on(IPC.islandState, cb as never),
   // chat
   sendTask: (text, attachments) => invoke(IPC.chatSend, text, attachments),
-  sendTaskToWorkspace: (workspace, text, attachments) => invoke(IPC.chatSendToWorkspace, workspace, text, attachments),
+  sendTaskToWorkspace: (workspace, text, attachments, opts) => invoke(IPC.chatSendToWorkspace, workspace, text, attachments, opts),
   cancelTask: (taskId) => invoke(IPC.chatCancel, taskId),
   cancelWorkspace: (workspace) => invoke(IPC.chatCancelWorkspace, workspace),
   revertConversationTo: (workspace, conversationId, userTurnIndex) =>
@@ -112,6 +132,7 @@ const api: CodexaApi = {
   deleteFile: (path) => invoke(IPC.fileDelete, path),
   getFileTree: (root) => invoke(IPC.fileTree, root),
   listDir: (path, opts) => invoke(IPC.fileListDir, path, opts),
+  searchFileContent: (root, query, opts) => invoke(IPC.fileSearchContent, root, query, opts),
   readMediaFile: (path, kind) => invoke(IPC.fileReadMedia, path, kind),
   fetchRemoteMedia: (url) => invoke(IPC.mediaFetchRemote, url),
   copyFile: (from, to) => invoke(IPC.fileCopy, from, to),
@@ -171,6 +192,8 @@ const api: CodexaApi = {
   teamList: (filter) => invoke(IPC.teamList, filter),
   teamGet: (teamId) => invoke(IPC.teamGet, teamId),
   teamCancel: (teamId, agentId) => invoke(IPC.teamCancel, teamId, agentId),
+  teamDelete: (teamId) => invoke(IPC.teamDelete, teamId),
+  teamClearFinished: (workspace) => invoke(IPC.teamClearFinished, workspace),
   teamResume: (teamId, agentId, instruction) => invoke(IPC.teamResume, teamId, agentId, instruction),
   teamDoc: (teamId, doc) => invoke(IPC.teamDoc, teamId, doc),
   teamPrivateFiles: (teamId, agentId) => invoke(IPC.teamPrivateFiles, teamId, agentId),
@@ -256,7 +279,11 @@ const api: CodexaApi = {
   whatsappMasterDecideReply: (taskId, approve) => invoke(IPC.whatsappMasterDecideReply, taskId, approve),
   whatsappMasterDecideRelay: (relayId, approve) => invoke(IPC.whatsappMasterDecideRelay, relayId, approve),
   whatsappMasterArchive: (q) => invoke(IPC.whatsappMasterArchive, q),
-  whatsappMasterChat: (text, atts) => invoke(IPC.whatsappMasterChat, text, atts),
+  whatsappMasterChat: (text, atts, sessionId) => invoke(IPC.whatsappMasterChat, text, atts, sessionId),
+  whatsappMasterSessionsList: () => invoke(IPC.whatsappMasterSessionsList),
+  whatsappMasterSessionCreate: (title) => invoke(IPC.whatsappMasterSessionCreate, title),
+  whatsappMasterSessionLoad: (sessionId) => invoke(IPC.whatsappMasterSessionLoad, sessionId),
+  whatsappMasterSessionDelete: (sessionId) => invoke(IPC.whatsappMasterSessionDelete, sessionId),
   whatsappOwnerSend: (jid, text) => invoke(IPC.whatsappOwnerSend, jid, text),
   onWhatsAppMaster: (cb) => on(IPC.whatsappMasterChanged, cb as never),
   onWhatsAppState: (cb) => on(IPC.whatsappState, cb as never),

@@ -1,0 +1,313 @@
+/* ── Unified Bottom Workbench Dock (Problems / Output / Terminal) ────────── */
+
+.cdx-bdock {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  background: #0f1117;
+  border-top: 1px solid var(--cdx-border-subtle, rgba(255, 255, 255, 0.08));
+  color: var(--cdx-text-secondary, #c9d1d9);
+  overflow: hidden;
+}
+
+.cdx-bdock__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 34px;
+  padding: 0 10px 0 12px;
+  background: #14161d;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.cdx-bdock__tabs {
+  display: flex;
+  align-items: stretch;
+  gap: 14px;
+  height: 100%;
+  min-width: 0;
+}
+
+.cdx-bdock__tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 100%;
+  padding: 0 2px;
+  border: none;
+  background: transparent;
+  color: var(--cdx-text-muted, #8b949e);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 120ms ease;
+}
+.cdx-bdock__tab:hover {
+  color: var(--cdx-text-primary, #f0f6fc);
+}
+.cdx-bdock__tab.active {
+  color: var(--cdx-text-primary, #f0f6fc);
+}
+.cdx-bdock__tab.active::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: var(--cdx-accent, #a78bfa);
+}
+
+.cdx-bdock__badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+.cdx-bdock__badge--error {
+  background: rgba(239, 68, 68, 0.2);
+  color: #f87171;
+}
+.cdx-bdock__badge--warning {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fbbf24;
+}
+.cdx-bdock__badge--info {
+  background: rgba(56, 189, 248, 0.18);
+  color: #38bdf8;
+}
+.cdx-bdock__badge--muted {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--cdx-text-tertiary, #8b949e);
+}
+
+.cdx-bdock__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.cdx-bdock__filter-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-right: 6px;
+}
+
+.cdx-bdock__pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--cdx-text-muted, #8b949e);
+  font-size: 10.5px;
+  font-family: inherit;
+  cursor: pointer;
+}
+.cdx-bdock__pill:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--cdx-text-primary, #f0f6fc);
+}
+.cdx-bdock__pill.active {
+  background: rgba(167, 139, 250, 0.16);
+  border-color: rgba(167, 139, 250, 0.4);
+  color: #e6edf3;
+}
+.cdx-bdock__pill--error.active {
+  background: rgba(239, 68, 68, 0.18);
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #f87171;
+}
+.cdx-bdock__pill--warning.active {
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(245, 158, 11, 0.45);
+  color: #fbbf24;
+}
+
+.cdx-bdock__icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--cdx-text-muted, #8b949e);
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+.cdx-bdock__icon-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--cdx-text-primary, #f0f6fc);
+}
+
+.cdx-bdock__body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+
+.cdx-bdock__pane {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+}
+
+.cdx-bdock__pane--terminal {
+  overflow: hidden;
+}
+.cdx-bdock__pane--terminal > .cdx-termtabs {
+  flex: 1 1 auto;
+  border-radius: 0;
+}
+
+.cdx-bdock__empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 1;
+  padding: 16px;
+  color: var(--cdx-text-muted, #6e7681);
+  font-size: 12px;
+}
+.cdx-bdock__empty p {
+  margin: 0;
+}
+
+/* ── Problems list ──────────────────────────────────────────────────────── */
+.cdx-bdock__problem-list {
+  list-style: none;
+  margin: 0;
+  padding: 4px 0;
+}
+
+.cdx-bdock__problem-item {
+  border-bottom: 1px solid rgba(255, 255, 255, 0.03);
+}
+
+.cdx-bdock__problem-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 12px;
+  border: none;
+  background: transparent;
+  color: var(--cdx-text-primary, #e6edf3);
+  font-size: 12px;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.cdx-bdock__problem-row:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.05);
+}
+.cdx-bdock__problem-row--static {
+  cursor: default;
+}
+
+.cdx-bdock__sev {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.cdx-bdock__sev--error { color: #f87171; }
+.cdx-bdock__sev--warning { color: #fbbf24; }
+.cdx-bdock__sev--info { color: #38bdf8; }
+
+.cdx-bdock__problem-msg {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cdx-bdock__problem-src {
+  flex-shrink: 0;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--cdx-text-muted, #8b949e);
+  font-size: 10.5px;
+}
+
+.cdx-bdock__problem-loc {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--cdx-text-muted, #8b949e);
+  font-size: 11px;
+  font-family: var(--cdx-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+}
+.cdx-bdock__problem-file {
+  color: var(--cdx-text-secondary, #b1bac4);
+}
+.cdx-bdock__problem-pos {
+  color: var(--cdx-text-faint, #6e7681);
+}
+
+/* ── Output log ─────────────────────────────────────────────────────────── */
+.cdx-bdock__output-log {
+  padding: 6px 0;
+  font-family: var(--cdx-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.cdx-bdock__output-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 0 12px;
+}
+.cdx-bdock__output-line:hover {
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.cdx-bdock__output-num {
+  flex-shrink: 0;
+  min-width: 28px;
+  text-align: right;
+  color: var(--cdx-text-faint, #484f58);
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.cdx-bdock__output-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--cdx-text-secondary, #c9d1d9);
+}

@@ -835,62 +835,150 @@
   color: var(--cdx-text-accent);
 }
 
-/* Narrow Code agent panel: compact controls reflow rather than overflow. */
-.cdx-composer--compact .cdx-composer__pill {
-  gap: 4px;
-  min-height: 40px;
-  padding: 2px 6px 6px;
+/* ── Compact 2-Row Kiro-Style Box (Code Workspace & WhatsApp Master) ───────
+   Row 1 (top): Full-width auto-growing textarea with comfortable padding so the
+   placeholder is 100% readable without horizontal crowding.
+   Row 2 (bottom toolbar): Left (+, #, model, effort) / Right (mode/collab, gauge,
+   mic, primary send/stop) separated by a crisp hairline border. */
+.cdx-composer--compact .cdx-composer__shaft {
+  flex-direction: column;
+  align-items: stretch;
+  flex-wrap: nowrap;
+  min-height: 0;
+  border-radius: 14px;
 }
 .cdx-composer--compact .cdx-composer__input-row {
-  padding: 8px 8px 0;
+  flex: none;
+  width: 100%;
+  align-items: stretch;
+  padding: 0;
+}
+.cdx-composer--compact .cdx-composer__add--collapsed {
+  display: none;
+}
+.cdx-composer--compact .cdx-composer__add--expanded {
+  display: inline-flex;
 }
 .cdx-composer--compact .cdx-composer__textarea {
-  font-size: var(--cdx-text-body-sm);
-  padding: 2px 2px 2px;
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 12px;
+  font-size: var(--cdx-text-body-sm, 13px);
+  line-height: 1.45;
 }
-.cdx-composer--compact .cdx-composer__add-btn { width: 30px; height: 30px; }
+.cdx-composer--compact .cdx-composer__pill {
+  flex: none;
+  width: 100%;
+  min-height: 36px;
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  box-sizing: border-box;
+}
+.cdx-composer--compact .cdx-composer__spacer {
+  display: none;
+}
+.cdx-composer--compact .cdx-composer__actions--left {
+  flex: 1 1 auto;
+  min-width: 0;
+  gap: 4px;
+  flex-wrap: nowrap;
+}
+.cdx-composer--compact .cdx-composer__actions--right {
+  flex: 0 0 auto;
+  gap: 5px;
+  flex-wrap: nowrap;
+}
+.cdx-composer--compact .cdx-composer__add-btn,
+.cdx-composer--compact .cdx-composer__ctx-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+}
 .cdx-composer--compact .cdx-composer__action-btn,
 .cdx-composer--compact .cdx-composer__mic-btn {
-  width: 30px;
-  height: 30px;
+  width: 28px;
+  height: 28px;
 }
 .cdx-composer--compact .cdx-composer__model-btn {
-  height: 28px;
-  padding: 2px 7px;
+  height: 26px;
+  padding: 0 8px;
+  font-size: 12px;
+  max-width: 112px;
+  min-width: 0;
 }
 .cdx-composer--compact .cdx-composer__model-name {
-  max-width: 64px;
+  max-width: 72px;
 }
 .cdx-composer--compact .cdx-composer__access {
-  width: 30px;
-  padding: 0;
-  justify-content: center;
+  height: 26px;
+  padding: 0 7px;
+  border-radius: 9999px;
 }
 .cdx-composer--compact .cdx-composer__access-label { display: none; }
-/* Compact + one line (empty, or a short draft without attachments): a single row
-   that fits the narrow agent panel. The draft field gives way first, then the model
-   name ellipsizes; the row never wraps (attachments always use the stacked box). */
-.cdx-composer--compact:not(.cdx-composer--expanded) .cdx-composer__shaft {
-  flex-wrap: nowrap;
-  min-height: 44px;
+
+/* '#' file-context button & compact reasoning-effort pill */
+.cdx-composer__ctx-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  color: var(--cdx-text-secondary, #b1bac4);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 140ms ease, color 140ms ease;
 }
-.cdx-composer--compact:not(.cdx-composer--expanded) .cdx-composer__input-row {
-  flex: 1 1 0;
-  min-width: 96px;
-  padding: 0 0 0 4px;
+.cdx-composer__ctx-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #ffffff;
 }
-.cdx-composer--compact:not(.cdx-composer--expanded) .cdx-composer__pill {
-  flex: 0 1 auto;
-  min-width: 0;
-  min-height: 0;
-  gap: 2px;
-  padding: 0 4px 0 0;
+
+.cdx-composer__effort-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 7px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: var(--cdx-text-muted, #9aa4b2);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
 }
-.cdx-composer--compact:not(.cdx-composer--expanded) .cdx-composer__model-btn {
-  max-width: 100%;
-  min-width: 0;
+.cdx-composer__effort-pill:hover {
+  background: rgba(255, 255, 255, 0.09);
+  color: #ffffff;
 }
-.cdx-composer--compact:not(.cdx-composer--expanded) .cdx-composer__chip-effort { display: none; }
+.cdx-composer__effort-pill.active {
+  color: #c4b5fd;
+  border-color: rgba(167, 139, 250, 0.35);
+  background: rgba(139, 92, 246, 0.14);
+}
+
+.cdx-composer__action-btn--disabled {
+  opacity: 0.3;
+  cursor: default;
+  box-shadow: none;
+}
+.cdx-composer__action-btn--disabled:hover,
+.cdx-composer__action-btn--disabled:active {
+  filter: none;
+  transform: none;
+}
 /* The context ring stays visible in compact mode too (the % label is already
    hidden for every workspace — only the 15px ring shows). The previous rule
    hid the whole gauge here, which silently dropped the live context readout
@@ -953,4 +1041,61 @@
   outline: 2px dashed var(--cdx-accent, var(--cdx-violet-500, #8b5cf6));
   outline-offset: -4px;
   border-color: transparent;
+}
+
+/* ── Unified Mode + Permission Picker (Code Workspace only) ─────────────── */
+.cdx-composer__access--unified {
+  gap: 5px;
+  padding: 0 9px;
+}
+.cdx-composer__access.collab {
+  color: var(--cdx-accent, #7aa2f7);
+  border-color: color-mix(in srgb, var(--cdx-accent, #7aa2f7) 45%, transparent);
+  background: color-mix(in srgb, var(--cdx-accent, #7aa2f7) 12%, transparent);
+}
+.cdx-composer__access.collab.full {
+  color: var(--cdx-state-warning-text, #eab308);
+  border-color: color-mix(in srgb, var(--cdx-state-warning-text, #eab308) 50%, var(--cdx-accent, #7aa2f7));
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--cdx-accent, #7aa2f7) 14%, transparent),
+    color-mix(in srgb, var(--cdx-state-warning-text, #eab308) 14%, transparent)
+  );
+}
+.cdx-composer__access-compact-badge {
+  display: none;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
+}
+.cdx-composer--compact .cdx-composer__access--unified {
+  width: auto;
+  min-width: 0;
+  height: 26px;
+  padding: 0 7px;
+  gap: 4px;
+}
+.cdx-composer--compact .cdx-composer__access-compact-badge {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 600;
+}
+.cdx-composer__menu--mode {
+  min-width: 268px;
+}
+.cdx-composer__menu-section--first {
+  border-top: none;
+  margin-top: 0;
+  padding-top: 4px;
+}
+.cdx-composer__menu-desc {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--cdx-text-muted, #8b949e);
+  white-space: normal;
+}
+.cdx-composer__effort-opt--warn.active {
+  border-color: color-mix(in srgb, var(--cdx-state-warning-text, #eab308) 55%, transparent);
+  background: color-mix(in srgb, var(--cdx-state-warning-text, #eab308) 16%, transparent);
+  color: var(--cdx-state-warning-text, #eab308);
 }

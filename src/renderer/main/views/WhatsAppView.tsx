@@ -124,7 +124,16 @@ export function WhatsAppView() {
   const [learningOpen, setLearningOpen] = useState(false)
   // Chats (per-contact conversations) or Master (the control surface over every worker).
   const [mode, setMode] = useState<'chats' | 'master'>('chats')
-  const masterTasks = tasks.filter((t) => t.workspace === 'whatsapp' && t.conversationId === WA_MASTER_CONVERSATION_ID)
+  const masterTasks = useMemo(
+    () =>
+      tasks.filter(
+        (t) =>
+          t.workspace === 'whatsapp' &&
+          (t.conversationId === WA_MASTER_CONVERSATION_ID ||
+            (typeof t.conversationId === 'string' && t.conversationId.startsWith(`${WA_MASTER_CONVERSATION_ID}:`)))
+      ),
+    [tasks]
+  )
   const [learning, setLearning] = useState<WhatsAppContactLearning | null>(null)
   const [learningLoading, setLearningLoading] = useState(false)
   const [forgetting, setForgetting] = useState(false)
@@ -938,11 +947,30 @@ function WaMedia({
       return <audio className="cdx-wa__media-audio" src={blob.dataUrl} controls preload="metadata" />
     }
     return (
-      <a className="cdx-wa__media-doc" href={blob.dataUrl} download={blob.name || filename || 'document'}>
-        <FileText size={15} />
-        <span className="cdx-wa__media-doc-name">{blob.name || filename || 'Document'}</span>
-        <Download size={13} />
-      </a>
+      <div className="cdx-wa__media-doc-wrap" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+        <button
+          type="button"
+          className="cdx-wa__media-doc"
+          onClick={() => {
+            if (hasBridge) {
+              void codexa.openWorkspaceFile('whatsapp', blob.name || filename || 'Document')
+            }
+          }}
+          title="Open in right preview panel"
+        >
+          <FileText size={15} />
+          <span className="cdx-wa__media-doc-name">{blob.name || filename || 'Document'}</span>
+        </button>
+        <a
+          className="cdx-wa__media-doc-dl"
+          href={blob.dataUrl}
+          download={blob.name || filename || 'document'}
+          title="Download copy"
+          style={{ display: 'inline-flex', alignItems: 'center', color: 'inherit', opacity: 0.72, padding: '4px' }}
+        >
+          <Download size={13} />
+        </a>
+      </div>
     )
   }
 

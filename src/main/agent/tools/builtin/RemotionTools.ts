@@ -22,6 +22,7 @@ export function createRemotionTools(engine: RemotionEngine): Tool[] {
       'Call remotion_stop when finished.',
     workspaces: [...REMOTION_MCP_WORKSPACES],
     destructive: false,
+    timeoutMs: 300_000,
     inputSchema: { type: 'object', properties: {} },
     run: async (): Promise<ToolResult> => {
       const res = await engine.ensureStarted()
@@ -49,6 +50,7 @@ export function createRemotionTools(engine: RemotionEngine): Tool[] {
       'mcp__remotion-studio__* tools. The provisioned install is kept so the next start is fast.',
     workspaces: [...REMOTION_MCP_WORKSPACES],
     destructive: false,
+    timeoutMs: 60_000,
     inputSchema: { type: 'object', properties: {} },
     run: async (): Promise<ToolResult> => {
       const res = await engine.shutdown()

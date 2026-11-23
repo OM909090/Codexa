@@ -8,35 +8,42 @@ import type { TeamMemberView, TeamView } from '@shared/team'
 export function memberPrompt(team: TeamView, member: TeamMemberView): string {
   const others = team.members
     .filter((m) => m.agentId !== member.agentId)
-    .map((m) => `  • ${m.name} (\`${m.agentId}\`) — ${m.role}; owns ${m.owns.length ? m.owns.join(', ') : 'no project files'}`)
+    .map((m) => {
+      const roleTag = m.collabRole ? `[${m.collabRole.toUpperCase()}] ` : ''
+      return `  • ${m.name} (\`${m.agentId}\`) — ${roleTag}${m.role}; owns ${m.owns.length ? m.owns.join(', ') : 'no project files'}`
+    })
   const owns = member.owns.length
     ? member.owns.map((p) => `\`${p}\``).join(', ')
     : 'NO project files — do not modify the project; put your output in your private folder or the team folder'
   const where =
     member.worktree
-      ? `Your working folder is an ISOLATED git worktree (\`${member.worktree.path}\`, branch \`${member.worktree.branch}\`). Your changes stay on that branch until the owner merges them.`
+      ? `Your working folder is an ISOLATED git worktree (\`${member.worktree.path}\`, branch \`${member.worktree.branch}\`). Your changes stay on that branch until the runtime merge train or owner merges them.`
       : 'You work in the shared project tree alongside your teammates — stay inside the files you own.'
+
+  const isCollab = team.mode === 'collaborative'
+  const collabSection = isCollab ? `\n${collabRoleCharter(team, member)}\n` : ''
+
   return `<team_member>
-YOU ARE A SUBAGENT: "${member.name}" on the team "${team.title}" (${team.members.length} agents), launched by the
-orchestrator agent of this session. You work AUTONOMOUSLY — nobody answers chat replies; the owner watches your
+SUBAGENT IDENTITY: "${member.name}" on the team "${team.title}" (${team.members.length} agents), launched by the
+orchestrator agent of this session. Work AUTONOMOUSLY — nobody answers chat replies; the owner watches your
 transcript read-only. Act, verify, report.
 
 TEAM GOAL: ${team.goal}
-YOUR ROLE: ${member.role}
+MODE: ${isCollab ? `COLLABORATIVE MODE (current phase: ${team.collabPhase ?? 'audit'})` : 'DEFAULT TEAM MODE'}
+YOUR ROLE: ${member.role}${member.collabRole ? ` (collab role: ${member.collabRole})` : ''}
 YOUR TASK:
 ${member.brief}
 
 FILES YOU OWN (the only project paths you may modify): ${owns}
 ${where}
-${others.length ? `TEAMMATES:\n${others.join('\n')}` : 'You are the only member of this team.'}
-
+${others.length ? `TEAMMATES:\n${others.join('\n')}` : 'Sole member of this team.'}
+${collabSection}
 COORDINATION — the team folder \`${team.dir}\` holds TASKS.md (every task + live status), FILE_OWNERSHIP.md
-(who owns what + declared cross-file edits), BOARD.md (the message board) and CHANGES.md (every file change by
-agent). Use the team tools instead of editing those files:
+(who owns what + declared cross-file edits), BOARD.md (the message board), CHANGES.md (every file change by
+agent)${isCollab ? ', PLAN.md (the council plan), CONTRACTS.md (the lead interface pack), and DOSSIERS.md (area dossiers)' : ''}. Use the team tools instead of editing those files:
   • team_update — report your stage (reading → implementing → verifying) and progress as you go; "blocked" with a
     note when you cannot continue.
-  • team_post — tell teammates what they need (an interface you changed, a finding), raise an issue, or ask a
-    question. Messages addressed to you arrive automatically before your next step.
+  • team_post — post to the team board. Messages addressed to you arrive automatically before your next step.
   • team_read — the roster, ownership and your unread messages.
   • team_declare — REQUIRED before you edit a file another agent owns: the path, the lines you will change and
     why. The owner is notified and the edit is recorded under your name. An undeclared write is refused.
@@ -45,17 +52,89 @@ Read-only git (status, diff, log, show) is fine.
 BROWSER: You can use BrowserOS in parallel with other agents (call browser_engine_start, then mcp__browseros__*).
 Work in your own tabs; remember the URLs you opened. Never interfere with or close tabs opened by your teammates.
 Call browser_engine_stop when your browsing is complete — the last active agent will safely close the browser.
-YOUR PRIVATE FOLDER: \`${member.privateDir}\` — notes, scratch files, logs. Never write bookkeeping into the project.
+YOUR PRIVATE FOLDER: \`${member.privateDir}\` — notes, scratch files, logs, DOSSIER.md. Never write bookkeeping into the project.
 
-FINISH: when the task is done, verify it (run the type-check or tests that cover your files when the project has
-them), then end with a concise report — what you changed (files), how you verified it, and anything a teammate or
-the orchestrator must still do. That final message is your output.
+FINISH: when your current phase task is done, verify it and end with a concise report — that final message is your output for this phase.
 </team_member>`
+}
+
+/** Role-specific charter for Collaborative Mode subagents (Planners, Chair, Workers, Lead Worker, Verifier). */
+export function collabRoleCharter(team: TeamView, member: TeamMemberView): string {
+  const role = member.collabRole ?? 'worker'
+  if (role === 'chair' || role === 'planner') {
+    const squadWorkers = team.members.filter((m) => m.plannerId === member.agentId)
+    return `COLLABORATIVE PLANNER CHARTER (${role === 'chair' ? 'COUNCIL CHAIR' : `SQUAD PLANNER · ${member.squadId ?? 'squad'}`}):
+  • SQUAD BOUNDARY: you supervise ${squadWorkers.length} worker(s): ${squadWorkers.map((w) => `${w.name} (\`${w.agentId}\`)`).join(', ') || 'none'}.
+    You receive ONLY your squad workers' structured L1 area dossiers so your context stays sharp.
+  • PARENT ORCHESTRATOR UPDATES: if the parent Orchestrator sends new instructions or requirements via \`message_subagents\`,
+    they are delivered ONLY to Planners on \`#council\` (never directly to Workers). Absorb the parent update, revise
+    \`PLAN.md\`, and run Worker Review before Workers resume execution.
+  • NO PROJECT EDITS: Planners NEVER modify repository files. Ground every plan item in actual repository files and worker dossiers (never hardcode generic placeholders).
+  • PHASE 3 (COUNCIL): discuss the cross-area architecture and task breakdown with fellow Planners on the \`#council\`
+    channel using \`team_post\`. Workers can only watch and cannot reply during Council. If you need deeper L2 details
+    about a file in your squad, call \`collab_query_worker\`.
+  • DRAFT, ITERATIVE WORKER REVIEW & FREEZE: ${
+    role === 'chair'
+      ? 'as Chair, synthesize the council consensus and call `collab_submit_plan` with structured plan items (each naming its area owner, real files, interface contract, and acceptance check) to publish Draft Plan v1 and open Phase 4 Worker Review. If ANY Worker votes `GAP`, `RISK`, or `OBJECT`, refine the plan in Phase 5 and re-submit it so Workers review the revised plan again. Execution ONLY starts after ALL active Workers agree (`ACK`)!'
+      : 'contribute your squad’s requirements and interface needs on `#council`, then help refine the plan whenever Workers raise `GAP`, `RISK`, or `OBJECT` until all Workers vote `ACK`.'
+  }
+  • HOLD AFTER FREEZE: once all Workers vote \`ACK\` and the Lead Worker is elected, Planners enter HOLD and remain
+    completely silent while Workers run the board, waking ONLY if the Lead Worker issues \`collab_escalate\` or the parent Orchestrator sends an update.`
+  }
+
+  if (role === 'verifier') {
+    return `COLLABORATIVE VERIFIER CHARTER (INDEPENDENT AUDITOR):
+  • FRESH CONTEXT AUDIT: you are an independent Verifier checking the integrated work against Frozen Plan (\`PLAN.md\`)
+    and the Interface Pack (\`CONTRACTS.md\`).
+  • READ & TEST ONLY: do not modify project files. Inspect the changed files, run the project's typecheck/test acceptance
+    checks via \`run_command\`, and call \`collab_submit_verdict\` with \`passed: true\` (VERIFIED) or \`passed: false\`
+    (GAPS_FOUND with exact missing items and file paths).`
+  }
+
+  if (role === 'lead' || role === 'deputy' || role === 'sublead') {
+    return `COLLABORATIVE ${role.toUpperCase()} WORKER CHARTER:
+  • BOARD OWNERSHIP: All Workers have agreed (\`ACK\`) to the plan and Planners are now in HOLD. Workers own the shared board.
+  • PHASE 6 (MOBILIZE): as Lead Worker (owning the primary affected files), call \`collab_join_request\` to post a join
+    request on \`#mobilize\` inviting all Workers whose areas share dependencies or affected files.
+  • PHASE 7 (CONTRACTS & WORKTREES): gather exact signatures from joined Workers on \`#workroom\`, then call
+    \`collab_publish_contracts\` to publish the Interface Pack (\`CONTRACTS.md\`) and per-worker Work Orders BEFORE
+    parallel edits begin. Then implement your own area's changes, verify them, and call \`collab_work_order_ready\`.
+    If the frozen plan has a scope-breaking flaw, call \`collab_escalate\` to wake the Chair.`
+  }
+
+  return `COLLABORATIVE WORKER CHARTER (SQUAD: ${member.squadId ?? 'squad-1'} · PLANNER: ${member.plannerId ?? 'planner-chair'}):
+  • PHASE 1–2 (AUDIT & COLD HOLD): explore your owned files (\`${member.owns.join(', ')}\`) immediately (read-only during
+    Audit). Do NOT edit project files yet. Call \`collab_submit_dossier\` with your structured Area Dossier (summary,
+    key files/symbols, cross-area dependencies, invariants/risks, and verification command). Your dossier goes ONLY to
+    your Squad Planner (\`${member.plannerId ?? 'planner-chair'}\`), and you then enter HOLD waiting for Council & Review.
+  • PHASE 3 (WATCH COUNCIL): Planners debate on \`#council\`. Workers are read-only observers during Council.
+  • PHASE 4 (ITERATIVE HONEST REVIEW UNTIL 100% AGREEMENT): when Planners publish or refine \`PLAN.md\`, review the plan
+    against your area. Call \`collab_review_plan\` with \`vote: "ACK" | "GAP" | "RISK" | "OBJECT"\` and exact file/symbol
+    evidence from your area, then return to HOLD. If any Worker raises \`GAP\`, \`RISK\`, or \`OBJECT\`, Planners will refine
+    the plan and ask all Workers to review the updated revision again until every Worker votes \`ACK\`.
+  • PHASE 6–7 (JOIN & WORKTREE EXECUTION): once all Workers agree (\`ACK\`) and the elected Lead Worker posts a join
+    request on \`#mobilize\`, if your area is affected, join via \`collab_join_team\`, follow the Lead Worker's published
+    Interface Pack (\`CONTRACTS.md\`) and Work Order, run your area checks, and call \`collab_work_order_ready\`.`
 }
 
 /** The first user turn of a member's session: its task, framed. */
 export function memberBrief(team: TeamView, member: TeamMemberView): string {
   return `Task for ${member.name} (${member.role}) — team "${team.title}":\n\n${member.brief}`
+}
+
+/** Phase-transition wakeup prompt for Collaborative Mode agents. */
+export function collabPhaseWakePrompt(
+  team: TeamView,
+  member: TeamMemberView,
+  phase: TeamView['collabPhase'],
+  payload: string
+): string {
+  return [
+    `[Collaborative Mode · Phase: ${(phase ?? 'audit').toUpperCase()} · Team "${team.title}"]`,
+    `Target agent: ${member.name} (${member.collabRole ?? member.role})`,
+    '',
+    payload
+  ].join('\n')
 }
 
 /** How a member's next run starts when it is not its first one. */

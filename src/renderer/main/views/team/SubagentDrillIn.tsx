@@ -31,6 +31,8 @@ function statusLine(m: TeamMemberView): string {
       return `failed${m.error ? ` · ${m.error}` : ''}`
     case 'cancelled':
       return 'stopped'
+    default:
+      return String(m.status)
   }
 }
 

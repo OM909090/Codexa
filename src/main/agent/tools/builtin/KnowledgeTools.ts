@@ -1,5 +1,6 @@
 import { createLogger } from '@shared/logger'
 import { isOwnerWorkspace, isWorkspaceId, type WorkspaceId } from '@shared/types'
+import { isMasterConversation } from '@shared/waMaster'
 import type { IKnowledgeService, ToolResult } from '../../../contracts'
 import type { Tool } from '../../types'
 
@@ -14,8 +15,19 @@ function resolveToolScope(input: Record<string, unknown>): {
   isOwner: boolean
 } {
   const rawWs = input.__workspace
-  const workspace: WorkspaceId = isWorkspaceId(rawWs) ? rawWs : 'assistant'
-  const isOwner = isOwnerWorkspace(workspace) || input.__ownerRelay === true
+  if (!isWorkspaceId(rawWs)) {
+    return { workspace: 'whatsapp', isOwner: false }
+  }
+  const workspace: WorkspaceId = rawWs
+  const conversationId = typeof input.__conversationId === 'string' ? input.__conversationId.trim() : undefined
+  const scopeKey = typeof input.__scope === 'string' ? input.__scope.trim() : ''
+  const isWaMaster =
+    workspace === 'whatsapp' &&
+    (isMasterConversation(conversationId) ||
+      scopeKey === 'whatsapp#wa-master' ||
+      scopeKey.endsWith('#wa-master') ||
+      input.__ownerRelay === true)
+  const isOwner = isOwnerWorkspace(workspace) || isWaMaster || input.__ownerRelay === true
   return { workspace, isOwner }
 }
 
@@ -200,11 +212,12 @@ export function createKnowledgeTools(knowledge: IKnowledgeService): Tool[] {
     },
     async run(input): Promise<ToolResult> {
       const nodeId = typeof input.nodeId === 'string' ? input.nodeId.trim() : ''
-      const outcome = input.outcome as 'confirmed' | 'refuted'
+      const rawOutcome = typeof input.outcome === 'string' ? input.outcome.trim() : ''
       const note = typeof input.note === 'string' ? input.note.trim() : undefined
-      if (!nodeId || !outcome) {
-        return { text: 'Provide `nodeId` and `outcome` (confirmed|refuted).', isError: true }
+      if (!nodeId || (rawOutcome !== 'confirmed' && rawOutcome !== 'refuted')) {
+        return { text: 'Provide `nodeId` and `outcome` ("confirmed" or "refuted").', isError: true }
       }
+      const outcome: 'confirmed' | 'refuted' = rawOutcome
 
       const { workspace, isOwner } = resolveToolScope(input)
       if (!isOwner) {

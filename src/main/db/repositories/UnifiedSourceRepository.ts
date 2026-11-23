@@ -71,6 +71,8 @@ export class UnifiedSourceRepository {
   private readonly bySessionStmt: Statement
   private readonly upsertAssetStmt: Statement
   private readonly getAssetStmt: Statement
+  private readonly getAssetByMsgStmt: Statement
+  private readonly listAssetsByScopeStmt: Statement
   private readonly upsertIndexStmt: Statement
   private readonly listIndexStmt: Statement
   private readonly deleteIndexStmt: Statement
@@ -115,6 +117,10 @@ export class UnifiedSourceRepository {
          embedding_status = excluded.embedding_status, updated_at = excluded.updated_at`
     )
     this.getAssetStmt = raw.prepare(`SELECT * FROM ukg_assets WHERE asset_id = ?`)
+    this.getAssetByMsgStmt = raw.prepare(`SELECT * FROM ukg_assets WHERE asset_id LIKE '%:' || ? ORDER BY updated_at DESC LIMIT 1`)
+    this.listAssetsByScopeStmt = raw.prepare(
+      `SELECT * FROM ukg_assets WHERE contact_id = ? OR group_id = ? OR asset_id LIKE 'asset:wa:' || ? || ':%' ORDER BY captured_at DESC, updated_at DESC LIMIT ?`
+    )
     this.upsertIndexStmt = raw.prepare(
       `INSERT INTO ukg_memory_index
          (id, scope, category, title, record_kind, record_ref, provenance, confidence, verified_at, created_at, updated_at)
@@ -240,6 +246,16 @@ export class UnifiedSourceRepository {
 
   asset(assetId: string): Record<string, unknown> | undefined {
     return this.getAssetStmt.get(assetId) as Record<string, unknown> | undefined
+  }
+
+  assetByMessageId(messageId: string): Record<string, unknown> | undefined {
+    if (!messageId) return undefined
+    return this.getAssetByMsgStmt.get(messageId) as Record<string, unknown> | undefined
+  }
+
+  listAssetsForScope(jid: string, limit = 25): Array<Record<string, unknown>> {
+    if (!jid) return []
+    return this.listAssetsByScopeStmt.all(jid, jid, jid, limit) as Array<Record<string, unknown>>
   }
 
   upsertIndexEntry(e: Record<string, unknown>): void {

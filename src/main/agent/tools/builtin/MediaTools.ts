@@ -1,5 +1,6 @@
 import { basename, extname } from 'node:path'
 import { isWorkspaceId, type ChatMediaItem, type WorkspaceId } from '@shared/types'
+import { isMasterConversation } from '@shared/waMaster'
 import { MAX_CHAT_MEDIA_BYTES } from '@shared/attachmentLimits'
 import type { ToolResult } from '../../../contracts'
 import type { Tool } from '../../types'
@@ -12,6 +13,18 @@ import { guardMediaSource, type TelegramMediaSender, type WhatsAppMediaSender } 
 const LAST_CAPTURE_RE = /^last[_ -]?(capture|screenshot|image|shot)$/i
 /** Source keywords that mean "capture the desktop right now". */
 const SCREEN_RE = /^(screen|screenshot|desktop)$/i
+
+function isOwnerPrivilegedWa(input: Record<string, unknown>): boolean {
+  if (input.__workspace !== 'whatsapp') return false
+  const convId = typeof input.__conversationId === 'string' ? input.__conversationId : undefined
+  const scopeKey = typeof input.__scope === 'string' ? input.__scope : ''
+  return (
+    isMasterConversation(convId) ||
+    scopeKey === 'whatsapp#wa-master' ||
+    scopeKey.endsWith('#wa-master') ||
+    input.__ownerRelay === true
+  )
+}
 
 /** The channel media kinds both senders accept. */
 type ChannelMediaType = 'image' | 'video' | 'audio' | 'document'
@@ -117,7 +130,7 @@ export function createMediaTools(deps: MediaToolsDeps): Tool[] {
       // The channel workspaces deliver the media to the conversation the agent
       // is in — the same chat the owner is reading on their phone.
       if (workspace === 'telegram') return postToTelegram(deps, input, source, caption)
-      if (workspace === 'whatsapp') return postToWhatsApp(deps, input, source, caption)
+      if (workspace === 'whatsapp') return postToWhatsApp(deps, input, source, caption, signal)
 
       // ── the desktop chat ────────────────────────────────────────────────
       let item: ChatMediaItem
@@ -247,13 +260,13 @@ async function postToTelegram(
   if (chatId === null) {
     return { text: 'No valid Telegram chat — post from inside a Telegram conversation, or pass a chat id.', isError: true }
   }
-  const type = channelType(source)
   // A LOCAL source is resolved and firewall-validated before the bytes leave
   // the machine: a relative name is resolved against the calling workspace's
   // own folder, and the result is cleared by the path firewall. A URL is
   // passed through — the channel fetches it.
   const finalSource = await resolveChannelSource(deps, input, source, 'tg')
   if (finalSource.error) return finalSource.error
+  const type = channelType(finalSource.path, finalSource.mime)
   try {
     await tg.sendMedia(chatId, { type, source: finalSource.path, caption })
   } catch (err) {
@@ -267,19 +280,41 @@ async function postToWhatsApp(
   deps: MediaToolsDeps,
   input: Record<string, unknown>,
   source: string,
-  caption: string | undefined
+  caption: string | undefined,
+  signal?: AbortSignal
 ): Promise<ToolResult> {
+  const isOwnerWa = isOwnerPrivilegedWa(input)
+  if (!isOwnerWa && SCREEN_RE.test(source)) {
+    return {
+      text: 'Capturing the owner\u2019s desktop screen is not available in a contact WhatsApp chat — send a file path or an http(s) URL instead.',
+      isError: true
+    }
+  }
+  const jid = typeof input.__conversationId === 'string' ? input.__conversationId.trim() : ''
+  // WhatsApp Master (non-JID desktop console) renders media inline like desktop workspaces.
+  if (isMasterConversation(jid) || (isOwnerWa && !jid.includes('@'))) {
+    let item: ChatMediaItem
+    try {
+      item = await buildDesktopItem(deps, 'whatsapp', source, caption, input, signal)
+    } catch (err) {
+      return { text: err instanceof Error ? err.message : String(err), isError: true }
+    }
+    const where = item.source === 'remote' ? ` (downloaded from ${item.url})` : ''
+    return {
+      text: `Posted ${item.kind} "${item.name}" (${describeSize(item.size)}) into the chat${where}.`,
+      media: [item]
+    }
+  }
   const wa = deps.wa
   if (!wa || !wa.isConnected()) return { text: 'WhatsApp is not connected, so the media cannot be sent.', isError: true }
-  const jid = typeof input.__conversationId === 'string' ? input.__conversationId.trim() : ''
   if (!jid) {
     return { text: 'No WhatsApp conversation — post from inside a WhatsApp chat.', isError: true }
   }
-  const type = channelType(source)
   // The same resolution as Telegram: a local file is resolved against the
   // CONTACT's own folder and cleared by the path firewall before it is sent.
   const finalSource = await resolveChannelSource(deps, input, source, 'wa')
   if (finalSource.error) return finalSource.error
+  const type = channelType(finalSource.path, finalSource.mime)
   try {
     await wa.sendMedia(jid, { type, source: finalSource.path, caption, fileName: basename(finalSource.path) })
   } catch (err) {
@@ -301,16 +336,34 @@ async function resolveChannelSource(
   input: Record<string, unknown>,
   source: string,
   platform: 'wa' | 'tg'
-): Promise<{ path: string; error?: ToolResult }> {
-  if (/^(https?:|data:)/i.test(source)) return { path: source }
+): Promise<{ path: string; mime?: string; error?: ToolResult }> {
   const workspace: WorkspaceId = platform === 'wa' ? 'whatsapp' : 'telegram'
+  if (LAST_CAPTURE_RE.test(source)) {
+    const scope = typeof input.__scope === 'string' ? input.__scope : workspace
+    const frames = deps.lastCapture?.(scope) ?? []
+    const dataUrl = frames[frames.length - 1]
+    if (!dataUrl) {
+      return {
+        path: source,
+        error: {
+          text: 'No picture has been captured in this conversation yet — take one first (e.g. a browser screenshot).',
+          isError: true
+        }
+      }
+    }
+    return { path: dataUrl, mime: mimeOfDataUrl(dataUrl) }
+  }
+  if (/^data:/i.test(source)) return { path: source, mime: mimeOfDataUrl(source) }
+  if (/^https?:/i.test(source)) return { path: source }
   let resolved: string
+  let mime: string | undefined
   try {
     const file = await deps.transfer.materialize(source, {
       workspace,
       ...(typeof input.__conversationId === 'string' ? { conversationId: input.__conversationId } : {})
     })
     resolved = file.path
+    mime = file.mime
   } catch (err) {
     return { path: source, error: { text: err instanceof Error ? err.message : String(err), isError: true } }
   }
@@ -321,11 +374,15 @@ async function resolveChannelSource(
     if (guard.error) return { path: resolved, error: guard.error }
     if (guard.resolvedPath) resolved = guard.resolvedPath
   }
-  return { path: resolved }
+  return { path: resolved, ...(mime ? { mime } : {}) }
 }
 
-/** The channel media kind for a source (by extension, else a document). */
-function channelType(source: string): ChannelMediaType {
+/** The channel media kind for a source (by MIME or extension, else a document). */
+function channelType(source: string, mime?: string): ChannelMediaType {
+  const m = (mime ?? (/^data:/i.test(source) ? mimeOfDataUrl(source) : '')).toLowerCase()
+  if (m.startsWith('image/')) return 'image'
+  if (m.startsWith('video/')) return 'video'
+  if (m.startsWith('audio/')) return 'audio'
   const ext = extname(source.split('?')[0] ?? '').toLowerCase()
   if (['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.avif', '.svg'].includes(ext)) return 'image'
   if (['.mp4', '.webm', '.mov', '.mkv', '.m4v', '.ogv'].includes(ext)) return 'video'

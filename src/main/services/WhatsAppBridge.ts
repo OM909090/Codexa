@@ -1,7 +1,7 @@
-import { readFile, writeFile, mkdir, copyFile, stat, readdir } from 'node:fs/promises'
+import { readFile, writeFile, mkdir, copyFile, stat, readdir, unlink } from 'node:fs/promises'
 import { join, basename } from 'node:path'
 import { homedir } from 'node:os'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import QRCode from 'qrcode'
 import { createLogger, logEvent } from '@shared/logger'
 import {
@@ -21,6 +21,7 @@ import type {
   IIdentityService,
   IMcpService,
   IProviderService,
+  ISessionService,
   IWhatsAppService,
   WhatsAppPersistence
 } from '../contracts'
@@ -43,7 +44,7 @@ import {
   renderContextReport,
   type ContextSnapshot
 } from './messaging/chatCommands'
-import type { ChatAttachment, WhatsAppTurnProbe } from '@shared/ipc'
+import type { ChatAttachment, SessionMessage, WaMasterSessionEntry, WhatsAppTurnProbe } from '@shared/ipc'
 import { dataSubdir } from '../core/paths'
 import { transcribe, DEFAULT_STT_MODEL } from '../voice/stt/SpeechToText'
 import { jidMeta } from './phoneCountry'
@@ -232,6 +233,7 @@ export interface WhatsAppBridgeDeps {
    * standing instructions ride every worker turn. Absent in older tests (no-op).
    */
   master?: WhatsAppMasterService
+  session?: ISessionService
   /**
    * Unified-ingestion entry point (E1, §4 + §8). When provided by the
    * composition root, every inbound/outbound message archived to the WhatsApp
@@ -255,7 +257,12 @@ export interface WhatsAppBridgeDeps {
       timestamp?: number
       contentFormat?: string
       content: string
+      contentRef?: string
+      attachmentIds?: string[]
     }): { sourceId: string; alreadyArchived: boolean }
+    getAsset?(assetId: string): Record<string, unknown> | undefined
+    getAssetByMessageId?(messageId: string): Record<string, unknown> | undefined
+    listAssetsForScope?(jid: string, limit?: number): Array<Record<string, unknown>>
     registerAsset(asset: {
       assetId?: string
       filename?: string
@@ -338,6 +345,8 @@ export class WhatsAppBridge implements IWhatsAppService {
   private readonly quarantined = new Set<string>()
   private readonly replyTimes = new Map<string, number[]>()
   private readonly sentMessageIds = new Set<string>()
+  /** Media message IDs already delivered per chat (bounded to last 100) so recent media is not re-attached every turn. */
+  private readonly deliveredMediaIds = new Map<string, Set<string>>()
 
   // Per-JID serialization lanes + in-flight task bookkeeping.
   private readonly lanes = new Map<string, Promise<void>>()
@@ -394,6 +403,7 @@ export class WhatsAppBridge implements IWhatsAppService {
    *  cut line for the next turn's "since your last reply" delta. Absent ⇒ the
    *  next turn gets a history SEED instead. */
   private readonly lastSeen = new Map<string, number>()
+  private readonly prevSeenByJid = new Map<string, number | undefined>()
   /** The turn currently (or most recently) running in each chat. */
   private readonly turnInfo = new Map<string, WhatsAppTurnInfo>()
   /** Newest tool-returned image per chat, saved to disk so it can be SENT. */
@@ -411,6 +421,9 @@ export class WhatsAppBridge implements IWhatsAppService {
   private transcripts: WaTranscriptWriter | null = null
   /** Owner-only observability: the last few turns per JID (in memory). */
   private readonly probes = new TurnProbeLog()
+  private sessionService: ISessionService | undefined
+  private activeMasterSessionId: string | undefined
+  private hydratedMasterSessionId: string | undefined
 
   constructor(
     private readonly config: IConfigService,
@@ -419,7 +432,14 @@ export class WhatsAppBridge implements IWhatsAppService {
     private readonly store: WhatsAppPersistence | null = null,
     private readonly paths?: PathValidator,
     private readonly deps: WhatsAppBridgeDeps = {}
-  ) {}
+  ) {
+    this.sessionService = deps.session
+  }
+
+  /** Attach SessionService so legacy `whatsapp#wa-master` transcripts can be migrated seamlessly. */
+  setSessionService(session: ISessionService): void {
+    this.sessionService = session
+  }
 
   private get mcp(): IMcpService | undefined {
     return this.deps.mcp
@@ -1248,32 +1268,34 @@ export class WhatsAppBridge implements IWhatsAppService {
     this.scheduleTranscript(jid)
 
     if (evt.fromMe) {
-      // Skip echoes of our own sends (tracked ids), else treat as owner takeover.
       if (evt.id && this.sentMessageIds.has(evt.id)) {
         this.sentMessageIds.delete(evt.id)
         return
       }
-      // OWNER CONTROL COMMANDS (`/model`, `/context`). `fromMe` is set by the
-      // authenticated device, so this is the one signal on WhatsApp that proves the
-      // OWNER wrote the message — which is why commands are gated on it and not on
-      // the allowlist. A contact cannot forge it, so they can never reach a command
-      // that changes app-wide settings.
-      //
-      // Returning here also keeps the command from being misread as an owner
-      // TAKEOVER: the owner was talking to Codexa, not stepping into the
-      // conversation, so auto-reply must not go on cooldown.
+      if (evt.mediaType && evt.id && this.runtime) {
+        const preJid = jid
+        const preId = evt.id
+        const preKind = evt.mediaType
+        const preName = evt.filename
+        void this.fetchMedia(preJid, preId, { kind: preKind, filename: preName }).catch((err) =>
+          log.warn('arrival media prefetch failed', redactJid(preJid), err)
+        )
+      }
       if (text && this.tryOwnerCommand(jid, text)) return
-      // NO MENTION HANDLING IN 1:1 CHATS. The agent tag ("@jarvis …") is the GROUP
-      // summon. It used to also fire here — the owner's "@jarvis tell her…" in a
-      // personal chat ran an agent turn the contact could see — which is exactly
-      // the group behaviour leaking into DMs. An owner-typed message in a DM is
-      // the owner taking the conversation over; to direct a contact's worker he
-      // uses the WhatsApp master (desktop) instead. Enforced HERE, server-side,
-      // regardless of what any UI offers.
-      if (text) {
+      const ownerMedia = mapMediaKind(evt.mediaType)
+      if (text || ownerMedia) {
         this.takeoverUntil.set(jid, Date.now() + TAKEOVER_COOLDOWN_MS)
         this.emitMessage(
-          { jid, direction: 'outbound', text, createdAt: evt.timestamp || Date.now(), authorKind: 'owner' },
+          {
+            jid,
+            direction: 'outbound',
+            text: text || (ownerMedia ? `[${ownerMedia}]` : ''),
+            createdAt: evt.timestamp || Date.now(),
+            authorKind: 'owner',
+            ...(evt.id ? { waId: evt.id } : {}),
+            ...(ownerMedia ? { media: ownerMedia } : {}),
+            ...(evt.filename ? { mediaFilename: evt.filename } : {})
+          },
           evt.id
         )
       }
@@ -1392,16 +1414,31 @@ export class WhatsAppBridge implements IWhatsAppService {
     }
   }
 
-  /** The master's directive block for a worker's turn ('' when none / no master). */
+  /** The master's directive block + active/recent worker tasks + known contact summary for a worker's turn. */
   private workerDirectives(jid: string): string {
+    const parts: string[] = []
     const master = this.deps.master
-    if (!master) return ''
-    try {
-      return master.directivesFor(jid, this.ownerName()).text
-    } catch (err) {
-      swallow(err, 'whatsapp.master_directives_failed', {}, 'warn')
-      return ''
+    if (master) {
+      try {
+        const dirText = master.directivesFor(jid, this.ownerName()).text
+        if (dirText) parts.push(dirText)
+        const tasks = master.listTasks({ workerJid: jid, limit: 5 })
+        if (tasks.length > 0) {
+          const lines = tasks.map(
+            (t) =>
+              `• [${t.status}] ${t.kind}: ${t.instruction.slice(0, 180)}${t.result ? ` → ${t.result.slice(0, 140)}` : ''}`
+          )
+          parts.push(`Recent/active tasks for this chat's worker:\n${lines.join('\n')}`)
+        }
+      } catch (err) {
+        swallow(err, 'whatsapp.master_directives_failed', {}, 'warn')
+      }
     }
+    const known = !isGroupJid(jid) ? this.knownAbout(jid) : undefined
+    if (known) {
+      parts.push(`Known profile & memory for this contact: ${known}`)
+    }
+    return parts.join('\n\n')
   }
 
   private onGroupMessage(evt: WaRuntimeMessage): void {
@@ -1723,7 +1760,7 @@ export class WhatsAppBridge implements IWhatsAppService {
     // already holds (not just the triggering attachment): newest images/stills
     // already saved under the chat folder. Binaries ride `attachments`. Offline
     // (no runtime) the collector returns empty — text history still grounds it.
-    const recentMedia = this.runtime ? await this.collectRecentMedia(jid, evt?.id) : { labels: [], attachments: [] }
+    const recentMedia = await this.collectRecentMedia(jid, evt?.id)
     const prompt = this.buildTurnPrompt({
       kind: 'dm',
       jid,
@@ -1815,9 +1852,11 @@ export class WhatsAppBridge implements IWhatsAppService {
     // window is not a license to spend it here: compaction is the correct tool
     // for tail depth, the transcript file is the correct overflow. The seed is
     // now capped by tokens (see `selectBudgeted`), not full-history argv.
+    const prevSeen = this.lastSeen.get(jid)
+    this.prevSeenByJid.set(jid, prevSeen)
     const selection = this.selectBudgeted(ctxRows, {
       currentId: evt?.id,
-      lastSeen: this.lastSeen.get(jid),
+      lastSeen: prevSeen,
       seedDepth: input.depth,
       maxDelta: MAX_DELTA_LINES
     })
@@ -1934,7 +1973,7 @@ export class WhatsAppBridge implements IWhatsAppService {
     // Same recent-media grounding as DMs: the agent must SEE the room's photos,
     // videos and documents, not just their labels. Offline (no runtime) the
     // collector returns empty — the turn still runs on text history.
-    const recentMedia = this.runtime ? await this.collectRecentMedia(groupJid, evt?.id) : { labels: [], attachments: [] }
+    const recentMedia = await this.collectRecentMedia(groupJid, evt?.id)
     const prompt = this.buildTurnPrompt({
       kind: 'group',
       jid: groupJid,
@@ -2105,13 +2144,22 @@ export class WhatsAppBridge implements IWhatsAppService {
       const group = isGroupJid(jid)
       return (this.store?.listMessages(jid) ?? []).slice(-60).map((m, i) => {
         const speakerMatch = group ? /^([^:\n]{1,40}):\s(.*)$/s.exec(m.text) : null
+        const author: WaAuthor =
+          m.authorKind === 'agent' || m.byAgent
+            ? 'agent'
+            : m.authorKind === 'owner'
+              ? 'owner'
+              : m.direction === 'inbound'
+                ? 'contact'
+                : 'owner'
         return {
           id: m.waId ?? `local-${i}`,
           timestamp: m.createdAt,
           content: speakerMatch ? (speakerMatch[2] ?? '') : m.text,
-          mediaType: '',
-          author: m.direction === 'inbound' ? 'contact' : m.waId ? 'owner' : 'agent',
-          speaker: speakerMatch ? (speakerMatch[1] ?? chatName) : chatName
+          mediaType: m.media ?? '',
+          filename: m.mediaFilename,
+          author,
+          speaker: m.senderName || (speakerMatch ? (speakerMatch[1] ?? chatName) : chatName)
         }
       })
     } catch {
@@ -2163,9 +2211,24 @@ export class WhatsAppBridge implements IWhatsAppService {
       const memberJid = normalizeJid(p.jid)
       if (!memberJid) continue
       const profile = this.identity.getProfile(`whatsapp#${memberJid}`)
-      // Scoped notes for THIS member — same set the DM surface reads.
-      const notes = (() => {
-        try { return this.identity.listMemories(`whatsapp#${memberJid}`) ?? [] } catch { return [] }
+      // Scoped notes for THIS member ONLY — never global owner memories.
+      const memberScope = `whatsapp#${memberJid}`
+      const identitySvc = this.identity
+      type MemberNote = ReturnType<typeof identitySvc.listMemories>[number]
+      const notes: MemberNote[] = (() => {
+        try {
+          const withScoped = identitySvc as unknown as {
+            listScopedMemories?: (scope: string) => MemberNote[]
+          }
+          if (typeof withScoped.listScopedMemories === 'function') {
+            return withScoped.listScopedMemories(memberScope) ?? []
+          }
+          return (identitySvc.listMemories(memberScope) ?? []).filter(
+            (m) => Boolean(m.scope && m.scope === memberScope)
+          )
+        } catch {
+          return []
+        }
       })()
       // Recency: use last-active if the contact registry has it (group-member),
       // else fall back to 0 (forces alphabetical tiebreak among unknowns).
@@ -2329,7 +2392,33 @@ export class WhatsAppBridge implements IWhatsAppService {
         })()
       }
       const text = await transcribe(buf.toString('base64'), DEFAULT_STT_MODEL)
-      return text?.trim() || null
+      const trimmed = text?.trim() || null
+      if (trimmed && this.deps.ingestion && evt.chatJid) {
+        try {
+          const jid = normalizeJid(evt.chatJid)
+          const group = isGroupJid(jid)
+          const safeId = (evt.id ?? 'note').replace(/[^\w-]/g, '_')
+          const storageRef = this.deps.chatDir ? join(this.chatFolder(jid), 'media', `${safeId}_${safeId}.ogg`) : path
+          const contentHash = createHash('sha256').update(buf.subarray(0, ASSET_HASH_SAMPLE_BYTES)).digest('hex')
+          this.deps.ingestion.registerAsset({
+            assetId: `asset:wa:${jid}:${evt.id}`,
+            filename: `voice-${safeId}.ogg`,
+            mime: 'audio/ogg',
+            sizeBytes: buf.length,
+            contentHash,
+            storageRef,
+            workspace: 'whatsapp',
+            ...(group ? { groupId: jid } : { contactId: jid }),
+            capturedAt: Date.now(),
+            extractionStatus: 'completed',
+            embeddingStatus: 'pending',
+            caption: trimmed.slice(0, 4000)
+          })
+        } catch {
+          /* best-effort */
+        }
+      }
+      return trimmed
     } catch (err) {
       log.warn('inbound voice transcription failed', err)
       return null
@@ -2370,8 +2459,8 @@ export class WhatsAppBridge implements IWhatsAppService {
     //     that failed the WHOLE inbound turn (the "voice note breaks the reply" report).
     //     They are still saved in the chat folder and named in the note, so the agent
     //     opens them with read_file / read_document / transcribe_audio.
-    const eager = kind === 'image' || kind === 'sticker' || kind === 'gif' || kind === 'video' || kind === 'audio' || (kind === 'document' && isForwardableWhatsAppDoc('', evt.filename))
-    if (!eager || !this.runtime) {
+    const eager = kind === 'image' || kind === 'sticker' || kind === 'gif' || kind === 'video' || kind === 'audio' || kind === 'document'
+    if (!eager) {
       return { attachment: null, note: `[${label} · id ${evt.id} — ${fetchHint}]` }
     }
     try {
@@ -2385,22 +2474,22 @@ export class WhatsAppBridge implements IWhatsAppService {
           note: `[${label}${saved}; ${what} — LOOK at it before replying, never guess what it shows]`
         }
       }
-      if (kind === 'document' && got.size > 0 && got.size <= MAX_INBOUND_MEDIA_BYTES) {
+      const excerpt = got.extractedText ? `\nExtracted content from "${got.name}":\n${got.extractedText.slice(0, 2000)}` : ''
+      if (kind === 'document' && got.size > 0 && got.size <= MAX_INBOUND_MEDIA_BYTES && got.path) {
         const mime = guessMime(got.name, false)
         if (isForwardableWhatsAppDoc(mime, got.name)) {
-          const buf = await readFile(got.path)
-          return {
-            attachment: { name: got.name, mime, kind: 'file', dataUrl: `data:${mime};base64,${buf.toString('base64')}` },
-            note: `[${label}${saved}; its content is attached — read it before replying]`
+          const buf = await readFile(got.path).catch(() => null)
+          if (buf) {
+            return {
+              attachment: { name: got.name, mime, kind: 'file', dataUrl: `data:${mime};base64,${buf.toString('base64')}` },
+              note: `[${label}${saved}; its content is attached — read it before replying]${excerpt}`
+            }
           }
         }
       }
       const what = kind === 'audio' ? 'its audio was received (listen via transcribe_audio on the saved file if needed)' : kind === 'video' ? 'the full video was received and saved' : 'its content was received and saved'
-      // Name the actual saved file whenever we know it — `relPath` is the folder-
-      // relative path, but fall back to the basename so the agent is never told
-      // "inspect the saved file" without being told WHICH file.
-      const where = got.relPath ?? basename(got.path)
-      return { attachment: null, note: `[${label}${saved} as ${where}; ${what} — inspect with read_document/read_file or transcribe_audio]` }
+      const where = got.relPath ?? (got.path ? basename(got.path) : got.name)
+      return { attachment: null, note: `[${label}${saved} as ${where}; ${what} — inspect with read_document/read_file or transcribe_audio]${excerpt}` }
     } catch (err) {
       log.warn('inbound media preparation failed', err)
       return { attachment: null, note: `[${label} · id ${evt.id} — ${fetchHint}]` }
@@ -2436,6 +2525,38 @@ export class WhatsAppBridge implements IWhatsAppService {
    * stickers and GIF/video frames. Backs both inbound preparation and the
    * `whatsapp_get_media` tool.
    */
+  /** Extract text from PDF, DOCX, or UTF-8 text documents so multimedia data is durably indexed in ukg_assets. */
+  private async extractMediaText(filePath: string, fileName: string, kind: string): Promise<string | undefined> {
+    if (kind !== 'document' && !/\.(pdf|docx|txt|md|csv|json|xml|ya?ml|log|tsv)$/i.test(fileName)) return undefined
+    try {
+      const ext = (fileName.split('.').pop() ?? '').toLowerCase()
+      const buf = await readFile(filePath)
+      if (!buf.length || buf.length > MAX_INBOUND_MEDIA_BYTES) return undefined
+      if (ext === 'pdf') {
+        const { PDFParse } = await import('pdf-parse')
+        const parser = new PDFParse({ data: buf })
+        try {
+          const res = await parser.getText()
+          return res?.text?.trim() ? res.text.trim().slice(0, 8000) : undefined
+        } finally {
+          await parser.destroy?.().catch(() => undefined)
+        }
+      }
+      if (ext === 'docx') {
+        const mammoth = await import('mammoth')
+        const res = await mammoth.extractRawText({ buffer: buf })
+        return res?.value?.trim() ? res.value.trim().slice(0, 8000) : undefined
+      }
+      if (['txt', 'md', 'csv', 'json', 'xml', 'yaml', 'yml', 'log', 'tsv'].includes(ext)) {
+        const str = buf.toString('utf8')
+        if (!str.includes('\0') && str.trim()) return str.trim().slice(0, 8000)
+      }
+    } catch {
+      // best-effort text extraction
+    }
+    return undefined
+  }
+
   async fetchMedia(
     chatJid: string,
     messageId: string,
@@ -2448,16 +2569,16 @@ export class WhatsAppBridge implements IWhatsAppService {
     size: number
     preview?: string
     previewMime?: string
+    extractedText?: string
   } | null> {
     if (!messageId) return null
     const jid = normalizeJid(chatJid)
-    const row = hint.kind ? null : (this.reader?.getMessage(jid, messageId) ?? null)
-    // A worker's tool call (chatScoped) may fetch only media that is in THIS chat's
-    // own archive. The Go side resolves a message id without its chat, so an id from
-    // another chat would otherwise download that chat's file into this one. The
-    // owner's own media view is not scoped this way.
-    if (hint.chatScoped && !row) return null
-    const kind = (hint.kind || row?.mediaType || '').toLowerCase()
+    const row = this.reader?.getMessage(jid, messageId) ?? null
+    const dbAsset =
+      this.deps.ingestion?.getAsset?.(`asset:wa:${jid}:${messageId}`) ??
+      (hint.chatScoped ? undefined : this.deps.ingestion?.getAssetByMessageId?.(messageId))
+    if (hint.chatScoped && !row && !dbAsset) return null
+    const kind = (hint.kind || row?.mediaType || (typeof dbAsset?.mime === 'string' ? kindFromMime(dbAsset.mime) : '') || '').toLowerCase()
     const safeMsgId = messageId.replace(/[^\w-]/g, '_')
     const prefix = `${safeMsgId}_`
 
@@ -2499,11 +2620,41 @@ export class WhatsAppBridge implements IWhatsAppService {
                   }
                 }
               }
-              return { path, relPath, name, kind, size, ...(preview ? { preview, previewMime } : {}) }
+              const cachedCaption = typeof dbAsset?.caption === 'string' && !dbAsset.caption.startsWith('[') ? dbAsset.caption : undefined
+              const extractedText = cachedCaption || (await this.extractMediaText(path, name, kind))
+              return { path, relPath, name, kind, size, ...(preview ? { preview, previewMime } : {}), ...(extractedText ? { extractedText } : {}) }
             }
           }
         } catch {
           /* proceed to next candidate */
+        }
+      }
+    }
+
+    // 2. Check durable ukg_assets storage_ref on disk before hitting live transport
+    if (dbAsset) {
+      const storageRef = typeof dbAsset.storage_ref === 'string' ? dbAsset.storage_ref : ''
+      if (storageRef && !storageRef.startsWith('inline:')) {
+        const st = await stat(storageRef).catch(() => null)
+        if (st && st.size > 0) {
+          const name = String(dbAsset.filename || hint.filename || row?.filename || basename(storageRef))
+          let preview: string | undefined
+          let previewMime: string | undefined
+          if (st.size <= MAX_INBOUND_MEDIA_BYTES && kind === 'image') {
+            const mime = guessMime(name, true)
+            preview = `data:${mime};base64,${(await readFile(storageRef)).toString('base64')}`
+            previewMime = mime
+          }
+          const cachedCaption = typeof dbAsset.caption === 'string' && !dbAsset.caption.startsWith('[') ? dbAsset.caption : undefined
+          const extractedText = cachedCaption || (await this.extractMediaText(storageRef, name, kind))
+          return {
+            path: storageRef,
+            name,
+            kind: kind || 'document',
+            size: st.size,
+            ...(preview ? { preview, previewMime } : {}),
+            ...(extractedText ? { extractedText } : {})
+          }
         }
       }
     }
@@ -2513,9 +2664,21 @@ export class WhatsAppBridge implements IWhatsAppService {
       return null
     }
 
-    if (!this.runtime) return null
-    const src = await this.runtime.download(messageId, jid, forceFetch)
-    if (!src) return null
+    const src = this.runtime ? await this.runtime.download(messageId, jid, forceFetch) : null
+    if (!src) {
+      // 3. Fallback to extracted text/caption stored in ukg_assets even if CDN expired or offline
+      const fallbackCaption = typeof dbAsset?.caption === 'string' && dbAsset.caption.trim() ? dbAsset.caption.trim() : undefined
+      if (dbAsset && fallbackCaption) {
+        return {
+          path: typeof dbAsset.storage_ref === 'string' ? dbAsset.storage_ref : '',
+          name: String(dbAsset.filename || hint.filename || row?.filename || messageId),
+          kind: kind || 'document',
+          size: Number(dbAsset.size_bytes || 0),
+          extractedText: fallbackCaption
+        }
+      }
+      return null
+    }
     const name = basename(hint.filename || row?.filename || src)
     let path = src
     let relPath: string | undefined
@@ -2548,18 +2711,25 @@ export class WhatsAppBridge implements IWhatsAppService {
         }
       }
     }
-    const result = { path, ...(relPath ? { relPath } : {}), name, kind, size, ...(preview ? { preview, previewMime } : {}) }
-    // §9 ASSET REGISTRATION (E1): durable asset record with the chat's exact
-    // scope (contact vs group by JID). Best-effort — never breaks the fetch.
+    const extractedText = await this.extractMediaText(path, name, kind)
+    const result = {
+      path,
+      ...(relPath ? { relPath } : {}),
+      name,
+      kind,
+      size,
+      ...(preview ? { preview, previewMime } : {}),
+      ...(extractedText ? { extractedText } : {})
+    }
     try {
       await this.registerMediaAsset(chatJid, messageId, result)
     } catch {
       // Swallowed by design.
     }
-    // Remember downloaded media in per-user private memory so the agent retains context of shared files
     try {
+      const summary = extractedText ? ` — excerpt: "${extractedText.slice(0, 180).replace(/\s+/g, ' ')}"` : ''
       this.deps.identity?.addMemory(
-        `Received ${kind || 'media'}: "${result.name}" (saved in media/${basename(result.path)}) [id=${messageId}]`,
+        `Received ${kind || 'media'}: "${result.name}" (saved in media/${basename(result.path)}) [id=${messageId}]${summary}`,
         { scope: `whatsapp#${jid}`, label: 'shared_media' }
       )
     } catch {
@@ -2568,42 +2738,31 @@ export class WhatsAppBridge implements IWhatsAppService {
     return result
   }
 
-  /**
-   * Register one downloaded media file as a durable asset (§9.1). The file
-   * itself stays in the chat folder (secure file layer); only the reference +
-   * hash enter the asset registry. Scope-exact: group JIDs register under the
-   * group scope, DMs under the contact scope.
-   */
   private async registerMediaAsset(
     chatJid: string,
     messageId: string,
-    got: { path: string; relPath?: string; name: string; kind: string; size: number; preview?: string; previewMime?: string }
+    got: { path: string; relPath?: string; name: string; kind: string; size: number; preview?: string; previewMime?: string; extractedText?: string }
   ): Promise<void> {
     const ingestion = this.deps.ingestion
     if (!ingestion) return
     const jid = normalizeJid(chatJid)
     if (!jid || isBroadcastJid(jid)) return
     const group = isGroupJid(jid)
-    const mime = got.kind === 'image' ? 'image/*' : got.kind === 'audio' ? 'audio/*' : got.kind === 'video' ? 'video/*' : 'application/octet-stream'
-    // `ukg_assets.content_hash` is NOT NULL, so an asset row MUST carry a hash
-    // derived from the bytes. This call passed only a path, so every WhatsApp
-    // media insert failed with "NOT NULL constraint failed: ukg_assets.storage_ref"
-    // (well, the sibling NOT NULL column it was reported against) and the row was
-    // discarded — media was never reaching durable storage at all. A head sample
-    // is hashed rather than the whole file so a large video stays cheap; this
-    // mirrors MultimodalExtractor.hashBytes.
+    const mime = guessMediaMime(got.name, mapMediaKind(got.kind))
     let contentHash = ''
     try {
       const buf = await readFile(got.path)
       const sample = buf.length > ASSET_HASH_SAMPLE_BYTES ? buf.subarray(0, ASSET_HASH_SAMPLE_BYTES) : buf
       contentHash = createHash('sha256').update(sample).digest('hex')
     } catch (err) {
-      // Without bytes there is no honest hash, and NOT NULL forbids null — so
-      // report and skip rather than write a placeholder that would collide with
-      // every other unhashed file.
       log.warn('media asset hash failed; skipping asset registration', redactJid(jid), err)
       return
     }
+    const caption = got.extractedText
+      ? got.extractedText.slice(0, 8000)
+      : got.previewMime
+        ? `[${got.kind} preview available: ${got.name}]`
+        : undefined
     ingestion.registerAsset({
       assetId: `asset:wa:${jid}:${messageId}`,
       filename: got.name,
@@ -2614,12 +2773,28 @@ export class WhatsAppBridge implements IWhatsAppService {
       workspace: 'whatsapp',
       ...(group ? { groupId: jid } : { contactId: jid }),
       capturedAt: Date.now(),
-      // No extractor exists: multimodal extraction is registration-only.
-      // Reported as 'unsupported', never as a pending queue item (there is no queue).
-      extractionStatus: 'unsupported',
+      extractionStatus: got.extractedText || got.previewMime ? 'completed' : 'pending',
       embeddingStatus: 'pending',
-      ...(got.previewMime ? { caption: `[${got.kind} preview available]` } : {}),
+      ...(caption ? { caption } : {}),
     })
+    if (got.extractedText) {
+      try {
+        ingestion.ingest({
+          eventId: `wa:doc:${jid}:${messageId}`,
+          workspace: 'whatsapp',
+          conversationId: jid,
+          sourceChannel: 'whatsapp',
+          sourceType: 'document',
+          ...(group ? { groupId: jid } : { contactId: jid }),
+          contentFormat: 'text',
+          content: `WhatsApp Document "${got.name}" [id=${messageId}]:\n\n${got.extractedText}`,
+          contentRef: got.path,
+          timestamp: Date.now()
+        })
+      } catch {
+        // best-effort
+      }
+    }
   }
 
   /**
@@ -2642,12 +2817,15 @@ export class WhatsAppBridge implements IWhatsAppService {
       attachments: ChatAttachment[]
     }
     try {
+      const chatKey = normalizeJid(chatJid) || chatJid
+      if (excludeId) this.recordDeliveredMedia(chatKey, excludeId)
+      const delivered = this.deliveredMediaIds.get(chatKey)
       const rows = this.readStoreMessages(chatJid, 30) ?? []
       const seen = new Set<string>()
       const ids: string[] = []
       for (let i = rows.length - 1; i >= 0; i--) {
         const m = rows[i]
-        if (!m || !m.id || m.id === excludeId || seen.has(m.id)) continue
+        if (!m || !m.id || m.id === excludeId || seen.has(m.id) || delivered?.has(m.id)) continue
         if (!m.mediaType) continue
         // The external (contact-facing) surface must never carry the OWNER's own
         // phone-typed media back in as "recent media in this chat" — that would
@@ -2670,6 +2848,7 @@ export class WhatsAppBridge implements IWhatsAppService {
           if (!got) continue
           const k = (got.kind || '').toLowerCase()
           if (got.preview) {
+            this.recordDeliveredMedia(chatKey, id)
             labels.push({ id, label: `${got.name} [id=${id}] — attached below, LOOK at it` })
             attachments.push({ name: got.name, mime: got.previewMime ?? 'image/png', kind: 'image', dataUrl: got.preview })
             continue
@@ -2679,6 +2858,7 @@ export class WhatsAppBridge implements IWhatsAppService {
               const mime = guessMime(got.name, false)
               if (isForwardableWhatsAppDoc(mime, got.name)) {
                 const buf = await readFile(got.path)
+                this.recordDeliveredMedia(chatKey, id)
                 labels.push({ id, label: `${got.name} [id=${id}] — document attached below` })
                 attachments.push({ name: got.name, mime, kind: 'file', dataUrl: `data:${mime};base64,${buf.toString('base64')}` })
                 continue
@@ -2687,15 +2867,44 @@ export class WhatsAppBridge implements IWhatsAppService {
               continue
             }
           }
-          labels.push({ id, label: `${got.name} [id=${id}] — ${k || 'file'} saved in media/${basename(got.path)}; inspect with tools` })
+          const excerpt = got.extractedText ? ` — content excerpt: "${got.extractedText.slice(0, 220).replace(/\s+/g, ' ')}"` : ''
+          labels.push({ id, label: `${got.name} [id=${id}] — ${k || 'file'} saved in media/${got.path ? basename(got.path) : got.name}${excerpt}; inspect with tools` })
         } catch {
           continue
+        }
+      }
+      if (labels.length < 3 && this.deps.ingestion?.listAssetsForScope) {
+        const dbAssets = this.deps.ingestion.listAssetsForScope(normalizeJid(chatJid), 5)
+        for (const a of dbAssets) {
+          if (labels.length >= 4) break
+          const aid = String(a.asset_id ?? '')
+          const msgId = aid.split(':').pop() || aid
+          if (msgId === excludeId || labels.some((l) => l.id === msgId)) continue
+          const fname = String(a.filename || msgId)
+          const cap = typeof a.caption === 'string' && a.caption.trim() ? ` — "${a.caption.trim().slice(0, 200).replace(/\s+/g, ' ')}"` : ''
+          labels.push({ id: msgId, label: `${fname} [id=${msgId}] (stored in database${cap})` })
         }
       }
       return { labels, attachments }
     } catch (err) {
       log.warn('recent media collect failed', err)
       return { labels: [], attachments: [] }
+    }
+  }
+
+  private recordDeliveredMedia(chatKey: string, id: string): void {
+    if (!id) return
+    let set = this.deliveredMediaIds.get(chatKey)
+    if (!set) {
+      set = new Set<string>()
+      this.deliveredMediaIds.set(chatKey, set)
+    }
+    set.delete(id)
+    set.add(id)
+    while (set.size > 100) {
+      const oldest = set.values().next().value
+      if (oldest === undefined) break
+      set.delete(oldest)
     }
   }
 
@@ -2717,6 +2926,7 @@ export class WhatsAppBridge implements IWhatsAppService {
     if (ev.type === 'context_breakdown') {
       this.contextByJid.set(jid, {
         contextWindow: ev.contextWindow,
+        ...(ev.usableContext ? { usableContext: ev.usableContext } : {}),
         compactionThreshold: ev.compactionThreshold,
         historyTokens: ev.historyTokens ?? 0,
         historyTrigger: ev.historyTrigger ?? 0,
@@ -2841,6 +3051,11 @@ export class WhatsAppBridge implements IWhatsAppService {
         this.finishTask(taskId)
       })
     } else if (ev.type === 'error') {
+      if (this.prevSeenByJid.has(jid)) {
+        const prev = this.prevSeenByJid.get(jid)
+        if (prev === undefined) this.lastSeen.delete(jid)
+        else this.lastSeen.set(jid, prev)
+      }
       this.recordTurnFailure(jid, ev.message)
       if (probe) {
         markProbeTerminal(probe, 'error')
@@ -2948,6 +3163,11 @@ export class WhatsAppBridge implements IWhatsAppService {
         userMessage: 'A WhatsApp conversation turn stalled with no progress and was cancelled.',
         recoverable: true
       })
+      if (this.prevSeenByJid.has(jid)) {
+        const prev = this.prevSeenByJid.get(jid)
+        if (prev === undefined) this.lastSeen.delete(jid)
+        else this.lastSeen.set(jid, prev)
+      }
       this.recordTurnFailure(jid, 'turn stalled (no progress)')
       this.withMaster('watchdog', (m) => m.endTurn(jid, { decision: 'error', error: 'turn stalled (no progress) — cancelled by the watchdog' }))
       const staleProbe = this.probes.findByTaskId(taskId)
@@ -3372,19 +3592,230 @@ export class WhatsAppBridge implements IWhatsAppService {
     return { taskId, done }
   }
 
+  // ── WhatsApp Master multi-session persistence ────────────────────────────
+
+  private masterSessionsManifestPath(): string {
+    return join(this.masterFolder(), 'sessions.json')
+  }
+
+  private masterSessionMessagesPath(sessionId: string): string {
+    const safe = sessionId.replace(/[^a-zA-Z0-9._-]/g, '_')
+    return join(this.masterFolder(), 'sessions', `${safe}.json`)
+  }
+
+  private async readMasterManifest(): Promise<WaMasterSessionEntry[]> {
+    await this.ensureMasterDir()
+    let entries: WaMasterSessionEntry[] = []
+    try {
+      const raw = await readFile(this.masterSessionsManifestPath(), 'utf8')
+      const parsed = JSON.parse(raw)
+      if (Array.isArray(parsed)) {
+        entries = parsed.filter(
+          (x): x is WaMasterSessionEntry =>
+            Boolean(x) &&
+            typeof x === 'object' &&
+            typeof (x as WaMasterSessionEntry).id === 'string' &&
+            typeof (x as WaMasterSessionEntry).title === 'string'
+        )
+      }
+    } catch {
+      entries = []
+    }
+    // Migrate any pre-existing default `wa-master` session from SessionService so existing context is never lost.
+    const hasDefault = entries.some((e) => e.id === WA_MASTER_CONVERSATION_ID)
+    if (!hasDefault) {
+      const legacySid = this.sessionService?.sessionForConversation(`whatsapp#${WA_MASTER_CONVERSATION_ID}`)
+      const legacyMsgs = legacySid ? this.sessionService?.messages(legacySid) ?? [] : []
+      if (legacyMsgs.length > 0) {
+        const firstAt = legacyMsgs[0]?.createdAt ?? Date.now()
+        const lastAt = legacyMsgs[legacyMsgs.length - 1]?.createdAt ?? firstAt
+        const migrated: WaMasterSessionEntry = {
+          id: WA_MASTER_CONVERSATION_ID,
+          title: 'Master Console',
+          createdAt: firstAt,
+          updatedAt: lastAt,
+          messageCount: legacyMsgs.length
+        }
+        entries.push(migrated)
+        await this.writeMasterSessionMessages(WA_MASTER_CONVERSATION_ID, legacyMsgs)
+        await this.writeMasterManifest(entries)
+      }
+    }
+    return entries.sort((a, b) => b.updatedAt - a.updatedAt)
+  }
+
+  private async writeMasterManifest(entries: WaMasterSessionEntry[]): Promise<void> {
+    await this.ensureMasterDir()
+    await writeFile(this.masterSessionsManifestPath(), JSON.stringify(entries, null, 2), 'utf8')
+  }
+
+  private async readMasterSessionMessages(sessionId: string): Promise<SessionMessage[]> {
+    try {
+      const raw = await readFile(this.masterSessionMessagesPath(sessionId), 'utf8')
+      const parsed = JSON.parse(raw)
+      if (Array.isArray(parsed)) return parsed as SessionMessage[]
+    } catch {
+      // fall through
+    }
+    if (sessionId === WA_MASTER_CONVERSATION_ID) {
+      const legacySid = this.sessionService?.sessionForConversation(`whatsapp#${WA_MASTER_CONVERSATION_ID}`)
+      const legacyMsgs = legacySid ? this.sessionService?.messages(legacySid) ?? [] : []
+      if (legacyMsgs.length > 0) {
+        await this.writeMasterSessionMessages(sessionId, legacyMsgs).catch(() => undefined)
+        return legacyMsgs
+      }
+    }
+    return []
+  }
+
+  private async writeMasterSessionMessages(sessionId: string, messages: SessionMessage[]): Promise<void> {
+    await mkdir(join(this.masterFolder(), 'sessions'), { recursive: true })
+    await writeFile(this.masterSessionMessagesPath(sessionId), JSON.stringify(messages, null, 2), 'utf8')
+  }
+
+  async listMasterSessions(): Promise<WaMasterSessionEntry[]> {
+    return this.readMasterManifest()
+  }
+
+  async createMasterSession(title?: string): Promise<WaMasterSessionEntry> {
+    const entries = await this.readMasterManifest()
+    const now = Date.now()
+    const entry: WaMasterSessionEntry = {
+      id: `ws:wa-master-${randomUUID()}`,
+      title: (title ?? '').trim().slice(0, 80) || 'New Master Session',
+      createdAt: now,
+      updatedAt: now,
+      messageCount: 0
+    }
+    entries.unshift(entry)
+    await this.writeMasterManifest(entries)
+    await this.writeMasterSessionMessages(entry.id, [])
+    this.activeMasterSessionId = entry.id
+    this.hydratedMasterSessionId = undefined
+    return entry
+  }
+
+  async loadMasterSession(sessionId: string): Promise<{ session: WaMasterSessionEntry | null; messages: SessionMessage[] }> {
+    const entries = await this.readMasterManifest()
+    let entry = entries.find((e) => e.id === sessionId) ?? null
+    if (!entry && sessionId === WA_MASTER_CONVERSATION_ID) {
+      const msgs = await this.readMasterSessionMessages(WA_MASTER_CONVERSATION_ID)
+      const now = Date.now()
+      entry = {
+        id: WA_MASTER_CONVERSATION_ID,
+        title: 'Master Console',
+        createdAt: msgs[0]?.createdAt ?? now,
+        updatedAt: msgs[msgs.length - 1]?.createdAt ?? now,
+        messageCount: msgs.length
+      }
+      entries.unshift(entry)
+      await this.writeMasterManifest(entries)
+      this.activeMasterSessionId = entry.id
+      return { session: entry, messages: msgs }
+    }
+    if (!entry) return { session: null, messages: [] }
+    const messages = await this.readMasterSessionMessages(entry.id)
+    if (entry.messageCount !== messages.length) {
+      entry.messageCount = messages.length
+      await this.writeMasterManifest(entries)
+    }
+    this.activeMasterSessionId = entry.id
+    return { session: entry, messages }
+  }
+
+  async deleteMasterSession(sessionId: string): Promise<{ ok: boolean }> {
+    const entries = await this.readMasterManifest()
+    const next = entries.filter((e) => e.id !== sessionId)
+    if (next.length === entries.length) return { ok: false }
+    await this.writeMasterManifest(next)
+    await unlink(this.masterSessionMessagesPath(sessionId)).catch(() => undefined)
+    if (this.activeMasterSessionId === sessionId) {
+      this.activeMasterSessionId = next[0]?.id
+      this.hydratedMasterSessionId = undefined
+    }
+    return { ok: true }
+  }
+
   /**
    * The owner talking to the WhatsApp MASTER from the desktop. Runs in the
    * master's own conversation (`whatsapp#wa-master`) with owner authority and the
-   * master tool set; it never reaches a contact unless the master assigns a task.
+   * master tool set; persists every prompt and reply to the selected session.
    */
-  masterChat(text: string, attachments?: ChatAttachment[]): Promise<{ taskId: string }> {
+  async masterChat(
+    text: string,
+    attachments?: ChatAttachment[],
+    sessionId?: string
+  ): Promise<{ taskId: string; sessionId: string }> {
     const body = text.trim()
-    if (!body && !(attachments && attachments.length > 0)) return Promise.reject(new Error('Type a message for the master.'))
-    void this.ensureMasterDir()
+    if (!body && !(attachments && attachments.length > 0)) {
+      throw new Error('Type a message for the master.')
+    }
+    await this.ensureMasterDir()
+    const entries = await this.readMasterManifest()
+    const requested = sessionId?.trim()
+    let target = requested
+      ? entries.find((e) => e.id === requested)
+      : this.activeMasterSessionId
+        ? entries.find((e) => e.id === this.activeMasterSessionId)
+        : entries[0]
+    if (!target) {
+      const now = Date.now()
+      const id = requested || WA_MASTER_CONVERSATION_ID
+      target = {
+        id,
+        title: id === WA_MASTER_CONVERSATION_ID ? 'Master Console' : 'New Master Session',
+        createdAt: now,
+        updatedAt: now,
+        messageCount: 0
+      }
+      entries.unshift(target)
+    }
+    const targetId = target.id
+    const priorMessages = await this.readMasterSessionMessages(targetId)
+    const switched = Boolean(this.activeMasterSessionId && this.activeMasterSessionId !== targetId)
+    if (switched) {
+      try {
+        this.chat.resetConversation('whatsapp', WA_MASTER_CONVERSATION_ID)
+      } catch {
+        /* best-effort */
+      }
+    }
+    const needsCarryover = (switched || this.hydratedMasterSessionId !== targetId) && priorMessages.length > 0
+    this.activeMasterSessionId = targetId
+    this.hydratedMasterSessionId = targetId
+    const displayBody = body || '(attachment)'
+    if (
+      priorMessages.length === 0 &&
+      body &&
+      (target.title === 'New Master Session' || target.title === 'Master Console')
+    ) {
+      target.title = body.replace(/\s+/g, ' ').slice(0, 52)
+    }
+    const userMsg: SessionMessage = {
+      role: 'user',
+      content: displayBody,
+      createdAt: Date.now()
+    }
+    const updatedMessages = [...priorMessages, userMsg]
+    target.updatedAt = userMsg.createdAt ?? Date.now()
+    target.messageCount = updatedMessages.length
+    await this.writeMasterSessionMessages(targetId, updatedMessages)
+    await this.writeMasterManifest(entries)
+
     const workers = this.deps.master?.listWorkers() ?? []
+    let turnText = body
+    if (needsCarryover) {
+      const recent = priorMessages
+        .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content.trim())
+        .slice(-12)
+        .map((m) => `${m.role === 'user' ? 'Owner' : 'Master'}: ${m.content.trim().slice(0, 600)}`)
+      if (recent.length > 0) {
+        turnText = `[Prior turns in this Master session "${target.title}":]\n${recent.join('\n')}\n\n[Current owner message:]\n${body}`
+      }
+    }
     const prompt = buildMasterTurnPrompt({
       ownerName: this.ownerName(),
-      text: body,
+      text: turnText,
       connection: this.statusValue,
       health: this.transportHealth(),
       workers: workers.length,
@@ -3392,10 +3823,38 @@ export class WhatsAppBridge implements IWhatsAppService {
     })
     const run = this.runOwnerTask(WA_MASTER_CONVERSATION_ID, prompt, {
       ownerRelay: true,
-      displayText: body || '(attachment)',
+      displayText: displayBody,
       ...(attachments && attachments.length > 0 ? { attachments } : {})
     })
-    return run.taskId.then((taskId) => ({ taskId }))
+    const taskId = await run.taskId
+    void run.done
+      .then(async (res) => {
+        try {
+          const msgs = await this.readMasterSessionMessages(targetId)
+          for (let i = msgs.length - 1; i >= 0; i--) {
+            if (msgs[i]?.role === 'user' && !msgs[i]?.taskId && msgs[i]?.createdAt === userMsg.createdAt) {
+              msgs[i] = { ...msgs[i]!, taskId }
+              break
+            }
+          }
+          const reply = res.text || (res.error ? `⚠ ${res.error}` : '')
+          if (reply) {
+            msgs.push({ role: 'assistant', content: reply, createdAt: Date.now(), taskId })
+          }
+          await this.writeMasterSessionMessages(targetId, msgs)
+          const latestEntries = await this.readMasterManifest()
+          const rec = latestEntries.find((e) => e.id === targetId)
+          if (rec) {
+            rec.updatedAt = Date.now()
+            rec.messageCount = msgs.length
+            await this.writeMasterManifest(latestEntries)
+          }
+        } catch (err) {
+          swallow(err, 'whatsapp.master_session_persist_failed')
+        }
+      })
+      .catch(() => undefined)
+    return { taskId, sessionId: targetId }
   }
 
   /**

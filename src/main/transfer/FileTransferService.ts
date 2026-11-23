@@ -7,6 +7,7 @@ import { createLogger } from '@shared/logger'
 import type { WorkspaceId } from '@shared/types'
 import type { PathValidator } from '../security/PathValidator'
 import { perUserSubdir } from '../agent/tools/workspaceRoots'
+import { isMasterConversation } from '@shared/waMaster'
 
 const log = createLogger('transfer')
 
@@ -326,8 +327,9 @@ export class FileTransferService {
       // Both now resolve inside the contact's folder, and anything that leaves
       // it is refused.
       const root = this.deps.resolveRoot?.(opts.workspace)
+      const isWaMaster = opts.workspace === 'whatsapp' && isMasterConversation(opts.conversationId)
       const sub = perUserSubdir(opts.workspace, opts.conversationId)
-      if (opts.workspace === 'whatsapp' && root) {
+      if (opts.workspace === 'whatsapp' && !isWaMaster && root) {
         const jailRoot = sub ? join(root, sub) : root
         const rel = relative(jailRoot, p)
         if (rel.startsWith('..') || isAbsolute(rel)) {
@@ -339,10 +341,9 @@ export class FileTransferService {
     }
     const root = this.deps.resolveRoot?.(opts.workspace)
     if (!root) return p
+    const isWaMaster = opts.workspace === 'whatsapp' && isMasterConversation(opts.conversationId)
     const sub = perUserSubdir(opts.workspace, opts.conversationId)
-    // Same jail for a RELATIVE name: the bare root is not a valid target for a
-    // WhatsApp contact, because it holds every OTHER contact's folder too.
-    if (opts.workspace === 'whatsapp' && sub) {
+    if (opts.workspace === 'whatsapp' && !isWaMaster && sub) {
       const jailRoot = join(root, sub)
       const candidate = join(jailRoot, p)
       const rel = relative(jailRoot, candidate)

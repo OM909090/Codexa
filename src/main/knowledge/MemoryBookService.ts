@@ -770,16 +770,18 @@ export class MemoryBookService implements IMemoryBookService {
         'Use `read_memory_book` with book/chapter to pull a specific entry.',
       ''
     ]
+    let added = 0
     for (const b of lib.books) {
       // Supersede/revive nothing here — render what is current.
       const liveChapters = b.chapters.filter((c) => c.entries.length > 0)
       if (liveChapters.length === 0) continue
+      added++
       lines.push(`▸ ${b.title} [${b.kind}]`)
       for (const c of liveChapters) {
         lines.push(`    • ${c.title} (${c.entries.length})`)
       }
     }
-    if (lines.length === 3) return ''
+    if (added === 0) return ''
     lines.push('')
     lines.push('These entries are the owner\'s voice. Quote them as such — do not paraphrase them into your own claims about the owner.')
     return lines.join('\n')

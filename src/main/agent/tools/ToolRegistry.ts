@@ -1,4 +1,9 @@
+import { randomBytes } from 'node:crypto'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { WORKSPACE_IDS, type WorkspaceId } from '@shared/types'
+import { isOwnerPrivilegedInput } from '@shared/waMaster'
 import { createLogger, logEvent } from '@shared/logger'
 import { swallow } from '@shared/swallow'
 import type { IToolRegistry, ToolResult } from '../../contracts'
@@ -8,6 +13,14 @@ import { toolGroupOf, toolVisibleForGroups } from './toolGroups'
 const log = createLogger('tools:registry')
 
 const DEFAULT_TIMEOUT_MS = 30_000
+
+/**
+ * Universal soft ceiling for any single tool's returned text.
+ * Outputs exceeding this limit are NEVER silently truncated: the full text is
+ * spilled to a file on disk and a structured footer with the exact file path
+ * and byte/line counts is appended so the agent can inspect the remainder.
+ */
+export const TOOL_OUTPUT_CEILING_CHARS = 16_000
 
 /**
  * In-memory registry of executable tools.
@@ -55,21 +68,6 @@ export class ToolRegistry implements IToolRegistry {
 
   /**
    * Resolve a possibly-mangled tool name to the exact registered one.
-   *
-   * A model often reproduces an MCP tool name from MEMORY (the skill / system
-   * prompt / tool descriptions taught it the awkward `mcp__<id>__<tool>` token)
-   * instead of copying the exact catalog entry, and normalizes the doubled
-   * namespace underscores down to single ones → `mcp_<id>_<tool>`. That purely
-   * cosmetic diff otherwise fails the verbatim {@link has} lookup, so a
-   * perfectly good call is thrown away as "Unknown tool" even though the tool is
-   * registered and ready.
-   *
-   * Strategy, fail-safe by construction:
-   *   1. exact match wins immediately;
-   *   2. else match a registered tool whose underscore-RUNS collapse to the same
-   *      key — but ONLY when that collapsed key is UNIQUE, so an ambiguous guess
-   *      is never silently mis-dispatched to the wrong tool.
-   * Returns the canonical registered name, or `undefined` when nothing resolves.
    */
   resolve(name: string): string | undefined {
     if (this.tools.has(name)) return name
@@ -92,18 +90,13 @@ export class ToolRegistry implements IToolRegistry {
   isDestructive(name: string, input?: Record<string, unknown>): boolean {
     const tool = this.tools.get(name)
     if (!tool) return false
-    // A tool whose danger depends on its arguments gets to decide per call; the
-    // static flag is the fallback. `input` is optional so callers that only know
-    // the name (catalog filtering) still work.
     if (input && tool.destructiveFor) return tool.destructiveFor(input)
     return tool.destructive
   }
 
   /**
    * Optional human-readable approval reason for a tool given its concrete
-   * input (e.g. "sends a LOCAL FILE off-device"). Consulted structurally by the
-   * orchestrator/subagent approval build (bugfix.md §2.2). Undefined = use the
-   * default prompt.
+   * input (e.g. "sends a LOCAL FILE off-device").
    */
   approvalReason(name: string, input: Record<string, unknown>): string | undefined {
     return this.tools.get(name)?.approvalReason?.(input)
@@ -112,23 +105,19 @@ export class ToolRegistry implements IToolRegistry {
   /**
    * Project the registry into the OpenAI/Anthropic function-tool shape, filtered
    * by workspace visibility AND — when `activeGroups` is provided — by lazy tool
-   * groups: CORE tools are always included, and a tool behind a lazy group is
-   * included only when that group is in `activeGroups`. Pass `undefined` (the
-   * default) to get the FULL catalog with no lazy gating (subagents/tests, and
-   * any caller that has not opted into lazy loading).
-   *
-   * `partitioned` names the MCP servers whose tools load BY DOMAIN; their tools
-   * are admitted only by an explicit `mcp:<server>` / `mcp:<server>:<domain>`
-   * selector, never by blanket `mcp`. Absent ⇒ legacy blanket behavior.
+   * groups. When `ownerPrivileged` is true on `whatsapp` (e.g. `whatsapp#wa-master`
+   * or an owner-driven relay), full owner tools (`write_file`, `edit_file`,
+   * `run_command`, `spawn_subagents`, etc.) are exposed alongside WhatsApp tools.
    */
   listFor(
     workspace: WorkspaceId,
     activeGroups?: ReadonlySet<string>,
-    partitioned?: ReadonlySet<string>
+    partitioned?: ReadonlySet<string>,
+    ownerPrivileged = false
   ): ToolDefinition[] {
     const defs: ToolDefinition[] = []
     for (const tool of this.tools.values()) {
-      if (!ToolRegistry.visibleIn(tool, workspace)) continue
+      if (!ToolRegistry.visibleIn(tool, workspace, ownerPrivileged)) continue
       if (!toolVisibleForGroups(tool.name, activeGroups, workspace, partitioned)) continue
       defs.push({
         type: 'function',
@@ -153,30 +142,13 @@ export class ToolRegistry implements IToolRegistry {
       return { text: `Unknown tool: ${name}`, isError: true }
     }
 
-    // AUTHORIZATION, not just visibility.
-    //
-    // `visibleIn` was applied ONLY when building the tool list handed to the model
-    // (`listFor`), and this method took no workspace at all — so a tool's
-    // `workspaces` array filtered what the model was TOLD about and never checked
-    // what it was ALLOWED to run. Any tool_call naming a registered tool executed,
-    // whatever surface it came from.
-    //
-    // That gap matters most on `whatsapp`, the one surface a third party drives:
-    // `computer_use_*` and the browser tools deliberately omit 'whatsapp' from
-    // their `workspaces`, and the comment on `visibleIn` claimed that omission was
-    // what stopped "an external contact driving the owner's screen". It was not —
-    // a model only has to emit the name, which a prompt-injected message can
-    // supply verbatim and a hallucinating model produces by accident.
-    //
-    // The workspace comes from the orchestrator-injected `__workspace` (present on
-    // every tool input, and the same value the jail and approval checks read). It
-    // is VALIDATED, not trusted: an absent or unrecognized value is refused for a
-    // workspace-restricted tool, so this fails CLOSED.
-    if (tool.workspaces !== 'all') {
-      const raw = input.__workspace
-      const workspace = WORKSPACE_IDS.find((w) => w === raw)
-      if (!workspace || !ToolRegistry.visibleIn(tool, workspace)) {
-        logEvent('tool', 'denied', { name, workspace: String(raw ?? '(none)') }, 'warn')
+    const ownerPrivileged = isOwnerPrivilegedInput(input)
+
+    const rawWorkspace = input.__workspace
+    const workspace = WORKSPACE_IDS.find((w) => w === rawWorkspace)
+    if (tool.workspaces !== 'all' || (workspace === 'whatsapp' && !ownerPrivileged)) {
+      if (!workspace || !ToolRegistry.visibleIn(tool, workspace, ownerPrivileged)) {
+        logEvent('tool', 'denied', { name, workspace: String(rawWorkspace ?? '(none)') }, 'warn')
         return { text: `Tool ${name} is not available in this workspace.`, isError: true }
       }
     }
@@ -185,41 +157,18 @@ export class ToolRegistry implements IToolRegistry {
       return { text: `Tool ${name} aborted before execution`, isError: true }
     }
 
-    // Trace every dispatch (name + duration + outcome ONLY — never the input or
-    // result body, which can carry file contents / secrets) so the log shows
-    // exactly which tool ran, how long it took, and whether it failed. An error
-    // is logged at `warn` (visible), a success stays debug-only (file trace).
     const startedAt = Date.now()
     logEvent('tool', 'start', { name })
     try {
-      // INTENT SNAPSHOT (probe 2 — intentPreservedAcrossRetry). Freeze the
-      // dispatched input so the run holds the ORIGINAL intent, not a working
-      // copy a tool could mutate mid-flight: any retry replays this frozen
-      // snapshot rather than mutated partial state. No builtin mutates its
-      // input (verified by grep); a future tool that tries throws HERE, inside
-      // the try, and surfaces as a visible error instead of silently corrupting
-      // the intent every later retry would replay.
       const intentSnapshot: Record<string, unknown> = Object.freeze({ ...input })
-      // Long-running tools (e.g. subagent orchestration) opt out of the hard
-      // timeout — they'd otherwise be killed mid-flight. Abort still propagates.
       const result = tool.longRunning
         ? await tool.run(intentSnapshot, signal)
         : await this.withTimeout(tool, intentSnapshot, signal)
-      // OBSERVE-BEFORE-ASSERT (probe 2 — effectObserved/readBack). A tool that
-      // reports success must have its effect OBSERVED in the system of record
-      // before the loop advances on it. Tools that declare `readBack` get it
-      // enforced here — the single dispatch choke point every caller (typed
-      // turns, helper agents, channels) passes through, so no path can skip
-      // the gate. Unobserved success becomes a VISIBLE error, never a silent
-      // advance: that conversion is the whole point (failure must be visible).
       if (!result.isError && tool.readBack) {
         let observation: { observed: boolean; detail?: string }
         try {
           observation = await tool.readBack(intentSnapshot, result)
         } catch (err) {
-          // The OBSERVATION failed, not the effect: a read that errors is not
-          // proof of absence. Pass with a logged warning (fail-loud, per the
-          // readBack contract) rather than converting a real success to error.
           logEvent('tool', 'readback_unavailable', { name }, 'warn')
           swallow(err, 'tool.readback_failed', { name }, 'warn')
           observation = { observed: true }
@@ -240,23 +189,11 @@ export class ToolRegistry implements IToolRegistry {
           name,
           ms: Date.now() - startedAt,
           ok: !result.isError,
-          // On FAILURE, carry the reason. A tool that RETURNS `{isError:true}` used
-          // to log only `ok=false`, while the `catch` below logged `error=…` — so
-          // every failure that came back as a value instead of a throw was
-          // textless in the log. That is the majority of them: an MCP tool answers
-          // with an error result, and the whole diagnosis then lived only in the
-          // model's transcript. A run of `mcp__cua-driver__click ms=3 ok=false`
-          // was indistinguishable from a driver outage, a rejected argument and a
-          // stale element index.
-          //
-          // Only on the error path, and `logEvent` truncates every value to 200
-          // chars — so this keeps the deliberate rule that a SUCCESS body (which
-          // can carry file contents / secrets) is never logged.
           ...(result.isError && result.text ? { error: result.text } : {})
         },
         result.isError ? 'warn' : 'debug'
       )
-      return result
+      return applyOutputCeiling(name, tool, input, result)
     } catch (err) {
       logEvent('tool', 'error', { name, ms: Date.now() - startedAt, error: errorMessage(err) }, 'warn')
       return { text: `Tool ${name} failed: ${errorMessage(err)}`, isError: true }
@@ -268,7 +205,6 @@ export class ToolRegistry implements IToolRegistry {
   isParallelSafe(name: string): boolean {
     return this.tools.get(name)?.parallelSafe === true
   }
-
 
   private withTimeout(
     tool: Tool,
@@ -293,12 +229,6 @@ export class ToolRegistry implements IToolRegistry {
     })
 
     const execution = tool.run(input, controller.signal)
-    // If the timeout wins the race, `execution` is still pending; a later
-    // rejection from it would be an unhandledRejection (the race result already
-    // resolved). It is discarded here — but COUNTED and traced, because this was
-    // the single worst swallow in the repo: every tool-execution rejection that
-    // lost the timeout race vanished with no record at all, so a tool that
-    // consistently failed just after its deadline looked like a clean timeout.
     execution.catch((err) =>
       swallow(err, 'tool.rejected_after_timeout', { name: tool.name, timeoutMs }, 'warn')
     )
@@ -309,40 +239,37 @@ export class ToolRegistry implements IToolRegistry {
     })
   }
 
-  private static visibleIn(tool: Tool, workspace: WorkspaceId): boolean {
-    // Each tool's `workspaces` field is the source of truth for where it is
-    // exposed. Used by BOTH `listFor` (what the model is told about) and
-    // `execute` (what it is permitted to run), so a tool hidden here cannot be
-    // dispatched either.
-    if (tool.workspaces === 'all') return true
-    // OWNER OPT-IN: the WhatsApp agent is granted the SAME capability set as the
-    // `assistant` workspace — every tool the assistant can see (file, shell,
-    // search, web, device + browser control, subagents, MCP, memory, media) PLUS
-    // its own whatsapp-only messaging tools. The owner chose to run the WhatsApp
-    // agent autonomously (see WORKSPACE_AUTONOMY.whatsapp = 'owner'); the contact
-    // allowlist is the entry gate, and the credential scan + path jail
-    // (HARD_ISOLATED_WORKSPACES) remain in force on top of this.
-    //
-    // EXCEPT desktop control. The assistant rule used
-    // to hand WhatsApp `computer_use_*` / `mcp__cua-driver__*` (drive the owner's
-    // screen) — to a surface a third party drives. Those are
-    // withheld here, which also withholds them from `execute`.
+  private static visibleIn(tool: Tool, workspace: WorkspaceId, ownerPrivileged = false): boolean {
     if (workspace === 'whatsapp') {
-      if (!tool.workspaces.includes('whatsapp') && isWhatsAppWithheld(tool.name)) return false
-      return tool.workspaces.includes('whatsapp') || tool.workspaces.includes('assistant')
+      // Master WhatsApp Agent (`whatsapp#wa-master`) and owner-relayed turns run
+      // on behalf of the local owner and receive full system + assistant + code +
+      // whatsapp tools without third-party withholding.
+      if (ownerPrivileged) {
+        if (tool.workspaces === 'all') return true
+        return (
+          tool.workspaces.includes('whatsapp') ||
+          tool.workspaces.includes('assistant') ||
+          tool.workspaces.includes('code')
+        )
+      }
+      // Non-privileged WhatsApp turns (external contacts) NEVER inherit
+      // `'assistant'` tools wholesale and are blocked from `WHATSAPP_WITHHELD`
+      // even if a tool declares `workspaces: 'all'`.
+      if (isWhatsAppWithheld(tool.name)) return false
+      if (tool.workspaces === 'all') return true
+      return tool.workspaces.includes('whatsapp')
     }
+    if (tool.workspaces === 'all') return true
     return tool.workspaces.includes(workspace)
   }
 }
 
 /**
- * Assistant tools the WhatsApp agent does NOT inherit (see `visibleIn`):
- *   • anything that COMMANDS the owner's other agents or runs work unattended on
- *     his behalf — `message_agent` / `send_file` to an agent / subagents /
- *     self-scheduled wakes. The owner's assistant HAS desktop control, so a
- *     contact able to hand it a task would have desktop control by proxy;
- *   • desktop UI that waits on the owner (`ask_questions`) or reports into his
- *     Control Room (`report_issue`).
+ * Tools an external WhatsApp contact worker must NEVER access (defense-in-depth):
+ *   • anything that commands the owner's other agents or runs work unattended on
+ *     their behalf (`message_agent`, `send_file`, `schedule_wake`, subagents);
+ *   • desktop UI that waits on the owner (`ask_questions`) or reports into Control Room;
+ *   • raw file mutation / shell execution / app lifecycle / MCP & skill installation.
  */
 const WHATSAPP_WITHHELD = new Set([
   'message_agent',
@@ -350,10 +277,6 @@ const WHATSAPP_WITHHELD = new Set([
   'schedule_wake',
   'ask_questions',
   'report_issue',
-  // Subagent teams (TeamTools). The lead tools launch/steer owner-side agents
-  // that run with the full assistant toolset; the member tools only make sense
-  // inside such a team. TeamService refuses a WhatsApp team at spawn time, but a
-  // tool the agent can see and not use is still a tool it will try.
   'spawn_subagents',
   'check_subagents',
   'message_subagents',
@@ -363,9 +286,6 @@ const WHATSAPP_WITHHELD = new Set([
   'team_post',
   'team_read',
   'team_declare',
-  // Live background tasks (LiveTools): unattended workers with shell/desktop/
-  // browser access, plus `open_app` on the owner's desktop — exactly the
-  // "runs work unattended on his behalf" class described above.
   'delegate_task',
   'check_tasks',
   'answer_subagent',
@@ -373,12 +293,84 @@ const WHATSAPP_WITHHELD = new Set([
   'cancel_task',
   'report_progress',
   'ask_parent',
-  'open_app'
+  'open_app',
+  'write_file',
+  'edit_file',
+  'edit_many',
+  'run_command',
+  'check_command',
+  'terminate_command',
+  'render_document',
+  'publish_shared_note',
+  'restart_codexa',
+  'install_mcp_server',
+  'register_mcp_server',
+  'install_marketplace_skill',
+  'install_skill_repo',
+  'launch_collaborative_team'
 ])
 
 function isWhatsAppWithheld(name: string): boolean {
   const group = toolGroupOf(name)
   return group === 'computer' || WHATSAPP_WITHHELD.has(name)
+}
+
+function resolveOutputCeiling(tool: Tool, input: Record<string, unknown>): number {
+  const override = (tool as { outputCeilingChars?: unknown }).outputCeilingChars ?? input.__outputCeilingChars
+  if (typeof override === 'number' && Number.isFinite(override) && override > 0) {
+    return Math.floor(override)
+  }
+  return TOOL_OUTPUT_CEILING_CHARS
+}
+
+function applyOutputCeiling(
+  name: string,
+  tool: Tool,
+  input: Record<string, unknown>,
+  result: ToolResult
+): ToolResult {
+  const text = result.text
+  if (typeof text !== 'string') return result
+  const ceiling = resolveOutputCeiling(tool, input)
+  if (text.length <= ceiling) return result
+
+  const totalChars = text.length
+  const totalLines = text.split('\n').length
+
+  const headRaw = text.slice(0, ceiling)
+  const lastNewline = headRaw.lastIndexOf('\n')
+  const cutAt = lastNewline >= Math.floor(ceiling * 0.7) ? lastNewline : ceiling
+  const kept = text.slice(0, cutAt)
+  const keptLines = kept.length === 0 ? 0 : kept.split('\n').length
+  const omittedChars = totalChars - kept.length
+  const omittedLines = Math.max(0, totalLines - keptLines)
+
+  const safeToolName = name.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'tool'
+  const timestamp = Date.now()
+  const rand4 = randomBytes(2).toString('hex')
+  const rawSpillDir = typeof input.__spillDir === 'string' ? input.__spillDir.trim() : ''
+  const spillDir = rawSpillDir
+    ? join(rawSpillDir, '.codexa-tool-outputs')
+    : join(tmpdir(), 'codexa-tool-outputs')
+  const filePath = join(spillDir, `${safeToolName}-${timestamp}-${rand4}.txt`)
+
+  try {
+    mkdirSync(spillDir, { recursive: true })
+    writeFileSync(filePath, text, 'utf8')
+    const footer =
+      `\n\n--- [TOOL OUTPUT CEILING: ${totalChars} chars / ${totalLines} lines total; ${omittedChars} chars / ${omittedLines} lines omitted] ---\n` +
+      `Full output was saved to \`${filePath}\` so nothing is lost. ` +
+      `Use \`read_file\` (with \`startLine\`/\`endLine\`) or \`search_files\` on that path if you need to inspect or verify the remaining content — never guess omitted lines.`
+    logEvent('tool', 'output_spilled', { name, totalChars, totalLines, omittedChars, omittedLines, filePath }, 'debug')
+    return { ...result, text: kept + footer }
+  } catch (spillErr) {
+    swallow(spillErr, 'tool.output_spill_failed', { name, filePath }, 'warn')
+    const footer =
+      `\n\n--- [TOOL OUTPUT TRUNCATED: ${totalChars} chars / ${totalLines} lines total; ${omittedChars} chars / ${omittedLines} lines omitted] ---\n` +
+      `Warning: could not spill full output to disk (${errorMessage(spillErr)}). ` +
+      `Do not guess omitted lines — narrow your command or query to inspect the remaining content.`
+    return { ...result, text: kept + footer }
+  }
 }
 
 function errorMessage(err: unknown): string {

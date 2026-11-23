@@ -1,3 +1,4 @@
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { WORKSPACE_IDS, type WorkspaceId } from '@shared/types'
 
@@ -33,7 +34,7 @@ import { WORKSPACE_IDS, type WorkspaceId } from '@shared/types'
  * records and their `MANIFEST.jsonl` were written where neither the owner nor a
  * later agent could see them — the whole reason this is now a single shared base.
  */
-export function workspacesRoot(home: string): string {
+export function workspacesRoot(home: string = homedir()): string {
   return join(home, '.codexa', 'workspaces')
 }
 

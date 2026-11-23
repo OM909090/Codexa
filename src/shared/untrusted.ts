@@ -49,6 +49,7 @@ export type UntrustedSource =
   | 'schedule'
   /** A background task's reports (live runtime) — derived from whatever it read. */
   | 'task-report'
+  | 'workspace-tree'
 
 /** Opening fence for `source`. Exported for tests and for the prompt builder. */
 export function untrustedOpen(source: UntrustedSource, label?: string): string {

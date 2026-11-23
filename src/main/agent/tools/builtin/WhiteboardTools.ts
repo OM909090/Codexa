@@ -127,11 +127,11 @@ export function createWhiteboardTools(
     async run(input): Promise<ToolResult> {
       const ws = workspaceOf(input)
       if (!ws) {
-        return { text: 'whiteboard_draw: no workspace context — cannot route the drawing to a canvas.' }
+        return { text: 'whiteboard_draw: no workspace context — cannot route the drawing to a canvas.', isError: true }
       }
       const spec = normalizeDrawSpec(input)
       if (spec.nodes.length === 0) {
-        return { text: 'whiteboard_draw: provide at least one node, e.g. { "nodes": [{ "id": "a", "text": "Start" }] }.' }
+        return { text: 'whiteboard_draw: provide at least one node, e.g. { "nodes": [{ "id": "a", "text": "Start" }] }.', isError: true }
       }
       draw.enqueue(ws, spec)
 

@@ -315,7 +315,7 @@ export function createWhatsAppMasterTools(deps: WaMasterToolDeps): Tool[] {
         if ('error' in c) return fail(c.error)
         chatJid = c.jid
       } else {
-        const hit = deps.archive.search({ limit: 1, query: id })[0]
+        const hit = deps.archive.getMessageById?.(id) ?? deps.archive.search({ limit: 1, query: id })[0]
         if (hit?.chatJid) chatJid = hit.chatJid
       }
       if (!chatJid) {
@@ -327,8 +327,11 @@ export function createWhatsAppMasterTools(deps: WaMasterToolDeps): Tool[] {
         return fail(`Could not get media for message ${id} in ${deps.chatName(chatJid) ?? chatJid}. The media was not downloaded and may have expired on WhatsApp servers.`)
       }
       const previewText = got.preview ? ' Image/still preview is attached.' : ''
+      const extracted = (got as { extractedText?: string }).extractedText
+        ? `\n\nExtracted content / transcript from database:\n${(got as { extractedText?: string }).extractedText}`
+        : ''
       return {
-        text: `Media "${got.name}" (${got.kind}, ${Math.round(got.size / 1024)} KB) is available on disk at ${got.path}.${previewText}`,
+        text: `Media "${got.name}" (${got.kind}, ${Math.round(got.size / 1024)} KB) is available at ${got.path || '(database record)'}.${previewText}${extracted}`,
         ...(got.preview ? { images: [got.preview] } : {})
       }
     }

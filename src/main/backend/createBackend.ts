@@ -183,6 +183,8 @@ import { swallow } from '@shared/swallow'
 import { createWebSearchTools } from '../agent/tools/builtin/WebSearchTools'
 import { FileService } from '../services/FileService'
 import { FileWatcher } from '../services/FileWatcher'
+import { WorkspaceTreeSnapshotService } from '../services/WorkspaceTreeSnapshotService'
+import { tokenService } from '../provider/TokenService'
 import { BackgroundCommands } from '../services/BackgroundCommands'
 import { TerminalService } from '../services/TerminalService'
 import { TelegramBotService } from '../services/TelegramBridge'
@@ -559,13 +561,17 @@ export async function createBackend(container = new Container()): Promise<Backen
       (taskId) => container.resolveOptional<IChatService>(KEYS.chat)?.isTaskActive(taskId) ?? false
     )
   )
+  const workspaceTreeHolder: { current?: WorkspaceTreeSnapshotService } = {}
   tools.registerAll(
     createBuiltinTools(
       (ws) => workspaceRoot(ws),
       () => config.get().limits,
       pathValidator,
       isFullAccess,
-      (info) => generationSnapshots.onFileWrite(info),
+      (info) => {
+        generationSnapshots.onFileWrite(info)
+        void workspaceTreeHolder.current?.onPathChanged(info.absPath)
+      },
       () => currentSandbox(),
       backgroundCommands,
       // The FILE OWNERSHIP scope of the calling run: a subagent team member may
@@ -630,8 +636,8 @@ export async function createBackend(container = new Container()): Promise<Backen
   tools.registerAll(
     createDocumentTools(documents, {
       // Fire-and-forget: revealing the viewer must never fail the tool.
-      openInViewer: (rel, ws) => {
-        void fileViewer.open(rel, ws)
+      openInViewer: (rel, ws, conv) => {
+        void fileViewer.open(rel, ws, conv)
       },
       ingestion: () => container.resolveOptional<IngestionCoordinator>(KEYS.ingestion) ?? undefined
     })
@@ -1598,6 +1604,10 @@ export async function createBackend(container = new Container()): Promise<Backen
   // app's own file tools (a shell command, another editor, `git checkout`).
   const fileWatcher = container.register(KEYS.fileWatcher, new FileWatcher(bus))
   container.registerDisposable('filewatcher', () => fileWatcher.dispose())
+  const workspaceTree = new WorkspaceTreeSnapshotService(bus, tokenService, fileWatcher)
+  workspaceTreeHolder.current = workspaceTree
+  container.registerDisposable('workspacetree', () => workspaceTree.dispose())
+  orchestrator.setWorkspaceTreeProvider((cwd, opts) => workspaceTree.snapshot(cwd, opts))
   const terminal = container.register(KEYS.terminal, new TerminalService(bus))
   container.registerDisposable('terminal', () => terminal.killAll())
   // `provider` powers the in-chat `/model` and `/context` commands: the model
@@ -2328,9 +2338,7 @@ function buildKnowledgeStore(db: DatabaseService | null): KnowledgePersistence |
     insertNode: (draft) => repo.insertNode(draft),
     reinforceNode: (id, opts) => repo.reinforceNode(id, opts),
     invalidateNode: (id, supersededBy) => repo.invalidateNode(id, supersededBy),
-    // Forget-contact sweep. It was missing from this adapter, so
-    // `KnowledgeService.forgetScope` found no `invalidateScope` on the store and
-    // returned 0 — "forget this contact" left every learned fact live.
+    // Forget-contact sweep.
     invalidateScope: (scope) => repo.invalidateScope(scope),
     findByProp: (type, field, value) => repo.findByProp(type, field, value),
     findByNormName: (type, norm, scope) => repo.findByNormName(type, norm, scope),

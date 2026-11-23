@@ -10,10 +10,28 @@ import {
   type CSSProperties
 } from 'react'
 import { createPortal } from 'react-dom'
-import { Mic, Plus, ArrowUp, Square, ChevronDown, Gauge, X, Image as ImageIcon, FileText, EyeOff, UploadCloud, Shield, ShieldOff } from 'lucide-react'
+import {
+  Mic,
+  Plus,
+  ArrowUp,
+  Square,
+  ChevronDown,
+  Gauge,
+  X,
+  Image as ImageIcon,
+  FileText,
+  EyeOff,
+  UploadCloud,
+  Shield,
+  ShieldOff,
+  Users,
+  Bot,
+  Hash
+} from 'lucide-react'
 import type { ModelInfo, ChatAttachment } from '@shared/ipc'
 import type { WorkspaceId } from '@shared/types'
 import type { ReasoningEffort } from '@shared/settings'
+import type { CodeExecMode } from '@shared/team'
 import { Tooltip } from './Tooltip'
 import { ContextGauge } from './ContextGauge'
 import type { AgentActivityState } from './AgentActivity'
@@ -42,6 +60,8 @@ import './Composer.css'
 export interface ComposerContext {
   webSearch: boolean
   thinkMode: boolean
+  /** Execution mode for the Code workspace ('default' | 'collaborative'). */
+  mode?: CodeExecMode
 }
 
 export interface Suggestion {
@@ -75,19 +95,26 @@ interface Attachment {
   pasteText?: string
 }
 
-/** Milliseconds the staging/upload progress animation runs before an attachment
- *  settles into its chip. Cosmetic — the bytes are read at send time — but it
- *  gives dropped/pasted files the same tactile "uploading" feedback the rest of
- *  the app uses. */
 const UPLOAD_ANIM_MS = 700
 const UPLOAD_STEP = 7
-
-/**
- * Paste length (characters) at/above which a text paste becomes a compact
- * "Pasted text" attachment instead of flooding the composer. Single, clearly
- * named knob (surface to settings later if needed).
- */
 const PASTE_ATTACH_THRESHOLD = 2000
+const CODE_MODE_LS_KEY = 'cdx.codeExecMode'
+
+function loadCodeMode(): CodeExecMode {
+  try {
+    return localStorage.getItem(CODE_MODE_LS_KEY) === 'collaborative' ? 'collaborative' : 'default'
+  } catch {
+    return 'default'
+  }
+}
+
+function saveCodeMode(mode: CodeExecMode): void {
+  try {
+    localStorage.setItem(CODE_MODE_LS_KEY, mode)
+  } catch {
+    // ignore storage errors
+  }
+}
 
 /** Count lines in a blob of text (for the pasted-text card readout). */
 function countLines(text: string): number {
@@ -106,15 +133,6 @@ function formatBytes(bytes: number, decimals = 1): string {
   return `${Number.parseFloat((bytes / k ** i).toFixed(i === 0 ? 0 : decimals))} ${units[i]}`
 }
 
-/**
- * Read one staged file into the IPC attachment payload. The read STRATEGY is
- * decided by {@link attachmentReadPlan}, not by a naive image/non-image split:
- *   • images  → base64 data URL (kind:'image');
- *   • binaries (PDF, audio, video, stickers, any file) → base64 data URL
- *     (kind:'file') so the bytes survive intact — the OLD code read these with
- *     File.text() and corrupted them;
- *   • genuine text/code → UTF-8 text (kind:'text').
- */
 function readAttachment(a: Attachment): Promise<ChatAttachment | null> {
   if (a.prebuilt) return Promise.resolve(a.prebuilt)
   const file = a.file
@@ -149,6 +167,15 @@ function effortLabel(e: ReasoningEffort): string {
   return e.charAt(0).toUpperCase() + e.slice(1)
 }
 
+function compactEffortLabel(e: ReasoningEffort): string {
+  if (e === 'off') return 'Off'
+  if (e === 'low') return 'Low'
+  if (e === 'medium') return 'Med'
+  if (e === 'high') return 'High'
+  if (e === 'xhigh') return 'Max'
+  return effortLabel(e)
+}
+
 /** Humanize model name for the compact pill (e.g. "Flash", "Pro", "Sonnet"). */
 function formatModelPillName(raw: string): string {
   if (!raw || raw === 'Auto') return 'Flash'
@@ -162,16 +189,11 @@ function formatModelPillName(raw: string): string {
   return clean.length > 10 ? `${clean.slice(0, 9)}…` : clean
 }
 
-/** The input modalities a model supports, for the dropdown capability badges.
- *  Text is universal; image/audio/video are shown only when the provider
- *  reported that modality (so we never claim an unverified capability). */
 function modelCapabilities(m: ModelInfo): string[] {
   const caps = ['text']
   if (m.vision) caps.push('vision')
   if (m.audio) caps.push('audio')
   if (m.video) caps.push('video')
-  // Thinking is a capability, not an input modality — surfaced so the picker
-  // shows at a glance which models reason (extended-thinking / reasoning-effort).
   if (m.reasoning) caps.push('thinking')
   return caps
 }
@@ -182,16 +204,6 @@ interface ComposerProps {
   suggestions?: Suggestion[]
   busy?: boolean
   onCancel?: () => void
-  /**
-   * Show the dictation mic. Dictation is owned INTERNALLY (see `useDictation`)
-   * because it writes into this component's own textarea — a parent cannot supply
-   * it without also owning `value`.
-   *
-   * This replaced an `onMic` callback the parents wired to a push-to-talk hook,
-   * i.e. push-to-talk that sent the clip straight to the agent as a spoken turn.
-   * The words never reached the input box, so there was no way to review or edit
-   * what was heard before it was acted on.
-   */
   mic?: boolean
   /** Workspace this composer serves — powers the under-input context meter. */
   workspace?: WorkspaceId
@@ -205,15 +217,12 @@ interface ComposerProps {
   /** Effort levels to offer (derived per-model by the backend). */
   efforts?: ReasoningEffort[]
 
-  /** Compact single-row layout for narrow panels (e.g. the code agent panel). */
+  /** Compact 2-row Kiro-style layout for narrow panels (e.g. the code agent panel). */
   compact?: boolean
+  /** Optional callback for the '#' file-context picker button. */
+  onPickContext?: () => void
   /** Optional git target picker for the left toolbar (code workspace). */
   gitTarget?: ComposerGitPickerProps
-  /** Live agent phase surfaced INSIDE the input as its placeholder (e.g.
-   *  "Responding…", "Reading files…") while the agent works — so the working
-   *  state never adds a row that grows the composer's height. When `active` is
-   *  false the normal placeholder shows. Derive it with
-   *  `deriveAgentActivity(runningTask)`. */
   activity?: AgentActivityState
 }
 
@@ -233,70 +242,48 @@ export function Composer({
   supportsReasoning = false,
   efforts = [],
   compact = false,
+  onPickContext,
   activity,
   gitTarget
 }: ComposerProps) {
   const [value, setValue] = useState('')
-  /**
-   * What the input held when dictation started. Dictation APPENDS to it rather
-   * than replacing the box, so starting the mic never destroys text the user had
-   * already typed — and the live tail can be re-rendered from scratch on every
-   * partial without having to diff it against their typing.
-   */
   const dictationBase = useRef('')
   const dictation = useDictation({
-    // Fires once, after the refine pass. Replaces the raw live text with the
-    // cleaned version in place.
     onCommit: (text) => {
       setValue(joinDictated(dictationBase.current, text))
       ref.current?.focus()
     }
   })
-  // ↑/↓ prompt recall, scoped to THIS workspace's conversation and persisted, so
-  // every chat panel gets the same shell-style history independently.
   const promptHistory = usePromptHistory(workspace ?? 'global')
-  // Ask / Full-access toggle (owner surfaces only). Full = the agent acts without
-  // approval prompts and outside the workspace jail for this workspace.
   const { full: fullAccess, toggle: toggleFullAccess } = useFullAccess(workspace)
+  const [codeMode, setCodeMode] = useState<CodeExecMode>(loadCodeMode)
   const [modelOpen, setModelOpen] = useState(false)
-  // Free-text filter for the model menu. A provider/gateway can serve hundreds
-  // of models (600+ is normal for an aggregator), and an unfiltered list makes a
-  // specific id effectively unreachable — you cannot scroll to what you cannot
-  // find. Matching is substring, case-insensitive, over id + display name.
+  const [accessOpen, setAccessOpen] = useState(false)
   const [modelQuery, setModelQuery] = useState('')
-  // Fixed-position coordinates for the open picker menu. Using `position: fixed`
-  // (anchored to the trigger's viewport rect) lets the dropdown escape the
-  // compact toolbar's `overflow: hidden` — which is exactly why the code panel's
-  // model/effort menus couldn't populate before.
   const [menuStyle, setMenuStyle] = useState<CSSProperties | undefined>(undefined)
+  const [accessMenuStyle, setAccessMenuStyle] = useState<CSSProperties | undefined>(undefined)
   const [attachments, setAttachments] = useState<Attachment[]>([])
   const [dragOver, setDragOver] = useState(false)
-  // Id of the image attachment currently open in the fullscreen annotator (null = closed).
   const [markerFor, setMarkerFor] = useState<string | null>(null)
-  // Full text of the pasted-text attachment open in the preview overlay (null = closed).
   const [previewPaste, setPreviewPaste] = useState<string | null>(null)
-  // Transient "Copied" feedback inside the paste preview.
   const [pasteCopied, setPasteCopied] = useState(false)
   const ref = useRef<HTMLTextAreaElement>(null)
   const fileRef = useRef<HTMLInputElement>(null)
-  // Synchronous single-flight guard for submit(). `busy` is a PROP that only
-  // flips after the parent starts the agent stream (a later tick), so two rapid
-  // Enters (or Enter+click) in the same tick would otherwise dispatch the SAME
-  // snapshot twice — and ChatService single-flight then cancels the first task.
-  // This ref blocks the second dispatch immediately, before any re-render.
   const submittingRef = useRef(false)
   const modelBtnRef = useRef<HTMLButtonElement>(null)
-  // Per-attachment staging/upload progress timers, so each can be cleared on
-  // removal or unmount without leaking intervals.
+  const accessBtnRef = useRef<HTMLButtonElement>(null)
   const uploadTimersRef = useRef<Map<string, ReturnType<typeof setInterval>>>(new Map())
+
+  const selectCodeMode = (next: CodeExecMode): void => {
+    setCodeMode(next)
+    saveCodeMode(next)
+  }
 
   /** Anchor a dropdown above its trigger button, clamped to the viewport. */
   const menuPosFor = (btn: HTMLButtonElement | null): CSSProperties | undefined => {
     if (!btn) return undefined
     const r = btn.getBoundingClientRect()
     const MENU_W = 280
-    // If the button is positioned in the right half of the screen or close to the right edge,
-    // anchor by `right` so the dropdown expands leftward and is never clipped by the viewport edge.
     const isRightHalf = r.left + r.width / 2 > window.innerWidth / 2 || window.innerWidth - r.left < 340
     if (isRightHalf) {
       return {
@@ -321,35 +308,41 @@ export function Composer({
   }
 
   const toggleModel = (): void => {
+    setAccessOpen(false)
     setModelOpen((v) => {
       const next = !v
       if (next) {
         setMenuStyle(menuPosFor(modelBtnRef.current))
-        // Always open on the FULL list: a stale filter would hide models and
-        // look exactly like "the model isn't there".
         setModelQuery('')
       }
       return next
     })
   }
 
-  // Close any open picker on outside-click, Escape, or viewport change (a fixed
-  // menu's anchored coords go stale on scroll/resize).
+  const toggleAccessMenu = (): void => {
+    setModelOpen(false)
+    setAccessOpen((v) => {
+      const next = !v
+      if (next) {
+        setAccessMenuStyle(menuPosFor(accessBtnRef.current))
+      }
+      return next
+    })
+  }
+
   useEffect(() => {
-    if (!modelOpen) return
-    const close = (): void => setModelOpen(false)
+    if (!modelOpen && !accessOpen) return
+    const close = (): void => {
+      setModelOpen(false)
+      setAccessOpen(false)
+    }
     const onDown = (e: MouseEvent): void => {
       const t = e.target as HTMLElement
-      // The menu is portaled to <body>, so it's outside `.cdx-composer__picker`
-      // — treat clicks inside the menu itself as "inside" too, or selecting an
-      // option would close the menu before its onClick fires.
       if (!t?.closest('.cdx-composer__picker') && !t?.closest('.cdx-composer__menu')) close()
     }
-    const onKey = (e: globalThis.KeyboardEvent): void => { if (e.key === 'Escape') close() }
-    // Only close on scrolls that move the ANCHOR (the page/panel behind the
-    // menu) — those make the fixed menu's coords go stale. Scrolling INSIDE the
-    // menu list itself (the user browsing a long model list) must NOT close it;
-    // that was the "dropdown vanishes when I scroll to pick another model" bug.
+    const onKey = (e: globalThis.KeyboardEvent): void => {
+      if (e.key === 'Escape') close()
+    }
     const onScroll = (e: Event): void => {
       const t = e.target as HTMLElement | null
       if (t?.closest?.('.cdx-composer__menu')) return
@@ -365,23 +358,12 @@ export function Composer({
       window.removeEventListener('resize', close)
       window.removeEventListener('scroll', onScroll, true)
     }
-  }, [modelOpen])
+  }, [modelOpen, accessOpen])
 
-  // An empty activeModel means "Auto" — no explicit pick, so the backend resolves
-  // a real model at send time (and on every provider switch the stored model is
-  // reset to ''). `??` won't catch '' (not nullish), so branch on it explicitly
-  // to avoid rendering a blank chip label.
   const activeModelName = activeModel
     ? (models?.find((m) => m.id === activeModel)?.name ?? activeModel)
     : 'Auto'
-  // Vision capability of the active model: true = supports images, false = does
-  // NOT (image attachment is blocked below and flagged on the model chip),
-  // undefined = unknown (allowed optimistically — if the model turns out to
-  // reject the image, the send returns a CLEAR error; images are never silently
-  // stripped and re-sent).
   const activeVision = models?.find((m) => m.id === activeModel)?.vision
-  // The models the open menu actually lists: everything when the search box is
-  // empty, otherwise a case-insensitive substring match on id + display name.
   const shownModels = ((): ModelInfo[] => {
     const all = models ?? []
     const q = modelQuery.trim().toLowerCase()
@@ -394,34 +376,18 @@ export function Composer({
   useLayoutEffect(() => {
     const el = ref.current
     if (!el) return
-    // An empty box is always ONE line. An empty textarea measures its placeholder,
-    // so in a narrow panel a wrapped placeholder opened the box at two lines before
-    // the owner typed anything.
     if (value.length === 0) {
       el.style.height = ''
       setExpanded(false)
       return
     }
-    // Mirror the CSS max-height (200px) so JS and CSS never disagree.
     el.style.height = 'auto'
-    const h = Math.min(el.scrollHeight, 200)
+    const minH = compact ? 44 : 22
+    const h = Math.min(Math.max(el.scrollHeight, minH), 200)
     el.style.height = `${h}px`
-    // Gemini base look is ONE row. The shaft becomes the expanded stacked
-    // rectangle once the draft spills past a single line (attachments always
-    // force expanded mode regardless of line count). In the narrow compact panel
-    // the stacked field is much wider than the one-line row's, so a draft near the
-    // wrap point would flip layouts on every key; there it stays expanded until
-    // the draft is cleared.
-    setExpanded((cur) => (compact ? cur || h > 34 : h > 34))
+    setExpanded((cur) => (compact ? cur || h > 52 : h > 34))
   }, [value, compact])
 
-  // Revoke any object URLs on unmount so image previews don't leak memory.
-  // Reads from a ref (kept in sync below) rather than closing over `attachments`
-  // directly: with an empty dep array the cleanup would otherwise always see
-  // the EMPTY array captured at mount, never revoking URLs for attachments
-  // staged after mount — every image pasted/dropped into the composer and
-  // never sent (e.g. the user navigates away instead) leaked its blob: URL for
-  // the lifetime of the app.
   const attachmentsRef = useRef(attachments)
   useEffect(() => {
     attachmentsRef.current = attachments
@@ -435,9 +401,6 @@ export function Composer({
     }
   }, [uploadTimers])
 
-  // Receive clipped regions from the embedded browser (same workspace) and
-  // stage them: DOM context always (as text), the cropped image only when the
-  // model can see (otherwise tell the user), then seed the prompt.
   useEffect(() => {
     return clipBus.on((clip) => {
       if (clip.workspace !== workspace) return
@@ -466,17 +429,16 @@ export function Composer({
     })
   }, [workspace, activeVision])
 
-  // Load a previously-sent user message back into the composer (the "Edit" action
-  // on a user message): restore its exact text and re-stage its images so it can
-  // be modified and resent. Scoped to THIS workspace's composer.
+  // Load a previously-sent user message back into the composer: replace attachments cleanly
+  // (revoking old blob URLs and enforcing MAX_ATTACHMENTS so repeated Edit clicks never duplicate images).
   useEffect(() => {
     return composerSeed.on((seed) => {
       if (seed.workspace && seed.workspace !== workspace) return
       setValue(seed.text)
       if (seed.images && seed.images.length > 0) {
-        setAttachments((prev) => [
-          ...prev,
-          ...seed.images!.map((dataUrl, i) => {
+        setAttachments((prev) => {
+          for (const a of prev) if (a.url?.startsWith('blob:')) URL.revokeObjectURL(a.url)
+          return seed.images!.slice(0, MAX_ATTACHMENTS).map((dataUrl, i) => {
             const mime = /^data:([^;,]+)/.exec(dataUrl)?.[1] ?? 'image/png'
             const name = `image-${i + 1}.${mime.split('/')[1] ?? 'png'}`
             return {
@@ -487,15 +449,12 @@ export function Composer({
               prebuilt: { name, mime, kind: 'image' as const, dataUrl }
             }
           })
-        ])
+        })
       }
       ref.current?.focus()
     })
   }, [workspace])
 
-  /** Ramp a staged attachment's progress 0→100, then settle it into a chip. The
-   *  bytes are read at send time, so this is purely tactile feedback that a
-   *  drop/paste/pick landed — mirroring the app's other upload affordances. */
   const startUploadAnim = (id: string): void => {
     const existing = uploadTimersRef.current.get(id)
     if (existing) clearInterval(existing)
@@ -517,7 +476,6 @@ export function Composer({
   const addFiles = (files: FileList | File[]) => {
     const list = Array.from(files)
     if (list.length === 0) return
-    // Vision guard: block image attachments on models that can't see them.
     let blockedImage = false
     const accepted = list.filter((f) => {
       if (f.type.startsWith('image/') && activeVision === false) {
@@ -531,20 +489,8 @@ export function Composer({
     }
     if (accepted.length === 0) return
 
-    // ── CLIENT-SIDE CAPS, mirroring the backend firewall ─────────────────────
-    //
-    // Staging was unbounded. Each file is held as a `File`, an object-URL blob AND
-    // — once `FileReader.readAsDataURL` runs — a base64 string ~33% larger than the
-    // original, all live at once in the renderer. Dropping a folder of photos onto
-    // the composer allocated hundreds of megabytes before anything was sent, and
-    // the backend's own caps (12 files / 16 MB image / 17 MB file / 200k text) only
-    // applied at the IPC boundary — by which point the renderer had already paid
-    // for everything, and the user's over-limit attachments were dropped SILENTLY.
-    //
-    // Enforcing the same numbers here means the limit is felt where the user can
-    // act on it, and the memory is never allocated. `attachmentFirewall.ts` remains
-    // authoritative — this is the same policy applied earlier, not a substitute.
-    const room = MAX_ATTACHMENTS - attachments.length
+    const current = attachmentsRef.current
+    const room = MAX_ATTACHMENTS - current.length
     if (room <= 0) {
       pushToast(`You can attach up to ${MAX_ATTACHMENTS} files per message. Remove one to add another.`, 'error', 4200)
       return
@@ -558,13 +504,9 @@ export function Composer({
       )
     }
 
-    // Per-file size, against the cap that applies to THIS kind. Compared against
-    // the pre-encode size with base64 overhead accounted for, so a file that would
-    // be rejected at the boundary is rejected here for the same reason.
     const oversized: string[] = []
     const withinSize = withinCount.filter((f) => {
       const cap = f.type.startsWith('image/') ? MAX_IMAGE_DATA_URL : MAX_FILE_DATA_URL
-      // base64 inflates by 4/3; the data-URL prefix is negligible next to the cap.
       if (Math.ceil((f.size * 4) / 3) > cap) {
         oversized.push(f.name)
         return false
@@ -577,9 +519,7 @@ export function Composer({
     }
     if (withinSize.length === 0) return
 
-    // Running TOTAL across everything already staged, so many medium files cannot
-    // add up to the same memory problem one huge file was stopped from causing.
-    const stagedBytes = attachments.reduce((sum, a) => sum + (a.size ?? 0), 0)
+    const stagedBytes = current.reduce((sum, a) => sum + (a.size ?? 0), 0)
     let running = stagedBytes
     const withinTotal: File[] = []
     let totalExceeded = false
@@ -613,18 +553,20 @@ export function Composer({
     for (const a of staged) startUploadAnim(a.id)
   }
 
-  /**
-   * Capture a large text paste as a compact attachment. The full text rides in
-   * `prebuilt` (kind:'text'), so on send the AttachmentGateway inlines the
-   * COMPLETE content into the prompt — the composer stays compact while the
-   * model still receives everything. No upload animation (nothing read from disk).
-   */
   const addPastedText = (text: string): void => {
-    // Capped to the SAME `MAX_TEXT_CHARS` the backend applies, and the truncation is
-    // stated. The gateway used to clamp this silently at the IPC boundary, so a user
-    // who pasted a 2 MB log saw "Pasted text" attached, sent it, and the model
-    // received the first 200k characters with no indication the rest was gone.
+    const current = attachmentsRef.current
+    if (current.length >= MAX_ATTACHMENTS) {
+      pushToast(`You can attach up to ${MAX_ATTACHMENTS} files per message. Remove one to add another.`, 'error', 4200)
+      return
+    }
     const clipped = text.length > MAX_TEXT_CHARS ? text.slice(0, MAX_TEXT_CHARS) : text
+    const byteSize = new Blob([clipped]).size
+    const stagedBytes = current.reduce((sum, a) => sum + (a.size ?? 0), 0)
+    if (stagedBytes + byteSize > MAX_TOTAL_ATTACHMENT_BYTES) {
+      const mb = Math.floor(MAX_TOTAL_ATTACHMENT_BYTES / (1024 * 1024))
+      pushToast(`That would exceed the ~${mb} MB total attachment size for one message.`, 'error', 5000)
+      return
+    }
     if (clipped.length < text.length) {
       pushToast(
         `Pasted text was truncated to ${Math.floor(MAX_TEXT_CHARS / 1000)}k characters (the per-message limit).`,
@@ -640,7 +582,7 @@ export function Composer({
         isImage: false,
         isPaste: true,
         pasteText: clipped,
-        size: new Blob([clipped]).size,
+        size: byteSize,
         prebuilt: { name: 'pasted-text.txt', mime: 'text/plain', kind: 'text', text: clipped }
       }
     ])
@@ -668,12 +610,6 @@ export function Composer({
     })
   }
 
-  /**
-   * Replace the annotated image IN THE COMPOSER only: swap its preview `url` to
-   * the marked-up data URL and set `prebuilt` (which `readAttachment` prefers
-   * over the underlying File), so the model receives the annotated image while
-   * the original device file is never modified. The old blob: URL is revoked.
-   */
   const applyAnnotation = (id: string, dataUrl: string) => {
     setAttachments((prev) =>
       prev.map((a) => {
@@ -688,28 +624,20 @@ export function Composer({
   const marking = markerFor ? attachments.find((a) => a.id === markerFor) : undefined
 
   const submit = () => {
-    // Synchronous duplicate-submit guard (see submittingRef): a second Enter/
-    // click in the same tick is ignored until this dispatch settles.
     if (submittingRef.current) return
     const text = value.trim()
-    // Block sending while the agent is working — the user must let it finish or
-    // press Stop first. Prevents accidentally interrupting/queuing a new task.
     if (busy) return
     if (!text && attachments.length === 0) return
     submittingRef.current = true
-    // Sending ends the dictation session. Without this the mic stayed open after
-    // Enter and the next utterance appended to an input the user had just
-    // emptied — text arriving in a box they thought they had cleared. `reset()`
-    // (not `stop()`) is right here: the message is already on its way, so there
-    // is nothing left to refine and no commit to deliver.
     if (dictation.listening || dictation.refining) dictation.reset()
     dictationBase.current = ''
-    // Remember the prompt (verbatim, before the box is cleared) so ↑ can recall
-    // it — including multi-line and attachment-bearing sends.
     promptHistory.record(text)
-    // Snapshot + clear staged attachments immediately for responsive UI, then
-    // read them into transport payloads and dispatch alongside the text.
     const staged = attachments
+    const ctx: ComposerContext = {
+      webSearch: false,
+      thinkMode: false,
+      ...(workspace === 'code' ? { mode: codeMode } : {})
+    }
     setValue('')
     if (staged.length > 0) {
       void Promise.all(staged.map(readAttachment))
@@ -720,8 +648,6 @@ export function Composer({
             if (a) payload.push(a)
             else unreadable.push(staged[i]?.name ?? 'a file')
           })
-          // A file that could not be read (moved, deleted, permission) used to
-          // be dropped without a word, and the agent answered as if it had it.
           if (unreadable.length > 0) {
             const what = unreadable.length === 1 ? unreadable[0] : `${unreadable.length} files`
             pushToast(
@@ -731,18 +657,15 @@ export function Composer({
               'error'
             )
           }
-          // Nothing left to send: don't dispatch an empty turn.
           if (!text && payload.length === 0) return
-          onSend(text, { webSearch: false, thinkMode: false }, payload)
+          onSend(text, ctx, payload)
         })
         .finally(() => {
           submittingRef.current = false
         })
       clearAttachments()
     } else {
-      onSend(text, { webSearch: false, thinkMode: false })
-      // Release on the next microtask so a same-tick double Enter is still
-      // blocked, but the next genuine turn can send once `busy` clears.
+      onSend(text, ctx)
       queueMicrotask(() => {
         submittingRef.current = false
       })
@@ -750,16 +673,11 @@ export function Composer({
   }
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    // `isComposing` guards IME input (CJK, accented chars): pressing Enter to
-    // commit a composition candidate must NOT send the message prematurely.
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault()
       submit()
       return
     }
-    // ↑/↓ recall previously sent prompts for THIS conversation. Caret-aware, so
-    // it only takes over the arrows at the edges of the draft and leaves ordinary
-    // multi-line cursor movement untouched (see usePromptHistory).
     if (!e.nativeEvent.isComposing && promptHistory.handleKeyDown(e, value, setValue)) return
   }
 
@@ -770,9 +688,6 @@ export function Composer({
       addFiles(files)
       return
     }
-    // A large text paste becomes a compact attachment instead of flooding the
-    // input. Only the composer's VISUAL representation changes — the full text is
-    // preserved and still sent to the model on submit.
     const text = e.clipboardData.getData('text/plain')
     if (text.length >= PASTE_ATTACH_THRESHOLD) {
       e.preventDefault()
@@ -786,9 +701,6 @@ export function Composer({
     if (e.dataTransfer.files.length > 0) addFiles(e.dataTransfer.files)
   }
 
-  // LIVE FILL: mirror the growing transcript into the textarea while listening.
-  // Gated on `listening` so the refined value written by `onCommit` (which lands
-  // after the session ends) is not immediately overwritten by a stale render.
   useEffect(() => {
     if (!dictation.listening) return
     setValue(joinDictated(dictationBase.current, dictation.text))
@@ -799,15 +711,11 @@ export function Composer({
       dictation.stop()
       return
     }
-    // Snapshot BEFORE starting so the first partial appends rather than clobbers.
     dictationBase.current = value
     dictation.start()
     ref.current?.focus()
   }
 
-  /** The dictation session's state as a single word, or '' when idle.
-   *  Worded in ONE place: the placeholder renders it for sighted users and the
-   *  button's live region announces it, so the two can never disagree. */
   const dictationStatus = dictation.refining
     ? 'Cleaning up'
     : dictation.transcribing
@@ -817,11 +725,147 @@ export function Composer({
         : ''
 
   const empty = value.trim().length === 0
+  const isCollab = workspace === 'code' && codeMode === 'collaborative'
+
+  const cycleEffort = (): void => {
+    if (!onEffortChange || efforts.length === 0) return
+    const idx = efforts.indexOf(effort)
+    const next = efforts[(idx + 1) % efforts.length]
+    if (next) onEffortChange(next)
+  }
+
+  const codeAccessPicker =
+    workspace === 'code' ? (
+      <div className="cdx-composer__picker">
+        <Tooltip
+          label={`Mode: ${codeMode === 'collaborative' ? 'Collaborative (Planners + Workers + Worktrees)' : 'Default'} · Permissions: ${
+            fullAccess ? 'Bypass permissions (Full access)' : 'Ask before risky actions'
+          }`}
+        >
+          <button
+            ref={accessBtnRef}
+            type="button"
+            className={`cdx-composer__access cdx-composer__access--unified ${fullAccess ? 'full' : ''} ${
+              isCollab ? 'collab' : ''
+            }`}
+            aria-haspopup="dialog"
+            aria-expanded={accessOpen}
+            onClick={toggleAccessMenu}
+          >
+            {isCollab ? <Users size={13} /> : fullAccess ? <ShieldOff size={13} /> : <Shield size={13} />}
+            <span className="cdx-composer__access-label">
+              {isCollab ? 'Collab' : 'Default'} · {fullAccess ? 'Full' : 'Ask'}
+            </span>
+            <span className="cdx-composer__access-compact-badge" aria-hidden="true">
+              {isCollab ? 'Collab' : fullAccess ? 'Full' : 'Ask'}
+            </span>
+            <ChevronDown size={11} className="cdx-composer__model-chev" />
+          </button>
+        </Tooltip>
+
+        {accessOpen &&
+          createPortal(
+            <div
+              className="cdx-composer__menu cdx-composer__menu--mode"
+              role="dialog"
+              aria-label="Execution mode and permissions"
+              style={accessMenuStyle}
+            >
+              <div className="cdx-composer__menu-section cdx-composer__menu-section--first">
+                <span className="cdx-composer__menu-section-label">
+                  <Users size={11} /> Code Workspace Mode
+                </span>
+                <div className="cdx-composer__menu-list">
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={codeMode === 'default'}
+                    className={`cdx-composer__menu-item ${codeMode === 'default' ? 'active' : ''}`}
+                    onClick={() => {
+                      selectCodeMode('default')
+                      setAccessOpen(false)
+                    }}
+                  >
+                    <div className="cdx-composer__menu-item-info">
+                      <span className="cdx-composer__menu-name">
+                        <Bot size={12} style={{ marginRight: 5, verticalAlign: '-1px' }} />
+                        Normal (Default)
+                      </span>
+                      <span className="cdx-composer__menu-desc">
+                        Single agent or flat parallel subagents for everyday coding tasks
+                      </span>
+                    </div>
+                    {codeMode === 'default' && <span className="cdx-composer__menu-check">✓</span>}
+                  </button>
+
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={codeMode === 'collaborative'}
+                    className={`cdx-composer__menu-item ${codeMode === 'collaborative' ? 'active' : ''}`}
+                    onClick={() => {
+                      selectCodeMode('collaborative')
+                      setAccessOpen(false)
+                    }}
+                  >
+                    <div className="cdx-composer__menu-item-info">
+                      <span className="cdx-composer__menu-name">
+                        <Users size={12} style={{ marginRight: 5, verticalAlign: '-1px' }} />
+                        Collaborative Mode
+                      </span>
+                      <span className="cdx-composer__menu-desc">
+                        Planners + Workers (≤5/planner), cold-hold dossiers, council board, Lead Worker &amp; worktrees
+                      </span>
+                    </div>
+                    {codeMode === 'collaborative' && <span className="cdx-composer__menu-check">✓</span>}
+                  </button>
+                </div>
+              </div>
+
+              <div className="cdx-composer__menu-section">
+                <span className="cdx-composer__menu-section-label">
+                  {fullAccess ? <ShieldOff size={11} /> : <Shield size={11} />} Permissions
+                </span>
+                <div className="cdx-composer__effort-row">
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={!fullAccess}
+                    className={`cdx-composer__effort-opt ${!fullAccess ? 'active' : ''}`}
+                    onClick={() => {
+                      if (fullAccess) toggleFullAccess()
+                      setAccessOpen(false)
+                    }}
+                  >
+                    Ask first
+                  </button>
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={fullAccess}
+                    className={`cdx-composer__effort-opt cdx-composer__effort-opt--warn ${fullAccess ? 'active' : ''}`}
+                    onClick={() => {
+                      if (!fullAccess) toggleFullAccess()
+                      setAccessOpen(false)
+                    }}
+                  >
+                    Bypass (Full)
+                  </button>
+                </div>
+              </div>
+            </div>,
+            document.body
+          )}
+      </div>
+    ) : null
 
   return (
     <div
       className={`cdx-composer ${busy ? 'cdx-composer--busy' : ''} ${dragOver ? 'cdx-composer--drag' : ''} ${compact ? 'cdx-composer--compact' : ''}${expanded || attachments.length > 0 ? ' cdx-composer--expanded' : ''}`}
-      onDragOver={(e) => { e.preventDefault(); setDragOver(true) }}
+      onDragOver={(e) => {
+        e.preventDefault()
+        setDragOver(true)
+      }}
       onDragLeave={() => setDragOver(false)}
       onDrop={onDrop}
     >
@@ -830,7 +874,10 @@ export function Composer({
         type="file"
         multiple
         hidden
-        onChange={(e) => { if (e.target.files) addFiles(e.target.files); e.target.value = '' }}
+        onChange={(e) => {
+          if (e.target.files) addFiles(e.target.files)
+          e.target.value = ''
+        }}
       />
 
       {dragOver && (
@@ -843,158 +890,102 @@ export function Composer({
         </div>
       )}
 
-      {/* Gemini-style input box: ONE collapsed pill row for single-line drafts
-          (`+ | textarea | Flash… mic send`), which grows into the stacked box —
-          attachments on top, full-width textarea, toolbar row below — as soon as
-          the draft is multiline or a file is attached. Text never renders behind
-          the buttons. */}
       <div className="cdx-composer__shaft">
         {attachments.length > 0 && (
           <div className="cdx-composer__attachments cdx-composer__attachments--in-shaft" role="list" aria-label="Attachments">
             {attachments.map((a) =>
               a.isPaste ? (
-              // Large paste → compact card (the full text is sent via `prebuilt`).
-              <div key={a.id} className="cdx-composer__paste-card" role="listitem">
-                <FileText size={15} className="cdx-composer__paste-glyph" />
-                <span className="cdx-composer__paste-body">
-                  <span className="cdx-composer__paste-title">Pasted text</span>
-                  <span className="cdx-composer__paste-meta">
-                    {formatBytes(a.size ?? 0)} · {countLines(a.pasteText ?? '')} lines
+                <div key={a.id} className="cdx-composer__paste-card" role="listitem">
+                  <FileText size={15} className="cdx-composer__paste-glyph" />
+                  <span className="cdx-composer__paste-body">
+                    <span className="cdx-composer__paste-title">Pasted text</span>
+                    <span className="cdx-composer__paste-meta">
+                      {formatBytes(a.size ?? 0)} · {countLines(a.pasteText ?? '')} lines
+                    </span>
                   </span>
-                </span>
-                <button
-                  type="button"
-                  className="cdx-composer__paste-preview"
-                  onClick={() => {
-                    setPreviewPaste(a.pasteText ?? '')
-                    setPasteCopied(false)
-                  }}
-                  aria-label="Preview pasted text"
-                >
-                  Preview
-                </button>
-                <button
-                  type="button"
-                  className="cdx-composer__chip-x"
-                  onClick={() => removeAttachment(a.id)}
-                  aria-label="Remove pasted text"
-                >
-                  <X size={11} />
-                </button>
-              </div>
-            ) : a.uploading ? (
-              // Staging/upload progress card — settles into the chip/thumb below
-              // once the animation completes.
-              <div key={a.id} className="cdx-composer__uploading" role="listitem" aria-label={`Attaching ${a.name}`}>
-                <span className="cdx-composer__uploading-glyph">
-                  {a.isImage ? <ImageIcon size={14} /> : <FileText size={14} />}
-                </span>
-                <span className="cdx-composer__uploading-body">
-                  <span className="cdx-composer__uploading-top">
-                    <span className="cdx-composer__uploading-name">{a.name}</span>
-                    <span className="cdx-composer__uploading-pct">{Math.round(a.progress ?? 0)}%</span>
+                  <button
+                    type="button"
+                    className="cdx-composer__paste-preview"
+                    onClick={() => {
+                      setPreviewPaste(a.pasteText ?? '')
+                      setPasteCopied(false)
+                    }}
+                    aria-label="Preview pasted text"
+                  >
+                    Preview
+                  </button>
+                  <button
+                    type="button"
+                    className="cdx-composer__chip-x"
+                    onClick={() => removeAttachment(a.id)}
+                    aria-label="Remove pasted text"
+                  >
+                    <X size={11} />
+                  </button>
+                </div>
+              ) : a.uploading ? (
+                <div key={a.id} className="cdx-composer__uploading" role="listitem" aria-label={`Attaching ${a.name}`}>
+                  <span className="cdx-composer__uploading-glyph">
+                    {a.isImage ? <ImageIcon size={14} /> : <FileText size={14} />}
                   </span>
-                  <span className="cdx-composer__uploading-track">
-                    <span className="cdx-composer__uploading-bar" style={{ width: `${a.progress ?? 0}%` }} />
+                  <span className="cdx-composer__uploading-body">
+                    <span className="cdx-composer__uploading-top">
+                      <span className="cdx-composer__uploading-name">{a.name}</span>
+                      <span className="cdx-composer__uploading-pct">{Math.round(a.progress ?? 0)}%</span>
+                    </span>
+                    <span className="cdx-composer__uploading-track">
+                      <span className="cdx-composer__uploading-bar" style={{ width: `${a.progress ?? 0}%` }} />
+                    </span>
+                    <span className="cdx-composer__uploading-meta">{formatBytes(a.size ?? 0)} · attaching…</span>
                   </span>
-                  <span className="cdx-composer__uploading-meta">{formatBytes(a.size ?? 0)} · attaching…</span>
-                </span>
-                <button
-                  type="button"
-                  className="cdx-composer__chip-x"
-                  onClick={() => removeAttachment(a.id)}
-                  aria-label={`Cancel ${a.name}`}
-                >
-                  <X size={11} />
-                </button>
-              </div>
-            ) : a.isImage && a.url ? (
-              // Image → smart-paste preview card: the thumbnail IS the label, with
-              // a remove button overlaid at the corner (revealed on hover/focus).
-              <div key={a.id} className="cdx-composer__thumb-card" role="listitem">
-                <img
-                  className="cdx-composer__thumb-img"
-                  src={a.url}
-                  alt={a.name}
-                  title={`${a.name} — click to mark up`}
-                  onClick={() => setMarkerFor(a.id)}
-                />
-                <button
-                  type="button"
-                  className="cdx-composer__thumb-x"
-                  onClick={() => removeAttachment(a.id)}
-                  aria-label={`Remove ${a.name}`}
-                >
-                  <X size={12} />
-                </button>
-              </div>
-            ) : (
-              // Non-image file → glyph + name + remove.
-              <div key={a.id} className="cdx-composer__chip-file" role="listitem">
-                <span className="cdx-composer__chip-glyph">
-                  {a.isImage ? <ImageIcon size={13} /> : <FileText size={13} />}
-                </span>
-                <span className="cdx-composer__chip-name">{a.name}</span>
-                <button
-                  type="button"
-                  className="cdx-composer__chip-x"
-                  onClick={() => removeAttachment(a.id)}
-                  aria-label={`Remove ${a.name}`}
-                >
-                  <X size={11} />
-                </button>
-              </div>
-            )
-          )}
-        </div>
-      )}
+                  <button
+                    type="button"
+                    className="cdx-composer__chip-x"
+                    onClick={() => removeAttachment(a.id)}
+                    aria-label={`Cancel ${a.name}`}
+                  >
+                    <X size={11} />
+                  </button>
+                </div>
+              ) : a.isImage && a.url ? (
+                <div key={a.id} className="cdx-composer__thumb-card" role="listitem">
+                  <img
+                    className="cdx-composer__thumb-img"
+                    src={a.url}
+                    alt={a.name}
+                    title={`${a.name} — click to mark up`}
+                    onClick={() => setMarkerFor(a.id)}
+                  />
+                  <button
+                    type="button"
+                    className="cdx-composer__thumb-x"
+                    onClick={() => removeAttachment(a.id)}
+                    aria-label={`Remove ${a.name}`}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              ) : (
+                <div key={a.id} className="cdx-composer__chip-file" role="listitem">
+                  <span className="cdx-composer__chip-glyph">
+                    {a.isImage ? <ImageIcon size={13} /> : <FileText size={13} />}
+                  </span>
+                  <span className="cdx-composer__chip-name">{a.name}</span>
+                  <button
+                    type="button"
+                    className="cdx-composer__chip-x"
+                    onClick={() => removeAttachment(a.id)}
+                    aria-label={`Remove ${a.name}`}
+                  >
+                    <X size={11} />
+                  </button>
+                </div>
+              )
+            )}
+          </div>
+        )}
 
-      <div className="cdx-composer__input-row">
-        <Tooltip
-          label={
-            activeVision === false
-              ? 'Attach a text file — this model can’t see images'
-              : 'Attach image or file'
-          }
-        >
-          {/* Collapsed (single-line) Gemini base look: "+" lives inline, to the
-              LEFT of the draft — hidden once the box switches to stacked mode. */}
-          <button
-            type="button"
-            className="cdx-composer__add-btn cdx-composer__add--collapsed"
-            onClick={() => fileRef.current?.click()}
-            aria-label="Attach file or image"
-          >
-            <Plus size={18} />
-          </button>
-        </Tooltip>
-        <textarea
-          ref={ref}
-          className="cdx-composer__textarea"
-          value={value}
-          rows={1}
-          placeholder={
-            dictationStatus
-              ? `${dictationStatus}\u2026`
-              : activity?.active
-                ? `${activity.label}\u2026`
-                : placeholder
-          }
-          onChange={(e) => {
-            setValue(e.target.value)
-            promptHistory.noteEdit()
-          }}
-          onKeyDown={onKeyDown}
-          onPaste={onPaste}
-          aria-label="Message"
-        />
-      </div>
-
-      <div className="cdx-composer__pill">
-        <div className="cdx-composer__actions cdx-composer__actions--left">
-          {/* "+" anchors the bottom-left corner of the toolbar, exactly where Gemini
-              keeps it once the box is the full toolbar row — so its position never
-              moves when the composer grows. */}
+        <div className="cdx-composer__input-row">
           <Tooltip
             label={
               activeVision === false
@@ -1004,207 +995,282 @@ export function Composer({
           >
             <button
               type="button"
-              className="cdx-composer__add-btn cdx-composer__add--expanded"
+              className="cdx-composer__add-btn cdx-composer__add--collapsed"
               onClick={() => fileRef.current?.click()}
               aria-label="Attach file or image"
             >
               <Plus size={18} />
             </button>
           </Tooltip>
-          {gitTarget && <ComposerGitPicker {...gitTarget} />}
-          {models && onModelChange && (
-            <div className="cdx-composer__picker">
-              <button
-                ref={modelBtnRef}
-                type="button"
-                className="cdx-composer__model-btn"
-                onClick={toggleModel}
-                aria-haspopup="listbox"
-                aria-expanded={modelOpen}
-                title={`Select model (${activeModelName}${supportsReasoning && effort !== 'off' ? ` · Thinking: ${effortLabel(effort)}` : ''})`}
-              >
-                <span className="cdx-composer__model-name">{formatModelPillName(activeModelName)}</span>
-                {activeVision === false && (
-                  <span
-                    className="cdx-composer__chip-novision"
-                    title="No image support on this model"
-                    role="img"
-                    aria-label="No image support"
-                  >
-                    <EyeOff size={11} />
-                  </span>
-                )}
-                <ChevronDown size={12} className="cdx-composer__model-chev" />
-              </button>
-              {modelOpen && createPortal(
-                <div className="cdx-composer__menu" role="listbox" style={menuStyle}>
-                  {models.length > 8 && (
-                    <input
-                      className="cdx-composer__menu-search"
-                      type="text"
-                      autoFocus
-                      spellCheck={false}
-                      autoComplete="off"
-                      value={modelQuery}
-                      placeholder={`Search ${models.length} models…`}
-                      aria-label="Search models"
-                      onClick={(e) => e.stopPropagation()}
-                      onMouseDown={(e) => e.stopPropagation()}
-                      onKeyDown={(e) => e.stopPropagation()}
-                      onChange={(e) => setModelQuery(e.target.value)}
-                    />
-                  )}
-                  {models.length === 0 && (
-                    <div
-                      className="cdx-composer__menu-empty"
-                      role="note"
-                    >
-                      No models available. Add your provider API key in Settings.
-                    </div>
-                  )}
-                  {models.length > 0 && shownModels.length === 0 && (
-                    <div
-                      className="cdx-composer__menu-empty"
-                      role="note"
-                    >
-                      No model matches “{modelQuery}”.
-                    </div>
-                  )}
-                  <div className="cdx-composer__menu-list">
-                    {shownModels.map((m) => (
-                      <button
-                        key={m.id}
-                        role="option"
-                        aria-selected={m.id === activeModel}
-                        className={`cdx-composer__menu-item ${m.id === activeModel ? 'active' : ''}`}
-                        onClick={() => onModelChange(m.id)}
-                      >
-                        <div className="cdx-composer__menu-item-info">
-                          <span className="cdx-composer__menu-name">{m.name}</span>
-                          <span className="cdx-composer__menu-caps">
-                            {modelCapabilities(m).map((cap) => (
-                              <span key={cap} className={`cdx-composer__cap cdx-composer__cap--${cap}`}>
-                                {cap}
-                              </span>
-                            ))}
-                          </span>
-                        </div>
-                        {m.id === activeModel && <span className="cdx-composer__menu-check">✓</span>}
-                      </button>
-                    ))}
-                  </div>
+          <textarea
+            ref={ref}
+            className="cdx-composer__textarea"
+            value={value}
+            rows={1}
+            placeholder={
+              dictationStatus
+                ? `${dictationStatus}\u2026`
+                : activity?.active
+                  ? `${activity.label}\u2026`
+                  : isCollab
+                    ? 'Ask the collaborative team (Planners + Workers)…'
+                    : placeholder
+            }
+            onChange={(e) => {
+              setValue(e.target.value)
+              promptHistory.noteEdit()
+            }}
+            onKeyDown={onKeyDown}
+            onPaste={onPaste}
+            aria-label="Message"
+          />
+        </div>
 
-                  {onEffortChange && supportsReasoning && efforts.length > 0 && (
-                    <div className="cdx-composer__menu-section">
-                      <span className="cdx-composer__menu-section-label">
-                        <Gauge size={11} /> Thinking level
-                      </span>
-                      <div className="cdx-composer__effort-row">
-                        {efforts.map((e) => (
+        <div className="cdx-composer__pill">
+          <div className="cdx-composer__actions cdx-composer__actions--left">
+            <Tooltip
+              label={
+                activeVision === false
+                  ? 'Attach a text file — this model can’t see images'
+                  : 'Attach image or file'
+              }
+            >
+              <button
+                type="button"
+                className="cdx-composer__add-btn cdx-composer__add--expanded"
+                onClick={() => fileRef.current?.click()}
+                aria-label="Attach file or image"
+              >
+                <Plus size={compact ? 15 : 18} />
+              </button>
+            </Tooltip>
+            {onPickContext && (
+              <Tooltip label="Add file context (#)">
+                <button
+                  type="button"
+                  className="cdx-composer__ctx-btn"
+                  onClick={onPickContext}
+                  aria-label="Add file context"
+                >
+                  <Hash size={14} />
+                </button>
+              </Tooltip>
+            )}
+            {gitTarget && <ComposerGitPicker {...gitTarget} />}
+            {models && onModelChange && (
+              <div className="cdx-composer__picker">
+                <button
+                  ref={modelBtnRef}
+                  type="button"
+                  className="cdx-composer__model-btn"
+                  onClick={toggleModel}
+                  aria-haspopup="listbox"
+                  aria-expanded={modelOpen}
+                  title={`Select model (${activeModelName}${supportsReasoning && effort !== 'off' ? ` · Thinking: ${effortLabel(effort)}` : ''})`}
+                >
+                  <span className="cdx-composer__model-name">{formatModelPillName(activeModelName)}</span>
+                  {activeVision === false && (
+                    <span
+                      className="cdx-composer__chip-novision"
+                      title="No image support on this model"
+                      role="img"
+                      aria-label="No image support"
+                    >
+                      <EyeOff size={11} />
+                    </span>
+                  )}
+                  <ChevronDown size={12} className="cdx-composer__model-chev" />
+                </button>
+                {modelOpen &&
+                  createPortal(
+                    <div className="cdx-composer__menu" role="listbox" style={menuStyle}>
+                      {models.length > 8 && (
+                        <input
+                          className="cdx-composer__menu-search"
+                          type="text"
+                          autoFocus
+                          spellCheck={false}
+                          autoComplete="off"
+                          value={modelQuery}
+                          placeholder={`Search ${models.length} models…`}
+                          aria-label="Search models"
+                          onClick={(e) => e.stopPropagation()}
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onKeyDown={(e) => e.stopPropagation()}
+                          onChange={(e) => setModelQuery(e.target.value)}
+                        />
+                      )}
+                      {models.length === 0 && (
+                        <div className="cdx-composer__menu-empty" role="note">
+                          No models available. Add your provider API key in Settings.
+                        </div>
+                      )}
+                      {models.length > 0 && shownModels.length === 0 && (
+                        <div className="cdx-composer__menu-empty" role="note">
+                          No model matches “{modelQuery}”.
+                        </div>
+                      )}
+                      <div className="cdx-composer__menu-list">
+                        {shownModels.map((m) => (
                           <button
-                            key={e}
-                            type="button"
+                            key={m.id}
                             role="option"
-                            aria-selected={e === effort}
-                            className={`cdx-composer__effort-opt ${e === effort ? 'active' : ''}`}
-                            onClick={() => { onEffortChange(e); setModelOpen(false) }}
+                            aria-selected={m.id === activeModel}
+                            className={`cdx-composer__menu-item ${m.id === activeModel ? 'active' : ''}`}
+                            onClick={() => {
+                              onModelChange(m.id)
+                              setModelOpen(false)
+                            }}
                           >
-                            {effortLabel(e)}
+                            <div className="cdx-composer__menu-item-info">
+                              <span className="cdx-composer__menu-name">{m.name}</span>
+                              <span className="cdx-composer__menu-caps">
+                                {modelCapabilities(m).map((cap) => (
+                                  <span key={cap} className={`cdx-composer__cap cdx-composer__cap--${cap}`}>
+                                    {cap}
+                                  </span>
+                                ))}
+                              </span>
+                            </div>
+                            {m.id === activeModel && <span className="cdx-composer__menu-check">✓</span>}
                           </button>
                         ))}
                       </div>
-                    </div>
+
+                      {onEffortChange && supportsReasoning && efforts.length > 0 && (
+                        <div className="cdx-composer__menu-section">
+                          <span className="cdx-composer__menu-section-label">
+                            <Gauge size={11} /> Thinking level
+                          </span>
+                          <div className="cdx-composer__effort-row">
+                            {efforts.map((e) => (
+                              <button
+                                key={e}
+                                type="button"
+                                role="option"
+                                aria-selected={e === effort}
+                                className={`cdx-composer__effort-opt ${e === effort ? 'active' : ''}`}
+                                onClick={() => {
+                                  onEffortChange(e)
+                                  setModelOpen(false)
+                                }}
+                              >
+                                {effortLabel(e)}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>,
+                    document.body
                   )}
-                </div>,
-                document.body
-              )}
-            </div>
-          )}
+              </div>
+            )}
 
-          {(workspace === 'assistant' || workspace === 'code') && (
-            <Tooltip
-              label={
-                fullAccess
-                  ? 'Full access — the agent acts without asking and can work outside the workspace. Click for Ask mode.'
-                  : 'Ask — the agent asks before edits, risky actions, or reaching outside the workspace. Click for Full access.'
-              }
-            >
+            {/* Assistant workspace: standard 1-click Ask / Full toggle */}
+            {workspace === 'assistant' && (
+              <Tooltip
+                label={
+                  fullAccess
+                    ? 'Full access — the agent acts without asking and can work outside the workspace. Click for Ask mode.'
+                    : 'Ask — the agent asks before edits, risky actions, or reaching outside the workspace. Click for Full access.'
+                }
+              >
+                <button
+                  type="button"
+                  className={`cdx-composer__access ${fullAccess ? 'full' : ''}`}
+                  aria-pressed={fullAccess}
+                  onClick={toggleFullAccess}
+                >
+                  {fullAccess ? <ShieldOff size={13} /> : <Shield size={13} />}
+                  <span className="cdx-composer__access-label">{fullAccess ? 'Full' : 'Ask'}</span>
+                </button>
+              </Tooltip>
+            )}
+
+            {compact && onEffortChange && supportsReasoning && efforts.length > 0 && (
+              <Tooltip label={`Thinking effort: ${effortLabel(effort)} — click to cycle`}>
+                <button
+                  type="button"
+                  className={`cdx-composer__effort-pill ${effort !== 'off' ? 'active' : ''}`}
+                  onClick={cycleEffort}
+                  aria-label={`Thinking effort: ${effortLabel(effort)}`}
+                >
+                  <Gauge size={11} />
+                  <span>{compactEffortLabel(effort)}</span>
+                </button>
+              </Tooltip>
+            )}
+
+            {!compact && codeAccessPicker}
+          </div>
+
+          <div className="cdx-composer__spacer" />
+
+          <div className="cdx-composer__actions cdx-composer__actions--right">
+            {compact && codeAccessPicker}
+            {workspace && <ContextGauge workspace={workspace} />}
+
+            {mic && (
+              <Tooltip
+                label={
+                  dictation.refining
+                    ? 'Cleaning up what you said…'
+                    : dictation.listening
+                      ? 'Stop dictation'
+                      : 'Use microphone'
+                }
+              >
+                <button
+                  type="button"
+                  className={`cdx-composer__mic-btn ${dictation.listening ? 'listening' : ''} ${
+                    dictation.refining ? 'refining' : ''
+                  }`}
+                  onClick={toggleDictation}
+                  disabled={dictation.refining}
+                  aria-label={dictation.listening ? 'Stop dictation' : 'Start dictation'}
+                  aria-pressed={dictation.listening}
+                >
+                  {dictation.listening || dictation.refining ? <Spokes size={16} /> : <Mic size={17} />}
+                  <span className="cdx-sr-only" role="status" aria-live="polite">
+                    {dictationStatus}
+                  </span>
+                </button>
+              </Tooltip>
+            )}
+
+            {busy ? (
               <button
                 type="button"
-                className={`cdx-composer__access ${fullAccess ? 'full' : ''}`}
-                aria-pressed={fullAccess}
-                onClick={toggleFullAccess}
+                className="cdx-composer__action-btn cdx-composer__action-btn--stop"
+                onClick={onCancel}
+                aria-label="Stop"
               >
-                {fullAccess ? <ShieldOff size={13} /> : <Shield size={13} />}
-                <span className="cdx-composer__access-label">{fullAccess ? 'Full' : 'Ask'}</span>
+                <Square size={12} fill="currentColor" />
               </button>
-            </Tooltip>
-          )}
-        </div>{/* /actions--left */}
-
-        <div className="cdx-composer__spacer" />
-
-        <div className="cdx-composer__actions cdx-composer__actions--right">
-          {workspace && <ContextGauge workspace={workspace} />}
-
-          {mic && (
-            <Tooltip
-              label={
-                dictation.refining
-                  ? 'Cleaning up what you said…'
-                  : dictation.listening
-                    ? 'Stop dictation'
-                    : 'Use microphone'
-              }
-            >
+            ) : !empty || attachments.length > 0 ? (
               <button
                 type="button"
-                className={`cdx-composer__mic-btn ${dictation.listening ? 'listening' : ''} ${
-                  dictation.refining ? 'refining' : ''
-                }`}
-                onClick={toggleDictation}
-                disabled={dictation.refining}
-                aria-label={dictation.listening ? 'Stop dictation' : 'Start dictation'}
-                aria-pressed={dictation.listening}
+                className="cdx-composer__action-btn cdx-composer__action-btn--send"
+                onClick={submit}
+                aria-label="Send"
               >
-                {dictation.listening || dictation.refining ? (
-                  <Spokes size={16} />
-                ) : (
-                  <Mic size={17} />
-                )}
-                <span className="cdx-sr-only" role="status" aria-live="polite">
-                  {dictationStatus}
-                </span>
+                <ArrowUp size={15} strokeWidth={2.5} />
               </button>
-            </Tooltip>
-          )}
-
-          {busy ? (
-            <button
-              type="button"
-              className="cdx-composer__action-btn cdx-composer__action-btn--stop"
-              onClick={onCancel}
-              aria-label="Stop"
-            >
-              <Square size={13} fill="currentColor" />
-            </button>
-          ) : !empty || attachments.length > 0 ? (
-            <button
-              type="button"
-              className="cdx-composer__action-btn cdx-composer__action-btn--send"
-              onClick={submit}
-              aria-label="Send"
-            >
-              <ArrowUp size={16} strokeWidth={2.5} />
-            </button>
-          ) : null}
+            ) : compact ? (
+              <button
+                type="button"
+                className="cdx-composer__action-btn cdx-composer__action-btn--send cdx-composer__action-btn--disabled"
+                disabled
+                aria-label="Send"
+              >
+                <ArrowUp size={15} strokeWidth={2.5} />
+              </button>
+            ) : null}
+          </div>
         </div>
       </div>
-      </div>{/* /cdx-composer__shaft */}
 
-      {/* A capture failure used to be swallowed entirely (the hook’s `error`
-          was never rendered anywhere), so a denied or missing microphone looked
-          exactly like a microphone that was listening and hearing nothing. */}
       {dictation.error && (
         <div className="cdx-composer__mic-error" role="alert">
           {dictation.error}
@@ -1240,52 +1306,52 @@ export function Composer({
         />
       )}
 
-      {previewPaste !== null && createPortal(
-        <div
-          className="cdx-paste-preview"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Pasted text preview"
-          onClick={() => setPreviewPaste(null)}
-        >
-          <div className="cdx-paste-preview__panel" onClick={(e) => e.stopPropagation()}>
-            <div className="cdx-paste-preview__head">
-              <span className="cdx-paste-preview__title">
-                Pasted text · {formatBytes(new Blob([previewPaste]).size)} · {countLines(previewPaste)} lines
-              </span>
-              <div className="cdx-paste-preview__actions">
-                <button
-                  type="button"
-                  className="cdx-paste-preview__btn"
-                  onClick={() => {
-                    void navigator.clipboard
-                      .writeText(previewPaste)
-                      .then(() => {
-                        setPasteCopied(true)
-                        window.setTimeout(() => setPasteCopied(false), 1500)
-                      })
-                      .catch(() => pushToast('Copy failed', 'error'))
-                  }}
-                  aria-label="Copy pasted text"
-                >
-                  {pasteCopied ? 'Copied \u2713' : 'Copy'}
-                </button>
-                <button
-                  type="button"
-                  className="cdx-paste-preview__btn"
-                  onClick={() => setPreviewPaste(null)}
-                  aria-label="Close preview"
-                >
-                  Close
-                </button>
+      {previewPaste !== null &&
+        createPortal(
+          <div
+            className="cdx-paste-preview"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Pasted text preview"
+            onClick={() => setPreviewPaste(null)}
+          >
+            <div className="cdx-paste-preview__panel" onClick={(e) => e.stopPropagation()}>
+              <div className="cdx-paste-preview__head">
+                <span className="cdx-paste-preview__title">
+                  Pasted text · {formatBytes(new Blob([previewPaste]).size)} · {countLines(previewPaste)} lines
+                </span>
+                <div className="cdx-paste-preview__actions">
+                  <button
+                    type="button"
+                    className="cdx-paste-preview__btn"
+                    onClick={() => {
+                      void navigator.clipboard
+                        .writeText(previewPaste)
+                        .then(() => {
+                          setPasteCopied(true)
+                          window.setTimeout(() => setPasteCopied(false), 1500)
+                        })
+                        .catch(() => pushToast('Copy failed', 'error'))
+                    }}
+                    aria-label="Copy pasted text"
+                  >
+                    {pasteCopied ? 'Copied \u2713' : 'Copy'}
+                  </button>
+                  <button
+                    type="button"
+                    className="cdx-paste-preview__btn"
+                    onClick={() => setPreviewPaste(null)}
+                    aria-label="Close preview"
+                  >
+                    Close
+                  </button>
+                </div>
               </div>
+              <pre className="cdx-paste-preview__body">{previewPaste}</pre>
             </div>
-            <pre className="cdx-paste-preview__body">{previewPaste}</pre>
-          </div>
-        </div>,
-        document.body
-      )}
-
+          </div>,
+          document.body
+        )}
     </div>
   )
 }

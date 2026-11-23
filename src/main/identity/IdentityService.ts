@@ -409,6 +409,11 @@ export class IdentityService implements IIdentityService {
     return this.memories.filter((m) => !m.scope || (scope && m.scope === scope))
   }
 
+  /** ONLY memories explicitly scoped to `scope` (never unscoped global owner memories). */
+  listScopedMemories(scope: string): MemoryNote[] {
+    return this.memories.filter((m) => Boolean(m.scope && m.scope === scope))
+  }
+
   /**
    * Paged checkout of the user memory book. `chapter` narrows to one shelf
    * (absent/invalid = all). Entries are most-recent-first; `chapters` counts
@@ -563,13 +568,17 @@ export class IdentityService implements IIdentityService {
     if (!external) {
       const today = peekToday()
       if (today) {
-        parts.push(formatTodayBlock(today))
+        // Strip per-minute Local time line so volatileSystem stays stable across turns
+        // and does not bust Anthropic/OpenAI KV prompt caches every 60 seconds.
+        parts.push(formatTodayBlock(today).replace(/\n- Local time:[^\n]*/g, ''))
       } else {
         const now = new Date()
         const weekday = now.toLocaleDateString('en-US', { weekday: 'long' })
         const monthDay = now.toLocaleDateString('en-US', { month: 'long', day: 'numeric' })
-        const time = now.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
-        parts.push(`## Today\n- Date: ${weekday}, ${monthDay}\n- Local time: ${time}\n- Calendar: (no fresh snapshot this turn)`)
+        const tz = Intl.DateTimeFormat().resolvedOptions().timeZone
+        parts.push(
+          `## Today\n- Date: ${weekday}, ${monthDay}${tz ? ` (${tz})` : ''}\n- Calendar: (no fresh snapshot this turn)`
+        )
       }
     }
 

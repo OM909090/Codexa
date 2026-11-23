@@ -18,6 +18,28 @@ export function isMasterConversation(conversationId: string | undefined | null):
   return (conversationId ?? '').trim() === WA_MASTER_CONVERSATION_ID
 }
 
+export interface OwnerPrivilegeInput {
+  __workspace?: unknown
+  __conversationId?: unknown
+  __scope?: unknown
+  __ownerRelay?: unknown
+}
+
+/**
+ * Canonical owner-privilege check for tool inputs (especially on the `whatsapp`
+ * surface). Returns `true` when the turn is explicitly owner-relayed, runs in
+ * the WhatsApp Master conversation (`wa-master`), or targets a `#wa-master`
+ * scope.
+ */
+export function isOwnerPrivilegedInput(input: OwnerPrivilegeInput | null | undefined): boolean {
+  if (!input) return false
+  if (input.__ownerRelay === true) return true
+  const convId = typeof input.__conversationId === 'string' ? input.__conversationId : undefined
+  if (isMasterConversation(convId)) return true
+  const scope = typeof input.__scope === 'string' ? input.__scope.trim() : ''
+  return scope === `whatsapp#${WA_MASTER_CONVERSATION_ID}` || scope.endsWith(`#${WA_MASTER_CONVERSATION_ID}`)
+}
+
 export type WaWorkerStatus =
   | 'initializing'
   | 'hydrating'

@@ -687,8 +687,10 @@ export class WorkspaceGitService {
       )
       mkdirSync(poolDir, { recursive: true })
       // The jailed file tools + the renderer must reach the new worktree.
+      let poolGranted = false
       try {
         this.paths?.grantRoot(poolDir)
+        poolGranted = true
       } catch (err) {
         log.warn('could not grant the worktree pool to the path validator', { poolDir, err })
       }
@@ -705,11 +707,14 @@ export class WorkspaceGitService {
         const base = baseRef || 'HEAD'
         await this.git(repoRoot, ['worktree', 'add', '-b', branch, worktreePath, base], 30000)
       }
-      // Grant the exact new worktree too (covers an un-grantable pool edge).
-      try {
-        this.paths?.grantRoot(worktreePath)
-      } catch {
-        /* pool grant already covers it */
+      // Only grant the individual worktree if granting `poolDir` failed — avoids
+      // exhausting PathValidator's MAX_ROOTS = 32 cap when creating many worktrees.
+      if (!poolGranted) {
+        try {
+          this.paths?.grantRoot(worktreePath)
+        } catch {
+          /* best effort when pool grant failed */
+        }
       }
       log.info('created worktree', { repoRoot, worktreePath, branch, base: baseRef || 'HEAD' })
       return { ok: true, message: `Created worktree for ${branch}`, path: worktreePath, branch }

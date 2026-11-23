@@ -3,7 +3,6 @@ import { motion, AnimatePresence } from 'framer-motion'
 import {
   Settings as SettingsIcon,
   Plus,
-  Search,
   ChevronLeft,
   ChevronRight,
   HelpCircle,
@@ -136,7 +135,10 @@ export function Sidebar({
           >
             <CodexaMark size={17} />
           </motion.span>
-          <span className="cdx-sidebar__brand-text">Codexa</span>
+          <div className="cdx-sidebar__brand-copy">
+            <span className="cdx-sidebar__brand-text">Codexa</span>
+            <span className="cdx-sidebar__brand-sub">Agent OS</span>
+          </div>
           <motion.button
             className="cdx-sidebar__collapse"
             whileHover={{ scale: 1.1, backgroundColor: 'rgba(255, 255, 255, 0.08)' }}
@@ -162,22 +164,6 @@ export function Sidebar({
             </span>
             <span className="cdx-sidebar__label">New Task</span>
             <kbd className="cdx-sidebar__kbd">⌘N</kbd>
-          </motion.button>
-        </Tooltip>
-
-        <Tooltip label="Search" shortcut="⌘K" side="right">
-          <motion.button
-            className="cdx-sidebar__search"
-            whileHover={{ scale: 1.015 }}
-            whileTap={{ scale: 0.985 }}
-            transition={SPRING_SNAPPY}
-            onClick={onOpenSearch}
-          >
-            <span className="cdx-sidebar__search-icon">
-              <Search size={14} />
-            </span>
-            <span className="cdx-sidebar__label">Search or jump to...</span>
-            <kbd className="cdx-sidebar__kbd">⌘K</kbd>
           </motion.button>
         </Tooltip>
 

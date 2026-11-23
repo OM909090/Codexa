@@ -1,4 +1,5 @@
 import { isWorkspaceId, type WorkspaceId } from '@shared/types'
+import { isMasterConversation } from '@shared/waMaster'
 import type { IAgentCommService, RelayFile, ToolResult } from '../../../contracts'
 import type { Tool } from '../../types'
 import { TransferError, type FileTransferService, type MaterializedFile } from '../../../transfer/FileTransferService'
@@ -62,7 +63,7 @@ export function createTransferTools(deps: TransferToolsDeps): Tool[] {
    * preview — the agent verifies its OWN send rather than trusting that it picked
    * the right path.
    */
-  const confirm = async (file: MaterializedFile, where: string): Promise<ToolResult> => {
+  const confirm = async (file: MaterializedFile, where: string, workspace: WorkspaceId): Promise<ToolResult> => {
     const size = `${(file.size / 1024).toFixed(1)} KB`
     const captured = file.captured ? ' (captured just now)' : ''
     const base = `Sent ${file.kind} "${file.name}"${captured} — ${size} — to ${where}.\nExact file: ${file.path}`
@@ -76,12 +77,12 @@ export function createTransferTools(deps: TransferToolsDeps): Tool[] {
           mime: file.mime,
           sizeBytes: file.size,
           storageRef: file.path,
-          workspace: where,
+          workspace,
           extractionStatus: 'completed'
         })
         ing.ingest({
-          eventId: `transfer:${where}:${file.name}:${Date.now()}`,
-          workspace: where,
+          eventId: `transfer:${workspace}:${file.name}:${Date.now()}`,
+          workspace,
           sourceChannel: 'transfer',
           sourceType: 'file_transfer',
           content: `Transferred ${file.kind} "${file.name}" to ${where}.\nExact file: ${file.path}`,
@@ -127,7 +128,7 @@ export function createTransferTools(deps: TransferToolsDeps): Tool[] {
     } catch (err) {
       return { text: `Telegram delivery failed: ${errText(err)}`, isError: true }
     }
-    return confirm(file, `chat ${chatId} on Telegram`)
+    return confirm(file, `chat ${chatId} on Telegram`, 'telegram')
   }
 
   /**
@@ -140,7 +141,8 @@ export function createTransferTools(deps: TransferToolsDeps): Tool[] {
     target: string,
     caption: string | undefined,
     fromWorkspace: WorkspaceId,
-    taskId: string
+    taskId: string,
+    callerConversation?: string
   ): Promise<ToolResult> => {
     const wa = deps.wa
     if (!wa || !wa.isConnected()) {
@@ -165,6 +167,7 @@ export function createTransferTools(deps: TransferToolsDeps): Tool[] {
     const result = await deps.comm.relay({
       fromWorkspace,
       fromTaskId: taskId,
+      ...(callerConversation ? { fromConversation: callerConversation } : {}),
       toWorkspace: 'whatsapp',
       toConversation: jid,
       intent: caption ?? `Send the attached file ${file.name} to ${who}.`,
@@ -186,17 +189,19 @@ export function createTransferTools(deps: TransferToolsDeps): Tool[] {
     toWorkspace: WorkspaceId,
     caption: string | undefined,
     fromWorkspace: WorkspaceId,
-    taskId: string
+    taskId: string,
+    callerConversation?: string
   ): Promise<ToolResult> => {
     const relayFile: RelayFile = { path: file.path, name: file.name, mime: file.mime, size: file.size, kind: file.kind }
     const result = await deps.comm.relay({
       fromWorkspace,
       fromTaskId: taskId,
+      ...(callerConversation ? { fromConversation: callerConversation } : {}),
       toWorkspace,
       intent: caption ?? `Here is a file: ${file.name}. Use it as needed.`,
       files: [relayFile]
     })
-    if (result.status === 'sent' || result.status === 'responded') return confirm(file, `the ${toWorkspace} agent`)
+    if (result.status === 'sent' || result.status === 'responded') return confirm(file, `the ${toWorkspace} agent`, toWorkspace)
     return { text: `Could not hand the file to the ${toWorkspace} agent: ${result.error ?? 'unknown error'}`, isError: true }
   }
 
@@ -258,16 +263,23 @@ export function createTransferTools(deps: TransferToolsDeps): Tool[] {
       }
       const caption = optText(input.caption)
       const fromWorkspace: WorkspaceId = isWorkspaceId(input.__workspace) ? input.__workspace : 'assistant'
-      // A WhatsApp turn is driven by a contact: it must never capture the owner's
-      // desktop (that is desktop access by another name).
-      if (fromWorkspace === 'whatsapp' && /^(screen|screenshot|desktop)$/i.test(String(input.source ?? '').trim())) {
+      const callerConversation =
+        typeof input.__conversationId === 'string' && input.__conversationId ? input.__conversationId : undefined
+      const scopeKey = typeof input.__scope === 'string' ? input.__scope : ''
+      const isOwnerWa =
+        fromWorkspace === 'whatsapp' &&
+        (isMasterConversation(callerConversation) ||
+          scopeKey === 'whatsapp#wa-master' ||
+          scopeKey.endsWith('#wa-master') ||
+          input.__ownerRelay === true)
+      // Non-privileged WhatsApp turns are driven by a contact: they must never capture the owner's
+      // desktop. Owner-privileged WhatsApp turns (wa-master / ownerRelay) are allowed.
+      if (fromWorkspace === 'whatsapp' && !isOwnerWa && /^(screen|screenshot|desktop)$/i.test(String(input.source ?? '').trim())) {
         return {
           text: 'Capturing the owner\u2019s desktop is not available from WhatsApp — send a file, or source "last_capture" with whatsapp_send_media for a screenshot a tool returned.',
           isError: true
         }
       }
-      const callerConversation =
-        typeof input.__conversationId === 'string' && input.__conversationId ? input.__conversationId : undefined
 
       // Materialize FIRST: one contract for every source shape, and a refusal here
       // (missing file, firewall denial, failed capture) is reported BEFORE anything
@@ -286,14 +298,15 @@ export function createTransferTools(deps: TransferToolsDeps): Tool[] {
       const target = typeof input.conversationId === 'string' ? input.conversationId.trim() : ''
       if (to === 'telegram') return toTelegram(file, target, caption, callerConversation)
       if (to === 'whatsapp') {
-        return toWhatsApp(file, target, caption, fromWorkspace, typeof input.__taskId === 'string' ? input.__taskId : '')
+        return toWhatsApp(file, target, caption, fromWorkspace, typeof input.__taskId === 'string' ? input.__taskId : '', callerConversation)
       }
       return toAgent(
         file,
         to as WorkspaceId,
         caption,
         fromWorkspace,
-        typeof input.__taskId === 'string' ? input.__taskId : ''
+        typeof input.__taskId === 'string' ? input.__taskId : '',
+        callerConversation
       )
     }
   }

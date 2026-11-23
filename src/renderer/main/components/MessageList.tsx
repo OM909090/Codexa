@@ -17,7 +17,7 @@ import { MediaDeck } from './MediaBubble'
 import { CompactionCheckpoint } from './CompactionCheckpoint'
 import { swallow } from '@shared/swallow'
 import { WebSearchActivity } from './WebSearchActivity'
-import { SPAWN_SUBAGENTS_TOOL } from '@shared/team'
+import { LAUNCH_COLLAB_TOOL, SPAWN_SUBAGENTS_TOOL } from '@shared/team'
 import { TeamLaunchCard } from '../views/team/TeamLaunchCard'
 import './MessageList.css'
 
@@ -167,7 +167,7 @@ export function TeamUpdateRow({
       <div className="cdx-team-update__head">
         <Users size={12} className="cdx-team-update__icon" />
         <span className="cdx-team-update__title">Team update · {item.title}</span>
-        {item.teamId && workspace && workspace !== 'telegram' && (
+        {item.teamId && workspace && workspace !== 'whatsapp' && (
           <button type="button" className="cdx-team-update__link" onClick={openTerritory} title="Open Agent Territory">
             Territory
             <ArrowUpRight size={10} />
@@ -568,7 +568,7 @@ function Item({
     // results); every other tool keeps the compact single-line row.
     // A subagent team launch is a status card with its own live page, not a tool row.
     // Without a known workspace it falls back to the plain row below.
-    if (item.name === SPAWN_SUBAGENTS_TOOL && workspace) return <TeamLaunchCard item={item} workspace={workspace} />
+    if ((item.name === SPAWN_SUBAGENTS_TOOL || item.name === LAUNCH_COLLAB_TOOL) && workspace) return <TeamLaunchCard item={item} workspace={workspace} taskId={taskId} />
     if (WEB_SEARCH_TOOLS.has(item.name)) return <WebSearchActivity item={item} />
     // A SUCCESSFUL `post_media` is shown by the media deck right below it — the
     // row itself would only repeat "Post media" in the transcript. A failed one

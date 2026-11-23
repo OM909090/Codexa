@@ -387,15 +387,18 @@ export class MemoryService implements IMemoryService {
    * rolling digest (in memory and in the durable store) so the previous
    * session's gist cannot bleed into the new one.
    */
-  reset(key: string): void {
-    this.windows.delete(key)
-    this.forgetLru(key)
+  /**
+   * Erase a scope's rolling digest and compaction watermark (in memory and on
+   * disk) without touching the live window. Used by `ChatService.revertTo` when
+   * reverting before the last compaction watermark.
+   */
+  clearDigest(key: string): void {
     this.digests.delete(key)
     this.states.delete(key)
     this.bumpGeneration(key)
     this.hydrated.add(key) // don't re-hydrate the just-cleared digest from store
-    // The watermark goes with the digest: a fresh conversation has folded nothing,
-    // so a re-adoption must replay its whole (new) transcript.
+    // The watermark goes with the digest: a fresh/reverted conversation has
+    // folded nothing, so a re-adoption must replay its surviving transcript.
     this.marks.set(key, null)
     try {
       this.watermarkStore?.clearWatermark(key)
@@ -405,10 +408,14 @@ export class MemoryService implements IMemoryService {
     // DELETE the persisted digest rather than saving an empty one: `saveSummary`
     // ignores blank text (so a transient empty digest can't wipe a good one), so
     // the old `saveSummary(key, '')` was a no-op and the file survived a reset.
-    // The in-memory state was cleared but the NEXT PROCESS re-hydrated the
-    // previous conversation's gist into a supposedly fresh session.
     if (this.store?.deleteSummary) this.store.deleteSummary(key)
     else this.store?.saveSummary(key, '')
+  }
+
+  reset(key: string): void {
+    this.windows.delete(key)
+    this.forgetLru(key)
+    this.clearDigest(key)
   }
 
   /**
@@ -822,16 +829,33 @@ export class MemoryService implements IMemoryService {
     const evicted = window.slice(head.length, window.length - keep)
     const tail = window.slice(window.length - keep)
 
-    // Fold every evicted turn, then persist ONCE. This used to write the digest
-    // file synchronously per evicted message, so trimming a long window stalled
-    // the main process for one blocking writeFileSync + chmod per turn — right
-    // before the model was called. The watermark follows the persisted digest.
+    let droppedRequest: string | undefined
+    for (let i = evicted.length - 1; i >= 0; i--) {
+      const e = evicted[i]!
+      if (e.request) {
+        droppedRequest = e.request
+        break
+      }
+      if (isCleanUserTurn(e.m) && (e.m.content ?? '').trim()) {
+        droppedRequest = e.m.content.trim()
+        break
+      }
+    }
+
+    // Fold every evicted turn, apply front-turn hygiene so tail[0] is never an
+    // orphaned tool_result or assistant turn, then persist ONCE.
     const folded = evicted.filter((e) => !e.synthetic)
     for (const e of folded) this.foldIntoDigest(key, e.m)
-    if (folded.length > 0 && this.flushDigest(key)) this.advanceWatermark(key, folded)
 
     window.length = 0
     window.push(...head, ...tail)
+
+    let tailTokens = 0
+    for (const e of tail) tailTokens += estimateMessageTokens(e.m)
+    this.landOnCleanTurn(key, window, folded, tailTokens)
+    this.anchorFront(key, window, folded, undefined, droppedRequest)
+
+    if (folded.length > 0 && this.flushDigest(key)) this.advanceWatermark(key, folded)
     return window
   }
 

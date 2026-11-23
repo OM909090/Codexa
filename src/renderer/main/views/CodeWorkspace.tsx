@@ -6,14 +6,11 @@ import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as R
 import Editor, { type OnMount } from '@monaco-editor/react'
 import { DiffPane } from './code/DiffPane'
 import { ChangeReview } from './code/ChangeReview'
-import { disposeEditorModel, editorModelPath, replaceModelText } from '../lib/monacoSetup'
+import { disposeEditorModel, editorModelPath, replaceModelText, watchWorkspaceProblems } from '../lib/monacoSetup'
 import { cleanBuffer, externalChange, isDirty, saveAction, type FileBuffer } from '../lib/editorBuffers'
 import {
   FolderOpen,
   File as FileIcon,
-  Image as ImageIcon,
-  Video,
-  Music,
   TerminalSquare,
   Save,
   GitCompare,
@@ -25,7 +22,17 @@ import {
   Loader2,
   PenTool,
   History,
-  Users
+  Users,
+  FilePlus,
+  FolderPlus,
+  RefreshCw,
+  Eye,
+  Files,
+  Search,
+  ChevronRight,
+  XCircle,
+  AlertTriangle,
+  ArrowLeft
 } from 'lucide-react'
 import type { RevertResult, SessionEntry } from '@shared/ipc'
 import { parseSessionWorkspace } from '@shared/types'
@@ -48,22 +55,21 @@ import { useRevert } from '../hooks/useRevert'
 import { ArtifactsBar } from '../components/ArtifactsBar'
 import { Button } from '../components/Button'
 import { pushToast } from '../components/Toast'
-import { TerminalTabs } from '../components/TerminalTabs'
 import { BrowserView } from './BrowserView'
 import { GitWorkspace } from './git/GitWorkspace'
 import { AgentTerritory } from './team/AgentTerritory'
 import { SubagentFocusSwitch } from './team/SubagentDrillIn'
 import { useTeams } from '../lib/teamStore'
 import { LayoutMenu } from './code/LayoutMenu'
-import { ActivityRail } from './code/ActivityRail'
+import { FileTypeIcon } from '../components/FileTypeIcon'
 import {
   AgentSidePanel,
   DevicesSidePanel,
   ExtensionsSidePanel,
-  GitSidePanel,
-  ProblemsSidePanel,
-  SearchSidePanel
+  ProblemsSidePanel
 } from './code/SidePanels'
+import { GlobalSearchPanel } from './code/GlobalSearchPanel'
+import { BottomWorkbenchDock, type BottomDockTab, type DiagnosticProblem } from './code/BottomWorkbenchDock'
 import { hasPersistedWorkspaceLayout, readWorkspaceState, writeWorkspaceState } from '../lib/workspacePersistence'
 import { layoutForPreset, type SidebarView, type WorkspaceLayoutPreset, type WorkspaceStateV1 } from '@shared/workspaceState'
 import {
@@ -125,15 +131,24 @@ export function CodeWorkspace() {
   const [agentW, setAgentW] = useState(340)
   const [treeW, setTreeW] = useState(220)
   // Which view the left pane shows — Explorer by default; restored from the
-  // workspace document on project open.
-  const [sidebarView, setSidebarView] = useState<SidebarView>('explorer')
+  // workspace document on project open. Widened locally with 'territory' for the Activity Bar.
+  const [sidebarView, setSidebarView] = useState<SidebarView | 'territory'>('explorer')
   // Which primary areas are visible (rail / sidebar / agent / terminal) and
   // which layout preset was last picked — restored from the workspace document.
-  const [railVisible, setRailVisible] = useState(true)
+  const [railVisible, setRailVisible] = useState(false)
   const [sidebarVisible, setSidebarVisible] = useState(true)
   const [agentVisible, setAgentVisible] = useState(true)
   const [layoutPreset, setLayoutPreset] = useState<WorkspaceLayoutPreset>('default')
-  const [searchQuery, setSearchQuery] = useState('')
+  // Unified bottom workbench dock (Terminal / Problems / Output)
+  const [bottomTab, setBottomTab] = useState<BottomDockTab>('terminal')
+  const [bottomMaximized, setBottomMaximized] = useState(false)
+  // Live Monaco cursor position for the Status Bar
+  const [cursorPos, setCursorPos] = useState<{ line: number; col: number }>({ line: 1, col: 1 })
+  // Live Monaco diagnostics for the Status Bar + Problems dock tab
+  const [problems, setProblems] = useState<DiagnosticProblem[]>([])
+  // Editor container width — auto-hides Monaco minimap when narrow (< 760px)
+  const editorWrapRef = useRef<HTMLDivElement>(null)
+  const [editorWidth, setEditorWidth] = useState(960)
   // The persisted document for the currently-open project; re-read on every
   // applyRoot. Held in a ref so the save effect can mutate it without
   // re-rendering.
@@ -158,7 +173,8 @@ export function CodeWorkspace() {
   // Agent Territory: the subagent teams of this project. The tab appears once a team
   // exists here, and a launch card's "open territory" event selects the team.
   const allTeams = useTeams()
-  const codeTeamCount = useMemo(() => allTeams.filter((t) => t.workspace === 'code').length, [allTeams])
+  const codeTeams = useMemo(() => allTeams.filter((t) => t.workspace === 'code'), [allTeams])
+  const codeTeamCount = codeTeams.length
   const [territoryTeamId, setTerritoryTeamId] = useState<string | undefined>(undefined)
   useEffect(() => {
     const onOpen = (e: Event): void => {
@@ -199,10 +215,64 @@ export function CodeWorkspace() {
   const dirty = activePath !== null && dirtyPaths.has(activePath)
   const dirtyCount = dirtyPaths.size
   const [showTerminal, setShowTerminal] = useState(true)
-  // Problems count from Monaco's language services — feeds the rail badge.
-  const [problemsCount, setProblemsCount] = useState(0)
+  // Problems count from Monaco's language services — feeds Status Bar + Bottom Dock.
+  const [, setProblemsCount] = useState(0)
+  useEffect(() => {
+    const handle = watchWorkspaceProblems()
+    const sync = (): void => {
+      const snap = handle.snapshot()
+      const mapped: DiagnosticProblem[] = snap.map((item) => ({
+        path: item.path,
+        line: item.line,
+        col: item.column,
+        severity: item.severity === 'error' ? 'error' : item.severity === 'warning' ? 'warning' : 'info',
+        message: item.message,
+        ...(item.source ? { source: item.source } : {})
+      }))
+      setProblems(mapped)
+      setProblemsCount(mapped.length)
+    }
+    const unsub = handle.subscribe(sync)
+    return () => {
+      unsub()
+      handle.dispose()
+    }
+  }, [])
+  const errorCount = useMemo(() => problems.filter((item) => item.severity === 'error').length, [problems])
+  const warningCount = useMemo(() => problems.filter((item) => item.severity === 'warning').length, [problems])
+
+  useEffect(() => {
+    const el = editorWrapRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect.width
+      if (typeof w === 'number' && w > 0) setEditorWidth(w)
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
+
+  const gitStatusMap = useMemo<Record<string, string>>(() => {
+    if (!gitStatus?.isRepo || !gitStatus.files.length) return {}
+    const map: Record<string, string> = {}
+    for (const f of gitStatus.files) {
+      map[f.path] =
+        f.status === 'modified'
+          ? 'M'
+          : f.status === 'added'
+            ? 'A'
+            : f.status === 'deleted'
+              ? 'D'
+              : f.status === 'renamed'
+                ? 'R'
+                : 'U'
+    }
+    return map
+  }, [gitStatus])
+
   const [showReview, setShowReview] = useState(false)
   const fileLang = languageForPath(activePath)
+  const minimapEnabled = fileLang !== 'markdown' && editorWidth >= 760
   const diffLang = languageForPath(diff?.path ?? null)
   // A media file (image/video/audio) previews instead of opening as text.
   const mediaKind = mediaKindForPath(activePath)
@@ -829,7 +899,7 @@ export function CodeWorkspace() {
   // The pending "reveal this line" — set when a file is opened from a tool
   // card, applied once the editor has the file's model (the Monaco wrapper
   // mounts asynchronously, so the line cannot be set at the moment of the open).
-  const pendingReveal = useRef<{ path: string; line: number } | null>(null)
+  const pendingReveal = useRef<{ path: string; line: number; col?: number } | null>(null)
 
   // Restore the persisted tabs/cursors for a freshly adopted project. Runs
   // AFTER openFile is declared, because it calls it. Buffers were just
@@ -875,59 +945,6 @@ export function CodeWorkspace() {
     }
   }, [restoredDoc, openFile])
 
-  // Diff of a working-tree file against HEAD (the git pane's Diff button).
-  // Defined AFTER openFile — its failure path calls openFile, which would be a
-  // TDZ ReferenceError if this were declared earlier in the body.
-  const handleViewGitDiff = useCallback(async (filePath: string, status?: 'modified' | 'added' | 'deleted' | 'untracked' | 'renamed' | 'copied' | 'typechange') => {
-    if (!rootRef.current) return
-    const absPath = joinPath(rootRef.current, filePath)
-    const isBinaryRefusal = (err: unknown): boolean => /binary/i.test(errorText(err, ''))
-    try {
-      // HEAD version as the "before" side: comparing against an empty string
-      // rendered the WHOLE file as added instead of the changed region. Untracked
-      // files have no HEAD: fall back to an empty original, which is the truth.
-      // Binary HEAD must NOT collapse to '' — that fed NULs (or an empty original
-      // paired with a refused disk read) into Monaco and toasted "A UI error occurred."
-      let head = ''
-      try {
-        head = await codexa.gitHeadContent(rootRef.current, filePath)
-      } catch (err) {
-        if (isBinaryRefusal(err)) {
-          pushToast(`${basename(absPath)} looks binary — can’t show a line diff`, 'info')
-          return
-        }
-        head = ''
-      }
-      // For a file the user deleted in this worktree there is nothing on disk to
-      // read — `codexa.readFile` rejects with ENOENT. A bare `.catch(() => '')`
-      // here left the Diff pane looking like the file had just been emptied,
-      // which the user could not distinguish from a legitimate "remove all its
-      // contents" edit. Tell the owner plainly: it is gone, here is HEAD.
-      let diskContent: string
-      if (status === 'deleted') {
-        diskContent = '' // the after side is genuinely empty: the file is gone
-        pushToast(`${basename(absPath)} was deleted in your working tree — showing HEAD vs nothing`, 'info')
-      } else {
-        try {
-          diskContent = await codexa.readFile(absPath)
-        } catch (err) {
-          if (isBinaryRefusal(err)) {
-            pushToast(`${basename(absPath)} looks binary — can’t show a line diff`, 'info')
-            return
-          }
-          diskContent = ''
-        }
-      }
-      if (head.includes('\0') || diskContent.includes('\0')) {
-        pushToast(`${basename(absPath)} looks binary — can’t show a line diff`, 'info')
-        return
-      }
-      setDiff({ id: ++diffSeqRef.current, path: absPath, before: head, after: diskContent })
-      setActiveTab('diff')
-    } catch {
-      void openFile(absPath)
-    }
-  }, [openFile])
 
   // Show a file in the OS file manager (the explorer's "reveal" action).
   const revealInFolder = useCallback((path: string) => {
@@ -1209,7 +1226,7 @@ export function CodeWorkspace() {
         // No model yet (the wrapper swaps it a tick after the path change) —
         // leave the pending in place and try again.
         if (!ed.getModel()) return false
-        ed.setPosition({ lineNumber: pending.line, column: 1 })
+        ed.setPosition({ lineNumber: pending.line, column: Math.max(1, pending.col ?? 1) })
         ed.revealLineInCenter(pending.line)
         return true
       } catch (err) {
@@ -1254,6 +1271,44 @@ export function CodeWorkspace() {
     [openFile, resolveAbsFor, applyPendingReveal]
   )
 
+  const handleOpenAtLocation = useCallback(
+    (absPath: string, line: number, col?: number) => {
+      const safeLine = Math.max(1, line)
+      const safeCol = Math.max(1, col ?? 1)
+      pendingReveal.current = { path: absPath, line: safeLine, col: safeCol }
+      const ed = editorRef.current
+      if (ed && activePathRef.current === absPath && activeTab === 'file') {
+        applyPendingReveal(ed)
+      }
+      void openFile(absPath)
+    },
+    [openFile, applyPendingReveal, activeTab]
+  )
+
+  const handleActivityClick = useCallback(
+    (id: 'explorer' | 'search' | 'git' | 'territory') => {
+      // Source Control and Agent Territory live inside the Code Editor pane —
+      // clicking their Activity Bar buttons links directly to those editor tabs
+      // without replacing the Explorer/Search sidebar.
+      if (id === 'git') {
+        setActiveTab((cur) => (cur === 'git' ? 'file' : 'git'))
+        void loadGitStatus()
+        return
+      }
+      if (id === 'territory') {
+        setActiveTab((cur) => (cur === 'territory' ? 'file' : 'territory'))
+        return
+      }
+      if (sidebarVisible && sidebarView === id) {
+        setSidebarVisible(false)
+        return
+      }
+      setSidebarView(id)
+      setSidebarVisible(true)
+    },
+    [sidebarVisible, sidebarView, loadGitStatus]
+  )
+
   // The past code sessions (for the Migrate action).
   const loadCodeSessions = useCallback(async () => {
     if (!hasBridge || typeof codexa.listSessions !== 'function') return
@@ -1266,9 +1321,19 @@ export function CodeWorkspace() {
   }, [])
 
   useEffect(() => {
+    void loadCodeSessions()
+  }, [loadCodeSessions, shownSessionId])
+
+  useEffect(() => {
     if (!sessionsOpen) return
     void loadCodeSessions()
   }, [sessionsOpen, loadCodeSessions])
+
+  useEffect(() => {
+    if (!hasBridge) return
+    const unsubDeleted = codexa.onSessionDeleted(() => void loadCodeSessions())
+    return () => unsubDeleted()
+  }, [loadCodeSessions])
 
   /**
    * Migrate a past session into the working session: the backend digests that
@@ -1556,29 +1621,31 @@ export function CodeWorkspace() {
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
+      if (!viewRef.current || viewRef.current.getClientRects().length === 0) return
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
-        // The Code view stays mounted (hidden) while another view is shown, so
-        // this listener used to save the code file on a Ctrl+S pressed in the
-        // dashboard or Settings. Only act while the view is actually visible.
-        if (!viewRef.current || viewRef.current.getClientRects().length === 0) return
         e.preventDefault()
         if (e.shiftKey) void saveAllFiles()
         else void saveFile()
+      } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault()
+        setSidebarView('search')
+        setSidebarVisible(true)
       }
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
   }, [saveFile, saveAllFiles])
 
-  const sendToCode = (text: string, ctx?: { webSearch?: boolean }, attachments?: import('@shared/ipc').ChatAttachment[]) => {
+  const sendToCode = (
+    text: string,
+    ctx?: { webSearch?: boolean; mode?: import('@shared/team').CodeExecMode },
+    attachments?: import('@shared/ipc').ChatAttachment[]
+  ) => {
     if (!hasBridge) return
     const finalText = ctx?.webSearch ? `Use web search to answer this: ${text}` : text
-    // The REAL reason matters: an unsupported attachment (a video, an audio
-    // file) is rejected by the gateway with a precise message, and the generic
-    // toast threw it away — the user lost their prompt and was told only that
-    // the send failed.
+    const mode = ctx?.mode === 'collaborative' ? 'collaborative' : 'default'
     void codexa
-      .sendTaskToWorkspace('code', finalText, attachments)
+      .sendTaskToWorkspace('code', finalText, attachments, { mode })
       .catch((err: unknown) => pushToast(`Failed to send: ${errorText(err, 'unknown error')}`, 'error', 7000))
   }
 
@@ -1596,9 +1663,12 @@ export function CodeWorkspace() {
   useEffect(() => {
     if (!hasBridge) return
     return codexa.onSessionCreated((id) => {
-      if (parseSessionWorkspace(id) === 'code') clear()
+      if (parseSessionWorkspace(id) === 'code') {
+        clear()
+        void loadCodeSessions()
+      }
     })
-  }, [clear])
+  }, [clear, loadCodeSessions])
 
   // Resume the last ACTIVE code session after a restart (issue 4: every
   // workspace should reopen what the user was working in, not a blank chat).
@@ -1644,7 +1714,7 @@ export function CodeWorkspace() {
   }, [gitStatus, persistWorkspaceState])
   useEffect(() => {
     persistWorkspaceState((doc) => {
-      doc.layout.panels.sidebarView = sidebarView
+      doc.layout.panels.sidebarView = sidebarView === 'territory' ? 'explorer' : sidebarView
     })
   }, [sidebarView, persistWorkspaceState])
   // Persist panel visibility whenever the rail/sidebar/agent/terminal toggle.
@@ -1684,7 +1754,7 @@ export function CodeWorkspace() {
     const onMove = (ev: MouseEvent) => {
       const dx = ev.clientX - startX
       if (which === 'agent') {
-        latestW = clampW(startAgent + dx, 260, 620)
+        latestW = clampW(startAgent - dx, 260, 620)
         if (container) {
           if (rafId !== null) cancelAnimationFrame(rafId)
           rafId = requestAnimationFrame(() => {
@@ -1740,6 +1810,27 @@ export function CodeWorkspace() {
     void refreshGitState()
   }, [refreshTree, refreshGitState])
 
+  const breadcrumbs = useMemo(() => {
+    if (!activePath) return [] as Array<{ label: string; fullPath: string; isFile: boolean }>
+    const normRoot = root ? root.replace(/[\\/]+$/, '') : null
+    let rel = activePath
+    const items: Array<{ label: string; fullPath: string; isFile: boolean }> = []
+    if (normRoot && (activePath === normRoot || activePath.startsWith(`${normRoot}/`) || activePath.startsWith(`${normRoot}\\`))) {
+      items.push({ label: basename(normRoot), fullPath: normRoot, isFile: false })
+      rel = activePath.slice(normRoot.length).replace(/^[\\/]+/, '')
+    }
+    const parts = rel.split(/[\\/]+/).filter(Boolean)
+    let acc = normRoot && items.length > 0 ? normRoot : ''
+    parts.forEach((seg, idx) => {
+      acc = acc ? `${acc}/${seg}` : `/${seg}`
+      items.push({ label: seg, fullPath: acc, isFile: idx === parts.length - 1 })
+    })
+    return items
+  }, [activePath, root])
+
+  const gitChangedCount = gitStatus?.isRepo ? gitStatus.files.length : 0
+  const recentSessionTabs = useMemo(() => codeSessions.slice(0, 4), [codeSessions])
+
   return (
     <div
       ref={viewRef}
@@ -1754,14 +1845,56 @@ export function CodeWorkspace() {
         .join(' ')}
       style={{ ['--code-agent-w' as string]: `${agentW}px`, ['--code-tree-w' as string]: `${treeW}px` }}
     >
-      <div className="cdx-code__rail">
-        <ActivityRail
-          active={sidebarView}
-          onSelect={(view) => setSidebarView(view)}
-          problemsCount={problemsCount}
-          onOpenSettings={() => window.dispatchEvent(new CustomEvent('codexa:goto-settings'))}
-        />
-      </div>
+
+      <nav className="cdx-code__actbar" aria-label="Workspace activity bar">
+        <button
+          type="button"
+          className={`cdx-code__actbtn ${sidebarVisible && sidebarView === 'explorer' ? 'active' : ''}`}
+          onClick={() => handleActivityClick('explorer')}
+          title="Explorer"
+          aria-label="Explorer"
+          aria-pressed={sidebarVisible && sidebarView === 'explorer'}
+        >
+          <Files size={18} />
+        </button>
+        <button
+          type="button"
+          className={`cdx-code__actbtn ${sidebarVisible && sidebarView === 'search' ? 'active' : ''}`}
+          onClick={() => handleActivityClick('search')}
+          title="Search (Ctrl+Shift+F)"
+          aria-label="Global Search"
+          aria-pressed={sidebarVisible && sidebarView === 'search'}
+        >
+          <Search size={18} />
+        </button>
+        <button
+          type="button"
+          className={`cdx-code__actbtn ${activeTab === 'git' ? 'active' : ''}`}
+          onClick={() => handleActivityClick('git')}
+          title={`Source Control${gitChangedCount > 0 ? ` (${gitChangedCount} changed)` : ''}`}
+          aria-label="Source Control"
+          aria-pressed={activeTab === 'git'}
+        >
+          <GitBranch size={18} />
+          {gitChangedCount > 0 && (
+            <span className="cdx-code__actbadge">{gitChangedCount > 99 ? '99+' : gitChangedCount}</span>
+          )}
+        </button>
+        <button
+          type="button"
+          className={`cdx-code__actbtn ${activeTab === 'territory' ? 'active' : ''}`}
+          onClick={() => handleActivityClick('territory')}
+          title={`Agent Territory${codeTeamCount > 0 ? ` (${codeTeamCount})` : ''}`}
+          aria-label="Agent Territory"
+          aria-pressed={activeTab === 'territory'}
+        >
+          <Users size={18} />
+          {codeTeamCount > 0 && (
+            <span className="cdx-code__actbadge">{codeTeamCount > 99 ? '99+' : codeTeamCount}</span>
+          )}
+        </button>
+      </nav>
+
       <aside className="cdx-code__sidebar">
         <div className="cdx-code__sidebar-head">
           <span className="cdx-code__sidebar-title">
@@ -1773,23 +1906,53 @@ export function CodeWorkspace() {
                 ? 'Source Control'
                 : sidebarView === 'search'
                   ? 'Search'
-                  : sidebarView === 'problems'
-                    ? 'Problems'
-                    : sidebarView === 'devices'
-                      ? 'Devices'
-                      : sidebarView === 'extensions'
-                        ? 'Extensions'
-                        : 'Agent'}
+                  : sidebarView === 'territory'
+                    ? 'Agent Territory'
+                    : sidebarView === 'problems'
+                      ? 'Problems'
+                      : sidebarView === 'devices'
+                        ? 'Devices'
+                        : sidebarView === 'extensions'
+                          ? 'Extensions'
+                          : 'Agent'}
           </span>
           <div className="cdx-code__sidebar-actions">
-            {/* One NAMED control. Everything else (new file, new folder,
-                refresh, hidden files, details, collapse/expand, the recent
-                projects) lives in the explorer's categorised Actions menu —
-                a row of unlabelled icons ate the sidebar's width and said
-                nothing about what they did. */}
-            <Button size="xs" variant="outline" onClick={() => void openProject()} title="Open another folder">
-              Open folder
-            </Button>
+            {sidebarView === 'explorer' && root && (
+              <>
+                <button
+                  type="button"
+                  className="cdx-code__icon-btn"
+                  onClick={() => explorerRef.current?.newFile()}
+                  title="New File"
+                  aria-label="New File"
+                >
+                  <FilePlus size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="cdx-code__icon-btn"
+                  onClick={() => explorerRef.current?.newFolder()}
+                  title="New Folder"
+                  aria-label="New Folder"
+                >
+                  <FolderPlus size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="cdx-code__icon-btn"
+                  onClick={() => explorerRef.current?.refresh()}
+                  title="Refresh Explorer"
+                  aria-label="Refresh Explorer"
+                >
+                  <RefreshCw size={12} />
+                </button>
+              </>
+            )}
+            {sidebarView === 'explorer' && (
+              <Button size="xs" variant="outline" onClick={() => void openProject()} title="Open another folder">
+                Open
+              </Button>
+            )}
           </div>
         </div>
         {sidebarView === 'explorer' ? (
@@ -1797,7 +1960,10 @@ export function CodeWorkspace() {
           ref={explorerRef}
           root={root}
           activePath={activePath}
+          gitStatusMap={gitStatusMap}
+          hideHeader
           onOpenFile={(p) => void openFile(p)}
+          onOpenInViewer={(p) => { if (hasBridge) void codexa.openWorkspaceFile('code', p) }}
           onRenamed={handleRenamed}
           recents={recents}
           onOpenRecent={(dir) => void reopenProject(dir)}
@@ -1828,26 +1994,15 @@ export function CodeWorkspace() {
             ) : null
           }
         />
-      ) : sidebarView === 'git' ? (
-        <GitSidePanel
-          root={root}
-          onViewDiff={(p, s) => void handleViewGitDiff(p, s)}
-          onTreeRefresh={handleGitTreeChanged}
-          onOpenRepo={() => void openProject()}
-          onOpenWorkspace={() => setActiveTab('git')}
-        />
       ) : sidebarView === 'search' ? (
-        <SearchSidePanel
-          query={searchQuery}
-          setQuery={setSearchQuery}
+        <GlobalSearchPanel
+          root={root}
+          onOpenMatch={handleOpenAtLocation}
         />
       ) : sidebarView === 'problems' ? (
         <ProblemsSidePanel
           onCountChange={setProblemsCount}
-          onOpenAt={(path, line) => {
-            pendingReveal.current = { path, line }
-            void openFile(path)
-          }}
+          onOpenAt={(path, line) => handleOpenAtLocation(path, line)}
         />
       ) : sidebarView === 'devices' ? (
         <DevicesSidePanel />
@@ -1860,6 +2015,8 @@ export function CodeWorkspace() {
           ref={explorerRef}
           root={root}
           activePath={activePath}
+          gitStatusMap={gitStatusMap}
+          hideHeader
           onOpenFile={(p) => void openFile(p)}
           onRenamed={handleRenamed}
           recents={recents}
@@ -1897,7 +2054,7 @@ export function CodeWorkspace() {
               onClick={() => void openFile(p)}
               onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void openFile(p) } }}
             >
-              <FileTabIcon path={p} />
+              <FileTypeIcon name={basename(p)} size={13} />
               <span className="cdx-code__tab-name">{basename(p)}</span>
               {dirtyPaths.has(p) && <span className="cdx-code__tab-dirty" aria-label="Unsaved changes" />}
               <button
@@ -1997,8 +2154,8 @@ export function CodeWorkspace() {
               aria-selected={activeTab === 'git'}
               className={`cdx-code__tab cdx-code__tab--browser ${activeTab === 'git' ? 'active' : ''}`}
               onClick={() => { setActiveTab('git'); void loadGitStatus() }}
-              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setActiveTab('git') } }}
-              title={`Git branch: ${gitStatus.branch} (${gitStatus.files.length} changed file${gitStatus.files.length === 1 ? '' : 's'})`}
+              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setActiveTab('git'); void loadGitStatus() } }}
+              title={`Source Control: ${gitStatus.branch} (${gitStatus.files.length} changed file${gitStatus.files.length === 1 ? '' : 's'})`}
             >
               <GitBranch size={12} />
               <span className="cdx-code__tab-name">
@@ -2014,7 +2171,7 @@ export function CodeWorkspace() {
               className={`cdx-code__tab cdx-code__tab--browser ${activeTab === 'territory' ? 'active' : ''}`}
               onClick={() => setActiveTab('territory')}
               onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setActiveTab('territory') } }}
-              title="Agent Territory: the subagent teams working in this project"
+              title="Agent Territory: subagent teams working in this project"
             >
               <Users size={12} />
               <span className="cdx-code__tab-name">Agent Territory ({codeTeamCount})</span>
@@ -2047,19 +2204,70 @@ export function CodeWorkspace() {
         </div>
 
         <div className="cdx-code__editor-head">
-          <span className="cdx-code__filename">
-            {activeTab === 'browser'
-              ? 'Agent Browser'
+          {activeTab === 'file' && activePath && breadcrumbs.length > 0 ? (
+            <nav className="cdx-code__breadcrumbs" aria-label="File breadcrumbs">
+              {breadcrumbs.map((crumb, idx) => (
+                <span key={crumb.fullPath} style={{ display: 'inline-flex', alignItems: 'center', minWidth: 0 }}>
+                  {idx > 0 && <ChevronRight size={12} className="cdx-code__crumb-sep" />}
+                  <button
+                    type="button"
+                    className={`cdx-code__crumb ${crumb.isFile ? 'cdx-code__crumb--current' : ''}`}
+                    title={crumb.fullPath}
+                    onClick={() => {
+                      if (crumb.isFile) {
+                        editorRef.current?.focus()
+                      } else {
+                        setSidebarView('explorer')
+                        setSidebarVisible(true)
+                        revealInFolder(crumb.fullPath)
+                      }
+                    }}
+                  >
+                    {crumb.isFile && <FileTypeIcon name={crumb.label} size={13} />}
+                    <span>{crumb.label}</span>
+                  </button>
+                </span>
+              ))}
+              {dirty && <span className="cdx-code__dirty" aria-label="Unsaved changes" />}
+            </nav>
+          ) : (
+            <span className="cdx-code__filename">
+              {(activeTab === 'git' || activeTab === 'territory') && activePath && (
+                <button
+                  type="button"
+                  className="cdx-code__crumb"
+                  onClick={() => setActiveTab('file')}
+                  title="Return to active code file"
+                >
+                  <ArrowLeft size={12} />
+                  <span>Editor</span>
+                </button>
+              )}
+              {activeTab === 'browser'
+                ? 'Agent Browser'
                 : activeTab === 'git'
-                  ? `Git · ${gitStatus?.branch || 'HEAD'}`
+                  ? `Source Control · ${gitStatus?.branch || 'HEAD'}`
                   : activeTab === 'territory'
                     ? 'Agent Territory'
                     : activeTab === 'diff' && diff
-                    ? `${basename(diff.path)} — agent changes`
-                    : activePath ? basename(activePath) : 'No file'}
-            {activeTab === 'file' && dirty && <span className="cdx-code__dirty" aria-label="Unsaved changes" />}
-          </span>
+                      ? `${basename(diff.path)} — diff`
+                      : 'No file open'}
+            </span>
+          )}
           <div className="cdx-code__editor-actions">
+            {activePath && (
+              <Button
+                size="xs"
+                variant={activeTab === 'files' ? 'solid' : 'ghost'}
+                leading={<Eye size={13} />}
+                onClick={() => {
+                  if (hasBridge) void codexa.openWorkspaceFile('code', activePath)
+                }}
+                title="Open active file in rich viewer"
+              >
+                Preview
+              </Button>
+            )}
             <Button
               size="xs"
               variant={activeTab === 'browser' ? 'solid' : 'ghost'}
@@ -2089,23 +2297,13 @@ export function CodeWorkspace() {
             <Button size="xs" variant="ghost" leading={<Save size={13} />} disabled={activeTab === 'browser' || !activePath || !dirty} onClick={saveFile}>
               Save
             </Button>
-            {/* Tab-strip overflow actions: the batch tab operations live here so
-                the per-tab close buttons are not the only way to manage a
-                dozen agent-opened tabs. Save All is enabled exactly when dirty
-                tabs exist; the close actions confirm per dirty tab inside. */}
             <Button size="xs" variant="ghost" disabled={dirtyCount === 0} onClick={() => void saveAllFiles()} aria-label={`Save all files (${dirtyCount} unsaved)`} title={dirtyCount > 0 ? `Save all (${dirtyCount} unsaved)` : 'Save all (nothing unsaved)'}>
               Save all
-            </Button>
-            <Button size="xs" variant="ghost" disabled={openFiles.length <= 1} onClick={closeOtherFiles} aria-label="Close other tabs" title="Close every tab except the one on screen">
-              Close others
-            </Button>
-            <Button size="xs" variant="ghost" disabled={openFiles.length === 0} onClick={closeAllFiles} aria-label="Close all tabs" title="Close every tab">
-              Close all
             </Button>
           </div>
         </div>
 
-        <div className="cdx-code__editor">
+        <div className="cdx-code__editor" ref={editorWrapRef}>
           {activeTab === 'browser' ? (
             <BrowserView workspace="code" />
           ) : activeTab === 'git' ? (
@@ -2178,7 +2376,12 @@ export function CodeWorkspace() {
                     persistEditorPosition()
                   }, 400)
                 }
-                const subCursor = ed.onDidChangeCursorPosition(() => scheduleSave())
+                const initPos = ed.getPosition()
+                if (initPos) setCursorPos({ line: initPos.lineNumber, col: initPos.column })
+                const subCursor = ed.onDidChangeCursorPosition((ev) => {
+                  setCursorPos({ line: ev.position.lineNumber, col: ev.position.column })
+                  scheduleSave()
+                })
                 const subScroll = ed.onDidScrollChange(() => scheduleSave())
                 ed.onDidDispose(() => {
                   subCursor.dispose()
@@ -2203,7 +2406,7 @@ export function CodeWorkspace() {
                 fontSize: 13.5,
                 lineHeight: 21,
                 letterSpacing: 0.3,
-                minimap: { enabled: true, scale: 1, renderCharacters: false },
+                minimap: { enabled: minimapEnabled, scale: 1, renderCharacters: false },
                 smoothScrolling: true,
                 cursorBlinking: 'smooth',
                 cursorSmoothCaretAnimation: 'on',
@@ -2232,17 +2435,78 @@ export function CodeWorkspace() {
             TerminalTabs' cleanup and kill the backend PTYs, silently
             terminating whatever's running in them (a dev server, `npm install`)
             just because the user hid the panel. */}
-        <div className="cdx-code__terminal" style={showTerminal ? undefined : { display: 'none' }}>
-          <TerminalTabs cwd={root ?? undefined} />
+        <div
+          className={`cdx-code__terminal ${bottomMaximized ? 'cdx-code__terminal--max' : ''}`}
+          style={showTerminal ? undefined : { display: 'none' }}
+        >
+          <BottomWorkbenchDock
+            cwd={root ?? undefined}
+            activeTab={bottomTab}
+            onTabChange={setBottomTab}
+            problems={problems}
+            maximized={bottomMaximized}
+            onToggleMaximize={() => setBottomMaximized((v) => !v)}
+            onClose={() => setShowTerminal(false)}
+            onOpenProblem={(path, line, col) => handleOpenAtLocation(path, line, col)}
+          />
         </div>
 
         <footer className="cdx-code__statusbar">
-          <span className="cdx-code__status-item">{fileLang}</span>
+          {gitStatus?.isRepo && (
+            <button
+              type="button"
+              className="cdx-code__status-btn"
+              onClick={() => {
+                setActiveTab('git')
+                void loadGitStatus()
+              }}
+              title={`Git branch: ${gitStatus.branch}${gitChangedCount > 0 ? ` (${gitChangedCount} changed)` : ''}`}
+            >
+              <GitBranch size={12} />
+              <span>{gitStatus.branch || 'HEAD'}</span>
+              {gitChangedCount > 0 && <span className="cdx-code__status-dirty">*</span>}
+            </button>
+          )}
+          <button
+            type="button"
+            className={`cdx-code__status-btn ${showTerminal && bottomTab === 'problems' ? 'active' : ''}`}
+            onClick={() => {
+              setBottomTab('problems')
+              setShowTerminal(true)
+            }}
+            title={`${errorCount} error${errorCount === 1 ? '' : 's'}, ${warningCount} warning${warningCount === 1 ? '' : 's'} — click to open Problems`}
+          >
+            <span className={errorCount > 0 ? 'cdx-code__status-err' : 'cdx-code__status-muted'}>
+              <XCircle size={12} />
+              {errorCount}
+            </span>
+            <span className={warningCount > 0 ? 'cdx-code__status-warn' : 'cdx-code__status-muted'}>
+              <AlertTriangle size={12} />
+              {warningCount}
+            </span>
+          </button>
+          <span className="cdx-code__status-sep" aria-hidden="true" />
           <span className="cdx-code__status-item" title={`${openFiles.length} open tabs · ${dirtyCount} with unsaved edits`}>
             {openFiles.length} open{dirtyCount > 0 ? ` · ${dirtyCount} unsaved` : ''}
           </span>
           <span className="cdx-code__status-spacer" />
-          <span className="cdx-code__status-item">{root ? basename(root) : 'no workspace'}</span>
+          {activePath && activeTab === 'file' && (
+            <span className="cdx-code__status-item" title="Cursor position">
+              Ln {cursorPos.line}, Col {cursorPos.col}
+            </span>
+          )}
+          <span className="cdx-code__status-item cdx-code__status-item--hide-sm">UTF-8</span>
+          <span className="cdx-code__status-item">{fileLang}</span>
+          <span className="cdx-code__status-sep" aria-hidden="true" />
+          <button
+            type="button"
+            className={`cdx-code__status-btn ${showTerminal ? 'active' : ''}`}
+            onClick={() => setShowTerminal((v) => !v)}
+            title={showTerminal ? 'Hide bottom panel' : 'Show bottom panel'}
+            aria-label="Toggle bottom panel"
+          >
+            <TerminalSquare size={12} />
+          </button>
           <LayoutMenu
             preset={layoutPreset}
             onApplyPreset={applyLayoutPreset}
@@ -2268,27 +2532,56 @@ export function CodeWorkspace() {
         <SubagentFocusSwitch workspace="code" onOpenFile={revealAgentFile} onShowDiff={showAgentDiff}>
         <header className="cdx-code__agent-head">
           <Bot size={14} />
-          <span>Agent</span>
-          <span className="cdx-code__agent-head-spacer" />
-          <button
-            type="button"
-            className={`cdx-code__agent-sessions-btn ${sessionsOpen ? 'active' : ''}`}
-            onClick={() => setSessionsOpen((v) => !v)}
-            aria-label="Session list"
-            aria-expanded={sessionsOpen}
-            title="Past sessions — open one to continue it, or migrate one into this session's context"
-          >
-            <History size={14} />
-          </button>
-          <button
-            type="button"
-            className="cdx-code__agent-newchat"
-            onClick={newCodeChat}
-            aria-label="New chat"
-            title="New chat — reset the code agent's context"
-          >
-            <Plus size={14} />
-          </button>
+          <div className="cdx-code__session-tabs" role="tablist" aria-label="Agent sessions">
+            {recentSessionTabs.length > 0 ? (
+              recentSessionTabs.map((s) => {
+                const isActive = s.id === shownSessionId
+                return (
+                  <button
+                    key={s.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    disabled={restoringSession === s.id}
+                    className={`cdx-code__session-tab ${isActive ? 'active' : ''}`}
+                    onClick={() => {
+                      if (!isActive) void openSession(s)
+                    }}
+                    title={s.title || 'Untitled session'}
+                  >
+                    <span className="cdx-code__session-tab-label">
+                      {restoringSession === s.id ? 'Opening…' : s.title || 'Untitled'}
+                    </span>
+                  </button>
+                )
+              })
+            ) : (
+              <span className="cdx-code__session-tab active">
+                <span className="cdx-code__session-tab-label">Agent</span>
+              </span>
+            )}
+          </div>
+          <div className="cdx-code__agent-head-actions">
+            <button
+              type="button"
+              className="cdx-code__agent-newchat"
+              onClick={newCodeChat}
+              aria-label="New session"
+              title="New session — start a fresh code agent chat"
+            >
+              <Plus size={14} />
+            </button>
+            <button
+              type="button"
+              className={`cdx-code__agent-sessions-btn ${sessionsOpen ? 'active' : ''}`}
+              onClick={() => setSessionsOpen((v) => !v)}
+              aria-label="Session history"
+              aria-expanded={sessionsOpen}
+              title="Session history — open or migrate past sessions"
+            >
+              <History size={14} />
+            </button>
+          </div>
           {sessionsOpen && (
             <div className="cdx-code__sessions" role="menu" aria-label="Past sessions">
               <div className="cdx-code__sessions-head">Past sessions</div>
@@ -2388,12 +2681,5 @@ export function CodeWorkspace() {
 
 
 
-/** The icon on an editor tab — a media file shows its kind, not a generic page. */
-function FileTabIcon({ path }: { path: string }) {
-  const kind = mediaKindForPath(path)
-  if (kind === 'image') return <ImageIcon size={12} />
-  if (kind === 'video') return <Video size={12} />
-  if (kind === 'audio') return <Music size={12} />
-  return <FileIcon size={12} />
-}
+
 

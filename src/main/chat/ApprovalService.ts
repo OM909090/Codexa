@@ -1,7 +1,15 @@
 import { createLogger, logEvent } from '@shared/logger'
 import type { ToolApprovalRequest } from '@shared/ipc'
 import { autonomyFor, type WorkspaceId } from '@shared/types'
+import { isOwnerPrivilegedInput } from '@shared/waMaster'
 import type { IApprovalService, IEventBus } from '../contracts'
+
+export interface ApprovalContext {
+  ownerPrivileged?: boolean
+  conversationId?: string
+  scope?: string
+  ownerRelay?: boolean
+}
 
 const log = createLogger('chat:approval')
 
@@ -63,7 +71,11 @@ export class ApprovalService implements IApprovalService {
     private readonly isFullAccess?: (ws: WorkspaceId) => boolean
   ) {}
 
-  request(req: ToolApprovalRequest, signal?: AbortSignal): Promise<boolean> {
+  request(
+    req: ToolApprovalRequest & ApprovalContext,
+    signal?: AbortSignal,
+    context?: ApprovalContext
+  ): Promise<boolean> {
     // A non-destructive tool never needs a gate anywhere. Honor a cancel that
     // landed before this resolved so an aborted task never still auto-approves.
     if (!req.destructive) return Promise.resolve(!signal?.aborted)
@@ -72,9 +84,19 @@ export class ApprovalService implements IApprovalService {
     // resolves to 'deny' rather than falling through to the permissive branch.
     const autonomy = autonomyFor(req.workspace)
 
-    if (autonomy === 'deny') {
-      // Third-party-driven surface. Refuse, loudly and traceably — this is a
-      // security event, not routine flow control.
+    const ownerPrivileged =
+      context?.ownerPrivileged === true ||
+      req.ownerPrivileged === true ||
+      isOwnerPrivilegedInput({
+        __workspace: req.workspace,
+        __conversationId: context?.conversationId ?? req.conversationId ?? req.toolInput?.__conversationId,
+        __scope: context?.scope ?? req.scope ?? req.toolInput?.__scope,
+        __ownerRelay: context?.ownerRelay ?? req.ownerRelay ?? req.toolInput?.__ownerRelay
+      })
+
+    if (autonomy === 'deny' || (req.workspace === 'whatsapp' && !ownerPrivileged)) {
+      // Third-party-driven surface (or non-privileged external WhatsApp contact).
+      // Refuse, loudly and traceably — this is a security event, not routine flow control.
       log.warn(
         `refused destructive tool "${req.toolName}" in third-party workspace "${req.workspace}" — no owner is present to approve it`
       )
@@ -87,11 +109,16 @@ export class ApprovalService implements IApprovalService {
       return Promise.resolve(false)
     }
 
-    if (autonomy === 'owner') {
-      // The owner's own bridge, no UI to prompt in. Allowed by design, but
-      // recorded so a destructive action taken with no human in the loop is
-      // never invisible after the fact.
-      logEvent('approval', 'auto_owner_channel', { workspace: req.workspace, tool: req.toolName, taskId: req.taskId })
+    if (autonomy === 'owner' && (req.workspace !== 'whatsapp' || ownerPrivileged)) {
+      // The owner's own bridge (e.g. telegram) or an owner-privileged WhatsApp
+      // master/relay turn, no UI to prompt in. Allowed by design, and recorded
+      // so a destructive action taken with no human in the loop is never invisible.
+      logEvent('approval', 'auto_owner_channel', {
+        workspace: req.workspace,
+        tool: req.toolName,
+        taskId: req.taskId,
+        ...(req.workspace === 'whatsapp' ? { ownerPrivileged: true } : {})
+      })
       return Promise.resolve(!signal?.aborted)
     }
 

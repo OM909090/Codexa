@@ -1,21 +1,10 @@
 import { watch, type FSWatcher } from 'node:fs'
 import { join } from 'node:path'
+import { EXPLORER_SKIP_DIRS as IGNORED_SEGMENTS } from '@shared/fileTree'
 import { createLogger } from '@shared/logger'
 import type { IEventBus } from '../contracts'
 
 const log = createLogger('services:filewatch')
-
-/**
- * Directories whose contents are never interesting to the explorer — the same
- * skip-list the tree walker uses. A recursive watcher fires for EVERY write
- * inside `node_modules`, so without this filter a single `npm install` would
- * flood the renderer with thousands of change events.
- */
-const IGNORED_SEGMENTS = new Set([
-  'node_modules', '.git', '.hg', '.svn',
-  '.venv', '.venv-kokoro', 'venv', '__pycache__',
-  'out', 'dist', 'build', 'target', '.next', '.turbo', '.cache', 'coverage'
-])
 
 /**
  * Watches a project root for changes made OUTSIDE the app's own file tools —
@@ -33,16 +22,21 @@ const IGNORED_SEGMENTS = new Set([
  */
 export class FileWatcher {
   private readonly watchers = new Map<string, FSWatcher>()
+  private readonly refCounts = new Map<string, number>()
 
   constructor(private readonly bus: IEventBus) {}
 
-  /** Start watching `root` (idempotent — watching the same root twice is a no-op). */
+  /** Start watching `root` (ref-counted — multiple holders share one OS watcher). */
   watch(root: string): void {
-    if (this.watchers.has(root)) return
+    if (this.watchers.has(root)) {
+      this.refCounts.set(root, (this.refCounts.get(root) ?? 1) + 1)
+      return
+    }
     try {
       const watcher = this.createWatcher(root, true)
       if (!watcher) return
       this.watchers.set(root, watcher)
+      this.refCounts.set(root, 1)
     } catch (err) {
       // A recursive watch is unsupported on some platform/runtime combinations.
       // Fall back to a root-level watch: it still catches files created or
@@ -50,17 +44,26 @@ export class FileWatcher {
       log.warn('recursive watch unavailable, falling back to root-level watch:', root, err)
       try {
         const watcher = this.createWatcher(root, false)
-        if (watcher) this.watchers.set(root, watcher)
+        if (watcher) {
+          this.watchers.set(root, watcher)
+          this.refCounts.set(root, 1)
+        }
       } catch (err2) {
         log.warn('could not watch root:', root, err2)
       }
     }
   }
 
-  /** Stop watching `root`. */
+  /** Release one watch reference on `root`; closes the OS watcher only at 0. */
   unwatch(root: string): void {
     const watcher = this.watchers.get(root)
     if (!watcher) return
+    const next = (this.refCounts.get(root) ?? 1) - 1
+    if (next > 0) {
+      this.refCounts.set(root, next)
+      return
+    }
+    this.refCounts.delete(root)
     this.watchers.delete(root)
     try {
       watcher.close()
@@ -69,9 +72,17 @@ export class FileWatcher {
     }
   }
 
-  /** Stop every watcher (app shutdown). */
+  /** Stop every watcher unconditionally (app shutdown). */
   dispose(): void {
-    for (const root of [...this.watchers.keys()]) this.unwatch(root)
+    this.refCounts.clear()
+    for (const [root, watcher] of this.watchers.entries()) {
+      try {
+        watcher.close()
+      } catch (err) {
+        log.warn('could not close watcher for', root, err)
+      }
+    }
+    this.watchers.clear()
   }
 
   private createWatcher(root: string, recursive: boolean): FSWatcher | null {

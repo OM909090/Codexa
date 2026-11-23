@@ -377,7 +377,7 @@ export class AgentCommService implements IAgentCommService {
     // leak into session B of the same workspace.
     const targetConversation = toSession ?? effectiveToConversation ?? ''
     const targetKey = `${toWorkspace}#${targetConversation}`
-    const sourceKey = `${input.fromWorkspace}#`
+    const sourceKey = `${input.fromWorkspace}#${fromConversation ?? ''}`
     // Self-relay guard: still block "same workspace, no explicit destination", but
     // ALLOW an explicit cross-session relay within one workspace (session A → B is
     // legitimate and lands in B's own scope, not the sender's).
@@ -772,6 +772,16 @@ export class AgentCommService implements IAgentCommService {
         return this.settle(base, 'failed', { error: admission.error })
       }
       const relayId = admission.relay.id
+      // Register reply origin so the contact's later reply routes back to the
+      // originating workspace under Master Gateway (mirroring direct dispatch).
+      if (job.expectReply && job.toConversation?.includes('@')) {
+        this.rememberReplyOrigin('whatsapp', job.toConversation, {
+          fromWorkspace: job.fromWorkspace,
+          relayId: id,
+          at: Date.now(),
+          ...(job.fromConversation ? { fromConversation: job.fromConversation } : {})
+        })
+      }
       void admission.finished
         .then((relay) => {
           if (relay.status === 'completed') {

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { COMPACTION_NOTICE_PREFIX, agentEventIsForShownSession, parseSessionWorkspace, type AgentEvent, type WorkspaceId } from '@shared/types'
 import type { SessionMessage } from '@shared/ipc'
+import { WA_MASTER_CONVERSATION_ID } from '@shared/waMaster'
 import { codexa, hasBridge } from '../lib/api'
 import { buildRestored, type TimelineItem, type TimelineTask } from '../lib/restoreTimeline'
 
@@ -115,6 +116,28 @@ export function useAgentStream(scope?: WorkspaceId, opts?: AgentStreamOptions) {
       // dropped rather than rendered as the owner's: `parseSessionWorkspace` fails
       // closed now, and an unscoped view has no basis to claim it.
       if (!ws) return
+      if (ws === 'whatsapp') {
+        const isMaster = sessionId === WA_MASTER_CONVERSATION_ID || sessionId.startsWith('ws:wa-master-')
+        const restored = buildRestored(
+          messages as SessionMessage[],
+          ws,
+          () => `r${++seq.current}`,
+          isMaster ? WA_MASTER_CONVERSATION_ID : undefined
+        )
+        if (isMaster) {
+          setTasks((prev) => [
+            ...prev.filter((t) => t.conversationId !== WA_MASTER_CONVERSATION_ID),
+            ...restored
+          ])
+        } else {
+          // Preserve wa-master tasks when an unrelated WhatsApp contact session history arrives.
+          setTasks((prev) => [
+            ...prev.filter((t) => t.conversationId === WA_MASTER_CONVERSATION_ID),
+            ...restored
+          ])
+        }
+        return
+      }
       shownSessionId.current = sessionId
       lastTextId.current = {}
       lastThinkId.current = {}
@@ -143,7 +166,9 @@ export function useAgentStream(scope?: WorkspaceId, opts?: AgentStreamOptions) {
     return codexa.onSessionDeleted((sessionId) => {
       if (pinnedRef.current) return
       if (scope && parseSessionWorkspace(sessionId) !== scope) return
-      if (shownSessionId.current && sessionId !== shownSessionId.current) return
+      if (!shownSessionId.current || sessionId !== shownSessionId.current) return
+      droppedTurns.current = 0
+      hiddenTasks.current.clear()
       shownSessionId.current = null
       lastTextId.current = {}
       lastThinkId.current = {}
@@ -207,9 +232,11 @@ export function useAgentStream(scope?: WorkspaceId, opts?: AgentStreamOptions) {
       // Node, where importing this hook would pull in `window`).
       // A pinned timeline admits ONLY its own session's events (no fail-open: an
       // unstamped event must not paint into a subagent's transcript).
+      const isWaMasterEvent =
+        e.workspace === 'whatsapp' && 'conversationId' in e && e.conversationId === WA_MASTER_CONVERSATION_ID
       const admitted = pinnedRef.current
         ? e.sessionId !== undefined && e.sessionId === shownSessionId.current
-        : agentEventIsForShownSession(e.sessionId, shownSessionId.current)
+        : isWaMasterEvent || agentEventIsForShownSession(e.sessionId, shownSessionId.current)
       if (!admitted) return
 
       // A MIGRATED session's handover. It is a WORKSPACE-level event (no task),
@@ -367,13 +394,30 @@ export function useAgentStream(scope?: WorkspaceId, opts?: AgentStreamOptions) {
             // follows starts a fresh item BELOW the deck.
             lastTextId.current[e.taskId] = ''
             lastThinkId.current[e.taskId] = ''
-            {
-              const last = task.items[task.items.length - 1]
-              if (last && last.kind === 'media') {
-                task.items = [...task.items.slice(0, -1), { ...last, media: [...last.media, ...e.media] }]
-              } else {
-                task.items = [...task.items, { id: nextId(), kind: 'media', media: e.media }]
-              }
+            const tItems = task.items
+            // CONSECUTIVE posts merge into ONE deck: six pictures in a turn
+            // are six tiles of a set, not six separate blocks stacked down the
+            // transcript. The hidden successful post_media tool rows between two
+            // posts are TOLERATED (they render as nothing), so a turn of N posts
+            // from N separate tool calls lands as ONE grid instead of N stacked
+            // single-image decks. Anything else between the posts breaks the merge,
+            // so the narration that follows starts a fresh item BELOW the deck.
+            let anchorIdx = tItems.length - 1
+            while (anchorIdx >= 0) {
+              const it = tItems[anchorIdx]
+              if (!it || it.kind !== 'tool') break
+              if (!(it.name === 'post_media' && !it.isError)) break
+              anchorIdx--
+            }
+            const anchor = anchorIdx >= 0 ? tItems[anchorIdx] : undefined
+            if (anchor && anchor.kind === 'media') {
+              task.items = [
+                ...tItems.slice(0, anchorIdx),
+                { ...anchor, media: [...anchor.media, ...e.media] },
+                ...tItems.slice(anchorIdx + 1)
+              ]
+            } else {
+              task.items = [...tItems, { id: nextId(), kind: 'media', media: e.media }]
             }
             break
           case 'diff':

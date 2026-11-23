@@ -116,25 +116,27 @@ function htmlToText(html: string): string {
  * `results` array is common, and reads to the user as "web search is broken /
  * returns nothing".
  *
- * Live-probed 2026-09-27 against the local container (representative queries:
- * "rust async traits", "python asyncio", "latest AI news", "python docker"):
- *   WORKING — bing (~10 hits/page, ~0.3-0.6s), yandex (~10/page, ~0.7-1.8s,
- *     also pages well to pageno 2-3), yep (~20/page, ~0.7s, single page only).
- *     Combined "bing,yandex,yep" returns 20-40 hits on page 1 in ~1.5-2.2s.
- *   DEAD (0 hits, CAPTCHA/rate-limit/access-denied/timeout) — google,
- *     duckduckgo, brave, startpage, qwant, mojeek, yahoo, marginalia,
- *     swisscows, etools, gigablast, seznam. Wikipedia only answers trivial
- *     queries ("test").
+ * Live-probed 2026-11-17 against the local container (full sweep of the general /
+ * images / videos / news engines):
+ *   WORKING — yandex (~10 hits/page, ~0.75s, pages well, also 30 image hits),
+ *     mwmbl (~80/page), sogou (~5), naver (~15), fynd (~10), searchch (~10).
+ *     Media verticals that work: yandex images, quark images, pexels, bing/ddg
+ *     videos, youtube, dailymotion, bing news, ddg news.
+ *   SILENTLY EMPTY from 2026-11 (HTTP 200, `results: []`, no error — the worst
+ *     kind) — bing. It answered instantly with nothing for every query probed,
+ *     so pinning unpinned queries to bing made every search read as garbage.
+ *   DEAD (0 hits, CAPTCHA/rate-limit/access-denied/timeout) — google, google
+ *     images/news/videos, duckduckgo (general; ddg NEWS works), brave, startpage,
+ *     qwant, mojeek, yahoo, seznam, wiby, dogpile, fireball, fastbot, zapmeta,
+ *     presearch, reuters, yep.
  * Working verticals (pass via `engines`/`categories`, unaffected): github,
- * stackoverflow, youtube, npm, docker hub, bing news, reuters, wikinews,
- * semantic scholar, pubmed. Note duckduckgo NEWS works even though duckduckgo
- * general is dead — so `categories: "news"` is still worth passing through.
+ * stackoverflow, youtube, npm, docker hub, wikinews, semantic scholar, pubmed.
  *
  * A deliberate engine choice (opts.engines / cfg.engines set) is always
  * respected and never overridden — this set applies only when the query is
  * unpinned, or to RECOVER an empty result.
  */
-const RELIABLE_FALLBACK_ENGINES = 'bing'
+const RELIABLE_FALLBACK_ENGINES = 'yandex'
 /** Engines used for the primary pass of an unpinned query — identical to the
  *  fallback set: there is no point spending a round-trip on SearXNG's default
  *  routing when live probes show it returns empty for most queries. */
@@ -581,8 +583,12 @@ function formatHits(query: string, hits: SearchHit[]): string {
     const metaLine = meta.length ? `\n   📎 ${meta.join('  ·  ')}` : ''
     // The small PREVIEW (for the result card) and the FULL image (for posting
     // into the chat) are separate URLs: the image engines give both, and the
-    // preview is far too small to be worth showing.
-    const thumbLine = h.thumbnail ? `\n   🖼️ Preview: ${h.thumbnail}` : ''
+    // preview is far too small to be worth showing. When an image engine sends
+    // no preview thumbnail at all (`"thumbnail": ""` is treated as absent), the
+    // full-size image doubles as the card preview — otherwise image results
+    // rendered as a "no picture" placeholder even though the engine sent one.
+    const preview = h.thumbnail || h.image
+    const thumbLine = preview ? `\n   🖼️ Preview: ${preview}` : ''
     const imageLine = h.image && h.image !== h.thumbnail ? `\n   📷 Image: ${h.image}` : ''
     const snip = h.snippet ? `\n   ${h.snippet.slice(0, 320)}` : ''
     return `${i + 1}. **${h.title}**${metaLine}\n   🔗 ${h.url}${thumbLine}${imageLine}${snip}`
@@ -719,13 +725,16 @@ async function tryCrawl4ai(
   const base = (cfg.extractEndpoint || '').trim().replace(/\/+$/, '')
   if (!base) return null // no extractor configured
 
-  let hostname: string
+  let parsedUrl: URL
   try {
-    hostname = new URL(url).hostname
+    parsedUrl = new URL(url)
   } catch {
     throw new SafeFetchError(`invalid URL: ${url}`, 'input')
   }
-  await assertPublicHost(hostname)
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    throw new SafeFetchError(`unsupported protocol "${parsedUrl.protocol}" for ${url} — only http: and https: are allowed`, 'protocol')
+  }
+  await assertPublicHost(parsedUrl.hostname)
 
   try {
     if (signal.aborted) return null

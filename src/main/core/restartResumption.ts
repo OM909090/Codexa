@@ -55,8 +55,8 @@ export function loadAndClearRestartCheckpoint(): RestartResumptionEntry[] {
     log.warn('Failed to read restart checkpoint:', err)
     try {
       if (existsSync(filePath)) unlinkSync(filePath)
-    } catch {
-      /* ignore */
+    } catch (unlinkErr) {
+      log.debug('Failed to remove corrupt restart checkpoint:', unlinkErr)
     }
     return []
   }

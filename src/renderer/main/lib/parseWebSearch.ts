@@ -18,6 +18,8 @@ export interface WebHit {
   date?: string
   /** The result's snippet text. */
   snippet?: string
+  /** The category the engine tagged this hit with (`images`, `videos`, `news`, `general`…), read off the 📎 meta line. */
+  category?: string
 }
 
 /** Per-query result block parsed from a parallel_web_search result. */
@@ -143,13 +145,15 @@ export function parseWebSearchResult(text: string | undefined): WebQueryResult[]
       last.image = image[1] ?? ''
       continue
     }
-    // The meta line — `📎 2026-09-27 · bing · [images]` — carries the date and
-    // the engine. It used to be mistaken for the SNIPPET (a result with no
-    // date had nothing else to fall through to), so the card showed
-    // "bing images · [images]" where the description should be.
+    // The meta line — `📎 2026-09-27 · bing · [images]` — carries the date,
+    // the engine and the CATEGORY. It used to be mistaken for the SNIPPET (a
+    // result with no date had nothing else to fall through to), so the card
+    // showed "bing images · [images]" where the description should be.
     if (trimmed.startsWith('📎')) {
       const date = dateRe.exec(trimmed)
       if (date) last.date = date[1] ?? ''
+      const cat = /\[([a-z][a-z0-9_ -]{0,20})\]/.exec(trimmed)
+      if (cat) last.category = cat[1] ?? ''
       continue
     }
     // Anything else on its own line under a hit is its snippet.

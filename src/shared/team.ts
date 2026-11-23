@@ -1,23 +1,85 @@
 import type { WorkspaceId } from './types'
 
 /**
- * SUBAGENT TEAMS — the shared contract between the TeamService (main), its tools,
- * and every renderer surface (launch card, read-only drill-in, Agent Territory).
+ * SUBAGENT TEAMS & COLLABORATIVE MODE — the shared contract between TeamService (main),
+ * CollaborativeController, its tools, and every renderer surface (Composer mode picker,
+ * launch card, read-only drill-in, Agent Territory).
  *
- * A team is launched by one parent ("orchestrator") run with `spawn_subagents`.
- * Its coordination lives on disk, inside the parent session's own data area:
+ * A team is launched by one parent ("orchestrator") run with `spawn_subagents` or
+ * `launch_collaborative_team`. Its coordination lives on disk, inside the parent
+ * session's own data area:
  *
  *   ~/.codexa/workspaces/<ws>/sessions/<session>/
- *     agents/<agentId>/                 ← each subagent's PRIVATE folder
+ *     agents/<agentId>/                 ← each subagent's PRIVATE folder (holds DOSSIER.md)
  *     shared/teams/<teamId>/
  *       TASKS.md                        ← who does what, live status per task
  *       FILE_OWNERSHIP.md               ← who owns which files + declared cross-file edits
- *       BOARD.md                        ← the shared message board (notes, issues, questions)
+ *       BOARD.md                        ← the shared message board (channels, notes, reviews)
  *       CHANGES.md                      ← every file change, by agent
- *       team.json                       ← the machine-readable source of the four docs
+ *       PLAN.md                         ← (collaborative mode) council draft & frozen plan + work orders
+ *       CONTRACTS.md                    ← (collaborative mode) lead worker interface pack & contracts
+ *       DOSSIERS.md                     ← (collaborative mode) aggregated L1 area dossiers by squad
+ *       team.json                       ← the machine-readable source of the docs
  */
 
-export type TeamMemberStatus = 'pending' | 'running' | 'blocked' | 'done' | 'failed' | 'cancelled'
+/** Code workspace execution mode: normal (`default`) or multi-stage `collaborative`. */
+export type CodeExecMode = 'default' | 'collaborative'
+
+/** Lifecycle phases of a Collaborative Mode run (Code workspace only). */
+export type CollabPhase =
+  | 'triage'
+  | 'audit'
+  | 'report'
+  | 'council'
+  | 'review'
+  | 'refine'
+  | 'freeze'
+  | 'mobilize'
+  | 'execute'
+  | 'integrate'
+  | 'verify'
+  | 'complete'
+
+/** Specialized role within a Collaborative Mode run. */
+export type CollabRole =
+  | 'planner'
+  | 'chair'
+  | 'worker'
+  | 'lead'
+  | 'deputy'
+  | 'sublead'
+  | 'verifier'
+
+/** Hold sub-state for agents waiting between collaborative phases. */
+export type CollabHoldState =
+  | 'active'
+  | 'holding_dossier'
+  | 'watching_council'
+  | 'waiting_for_lead'
+  | 'holding_silent'
+  | 'mobilized'
+
+/** Structured worker review vote during Phase 4 (Worker Review). */
+export type CollabReviewVote = 'ACK' | 'GAP' | 'RISK' | 'OBJECT'
+
+/** Typed shared-board channels in Collaborative Mode. */
+export type TeamBoardChannel =
+  | 'council'
+  | 'review'
+  | 'mobilize'
+  | 'contracts'
+  | 'workroom'
+  | 'system'
+
+export type TeamMemberStatus =
+  | 'pending'
+  | 'running'
+  | 'holding'
+  | 'blocked'
+  | 'done'
+  | 'failed'
+  | 'cancelled'
+
 export type TeamStatus = 'running' | 'done' | 'failed' | 'cancelled'
 /** `shared`: work in the open project, ownership-enforced. `worktree`: an isolated git worktree per agent. */
 export type TeamIsolation = 'shared' | 'worktree'
@@ -50,7 +112,7 @@ export interface TeamMemberView {
   /** The member's CURRENT run id (its agent events' taskId) while it runs. */
   runId?: string
   status: TeamMemberStatus
-  /** Free-text stage the member reports (`reading`, `implementing`, `verifying`…). */
+  /** Free-text stage the member reports (`reading`, `implementing`, `verifying`, `holding · dossier ready`…). */
   stage: string
   progress?: string
   /** What it is doing right now (the running tool), while running. */
@@ -58,7 +120,7 @@ export interface TeamMemberView {
   toolCalls: number
   startedAt?: number
   endedAt?: number
-  /** The member's final answer. */
+  /** The member's final answer or area dossier L1 report. */
   report?: string
   error?: string
   /** Absolute path of the member's private folder. */
@@ -66,28 +128,69 @@ export interface TeamMemberView {
   files: TeamFileChange[]
   worktree?: { path: string; branch: string }
   tokens: { input: number; output: number }
-  /** How many runs the member has had (more than 1 ⇒ it was resumed). */
+  /** How many runs the member has had (more than 1 ⇒ it was resumed/woken). */
   runs?: number
   /** A stop was requested and the run is still unwinding. */
   stopping?: boolean
   /**
-   * Stopped or failed before it finished. Resuming continues the member in its
+   * Stopped, failed, or holding before finishing. Resuming continues the member in its
    * OWN session — the brief, every tool call and result are kept — instead of
    * starting the task again.
    */
   resumable?: boolean
+  /** Collaborative Mode role (`planner`, `chair`, `worker`, `lead`, `deputy`, `sublead`, `verifier`). */
+  collabRole?: CollabRole
+  /** Squad identifier (`squad-1`, `squad-2`, …) linking up to 5 workers to their planner. */
+  squadId?: string
+  /** Agent ID of the squad planner supervising this worker (at most 5 workers per planner). */
+  plannerId?: string
+  /** Hold state in Collaborative Mode (`holding_dossier`, `watching_council`, `holding_silent`, `mobilized`). */
+  holdState?: CollabHoldState
+  /** Worker's structured opinion from Phase 4 Review (`ACK` | `GAP` | `RISK` | `OBJECT`). */
+  reviewVote?: CollabReviewVote
+  /** Short summary of the worker's review opinion. */
+  reviewNote?: string
+  /** True once the worker has saved its durable area dossier (`DOSSIER.md`). */
+  dossierReady?: boolean
+  /** True once the worker has joined the Lead Worker's execution team in Phase 6. */
+  joinedExecution?: boolean
+  /** Assigned per-worker work order from the Lead Worker in Phase 7. */
+  workOrder?: string
+  /** True once the worker's worktree changes pass local checks and are ready for the Merge Train. */
+  workOrderReady?: boolean
 }
 
-export type TeamBoardKind = 'note' | 'issue' | 'question' | 'answer' | 'declare' | 'status' | 'system'
+export type TeamBoardKind =
+  | 'note'
+  | 'issue'
+  | 'question'
+  | 'answer'
+  | 'declare'
+  | 'status'
+  | 'system'
+  | 'dossier'
+  | 'council'
+  | 'review_ack'
+  | 'review_gap'
+  | 'review_risk'
+  | 'review_object'
+  | 'join_request'
+  | 'join_accept'
+  | 'contract'
+  | 'work_order'
+  | 'escalate'
+  | 'verdict'
 
 export interface TeamBoardEntry {
   id: string
   at: number
   /** agentId, `orchestrator`, or `system`. */
   from: string
-  /** agentId, `orchestrator`, or absent = everyone. */
+  /** agentId, `orchestrator`, `planners`, `workers`, or absent = everyone. */
   to?: string
   kind: TeamBoardKind
+  /** Optional typed channel (`council`, `review`, `mobilize`, `contracts`, `workroom`, `system`). */
+  channel?: TeamBoardChannel
   text: string
   path?: string
   lines?: string
@@ -106,6 +209,18 @@ export interface TeamDeclaration {
   owner?: string
 }
 
+/** Structured plan item frozen by the Planner Council in Phase 5. */
+export interface CollabPlanItem {
+  id: string
+  title: string
+  areaOwnerId: string
+  files: string[]
+  interfaceContract: string
+  acceptanceCheck: string
+  dependsOn?: string[]
+  status: 'planned' | 'mobilized' | 'in_progress' | 'ready' | 'merged' | 'verified'
+}
+
 export interface TeamView {
   teamId: string
   title: string
@@ -114,7 +229,7 @@ export interface TeamView {
   parentSessionId: string
   /** The orchestrator run that launched the team. */
   parentRunId: string
-  /** The `spawn_subagents` tool call that launched it (links the launch card). */
+  /** The `spawn_subagents` or `launch_collaborative_team` tool call that launched it. */
   parentToolId?: string
   createdAt: number
   endedAt?: number
@@ -123,7 +238,15 @@ export interface TeamView {
   projectRoot?: string
   /** Absolute path of the team's shared folder. */
   dir: string
-  docs: { tasks: string; ownership: string; board: string; changes: string }
+  docs: {
+    tasks: string
+    ownership: string
+    board: string
+    changes: string
+    plan?: string
+    contracts?: string
+    dossiers?: string
+  }
   members: TeamMemberView[]
   board: TeamBoardEntry[]
   declarations: TeamDeclaration[]
@@ -133,12 +256,38 @@ export interface TeamView {
   background?: boolean
   /** Updates (reports, questions) the orchestrator has not received yet. */
   pendingUpdates?: number
+  /** Execution mode (`default` or `collaborative`). */
+  mode?: CodeExecMode
+  /** Current lifecycle phase when `mode === 'collaborative'`. */
+  collabPhase?: CollabPhase
+  /** Current Worker Review iteration round (1-based; increments whenever Planners refine the plan after GAP/RISK/OBJECT). */
+  reviewRound?: number
+  /** Who currently controls posting on the shared board in Collaborative Mode. */
+  boardOwner?: 'planners' | 'workers' | 'runtime'
+  /** Elected Chair Planner agentId in Collaborative Mode. */
+  chairAgentId?: string
+  /** Elected Lead Worker agentId (owns the most affected files) in Collaborative Mode. */
+  leadAgentId?: string
+  /** Deputy Worker agentId in Collaborative Mode. */
+  deputyAgentId?: string
+  /** Independent Verifier agentId in Collaborative Mode. */
+  verifierAgentId?: string
+  /** Candidate integration branch built by the Phase 8 Merge Train. */
+  integrationBranch?: string
+  /** Shared "hot files" (package.json, route registries, barrel files) gated during integration. */
+  hotFiles?: string[]
+  /** Structured plan items produced by the Planner Council and refined after Worker Review. */
+  planItems?: CollabPlanItem[]
+  /** Published interface contracts from the Lead Worker before parallel worktree edits. */
+  interfacePack?: string
+  /** Independent verifier's final verdict (`VERIFIED` or `GAPS_FOUND`) and evidence summary. */
+  verifierVerdict?: { passed: boolean; summary: string; checkedAt: number }
 }
 
 /** What `team:changed` carries — the whole (bounded) view. */
 export type TeamSummary = TeamView
 
-export type TeamDocName = 'tasks' | 'ownership' | 'board' | 'changes'
+export type TeamDocName = 'tasks' | 'ownership' | 'board' | 'changes' | 'plan' | 'contracts' | 'dossiers'
 
 export interface TeamPrivateFile {
   /** Path relative to the member's private folder. */
@@ -149,10 +298,29 @@ export interface TeamPrivateFile {
 }
 
 export const TEAM_MAX_MEMBERS = 8
+export const COLLAB_MAX_WORKERS_PER_PLANNER = 5
+export const COLLAB_MAX_MEMBERS = 24
 
 /** Tool names — one definition for the registry, the gate, the UI and the WhatsApp denylist. */
 export const SPAWN_SUBAGENTS_TOOL = 'spawn_subagents'
-export const TEAM_TOOL_NAMES = ['team_update', 'team_post', 'team_read', 'team_declare'] as const
+export const LAUNCH_COLLAB_TOOL = 'launch_collaborative_team'
+
+export const TEAM_TOOL_NAMES = [
+  'team_update',
+  'team_post',
+  'team_read',
+  'team_declare',
+  'collab_submit_dossier',
+  'collab_query_worker',
+  'collab_submit_plan',
+  'collab_review_plan',
+  'collab_join_request',
+  'collab_join_team',
+  'collab_publish_contracts',
+  'collab_work_order_ready',
+  'collab_escalate',
+  'collab_submit_verdict'
+] as const
 export type TeamToolName = (typeof TEAM_TOOL_NAMES)[number]
 
 /**

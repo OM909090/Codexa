@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
-import { Activity, Ban, BookOpen, Bot, Check, Pause, Play, RotateCw, Search, Send, ShieldAlert, ShieldCheck, Users, X } from 'lucide-react'
-import type { ChatAttachment, WaArchiveQuery } from '@shared/ipc'
-import type { WaArchiveHit, WaInstruction, WaMasterSnapshot, WaRelay, WaWorker, WaWorkerDetail, WaWorkerTask } from '@shared/waMaster'
-import type { TimelineTask } from '../lib/restoreTimeline'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { Activity, Ban, BookOpen, Bot, Check, Pause, Play, Plus, RotateCw, Search, Send, ShieldAlert, ShieldCheck, Users, X } from 'lucide-react'
+import type { ChatAttachment, SessionMessage, WaArchiveQuery } from '@shared/ipc'
+import { WA_MASTER_CONVERSATION_ID, type WaArchiveHit, type WaInstruction, type WaMasterSnapshot, type WaRelay, type WaWorker, type WaWorkerDetail, type WaWorkerTask } from '@shared/waMaster'
+import { buildRestored, type TimelineTask } from '../lib/restoreTimeline'
 import { codexa, hasBridge } from '../lib/api'
 import { pushToast } from '../components/Toast'
 import { MessageList } from '../components/MessageList'
@@ -527,25 +527,226 @@ function RelaysPanel({ relays }: { relays: WaRelay[] }) {
   )
 }
 
+interface WaMasterSessionItem {
+  id: string
+  title: string
+  createdAt: number
+  updatedAt?: number
+  messageCount?: number
+}
+
+interface WaMasterSessionBridge {
+  whatsappMasterChat?: (
+    text: string,
+    attachments?: ChatAttachment[],
+    sessionId?: string
+  ) => Promise<{ taskId: string; sessionId?: string }>
+  whatsappMasterSessionsList?: () => Promise<WaMasterSessionItem[]>
+  whatsappMasterSessionCreate?: (title?: string) => Promise<WaMasterSessionItem>
+  whatsappMasterSessionLoad?: (
+    sessionId: string
+  ) => Promise<{ session: WaMasterSessionItem | null; messages: SessionMessage[] }>
+  whatsappMasterSessionDelete?: (sessionId: string) => Promise<{ ok: boolean }>
+}
+
+const ACTIVE_SESSION_STORAGE_KEY = 'cdx:wa-master-active-session'
+
 export function WhatsAppMaster({ masterTasks }: { masterTasks: TimelineTask[] }) {
   const { snapshot, error, refresh } = useWhatsAppMaster()
   const provider = useProviderControls()
-  const streamRef = useStickToBottom(masterTasks)
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState<WorkerFilter>('all')
   const [selected, setSelected] = useState<string | null>(null)
   const [tab, setTab] = useState<DetailTab>('worker')
 
+  // Multi-session state & persisted history for the Master console
+  const masterBridge = codexa as unknown as WaMasterSessionBridge
+  const [sessions, setSessions] = useState<WaMasterSessionItem[]>([])
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(() => {
+    try {
+      return window.sessionStorage.getItem(ACTIVE_SESSION_STORAGE_KEY)
+    } catch {
+      return null
+    }
+  })
+  const [persistedTasks, setPersistedTasks] = useState<TimelineTask[]>([])
+  const [sessionBusy, setSessionBusy] = useState(false)
+  // Track which session each live taskId was sent from so switching tabs stays isolated
+  const taskSessionMapRef = useRef<Map<string, string>>(new Map())
+
+  const refreshSessions = useCallback(async (preferredId?: string | null): Promise<void> => {
+    if (!hasBridge || typeof masterBridge.whatsappMasterSessionsList !== 'function') return
+    try {
+      const list = await masterBridge.whatsappMasterSessionsList()
+      setSessions(list)
+      setActiveSessionId((prev) => {
+        const candidate = preferredId !== undefined ? preferredId : prev
+        if (candidate && list.some((s) => s.id === candidate)) return candidate
+        return list[0]?.id ?? null
+      })
+    } catch (err) {
+      pushToast(errText(err), 'error')
+    }
+  }, [masterBridge])
+
+  // Load sessions on mount
+  useEffect(() => {
+    void refreshSessions()
+  }, [refreshSessions])
+
+  // Persist active session selection and load its stored messages whenever it changes
+  useEffect(() => {
+    try {
+      if (activeSessionId) window.sessionStorage.setItem(ACTIVE_SESSION_STORAGE_KEY, activeSessionId)
+      else window.sessionStorage.removeItem(ACTIVE_SESSION_STORAGE_KEY)
+    } catch {
+      // ignore storage errors
+    }
+    if (!hasBridge || !activeSessionId || typeof masterBridge.whatsappMasterSessionLoad !== 'function') {
+      setPersistedTasks([])
+      return
+    }
+    let alive = true
+    void masterBridge
+      .whatsappMasterSessionLoad(activeSessionId)
+      .then((res) => {
+        if (!alive) return
+        let seq = 0
+        const restored = buildRestored(res?.messages ?? [], 'whatsapp', () => `wa-m-${activeSessionId}-${++seq}`).map(
+          (t) => ({ ...t, conversationId: WA_MASTER_CONVERSATION_ID })
+        )
+        setPersistedTasks(restored)
+      })
+      .catch((err) => {
+        if (alive) pushToast(errText(err), 'error')
+      })
+    return () => {
+      alive = false
+    }
+  }, [activeSessionId, masterBridge])
+
+  // Filter live streaming masterTasks for the currently active session
+  const activeLiveTasks = useMemo(() => {
+    const primarySessionId = sessions[0]?.id ?? null
+    return masterTasks.filter((t) => {
+      if (activeSessionId && t.conversationId === `${WA_MASTER_CONVERSATION_ID}:${activeSessionId}`) {
+        return true
+      }
+      const mapped = taskSessionMapRef.current.get(t.taskId)
+      if (mapped !== undefined) {
+        return mapped === activeSessionId
+      }
+      if (!activeSessionId) return t.conversationId === WA_MASTER_CONVERSATION_ID
+      return (
+        t.conversationId === WA_MASTER_CONVERSATION_ID &&
+        (sessions.length <= 1 || activeSessionId === primarySessionId)
+      )
+    })
+  }, [masterTasks, activeSessionId, sessions])
+
+  // Cleanly merge restored persisted tasks with live streaming tasks (no duplicates / no flicker)
+  const displayTasks = useMemo(() => {
+    if (activeLiveTasks.length === 0) return persistedTasks
+    if (persistedTasks.length === 0) return activeLiveTasks
+    const liveById = new Map(activeLiveTasks.map((t) => [t.taskId, t]))
+    const matchedLiveIds = new Set<string>()
+    const merged = persistedTasks.map((pt) => {
+      const live = liveById.get(pt.taskId)
+      if (live) {
+        matchedLiveIds.add(live.taskId)
+        return live
+      }
+      return pt
+    })
+    const lastPersisted = merged[merged.length - 1]
+    for (const lt of activeLiveTasks) {
+      if (matchedLiveIds.has(lt.taskId)) continue
+      if (
+        lt.status !== 'running' &&
+        lastPersisted &&
+        lastPersisted.taskId.startsWith('wa-m-') &&
+        (lastPersisted.userText ?? lastPersisted.title) === (lt.userText ?? lt.title)
+      ) {
+        continue
+      }
+      merged.push(lt)
+    }
+    return merged
+  }, [persistedTasks, activeLiveTasks])
+
+  const streamRef = useStickToBottom(displayTasks)
   const workers = useMemo(() => filterWorkers(snapshot?.workers ?? [], query, filter), [snapshot, query, filter])
   const selectedWorker = snapshot?.workers.find((w) => w.jid === selected) ?? null
-  const runningMaster = masterTasks.find((t) => t.status === 'running')
+  const runningMaster = displayTasks.find((t) => t.status === 'running')
   const hasNotices = (snapshot?.approvals?.length ?? 0) > 0 || (snapshot?.relays?.length ?? 0) > 0
+
+  // Refresh session list when a running master task finishes (updates auto-generated titles)
+  const wasRunningRef = useRef(false)
+  useEffect(() => {
+    const isRunning = runningMaster !== undefined
+    if (wasRunningRef.current && !isRunning) {
+      void refreshSessions()
+    }
+    wasRunningRef.current = isRunning
+  }, [runningMaster, refreshSessions])
+
+  const handleCreateSession = async (): Promise<void> => {
+    if (!hasBridge || sessionBusy || typeof masterBridge.whatsappMasterSessionCreate !== 'function') return
+    setSessionBusy(true)
+    try {
+      const created = await masterBridge.whatsappMasterSessionCreate()
+      setPersistedTasks([])
+      setActiveSessionId(created.id)
+      await refreshSessions(created.id)
+    } catch (err) {
+      pushToast(errText(err), 'error')
+    } finally {
+      setSessionBusy(false)
+    }
+  }
+
+  const handleDeleteSession = async (session: WaMasterSessionItem): Promise<void> => {
+    if (!hasBridge || sessionBusy || typeof masterBridge.whatsappMasterSessionDelete !== 'function') return
+    if (!window.confirm(`Delete session "${session.title || 'New chat'}"?`)) return
+    setSessionBusy(true)
+    try {
+      const res = await masterBridge.whatsappMasterSessionDelete(session.id)
+      if (!res?.ok) {
+        pushToast('Could not delete session', 'error')
+        return
+      }
+      const remaining = sessions.filter((s) => s.id !== session.id)
+      const nextId = activeSessionId === session.id ? (remaining[0]?.id ?? null) : activeSessionId
+      if (activeSessionId === session.id && !nextId) {
+        setPersistedTasks([])
+      }
+      await refreshSessions(nextId)
+    } catch (err) {
+      pushToast(errText(err), 'error')
+    } finally {
+      setSessionBusy(false)
+    }
+  }
 
   const sendToMaster = (text: string, attachments?: ChatAttachment[]): void => {
     if (!hasBridge) return
-    void codexa
-      .whatsappMasterChat(text, attachments)
-      .then(() => void refresh())
+    const targetSessionId = activeSessionId ?? undefined
+    const call =
+      typeof masterBridge.whatsappMasterChat === 'function'
+        ? masterBridge.whatsappMasterChat(text, attachments, targetSessionId)
+        : codexa.whatsappMasterChat(text, attachments)
+    void call
+      .then((res) => {
+        const sid = (res as { taskId?: string; sessionId?: string })?.sessionId ?? targetSessionId
+        if (res?.taskId && sid) {
+          taskSessionMapRef.current.set(res.taskId, sid)
+        }
+        if (sid && sid !== activeSessionId) {
+          setActiveSessionId(sid)
+        }
+        void refreshSessions(sid ?? activeSessionId)
+        void refresh()
+      })
       .catch((err) => pushToast(errText(err), 'error'))
   }
 
@@ -636,6 +837,68 @@ export function WhatsAppMaster({ masterTasks }: { masterTasks: TimelineTask[] })
             <span className="cdx-wam__muted">Only you read this</span>
           </header>
 
+          {typeof masterBridge.whatsappMasterSessionsList === 'function' && (
+            <div className="cdx-wam__sessions" role="tablist" aria-label="Master chat sessions">
+              <div className="cdx-wam__session-strip">
+                {sessions.length === 0 ? (
+                  <span className="cdx-wam__session-empty">Default session</span>
+                ) : (
+                  sessions.map((s) => {
+                    const active = s.id === activeSessionId
+                    const label = s.title?.trim() || 'New chat'
+                    return (
+                      <div
+                        key={s.id}
+                        role="tab"
+                        tabIndex={0}
+                        aria-selected={active}
+                        className={`cdx-wam__session-tab${active ? ' cdx-wam__session-tab--on' : ''}`}
+                        title={label}
+                        onClick={() => setActiveSessionId(s.id)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault()
+                            setActiveSessionId(s.id)
+                          }
+                        }}
+                      >
+                        <span className="cdx-wam__session-dot" aria-hidden="true" />
+                        <span className="cdx-wam__session-title">{label}</span>
+                        {typeof masterBridge.whatsappMasterSessionDelete === 'function' && (
+                          <button
+                            type="button"
+                            className="cdx-wam__session-del"
+                            disabled={sessionBusy}
+                            aria-label={`Delete session ${label}`}
+                            title="Delete session"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              void handleDeleteSession(s)
+                            }}
+                          >
+                            <X size={11} />
+                          </button>
+                        )}
+                      </div>
+                    )
+                  })
+                )}
+              </div>
+              {typeof masterBridge.whatsappMasterSessionCreate === 'function' && (
+                <button
+                  type="button"
+                  className="cdx-wam__session-new"
+                  disabled={sessionBusy}
+                  onClick={() => void handleCreateSession()}
+                  title="New master session"
+                  aria-label="New master session"
+                >
+                  <Plus size={13} />
+                </button>
+              )}
+            </div>
+          )}
+
           {hasNotices && (
             <div className="cdx-wam__console-notices">
               <ApprovalsPanel snapshot={snapshot} onChanged={() => void refresh()} />
@@ -644,7 +907,7 @@ export function WhatsAppMaster({ masterTasks }: { masterTasks: TimelineTask[] })
           )}
 
           <div className="cdx-wam__chat-stream" ref={streamRef}>
-            {masterTasks.length === 0 ? (
+            {displayTasks.length === 0 ? (
               <div className="cdx-wam__empty-chat">
                 <Bot size={24} className="cdx-wam__muted" />
                 <p className="cdx-wam__muted">
@@ -652,7 +915,12 @@ export function WhatsAppMaster({ masterTasks }: { masterTasks: TimelineTask[] })
                 </p>
               </div>
             ) : (
-              <MessageList tasks={masterTasks} />
+              <MessageList
+                tasks={displayTasks}
+                onOpenFile={(p) => {
+                  if (hasBridge) void codexa.openWorkspaceFile('whatsapp', p)
+                }}
+              />
             )}
           </div>
 

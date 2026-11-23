@@ -801,19 +801,34 @@ export class McpService implements IMcpService {
       throw new Abandoned('connect attempt superseded')
     }
 
-    await Promise.race([
-      client.connect(transport),
-      new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error(`connect timed out after ${CONNECT_TIMEOUT_MS}ms`)), CONNECT_TIMEOUT_MS)
-      )
-    ])
-    if (abandoned?.()) await bail()
+    const raceWithTimeout = async <T>(p: Promise<T>, ms: number, message: string): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        return await Promise.race([
+          p,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error(message)), ms)
+          })
+        ])
+      } finally {
+        if (timer !== undefined) clearTimeout(timer)
+      }
+    }
 
-    const listed = await Promise.race([
-      client.listTools(),
-      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('listTools timed out after 30s')), LIST_TOOLS_TIMEOUT_MS))
-    ])
-    if (abandoned?.()) await bail()
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let listed: any
+    try {
+      await raceWithTimeout(client.connect(transport), CONNECT_TIMEOUT_MS, `connect timed out after ${CONNECT_TIMEOUT_MS}ms`)
+      if (abandoned?.()) await bail()
+
+      listed = await raceWithTimeout(client.listTools(), LIST_TOOLS_TIMEOUT_MS, 'listTools timed out after 30s')
+      if (abandoned?.()) await bail()
+    } catch (err) {
+      if (!(err instanceof Abandoned)) {
+        try { await client.close() } catch (closeErr) { swallow(closeErr, 'mcp.close_failed', { phase: 'open_failed' }, 'warn') }
+      }
+      throw err
+    }
     const defs: McpToolDef[] = Array.isArray(listed?.tools) ? listed.tools : []
     if (defs.length > MAX_TOOLS_PER_SERVER) {
       // Intentional cap (context protection) — INFO, not WARN: this is by
@@ -874,6 +889,7 @@ export class McpService implements IMcpService {
       // which is a hard DENY in third-party autonomy workspaces).
       const readOnlyOverride = new Set((spec.toolReadOnly ?? []).map((n) => n.trim()).filter(Boolean))
       const registeredNames: string[] = []
+      const usedProviderNames = new Set<string>()
       let skippedByPolicy = 0
       for (const def of cappedDefs) {
         if (!def?.name) continue
@@ -891,8 +907,21 @@ export class McpService implements IMcpService {
           log.warn(`MCP "${name}" (${id}) skipping tool with unusable name: ${def.name}`)
           continue
         }
-        this.tools.register(this.makeTool(id, prefix, name, client, def, safeName, toolWorkspaces, readOnlyOverride.has(def.name)))
-        registeredNames.push(`${prefix}${safeName}`.slice(0, 64))
+        const rawProviderName = `${prefix}${safeName}`
+        let providerName = rawProviderName.slice(0, 64)
+        if (usedProviderNames.has(providerName)) {
+          const hash = createHash('sha256').update(def.name).digest('hex').slice(0, 6)
+          providerName = `${rawProviderName.slice(0, 64 - 7)}_${hash}`
+          for (let n = 2; usedProviderNames.has(providerName); n++) {
+            const suffix = `_${hash}${n}`
+            providerName = `${rawProviderName.slice(0, 64 - suffix.length)}${suffix}`
+          }
+        }
+        usedProviderNames.add(providerName)
+        this.tools.register(
+          this.makeTool(id, prefix, name, client, def, safeName, toolWorkspaces, readOnlyOverride.has(def.name), providerName)
+        )
+        registeredNames.push(providerName)
       }
 
       if (skippedByPolicy > 0) {
@@ -1068,7 +1097,8 @@ export class McpService implements IMcpService {
     def: { name: string; description?: string; inputSchema?: unknown; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } },
     safeName: string,
     workspaces: WorkspaceId[],
-    forceReadOnly = false
+    forceReadOnly = false,
+    providerName?: string
   ): Tool {
     const schema = sanitizeInputSchema(def.inputSchema)
     // Fail closed via the SHARED rule, so what `probe()` showed the owner in the
@@ -1078,9 +1108,9 @@ export class McpService implements IMcpService {
     const destructive = forceReadOnly ? false : isDestructiveDef(def)
     return {
       // Provider-facing name is prefix + sanitized name, hard-capped to 64
-      // chars. The `run` closure below still calls the server with the original
-      // `def.name`, so functionality is unaffected.
-      name: `${prefix}${safeName}`.slice(0, 64),
+      // chars (deduplicated with a hash suffix on collision). The `run` closure
+      // below still calls the server with the original `def.name`.
+      name: providerName ?? `${prefix}${safeName}`.slice(0, 64),
       description: boundMcpToolDescription(serverName, def.description, def.name),
       workspaces,
       destructive,
@@ -1187,7 +1217,7 @@ function recoveryLines(sc: any, serverId?: string): string {
   if (next && typeof next === 'object' && typeof next.tool === 'string') {
     const args =
       next.arguments && typeof next.arguments === 'object' ? JSON.stringify(next.arguments) : ''
-    const tool = serverId ? `mcp__${serverId}__${next.tool}` : next.tool
+    const tool = serverId ? `${nsPrefix(serverId)}${next.tool}` : next.tool
     lines.push(`[driver next call] ${tool}${args ? ` ${args}` : ''}`)
   }
   const code =

@@ -590,7 +590,7 @@ export interface IToolRegistry {
    *  only the tools whose lazy group is in the set. `partitioned` names the MCP
    *  servers whose tools load BY DOMAIN (explicit `mcp:<server>` selectors only);
    *  omitted ⇒ legacy blanket `mcp` behavior. */
-  listFor(workspace: WorkspaceId, activeGroups?: ReadonlySet<string>, partitioned?: ReadonlySet<string>): unknown[]
+  listFor(workspace: WorkspaceId, activeGroups?: ReadonlySet<string>, partitioned?: ReadonlySet<string>, ownerPrivileged?: boolean): unknown[]
   execute(name: string, input: Record<string, unknown>, signal: AbortSignal): Promise<ToolResult>
   has(name: string): boolean
   /** Resolve a possibly-mangled tool name (e.g. a model that wrote
@@ -650,6 +650,8 @@ export interface RunOptions {
   live?: LiveRunRef
   /** True when this turn was relayed from an owner workspace (assistant/code/telegram). */
   ownerRelay?: boolean
+  /** Execution mode for the Code workspace ('default' | 'collaborative'). */
+  mode?: import('@shared/team').CodeExecMode
 }
 
 /** Which live-runtime role a run plays. */
@@ -1612,6 +1614,8 @@ export interface ChatStartOptions {
   /** Origin tag persisted with the user turn and carried on `user_message`
    *  (e.g. `team-update`): a turn the owner did not type. */
   source?: string
+  /** Execution mode for the Code workspace ('default' | 'collaborative'). */
+  mode?: import('@shared/team').CodeExecMode
 }
 
 /** What `IChatService.start` hands back: the run, and the conversation it joined. */
@@ -2335,6 +2339,7 @@ export interface KnowledgePersistence {
    *  `supersededBy` records WHICH node replaced it, so the successor stays
    *  discoverable instead of the old fact simply vanishing from every query. */
   invalidateNode(id: string, supersededBy?: string): void
+  invalidateScope?(scope: string): number
   /** Sweep-invalidate every live node + edge whose scope equals `scope` (the
    *  forget-contact path) and reset its extraction cursor. Returns the number of
    *  nodes invalidated. Optional so lightweight doubles still satisfy the type. */

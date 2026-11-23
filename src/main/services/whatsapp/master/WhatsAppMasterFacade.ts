@@ -3,7 +3,7 @@
  * Master panel can take goes through here, with the same validation and the same
  * service calls the master console's tools use, so the two cannot drift apart.
  */
-import type { ChatAttachment } from '@shared/ipc'
+import type { ChatAttachment, SessionMessage, WaMasterSessionEntry } from '@shared/ipc'
 import {
   type WaArchiveHit,
   type WaInstruction,
@@ -31,7 +31,11 @@ export interface WaMasterBridgeFacade {
   restartWorker(jid: string): WaWorker | null
   setPaused(jid: string, paused: boolean): void
   resolveHeldReply(taskId: string, approve: boolean): Promise<WaWorkerTask | null>
-  masterChat(text: string, attachments?: ChatAttachment[]): Promise<{ taskId: string }>
+  masterChat(text: string, attachments?: ChatAttachment[], sessionId?: string): Promise<{ taskId: string; sessionId: string }>
+  listMasterSessions(): Promise<WaMasterSessionEntry[]>
+  createMasterSession(title?: string): Promise<WaMasterSessionEntry>
+  loadMasterSession(sessionId: string): Promise<{ session: WaMasterSessionEntry | null; messages: SessionMessage[] }>
+  deleteMasterSession(sessionId: string): Promise<{ ok: boolean }>
   ownerSend(jid: string, text: string): Promise<{ delivered: boolean; mention: boolean }>
 }
 
@@ -135,8 +139,30 @@ export class WhatsAppMasterFacade {
   }
 
   /** The owner talks to the master from the desktop. */
-  masterChat(text: string, attachments?: ChatAttachment[]): Promise<{ taskId: string }> {
-    return this.d.bridge.masterChat(clean(text, 16_000), attachments)
+  masterChat(text: string, attachments?: ChatAttachment[], sessionId?: string): Promise<{ taskId: string; sessionId: string }> {
+    const sid = sessionId ? clean(sessionId, 160) : undefined
+    return this.d.bridge.masterChat(clean(text, 16_000), attachments, sid || undefined)
+  }
+
+  /** List persisted WhatsApp Master console sessions (newest first). */
+  listMasterSessions(): Promise<WaMasterSessionEntry[]> {
+    return this.d.bridge.listMasterSessions()
+  }
+
+  /** Create a new persisted WhatsApp Master console session. */
+  createMasterSession(title?: string): Promise<WaMasterSessionEntry> {
+    const t = title !== undefined ? clean(title, 120) : undefined
+    return this.d.bridge.createMasterSession(t || undefined)
+  }
+
+  /** Load a persisted WhatsApp Master console session and its transcript. */
+  loadMasterSession(sessionId: string): Promise<{ session: WaMasterSessionEntry | null; messages: SessionMessage[] }> {
+    return this.d.bridge.loadMasterSession(clean(sessionId, 160))
+  }
+
+  /** Permanently delete a persisted WhatsApp Master console session. */
+  deleteMasterSession(sessionId: string): Promise<{ ok: boolean }> {
+    return this.d.bridge.deleteMasterSession(clean(sessionId, 160))
   }
 
   /** The owner sends a message to a WhatsApp chat from the desktop composer. */

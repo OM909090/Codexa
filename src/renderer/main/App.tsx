@@ -178,7 +178,7 @@ export function App() {
   // workspace — by routing to the matching view so the UI reflects reality.
   useEffect(() => {
     if (!hasBridge) return
-    const initial = VIEW_WORKSPACE[viewFromHash()]
+    const initial = VIEW_WORKSPACE[initialView()]
     if (initial)
       void codexa
         .switchWorkspace(initial)
@@ -188,6 +188,17 @@ export function App() {
       if (target) setView((cur) => (cur === target ? cur : target))
     })
   }, [])
+
+  // Auto-collapse the global Codexa sidebar when entering the Code IDE so
+  // 100% of viewport width goes to code and agent; preserve the user's manual
+  // toggle so they can expand the sidebar anytime while in Code.
+  const prevSidebarViewRef = useRef<ViewId | null>(null)
+  useEffect(() => {
+    if (view === 'code' && prevSidebarViewRef.current !== 'code') {
+      setCollapsed(true)
+    }
+    prevSidebarViewRef.current = view
+  }, [view])
 
   // Persist collapse state.
   useEffect(() => {

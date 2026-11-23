@@ -5,24 +5,20 @@
  * This is the per-project, high-churn UI state the owner expects to find exactly
  * as they left it on restart — open tabs, cursor/scroll, panel arrangement,
  * selection. PURE (no I/O): parse/serialize/migrate are unit-testable.
- *
- * Versioning: `version` is the schema version. Migrations walk v0 → v1 → … at
- * parse time, so a v1-capable build reads v0 documents instead of discarding
- * every open tab on upgrade (the failure mode settings.ts guards against).
  */
 export const WORKSPACE_STATE_VERSION = 1
 export type WorkspaceLayoutPreset = 'default' | 'developer' | 'agent'
 /** Which primary areas are pinned open in the layout. */
 export interface WorkspacePanels {
-  /** Left rail visible. */
+  /** Left rail visible (deprecated: kept false so no 68px activity rail column renders). */
   rail: boolean
-  /** Expanded explorer/git/search/etc. pane on the left side. */
+  /** Expanded explorer pane on the left side. */
   sidebar: boolean
   /** Right agent column. */
   agent: boolean
   /** Bottom terminal. */
   terminal: boolean
-  /** Right-hand file tree width of the sidebar pane. */
+  /** Left sidebar view (always 'explorer'). */
   sidebarView: SidebarView
 }
 export type SidebarView =
@@ -54,7 +50,7 @@ export interface WorkspaceEditorState {
   scrolls: Record<string, number>
 }
 export interface WorkspaceLayout {
-  /** Sidebar (explorer/git/...) width, px. */
+  /** Sidebar (explorer) width, px. */
   sidebarWidth: number
   /** Agent column width, px. */
   agentWidth: number
@@ -81,14 +77,14 @@ export interface WorkspaceStateV1 {
 }
 export type WorkspaceState = WorkspaceStateV1
 export const DEFAULT_PANELS: WorkspacePanels = {
-  rail: true,
+  rail: false,
   sidebar: true,
   agent: true,
   terminal: true,
   sidebarView: 'explorer'
 }
 export const DEFAULT_LAYOUT: WorkspaceLayout = {
-  sidebarWidth: 220,
+  sidebarWidth: 236,
   agentWidth: 340,
   terminalHeight: 220,
   preset: 'default',
@@ -158,7 +154,6 @@ const SIDEBAR_VIEWS = new Set<SidebarView>(['agent', 'explorer', 'git', 'search'
 function parseSidebarView(v: unknown): SidebarView {
   return typeof v === 'string' && SIDEBAR_VIEWS.has(v as SidebarView) ? (v as SidebarView) : 'explorer'
 }
-/** Clamp a cursor/scroll record to the cap — the file most recently touched wins. */
 function boundedRecord<T>(rec: Record<string, T>, max: number): Record<string, T> {
   const keys = Object.keys(rec)
   if (keys.length <= max) return rec
@@ -170,14 +165,8 @@ function boundedRecord<T>(rec: Record<string, T>, max: number): Record<string, T
   return out
 }
 const PRESETS = new Set<WorkspaceLayoutPreset>(['default', 'developer', 'agent'])
-/**
- * Accept any supported version and return a v1 document. Never throws — an
- * unrecognised/corrupt document yields a clean slate with the same projectRoot,
- * matching how settings.ts treats corrupt JSON.
- */
 export function parseWorkspaceState(raw: unknown, projectRoot = ''): WorkspaceStateV1 {
   const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
-  // v0 (unversioned) → v1: only paths survive, everything else resets to defaults.
   const v0: Record<string, unknown> =
     obj.version === 1 || obj.version === 0 || obj.version === undefined ? obj : {}
   const root = typeof v0.projectRoot === 'string' && v0.projectRoot.trim() ? v0.projectRoot.trim() : projectRoot
@@ -208,7 +197,7 @@ export function parseWorkspaceState(raw: unknown, projectRoot = ''): WorkspaceSt
       terminalHeight: clampNumber(layoutIn.terminalHeight, 120, 720, DEFAULT_LAYOUT.terminalHeight),
       preset,
       panels: {
-        rail: panelsIn.rail !== false,
+        rail: Boolean(panelsIn.rail === true),
         sidebar: panelsIn.sidebar !== false,
         agent: panelsIn.agent !== false,
         terminal: panelsIn.terminal !== false,
@@ -224,25 +213,23 @@ export function parseWorkspaceState(raw: unknown, projectRoot = ''): WorkspaceSt
   }
   return state
 }
-/** Serialise a state document. Round-trips through {@link parseWorkspaceState}. */
 export function stringifyWorkspaceState(state: WorkspaceStateV1): string {
   return JSON.stringify(state)
 }
-/** Bounded set of presets for one-click layout switching. */
 export function layoutForPreset(preset: WorkspaceLayoutPreset): WorkspaceLayout {
   switch (preset) {
     case 'developer':
       return {
         ...DEFAULT_LAYOUT,
         preset: 'developer',
-        panels: { rail: true, sidebar: true, agent: false, terminal: true, sidebarView: 'explorer' }
+        panels: { rail: false, sidebar: true, agent: false, terminal: true, sidebarView: 'explorer' }
       }
     case 'agent':
       return {
         ...DEFAULT_LAYOUT,
         preset: 'agent',
         agentWidth: 460,
-        panels: { rail: true, sidebar: false, agent: true, terminal: false, sidebarView: 'explorer' }
+        panels: { rail: false, sidebar: false, agent: true, terminal: false, sidebarView: 'explorer' }
       }
     default:
       return structuredClone(DEFAULT_LAYOUT)

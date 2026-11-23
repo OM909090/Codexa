@@ -1,9 +1,10 @@
+import { stat } from 'node:fs/promises'
 import path from 'node:path'
 import type { WorkspaceId } from '@shared/types'
 import { swallow } from '@shared/swallow'
 import type { ToolResult } from '../../../contracts'
 import type { Tool } from '../../types'
-import type { WrittenDoc } from '../../../documents/DocumentService'
+import { documentKind, type WrittenDoc } from '../../../documents/DocumentService'
 import type { IIngestionCoordinator } from '../../../knowledge/IngestionCoordinator'
 
 /**
@@ -16,6 +17,7 @@ export interface DocumentTooling {
   createDocx(rel: string, content: string, opts?: { title?: string; full?: boolean; ws?: WorkspaceId; conversationId?: string }): Promise<WrittenDoc>
   readDocument(rel: string, full?: boolean, ws?: WorkspaceId, conversationId?: string): Promise<string>
   readDocuments(paths: string[], full?: boolean, ws?: WorkspaceId, conversationId?: string): Promise<string>
+  resolveJailed?(rel: unknown, full?: boolean, ws?: WorkspaceId, conversationId?: string, mode?: 'read' | 'write'): string
   fullAccessFor(input: Record<string, unknown>): boolean
 }
 
@@ -25,7 +27,7 @@ export interface DocumentToolsDeps {
    * browser-like render area). Optional so tests / headless builds omit it; when
    * absent the tools still create/read, they just don't auto-open the viewer.
    */
-  openInViewer?: (relPath: string, workspace: WorkspaceId | undefined) => void
+  openInViewer?: (relPath: string, workspace: WorkspaceId | undefined, conversationId?: string) => void
   /**
    * Optional ingestion coordinator for archiving created/read documents into ukg_assets / ukg_sources.
    */
@@ -56,10 +58,8 @@ export function createDocumentTools(documents: DocumentTooling, deps: DocumentTo
 
   const reveal = (rel: string, input: Record<string, unknown>): void => {
     try {
-      deps.openInViewer?.(rel, workspaceOf(input))
+      deps.openInViewer?.(rel, workspaceOf(input), convOf(input))
     } catch (err) {
-      // Revealing the viewer must never fail the tool — but a viewer that never
-      // opens looked identical to one the user simply hadn't noticed.
       swallow(err, 'documents.reveal_failed', { rel })
     }
   }
@@ -100,7 +100,6 @@ export function createDocumentTools(documents: DocumentTooling, deps: DocumentTo
         })
         reveal(res.path, input)
 
-        // Register created PDF in asset registry (§8, E8; §9.5)
         const ing = getIngestion()
         if (ing) {
           try {
@@ -160,7 +159,6 @@ export function createDocumentTools(documents: DocumentTooling, deps: DocumentTo
         })
         reveal(res.path, input)
 
-        // Register created Word doc in asset registry (§8, E8; §9.5)
         const ing = getIngestion()
         if (ing) {
           try {
@@ -217,9 +215,6 @@ export function createDocumentTools(documents: DocumentTooling, deps: DocumentTo
       }
       try {
         const ws = workspaceOf(input)
-        // `convOf` is what jails a multi-user workspace (whatsapp) to the caller's
-        // own folder. Omitting it here meant reads resolved against the SHARED
-        // workspace root, so one contact could read another's documents by name.
         const conv = convOf(input)
         let docText = ''
         if (many.length > 0) {
@@ -230,7 +225,6 @@ export function createDocumentTools(documents: DocumentTooling, deps: DocumentTo
           docText = await documents.readDocument(one, full, ws, conv)
         }
 
-        // Archive extracted document text in unified sources (§8, E8; §9.5)
         const ing = getIngestion()
         if (ing && docText) {
           try {
@@ -259,24 +253,35 @@ export function createDocumentTools(documents: DocumentTooling, deps: DocumentTo
   const openFile: Tool = {
     name: 'open_file',
     description:
-      'Open a workspace file in the in-app viewer pane so the USER can see it — PDF, image, HTML, Markdown, ' +
-      'or text. WHEN: you want to show the user a file you created or found (a created PDF/DOCX is opened ' +
-      'automatically, so use this for OTHER files, e.g. an existing PDF, an image, or an HTML page). ' +
-      'RETURNS: confirmation. Path is relative to the workspace root.',
+      'Open a workspace file in the right-side viewer pane so the user can see it (PDF, DOCX, Markdown, ' +
+      'HTML, image, or text). WHEN: you want to SHOW an existing file to the user (create_pdf and create_docx ' +
+      'already open the file automatically). RETURNS: confirmation with the file kind and size.',
     workspaces: ['assistant', 'code', 'telegram', 'whatsapp'],
     destructive: false,
     inputSchema: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: 'The file to display, relative to the workspace root.' }
+        path: { type: 'string', description: 'Path to the file to display, relative to the workspace root.' }
       },
       required: ['path']
     },
     async run(input): Promise<ToolResult> {
       const rel = typeof input.path === 'string' ? input.path : ''
-      if (!rel) return { text: 'Provide `path` (a file to show in the viewer).', isError: true }
-      reveal(rel, input)
-      return { text: `Opened ${rel} in the viewer.` }
+      if (!rel) return { text: 'Provide `path` (e.g. "report.pdf").', isError: true }
+      try {
+        if (documents.resolveJailed) {
+          const target = documents.resolveJailed(rel, documents.fullAccessFor(input), workspaceOf(input), convOf(input), 'read')
+          const info = await stat(target)
+          if (!info.isFile()) return { text: `"${rel}" is not a file.`, isError: true }
+          reveal(rel, input)
+          return { text: `Opened ${rel} (${documentKind(target)}, ${info.size} bytes) in the viewer.` }
+        }
+        await documents.readDocument(rel, documents.fullAccessFor(input), workspaceOf(input), convOf(input))
+        reveal(rel, input)
+        return { text: `Opened ${rel} in the viewer.` }
+      } catch (err) {
+        return { text: errorMessage(err), isError: true }
+      }
     }
   }
 

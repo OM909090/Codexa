@@ -1,35 +1,31 @@
-import { promises as fs, existsSync } from 'node:fs'
+import { promises as fs, existsSync, readdirSync, statSync } from 'node:fs'
 import { swallow } from '@shared/swallow'
+import os from 'node:os'
 import path from 'node:path'
 import { PDFParse } from 'pdf-parse'
 import * as mammoth from 'mammoth'
 import { createLogger } from '@shared/logger'
 import { isHardIsolatedWorkspace, type WorkspaceId, type OpenFile, type FileViewKind } from '@shared/types'
+import { isMasterConversation } from '@shared/waMaster'
 import type { PathValidator } from '../security/PathValidator'
 import { htmlDocument, markdownToHtml } from './markdown'
 import { markdownToDocxBuffer } from './docxBuild'
 import { IMAGE_MD_RE, MAX_EMBED_IMAGE_BYTES, parseImageDataUrl } from './imageEmbed'
 import { sniffImageType } from '../provider/image'
-import { perUserSubdir } from '../agent/tools/workspaceRoots'
+import { perUserSubdir, workspacesRoot } from '../agent/tools/workspaceRoots'
+import { currentSandbox } from '../core/correlation'
+import { isInsideRoot } from '../agent/tools/builtin/FileTools'
 
 const log = createLogger('documents')
 
-/** Caps: documents are heavier than source files but still bounded so a
- *  created/read doc can't spike main-process memory or the IPC payload. */
 const MAX_DOC_WRITE_BYTES = 25 * 1024 * 1024
 const MAX_DOC_READ_BYTES = 30 * 1024 * 1024
 const MAX_BATCH = 20
 
-/** The per-workspace whiteboard document (a tldraw snapshot). Fixed name so the
- *  desktop canvas, the file tools, and the tldraw MCP server all target the SAME
- *  file — that shared file is what makes a programmatically-drawn diagram appear
- *  on the canvas and, in reverse, what the user's edits persist to. */
 const WHITEBOARD_FILE = 'whiteboard.tldr'
 const BATCH_CONCURRENCY = 4
 const MAX_BATCH_TOTAL_BYTES = 5 * 1024 * 1024
 
-/** Renders a full HTML document to a PDF byte buffer. Injected so the service
- *  is testable without Electron (the real one uses webContents.printToPDF). */
 export type PdfRenderer = (html: string) => Promise<Buffer>
 
 export type DocumentKind = 'pdf' | 'docx' | 'markdown' | 'text' | 'image' | 'html' | 'audio' | 'video' | 'code' | 'other'
@@ -66,8 +62,6 @@ export function documentKind(p: string): DocumentKind {
 }
 
 export interface DocumentServiceDeps {
-  /** Live workspace-root getter. Optionally scoped to the calling workspace so
-   *  created/read documents land in that workspace's dedicated data folder. */
   getRoot: (ws?: WorkspaceId) => string
   renderPdf: PdfRenderer
   paths?: PathValidator
@@ -80,69 +74,168 @@ export interface WrittenDoc {
   kind: DocumentKind
 }
 
-/**
- * Creates and reads rich documents (PDF/DOCX) for the agent. Writes are BINARY
- * (unlike FileTools/FileService which reject NUL bytes), so this is the sole
- * sanctioned binary-write path. Every path is jailed to the workspace root and
- * routed through the shared PathValidator firewall, exactly like FileTools —
- * unless the workspace is in Full-Access mode.
- */
 export class DocumentService {
   constructor(private readonly deps: DocumentServiceDeps) {}
 
   fullAccessFor(input: Record<string, unknown>): boolean {
     const ws = input.__workspace
-    // WhatsApp is HARD-ISOLATED, exactly as in FileTools.fullAccessFor.
-    //
-    // `isFullAccess` returns true unconditionally for `whatsapp`, and this service
-    // is the app's ONLY sanctioned binary-write path — so without this carve-out an
-    // allowlisted contact could write arbitrary bytes to any path on the owner's
-    // disk (and read any file back through `read`). FileTools already refuses this;
-    // this is the same rule applied to the document tools.
+    const convId = typeof input.__conversationId === 'string' ? input.__conversationId : undefined
+    const scopeKey = typeof input.__scope === 'string' ? input.__scope : ''
+    if (
+      ws === 'whatsapp' &&
+      (isMasterConversation(convId) ||
+        scopeKey === 'whatsapp#wa-master' ||
+        scopeKey.endsWith('#wa-master') ||
+        input.__ownerRelay === true)
+    ) {
+      return true
+    }
     if (isHardIsolatedWorkspace(ws)) return false
     return typeof ws === 'string' && this.deps.isFullAccess ? this.deps.isFullAccess(ws as WorkspaceId) : false
   }
 
-  /**
-   * The base directory for a call: the workspace root plus, for MULTI-USER
-   * workspaces, the caller's own sub-folder. Mirrors `FileTools.rootFor`, which
-   * this service previously did not — so every WhatsApp contact shared one
-   * document root and could read and overwrite each other's documents by name.
-   */
   private baseFor(ws?: WorkspaceId, conversationId?: string): string {
     const root = path.resolve(this.deps.getRoot(ws))
     const sub = perUserSubdir(ws, conversationId)
     return sub ? path.join(root, sub) : root
   }
 
+  /**
+   * Search session artifact folders (`~/.codexa/workspaces/<ws>/sessions/<sid>/{shared,agents/main}`)
+   * and WhatsApp per-chat media folders when a relative or bare filename (e.g. `FINAL-REPORT.md`
+   * or `home-sweep.md`) does not exist at the top-level workspace root.
+   */
+  private findInWorkspaceFolders(rel: string, base: string, ws?: WorkspaceId, conversationId?: string): string | null {
+    if (path.isAbsolute(rel) || rel.includes('..')) return null
+    const cleanRel = rel.replace(/^\.\/+/, '')
+    const baseName = path.basename(cleanRel)
+    const candidates: string[] = []
+
+    // 1. Direct subdirectories of base (shared/, media/, private/)
+    candidates.push(
+      path.join(base, 'shared', cleanRel),
+      path.join(base, 'private', cleanRel),
+      path.join(base, 'media', cleanRel),
+      path.join(base, 'media', baseName)
+    )
+
+    // 2. Session folders under ~/.codexa/workspaces/<ws>/sessions
+    const wsRoot = ws ? path.join(workspacesRoot(), ws) : base
+    for (const rootDir of new Set([base, wsRoot])) {
+      const sessionsDir = path.join(rootDir, 'sessions')
+      if (existsSync(sessionsDir)) {
+        try {
+          const entries = readdirSync(sessionsDir)
+            .map((name) => {
+              const p = path.join(sessionsDir, name)
+              let mtime = 0
+              try {
+                mtime = statSync(p).mtimeMs
+              } catch {
+                mtime = 0
+              }
+              return { name, p, mtime }
+            })
+            .sort((a, b) => b.mtime - a.mtime)
+          for (const s of entries.slice(0, 25)) {
+            candidates.push(
+              path.join(s.p, 'shared', cleanRel),
+              path.join(s.p, 'agents', 'main', cleanRel),
+              path.join(s.p, 'shared', baseName),
+              path.join(s.p, 'agents', 'main', baseName)
+            )
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    // 3. WhatsApp Master only: check per-JID folders under whatsapp root (never when conversationId is missing)
+    if (ws === 'whatsapp' && isMasterConversation(conversationId)) {
+      const waRoot = path.resolve(this.deps.getRoot('whatsapp'))
+      if (existsSync(waRoot)) {
+        try {
+          for (const sub of readdirSync(waRoot).slice(0, 60)) {
+            candidates.push(
+              path.join(waRoot, sub, cleanRel),
+              path.join(waRoot, sub, 'media', cleanRel),
+              path.join(waRoot, sub, 'media', baseName),
+              path.join(waRoot, sub, 'shared', cleanRel)
+            )
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    for (const cand of candidates) {
+      try {
+        if (existsSync(cand) && statSync(cand).isFile()) {
+          return cand
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return null
+  }
+
   /** Resolve a user path inside the workspace root (+ firewall), or anywhere in
    *  Full-Access mode. Mirrors FileTools.resolveJailed. */
-  resolveJailed(rel: unknown, full = false, ws?: WorkspaceId, conversationId?: string): string {
+  resolveJailed(
+    rel: unknown,
+    full = false,
+    ws?: WorkspaceId,
+    conversationId?: string,
+    mode: 'read' | 'write' = 'read'
+  ): string {
     if (typeof rel !== 'string' || rel.length === 0) {
       throw new Error('path must be a non-empty string, e.g. "report.pdf".')
     }
+    const cleaned = rel.startsWith('file://') ? rel.replace(/^file:\/\//i, '') : rel
+    const expanded =
+      cleaned === '~'
+        ? os.homedir()
+        : cleaned.startsWith('~/') || cleaned.startsWith('~\\')
+          ? path.join(os.homedir(), cleaned.slice(2))
+          : cleaned
+
+    const sandbox = currentSandbox()
+    if (sandbox) {
+      const sandboxBase = path.resolve(sandbox.root)
+      const resolved = path.resolve(sandboxBase, expanded)
+      const roots = mode === 'write' ? sandbox.writeRoots : [...sandbox.writeRoots, ...sandbox.readRoots]
+      const inside = (p: string): boolean => roots.some((r) => isInsideRoot(r, p))
+      if (!inside(resolved)) {
+        throw new Error(
+          mode === 'write'
+            ? `path "${rel}" is outside the folders this task may write (${sandbox.writeRoots.join(', ')}).`
+            : `path "${rel}" is outside the folders this task may read (${roots.join(', ')}).`
+        )
+      }
+      const real = this.deps.paths ? this.deps.paths.validate(resolved) : resolved
+      if (!inside(real)) throw new Error(`path "${rel}" resolves outside this task's folders (through a link).`)
+      return real
+    }
+
     const base = this.baseFor(ws, conversationId)
-    const resolved = path.resolve(base, rel)
+    let resolved = path.resolve(base, expanded)
+    // Only search session/media folders on READ — never redirect writes to an existing file elsewhere.
+    if (mode === 'read' && !existsSync(resolved) && !path.isAbsolute(expanded)) {
+      const found = this.findInWorkspaceFolders(expanded, base, ws, conversationId)
+      if (found) resolved = found
+    }
     const relToBase = path.relative(base, resolved)
     const escapesBase = relToBase.startsWith('..') || path.isAbsolute(relToBase)
 
-    // EVERY PATH GOES THROUGH THE FIREWALL.
-    //
-    // Two early returns used to hand back a RAW path: an absolute path that
-    // happened to exist, and — the dangerous one — ANY existing path reached
-    // with `..`. `../../../../home/user/.ssh/id_rsa` exists, so it came back
-    // unvalidated: neither the workspace jail nor the credential firewall ever
-    // saw it, and this service is the app's sanctioned binary-WRITE path, so
-    // that also meant writing arbitrary bytes over a credential file.
-    //
-    // "Full access" widens the agent's reach to the whole granted root; it does
-    // not switch the firewall off.
-    if (!full && escapesBase) {
-      // The project workspace is a legitimate second home for a relative path.
-      const inCwd = path.resolve(process.cwd(), rel)
-      if (existsSync(inCwd)) {
-        return this.deps.paths ? this.deps.paths.validate(inCwd) : inCwd
-      }
+    // Fail closed when ws === 'whatsapp' and conversationId is empty or not wa-master.
+    const isIsolatedWaContact = ws === 'whatsapp' && !isMasterConversation(conversationId)
+    const ownWsDataRoot = ws ? path.resolve(path.join(workspacesRoot(), ws)) : ''
+    const insideWsData = !isIsolatedWaContact && Boolean(ownWsDataRoot) && isInsideRoot(ownWsDataRoot, resolved)
+
+    if (!full && escapesBase && !insideWsData) {
       throw new Error(
         `path "${rel}" escapes the workspace root. Pass a path INSIDE the project (e.g. "report.pdf"), or turn on "Full access".`
       )
@@ -155,21 +248,13 @@ export class DocumentService {
     if (buf.length > MAX_DOC_WRITE_BYTES) {
       throw new Error(`document too large (${buf.length} bytes, max ${MAX_DOC_WRITE_BYTES}).`)
     }
-    const target = this.resolveJailed(rel, full, ws, conversationId)
+    const target = this.resolveJailed(rel, full, ws, conversationId, 'write')
     await fs.mkdir(path.dirname(target), { recursive: true })
-    // ATOMIC replace: write to a sibling temp file, then rename over the target.
-    // `fs.writeFile` truncates the destination BEFORE writing, so a crash (or a
-    // quit mid-save) left a 0-byte or half-written file where the previous good
-    // one had been — the whiteboard's shared .tldr board goes through here on
-    // every save, so an interrupted write destroyed the user's diagram rather
-    // than leaving the last saved version intact. rename(2) within the same
-    // directory is atomic, so a reader sees either the old file or the new one.
     const tmp = `${target}.${process.pid}.${Date.now()}.tmp`
     try {
       await fs.writeFile(tmp, buf)
       await fs.rename(tmp, target)
     } catch (err) {
-      // Never leave the temp file behind to accumulate in the user's folder.
       await fs.rm(tmp, { force: true }).catch((e) => swallow(e, 'documents.temp_cleanup_failed', { rel }))
       throw err
     }
@@ -191,16 +276,6 @@ export class DocumentService {
     return this.writeBinary(rel, buf, opts?.full, opts?.ws, opts?.conversationId)
   }
 
-  /**
-   * Resolve every Markdown `![alt](src)` image src to an inline data: URL so the
-   * PDF (<img>) and DOCX (ImageRun) renderers embed the ACTUAL image, not a
-   * broken link / literal text. A LOCAL src is read through the same jail as
-   * file tools (trying the per-user folder first for multi-user workspaces, then
-   * the bare root — matching where the agent may have saved it); an http(s) src
-   * is fetched SSRF-safe; an existing data:image URL passes through. Anything
-   * unresolvable is left untouched (renders as its alt text). Best-effort: a
-   * failed image never fails the document.
-   */
   async embedImages(md: string, opts?: { full?: boolean; ws?: WorkspaceId; conversationId?: string }): Promise<string> {
     const text = String(md ?? '')
     const srcs = [...new Set([...text.matchAll(IMAGE_MD_RE)].map((m) => m[2]!))]
@@ -219,11 +294,9 @@ export class DocumentService {
     })
   }
 
-  /** Resolve one image src to a base64 data: URL, or null when unresolvable. */
   private async imageToDataUrl(src: string, opts?: { full?: boolean; ws?: WorkspaceId; conversationId?: string }): Promise<string | null> {
     const s = (src ?? '').trim()
     if (!s) return null
-    // Already inline — validate it's a real image, then pass through.
     if (/^data:image\//i.test(s)) {
       return parseImageDataUrl(s) ? s : null
     }
@@ -237,7 +310,6 @@ export class DocumentService {
         return null
       }
     }
-    // Local file: try the per-user folder then the bare root, each firewalled.
     for (const cand of this.imagePathCandidates(s, opts)) {
       try {
         const target = this.deps.paths ? this.deps.paths.validate(cand) : cand
@@ -245,10 +317,6 @@ export class DocumentService {
         const url = this.bufToDataUrl(buf)
         if (url) return url
       } catch (err) {
-        // Two very different failures land here: "this candidate path does not
-        // exist" (expected, try the next) and "the path firewall DENIED it"
-        // (a real refusal). Counted so a systematically-denied image directory is
-        // not mistaken for a missing file.
         swallow(err, 'documents.image_candidate_unavailable')
       }
     }
@@ -262,9 +330,6 @@ export class DocumentService {
     return `data:${mime};base64,${buf.toString('base64')}`
   }
 
-  /** Candidate on-disk locations for a relative image src (per-user first for
-   *  multi-user workspaces, then the bare workspace root). Absolute paths are
-   *  only honored in Full-Access mode. */
   private imagePathCandidates(rel: string, opts?: { full?: boolean; ws?: WorkspaceId; conversationId?: string }): string[] {
     if (path.isAbsolute(rel)) return opts?.full ? [rel] : []
     const base = path.resolve(this.deps.getRoot(opts?.ws))
@@ -272,10 +337,6 @@ export class DocumentService {
     return sub ? [path.join(base, sub, rel), path.join(base, rel)] : [path.join(base, rel)]
   }
 
-  /** Read this workspace's whiteboard document (`whiteboard.tldr`, a tldraw
-   *  snapshot JSON), or null when none exists yet. Hydrates the canvas so a
-   *  diagram drawn programmatically (tldraw MCP server / file tools writing the
-   *  shared file) shows up, in every workspace. */
   async readWhiteboard(ws?: WorkspaceId): Promise<string | null> {
     try {
       const target = this.resolveJailed(WHITEBOARD_FILE, false, ws)
@@ -287,15 +348,10 @@ export class DocumentService {
     }
   }
 
-  /** Persist this workspace's whiteboard document (`whiteboard.tldr`) — the
-   *  user's canvas edits saved back to the shared file. Reuses the jailed
-   *  binary-write path (PathValidator firewall + size cap + mkdir). */
   async writeWhiteboard(json: string, ws?: WorkspaceId): Promise<void> {
     await this.writeBinary(WHITEBOARD_FILE, Buffer.from(json, 'utf8'), false, ws)
   }
 
-  /** Extract the text of one document (PDF/DOCX/text). Never throws for an
-   *  unreadable binary — returns a clear note instead. */
   async readDocument(rel: string, full = false, ws?: WorkspaceId, conversationId?: string): Promise<string> {
     const target = this.resolveJailed(rel, full, ws, conversationId)
     const info = await fs.stat(target)
@@ -321,12 +377,9 @@ export class DocumentService {
     if (kind === 'image' || kind === 'other') {
       return `[${kind} file "${path.basename(target)}" — ${info.size} bytes; not text-extractable. Use open_file to view it.]`
     }
-    // text / markdown / html → decode as UTF-8.
     return data.toString('utf8')
   }
 
-  /** Batch-read documents (bounded concurrency + total-text budget), each under
-   *  a `=== path ===` header; a file that fails is reported inline. */
   async readDocuments(paths: string[], full = false, ws?: WorkspaceId, conversationId?: string): Promise<string> {
     const capped = paths.slice(0, MAX_BATCH)
     const parts: string[] = []
@@ -360,29 +413,28 @@ export class DocumentService {
   /** Build the in-app viewer payload for a file: a data URL (pdf/image/html),
    *  pre-rendered HTML (docx via mammoth), or raw text (markdown/text/other).
    *  Exactly one of dataUrl/html/text is set. Path-jailed like every read. */
-  async buildViewPayload(rel: string, full = false, ws?: WorkspaceId): Promise<Omit<OpenFile, 'workspace'>> {
-    const target = this.resolveJailed(rel, full, ws)
+  async buildViewPayload(rel: string, full = false, ws?: WorkspaceId, conversationId?: string): Promise<Omit<OpenFile, 'workspace'>> {
+    const target = this.resolveJailed(rel, full, ws, conversationId)
     const info = await fs.stat(target)
     const kind = documentKind(target) as FileViewKind
-    const base = { path: rel, name: path.basename(target), kind, bytes: info.size }
+    const base = { path: target, name: path.basename(target), kind, bytes: info.size }
     if (kind === 'pdf' || kind === 'image' || kind === 'html' || kind === 'audio' || kind === 'video') {
-      const du = await this.readAsDataUrl(rel, full, ws)
+      const du = await this.readAsDataUrl(target, true, ws, conversationId)
       if (du) return { ...base, dataUrl: du.dataUrl }
-      // Too large to inline → fall back to extracted text below.
     }
     if (kind === 'docx') {
       const data = await fs.readFile(target)
       const result = await mammoth.convertToHtml({ buffer: data })
       return { ...base, html: result?.value ?? '' }
     }
-    return { ...base, text: await this.readDocument(rel, full, ws) }
+    return { ...base, text: await this.readDocument(target, true, ws, conversationId) }
   }
 
   /** Read a file as a data URL for the in-app viewer (returns null when too big
    *  or unreadable — the caller falls back to a path/text note). */
-  async readAsDataUrl(rel: string, full = false, ws?: WorkspaceId): Promise<{ dataUrl: string; kind: DocumentKind } | null> {
+  async readAsDataUrl(rel: string, full = false, ws?: WorkspaceId, conversationId?: string): Promise<{ dataUrl: string; kind: DocumentKind } | null> {
     try {
-      const target = this.resolveJailed(rel, full, ws)
+      const target = this.resolveJailed(rel, full, ws, conversationId)
       const info = await fs.stat(target)
       if (!info.isFile() || info.size > MAX_DOC_READ_BYTES) return null
       const kind = documentKind(target)
@@ -395,7 +447,6 @@ export class DocumentService {
   }
 }
 
-/** MIME for a data URL, good enough for the viewer's <iframe>/<img>. */
 function mimeFor(kind: DocumentKind, p: string): string {
   if (kind === 'pdf') return 'application/pdf'
   if (kind === 'html') return 'text/html'

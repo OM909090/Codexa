@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { FileText, Pencil, X, Copy, Check, Code2 } from 'lucide-react'
+import { Pencil, X, Copy, Check, Code2 } from 'lucide-react'
+import { FileTypeIcon } from '../components/FileTypeIcon'
 import type { OpenFile, WorkspaceId } from '@shared/types'
 import { PaneClip } from '../components/PaneClip'
 import { SafeMarkdown } from '../components/SafeMarkdown'
@@ -33,12 +34,16 @@ export function FileViewerPane({
   // is never modified).
   const [marked, setMarked] = useState<string | null>(null)
   const [marking, setMarking] = useState(false)
+  useEffect(() => {
+    setMarked(null)
+    setMarking(false)
+  }, [file.path, file.dataUrl])
   const imageUrl = marked ?? file.dataUrl
 
   return (
     <section className="cdx-fileview">
       <div className="cdx-fileview__banner">
-        <FileText size={13} />
+        <FileTypeIcon name={file.name} size={13} />
         <span className="cdx-fileview__name" title={file.path}>{file.name}</span>
         <span className="cdx-fileview__kind">{file.kind}</span>
         <PaneClip targetRef={paneRef} workspace={workspace} contextLabel={`the file ${file.name}`} />

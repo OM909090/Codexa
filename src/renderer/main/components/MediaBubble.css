@@ -1,23 +1,12 @@
-/*
- * Media decks — the images, videos, clips and files the agent POSTED into the
- * conversation.
- *
- * A turn's media is ONE deck: a responsive grid of tiles, each with its own
- * caption and a link back to the source. A lone image keeps its natural shape
- * (a hero picture should not be cropped into a tile); several sit side by side
- * so the answer reads as a set of references rather than a column of full-width
- * pictures.
- */
-
 .cdx-mediadeck {
   margin: var(--cdx-space-2) 0;
 }
 
 .cdx-mediadeck--grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
-  gap: var(--cdx-space-2);
-  max-width: 720px;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: var(--cdx-space-3);
+  max-width: 740px;
 }
 
 .cdx-mediadeck--single {
@@ -30,13 +19,11 @@
   display: flex;
   flex-direction: column;
   border: 1px solid var(--cdx-border-subtle);
-  border-radius: var(--cdx-radius-sm, 6px);
+  border-radius: var(--cdx-radius-sm, 8px);
   background: var(--cdx-surface-raised, rgba(255, 255, 255, 0.02));
   overflow: hidden;
 }
 
-/* The media area. In a grid it is a uniform tile (the picture is cropped to
-   fit, so the deck stays tidy); on its own it keeps the picture's own shape. */
 .cdx-mediabubble__frame {
   position: relative;
   display: flex;
@@ -67,8 +54,6 @@
   object-fit: cover;
 }
 
-/* A lone picture keeps its own proportions (capped so a tall screenshot
-   cannot take over the transcript). */
 .cdx-mediadeck--single .cdx-mediabubble__img {
   object-fit: contain;
   max-height: 420px;
@@ -100,7 +85,6 @@
   height: 32px;
 }
 
-/* The file card — a compact row, not a big tile. */
 .cdx-mediabubble--file {
   border: none;
   background: none;
@@ -110,21 +94,29 @@
   display: flex;
   align-items: center;
   gap: var(--cdx-space-3);
-  padding: var(--cdx-space-2) var(--cdx-space-3);
-  border: 1px solid var(--cdx-border-subtle);
-  border-radius: var(--cdx-radius-sm, 6px);
-  background: var(--cdx-surface-raised, rgba(255, 255, 255, 0.03));
-  max-width: 420px;
+  padding: 9px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+  max-width: 460px;
+  cursor: pointer;
+  transition: all 160ms ease;
+}
+
+.cdx-mediabubble__frow:hover {
+  border-color: rgba(167, 139, 250, 0.4);
+  background: rgba(167, 139, 250, 0.07);
 }
 
 .cdx-mediabubble__ficon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
-  border-radius: var(--cdx-radius-xs, 4px);
-  background: var(--cdx-bg-elevated, rgba(0, 0, 0, 0.25));
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid rgba(255, 255, 255, 0.06);
   color: var(--cdx-text-muted);
   flex-shrink: 0;
 }
@@ -138,6 +130,7 @@
 
 .cdx-mediabubble__name {
   font-size: var(--cdx-text-body-sm);
+  font-weight: 500;
   color: var(--cdx-text-primary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -149,34 +142,57 @@
   color: var(--cdx-text-faint);
 }
 
+.cdx-mediabubble__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
 .cdx-mediabubble__act {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
+  gap: 5px;
   height: 26px;
-  border-radius: var(--cdx-radius-xs, 4px);
-  border: 1px solid var(--cdx-border-subtle);
-  background: transparent;
-  color: var(--cdx-text-muted);
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--cdx-text-secondary);
+  font-size: 11px;
+  font-weight: 500;
   cursor: pointer;
   flex-shrink: 0;
+  transition: all 150ms ease;
+}
+
+.cdx-mediabubble__act--primary {
+  border-color: rgba(167, 139, 250, 0.32);
+  background: rgba(167, 139, 250, 0.12);
+  color: #e9d5ff;
 }
 
 .cdx-mediabubble__act:hover {
-  color: var(--cdx-text-primary);
-  background: var(--cdx-bg-elevated, rgba(255, 255, 255, 0.06));
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.1);
+  border-color: rgba(255, 255, 255, 0.18);
 }
 
-/* The caption line: what this picture IS, and where it came from. */
+.cdx-mediabubble__act--primary:hover {
+  background: rgba(167, 139, 250, 0.24);
+  border-color: rgba(167, 139, 250, 0.5);
+}
+
 .cdx-mediabubble__caption {
   display: flex;
-  align-items: baseline;
-  gap: var(--cdx-space-2);
-  padding: 6px var(--cdx-space-2) 7px;
+  flex-direction: column;
+  gap: 5px;
+  padding: var(--cdx-space-2) var(--cdx-space-3);
   font-size: var(--cdx-text-micro);
   color: var(--cdx-text-muted);
-  line-height: 1.4;
+  line-height: 1.45;
+  border-top: 1px solid var(--cdx-border-subtle, rgba(255, 255, 255, 0.06));
 }
 
 .cdx-mediadeck--single .cdx-mediabubble__caption {
@@ -186,48 +202,61 @@
 }
 
 .cdx-mediabubble__captext {
-  flex: 1;
   min-width: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .cdx-mediabubble__source {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 3px;
-  flex-shrink: 0;
+  gap: 6px;
+  width: 100%;
+  padding-top: 6px;
+  border-top: 1px solid var(--cdx-border-subtle, rgba(255, 255, 255, 0.06));
   color: var(--cdx-text-accent, #7aa2f7);
   text-decoration: none;
   white-space: nowrap;
+  font-size: var(--cdx-text-micro);
+  border-radius: 0;
+}
+
+.cdx-mediabubble__source-host {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--cdx-text-secondary, var(--cdx-text-muted));
+}
+
+.cdx-mediabubble__source-label {
+  margin-left: auto;
+  flex-shrink: 0;
+  color: var(--cdx-text-tertiary);
+  text-transform: uppercase;
+  font-size: 9px;
+  letter-spacing: 0.06em;
+  font-weight: 600;
 }
 
 .cdx-mediabubble__source:hover {
   text-decoration: underline;
+  color: var(--cdx-text-primary, #fff);
 }
 
 .cdx-mediabubble__loading,
 .cdx-mediabubble__err {
   display: flex;
   align-items: center;
+  justify-content: center;
   gap: var(--cdx-space-2);
-  padding: var(--cdx-space-3);
-  font-size: var(--cdx-text-body-sm);
+  padding: var(--cdx-space-4);
   color: var(--cdx-text-muted);
+  font-size: var(--cdx-text-micro);
+  min-height: 80px;
 }
 
 .cdx-mediabubble__err {
-  color: var(--cdx-state-error-text, #ef4444);
-}
-
-/* The caption is Markdown (the agent can put a link in it), so the wrapper's
-   own paragraph spacing is removed — it sits on one line with the source. */
-.cdx-mediabubble__captext p,
-.cdx-mediabubble__captext p:first-child {
-  margin: 0;
-}
-.cdx-mediabubble__captext a {
-  color: var(--cdx-text-accent, #7aa2f7);
-  text-decoration: none;
-}
-.cdx-mediabubble__captext a:hover {
-  text-decoration: underline;
+  color: var(--cdx-danger, #f7768e);
 }

@@ -1,3 +1,4 @@
+import { isMasterConversation } from '@shared/waMaster'
 import { COMPACTION_NOTICE_PREFIX, isHardIsolatedWorkspace, sessionIdForScopeKey, type AgentEvent, type ChatMediaItem, type ChatMessage, type CompactionReport, type ContextState, type ToolResultPayload, type WorkspaceId } from '@shared/types'
 import { MAX_CHAT_MEDIA_PER_MESSAGE } from '@shared/attachmentLimits'
 import { TEAM_NOTE_SOURCE } from '@shared/team'
@@ -39,7 +40,7 @@ import type {
 import { isLiveOnlyTool } from '../live/policy'
 import { resourceLabel } from '../live/ResourceBroker'
 import { relationshipsPreserved } from '../state/ownership'
-import { currentWorktreeRoot, pinnedProjectRoot } from '../core/correlation'
+import { currentCorrelation, currentWorktreeRoot, pinnedProjectRoot } from '../core/correlation'
 import { ContextAssembler } from './context'
 import type { AssembledContext } from './context/ContextAssembler'
 import { ContextLedger } from './context/contextLedger'
@@ -773,6 +774,7 @@ export class Orchestrator implements IOrchestrator {
       episodes: this.episodes,
       embeddings: this.embeddings,
       getCwd: this.getCwd,
+      getWorkspaceTree: (cwd, opts) => this.workspaceTreeProvider?.(cwd, opts) ?? Promise.resolve(''),
       getSkillContext: this.getSkillContext,
       getRecipeContext: this.getRecipeContext,
       getProfileContext: this.getProfileContext,
@@ -800,6 +802,15 @@ export class Orchestrator implements IOrchestrator {
         return digestBudgetFor(window, this.getLimits?.().memoryDigestTokenBudget ?? 0)
       }
     })
+  }
+
+  private workspaceTreeProvider?: (cwd: string, opts: { maxTokens: number; maxDepth: number; maxEntries: number }) => Promise<string>
+
+  /** Wire the live File Explorer tree snapshot provider (Turn-1 context pre-injection). */
+  setWorkspaceTreeProvider(
+    provider: (cwd: string, opts: { maxTokens: number; maxDepth: number; maxEntries: number }) => Promise<string>
+  ): void {
+    this.workspaceTreeProvider = provider
   }
 
   /** Attach the live runtime and/or the engine lease broker (composition root). */
@@ -1041,6 +1052,15 @@ export class Orchestrator implements IOrchestrator {
     // stopped using. Must run BEFORE the context assembly below, because the
     // context breakdown reports the tool cost of the very set this decides.
     this.beginToolRun(memKey)
+    const isCollabMode = workspace === 'code' && opts.mode === 'collaborative' && !teamBlock
+    if (isCollabMode) {
+      let set = this.toolGroups.get(memKey)
+      if (!set) {
+        set = new Map()
+        this.toolGroups.set(memKey, set)
+      }
+      set.set('extras', this.toolRuns.get(memKey) ?? 1)
+    }
 
     // Voice/island turns fit a tighter per-turn history budget (inside the
     // context engine) to lower time-to-first-token, and log first-token latency.
@@ -1111,24 +1131,31 @@ export class Orchestrator implements IOrchestrator {
     // the reserve used the full 39/40-tool catalog (~11.6k tok) while step 0
     // sent 10 core tools (~3.5k) — inflating overhead by ~8k tokens, making the
     // compaction trigger fire early and the meter over-report tools on greetings.
+    const ownerPrivileged = this.isOwnerPrivilegedWa(workspace, memKey, opts.ownerRelay)
     const trivialFreshForReserve =
       !live &&
       !opts.ephemeralPrompt &&
       isTrivialTurn(cleanPrompt) &&
       (this.memory?.recall(memKey)?.length ?? 0) <= 1
-    const turnTools = this.measureTurnTools(workspace, memKey, voiceTurn, live, toolAllowed, trivialFreshForReserve)
+    let turnTools = this.measureTurnTools(workspace, memKey, voiceTurn, live, toolAllowed, trivialFreshForReserve, ownerPrivileged)
+    const refreshTurnTools = () => {
+      turnTools = this.measureTurnTools(workspace, memKey, voiceTurn, live, toolAllowed, trivialFreshForReserve, ownerPrivileged)
+      return turnTools
+    }
     // One assembly input for the turn start AND for any forced re-assembly later
-    // in the run (mid-run compaction, provider overflow) — the only differences are
-    // `force` and the calibration/backstop readings, which are re-read each time.
-    const assemble = (force?: 'mid_run' | 'context_exhausted'): Promise<AssembledContext> =>
-      this.context.assemble({
+    // in the run (mid-run compaction, provider overflow) — always measures fresh
+    // active tool schemas so mid-run `load_tools` and compaction releases stay exact.
+    const assemble = (force?: 'mid_run' | 'context_exhausted'): Promise<AssembledContext> => {
+      const currentTools = force ? refreshTurnTools() : turnTools
+      return this.context.assemble({
         workspace,
         memKey,
         prompt,
+        cleanPrompt,
         voice: !!opts.voice,
         island,
         voiceTurn,
-        toolReserve: turnTools.reserve,
+        toolReserve: currentTools.reserve,
         // Every local estimate the decision uses is scaled by this conversation's
         // measured real/estimate ratio — the same number the meter applies.
         calibration: this.ledger.calibrationFor(memKey).ratio,
@@ -1147,8 +1174,10 @@ export class Orchestrator implements IOrchestrator {
         // A team member's role + coordination contract, and its own folders.
         ...(teamBlock ? { teamBlock } : {}),
         ...(teamDirs ? { agentDirs: teamDirs } : {}),
+        ...(isCollabMode ? { collabMode: true } : {}),
         signal
       })
+    }
     let ctx = await assemble()
 
 
@@ -1167,7 +1196,8 @@ export class Orchestrator implements IOrchestrator {
       })
     }
     if (ctx.compaction && ctx.compaction.compactedMessages > 0) {
-      this.releaseToolGroupsOnCompaction(memKey)
+      this.releaseToolGroupsOnCompaction(memKey, isCollabMode)
+      refreshTurnTools()
       this.announceCompaction(taskId, workspace, memKey, ctx, opts.sessionId)
     }
     // A single-session channel (voice/island + the one continuing Telegram
@@ -1395,7 +1425,8 @@ export class Orchestrator implements IOrchestrator {
         ctx = next
         systemMessages = next.systemMessages
         if (next.compaction && next.compaction.compactedMessages > 0) {
-          this.releaseToolGroupsOnCompaction(memKey)
+          this.releaseToolGroupsOnCompaction(memKey, isCollabMode)
+          refreshTurnTools()
           this.announceCompaction(taskId, workspace, memKey, next, opts.sessionId)
         }
       } catch (err) {
@@ -1715,7 +1746,8 @@ export class Orchestrator implements IOrchestrator {
           toolAllowed,
           // A background task can wait on a slow model; nobody is waiting on this
           // one request, and giving up throws the task's progress away.
-          live?.role === 'worker' ? WORKER_CALL_OPTIONS : undefined
+          live?.role === 'worker' ? WORKER_CALL_OPTIONS : undefined,
+          ownerPrivileged
         )
 
         // --- Hardening: accumulate token usage for budget enforcement ---
@@ -1800,7 +1832,7 @@ export class Orchestrator implements IOrchestrator {
         // tool_use block and the actual execution, so history and reality match.
         const calls = turn.toolCalls.map((c) => ({
           id: c.id,
-          name: c.name,
+          name: (typeof this.tools.resolve === 'function' ? this.tools.resolve(c.name) : undefined) ?? c.name,
           input: parseInput(c.inputJson)
         }))
 
@@ -2017,8 +2049,10 @@ export class Orchestrator implements IOrchestrator {
           // than inventing a success nobody observed.
           const effectObserved = !signal.aborted
           if (!effectObserved) {
-            result = { text: `Tool ${call.name} did not complete — the task was cancelled during execution.`, isError: true }
             errors.push({ tool: call.name, message: 'cancelled mid-execution (effect unobserved)' })
+            // Leave toolResults[idx] unset so sealToolUses emits the clean "did not complete" branch
+            // instead of wrapping it inside "already produced this result".
+            return
           }
           if (result.isError) {
             errors.push({ tool: call.name, message: truncateErr(result.text) })
@@ -2084,8 +2118,10 @@ export class Orchestrator implements IOrchestrator {
           // other bound, and it is configurable up to hundreds of millions). The
           // loop guard therefore always applies to a malformed call.
           const malformedArgs = call.input[PARSE_ERROR_KEY] === true
+          const convId = memKey.includes('#') ? memKey.slice(memKey.indexOf('#') + 1) : ''
+          const isWaMaster = workspace === 'whatsapp' && isMasterConversation(convId)
           const fullAccess =
-            !malformedArgs && !isHardIsolatedWorkspace(workspace) && (this.isFullAccess?.(workspace) ?? false)
+            !malformedArgs && (!isHardIsolatedWorkspace(workspace) || isWaMaster) && (isWaMaster || (this.isFullAccess?.(workspace) ?? false))
           if (looped && fullAccess) {
             // Full Access = the owner is driving in unrestricted mode. Never
             // block — just log for observability and let the call run. The
@@ -2366,7 +2402,8 @@ export class Orchestrator implements IOrchestrator {
     /** The run's tool gate (live role policy; hides live-only tools elsewhere). */
     toolAllowed?: (name: string) => boolean,
     /** Per-call provider options (a background task's `patience`). Omitted ⇒ defaults. */
-    callOpts?: ProviderCallOptions
+    callOpts?: ProviderCallOptions,
+    ownerPrivileged = false
   ): Promise<{
     text: string
     reasoning: string
@@ -2399,7 +2436,7 @@ export class Orchestrator implements IOrchestrator {
     // trivial fresh greeting does, so it is checked first and wins when both
     // apply; either way any explicitly-activated group survives (applyToolTier).
     const tier = minimalTools ? MINIMAL_TOOL_NAMES : coreToolsOnly ? CORE_TOOL_NAMES : null
-    const toolDefs = this.offeredToolDefs(workspace, activeGroups, { noVision, tier, allow: toolAllowed })
+    const toolDefs = this.offeredToolDefs(workspace, activeGroups, { noVision, tier, allow: toolAllowed, ownerPrivileged })
     if (tier) {
       log.debug(minimalTools ? 'small model window — minimal tools (+ any active group)' : 'trivial/compact turn — core tools (+ any active group)', {
         taskId,
@@ -2791,15 +2828,20 @@ export class Orchestrator implements IOrchestrator {
    * reserving this is conservative in the right direction (the trigger fires
    * slightly early, never late).
    */
+  private isOwnerPrivilegedWa(workspace: WorkspaceId, memKey: string, ownerRelay?: boolean): boolean {
+    if (workspace !== 'whatsapp') return false
+    if (ownerRelay === true) return true
+    return memKey === 'whatsapp#wa-master' || memKey.endsWith('#wa-master')
+  }
+
   private measureTurnTools(
     workspace: WorkspaceId,
     memKey: string,
     voiceTurn: boolean,
     live?: LiveRunRef,
     toolAllowed?: (name: string) => boolean,
-    /** Trivial fresh first turn — step 0 offers CORE only (see streamTurn). The
-     *  reserve must match what step 0 actually sends, not the full catalog. */
-    trivialFresh = false
+    trivialFresh = false,
+    ownerPrivileged = false
   ): { defs: unknown[]; reserve: number } {
     try {
       const window = typeof this.provider.contextWindowFor === 'function' ? this.provider.contextWindowFor() : 0
@@ -2812,53 +2854,25 @@ export class Orchestrator implements IOrchestrator {
             ? CORE_TOOL_NAMES
             : null
       const noVision = typeof this.provider.modelVision === 'function' && this.provider.modelVision() === 'no'
-      const defs = this.offeredToolDefs(workspace, groups, { noVision, tier, allow: toolAllowed })
+      const defs = this.offeredToolDefs(workspace, groups, { noVision, tier, allow: toolAllowed, ownerPrivileged })
       return { defs, reserve: estimateToolTokens(defs) }
     } catch (err) {
-      // Best-effort: a measurement failure must not fail the turn. A 0 reserve only
-      // makes the compaction trigger later (the wire still fits the request).
       log.warn('tool reserve measurement failed', err)
       return { defs: [], reserve: 0 }
     }
   }
 
-  /**
-   * The tool catalog one step offers — the ONE projection both the pre-assembly
-   * reserve ({@link measureTurnTools}) and the request itself ({@link streamTurn})
-   * go through, so what the compaction trigger reserves is what is sent:
-   *
-   *  1. this workspace's CORE tools plus the conversation's active lazy groups
-   *     (`activeGroups === undefined` ⇒ no gating: subagents/tests);
-   *  2. minus the `*_screenshot` tools on a text-only model (they would only be
-   *     rejected and stall the loop);
-   *  3. `load_tools` rebuilt for THIS workspace: its menu and enum name only the
-   *     groups that hold tools here. The registered definition lists every group,
-   *     so a workspace was offered — and paid menu lines on every step for —
-   *     groups that load nothing for it. With no lazy group at all there is
-   *     nothing to load, so the loader is dropped (an empty enum is not a valid
-   *     schema for every provider);
-   *  4. narrowed by the small-window / trivial-turn `tier`, keeping any active
-   *     group ({@link applyToolTier}).
-   *
-   * The run's tool gate (live role policy; live-only tools hidden elsewhere) is
-   * applied first, so no step ever offers a tool the run may not call.
-   */
   private offeredToolDefs(
     workspace: WorkspaceId,
     activeGroups: ReadonlySet<string> | undefined,
-    opts: { noVision: boolean; tier: ReadonlySet<string> | null; allow?: (name: string) => boolean }
+    opts: { noVision: boolean; tier: ReadonlySet<string> | null; allow?: (name: string) => boolean; ownerPrivileged?: boolean }
   ): unknown[] {
-    // The run's gate first (live role policy / live-only tools hidden), so every
-    // later step — including the load_tools menu below — only ever sees tools this
-    // run may actually call.
     const allow = opts.allow ?? ((name: string) => !isLiveOnlyTool(name))
     const partitioned = this.partitionedServers()
-    const gated = (this.tools.listFor(workspace, activeGroups, partitioned) as Array<{ function?: { name?: string } }>).filter((d) => allow(toolName(d)))
+    const gated = (this.tools.listFor(workspace, activeGroups, partitioned, opts.ownerPrivileged) as Array<{ function?: { name?: string } }>).filter((d) => allow(toolName(d)))
     let defs = gated.filter((d) => !(opts.noVision && toolName(d).endsWith('_screenshot')))
     if (defs.some((d) => toolName(d) === LOAD_TOOLS_NAME)) {
-      // Presence is judged on the workspace's WHOLE catalog, not the gated view:
-      // a group is worth offering exactly when loading it would add something.
-      const catalog = activeGroups === undefined ? gated : (this.tools.listFor(workspace, undefined, partitioned) as Array<{ function?: { name?: string } }>).filter((d) => allow(toolName(d)))
+      const catalog = activeGroups === undefined ? gated : (this.tools.listFor(workspace, undefined, partitioned, opts.ownerPrivileged) as Array<{ function?: { name?: string } }>).filter((d) => allow(toolName(d)))
       const catalogNames = catalog.map(toolName)
       const present = groupsPresent(catalogNames)
       const mcpSelectors = collectMcpSelectors(catalogNames)
@@ -2927,17 +2941,43 @@ export class Orchestrator implements IOrchestrator {
   private beginToolRun(memKey: string): void {
     const run = (this.toolRuns.get(memKey) ?? 0) + 1
     this.toolRuns.set(memKey, run)
+    // Auto-expire lazy tool groups & MCP schemas that have gone unused for
+    // TOOL_GROUP_IDLE_RUNS turns so long sessions don't burn 3k-30k tokens/step
+    // carrying stale schemas. Actively used tools stay warm via noteToolGroupUse().
+    const groups = this.toolGroups.get(memKey)
+    if (!groups || groups.size === 0) return
+    const expired: string[] = []
+    for (const [group, lastUsed] of groups.entries()) {
+      if (run - lastUsed > TOOL_GROUP_IDLE_RUNS) {
+        groups.delete(group)
+        expired.push(group)
+      }
+    }
+    if (expired.length > 0) {
+      log.info('expired idle tool group(s) to keep context lean', { memKey, expired, idleAfterRuns: TOOL_GROUP_IDLE_RUNS })
+    }
+    if (groups.size === 0) this.toolGroups.delete(memKey)
   }
 
   /**
    * Release tool groups when a session compacts or resets so that folded older turns
    * also fold their associated tool schemas if context headroom is needed.
+   * Preserves `extras` when Collaborative Mode is active so orchestration tools stay loaded.
    */
-  private releaseToolGroupsOnCompaction(memKey: string): void {
+  private releaseToolGroupsOnCompaction(memKey: string, keepCollabExtras = false): void {
     const groups = this.toolGroups.get(memKey)
     if (!groups || groups.size === 0) return
-    log.info('compaction released active tool group(s) to preserve window', { memKey, groups: [...groups.keys()] })
-    this.toolGroups.delete(memKey)
+    const released = [...groups.keys()].filter((g) => !(keepCollabExtras && g === 'extras'))
+    if (released.length > 0) {
+      log.info('compaction released active tool group(s) to preserve window', { memKey, groups: released })
+    }
+    if (keepCollabExtras && groups.has('extras')) {
+      const last = groups.get('extras')!
+      groups.clear()
+      groups.set('extras', last)
+    } else {
+      this.toolGroups.delete(memKey)
+    }
   }
 
   /**
@@ -2979,7 +3019,8 @@ export class Orchestrator implements IOrchestrator {
     taskId: string,
     workspace: WorkspaceId,
     call: { id: string; name: string; input: Record<string, unknown> },
-    memoryKey: string
+    memoryKey: string,
+    ownerRelay = false
   ): ToolResult {
     this.emit({ type: 'tool_call', taskId, workspace, toolId: call.id, name: call.name, input: call.input })
     const requested = normalizeGroups((call.input as { groups?: unknown }).groups)
@@ -3003,13 +3044,10 @@ export class Orchestrator implements IOrchestrator {
       // ride inside `activeGroups` for the `mcp` visibility check, so count
       // them by selector match instead of `toolGroupOf`.
       const partitioned = this.partitionedServers()
-      const nowVisible = this.tools.listFor(workspace, new Set(set.keys()), partitioned) as Array<{ function?: { name?: string } }>
+      const ownerPrivileged = this.isOwnerPrivilegedWa(workspace, memoryKey, ownerRelay)
+      const nowVisible = this.tools.listFor(workspace, new Set(set.keys()), partitioned, ownerPrivileged) as Array<{ function?: { name?: string } }>
       const countFor = (g: string): number => {
         if (g === 'mcp') {
-          // For a partitioned server, blanket `mcp` loads only SMALL servers
-          // fully — report the domain index instead of a misleading count.
-          const inv = this.domainIndexText()
-          if (inv) return 0 // signal: the index path below explains
           return nowVisible.filter((d) => toolGroupOf(d.function?.name ?? '') === g).length
         }
         if (g.startsWith('mcp:')) {
@@ -3032,7 +3070,7 @@ export class Orchestrator implements IOrchestrator {
       const wantsMcp = requested.includes('mcp')
       const indexText = wantsMcp ? this.domainIndexText() : ''
       if (indexText) text += `\n\n${indexText}`
-      if (empties.length > 0) text += `\n\nNOTE: ${empties.join(', ')} gave you NO tools in the ${workspace} workspace. ` + this.mcpLoadDiagnosis(workspace, empties)
+      if (empties.length > 0) text += `\n\nNOTE: ${empties.join(', ')} gave you NO tools in the ${workspace} workspace. ` + this.mcpLoadDiagnosis(workspace, empties, ownerPrivileged)
       if (already.length > 0) text += ` (${already.join(', ')} was already active.)`
       result = { text }
     }
@@ -3044,14 +3082,14 @@ export class Orchestrator implements IOrchestrator {
    * Why a requested MCP selector loaded ZERO tools — the answer the agent needs
    * before it tells the owner "that MCP server isn't registered".
    */
-  private mcpLoadDiagnosis(workspace: WorkspaceId, requested: readonly string[]): string {
+  private mcpLoadDiagnosis(workspace: WorkspaceId, requested: readonly string[], ownerPrivileged = false): string {
     const selectors = requested.filter((g) => g.startsWith('mcp:'))
     if (selectors.length === 0) {
       return `The group exists but offers nothing in the ${workspace} workspace.`
     }
     let catalogNames: string[] = []
     try {
-      catalogNames = (this.tools.listFor(workspace, undefined) as Array<{ function?: { name?: string } }>)
+      catalogNames = (this.tools.listFor(workspace, undefined, undefined, ownerPrivileged) as Array<{ function?: { name?: string } }>)
         .map((d) => d.function?.name ?? '')
         .filter((name) => name.startsWith('mcp__'))
     } catch {
@@ -3141,7 +3179,7 @@ export class Orchestrator implements IOrchestrator {
     // registry, because activation is per-conversation state the Orchestrator
     // owns (keyed by memKey). It widens the very next step's tool catalog.
     if (call.name === LOAD_TOOLS_NAME && toolAllowed(LOAD_TOOLS_NAME)) {
-      return this.handleLoadTools(taskId, workspace, call, memoryKey)
+      return this.handleLoadTools(taskId, workspace, call, memoryKey, ownerRelay)
     }
     // Repair a mangled tool name BEFORE anything keys off it. A model commonly
     // reproduces an MCP tool name from memory (`mcp__cua-driver__get_window_state`
@@ -3173,12 +3211,20 @@ export class Orchestrator implements IOrchestrator {
     // restricted allowlist, or any caller before the browser group loads) sees
     // no `mcp__browseros__*` schema at all. Answering the question the caller
     // actually has is worth the one extra field.
-    const seesMcpTools = this.toolCatalogHolds(workspace, this.activeGroupsFor(memoryKey, false, live))
+    const seesMcpTools =
+      call.name === 'browser_engines'
+        ? this.toolCatalogHolds(workspace, this.activeGroupsFor(memoryKey, false, live))
+        : false
+    const spillBase = this.getCwd?.(workspace)
+    const corr = currentCorrelation()
     const input = {
       ...modelInput,
       __scope: memoryKey,
       __workspace: workspace,
       __conversationId: conversationId,
+      __sessionId: sessionIdForScopeKey(memoryKey) ?? conversationId,
+      ...(corr?.subAgentId ? { __subAgentId: corr.subAgentId } : {}),
+      ...(spillBase ? { __spillDir: spillBase } : {}),
       __taskId: taskId,
       // The call's own id — lets a tool link what it creates back to the exact
       // transcript row that created it (a launched team ↔ its launch card).
@@ -3268,7 +3314,15 @@ export class Orchestrator implements IOrchestrator {
         toolInput: publicInput(input),
         ...(reason ? { reason } : {})
       }
-      const approved = await this.approval.request(req, signal)
+      const approvalWithCtx = this.approval as unknown as {
+        request: (r: ToolApprovalRequest, s: AbortSignal, ctx?: { __workspace?: WorkspaceId; __conversationId?: string; __scope?: string; __ownerRelay?: boolean }) => Promise<boolean>
+      }
+      const approved = await approvalWithCtx.request(req, signal, {
+        __workspace: workspace,
+        __conversationId: conversationId,
+        __scope: memoryKey,
+        ...(ownerRelay ? { __ownerRelay: true } : {})
+      })
       if (!approved) {
         const text = `Tool ${call.name} was cancelled by the user. Do not retry it; continue without this tool or ask what they'd like instead.`
         this.emit({

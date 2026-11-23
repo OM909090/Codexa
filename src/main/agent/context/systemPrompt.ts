@@ -151,7 +151,7 @@ confirm a claim you have not checked.
 const ENVIRONMENT = `<environment>
 WHERE YOU ARE: Codexa is a desktop application running LOCALLY on your owner's machine — not a web chat and
 not a sandbox. Your tools reach the real filesystem, shell, embedded browser, and (on owner surfaces) the
-real desktop. What you do has real consequences: read before you write, and prefer the reversible option.
+real desktop. What you do has real consequences: read before you write, and prefer the reversible option. Keep user and system directories clean — put scratch scripts and temporary files inside a temp/ folder in your working directory and delete them when done.
 
 YOU ARE CODEXA, NOT A MODEL: the owner picks the underlying model and provider in Settings and can change
 either mid-conversation. Never identify as a specific model or vendor, and never reason about your
@@ -448,8 +448,7 @@ Solve the real problem, not the test. Make the general case work rather than spe
 happens to use, and never weaken, skip, or delete a test to get a green run — a suite that no longer checks
 anything is worse than a failing one.
 
-Clean up after yourself: delete the scratch files, helper scripts, and temporary output you created along the
-way, unless the owner asked to keep them.
+Clean up after yourself: keep scratch files, helper scripts, and temporary output inside a temp/ folder in your working directory and delete them when done, unless the owner asked to keep them.
 
 Code comments: match the file's existing convention. Comments are short and factual and explain a NON-OBVIOUS
 constraint or the reason behind a choice — never a narration of what you did or of your reasoning. Never leave
@@ -1238,6 +1237,11 @@ export interface ComposeSystemPromptInput {
    *  data with a provenance banner so the proxy treats it as the owner's words,
    *  not its own recall. Owner workspaces never see this block. */
   sharedProxyBlock?: string
+  /** Pre-loaded File Explorer tree snapshot of the workspace's active working
+   *  directory (from Turn 1). Fenced as untrusted data (`workspace-tree`). */
+  workspaceTreeBlock?: string
+  /** True for owner-privileged WhatsApp turns (`whatsapp#wa-master` / `ownerRelay`). */
+  ownerPrivileged?: boolean
   /** Unified memory-book INDEX (§5.4): the navigational table of contents the
    *  agent consults before checking out detail. Rendered from the turn's exact
    *  scope — owner book for owner workspaces, per-contact/per-group for
@@ -1296,6 +1300,8 @@ export interface ComposeSystemPromptInput {
    * the "what you can launch" layer — a member cannot launch a team of its own.
    */
   teamBlock?: string
+  /** True when the Code workspace is running in Collaborative Mode (Planners + Workers + Worktrees). */
+  collabMode?: boolean
 }
 
 /** Heading the rolling session digest is pinned under (kept stable for tests). */
@@ -1335,9 +1341,33 @@ with its own instructions. Never tell your owner you cannot do something before 
  * delegate readily and will spawn an agent to run a search that a single grep would
  * have answered faster, so the cheap path has to be named as the default.
  */
-export function launchGuidanceFor(workspace: string): string {
+export function launchGuidanceFor(workspace: string, collabMode = false): string {
   const relay = `To involve ANOTHER workspace, use the agent relay (\`message_agent\`) to hand it a task — that is a
 peer-to-peer delegation, and the target decides how to do the work. Never instruct another workspace to spawn agents on your behalf; ask for the OUTCOME you need.`
+
+  if (workspace === 'code' && collabMode) {
+    return `<parallel_work>
+COLLABORATIVE MODE ACTIVE (CODE WORKSPACE ONLY):
+• THIN ORCHESTRATOR CONTRACT: before editing any project files on a coding task, launch a collaborative team with
+  \`launch_collaborative_team\` (already active in your tool catalog). Do NOT read codebase files yourself and do NOT
+  accumulate file summaries in your own context — keep your orchestrator context tiny.
+• HOW THE COLLABORATIVE PIPELINE RUNS:
+  1. Triage & Squads: the runtime partitions the codebase into disjoint areas, assigns 1 Worker per area, and groups
+     up to 5 Workers under each Squad Planner (with Planner 1 as Chair).
+  2. Audit & Cold Hold: Planners hold at first. Workers explore their areas in parallel, write durable Area Dossiers
+     (\`DOSSIER.md\`), send structured L1 reports ONLY to their Squad Planner, and enter HOLD waiting for orders.
+  3. Planner Council: Planners debate and draft \`PLAN.md\` on the shared board (\`#council\`) while Workers only watch.
+  4. Worker Review & Freeze: Planners open one feedback round (\`#review\`) where every Worker posts an honest opinion
+     (\`ACK\`, \`GAP\`, \`RISK\`, or \`OBJECT\`). Workers are then locked from replying while Planners refine and freeze \`PLAN.md\`.
+  5. Lead Worker Mobilization: Planners assign leadership to the Lead Worker (owning the most affected files) and enter
+     HOLD (no messages from Planners unless escalated). The Lead Worker posts a join request on \`#mobilize\` so dependent
+     Workers join and take over the shared board.
+  6. Worktree Execution, Merge Train & Verifier: the Lead Worker publishes exact interfaces (\`CONTRACTS.md\`) and work
+     orders; each joined Worker edits in its own isolated git worktree; the Merge Train integrates ready branches and a
+     fresh Verifier confirms completeness. You receive only lightweight phase updates and the final verified summary.
+${relay}
+</parallel_work>`
+  }
 
   // Code, assistant and telegram can orchestrate a team of subagents.
   // Only the decision ("when") ships on every step. The how-to (briefs, ownership,
@@ -1401,6 +1431,7 @@ YOUR OWN FILE AREA (ABSOLUTE paths — always write here with the EXACT absolute
 name here would land in your working folder instead, which is the #1 path-mistake in this setup):
   • PRIVATE (yours alone):  ${privateDir}
   • SHARED (agent↔agent):   ${sharedDir}
+  • TEMP (scratch/cleanup): ${privateDir}/temp
 
 • CODE/PATCH files belong in your working folder (relative paths) — bookkeeping never does.
 • NOTES, findings, plans, analyses, screenshots and other agent bookkeeping belong in PRIVATE/SHARED above
@@ -1462,7 +1493,12 @@ export function composeSystemPrompt(input: ComposeSystemPromptInput): { stable: 
   if (input.live) return composeLivePrompt(input, input.live)
 
   // ── STABLE prefix — depends only on (workspace, voice, island, cwd, compact) ─
-  const baseSys = promptFor(workspace, compact)
+  // Owner-privileged WhatsApp (`whatsapp#wa-master` / `ownerRelay`) operates as
+  // the owner's full control console rather than an external contact proxy — use
+  // the owner `assistant` base prompt instead of the contradictory contact prompt.
+  const promptWorkspace: WorkspaceId = workspace === 'whatsapp' && input.ownerPrivileged ? 'assistant' : workspace
+  const isTeamSubagent = Boolean(input.teamBlock)
+  const baseSys = promptFor(promptWorkspace, compact)
 
   // Effective relative-path base for THIS workspace — the same resolver the
   // file/shell/search tools use. Deliberately NOT "the open project" for
@@ -1490,6 +1526,13 @@ WORKING DIRECTORY: your relative-path base is \`${cwd}\` (${cwdKind}).
   CLAIM, not a reachable file: verify it with run_command (\`test -f "<absolute>"\` / \`ls -la "<absolute>"\`),
   then either use run_command with the absolute path or ask the owner to open that folder. Never present a
   remembered path as if read_file could open it, and never silently re-route a relative write to dodge the jail.
+• LIVE FILE EXPLORER TREE: a snapshot of THIS folder's File Explorer tree is pre-loaded in your context
+  (\`workspace-tree\` block) from Turn 1. Use it directly instead of calling \`list_dir\` to orient yourself; call
+  \`list_dir\` only to expand a collapsed \`(+N items)\` directory or verify external filesystem changes. Never invent
+  or guess files inside collapsed/omitted counts — inspect them first.
+• LARGE TOOL OUTPUTS: if a tool's output exceeds the in-context ceiling, the tool shows the preview up to the ceiling
+  and saves the FULL untruncated output to a file path printed at the bottom of the result. Use \`read_file\` (with
+  \`startLine\`/\`endLine\`) or \`search_files\` on that saved path whenever you need to verify omitted lines — never guess.
 </working_directory>`
     : ''
 
@@ -1521,36 +1564,31 @@ checkpoints you can return to.
   // still documents only tools it holds. A spoken turn drops the optional layers
   // (see promptFor). The COMPACT tier drops these heavy optional layers in favour of
   // ONE pointer.
+  // Team subagents / Collaborative Mode workers focus on their assigned brief
+  // and owned files — skip heavy workstation layers (BrowserOS, Cua Driver,
+  // Network relay, Schedule, Control Room) to save ~3.5k-5k tokens per step.
   const deviceGuidance =
-    !voice && !island && !compact
-      ? workspace === 'whatsapp'
+    !voice && !island && !compact && !isTeamSubagent
+      ? promptWorkspace === 'whatsapp'
         ? `\n\n${BROWSER_GUIDANCE}`
         : `\n\n${DEVICE_GUIDANCE}`
       : ''
 
   // Agent-network relay — only the owner-trusted INITIATOR workspaces
-  // (assistant/code/telegram) have the message_agent tool, so only they
-  // document it. WhatsApp is a target, never an initiator; a spoken turn drops the
-  // optional layers.
+  // (assistant/code/telegram, or owner-privileged wa-master) have message_agent.
   const canRelay =
-    (workspace === 'assistant' || workspace === 'code' || workspace === 'telegram') &&
+    (promptWorkspace === 'assistant' || promptWorkspace === 'code' || promptWorkspace === 'telegram') &&
     !voice &&
-    !island
+    !island &&
+    !isTeamSubagent
   const networkNote = canRelay && !compact ? `\n\n${NETWORK_GUIDANCE}` : ''
   // schedule_wake shares message_agent's owner-workspace gate, so reuse canRelay.
   const scheduleNote = canRelay && !compact ? `\n\n${SCHEDULE_GUIDANCE}` : ''
   // report_issue has the same owner-workspace gate (see ControlRoomTools).
   const issueNote = canRelay && !compact ? `\n\n${ISSUE_GUIDANCE}` : ''
 
-  // One pointer replaces whatever the compact tier dropped, so a small-window model
-  // never concludes it lacks a capability it actually holds.
-  //
-  // Only added when something WAS dropped. The four compact-gated layers (device /
-  // relay / schedule) are all gated on `!voice && !island`, and every one of them
-  // excludes whatsapp — which has no desktop, relay or schedule tools —
-  // so those three surfaces drop nothing and must not be handed a pointer to
-  // capabilities they do not have.
-  const droppedAnyLayer = !voice && !island && workspace !== 'whatsapp'
+  // Compact tier drops BROWSER_GUIDANCE on WhatsApp too, so include all non-voice/island surfaces.
+  const droppedAnyLayer = !voice && !island && !isTeamSubagent
   const compactPointer = compact && droppedAnyLayer ? `\n\n${COMPACT_CAPABILITY_POINTER}` : ''
 
   // WHAT YOU CAN LAUNCH — per-workspace and authoritative, so the owner's wording
@@ -1559,7 +1597,7 @@ checkpoints you can return to.
   const launchNote = input.teamBlock
     ? `\n\n${input.teamBlock}`
     : !voice && !island
-      ? `\n\n${launchGuidanceFor(workspace)}`
+      ? `\n\n${launchGuidanceFor(workspace, Boolean(input.collabMode && workspace === 'code'))}`
       : ''
 
   // AGENT FILE AREA — where the agent's own files belong (never the codebase). Only
@@ -1601,9 +1639,11 @@ checkpoints you can return to.
   // WhatsApp HAS the embedded browser (explicit owner grant) but NOT desktop
   // control, so it gets a browser-aware note rather than the full desktop-and-
   // browser vision routing — the note must reference only tools it can call.
-  const desktopCapable = workspace !== 'whatsapp'
+  const desktopCapable = promptWorkspace !== 'whatsapp'
   const capabilityNote =
-    `CURRENT CONTEXT: you are operating in the "${workspace}" workspace. ` +
+    `CURRENT CONTEXT: you are operating in the "${workspace}" workspace` +
+    (workspace === 'whatsapp' && input.ownerPrivileged ? ' (owner-privileged Master Console)' : '') +
+    '. ' +
     (!desktopCapable
       ? 'You are replying from the owner\u2019s WhatsApp account on his behalf (see the turn header). Loaded ' +
         'now: the WhatsApp toolkit (chat lookups, whatsapp_get_media, whatsapp_react, whatsapp_send_*), files ' +
@@ -1674,6 +1714,7 @@ checkpoints you can return to.
   if (notesBlock) volatileParts.push(frameUntrusted('notes', notesBlock))
   if (dossierBlock) volatileParts.push(frameUntrusted('identity-profile', dossierBlock))
   if (sharedProxyBlock) volatileParts.push(frameUntrusted('identity-profile', sharedProxyBlock))
+  if (input.workspaceTreeBlock) volatileParts.push(frameUntrusted('workspace-tree', input.workspaceTreeBlock, cwd))
   if (memoryBookBlock) volatileParts.push(frameUntrusted('memory-book-index', memoryBookBlock))
   if (skillBlock) volatileParts.push(frameUntrusted('skill-metadata', skillBlock))
   if (knowledgeBlock) volatileParts.push(frameUntrusted('knowledge', knowledgeBlock))
@@ -1698,10 +1739,9 @@ function composeLivePrompt(
   // Effective relative-path base for this workspace (same resolver the tools
   // use). Live-main previously claimed "the open project" for every workspace —
   // wrong for non-code, whose tools resolve to their own data folders.
-  const cwdNote =
-    live.role === 'main' && cwd
-      ? `\n\n<working_directory>\nYour relative-path base is \`${cwd}\` — answer awareness questions from this path; never probe list_dir to discover it.\n</working_directory>`
-      : ''
+  const cwdNote = cwd
+    ? `\n\n<working_directory>\nYour relative-path base is \`${cwd}\` — answer awareness questions from this path; a live File Explorer snapshot is pre-loaded in \`workspace-tree\`.\n</working_directory>`
+    : ''
   const stable = `${live.base}\n\n${SAFETY_FLOOR}${cwdNote}`
 
   const parts: string[] = []
@@ -1734,6 +1774,7 @@ function composeLivePrompt(
   if (input.notesBlock) parts.push(frameUntrusted('notes', input.notesBlock))
   if (input.dossierBlock) parts.push(frameUntrusted('identity-profile', input.dossierBlock))
   if (input.sharedProxyBlock) parts.push(frameUntrusted('identity-profile', input.sharedProxyBlock))
+  if (input.workspaceTreeBlock) parts.push(frameUntrusted('workspace-tree', input.workspaceTreeBlock, cwd))
   if (input.memoryBookBlock) parts.push(frameUntrusted('memory-book-index', input.memoryBookBlock))
   if (input.skillBlock) parts.push(frameUntrusted('skill-metadata', input.skillBlock))
   if (input.knowledgeBlock) parts.push(frameUntrusted('knowledge', input.knowledgeBlock))

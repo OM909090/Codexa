@@ -1,10 +1,11 @@
 import type { WhatsAppMasterFacade } from '../services/whatsapp/master/WhatsAppMasterFacade'
 import { app, ipcMain, dialog, shell, clipboard, BrowserWindow } from 'electron'
-import { stat } from 'node:fs/promises'
+import { readdir, readFile, stat } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { basename, extname, join, relative, sep } from 'node:path'
 import { tmpdir } from 'node:os'
-import { IPC, type WindowControl, type VoiceControl, type ChatAttachment, type KgFilter, type AddMcpInput, type KnowledgeHealth } from '@shared/ipc'
+import { IPC, type WindowControl, type VoiceControl, type ChatAttachment, type KgFilter, type AddMcpInput, type KnowledgeHealth, type FileContentSearchMatch, type FileContentSearchResult } from '@shared/ipc'
+import { EXPLORER_SKIP_DIRS } from '@shared/fileTree'
 import { refreshToday, isEventOngoing, isEventSoon, formatEventTime } from '../welcome/calendar'
 import type { GenerationSnapshotService } from '../agent/GenerationSnapshotService'
 import type { DeepPartialSettings } from '@shared/settings'
@@ -644,7 +645,16 @@ export function registerIpc(c: Container): void {
 
   // ── chat ────────────────────────────────────────────────────────────────────
   handle(IPC.chatSend, (e, text: string, atts: unknown) => { rl(e, 'chat:send', 40); return chat.start('assistant', str(text), { attachments: attachments(atts) }) })
-  handle(IPC.chatSendToWorkspace, (e, w: unknown, text: string, atts: unknown) => { rl(e, 'chat:send-ws', 40); return chat.start(wsStrict(w, 'chat:send-ws'), str(text), { attachments: attachments(atts) }) })
+  handle(IPC.chatSendToWorkspace, (e, w: unknown, text: string, atts: unknown, opts?: unknown) => {
+    rl(e, IPC.chatSendToWorkspace, 40)
+    const targetWs = wsStrict(w, IPC.chatSendToWorkspace)
+    const rawMode = typeof opts === 'object' && opts !== null ? (opts as { mode?: unknown }).mode : undefined
+    const mode = targetWs === 'code' && rawMode === 'collaborative' ? 'collaborative' : 'default'
+    return chat.start(targetWs, str(text), {
+      attachments: attachments(atts),
+      ...(mode === 'collaborative' ? { mode: 'collaborative' } : {})
+    })
+  })
   handle(IPC.chatCancel, (_e, taskId: string) => chat.cancel(str(taskId)))
   handle(IPC.chatCancelWorkspace, (_e, w: unknown) => chat.cancelWorkspace(wsStrict(w, 'chat:cancel-workspace')))
   // Conversation revert: truncate a turn (+ everything after) from the transcript
@@ -1090,6 +1100,189 @@ export function registerIpc(c: Container): void {
     const offset = typeof o.offset === 'number' && Number.isFinite(o.offset) && o.offset > 0 ? Math.floor(o.offset) : 0
     return file.listDir(str(p), { offset, limit: clampLimit(o.limit, 1000, 5000) })
   })
+  const SEARCH_MAX_FILE_BYTES = 1024 * 1024
+  const SEARCH_MAX_SCANNED_FILES = 20_000
+  const SEARCH_BINARY_EXTS = new Set([
+    '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.bmp', '.tiff', '.avif',
+    '.mp3', '.wav', '.ogg', '.flac', '.m4a', '.mp4', '.webm', '.mov', '.mkv', '.avi',
+    '.pdf', '.zip', '.tar', '.gz', '.tgz', '.bz2', '.xz', '.7z', '.rar',
+    '.woff', '.woff2', '.ttf', '.otf', '.eot',
+    '.exe', '.dll', '.so', '.dylib', '.bin', '.o', '.a', '.pyc', '.class', '.jar', '.wasm',
+    '.db', '.sqlite', '.sqlite3', '.sqlite-wal', '.sqlite-shm', '.lockb'
+  ])
+  const compileGlobs = (raw: string): Array<{ re: RegExp; hasSlash: boolean }> => {
+    const parts = raw
+      .split(/[\n,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    const out: Array<{ re: RegExp; hasSlash: boolean }> = []
+    for (const pat of parts) {
+      const norm = pat.replace(/\\/g, '/').replace(/^\.\//, '')
+      const hasSlash = norm.includes('/')
+      let rx = '^'
+      for (let i = 0; i < norm.length; i++) {
+        const ch = norm[i]!
+        if (ch === '*') {
+          if (norm[i + 1] === '*') {
+            if (norm[i + 2] === '/') {
+              rx += '(?:.*/)?'
+              i += 2
+            } else {
+              rx += '.*'
+              i += 1
+            }
+          } else {
+            rx += '[^/]*'
+          }
+        } else if (ch === '?') {
+          rx += '[^/]'
+        } else if (/[.+^${}()|[\]\\]/.test(ch)) {
+          rx += '\\' + ch
+        } else {
+          rx += ch
+        }
+      }
+      rx += '$'
+      try {
+        out.push({ re: new RegExp(rx, 'i'), hasSlash })
+      } catch {
+        /* ignore malformed glob */
+      }
+    }
+    return out
+  }
+  const matchesGlobs = (globs: Array<{ re: RegExp; hasSlash: boolean }>, relPosix: string): boolean => {
+    const base = basename(relPosix)
+    for (const g of globs) {
+      if (g.hasSlash ? g.re.test(relPosix) : g.re.test(base) || g.re.test(relPosix)) return true
+    }
+    return false
+  }
+  handle(IPC.fileSearchContent, async (e, root: unknown, query: unknown, opts?: unknown): Promise<FileContentSearchResult> => {
+    rl(e, 'file:search-content', 60)
+    const q = str(query)
+    if (!q) return { matches: [], truncated: false, scannedFiles: 0 }
+    const validatedRoot = paths.validate(str(root))
+    const o = (typeof opts === 'object' && opts !== null ? opts : {}) as {
+      regex?: unknown
+      caseSensitive?: unknown
+      include?: unknown
+      exclude?: unknown
+      maxResults?: unknown
+    }
+    const useRegex = o.regex === true
+    const caseSensitive = o.caseSensitive === true
+    const maxResults = clampLimit(o.maxResults, 250, 1000)
+    const includeGlobs = typeof o.include === 'string' && o.include.trim() ? compileGlobs(str(o.include)) : []
+    const excludeGlobs = typeof o.exclude === 'string' && o.exclude.trim() ? compileGlobs(str(o.exclude)) : []
+    let regex: RegExp | null = null
+    if (useRegex) {
+      try {
+        regex = new RegExp(q, caseSensitive ? 'g' : 'gi')
+      } catch (err) {
+        throw new Error(`Invalid regular expression: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+    const needle = caseSensitive ? q : q.toLowerCase()
+    const matches: FileContentSearchMatch[] = []
+    let scannedFiles = 0
+    let truncated = false
+    const stack: string[] = [validatedRoot]
+    while (stack.length > 0 && !truncated) {
+      const dir = stack.pop()!
+      let entries
+      try {
+        entries = await readdir(dir, { withFileTypes: true })
+      } catch {
+        continue
+      }
+      for (const entry of entries) {
+        if (truncated) break
+        if (entry.isSymbolicLink()) continue
+        const full = join(dir, entry.name)
+        const relPosix = relative(validatedRoot, full).split(sep).join('/')
+        if (entry.isDirectory()) {
+          if (EXPLORER_SKIP_DIRS.has(entry.name)) continue
+          if (excludeGlobs.length > 0 && matchesGlobs(excludeGlobs, relPosix)) continue
+          stack.push(full)
+          continue
+        }
+        if (!entry.isFile()) continue
+        if (SEARCH_BINARY_EXTS.has(extname(entry.name).toLowerCase())) continue
+        if (excludeGlobs.length > 0 && matchesGlobs(excludeGlobs, relPosix)) continue
+        if (includeGlobs.length > 0 && !matchesGlobs(includeGlobs, relPosix)) continue
+        if (scannedFiles >= SEARCH_MAX_SCANNED_FILES) {
+          truncated = true
+          break
+        }
+        let st
+        try {
+          st = await stat(full)
+        } catch {
+          continue
+        }
+        if (st.size === 0 || st.size > SEARCH_MAX_FILE_BYTES) continue
+        let buf: Buffer
+        try {
+          buf = await readFile(full)
+        } catch {
+          continue
+        }
+        const sampleLen = Math.min(buf.length, 8192)
+        let isBinary = false
+        for (let i = 0; i < sampleLen; i++) {
+          if (buf[i] === 0) {
+            isBinary = true
+            break
+          }
+        }
+        if (isBinary) continue
+        scannedFiles++
+        const lines = buf.toString('utf8').split(/\r?\n/)
+        for (let lineIdx = 0; lineIdx < lines.length && !truncated; lineIdx++) {
+          const lineText = lines[lineIdx]!
+          if (regex) {
+            regex.lastIndex = 0
+            let m: RegExpExecArray | null
+            while ((m = regex.exec(lineText)) !== null) {
+              matches.push({
+                path: full,
+                relPath: relPosix,
+                line: lineIdx + 1,
+                col: m.index + 1,
+                text: lineText.slice(0, 300)
+              })
+              if (matches.length >= maxResults) {
+                truncated = true
+                break
+              }
+              if (m[0].length === 0) regex.lastIndex++
+            }
+          } else {
+            const hay = caseSensitive ? lineText : lineText.toLowerCase()
+            let from = 0
+            while (from <= hay.length) {
+              const hit = hay.indexOf(needle, from)
+              if (hit < 0) break
+              matches.push({
+                path: full,
+                relPath: relPosix,
+                line: lineIdx + 1,
+                col: hit + 1,
+                text: lineText.slice(0, 300)
+              })
+              if (matches.length >= maxResults) {
+                truncated = true
+                break
+              }
+              from = hit + Math.max(1, needle.length)
+            }
+          }
+        }
+      }
+    }
+    return { matches, truncated, scannedFiles }
+  })
   handle(IPC.fileReadMedia, async (e, p: string, kind: unknown) => {
     rl(e, 'file:read-media', 30)
     const k = kind === 'image' || kind === 'video' || kind === 'audio' ? kind : 'image'
@@ -1422,6 +1615,14 @@ export function registerIpc(c: Container): void {
     rl(e, 'team:cancel', 30)
     return teamSvc.cancel(str(teamId), typeof agentId === 'string' ? str(agentId) : undefined, 'stopped by the owner')
   })
+  handle(IPC.teamDelete, (e, teamId: unknown) => {
+    rl(e, 'team:delete', 30)
+    return teamSvc.deleteTeam(str(teamId))
+  })
+  handle(IPC.teamClearFinished, (e, w?: unknown) => {
+    rl(e, 'team:clear-finished', 20)
+    return teamSvc.clearFinishedTeams(optionalWorkspaceFilter(w))
+  })
   handle(IPC.teamResume, (e, teamId: unknown, agentId?: unknown, instruction?: unknown) => {
     rl(e, 'team:resume', 30)
     return teamSvc.resume({
@@ -1433,7 +1634,7 @@ export function registerIpc(c: Container): void {
   })
   handle(IPC.teamDoc, (e, teamId: unknown, doc: unknown) => {
     rl(e, 'team:doc', 120)
-    const d: TeamDocName | null = doc === 'tasks' || doc === 'ownership' || doc === 'board' || doc === 'changes' ? doc : null
+    const d: TeamDocName | null = doc === 'tasks' || doc === 'ownership' || doc === 'board' || doc === 'changes' || doc === 'plan' || doc === 'contracts' || doc === 'dossiers' ? doc : null
     return d ? teamSvc.doc(str(teamId), d) : ''
   })
   handle(IPC.teamPrivateFiles, (e, teamId: unknown, agentId: unknown) => {
@@ -1471,7 +1672,7 @@ export function registerIpc(c: Container): void {
     rl(e, 'workspace:open-file', 240)
     // wsStrict: this argument selects which jail the path is resolved inside.
     const scope = wsStrict(w, 'workspace:open-file')
-    return c.resolveOptional<import('../documents/FileViewer').FileViewer>(KEYS.fileViewer)?.open(str(p), scope) ?? undefined
+    return c.resolveOptional<import('../documents/FileViewer').FileViewer>(KEYS.fileViewer)?.open(str(p), scope, undefined, true) ?? undefined
   })
 
   // ── Welcome greeting & suggestions — real Google Calendar via REST ─────────
@@ -1954,9 +2155,29 @@ export function registerIpc(c: Container): void {
       ...(typeof o.limit === 'number' ? { limit: o.limit } : {})
     })
   })
-  handle(IPC.whatsappMasterChat, (e, text: unknown, atts: unknown) => {
+  handle(IPC.whatsappMasterChat, (e, text: unknown, atts: unknown, sessionId?: unknown) => {
     rl(e, 'whatsapp:master:chat', 40)
-    return waMaster.masterChat(str(text), attachments(atts))
+    return waMaster.masterChat(
+      str(text),
+      attachments(atts),
+      typeof sessionId === 'string' && sessionId.trim() ? str(sessionId) : undefined
+    )
+  })
+  handle(IPC.whatsappMasterSessionsList, (e) => {
+    rl(e, 'whatsapp:master:sessions:list', 120)
+    return waMaster.listMasterSessions()
+  })
+  handle(IPC.whatsappMasterSessionCreate, (e, title?: unknown) => {
+    rl(e, 'whatsapp:master:sessions:create', 60)
+    return waMaster.createMasterSession(typeof title === 'string' && title.trim() ? str(title) : undefined)
+  })
+  handle(IPC.whatsappMasterSessionLoad, (e, sessionId: unknown) => {
+    rl(e, 'whatsapp:master:sessions:load', 120)
+    return waMaster.loadMasterSession(str(sessionId))
+  })
+  handle(IPC.whatsappMasterSessionDelete, (e, sessionId: unknown) => {
+    rl(e, 'whatsapp:master:sessions:delete', 60)
+    return waMaster.deleteMasterSession(str(sessionId))
   })
   handle(IPC.whatsappOwnerSend, (e, jid: unknown, text: unknown) => {
     rl(e, 'whatsapp:owner-send', 60)
@@ -1965,6 +2186,7 @@ export function registerIpc(c: Container): void {
 
   // ── whatsapp workspace ────────────────────────────────────────────────────
   const whatsapp = c.resolve<import('../contracts').IWhatsAppService>(KEYS.whatsapp)
+  ;(whatsapp as unknown as { setSessionService?: (s: ISessionService) => void }).setSessionService?.(session)
   // Connect/disconnect drive a real socket handshake and an auth-state teardown;
   // hammering them is how the bridge ends up flapping.
   handle(IPC.whatsappConnect, (e) => {

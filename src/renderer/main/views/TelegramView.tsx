@@ -164,7 +164,12 @@ export function TelegramView() {
               <p>No Telegram activity yet.</p>
             </div>
           ) : (
-            <MessageList tasks={tgTasks} />
+            <MessageList
+              tasks={tgTasks}
+              onOpenFile={(p) => {
+                if (hasBridge) void codexa.openWorkspaceFile('telegram', p)
+              }}
+            />
           )}
         </div>
 

@@ -11,17 +11,12 @@ import {
   type MouseEvent as ReactMouseEvent,
   type ReactNode
 } from 'react'
+import { FileTypeIcon, FolderTypeIcon } from '../FileTypeIcon'
 import {
   ChevronRight,
+  ChevronsDownUp,
   File as FileIcon,
   FileCode,
-  FileText,
-  FileJson,
-  FileImage,
-  FileAudio,
-  FileVideo,
-  FileArchive,
-  Terminal,
   Folder,
   FolderOpen,
   X,
@@ -33,10 +28,12 @@ import {
   ClipboardPaste,
   ExternalLink,
   FilePlus,
-  FolderPlus
+  FolderPlus,
+  RefreshCw,
+  Search,
+  Eye
 } from 'lucide-react'
 import type { FileNode } from '@shared/ipc'
-import { fileIconColor } from '@shared/fileKind'
 import { collectRows, type TreeRow } from '@shared/fileTree'
 import { codexa, hasBridge } from '../../lib/api'
 import { swallow, runQuiet } from '@shared/swallow'
@@ -48,11 +45,75 @@ import './Explorer.css'
 /** Debounce window for agent-driven re-lists (a burst of agent writes must
  *  not each trigger a full re-list of every expanded folder). */
 const REFRESH_DEBOUNCE_MS = 200
+
+/** Ignored / build directories dimmed in the file tree like Kiro/VS Code. */
+const DIMMED_DIRS = new Set([
+  'node_modules',
+  'dist',
+  'out',
+  'build',
+  'release',
+  '.next',
+  '.cache',
+  'coverage',
+  '__pycache__'
+])
+
+type GitTone = 'modified' | 'added' | 'deleted'
+
+const GIT_TONE_PRIORITY: Record<GitTone, number> = {
+  modified: 3,
+  added: 2,
+  deleted: 1
+}
+
+function normalizeRelPath(p: string): string {
+  return p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '').replace(/\/+$/, '')
+}
+
+function classifyGitCode(raw: string): { tone: GitTone; label: string; title: string } {
+  const code = raw.trim().toUpperCase()
+  if (code === 'D') return { tone: 'deleted', label: 'D', title: 'Deleted' }
+  if (code === 'A') return { tone: 'added', label: 'A', title: 'Added' }
+  if (code === 'U' || code === '?' || code === '??') return { tone: 'added', label: 'U', title: 'Untracked' }
+  if (code === 'R') return { tone: 'modified', label: 'R', title: 'Renamed' }
+  if (code === 'M') return { tone: 'modified', label: 'M', title: 'Modified' }
+  const first = code.charAt(0) || 'M'
+  return { tone: 'modified', label: first, title: `Git status: ${code}` }
+}
+
+function buildGitIndex(gitStatusMap?: Record<string, string>): {
+  fileStatus: Map<string, string>
+  dirStatus: Map<string, GitTone>
+} {
+  const fileStatus = new Map<string, string>()
+  const dirStatus = new Map<string, GitTone>()
+  if (!gitStatusMap) return { fileStatus, dirStatus }
+
+  for (const [rawPath, rawCode] of Object.entries(gitStatusMap)) {
+    if (!rawCode) continue
+    const rel = normalizeRelPath(rawPath)
+    if (!rel) continue
+    fileStatus.set(rel, rawCode)
+    const { tone } = classifyGitCode(rawCode)
+    const parts = rel.split('/')
+    for (let i = 1; i < parts.length; i++) {
+      const dirKey = parts.slice(0, i).join('/')
+      const existing = dirStatus.get(dirKey)
+      if (!existing || GIT_TONE_PRIORITY[tone] > GIT_TONE_PRIORITY[existing]) {
+        dirStatus.set(dirKey, tone)
+      }
+    }
+  }
+  return { fileStatus, dirStatus }
+}
+
 /** The actions the sidebar header can trigger on the explorer. */
 export interface ExplorerHandle {
   refresh: () => void
   newFile: () => void
   newFolder: () => void
+  collapseAll: () => void
 }
 
 export interface ExplorerProps {
@@ -62,6 +123,8 @@ export interface ExplorerProps {
   activePath: string | null
   /** Open a file in the editor. */
   onOpenFile: (path: string) => void
+  /** Open a file in the right-side preview drawer. */
+  onOpenInViewer?: (path: string) => void
   /** A file was renamed — the owner may have it open and must follow it. */
   onRenamed?: (from: string, to: string) => void
   /** Called when the user asks to open a project (the empty state). */
@@ -81,6 +144,10 @@ export interface ExplorerProps {
   onExpandedChange?: (paths: string[]) => void
   /** Rendered in the tree area when there is no project. */
   emptyExtra?: ReactNode
+  /** Optional map of relative file path → git status code ('M' | 'U' | 'A' | 'D' | '?' | 'R'). */
+  gitStatusMap?: Record<string, string>
+  /** Suppress the built-in Explorer project header when the host renders its own. */
+  hideHeader?: boolean
 }
 
 /** Where a context menu was opened, and for which entry. */
@@ -113,14 +180,24 @@ interface ActionGroup {
  * LAZY: a folder is listed when it is opened, so a project with 200k files
  * costs one `readdir` rather than a full bounded walk. LIVE: a watcher
  * re-lists the folder that changed on disk. MULTI-SELECT: ctrl/click toggles,
- * shift/click takes a range, ctrl/space toggles the focused row. And it has
- * the everyday operations a file tree is expected to have — new file/folder
- * (inside any folder), rename, delete, copy/cut/paste, drag a row onto a
- * folder to move it — all reachable from ONE named, categorised menu instead
- * of a row of icons that ate the sidebar's width.
+ * shift/click takes a range, ctrl/space toggles the focused row.
  */
 export const Explorer = forwardRef<ExplorerHandle, ExplorerProps>(function Explorer(
-  { root, activePath, onOpenFile, onRenamed, onOpenProject, recents, onOpenRecent, refreshToken, emptyExtra, onExpandedChange },
+  {
+    root,
+    activePath,
+    onOpenFile,
+    onOpenInViewer,
+    onRenamed,
+    onOpenProject,
+    recents,
+    onOpenRecent,
+    refreshToken,
+    emptyExtra,
+    onExpandedChange,
+    gitStatusMap,
+    hideHeader = false
+  },
   ref
 ) {
   const explorer = useExplorer(root, onOpenFile, onRenamed, onExpandedChange)
@@ -170,6 +247,8 @@ export const Explorer = forwardRef<ExplorerHandle, ExplorerProps>(function Explo
   // Debounce timer for agent-driven refreshes (see the refreshToken effect).
   const relistTimerRef = useRef<number | null>(null)
 
+  const gitIndex = useMemo(() => buildGitIndex(gitStatusMap), [gitStatusMap])
+
   // The owner can force a re-list (after the agent wrote a file). The FIRST
   // token is skipped: the explorer already lists the project when it mounts,
   // and a second listing on mount would race it.
@@ -180,10 +259,6 @@ export const Explorer = forwardRef<ExplorerHandle, ExplorerProps>(function Explo
     const first = lastToken.current === undefined
     lastToken.current = refreshToken
     if (first) return
-    // DEBOUNCED. An agent run that writes 20 files in a row produced 20 token
-    // bumps, and the old code re-listed every expanded directory on each one —
-    // a readDirectory storm with no feedback to the main process. The trailing
-    // edge still forces exactly one refresh once the burst settles.
     if (relistTimerRef.current !== null) window.clearTimeout(relistTimerRef.current)
     relistTimerRef.current = window.setTimeout(() => {
       relistTimerRef.current = null
@@ -202,9 +277,10 @@ export const Explorer = forwardRef<ExplorerHandle, ExplorerProps>(function Explo
     (): ExplorerHandle => ({
       refresh,
       newFile: () => setPending({ kind: 'file', parent: defaultParent(), name: '' }),
-      newFolder: () => setPending({ kind: 'folder', parent: defaultParent(), name: '' })
+      newFolder: () => setPending({ kind: 'folder', parent: defaultParent(), name: '' }),
+      collapseAll
     }),
-    [defaultParent, refresh, setPending]
+    [collapseAll, defaultParent, refresh, setPending]
   )
 
   // Close the menus on any outside interaction.
@@ -242,8 +318,6 @@ export const Explorer = forwardRef<ExplorerHandle, ExplorerProps>(function Explo
       const next = idx === -1 ? (delta > 0 ? 0 : rows.length - 1) : Math.min(Math.max(idx + delta, 0), rows.length - 1)
       const row = rows[next]
       if (!row) return
-      // Moving the cursor narrows the selection to that row (as in a file
-      // manager): shift+arrows extend it instead.
       selectAt(row.path, 'single', rows)
       requestAnimationFrame(() => {
         const el = treeRef.current?.querySelector(`[data-path="${CSS.escape(row.path)}"]`)
@@ -284,7 +358,6 @@ export const Explorer = forwardRef<ExplorerHandle, ExplorerProps>(function Explo
           e.preventDefault()
           if (node && node.type === 'dir' && isExpanded(node.path)) toggle(node)
           else {
-            // Jump to the parent row (the deepest row that prefixes this path).
             const parent = rows.filter((r) => current.path.startsWith(`${r.path}/`)).pop()
             if (parent) selectAt(parent.path, 'single', rows)
           }
@@ -473,8 +546,6 @@ export const Explorer = forwardRef<ExplorerHandle, ExplorerProps>(function Explo
     }
   ]
 
-  // The recent projects ride along as their own category — a named list, not
-  // an icon whose meaning you have to guess.
   const recentItems: ActionItem[] = (recents ?? []).map((dir) => ({
     label: basename(dir),
     onSelect: () => onOpenRecent?.(dir)
@@ -482,7 +553,67 @@ export const Explorer = forwardRef<ExplorerHandle, ExplorerProps>(function Explo
 
   return (
     <div className="cdx-explorer">
+      {!hideHeader && (
+        <div className="cdx-explorer__header">
+          <span className="cdx-explorer__title" title={root ?? 'Explorer'}>
+            {root ? basename(root) : 'Explorer'}
+          </span>
+          <div className="cdx-explorer__header-actions">
+            {hasProject && (
+              <>
+                <button
+                  type="button"
+                  className="cdx-explorer__icon-btn"
+                  onClick={() => setPending({ kind: 'file', parent: defaultParent(), name: '' })}
+                  title="New file"
+                  aria-label="New file"
+                >
+                  <FilePlus size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="cdx-explorer__icon-btn"
+                  onClick={() => setPending({ kind: 'folder', parent: defaultParent(), name: '' })}
+                  title="New folder"
+                  aria-label="New folder"
+                >
+                  <FolderPlus size={13} />
+                </button>
+                <button
+                  type="button"
+                  className="cdx-explorer__icon-btn"
+                  onClick={refresh}
+                  title="Refresh explorer"
+                  aria-label="Refresh explorer"
+                >
+                  <RefreshCw size={12} />
+                </button>
+                <button
+                  type="button"
+                  className="cdx-explorer__icon-btn"
+                  onClick={collapseAll}
+                  title="Collapse all folders"
+                  aria-label="Collapse all folders"
+                >
+                  <ChevronsDownUp size={13} />
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              className="cdx-explorer__icon-btn"
+              onClick={onOpenProject}
+              title="Open folder"
+              aria-label="Open folder"
+            >
+              <FolderOpen size={13} />
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="cdx-explorer__filter">
+        <Search size={13} className="cdx-explorer__filter-icon" aria-hidden="true" />
         <input
           className="cdx-explorer__filter-input"
           type="search"
@@ -592,6 +723,7 @@ export const Explorer = forwardRef<ExplorerHandle, ExplorerProps>(function Explo
                 key={node.path}
                 node={node}
                 depth={0}
+                root={root}
                 explorer={explorer}
                 activePath={activePath}
                 rows={rows}
@@ -610,6 +742,8 @@ export const Explorer = forwardRef<ExplorerHandle, ExplorerProps>(function Explo
                 onDragStart={onDragStart}
                 onDragOver={onDragOver}
                 onDrop={onDrop}
+                gitFileStatus={gitIndex.fileStatus}
+                gitDirStatus={gitIndex.dirStatus}
               />
             ))}
           </ul>
@@ -632,6 +766,18 @@ export const Explorer = forwardRef<ExplorerHandle, ExplorerProps>(function Explo
         <ExplorerMenu
           menu={menu}
           selectedCount={selected.length}
+          onOpen={(n) => {
+            setMenu(null)
+            if (n.type === 'file') onOpenFile(n.path)
+          }}
+          onOpenInViewer={
+            onOpenInViewer
+              ? (n) => {
+                  setMenu(null)
+                  if (n.type === 'file') onOpenInViewer(n.path)
+                }
+              : undefined
+          }
           onNewFile={(n) => startCreateIn('file', n)}
           onNewFolder={(n) => startCreateIn('folder', n)}
           onRename={startRename}
@@ -690,9 +836,11 @@ function ActionGroupBlock({ group, onSelect }: { group: ActionGroup; onSelect: (
   )
 }
 
-/** One row of the tree (recursively rendered). */function ExplorerRow({
+/** One row of the tree (recursively rendered). */
+function ExplorerRow({
   node,
   depth,
+  root,
   explorer,
   activePath,
   rows,
@@ -710,10 +858,13 @@ function ActionGroupBlock({ group, onSelect }: { group: ActionGroup; onSelect: (
   setDropTarget,
   onDragStart,
   onDragOver,
-  onDrop
+  onDrop,
+  gitFileStatus,
+  gitDirStatus
 }: {
   node: FileNode
   depth: number
+  root: string | null
   explorer: ReturnType<typeof useExplorer>
   activePath: string | null
   rows: TreeRow[]
@@ -732,6 +883,8 @@ function ActionGroupBlock({ group, onSelect }: { group: ActionGroup; onSelect: (
   onDragStart: (e: ReactDragEvent<HTMLDivElement>, node: FileNode) => void
   onDragOver: (e: ReactDragEvent<HTMLDivElement>, node: FileNode) => void
   onDrop: (e: ReactDragEvent<HTMLDivElement>, node: FileNode) => void
+  gitFileStatus: Map<string, string>
+  gitDirStatus: Map<string, GitTone>
 }) {
   const {
     childrenOf,
@@ -745,8 +898,6 @@ function ActionGroupBlock({ group, onSelect }: { group: ActionGroup; onSelect: (
     filtering
   } = explorer
   const isDir = node.type === 'dir'
-  // While filtering, every folder is forced open so a match is never hidden
-  // inside a collapsed folder (the filter searches the whole project).
   const open = filtering || isExpanded(node.path)
   const kids = open ? childrenOf(node) : undefined
   const isRenaming = renaming?.path === node.path
@@ -755,6 +906,12 @@ function ActionGroupBlock({ group, onSelect }: { group: ActionGroup; onSelect: (
   const truncated = Boolean(node.truncated || listing?.truncated)
   const error = node.error || listing?.error
   const isSelected = selected.includes(node.path)
+  const isDimmed = isDir && DIMMED_DIRS.has(node.name)
+
+  const relPath = normalizeRelPath(relativeTo(node.path, root))
+  const rawGitCode = !isDir ? gitFileStatus.get(relPath) : undefined
+  const gitInfo = rawGitCode ? classifyGitCode(rawGitCode) : null
+  const dirGitTone = isDir ? gitDirStatus.get(relPath) : undefined
 
   const onClick = (e: ReactMouseEvent<HTMLDivElement>): void => {
     if (isRenaming) return
@@ -781,7 +938,8 @@ function ActionGroupBlock({ group, onSelect }: { group: ActionGroup; onSelect: (
           isSelected ? 'selected' : '',
           activeRow === node.path ? 'focused' : '',
           dropTarget === node.path ? 'drop-target' : '',
-          isDir ? 'is-dir' : 'is-file'
+          isDir ? 'is-dir' : 'is-file',
+          isDimmed ? 'cdx-explorer__row--dimmed' : ''
         ]
           .filter(Boolean)
           .join(' ')}
@@ -805,11 +963,7 @@ function ActionGroupBlock({ group, onSelect }: { group: ActionGroup; onSelect: (
           <span className="cdx-explorer__chev-spacer" />
         )}
         {isDir ? (
-          open ? (
-            <FolderOpen size={14} className="cdx-explorer__folder" />
-          ) : (
-            <Folder size={14} className="cdx-explorer__folder" />
-          )
+          <FolderTypeIcon name={node.name} open={open} size={14} className="cdx-explorer__folder" />
         ) : (
           <TypedFileIcon name={node.name} />
         )}
@@ -829,7 +983,16 @@ function ActionGroupBlock({ group, onSelect }: { group: ActionGroup; onSelect: (
           />
         ) : (
           <>
-            <span className="cdx-explorer__name">{node.name}</span>
+            <span
+              className={[
+                'cdx-explorer__name',
+                gitInfo ? `cdx-explorer__name--git-${gitInfo.tone}` : ''
+              ]
+                .filter(Boolean)
+                .join(' ')}
+            >
+              {node.name}
+            </span>
             {truncated && (
               <span className="cdx-explorer__badge" title="Partially listed — some files are not shown">
                 …
@@ -841,6 +1004,22 @@ function ActionGroupBlock({ group, onSelect }: { group: ActionGroup; onSelect: (
               </span>
             )}
             {details && meta.detail && <span className="cdx-explorer__meta">{meta.detail}</span>}
+            {gitInfo && (
+              <span
+                className={`cdx-explorer__git-badge cdx-explorer__git-badge--${gitInfo.tone}`}
+                title={gitInfo.title}
+                aria-label={gitInfo.title}
+              >
+                {gitInfo.label}
+              </span>
+            )}
+            {dirGitTone && (
+              <span
+                className={`cdx-explorer__git-dot cdx-explorer__git-dot--${dirGitTone}`}
+                title="Contains modified or untracked files"
+                aria-hidden="true"
+              />
+            )}
           </>
         )}
       </div>
@@ -869,6 +1048,7 @@ function ActionGroupBlock({ group, onSelect }: { group: ActionGroup; onSelect: (
               key={child.path}
               node={child}
               depth={depth + 1}
+              root={root}
               explorer={explorer}
               activePath={activePath}
               rows={rows}
@@ -887,6 +1067,8 @@ function ActionGroupBlock({ group, onSelect }: { group: ActionGroup; onSelect: (
               onDragStart={onDragStart}
               onDragOver={onDragOver}
               onDrop={onDrop}
+              gitFileStatus={gitFileStatus}
+              gitDirStatus={gitDirStatus}
             />
           ))}
         </ul>
@@ -930,6 +1112,8 @@ function PendingInput({
 function ExplorerMenu({
   menu,
   selectedCount,
+  onOpen,
+  onOpenInViewer,
   onNewFile,
   onNewFolder,
   onRename,
@@ -943,6 +1127,8 @@ function ExplorerMenu({
 }: {
   menu: MenuState
   selectedCount: number
+  onOpen: (node: FileNode) => void
+  onOpenInViewer?: (node: FileNode) => void
   onNewFile: (node: FileNode) => void
   onNewFolder: (node: FileNode) => void
   onRename: (node: FileNode) => void
@@ -964,6 +1150,16 @@ function ExplorerMenu({
       onMouseDown={(e) => e.stopPropagation()}
       onContextMenu={(e) => e.preventDefault()}
     >
+      {node.type === 'file' && (
+        <button type="button" role="menuitem" onClick={() => onOpen(node)}>
+          <FileIcon size={13} /> Open in Editor
+        </button>
+      )}
+      {node.type === 'file' && onOpenInViewer && (
+        <button type="button" role="menuitem" onClick={() => onOpenInViewer(node)}>
+          <Eye size={13} /> Open in Right Viewer
+        </button>
+      )}
       <button type="button" role="menuitem" onClick={() => onNewFile(node)}>
         <FilePlus size={13} /> New File…
       </button>
@@ -1003,35 +1199,7 @@ function ExplorerMenu({
 
 /** The file-kind icon, tinted by extension. */
 function TypedFileIcon({ name }: { name: string }) {
-  const ext = name.toLowerCase().split('.').pop() ?? ''
-  const color = fileIconColor(name)
-  const size = 14
-
-  if (['ts', 'tsx', 'js', 'jsx', 'rs', 'py', 'go', 'c', 'cpp', 'h', 'java', 'kt', 'rb', 'php'].includes(ext)) {
-    return <FileCode size={size} color={color} className="cdx-explorer__fileicon" />
-  }
-  if (['json', 'yaml', 'yml', 'toml', 'env', 'config'].includes(ext)) {
-    return <FileJson size={size} color={color} className="cdx-explorer__fileicon" />
-  }
-  if (['md', 'txt', 'pdf', 'doc', 'docx'].includes(ext)) {
-    return <FileText size={size} color={color} className="cdx-explorer__fileicon" />
-  }
-  if (['png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'ico'].includes(ext)) {
-    return <FileImage size={size} color={color} className="cdx-explorer__fileicon" />
-  }
-  if (['mp3', 'wav', 'ogg', 'm4a', 'flac'].includes(ext)) {
-    return <FileAudio size={size} color={color} className="cdx-explorer__fileicon" />
-  }
-  if (['mp4', 'mov', 'webm', 'mkv'].includes(ext)) {
-    return <FileVideo size={size} color={color} className="cdx-explorer__fileicon" />
-  }
-  if (['zip', 'tar', 'gz', 'bz2', '7z'].includes(ext)) {
-    return <FileArchive size={size} color={color} className="cdx-explorer__fileicon" />
-  }
-  if (['sh', 'bash', 'zsh'].includes(ext)) {
-    return <Terminal size={size} color={color} className="cdx-explorer__fileicon" />
-  }
-  return <FileIcon size={size} color={color} className="cdx-explorer__fileicon" />
+  return <FileTypeIcon name={name} size={14} className="cdx-explorer__fileicon" />
 }
 
 /** Tooltip text + the detail column for a row. */

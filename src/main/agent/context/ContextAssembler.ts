@@ -20,6 +20,7 @@ import {
   budgetVolatileBlocks,
   fitTextToTokens,
   volatileAllowanceFor,
+  workspaceTreeBudgetFor,
   initialContextBudgetFor,
   needsCompactPrompt,
   needsMinimalTools,
@@ -38,6 +39,7 @@ import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { perUserSubdir, workspaceRootDirs } from '../tools/workspaceRoots'
 import { renderDossier } from '../../services/whatsapp/contactDossier'
+import { currentSandbox, currentWorktreeRoot } from '../../core/correlation'
 
 /**
  * Annotate absolute paths in remembered memory that sit OUTSIDE this
@@ -397,6 +399,8 @@ export interface ContextAssemblyInput {
   /** Memory/conversation scope (already resolved from RunOptions.memoryKey). */
   memKey: string
   prompt: string
+  /** Steering-stripped user text for triviality detection (prevents WhatsApp/Telegram envelopes from bypassing isTrivialTurn). */
+  cleanPrompt?: string
   voice: boolean
   island: boolean
   /** voice || island — drives the tighter history budget + single-session gating. */
@@ -448,6 +452,8 @@ export interface ContextAssemblyInput {
   ownerRelay?: boolean
   /** A subagent team member's role + coordination contract (stable for the run). */
   teamBlock?: string
+  /** True when the Code workspace is running in Collaborative Mode. */
+  collabMode?: boolean
   /** A team member's own private folder + its team's shared folder (overrides the session defaults). */
   agentDirs?: { privateDir: string; sharedDir: string }
   signal: AbortSignal
@@ -476,6 +482,8 @@ export interface ContextAssemblerDeps {
    *  blocks for a hybrid (lexical + semantic) ranking. Absent ⇒ pure lexical. */
   embeddings?: IEmbeddingService
   getCwd?: (workspace?: WorkspaceId) => string | undefined
+  /** Live File Explorer snapshot for the workspace's active working directory (Turn-1 pre-injection). */
+  getWorkspaceTree?: (cwd: string, opts: { maxTokens: number; maxDepth: number; maxEntries: number }) => Promise<string>
   /**
    * Tier-0 skill disclosure: the category census plus any skill matching THIS
    * turn's prompt. Takes the prompt so matching is relevance-based — the previous
@@ -528,8 +536,10 @@ export { fitTextToTokens } from './volatileBudget'
  */
 export function parseMemoryBookScope(
   memKey: string,
-  workspace: string
+  workspace: string,
+  ownerPrivileged = false
 ): { contactId?: string; groupId?: string; owner: boolean } | null {
+  if (ownerPrivileged) return { owner: true }
   const key = (memKey ?? '').trim()
   if (!key) return null
   // WhatsApp conversation keys are `whatsapp#<jid>`.
@@ -537,6 +547,7 @@ export function parseMemoryBookScope(
   if (wa?.[1]) {
     const jid = wa[1].trim()
     if (!jid) return null
+    if (jid === 'wa-master') return { owner: true }
     if (jid.endsWith('@g.us')) return { groupId: jid, owner: false }
     return { contactId: jid, owner: false }
   }
@@ -595,9 +606,14 @@ export class ContextAssembler {
       // exact memKey so another chat's notes can never bleed in.
       const wsScope = memKey // contextFor-style key, e.g. 'whatsapp#1234@…'
       const profile = identity.getProfile(wsScope)
-      // listMemories takes a scope filter; thread exactly this scope in so a
-      // contact never reads the owner's global notes nor another chat's work.
-      const notes = identity.listMemories(wsScope) ?? []
+      // Strictly scoped notes only — never leak unscoped global owner memories into external WhatsApp DMs.
+      const scopedIdentity = identity as unknown as {
+        listScopedMemories?: (s: string) => ReturnType<IIdentityService['listMemories']>
+      }
+      const notes =
+        typeof scopedIdentity.listScopedMemories === 'function'
+          ? scopedIdentity.listScopedMemories(wsScope)
+          : (identity.listMemories(wsScope) ?? []).filter((m) => Boolean(m.scope && m.scope === wsScope))
       return renderDossier({
         ownerName: identity.getOwner().callMe?.trim() || identity.getOwner().name?.trim() || 'your owner',
         profile,
@@ -609,11 +625,11 @@ export class ContextAssembler {
     }
   }
 
-  private memoryBookIndexFor(memKey: string, workspace: WorkspaceId, trivial = false): string {
+  private memoryBookIndexFor(memKey: string, workspace: WorkspaceId, trivial = false, ownerPrivileged = false): string {
     const svc = this.deps.memoryBook
     if (!svc) return ''
     try {
-      const parsed = parseMemoryBookScope(memKey, workspace)
+      const parsed = parseMemoryBookScope(memKey, workspace, ownerPrivileged)
       if (!parsed) return ''
       const loaded = svc.bootstrap({
         workspace,
@@ -671,15 +687,9 @@ export class ContextAssembler {
     // project, while assistant/telegram/whatsapp actually resolve to their own
     // data folders — the mismatch that made models probe list_dir and misspell
     // paths for awareness questions.
-    const cwd = this.deps.getCwd?.(workspace)
-    // The agent's OWN file area for this conversation. Derived from the workspace
-    // + conversation key (never the open project), so agent notes/artifacts have a
-    // designated home and stop landing inside the owner's codebase.
-    // WhatsApp is multi-user: its file tools are jailed to the CHAT's own folder
-    // (`<whatsapp root>/<chat>`), where the bridge also keeps the transcript and
-    // media. Pointing the agent at the generic sessions/ area sent it to write
-    // where its own file tools could not reach.
     const waChatDir = whatsAppChatDir(workspace, memKey)
+    const isolatedActiveRoot = currentSandbox()?.root ?? currentWorktreeRoot()
+    const cwd = isolatedActiveRoot ?? waChatDir ?? this.deps.getCwd?.(workspace)
     // ONE folder key per session: the SESSION id (`ws:<ws>-<uuid>`) when the
     // scope names one — the same key the team runtime and background tasks use —
     // so a session's main agent and its helpers share one `shared/` folder. The
@@ -693,6 +703,8 @@ export class ContextAssembler {
     const compactPrompt = needsCompactPrompt(contextWindow)
     // Measure the prompt WITHOUT any memory so the volatile allowance is enforced
     // against a real number rather than a guess.
+    const isWaMaster = workspace === 'whatsapp' && (memKey === 'whatsapp#wa-master' || memKey.endsWith('#wa-master'))
+    const ownerPrivileged = Boolean(input.ownerRelay || isWaMaster)
     const basePromptTokens = this.tokens.countText(
       composeSystemPrompt({
         workspace,
@@ -701,10 +713,12 @@ export class ContextAssembler {
         cwd,
         vision,
         compact: compactPrompt,
+        ownerPrivileged,
         agentPrivateDir,
         agentSharedDir,
         ...(input.live ? { live: input.live } : {}),
-        ...(input.teamBlock ? { teamBlock: input.teamBlock } : {})
+        ...(input.teamBlock ? { teamBlock: input.teamBlock } : {}),
+        ...(input.collabMode ? { collabMode: true } : {})
       }).stable
     )
     const blockBudgetSum = this.deps.getVolatileBlockBudgetSum?.() ?? 0
@@ -730,55 +744,43 @@ export class ContextAssembler {
     // skipping avoids ~a dozen SQLite queries (incl. a recursive graph CTE) per
     // turn plus the tokens they'd add. Identity, plan, notes and the digest are
     // cheap / in-memory and matter even for a short turn ("continue").
-    const trivial = isTrivialTurn(prompt)
-    const effectiveWs: WorkspaceId = input.ownerRelay ? 'assistant' : workspace
-    // The external (contact-driven) WhatsApp surface is not the owner's
-    // workbench: it gets the identity block + the per-contact memory book and
-    // its scoped recall, and NOTHING owner-derived. The blocks below
-    // (`profile` — the owner's "how you work", `skill` — the owner's installed
-    // playbooks, `recipe` — the owner's saved procedures) are owner workspaces'
-    // personal context, and a contact must never be a third reader of them.
-    // An owner-relayed WhatsApp turn is handled as the assistant workspace, so
-    // it keeps them.
-    const externalSurface = workspace === 'whatsapp' && !input.ownerRelay
+    const trivial = isTrivialTurn(input.cleanPrompt ?? prompt)
+    const isTeamSubagent = Boolean(input.teamBlock)
+    const effectiveWs: WorkspaceId = ownerPrivileged ? 'assistant' : workspace
+    const externalSurface = workspace === 'whatsapp' && !ownerPrivileged
     const identityBlock = this.deps.identity?.contextFor(memKey, effectiveWs) ?? ''
-    // Contact dossier for the EXTERNAL surface — the proxy's own bounded,
-    // scoped notes for THIS counterparty. Only the external surface needs it
-    // (relayed turns carry owner context instead), and only this scope. The
-    // render is hard-capped and fenced inside contactDossier.ts.
     const dossierBlock = this.contactDossierFor(memKey, externalSurface)
     const planBlock = this.deps.workingMemory?.planFor(memKey) ?? ''
-    // The durable NOTES scratchpad (update_notes) — continuity-critical: it is the
-    // note-taking lever that must survive a compaction.
     const notesBlock = this.deps.workingMemory?.notesBlockFor(memKey) ?? ''
-    // INDEX-FIRST MEMORY-BOOK BOOTSTRAP (§5.4): load the scope's memory-book
-    // index BEFORE the first model response — including greetings. NOT gated
-    // OFF on `trivial` (a "hi" still needs identity/preference continuity),
-    // but SHRUNK on trivial turns to the busiest 8 books (measured 981 tok
-    // for the full 40-book TOC — a greeting never opens 30 of them).
-    // Cheap by design (one bounded indexed read + in-memory render, no LLM, no
-    // embeddings), fail-open (any error ⇒ ''), and scope-exact: the memKey
-    // (`whatsapp#<jid>`) resolves to that contact's isolated scope — never a
-    // global fallback when the scope lookup fails.
-    const memoryBookBlock = this.memoryBookIndexFor(memKey, effectiveWs, trivial)
+    // Pre-load the live File Explorer tree of this workspace's working directory
+    // from Turn 1 (even on trivial turns — cached hits cost ~0ms and prevent list_dir probes).
+    const treeLimits = workspaceTreeBudgetFor(
+      contextWindow,
+      compactPrompt,
+      Boolean(input.collabMode && workspace === 'code' && !input.teamBlock)
+    )
+    const workspaceTreeBlock =
+      cwd && this.deps.getWorkspaceTree
+        ? await this.deps.getWorkspaceTree(cwd, treeLimits).catch(() => '')
+        : ''
+    // Team/Collaborative subagents receive an explicit task brief + workspace tree +
+    // working memory; skip harvesting heavy owner-wide KG/profile/skills/recipes/embeddings.
+    const skipHeavyOwnerRecall = trivial || isTeamSubagent
+    const memoryBookBlock = isTeamSubagent ? '' : this.memoryBookIndexFor(memKey, effectiveWs, trivial, ownerPrivileged)
     const sharedProxyBlock = this.sharedProxyFor(externalSurface, trivial)
-    // Embed the query ONCE (async, LOCAL model) so knowledge recall can blend a
-    // semantic score. Skipped on trivial turns, when semantic recall is off or the
-    // model isn't loaded, and on the external whatsapp surface (kept light).
-    // BOUNDED: a busy or cold-starting local model must never hold the turn.
-    const semanticWorkspace = workspace !== 'whatsapp' || input.ownerRelay === true
+    const semanticWorkspace = (workspace !== 'whatsapp' || ownerPrivileged) && !isTeamSubagent
     const queryVector =
-      !trivial && semanticWorkspace && this.deps.embeddings?.enabled()
+      !skipHeavyOwnerRecall && semanticWorkspace && this.deps.embeddings?.enabled()
         ? await embedQueryWithin(this.deps.embeddings, prompt, QUERY_EMBED_DEADLINE_MS, input.signal)
         : undefined
-    const knowledgeBlock = trivial ? '' : (this.deps.knowledge?.contextFor(memKey, effectiveWs, prompt, queryVector) ?? '')
+    const knowledgeBlock = skipHeavyOwnerRecall ? '' : (this.deps.knowledge?.contextFor(memKey, effectiveWs, prompt, queryVector) ?? '')
     const profileBlock =
-      trivial || externalSurface ? '' : (this.deps.getProfileContext?.(effectiveWs) ?? '')
+      skipHeavyOwnerRecall || externalSurface ? '' : (this.deps.getProfileContext?.(effectiveWs) ?? '')
     const skillBlock =
-      trivial || externalSurface ? '' : (this.deps.getSkillContext?.(effectiveWs, prompt) ?? '')
-    const experienceBlock = trivial ? '' : (this.deps.episodes?.experienceFor(memKey, effectiveWs, prompt, queryVector) ?? '')
+      skipHeavyOwnerRecall || externalSurface ? '' : (this.deps.getSkillContext?.(effectiveWs, prompt) ?? '')
+    const experienceBlock = skipHeavyOwnerRecall ? '' : (this.deps.episodes?.experienceFor(memKey, effectiveWs, prompt, queryVector) ?? '')
     const recipeBlock =
-      trivial || externalSurface ? '' : (this.deps.getRecipeContext?.(effectiveWs) ?? '')
+      skipHeavyOwnerRecall || externalSurface ? '' : (this.deps.getRecipeContext?.(effectiveWs) ?? '')
 
     // Out-of-jail remembered paths: identity/knowledge memory often names an
     // ABSOLUTE path outside this workspace's relative base (e.g. a notebook the
@@ -803,11 +805,12 @@ export class ContextAssembler {
       const reserveDigest = !compactPrompt
       const others: VolatileBlock[] = [
         { kind: 'identity', text: annotatedIdentity },
+        { kind: 'dossier', text: dossierBlock },
+        { kind: 'sharedproxy', text: sharedProxyBlock },
+        { kind: 'workspacetree', text: workspaceTreeBlock },
         { kind: 'plan', text: planBlock },
         { kind: 'notes', text: notesBlock },
         { kind: 'memorybook', text: memoryBookBlock },
-        { kind: 'dossier', text: dossierBlock },
-        { kind: 'sharedproxy', text: sharedProxyBlock },
         { kind: 'knowledge', text: knowledgeBlock },
         { kind: 'profile', text: profileBlock },
         { kind: 'skill', text: skillBlock },
@@ -850,8 +853,10 @@ export class ContextAssembler {
         identityBlock: admitted.has('identity') ? annotatedIdentity : '',
         planBlock: admitted.has('plan') ? planBlock : '',
         notesBlock: admitted.has('notes') ? notesBlock : '',
+        ownerPrivileged,
         dossierBlock: admitted.has('dossier') ? dossierBlock : '',
         sharedProxyBlock: admitted.has('sharedproxy') ? sharedProxyBlock : '',
+        workspaceTreeBlock: admitted.has('workspacetree') ? workspaceTreeBlock : '',
         memoryBookBlock: admitted.has('memorybook') ? memoryBookBlock : '',
         skillBlock: admitted.has('skill') ? skillBlock : '',
         knowledgeBlock: admitted.has('knowledge') ? knowledgeBlock : '',
@@ -862,7 +867,8 @@ export class ContextAssembler {
         omittedBlocks,
         compact: compactPrompt,
         ...(input.live ? { live: input.live } : {}),
-        ...(input.teamBlock ? { teamBlock: input.teamBlock } : {})
+        ...(input.teamBlock ? { teamBlock: input.teamBlock } : {}),
+        ...(input.collabMode ? { collabMode: true } : {})
       })
       // Stable + volatile as separate system messages so only the stable prefix
       // carries the provider's prompt-cache breakpoint.
@@ -874,6 +880,7 @@ export class ContextAssembler {
         notes: notesBlock,
         dossier: dossierBlock,
         sharedproxy: sharedProxyBlock,
+        workspacetree: workspaceTreeBlock,
         memorybook: memoryBookBlock,
         knowledge: knowledgeBlock,
         profile: profileBlock,
@@ -891,6 +898,7 @@ export class ContextAssembler {
         (admitted.has('notes') ? tk(notesBlock) : 0) +
         (admitted.has('dossier') ? tk(dossierBlock) : 0) +
         (admitted.has('sharedproxy') ? tk(sharedProxyBlock) : 0) +
+        (admitted.has('workspacetree') ? tk(workspaceTreeBlock) : 0) +
         (admitted.has('memorybook') ? tk(memoryBookBlock) : 0) +
         tk(digest) +
         (admitted.has('knowledge') ? tk(knowledgeBlock) : 0) +
@@ -959,7 +967,7 @@ export class ContextAssembler {
     const cfgCarryover = this.deps.getHistoryBudgetCap?.() ?? 0
     let targetReal =
       cfgCarryover > 0
-        ? Math.max(HISTORY_BUDGET_FLOOR, cfgCarryover)
+        ? Math.min(Math.max(HISTORY_BUDGET_FLOOR, cfgCarryover), compactTriggerFor(contextWindow, overheadBefore, outputReserve))
         : compactTargetFor(contextWindow, overheadBefore, outputReserve)
     if (reason === 'context_exhausted') targetReal = Math.floor(targetReal / 2)
     const historyBudget = Math.max(Math.min(HISTORY_BUDGET_FLOOR, targetReal), Math.floor(targetReal / k))

@@ -3,6 +3,7 @@ import type { Dirent } from 'node:fs'
 import { join, basename, dirname } from 'node:path'
 import type { DirListing, FileNode } from '@shared/ipc'
 import { mimeForPath, type MediaKind } from '@shared/fileKind'
+import { EXPLORER_SKIP_DIRS as SKIP_DIRS } from '@shared/fileTree'
 import type { OperationalLimits } from '@shared/settings'
 import { createLogger } from '@shared/logger'
 import type { IFileService } from '../contracts'
@@ -20,13 +21,6 @@ function logReaddirFailure(dir: string, err: unknown, path: string): void {
   }
   log.warn('readdir failed', dir, err)
 }
-
-/** Directory names never descended into when building a tree. */
-const SKIP_DIRS = new Set([
-  'node_modules', '.git', '.hg', '.svn',
-  '.venv', '.venv-kokoro', 'venv', '__pycache__',
-  'out', 'dist', 'build', 'target', '.next', '.turbo', '.cache', 'coverage'
-])
 
 /** Per-directory entry cap (kept constant; depth/node caps are configurable). */
 const MAX_ENTRIES_PER_DIR = 1000

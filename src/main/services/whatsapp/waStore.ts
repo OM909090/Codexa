@@ -70,6 +70,8 @@ export interface WaArchive {
   heads(limit: number): Array<{ chatJid: string; chatName?: string; last: WaStoreMessage }>
   /** Every chat that has messages, with its name (for finding a chat by name, at any age). */
   chats(): WaStoreChat[]
+  /** Look up a single message across all chats by exact message id. */
+  getMessageById?(id: string): WaStoreHit | null
 }
 
 /**
@@ -82,7 +84,8 @@ export function archiveOver(reader: () => WhatsAppStoreReader | null): WaArchive
     search: (opts) => reader()?.searchMessages(opts) ?? [],
     window: (chatJid, id, before, after) => reader()?.messageWindow(chatJid, id, before, after) ?? [],
     heads: (limit) => reader()?.chatHeads(limit) ?? [],
-    chats: () => reader()?.listChats({ withMessagesOnly: true }) ?? []
+    chats: () => reader()?.listChats({ withMessagesOnly: true }) ?? [],
+    getMessageById: (id) => reader()?.getMessageById(id) ?? null
   }
 }
 
@@ -431,6 +434,21 @@ export class WhatsAppStoreReader {
         | MessageRow
         | undefined
       return row ? mapRow(row) : null
+    })
+  }
+
+  /** Look up one message by exact id across all chats (used by master media lookup). */
+  getMessageById(id: string): WaStoreHit | null {
+    return this.withDb(null as WaStoreHit | null, 'getMessageById', (db) => {
+      const cols = this.columns(db).split(',').map((c) => `m.${c.trim()}`).join(', ')
+      const row = db
+        .prepare(
+          `SELECT ${cols}, m.chat_jid AS chat_jid, c.name AS chat_name
+             FROM messages m LEFT JOIN chats c ON c.jid = m.chat_jid
+            WHERE m.id = ? LIMIT 1`
+        )
+        .get(id) as (MessageRow & { chat_jid: string; chat_name: string | null }) | undefined
+      return row ? { ...mapRow(row), chatJid: row.chat_jid, ...(row.chat_name ? { chatName: row.chat_name } : {}) } : null
     })
   }
 }

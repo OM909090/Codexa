@@ -173,6 +173,10 @@ const OPENCODE_EXACT: Record<string, CuratedCaps> = {
   'grok-code': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 256_000 },
   'hy3-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 190_000 },
   'hy3-preview-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 256_000 },
+  // Hy4 flash Free — Tencent's lower-cost Hy4 tier (canonical tencent/hy4-flash),
+  // released 2026-11-16. Live inference catalog: text + image in, 1M ctx,
+  // reasoning with effort none→off / high.
+  'hy4-flash-free': { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_048_576, efforts: ['off', 'high'] },
   // Iceman Free — stealth reasoning model, released 2026-11-06 (models.dev +
   // live endpoint + gateway mirror all agree): text-only, 262K ctx / 131K out.
   'iceman-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 262_144 },
@@ -229,6 +233,10 @@ const OPENCODE_EXACT: Record<string, CuratedCaps> = {
   'ring-2.6-1t-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 262_000 },
   'space-bunny-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_048_576 },
   'step-5-preview-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000, efforts: ['low', 'medium', 'high'] },
+  // Tidepool Alpha Free — stealth reasoning model, free for a limited time
+  // (live OpenCode endpoint + 9Router mirror, 2026-11-18: text-only, 1M ctx,
+  // 131K out, reasoning; the endpoint's 'minimal' effort is not offered by Codexa).
+  'tidepool-alpha-free': { vision: false, audio: false, video: false, reasoning: true, contextWindow: 1_048_576, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
   'trinity-large-preview-free': { vision: false, audio: false, video: false, reasoning: false, contextWindow: 131_072 },
   'x-preview-f-free': { vision: true, audio: false, video: true, reasoning: true, contextWindow: 1_000_000 },
 }
@@ -473,6 +481,7 @@ const FRONTIER: Array<{ match: RegExp; caps: CuratedCaps }> = [
   { match: /big-pickle/, caps: { reasoning: true, contextWindow: 200_000, efforts: [] } },
   { match: /hy3-free/, caps: { reasoning: true, contextWindow: 190_000 } },
   { match: /hy3-preview/, caps: { reasoning: true, contextWindow: 256_000 } },
+  { match: /hy4-flash/, caps: { vision: true, audio: false, video: false, reasoning: true, contextWindow: 1_048_576, efforts: ['off', 'high'] } },
   { match: /north-mini-code/, caps: { reasoning: true, contextWindow: 256_000 } },
   { match: /ring-2\.6/, caps: { reasoning: true, contextWindow: 262_000 } },
   { match: /union-alpha/, caps: { reasoning: true, contextWindow: 262_144 } },

@@ -51,7 +51,21 @@ const WHATSAPP_DENY_PREFIXES = [
   'delete_',
   'unlink_',
   'forget',
-  'share_screen'
+  'share_screen',
+  'write_file',
+  'edit_file',
+  'edit_many',
+  'run_command',
+  'check_command',
+  'terminate_command',
+  'render_document',
+  'publish_shared_note',
+  'restart_codexa',
+  'install_mcp_server',
+  'register_mcp_server',
+  'install_marketplace_skill',
+  'install_skill_repo',
+  'launch_collaborative_team'
 ]
 
 /** Exact tool names denied even under an allow prefix (finer-grained). */
@@ -112,16 +126,8 @@ export function dispatchDecision(
   const name = toolName.trim().toLowerCase()
   if (!name) return { ok: false, reason: 'empty tool name refused' }
   const refuse = (reason: string): DispatchDecision => ({ ok: false, reason })
-  const withheld = `tool ${name} is withheld from the WhatsApp surface (owner-only).`
-  if (WHATSAPP_DENY_EXACT.has(name)) return refuse(withheld)
-  for (const prefix of WHATSAPP_DENY_PREFIXES) {
-    if (name === prefix || name.startsWith(prefix)) return refuse(withheld)
-  }
   const conv = (conversationId ?? '').trim()
   const isMaster = conv === WA_MASTER_CONVERSATION_ID
-  if (name.startsWith(MASTER_TOOL_PREFIX) && !isMaster) {
-    return refuse(`tool ${name} runs only in the WhatsApp master console.`)
-  }
   if (isMaster) {
     for (const prefix of MASTER_CONSOLE_DENY_PREFIXES) {
       if (name.startsWith(prefix)) {
@@ -131,6 +137,14 @@ export function dispatchDecision(
       }
     }
     return { ok: true }
+  }
+  if (name.startsWith(MASTER_TOOL_PREFIX)) {
+    return refuse(`tool ${name} runs only in the WhatsApp master console.`)
+  }
+  const withheld = `tool ${name} is withheld from the WhatsApp surface (owner-only).`
+  if (WHATSAPP_DENY_EXACT.has(name)) return refuse(withheld)
+  for (const prefix of WHATSAPP_DENY_PREFIXES) {
+    if (name === prefix || name.startsWith(prefix)) return refuse(withheld)
   }
   if (isChatConversation(conv)) {
     if (WORKER_CROSS_CHAT_TOOLS.has(name)) {

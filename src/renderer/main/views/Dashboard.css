@@ -719,10 +719,13 @@
   text-transform: uppercase;
   letter-spacing: 0.05em;
 }
-.cdx-dash__right-actions {
+.cdx-dash__right-actions,
+.cdx-dash__dock-switcher {
   display: flex;
   align-items: center;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
 }
 .cdx-dash__dock-btn {
   display: inline-flex;
@@ -737,6 +740,7 @@
   font-size: 11.5px;
   font-weight: 500;
   cursor: pointer;
+  white-space: nowrap;
   transition: all 160ms ease;
 }
 .cdx-dash__dock-btn:hover {
@@ -748,10 +752,30 @@
   border-color: rgba(99, 102, 241, 0.4);
   color: #c7d2fe;
 }
+.cdx-dash__dock-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 9999px;
+  background: rgba(99, 102, 241, 0.28);
+  color: #e0e7ff;
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+.cdx-dash__dock-btn.active .cdx-dash__dock-badge {
+  background: rgba(199, 210, 254, 0.25);
+  color: #ffffff;
+}
 .cdx-dash__dock-btn--close {
   width: 28px;
   padding: 0;
   justify-content: center;
+  flex-shrink: 0;
   background: transparent;
   border-color: transparent;
 }
@@ -759,20 +783,11 @@
   background: rgba(239, 68, 68, 0.15);
   color: #f87171;
 }
-/* No dock present → the rail owns the whole column. */
-.cdx-dash__right > .cdx-dash__secondary {
-  flex: 1 1 auto;
-  min-height: 0;
-}
-/* Dock present → it fills the WHOLE right column and the side-rail hides, so the
-   render area (browser / whiteboard / file / artifact) uses the full right side
-   instead of being boxed into a partial strip. Matches the original layout. */
+/* Whichever view is active (Overview rail or RenderDock) fills the right column cleanly. */
+.cdx-dash__right > .cdx-dash__secondary,
 .cdx-dash__right > .cdx-dock {
   flex: 1 1 auto;
   min-height: 0;
-}
-.cdx-dash__right:has(.cdx-dock) > .cdx-dash__secondary {
-  display: none;
 }
 .cdx-dash__browser {
   display: flex;

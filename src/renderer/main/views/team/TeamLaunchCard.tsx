@@ -18,6 +18,8 @@ function stageText(m: TeamMemberView): string {
   switch (m.status) {
     case 'pending':
       return m.stage === 'queued' ? 'queued' : m.stage
+    case 'holding':
+      return m.stage || 'holding'
     case 'running':
     case 'blocked':
       return m.status === 'blocked' ? `blocked · ${m.progress ?? m.stage}` : (m.activity ?? m.stage)
@@ -31,19 +33,16 @@ function stageText(m: TeamMemberView): string {
 }
 
 /**
- * The compact launch card a `spawn_subagents` call leaves in the parent
- * transcript: one header line for the team and one row per member. A row opens
- * that member's own session in the agent panel (the drill-in). It deliberately
- * shows no prompt box and no chat chrome — it is a status list, not a conversation.
+ * The compact launch card a `spawn_subagents` or `launch_collaborative_team` call leaves
+ * in the parent transcript: one header line for the team and one row per member.
  */
-export function TeamLaunchCard({ item, workspace }: { item: ToolItem; workspace: WorkspaceId }) {
-  const team = useTeamForTool(item.toolId)
+export function TeamLaunchCard({ item, workspace, taskId }: { item: ToolItem; workspace: WorkspaceId; taskId?: string }) {
+  const team = useTeamForTool(item.toolId, workspace, taskId)
   const focus = useSubagentFocus(workspace)
   const { approvals } = useApprovals()
   const [open, setOpen] = useState(true)
 
   if (!team) {
-    // Still launching, or the launch was refused (then the tool row explains why).
     if (item.result !== undefined) return <ToolCard item={item} />
     return (
       <div className="cdx-team cdx-team--pending">
@@ -53,7 +52,9 @@ export function TeamLaunchCard({ item, workspace }: { item: ToolItem; workspace:
     )
   }
 
+  const isCollab = team.mode === 'collaborative'
   const done = team.members.filter((m) => m.status === 'done').length
+  const holding = team.members.filter((m) => m.status === 'holding').length
   const working = team.members.filter((m) => m.status === 'running' || m.status === 'blocked').length
   const resumableCount = team.members.filter((m) => m.resumable || isResumableMemberStatus(m.status)).length
   const waitingRuns = new Set([...approvals.values()].map((a) => a.taskId))
@@ -80,14 +81,21 @@ export function TeamLaunchCard({ item, workspace }: { item: ToolItem; workspace:
   }
 
   return (
-    <div className={`cdx-team cdx-team--${team.status}`}>
+    <div className={`cdx-team cdx-team--${team.status}${isCollab ? ' cdx-team--collab' : ''}`}>
       <div className="cdx-team__head">
         <button type="button" className="cdx-team__toggle" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
           {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
           <Users size={12} />
           <span className="cdx-team__title">{team.title}</span>
+          {isCollab && (
+            <span className="cdx-team__collab-tag">
+              Collab{team.collabPhase ? ` · ${team.collabPhase}` : ''}
+            </span>
+          )}
           <span className="cdx-team__count">
-            {done}/{team.members.length} done{working > 0 ? ` · ${working} working` : ''}
+            {done}/{team.members.length} done
+            {working > 0 ? ` · ${working} working` : ''}
+            {holding > 0 ? ` · ${holding} holding` : ''}
             {team.status !== 'running' ? ` · ${team.status}` : ''}
           </span>
         </button>
@@ -102,7 +110,7 @@ export function TeamLaunchCard({ item, workspace }: { item: ToolItem; workspace:
             Resume
           </button>
         )}
-        {workspace !== 'telegram' && (
+        {workspace !== 'whatsapp' && (
           <button type="button" className="cdx-team__link" onClick={openTerritory} title="Open the Agent Territory for this team">
             Territory
             <ArrowUpRight size={11} />
@@ -115,6 +123,14 @@ export function TeamLaunchCard({ item, workspace }: { item: ToolItem; workspace:
             const active = focus?.teamId === team.teamId && focus.agentId === m.agentId
             const needsApproval = Boolean(m.runId && waitingRuns.has(m.runId))
             const isResumable = m.resumable || isResumableMemberStatus(m.status)
+            const isLead = team.leadAgentId === m.agentId || m.collabRole === 'lead'
+            const roleLabel = isLead
+              ? '★ lead'
+              : m.collabRole === 'chair'
+                ? 'chair'
+                : m.collabRole
+                  ? m.collabRole
+                  : m.role
             return (
               <li key={m.agentId} style={{ display: 'flex', alignItems: 'center' }}>
                 <button
@@ -125,7 +141,7 @@ export function TeamLaunchCard({ item, workspace }: { item: ToolItem; workspace:
                 >
                   <span className={`cdx-team__dot cdx-team__dot--${m.status}`} aria-hidden="true" />
                   <span className="cdx-team__name">{m.name}</span>
-                  <span className="cdx-team__role">{m.role}</span>
+                  <span className="cdx-team__role">{roleLabel}</span>
                   <span className="cdx-team__stage">{stageText(m)}</span>
                   {needsApproval && <span className="cdx-team__flag">needs approval</span>}
                   <span className="cdx-team__calls">{m.toolCalls}</span>

@@ -146,6 +146,7 @@ export const IPC = {
   fileTree: 'file:tree',
   /** List ONE directory (the lazy explorer's read). */
   fileListDir: 'file:list-dir',
+  fileSearchContent: 'file:search-content',
   /** Read a media file (image/video/audio) as bytes for the preview. */
   fileReadMedia: 'file:read-media',
   /** Download a REMOTE image (a web-search thumbnail) and return its bytes. */
@@ -223,6 +224,8 @@ export const IPC = {
   teamList: 'team:list',
   teamGet: 'team:get',
   teamCancel: 'team:cancel',
+  teamDelete: 'team:delete',
+  teamClearFinished: 'team:clear-finished',
   teamResume: 'team:resume',
   teamDoc: 'team:doc',
   teamPrivateFiles: 'team:private-files',
@@ -332,6 +335,10 @@ export const IPC = {
   whatsappMasterDecideRelay: 'whatsapp:master:decide-relay',
   whatsappMasterArchive: 'whatsapp:master:archive',
   whatsappMasterChat: 'whatsapp:master:chat',
+  whatsappMasterSessionsList: 'whatsapp:master:sessions:list',
+  whatsappMasterSessionCreate: 'whatsapp:master:sessions:create',
+  whatsappMasterSessionLoad: 'whatsapp:master:sessions:load',
+  whatsappMasterSessionDelete: 'whatsapp:master:sessions:delete',
   whatsappOwnerSend: 'whatsapp:owner-send',
   /** Push: the master state changed (a hint; the renderer re-pulls the snapshot). */
   whatsappMasterChanged: 'whatsapp:master-changed',
@@ -433,6 +440,28 @@ export interface UpdateInfo {
   url?: string
   /** Epoch ms when the check ran. */
   checkedAt: number
+}
+
+export interface WaMasterSessionEntry {
+  id: string
+  title: string
+  createdAt: number
+  updatedAt: number
+  messageCount: number
+}
+
+export interface FileContentSearchMatch {
+  path: string
+  relPath: string
+  line: number
+  col: number
+  text: string
+}
+
+export interface FileContentSearchResult {
+  matches: FileContentSearchMatch[]
+  truncated: boolean
+  scannedFiles: number
 }
 
 export interface SessionEntry {
@@ -1626,7 +1655,7 @@ export interface CodexaApi {
   onIslandState(cb: (s: IslandState) => void): Unsub
   // chat
   sendTask(text: string, attachments?: ChatAttachment[]): Promise<{ taskId: string }>
-  sendTaskToWorkspace(workspace: WorkspaceId, text: string, attachments?: ChatAttachment[]): Promise<{ taskId: string }>
+  sendTaskToWorkspace(workspace: WorkspaceId, text: string, attachments?: ChatAttachment[], opts?: { mode?: import('./team').CodeExecMode }): Promise<{ taskId: string }>
   cancelTask(taskId: string): Promise<void>
   cancelWorkspace(workspace: WorkspaceId): Promise<void>
   /** Revert a conversation to just before the user's `userTurnIndex`-th prompt:
@@ -1811,6 +1840,11 @@ export interface CodexaApi {
   getFileTree(root: string): Promise<FileNode[]>
   /** List ONE directory — the lazy explorer reads a folder when it opens. */
   listDir(path: string, opts?: { offset?: number; limit?: number }): Promise<DirListing>
+  searchFileContent(
+    root: string,
+    query: string,
+    opts?: { regex?: boolean; caseSensitive?: boolean; include?: string; exclude?: string; maxResults?: number }
+  ): Promise<FileContentSearchResult>
   /** Read a media file (image/video/audio) as bytes, for the workspace preview. */
   readMediaFile(path: string, kind: MediaKind): Promise<{ bytes: Uint8Array; mime: string; size: number }>
   /**
@@ -1898,6 +1932,8 @@ export interface CodexaApi {
   teamList(filter: { parentSessionId?: string; workspace?: WorkspaceId }): Promise<import('./team').TeamView[]>
   teamGet(teamId: string): Promise<import('./team').TeamView | null>
   teamCancel(teamId: string, agentId?: string): Promise<{ ok: boolean; message: string }>
+  teamDelete(teamId: string): Promise<{ ok: boolean; message: string }>
+  teamClearFinished(workspace?: WorkspaceId): Promise<{ ok: boolean; deleted: number; message: string }>
   teamResume(teamId: string, agentId?: string, instruction?: string): Promise<{ ok: boolean; message: string; resumedCount: number }>
   teamDoc(teamId: string, doc: import('./team').TeamDocName): Promise<string>
   teamPrivateFiles(teamId: string, agentId: string): Promise<import('./team').TeamPrivateFile[]>
@@ -2079,7 +2115,11 @@ export interface CodexaApi {
   whatsappMasterDecideReply(taskId: string, approve: boolean): Promise<WaWorkerTask | null>
   whatsappMasterDecideRelay(relayId: string, approve: boolean): Promise<{ kind: string; relay: WaRelay } | null>
   whatsappMasterArchive(q: WaArchiveQuery): Promise<WaArchiveHit[]>
-  whatsappMasterChat(text: string, attachments?: ChatAttachment[]): Promise<{ taskId: string }>
+  whatsappMasterChat(text: string, attachments?: ChatAttachment[], sessionId?: string): Promise<{ taskId: string; sessionId: string }>
+  whatsappMasterSessionsList(): Promise<WaMasterSessionEntry[]>
+  whatsappMasterSessionCreate(title?: string): Promise<WaMasterSessionEntry>
+  whatsappMasterSessionLoad(sessionId: string): Promise<{ session: WaMasterSessionEntry | null; messages: SessionMessage[] }>
+  whatsappMasterSessionDelete(sessionId: string): Promise<{ ok: boolean }>
   whatsappOwnerSend(jid: string, text: string): Promise<{ delivered: boolean; mention: boolean }>
   onWhatsAppMaster(cb: (p: { at: number; kind: string; workerJid?: string; relayId?: string }) => void): Unsub
   onWhatsAppState(cb: (s: WhatsAppState) => void): Unsub

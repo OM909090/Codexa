@@ -1,15 +1,18 @@
 import { spawn, type SpawnOptions } from 'node:child_process'
+import { mkdirSync } from 'node:fs'
 import { swallow } from '@shared/swallow'
 import os from 'node:os'
 import path from 'node:path'
 import type { OperationalLimits } from '@shared/settings'
 import { isHardIsolatedWorkspace, type WorkspaceId } from '@shared/types'
+import { isMasterConversation } from '@shared/waMaster'
 import type { ToolResult } from '../../../contracts'
 import type { Tool } from '../../types'
 import { scrubSecretEnv } from '../../../security/EnvScrubber'
 import { buildSandboxedCommand, sandboxAvailable } from '../../../security/commandSandbox'
 import type { SandboxPolicy } from '../../../core/correlation'
 import type { BackgroundCommand, BackgroundCommands } from '../../../services/BackgroundCommands'
+import { perUserSubdir } from '../workspaceRoots'
 
 /** Grace period between SIGTERM and SIGKILL when tearing down a command tree. */
 const KILL_GRACE_MS = 2_000
@@ -351,7 +354,15 @@ export function createShellTools(
           isError: true
         })
       }
-      const full = sandbox || isHardIsolatedWorkspace(ws) ? false : typeof ws === 'string' && isFullAccess ? isFullAccess(ws as WorkspaceId) : false
+      const convId = typeof input.__conversationId === 'string' ? input.__conversationId : undefined
+      const scopeKey = typeof input.__scope === 'string' ? input.__scope : ''
+      const isWaMaster =
+        ws === 'whatsapp' &&
+        (isMasterConversation(convId) ||
+          scopeKey === 'whatsapp#wa-master' ||
+          scopeKey.endsWith('#wa-master') ||
+          input.__ownerRelay === true)
+      const full = sandbox || (isHardIsolatedWorkspace(ws) && !isWaMaster) ? false : isWaMaster ? true : typeof ws === 'string' && isFullAccess ? isFullAccess(ws as WorkspaceId) : false
       if (!full) {
         // Scan the NORMALIZED command, not the raw one. Matching the literal
         // string let `$HOME/.ssh/id_rsa`, `~/.ss''h/id_rsa` and
@@ -391,7 +402,19 @@ export function createShellTools(
       // Resolved fresh each call, scoped to the CALLING workspace's data root
       // (or the open project for code), so each workspace's commands run in its
       // own folder — not the process's original home and not another workspace's.
-      const cwd = path.resolve(sandbox ? sandbox.root : getRoot(typeof ws === 'string' ? (ws as WorkspaceId) : undefined))
+      const wsId = typeof ws === 'string' ? (ws as WorkspaceId) : undefined
+      let cwd = path.resolve(sandbox ? sandbox.root : getRoot(wsId))
+      if (!sandbox && wsId === 'whatsapp') {
+        const sub = perUserSubdir(wsId, convId)
+        if (sub) {
+          cwd = path.join(cwd, sub)
+          try {
+            mkdirSync(cwd, { recursive: true })
+          } catch {
+            /* best-effort directory creation */
+          }
+        }
+      }
       const shell = process.platform === 'win32' ? 'cmd.exe' : '/bin/sh'
       const args = process.platform === 'win32' ? ['/c', command] : ['-c', command]
 

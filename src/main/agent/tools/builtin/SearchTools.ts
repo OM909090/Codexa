@@ -1,33 +1,24 @@
 import { promises as fs } from 'node:fs'
 import { swallow } from '@shared/swallow'
 import path from 'node:path'
+import os from 'node:os'
 import { isHardIsolatedWorkspace, type WorkspaceId } from '@shared/types'
+import { isMasterConversation } from '@shared/waMaster'
 import type { ToolResult } from '../../../contracts'
 import type { SandboxPolicy } from '../../../core/correlation'
 import type { PathValidator } from '../../../security/PathValidator'
 import type { Tool } from '../../types'
-import { perUserSubdir } from '../workspaceRoots'
+import { perUserSubdir, workspacesRoot } from '../workspaceRoots'
 import { isInsideRoot } from './FileTools'
 
 const MAX_RESULTS = 100
 const MAX_FILE_BYTES = 512 * 1024
 const IGNORED_DIRS = new Set(['.git', 'node_modules', '.venv', '.venv-kokoro', 'out', 'dist', '__pycache__'])
 
-/**
- * Recursive search tool jailed to `root`. Matches either file names or file
- * contents against a substring query and returns a bounded list of hits.
- *
- * When `paths` (the shared PathValidator) is injected, the base root is
- * firewall-validated before the walk (so search can't be pointed at a protected
- * location), and symlinked entries are skipped during the walk so a symlink
- * inside the workspace can't leak the contents of files outside it (e.g. a
- * `link → /home/user/.ssh` planted in the tree).
- */
 export function createSearchTools(
   getRoot: (ws?: WorkspaceId) => string,
   paths?: PathValidator,
   isFullAccess?: (ws: WorkspaceId) => boolean,
-  /** The calling run's sandbox (a live background task), if any. */
   getSandbox?: () => SandboxPolicy | undefined
 ): Tool[] {
   const searchFiles: Tool = {
@@ -65,34 +56,44 @@ export function createSearchTools(
       required: ['query']
     },
     async run(input, signal): Promise<ToolResult> {
-      // Resolved fresh each call, scoped to the CALLING workspace's data root
-      // (or the open project for code), so search stays within that workspace.
       const ws = input.__workspace
       const wsId = typeof ws === 'string' ? (ws as WorkspaceId) : undefined
-      // Plus the per-user sub-folder for a MULTI-USER workspace, matching
-      // `FileTools.rootFor`. Searching the bare workspace root meant one WhatsApp
-      // contact's `mode: 'content'` scan walked every other contact's folder and
-      // returned their file paths and matching lines.
       const convo = typeof input.__conversationId === 'string' ? input.__conversationId : undefined
       const sub = perUserSubdir(wsId, convo)
       const sandbox = getSandbox?.()
       let base = path.resolve(sandbox ? sandbox.root : getRoot(wsId))
       if (sub && !sandbox) base = path.join(base, sub)
-      // WhatsApp is HARD-ISOLATED: `isFullAccess` is unconditionally true for it,
-      // which would otherwise skip the firewall below AND let the walk start from
-      // the shared root. FileTools and (now) ShellTools/DocumentService apply the
-      // same carve-out. A sandboxed run never has Full Access either.
+
+      const scopeKey = typeof input.__scope === 'string' ? input.__scope : ''
+      const isWaMaster =
+        ws === 'whatsapp' &&
+        (isMasterConversation(convo) ||
+          scopeKey === 'whatsapp#wa-master' ||
+          scopeKey.endsWith('#wa-master') ||
+          input.__ownerRelay === true)
       const full =
-        sandbox || isHardIsolatedWorkspace(ws) ? false : typeof ws === 'string' && isFullAccess ? isFullAccess(ws as WorkspaceId) : false
-      // An explicit `dir` narrows (or, for a sandboxed task, redirects) the walk. It
-      // must stay inside the jail: the sandbox's readable roots for a task, the
-      // workspace root otherwise (anywhere under Full Access).
+        sandbox || (isHardIsolatedWorkspace(ws) && !isWaMaster)
+          ? false
+          : isWaMaster
+            ? true
+            : typeof ws === 'string' && isFullAccess
+              ? isFullAccess(ws as WorkspaceId)
+              : false
+
       const dirArg = typeof input.dir === 'string' ? input.dir.trim() : ''
       if (dirArg) {
-        const target = path.resolve(base, dirArg)
+        const expandedDir =
+          dirArg === '~'
+            ? os.homedir()
+            : dirArg.startsWith('~/') || dirArg.startsWith('~\\')
+              ? path.join(os.homedir(), dirArg.slice(2))
+              : dirArg
+        const target = path.resolve(base, expandedDir)
+        const isIsolatedWaContact = ws === 'whatsapp' && !isWaMaster
+        const insideWsData = !isIsolatedWaContact && isInsideRoot(workspacesRoot(), target)
         const allowed = sandbox
           ? [...sandbox.writeRoots, ...sandbox.readRoots].some((r) => isInsideRoot(r, target))
-          : full || isInsideRoot(base, target)
+          : full || isInsideRoot(base, target) || insideWsData
         if (!allowed) {
           return {
             text: sandbox
@@ -103,8 +104,6 @@ export function createSearchTools(
         }
         base = target
       }
-      // Firewall the search root (realpath + granted-root + protected blocklist)
-      // — skipped in Full-Access mode so the walk can start from any allowed root.
       if (paths && !full) {
         try {
           base = paths.validate(base)
@@ -114,76 +113,75 @@ export function createSearchTools(
       }
       const query = typeof input.query === 'string' ? input.query : ''
       if (!query) return { text: 'Provide `query` — a non-empty substring to search for, e.g. "createBackend".', isError: true }
-      const mode = input.mode === 'content' || input.mode === 'name' ? input.mode : 'both'
-      // Bounded output: default to the hard cap (correctness — never silently
-      // hide matches), but let the caller request FEWER for a concise scan.
-      const cap = Math.max(1, Math.min(MAX_RESULTS, typeof input.maxResults === 'number' ? input.maxResults : MAX_RESULTS))
       const needle = query.toLowerCase()
+      const mode = input.mode === 'content' || input.mode === 'name' || input.mode === 'both' ? input.mode : 'both'
+      const cap =
+        typeof input.maxResults === 'number' && input.maxResults > 0
+          ? Math.min(MAX_RESULTS, Math.floor(input.maxResults))
+          : MAX_RESULTS
       const hits: string[] = []
 
-      const walk = async (dir: string): Promise<void> => {
-        if (hits.length >= cap || signal.aborted) return
+      async function walk(dir: string): Promise<void> {
+        if (signal.aborted || hits.length >= cap) return
         let entries: import('node:fs').Dirent[]
         try {
           entries = await fs.readdir(dir, { withFileTypes: true })
-        } catch {
+        } catch (err) {
+          swallow(err, 'search.readdir_failed')
           return
         }
         for (const entry of entries) {
-          if (hits.length >= cap || signal.aborted) return
-          if (entry.name.startsWith('.git')) continue
-          // Never follow symlinks: a link inside the workspace could dereference
-          // to a protected/out-of-root location and leak its contents.
+          if (signal.aborted || hits.length >= cap) return
           if (entry.isSymbolicLink()) continue
-          const full = path.join(dir, entry.name)
-          const rel = path.relative(base, full)
+          const fullPath = path.join(dir, entry.name)
+          const rel = path.relative(base, fullPath)
 
           if (entry.isDirectory()) {
             if (IGNORED_DIRS.has(entry.name)) continue
-            await walk(full)
+            await walk(fullPath)
             continue
           }
 
           if (!entry.isFile()) continue
 
-          if ((mode === 'name' || mode === 'both') && entry.name.toLowerCase().includes(needle)) {
+          if (mode !== 'content' && rel.toLowerCase().includes(needle)) {
             hits.push(rel)
-            continue
+            if (hits.length >= cap || mode === 'name') continue
           }
 
           if (mode === 'name') continue
 
+          if (paths && !full) {
+            try {
+              paths.validate(fullPath)
+            } catch {
+              continue
+            }
+          }
+
           try {
-            const stat = await fs.stat(full)
+            const stat = await fs.stat(fullPath)
             if (stat.size > MAX_FILE_BYTES) continue
-            const content = await fs.readFile(full, 'utf8')
-            const lines = content.split(/\r?\n/)
+            const text = await fs.readFile(fullPath, 'utf8')
+            if (text.includes('\0')) continue
+            const lines = text.split('\n')
             for (let i = 0; i < lines.length; i++) {
-              const line = lines[i]
-              if (line !== undefined && line.toLowerCase().includes(needle)) {
+              const line = lines[i] ?? ''
+              if (line.toLowerCase().includes(needle)) {
                 hits.push(`${rel}:${i + 1}: ${line.trim().slice(0, 200)}`)
-                if (hits.length >= cap) break
+                if (hits.length >= cap) return
               }
             }
           } catch (err) {
-            // Skipping unreadable/binary files is correct, but a search that
-            // silently skipped MOST of the tree returned "no matches" with the same
-            // confidence as one that really found none. Counted, so a permission
-            // problem across a repo shows up as a number.
-            swallow(err, 'search.file_unreadable', { rel })
+            swallow(err, 'search.read_file_failed')
           }
         }
       }
 
-      try {
-        await walk(base)
-      } catch (err) {
-        return { text: err instanceof Error ? err.message : String(err), isError: true }
-      }
-
-      if (hits.length === 0) return { text: `No matches for "${query}". Try a shorter or different substring, or set mode:"name" to match file paths.` }
-      const capped = hits.length >= cap ? `\n… results capped at ${cap} — narrow the query to see more.` : ''
-      return { text: hits.join('\n') + capped }
+      await walk(base)
+      if (hits.length === 0) return { text: `No matches for "${query}"` }
+      const suffix = hits.length >= cap ? `\n… results capped at ${cap}` : ''
+      return { text: hits.join('\n') + suffix }
     }
   }
 

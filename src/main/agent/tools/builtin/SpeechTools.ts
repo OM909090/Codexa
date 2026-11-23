@@ -2,6 +2,7 @@ import path from 'node:path'
 import { readFile, stat } from 'node:fs/promises'
 import type { VoiceSettings } from '@shared/settings'
 import type { WorkspaceId } from '@shared/types'
+import { isMasterConversation } from '@shared/waMaster'
 import { createLogger } from '@shared/logger'
 import type { ToolResult } from '../../../contracts'
 import type { PathValidator } from '../../../security/PathValidator'
@@ -10,6 +11,8 @@ import type { IIngestionCoordinator } from '../../../knowledge/IngestionCoordina
 import { DEFAULT_STT_MODEL } from '../../../voice/stt/SpeechToText'
 import { synthesizeToFile } from '../../../voice/synthToFile'
 import { resolveTtsFallback } from '../../../voice/ttsFallback'
+import { perUserSubdir } from '../workspaceRoots'
+import { isInsideRoot } from './FileTools'
 
 const log = createLogger('tools:speech')
 
@@ -63,9 +66,26 @@ export function createSpeechTools(deps: {
    *  the PathValidator firewall (realpath + protected-path blocklist). */
   const resolveInside = (input: Record<string, unknown>, p: string): string => {
     const ws = typeof input.__workspace === 'string' ? (input.__workspace as WorkspaceId) : undefined
-    const base = getRoot(ws)
-    const abs = path.isAbsolute(p) ? p : path.join(base, p)
-    return paths ? paths.validate(abs) : abs
+    const convId = typeof input.__conversationId === 'string' ? input.__conversationId : undefined
+    const scopeKey = typeof input.__scope === 'string' ? input.__scope : ''
+    const isOwnerWa =
+      ws === 'whatsapp' &&
+      (isMasterConversation(convId) ||
+        scopeKey === 'whatsapp#wa-master' ||
+        scopeKey.endsWith('#wa-master') ||
+        input.__ownerRelay === true)
+    const isIsolatedWaContact = ws === 'whatsapp' && !isOwnerWa
+    const sub = perUserSubdir(ws, convId)
+    const rootBase = getRoot(ws)
+    const base = sub ? path.join(rootBase, sub) : rootBase
+    const abs = path.isAbsolute(p) ? path.resolve(p) : path.resolve(base, p)
+    const validated = paths ? paths.validate(abs) : abs
+    if (isIsolatedWaContact) {
+      if (!sub || !isInsideRoot(base, validated)) {
+        throw new Error(`Path "${p}" is outside this chat's folder.`)
+      }
+    }
+    return validated
   }
 
   const transcribeAudio: Tool = {

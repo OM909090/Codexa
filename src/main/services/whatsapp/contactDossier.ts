@@ -27,7 +27,6 @@
  * Pure module (no Electron, no state): the bridge injects, the model reads, the
  * tests pin the shape — so mis-fencing or token creep is caught in unit tests.
  */
-import { frameUntrustedOrEmpty } from '@shared/untrusted'
 import { tokenService, type ITokenService } from '../../provider/TokenService'
 import type { ContactProfile, MemoryNote } from '../../contracts'
 /** Hard cap in approximate tokens — the dossier is a hint, not a file. */
@@ -131,12 +130,11 @@ export function renderDossier(input: RenderDossierInput, tokens: ITokenService =
   }
   if (body.length === 0) return { text: '', tokens: 0, includedNotes: 0, droppedNotes: input.notes.length, profileTokens: 0 }
   const raw = body.join('\n')
-  // Clip to the budget. frameUntrusted adds overhead, so count the fenced form.
-  const fenced = frameUntrustedOrEmpty('identity-profile', `# About the other person in this chat\n${raw}`, 'whatsapp')
-  if (!fenced) return { text: '', tokens: 0, includedNotes: 0, droppedNotes: input.notes.length, profileTokens: 0 }
-  // Steady the count under budget: drop trailing note lines one at a time if over.
-  let text = fenced
+  // Return raw dossier text — composeSystemPrompt wraps dossierBlock in
+  // frameUntrusted('identity-profile', ...), avoiding double-fencing.
+  let text = `# About the other person in this chat\n${raw}`
   let used = tokens.countText(text)
+  // Steady the count under budget: drop trailing note lines one at a time if over.
   if (used > DOSSIER_TOKEN_BUDGET && chosen.length > 0) {
     const lines = [...body]
     // The notes start after the "What you know" line. Find it; peel lines from the end.
@@ -144,7 +142,7 @@ export function renderDossier(input: RenderDossierInput, tokens: ITokenService =
     while (used > DOSSIER_TOKEN_BUDGET && lines[lines.length - 1]?.startsWith('- [')) {
       lines.pop()
       cut++
-      text = frameUntrustedOrEmpty('identity-profile', `# About the other person in this chat\n${lines.join('\n')}`, 'whatsapp')
+      text = `# About the other person in this chat\n${lines.join('\n')}`
       used = tokens.countText(text)
       if (lines.length === 0) break
     }

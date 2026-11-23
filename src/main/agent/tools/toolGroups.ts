@@ -80,7 +80,8 @@ const DOCUMENTS_TOOLS: ReadonlySet<string> = new Set([
 const MCP_DISCOVERY_TOOLS: ReadonlySet<string> = new Set([
   'discover_mcp_servers',
   'inspect_mcp_server',
-  'install_mcp_server'
+  'install_mcp_server',
+  'register_mcp_server'
 ])
 
 /**
@@ -116,8 +117,10 @@ const SKILL_GROWTH_TOOLS: ReadonlySet<string> = new Set([
 const EXTRAS_TOOLS: ReadonlySet<string> = new Set([
   'report_issue',
   'schedule_wake',
+  'restart_codexa',
   // Subagent teams: launched rarely, so disclosed just in time like the rest.
   'spawn_subagents',
+  'launch_collaborative_team',
   // The orchestrator's controls over the team it launched — they arrive with
   // the same group as `spawn_subagents`, so a conversation that has no team
   // never pays for their schemas.
@@ -348,7 +351,7 @@ function prefixDomainOf(tool: string): string {
  * {@link mcpSelectorOf}.
  */
 export function mcpServerSegment(id: string): string {
-  return (id ?? '').replace(/[^a-zA-Z0-9_-]/g, '_')
+  return (id ?? '').replace(/[^a-zA-Z0-9_-]/g, '_').toLowerCase()
 }
 
 /**

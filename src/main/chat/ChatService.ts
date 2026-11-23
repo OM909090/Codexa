@@ -567,7 +567,8 @@ export class ChatService implements IChatService {
         // form reported a plain user Stop as "superseded" and skipped the seal
         // that keeps the model from repeating a side effect it already performed.
         isSuperseded: () => this.superseded.has(taskId),
-        ...(opts?.ownerRelay ? { ownerRelay: true } : {})
+        ...(opts?.ownerRelay ? { ownerRelay: true } : {}),
+        ...(workspace === 'code' && opts?.mode === 'collaborative' ? { mode: 'collaborative' as const } : {})
       })
     )
       .catch((err: unknown) => {
@@ -943,6 +944,11 @@ export class ChatService implements IChatService {
     let maxSurvivingId = 0
     for (const m of surviving) if (typeof m.id === 'number' && m.id > maxSurvivingId) maxSurvivingId = m.id
     const markInside = !!mark && mark.sessionId === sessionId && mark.id < maxSurvivingId
+    if (!markInside) {
+      const mem = this.memory as typeof this.memory & { clearDigest?: (scope: string) => void }
+      if (typeof mem.clearDigest === 'function') mem.clearDigest(key)
+      else this.memory.reset(key)
+    }
     this.rehydrateWindow(key, sessionId, surviving, markInside)
     log.info('reverted conversation', { workspace, key, sessionId, userTurnIndex: idx, target, surviving: surviving.length })
     return { text }

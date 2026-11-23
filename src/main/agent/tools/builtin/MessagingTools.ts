@@ -3,6 +3,8 @@ import { swallow } from '@shared/swallow'
 import { existsSync } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
 import type { WorkspaceId } from '@shared/types'
+import { isMasterConversation } from '@shared/waMaster'
+import { isInsideRoot } from './FileTools'
 import type { ToolResult } from '../../../contracts'
 import type { Tool } from '../../types'
 import type { PathValidator } from '../../../security/PathValidator'
@@ -195,6 +197,20 @@ export interface MediaCaptures {
 /** Virtual source keywords that trigger a live server-side capture. */
 const VIRTUAL_SOURCE_RE = /^(screen|screenshot|desktop)$/i
 
+function isOwnerPrivileged(input: Record<string, unknown>): boolean {
+  const ws = input.__workspace
+  if (ws === 'assistant' || ws === 'code' || ws === 'telegram') return true
+  if (ws !== 'whatsapp') return false
+  const convId = typeof input.__conversationId === 'string' ? input.__conversationId : undefined
+  const scopeKey = typeof input.__scope === 'string' ? input.__scope : ''
+  return (
+    isMasterConversation(convId) ||
+    scopeKey === 'whatsapp#wa-master' ||
+    scopeKey.endsWith('#wa-master') ||
+    input.__ownerRelay === true
+  )
+}
+
 /**
  * Resolve a virtual `screen` source to a concrete data: URL via the capture
  * provider. Returns `{ source }` unchanged for a normal path/URL, `{ source }`
@@ -340,10 +356,10 @@ export function createMessagingTools(
     },
     async run(input): Promise<ToolResult> {
       if (!wa.isConnected()) return { text: 'WhatsApp is not connected.', isError: true }
-      // The external whatsapp surface must never CAPTURE the owner's live screen
-      // or embedded browser to send to a contact (that reads the owner's device).
-      // Local file paths and http(s) URLs are still allowed.
-      if (String(input.__workspace ?? '') === 'whatsapp' && VIRTUAL_SOURCE_RE.test(String(input.source ?? '').trim())) {
+      // Non-privileged WhatsApp turns (contact workers) must never CAPTURE the owner's live screen.
+      // Owner-privileged turns (wa-master / ownerRelay) are allowed.
+      const privileged = isOwnerPrivileged(input)
+      if (String(input.__workspace ?? '') === 'whatsapp' && !privileged && VIRTUAL_SOURCE_RE.test(String(input.source ?? '').trim())) {
         return { text: 'Capturing the owner\u2019s screen or browser is not available over WhatsApp — send a file path or an http(s) URL instead.', isError: true }
       }
       // Resolve the recipient. Inside a WhatsApp chat, __conversationId is already
@@ -387,9 +403,24 @@ export function createMessagingTools(
       // Resolve a relative local path against the calling workspace's folder so
       // the agent can send a file it just created (e.g. an exported whiteboard
       // PNG) by bare name; then firewall it before the bridge reads it (§2.1).
-      const finalSource = resolveSourcePath(rawSource, 'wa', wsOf(input), convOf(input), resolveMediaRoot)
+      const finalSource = resolveSourcePath(rawSource, 'wa', wsOf(input), convOf(input), resolveMediaRoot, privileged)
       const guard = guardMediaSource(finalSource, paths, 'wa')
       if (guard.error) return guard.error
+      // For non-privileged WhatsApp calls, enforce that resolved local file paths stay inside
+      // this contact's own perUserSubdir to prevent $HOME or cross-contact exfiltration.
+      if (wsOf(input) === 'whatsapp' && !privileged && guard.resolvedPath && resolveMediaRoot) {
+        const sub = perUserSubdir('whatsapp', convOf(input))
+        if (!sub) {
+          return { text: 'Refused: no contact folder is bound to this WhatsApp turn.', isError: true }
+        }
+        const contactDir = path.join(resolveMediaRoot('whatsapp'), sub)
+        if (!isInsideRoot(contactDir, guard.resolvedPath)) {
+          return {
+            text: `Refused: local file "${rawSource}" is outside this chat\u2019s folder and cannot be sent.`,
+            isError: true
+          }
+        }
+      }
       // Hand the bridge the firewall-RESOLVED path (for local files) so it reads
       // EXACTLY what was validated — never a raw string that could diverge from
       // the approved/validated one (TOCTOU / classification mismatch). Remote/data
@@ -474,6 +505,13 @@ export function createMessagingTools(
       return `Posts ${what} as a WhatsApp status visible to all of the owner\u2019s contacts.`
     },
     async run(input): Promise<ToolResult> {
+      const privileged = isOwnerPrivileged(input)
+      if (!privileged) {
+        return {
+          text: 'Permission denied: only owner-privileged turns (WhatsApp Master or owner relay) can post a WhatsApp status.',
+          isError: true
+        }
+      }
       if (!wa.isConnected()) return { text: 'WhatsApp is not connected.', isError: true }
       if (!wa.sendStatus) return { text: 'Posting a WhatsApp status is not available.', isError: true }
       const type = String(input.type ?? '')
@@ -487,11 +525,14 @@ export function createMessagingTools(
       if (type !== 'text') {
         const raw = String(input.source ?? '')
         if (!raw.trim()) return { text: `A ${type} status needs \`source\`.`, isError: true }
+        if (!privileged && VIRTUAL_SOURCE_RE.test(raw.trim())) {
+          return { text: 'Capturing the owner\u2019s screen is not available for non-privileged callers.', isError: true }
+        }
         // Same capture-resolution + firewall path as whatsapp_send_media: a
         // status leaves the device, so a local file must be validated first.
         const resolved = await resolveMediaSource(raw, captures)
         if (resolved.error) return resolved.error
-        const finalSource = resolveSourcePath(resolved.source ?? raw, 'wa', wsOf(input), convOf(input), resolveMediaRoot)
+        const finalSource = resolveSourcePath(resolved.source ?? raw, 'wa', wsOf(input), convOf(input), resolveMediaRoot, privileged)
         const guard = guardMediaSource(finalSource, paths, 'wa')
         if (guard.error) return guard.error
         source = guard.resolvedPath ?? finalSource
@@ -696,7 +737,8 @@ export function createMessagingTools(
       if (!tg.isConnected()) return { text: 'Telegram bot is not running.', isError: true }
       // A whatsapp-driven turn must not capture the owner's live screen/browser
       // to send off-device (even via the Telegram sender) — same privacy rule.
-      if (String(input.__workspace ?? '') === 'whatsapp' && VIRTUAL_SOURCE_RE.test(String(input.source ?? '').trim())) {
+      const privileged = isOwnerPrivileged(input)
+      if (String(input.__workspace ?? '') === 'whatsapp' && !privileged && VIRTUAL_SOURCE_RE.test(String(input.source ?? '').trim())) {
         return { text: 'Capturing the owner\u2019s screen or browser is not available from a WhatsApp conversation — send a file path or an http(s) URL instead.', isError: true }
       }
       // Resolve the recipient (see resolveTgChat): explicit `to` when a valid chat
@@ -715,7 +757,7 @@ export function createMessagingTools(
       const rawSource = resolved.source ?? String(input.source ?? '')
       // Resolve a relative local path against the calling workspace's folder so
       // the agent can send a file it just created by bare name; then firewall it.
-      const finalSource = resolveSourcePath(rawSource, 'tg', wsOf(input), convOf(input), resolveMediaRoot)
+      const finalSource = resolveSourcePath(rawSource, 'tg', wsOf(input), convOf(input), resolveMediaRoot, privileged)
       const guard = guardMediaSource(finalSource, paths, 'tg')
       if (guard.error) return guard.error
       const sentSource = guard.resolvedPath ?? finalSource
@@ -790,7 +832,6 @@ export function createMessagingTools(
       required: ['message_id']
     },
     async run(input): Promise<ToolResult> {
-      if (!wa.isConnected()) return { text: 'WhatsApp is not connected.', isError: true }
       if (!wa.fetchMedia) return { text: 'Media download is not available on this connection.', isError: true }
       const chat = convOf(input)
       if (!chat) return { text: 'Fetch media from inside a WhatsApp chat.', isError: true }
@@ -804,10 +845,14 @@ export function createMessagingTools(
             isError: true
           }
         }
-        const where = got.relPath ? `${got.relPath} (in this chat\u2019s folder; absolute: ${got.path})` : got.path
+        const where = got.relPath ? `${got.relPath} (in this chat\u2019s folder; absolute: ${got.path})` : (got.path || '(database record)')
+        const extracted = (got as { extractedText?: string }).extractedText
+          ? `\n\nExtracted content / transcript:\n${(got as { extractedText?: string }).extractedText}`
+          : ''
         return {
           text: `Saved ${got.kind || 'media'} "${got.name}" (${Math.round(got.size / 1024)} KB) → ${where}.` +
-            (got.preview ? ' It is attached — look at it before you answer.' : ''),
+            (got.preview ? ' It is attached — look at it before you answer.' : '') +
+            extracted,
           ...(got.preview ? { images: [got.preview] } : {})
         }
       } catch (err) {
@@ -884,23 +929,19 @@ function resolveSourcePath(
   platform: 'wa' | 'tg',
   ws: WorkspaceId | undefined,
   conversationId: string | undefined,
-  resolveRoot?: (ws?: WorkspaceId) => string
+  resolveRoot?: (ws?: WorkspaceId) => string,
+  privileged = false
 ): string {
   const cls = classifyMediaSource(raw, platform)
   if (cls.kind === 'remote' || !cls.path) return raw
   if (path.isAbsolute(cls.path) || !resolveRoot) return raw
   const base = resolveRoot(ws)
-  // Multi-user workspaces (whatsapp) jail their FILE tools to a per-user
-  // sub-folder, but document/whiteboard CREATION writes to the bare workspace
-  // root — so a file the agent just made may live in EITHER. Prefer the
-  // per-user folder (where write_file/read_file operate), then the bare root,
-  // and send whichever actually EXISTS. This is what makes "send the file I
-  // just created, by name" reliable regardless of which tool created it (the
-  // reported "sending files to WhatsApp fails" — a resolved path that pointed
-  // at the wrong folder and 404'd in the firewall/read).
   const sub = perUserSubdir(ws, conversationId)
+  // Non-privileged WhatsApp calls stay strictly inside their per-user folder (no bare whatsapp/ root fallback).
   const candidates = sub
-    ? [path.join(base, sub, cls.path), path.join(base, cls.path)]
+    ? (ws === 'whatsapp' && !privileged
+        ? [path.join(base, sub, cls.path)]
+        : [path.join(base, sub, cls.path), path.join(base, cls.path)])
     : [path.join(base, cls.path)]
   for (const cand of candidates) {
     try {

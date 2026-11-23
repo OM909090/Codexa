@@ -1,6 +1,5 @@
 import type { Tool } from '../../types'
-import type { ToolResult } from '../../../contracts'
-import type { IChatService } from '../../../contracts'
+import type { IChatService, ToolResult } from '../../../contracts'
 import type { WorkspaceId } from '@shared/types'
 import { saveRestartCheckpoint, type RestartResumptionEntry } from '../../../core/restartResumption'
 import { createLogger } from '@shared/logger'
@@ -20,7 +19,7 @@ export function createRestartTools(opts: RestartToolsOptions = {}): Tool[] {
       'environment changes, or when requested). Before restarting, the state of all active workspace agents is automatically checkpointed. ' +
       'Upon restart, all tracked workspace agents that were working will automatically resume their tasks without requiring the user to prompt them again, ' +
       'and they will be informed of the restart.',
-    workspaces: 'all',
+    workspaces: ['assistant', 'code', 'telegram'],
     destructive: true,
     parallelSafe: false,
     inputSchema: {

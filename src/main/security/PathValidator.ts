@@ -145,8 +145,9 @@ function withRealpath(paths: readonly string[]): string[] {
     out.add(p)
     try {
       out.add(realpathSync(p))
-    } catch {
+    } catch (err) {
       // Missing (or unreadable) protected locations keep their lexical form only.
+      log.debug('realpath skipped for protected path', p, err)
     }
   }
   return [...out]
@@ -182,12 +183,32 @@ export class PathValidator {
     if (absPath.length > MAX_PATH_LENGTH) {
       throw new Error('PathValidator: root path exceeds maximum length')
     }
+    const real = this.toRealPath(resolve(absPath))
+    if (this.roots.has(real)) {
+      return
+    }
     if (this.roots.size >= MAX_ROOTS) {
       throw new Error(`PathValidator: maximum number of granted roots (${MAX_ROOTS}) reached`)
     }
-    const real = this.toRealPath(resolve(absPath))
     this.roots.add(real)
     log.info('granted root', real)
+  }
+
+  /** Revoke a previously granted root (safe to call even if the path no longer exists). */
+  revokeRoot(root: string): void {
+    if (!root || root.includes('\0') || !isAbsolute(root)) return
+    const resolved = resolve(root)
+    let removed = this.roots.delete(resolved)
+    try {
+      const real = this.toRealPath(resolved)
+      if (this.roots.delete(real)) removed = true
+    } catch (err) {
+      // Directory may already be gone or unresolvable; lexical removal above still applies.
+      log.debug('realpath skipped during revokeRoot', resolved, err)
+    }
+    if (removed) {
+      log.info('revoked root', resolved)
+    }
   }
 
   /**

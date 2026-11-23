@@ -524,8 +524,8 @@ export class AgentWorkspaceManager {
   ownershipFor(input: Record<string, unknown>): FileOwnership | null {
     const taskId = typeof input.__taskId === 'string' ? input.__taskId : ''
     const agentId = typeof input.__subAgentId === 'string' ? input.__subAgentId : ''
-    // Prefer the sub-agent's own record; fall back to the task's.
-    const rec = (agentId && this.load(agentId)) || (taskId && this.load(taskId))
+    // Prefer the sub-agent's own record (by agent_id, with task_id fallback); then the task's.
+    const rec = (agentId && (this.loadByAgentId(agentId) ?? this.load(agentId))) || (taskId && this.load(taskId))
     if (!rec) return null
     const split = (s: string): string[] =>
       s
@@ -618,6 +618,25 @@ export class AgentWorkspaceManager {
       const row = (this.db as unknown as { raw: import('better-sqlite3').Database }).raw
         .prepare(`SELECT * FROM task_workspaces WHERE task_id = ? ORDER BY created_at DESC LIMIT 1`)
         .get(taskId)
+      return row ? rowToRecord(row) : null
+    } catch {
+      return null
+    }
+  }
+
+  private loadByAgentId(agentId: string): TaskWorkspaceRecord | null {
+    if (!this.db) {
+      let found: TaskWorkspaceRecord | null = null
+      for (const rec of this.memory.values()) {
+        if (rec.agentId !== agentId) continue
+        if (!found || rec.createdAt > found.createdAt) found = rec
+      }
+      return found
+    }
+    try {
+      const row = (this.db as unknown as { raw: import('better-sqlite3').Database }).raw
+        .prepare(`SELECT * FROM task_workspaces WHERE agent_id = ? ORDER BY created_at DESC LIMIT 1`)
+        .get(agentId)
       return row ? rowToRecord(row) : null
     } catch {
       return null

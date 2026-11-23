@@ -93,8 +93,7 @@ export function createBrowserEngineTools(browserOs: BrowserOsEngine): Tool[] {
      * the effect is observed. Only fail if the tool reported error and BrowserOS is
      * still connected.
      */
-    async readBack(_input, res) {
-      if (!res.isError) return { observed: true }
+    async readBack() {
       const s = browserOs.status()
       if (s.mcpConnected || s.running) {
         return { observed: false, detail: 'shutdown reported success but BrowserOS is still running/connected' }

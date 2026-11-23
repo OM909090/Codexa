@@ -7,6 +7,7 @@ import { dataSubdir } from '../core/paths'
 
 const MAX_FILE_BYTES = 12 * 1024 * 1024
 const MAX_EXTRACTED_TEXT_CHARS = 200_000
+const MAX_TOTAL_EXTRACTED_TEXT_CHARS = 300_000
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/
 
 export class AttachmentInputError extends Error {
@@ -171,6 +172,23 @@ export const prepareChatAttachments = async (
   const imagePaths: string[] = []
   const textFiles: Array<{ name: string; text: string }> = []
   const problems: string[] = []
+  let totalExtractedChars = 0
+
+  const pushBoundedText = (name: string, rawText: string): void => {
+    const remaining = Math.max(0, MAX_TOTAL_EXTRACTED_TEXT_CHARS - totalExtractedChars)
+    if (rawText.length <= remaining) {
+      totalExtractedChars += rawText.length
+      textFiles.push({ name, text: rawText })
+      return
+    }
+    const omitted = rawText.length - remaining
+    const clipped =
+      remaining > 0
+        ? `${rawText.slice(0, remaining)}\n… [aggregate attachment text cap reached; ${omitted.toLocaleString('en-US')} chars omitted]`
+        : `… [aggregate attachment text cap reached; ${omitted.toLocaleString('en-US')} chars omitted]`
+    totalExtractedChars = MAX_TOTAL_EXTRACTED_TEXT_CHARS
+    textFiles.push({ name, text: clipped })
+  }
 
   for (const attachment of attachments) {
     try {
@@ -189,7 +207,11 @@ export const prepareChatAttachments = async (
         if (typeof attachment.text !== 'string' || attachment.text.length === 0) {
           throw new AttachmentInputError(`Text attachment "${attachment.name}" has no readable content.`)
         }
-        textFiles.push({ name: attachment.name, text: attachment.text })
+        const bounded =
+          attachment.text.length <= MAX_EXTRACTED_TEXT_CHARS
+            ? attachment.text
+            : `${attachment.text.slice(0, MAX_EXTRACTED_TEXT_CHARS)}\n… [text attachment truncated; ${(attachment.text.length - MAX_EXTRACTED_TEXT_CHARS).toLocaleString('en-US')} chars omitted]`
+        pushBoundedText(attachment.name, bounded)
         continue
       }
 
@@ -197,7 +219,7 @@ export const prepareChatAttachments = async (
         const mime = normalizedMime(attachment.mime)
         // PDF → extract text locally (no provider-specific file block needed).
         if (mime === 'application/pdf') {
-          textFiles.push({ name: attachment.name, text: await extractPdfText(attachment) })
+          pushBoundedText(attachment.name, await extractPdfText(attachment))
           continue
         }
         // An image sent AS A FILE (a dragged .png, a webp sticker) → validate,
@@ -212,7 +234,7 @@ export const prepareChatAttachments = async (
         }
         // A text/code/config document → inline its decoded text.
         if (isTextLikeMime(mime)) {
-          textFiles.push({ name: attachment.name, text: decodeFileText(attachment) })
+          pushBoundedText(attachment.name, decodeFileText(attachment))
           continue
         }
         // Audio / video / archives / unknown binary — no portable provider

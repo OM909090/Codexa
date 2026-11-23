@@ -93,6 +93,10 @@ export interface IIngestionCoordinator {
   registerAsset(asset: IngestAsset): string
   /** Retrieve asset by id. */
   getAsset(assetId: string): Record<string, unknown> | undefined
+  /** Retrieve asset by WhatsApp message id. */
+  getAssetByMessageId?(messageId: string): Record<string, unknown> | undefined
+  /** List recent assets for a contact or group JID. */
+  listAssetsForScope?(jid: string, limit?: number): Array<Record<string, unknown>>
   dispose(): void
 }
 
@@ -212,6 +216,22 @@ export class IngestionCoordinator implements IIngestionCoordinator {
       return this.repo.asset(assetId)
     } catch {
       return undefined
+    }
+  }
+
+  getAssetByMessageId(messageId: string): Record<string, unknown> | undefined {
+    try {
+      return this.repo.assetByMessageId(messageId)
+    } catch {
+      return undefined
+    }
+  }
+
+  listAssetsForScope(jid: string, limit = 25): Array<Record<string, unknown>> {
+    try {
+      return this.repo.listAssetsForScope(jid, limit)
+    } catch {
+      return []
     }
   }
 

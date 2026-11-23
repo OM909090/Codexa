@@ -16,7 +16,9 @@ import {
   PanelRightOpen,
   PanelRightClose,
   X,
-  Sparkles
+  Sparkles,
+  LayoutDashboard,
+  Users
 } from 'lucide-react'
 import type { Episode, EpisodeOutcome, SessionEntry, WelcomeGreeting } from '@shared/ipc'
 import { parseSessionWorkspace, type AgentCommRecord } from '@shared/types'
@@ -96,12 +98,14 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
   // Right side panel: STRICTLY HIDDEN by default
   const [rightPanelOpen, setRightPanelOpen] = useState(false)
   const [userOpenedDock, setUserOpenedDock] = useState(false)
+  // Explicit view mode inside the right workspace dock so Overview is never occluded by Territory/RenderDock
+  const [dockView, setDockView] = useState<'overview' | 'dock'>('overview')
 
-  // Agent Territory in the dock: the tab appears once this workspace has a team, and a
-  // launch card's open-territory event reveals the dock on that tab.
+  // Agent Territory in the dock: hidden by default; opens on explicit toggle or open-territory event.
   const revealDock = useCallback(() => {
     setUserOpenedDock(true)
     setRightPanelOpen(true)
+    setDockView('dock')
   }, [])
   const territory = useTerritoryDock('assistant', revealDock)
 
@@ -132,6 +136,7 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
     if (appeared) {
       setRightPanelOpen(true)
       setUserOpenedDock(true)
+      setDockView('dock')
     }
   }, [fileTabs.files.length, artifacts.artifacts.length, browserCtrl.active, whiteboardCtrl.active])
 
@@ -264,6 +269,7 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
     if (!hasBridge) return
     setUserOpenedDock(true)
     setRightPanelOpen(true)
+    setDockView('dock')
     void codexa.openWorkspaceFile('assistant', filePath).catch((err) => {
       pushToast(`Couldn't open ${basename(filePath)}: ${errorText(err, 'open failed')}`, 'error')
     })
@@ -286,6 +292,13 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
 
   // Only open right side when user explicitly asks for it or activates browser/whiteboard
   const isRightVisible = rightPanelOpen || browserCtrl.active || whiteboardCtrl.active || userOpenedDock
+  const hasDockSurface =
+    territory.isOpen ||
+    browserCtrl.active ||
+    whiteboardCtrl.active ||
+    fileTabs.files.length > 0 ||
+    artifacts.artifacts.length > 0
+  const showDock = dockView === 'dock' && hasDockSurface
 
   return (
     <div className={`cdx-dash ${isRightVisible ? 'cdx-dash--with-right' : 'cdx-dash--full'}`}>
@@ -299,6 +312,7 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
               onClick={() => {
                 setUserOpenedDock(true)
                 setRightPanelOpen(true)
+                setDockView('dock')
                 browserCtrl.open()
               }}
             >
@@ -314,6 +328,7 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
               onClick={() => {
                 setUserOpenedDock(true)
                 setRightPanelOpen(true)
+                setDockView('dock')
                 whiteboardCtrl.open()
               }}
             >
@@ -326,7 +341,10 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
             <button
               type="button"
               className="cdx-dash__quick-btn cdx-dash__quick-btn--icon"
-              onClick={() => setRightPanelOpen(true)}
+              onClick={() => {
+                setRightPanelOpen(true)
+                setDockView('overview')
+              }}
               aria-label="Show Side Panel"
             >
               <PanelRightOpen size={14} />
@@ -471,12 +489,52 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
       {isRightVisible && (
         <div className="cdx-dash__right">
           <div className="cdx-dash__right-header">
-            <span className="cdx-dash__right-title">Workspace Dock</span>
-            <div className="cdx-dash__right-actions">
+            <div className="cdx-dash__dock-switcher" role="tablist" aria-label="Workspace Dock views">
               <button
                 type="button"
-                className={`cdx-dash__dock-btn ${browserCtrl.active ? 'active' : ''}`}
-                onClick={() => (browserCtrl.active ? browserCtrl.close() : browserCtrl.open())}
+                role="tab"
+                aria-selected={!showDock}
+                className={`cdx-dash__dock-btn ${!showDock ? 'active' : ''}`}
+                onClick={() => setDockView('overview')}
+                title="Overview (Activity, Sessions, Agent Communications, Recent Tasks, Files)"
+              >
+                <LayoutDashboard size={13} />
+                <span>Overview</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={showDock && territory.isOpen}
+                className={`cdx-dash__dock-btn ${showDock && territory.isOpen ? 'active' : ''}`}
+                onClick={() => {
+                  if (showDock && territory.isOpen) {
+                    territory.closeTerritory()
+                  } else {
+                    setDockView('dock')
+                    territory.openTerritory()
+                  }
+                }}
+                title="Toggle Agent Territory"
+              >
+                <Users size={13} />
+                <span>Territory</span>
+                {territory.teamCount > 0 && (
+                  <span className="cdx-dash__dock-badge">{territory.teamCount}</span>
+                )}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={showDock && browserCtrl.active}
+                className={`cdx-dash__dock-btn ${showDock && browserCtrl.active ? 'active' : ''}`}
+                onClick={() => {
+                  if (showDock && browserCtrl.active) {
+                    browserCtrl.close()
+                  } else {
+                    setDockView('dock')
+                    if (!browserCtrl.active) browserCtrl.open()
+                  }
+                }}
                 title="Toggle Browser"
               >
                 <Globe size={13} />
@@ -484,42 +542,55 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
               </button>
               <button
                 type="button"
-                className={`cdx-dash__dock-btn ${whiteboardCtrl.active ? 'active' : ''}`}
-                onClick={() => (whiteboardCtrl.active ? whiteboardCtrl.close() : whiteboardCtrl.open())}
+                role="tab"
+                aria-selected={showDock && whiteboardCtrl.active}
+                className={`cdx-dash__dock-btn ${showDock && whiteboardCtrl.active ? 'active' : ''}`}
+                onClick={() => {
+                  if (showDock && whiteboardCtrl.active) {
+                    whiteboardCtrl.close()
+                  } else {
+                    setDockView('dock')
+                    if (!whiteboardCtrl.active) whiteboardCtrl.open()
+                  }
+                }}
                 title="Toggle Whiteboard"
               >
                 <PenTool size={13} />
                 <span>Whiteboard</span>
               </button>
-              <button
-                type="button"
-                className="cdx-dash__dock-btn cdx-dash__dock-btn--close"
-                onClick={() => {
-                  setRightPanelOpen(false)
-                  setUserOpenedDock(false)
-                  if (browserCtrl.active) browserCtrl.close()
-                  if (whiteboardCtrl.active) whiteboardCtrl.close()
-                }}
-                title="Close Side Panel"
-                aria-label="Close Side Panel"
-              >
-                <PanelRightClose size={14} />
-              </button>
             </div>
+            <button
+              type="button"
+              className="cdx-dash__dock-btn cdx-dash__dock-btn--close"
+              onClick={() => {
+                setRightPanelOpen(false)
+                setUserOpenedDock(false)
+                setDockView('overview')
+                territory.closeTerritory()
+                if (browserCtrl.active) browserCtrl.close()
+                if (whiteboardCtrl.active) whiteboardCtrl.close()
+              }}
+              title="Close Side Panel"
+              aria-label="Close Side Panel"
+            >
+              <PanelRightClose size={14} />
+            </button>
           </div>
 
-          <RenderDock
-            workspace="assistant"
-            browser={browserCtrl}
-            whiteboard={whiteboardCtrl}
-            files={fileTabs.files}
-            onCloseFile={fileTabs.close}
-            artifacts={artifacts.artifacts}
-            onCloseArtifact={artifacts.close}
-            leadingTabs={territory.leadingTabs}
-            focusLeading={territory.focusLeading}
-          />
-
+          {showDock ? (
+            <RenderDock
+              workspace="assistant"
+              browser={browserCtrl}
+              whiteboard={whiteboardCtrl}
+              files={fileTabs.files}
+              onCloseFile={fileTabs.close}
+              artifacts={artifacts.artifacts}
+              onCloseArtifact={artifacts.close}
+              leadingTabs={territory.leadingTabs}
+              focusLeading={territory.focusLeading}
+              onCloseLeading={() => territory.closeTerritory()}
+            />
+          ) : (
           <aside className="cdx-dash__secondary">
             <ActivityPanel />
 
@@ -568,6 +639,7 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
               <WorkspaceFilesPane workspace="assistant" tree={wsFiles.tree} />
             </Panel>
           </aside>
+          )}
         </div>
       )}
     </div>

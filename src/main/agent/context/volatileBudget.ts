@@ -19,6 +19,7 @@ export type VolatileBlockKind =
   | 'identity'
   | 'dossier'
   | 'sharedproxy'
+  | 'workspacetree'
   | 'plan'
   | 'notes'
   | 'digest'
@@ -61,19 +62,22 @@ const PRIORITY: Record<VolatileBlockKind, number> = {
   // life the proxy may read. Ranked just below the contact dossier so a tight
   // budget still keeps the contact's own facts over the owner's projection.
   sharedproxy: 3,
-  plan: 4,
-  notes: 5,
-  digest: 6,
+  // Live File Explorer snapshot of the workspace's active working directory —
+  // pre-loaded from Turn 1 so the agent knows its files without probing list_dir.
+  workspacetree: 4,
+  plan: 5,
+  notes: 6,
+  digest: 7,
   // The memory-book INDEX (§5.4): the navigational table of contents the agent
   // consults before checking out detail. Ranked above the knowledge slice —
   // the index is what makes the first response grounded even when the full
   // recall blocks lose the budget race.
-  memorybook: 7,
-  knowledge: 8,
-  profile: 9,
-  experience: 10,
-  recipe: 11,
-  skill: 12
+  memorybook: 8,
+  knowledge: 9,
+  profile: 10,
+  experience: 11,
+  recipe: 12,
+  skill: 13
 }
 
 /** A candidate volatile block plus the rendered text used for token accounting. */
@@ -229,13 +233,37 @@ export function needsMinimalTools(contextWindow: number): boolean {
  */
 export function volatileAllowanceFor(contextWindow: number, promptTokens: number, minCeiling = 0): number {
   const base = volatileBudgetFor(contextWindow, minCeiling)
-  const budget = initialContextBudgetFor(contextWindow)
+  const win = Number.isFinite(contextWindow) && contextWindow > 0 ? contextWindow : 200_000
+  // On standard/large windows (>= 32K), the full stable system prompt (~9-11k tok)
+  // already exceeds INITIAL_CONTEXT_TARGET (10k); subtracting prompt from 10k used
+  // to clamp EVERY 128K/200K/1M model down to the 2,000-token floor and silently
+  // starve knowledge/profile/experience/skills/workspacetree. Only enforce the tight
+  // combined initial-context cap on compact (< 32K) windows.
+  if (win >= PROMPT_COMPACT_WINDOW_THRESHOLD) {
+    return base
+  }
+  const budget = initialContextBudgetFor(win)
   const prompt = Number.isFinite(promptTokens) && promptTokens > 0 ? Math.floor(promptTokens) : 0
   const remaining = budget - prompt
-  // Never zero: the identity block is force-admitted regardless (it carries the
-  // owner's standing `remember` instructions), so a 0 allowance would only make
-  // the accounting lie about what was admitted.
   return Math.min(base, Math.max(VOLATILE_CONTEXT_BUDGET_FLOOR, remaining))
+}
+
+/**
+ * Adaptive token/depth/entry budget for the Turn-1 workspace File Explorer tree.
+ * Keeps tiny windows and Collaborative Mode thin orchestrators lean while giving
+ * standard and large windows a complete, grounded view of the working directory.
+ */
+export function workspaceTreeBudgetFor(
+  contextWindow: number,
+  compact: boolean,
+  collabMode = false
+): { maxTokens: number; maxDepth: number; maxEntries: number } {
+  if (collabMode) return { maxTokens: 300, maxDepth: 2, maxEntries: 60 }
+  if (compact) return { maxTokens: 350, maxDepth: 2, maxEntries: 60 }
+  const win = Number.isFinite(contextWindow) && contextWindow > 0 ? contextWindow : 200_000
+  if (win >= 200_000) return { maxTokens: 2_400, maxDepth: 8, maxEntries: 750 }
+  const maxTokens = Math.min(1_800, Math.max(600, Math.floor(win * 0.01)))
+  return { maxTokens, maxDepth: 6, maxEntries: 450 }
 }
 
 /** Baseline digest budget (tokens) — the floor for {@link digestBudgetFor}, and

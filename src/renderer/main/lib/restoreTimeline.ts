@@ -185,7 +185,8 @@ export function parseMigrationNote(content: string): { title: string; text: stri
 export function buildRestored(
   messages: SessionMessage[],
   workspace: WorkspaceId,
-  nextId: () => string
+  nextId: () => string,
+  conversationId?: string
 ): TimelineTask[] {
   const tasks: TimelineTask[] = []
   let cur: TimelineTask | null = null
@@ -196,7 +197,8 @@ export function buildRestored(
     status: 'done',
     items: [],
     usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
-    toolCount: 0
+    toolCount: 0,
+    ...(conversationId ? { conversationId } : {})
   })
   for (const m of messages) {
     const toolResults = m.toolResults ?? []
@@ -281,11 +283,22 @@ export function buildRestored(
             // Consecutive posts merge into ONE deck, exactly as the live stream
             // groups them.
             if (r.media && r.media.length > 0) {
-              const last = cur.items[cur.items.length - 1]
+              const tItems = cur.items
+              // Consecutive posts merge into ONE deck, exactly as the live stream
+              // groups them — tolerating the hidden successful post_media tool rows
+              // between them (they render as nothing).
+              let anchorIdx = tItems.length - 1
+              while (anchorIdx >= 0) {
+                const it = tItems[anchorIdx]
+                if (!it || it.kind !== 'tool') break
+                if (!(it.name === 'post_media' && !it.isError)) break
+                anchorIdx--
+              }
+              const anchor = anchorIdx >= 0 ? tItems[anchorIdx] : undefined
               cur.items =
-                last && last.kind === 'media'
-                  ? [...cur.items.slice(0, -1), { ...last, media: [...last.media, ...r.media] }]
-                  : [...cur.items, { id: nextId(), kind: 'media', media: r.media }]
+                anchor && anchor.kind === 'media'
+                  ? [...tItems.slice(0, anchorIdx), { ...anchor, media: [...anchor.media, ...r.media] }, ...tItems.slice(anchorIdx + 1)]
+                  : [...tItems, { id: nextId(), kind: 'media', media: r.media }]
             }
           }
         }

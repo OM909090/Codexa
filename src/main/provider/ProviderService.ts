@@ -1328,9 +1328,13 @@ export class ProviderService implements IProviderService {
 
           if (modelMismatched && servedModel) {
             try {
-              if (typeof (resBody as any).cancel === 'function') await (resBody as any).cancel().catch(() => {})
+              if (typeof (resBody as any).cancel === 'function') {
+                await (resBody as any).cancel().catch((err: unknown) => swallow(err, 'provider.body_cancel', {}, 'debug'))
+              }
               if (typeof (resBody as any).destroy === 'function') (resBody as any).destroy()
-            } catch {}
+            } catch (err) {
+              swallow(err, 'provider.body_cleanup', {}, 'debug')
+            }
             earlyBuffer.length = 0
             buffered.length = 0
 
@@ -1440,7 +1444,7 @@ export class ProviderService implements IProviderService {
                 recovered = toolUses > 0
                 if (recovered) logEvent('provider', 'escalate_recovered', { model, toolCalls: toolUses })
               } else {
-                await escRes.body?.cancel().catch(() => {})
+                await escRes.body?.cancel().catch((err: unknown) => swallow(err, 'provider.escalate_body_cancel', {}, 'debug'))
               }
             } catch (err) {
               log.debug('tool-choice escalation retry failed; keeping original response', err)

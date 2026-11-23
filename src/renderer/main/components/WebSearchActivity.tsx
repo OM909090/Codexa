@@ -1,5 +1,5 @@
 import { memo, useEffect, useState } from 'react'
-import { Globe, Search, Check, AlertTriangle, ChevronDown, FileText, ImageOff } from 'lucide-react'
+import { Globe, Search, Check, AlertTriangle, ChevronDown, FileText, ImageOff, Play } from 'lucide-react'
 import { sanitizeHref } from '@shared/href'
 import { codexa } from '../lib/api'
 import type { TimelineItem } from '../hooks/useAgentStream'
@@ -171,15 +171,123 @@ function ResultCard({ title, url, thumbnail, date }: {
   )
 }
 
-/** How many result tiles one query shows. The rest stay in the raw output.
- *  Kept small on purpose: the search row used to cover the whole chat panel. */
-const CARDS_PER_QUERY = 4
+/** How many result tiles one query shows per layout. The rest stay in the raw output. */
+const CARDS_PER_QUERY = 6
+const IMAGES_PER_QUERY = 9
+
+type ResultLayout = 'images' | 'videos' | 'news' | 'general'
+
+/**
+ * Pick the showcase layout for a query block from the categories the engines
+ * tagged the hits with. A category wins only when at least half the hits
+ * carry it — a mixed block stays on the general compact cards.
+ */
+function dominantLayout(hits: { category?: string }[]): ResultLayout {
+  const counts = new Map<string, number>()
+  for (const h of hits) {
+    const c = (h.category ?? '').toLowerCase()
+    if (!c) continue
+    counts.set(c, (counts.get(c) ?? 0) + 1)
+  }
+  let top: [string, number] | undefined
+  for (const entry of counts) {
+    if (!top || entry[1] > top[1]) top = entry
+  }
+  if (top && top[1] * 2 >= hits.length) {
+    if (top[0] === 'images' || top[0] === 'videos' || top[0] === 'news') return top[0]
+  }
+  return 'general'
+}
+
+/** Images grid — ChatGPT-style square tiles: the picture IS the result, title + source below. */
+function ImageTile({ title, url, picture, host }: {
+  title: string
+  url: string
+  picture?: string
+  host: string
+}) {
+  const href = safeHitHref(url)
+  const body = (
+    <>
+      <RemoteThumb url={picture} alt={title} />
+      <span className="cdx-ws-gallery__cap">
+        <span className="cdx-ws-gallery__title">{title || host}</span>
+        <span className="cdx-ws-gallery__host">{host}</span>
+      </span>
+    </>
+  )
+  if (!href) return <div className="cdx-ws-gallery__tile cdx-ws-gallery__tile--dead">{body}</div>
+  return (
+    <a className="cdx-ws-gallery__tile" href={href} target="_blank" rel="noreferrer noopener" title={href}>
+      {body}
+    </a>
+  )
+}
+
+/** Videos — the compact card plus a play badge. */
+function VideoCard({ title, url, thumbnail, host }: {
+  title: string
+  url: string
+  thumbnail?: string
+  host: string
+}) {
+  const href = safeHitHref(url)
+  const body = (
+    <>
+      <span className="cdx-ws-video__thumb">
+        <RemoteThumb url={thumbnail} alt={title} />
+        <span className="cdx-ws-video__play" aria-hidden>
+          <Play size={13} fill="currentColor" />
+        </span>
+      </span>
+      <span className="cdx-ws-card__body">
+        <span className="cdx-ws-card__title">{title || host}</span>
+        <span className="cdx-ws-card__meta">{host}</span>
+      </span>
+    </>
+  )
+  if (!href) return <div className="cdx-ws-card cdx-ws-card--dead">{body}</div>
+  return (
+    <a className="cdx-ws-card cdx-ws-card--video" href={href} target="_blank" rel="noreferrer noopener" title={href}>
+      {body}
+    </a>
+  )
+}
+
+/** News — a date-badged row: headline, one-line snippet, source. */
+function NewsRow({ title, url, date, snippet, host }: {
+  title: string
+  url: string
+  date?: string
+  snippet?: string
+  host: string
+}) {
+  const href = safeHitHref(url)
+  const body = (
+    <>
+      {date ? <span className="cdx-ws-news__date">{date.slice(5)}</span> : <span className="cdx-ws-news__date cdx-ws-news__date--none">—</span>}
+      <span className="cdx-ws-news__body">
+        <span className="cdx-ws-news__title">{title || host}</span>
+        {snippet ? <span className="cdx-ws-news__snip">{snippet}</span> : null}
+        <span className="cdx-ws-news__host">{host}</span>
+      </span>
+    </>
+  )
+  if (!href) return <div className="cdx-ws-news__row cdx-ws-news__row--dead">{body}</div>
+  return (
+    <a className="cdx-ws-news__row" href={href} target="_blank" rel="noreferrer noopener" title={href}>
+      {body}
+    </a>
+  )
+}
 
 function SearchResults({ blocks }: { blocks: WebQueryResult[] }) {
   return (
     <div className="cdx-websearch__results">
       {blocks.map((b, i) => {
-        const shown = b.hits.slice(0, CARDS_PER_QUERY)
+        const layout = dominantLayout(b.hits)
+        const limit = layout === 'images' ? IMAGES_PER_QUERY : CARDS_PER_QUERY
+        const shown = b.hits.slice(0, limit)
         const more = b.hits.length - shown.length
         return (
           <div key={`${b.query}-${i}`} className="cdx-websearch__block">
@@ -196,18 +304,60 @@ function SearchResults({ blocks }: { blocks: WebQueryResult[] }) {
               <p className="cdx-websearch__err">{b.error}</p>
             ) : (
               <>
-                <div className="cdx-ws-cards">
-                  {shown.map((h, j) => (
-                    <ResultCard
-                      key={j}
-                      title={h.title}
-                      url={h.url}
-                      {...(h.thumbnail ? { thumbnail: h.thumbnail } : {})}
-                      {...(h.date ? { date: h.date } : {})}
-                    />
-                  ))}
-                  {b.hits.length === 0 && <div className="cdx-websearch__hit cdx-websearch__hit--none">No results</div>}
-                </div>
+                {layout === 'images' ? (
+                  <div className="cdx-ws-gallery">
+                    {shown.map((h, j) => (
+                      <ImageTile
+                        key={j}
+                        title={h.title}
+                        url={h.url}
+                        picture={h.image ?? h.thumbnail}
+                        host={urlHost(h.url)}
+                      />
+                    ))}
+                    {b.hits.length === 0 && <div className="cdx-websearch__hit cdx-websearch__hit--none">No results</div>}
+                  </div>
+                ) : layout === 'videos' ? (
+                  <div className="cdx-ws-cards">
+                    {shown.map((h, j) => (
+                      <VideoCard
+                        key={j}
+                        title={h.title}
+                        url={h.url}
+                        thumbnail={h.thumbnail ?? h.image}
+                        host={urlHost(h.url)}
+                      />
+                    ))}
+                    {b.hits.length === 0 && <div className="cdx-websearch__hit cdx-websearch__hit--none">No results</div>}
+                  </div>
+                ) : layout === 'news' ? (
+                  <div className="cdx-ws-news">
+                    {shown.map((h, j) => (
+                      <NewsRow
+                        key={j}
+                        title={h.title}
+                        url={h.url}
+                        host={urlHost(h.url)}
+                        {...(h.date ? { date: h.date } : {})}
+                        {...(h.snippet ? { snippet: h.snippet } : {})}
+                      />
+                    ))}
+                    {b.hits.length === 0 && <div className="cdx-websearch__hit cdx-websearch__hit--none">No results</div>}
+                  </div>
+                ) : (
+                  <div className="cdx-ws-cards">
+                    {shown.map((h, j) => (
+                      <ResultCard
+                        key={j}
+                        title={h.title}
+                        url={h.url}
+                        {...(h.thumbnail ?? h.image ? { thumbnail: h.thumbnail ?? h.image } : {})}
+                        {...(h.date ? { date: h.date } : {})}
+                      />
+                    ))}
+                    {b.hits.length === 0 && <div className="cdx-websearch__hit cdx-websearch__hit--none">No results</div>}
+                  </div>
+                )}
                 {more > 0 && <div className="cdx-ws-cards__more">+{more} more result{more === 1 ? '' : 's'} — show the raw output</div>}
               </>
             )}
@@ -252,9 +402,10 @@ function ExtractResults({ pages }: { pages: WebExtractPage[] }) {
  * Live web-search activity row (replaces the plain tool row for
  * `parallel_web_search` / `web_extract`). While the tool runs it shows a
  * multi-ring spinner, a cycling step, and the REAL queries/URLs the agent
- * dispatched; when the result lands it renders the REAL ranked results as
- * cards — thumbnail, title, source, date, snippet and a working link — or the
- * extracted pages, with a toggle to reveal the raw output.
+ * dispatched; when the result lands it renders the REAL results as a
+ * MEDIA-TYPE-AWARE showcase — image gallery, video cards, news rows or compact
+ * link cards, chosen from the category the engine tagged each hit — with
+ * working links, or the extracted pages, with a toggle to reveal the raw output.
  */
 export const WebSearchActivity = memo(function WebSearchActivity({ item }: { item: ToolItem }) {
   const [showRaw, setShowRaw] = useState(false)

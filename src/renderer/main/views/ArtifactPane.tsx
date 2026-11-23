@@ -167,8 +167,8 @@ function MermaidView({ code, done }: { code: string; done: boolean }) {
   // Inject the rendered SVG inline once ready. No-op while the source fallback
   // (<pre>) is shown, since the host div isn't mounted then.
   useEffect(() => {
-    if (hostRef.current && svg) hostRef.current.innerHTML = sanitizeSvg(svg)
-  }, [svg])
+    if (!failed && hostRef.current && svg) hostRef.current.innerHTML = sanitizeSvg(svg)
+  }, [svg, failed])
 
   if (!svg || failed) {
     return (
@@ -193,7 +193,9 @@ function MermaidView({ code, done }: { code: string; done: boolean }) {
 function sanitizeSvg(svg: string): string {
   return DOMPurify.sanitize(svg, {
     USE_PROFILES: { svg: true, svgFilters: true },
-    ADD_TAGS: ['foreignObject']
+    ADD_TAGS: ['foreignObject'],
+    FORBID_TAGS: ['script', 'style', 'iframe', 'object', 'embed', 'form', 'input', 'a'],
+    FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'xlink:href', 'href']
   })
 }
 

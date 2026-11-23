@@ -240,3 +240,68 @@ export function listingFingerprint(nodes: FileNode[]): string {
   }
   return `${nodes.length}:${h >>> 0}`
 }
+
+/** Directory names never descended into by the explorer, watcher, or workspace tree snapshot. */
+export const EXPLORER_SKIP_DIRS: ReadonlySet<string> = new Set([
+  'node_modules', '.git', '.hg', '.svn',
+  '.venv', '.venv-kokoro', 'venv', '__pycache__',
+  'out', 'dist', 'build', 'target', '.next', '.turbo', '.cache', 'coverage'
+])
+
+/** Node in a bounded workspace tree snapshot. */
+export interface TreeSnapshotNode {
+  name: string
+  type: 'file' | 'dir'
+  children?: TreeSnapshotNode[]
+  /** Number of direct entries omitted inside this directory. */
+  omitted?: number
+  /** Total direct visible entries in this directory (used when collapsed at maxDepth). */
+  totalChildren?: number
+}
+
+/**
+ * Render a tree snapshot using 2-space indentation, trailing `/` on
+ * directories, `(+N items)` for collapsed directories, and `… (+N more)` for
+ * per-directory overflow. No box-drawing characters.
+ */
+export function renderIndentedTree(
+  nodes: readonly TreeSnapshotNode[],
+  maxDepth: number,
+  depth = 0
+): string {
+  const lines: string[] = []
+  const indent = '  '.repeat(depth)
+  const childIndent = '  '.repeat(depth + 1)
+
+  for (const node of nodes) {
+    if (node.type === 'file') {
+      lines.push(`${indent}${node.name}`)
+      continue
+    }
+
+    const total =
+      node.totalChildren !== undefined
+        ? node.totalChildren
+        : (node.children?.length ?? 0) + (node.omitted ?? 0)
+
+    if (depth + 1 >= maxDepth) {
+      lines.push(total > 0 ? `${indent}${node.name}/ (+${total} items)` : `${indent}${node.name}/`)
+      continue
+    }
+
+    if (node.children && node.children.length > 0) {
+      lines.push(`${indent}${node.name}/`)
+      const sub = renderIndentedTree(node.children, maxDepth, depth + 1)
+      if (sub) lines.push(sub)
+      if (node.omitted && node.omitted > 0) {
+        lines.push(`${childIndent}… (+${node.omitted} more)`)
+      }
+    } else if (total > 0) {
+      lines.push(`${indent}${node.name}/ (+${total} items)`)
+    } else {
+      lines.push(`${indent}${node.name}/`)
+    }
+  }
+
+  return lines.join('\n')
+}

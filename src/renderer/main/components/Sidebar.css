@@ -151,12 +151,28 @@
   display: block;
 }
 
+.cdx-sidebar__brand-copy {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  line-height: 1.15;
+}
 .cdx-sidebar__brand-text {
   font-weight: 700;
-  font-size: 15px;
-  flex: 1;
+  font-size: 14.5px;
   letter-spacing: -0.015em;
   color: #ffffff;
+}
+.cdx-sidebar__brand-sub {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: rgba(167, 139, 250, 0.78);
+}
+.cdx-sidebar.collapsed .cdx-sidebar__brand-copy {
+  display: none !important;
 }
 
 .cdx-sidebar__collapse {

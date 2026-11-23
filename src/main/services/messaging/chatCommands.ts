@@ -149,6 +149,8 @@ export async function handleModelCommand(
  */
 export interface ContextSnapshot {
   contextWindow: number
+  /** USABLE context capacity (window - reserved output - safety margin). */
+  usableContext?: number
   compactionThreshold: number
   historyTokens: number
   historyTrigger: number
@@ -182,7 +184,15 @@ export function renderContextReport(snapshot: ContextSnapshot | undefined, model
       `(Model: ${model || 'not set'}.)`
     )
   }
-  const usable = usableContextWindow(snapshot.contextWindow, snapshot.compactionThreshold)
+  const usable =
+    typeof snapshot.usableContext === 'number' &&
+    Number.isFinite(snapshot.usableContext) &&
+    snapshot.usableContext > 0
+      ? Math.min(
+          Math.floor(snapshot.usableContext),
+          snapshot.contextWindow > 0 ? Math.floor(snapshot.contextWindow) : Math.floor(snapshot.usableContext)
+        )
+      : usableContextWindow(snapshot.contextWindow, snapshot.compactionThreshold)
   const overhead = snapshot.systemPrompt + snapshot.memory + snapshot.skills + snapshot.tools
   const used = overhead + snapshot.historyTokens
   const pct = contextFillPct(used, usable)

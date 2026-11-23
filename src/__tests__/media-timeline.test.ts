@@ -58,6 +58,35 @@ describe('buildRestored — media bubbles', () => {
     expect(mediaItems[0]!.kind === 'media' && mediaItems[0]!.media[0]!.path).toBe(media[0]!.path)
   })
 
+  it('merges consecutive posts across the hidden post_media tool rows into one deck', () => {
+    const second = [
+      {
+        id: 'm_2',
+        kind: 'image' as const,
+        path: '/home/om/.codexa/workspaces/assistant/media/shot-def.png',
+        mime: 'image/png',
+        name: 'shot-def.png',
+        size: 2048,
+        source: 'remote' as const,
+        url: 'https://example.com/shot2.png'
+      }
+    ]
+    const messages: SessionMessage[] = [
+      { role: 'user', content: 'show me both' },
+      { role: 'assistant', content: 'Posting.', toolUses: [{ id: 't1', name: 'post_media', input: {} }, { id: 't2', name: 'post_media', input: {} }] },
+      { role: 'user', content: '', toolResults: [{ toolUseId: 't1', content: 'Posted.', media: [media[0]!] }] },
+      { role: 'user', content: '', toolResults: [{ toolUseId: 't2', content: 'Posted.', media: second }] }
+    ]
+    const tasks = buildRestored(messages, 'assistant', () => 'r1')
+    const mediaItems = tasks[0]!.items.filter((i) => i.kind === 'media')
+    // One deck, two pictures — not two stacked single-image decks.
+    expect(mediaItems).toHaveLength(1)
+    expect(mediaItems[0]!.kind === 'media' && mediaItems[0]!.media.map((m) => m.name)).toEqual([
+      'shot-abc.png',
+      'shot-def.png'
+    ])
+  })
+
   it('keeps the real agent run id on the restored task', () => {
     const messages: SessionMessage[] = [
       { role: 'user', content: 'do a thing' },
