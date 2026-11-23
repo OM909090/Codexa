@@ -1649,6 +1649,24 @@ export function registerIpc(c: Container): void {
     rl(e, 'team:file-diff', 120)
     return teamSvc.fileDiff(str(teamId), str(agentId), str(p))
   })
+  handle(IPC.teamIntegrationDiff, (e, teamId: unknown) => {
+    rl(e, 'team:integration-diff', 60)
+    return teamSvc.integrationDiff(str(teamId))
+  })
+  handle(IPC.teamPromoteIntegration, async (e, teamId: unknown, mode?: unknown) => {
+    rl(e, 'team:promote-integration', 20)
+    const id = str(teamId)
+    const promoteMode = mode === 'squash' ? 'squash' : 'merge'
+    const result = await teamSvc.promoteIntegration(id, promoteMode)
+    if (result.ok) {
+      const team = teamSvc.get(id)
+      if (team?.projectRoot) {
+        const top = await repoGit.toplevel(team.projectRoot)
+        if (top) gitWatcherSvc.notify(top, 'operation')
+      }
+    }
+    return result
+  })
   handle(IPC.fileGetOpen, (_e, w: unknown) => c.resolveOptional<import('../documents/FileViewer').FileViewer>(KEYS.fileViewer)?.getOpen(wsStrict(w, 'file:get-open')) ?? null)
   // Per-workspace central file store (the right-side Files dock): list the
   // workspace's dedicated data folder as a tree, and open one of its files by

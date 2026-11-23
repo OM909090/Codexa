@@ -1554,11 +1554,11 @@ export async function createBackend(container = new Container()): Promise<Backen
       },
       isParentActive: (sid) => chat.isSessionActive(sid),
       wakeLead: async (ws, sid, text, meta) => {
-        void meta
         const res = await chat.start(ws, text, {
           sessionId: sid,
           displayText: text,
-          source: 'team-update'
+          source: 'team-update',
+          ...(ws === 'code' && meta?.mode === 'collaborative' ? { mode: 'collaborative' as const } : {})
         })
         return { ok: true, taskId: res.taskId }
       },

@@ -92,7 +92,14 @@ export function createTeamTools(teams: TeamService): Tool[] {
             title: str(input.title),
             goal: str(input.goal),
             mode,
-            isolation: input.isolation === 'worktree' ? 'worktree' : 'shared',
+            isolation:
+              mode === 'collaborative'
+                ? input.isolation === 'shared'
+                  ? 'shared'
+                  : 'worktree'
+                : input.isolation === 'worktree'
+                  ? 'worktree'
+                  : 'shared',
             wait: input.wait === true,
             agents: agents.map((a) => ({
               name: str(a.name),

@@ -1134,6 +1134,7 @@ export class Orchestrator implements IOrchestrator {
     const ownerPrivileged = this.isOwnerPrivilegedWa(workspace, memKey, opts.ownerRelay)
     const trivialFreshForReserve =
       !live &&
+      !isCollabMode &&
       !opts.ephemeralPrompt &&
       isTrivialTurn(cleanPrompt) &&
       (this.memory?.recall(memKey)?.length ?? 0) <= 1
@@ -3246,8 +3247,10 @@ export class Orchestrator implements IOrchestrator {
     // a model can name a tool it was never offered (from memory, from a tool
     // description, or because a prompt injection supplied it verbatim).
     if (!toolAllowed(call.name)) {
-      const text =
-        live?.role === 'worker'
+      const deniedByTeam = Boolean(this.teamHooks && !this.teamHooks.allows(taskId, call.name))
+      const text = deniedByTeam
+        ? `Tool ${call.name} is not permitted for your current team role or collaborative phase.`
+        : live?.role === 'worker'
           ? `Tool ${call.name} is not available to a background task. Do the work with your own tools, or say in your report what is missing.`
           : live?.role === 'main'
             ? `Tool ${call.name} is not yours to call — delegate_task the work instead, and answer the owner meanwhile.`

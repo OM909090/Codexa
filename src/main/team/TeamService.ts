@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { parseSessionWorkspace, sessionIdForScopeKey, type AgentEvent, type ChatMessage, type WorkspaceId } from '@shared/types'
@@ -72,6 +72,41 @@ const NO_PROJECT_WRITES = '\u0000no-project-writes'
 const FORBIDDEN_GIT =
   /\bgit\b[^|;&\n]*\b(commit|push|pull|fetch|reset|rebase|merge|cherry-pick|revert|stash|clean|restore|checkout|switch|add|rm|mv|tag|branch\s+-[dDmM]|worktree|am|apply|update-ref|filter-branch|gc|prune)\b/i
 
+/** Collaborative-mode-only member tools (must never leak to default teams or parent runs). */
+const COLLAB_ONLY_TOOLS = new Set<string>([
+  'collab_submit_dossier',
+  'collab_query_worker',
+  'collab_submit_plan',
+  'collab_review_plan',
+  'collab_join_request',
+  'collab_join_team',
+  'collab_publish_contracts',
+  'collab_work_order_ready',
+  'collab_escalate',
+  'collab_submit_verdict'
+])
+
+/** Mutating filesystem tools blocked for read-only roles/phases in Collaborative Mode. */
+const MUTATING_FILE_TOOLS = new Set<string>([
+  'write_file',
+  'edit_file',
+  'edit_many',
+  'delete_file',
+  'rename_file',
+  'move_file',
+  'copy_file',
+  'create_directory',
+  'write_binary',
+  'apply_patch'
+])
+
+/** Shell patterns that mutate files/dependencies — blocked during read-only Collaborative phases. */
+const READ_ONLY_SHELL_MUTATION =
+  /(^|[|;&\n]\s*)(rm|mv|cp|mkdir|rmdir|touch|chmod|chown|truncate|dd|tee|patch)\b|\bsed\s+-i\b|\bperl\s+-[^\n]*i|\b(npm|pnpm|yarn|bun)\s+(install|i|add|remove|uninstall|update)\b|\bpip3?\s+install\b|(?<![0-9&])>>?(?!\s*&|\s*\/dev\/null)/i
+
+/** Top-level gitignored dependency folders to symlink into fresh git worktrees. */
+const WORKTREE_DEP_DIRS = ['node_modules', '.venv', 'venv'] as const
+
 export interface TeamAgentSpec {
   name: string
   role?: string
@@ -135,7 +170,12 @@ export interface TeamServiceDeps {
    * Wake the orchestrator in its parent session when idle to deliver team reports.
    * Optional so tests / lightweight harnesses work without full chat wiring.
    */
-  wakeLead?: (workspace: WorkspaceId, sessionId: string, text: string, meta: { teamId: string; title: string }) => Promise<{ ok: boolean; taskId?: string }>
+  wakeLead?: (
+    workspace: WorkspaceId,
+    sessionId: string,
+    text: string,
+    meta: { teamId: string; title: string; mode?: CodeExecMode }
+  ) => Promise<{ ok: boolean; taskId?: string }>
   /** Check whether the parent session has a task running right now. */
   isParentActive?: (sessionId: string) => boolean
   /** Rebuild memory window for a child session on resume after restart. */
@@ -155,6 +195,10 @@ interface MemberRec extends TeamMemberView {
   queuedPrompt?: string
   /** Set when a running worker is paused into holding so Planners can process a parent update. */
   holdOnAbort?: boolean
+  /** Set during Phase 6 Mobilize when Lead invites this worker to join & confirm contracts. */
+  invitedToMobilize?: boolean
+  /** Set when a holding worker is woken solely to answer a Planner drill-down query. */
+  answeringPlannerQuery?: { plannerId: string; question: string }
 }
 
 type TeamState = Omit<TeamView, 'members'> & { members: MemberRec[] }
@@ -169,6 +213,16 @@ interface TeamRec {
   leadInbox: LeadNotice[]
   /** Verification retry count in Collaborative Mode (capped at 1 retry loop). */
   verifyRetries?: number
+  /** Monotonic epoch bumped whenever parent interrupts or re-opens refine; prevents stale async Merge Train from clobbering state. */
+  collabEpoch?: number
+  /** Two-stage Council synchronization barrier when multiple squads exist ('squads' -> 'chair'). */
+  councilStage?: 'squads' | 'chair'
+  /** Two-stage Mobilize handshake ('lead_invite' -> 'workers_join' -> 'lead_contracts'). */
+  mobilizeStage?: 'lead_invite' | 'workers_join' | 'lead_contracts'
+  /** Active Lead -> Chair escalation during Phase 7 execution. */
+  activeEscalation?: { fromAgentId: string; reason: string; at: number } | null
+  /** Whether the integration branch has already been promoted to the user's project repo. */
+  integrationPromoted?: boolean
   /** Re-entrancy guard for watchdog phase checks. */
   advancing?: boolean
   /** Set once the team is torn down (its parent session was deleted). */
@@ -563,12 +617,18 @@ export class TeamService implements ITeamRunHooks {
       const plannerId = squadPlannerIdMap.get(sq.squadId) ?? members[0]!.agentId
       const agentId = allocId(area.areaId)
       const cleanedOwns = area.owns.map((p) => cleanPattern(p)).filter((p): p is string => Boolean(p))
+      const fallbackOwns =
+        cleanedOwns.length > 0
+          ? cleanedOwns
+          : partition.areas.length === 1
+            ? ['**']
+            : [`${slug(area.name, 18)}/**`]
       members.push({
         agentId,
         name: area.name,
         role: area.role,
         brief: area.auditTask,
-        owns: cleanedOwns.length > 0 ? cleanedOwns : ['**'],
+        owns: fallbackOwns,
         dependsOn: [],
         sessionId: '',
         status: 'pending',
@@ -881,6 +941,9 @@ export class TeamService implements ITeamRunHooks {
         }
       } else {
         m.worktree = { path: res.path, branch: res.branch ?? branch }
+        if (t.projectRoot) {
+          await this.linkIgnoredDependencies(t.projectRoot, res.path)
+        }
       }
     }
     m.lastText = ''
@@ -1017,6 +1080,62 @@ export class TeamService implements ITeamRunHooks {
     const t = rec.t
     const phase = t.collabPhase ?? 'audit'
 
+    // Worker woken solely to answer a Planner drill-down query: post answer and return to hold without disrupting phase.
+    if (m.answeringPlannerQuery) {
+      const q = m.answeringPlannerQuery
+      m.answeringPlannerQuery = undefined
+      if (finalOutput) {
+        this.post(rec, {
+          from: m.agentId,
+          to: q.plannerId,
+          kind: 'answer',
+          channel: 'council',
+          text: `[Drill-Down Answer from ${m.name}] ${finalOutput.slice(0, 3000)}`
+        })
+      }
+      m.status = 'holding'
+      m.holdState = 'watching_council'
+      m.stage = 'holding · answered planner query'
+      this.touch(rec)
+      return
+    }
+
+    // Chair Planner finishing an escalation turn during Phase 7 execution: deliver guidance to Lead Worker and return to silent hold.
+    if (phase === 'execute' && this.isCollabPlanner(m) && rec.activeEscalation) {
+      const esc = rec.activeEscalation
+      rec.activeEscalation = null
+      const guidance = finalOutput.trim() || 'Escalation reviewed; proceed with updated guidance.'
+      this.post(rec, {
+        from: m.agentId,
+        to: esc.fromAgentId,
+        kind: 'answer',
+        channel: 'workroom',
+        text: `[Chair Escalation Guidance] ${guidance.slice(0, 3000)}`
+      })
+      m.status = 'holding'
+      m.holdState = 'holding_silent'
+      m.stage = 'holding · escalation resolved'
+      const lead = t.members.find((x) => x.agentId === esc.fromAgentId)
+      if (lead && !this.isMemberBusy(lead)) {
+        lead.workOrderReady = false
+        const resumePrompt = collabPhaseWakePrompt(
+          this.view(rec),
+          lead,
+          'execute',
+          [
+            `Chair Planner (**${m.name}**) responded to your escalation ("${esc.reason.slice(0, 200)}"):`,
+            '',
+            guidance.slice(0, 3000),
+            '',
+            'Continue executing your work order (and coordinate any affected workers on `#workroom`), then call `collab_work_order_ready` when done.'
+          ].join('\n')
+        )
+        this.enqueueMemberWake(rec, lead, 'resuming after chair guidance', resumePrompt)
+      }
+      this.touch(rec)
+      return
+    }
+
     if ((phase === 'audit' || phase === 'report') && this.isCollabWorker(m)) {
       if (!m.dossierReady) {
         const dossierBody = finalOutput || m.report || `Area audit completed for ${m.owns.join(', ')}.`
@@ -1083,12 +1202,38 @@ export class TeamService implements ITeamRunHooks {
     }
 
     if (phase === 'mobilize' && m.agentId === t.leadAgentId) {
-      // If Lead finished its mobilization turn without calling collab_publish_contracts,
-      // auto-publish contracts & mobilize affected workers so the pipeline never stalls.
+      // If Lead issued a join request and waited for workers to join before publishing contracts, hold until workers respond.
+      if (rec.mobilizeStage === 'workers_join' && !t.interfacePack) {
+        m.status = 'holding'
+        m.holdState = 'mobilized'
+        m.stage = 'holding · waiting for workers to join'
+        this.advanceCollabIfReady(rec)
+        return
+      }
+      // Otherwise (Lead published contracts or finished without calling collab_publish_contracts), advance to execute cleanly.
       if (!t.interfacePack && finalOutput) {
         t.interfacePack = finalOutput.slice(0, 6000)
       }
       this.transitionToExecute(rec)
+      return
+    }
+
+    if (phase === 'mobilize' && this.isCollabWorker(m) && m.agentId !== t.leadAgentId) {
+      m.joinedExecution = true
+      m.invitedToMobilize = false
+      m.status = 'holding'
+      m.holdState = 'mobilized'
+      m.stage = 'holding · joined execution team'
+      if (finalOutput) {
+        this.post(rec, {
+          from: m.agentId,
+          to: t.leadAgentId ?? 'workers',
+          kind: 'join_accept',
+          channel: 'mobilize',
+          text: `[Mobilize Notes · ${m.name}] ${finalOutput.slice(0, 1500)}`
+        })
+      }
+      this.advanceCollabIfReady(rec)
       return
     }
 
@@ -1165,6 +1310,90 @@ export class TeamService implements ITeamRunHooks {
     })
   }
 
+  /** Fail a Collaborative Mode team cleanly when no viable workers remain. */
+  private failCollabTeam(rec: TeamRec, reason: string): void {
+    const t = rec.t
+    t.collabPhase = 'complete'
+    t.boardOwner = 'runtime'
+    t.verifierVerdict = {
+      passed: false,
+      summary: reason,
+      checkedAt: this.now()
+    }
+    for (const m of t.members) {
+      if (m.status === 'holding' || m.status === 'pending') {
+        m.status = 'cancelled'
+        m.holdState = 'active'
+        m.stage = 'stopped'
+        m.error = reason
+        m.endedAt = m.endedAt ?? this.now()
+      }
+    }
+    t.status = 'failed'
+    t.endedAt = this.now()
+    this.post(rec, {
+      from: 'system',
+      kind: 'issue',
+      channel: 'system',
+      text: `Collaborative run failed: ${reason}`
+    })
+    this.enqueueLeadNotice(rec, `[Collaborative Run Failed · "${t.title}" (${t.teamId})]\n• Reason: ${reason}`, true)
+    this.flush(rec)
+    this.emitNow(rec)
+    for (const w of rec.waiters.splice(0)) w()
+    log.warn(`collaborative team ${t.teamId} failed: ${reason}`)
+  }
+
+  /** Symlink gitignored top-level dependency directories (node_modules, .venv, venv) into a worktree. */
+  private async linkIgnoredDependencies(repoRoot: string, worktreePath: string): Promise<void> {
+    if (!repoRoot || !worktreePath || repoRoot === worktreePath) return
+    for (const dirName of WORKTREE_DEP_DIRS) {
+      const src = path.join(repoRoot, dirName)
+      const dst = path.join(worktreePath, dirName)
+      if (!existsSync(src)) continue
+      try {
+        lstatSync(dst)
+        continue // already exists (file, dir, or symlink)
+      } catch {
+        // absent — safe to check gitignore and link
+      }
+      const ignored = await runGit(repoRoot, ['check-ignore', '-q', dirName])
+      if (!ignored.ok) continue // only link gitignored dependency dirs so git status/add stays clean
+      try {
+        symlinkSync(src, dst, process.platform === 'win32' ? 'junction' : 'dir')
+      } catch (err) {
+        log.warn(`could not link ${dirName} into worktree ${worktreePath}`, (err as Error).message)
+      }
+    }
+  }
+
+  /** Build a Planner's council wake prompt with its squad's dossiers (and advance inboxCursor past duplicate dossiers). */
+  private wakePlannerForCouncil(rec: TeamRec, p: MemberRec, workers: MemberRec[], extraSection?: string): void {
+    const squadWorkers = workers.filter((w) => w.plannerId === p.agentId)
+    const dossiersBlock = squadWorkers
+      .map((w) => `### Worker ${w.name} (\`${w.agentId}\` · owns ${w.owns.join(', ')})\n${(w.report ?? 'No dossier reported.').slice(0, 2200)}`)
+      .join('\n\n')
+    // Advance inboxCursor past already-embedded dossier board entries so step-1 takeInbox() does not duplicate them.
+    p.inboxCursor = rec.t.board.length
+    const isChair = p.collabRole === 'chair'
+    const wakePrompt = collabPhaseWakePrompt(
+      this.view(rec),
+      p,
+      'council',
+      [
+        `Your squad workers (${squadWorkers.length}) have completed their Area Dossiers and entered HOLD:`,
+        '',
+        dossiersBlock,
+        ...(extraSection ? ['', extraSection] : []),
+        '',
+        isChair
+          ? 'As Council Chair, synthesize all squad dossiers and briefs, discuss cross-area dependencies on `#council` (`team_post`) if needed, then call `collab_submit_plan` with the structured plan items (each grounded in real repo files and worker dossiers: areaOwnerId, files, interfaceContract, acceptanceCheck) to publish Draft Plan v1 and open Worker Review.'
+          : 'Post your squad’s plan items, interface requirements, and risks to `#council` (`team_post`) so the Chair can synthesize Draft Plan v1.'
+      ].join('\n')
+    )
+    this.enqueueMemberWake(rec, p, isChair ? 'chair · synthesizing plan' : 'squad planner · posting brief', wakePrompt)
+  }
+
   /** Check exit criteria of the active Collaborative Phase and advance deterministically. */
   private advanceCollabIfReady(rec: TeamRec): void {
     const t = rec.t
@@ -1178,6 +1407,10 @@ export class TeamService implements ITeamRunHooks {
     if (phase === 'audit' || phase === 'report') {
       const anyWorkerActive = workers.some((w) => w.status === 'pending' || this.isMemberBusy(w))
       if (anyWorkerActive) return
+      if (activeWorkers.length === 0) {
+        this.failCollabTeam(rec, 'All Area Workers failed or were cancelled during Phase 1–2 Audit.')
+        return
+      }
       t.collabPhase = 'council'
       t.boardOwner = 'planners'
       for (const w of workers) {
@@ -1192,39 +1425,53 @@ export class TeamService implements ITeamRunHooks {
         channel: 'council',
         text: `Phase 1–2 Audit complete (${workers.filter((w) => w.dossierReady).length}/${workers.length} dossiers ready). Workers are now in HOLD watching the board. Phase 3 Planner Council is open (only Planners may post).`
       })
+      // Passive status record only — keep parent orchestrator thin without waking an extra LLM turn mid-pipeline.
       this.enqueueLeadNotice(
         rec,
-        `[Collab status · "${t.title}"] Phase 1–2 Audit complete (${workers.length} area dossiers saved). Workers are holding; Planners are now debating the plan on #council.`
+        `[Collab status · "${t.title}"] Phase 1–2 Audit complete (${workers.length} area dossiers saved). Workers are holding; Planners are now debating the plan on #council.`,
+        false
       )
-      for (const p of planners) {
-        const squadWorkers = workers.filter((w) => w.plannerId === p.agentId)
-        const dossiersBlock = squadWorkers
-          .map((w) => `### Worker ${w.name} (\`${w.agentId}\` · owns ${w.owns.join(', ')})\n${(w.report ?? 'No dossier reported.').slice(0, 2200)}`)
-          .join('\n\n')
-        const wakePrompt = collabPhaseWakePrompt(
-          this.view(rec),
-          p,
-          'council',
-          [
-            `Your squad workers (${squadWorkers.length}) have completed their Area Dossiers and entered HOLD:`,
-            '',
-            dossiersBlock,
-            '',
-            p.collabRole === 'chair'
-              ? 'As Council Chair, discuss cross-area dependencies on `#council` (`team_post`), then call `collab_submit_plan` with the structured plan items (each grounded in real repo files and worker dossiers: areaOwnerId, files, interfaceContract, acceptanceCheck) to publish Draft Plan v1 and open Worker Review.'
-              : 'Post your squad’s plan items, interface requirements, and risks to `#council` (`team_post`) so the Chair can synthesize Draft Plan v1.'
-          ].join('\n')
-        )
-        this.enqueueMemberWake(rec, p, 'council planning', wakePrompt)
+      const chair = planners.find((p) => p.collabRole === 'chair') ?? planners[0]
+      const squadPlanners = planners.filter((p) => p.agentId !== chair?.agentId)
+      if (squadPlanners.length > 0) {
+        // Multi-squad synchronization barrier: Squad Planners post briefs first, then Chair synthesizes Draft Plan v1.
+        rec.councilStage = 'squads'
+        for (const p of squadPlanners) {
+          this.wakePlannerForCouncil(rec, p, workers)
+        }
+      } else if (chair) {
+        rec.councilStage = 'chair'
+        this.wakePlannerForCouncil(rec, chair, workers)
       }
       this.touch(rec)
       return
     }
 
-    // 2. Council → Worker Review Round 1: all planners finished their council turn
+    // 2. Council → Chair Synthesis (if multi-squad) → Worker Review Round 1
     if (phase === 'council') {
       const anyPlannerActive = planners.some((p) => p.status === 'pending' || this.isMemberBusy(p))
       if (anyPlannerActive) return
+      const chair = planners.find((p) => p.collabRole === 'chair') ?? planners[0]
+      if (rec.councilStage === 'squads' && chair) {
+        rec.councilStage = 'chair'
+        const squadIds = new Set(planners.filter((p) => p.agentId !== chair.agentId).map((p) => p.agentId))
+        const squadBriefs = t.board
+          .filter((e) => e.channel === 'council' && squadIds.has(e.from))
+          .slice(-12)
+          .map((e) => {
+            const name = t.members.find((x) => x.agentId === e.from)?.name ?? e.from
+            return `### Brief from ${name}\n${e.text.slice(0, 2200)}`
+          })
+          .join('\n\n')
+        this.wakePlannerForCouncil(
+          rec,
+          chair,
+          workers,
+          squadBriefs ? `## Squad Planner Briefs (from #council)\n${squadBriefs}` : undefined
+        )
+        this.touch(rec)
+        return
+      }
       if (!t.planItems || t.planItems.length === 0) {
         t.planItems = this.deriveGroundedPlanItems(rec)
       }
@@ -1236,10 +1483,14 @@ export class TeamService implements ITeamRunHooks {
     // 3. Worker Review → Check 100% Worker Agreement (`ACK`):
     //    - If ANY active worker voted GAP / RISK / OBJECT (and reviewRound < MAX_REVIEW_ROUNDS),
     //      transition to `refine` so Planners refine the plan, then re-open `review`!
-    //    - Work ONLY starts when ALL active workers agree (`ACK`)!
+    //    - Work ONLY starts when ALL active workers agree (`ACK`) (or with explicit risk record at MAX_REVIEW_ROUNDS).
     if (phase === 'review') {
       const anyWorkerActive = workers.some((w) => w.status === 'pending' || this.isMemberBusy(w))
       if (anyWorkerActive) return
+      if (activeWorkers.length === 0) {
+        this.failCollabTeam(rec, 'All Area Workers failed or were cancelled during Phase 4 Worker Review.')
+        return
+      }
       const round = t.reviewRound ?? 1
       const disagreeing = activeWorkers.filter(
         (w) => !w.reviewVote || w.reviewVote === 'GAP' || w.reviewVote === 'RISK' || w.reviewVote === 'OBJECT'
@@ -1295,8 +1546,10 @@ export class TeamService implements ITeamRunHooks {
         return
       }
 
-      // All workers voted ACK (or max refinement rounds reached) -> Freeze Plan & Mobilize Lead Worker!
-      this.freezePlanAndMobilizeLead(rec)
+      const unresolvedNotes = disagreeing.map(
+        (w) => `${w.name} (${w.reviewVote ?? 'UNVOTED'}): ${w.reviewNote ?? 'No note recorded.'}`
+      )
+      this.freezePlanAndMobilizeLead(rec, unresolvedNotes)
       this.touch(rec)
       return
     }
@@ -1319,9 +1572,37 @@ export class TeamService implements ITeamRunHooks {
       return
     }
 
-    // 4c. Mobilize → Execute: if Lead finished/failed without calling collab_publish_contracts, never deadlock
+    // 4c. Mobilize → Worker Join Handshake → Lead Contracts → Execute
     if (phase === 'mobilize') {
       const lead = t.members.find((m) => m.agentId === t.leadAgentId)
+      if (rec.mobilizeStage === 'workers_join') {
+        const invited = workers.filter((w) => w.invitedToMobilize && w.agentId !== t.leadAgentId)
+        const anyInvitedBusy = invited.some((w) => w.status === 'pending' || this.isMemberBusy(w))
+        if (anyInvitedBusy) return
+        // All invited workers completed their join handshake — wake Lead to publish CONTRACTS.md!
+        rec.mobilizeStage = 'lead_contracts'
+        const joinSummary = workers
+          .filter((w) => w.joinedExecution && w.agentId !== t.leadAgentId)
+          .map((w) => `- **${w.name}** (\`${w.agentId}\`, owns ${w.owns.join(', ')}) — joined`)
+          .join('\n')
+        if (lead && !this.isMemberBusy(lead)) {
+          const contractsPrompt = collabPhaseWakePrompt(
+            this.view(rec),
+            lead,
+            'mobilize',
+            [
+              'Invited Workers have joined the execution team on `#mobilize` / `#workroom`:',
+              '',
+              joinSummary || '- All mobilized workers ready.',
+              '',
+              'Now call `collab_publish_contracts` with the shared Interface Pack (`CONTRACTS.md`) and per-worker work orders to launch Phase 7 execution.'
+            ].join('\n')
+          )
+          this.enqueueMemberWake(rec, lead, 'lead · publishing contracts', contractsPrompt)
+          this.touch(rec)
+          return
+        }
+      }
       if (lead && (lead.status === 'pending' || this.isMemberBusy(lead))) return
       if (lead && (lead.status === 'failed' || lead.status === 'cancelled')) {
         const fallbackLead = activeWorkers.find((w) => w.agentId === t.deputyAgentId) ?? activeWorkers[0]
@@ -1329,6 +1610,9 @@ export class TeamService implements ITeamRunHooks {
           t.leadAgentId = fallbackLead.agentId
           fallbackLead.collabRole = 'lead'
           fallbackLead.joinedExecution = true
+        } else {
+          this.failCollabTeam(rec, 'Lead Worker failed and no fallback Worker was available during Mobilize.')
+          return
         }
       }
       this.transitionToExecute(rec)
@@ -1337,9 +1621,14 @@ export class TeamService implements ITeamRunHooks {
 
     // 5. Execute → Integrate (Merge Train) → Verify
     if (phase === 'execute') {
+      if (rec.activeEscalation) return // Wait for Chair to resolve escalation and wake Lead
       const mobilized = workers.filter((w) => w.joinedExecution || w.agentId === t.leadAgentId)
       const anyMobilizedActive = mobilized.some((w) => w.status === 'pending' || this.isMemberBusy(w))
       if (anyMobilizedActive) return
+      if (mobilized.every((w) => w.status === 'failed' || w.status === 'cancelled')) {
+        this.failCollabTeam(rec, 'All mobilized Workers failed or were cancelled during Phase 7 Execution.')
+        return
+      }
       void this.runMergeTrainAndStartVerifier(rec)
       return
     }
@@ -1386,7 +1675,8 @@ export class TeamService implements ITeamRunHooks {
     })
     this.enqueueLeadNotice(
       rec,
-      `[Collab status · "${t.title}"] Plan v${round} published (${(t.planItems ?? []).length} items). Phase 4 Worker Review (Round ${round}) is running to confirm 100% worker agreement.`
+      `[Collab status · "${t.title}"] Plan v${round} published (${(t.planItems ?? []).length} items). Phase 4 Worker Review (Round ${round}) is running to confirm 100% worker agreement.`,
+      false
     )
     for (const w of workers) {
       if (w.status === 'failed' || w.status === 'cancelled') continue
@@ -1413,9 +1703,10 @@ export class TeamService implements ITeamRunHooks {
   }
 
   /** Score affected files per worker, elect the Lead Worker (+ Deputy), put Planners into silent Hold, and wake the Lead. */
-  private freezePlanAndMobilizeLead(rec: TeamRec): void {
+  private freezePlanAndMobilizeLead(rec: TeamRec, unresolvedNotes: string[] = []): void {
     const t = rec.t
-    const workers = t.members.filter((m) => this.isCollabWorker(m) && m.status !== 'failed' && m.status !== 'cancelled')
+    const allWorkers = t.members.filter((m) => this.isCollabWorker(m))
+    const workers = allWorkers.filter((m) => m.status !== 'failed' && m.status !== 'cancelled')
     const planners = t.members.filter((m) => this.isCollabPlanner(m))
     if (!t.planItems || t.planItems.length === 0) {
       t.planItems = this.deriveGroundedPlanItems(rec)
@@ -1427,6 +1718,19 @@ export class TeamService implements ITeamRunHooks {
       p.holdState = 'holding_silent'
       p.stage = 'holding · silent (workers own board)'
     }
+
+    // Reset previous Lead/Deputy election and mobilization flags before re-electing (prevents duplicate leads after refine)
+    for (const w of allWorkers) {
+      w.collabRole = 'worker'
+      w.joinedExecution = false
+      w.invitedToMobilize = false
+      w.workOrderReady = false
+    }
+    t.leadAgentId = undefined
+    t.deputyAgentId = undefined
+    t.interfacePack = undefined
+    rec.mobilizeStage = 'lead_invite'
+    rec.activeEscalation = null
 
     // Score workers by how many planned items / files fall under their ownership
     const scores = new Map<string, number>()
@@ -1446,7 +1750,7 @@ export class TeamService implements ITeamRunHooks {
     const deputy = ranked[1]
 
     if (!lead) {
-      this.finishCollabVerification(rec)
+      this.failCollabTeam(rec, 'No active workers remained to elect as Lead Worker after Plan Freeze.')
       return
     }
 
@@ -1461,15 +1765,21 @@ export class TeamService implements ITeamRunHooks {
     t.collabPhase = 'mobilize'
     t.boardOwner = 'workers'
 
+    const hasUnresolved = unresolvedNotes.length > 0
     this.post(rec, {
       from: 'system',
-      kind: 'system',
+      kind: hasUnresolved ? 'issue' : 'system',
       channel: 'mobilize',
-      text: `All Workers agreed (ACK) — Plan FROZEN. Planners are now in silent HOLD. Lead Worker elected: ${lead.name} (\`${lead.agentId}\`)${deputy ? `, Deputy: ${deputy.name} (\`${deputy.agentId}\`)` : ''}. The shared board is now controlled by Workers.`
+      text: hasUnresolved
+        ? `Max review rounds (${MAX_REVIEW_ROUNDS}) reached with ${unresolvedNotes.length} unresolved worker objection(s) — Plan FROZEN WITH RECORDED RISKS (${unresolvedNotes.join(' | ')}). Planners are in silent HOLD. Lead Worker elected: ${lead.name} (\`${lead.agentId}\`)${deputy ? `, Deputy: ${deputy.name} (\`${deputy.agentId}\`)` : ''}. Lead must address these recorded risks in CONTRACTS.md.`
+        : `All Workers agreed (ACK) — Plan FROZEN. Planners are now in silent HOLD. Lead Worker elected: ${lead.name} (\`${lead.agentId}\`)${deputy ? `, Deputy: ${deputy.name} (\`${deputy.agentId}\`)` : ''}. The shared board is now controlled by Workers.`
     })
     this.enqueueLeadNotice(
       rec,
-      `[Collab status · "${t.title}"] 100% Worker agreement reached and Plan frozen. Planners entered hold; Lead Worker "${lead.name}" is now mobilizing dependent workers and publishing interface contracts.`
+      hasUnresolved
+        ? `[Collab status · "${t.title}"] Max review rounds reached; Plan frozen with ${unresolvedNotes.length} recorded risk(s). Lead Worker "${lead.name}" is mobilizing execution.`
+        : `[Collab status · "${t.title}"] 100% Worker agreement reached and Plan frozen. Planners entered hold; Lead Worker "${lead.name}" is now mobilizing dependent workers and publishing interface contracts.`,
+      false
     )
 
     const wakePrompt = collabPhaseWakePrompt(
@@ -1478,13 +1788,15 @@ export class TeamService implements ITeamRunHooks {
       'mobilize',
       [
         `You have been elected **Lead Worker** (\`${lead.agentId}\`) because your area covers the primary files in the Frozen Plan.`,
-        'All Workers have agreed (`ACK`) to the plan, Planners are now in silent HOLD, and the shared board is under your control.',
+        hasUnresolved
+          ? `Note: Max review rounds (${MAX_REVIEW_ROUNDS}) were reached with unresolved worker objections that you MUST address in \`CONTRACTS.md\`:\n${unresolvedNotes.map((n) => `- ${n}`).join('\n')}`
+          : 'All Workers have agreed (`ACK`) to the plan, Planners are now in silent HOLD, and the shared board is under your control.',
         '',
         '## Frozen Plan',
         renderPlan(this.view(rec)),
         '',
         '## Your Immediate Lead Actions:',
-        '1. Call `collab_join_request` to invite all Workers whose areas have planned items or shared file dependencies to join the execution team.',
+        '1. Call `collab_join_request` to invite all Workers whose areas have planned items or shared file dependencies to join the execution team (if you end your turn after `collab_join_request`, invited Workers will confirm via `collab_join_team` before you publish contracts; or you may publish contracts directly if interfaces are already clear).',
         '2. Call `collab_publish_contracts` with the exact shared TypeScript/interface signatures (`interfacePack`) and per-worker work orders so every mobilized Worker codes against identical contracts.'
       ].join('\n')
     )
@@ -1498,10 +1810,12 @@ export class TeamService implements ITeamRunHooks {
     if (t.collabPhase === 'execute') return
     t.collabPhase = 'execute'
     t.boardOwner = 'workers'
+    rec.mobilizeStage = 'lead_contracts'
     const workers = t.members.filter((m) => this.isCollabWorker(m) && m.status !== 'failed' && m.status !== 'cancelled')
 
     // Ensure every worker that owns a planned item (or was invited) joins execution
     for (const w of workers) {
+      w.invitedToMobilize = false
       const hasPlannedWork = (t.planItems ?? []).some(
         (it) =>
           it.areaOwnerId === w.agentId ||
@@ -1526,7 +1840,8 @@ export class TeamService implements ITeamRunHooks {
     })
     this.enqueueLeadNotice(
       rec,
-      `[Collab status · "${t.title}"] Phase 7 Execution active: ${mobilized.length} worker(s) (${mobilized.map((w) => w.name).join(', ')}) are implementing their work orders.`
+      `[Collab status · "${t.title}"] Phase 7 Execution active: ${mobilized.length} worker(s) (${mobilized.map((w) => w.name).join(', ')}) are implementing their work orders.`,
+      false
     )
 
     for (const w of mobilized) {
@@ -1577,6 +1892,10 @@ export class TeamService implements ITeamRunHooks {
   private async runMergeTrainAndStartVerifier(rec: TeamRec): Promise<void> {
     const t = rec.t
     if (t.collabPhase === 'integrate') return
+    const epoch = rec.collabEpoch ?? 0
+    const isStale = (): boolean =>
+      Boolean(rec.deleted) || t.status !== 'running' || t.collabPhase !== 'integrate' || (rec.collabEpoch ?? 0) !== epoch
+
     t.collabPhase = 'integrate'
     t.boardOwner = 'runtime'
     const mobilized = t.members.filter((m) => this.isCollabWorker(m) && m.joinedExecution)
@@ -1587,9 +1906,11 @@ export class TeamService implements ITeamRunHooks {
     if (t.isolation === 'worktree' && t.projectRoot && t.integrationBranch && worktreeWorkers.length > 0 && existsSync(path.join(t.projectRoot, '.git'))) {
       // 1. Commit any uncommitted edits inside each mobilized worker's worktree branch
       for (const w of worktreeWorkers) {
+        if (isStale()) return
         const wtPath = w.worktree!.path
         if (!existsSync(wtPath)) continue
         const st = await runGit(wtPath, ['status', '--porcelain'])
+        if (isStale()) return
         if (st.ok && st.stdout.trim()) {
           await runGit(wtPath, ['add', '-A'])
           await runGit(wtPath, [
@@ -1599,13 +1920,16 @@ export class TeamService implements ITeamRunHooks {
           ])
         }
       }
+      if (isStale()) return
 
       // 2. Create/refresh a dedicated integration worktree on `t.integrationBranch`
       integrationDir = path.join(t.dir, 'integration-worktree')
       if (existsSync(integrationDir)) {
         await runGit(t.projectRoot, ['worktree', 'remove', '--force', integrationDir])
       }
+      if (isStale()) return
       const addRes = await runGit(t.projectRoot, ['worktree', 'add', '-B', t.integrationBranch, integrationDir, 'HEAD'])
+      if (isStale()) return
       if (!addRes.ok) {
         const lead = t.members.find((m) => m.agentId === t.leadAgentId) ?? mobilized[0]
         const errDetail = `Failed to create integration branch \`${t.integrationBranch}\`: ${addRes.stderr.trim() || addRes.stdout.trim()}`
@@ -1633,15 +1957,21 @@ export class TeamService implements ITeamRunHooks {
         return
       }
 
+      // Link gitignored dependencies (e.g. node_modules) so the Verifier can run tsc/vitest inside integration-worktree
+      await this.linkIgnoredDependencies(t.projectRoot, integrationDir)
+      if (isStale()) return
+
       // 3. Merge each mobilized worker branch into `t.integrationBranch`
       const conflicts: string[] = []
       for (const w of worktreeWorkers) {
+        if (isStale()) return
         const branch = w.worktree!.branch
         const mergeRes = await runGit(integrationDir, [
           '-c', 'user.name=Codexa',
           '-c', 'user.email=codexa@local',
           'merge', '--no-ff', '--no-edit', branch
         ])
+        if (isStale()) return
         if (!mergeRes.ok) {
           await runGit(integrationDir, ['merge', '--abort'])
           conflicts.push(`- Branch \`${branch}\` (${w.name}): ${(mergeRes.stderr || mergeRes.stdout).trim().slice(0, 600)}`)
@@ -1676,7 +2006,7 @@ export class TeamService implements ITeamRunHooks {
       }
     }
 
-    if (rec.deleted || t.status !== 'running') return
+    if (isStale()) return
 
     for (const it of t.planItems ?? []) {
       if (it.status === 'in_progress' || it.status === 'planned') it.status = 'merged'
@@ -1731,7 +2061,7 @@ export class TeamService implements ITeamRunHooks {
     this.pump(rec)
   }
 
-  /** Complete Phase 9–10 or loop back once to Execute if the Verifier found gaps. */
+  /** Complete Phase 9–10 or loop back once to Execute (waking affected owning workers + Lead) if the Verifier found gaps. */
   private finishCollabVerification(rec: TeamRec): void {
     const t = rec.t
     const verdict = t.verifierVerdict ?? {
@@ -1747,23 +2077,43 @@ export class TeamService implements ITeamRunHooks {
       t.verifierVerdict = undefined
       t.collabPhase = 'execute'
       t.boardOwner = 'workers'
-      const lead = t.members.find((m) => m.agentId === t.leadAgentId) ?? t.members.find((m) => this.isCollabWorker(m))
-      if (lead) {
-        lead.workOrderReady = false
+      const mobilized = t.members.filter(
+        (m) => this.isCollabWorker(m) && (m.joinedExecution || m.agentId === t.leadAgentId) && m.status !== 'failed' && m.status !== 'cancelled'
+      )
+      const lead = t.members.find((m) => m.agentId === t.leadAgentId) ?? mobilized[0]
+      // Identify which mobilized workers' owned files or names are mentioned in the Verifier's gaps
+      const lowerSummary = verdictSummary.toLowerCase()
+      const mentionedPaths = [...verdictSummary.matchAll(/([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})/g)].map((m) =>
+        normalizeOwnershipPath(m[1] ?? '')
+      )
+      const affected = mobilized.filter((w) => {
+        if (w.agentId === lead?.agentId) return true
+        if (lowerSummary.includes(w.name.toLowerCase()) || lowerSummary.includes(w.agentId.toLowerCase())) return true
+        if (mentionedPaths.some((p) => w.owns.some((pat) => matchesPattern(pat, p)))) return true
+        if (w.files.some((f) => lowerSummary.includes(f.path.toLowerCase()))) return true
+        return false
+      })
+      // If gaps didn't reference specific files/workers, wake all mobilized workers so each fixes its own area cleanly
+      const targets = affected.length > 1 || mentionedPaths.length > 0 ? affected : mobilized.length > 0 ? mobilized : lead ? [lead] : []
+
+      if (targets.length > 0) {
         this.post(rec, {
           from: t.verifierAgentId ?? 'system',
-          to: lead.agentId,
+          to: 'workers',
           kind: 'verdict',
           channel: 'workroom',
-          text: `Verifier found gaps (retry 1/1): ${verdictSummary}`
+          text: `Verifier found gaps (retry 1/1 — waking ${targets.map((w) => w.name).join(', ')}): ${verdictSummary}`
         })
-        const retryPrompt = collabPhaseWakePrompt(
-          this.view(rec),
-          lead,
-          'execute',
-          `The Independent Verifier reported gaps:\n\n${verdictSummary}\n\nResolve the remaining items and call \`collab_work_order_ready\`.`
-        )
-        this.enqueueMemberWake(rec, lead, 'resolving verifier gaps', retryPrompt)
+        for (const w of targets) {
+          w.workOrderReady = false
+          const retryPrompt = collabPhaseWakePrompt(
+            this.view(rec),
+            w,
+            'execute',
+            `The Independent Verifier reported gaps:\n\n${verdictSummary}\n\nFix any gap inside YOUR owned area (${w.owns.join(', ')}) so worktrees merge cleanly without cross-file conflicts, then call \`collab_work_order_ready\`.`
+          )
+          this.enqueueMemberWake(rec, w, 'resolving verifier gaps', retryPrompt)
+        }
         this.touch(rec)
         return
       }
@@ -1788,8 +2138,8 @@ export class TeamService implements ITeamRunHooks {
       text: `Phase 10 Complete — Verifier verdict: ${verdict.passed ? 'VERIFIED' : 'COMPLETED WITH NOTES'}. ${verdict.summary}`
     })
 
-    // Deliver the single concise, evidence-backed summary to the thin Orchestrator
-    this.enqueueLeadNotice(rec, this.collabCompletionReport(rec))
+    // Deliver the single concise, evidence-backed summary to the thin Orchestrator (and wake parent now that the run is complete)
+    this.enqueueLeadNotice(rec, this.collabCompletionReport(rec), true)
     this.checkFinished(rec)
   }
 
@@ -1891,10 +2241,12 @@ export class TeamService implements ITeamRunHooks {
 
   // ── lead notifications & wake ────────────────────────────────────────────
 
-  private enqueueLeadNotice(rec: TeamRec, content: string): void {
+  private enqueueLeadNotice(rec: TeamRec, content: string, wake = true): void {
     rec.leadInbox.push({ teamId: rec.t.teamId, title: rec.t.title, content })
     this.touch(rec)
-    this.scheduleLeadWake(rec)
+    if (wake) {
+      this.scheduleLeadWake(rec)
+    }
   }
 
   private scheduleLeadWake(rec: TeamRec, delayMs = 600): void {
@@ -1919,10 +2271,16 @@ export class TeamService implements ITeamRunHooks {
     const body = notices.map((n) => n.content).join('\n\n---\n\n')
     const fullText = `${header}\n\n${body}`
 
-    const res = await this.deps.wakeLead(t.workspace, t.parentSessionId, fullText, { teamId: t.teamId, title: t.title }).catch((err: unknown) => {
-      swallow(err, 'team.lead_wake_failed', { teamId: t.teamId })
-      return { ok: false }
-    })
+    const res = await this.deps
+      .wakeLead(t.workspace, t.parentSessionId, fullText, {
+        teamId: t.teamId,
+        title: t.title,
+        ...(t.mode ? { mode: t.mode } : {})
+      })
+      .catch((err: unknown) => {
+        swallow(err, 'team.lead_wake_failed', { teamId: t.teamId })
+        return { ok: false }
+      })
     if (!res.ok) {
       rec.leadInbox.unshift(...notices)
     }
@@ -2040,12 +2398,29 @@ export class TeamService implements ITeamRunHooks {
       const memKey = `${t.workspace}#${m.sessionId}`
       this.deps.rehydrateScope?.(memKey, m.sessionId)
 
-      const resumePrompt = memberResumePrompt(this.view(rec), m, {
-        mode: (m.runs ?? 0) === 0 ? 'fresh' : isResumableMemberStatus(oldStatus) ? 'continue' : 'followup',
-        reason: oldError,
-        instruction: input.instruction,
-        by: input.by ?? 'owner'
-      })
+      const resumePrompt =
+        t.mode === 'collaborative'
+          ? collabPhaseWakePrompt(
+              this.view(rec),
+              m,
+              t.collabPhase ?? 'audit',
+              [
+                `Resuming your Collaborative Mode session in phase **${(t.collabPhase ?? 'audit').toUpperCase()}** (triggered by ${input.by ?? 'owner'}).`,
+                oldError ? `Previous interruption/error: ${oldError}` : '',
+                input.instruction?.trim() ? `Additional instruction: ${input.instruction.trim()}` : '',
+                t.planItems && t.planItems.length > 0 ? `## Current Plan\n${renderPlan(this.view(rec))}` : '',
+                t.interfacePack ? `## Published Contracts\n${t.interfacePack.slice(0, 4000)}` : '',
+                'Continue cleanly from where you left off and call the appropriate phase completion tool for your role.'
+              ]
+                .filter(Boolean)
+                .join('\n\n')
+            )
+          : memberResumePrompt(this.view(rec), m, {
+              mode: (m.runs ?? 0) === 0 ? 'fresh' : isResumableMemberStatus(oldStatus) ? 'continue' : 'followup',
+              reason: oldError,
+              instruction: input.instruction,
+              by: input.by ?? 'owner'
+            })
 
       resumedCount++
       if (busy >= this.maxParallel()) {
@@ -2093,7 +2468,36 @@ export class TeamService implements ITeamRunHooks {
     return { ok: true, message: n ? `Stopping ${n} agent${n === 1 ? '' : 's'}.` : 'Nothing was running.' }
   }
 
-  /** Permanently delete a team: cancel any running members, remove from memory and disk, and emit `team:deleted`. */
+  /** Best-effort removal of all git worktrees and temporary branches created by a team. */
+  private async cleanupTeamWorktrees(rec: TeamRec, deleteIntegrationBranch = false): Promise<void> {
+    const t = rec.t
+    const repoRoot = t.projectRoot
+    if (!repoRoot || !existsSync(path.join(repoRoot, '.git'))) return
+    const wtPaths = new Set<string>()
+    const branches = new Set<string>()
+    for (const m of t.members) {
+      if (m.worktree?.path) wtPaths.add(m.worktree.path)
+      if (m.worktree?.branch && m.worktree.branch.startsWith(`agent/${t.teamId}-`)) {
+        branches.add(m.worktree.branch)
+      }
+    }
+    if (t.dir) {
+      const integDir = path.join(t.dir, 'integration-worktree')
+      if (existsSync(integDir)) wtPaths.add(integDir)
+    }
+    for (const wt of wtPaths) {
+      await runGit(repoRoot, ['worktree', 'remove', '--force', wt])
+    }
+    await runGit(repoRoot, ['worktree', 'prune'])
+    for (const br of branches) {
+      await runGit(repoRoot, ['branch', '-D', br])
+    }
+    if (deleteIntegrationBranch && t.integrationBranch && t.integrationBranch.startsWith(`collab/${t.teamId}`)) {
+      await runGit(repoRoot, ['branch', '-D', t.integrationBranch])
+    }
+  }
+
+  /** Permanently delete a team: cancel any running members, remove git worktrees/branches, remove from memory and disk, and emit `team:deleted`. */
   async deleteTeam(teamId: string): Promise<{ ok: boolean; message: string }> {
     let rec = this.teams.get(teamId)
     if (!rec) {
@@ -2121,6 +2525,8 @@ export class TeamService implements ITeamRunHooks {
       }
     }
     this.teams.delete(teamId)
+    // Clean up git worktrees & temporary branches BEFORE deleting the team folder so git metadata does not leak.
+    await this.cleanupTeamWorktrees(rec, true)
     if (rec.t.dir && existsSync(rec.t.dir)) {
       try {
         rmSync(rec.t.dir, { recursive: true, force: true })
@@ -2297,22 +2703,39 @@ export class TeamService implements ITeamRunHooks {
         if (toolName === 'collab_submit_verdict') {
           return role === 'verifier'
         }
+        return true
       }
+      // Default-mode subagents must never see Collaborative Mode tools.
+      if (COLLAB_ONLY_TOOLS.has(toolName)) return false
       return true
     }
-    return !isTeamMemberTool(toolName)
+    // Parent / non-team runs must never see team-member or collaborative-member tools.
+    return !isTeamMemberTool(toolName) && !COLLAB_ONLY_TOOLS.has(toolName)
   }
 
   vetCall(taskId: string, toolName: string, input: Record<string, unknown>): string | null {
     const hit = this.memberOfRun(taskId)
     if (!hit) return null
-    if (toolName === 'run_command' && typeof input.command === 'string' && FORBIDDEN_GIT.test(input.command)) {
-      return (
-        'Refused: subagents never change git state (commit, push, pull, reset, rebase, stash, clean, restore, ' +
-        "checkout, add…). The owner reviews and commits the team's work. Read-only git (status, diff, log, show) is fine."
-      )
+    if (toolName === 'run_command' && typeof input.command === 'string') {
+      if (FORBIDDEN_GIT.test(input.command)) {
+        return (
+          'Refused: subagents never change git state (commit, push, pull, reset, rebase, stash, clean, restore, ' +
+          "checkout, add…). The owner reviews and commits the team's work. Read-only git (status, diff, log, show) is fine."
+        )
+      }
+      if (hit.rec.t.mode === 'collaborative') {
+        const phase = hit.rec.t.collabPhase ?? 'audit'
+        const role = hit.m.collabRole ?? 'worker'
+        const isReadOnlyRoleOrPhase =
+          role === 'planner' ||
+          role === 'chair' ||
+          (this.isCollabWorker(hit.m) && phase !== 'execute')
+        if (isReadOnlyRoleOrPhase && READ_ONLY_SHELL_MUTATION.test(input.command)) {
+          return `Refused: ${role} agents in phase "${phase}" are strictly read-only and may not mutate files or dependencies via run_command.`
+        }
+      }
     }
-    if (hit.rec.t.mode === 'collaborative' && (toolName === 'write_file' || toolName === 'edit_file' || toolName === 'edit_many')) {
+    if (hit.rec.t.mode === 'collaborative' && MUTATING_FILE_TOOLS.has(toolName)) {
       const phase = hit.rec.t.collabPhase ?? 'audit'
       const role = hit.m.collabRole ?? 'worker'
       const root = this.memberRoot(hit.rec.t, hit.m)
@@ -2323,7 +2746,12 @@ export class TeamService implements ITeamRunHooks {
                   .map((e) => (e && typeof e === 'object' && typeof (e as Record<string, unknown>).path === 'string' ? ((e as Record<string, unknown>).path as string) : ''))
                   .filter(Boolean)
               : [])
-          : [typeof input.path === 'string' ? input.path : '']
+          : [
+              typeof input.path === 'string' ? input.path : '',
+              typeof input.to === 'string' ? input.to : '',
+              typeof input.destination === 'string' ? input.destination : '',
+              typeof input.from === 'string' ? input.from : ''
+            ].filter(Boolean)
       for (const targetPath of targetPaths) {
         const abs = path.resolve(root, targetPath)
         const inPrivateOrTeam = isWithin(hit.m.privateDir, abs) || isWithin(hit.rec.t.dir, abs)
@@ -2331,8 +2759,19 @@ export class TeamService implements ITeamRunHooks {
           if (role === 'planner' || role === 'chair' || role === 'verifier') {
             return `Refused: ${role} agents never modify repository files. Write notes only in your private folder (${hit.m.privateDir}).`
           }
-          if (phase !== 'execute' && phase !== 'mobilize') {
+          if (phase !== 'execute') {
             return `Refused: Collaborative Mode is currently in phase "${phase}" (read-only). Project file edits are only permitted during Phase 7 ("execute") after all Workers agree (ACK) and the Lead Worker publishes CONTRACTS.md.`
+          }
+          // Hot-file protection: shared high-conflict files (e.g. package.json, src/shared/ipc.ts) require Lead role or explicit team_declare/exact ownership.
+          const rel = normalizeOwnershipPath(path.relative(root, abs))
+          const hotFiles = hit.rec.t.hotFiles ?? []
+          if (rel && hotFiles.includes(rel)) {
+            const isLead = hit.m.agentId === hit.rec.t.leadAgentId || role === 'lead'
+            const explicitlyOwnedOrDeclared =
+              hit.m.owns.includes(rel) || hit.m.granted.some((g) => matchesPattern(g, rel))
+            if (!isLead && !explicitlyOwnedOrDeclared) {
+              return `Refused: "${rel}" is a shared hot file (${hotFiles.join(', ')}). Only the Lead Worker or a worker with an explicit team_declare reservation may edit hot files to prevent merge conflicts.`
+            }
           }
         }
       }
@@ -2383,19 +2822,27 @@ export class TeamService implements ITeamRunHooks {
     if (hit) {
       const { rec, m } = hit
       const sessionSharedDir = path.dirname(path.dirname(rec.t.dir))
+      const peerRestricted = rec.t.members
+        .filter((mem) => mem.agentId !== m.agentId)
+        .flatMap((mem) => mem.owns)
+        .filter(Boolean)
+      // Never let a plan item override another worker's exclusive ownership unless explicitly declared (`m.granted`).
       const plannedForMember =
         rec.t.mode === 'collaborative'
           ? (rec.t.planItems ?? [])
               .filter((it) => it.areaOwnerId === m.agentId || it.areaOwnerId.toLowerCase() === m.name.toLowerCase())
               .flatMap((it) => it.files)
+              .filter((f) => {
+                const norm = normalizeOwnershipPath(f)
+                const ownedBySelf = m.owns.some((pat) => matchesPattern(pat, norm))
+                if (ownedBySelf) return true
+                const ownedByPeer = peerRestricted.some((pat) => pat !== '**' && matchesPattern(pat, norm))
+                return !ownedByPeer
+              })
           : []
       // If NO member in the team declared file ownership globs (e.g. research/audit subagents),
       // only restrict peers' explicit owns if any exist; always exempt privateDir, team dir, and session sharedDir.
       const anyTeamOwns = rec.t.members.some((mem) => mem.owns.length > 0) || (rec.t.planItems?.length ?? 0) > 0
-      const peerRestricted = rec.t.members
-        .filter((mem) => mem.agentId !== m.agentId)
-        .flatMap((mem) => mem.owns)
-        .filter(Boolean)
       const allowed = anyTeamOwns
         ? [...(m.owns.length ? m.owns : [NO_PROJECT_WRITES]), ...plannedForMember, ...m.granted]
         : []
@@ -2445,7 +2892,7 @@ export class TeamService implements ITeamRunHooks {
     if (patch.status === 'blocked') {
       m.status = 'blocked'
       this.post(rec, { from: m.agentId, to: 'orchestrator', kind: 'issue', text: `Blocked: ${patch.note?.trim() || 'no reason given'}` })
-      this.enqueueLeadNotice(rec, `Agent "${m.name}" is BLOCKED: ${patch.note?.trim() || 'no reason given'}`)
+      this.enqueueLeadNotice(rec, `Agent "${m.name}" is BLOCKED: ${patch.note?.trim() || 'no reason given'}`, true)
     } else if (patch.status === 'running' && m.status === 'blocked') {
       m.status = 'running'
     }
@@ -2460,6 +2907,12 @@ export class TeamService implements ITeamRunHooks {
     const text = String(msg.text ?? '').trim()
     if (!text) return 'Write the message text.'
 
+    const isChairHandlingEscalation =
+      rec.t.mode === 'collaborative' &&
+      rec.t.collabPhase === 'execute' &&
+      m.collabRole === 'chair' &&
+      Boolean(rec.activeEscalation)
+
     if (rec.t.mode === 'collaborative') {
       const phase = rec.t.collabPhase ?? 'audit'
       if (phase === 'council' && !this.isCollabPlanner(m)) {
@@ -2468,7 +2921,7 @@ export class TeamService implements ITeamRunHooks {
       if ((phase === 'refine' || phase === 'freeze') && !this.isCollabPlanner(m)) {
         return 'Refused by board runtime: The Worker Review round has closed. Workers are locked from posting while Planners refine the plan.'
       }
-      if ((phase === 'mobilize' || phase === 'execute') && this.isCollabPlanner(m)) {
+      if ((phase === 'mobilize' || phase === 'execute') && this.isCollabPlanner(m) && !isChairHandlingEscalation) {
         return 'Refused by board runtime: Planners are in silent HOLD during execution. The shared board is now owned by the Lead Worker and joined Workers.'
       }
     }
@@ -2479,15 +2932,18 @@ export class TeamService implements ITeamRunHooks {
     if (to === null) return `No teammate called "${msg.to}". team_read lists the roster.`
     const defaultChannel: TeamBoardChannel | undefined =
       rec.t.mode === 'collaborative'
-        ? this.isCollabPlanner(m)
-          ? 'council'
-          : rec.t.collabPhase === 'review'
-            ? 'review'
-            : 'workroom'
+        ? isChairHandlingEscalation
+          ? 'workroom'
+          : this.isCollabPlanner(m)
+            ? 'council'
+            : rec.t.collabPhase === 'review'
+              ? 'review'
+              : 'workroom'
         : undefined
+    const effectiveTo = isChairHandlingEscalation && !to ? rec.activeEscalation?.fromAgentId : to
     this.post(rec, {
       from: m.agentId,
-      ...(to ? { to } : {}),
+      ...(effectiveTo ? { to: effectiveTo } : {}),
       kind,
       ...(defaultChannel ? { channel: defaultChannel } : {}),
       text: text.slice(0, 4000),
@@ -2495,10 +2951,10 @@ export class TeamService implements ITeamRunHooks {
     })
 
     if (rec.t.mode !== 'collaborative' && (to === 'orchestrator' || !to)) {
-      this.enqueueLeadNotice(rec, `Message from "${m.name}" (${kind}): ${text.slice(0, 1000)}`)
+      this.enqueueLeadNotice(rec, `Message from "${m.name}" (${kind}): ${text.slice(0, 1000)}`, true)
     }
 
-    return `Posted to ${to ? (rec.t.members.find((x) => x.agentId === to)?.name ?? to) : 'the team board'}.`
+    return `Posted to ${effectiveTo ? (rec.t.members.find((x) => x.agentId === effectiveTo)?.name ?? effectiveTo) : 'the team board'}.`
   }
 
   memberRead(runId: string): string {
@@ -2572,8 +3028,14 @@ export class TeamService implements ITeamRunHooks {
     input: { summary: string; keyFiles?: string[]; symbols?: string[]; dependencies?: string[]; risks?: string[]; testCommand?: string }
   ): string {
     const hit = this.memberOfRun(runId)
-    if (!hit) return 'collab_submit_dossier is only available to a collaborative worker.'
+    if (!hit || hit.rec.t.mode !== 'collaborative' || !this.isCollabWorker(hit.m)) {
+      return 'Refused: collab_submit_dossier is only available to a collaborative Area Worker.'
+    }
     const { rec, m } = hit
+    const phase = rec.t.collabPhase ?? 'audit'
+    if (phase !== 'audit' && phase !== 'report') {
+      return `Refused: collab_submit_dossier is only valid during Phase 1–2 Audit (current phase: "${phase}").`
+    }
     const body = [
       `### L0 Summary`,
       input.summary.trim() || 'Area audit complete.',
@@ -2593,20 +3055,42 @@ export class TeamService implements ITeamRunHooks {
 
   collabQueryWorker(runId: string, input: { worker: string; question: string }): string {
     const hit = this.memberOfRun(runId)
-    if (!hit) return 'collab_query_worker is only available to a collaborative planner.'
+    if (!hit || hit.rec.t.mode !== 'collaborative' || !this.isCollabPlanner(hit.m)) {
+      return 'Refused: collab_query_worker is only available to a collaborative Planner.'
+    }
     const { rec, m } = hit
     const targetId = this.resolveRecipient(rec, input.worker)
-    const worker = rec.t.members.find((w) => w.agentId === targetId)
+    const worker = rec.t.members.find((w) => w.agentId === targetId && this.isCollabWorker(w))
     if (!worker) return `Unknown worker "${input.worker}".`
     const dossier = worker.report ?? 'No dossier submitted yet.'
+    const question = input.question.trim()
     this.post(rec, {
       from: m.agentId,
       to: worker.agentId,
       kind: 'question',
       channel: 'council',
-      text: `[Planner Drill-Down Query] ${input.question}`
+      text: `[Planner Drill-Down Query] ${question}`
     })
-    return `Dossier for ${worker.name} (\`${worker.agentId}\`, owns ${worker.owns.join(', ')}):\n\n${dossier}`
+    let wokeNote = ''
+    if (worker.status === 'holding' && !this.isMemberBusy(worker) && question) {
+      worker.answeringPlannerQuery = { plannerId: m.agentId, question }
+      const qPrompt = collabPhaseWakePrompt(
+        this.view(rec),
+        worker,
+        rec.t.collabPhase ?? 'council',
+        [
+          `Planner **${m.name}** (\`${m.agentId}\`) sent you a read-only drill-down question about your owned area (${worker.owns.join(', ')}):`,
+          '',
+          `> ${question}`,
+          '',
+          'Inspect only what is needed (read-only) and reply concisely with file paths and exact symbols, then end your turn to return to HOLD.'
+        ].join('\n')
+      )
+      this.enqueueMemberWake(rec, worker, 'answering planner query', qPrompt)
+      this.pump(rec)
+      wokeNote = `\n\n[Worker ${worker.name} was also woken for a live drill-down reply on #council.]`
+    }
+    return `Dossier for ${worker.name} (\`${worker.agentId}\`, owns ${worker.owns.join(', ')}):\n\n${dossier}${wokeNote}`
   }
 
   collabSubmitPlan(
@@ -2625,9 +3109,17 @@ export class TeamService implements ITeamRunHooks {
     }
   ): string {
     const hit = this.memberOfRun(runId)
-    if (!hit) return 'collab_submit_plan is only available to a collaborative planner.'
+    if (!hit || hit.rec.t.mode !== 'collaborative' || !this.isCollabPlanner(hit.m)) {
+      return 'Refused: collab_submit_plan is only available to a collaborative Planner.'
+    }
     const { rec, m } = hit
     const t = rec.t
+    const phase = t.collabPhase ?? 'audit'
+    const allowedPlanPhase =
+      phase === 'council' || phase === 'refine' || phase === 'freeze' || (phase === 'execute' && Boolean(rec.activeEscalation))
+    if (!allowedPlanPhase) {
+      return `Refused: collab_submit_plan is not valid during phase "${phase}".`
+    }
     const workers = t.members.filter((w) => this.isCollabWorker(w))
     const defaults = this.deriveGroundedPlanItems(rec)
     const parsedItems: CollabPlanItem[] = (input.items ?? []).map((it, idx) => {
@@ -2683,8 +3175,13 @@ export class TeamService implements ITeamRunHooks {
     input: { vote: CollabReviewVote; summary: string; filesChecked?: string[] }
   ): string {
     const hit = this.memberOfRun(runId)
-    if (!hit) return 'collab_review_plan is only available to a collaborative worker.'
+    if (!hit || hit.rec.t.mode !== 'collaborative' || !this.isCollabWorker(hit.m)) {
+      return 'Refused: collab_review_plan is only available to a collaborative Area Worker.'
+    }
     const { rec, m } = hit
+    if (rec.t.collabPhase !== 'review') {
+      return `Refused: collab_review_plan is only valid during Phase 4 Worker Review (current phase: "${rec.t.collabPhase ?? 'audit'}").`
+    }
     const validVotes: CollabReviewVote[] = ['ACK', 'GAP', 'RISK', 'OBJECT']
     const vote: CollabReviewVote = validVotes.includes(input.vote) ? input.vote : 'ACK'
     const filesNote = input.filesChecked?.length ? ` (checked: ${input.filesChecked.join(', ')})` : ''
@@ -2698,18 +3195,34 @@ export class TeamService implements ITeamRunHooks {
     input: { invitedWorkers?: string[]; sharedFiles?: string[]; note: string }
   ): string {
     const hit = this.memberOfRun(runId)
-    if (!hit) return 'collab_join_request is only available to the Lead Worker.'
+    if (
+      !hit ||
+      hit.rec.t.mode !== 'collaborative' ||
+      (hit.m.agentId !== hit.rec.t.leadAgentId && hit.m.collabRole !== 'lead' && hit.m.collabRole !== 'deputy')
+    ) {
+      return 'Refused: collab_join_request is only available to the Lead Worker.'
+    }
     const { rec, m } = hit
     const t = rec.t
-    const workers = t.members.filter((w) => this.isCollabWorker(w))
+    if (t.collabPhase !== 'mobilize') {
+      return `Refused: collab_join_request is only valid during Phase 6 Mobilize (current phase: "${t.collabPhase ?? 'audit'}").`
+    }
+    const workers = t.members.filter((w) => this.isCollabWorker(w) && w.status !== 'failed' && w.status !== 'cancelled')
     const invitedIds = new Set<string>()
     for (const raw of input.invitedWorkers ?? []) {
       const id = this.resolveRecipient(rec, raw)
       if (id && id !== 'orchestrator' && id !== 'planners' && id !== 'workers') invitedIds.add(id)
     }
+    const invitedPeers: MemberRec[] = []
     for (const w of workers) {
-      if (invitedIds.has(w.agentId) || invitedIds.size === 0) {
+      if (w.agentId === m.agentId) {
         w.joinedExecution = true
+        continue
+      }
+      if (invitedIds.has(w.agentId) || invitedIds.size === 0) {
+        w.invitedToMobilize = true
+        w.joinedExecution = true
+        invitedPeers.push(w)
       }
     }
     m.joinedExecution = true
@@ -2720,15 +3233,43 @@ export class TeamService implements ITeamRunHooks {
       channel: 'mobilize',
       text: `[JOIN REQUEST from Lead Worker ${m.name}] ${input.note.trim()}${input.sharedFiles?.length ? `\nShared/dependent files: ${input.sharedFiles.join(', ')}` : ''}`
     })
+    if (invitedPeers.length > 0 && !t.interfacePack) {
+      rec.mobilizeStage = 'workers_join'
+      for (const peer of invitedPeers) {
+        if (this.isMemberBusy(peer)) continue
+        const joinPrompt = collabPhaseWakePrompt(
+          this.view(rec),
+          peer,
+          'mobilize',
+          [
+            `Lead Worker **${m.name}** (\`${m.agentId}\`) invited you to join the Phase 6–7 execution team:`,
+            '',
+            `> ${input.note.trim()}`,
+            input.sharedFiles?.length ? `\nShared/dependent files: ${input.sharedFiles.join(', ')}` : '',
+            '',
+            'Call `collab_join_team` confirming your owned files and any exact interface signatures you need in `CONTRACTS.md`, then end your turn so Lead can publish `CONTRACTS.md`.'
+          ]
+            .filter(Boolean)
+            .join('\n')
+        )
+        this.enqueueMemberWake(rec, peer, 'joining execution team', joinPrompt)
+      }
+    }
     this.touch(rec)
-    return `Join request posted on #mobilize (${workers.filter((w) => w.joinedExecution).length} workers joined). Now call collab_publish_contracts to publish CONTRACTS.md and start execution.`
+    return `Join request posted on #mobilize (${workers.filter((w) => w.joinedExecution).length} workers invited). End your turn to let them confirm via collab_join_team, or call collab_publish_contracts immediately to publish CONTRACTS.md and start execution.`
   }
 
   collabJoinTeam(runId: string, input: { reason: string }): string {
     const hit = this.memberOfRun(runId)
-    if (!hit) return 'collab_join_team is only available to a collaborative worker.'
+    if (!hit || hit.rec.t.mode !== 'collaborative' || !this.isCollabWorker(hit.m)) {
+      return 'Refused: collab_join_team is only available to a collaborative Area Worker.'
+    }
     const { rec, m } = hit
+    if (rec.t.collabPhase !== 'mobilize' && rec.t.collabPhase !== 'execute') {
+      return `Refused: collab_join_team is only valid during Mobilize/Execute (current phase: "${rec.t.collabPhase ?? 'audit'}").`
+    }
     m.joinedExecution = true
+    m.invitedToMobilize = false
     m.holdState = 'mobilized'
     this.post(rec, {
       from: m.agentId,
@@ -2746,10 +3287,30 @@ export class TeamService implements ITeamRunHooks {
     input: { interfacePack: string; workOrders?: Array<{ worker: string; instructions: string }> }
   ): string {
     const hit = this.memberOfRun(runId)
-    if (!hit) return 'collab_publish_contracts is only available to the Lead Worker.'
+    if (
+      !hit ||
+      hit.rec.t.mode !== 'collaborative' ||
+      (hit.m.agentId !== hit.rec.t.leadAgentId && hit.m.collabRole !== 'lead' && hit.m.collabRole !== 'deputy')
+    ) {
+      return 'Refused: collab_publish_contracts is only available to the Lead Worker.'
+    }
     const { rec, m } = hit
     const t = rec.t
+    if (t.collabPhase !== 'mobilize' && t.collabPhase !== 'execute') {
+      return `Refused: collab_publish_contracts is only valid during Phase 6 Mobilize (current phase: "${t.collabPhase ?? 'audit'}").`
+    }
     t.interfacePack = input.interfacePack.trim().slice(0, 10_000)
+    rec.mobilizeStage = 'lead_contracts'
+    for (const w of t.members) {
+      if (this.isCollabWorker(w) && w.agentId !== m.agentId && w.invitedToMobilize) {
+        w.invitedToMobilize = false
+        w.joinedExecution = true
+        if (w.status === 'pending' && !this.isMemberBusy(w)) {
+          w.status = 'holding'
+          w.queuedPrompt = undefined
+        }
+      }
+    }
     for (const wo of input.workOrders ?? []) {
       const targetId = this.resolveRecipient(rec, wo.worker)
       const w = t.members.find((x) => x.agentId === targetId)
@@ -2771,8 +3332,13 @@ export class TeamService implements ITeamRunHooks {
 
   collabWorkOrderReady(runId: string, input: { summary: string; verificationOutput?: string }): string {
     const hit = this.memberOfRun(runId)
-    if (!hit) return 'collab_work_order_ready is only available to a collaborative worker.'
+    if (!hit || hit.rec.t.mode !== 'collaborative' || !this.isCollabWorker(hit.m)) {
+      return 'Refused: collab_work_order_ready is only available to a collaborative Area Worker.'
+    }
     const { rec, m } = hit
+    if (rec.t.collabPhase !== 'execute') {
+      return `Refused: collab_work_order_ready is only valid during Phase 7 Execute (current phase: "${rec.t.collabPhase ?? 'audit'}").`
+    }
     m.workOrderReady = true
     m.report = `${input.summary.trim()}${input.verificationOutput ? `\n\nVerification:\n${input.verificationOutput.trim()}` : ''}`
     this.post(rec, {
@@ -2788,15 +3354,23 @@ export class TeamService implements ITeamRunHooks {
 
   collabEscalate(runId: string, input: { reason: string; affectedFiles?: string[] }): string {
     const hit = this.memberOfRun(runId)
-    if (!hit) return 'collab_escalate is only available to the Lead Worker.'
+    if (
+      !hit ||
+      hit.rec.t.mode !== 'collaborative' ||
+      (hit.m.agentId !== hit.rec.t.leadAgentId && hit.m.collabRole !== 'lead' && hit.m.collabRole !== 'deputy')
+    ) {
+      return 'Refused: collab_escalate is only available to the Lead Worker.'
+    }
     const { rec, m } = hit
-    const chair = rec.t.members.find((p) => p.collabRole === 'chair')
+    const chair = rec.t.members.find((p) => p.collabRole === 'chair') ?? rec.t.members.find((p) => this.isCollabPlanner(p))
+    const cleanReason = input.reason.trim()
+    rec.activeEscalation = { fromAgentId: m.agentId, reason: cleanReason, at: this.now() }
     this.post(rec, {
       from: m.agentId,
       to: chair?.agentId ?? 'planners',
       kind: 'escalate',
       channel: 'council',
-      text: `[ESCALATION from Lead Worker ${m.name}] ${input.reason.trim()}${input.affectedFiles?.length ? ` (files: ${input.affectedFiles.join(', ')})` : ''}`
+      text: `[ESCALATION from Lead Worker ${m.name}] ${cleanReason}${input.affectedFiles?.length ? ` (files: ${input.affectedFiles.join(', ')})` : ''}`
     })
     if (chair && !this.isMemberBusy(chair)) {
       const wakePrompt = collabPhaseWakePrompt(
@@ -2804,12 +3378,12 @@ export class TeamService implements ITeamRunHooks {
         chair,
         'refine',
         [
-          `Lead Worker **${m.name}** (\`${m.agentId}\`) escalated a blocker on \`#council\`:`,
+          `Lead Worker **${m.name}** (\`${m.agentId}\`) escalated a blocker during Phase 7 execution:`,
           '',
-          input.reason.trim(),
+          cleanReason,
           input.affectedFiles?.length ? `\nAffected files: ${input.affectedFiles.join(', ')}` : '',
           '',
-          'Review the escalation, adjust `PLAN.md` via `collab_submit_plan` if needed, or post guidance on `#council` for the Lead Worker.'
+          'Review the escalation, adjust `PLAN.md` via `collab_submit_plan` if needed, and post concise guidance via `team_post` (your reply will be routed to `#workroom` for the Lead Worker, and Lead will automatically resume when your turn ends).'
         ]
           .filter(Boolean)
           .join('\n')
@@ -2818,13 +3392,18 @@ export class TeamService implements ITeamRunHooks {
       this.pump(rec)
     }
     this.touch(rec)
-    return `Escalation recorded on #council and Chair Planner (${chair?.name ?? 'planner-chair'}) woken.`
+    return `Escalation recorded and Chair Planner (${chair?.name ?? 'planner-chair'}) woken. End your turn to wait for Chair guidance on #workroom.`
   }
 
   collabSubmitVerdict(runId: string, input: { passed: boolean; summary: string }): string {
     const hit = this.memberOfRun(runId)
-    if (!hit) return 'collab_submit_verdict is only available to the Independent Verifier.'
+    if (!hit || hit.rec.t.mode !== 'collaborative' || hit.m.collabRole !== 'verifier') {
+      return 'Refused: collab_submit_verdict is only available to the Independent Verifier.'
+    }
     const { rec, m } = hit
+    if (rec.t.collabPhase !== 'verify') {
+      return `Refused: collab_submit_verdict is only valid during Phase 9 Verify (current phase: "${rec.t.collabPhase ?? 'audit'}").`
+    }
     rec.t.verifierVerdict = {
       passed: Boolean(input.passed),
       summary: input.summary.trim().slice(0, 4000),
@@ -2898,22 +3477,24 @@ export class TeamService implements ITeamRunHooks {
         })
 
         const planners = t.members.filter((m) => this.isCollabPlanner(m))
-        const workers = t.members.filter((m) => this.isCollabWorker(m))
+        const nonPlanners = t.members.filter((m) => !this.isCollabPlanner(m))
         const phase = t.collabPhase ?? 'audit'
 
         if (phase === 'review' || phase === 'mobilize' || phase === 'execute' || phase === 'integrate' || phase === 'verify') {
-          for (const w of workers) {
-            if (w.status === 'pending') {
-              w.status = 'holding'
-              w.holdState = 'watching_council'
-              w.stage = 'holding · planners updating plan'
-              w.queuedPrompt = undefined
-            } else if (this.isMemberBusy(w) && w.runId) {
-              w.holdOnAbort = true
-              this.controllers.get(w.runId)?.abort()
-            } else if (w.status === 'holding') {
-              w.holdState = 'watching_council'
-              w.stage = 'holding · planners updating plan'
+          rec.collabEpoch = (rec.collabEpoch ?? 0) + 1
+          rec.activeEscalation = null
+          for (const np of nonPlanners) {
+            if (np.status === 'pending') {
+              np.status = 'holding'
+              np.holdState = 'watching_council'
+              np.stage = 'holding · planners updating plan'
+              np.queuedPrompt = undefined
+            } else if (this.isMemberBusy(np) && np.runId) {
+              np.holdOnAbort = true
+              this.controllers.get(np.runId)?.abort()
+            } else if (np.status === 'holding') {
+              np.holdState = 'watching_council'
+              np.stage = 'holding · planners updating plan'
             }
           }
           t.collabPhase = 'refine'
@@ -3107,7 +3688,15 @@ export class TeamService implements ITeamRunHooks {
         version: 2,
         team: { ...view, board: t.board },
         changes: rec.changes,
-        members: t.members.map((m) => ({ agentId: m.agentId, runIds: m.runIds, granted: m.granted, runs: m.runs }))
+        members: t.members.map((m) => ({ agentId: m.agentId, runIds: m.runIds, granted: m.granted, runs: m.runs })),
+        runtime: {
+          verifyRetries: rec.verifyRetries ?? 0,
+          leadInbox: rec.leadInbox,
+          collabEpoch: rec.collabEpoch ?? 0,
+          councilStage: rec.councilStage,
+          mobilizeStage: rec.mobilizeStage,
+          integrationPromoted: rec.integrationPromoted ?? false
+        }
       }
       atomicWrite(path.join(t.dir, 'team.json'), JSON.stringify(persisted, null, 2))
       atomicWrite(t.docs.tasks, renderTasks(view))
@@ -3150,6 +3739,14 @@ export class TeamService implements ITeamRunHooks {
             team: TeamView
             changes?: TeamChangeLogEntry[]
             members?: Array<{ agentId: string; runIds?: string[]; granted?: string[]; runs?: number }>
+            runtime?: {
+              verifyRetries?: number
+              leadInbox?: LeadNotice[]
+              collabEpoch?: number
+              councilStage?: 'squads' | 'chair'
+              mobilizeStage?: 'lead_invite' | 'workers_join' | 'lead_contracts'
+              integrationPromoted?: boolean
+            }
           }
           const extra = new Map((raw.members ?? []).map((x) => [x.agentId, x]))
           const t: TeamState = {
@@ -3164,7 +3761,20 @@ export class TeamService implements ITeamRunHooks {
               tools: new Map()
             }))
           }
-          const rec: TeamRec = { t, changes: raw.changes ?? [], waiters: [], persistTimer: null, emitTimer: null, wakeTimer: null, leadInbox: [] }
+          const rec: TeamRec = {
+            t,
+            changes: raw.changes ?? [],
+            waiters: [],
+            persistTimer: null,
+            emitTimer: null,
+            wakeTimer: null,
+            leadInbox: Array.isArray(raw.runtime?.leadInbox) ? raw.runtime.leadInbox : [],
+            verifyRetries: typeof raw.runtime?.verifyRetries === 'number' ? raw.runtime.verifyRetries : 0,
+            collabEpoch: typeof raw.runtime?.collabEpoch === 'number' ? raw.runtime.collabEpoch : 0,
+            councilStage: raw.runtime?.councilStage,
+            mobilizeStage: raw.runtime?.mobilizeStage,
+            integrationPromoted: Boolean(raw.runtime?.integrationPromoted)
+          }
           if (t.status === 'running') {
             for (const m of t.members) {
               if (!isTerminalMemberStatus(m.status)) {
@@ -3317,6 +3927,131 @@ export class TeamService implements ITeamRunHooks {
       after = ''
     }
     return { path: clean, before: before ?? '', after }
+  }
+
+  /** Preview diff between the open repo HEAD and a Collaborative Mode team's integration branch. */
+  async integrationDiff(teamId: string): Promise<{
+    ok: boolean
+    branch: string
+    promoted: boolean
+    files: Array<{ status: string; path: string }>
+    stat: string
+    message?: string
+  }> {
+    if (!this.teams.has(teamId)) this.get(teamId)
+    const rec = this.teams.get(teamId)
+    if (!rec) return { ok: false, branch: '', promoted: false, files: [], stat: '', message: 'Team not found.' }
+    const t = rec.t
+    const branch = t.integrationBranch ?? ''
+    if (!branch || !t.projectRoot || !existsSync(path.join(t.projectRoot, '.git'))) {
+      return {
+        ok: false,
+        branch,
+        promoted: Boolean(rec.integrationPromoted),
+        files: [],
+        stat: '',
+        message: 'No git integration branch exists for this team (it may have run in shared workspace mode).'
+      }
+    }
+    const verify = await runGit(t.projectRoot, ['rev-parse', '--verify', branch])
+    if (!verify.ok) {
+      return {
+        ok: false,
+        branch,
+        promoted: Boolean(rec.integrationPromoted),
+        files: [],
+        stat: '',
+        message: `Integration branch "${branch}" has not been created yet (waiting for Phase 8 Merge Train).`
+      }
+    }
+    const [nameStatus, statRes] = await Promise.all([
+      runGit(t.projectRoot, ['diff', '--name-status', `HEAD...${branch}`]),
+      runGit(t.projectRoot, ['diff', '--stat', `HEAD...${branch}`])
+    ])
+    const files = (nameStatus.ok ? nameStatus.stdout : '')
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line) => {
+        const [status, ...rest] = line.split('\t')
+        return { status: status ?? 'M', path: rest.join('\t') }
+      })
+      .filter((f) => Boolean(f.path))
+    return {
+      ok: true,
+      branch,
+      promoted: Boolean(rec.integrationPromoted),
+      files,
+      stat: (statRes.ok ? statRes.stdout : '').trim()
+    }
+  }
+
+  /** Promote (merge or squash-apply) a Collaborative Mode team's integration branch into the user's open repo. */
+  async promoteIntegration(
+    teamId: string,
+    mode: 'merge' | 'squash' = 'merge'
+  ): Promise<{ ok: boolean; branch: string; message: string; filesChanged: number }> {
+    if (!this.teams.has(teamId)) this.get(teamId)
+    const rec = this.teams.get(teamId)
+    if (!rec) return { ok: false, branch: '', message: 'Team not found.', filesChanged: 0 }
+    const t = rec.t
+    const branch = t.integrationBranch ?? ''
+    if (!branch || !t.projectRoot || !existsSync(path.join(t.projectRoot, '.git'))) {
+      return { ok: false, branch, message: 'No git integration branch available to promote.', filesChanged: 0 }
+    }
+    const verify = await runGit(t.projectRoot, ['rev-parse', '--verify', branch])
+    if (!verify.ok) {
+      return { ok: false, branch, message: `Integration branch "${branch}" does not exist yet.`, filesChanged: 0 }
+    }
+    const dirty = await runGit(t.projectRoot, ['status', '--porcelain'])
+    if (dirty.ok && dirty.stdout.trim()) {
+      return {
+        ok: false,
+        branch,
+        message: 'Your open repository has uncommitted local changes. Commit or stash them before promoting the integration branch.',
+        filesChanged: 0
+      }
+    }
+    const diffPreview = await this.integrationDiff(teamId)
+    if (diffPreview.ok && diffPreview.files.length === 0) {
+      rec.integrationPromoted = true
+      this.touch(rec)
+      return { ok: true, branch, message: `Branch "${branch}" is already up to date with HEAD (no new changes).`, filesChanged: 0 }
+    }
+
+    const args =
+      mode === 'squash'
+        ? ['merge', '--squash', branch]
+        : ['-c', 'user.name=Codexa', '-c', 'user.email=codexa@local', 'merge', '--no-ff', '--no-edit', branch]
+    const res = await runGit(t.projectRoot, args)
+    if (!res.ok) {
+      if (mode === 'merge') await runGit(t.projectRoot, ['merge', '--abort'])
+      return {
+        ok: false,
+        branch,
+        message: `Could not promote "${branch}" cleanly: ${(res.stderr || res.stdout).trim().slice(0, 600)}`,
+        filesChanged: 0
+      }
+    }
+
+    rec.integrationPromoted = true
+    this.post(rec, {
+      from: 'system',
+      kind: 'system',
+      channel: 'system',
+      text: `Promoted integration branch \`${branch}\` into open repository (${mode === 'squash' ? 'staged squash changes' : 'merged commit'}; ${diffPreview.files.length} file(s)).`
+    })
+    this.touch(rec)
+    this.flush(rec)
+    return {
+      ok: true,
+      branch,
+      message:
+        mode === 'squash'
+          ? `Applied "${branch}" as staged changes (${diffPreview.files.length} file(s)) in your repository.`
+          : `Merged "${branch}" (${diffPreview.files.length} file(s)) into your repository.`,
+      filesChanged: diffPreview.files.length
+    }
   }
 
   private reportFor(rec: TeamRec): string {

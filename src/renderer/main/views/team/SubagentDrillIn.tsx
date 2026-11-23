@@ -21,6 +21,8 @@ function statusLine(m: TeamMemberView): string {
   switch (m.status) {
     case 'running':
       return m.activity ? `${m.stage} · ${m.activity}` : m.stage
+    case 'holding':
+      return m.stage || (m.holdState ? `holding · ${m.holdState.replace(/_/g, ' ')}` : 'holding')
     case 'blocked':
       return `blocked${m.progress ? ` · ${m.progress}` : ''}`
     case 'pending':

@@ -43,15 +43,15 @@ const COLLAB_TABS: ReadonlyArray<{ id: Tab; label: string }> = [
 ]
 
 const COLLAB_PHASES: ReadonlyArray<{ id: CollabPhase; label: string }> = [
-  { id: 'audit', label: '1. Audit & Hold' },
-  { id: 'council', label: '2. Planner Council' },
-  { id: 'review', label: '3. Worker Review' },
-  { id: 'refine', label: '4. Refine & Freeze' },
-  { id: 'mobilize', label: '5. Lead Mobilize' },
-  { id: 'execute', label: '6. Worktrees' },
-  { id: 'integrate', label: '7. Merge Train' },
-  { id: 'verify', label: '8. Verifier' },
-  { id: 'complete', label: '9. Complete' }
+  { id: 'audit', label: '1–2. Audit & Hold' },
+  { id: 'council', label: '3. Planner Council' },
+  { id: 'review', label: '4. Worker Review' },
+  { id: 'refine', label: '5. Refine & Freeze' },
+  { id: 'mobilize', label: '6. Lead Mobilize' },
+  { id: 'execute', label: '7. Worktrees' },
+  { id: 'integrate', label: '8. Merge Train' },
+  { id: 'verify', label: '9. Verifier' },
+  { id: 'complete', label: '10. Complete' }
 ]
 
 const PHASE_ORDER: Record<CollabPhase, number> = {
@@ -132,12 +132,34 @@ function tokens(n: number): string {
 interface TeamDeleteBridge {
   teamDelete?: (teamId: string) => Promise<{ ok: boolean; message: string }>
   teamClearFinished?: (workspace?: WorkspaceId) => Promise<{ ok: boolean; deleted: number; message: string }>
+  teamIntegrationDiff?: (teamId: string) => Promise<{
+    ok: boolean
+    branch: string
+    promoted: boolean
+    files: Array<{ status: string; path: string }>
+    stat: string
+    message?: string
+  }>
+  teamPromoteIntegration?: (
+    teamId: string,
+    mode?: 'merge' | 'squash'
+  ) => Promise<{ ok: boolean; branch: string; message: string; filesChanged: number }>
 }
 
 export function AgentTerritory({ workspace, initialTeamId }: { workspace: WorkspaceId; initialTeamId?: string }) {
   const all = useTeams()
   const [deletedIds, setDeletedIds] = useState<Set<string>>(() => new Set())
   const [deleting, setDeleting] = useState(false)
+  const [confirmAction, setConfirmAction] = useState<'stop' | 'delete' | 'clear' | null>(null)
+  const [integrationBusy, setIntegrationBusy] = useState<'preview' | 'merge' | 'squash' | null>(null)
+  const [integrationPreview, setIntegrationPreview] = useState<{
+    teamId: string
+    branch: string
+    promoted: boolean
+    files: Array<{ status: string; path: string }>
+    stat: string
+    message?: string
+  } | null>(null)
   const teams = useMemo(
     () => all.filter((t) => t.workspace === workspace && !deletedIds.has(t.teamId)),
     [all, workspace, deletedIds]
@@ -152,7 +174,15 @@ export function AgentTerritory({ workspace, initialTeamId }: { workspace: Worksp
 
   useEffect(() => {
     setGoalExpanded(false)
+    setConfirmAction(null)
+    setIntegrationPreview(null)
   }, [team?.teamId])
+
+  useEffect(() => {
+    if (!confirmAction) return
+    const timer = window.setTimeout(() => setConfirmAction(null), 6000)
+    return () => window.clearTimeout(timer)
+  }, [confirmAction])
 
   const isCollab = team?.mode === 'collaborative'
   const tabs = isCollab ? COLLAB_TABS : DEFAULT_TABS
@@ -199,7 +229,7 @@ export function AgentTerritory({ workspace, initialTeamId }: { workspace: Worksp
 
   const stop = async (): Promise<void> => {
     if (!team) return
-    if (!window.confirm(`Stop every running agent in "${team.title}"?\n\nWork the agents already wrote to the project stays there.`)) return
+    setConfirmAction(null)
     const res = await codexa.teamCancel(team.teamId)
     pushToast(res.message, res.ok ? 'info' : 'error')
   }
@@ -225,16 +255,59 @@ export function AgentTerritory({ workspace, initialTeamId }: { workspace: Worksp
   const teamBridge = codexa as unknown as TeamDeleteBridge
   const finishedTeams = useMemo(() => teams.filter((t) => t.status !== 'running'), [teams])
 
+  const previewIntegration = async (): Promise<void> => {
+    if (!team || !hasBridge || integrationBusy) return
+    if (typeof teamBridge.teamIntegrationDiff !== 'function') {
+      pushToast('Integration branch preview is unavailable in this build.', 'error')
+      return
+    }
+    setIntegrationBusy('preview')
+    try {
+      const res = await teamBridge.teamIntegrationDiff(team.teamId)
+      setIntegrationPreview({
+        teamId: team.teamId,
+        branch: res.branch,
+        promoted: res.promoted,
+        files: res.files,
+        stat: res.stat,
+        message: res.message
+      })
+      if (!res.ok && res.message) pushToast(res.message, 'info')
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setIntegrationBusy(null)
+    }
+  }
+
+  const promoteIntegration = async (mode: 'merge' | 'squash'): Promise<void> => {
+    if (!team || !hasBridge || integrationBusy) return
+    if (typeof teamBridge.teamPromoteIntegration !== 'function') {
+      pushToast('Integration branch promotion is unavailable in this build.', 'error')
+      return
+    }
+    setIntegrationBusy(mode)
+    try {
+      const res = await teamBridge.teamPromoteIntegration(team.teamId, mode)
+      pushToast(res.message, res.ok ? 'info' : 'error')
+      if (res.ok) {
+        setIntegrationPreview((prev) => (prev && prev.teamId === team.teamId ? { ...prev, promoted: true } : prev))
+        refreshTeams()
+      }
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setIntegrationBusy(null)
+    }
+  }
+
   const deleteCurrentTeam = async (): Promise<void> => {
     if (!team || !hasBridge || deleting) return
     if (typeof teamBridge.teamDelete !== 'function') {
       pushToast('Team deletion is unavailable in this build.', 'error')
       return
     }
-    const ok = window.confirm(
-      `Delete team "${team.title}"?\n\nThis permanently removes its run metadata and board history.`
-    )
-    if (!ok) return
+    setConfirmAction(null)
     setDeleting(true)
     try {
       const targetId = team.teamId
@@ -263,11 +336,7 @@ export function AgentTerritory({ workspace, initialTeamId }: { workspace: Worksp
       pushToast('Clearing finished teams is unavailable in this build.', 'error')
       return
     }
-    const count = finishedTeams.length
-    const ok = window.confirm(
-      `Clear ${count} finished team${count === 1 ? '' : 's'} in this workspace?\n\nRunning teams will be kept.`
-    )
-    if (!ok) return
+    setConfirmAction(null)
     setDeleting(true)
     try {
       const res = await teamBridge.teamClearFinished(workspace)
@@ -331,29 +400,51 @@ export function AgentTerritory({ workspace, initialTeamId }: { workspace: Worksp
               ))}
             </select>
           )}
-          {team && (
-            <button
-              type="button"
-              className="cdx-terr__icon-btn cdx-terr__icon-btn--danger"
-              onClick={() => void deleteCurrentTeam()}
-              disabled={deleting}
-              title={`Delete "${team.title}"`}
-              aria-label={`Delete team ${team.title}`}
-            >
-              <Trash2 size={13} />
-            </button>
-          )}
-          {finishedTeams.length > 0 && (
-            <button
-              type="button"
-              className="cdx-terr__clear-btn"
-              onClick={() => void clearFinishedTeams()}
-              disabled={deleting}
-              title={`Clear ${finishedTeams.length} finished team${finishedTeams.length === 1 ? '' : 's'}`}
-            >
-              Clear finished ({finishedTeams.length})
-            </button>
-          )}
+          {team &&
+            (confirmAction === 'delete' ? (
+              <span className="cdx-terr__confirm-bar" role="alert">
+                <span>Delete team &amp; worktrees?</span>
+                <button type="button" className="cdx-terr__clear-btn" onClick={() => void deleteCurrentTeam()} disabled={deleting}>
+                  Confirm delete
+                </button>
+                <button type="button" className="cdx-team__btn" onClick={() => setConfirmAction(null)}>
+                  Cancel
+                </button>
+              </span>
+            ) : (
+              <button
+                type="button"
+                className="cdx-terr__icon-btn cdx-terr__icon-btn--danger"
+                onClick={() => setConfirmAction('delete')}
+                disabled={deleting}
+                title={`Delete "${team.title}"`}
+                aria-label={`Delete team ${team.title}`}
+              >
+                <Trash2 size={13} />
+              </button>
+            ))}
+          {finishedTeams.length > 0 &&
+            (confirmAction === 'clear' ? (
+              <span className="cdx-terr__confirm-bar" role="alert">
+                <span>Clear {finishedTeams.length} finished?</span>
+                <button type="button" className="cdx-terr__clear-btn" onClick={() => void clearFinishedTeams()} disabled={deleting}>
+                  Confirm clear
+                </button>
+                <button type="button" className="cdx-team__btn" onClick={() => setConfirmAction(null)}>
+                  Cancel
+                </button>
+              </span>
+            ) : (
+              <button
+                type="button"
+                className="cdx-terr__clear-btn"
+                onClick={() => setConfirmAction('clear')}
+                disabled={deleting}
+                title={`Clear ${finishedTeams.length} finished team${finishedTeams.length === 1 ? '' : 's'}`}
+              >
+                Clear finished ({finishedTeams.length})
+              </button>
+            ))}
         </div>
       </div>
 
@@ -403,18 +494,20 @@ export function AgentTerritory({ workspace, initialTeamId }: { workspace: Worksp
               )}
             </div>
 
-            {/* Collaborative Mode 9-Stage Pipeline Stepper */}
+            {/* Collaborative Mode 10-Phase Pipeline Stepper */}
             {isCollab && (
               <div className="cdx-terr__stepper" role="list" aria-label="Collaborative mode lifecycle">
                 {COLLAB_PHASES.map((step) => {
                   const curIdx = PHASE_ORDER[team.collabPhase ?? 'audit'] ?? 1
                   const stepIdx = PHASE_ORDER[step.id] ?? 1
                   const state =
-                    team.status === 'done' || stepIdx < curIdx
-                      ? 'done'
-                      : stepIdx === curIdx
-                        ? 'active'
-                        : 'upcoming'
+                    team.status === 'failed' && stepIdx === curIdx
+                      ? 'failed'
+                      : team.status === 'done' || stepIdx < curIdx
+                        ? 'done'
+                        : stepIdx === curIdx
+                          ? 'active'
+                          : 'upcoming'
                   return (
                     <div key={step.id} className={`cdx-terr__step cdx-terr__step--${state}`} role="listitem">
                       {state === 'done' ? <CheckCircle2 size={11} /> : state === 'active' ? <Clock size={11} /> : null}
@@ -441,17 +534,100 @@ export function AgentTerritory({ workspace, initialTeamId }: { workspace: Worksp
               {leadMember && <span className="cdx-terr__count--lead">★ Lead Worker: {leadMember.name}</span>}
             </div>
 
-            <div style={{ display: 'flex', gap: '8px' }}>
+            {isCollab &&
+              team.integrationBranch &&
+              (team.collabPhase === 'verify' || team.collabPhase === 'complete' || team.status === 'done') && (
+                <div className="cdx-terr__integrate">
+                  <div className="cdx-terr__integrate-head">
+                    <span className="cdx-terr__worktree">
+                      <GitBranch size={12} />
+                      <code>{team.integrationBranch}</code>
+                    </span>
+                    <div className="cdx-terr__integrate-actions">
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        onClick={() => void previewIntegration()}
+                        disabled={integrationBusy !== null}
+                      >
+                        {integrationBusy === 'preview' ? 'Checking…' : 'Preview Diff'}
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="solid"
+                        onClick={() => void promoteIntegration('merge')}
+                        disabled={integrationBusy !== null}
+                      >
+                        {integrationBusy === 'merge' ? 'Merging…' : 'Merge into Repo'}
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        onClick={() => void promoteIntegration('squash')}
+                        disabled={integrationBusy !== null}
+                      >
+                        {integrationBusy === 'squash' ? 'Applying…' : 'Squash & Stage'}
+                      </Button>
+                    </div>
+                  </div>
+                  {integrationPreview && integrationPreview.teamId === team.teamId && (
+                    <div className="cdx-terr__integrate-preview">
+                      <div className="cdx-terr__integrate-meta">
+                        <span>
+                          {integrationPreview.promoted
+                            ? 'Promoted into open repository'
+                            : `${integrationPreview.files.length} changed file${integrationPreview.files.length === 1 ? '' : 's'} vs HEAD`}
+                        </span>
+                        <button
+                          type="button"
+                          className="cdx-team__btn"
+                          onClick={() => setIntegrationPreview(null)}
+                        >
+                          Hide
+                        </button>
+                      </div>
+                      {integrationPreview.message && <div className="cdx-terr__muted">{integrationPreview.message}</div>}
+                      {integrationPreview.files.length > 0 && (
+                        <ul className="cdx-terr__integrate-files">
+                          {integrationPreview.files.slice(0, 25).map((f) => (
+                            <li key={`${f.status}:${f.path}`}>
+                              <span className="cdx-terr__board-kind">{f.status}</span>
+                              <code>{f.path}</code>
+                            </li>
+                          ))}
+                          {integrationPreview.files.length > 25 && (
+                            <li className="cdx-terr__muted">+{integrationPreview.files.length - 25} more files</li>
+                          )}
+                        </ul>
+                      )}
+                      {integrationPreview.stat && <pre className="cdx-terr__integrate-stat">{integrationPreview.stat}</pre>}
+                    </div>
+                  )}
+                </div>
+              )}
+
+            <div className="cdx-terr__actions">
               {resumable > 0 && (
                 <Button size="xs" variant="solid" onClick={() => void resumeAll()}>
                   Resume {resumable === team.members.length ? 'all agents' : `${resumable} stopped agent${resumable === 1 ? '' : 's'}`}
                 </Button>
               )}
-              {team.status === 'running' && (
-                <Button size="xs" variant="ghost" onClick={() => void stop()}>
-                  Stop team
-                </Button>
-              )}
+              {team.status === 'running' &&
+                (confirmAction === 'stop' ? (
+                  <span className="cdx-terr__confirm-bar" role="alert">
+                    <span>Stop all running agents? (Files stay intact)</span>
+                    <button type="button" className="cdx-terr__clear-btn" onClick={() => void stop()}>
+                      Confirm stop
+                    </button>
+                    <button type="button" className="cdx-team__btn" onClick={() => setConfirmAction(null)}>
+                      Cancel
+                    </button>
+                  </span>
+                ) : (
+                  <Button size="xs" variant="ghost" onClick={() => setConfirmAction('stop')}>
+                    Stop team
+                  </Button>
+                ))}
             </div>
           </section>
 
@@ -528,13 +704,14 @@ function CollabBoardView({
   onChannelChange: (c: 'all' | TeamBoardChannel) => void
   rawMarkdown: string
 }) {
+  const countFor = (id: TeamBoardChannel): number => team.board.filter((e) => e.channel === id).length
   const channels: ReadonlyArray<{ id: 'all' | TeamBoardChannel; label: string }> = [
     { id: 'all', label: `All (${team.board.length})` },
-    { id: 'council', label: '#council (Planners)' },
-    { id: 'review', label: '#review (Worker Votes)' },
-    { id: 'mobilize', label: '#mobilize (Join Requests)' },
-    { id: 'contracts', label: '#contracts (Interfaces)' },
-    { id: 'workroom', label: '#workroom (Execution)' }
+    { id: 'council', label: `#council (${countFor('council')})` },
+    { id: 'review', label: `#review (${countFor('review')})` },
+    { id: 'mobilize', label: `#mobilize (${countFor('mobilize')})` },
+    { id: 'contracts', label: `#contracts (${countFor('contracts')})` },
+    { id: 'workroom', label: `#workroom (${countFor('workroom')})` }
   ]
   const filtered = useMemo(
     () => (channel === 'all' ? team.board : team.board.filter((e) => e.channel === channel)),
@@ -556,9 +733,15 @@ function CollabBoardView({
         ))}
       </div>
       {filtered.length === 0 ? (
-        <div className="cdx-terr__doc">
-          <SafeMarkdown>{rawMarkdown || '_No messages in this channel yet._'}</SafeMarkdown>
-        </div>
+        channel !== 'all' ? (
+          <div className="cdx-terr__board-empty">
+            No messages in <code>#{channel}</code> yet.
+          </div>
+        ) : (
+          <div className="cdx-terr__doc">
+            <SafeMarkdown>{rawMarkdown || '_No messages on the board yet._'}</SafeMarkdown>
+          </div>
+        )
       ) : (
         <div className="cdx-terr__board-list">
           {filtered.map((e) => {

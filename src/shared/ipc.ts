@@ -231,8 +231,12 @@ export const IPC = {
   teamPrivateFiles: 'team:private-files',
   teamReadPrivate: 'team:read-private',
   teamFileDiff: 'team:file-diff',
+  teamIntegrationDiff: 'team:integration-diff',
+  teamPromoteIntegration: 'team:promote-integration',
   /** Push: a team changed (status, stage, board, files). */
   teamChanged: 'team:changed',
+  /** Push: a team was permanently deleted. */
+  teamDeleted: 'team:deleted',
   // per-workspace file store: list the workspace's central folder tree, and open
   // one of its files by path in the render pane (the right-side Files dock).
   workspaceFilesList: 'workspace:files-list',
@@ -1939,7 +1943,20 @@ export interface CodexaApi {
   teamPrivateFiles(teamId: string, agentId: string): Promise<import('./team').TeamPrivateFile[]>
   teamReadPrivate(teamId: string, agentId: string, rel: string): Promise<{ content: string; truncated: boolean } | null>
   teamFileDiff(teamId: string, agentId: string, path: string): Promise<{ path: string; before: string; after: string } | null>
+  teamIntegrationDiff(teamId: string): Promise<{
+    ok: boolean
+    branch: string
+    promoted: boolean
+    files: Array<{ status: string; path: string }>
+    stat: string
+    message?: string
+  }>
+  teamPromoteIntegration(
+    teamId: string,
+    mode?: 'merge' | 'squash'
+  ): Promise<{ ok: boolean; branch: string; message: string; filesChanged: number }>
   onTeamChanged(cb: (team: import('./team').TeamView) => void): Unsub
+  onTeamDeleted(cb: (payload: { teamId: string }) => void): Unsub
   /** List the per-workspace central file store (the workspace's dedicated data
    *  folder) as a tree — powers the right-side Files dock. Resolved server-side
    *  so the renderer never needs the absolute root. */

@@ -147,31 +147,54 @@ export function partitionRepositoryForCollab(input: {
 
   let areas: CollabAreaSpec[] = []
 
-  // 1. Honour caller-supplied disjoint areas when valid
+  // 1. Honour caller-supplied disjoint areas when valid (strictly enforce non-overlapping ownership)
   if (input.requestedAreas && input.requestedAreas.length > 0) {
     const usedIds = new Set<string>()
+    const claimedPatterns: string[] = []
+    const patPrefix = (p: string): string => (p === '*' || p === '**' ? '' : p.replace(/\/\*\*?$/, ''))
+    const overlaps = (a: string, b: string): boolean => {
+      const pa = patPrefix(a)
+      const pb = patPrefix(b)
+      if (pa === '' || pb === '') return true
+      return pa === pb || pa.startsWith(`${pb}/`) || pb.startsWith(`${pa}/`)
+    }
     const reqList = input.requestedAreas.slice(0, maxWorkers)
     for (const [idx, req] of reqList.entries()) {
       const name = (req.name ?? '').trim() || `worker-${idx + 1}`
       let areaId = `worker-${slug(name, 18)}`
       for (let k = 2; usedIds.has(areaId); k++) areaId = `worker-${slug(name, 18)}-${k}`
       usedIds.add(areaId)
-      const owns = (req.owns ?? [])
+      const rawOwns = (req.owns ?? [])
         .map((p) => normalizeOwnershipPath(String(p ?? '').trim()))
         .filter(Boolean)
+      // Reject overlapping patterns already claimed by an earlier worker (and reject wildcard ** on multi-worker teams)
+      const disjointOwns: string[] = []
+      for (const pat of rawOwns) {
+        if (reqList.length > 1 && (pat === '*' || pat === '**')) continue
+        if (claimedPatterns.some((prev) => overlaps(prev, pat))) continue
+        if (disjointOwns.some((prev) => overlaps(prev, pat))) continue
+        disjointOwns.push(pat)
+      }
+      let effectiveOwns: string[]
+      if (disjointOwns.length > 0) {
+        effectiveOwns = disjointOwns
+      } else if (reqList.length === 1) {
+        effectiveOwns = ['**']
+      } else {
+        let fallback = `${slug(name, 18)}/**`
+        for (let k = 2; claimedPatterns.some((prev) => overlaps(prev, fallback)); k++) {
+          fallback = `${slug(name, 18)}-${k}/**`
+        }
+        effectiveOwns = [fallback]
+      }
+      claimedPatterns.push(...effectiveOwns)
       const matched = files.filter((f) =>
-        owns.some((pat) => {
+        effectiveOwns.some((pat) => {
           if (pat === '*' || pat === '**') return true
           const prefix = pat.replace(/\/\*\*?$/, '')
           return f === prefix || f.startsWith(`${prefix}/`)
         })
       )
-      const effectiveOwns =
-        owns.length > 0
-          ? owns
-          : reqList.length === 1
-            ? ['**']
-            : [`${slug(name, 18)}/**`]
       areas.push({
         areaId,
         name,

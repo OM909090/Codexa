@@ -383,4 +383,291 @@ describe('Collaborative Mode (Code Workspace Only)', () => {
     expect(teamCss).toContain('overflow-y: auto')
     expect(teamCss).toContain('cdx-terr__goal--clamped')
   })
+
+  it('deduplicates overlapping ownership patterns and rejects wildcards across multi-area collaborative partitions', () => {
+    const res = partitionRepositoryForCollab({
+      projectRoot: project,
+      goal: 'Overlapping area request',
+      requestedAreas: [
+        { name: 'api', owns: ['src/api/**', 'src/shared/**'] },
+        { name: 'ui', owns: ['src/shared/**', 'src/ui/**', '**'] }
+      ]
+    })
+    expect(res.areas).toHaveLength(2)
+    expect(res.areas[0]!.owns).toContain('src/shared/**')
+    expect(res.areas[1]!.owns).not.toContain('src/shared/**')
+    expect(res.areas[1]!.owns).not.toContain('**')
+    expect(res.areas[1]!.owns).toContain('src/ui/**')
+  })
+
+  it('blocks collab_* tools outside collaborative teams and vetoes mobilize edits, hot-file edits, and read-only shell mutations', async () => {
+    const svc = new TeamService({
+      bus: bus as unknown as IEventBus,
+      orchestrator: fakeOrchestrator(bus, async (opts) => {
+        if (opts.prompt.includes('Audit your owned area')) {
+          expect(svc.vetCall(opts.taskId, 'run_command', { command: 'rm -rf src/api/routes.ts' })).toMatch(/read-only/i)
+          expect(svc.vetCall(opts.taskId, 'apply_patch', { path: 'src/api/routes.ts' })).toMatch(/read-only/i)
+          svc.collabSubmitDossier(opts.taskId, { summary: 'Audit done', keyFiles: ['src/api/routes.ts'] })
+          return 'end_turn'
+        }
+        if (opts.prompt.includes('Phase: COUNCIL')) {
+          svc.collabSubmitPlan(opts.taskId, {
+            items: [
+              { id: 'P1', title: 'API', areaOwnerId: 'worker-api', files: ['src/api/routes.ts'] },
+              { id: 'P2', title: 'UI', areaOwnerId: 'worker-ui', files: ['src/ui/App.tsx'] }
+            ]
+          })
+          return 'end_turn'
+        }
+        if (opts.prompt.includes('Phase: REVIEW')) {
+          svc.collabReviewPlan(opts.taskId, { vote: 'ACK', summary: 'ACK' })
+          return 'end_turn'
+        }
+        if (opts.prompt.includes('Phase: MOBILIZE')) {
+          // Edits must be vetoed during mobilize (only execute allows file writes)
+          expect(svc.vetCall(opts.taskId, 'write_file', { path: 'src/api/routes.ts' })).toMatch(/Phase 7 Execute/i)
+          svc.collabPublishContracts(opts.taskId, { interfacePack: 'export type OK = true' })
+          return 'end_turn'
+        }
+        if (opts.prompt.includes('Phase: EXECUTE')) {
+          if (opts.prompt.includes('worker-ui')) {
+            // Non-lead worker must be vetoed from editing hot file package.json without explicit declaration
+            expect(svc.vetCall(opts.taskId, 'edit_file', { path: 'package.json' })).toMatch(/hot\/shared file/i)
+          }
+          svc.collabWorkOrderReady(opts.taskId, { summary: 'Done' })
+          return 'end_turn'
+        }
+        if (opts.prompt.includes('Phase: VERIFY')) {
+          svc.collabSubmitVerdict(opts.taskId, { passed: true, summary: 'Verified' })
+          return 'end_turn'
+        }
+        return 'end_turn'
+      }),
+      session: fakeSessions(),
+      memory,
+      getProjectRoot: () => project,
+      homeDir: path.join(root, 'home'),
+      workspaceDir: () => path.join(root, 'ws'),
+      createWorktree: async () => ({ ok: false, message: 'no git' })
+    })
+
+    // Non-team parent runs must never be allowed to call collab_* worker/planner tools
+    expect(svc.allows('parent-unknown-run', 'collab_submit_plan')).toBe(false)
+    expect(svc.allows('parent-unknown-run', 'collab_submit_verdict')).toBe(false)
+
+    const res = await svc.launchCollaborative({
+      parentRunId: 'parent-vet-check',
+      memKey: 'code#ws:code-parent',
+      workspace: 'code',
+      title: 'Guard Check',
+      goal: 'Verify read-only and hot-file vetoes',
+      wait: true,
+      agents: [
+        { name: 'api', role: 'API', task: 'Audit API', owns: ['src/api/**'] },
+        { name: 'ui', role: 'UI', task: 'Audit UI', owns: ['src/ui/**'] }
+      ]
+    })
+    expect(res.ok).toBe(true)
+  })
+
+  it('fails the collaborative run cleanly (never vacuously VERIFIED) if every worker fails during Audit', async () => {
+    const svc = new TeamService({
+      bus: bus as unknown as IEventBus,
+      orchestrator: fakeOrchestrator(bus, async () => 'error'),
+      session: fakeSessions(),
+      memory,
+      getProjectRoot: () => project,
+      homeDir: path.join(root, 'home'),
+      workspaceDir: () => path.join(root, 'ws')
+    })
+
+    const res = await svc.launchCollaborative({
+      parentRunId: 'parent-all-fail',
+      memKey: 'code#ws:code-parent',
+      workspace: 'code',
+      title: 'All Fail Audit',
+      goal: 'Fail all workers',
+      wait: true,
+      agents: [{ name: 'api', role: 'API', task: 'Audit API', owns: ['src/api/**'] }]
+    })
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    expect(res.team.status).toBe('failed')
+    expect(res.team.verifierVerdict?.passed).toBe(false)
+  })
+
+  it('routes collab_escalate during Execute to the Chair Planner and resumes Lead Worker with Chair guidance', async () => {
+    let escalated = false
+    let chairAnswered = false
+    let leadReceivedGuidance = false
+    const svc = new TeamService({
+      bus: bus as unknown as IEventBus,
+      orchestrator: fakeOrchestrator(bus, async (opts) => {
+        if (opts.prompt.includes('Audit your owned area')) {
+          svc.collabSubmitDossier(opts.taskId, { summary: 'Audit done', keyFiles: ['src/api/routes.ts'] })
+          return 'end_turn'
+        }
+        if (opts.prompt.includes('Phase: COUNCIL')) {
+          svc.collabSubmitPlan(opts.taskId, {
+            items: [{ id: 'P1', title: 'API', areaOwnerId: 'worker-api', files: ['src/api/routes.ts'] }]
+          })
+          return 'end_turn'
+        }
+        if (opts.prompt.includes('Phase: REVIEW')) {
+          svc.collabReviewPlan(opts.taskId, { vote: 'ACK', summary: 'ACK' })
+          return 'end_turn'
+        }
+        if (opts.prompt.includes('Phase: MOBILIZE')) {
+          svc.collabPublishContracts(opts.taskId, { interfacePack: 'export type Spec = { ok: boolean }' })
+          return 'end_turn'
+        }
+        if (opts.prompt.includes('Escalation from')) {
+          chairAnswered = true
+          svc.memberPost(opts.taskId, {
+            to: 'worker-api',
+            kind: 'decision',
+            channel: 'workroom',
+            text: 'Chair guidance: keep Spec backwards-compatible.'
+          })
+          return 'end_turn'
+        }
+        if (opts.prompt.includes('Phase: EXECUTE')) {
+          if (!escalated) {
+            escalated = true
+            svc.collabEscalate(opts.taskId, {
+              reason: 'Need Chair decision on backwards-compatibility of Spec.',
+              affectedFiles: ['src/api/routes.ts']
+            })
+            return 'end_turn'
+          }
+          if (opts.prompt.includes('backwards-compatible')) {
+            leadReceivedGuidance = true
+          }
+          svc.collabWorkOrderReady(opts.taskId, { summary: 'Completed with Chair guidance.' })
+          return 'end_turn'
+        }
+        if (opts.prompt.includes('Phase: VERIFY')) {
+          svc.collabSubmitVerdict(opts.taskId, { passed: true, summary: 'Verified after escalation.' })
+          return 'end_turn'
+        }
+        return 'end_turn'
+      }),
+      session: fakeSessions(),
+      memory,
+      getProjectRoot: () => project,
+      homeDir: path.join(root, 'home'),
+      workspaceDir: () => path.join(root, 'ws'),
+      createWorktree: async () => ({ ok: false, message: 'no git' })
+    })
+
+    const res = await svc.launchCollaborative({
+      parentRunId: 'parent-escalate',
+      memKey: 'code#ws:code-parent',
+      workspace: 'code',
+      title: 'Escalation Flow',
+      goal: 'Verify Chair escalation during Execute',
+      wait: true,
+      agents: [{ name: 'api', role: 'API', task: 'Audit API', owns: ['src/api/**'] }]
+    })
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    expect(chairAnswered).toBe(true)
+    expect(leadReceivedGuidance).toBe(true)
+    expect(res.team.status).toBe('done')
+  })
+
+  it('enforces multi-squad Council barrier so Squad Planners post briefs before Chair synthesizes Draft Plan v1', async () => {
+    const councilOrder: string[] = []
+    const svc = new TeamService({
+      bus: bus as unknown as IEventBus,
+      orchestrator: fakeOrchestrator(bus, async (opts) => {
+        if (opts.prompt.includes('Audit your owned area')) {
+          svc.collabSubmitDossier(opts.taskId, { summary: 'Audit done', keyFiles: ['src/api/routes.ts'] })
+          return 'end_turn'
+        }
+        if (opts.prompt.includes('Phase: COUNCIL')) {
+          if (opts.prompt.includes('As Council Chair')) {
+            councilOrder.push('chair')
+            svc.collabSubmitPlan(opts.taskId, {
+              items: [{ id: 'P1', title: 'Mod1', areaOwnerId: 'worker-m1', files: ['src/m1/a.ts'] }]
+            })
+          } else {
+            councilOrder.push('squad-planner')
+            svc.memberPost(opts.taskId, {
+              to: 'planner-chair',
+              kind: 'plan_draft',
+              channel: 'council',
+              text: 'Squad 2 brief ready.'
+            })
+          }
+          return 'end_turn'
+        }
+        if (opts.prompt.includes('Phase: REVIEW')) {
+          svc.collabReviewPlan(opts.taskId, { vote: 'ACK', summary: 'ACK' })
+          return 'end_turn'
+        }
+        if (opts.prompt.includes('Phase: MOBILIZE')) {
+          svc.collabPublishContracts(opts.taskId, { interfacePack: 'export type MultiSquad = 1' })
+          return 'end_turn'
+        }
+        if (opts.prompt.includes('Phase: EXECUTE')) {
+          svc.collabWorkOrderReady(opts.taskId, { summary: 'Done' })
+          return 'end_turn'
+        }
+        if (opts.prompt.includes('Phase: VERIFY')) {
+          svc.collabSubmitVerdict(opts.taskId, { passed: true, summary: 'Verified' })
+          return 'end_turn'
+        }
+        return 'end_turn'
+      }),
+      session: fakeSessions(),
+      memory,
+      getProjectRoot: () => project,
+      homeDir: path.join(root, 'home'),
+      workspaceDir: () => path.join(root, 'ws'),
+      maxParallel: () => 6,
+      createWorktree: async () => ({ ok: false, message: 'no git' })
+    })
+
+    const agents = Array.from({ length: 6 }, (_, i) => ({
+      name: `m${i + 1}`,
+      role: `Mod ${i + 1}`,
+      task: `Audit m${i + 1}`,
+      owns: [`src/m${i + 1}/**`]
+    }))
+    const res = await svc.launchCollaborative({
+      parentRunId: 'parent-multi-squad',
+      memKey: 'code#ws:code-parent',
+      workspace: 'code',
+      title: 'Multi Squad Council',
+      goal: 'Test multi-squad barrier',
+      wait: true,
+      agents
+    })
+    expect(res.ok).toBe(true)
+    expect(councilOrder).toEqual(['squad-planner', 'chair'])
+  })
+
+  it('wires empty-channel board state, inline confirmations (no window.confirm), integration promotion controls, holding drill-in status, and team:deleted IPC fanout', () => {
+    const territory = src('../renderer/main/views/team/AgentTerritory.tsx')
+    expect(territory).not.toContain('window.confirm')
+    expect(territory).toContain('cdx-terr__board-empty')
+    expect(territory).toContain('Preview Diff')
+    expect(territory).toContain('Merge into Repo')
+    expect(territory).toContain('Squash & Stage')
+    expect(territory).toContain('1–2. Audit & Hold')
+    expect(territory).toContain('10. Complete')
+
+    const drillIn = src('../renderer/main/views/team/SubagentDrillIn.tsx')
+    expect(drillIn).toContain("case 'holding':")
+
+    const fanout = src('../main/core/RendererFanout.ts')
+    expect(fanout).toContain("['team:deleted', IPC.teamDeleted]")
+
+    const ipcShared = src('../shared/ipc.ts')
+    expect(ipcShared).toContain("teamDeleted: 'team:deleted'")
+    expect(ipcShared).toContain("teamIntegrationDiff: 'team:integration-diff'")
+    expect(ipcShared).toContain("teamPromoteIntegration: 'team:promote-integration'")
+  })
 })
+

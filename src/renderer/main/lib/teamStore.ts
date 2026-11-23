@@ -81,11 +81,8 @@ function ensureLoaded(): void {
       teams.set(team.teamId, team)
       publish()
     })
-    const maybeDeleted = (
-      codexa as unknown as { onTeamDeleted?: (cb: (payload: { teamId: string }) => void) => () => void }
-    ).onTeamDeleted
-    if (typeof maybeDeleted === 'function') {
-      maybeDeleted((payload) => {
+    if (typeof codexa.onTeamDeleted === 'function') {
+      codexa.onTeamDeleted((payload) => {
         if (payload?.teamId) removeTeamFromStore(payload.teamId)
       })
     }

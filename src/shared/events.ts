@@ -239,6 +239,11 @@ export interface BusEvents {
    */
   'team:changed': (payload: import('./team').TeamSummary) => void
   /**
+   * A subagent team was permanently deleted. Forwarded so every renderer window
+   * removes it from its live team store without waiting for a manual refresh.
+   */
+  'team:deleted': (payload: { teamId: string }) => void
+  /**
    * The set of commands running in the BACKGROUND changed (one was handed over
    * after its timeout, finished, or was terminated). The renderer keeps a
    * compact strip of them above the composer.

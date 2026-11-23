@@ -55,6 +55,7 @@ const FORWARDS: ReadonlyArray<readonly [BusEventName, string]> = [
   ['file:changed', IPC.fileChanged],
   ['git:changed', IPC.gitChanged],
   ['team:changed', IPC.teamChanged],
+  ['team:deleted', IPC.teamDeleted],
   ['background:changed', IPC.backgroundChanged],
   ['whiteboard:changed', IPC.whiteboardChanged],
   ['whiteboard:draw', IPC.whiteboardDraw]
