@@ -29,6 +29,7 @@ import {
 } from './volatileBudget'
 import { isTrivialTurn } from './triviality'
 import { clampCalibration } from './contextLedger'
+import { isExplicitSkillBlock } from '../../marketplace/skillIndex'
 import { embedQueryWithin, QUERY_EMBED_DEADLINE_MS } from '../../memory/embedding/embedWithin'
 import {
   MAIN_AGENT_ID,
@@ -813,7 +814,7 @@ export class ContextAssembler {
         { kind: 'memorybook', text: memoryBookBlock },
         { kind: 'knowledge', text: knowledgeBlock },
         { kind: 'profile', text: profileBlock },
-        { kind: 'skill', text: skillBlock },
+        { kind: 'skill', text: skillBlock, guaranteed: isExplicitSkillBlock(skillBlock) },
         { kind: 'experience', text: experienceBlock },
         { kind: 'recipe', text: recipeBlock }
       ]

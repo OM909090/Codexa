@@ -253,6 +253,11 @@ HOW: find_skills in your own words → load_skill the best match → FOLLOW it. 
 would break what the owner asked for, say so rather than ignore it. Load one, never a blend. If no skill
 covers the work, name in one short clause what you checked, so the owner sees the library was consulted.
 
+SLASH-INVOKED SKILLS & DECKS: when the user's message includes a \`/skill-name\` or \`/category_name\` reference,
+that is an explicit request to use that skill or category skill deck. Check the "User-invoked skills" section
+in your skill context and call \`load_skill\` on the named skill (or the relevant skill(s) listed in that
+category deck — in parallel if more than one applies) FIRST before doing anything else.
+
 NO INSTALLED SKILL FITS? GO TO THE MARKETPLACE — a miss in your own library is not the end of the search.
 Call load_tools(groups:["skills"]) once, then search_skill_marketplace("<the capability>") to query the LIVE
 public catalog — it holds playbooks for domains you have nothing installed for: trading and finance, a niche

@@ -3,6 +3,8 @@ import {
   useRef,
   useState,
   useEffect,
+  useMemo,
+  useCallback,
   type KeyboardEvent,
   type ReactNode,
   type DragEvent,
@@ -39,6 +41,7 @@ import { pushToast } from './Toast'
 import { useFullAccess } from '../hooks/useFullAccess'
 import { usePromptHistory } from '../hooks/usePromptHistory'
 import { useDictation } from '../hooks/useDictation'
+import { useInstalledSkills } from '../hooks/useInstalledSkills'
 import { clipBus } from '../lib/clipBus'
 import { composerSeed } from '../lib/composerSeed'
 import { attachmentReadPlan } from '../lib/attachmentPlan'
@@ -51,9 +54,17 @@ import {
   MAX_TEXT_CHARS,
   MAX_TOTAL_ATTACHMENT_BYTES
 } from '@shared/attachmentLimits'
+import {
+  applySlashSelection,
+  detectSlashQuery,
+  filterSlashSuggestions,
+  type SlashFilterMode,
+  type SlashSuggestionItem
+} from '@shared/skillSlash'
 import { ImageMarkerModal } from './ImageMarkerModal'
 import { Spokes } from './Spokes'
 import { ComposerGitPicker, type ComposerGitPickerProps } from './ComposerGitPicker'
+import { SkillSlashMenu } from './SkillSlashMenu'
 import { joinDictated } from '../lib/dictationText'
 import './Composer.css'
 
@@ -247,15 +258,23 @@ export function Composer({
   gitTarget
 }: ComposerProps) {
   const [value, setValue] = useState('')
+  const [caret, setCaret] = useState(0)
+  const [dismissedSlashStart, setDismissedSlashStart] = useState<number | null>(null)
+  const [slashIndex, setSlashIndex] = useState(0)
+  const [slashFilter, setSlashFilter] = useState<SlashFilterMode>('all')
+  const [slashMenuStyle, setSlashMenuStyle] = useState<CSSProperties | undefined>(undefined)
   const dictationBase = useRef('')
   const dictation = useDictation({
     onCommit: (text) => {
-      setValue(joinDictated(dictationBase.current, text))
+      const next = joinDictated(dictationBase.current, text)
+      setValue(next)
+      setCaret(next.length)
       ref.current?.focus()
     }
   })
   const promptHistory = usePromptHistory(workspace ?? 'global')
   const { full: fullAccess, toggle: toggleFullAccess } = useFullAccess(workspace)
+  const { catalog: skillCatalog, loading: skillsLoading } = useInstalledSkills(workspace)
   const [codeMode, setCodeMode] = useState<CodeExecMode>(loadCodeMode)
   const [modelOpen, setModelOpen] = useState(false)
   const [accessOpen, setAccessOpen] = useState(false)
@@ -268,11 +287,112 @@ export function Composer({
   const [previewPaste, setPreviewPaste] = useState<string | null>(null)
   const [pasteCopied, setPasteCopied] = useState(false)
   const ref = useRef<HTMLTextAreaElement>(null)
+  const shaftRef = useRef<HTMLDivElement>(null)
   const fileRef = useRef<HTMLInputElement>(null)
   const submittingRef = useRef(false)
   const modelBtnRef = useRef<HTMLButtonElement>(null)
   const accessBtnRef = useRef<HTMLButtonElement>(null)
   const uploadTimersRef = useRef<Map<string, ReturnType<typeof setInterval>>>(new Map())
+
+  const slashMatch = useMemo(() => detectSlashQuery(value, caret), [value, caret])
+  const slashOpen = slashMatch !== null && dismissedSlashStart !== slashMatch.start
+  const slashItems = useMemo(
+    () => (slashOpen && slashMatch ? filterSlashSuggestions(skillCatalog, slashMatch.fragment, slashFilter) : []),
+    [slashOpen, slashMatch, skillCatalog, slashFilter]
+  )
+  const clampedSlashIndex = slashItems.length > 0 ? Math.min(slashIndex, slashItems.length - 1) : 0
+
+  const updateSlashMenuPos = useCallback((): void => {
+    const el = shaftRef.current
+    if (!el) return
+    const r = el.getBoundingClientRect()
+    const maxW = Math.min(520, window.innerWidth - 16)
+    const width = Math.max(Math.min(r.width, maxW), Math.min(280, window.innerWidth - 16))
+    const left = Math.max(8, Math.min(r.left, window.innerWidth - width - 8))
+    const spaceAbove = r.top - 12
+    const spaceBelow = window.innerHeight - r.bottom - 12
+    const openBelow = spaceAbove < 220 && spaceBelow > spaceAbove
+    setSlashMenuStyle(
+      openBelow
+        ? {
+            position: 'fixed',
+            left,
+            top: Math.max(8, r.bottom + 8),
+            bottom: 'auto',
+            right: 'auto',
+            width
+          }
+        : {
+            position: 'fixed',
+            left,
+            bottom: Math.max(8, window.innerHeight - r.top + 8),
+            top: 'auto',
+            right: 'auto',
+            width
+          }
+    )
+  }, [])
+
+  useEffect(() => {
+    if (dismissedSlashStart !== null && (!slashMatch || slashMatch.start !== dismissedSlashStart)) {
+      setDismissedSlashStart(null)
+    }
+  }, [slashMatch, dismissedSlashStart])
+
+  useEffect(() => {
+    setSlashIndex(0)
+  }, [slashMatch?.fragment, slashFilter, slashOpen])
+
+  useEffect(() => {
+    if (!slashOpen) {
+      setSlashFilter('all')
+      return
+    }
+    setModelOpen(false)
+    setAccessOpen(false)
+  }, [slashOpen])
+
+  useEffect(() => {
+    if (!slashOpen || !slashMatch) return
+    const slashStart = slashMatch.start
+    const onDown = (e: MouseEvent): void => {
+      const t = e.target as HTMLElement | null
+      if (t?.closest('.cdx-slash-menu') || t?.closest('.cdx-composer__shaft')) return
+      setDismissedSlashStart(slashStart)
+    }
+    const onResize = (): void => updateSlashMenuPos()
+    const onScroll = (e: Event): void => {
+      const t = e.target as HTMLElement | null
+      if (t?.closest?.('.cdx-slash-menu')) return
+      updateSlashMenuPos()
+    }
+    document.addEventListener('mousedown', onDown)
+    window.addEventListener('resize', onResize)
+    window.addEventListener('scroll', onScroll, true)
+    return () => {
+      document.removeEventListener('mousedown', onDown)
+      window.removeEventListener('resize', onResize)
+      window.removeEventListener('scroll', onScroll, true)
+    }
+  }, [slashOpen, slashMatch, updateSlashMenuPos])
+
+  const selectSlashItem = useCallback(
+    (item: SlashSuggestionItem): void => {
+      if (!slashMatch) return
+      const { nextText, nextCaret } = applySlashSelection(value, slashMatch, item.slug)
+      setValue(nextText)
+      setCaret(nextCaret)
+      setDismissedSlashStart(null)
+      promptHistory.noteEdit()
+      requestAnimationFrame(() => {
+        const el = ref.current
+        if (!el) return
+        el.focus()
+        el.setSelectionRange(nextCaret, nextCaret)
+      })
+    },
+    [slashMatch, value, promptHistory]
+  )
 
   const selectCodeMode = (next: CodeExecMode): void => {
     setCodeMode(next)
@@ -309,6 +429,7 @@ export function Composer({
 
   const toggleModel = (): void => {
     setAccessOpen(false)
+    if (slashMatch) setDismissedSlashStart(slashMatch.start)
     setModelOpen((v) => {
       const next = !v
       if (next) {
@@ -321,6 +442,7 @@ export function Composer({
 
   const toggleAccessMenu = (): void => {
     setModelOpen(false)
+    if (slashMatch) setDismissedSlashStart(slashMatch.start)
     setAccessOpen((v) => {
       const next = !v
       if (next) {
@@ -387,6 +509,11 @@ export function Composer({
     el.style.height = `${h}px`
     setExpanded((cur) => (compact ? cur || h > 52 : h > 34))
   }, [value, compact])
+
+  useLayoutEffect(() => {
+    if (!slashOpen) return
+    updateSlashMenuPos()
+  }, [slashOpen, value, expanded, attachments.length, updateSlashMenuPos])
 
   const attachmentsRef = useRef(attachments)
   useEffect(() => {
@@ -639,6 +766,8 @@ export function Composer({
       ...(workspace === 'code' ? { mode: codeMode } : {})
     }
     setValue('')
+    setCaret(0)
+    setDismissedSlashStart(null)
     if (staged.length > 0) {
       void Promise.all(staged.map(readAttachment))
         .then((read) => {
@@ -673,6 +802,29 @@ export function Composer({
   }
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (slashOpen && slashMatch && !e.nativeEvent.isComposing) {
+      if (e.key === 'ArrowDown' && slashItems.length > 0) {
+        e.preventDefault()
+        setSlashIndex((i) => (i + 1) % slashItems.length)
+        return
+      }
+      if (e.key === 'ArrowUp' && slashItems.length > 0) {
+        e.preventDefault()
+        setSlashIndex((i) => (i - 1 + slashItems.length) % slashItems.length)
+        return
+      }
+      if ((e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) && slashItems.length > 0) {
+        e.preventDefault()
+        const picked = slashItems[clampedSlashIndex]
+        if (picked) selectSlashItem(picked)
+        return
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        setDismissedSlashStart(slashMatch.start)
+        return
+      }
+    }
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault()
       submit()
@@ -890,7 +1042,7 @@ export function Composer({
         </div>
       )}
 
-      <div className="cdx-composer__shaft">
+      <div ref={shaftRef} className="cdx-composer__shaft">
         {attachments.length > 0 && (
           <div className="cdx-composer__attachments cdx-composer__attachments--in-shaft" role="list" aria-label="Attachments">
             {attachments.map((a) =>
@@ -1017,12 +1169,20 @@ export function Composer({
                     : placeholder
             }
             onChange={(e) => {
-              setValue(e.target.value)
+              const nextVal = e.target.value
+              setValue(nextVal)
+              setCaret(e.target.selectionStart ?? nextVal.length)
               promptHistory.noteEdit()
             }}
+            onClick={(e) => setCaret(e.currentTarget.selectionStart ?? e.currentTarget.value.length)}
+            onSelect={(e) => setCaret(e.currentTarget.selectionStart ?? e.currentTarget.value.length)}
+            onKeyUp={(e) => setCaret(e.currentTarget.selectionStart ?? e.currentTarget.value.length)}
             onKeyDown={onKeyDown}
             onPaste={onPaste}
             aria-label="Message"
+            aria-autocomplete="list"
+            aria-expanded={slashOpen}
+            aria-activedescendant={slashOpen && slashItems.length > 0 ? `cdx-slash-opt-${clampedSlashIndex}` : undefined}
           />
         </div>
 
@@ -1352,6 +1512,20 @@ export function Composer({
           </div>,
           document.body
         )}
+      <SkillSlashMenu
+        open={slashOpen}
+        query={slashMatch?.fragment ?? ''}
+        items={slashItems}
+        totalCategories={skillCatalog.categories.length}
+        totalSkills={skillCatalog.skills.length}
+        activeIndex={clampedSlashIndex}
+        filterMode={slashFilter}
+        loading={skillsLoading}
+        style={slashMenuStyle}
+        onSelect={selectSlashItem}
+        onHoverIndex={setSlashIndex}
+        onFilterChange={setSlashFilter}
+      />
     </div>
   )
 }

@@ -91,6 +91,11 @@ export interface VolatileBlock {
    * the same as {@link text}. Defaults to `text`.
    */
   rendered?: string
+  /**
+   * When true, this block is guaranteed admission for this turn even when the
+   * volatile budget is tight (e.g. a user-invoked `/skill` or `/category` deck).
+   */
+  guaranteed?: boolean
 }
 
 /**
@@ -383,7 +388,7 @@ export function budgetVolatileBlocks(
     // (owner + a token-capped memory slice), so force-including it cannot bloat
     // the prompt. It is priority-1, so it is also processed first and lower
     // blocks simply budget against the remainder.
-    if (GUARANTEED_BLOCKS.has(block.kind)) {
+    if (GUARANTEED_BLOCKS.has(block.kind) || block.guaranteed) {
       admitted.add(block.kind)
       spent += cost
       continue

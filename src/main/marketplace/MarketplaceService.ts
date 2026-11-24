@@ -15,8 +15,10 @@ import {
 import { reportError } from '../core/ErrorReporter'
 import { ClawHubClient, friendlyError } from './ClawHubClient'
 import { buildSkillSpec, deriveSummary, parseSkillDoc, sanitizeSkillBody } from './skillDoc'
+import { normalizeSlashKey } from '@shared/skillSlash'
 import {
   rankSkills,
+  renderCategoryDeck,
   renderSearchResults,
   renderSkillIndex,
   type SkillEntry
@@ -423,35 +425,66 @@ export class MarketplaceService implements IMarketplaceService {
     return renderSkillIndex(entries, prompt ?? '')
   }
 
-  /** TIER 1 — ranked search over installed skill metadata. */
+  /** TIER 1 — ranked search over installed skill metadata (also resolves exact `/category` decks). */
   findSkills(workspace: WorkspaceId, query: string, limit = 8): string {
     const entries = this.entriesFor(workspace)
     if (entries.length === 0) return 'No skills are installed.'
+    const normQuery = normalizeSlashKey(query)
+    if (normQuery) {
+      const deckMembers = entries
+        .filter((e) => normalizeSlashKey(e.category) === normQuery)
+        .sort((a, b) => a.name.localeCompare(b.name))
+      if (deckMembers.length > 0) {
+        return renderCategoryDeck(deckMembers[0]!.category, deckMembers)
+      }
+    }
     return renderSearchResults(rankSkills(entries, query, limit), query)
   }
 
   /**
    * TIER 2 — the full body of ONE skill, loaded on demand.
    *
-   * Matching is exact-then-fuzzy on the name so the agent can pass what it saw in
-   * the index. The body is sanitized of role-directive/injection lines and wrapped
-   * in untrusted-data framing, because this text originates from a third-party
+   * Matching is exact-then-normalized-then-fuzzy on the name (stripping any
+   * leading `/` and treating `-`/`_`/spaces equivalently) so the agent can pass
+   * what it saw in the index or in a user `/skill` invocation. If no single skill
+   * matches but a category deck matches (e.g. `load_skill("/marketing")`), returns
+   * the full deck listing (or loads the sole skill directly when the deck has 1).
+   * The body is sanitized of role-directive/injection lines and wrapped in
+   * untrusted-data framing, because this text originates from a third-party
    * library and reaches an agent holding shell and file tools.
    */
   loadSkill(workspace: WorkspaceId, name: string): string {
-    const wanted = (name ?? '').trim().toLowerCase()
+    const raw = (name ?? '').trim().replace(/^\/+/, '')
+    const wanted = raw.toLowerCase()
+    const normWanted = normalizeSlashKey(raw)
     if (!wanted) return 'Provide the name of the skill to load.'
     const entries = this.entriesFor(workspace)
     const match =
       entries.find((e) => e.name.toLowerCase() === wanted) ??
+      (normWanted ? entries.find((e) => normalizeSlashKey(e.name) === normWanted) : undefined) ??
       entries.find((e) => e.id.toLowerCase().endsWith(wanted)) ??
       entries.find((e) => e.name.toLowerCase().includes(wanted))
     if (!match) {
-      const near = rankSkills(entries, name, 5)
+      if (normWanted) {
+        const deckMembers = entries
+          .filter((e) => normalizeSlashKey(e.category) === normWanted)
+          .sort((a, b) => a.name.localeCompare(b.name))
+        if (deckMembers.length === 1) {
+          return this.renderLoadedSkill(deckMembers[0]!)
+        }
+        if (deckMembers.length > 1) {
+          return renderCategoryDeck(deckMembers[0]!.category, deckMembers)
+        }
+      }
+      const near = rankSkills(entries, raw, 5)
         .map((h) => h.entry.name)
         .join(', ')
       return `No installed skill named "${name}".${near ? ` Closest matches: ${near}.` : ''}`
     }
+    return this.renderLoadedSkill(match)
+  }
+
+  private renderLoadedSkill(match: SkillEntry): string {
     const rec = this.store?.get(match.id)
     const body = sanitizeSkillBody(rec ? resolveSkillBody({ body: this.store?.getBody(match.id), install: rec.install }) : '')
     if (!body) return `Skill "${match.name}" has no readable content.`
