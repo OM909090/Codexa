@@ -224,7 +224,7 @@ export class PathValidator {
    * is inside a granted root and outside every protected path. Returns the safe
    * resolved path or throws.
    */
-  validate(p: string): string {
+  validate(p: string, opts?: { checkSensitiveFilename?: boolean }): string {
     // --- Pre-resolution checks ---
     if (p.includes('\0')) {
       this.deny(p, 'null byte in path')
@@ -262,7 +262,8 @@ export class PathValidator {
     }
 
     // Sensitive filename check (secrets that may live inside project roots).
-    if (this.sensitiveFilenameChecks && this.isSensitiveFilename(resolved)) {
+    const checkSensitive = opts?.checkSensitiveFilename ?? this.sensitiveFilenameChecks
+    if (checkSensitive && this.isSensitiveFilename(resolved)) {
       this.deny(resolved, 'file matches a sensitive credential pattern')
     }
 
@@ -275,13 +276,7 @@ export class PathValidator {
    * but content access would still be blocked.
    */
   validateForListing(p: string): string {
-    const prev = this.sensitiveFilenameChecks
-    this.sensitiveFilenameChecks = false
-    try {
-      return this.validate(p)
-    } finally {
-      this.sensitiveFilenameChecks = prev
-    }
+    return this.validate(p, { checkSensitiveFilename: false })
   }
 
   /**

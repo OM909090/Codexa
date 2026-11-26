@@ -204,7 +204,7 @@ describe('launchGuidanceFor — the per-workspace launch answer', () => {
   it('tells the code workspace it can launch a team: load the tool first, and split only independent work', () => {
     const g = launchGuidanceFor('code')
     expect(g).toMatch(/spawn_subagents/)
-    expect(g).toMatch(/load_tools\(groups:\["extras"\]\)/)
+    expect(g).toMatch(/load_tools\(groups:\["team"\]\)/)
     expect(g).toMatch(/ONLY when the work splits into independent parts/)
     expect(g).toMatch(/Default to doing the work yourself/)
   })
@@ -329,9 +329,9 @@ describe('composed system prompt ??? the guidance actually reaches the model', (
       agentPrivateDir: '/home/om/.codexa/workspaces/assistant/sessions/assistant/agents/main',
       agentSharedDir: '/home/om/.codexa/workspaces/assistant/sessions/assistant/shared'
     })
-    // assistant launches teams with spawn_subagents, and the extras group loads first.
+    // assistant launches teams with spawn_subagents, and the team group loads first.
     expect(stable).toMatch(/spawn_subagents/)
-    expect(stable).toMatch(/load_tools\(groups:\["extras"\]\)/)
+    expect(stable).toMatch(/load_tools\(groups:\["team"\]\)/)
     expect(stable).toContain('/workspaces/assistant/')
   })
 })

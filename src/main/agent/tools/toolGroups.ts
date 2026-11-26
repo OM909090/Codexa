@@ -30,6 +30,8 @@ export type LazyGroupId =
   | 'computer'
   | 'video'
   | 'documents'
+  | 'team'
+  | 'memory'
   | 'extras'
   | 'skills'
   | 'mcp'
@@ -47,7 +49,9 @@ export const LAZY_GROUPS: ReadonlyArray<{ id: LazyGroupId; label: string; summar
   { id: 'computer', label: 'desktop apps', summary: 'native desktop control in the background (Cua Driver) — computer_use_start, then mcp__cua-driver__*' },
   { id: 'video', label: 'Remotion renders', summary: 'Remotion motion-graphics renders — remotion_start, then mcp__remotion-studio__*' },
   { id: 'documents', label: 'PDF/DOCX, whiteboard, artifacts', summary: 'create/read PDF and DOCX, the whiteboard, shared artifacts' },
-  { id: 'extras', label: 'scheduling, issue reports', summary: 'schedule_wake, report_issue' },
+  { id: 'team', label: 'subagent teams', summary: 'spawn_subagents, launch_collaborative_team, check/message/resume/stop_subagents' },
+  { id: 'memory', label: 'memory library curation', summary: 'create_book, add_chapter, supersede_fact, open/review/resolve_branch, restructure_chapter' },
+  { id: 'extras', label: 'scheduling, speech, calls, issue reports', summary: 'schedule_wake, report_issue, transcribe_audio, synthesize_speech, request_human_voice_call, verify_knowledge' },
   { id: 'skills', label: 'skill marketplace', summary: 'install NEW skills — search_skill_marketplace, install_marketplace_skill, discover_skill_repos, install_skill_repo' },
   { id: 'mcp', label: 'MCP servers', summary: 'configured MCP server tools, and discover/inspect/install_mcp_server' }
 ]
@@ -106,28 +110,51 @@ const SKILL_GROWTH_TOOLS: ReadonlySet<string> = new Set([
 ])
 
 /**
+ * Subagent & Collaborative Team orchestration controls — separated from `extras`
+ * so Collaborative Mode activates ONLY team orchestration while keeping the
+ * thin-orchestrator tool catalog lean (never dumping scheduling/speech/call tools).
+ */
+const TEAM_TOOLS: ReadonlySet<string> = new Set([
+  'spawn_subagents',
+  'launch_collaborative_team',
+  'check_subagents',
+  'message_subagents',
+  'resume_subagents',
+  'stop_subagents'
+])
+
+/**
+ * Structural Memory Library librarian tools. Everyday recall and filing
+ * (`search_memory`, `read_memory_book`, `remember_fact`, `update_notes`,
+ * `get_source`, `search_knowledge`) remain CORE; structural book/chapter/branch
+ * edits load on demand so they do not tax every ReAct step across all workspaces
+ * and subagents.
+ */
+const MEMORY_ADMIN_TOOLS: ReadonlySet<string> = new Set([
+  'create_book',
+  'add_chapter',
+  'supersede_fact',
+  'open_branch',
+  'review_branches',
+  'resolve_branch',
+  'restructure_chapter',
+  'publish_shared_note'
+])
+
+/**
  * `extras` — situational tools, lazy so they cost nothing on the steps that do not
- * use them. `report_issue` joined when a catalog audit found it
- * in the CORE set re-sent on every step of every turn for an action a run takes
- * rarely. It is disclosed just in time instead: the owner prompts'
- * `<issue_reporting>` line names report_issue. (A registered tool still runs if
- * called before its group is loaded — the Orchestrator gates on registration,
- * not on the offered catalog.)
+ * use them. Includes scheduling, issue reports, knowledge verification/graph hops,
+ * local audio transcription/synthesis, and owner voice-call escalation.
  */
 const EXTRAS_TOOLS: ReadonlySet<string> = new Set([
   'report_issue',
   'schedule_wake',
   'restart_codexa',
-  // Subagent teams: launched rarely, so disclosed just in time like the rest.
-  'spawn_subagents',
-  'launch_collaborative_team',
-  // The orchestrator's controls over the team it launched — they arrive with
-  // the same group as `spawn_subagents`, so a conversation that has no team
-  // never pays for their schemas.
-  'check_subagents',
-  'message_subagents',
-  'resume_subagents',
-  'stop_subagents'
+  'verify_knowledge',
+  'knowledge_neighbors',
+  'transcribe_audio',
+  'synthesize_speech',
+  'request_human_voice_call'
 ])
 
 /**
@@ -161,6 +188,8 @@ export function toolGroupOf(name: string): LazyGroupId | null {
   if (name.startsWith('remotion_')) return 'video'
   if (MCP_DISCOVERY_TOOLS.has(name)) return 'mcp'
   if (DOCUMENTS_TOOLS.has(name)) return 'documents'
+  if (TEAM_TOOLS.has(name)) return 'team'
+  if (MEMORY_ADMIN_TOOLS.has(name)) return 'memory'
   if (EXTRAS_TOOLS.has(name)) return 'extras'
   if (SKILL_GROWTH_TOOLS.has(name)) return 'skills'
   return null
@@ -369,6 +398,10 @@ export function collectMcpSelectors(toolNames: Iterable<string>): string[] {
   for (const name of toolNames) {
     const sel = mcpSelectorOf(name)
     if (!sel) continue
+    // Dedicated engine servers (cua-driver, browseros, remotion-studio) already
+    // belong to the `computer`, `browser`, and `video` groups — duplicating them
+    // here inflated `load_tools`'s enum and description on every single core step.
+    if (ENGINE_GROUP_SERVERS.has(sel.server)) continue
     servers.add(sel.server)
     selectors.add(`mcp:${sel.server}`)
     selectors.add(`mcp:${sel.server}:${sel.domain}`)
@@ -419,14 +452,12 @@ function loadToolsDescription(groups: readonly LazyGroupId[]): string {
   )
 }
 
-/** A short menu line for one MCP selector (whole-server or domain). */
+/** A compact menu line for one MCP selector (whole-server or domain). */
 function mcpSelectorMenuLine(selector: string): string {
   const parts = selector.split(':')
   const server = parts[1] ?? ''
   const domain = parts[2]
-  return domain
-    ? `• ${selector} — the ${domain} tools of MCP server "${server}"`
-    : `• ${selector} — every tool of MCP server "${server}"`
+  return domain ? `• ${selector} (${server}/${domain})` : `• ${selector} (all ${server})`
 }
 
 /**

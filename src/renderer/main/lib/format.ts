@@ -119,23 +119,29 @@ export function formatBytes(n: number): string {
  * Falls back to a humanized tool name so unknown/MCP tools still read cleanly.
  */
 export function describeTool(
-  name: string,
-  input: Record<string, unknown> | undefined
+  name: string | undefined | null,
+  input: Record<string, unknown> | undefined | null
 ): { verb: string; target: string } {
+  const safeName = typeof name === 'string' ? name.trim() : ''
   const s = (v: unknown): string => (typeof v === 'string' ? v : '')
-  const inp = input ?? {}
+  const inp = input && typeof input === 'object' ? input : {}
   const path = s(inp.path) || s(inp.file) || s(inp.filename)
   const cmd = s(inp.command) || s(inp.cmd)
   const query = s(inp.query) || s(inp.q) || s(inp.pattern)
+  const url = s(inp.url)
   const text = s(inp.text)
 
   const file = path ? basename(path) : ''
+
+  if (!safeName) {
+    return { verb: 'Ran', target: file || truncate(cmd || query || url, 52) || 'tool' }
+  }
 
   // `read_file` is polymorphic: ONE file (optionally a 1-based offset/limit line
   // range) or MANY at once via `paths`. Surface which — a line range reads as
   // "file (lines a–b)"; a batch reads as "N files" (the names are listed in the
   // expanded card) — instead of a bare "Read".
-  if (name === 'read_file') {
+  if (safeName === 'read_file') {
     const paths = Array.isArray(inp.paths) ? (inp.paths as unknown[]).filter((p): p is string => typeof p === 'string') : []
     if (paths.length > 1) return { verb: 'Read', target: `${paths.length} files` }
     const only = paths[0] ?? path
@@ -171,6 +177,10 @@ export function describeTool(
     apply_patch: { verb: 'Patched', target: file },
     list_files: { verb: 'Listed', target: file || 'directory' },
     search_workspace: { verb: 'Searched', target: truncate(query, 52) },
+    parallel_web_search: { verb: 'Searched', target: truncate(query, 52) || 'the web' },
+    web_search: { verb: 'Searched', target: truncate(query, 52) || 'the web' },
+    web_extract: { verb: 'Fetched', target: truncate(url, 52) || 'web pages' },
+    web_fetch: { verb: 'Fetched', target: truncate(url, 52) || 'web page' },
     // `name`/`capability` come from the tool INPUT here, not the tool's own name.
     discover_mcp_servers: { verb: 'Searched', target: truncate(s(inp.capability), 44) || 'the MCP registry' },
     inspect_mcp_server: { verb: 'Inspected', target: truncate(s(inp.name), 44) || 'an MCP server' },
@@ -194,10 +204,10 @@ export function describeTool(
     telegram_send_message: { verb: 'Messaged', target: `${truncate(s(inp.to), 40) || 'a chat'} on Telegram` },
     whatsapp_find_contact: { verb: 'Looked up', target: truncate(query, 40) || 'contact' }
   }
-  const hit = map[name]
+  const hit = map[safeName]
   if (hit) return hit
   // Fallback: split "some_tool_name" → verb "Some", target "tool name".
-  const words = name.split(/[_\s]+/).filter(Boolean)
+  const words = safeName.split(/[_\s]+/).filter(Boolean)
   const verb = words[0] ? words[0].charAt(0).toUpperCase() + words[0].slice(1) : 'Ran'
   return { verb, target: words.slice(1).join(' ') }
 }

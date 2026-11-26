@@ -118,6 +118,23 @@ def emit(obj):
     sys.stdout.write(json.dumps(obj) + "\\n"); sys.stdout.flush()
 def main():
     try:
+        import onnxruntime as _ort
+        _orig_ort_session = _ort.InferenceSession
+        def _no_spin_ort_session(*args, **kwargs):
+            so = kwargs.get("sess_options")
+            if so is None:
+                so = _ort.SessionOptions()
+                kwargs["sess_options"] = so
+            try:
+                so.add_session_config_entry("session.intra_op.allow_spinning", "0")
+                so.add_session_config_entry("session.inter_op.allow_spinning", "0")
+            except Exception:
+                pass
+            return _orig_ort_session(*args, **kwargs)
+        _ort.InferenceSession = _no_spin_ort_session
+    except Exception:
+        pass
+    try:
         from fastembed import TextEmbedding
     except Exception as e:
         sys.stderr.write("import-failed: " + repr(e) + "\\n"); sys.stderr.flush(); sys.exit(3)

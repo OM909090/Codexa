@@ -1059,7 +1059,7 @@ export class Orchestrator implements IOrchestrator {
         set = new Map()
         this.toolGroups.set(memKey, set)
       }
-      set.set('extras', this.toolRuns.get(memKey) ?? 1)
+      set.set('team', this.toolRuns.get(memKey) ?? 1)
     }
 
     // Voice/island turns fit a tighter per-turn history budget (inside the
@@ -2033,7 +2033,7 @@ export class Orchestrator implements IOrchestrator {
           }
           let result: ToolResult
           try {
-            result = await this.handleToolCall(taskId, workspace, call, signal, memKey, live, toolAllowed, opts.ownerRelay)
+            result = await this.handleToolCall(taskId, workspace, call, signal, memKey, live, toolAllowed, opts.ownerRelay, voiceTurn)
           } catch (err) {
             result = { text: `Tool ${call.name} threw: ${errorMessage(err)}`, isError: true }
           }
@@ -2498,16 +2498,31 @@ export class Orchestrator implements IOrchestrator {
     let servedModel: string | undefined
     let dropPercent: number | undefined
 
-    // Coalesce streamed text: instead of one IPC broadcast (x every window) +
-    // one immutable renderer state rebuild PER token chunk (which is ~quadratic
-    // on long replies), buffer chunks and flush at most every ~50ms. Order is
-    // preserved by flushing before any non-text event (thought/notice/error).
+    // Coalesce streamed text AND reasoning thoughts: instead of one IPC broadcast
+    // (x every window) + one immutable renderer state rebuild PER token chunk,
+    // buffer chunks and flush at most every ~50ms. Order is preserved by flushing
+    // the active buffer before switching stream kinds (text/thought/tool/notice/error).
     let textBuf = ''
-    let lastFlush = 0
+    let lastTextFlush = 0
+    let thoughtBuf = ''
+    let lastThoughtFlush = 0
+    let emittedVisibleText = false
     const flushText = (): void => {
       if (!textBuf) return
+      // Suppress whitespace-only prelude before visible text starts while
+      // reasoning is streaming so a stray "\n" never splits thinking blocks.
+      if (!emittedVisibleText && !textBuf.trim()) {
+        textBuf = ''
+        return
+      }
+      if (textBuf.trim()) emittedVisibleText = true
       this.emit({ type: 'text_delta', taskId, workspace, text: textBuf })
       textBuf = ''
+    }
+    const flushThought = (): void => {
+      if (!thoughtBuf) return
+      this.emit({ type: 'thought', taskId, workspace, text: thoughtBuf })
+      thoughtBuf = ''
     }
 
     const stream = this.provider.stream(messages, toolDefs, signal, labeledOpts)
@@ -2517,25 +2532,33 @@ export class Orchestrator implements IOrchestrator {
       switch (event.type) {
         case 'text': {
           if (event.text) {
-            // First streamed token -> time-to-first-token instrumentation
-            // (idempotent; only wired for voice turns).
             onFirstToken?.()
             text += event.text
+            // Ignore whitespace-only text chunks while reasoning is active and
+            // no visible text has been emitted yet so thinking stays unbroken.
+            if (!emittedVisibleText && !event.text.trim() && (reasoning || thoughtBuf)) {
+              break
+            }
+            flushThought() // keep reasoning before visible text in order
             textBuf += event.text
             const now = Date.now()
-            if (now - lastFlush >= 50) { flushText(); lastFlush = now }
+            if (now - lastTextFlush >= 50) { flushText(); lastTextFlush = now }
           }
           break
         }
         case 'reasoning': {
           if (event.text) {
             reasoning += event.text
-            flushText() // keep text before this thought in order
-            this.emit({ type: 'thought', taskId, workspace, text: event.text })
+            flushText() // keep any visible text before this thought in order
+            thoughtBuf += event.text
+            const now = Date.now()
+            if (now - lastThoughtFlush >= 50) { flushThought(); lastThoughtFlush = now }
           }
           break
         }
         case 'tool_use': {
+          flushThought()
+          flushText()
           const id = event.toolId ?? `tool_${pending.length}`
           // DEDUPE by id. A repeated `content_block_start` for the same tool id
           // (seen from translating proxies) used to push a SECOND pending entry
@@ -2651,6 +2674,7 @@ export class Orchestrator implements IOrchestrator {
           // Surface transient provider status (retries/backoff) to the UI so the
           // user sees WHY the agent paused, instead of it happening silently.
           if (event.message) {
+            flushThought()
             flushText()
             this.emit({ type: 'notice', taskId, workspace, text: event.message, level: 'warn' })
           }
@@ -2662,6 +2686,7 @@ export class Orchestrator implements IOrchestrator {
           if (!streamErrorMessage) streamErrorMessage = message
           if (!streamErrorKind) streamErrorKind = event.kind
           if (event.retriesExhausted) streamErrorExhausted = true
+          flushThought()
           flushText()
           this.emit({ type: 'error', taskId, workspace, message })
           // Fail-loud spine (F2). A provider failure — bad/absent key, a model
@@ -2696,8 +2721,9 @@ export class Orchestrator implements IOrchestrator {
           break
       }
     }
-    // Flush any buffered tail so all narration is emitted before the dispatch
-    // loop starts emitting tool_call events (preserves text->tool ordering).
+    // Flush any buffered tail so all reasoning and narration are emitted before
+    // the dispatch loop starts emitting tool_call events.
+    flushThought()
     flushText()
     // The assistant message (with every tool_use input) is fully streamed by
     // now, so any live artifact is complete — close its pane. The tool then
@@ -2896,12 +2922,17 @@ export class Orchestrator implements IOrchestrator {
    * Best-effort — a failure answers "not visible", which is the safe direction
    * (the caller is told to check again rather than assuming it can drive).
    */
-  private toolCatalogHolds(workspace: WorkspaceId, activeGroups: ReadonlySet<string> | undefined): boolean {
+  private toolCatalogHolds(
+    workspace: WorkspaceId,
+    activeGroups: ReadonlySet<string> | undefined,
+    opts?: { allow?: (name: string) => boolean; ownerPrivileged?: boolean }
+  ): boolean {
     try {
       const defs = this.offeredToolDefs(workspace, activeGroups, {
         noVision: false,
         tier: null,
-        allow: this.toolGateFor(undefined)
+        allow: opts?.allow ?? this.toolGateFor(undefined),
+        ownerPrivileged: opts?.ownerPrivileged
       })
       return defs.some((d) => toolName(d).startsWith('mcp__browseros__'))
     } catch {
@@ -2963,19 +2994,19 @@ export class Orchestrator implements IOrchestrator {
   /**
    * Release tool groups when a session compacts or resets so that folded older turns
    * also fold their associated tool schemas if context headroom is needed.
-   * Preserves `extras` when Collaborative Mode is active so orchestration tools stay loaded.
+   * Preserves `team` when Collaborative Mode is active so orchestration tools stay loaded.
    */
-  private releaseToolGroupsOnCompaction(memKey: string, keepCollabExtras = false): void {
+  private releaseToolGroupsOnCompaction(memKey: string, keepCollabTeam = false): void {
     const groups = this.toolGroups.get(memKey)
     if (!groups || groups.size === 0) return
-    const released = [...groups.keys()].filter((g) => !(keepCollabExtras && g === 'extras'))
+    const released = [...groups.keys()].filter((g) => !(keepCollabTeam && g === 'team'))
     if (released.length > 0) {
       log.info('compaction released active tool group(s) to preserve window', { memKey, groups: released })
     }
-    if (keepCollabExtras && groups.has('extras')) {
-      const last = groups.get('extras')!
+    if (keepCollabTeam && groups.has('team')) {
+      const last = groups.get('team')!
       groups.clear()
-      groups.set('extras', last)
+      groups.set('team', last)
     } else {
       this.toolGroups.delete(memKey)
     }
@@ -3174,7 +3205,8 @@ export class Orchestrator implements IOrchestrator {
     memoryKey: string,
     live?: LiveRunRef,
     toolAllowed: (name: string) => boolean = (name) => !isLiveOnlyTool(name),
-    ownerRelay = false
+    ownerRelay = false,
+    voiceTurn = false
   ): Promise<ToolResult> {
     // Lazy tool-group loader: intercepted HERE rather than dispatched to the
     // registry, because activation is per-conversation state the Orchestrator
@@ -3212,9 +3244,13 @@ export class Orchestrator implements IOrchestrator {
     // restricted allowlist, or any caller before the browser group loads) sees
     // no `mcp__browseros__*` schema at all. Answering the question the caller
     // actually has is worth the one extra field.
+    const ownerPrivileged = this.isOwnerPrivilegedWa(workspace, memoryKey, ownerRelay)
     const seesMcpTools =
       call.name === 'browser_engines'
-        ? this.toolCatalogHolds(workspace, this.activeGroupsFor(memoryKey, false, live))
+        ? this.toolCatalogHolds(workspace, this.activeGroupsFor(memoryKey, voiceTurn, live), {
+            allow: toolAllowed,
+            ownerPrivileged
+          })
         : false
     const spillBase = this.getCwd?.(workspace)
     const corr = currentCorrelation()
@@ -3240,7 +3276,7 @@ export class Orchestrator implements IOrchestrator {
       workspace,
       toolId: call.id,
       name: call.name,
-      input: call.input
+      input: modelInput
     })
 
     // The run's tool gate, enforced at EXECUTION as well as in the offered catalog:

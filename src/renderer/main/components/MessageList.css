@@ -9,6 +9,10 @@
   flex-direction: column;
   gap: var(--cdx-space-3);
 }
+.cdx-task--settled {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 140px;
+}
 .cdx-task__head {
   display: flex;
   align-items: center;

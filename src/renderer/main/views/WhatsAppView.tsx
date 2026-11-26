@@ -51,7 +51,38 @@ import { RenderDock } from './RenderDock'
 import { pushToast } from '../components/Toast'
 import { fadeUp } from '../lib/motion'
 import { errorText } from '../lib/format'
+import { splitTextWithFileLinks } from '../lib/fileLinkParser'
 import './WhatsAppView.css'
+
+/** Render WhatsApp message text with clickable file-name links that open in Codexa's viewer. */
+function LinkedWaText({ text, onOpenFile }: { text: string; onOpenFile: (path: string) => void }) {
+  const segments = useMemo(() => splitTextWithFileLinks(text), [text])
+  if (segments.length === 0) return <>{text}</>
+  if (segments.length === 1 && segments[0]?.type === 'text') return <>{text}</>
+  return (
+    <>
+      {segments.map((seg, idx) =>
+        seg.type === 'text' ? (
+          seg.value
+        ) : (
+          <button
+            key={`wa-fl-${idx}-${seg.ref.path}`}
+            type="button"
+            className="cdx-md__filelink"
+            title={`Open ${seg.ref.path}${seg.ref.line ? `:${seg.ref.line}` : ''}`}
+            onClick={(e) => {
+              e.stopPropagation()
+              onOpenFile(seg.ref.path)
+            }}
+          >
+            <FileText size={11} className="cdx-md__filelink-ic" aria-hidden="true" />
+            <span>{seg.ref.label}</span>
+          </button>
+        )
+      )}
+    </>
+  )
+}
 
 /** The most recent notable agent signal for the WhatsApp workspace, so errors,
  *  abnormal stops, and live work are persistently visible on the tab (parity
@@ -269,7 +300,13 @@ export function WhatsAppView() {
   // consumer on every render.
   const selectedMsgs = useMemo(() => (selected ? messages[selected] ?? [] : []), [selected, messages])
   const selectedContact = selected ? contacts.find((c) => c.jid === selected) : undefined
-  const msgsRef = useStickToBottom(selectedMsgs)
+  const msgsRef = useStickToBottom(selectedMsgs, selected)
+  const openWaFile = useCallback((filePath: string) => {
+    if (!hasBridge) return
+    void codexa.openWorkspaceFile('whatsapp', filePath).catch((err) => {
+      pushToast(`Couldn't open ${filePath}: ${errorText(err, 'open failed')}`, 'error')
+    })
+  }, [])
 
   // Which attachments may load themselves. The list is oldest-first and scrolled
   // to the bottom, so the NEWEST handful are the ones the owner is looking at;
@@ -715,12 +752,10 @@ export function WhatsAppView() {
                               ? 'Unknown'
                               : (m.senderName || 'Contact')
                       return (
-                        <motion.div
+                        <div
                           key={`${m.jid}-${m.createdAt}-${i}`}
                           className={`cdx-wa__msg ${m.direction} cdx-wa__msg--${authorKind}`}
                           data-author={authorKind}
-                          initial={{ opacity: 0, y: 4 }}
-                          animate={{ opacity: 1, y: 0 }}
                         >
                           <span className="cdx-wa__msg-author">{authorLabel}</span>
                           {m.media && m.waId ? (
@@ -732,9 +767,13 @@ export function WhatsAppView() {
                               autoDownload={autoDownloadIds.has(m.waId)}
                             />
                           ) : null}
-                          {caption ? <span className="cdx-wa__msg-text">{caption}</span> : null}
+                          {caption ? (
+                            <span className="cdx-wa__msg-text">
+                              <LinkedWaText text={caption} onOpenFile={openWaFile} />
+                            </span>
+                          ) : null}
                           <span className="cdx-wa__msg-time">{new Date(m.createdAt).toLocaleTimeString()}</span>
-                        </motion.div>
+                        </div>
                       )
                     })
                   )}

@@ -275,7 +275,16 @@ export function estimatePayloadBytes(args: readonly unknown[]): number {
       // Cycles are possible in a structured-cloned payload; visit each once.
       if (seen.has(v)) continue
       seen.add(v)
-      if (Array.isArray(v)) {
+      if (ArrayBuffer.isView(v)) {
+        // TypedArrays / Node Buffers / DataViews carry raw bytes in O(1);
+        // calling Object.entries on a 100 MB Uint8Array would allocate millions
+        // of index keys and freeze the main process while under-counting bytes.
+        bytes += v.byteLength
+      } else if (v instanceof ArrayBuffer) {
+        // Object.entries(new ArrayBuffer(N)) returns [] (0 bytes), which would
+        // bypass the payload size ceiling completely.
+        bytes += v.byteLength
+      } else if (Array.isArray(v)) {
         for (const item of v) stack.push(item)
       } else {
         for (const [k, item] of Object.entries(v as Record<string, unknown>)) {

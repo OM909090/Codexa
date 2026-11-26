@@ -1,53 +1,47 @@
 import ReactMarkdown, { type Components } from 'react-markdown'
-import { useState } from 'react'
+import { Children, cloneElement, isValidElement, memo, useMemo, useState, type ReactNode } from 'react'
+import { FileText } from 'lucide-react'
 import remarkGfm from 'remark-gfm'
 import { sanitizeHref, sanitizeImageSrc } from '@shared/href'
+import {
+  parseInlineFileRef,
+  parseMarkdownFileHref,
+  splitTextWithFileLinks,
+  type ParsedFileRef
+} from '../lib/fileLinkParser'
 import './SafeMarkdown.css'
 
 /**
  * The ONE Markdown renderer for model- and file-authored content.
  *
- * WHY IT EXISTS: five surfaces rendered untrusted Markdown with their own
- * ad-hoc configuration — `MessageList.Markdown`, `ArtifactPane`,
- * `AgentInspector` (twice), `FileViewerPane` and `WebSearchActivity`. Three of
- * them passed `href` straight into an `<a>`; two used a bare `<ReactMarkdown>`
- * with no link handling at all. In Electron, a renderer-side `javascript:` URL
- * executes with the page's privileges, and this page holds the `window.codexa`
- * IPC bridge — so one crafted link in a tool result, a retrieved web page, a
- * shared swarm document or a previewed file was a full bridge takeover.
- *
- * The backend already strips `javascript:` from STORED markdown (there is a
- * regression test pinning it), which is exactly why this was easy to miss: the
- * dangerous content is the kind that never goes through the store — streaming
- * deltas, tool-result panes, file previews, search hits.
- *
- * Two independent layers, because one of them will eventually be edited:
- *   1. `urlTransform` — react-markdown's own hook, applied to every URL in the
- *      document (links AND images) before any component sees it;
- *   2. the `a`/`img` components below, which re-check and degrade to inert text
- *      or a placeholder rather than rendering a dangerous node.
- *
- * Navigation itself is safe by construction at the main-process level:
- * `lockdown.ts` intercepts `will-navigate` for any non-app URL and hands it to
- * `shell.openExternal`, so an allowed `https:` link opens in the user's browser
- * and never replaces the app window. That interception does NOT happen for
- * `javascript:`, which is the whole reason the scheme filter has to live here.
+ * Security invariants:
+ *   1. `urlTransform` filters every URL before any component sees it —
+ *      `javascript:`, `data:`, `vbscript:` etc. are always stripped to `''`.
+ *   2. Local workspace file links are routed through an explicit sentinel
+ *      (`codexa-file:`) ONLY when `onOpenFile` is provided, and always render as
+ *      an interactive `<button>` calling `onOpenFile(path, line)` — NEVER as an
+ *      `<a href="file://...">` or arbitrary scheme navigation.
+ *   3. Inline code tokens and plain-text file paths/names (e.g. `src/App.tsx:42`,
+ *      `report.pdf`) are also promoted to clickable file-viewer buttons when
+ *      `onOpenFile` is wired, shared across Code, Assistant, WhatsApp & Telegram.
  */
 
-/** Applied to every URL in the document, before components render. */
-function urlTransform(url: string, key: string): string {
-  // `key` is the attribute name: 'href' for links, 'src' for images.
-  const safe = key === 'src' ? sanitizeImageSrc(url) : sanitizeHref(url)
-  // Returning '' makes react-markdown drop the attribute entirely.
-  return safe ?? ''
+const FILE_LINK_PREFIX = 'codexa-file:'
+
+function makeUrlTransform(allowFileLinks: boolean) {
+  return function urlTransform(url: string, key: string): string {
+    if (key === 'src') {
+      return sanitizeImageSrc(url) ?? ''
+    }
+    const safeWeb = sanitizeHref(url)
+    if (safeWeb) return safeWeb
+    if (allowFileLinks && parseMarkdownFileHref(url)) {
+      return `${FILE_LINK_PREFIX}${encodeURIComponent(url)}`
+    }
+    return ''
+  }
 }
 
-/**
- * An allowed image with a load-failure state: a blocked or dead URL previously
- * rendered as an empty box with no explanation. State lives here (module
- * level) so a failed image stays failed across transcript re-renders instead
- * of refetching and re-breaking.
- */
 function SafeImg({ src, alt }: { src: string; alt?: string }) {
   const [failed, setFailed] = useState(false)
   if (failed) {
@@ -58,10 +52,6 @@ function SafeImg({ src, alt }: { src: string; alt?: string }) {
     )
   }
   return (
-    // `loading=lazy` + `referrerPolicy=no-referrer`: a remote image in model
-    // output is a tracking pixel that reports when the owner read the message
-    // and from which page. Lazy loading also stops a long transcript from
-    // firing hundreds of requests at once.
     <img
       src={src}
       alt={alt ?? ''}
@@ -74,50 +64,161 @@ function SafeImg({ src, alt }: { src: string; alt?: string }) {
   )
 }
 
-const components: Components = {
-  a: ({ href, children, ...rest }) => {
-    const safe = sanitizeHref(href)
-    if (!safe) {
-      // Inert. The link TEXT is preserved so the user still sees what the model
-      // wrote (and can judge it) — it just is not clickable.
-      return (
-        <span className="cdx-md__deadlink" title="Link removed: unsupported or unsafe URL scheme">
-          {children}
-        </span>
+function FileLinkButton({
+  fileRef,
+  label,
+  codeStyle,
+  onOpenFile
+}: {
+  fileRef: ParsedFileRef
+  label?: ReactNode
+  codeStyle?: boolean
+  onOpenFile: (path: string, line?: number) => void
+}) {
+  const title = `Open ${fileRef.path}${fileRef.line ? `:${fileRef.line}` : ''}`
+  return (
+    <button
+      type="button"
+      className={`cdx-md__filelink${codeStyle ? ' cdx-md__filelink--code' : ''}`}
+      title={title}
+      onClick={(e) => {
+        e.stopPropagation()
+        onOpenFile(fileRef.path, fileRef.line)
+      }}
+    >
+      <FileText size={11} className="cdx-md__filelink-ic" aria-hidden="true" />
+      <span>{label ?? fileRef.label}</span>
+    </button>
+  )
+}
+
+/**
+ * Walk plain text children of prose elements (`p`, `li`, `td`, `th`, `strong`, `em`)
+ * and turn detected file paths/names into clickable file-viewer buttons.
+ */
+function linkifyNode(node: ReactNode, onOpenFile: (path: string, line?: number) => void): ReactNode {
+  if (typeof node === 'string') {
+    const segs = splitTextWithFileLinks(node)
+    if (segs.length === 0) return node
+    if (segs.length === 1 && segs[0]?.type === 'text') return node
+    return segs.map((seg, idx) =>
+      seg.type === 'text' ? (
+        seg.value
+      ) : (
+        <FileLinkButton key={`fl-${idx}-${seg.ref.path}`} fileRef={seg.ref} onOpenFile={onOpenFile} />
       )
-    }
-    return (
-      // `target=_blank` + `noreferrer noopener` states the intent explicitly and
-      // keeps the behaviour identical whether or not the main-process
-      // `will-navigate` interception is in place.
-      <a {...rest} href={safe} title={safe} target="_blank" rel="noreferrer noopener">
-        {children}
-      </a>
     )
-  },
-  img: ({ src, alt, ...rest }) => {
-    const safe = sanitizeImageSrc(src)
-    if (!safe) {
-      return <span className="cdx-md__deadimg" title="Image removed: unsupported or unsafe source">{alt || '[image]'}</span>
+  }
+  if (Array.isArray(node)) {
+    return Children.map(node, (child) => linkifyNode(child, onOpenFile))
+  }
+  // Never recurse into existing links, buttons, code blocks, or custom components.
+  if (isValidElement<{ children?: ReactNode }>(node) && typeof node.type === 'string') {
+    if (node.type === 'a' || node.type === 'button' || node.type === 'code' || node.type === 'pre') {
+      return node
     }
-    void rest
-    return <SafeImg src={safe} alt={alt} />
+    if (node.props && node.props.children !== undefined) {
+      return cloneElement(node, undefined, linkifyNode(node.props.children, onOpenFile))
+    }
+  }
+  return node
+}
+
+function createComponents(onOpenFile?: (path: string, line?: number) => void): Components {
+  const base: Components = {
+    a: ({ href, children, ...rest }) => {
+      if (onOpenFile && href && href.startsWith(FILE_LINK_PREFIX)) {
+        const rawTarget = (() => {
+          try {
+            return decodeURIComponent(href.slice(FILE_LINK_PREFIX.length))
+          } catch {
+            return href.slice(FILE_LINK_PREFIX.length)
+          }
+        })()
+        const fileRef = parseMarkdownFileHref(rawTarget)
+        if (fileRef) {
+          return <FileLinkButton fileRef={fileRef} label={children} onOpenFile={onOpenFile} />
+        }
+      }
+      const safe = sanitizeHref(href)
+      if (!safe) {
+        return (
+          <span className="cdx-md__deadlink" title="Link removed: unsupported or unsafe URL scheme">
+            {children}
+          </span>
+        )
+      }
+      return (
+        <a {...rest} href={safe} title={safe} target="_blank" rel="noreferrer noopener">
+          {children}
+        </a>
+      )
+    },
+    img: ({ src, alt, ...rest }) => {
+      const safe = sanitizeImageSrc(src)
+      if (!safe) {
+        return <span className="cdx-md__deadimg" title="Image removed: unsupported or unsafe source">{alt || '[image]'}</span>
+      }
+      void rest
+      return <SafeImg src={safe} alt={alt} />
+    }
+  }
+
+  if (!onOpenFile) return base
+
+  return {
+    ...base,
+    code: ({ className, children, ...rest }) => {
+      // Fenced code blocks carry a `language-*` class or multi-line content; leave them untouched.
+      const text = typeof children === 'string'
+        ? children
+        : Array.isArray(children) && children.every((c) => typeof c === 'string')
+          ? children.join('')
+          : null
+      if (!className && text && !text.includes('\n')) {
+        const fileRef = parseInlineFileRef(text)
+        if (fileRef) {
+          return <FileLinkButton fileRef={fileRef} label={text} codeStyle onOpenFile={onOpenFile} />
+        }
+      }
+      return (
+        <code {...rest} className={className}>
+          {children}
+        </code>
+      )
+    },
+    p: ({ children, ...rest }) => <p {...rest}>{linkifyNode(children, onOpenFile)}</p>,
+    li: ({ children, ...rest }) => <li {...rest}>{linkifyNode(children, onOpenFile)}</li>,
+    td: ({ children, ...rest }) => <td {...rest}>{linkifyNode(children, onOpenFile)}</td>,
+    th: ({ children, ...rest }) => <th {...rest}>{linkifyNode(children, onOpenFile)}</th>
   }
 }
+
+const DEFAULT_COMPONENTS = createComponents(undefined)
+const DEFAULT_URL_TRANSFORM = makeUrlTransform(false)
+const FILE_URL_TRANSFORM = makeUrlTransform(true)
+const REMARK_PLUGINS = [remarkGfm]
 
 export interface SafeMarkdownProps {
   children: string
   /** Extra class on the wrapper so each surface keeps its own typography. */
   className?: string
+  /** When set, file paths/names and markdown file links open directly in the viewer/editor. */
+  onOpenFile?: (path: string, line?: number) => void
 }
 
-/** Render untrusted Markdown with link + image hardening. */
-export function SafeMarkdown({ children, className }: SafeMarkdownProps) {
+/** Render untrusted Markdown with link + image hardening and clickable file links. */
+export const SafeMarkdown = memo(function SafeMarkdown({ children, className, onOpenFile }: SafeMarkdownProps) {
+  const components = useMemo(
+    () => (onOpenFile ? createComponents(onOpenFile) : DEFAULT_COMPONENTS),
+    [onOpenFile]
+  )
+  const urlTransform = onOpenFile ? FILE_URL_TRANSFORM : DEFAULT_URL_TRANSFORM
   return (
     <div className={className}>
-      <ReactMarkdown remarkPlugins={[remarkGfm]} urlTransform={urlTransform} components={components}>
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} urlTransform={urlTransform} components={components}>
         {children}
       </ReactMarkdown>
     </div>
   )
-}
+})

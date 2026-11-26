@@ -1,5 +1,4 @@
-import { motion } from 'framer-motion'
-import { memo, useMemo, useState } from 'react'
+import { memo, useCallback, useMemo, useState } from 'react'
 import { Loader2, CheckCircle2, AlertTriangle, Clock, ListChecks, Circle, ShieldAlert, Check, X, Mic, Undo2, RotateCcw, Copy, Pencil, Image as ImageIcon, History, Users, ArrowUpRight } from 'lucide-react'
 import type { ToolApprovalRequest } from '@shared/ipc'
 import type { TodoItem, WorkspaceId } from '@shared/types'
@@ -7,7 +6,6 @@ import type { TimelineItem, TimelineTask } from '../hooks/useAgentStream'
 import { userTurnIndices as computeUserTurnIndices } from '../lib/restoreTimeline'
 import type { RevertEntry } from '../hooks/useRevert'
 import { useApprovals, approvalKey } from '../hooks/useApprovals'
-import { listItem, listStagger } from '../lib/motion'
 import { openImage } from '../lib/imageViewer'
 import { composerSeed } from '../lib/composerSeed'
 import { pushToast } from './Toast'
@@ -21,8 +19,8 @@ import { LAUNCH_COLLAB_TOOL, SPAWN_SUBAGENTS_TOOL } from '@shared/team'
 import { TeamLaunchCard } from '../views/team/TeamLaunchCard'
 import './MessageList.css'
 
-/** Tools rendered with the rich live web-search animation instead of a plain row. */
-const WEB_SEARCH_TOOLS = new Set(['parallel_web_search', 'web_extract'])
+/** Tools rendered with the compact collapsible web-search/fetch card. */
+const WEB_SEARCH_TOOLS = new Set(['parallel_web_search', 'web_search', 'web_extract', 'web_fetch'])
 
 /** Clean any leaked internal steering or style blocks from prompt display. */
 function sanitizePromptDisplay(raw: string): string {
@@ -37,7 +35,7 @@ function sanitizePromptDisplay(raw: string): string {
   return clean.trim() || raw
 }
 
-export function Thinking({ text }: { text: string }) {
+export const Thinking = memo(function Thinking({ text }: { text: string }) {
   const [open, setOpen] = useState(false)
   return (
     <div className="cdx-row cdx-row--think">
@@ -48,20 +46,25 @@ export function Thinking({ text }: { text: string }) {
       {open && <div className="cdx-row__detail cdx-row__detail--think">{text}</div>}
     </div>
   )
-}
+})
 
 /**
  * The agent's Markdown reply block — GFM (tables, task lists), with link
- * hardening. Exported so every timeline surface renders its text with
- * the SAME formatting as the main chat instead of raw text.
+ * hardening and clickable workspace file links.
  */
-export function Markdown({ children }: { children: string }) {
-  // Delegates to the shared hardened renderer. This used to inline its own `a`
-  // component that passed `href` through verbatim — no scheme allowlist — so a
-  // `javascript:` link in a streamed reply ran in the page that holds the IPC
-  // bridge. See `SafeMarkdown` for the full reasoning and the second layer.
-  return <SafeMarkdown className="cdx-msg__text">{children}</SafeMarkdown>
-}
+export const Markdown = memo(function Markdown({
+  children,
+  onOpenFile
+}: {
+  children: string
+  onOpenFile?: (path: string, line?: number) => void
+}) {
+  return (
+    <SafeMarkdown className="cdx-msg__text" onOpenFile={onOpenFile}>
+      {children}
+    </SafeMarkdown>
+  )
+})
 
 /** Human labels for an abnormal task stop reason (S6: never a silent halt).
  *  Exported so other workspace surfaces (e.g. the WhatsApp agent-activity strip)
@@ -125,7 +128,13 @@ const TodoCard = memo(function TodoCard({ todos }: { todos: TodoItem[] }) {
  * reply from the agent: it is context the owner explicitly asked to be carried
  * over from another session, so it gets its own heading and its own body.
  */
-export function MigrationRow({ item }: { item: Extract<TimelineItem, { kind: 'migration' }> }) {
+export const MigrationRow = memo(function MigrationRow({
+  item,
+  onOpenFile
+}: {
+  item: Extract<TimelineItem, { kind: 'migration' }>
+  onOpenFile?: (path: string, line?: number) => void
+}) {
   return (
     <div className="cdx-migration">
       <div className="cdx-migration__head">
@@ -136,27 +145,29 @@ export function MigrationRow({ item }: { item: Extract<TimelineItem, { kind: 'mi
         </span>
       </div>
       <div className="cdx-migration__body">
-        <SafeMarkdown>{item.text}</SafeMarkdown>
+        <SafeMarkdown onOpenFile={onOpenFile}>{item.text}</SafeMarkdown>
       </div>
     </div>
   )
-}
+})
 
-export function NoticeRow({ item }: { item: Extract<TimelineItem, { kind: 'notice' }> }) {
+export const NoticeRow = memo(function NoticeRow({ item }: { item: Extract<TimelineItem, { kind: 'notice' }> }) {
   return (
     <div className={`cdx-notice ${item.level === 'warn' ? 'warn' : ''}`}>
       <Clock size={12} className="cdx-notice__icon" />
       <span className="cdx-notice__text">{item.text}</span>
     </div>
   )
-}
+})
 
-export function TeamUpdateRow({
+export const TeamUpdateRow = memo(function TeamUpdateRow({
   item,
-  workspace
+  workspace,
+  onOpenFile
 }: {
   item: Extract<TimelineItem, { kind: 'team_update' }>
   workspace?: WorkspaceId
+  onOpenFile?: (path: string, line?: number) => void
 }) {
   const openTerritory = (): void => {
     if (!workspace) return
@@ -175,11 +186,11 @@ export function TeamUpdateRow({
         )}
       </div>
       <div className="cdx-team-update__body">
-        <SafeMarkdown>{item.text}</SafeMarkdown>
+        <SafeMarkdown onOpenFile={onOpenFile}>{item.text}</SafeMarkdown>
       </div>
     </div>
   )
-}
+})
 
 /**
  * The per-generation revert affordance in a task's footer. Rendered only for a
@@ -547,15 +558,17 @@ function UserMessage({
   )
 }
 
-function Item({
+const Item = memo(function Item({
   item,
   onOpenFile,
+  onOpenMarkdownFile,
   onShowDiff,
   workspace,
   taskId
 }: {
   item: TimelineItem
   onOpenFile?: (path: string, line?: number, taskId?: string) => void
+  onOpenMarkdownFile?: (path: string, line?: number) => void
   /** Open the REAL change behind a +N / -M badge. */
   onShowDiff?: (path: string, toolId?: string, taskId?: string) => void
   /** Owning workspace. */
@@ -564,33 +577,134 @@ function Item({
 }) {
   if (item.kind === 'thinking') return <Thinking text={item.text} />
   if (item.kind === 'tool') {
-    // Web search / extract get the rich live animation (real queries + ranked
-    // results); every other tool keeps the compact single-line row.
-    // A subagent team launch is a status card with its own live page, not a tool row.
-    // Without a known workspace it falls back to the plain row below.
-    if ((item.name === SPAWN_SUBAGENTS_TOOL || item.name === LAUNCH_COLLAB_TOOL) && workspace) return <TeamLaunchCard item={item} workspace={workspace} taskId={taskId} />
-    if (WEB_SEARCH_TOOLS.has(item.name)) return <WebSearchActivity item={item} />
-    // A SUCCESSFUL `post_media` is shown by the media deck right below it — the
-    // row itself would only repeat "Post media" in the transcript. A failed one
-    // still shows: its message is the only record of what went wrong.
-    if (item.name === 'post_media' && !item.isError) return null
+    const safeName = typeof item.name === 'string' ? item.name : ''
+    if ((safeName === SPAWN_SUBAGENTS_TOOL || safeName === LAUNCH_COLLAB_TOOL) && workspace) {
+      return <TeamLaunchCard item={item} workspace={workspace} taskId={taskId} />
+    }
+    if (WEB_SEARCH_TOOLS.has(safeName)) return <WebSearchActivity item={item} />
+    if (safeName === 'post_media' && !item.isError) return null
     return <ToolCard item={item} onOpenFile={onOpenFile} onShowDiff={onShowDiff} taskId={taskId} />
   }
   if (item.kind === 'notice') return <NoticeRow item={item} />
-  // A MIGRATED session's handover — a labelled block, not a message.
-  if (item.kind === 'migration') return <MigrationRow item={item} />
-  if (item.kind === 'team_update') return <TeamUpdateRow item={item} workspace={workspace} />
-  // Media the agent POSTED into the conversation — drawn inline, in the answer.
-  // ONE deck per turn: the media of a turn is collected into a single grid of
-  // tiles instead of stacking full-width bubbles down the transcript.
-  if (item.kind === 'media')
-    return <MediaDeck media={item.media} workspace={workspace} />
-  // The compaction seam, marked in place with its carryover summary in a
-  // dropdown — so an LLM-written summary is visible where it happened instead of
-  // only inside the collapsed per-workspace context panel.
+  if (item.kind === 'migration') return <MigrationRow item={item} onOpenFile={onOpenMarkdownFile} />
+  if (item.kind === 'team_update') return <TeamUpdateRow item={item} workspace={workspace} onOpenFile={onOpenMarkdownFile} />
+  if (item.kind === 'media') return <MediaDeck media={item.media} workspace={workspace} />
   if (item.kind === 'compaction') return <CompactionCheckpoint item={item} />
-  return <Markdown>{item.text}</Markdown>
-}
+  return <Markdown onOpenFile={onOpenMarkdownFile}>{item.text}</Markdown>
+})
+
+/**
+ * Memoized single-task turn block.
+ *
+ * Isolating each turn in `React.memo` means streaming a token into the active
+ * turn ONLY re-renders that single turn — earlier completed turns skip
+ * reconciliation and Markdown parsing completely.
+ */
+const TaskSection = memo(function TaskSection({
+  task,
+  userTurnIndex,
+  hideTodos,
+  revertEntry,
+  onRevert,
+  onOpenFile,
+  onShowDiff,
+  approvals,
+  respond
+}: {
+  task: TimelineTask
+  userTurnIndex: number
+  hideTodos: boolean
+  revertEntry: RevertEntry | undefined
+  onRevert?: (taskId: string) => void | Promise<unknown>
+  onOpenFile?: (path: string, line?: number, taskId?: string) => void
+  onShowDiff?: (path: string, toolId?: string, taskId?: string) => void
+  approvals: Map<string, ToolApprovalRequest>
+  respond: (taskId: string, toolId: string, approved: boolean) => void
+}) {
+  // Stable per-task callback forwarding `task.taskId` so CodeWorkspace resolves
+  // relative paths against the exact project root that ran this turn.
+  const openMarkdownFile = useCallback(
+    (path: string, line?: number) => {
+      onOpenFile?.(path, line, task.taskId)
+    },
+    [onOpenFile, task.taskId]
+  )
+  const markdownOpenHandler = onOpenFile ? openMarkdownFile : undefined
+  const isSettled = task.status !== 'running'
+
+  return (
+    <section className={`cdx-task${isSettled ? ' cdx-task--settled' : ''}`}>
+      <header className="cdx-task__head">
+        <span className={`cdx-task__dot ${task.status}`} />
+        {!(task.userText || (task.userImages && task.userImages.length)) && (
+          <span className="cdx-task__title">{task.title}</span>
+        )}
+        {task.source === 'voice-island' && (
+          <span className="cdx-task__source" title="Spoken through the hands-free voice island">
+            <Mic size={11} /> Voice
+          </span>
+        )}
+        {task.source === 'team-update' && (
+          <span className="cdx-task__source" title="Automated progress report from subagents">
+            <Users size={11} /> Subagent Report
+          </span>
+        )}
+      </header>
+      {task.source === 'team-update' ? (
+        <div className="cdx-team-update-banner">
+          <div className="cdx-team-update-banner__head">
+            <Users size={12} />
+            <span>Subagent progress report</span>
+          </div>
+          <div className="cdx-team-update-banner__body">
+            <SafeMarkdown onOpenFile={markdownOpenHandler}>{task.userText ?? task.title}</SafeMarkdown>
+          </div>
+        </div>
+      ) : (task.userText || (task.userImages && task.userImages.length)) ? (
+        <UserMessage
+          text={task.userText ?? task.title}
+          images={task.userImages}
+          workspace={task.workspace}
+          userTurnIndex={userTurnIndex}
+          canRevert={task.workspace !== 'telegram' && task.workspace !== 'whatsapp'}
+          taskId={task.taskId}
+          hasFileChanges={(revertEntry?.fileCount ?? 0) > 0}
+          onRevertFiles={onRevert}
+        />
+      ) : null}
+      {!hideTodos && task.todos && task.todos.length > 0 && <TodoCard todos={task.todos} />}
+      <div className="cdx-task__items">
+        {task.items.map((it) => {
+          const pending = it.kind === 'tool' ? approvals.get(approvalKey(task.taskId, it.toolId)) : undefined
+          return (
+            <div key={it.id} className="cdx-task__item">
+              <Item
+                item={it}
+                onOpenFile={onOpenFile}
+                onOpenMarkdownFile={markdownOpenHandler}
+                onShowDiff={onShowDiff}
+                workspace={task.workspace}
+                taskId={task.taskId}
+              />
+              {pending && (
+                <InlineApproval request={pending} onRespond={(ok) => respond(pending.taskId, pending.toolId, ok)} />
+              )}
+            </div>
+          )
+        })}
+      </div>
+      {task.doneReason && task.doneReason !== 'end_turn' && (
+        <div className={`cdx-task__stop cdx-task__stop--${task.doneReason}`}>
+          <AlertTriangle size={12} />
+          <span>{STOP_LABEL[task.doneReason] ?? 'Stopped'}</span>
+        </div>
+      )}
+      {onRevert && revertEntry && (
+        <RevertControl state={revertEntry} taskId={task.taskId} onRevert={onRevert} />
+      )}
+    </section>
+  )
+})
 
 export const MessageList = memo(function MessageList({
   tasks,
@@ -602,7 +716,7 @@ export const MessageList = memo(function MessageList({
   turnOffset = 0
 }: {
   tasks: TimelineTask[]
-  /** When set, clicking a file-tool row opens that file in the code editor. */
+  /** When set, clicking a file-tool row or file link opens that file in the viewer/editor. */
   onOpenFile?: (path: string, line?: number, taskId?: string) => void
   /** When set, clicking a tool card's +N/-M badge opens the REAL change. */
   onShowDiff?: (path: string, toolId?: string, taskId?: string) => void
@@ -612,120 +726,29 @@ export const MessageList = memo(function MessageList({
   /** Per-generation revert state keyed by taskId. A task present here is
    *  revertable (it changed files) and gets a footer Revert/Restore control. */
   revertState?: Record<string, RevertEntry>
-  /** Revert (or re-apply) a generation's file changes. Absent ⇒ no control.
-   *  Async: the revert is a real write, and the caller must be able to await
-   *  it (the conversation revert runs right after it). */
+  /** Revert (or re-apply) a generation's file changes. Absent ⇒ no control. */
   onRevert?: (taskId: string) => void | Promise<unknown>
-  /**
-   * How many user prompts were dropped off the top of the timeline.
-   *
-   * The conversation revert's ordinal is counted by the BACKEND across the
-   * whole transcript, while the timeline keeps only the recent turns — so the
-   * ordinal has to start at the number of prompts that fell off, or the
-   * backend reverts the wrong turn (it truncated the session from its first
-   * prompt).
-   */
+  /** How many user prompts were dropped off the top of the timeline. */
   turnOffset?: number
 }) {
-  // Browser click-map staleness (§2.33): a navigation invalidated the last
   const { approvals, respond } = useApprovals()
-
-  // Ordinal of each task among REAL user turns — the stable handle the
-  // conversation revert passes to the backend (which counts user prompts the
-  // same way: role 'user' with no tool_result blocks). A task with no user
-  // message (assistant-only / restored orphan) doesn't advance the count.
-  //
-  // The count STARTS at `turnOffset` — the number of prompts the trimmed
-  // timeline has dropped — because the backend counts prompts across the WHOLE
-  // transcript. Without the offset the two indexes drift, and reverting the
-  // oldest visible prompt truncates the session from its first prompt.
   const userTurnIndices = useMemo(() => computeUserTurnIndices(tasks, turnOffset), [tasks, turnOffset])
-
 
   return (
     <div className="cdx-msglist">
       {tasks.map((task, i) => (
-        <motion.section
+        <TaskSection
           key={task.taskId}
-          className="cdx-task"
-          variants={listStagger}
-          initial="hidden"
-          animate="visible"
-        >
-          <header className="cdx-task__head">
-            <span className={`cdx-task__dot ${task.status}`} />
-            {!(task.userText || (task.userImages && task.userImages.length)) && (
-              <span className="cdx-task__title">{task.title}</span>
-            )}
-            {task.source === 'voice-island' && (
-              <span className="cdx-task__source" title="Spoken through the hands-free voice island">
-                <Mic size={11} /> Voice
-              </span>
-            )}
-            {task.source === 'team-update' && (
-              <span className="cdx-task__source" title="Automated progress report from subagents">
-                <Users size={11} /> Subagent Report
-              </span>
-            )}
-          </header>
-          {task.source === 'team-update' ? (
-            <div className="cdx-team-update-banner">
-              <div className="cdx-team-update-banner__head">
-                <Users size={12} />
-                <span>Subagent progress report</span>
-              </div>
-              <div className="cdx-team-update-banner__body">
-                <SafeMarkdown>{task.userText ?? task.title}</SafeMarkdown>
-              </div>
-            </div>
-          ) : (task.userText || (task.userImages && task.userImages.length)) ? (
-            <UserMessage
-              text={task.userText ?? task.title}
-              images={task.userImages}
-              workspace={task.workspace}
-              userTurnIndex={userTurnIndices[i]}
-              canRevert={task.workspace !== 'telegram' && task.workspace !== 'whatsapp'}
-              taskId={task.taskId}
-              // "Did this turn touch files?" — from `fileCount`, which the IPC
-              // actually sends. This used to read a `files` map that the hook
-              // never populated, so it was ALWAYS false and the per-turn
-              // "Revert with file changes" modal could never open.
-              hasFileChanges={(revertState?.[task.taskId]?.fileCount ?? 0) > 0}
-              onRevertFiles={onRevert}
-            />
-          ) : null}
-          {!hideTodos && task.todos && task.todos.length > 0 && <TodoCard todos={task.todos} />}
-          <div className="cdx-task__items">
-            {task.items.map((it) => {
-              // A tool row awaiting approval gets its inline Allow/Cancel prompt
-              // right beneath it, at the exact spot the call happened.
-              const pending = it.kind === 'tool' ? approvals.get(approvalKey(task.taskId, it.toolId)) : undefined
-              return (
-                <motion.div key={it.id} variants={listItem}>
-                  <Item
-                    item={it}
-                    onOpenFile={onOpenFile}
-                    onShowDiff={onShowDiff}
-                    workspace={task.workspace}
-                    taskId={task.taskId}
-                  />
-                  {pending && (
-                    <InlineApproval request={pending} onRespond={(ok) => respond(pending.taskId, pending.toolId, ok)} />
-                  )}
-                </motion.div>
-              )
-            })}
-          </div>
-          {task.doneReason && task.doneReason !== 'end_turn' && (
-            <div className={`cdx-task__stop cdx-task__stop--${task.doneReason}`}>
-              <AlertTriangle size={12} />
-              <span>{STOP_LABEL[task.doneReason] ?? 'Stopped'}</span>
-            </div>
-          )}
-          {onRevert && revertState?.[task.taskId] && (
-            <RevertControl state={revertState[task.taskId]!} taskId={task.taskId} onRevert={onRevert} />
-          )}
-        </motion.section>
+          task={task}
+          userTurnIndex={userTurnIndices[i] ?? -1}
+          hideTodos={hideTodos}
+          revertEntry={revertState?.[task.taskId]}
+          onRevert={onRevert}
+          onOpenFile={onOpenFile}
+          onShowDiff={onShowDiff}
+          approvals={approvals}
+          respond={respond}
+        />
       ))}
     </div>
   )

@@ -30,6 +30,27 @@ ${PARENT_WATCHDOG}
 def emit(o):
     sys.stdout.write(json.dumps(o) + "\\n"); sys.stdout.flush()
 def main():
+    # Silero VAD runs inside onnxruntime; cap its thread pool and disable
+    # spin-waiting so idle/continuous-listen clips don't peg CPU cores.
+    try:
+        import onnxruntime as _ort
+        _orig_ort_session = _ort.InferenceSession
+        def _capped_ort_session(*args, **kwargs):
+            so = kwargs.get("sess_options")
+            if so is None:
+                so = _ort.SessionOptions()
+                kwargs["sess_options"] = so
+            so.intra_op_num_threads = 1
+            so.inter_op_num_threads = 1
+            try:
+                so.add_session_config_entry("session.intra_op.allow_spinning", "0")
+                so.add_session_config_entry("session.inter_op.allow_spinning", "0")
+            except Exception:
+                pass
+            return _orig_ort_session(*args, **kwargs)
+        _ort.InferenceSession = _capped_ort_session
+    except Exception:
+        pass
     try:
         from faster_whisper import WhisperModel
     except Exception as e:

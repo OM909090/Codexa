@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { motion } from 'framer-motion'
 import { Send, Power, MessageSquare, Bot, Activity, Wifi, WifiOff, Loader2, Users, ShieldAlert, FolderOpen } from 'lucide-react'
 import type { SessionEntry } from '@shared/ipc'
@@ -31,7 +31,7 @@ import './TelegramView.css'
 
 export function TelegramView() {
   const { settings, save } = useSettings()
-  const { tasks, statuses } = useAgentStream('telegram')
+  const { tasks, statuses, shownSessionId } = useAgentStream('telegram')
   const channelHealth = useChannelHealth()
   // Agent-driven browser, scoped to this workspace. When active it right-docks
   // the shared AgentBrowserPane in-place instead of yanking the user to the
@@ -95,8 +95,8 @@ export function TelegramView() {
       .catch((err) => swallow(err, 'ui.restore_session_failed', { workspace: 'telegram' }, 'warn'))
   }, [])
 
-  const tgTasks = tasks.filter((t) => t.workspace === 'telegram')
-  const streamRef = useStickToBottom(tgTasks)
+  const tgTasks = useMemo(() => tasks.filter((t) => t.workspace === 'telegram'), [tasks])
+  const streamRef = useStickToBottom(tgTasks, shownSessionId)
   const runningTask = tgTasks.find((t) => t.status === 'running')
   const activity = deriveAgentActivity(runningTask)
   // Stop only what this view shows as running — the same per-task cancel the
@@ -124,11 +124,11 @@ export function TelegramView() {
   // token) — surfaced explicitly so the page never looks mysteriously silent.
   const inactive = !enabled || !hasToken
 
-  // A file a subagent's drill-in names opens in this workspace's render dock.
-  const openFileInDock = (path: string): void => {
+  // A file a subagent or Telegram agent reply names opens in this workspace's render dock.
+  const openFileInDock = useCallback((path: string): void => {
     if (!hasBridge) return
     void codexa.openWorkspaceFile('telegram', path).catch(() => pushToast('Could not open that file', 'error'))
-  }
+  }, [])
 
   const send = (text: string, attachments?: import('@shared/ipc').ChatAttachment[]) => {
     if (!hasBridge) return
@@ -166,9 +166,7 @@ export function TelegramView() {
           ) : (
             <MessageList
               tasks={tgTasks}
-              onOpenFile={(p) => {
-                if (hasBridge) void codexa.openWorkspaceFile('telegram', p)
-              }}
+              onOpenFile={openFileInDock}
             />
           )}
         </div>

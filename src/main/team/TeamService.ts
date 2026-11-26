@@ -2686,7 +2686,21 @@ export class TeamService implements ITeamRunHooks {
   allows(taskId: string, toolName: string): boolean {
     const hit = this.memberOfRun(taskId)
     if (hit) {
-      if (toolName === SPAWN_SUBAGENTS_TOOL || toolName === LAUNCH_COLLAB_TOOL || isTeamLeadTool(toolName) || toolName === 'ask_questions') {
+      if (
+        toolName === SPAWN_SUBAGENTS_TOOL ||
+        toolName === LAUNCH_COLLAB_TOOL ||
+        isTeamLeadTool(toolName) ||
+        toolName === 'ask_questions' ||
+        // Subagents report through team tools / their final summary — never
+        // post directly into owner chat streams, relay across workspaces, ring
+        // the owner, or run audio/shared-memory-publishing tools.
+        toolName === 'post_media' ||
+        toolName === 'message_agent' ||
+        toolName === 'request_human_voice_call' ||
+        toolName === 'publish_shared_note' ||
+        toolName === 'transcribe_audio' ||
+        toolName === 'synthesize_speech'
+      ) {
         return false
       }
       if (hit.rec.t.mode === 'collaborative') {
@@ -2729,6 +2743,7 @@ export class TeamService implements ITeamRunHooks {
         const isReadOnlyRoleOrPhase =
           role === 'planner' ||
           role === 'chair' ||
+          role === 'verifier' ||
           (this.isCollabWorker(hit.m) && phase !== 'execute')
         if (isReadOnlyRoleOrPhase && READ_ONLY_SHELL_MUTATION.test(input.command)) {
           return `Refused: ${role} agents in phase "${phase}" are strictly read-only and may not mutate files or dependencies via run_command.`

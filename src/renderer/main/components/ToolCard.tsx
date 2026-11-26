@@ -65,38 +65,42 @@ export const ToolCard = memo(function ToolCard({
   const [open, setOpen] = useState(false)
   const [reverting, setReverting] = useState(false)
   const [reverted, setReverted] = useState(false)
+  const safeName = typeof item?.name === 'string' ? item.name : ''
+  const safeInput: Record<string, unknown> =
+    item?.input && typeof item.input === 'object' ? item.input : {}
+  const safeDiffs = Array.isArray(item?.diffs) ? item.diffs : []
   const pending = item.result === undefined
   // A pre-formatted label wins when present; otherwise derive from name + input.
-  const { verb, target } = item.label ?? describeTool(item.name, item.input)
-  const hasDetail = Object.keys(item.input).length > 0 || item.result !== undefined || (item.images?.length ?? 0) > 0
+  const { verb, target } = item.label ?? describeTool(safeName, safeInput)
+  const hasDetail = Object.keys(safeInput).length > 0 || item.result !== undefined || (item.images?.length ?? 0) > 0
   // A batch `read_file` carries a `paths` array — surface EVERY filename in the
   // expanded card (a list, not a raw JSON blob) so a multi-file read is legible.
   const readPaths =
-    item.name === 'read_file' && Array.isArray(item.input.paths)
-      ? (item.input.paths as unknown[]).filter((p): p is string => typeof p === 'string')
+    safeName === 'read_file' && Array.isArray(safeInput.paths)
+      ? (safeInput.paths as unknown[]).filter((p): p is string => typeof p === 'string')
       : []
   const isMultiRead = readPaths.length > 1
   // A batched `edit_many` carries `edits: [{path,…}]` — same treatment: every
   // edited file listed, so the review shows the whole batch file set.
-  const editPaths = item.name === 'edit_many' ? batchEditPaths(item.input) : []
+  const editPaths = safeName === 'edit_many' ? batchEditPaths(safeInput) : []
   const isMultiEdit = editPaths.length > 1
   const isMultiFile = isMultiRead || isMultiEdit
   const multiPaths = isMultiRead ? readPaths : editPaths
-  const filePath = FILE_TOOLS.has(item.name) && typeof item.input.path === 'string' ? item.input.path : null
+  const filePath = FILE_TOOLS.has(safeName) && typeof safeInput.path === 'string' ? safeInput.path : null
   const canOpen = Boolean(filePath && onOpenFile)
   // The line this tool changed — opening the file lands on it, so the owner
   // sees the edit instead of the top of the file.
-  const changedLine = filePath ? item.diffs.find((d) => d.path === filePath)?.line : undefined
+  const changedLine = filePath ? safeDiffs.find((d) => d.path === filePath)?.line : undefined
   // A write/edit produced line diffs — mark the row with a diff glyph so the
   // change (and the +N/−M it made) is obvious at a glance and one click opens it.
-  const hasDiff = item.diffs.length > 0
+  const hasDiff = safeDiffs.length > 0
   // ONE file → its counts sit right after the name. SEVERAL files (a batch
   // edit) → the row carries the TOTAL, and each file in the expanded list
   // carries its own counts (clicking one opens that file's change).
-  const totalAdded = item.diffs.reduce((n, d) => n + d.added, 0)
-  const totalRemoved = item.diffs.reduce((n, d) => n + d.removed, 0)
+  const totalAdded = safeDiffs.reduce((n, d) => n + d.added, 0)
+  const totalRemoved = safeDiffs.reduce((n, d) => n + d.removed, 0)
 
-  const canRevertFile = Boolean(filePath && taskId && (item.name === 'edit_file' || item.name === 'write_file' || item.name === 'edit_many'))
+  const canRevertFile = Boolean(filePath && taskId && (safeName === 'edit_file' || safeName === 'write_file' || safeName === 'edit_many'))
 
   const handleRevertSingleFile = async (e: React.MouseEvent) => {
     e.stopPropagation()
@@ -135,12 +139,12 @@ export const ToolCard = memo(function ToolCard({
         {!pending && !isMultiFile && !hasDiff && canOpen && <FileCode2 size={12} className="cdx-row__fileicon" />}
         <span className="cdx-row__verb">{verb}</span>
         {target && <span className="cdx-row__target">{target}</span>}
-        {item.diffs.length > 0 &&
-          (item.diffs.length === 1 ? (
+        {safeDiffs.length > 0 &&
+          (safeDiffs.length === 1 ? (
             <DiffBadge
-              added={item.diffs[0]?.added ?? 0}
-              removed={item.diffs[0]?.removed ?? 0}
-              path={item.diffs[0]?.path ?? ''}
+              added={safeDiffs[0]?.added ?? 0}
+              removed={safeDiffs[0]?.removed ?? 0}
+              path={safeDiffs[0]?.path ?? ''}
               toolId={item.toolId}
               onShowDiff={onShowDiff}
               taskId={taskId}
@@ -183,7 +187,7 @@ export const ToolCard = memo(function ToolCard({
               {multiPaths.map((p, i) => {
                 // Each file in a batch carries ITS OWN counts — clicking one
                 // opens that file's change.
-                const d = item.diffs.find((x) => x.path === p)
+                const d = safeDiffs.find((x) => x.path === p)
                 return (
                   <li key={i} className="cdx-row__file">
                     <FileCode2 size={11} className="cdx-row__file-ic" />
@@ -204,8 +208,8 @@ export const ToolCard = memo(function ToolCard({
               })}
             </ul>
           ) : (
-            Object.keys(item.input).length > 0 && (
-              <pre className="cdx-row__code">{previewToolInput(item.input)}</pre>
+            Object.keys(safeInput).length > 0 && (
+              <pre className="cdx-row__code">{previewToolInput(safeInput)}</pre>
             )
           )}
           {item.result !== undefined && item.result !== '' && (

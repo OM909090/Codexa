@@ -278,7 +278,7 @@ export function CodeWorkspace() {
   // useMemo: tasks is a fresh array reference only when it changes, so this
   // re-derives only then — MessageList's memo is not defeated by a new array.
   const codeTasks = useMemo(() => tasks.filter((t) => t.workspace === 'code'), [tasks])
-  const agentStreamRef = useStickToBottom(codeTasks)
+  const agentStreamRef = useStickToBottom(codeTasks, shownSessionId)
   // The task currently in flight — its live phase is surfaced INSIDE the
   // composer as the input placeholder (e.g. "Responding…"), so it never adds a
   // row that grows the input box height.

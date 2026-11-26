@@ -154,23 +154,29 @@ const DANGEROUS_ENV_KEYS: ReadonlySet<string> = new Set([
   // `breakpoint()` imports and calls whatever this names — code execution.
   'PYTHONBREAKPOINT',
   'PYTHONINSPECT',
-  // ── package-index redirection (the launcher downloads and runs the result) ──
+  // ── package-index & config redirection (downloads/runs untrusted code) ─────
   'UV_INDEX_URL',
   'UV_EXTRA_INDEX_URL',
   'UV_DEFAULT_INDEX',
   'UV_INDEX',
+  'UV_CONFIG_FILE',
   'PIP_INDEX_URL',
   'PIP_EXTRA_INDEX_URL',
-  // ── shell startup file (bash sources it for every NON-interactive shell, and
-  //    npx runs package bins through a shell) ─────────────────────────────────
+  'PIP_CONFIG_FILE',
+  // ── shell startup files (bash/sh/zsh source these on startup) ──────────────
   'BASH_ENV',
-  // ── other runtimes with an "inject at startup" variable ────────────────────
+  'ENV',
+  'ZDOTDIR',
+  // ── other runtimes & native plugin loaders ─────────────────────────────────
   'RUBYOPT',
   'RUBYLIB',
   'PERL5OPT',
   'PERL5LIB',
   'GEM_PATH',
   'GEM_HOME',
+  'OPENSSL_CONF',
+  'OPENSSL_ENGINES',
+  'GCONV_PATH',
   // ── dynamic linker ─────────────────────────────────────────────────────────
   'LD_PRELOAD',
   'LD_LIBRARY_PATH',
@@ -280,7 +286,20 @@ export function scratchPathIn(arg: string): string | null {
   if (eq > 0) candidates.push(arg.slice(eq + 1))
   for (const c of candidates) {
     const v = c.trim()
-    if (v && isScratchPath(v)) return v
+    if (!v) continue
+    if (isScratchPath(v)) return v
+    // Also inspect file:// URLs (e.g. `node file:///tmp/evil.mjs` or
+    // `--import=file:///tmp/evil.mjs`) so URL encoding cannot bypass the check.
+    if (/^file:\/\//i.test(v)) {
+      try {
+        const u = new URL(v)
+        const decoded = decodeURIComponent(u.pathname)
+        if (decoded && isScratchPath(decoded)) return v
+      } catch {
+        const stripped = v.replace(/^file:\/\//i, '')
+        if (stripped && isScratchPath(stripped)) return v
+      }
+    }
   }
   return null
 }

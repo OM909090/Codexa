@@ -38,3 +38,48 @@
   /* Reserve a sane box before load so arrival does not shift the transcript. */
   background: var(--cdx-surface-2, rgba(255, 255, 255, 0.03));
 }
+
+/* Clickable file references inside agent replies (shared across Code, Assistant, WhatsApp & Telegram). */
+.cdx-md__filelink {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 3px;
+  margin: 0 1px;
+  border: none;
+  border-radius: var(--cdx-radius-xs, 4px);
+  background: transparent;
+  color: var(--cdx-text-accent, #818cf8);
+  font: inherit;
+  line-height: inherit;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, currentColor 42%, transparent);
+  text-underline-offset: 2px;
+  cursor: pointer;
+  vertical-align: baseline;
+  max-width: 100%;
+  word-break: break-all;
+  transition: background 120ms ease, text-decoration-color 120ms ease;
+}
+
+.cdx-md__filelink--code {
+  font-family: var(--cdx-font-mono);
+  font-size: var(--cdx-text-code, 0.9em);
+  padding: 1px 5px;
+  background: var(--cdx-interactive-hover, rgba(255, 255, 255, 0.06));
+}
+
+.cdx-md__filelink:hover {
+  background: var(--cdx-interactive-hover, rgba(255, 255, 255, 0.1));
+  text-decoration-color: currentColor;
+}
+
+.cdx-md__filelink:focus-visible {
+  outline: 2px solid var(--cdx-violet-500, #8b5cf6);
+  outline-offset: 1px;
+}
+
+.cdx-md__filelink-ic {
+  flex-shrink: 0;
+  opacity: 0.78;
+}

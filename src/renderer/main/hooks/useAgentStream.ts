@@ -1,9 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { COMPACTION_NOTICE_PREFIX, agentEventIsForShownSession, parseSessionWorkspace, type AgentEvent, type WorkspaceId } from '@shared/types'
+import { agentEventIsForShownSession, parseSessionWorkspace, type AgentEvent, type WorkspaceId } from '@shared/types'
 import type { SessionMessage } from '@shared/ipc'
 import { WA_MASTER_CONVERSATION_ID } from '@shared/waMaster'
 import { codexa, hasBridge } from '../lib/api'
-import { buildRestored, type TimelineItem, type TimelineTask } from '../lib/restoreTimeline'
+import { buildRestored, type TimelineTask } from '../lib/restoreTimeline'
+import {
+  createInitialStreamState,
+  reduceAgentEvent,
+  reduceMigratedSession,
+  type AgentStreamState
+} from '../lib/agentStreamReducer'
+import {
+  SessionStreamCache,
+  WA_MASTER_CACHE_KEY,
+  cacheKeyForEvent,
+  isWaMasterConversationId,
+  mergeRestoredWithLive
+} from '../lib/sessionStreamCache'
 
 // The timeline data model + the pure transcript rebuild live in `lib/` so they
 // can be unit-tested without the preload bridge. Re-exported here so every
@@ -16,19 +29,6 @@ export interface SessionStatus {
   title?: string
   toolCount?: number
 }
-
-/**
- * Timeline ceilings.
- *
- * Neither list had a bound, and the Code workspace is latch-mounted for the life
- * of the window — so `tasks` grew by one per turn indefinitely, and a long agent
- * run appended items without limit (each `text_delta` also rebuilds the item
- * array, so an unbounded list makes streaming quadratic). The oldest entries are
- * dropped: the recent end is what is on screen, and the durable transcript lives
- * in the database.
- */
-const MAX_TASKS = 60
-const MAX_ITEMS_PER_TASK = 800
 
 /**
  * Subscribes to the multiplexed `agent:event` stream and reduces it into an
@@ -45,45 +45,203 @@ export interface AgentStreamOptions {
   sessionId: string | null
 }
 
-export function useAgentStream(scope?: WorkspaceId, opts?: AgentStreamOptions) {
-  const [tasks, setTasks] = useState<TimelineTask[]>([])
-  const [statuses, setStatuses] = useState<Record<string, SessionStatus>>({})
-  // Track the latest text item per task so deltas append in place.
-  const lastTextId = useRef<Record<string, string>>({})
-  const lastThinkId = useRef<Record<string, string>>({})
-  const seq = useRef(0)
-  // taskIds currently flagged hidden (see the `started`/`hidden` handling below).
-  const hiddenTasks = useRef<Set<string>>(new Set())
-  // The session id whose transcript is currently on screen for this scope, so a
-  // deletion of exactly that session can clear the view in real time (a deletion
-  // of some OTHER session in the workspace must NOT clear what you're looking at).
-  const shownSessionId = useRef<string | null>(null)
-  /**
-   * How many USER PROMPTS have been dropped off the top of the timeline.
-   *
-   * WHY: the conversation revert passes the ordinal of a prompt to the backend,
-   * which counts prompts across the WHOLE persisted transcript — while the
-   * timeline keeps only the last {@link MAX_TASKS} turns. The two indexes
-   * therefore drifted apart, and "Revert this turn" on the oldest visible
-   * prompt truncated the session from its FIRST prompt — the whole conversation
-   * wiped, reported as success. The offset restores the missing count.
-   */
-  const droppedTurns = useRef(0)
-  // Pinned mode (see AgentStreamOptions). Read from refs by the long-lived listeners.
-  const pinnedRef = useRef(false)
-  pinnedRef.current = opts !== undefined
+// =============================================================================
+// Module-level shared live cache & bridge multiplexer
+// =============================================================================
+// Keeping ONE bridge subscription at module scope ensures:
+//   1. Background sessions and subagents NEVER drop live `agent:event` deltas
+//      when the user switches tabs, sessions, or workspaces.
+//   2. Switching back into a running session immediately displays its fresh
+//      running state + in-flight tokens/tool calls with zero delay or flicker.
+//   3. Multiple mounted hooks share one IPC listener instead of N duplicate
+//      reducers running on every streamed token.
 
-  // Pinned mode: load the pinned session's own transcript — never the active one.
+const globalCache = new SessionStreamCache()
+const globalRunningSessions = new Set<string>()
+let globalStatuses: Record<string, SessionStatus> = {}
+const globalWorkspaceSession: Partial<Record<WorkspaceId, string>> = {}
+
+type EventListener = (e: AgentEvent, cacheKey: string | null, cachedState: AgentStreamState | null) => void
+type StatusListener = (statuses: Record<string, SessionStatus>) => void
+type DeletedListener = (sessionId: string) => void
+
+const eventListeners = new Set<EventListener>()
+const statusListeners = new Set<StatusListener>()
+const deletedListeners = new Set<DeletedListener>()
+
+let bridgeWired = false
+
+function ensureBridgeSubscribed(): void {
+  if (bridgeWired || !hasBridge) return
+  bridgeWired = true
+
+  codexa.onAgentEvent((e) => {
+    if (e.type === 'session_status') {
+      globalStatuses = {
+        ...globalStatuses,
+        [e.workspace]: {
+          workspace: e.workspace,
+          status: e.status,
+          ...(e.title !== undefined ? { title: e.title } : {}),
+          ...(e.toolCount !== undefined ? { toolCount: e.toolCount } : {})
+        }
+      }
+      for (const fn of statusListeners) fn(globalStatuses)
+      return
+    }
+
+    if (
+      e.type === 'frame' ||
+      e.type === 'artifact_open' ||
+      e.type === 'artifact_delta' ||
+      e.type === 'artifact_close'
+    ) {
+      return
+    }
+
+    const folded = globalCache.applyEvent(e)
+    const key = folded?.key ?? cacheKeyForEvent(e)
+
+    if (key) {
+      if (e.type === 'started' && !e.hidden) {
+        globalRunningSessions.add(key)
+      } else if (e.type === 'done' || e.type === 'error') {
+        if (!globalCache.hasRunningTask(key)) globalRunningSessions.delete(key)
+      }
+    }
+
+    if (folded?.skipped) return
+    for (const fn of eventListeners) {
+      fn(e, key, folded?.state ?? null)
+    }
+  })
+
+  codexa.onSessionDeleted((sessionId) => {
+    globalCache.delete(sessionId)
+    globalRunningSessions.delete(sessionId)
+    for (const ws of Object.keys(globalWorkspaceSession) as WorkspaceId[]) {
+      if (globalWorkspaceSession[ws] === sessionId) delete globalWorkspaceSession[ws]
+    }
+    for (const fn of deletedListeners) fn(sessionId)
+  })
+
+  // Seed authoritative running state from backend once on boot.
+  if (typeof codexa.listSessionState === 'function') {
+    void codexa
+      .listSessionState()
+      .then((list) => {
+        for (const entry of list) {
+          if (entry.status === 'running' && entry.sessionId) {
+            globalRunningSessions.add(entry.sessionId)
+          }
+          if (entry.workspace && entry.sessionId && !globalWorkspaceSession[entry.workspace]) {
+            globalWorkspaceSession[entry.workspace] = entry.sessionId
+          }
+        }
+      })
+      .catch(() => undefined)
+  }
+}
+
+/** True for high-frequency token streaming events that should coalesce per rAF. */
+function isCoalesceableDelta(e: AgentEvent): boolean {
+  return e.type === 'text_delta' || e.type === 'thought'
+}
+
+export function useAgentStream(scope?: WorkspaceId, opts?: AgentStreamOptions) {
+  ensureBridgeSubscribed()
+
+  const pinned = opts !== undefined
+  const initialSessionId = pinned
+    ? (opts.sessionId ?? null)
+    : (scope ? (globalWorkspaceSession[scope] ?? null) : null)
+
+  const [stream, setStream] = useState<AgentStreamState>(() => {
+    if (initialSessionId) {
+      const cached = globalCache.get(initialSessionId)
+      if (cached) return cached
+    }
+    if (!pinned && scope === 'whatsapp') {
+      const cachedMaster = globalCache.get(WA_MASTER_CACHE_KEY)
+      if (cachedMaster) return cachedMaster
+    }
+    return createInitialStreamState()
+  })
+  const [statuses, setStatuses] = useState<Record<string, SessionStatus>>(() => globalStatuses)
+  const [shownSessionIdState, setShownSessionIdState] = useState<string | null>(initialSessionId)
+
+  const restoreSeq = useRef(0)
+  // taskIds currently flagged hidden (used only for unscoped/no-sessionId fallback events).
+  const hiddenTasks = useRef<Set<string>>(new Set())
+  const shownSessionId = useRef<string | null>(initialSessionId)
+  const pinnedRef = useRef(pinned)
+  pinnedRef.current = pinned
+
+  // rAF coalescing for rapid streaming deltas so React commits at most once per
+  // display frame (~60fps) instead of hundreds of times per second.
+  const pendingStateRef = useRef<AgentStreamState | null>(null)
+  const rafIdRef = useRef<number | null>(null)
+
+  const cancelPendingFrame = useCallback(() => {
+    if (rafIdRef.current !== null) {
+      cancelAnimationFrame(rafIdRef.current)
+      rafIdRef.current = null
+    }
+    pendingStateRef.current = null
+  }, [])
+
+  const commitImmediate = useCallback(
+    (next: AgentStreamState) => {
+      cancelPendingFrame()
+      setStream(next)
+    },
+    [cancelPendingFrame]
+  )
+
+  const scheduleCommit = useCallback((next: AgentStreamState) => {
+    pendingStateRef.current = next
+    if (rafIdRef.current !== null) return
+    rafIdRef.current = requestAnimationFrame(() => {
+      rafIdRef.current = null
+      const latest = pendingStateRef.current
+      pendingStateRef.current = null
+      if (latest) setStream(latest)
+    })
+  }, [])
+
+  useEffect(() => cancelPendingFrame, [cancelPendingFrame])
+
+  const setShownSession = useCallback((id: string | null) => {
+    shownSessionId.current = id
+    setShownSessionIdState((prev) => (prev === id ? prev : id))
+  }, [])
+
+  // Subscribe to shared statuses map.
+  useEffect(() => {
+    if (!hasBridge) return
+    const onStatus: StatusListener = (next) => setStatuses(next)
+    statusListeners.add(onStatus)
+    setStatuses(globalStatuses)
+    return () => {
+      statusListeners.delete(onStatus)
+    }
+  }, [])
+
+  // Pinned mode (e.g., SubagentDrillIn): hydrate immediately from live cache
+  // while loading the persisted transcript, then merge without losing running state.
   useEffect(() => {
     if (!opts || !hasBridge) return
     const id = opts.sessionId
-    shownSessionId.current = id
-    lastTextId.current = {}
-    lastThinkId.current = {}
-    droppedTurns.current = 0
+    setShownSession(id)
     if (!id) {
-      setTasks([])
+      commitImmediate(createInitialStreamState())
       return
+    }
+    const cached = globalCache.get(id)
+    if (cached) {
+      commitImmediate(cached)
+    } else {
+      commitImmediate(createInitialStreamState())
     }
     let alive = true
     void codexa
@@ -91,7 +249,10 @@ export function useAgentStream(scope?: WorkspaceId, opts?: AgentStreamOptions) {
       .then((messages) => {
         if (!alive) return
         const ws = parseSessionWorkspace(id) ?? scope ?? 'assistant'
-        setTasks(buildRestored(messages as SessionMessage[], ws, () => `r${++seq.current}`))
+        const restored = buildRestored(messages as SessionMessage[], ws, () => `r${++restoreSeq.current}`)
+        const isBackendRunning = globalRunningSessions.has(id) || globalCache.hasRunningTask(id)
+        const merged = globalCache.mergeRestored(id, restored, { isBackendRunning })
+        commitImmediate(merged)
       })
       .catch(() => undefined)
     return () => {
@@ -99,187 +260,172 @@ export function useAgentStream(scope?: WorkspaceId, opts?: AgentStreamOptions) {
     }
     // Keyed on the id, not the options object (callers pass a fresh literal each render).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [opts?.sessionId, scope])
+  }, [opts?.sessionId, scope, setShownSession, commitImmediate])
 
-  // Restore: when a session's history arrives, rebuild the timeline from it
-  // (scoped to this hook's workspace so the code/assistant panels stay isolated).
-  // The shown session id is tracked so a deletion of THAT session can clear the
-  // transcript in real time (below).
+  // Restore: when a session's history arrives, merge durable SQLite turns with
+  // any live cached state so switching sessions NEVER loses an active run or
+  // in-flight streaming tokens.
   useEffect(() => {
     if (!hasBridge) return
     return codexa.onSessionHistory((sessionId, messages) => {
-      // A pinned timeline never follows the workspace's active session.
       if (pinnedRef.current) return
       const ws = parseSessionWorkspace(sessionId)
       if (scope && ws !== scope) return
-      // A history payload whose session id carries no recognizable workspace is
-      // dropped rather than rendered as the owner's: `parseSessionWorkspace` fails
-      // closed now, and an unscoped view has no basis to claim it.
       if (!ws) return
+
       if (ws === 'whatsapp') {
         const isMaster = sessionId === WA_MASTER_CONVERSATION_ID || sessionId.startsWith('ws:wa-master-')
         const restored = buildRestored(
           messages as SessionMessage[],
           ws,
-          () => `r${++seq.current}`,
+          () => `r${++restoreSeq.current}`,
           isMaster ? WA_MASTER_CONVERSATION_ID : undefined
         )
-        if (isMaster) {
-          setTasks((prev) => [
-            ...prev.filter((t) => t.conversationId !== WA_MASTER_CONVERSATION_ID),
-            ...restored
-          ])
-        } else {
-          // Preserve wa-master tasks when an unrelated WhatsApp contact session history arrives.
-          setTasks((prev) => [
-            ...prev.filter((t) => t.conversationId === WA_MASTER_CONVERSATION_ID),
-            ...restored
-          ])
-        }
+        const liveKey = isMaster ? WA_MASTER_CACHE_KEY : sessionId
+        const isBackendRunning = globalRunningSessions.has(liveKey) || globalCache.hasRunningTask(liveKey)
+        const mergedSlice = globalCache.mergeRestored(liveKey, restored, { isBackendRunning })
+        setStream((prev) => ({
+          ...prev,
+          nextSeq: Math.max(prev.nextSeq, mergedSlice.nextSeq),
+          tasks: isMaster
+            ? [...prev.tasks.filter((t) => t.conversationId !== WA_MASTER_CONVERSATION_ID), ...mergedSlice.tasks]
+            : [...prev.tasks.filter((t) => t.conversationId === WA_MASTER_CONVERSATION_ID), ...mergedSlice.tasks]
+        }))
         return
       }
-      shownSessionId.current = sessionId
-      lastTextId.current = {}
-      lastThinkId.current = {}
-      // A rebuilt transcript covers the WHOLE session again, so nothing is
-      // dropped: the prompt ordinals start from zero.
-      droppedTurns.current = 0
-      setTasks(buildRestored(messages as SessionMessage[], ws, () => `r${++seq.current}`))
+
+      globalWorkspaceSession[ws] = sessionId
+      setShownSession(sessionId)
+      const restored = buildRestored(messages as SessionMessage[], ws, () => `r${++restoreSeq.current}`)
+      const isBackendRunning = globalRunningSessions.has(sessionId) || globalCache.hasRunningTask(sessionId)
+      const merged = globalCache.mergeRestored(sessionId, restored, { isBackendRunning })
+      commitImmediate(merged)
     })
-  }, [scope])
+  }, [scope, setShownSession, commitImmediate])
+
+  // Keep running-state awareness fresh on mount for this workspace so returning
+  // to a workspace whose session is mid-run reflects `running` immediately.
+  useEffect(() => {
+    if (!hasBridge || pinned || typeof codexa.listSessionState !== 'function') return
+    let alive = true
+    void codexa
+      .listSessionState()
+      .then((list) => {
+        if (!alive) return
+        for (const entry of list) {
+          if (!entry.sessionId) continue
+          if (entry.status === 'running') {
+            globalRunningSessions.add(entry.sessionId)
+          } else if (!globalCache.hasRunningTask(entry.sessionId)) {
+            globalRunningSessions.delete(entry.sessionId)
+          }
+          if (scope && entry.workspace === scope) {
+            if (!shownSessionId.current) {
+              globalWorkspaceSession[scope] = entry.sessionId
+              setShownSession(entry.sessionId)
+              const cached = globalCache.get(entry.sessionId)
+              if (cached) {
+                commitImmediate(
+                  entry.status === 'running'
+                    ? mergeRestoredWithLive(cached.tasks, cached, { isBackendRunning: true })
+                    : cached
+                )
+              }
+            } else if (shownSessionId.current === entry.sessionId && entry.status === 'running') {
+              const cached = globalCache.get(entry.sessionId)
+              if (cached && !cached.tasks.some((t) => t.status === 'running') && cached.tasks.length > 0) {
+                const updated = mergeRestoredWithLive(cached.tasks, cached, { isBackendRunning: true })
+                globalCache.set(entry.sessionId, updated)
+                commitImmediate(updated)
+              }
+            }
+          }
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      alive = false
+    }
+  }, [scope, pinned, setShownSession, commitImmediate])
 
   // A brand-new session for this workspace becomes the shown session.
   useEffect(() => {
     if (!hasBridge) return
     return codexa.onSessionCreated((sessionId) => {
       if (pinnedRef.current) return
-      if (scope && parseSessionWorkspace(sessionId) !== scope) return
-      shownSessionId.current = sessionId
+      const ws = parseSessionWorkspace(sessionId)
+      if (scope && ws !== scope) return
+      if (ws) globalWorkspaceSession[ws] = sessionId
+      setShownSession(sessionId)
     })
-  }, [scope])
+  }, [scope, setShownSession])
 
-  // Real-time delete: if the session currently on screen is deleted (here or
-  // from anywhere), clear its transcript immediately instead of leaving a
-  // now-orphaned conversation visible until the next navigation.
+  // Real-time delete: if the session currently on screen is deleted, clear its transcript immediately.
   useEffect(() => {
     if (!hasBridge) return
-    return codexa.onSessionDeleted((sessionId) => {
+    const onDeleted: DeletedListener = (sessionId) => {
       if (pinnedRef.current) return
       if (scope && parseSessionWorkspace(sessionId) !== scope) return
       if (!shownSessionId.current || sessionId !== shownSessionId.current) return
-      droppedTurns.current = 0
       hiddenTasks.current.clear()
-      shownSessionId.current = null
-      lastTextId.current = {}
-      lastThinkId.current = {}
-      setTasks([])
-    })
-  }, [scope])
+      setShownSession(null)
+      commitImmediate(createInitialStreamState())
+    }
+    deletedListeners.add(onDeleted)
+    return () => {
+      deletedListeners.delete(onDeleted)
+    }
+  }, [scope, setShownSession, commitImmediate])
 
+  // Subscribe to live multiplexed events for the currently displayed session.
   useEffect(() => {
     if (!hasBridge) return
-    const nextId = () => `i${++seq.current}`
 
-    const apply = (e: AgentEvent) => {
-      if (e.type === 'session_status') {
-        setStatuses((prev) => ({
-          ...prev,
-          [e.workspace]: {
-            workspace: e.workspace,
-            status: e.status,
-            ...(e.title !== undefined ? { title: e.title } : {}),
-            ...(e.toolCount !== undefined ? { toolCount: e.toolCount } : {})
-          }
-        }))
-        return
-      }
-
-      // Live computer-use frames are surfaced via tool_result images already;
-      // ignore the dedicated frame channel in the timeline reducer.
-      if (e.type === 'frame') return
-
-      // Live artifact stream (Canvas-style) is consumed by useArtifacts and
-      // rendered in the dock — it must NOT fold into the chat timeline (it would
-      // otherwise churn task state on every streamed character for no reason).
-      if (e.type === 'artifact_open' || e.type === 'artifact_delta' || e.type === 'artifact_close') return
-
-      // NOTE: `compaction_report` used to be dropped here ("not a chat timeline
-      // row"), which is why a compaction was invisible in the transcript apart
-      // from a bare one-line notice: the SUMMARY existed only in the collapsed
-      // per-workspace dropdown, so an LLM summary that did land looked like it
-      // never ran. It now folds into the timeline as a checkpoint row (see the
-      // `compaction_report` case below) AND still feeds that dropdown, which
-      // subscribes to the same event independently.
-
-      // Workspace isolation: only fold in task events for this hook's scope.
+    const onEvent: EventListener = (e, cacheKey, cachedState) => {
       if (scope && e.workspace !== scope) return
 
-      // SESSION isolation. The workspace filter above is not enough for
-      // assistant/code, which hold several sessions at once: a task
-      // streaming in session B passed it and rendered into whichever session's
-      // transcript was open — text, tool rows and `started` titles from a
-      // conversation the user was not looking at, and (because `notice` is a
-      // task-creating event) phantom "Task" rows with no user message.
-      //
-      // FAILS OPEN on purpose, in both directions:
-      //  • no `sessionId` on the event — the single-session surfaces (voice, the
-      //    channel bridges) never stamp one, and their views show a workspace-wide
-      //    strip across contacts. Dropping those would blank the strip.
-      //  • no shown session yet — nothing has hydrated, so there is no session to
-      //    contradict; rendering is the only useful behaviour.
-      // Only a genuine, known mismatch drops the event. The predicate is pure and
-      // lives in `shared/` so this rule has one definition (and is testable in
-      // Node, where importing this hook would pull in `window`).
-      // A pinned timeline admits ONLY its own session's events (no fail-open: an
-      // unstamped event must not paint into a subagent's transcript).
       const isWaMasterEvent =
-        e.workspace === 'whatsapp' && 'conversationId' in e && e.conversationId === WA_MASTER_CONVERSATION_ID
+        e.workspace === 'whatsapp' && 'conversationId' in e && isWaMasterConversationId(e.conversationId)
       const admitted = pinnedRef.current
         ? e.sessionId !== undefined && e.sessionId === shownSessionId.current
         : isWaMasterEvent || agentEventIsForShownSession(e.sessionId, shownSessionId.current)
       if (!admitted) return
 
-      // A MIGRATED session's handover. It is a WORKSPACE-level event (no task),
-      // so it is handled before the task lookup below and joins the LAST task
-      // of the conversation — the working session the owner is looking at. The
-      // owner must SEE the handover land the moment it is written, without
-      // reloading the session.
-      if (e.type === 'migrated_session') {
-        const item: TimelineItem = {
-          id: `i${++seq.current}`,
-          kind: 'migration',
-          title: e.title,
-          text: e.text,
-          source: e.source
+      // If this event carries a sessionId and we hadn't latched one yet (e.g.
+      // first message in a brand-new workspace view), adopt it immediately.
+      if (!pinnedRef.current && !isWaMasterEvent && e.sessionId && !shownSessionId.current) {
+        const ws = parseSessionWorkspace(e.sessionId)
+        if (ws) globalWorkspaceSession[ws] = e.sessionId
+        setShownSession(e.sessionId)
+      }
+
+      // WhatsApp mixes regular chat tasks and Master console tasks in one
+      // workspace stream, so fold directly into React state for whatsapp scope.
+      if (scope === 'whatsapp' || isWaMasterEvent) {
+        if (e.type === 'migrated_session') {
+          setStream((prev) => reduceMigratedSession(prev, e))
+          return
         }
-        setTasks((prev) => {
-          if (prev.length === 0) {
-            return [
-              {
-                taskId: `migrated-${e.sessionId ?? e.title}`,
-                workspace: e.workspace,
-                title: `Migrated session: ${e.title}`,
-                status: 'done',
-                items: [item],
-                usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
-                toolCount: 0
-              }
-            ]
-          }
-          const last = prev.length - 1
-          const draft = [...prev]
-          draft[last] = { ...draft[last]!, items: [...draft[last]!.items, item] }
-          return draft
-        })
+        setStream((prev) => reduceAgentEvent(prev, e))
         return
       }
 
-      // A `started` event carrying `hidden` is an internally-generated turn
-      // (e.g. the island's spoken welcome cue) with no real user message.
-      // Remember its taskId so every later event for it (text_delta, tool_call,
-      // done, …) is dropped too — otherwise the cue and the agent's `say` tool
-      // call would render as a full visible chat task in the Dashboard/Code
-      // timelines even though the user never typed or saw it.
+      // For every session-keyed event, use the authoritative state already
+      // folded into `globalCache` — with rAF coalescing on rapid text/thought deltas.
+      if (cacheKey && cachedState) {
+        if (isCoalesceableDelta(e)) {
+          scheduleCommit(cachedState)
+        } else {
+          commitImmediate(cachedState)
+        }
+        return
+      }
+
+      // Fallback for legacy events without a sessionId.
+      if (e.type === 'migrated_session') {
+        setStream((prev) => reduceMigratedSession(prev, e))
+        return
+      }
       if (e.type === 'started' && e.hidden) {
         hiddenTasks.current.add(e.taskId)
         return
@@ -288,324 +434,32 @@ export function useAgentStream(scope?: WorkspaceId, opts?: AgentStreamOptions) {
         if (e.type === 'done' || e.type === 'error') hiddenTasks.current.delete(e.taskId)
         return
       }
-
-      setTasks((prev) => {
-        const idx = prev.findIndex((t) => t.taskId === e.taskId)
-        // Don't materialize a phantom task from a late/stray event that arrives
-        // with no existing task — e.g. a `usage`, `done`, `tool_result`, or
-        // `diff` landing after the task was cleared. Only genuine task-opening
-        // events may create one; otherwise the timeline gets a blank "Task" row.
-        const CREATOR = new Set<AgentEvent['type']>([
-          'started', 'user_message', 'text_delta', 'thought', 'tool_call', 'notice', 'error', 'todos', 'media', 'team_update'
-        ])
-        if (idx < 0 && !CREATOR.has(e.type)) return prev
-        const draft = [...prev]
-
-        const ensure = (): TimelineTask => {
-          if (idx >= 0) return { ...draft[idx]! }
-          const created: TimelineTask = {
-            taskId: e.taskId,
-            workspace: e.workspace,
-            title: 'Task',
-            status: 'running',
-            items: [],
-            usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
-            toolCount: 0
-          }
-          draft.push(created)
-          return created
-        }
-
-        const task = ensure()
-        const writeIdx = idx >= 0 ? idx : draft.length - 1
-
-        switch (e.type) {
-          case 'started':
-            task.title = e.title || task.title
-            task.status = 'running'
-            if (e.conversationId) task.conversationId = e.conversationId
-            break
-          case 'user_message':
-            // The opening user message: render its exact text + images as a real
-            // message block (see MessageList), not just the derived title.
-            task.userText = e.text
-            if (e.source) task.source = e.source
-            if (e.images && e.images.length > 0) task.userImages = e.images
-            break
-          case 'text_delta': {
-            const lastId = lastTextId.current[e.taskId]
-            const last = task.items[task.items.length - 1]
-            if (lastId && last && last.kind === 'text' && last.id === lastId) {
-              task.items = [...task.items.slice(0, -1), { ...last, text: last.text + e.text }]
-            } else {
-              const id = nextId()
-              lastTextId.current[e.taskId] = id
-              task.items = [...task.items, { id, kind: 'text', text: e.text }]
-            }
-            break
-          }
-          case 'thought': {
-            const lastId = lastThinkId.current[e.taskId]
-            const last = task.items[task.items.length - 1]
-            if (lastId && last && last.kind === 'thinking' && last.id === lastId) {
-              task.items = [...task.items.slice(0, -1), { ...last, text: last.text + e.text }]
-            } else {
-              const id = nextId()
-              lastThinkId.current[e.taskId] = id
-              task.items = [...task.items, { id, kind: 'thinking', text: e.text }]
-            }
-            break
-          }
-          case 'tool_call':
-            lastTextId.current[e.taskId] = ''
-            lastThinkId.current[e.taskId] = ''
-            task.toolCount += 1
-            task.items = [
-              ...task.items,
-              {
-                id: nextId(),
-                kind: 'tool',
-                toolId: e.toolId,
-                name: e.name,
-                input: e.input,
-                diffs: []
-              }
-            ]
-            break
-          case 'tool_result':
-            task.items = task.items.map((it) =>
-              it.kind === 'tool' && it.toolId === e.toolId
-                ? {
-                    ...it,
-                    result: e.result,
-                    ...(e.isError !== undefined ? { isError: e.isError } : {}),
-                    ...(e.images !== undefined ? { images: e.images } : {})
-                  }
-                : it
-            )
-            break
-          case 'media':
-            // Media the agent POSTED into the conversation (the `post_media`
-            // tool) — rendered inline in the transcript as a media DECK.
-            //
-            // CONSECUTIVE posts merge into ONE deck: six pictures in a turn
-            // are six tiles of a set, not six separate blocks stacked down the
-            // transcript. Break any open text run first, so the narration that
-            // follows starts a fresh item BELOW the deck.
-            lastTextId.current[e.taskId] = ''
-            lastThinkId.current[e.taskId] = ''
-            const tItems = task.items
-            // CONSECUTIVE posts merge into ONE deck: six pictures in a turn
-            // are six tiles of a set, not six separate blocks stacked down the
-            // transcript. The hidden successful post_media tool rows between two
-            // posts are TOLERATED (they render as nothing), so a turn of N posts
-            // from N separate tool calls lands as ONE grid instead of N stacked
-            // single-image decks. Anything else between the posts breaks the merge,
-            // so the narration that follows starts a fresh item BELOW the deck.
-            let anchorIdx = tItems.length - 1
-            while (anchorIdx >= 0) {
-              const it = tItems[anchorIdx]
-              if (!it || it.kind !== 'tool') break
-              if (!(it.name === 'post_media' && !it.isError)) break
-              anchorIdx--
-            }
-            const anchor = anchorIdx >= 0 ? tItems[anchorIdx] : undefined
-            if (anchor && anchor.kind === 'media') {
-              task.items = [
-                ...tItems.slice(0, anchorIdx),
-                { ...anchor, media: [...anchor.media, ...e.media] },
-                ...tItems.slice(anchorIdx + 1)
-              ]
-            } else {
-              task.items = [...tItems, { id: nextId(), kind: 'media', media: e.media }]
-            }
-            break
-          case 'diff':
-            task.items = task.items.map((it) =>
-              it.kind === 'tool' && it.toolId === e.toolId
-                ? {
-                    ...it,
-                    diffs: [
-                      ...it.diffs,
-                      { path: e.path, added: e.added, removed: e.removed, ...(e.before !== undefined ? { before: e.before } : {}), ...(e.after !== undefined ? { after: e.after } : {}), ...(e.line !== undefined ? { line: e.line } : {}) }
-                    ]
-                  }
-                : it
-            )
-            break
-          case 'team_update':
-            task.items = [
-              ...task.items,
-              {
-                id: nextId(),
-                kind: 'team_update',
-                teamId: e.teamId,
-                title: e.title,
-                text: e.text
-              }
-            ]
-            break
-          case 'usage':
-            task.usage = {
-              inputTokens: task.usage.inputTokens + e.inputTokens,
-              outputTokens: task.usage.outputTokens + e.outputTokens,
-              costUsd: task.usage.costUsd + (e.costUsd ?? 0)
-            }
-            break
-          case 'notice': {
-            // Coalesce consecutive notices (retry countdowns) into one row.
-            const last = task.items[task.items.length - 1]
-            if (last && last.kind === 'notice') {
-              task.items = [...task.items.slice(0, -1), { ...last, text: e.text, ...(e.level ? { level: e.level } : {}) }]
-            } else {
-              task.items = [...task.items, { id: nextId(), kind: 'notice', text: e.text, ...(e.level ? { level: e.level } : {}) }]
-            }
-            break
-          }
-          case 'call': {
-            // A voice call the agent placed, or its completion. Rendered as a
-            // notice row so the timeline shows the call without a new item
-            // kind — the call panel (not the chat timeline) is the rich view.
-            const label =
-              e.status === 'ringing' || e.status === 'requested' || e.status === 'queued'
-                ? `📞 Calling the owner (call ${e.callId}, ${e.status})…`
-                : `📞 Call ${e.callId} ended: ${e.status}`
-            const last = task.items[task.items.length - 1]
-            if (last && last.kind === 'notice' && last.text.startsWith('📞 Call ')) {
-              task.items = [...task.items.slice(0, -1), { ...last, text: label }]
-            } else {
-              task.items = [...task.items, { id: nextId(), kind: 'notice', text: label }]
-            }
-            break
-          }
-          case 'compaction_report': {
-            // The inline compaction CHECKPOINT — one composite row per cycle.
-            //
-            // Two things make this an upsert rather than an append:
-            //  • the cycle emits TWICE (instant deterministic digest, then the
-            //    LLM summary), both carrying the same `at`, so the second emit
-            //    must UPGRADE the existing row in place — appending would leave a
-            //    stale "summarizing…" checkpoint above the finished one; and
-            //  • the seam emits its plain `COMPACTION_NOTICE_PREFIX` notice
-            //    immediately before this, so that row is ABSORBED here (reusing
-            //    its id to keep React's keys stable) instead of leaving a bare
-            //    line stacked above the checkpoint that supersedes it.
-            const row: Extract<TimelineItem, { kind: 'compaction' }> = {
-              id: nextId(),
-              kind: 'compaction',
-              at: e.at,
-              compactedMessages: e.compactedMessages,
-              tokensAfter: e.tokensAfter,
-              contextWindow: e.contextWindow,
-              summary: e.summary,
-              llm: e.llm,
-              ...(e.pending !== undefined ? { pending: e.pending } : {}),
-              ...(e.model ? { model: e.model } : {}),
-              ...(e.skipReason ? { skipReason: e.skipReason } : {}),
-              ...(typeof e.usableContext === 'number' ? { usableContext: e.usableContext } : {}),
-              ...(typeof e.contextBefore === 'number' ? { contextBefore: e.contextBefore } : {}),
-              ...(typeof e.contextAfter === 'number' ? { contextAfter: e.contextAfter } : {})
-            }
-            const at = task.items.findIndex((it) => it.kind === 'compaction' && it.at === e.at)
-            const prevRow = at >= 0 ? task.items[at] : undefined
-            if (prevRow) {
-              task.items = [...task.items.slice(0, at), { ...row, id: prevRow.id }, ...task.items.slice(at + 1)]
-              break
-            }
-            const trailing = task.items[task.items.length - 1]
-            if (trailing && trailing.kind === 'notice' && trailing.text.startsWith(COMPACTION_NOTICE_PREFIX)) {
-              task.items = [...task.items.slice(0, -1), { ...row, id: trailing.id }]
-            } else {
-              task.items = [...task.items, row]
-            }
-            break
-          }
-          case 'error':
-            // Only `done` ends a run. An error while it is still running may be
-            // followed by an automatic recovery, and the backend always sends
-            // `done` afterwards. Flipping to 'error' here made the view read idle
-            // mid-recovery: the Stop button vanished and a new prompt could be
-            // sent over the still-running task.
-            if (task.status !== 'running') task.status = 'error'
-            task.items = [...task.items, { id: nextId(), kind: 'text', text: `⚠ ${e.message}` }]
-            break
-          case 'todos':
-            task.todos = e.items
-            break
-          case 'done':
-            task.status = e.reason === 'error' ? 'error' : 'done'
-            task.doneReason = e.reason
-            // Prune the per-task append cursors — they'd otherwise accumulate
-            // one dead entry per finished task for the lifetime of the view.
-            delete lastTextId.current[e.taskId]
-            delete lastThinkId.current[e.taskId]
-            break
-        }
-
-        // BOUND both dimensions. The Code workspace stays mounted for the life of
-        // the app, so neither list ever shrank on its own: `tasks` grew once per
-        // turn forever, and a single long agent run could accumulate tens of
-        // thousands of items. Dropping the OLDEST is right for a timeline — the
-        // recent end is what the user is reading, and the full transcript is on
-        // disk. Trimming here (rather than in each `case`) covers every event type.
-        if (task.items.length > MAX_ITEMS_PER_TASK) {
-          task.items = task.items.slice(task.items.length - MAX_ITEMS_PER_TASK)
-        }
-        draft[writeIdx] = task
-        if (draft.length > MAX_TASKS) {
-          const dropped = draft.splice(0, draft.length - MAX_TASKS)
-          // Release the per-task delta cursors for the tasks we just dropped, so
-          // those maps don't outlive their timeline rows.
-          for (const d of dropped) {
-            delete lastTextId.current[d.taskId]
-            delete lastThinkId.current[d.taskId]
-            hiddenTasks.current.delete(d.taskId)
-            // Count the USER PROMPTS that fell off the top: the conversation
-            // revert's ordinal is relative to the WHOLE transcript, so without
-            // this the ordinals drift and the backend reverts the wrong turn.
-            if (d.userText !== undefined || (d.userImages?.length ?? 0) > 0) droppedTurns.current++
-          }
-        }
-        return draft
-      })
+      setStream((prev) => reduceAgentEvent(prev, e))
     }
 
-    const unsub = codexa.onAgentEvent(apply)
-    return unsub
-  }, [scope])
+    eventListeners.add(onEvent)
+    return () => {
+      eventListeners.delete(onEvent)
+    }
+  }, [scope, setShownSession, commitImmediate, scheduleCommit])
 
-  // Stable identity: consumers key effects/callbacks on `clear` (Dashboard,
-  // CodeWorkspace). A fresh arrow each render made those effects re-subscribe
-  // the onSessionCreated IPC listener on every streamed token. Refs + setTasks
-  // are stable, so an empty dep array is correct.
+  // Stable identity: consumers key effects/callbacks on `clear` (Dashboard, CodeWorkspace).
   const clear = useCallback(() => {
-    setTasks([])
-    lastTextId.current = {}
-    lastThinkId.current = {}
-    droppedTurns.current = 0
-  }, [])
+    hiddenTasks.current.clear()
+    cancelPendingFrame()
+    setStream((prev) => createInitialStreamState([], prev.nextSeq))
+  }, [cancelPendingFrame])
 
   return {
-    tasks,
+    tasks: stream.tasks as TimelineTask[],
     statuses,
     clear,
-    turnOffset: droppedTurns.current,
+    turnOffset: stream.droppedTurns,
     /**
      * The id of the session whose transcript is currently on screen.
-     *
-     * Exposed so a surface can bind an action to the EXACT session the user is
-     * looking at (e.g. a migration destination) instead of resolving "the
-     * current session" later, when it may have changed.
+     * Reactive state so scroll hooks (`useStickToBottom`) and session tabs
+     * immediately observe every session switch.
      */
-    shownSessionId: shownSessionId.current
+    shownSessionId: shownSessionIdState
   }
 }
-
-/**
- * Rebuild a timeline from a restored transcript. Each real user message starts
- * a task; assistant turns contribute their narration text AND the tools they
- * called (from the persisted `meta` trail), and the following tool-result turn
- * pairs its results back onto those tool rows by tool_use id. This restores the
- * agent's ACTIONS + OUTCOMES visually — matching what memory reloads — instead
- * of showing only plain text.
- */

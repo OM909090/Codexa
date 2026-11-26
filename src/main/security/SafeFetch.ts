@@ -158,13 +158,12 @@ export async function safeFetch(rawUrl: string, opts: SafeFetchOptions = {}): Pr
   const initialOrigin = originOf(rawUrl)
   for (let hop = 0; hop <= maxRedirects; hop++) {
     const url = parseHttpUrl(current)
-    // Resolve + validate ONCE, and pin the connection to the exact address we
-    // vetted. Without pinning, the browser/undici re-resolves the hostname for
-    // the actual connection — an attacker serving a low-TTL record can answer
-    // "public" for our validation lookup and "127.0.0.1 / 169.254.169.254" for
-    // the connection (DNS rebinding). Pinning closes that window while keeping
-    // the original hostname for SNI, cert validation, and the Host header.
-    const pinned = await assertPublicHost(url.hostname, allow)
+    // Only honor allowHosts on the first hop or same-origin redirects — an
+    // external host must never be able to 302-redirect into an allow-listed
+    // localhost/internal service.
+    const hopAllow = hop === 0 || url.origin === initialOrigin ? allow : new Set<string>()
+    const pinned = await assertPublicHost(url.hostname, hopAllow)
+    const dispatch = resolveDispatch(pinned)
 
     const ctl = new AbortController()
     const onAbort = (): void => ctl.abort()
@@ -191,34 +190,27 @@ export async function safeFetch(rawUrl: string, opts: SafeFetchOptions = {}): Pr
           ),
           hop
         ),
-        // A body is only ever sent on the FIRST hop. Redirect follow-ups are
-        // plain GETs: replaying a caller's payload (e.g. a Crawl4AI crawl
-        // request carrying a bearer token) to a redirect target would leak it
-        // to an attacker-influenced host — the same reason credential headers
-        // are stripped cross-origin in headersForHop.
         ...(hop === 0 && opts.body !== undefined ? { body: opts.body } : {}),
         redirect: 'manual',
         signal: ctl.signal,
-        // Pin the socket to the exact validated IP. resolveDispatch FAILS CLOSED
-        // (throws) when a pin is required but the pinning transport (undici) is
-        // unavailable, rather than issuing an un-pinned fetch that could be
-        // DNS-rebound to a private target between validation and connect.
-        ...resolveDispatch(pinned)
+        ...dispatch
       })
     } catch (err) {
       clearTimeout(timer)
       opts.signal?.removeEventListener('abort', onAbort)
+      closeDispatcher(dispatch)
       if (ctl.signal.aborted && !opts.signal?.aborted) {
         throw new SafeFetchError(`request timed out after ${timeoutMs}ms`, 'timeout')
       }
       throw new SafeFetchError(err instanceof Error ? err.message : String(err), 'network')
     }
-    // Redirect: only headers were read — release the deadline and follow.
+    // Redirect: only headers were read — release the deadline and dispatcher.
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get('location')
       if (loc) {
         clearTimeout(timer)
         opts.signal?.removeEventListener('abort', onAbort)
+        closeDispatcher(dispatch)
         if (hop === maxRedirects) throw new SafeFetchError('too many redirects', 'redirect')
         current = new URL(loc, url).toString()
         continue
@@ -226,14 +218,12 @@ export async function safeFetch(rawUrl: string, opts: SafeFetchOptions = {}): Pr
       // no Location → fall through and read the (error) body
     }
 
-    // Keep the timeout + abort listener ALIVE across the streamed body read so a
-    // slow "dribble" response can't hang the tool forever; clear only once the
-    // read finishes.
     try {
       return await readCapped(res, maxBytes, ctl.signal)
     } finally {
       clearTimeout(timer)
       opts.signal?.removeEventListener('abort', onAbort)
+      closeDispatcher(dispatch)
     }
   }
   throw new SafeFetchError('too many redirects', 'redirect')
@@ -437,6 +427,20 @@ function pinnedDispatcher(ip: string): { dispatcher?: unknown } {
   } catch (err) {
     log.warn('could not build pinned dispatcher; proceeding un-pinned:', (err as Error).message)
     return {}
+  }
+}
+
+/** Close a per-request pinned undici Agent so keep-alive sockets/pools never leak. */
+function closeDispatcher(dispatch: { dispatcher?: unknown }): void {
+  const d = dispatch.dispatcher as { close?: () => Promise<void> | void; destroy?: () => Promise<void> | void } | undefined
+  if (!d) return
+  try {
+    const p = typeof d.close === 'function' ? d.close() : typeof d.destroy === 'function' ? d.destroy() : undefined
+    if (p && typeof (p as Promise<void>).catch === 'function') {
+      void (p as Promise<void>).catch(() => undefined)
+    }
+  } catch {
+    // Best-effort cleanup on an already-closed dispatcher.
   }
 }
 
@@ -657,7 +661,9 @@ export async function safeFetchBinary(rawUrl: string, opts: SafeFetchOptions = {
   const initialOrigin = originOf(rawUrl)
   for (let hop = 0; hop <= maxRedirects; hop++) {
     const url = parseHttpUrl(current)
-    const pinned = await assertPublicHost(url.hostname, allow)
+    const hopAllow = hop === 0 || url.origin === initialOrigin ? allow : new Set<string>()
+    const pinned = await assertPublicHost(url.hostname, hopAllow)
+    const dispatch = resolveDispatch(pinned)
 
     const ctl = new AbortController()
     const onAbort = (): void => ctl.abort()
@@ -680,16 +686,15 @@ export async function safeFetchBinary(rawUrl: string, opts: SafeFetchOptions = {
           ),
           hop
         ),
-        // Same body contract as safeFetch: first hop only, never replayed.
         ...(hop === 0 && opts.body !== undefined ? { body: opts.body } : {}),
         redirect: 'manual',
         signal: ctl.signal,
-        // Fail-closed pin (see safeFetch): never fetch un-pinned when a pin is required.
-        ...resolveDispatch(pinned)
+        ...dispatch
       })
     } catch (err) {
       clearTimeout(timer)
       opts.signal?.removeEventListener('abort', onAbort)
+      closeDispatcher(dispatch)
       if (ctl.signal.aborted && !opts.signal?.aborted) {
         throw new SafeFetchError(`request timed out after ${timeoutMs}ms`, 'timeout')
       }
@@ -700,6 +705,7 @@ export async function safeFetchBinary(rawUrl: string, opts: SafeFetchOptions = {
       if (loc) {
         clearTimeout(timer)
         opts.signal?.removeEventListener('abort', onAbort)
+        closeDispatcher(dispatch)
         if (hop === maxRedirects) throw new SafeFetchError('too many redirects', 'redirect')
         current = new URL(loc, url).toString()
         continue
@@ -711,6 +717,7 @@ export async function safeFetchBinary(rawUrl: string, opts: SafeFetchOptions = {
     } finally {
       clearTimeout(timer)
       opts.signal?.removeEventListener('abort', onAbort)
+      closeDispatcher(dispatch)
     }
   }
   throw new SafeFetchError('too many redirects', 'redirect')

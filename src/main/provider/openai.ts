@@ -309,12 +309,12 @@ export async function* parseOpenAIStream(
       }
       const delta = choice?.delta
       if (delta) {
-        if (typeof delta.content === 'string' && delta.content) {
-          yield { type: 'text', text: delta.content, ...(servedModel ? { servedModel } : {}) }
-        }
         const reasoning = delta.reasoning ?? delta.reasoning_content
         if (typeof reasoning === 'string' && reasoning) {
           yield { type: 'reasoning', text: reasoning, ...(servedModel ? { servedModel } : {}) }
+        }
+        if (typeof delta.content === 'string' && delta.content) {
+          yield { type: 'text', text: delta.content, ...(servedModel ? { servedModel } : {}) }
         }
         if (Array.isArray(delta.tool_calls)) {
           for (const tc of delta.tool_calls) {

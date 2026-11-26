@@ -43,12 +43,19 @@ export function useWorkspaceFiles(workspace: WorkspaceId): { tree: FileNode[]; r
             if (f.workspace === workspace) refresh()
           })
         : undefined
-    const id = setInterval(refresh, 6000)
+    const id = setInterval(() => {
+      if (document.visibilityState === 'visible') refresh()
+    }, 15_000)
+    const onVis = (): void => {
+      if (document.visibilityState === 'visible') refresh()
+    }
+    document.addEventListener('visibilitychange', onVis)
     return () => {
       // Invalidate every listing still in flight for this workspace.
       epoch.current++
       offOpen?.()
       clearInterval(id)
+      document.removeEventListener('visibilitychange', onVis)
     }
   }, [workspace, refresh])
 

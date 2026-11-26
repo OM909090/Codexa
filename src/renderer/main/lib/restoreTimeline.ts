@@ -338,10 +338,18 @@ export function buildRestored(
         cur.items = [...cur.items, { id: nextId(), kind: 'text', text: m.content }]
       }
       for (const tu of toolUses) {
+        if (!tu || typeof tu !== 'object') continue
+        const rawTu = tu as Partial<{ id: unknown; name: unknown; input: unknown }>
+        const safeName = typeof rawTu.name === 'string' && rawTu.name.trim() ? rawTu.name : 'tool'
+        const safeId = typeof rawTu.id === 'string' && rawTu.id ? rawTu.id : nextId()
+        const safeInput =
+          rawTu.input && typeof rawTu.input === 'object' && !Array.isArray(rawTu.input)
+            ? (rawTu.input as Record<string, unknown>)
+            : {}
         cur.toolCount += 1
         cur.items = [
           ...cur.items,
-          { id: nextId(), kind: 'tool', toolId: tu.id, name: tu.name, input: tu.input ?? {}, diffs: [] }
+          { id: nextId(), kind: 'tool', toolId: safeId, name: safeName, input: safeInput, diffs: [] }
         ]
       }
     }

@@ -399,17 +399,20 @@ function ExtractResults({ pages }: { pages: WebExtractPage[] }) {
 }
 
 /**
- * Live web-search activity row (replaces the plain tool row for
- * `parallel_web_search` / `web_extract`). While the tool runs it shows a
- * multi-ring spinner, a cycling step, and the REAL queries/URLs the agent
- * dispatched; when the result lands it renders the REAL results as a
- * MEDIA-TYPE-AWARE showcase — image gallery, video cards, news rows or compact
- * link cards, chosen from the category the engine tagged each hit — with
- * working links, or the extracted pages, with a toggle to reveal the raw output.
+ * Compact web-search / web-fetch activity card (replaces the plain tool row for
+ * `parallel_web_search`, `web_search`, `web_extract`, `web_fetch`).
+ *
+ * Minimized by default to a crisp single-row header showing status, concise
+ * summary, and the primary query/host preview so long agent runs stay scannable
+ * and lightweight (remote thumbnails are NOT fetched until expanded). Clicking
+ * the header toggles a dropdown revealing all queries/URLs, media-aware result
+ * cards or extracted pages, and the raw output toggle.
  */
 export const WebSearchActivity = memo(function WebSearchActivity({ item }: { item: ToolItem }) {
+  const [expanded, setExpanded] = useState(false)
   const [showRaw, setShowRaw] = useState(false)
-  const isExtract = item.name === 'web_extract'
+  const safeName = typeof item.name === 'string' ? item.name : ''
+  const isExtract = safeName === 'web_extract' || safeName === 'web_fetch'
   const pending = item.result === undefined
   const targets = isExtract ? webExtractUrls(item.input) : webSearchQueries(item.input)
 
@@ -420,61 +423,104 @@ export const WebSearchActivity = memo(function WebSearchActivity({ item }: { ite
   const totalHits = blocks.reduce((n, b) => n + (b.count ?? b.hits.length), 0)
   const headText = pending
     ? isExtract
-      ? 'Reading web pages'
+      ? 'Fetching web pages'
       : 'Searching the web'
     : item.isError
       ? isExtract
-        ? 'Web extract failed'
+        ? 'Web fetch failed'
         : 'Web search failed'
       : isExtract
-        ? `Read ${pages.length} page${pages.length === 1 ? '' : 's'}`
-        : `Found ${totalHits} result${totalHits === 1 ? '' : 's'} across ${blocks.length} search${blocks.length === 1 ? '' : 'es'}`
+        ? pages.length > 0
+          ? `Fetched ${pages.length} page${pages.length === 1 ? '' : 's'}`
+          : 'Fetched web page'
+        : blocks.length > 0
+          ? `Searched · ${totalHits} result${totalHits === 1 ? '' : 's'}`
+          : 'Searched the web'
+
+  // Compact single-line preview of the first query or host while minimized.
+  const previewItems = isExtract
+    ? (pages.length > 0 ? pages.map((p) => urlHost(p.url)) : targets.map((t) => urlHost(t)))
+    : (blocks.length > 0 ? blocks.map((b) => b.query) : targets)
+  const primaryPreview = previewItems[0] ?? ''
+  const extraCount = previewItems.length > 1 ? previewItems.length - 1 : 0
+  const hasDetails =
+    targets.length > 0 ||
+    blocks.length > 0 ||
+    pages.length > 0 ||
+    (item.result !== undefined && item.result !== '')
 
   return (
-    <div className={`cdx-websearch ${item.isError ? 'cdx-websearch--error' : ''}`}>
-      <div className="cdx-websearch__head">
+    <div
+      className={`cdx-websearch ${expanded ? 'cdx-websearch--open' : 'cdx-websearch--collapsed'} ${item.isError ? 'cdx-websearch--error' : ''}`}
+    >
+      <button
+        type="button"
+        className="cdx-websearch__head"
+        onClick={() => hasDetails && setExpanded((v) => !v)}
+        aria-expanded={expanded}
+        disabled={!hasDetails}
+      >
         {pending ? (
           <SearchSpinner />
         ) : item.isError ? (
-          <AlertTriangle size={14} className="cdx-websearch__head-err" />
+          <AlertTriangle size={13} className="cdx-websearch__head-err" />
         ) : (
-          <span className="cdx-websearch__done"><Check size={12} /></span>
+          <span className="cdx-websearch__done"><Check size={11} /></span>
         )}
-        <Globe size={13} className="cdx-websearch__globe" />
-        <span className={`cdx-websearch__status ${pending ? 'cdx-websearch__status--pending' : ''}`}>{headText}</span>
+        <Globe size={12} className="cdx-websearch__globe" />
+        <span className={`cdx-websearch__status ${pending ? 'cdx-websearch__status--pending' : ''}`}>
+          {headText}
+        </span>
+        {primaryPreview && (
+          <span className="cdx-websearch__preview" title={previewItems.join(', ')}>
+            {primaryPreview}
+            {extraCount > 0 ? ` +${extraCount}` : ''}
+          </span>
+        )}
         {pending && <CyclingStep steps={isExtract ? EXTRACT_STEPS : SEARCH_STEPS} />}
-      </div>
+        {hasDetails && (
+          <ChevronDown
+            size={13}
+            className={`cdx-websearch__chev ${expanded ? 'cdx-websearch__chev--open' : ''}`}
+            aria-hidden="true"
+          />
+        )}
+      </button>
 
-      {/* Real targets the agent dispatched (queries or URLs). */}
-      {pending && targets.length > 0 && (
-        <ul className="cdx-websearch__targets">
-          {targets.map((t, i) => (
-            <li key={i} className="cdx-websearch__target">
-              {isExtract ? <FileText size={11} /> : <Search size={11} />}
-              <span className="cdx-websearch__target-text">{isExtract ? urlHost(t) : t}</span>
-            </li>
-          ))}
-        </ul>
-      )}
+      {expanded && (
+        <div className="cdx-websearch__body">
+          {/* Real targets the agent dispatched (queries or URLs). */}
+          {targets.length > 0 && (pending || parsedEmpty) && (
+            <ul className="cdx-websearch__targets">
+              {targets.map((t, i) => (
+                <li key={i} className="cdx-websearch__target">
+                  {isExtract ? <FileText size={11} /> : <Search size={11} />}
+                  <span className="cdx-websearch__target-text">{isExtract ? urlHost(t) : t}</span>
+                </li>
+              ))}
+            </ul>
+          )}
 
-      {/* Real results once the tool returns. */}
-      {!pending && !parsedEmpty && (isExtract ? <ExtractResults pages={pages} /> : <SearchResults blocks={blocks} />)}
+          {/* Real results once the tool returns. */}
+          {!pending && !parsedEmpty && (isExtract ? <ExtractResults pages={pages} /> : <SearchResults blocks={blocks} />)}
 
-      {/* Fallback: unparseable output → let the user read the raw text. */}
-      {!pending && (parsedEmpty || showRaw) && item.result !== undefined && item.result !== '' && (
-        <pre className="cdx-websearch__raw">{item.result}</pre>
-      )}
+          {/* Fallback: unparseable output → let the user read the raw text. */}
+          {!pending && (parsedEmpty || showRaw) && item.result !== undefined && item.result !== '' && (
+            <pre className="cdx-websearch__raw">{item.result}</pre>
+          )}
 
-      {!pending && !parsedEmpty && item.result && (
-        <button
-          type="button"
-          className="cdx-websearch__toggle"
-          onClick={() => setShowRaw((v) => !v)}
-          aria-expanded={showRaw}
-        >
-          <ChevronDown size={12} className={showRaw ? 'cdx-websearch__toggle-open' : ''} />
-          {showRaw ? 'Hide raw output' : 'Show raw output'}
-        </button>
+          {!pending && !parsedEmpty && item.result && (
+            <button
+              type="button"
+              className="cdx-websearch__toggle"
+              onClick={() => setShowRaw((v) => !v)}
+              aria-expanded={showRaw}
+            >
+              <ChevronDown size={12} className={showRaw ? 'cdx-websearch__toggle-open' : ''} />
+              {showRaw ? 'Hide raw output' : 'Show raw output'}
+            </button>
+          )}
+        </div>
       )}
     </div>
   )

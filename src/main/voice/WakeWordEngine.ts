@@ -55,6 +55,34 @@ def _exit_with_parent():
     os._exit(0)
 threading.Thread(target=_exit_with_parent, daemon=True).start()
 
+# Lower priority and cap ONNX Runtime to 1 thread with spin-waiting disabled.
+# openWakeWord runs 3 ONNX models every 80ms continuously; default ORT spawns
+# an all-core thread pool and spin-waits longer than 80ms between frames,
+# keeping every CPU core hot even when the room is silent.
+try:
+    os.nice(10)
+except Exception:
+    pass
+try:
+    import onnxruntime as _ort
+    _orig_ort_session = _ort.InferenceSession
+    def _capped_ort_session(*args, **kwargs):
+        so = kwargs.get("sess_options")
+        if so is None:
+            so = _ort.SessionOptions()
+            kwargs["sess_options"] = so
+        so.intra_op_num_threads = 1
+        so.inter_op_num_threads = 1
+        try:
+            so.add_session_config_entry("session.intra_op.allow_spinning", "0")
+            so.add_session_config_entry("session.inter_op.allow_spinning", "0")
+        except Exception:
+            pass
+        return _orig_ort_session(*args, **kwargs)
+    _ort.InferenceSession = _capped_ort_session
+except Exception:
+    pass
+
 try:
     import numpy as np
     import sounddevice as sd
@@ -279,7 +307,15 @@ export class WakeWordEngine {
     // dir. `stop()`/`dispose()` removes this directory, which also sweeps any clip
     // the consumer did not get to delete.
     const proc = spawn(py, ['-u', scriptPath], {
-      env: { ...voiceEnv(), ...(this.workDir ? { CODEXA_WAKE_DIR: this.workDir } : {}) }
+      env: {
+        ...voiceEnv(),
+        OMP_NUM_THREADS: '1',
+        OPENBLAS_NUM_THREADS: '1',
+        MKL_NUM_THREADS: '1',
+        NUMEXPR_NUM_THREADS: '1',
+        VECLIB_MAXIMUM_THREADS: '1',
+        ...(this.workDir ? { CODEXA_WAKE_DIR: this.workDir } : {})
+      }
     })
     this.proc = proc
 

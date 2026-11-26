@@ -127,11 +127,18 @@ function sensitiveDirs(home: string): string[] {
     path.join(home, '.kube'),
     path.join(home, '.azure'),
     path.join(home, '.config', 'gcloud'),
-    // The app's own private stores. The WhatsApp bridge dir holds the linked
-    // device's session keys (anyone holding them IS the owner's WhatsApp);
-    // identity holds the owner/contact profiles; generations holds the undo
-    // snapshots a command must not be able to tamper with.
+    path.join(home, '.config', 'gh'),
+    path.join(home, '.config', 'op'),
+    path.join(home, '.config', 'helm'),
+    path.join(home, '.config', 'doctl'),
+    path.join(home, '.local', 'share', 'keyrings'),
+    path.join(home, '.password-store'),
+    path.join(home, '.terraform.d'),
+    // The app's own private stores. The WhatsApp bridge/auth dirs hold linked
+    // device session keys; identity holds owner/contact profiles; generations
+    // holds undo snapshots a command must not be able to tamper with.
     path.join(data, 'whatsapp-mcp'),
+    path.join(data, 'whatsapp-auth'),
     path.join(data, 'identity'),
     path.join(data, 'generations')
   ]
@@ -142,6 +149,7 @@ function sensitiveFiles(home: string): string[] {
   const data = dataDir()
   return [
     path.join(data, 'settings.json'), // the app's own provider API keys
+    path.join(data, 'mcp-servers.json'), // MCP server tokens & headers
     // Corrupt-settings backups are full copies of settings.json (secrets included).
     ...settingsBackups(data),
     // The database (and its live WAL/SHM sidecars) holds every transcript,
@@ -153,7 +161,13 @@ function sensitiveFiles(home: string): string[] {
     path.join(home, '.netrc'),
     path.join(home, '.git-credentials'),
     path.join(home, '.pgpass'),
-    path.join(home, '.npmrc')
+    path.join(home, '.npmrc'),
+    path.join(home, '.pypirc'),
+    path.join(home, '.vault-token'),
+    path.join(home, '.bash_history'),
+    path.join(home, '.zsh_history'),
+    path.join(home, '.psql_history'),
+    path.join(home, '.mysql_history')
   ]
 }
 

@@ -48,14 +48,31 @@ export function BackgroundCommandsStrip({ taskId }: { taskId?: string }) {
       typeof codexa.onBackgroundChanged === 'function'
         ? codexa.onBackgroundChanged((p) => setAll(Array.isArray(p?.commands) ? p.commands : []))
         : undefined
-    const tick = window.setInterval(() => setNow(Date.now()), 1000)
-    const refresh = window.setInterval(load, 15000)
+    const refresh = window.setInterval(() => {
+      if (document.visibilityState === 'visible') load()
+    }, 15000)
+    const onVis = (): void => {
+      if (document.visibilityState === 'visible') load()
+    }
+    document.addEventListener('visibilitychange', onVis)
     return () => {
       off?.()
-      window.clearInterval(tick)
       window.clearInterval(refresh)
+      document.removeEventListener('visibilitychange', onVis)
     }
   }, [taskId])
+
+  // Only tick the elapsed-time clock while at least one background command is
+  // actually visible — avoids 1Hz React re-renders on every mounted workspace
+  // while idle (this component stays mounted in persistent Dashboard + Code).
+  useEffect(() => {
+    if (commands.length === 0) return
+    setNow(Date.now())
+    const tick = window.setInterval(() => {
+      if (document.visibilityState === 'visible') setNow(Date.now())
+    }, 1000)
+    return () => window.clearInterval(tick)
+  }, [commands.length])
 
   const stop = useCallback((id: string) => {
     if (typeof codexa.terminateBackgroundCommand !== 'function') return

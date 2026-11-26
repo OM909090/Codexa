@@ -5,6 +5,7 @@ import { isResumableMemberStatus, type TeamMemberView } from '@shared/team'
 import { codexa, hasBridge } from '../../lib/api'
 import { pushToast } from '../../components/Toast'
 import { useAgentStream } from '../../hooks/useAgentStream'
+import { useStickToBottom } from '../../hooks/useStickToBottom'
 import { useTeam } from '../../lib/teamStore'
 import { setSubagentFocus, useSubagentFocus } from '../../lib/subagentFocus'
 import { MessageList } from '../../components/MessageList'
@@ -108,6 +109,7 @@ export function SubagentDrillIn({
   const team = useTeam(teamId)
   const member = team?.members.find((m) => m.agentId === agentId)
   const { tasks } = useAgentStream(workspace, { sessionId: member?.sessionId ?? null })
+  const streamRef = useStickToBottom(tasks, member?.sessionId ?? `${teamId}:${agentId}`)
   const back = (): void => setSubagentFocus(workspace, null)
   const isResumable = Boolean(member && (member.resumable || isResumableMemberStatus(member.status)))
 
@@ -175,7 +177,7 @@ export function SubagentDrillIn({
         </div>
       )}
       {member?.sessionId && <SessionContextBar sessionId={member.sessionId} />}
-      <div className="cdx-drill__stream">
+      <div className="cdx-drill__stream" ref={streamRef}>
         {!member ? (
           <p className="cdx-drill__empty">Loading subagent…</p>
         ) : tasks.length === 0 ? (

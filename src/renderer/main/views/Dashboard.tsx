@@ -24,6 +24,7 @@ import type { Episode, EpisodeOutcome, SessionEntry, WelcomeGreeting } from '@sh
 import { parseSessionWorkspace, type AgentCommRecord } from '@shared/types'
 import { codexa, hasBridge } from '../lib/api'
 import { useAgentStream } from '../hooks/useAgentStream'
+import { useStickToBottom } from '../hooks/useStickToBottom'
 import { deriveAgentActivity } from '../lib/agentActivity'
 import { useProviderControls } from '../hooks/useProviderControls'
 import { useAgentControl } from '../hooks/useAgentControl'
@@ -72,7 +73,7 @@ function CodexaSparkle({ size = 36 }: { size?: number }) {
 }
 
 export function Dashboard({ onSessionActivity }: DashboardProps) {
-  const { tasks, clear, turnOffset } = useAgentStream('assistant')
+  const { tasks, clear, turnOffset, shownSessionId } = useAgentStream('assistant')
   const { entries: revertState, revert: onRevert } = useRevert('assistant')
   const provider = useProviderControls()
   const episodes = useEpisodes(undefined, 8)
@@ -84,7 +85,7 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
   const whiteboardCtrl = useAgentControl('assistant', 'whiteboard')
   const [sessions, setSessions] = useState<SessionEntry[]>([])
   const [sessionQuery, setSessionQuery] = useState('')
-  const streamRef = useRef<HTMLDivElement>(null)
+  const streamRef = useStickToBottom(tasks, shownSessionId)
 
   // Welcome greeting & Google Calendar context — see backend `welcome:greeting`.
   // The renderer awaits the IPC on every mount; no localStorage cache (it stored
@@ -238,13 +239,6 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
       if (parseSessionWorkspace(id) === 'assistant') clear()
     })
   }, [clear])
-
-  useEffect(() => {
-    const el = streamRef.current
-    if (!el) return
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 160
-    if (nearBottom) el.scrollTop = el.scrollHeight
-  }, [tasks])
 
   const send = (text: string, ctx?: { webSearch?: boolean }, attachments?: import('@shared/ipc').ChatAttachment[]) => {
     if (!hasBridge) {

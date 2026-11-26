@@ -674,7 +674,10 @@ export function WhatsAppMaster({ masterTasks }: { masterTasks: TimelineTask[] })
     return merged
   }, [persistedTasks, activeLiveTasks])
 
-  const streamRef = useStickToBottom(displayTasks)
+  const streamRef = useStickToBottom(displayTasks, activeSessionId)
+  const handleOpenFile = useCallback((p: string) => {
+    if (hasBridge) void codexa.openWorkspaceFile('whatsapp', p)
+  }, [])
   const workers = useMemo(() => filterWorkers(snapshot?.workers ?? [], query, filter), [snapshot, query, filter])
   const selectedWorker = snapshot?.workers.find((w) => w.jid === selected) ?? null
   const runningMaster = displayTasks.find((t) => t.status === 'running')
@@ -917,9 +920,7 @@ export function WhatsAppMaster({ masterTasks }: { masterTasks: TimelineTask[] })
             ) : (
               <MessageList
                 tasks={displayTasks}
-                onOpenFile={(p) => {
-                  if (hasBridge) void codexa.openWorkspaceFile('whatsapp', p)
-                }}
+                onOpenFile={handleOpenFile}
               />
             )}
           </div>
