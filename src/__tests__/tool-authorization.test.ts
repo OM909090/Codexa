@@ -65,11 +65,12 @@ describe('ToolRegistry.execute — workspace authorization', () => {
   })
 
   it('runs an assistant-declared tool on whatsapp (owner opt-in — inherits the assistant toolset)', async () => {
-    // OWNER OPT-IN: whatsapp mirrors the assistant, so a tool declared for
-    // `assistant` (but not literally `whatsapp`) is authorized on whatsapp too.
+    // Security boundary: external WhatsApp contact turns do NOT inherit assistant
+    // mutation tools, whereas owner-privileged turns (wa-master / owner relay) do.
     const reg = new ToolRegistry()
     reg.register(tool('write_file', ['assistant', 'code']))
-    expect(ran(await reg.execute('write_file', { __workspace: 'whatsapp' }, sig()))).toBe(true)
+    expect(ran(await reg.execute('write_file', { __workspace: 'whatsapp' }, sig()))).toBe(false)
+    expect(ran(await reg.execute('write_file', { __workspace: 'whatsapp', __ownerRelay: true }, sig()))).toBe(true)
   })
 
   it("still allows a tool declared 'all' everywhere, including whatsapp", async () => {

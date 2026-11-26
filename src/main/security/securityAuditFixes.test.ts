@@ -6,22 +6,26 @@ import os from 'node:os'
 import path from 'node:path'
 import Module from 'node:module'
 
-const origLoad = (Module as unknown as { _load: (...args: unknown[]) => unknown })._load
-;(Module as unknown as { _load: (...args: unknown[]) => unknown })._load = function (
-  req: string,
-  parent: unknown,
-  isMain: boolean
-) {
+type ModuleLoader = (req: string, parent: unknown, isMain: boolean) => unknown
+const moduleInternals = Module as unknown as { _load: ModuleLoader }
+const origLoad = moduleInternals._load
+moduleInternals._load = function (req: string, parent: unknown, isMain: boolean): unknown {
   if (req === '@shared/logger') {
-    const noop = () => {}
+    const noop = (): undefined => undefined
     return { createLogger: () => ({ debug: noop, info: noop, warn: noop, error: noop }) }
   }
-  if (req === '@shared/swallow') return { swallow: () => {} }
+  if (req === '@shared/swallow') return { swallow: (): undefined => undefined }
   if (req === '@shared/types') return { WORKSPACE_IDS: ['assistant', 'code', 'telegram', 'whatsapp'] }
   return origLoad.call(this, req, parent, isMain)
 }
 
-test('PoC 1 — IpcGuard.estimatePayloadBytes counts ArrayBuffer & TypedArray in O(1) without bypass or CPU freeze', async () => {
+function runTest(name: string, fn: () => Promise<void> | void): void {
+  test(name, fn).catch((err: unknown) => {
+    throw err
+  })
+}
+
+runTest('PoC 1 — IpcGuard.estimatePayloadBytes counts ArrayBuffer & TypedArray in O(1) without bypass or CPU freeze', async () => {
   const { estimatePayloadBytes } = await import('./IpcGuard')
   const FIVE_MB = 5 * 1024 * 1024
 
@@ -37,7 +41,7 @@ test('PoC 1 — IpcGuard.estimatePayloadBytes counts ArrayBuffer & TypedArray in
   assert.ok(elapsedMs < 100, `Binary size estimation must run in O(1), took ${elapsedMs}ms`)
 })
 
-test('PoC 2 — McpCommandValidator blocks dangerous env vars and file:// scratch paths', async () => {
+runTest('PoC 2 — McpCommandValidator blocks dangerous env vars and file:// scratch paths', async () => {
   const { McpCommandValidator } = await import('./McpCommandValidator')
   const validator = new McpCommandValidator()
 
@@ -56,7 +60,7 @@ test('PoC 2 — McpCommandValidator blocks dangerous env vars and file:// scratc
   assert.equal(ok.ok, true)
 })
 
-test('PoC 3 — SafeFetch blocks redirect pivot into allow-listed localhost target', async () => {
+runTest('PoC 3 — SafeFetch blocks redirect pivot into allow-listed localhost target', async () => {
   const { safeFetch, SafeFetchError } = await import('./SafeFetch')
 
   // Local protected service on 127.0.0.1 (allow-listed only for direct calls to its own origin)
@@ -91,7 +95,7 @@ test('PoC 3 — SafeFetch blocks redirect pivot into allow-listed localhost targ
   }
 })
 
-test('PoC 4 — PathValidator.validateForListing is stateless and never weakens subsequent validate() calls', async () => {
+runTest('PoC 4 — PathValidator.validateForListing is stateless and never weakens subsequent validate() calls', async () => {
   const { PathValidator } = await import('./PathValidator')
   const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'cdx-pv-'))
   const envFile = path.join(tmpRoot, '.env')
@@ -112,7 +116,7 @@ test('PoC 4 — PathValidator.validateForListing is stateless and never weakens 
   }
 })
 
-test('PoC 5 — TeamService verifier read-only enforcement and commandSandbox credential coverage', async () => {
+runTest('PoC 5 — TeamService verifier read-only enforcement and commandSandbox credential coverage', async () => {
   const teamSrc = await fs.readFile(path.resolve('src/main/team/TeamService.ts'), 'utf8')
   assert.match(
     teamSrc,

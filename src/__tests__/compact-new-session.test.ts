@@ -252,9 +252,10 @@ describe('compact → new-session prompt (Task 4.6)', () => {
     // prompt gained the media guidance). This fixture sits in the middle of the
     // band instead, so the premise survives ordinary prompt edits: with the
     // real overhead (~5.7k) the whole context is ~109.7k — over the 85%
-    // trigger (so the cycle really runs) and comfortably under the 113_400 hard
-    // line (so compacting alone was enough, and no fresh session is asked for).
-    const mem = new FakeMemory(104_000)
+    // With the tightened voice prompt (~2.5k–2.8k tokens), 107_800 + prompt
+    // lands dead-center (~110.5k) between the 85% trigger (107_100) and the
+    // 90% hard line (113_400), so compaction genuinely runs and suffices.
+    const mem = new FakeMemory(107_800)
     await runTurn(newOrchestrator(makeProvider(), mem, makeBus(events)), {
       taskId: 'voice-boundary',
       voice: true

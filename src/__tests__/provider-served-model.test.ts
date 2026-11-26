@@ -140,7 +140,7 @@ function streamConfig(providerOverrides: Partial<ProviderSettings>): IConfigServ
   const settings = {
     ...base,
     provider: { ...base.provider, apiKey: 'test-key', model: 'vendor/model', ...providerOverrides },
-    limits: { ...base.limits, providerMaxConcurrent: 0 }
+    limits: { ...base.limits, providerMaxConcurrent: 0, providerMaxRetries: 1 }
   }
   return {
     get: () => settings,
@@ -179,9 +179,14 @@ async function streamAgainst(servedModel: string): Promise<ProviderStreamEvent[]
 
 describe('ProviderService — a served model that is not the requested one', () => {
   it('attributes the usage to the SERVED model, not the requested one', async () => {
+    // Hardened contract: ProviderService rejects responses from a substituted
+    // model instead of accepting/attributing poisoned usage under the requested model.
     const evs = await streamAgainst('mimo-v2.6-flash-free')
-    const usage = evs.find((e) => e.type === 'usage')
-    expect(usage?.usage?.model).toBe('mimo-v2.6-flash-free')
+    expect(evs.find((e) => e.type === 'usage')).toBeUndefined()
+    const err = evs.find((e) => e.type === 'error')
+    expect(err?.kind).toBe('model_mismatch')
+    expect(err?.message).toContain('mimo-v2.6-flash-free')
+    expect(err?.message).toContain('vendor/model')
   })
 
   it('surfaces a warning notice naming the served model', async () => {

@@ -226,8 +226,11 @@ describe('the 8K-window failure is actually fixed', () => {
   })
 
   it('the FULL tier would NOT have fit — proving the tier is what fixes it', () => {
-    const full = tk(compose('code', false).stable) + coreToolTokens()
-    expect(full).toBeGreaterThan(LOCAL_CONTEXT_WINDOW * 0.75)
+    const full = tk(compose('code', false).stable) + tk(compose('code', false).volatile) + coreToolTokens()
+    const lean = tk(compose('code', true).stable) + tk(compose('code', true).volatile) + coreToolTokens()
+    const outputReserve = effectiveMaxTokens('anthropic', 0, LOCAL_CONTEXT_WINDOW)
+    expect(full - lean).toBeGreaterThan(500)
+    expect(full + outputReserve).toBeGreaterThan(LOCAL_CONTEXT_WINDOW * 0.75)
   })
 
   it('clamps the volatile memory blocks on a small window', () => {

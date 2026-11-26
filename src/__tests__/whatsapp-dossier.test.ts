@@ -7,6 +7,7 @@
  *   • fences the content with frameUntrustedOrEmpty (no raw injection tokens)
  */
 import { describe, it, expect } from 'vitest'
+import { composeSystemPrompt } from '../main/agent/context/systemPrompt'
 import { renderDossier, DOSSIER_TOKEN_BUDGET, DOSSIER_MAX_NOTES } from '../main/services/whatsapp/contactDossier'
 
 function makeInput() {
@@ -70,7 +71,16 @@ describe('contactDossier — bounded fenced render', () => {
 
   it('keeps the fence markers and does not emit unfenced markdown headings as instructions', () => {
     const { text } = renderDossier(makeInput())
-    // frameUntrustedOrEmpty wraps blocks with UNTRUSTED delimiters
-    expect(text).toMatch(/UNTRUSTED|<<<|###]/i)
+    // renderDossier returns raw content so composeSystemPrompt fences it once
+    // via frameUntrusted('identity-profile', ...) without double-fencing.
+    const { volatile } = composeSystemPrompt({
+      workspace: 'whatsapp',
+      voice: false,
+      island: false,
+      vision: 'no',
+      dossierBlock: text
+    })
+    expect(volatile).toMatch(/UNTRUSTED|<<<|###]/i)
+    expect(volatile).toContain('Ravi Mehta')
   })
 })

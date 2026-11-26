@@ -77,6 +77,9 @@ export const MASTER_TOOL_PREFIX = 'wa_master_'
 /** The master console never messages a contact itself: it assigns the chat's worker. */
 const MASTER_CONSOLE_DENY_PREFIXES = ['whatsapp_send_', 'whatsapp_react']
 
+/** Families withheld in EVERY WhatsApp conversation (workers, relay, and master console alike). */
+const WHATSAPP_GLOBALLY_WITHHELD_PREFIXES = ['swarm_', 'send_file', 'delete_']
+
 /**
  * Tools a chat's worker may never use: they enumerate or reach other contacts.
  * `mcp__whatsapp__download_media` fetches by message id, and the Go side resolves
@@ -128,6 +131,10 @@ export function dispatchDecision(
   const refuse = (reason: string): DispatchDecision => ({ ok: false, reason })
   const conv = (conversationId ?? '').trim()
   const isMaster = conv === WA_MASTER_CONVERSATION_ID
+  const withheld = `tool ${name} is withheld from the WhatsApp surface (owner-only).`
+  for (const prefix of WHATSAPP_GLOBALLY_WITHHELD_PREFIXES) {
+    if (name === prefix || name.startsWith(prefix)) return refuse(withheld)
+  }
   if (isMaster) {
     for (const prefix of MASTER_CONSOLE_DENY_PREFIXES) {
       if (name.startsWith(prefix)) {
@@ -141,7 +148,6 @@ export function dispatchDecision(
   if (name.startsWith(MASTER_TOOL_PREFIX)) {
     return refuse(`tool ${name} runs only in the WhatsApp master console.`)
   }
-  const withheld = `tool ${name} is withheld from the WhatsApp surface (owner-only).`
   if (WHATSAPP_DENY_EXACT.has(name)) return refuse(withheld)
   for (const prefix of WHATSAPP_DENY_PREFIXES) {
     if (name === prefix || name.startsWith(prefix)) return refuse(withheld)

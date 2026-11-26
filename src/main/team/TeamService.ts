@@ -1104,7 +1104,11 @@ export class TeamService implements ITeamRunHooks {
     if (phase === 'execute' && this.isCollabPlanner(m) && rec.activeEscalation) {
       const esc = rec.activeEscalation
       rec.activeEscalation = null
-      const guidance = finalOutput.trim() || 'Escalation reviewed; proceed with updated guidance.'
+      const chairBoardGuidance = [...t.board]
+        .reverse()
+        .find((b) => b.from === m.agentId && b.at >= esc.at && b.text.trim().length > 0)
+        ?.text.trim()
+      const guidance = finalOutput.trim() || chairBoardGuidance || 'Escalation reviewed; proceed with updated guidance.'
       this.post(rec, {
         from: m.agentId,
         to: esc.fromAgentId,
@@ -1238,6 +1242,13 @@ export class TeamService implements ITeamRunHooks {
     }
 
     if (phase === 'execute' && this.isCollabWorker(m)) {
+      if (rec.activeEscalation && rec.activeEscalation.fromAgentId === m.agentId) {
+        m.status = 'holding'
+        m.holdState = 'waiting_for_lead'
+        m.stage = 'holding · awaiting chair escalation guidance'
+        this.touch(rec)
+        return
+      }
       m.workOrderReady = true
       m.status = 'holding'
       m.holdState = 'mobilized'
@@ -3393,7 +3404,7 @@ export class TeamService implements ITeamRunHooks {
         chair,
         'refine',
         [
-          `Lead Worker **${m.name}** (\`${m.agentId}\`) escalated a blocker during Phase 7 execution:`,
+          `Escalation from Lead Worker **${m.name}** (\`${m.agentId}\`) during Phase 7 execution:`,
           '',
           cleanReason,
           input.affectedFiles?.length ? `\nAffected files: ${input.affectedFiles.join(', ')}` : '',
@@ -3404,7 +3415,7 @@ export class TeamService implements ITeamRunHooks {
           .join('\n')
       )
       this.enqueueMemberWake(rec, chair, 'handling lead escalation', wakePrompt)
-      this.pump(rec)
+      if (!this.isMemberBusy(m)) this.pump(rec)
     }
     this.touch(rec)
     return `Escalation recorded and Chair Planner (${chair?.name ?? 'planner-chair'}) woken. End your turn to wait for Chair guidance on #workroom.`

@@ -131,7 +131,7 @@ export function collabPhaseWakePrompt(
 ): string {
   return [
     `[Collaborative Mode · Phase: ${(phase ?? 'audit').toUpperCase()} · Team "${team.title}"]`,
-    `Target agent: ${member.name} (${member.collabRole ?? member.role})`,
+    `Target agent: ${member.name} (${member.agentId} · ${member.collabRole ?? member.role})`,
     '',
     payload
   ].join('\n')

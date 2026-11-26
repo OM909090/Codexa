@@ -3,12 +3,10 @@ import assert from 'node:assert/strict'
 import Module from 'node:module'
 import type { AgentStreamState } from './agentStreamReducer'
 
-const origLoad = (Module as unknown as { _load: (...args: unknown[]) => unknown })._load
-;(Module as unknown as { _load: (...args: unknown[]) => unknown })._load = function (
-  req: string,
-  parent: unknown,
-  isMain: boolean
-) {
+type ModuleLoader = (req: string, parent: unknown, isMain: boolean) => unknown
+const moduleInternals = Module as unknown as { _load: ModuleLoader }
+const origLoad = moduleInternals._load
+moduleInternals._load = function (req: string, parent: unknown, isMain: boolean): unknown {
   if (req === '@shared/types') {
     return { COMPACTION_NOTICE_PREFIX: 'Context compacted:' }
   }
@@ -49,10 +47,12 @@ test('StrictMode double-invocation never creates duplicate thinking or text bloc
   const task = state.tasks[0]
   assert.ok(task)
   assert.equal(task.items.length, 2, 'Expected exactly 1 thinking item and 1 text item')
-  assert.equal(task.items[0].kind, 'thinking')
-  assert.equal(task.items[0].text, 'First thought. Second thought. Third thought.')
-  assert.equal(task.items[1].kind, 'text')
-  assert.equal(task.items[1].text, 'Hello world!')
+  const firstItem = task.items[0]
+  const secondItem = task.items[1]
+  assert.ok(firstItem && firstItem.kind === 'thinking')
+  assert.equal(firstItem.text, 'First thought. Second thought. Third thought.')
+  assert.ok(secondItem && secondItem.kind === 'text')
+  assert.equal(secondItem.text, 'Hello world!')
 })
 
 test('whitespace-only text_delta between thought chunks does not split thinking into duplicate blocks', async () => {
@@ -72,7 +72,9 @@ test('whitespace-only text_delta between thought chunks does not split thinking 
   assert.ok(task)
   const thinkingItems = task.items.filter((i) => i.kind === 'thinking')
   assert.equal(thinkingItems.length, 1, 'Stray whitespace must not split a thinking block')
-  assert.equal(thinkingItems[0].text, 'Step 1. Step 2.')
+  const firstThinking = thinkingItems[0]
+  assert.ok(firstThinking && firstThinking.kind === 'thinking')
+  assert.equal(firstThinking.text, 'Step 1. Step 2.')
   assert.equal(task.items.filter((i) => i.kind === 'text').length, 1)
 })
 
@@ -109,8 +111,12 @@ test('tool_call cleanly separates pre-tool and post-tool thinking segments', asy
     task.items.map((i) => i.kind),
     ['thinking', 'tool', 'thinking']
   )
-  assert.equal(task.items[0].kind === 'thinking' && task.items[0].text, 'Planning read')
-  assert.equal(task.items[2].kind === 'thinking' && task.items[2].text, 'Analyzing result and replying.')
+  const preTool = task.items[0]
+  const postTool = task.items[2]
+  assert.ok(preTool && preTool.kind === 'thinking')
+  assert.equal(preTool.text, 'Planning read')
+  assert.ok(postTool && postTool.kind === 'thinking')
+  assert.equal(postTool.text, 'Analyzing result and replying.')
 })
 
 test('droppedTurns counts accurately without double-counting under StrictMode', async () => {
@@ -133,12 +139,16 @@ test('droppedTurns counts accurately without double-counting under StrictMode', 
 test('reduceMigratedSession preserves purity and appends migrated tasks', async () => {
   const { createInitialStreamState, reduceMigratedSession } = await import('./agentStreamReducer')
   const init = createInitialStreamState()
-  const first = reduceMigratedSession(init, [
-    { id: 'm1', workspace: 'code', title: 'Restored', status: 'done', items: [] } as never
-  ])
-  const second = reduceMigratedSession(init, [
-    { id: 'm1', workspace: 'code', title: 'Restored', status: 'done', items: [] } as never
-  ])
+  const migratedEvent = {
+    type: 'migrated_session' as const,
+    workspace: 'code' as const,
+    sessionId: 'm1',
+    title: 'Restored',
+    text: 'Carried over context',
+    source: 'model' as const
+  }
+  const first = reduceMigratedSession(init, migratedEvent)
+  const second = reduceMigratedSession(init, migratedEvent)
   assert.deepEqual(second, first)
   assert.equal(first.tasks.length, 1)
 })

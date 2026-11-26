@@ -128,14 +128,20 @@ describe('tool group idle expiry', () => {
     }
     loader.handleLoadTools('t', 'telegram', { id: 'c1', name: 'load_tools', input: { groups: ['browser'] } }, 'telegram')
 
-    // Several runs that do not call a browser tool → the group PERSISTS and does NOT prematurely decay.
-    for (let i = 0; i < 5; i++) {
+    // Stays warm for TOOL_GROUP_IDLE_RUNS (3) consecutive idle runs so follow-ups do not reload.
+    for (let i = 0; i < 3; i++) {
       events.length = 0
       await run(`unrelated message ${i}`)
       expect(toolNamesOf(events)).toBeGreaterThan(baseline)
     }
 
-    // A session reset or compaction releases the group.
+    // After TOOL_GROUP_IDLE_RUNS idle runs without use, the group ages out to keep context lean.
+    events.length = 0
+    await run('unrelated message after idle window')
+    expect(toolNamesOf(events)).toBe(baseline)
+
+    // Re-loading and calling forgetScope (reset/compaction) releases it immediately.
+    loader.handleLoadTools('t2', 'telegram', { id: 'c2', name: 'load_tools', input: { groups: ['browser'] } }, 'telegram')
     loader.forgetScope('telegram')
     events.length = 0
     await run('after reset')

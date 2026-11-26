@@ -437,10 +437,13 @@ function closeDispatcher(dispatch: { dispatcher?: unknown }): void {
   try {
     const p = typeof d.close === 'function' ? d.close() : typeof d.destroy === 'function' ? d.destroy() : undefined
     if (p && typeof (p as Promise<void>).catch === 'function') {
-      void (p as Promise<void>).catch(() => undefined)
+      ;(p as Promise<void>).catch((err: unknown) => {
+        log.debug('closeDispatcher: async close failed', err)
+      })
     }
-  } catch {
+  } catch (err) {
     // Best-effort cleanup on an already-closed dispatcher.
+    log.debug('closeDispatcher: sync close failed', err)
   }
 }
 

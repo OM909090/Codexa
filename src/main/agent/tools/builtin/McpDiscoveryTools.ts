@@ -324,5 +324,5 @@ export function createMcpDiscoveryTools(discovery: McpDiscoveryService, marketpl
     }
   }
 
-  return [discover, inspect, install, register]
+  return marketplace ? [discover, inspect, install, register] : [discover, inspect, install]
 }

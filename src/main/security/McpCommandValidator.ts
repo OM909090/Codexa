@@ -295,7 +295,8 @@ export function scratchPathIn(arg: string): string | null {
         const u = new URL(v)
         const decoded = decodeURIComponent(u.pathname)
         if (decoded && isScratchPath(decoded)) return v
-      } catch {
+      } catch (err) {
+        log.debug('scratchPathIn: invalid file:// URL', err)
         const stripped = v.replace(/^file:\/\//i, '')
         if (stripped && isScratchPath(stripped)) return v
       }

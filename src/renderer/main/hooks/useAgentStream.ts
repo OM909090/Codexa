@@ -406,7 +406,19 @@ export function useAgentStream(scope?: WorkspaceId, opts?: AgentStreamOptions) {
           setStream((prev) => reduceMigratedSession(prev, e))
           return
         }
-        setStream((prev) => reduceAgentEvent(prev, e))
+        setStream((prev) => {
+          const next = reduceAgentEvent(prev, e)
+          if (!('conversationId' in e) || !e.conversationId || !('taskId' in e)) return next
+          const idx = next.tasks.findIndex((t) => t.taskId === e.taskId)
+          if (idx < 0) return next
+          const existing = next.tasks[idx]
+          if (!existing || existing.conversationId === e.conversationId) return next
+          const task: TimelineTask = { ...existing }
+          if (e.conversationId) task.conversationId = e.conversationId
+          const tasks = [...next.tasks]
+          tasks[idx] = task
+          return { ...next, tasks }
+        })
         return
       }
 
@@ -430,7 +442,7 @@ export function useAgentStream(scope?: WorkspaceId, opts?: AgentStreamOptions) {
         hiddenTasks.current.add(e.taskId)
         return
       }
-      if (hiddenTasks.current.has(e.taskId)) {
+      if ('taskId' in e && typeof e.taskId === 'string' && hiddenTasks.current.has(e.taskId)) {
         if (e.type === 'done' || e.type === 'error') hiddenTasks.current.delete(e.taskId)
         return
       }

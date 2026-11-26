@@ -1199,6 +1199,72 @@ export class ProviderService implements IProviderService {
             format === 'openai' && p.type === 'custom' && Array.isArray(tools) && tools.length > 0 && freshUserTurn
           const buffered: ProviderStreamEvent[] = []
 
+          const processVerifiedEvent = (item: ProviderStreamEvent): ProviderStreamEvent[] => {
+            const out: ProviderStreamEvent[] = []
+            if (item.type === 'text' && typeof item.text === 'string') streamedText += item.text.length
+            if (item.type === 'tool_use') toolUses++
+            if (item.type === 'error') sawError = true
+
+            if (item.type === 'usage' && item.usage) {
+              sawUsage = true
+              const itemModel =
+                (typeof item.servedModel === 'string' && item.servedModel.trim() ? item.servedModel.trim() : undefined) ??
+                (typeof item.usage.model === 'string' && item.usage.model.trim() ? item.usage.model.trim() : undefined)
+              if (itemModel) servedModel = itemModel
+
+              item.usage.requestedModel = model
+              item.usage.servedModel = servedModel
+              item.usage.model = servedModel ?? model
+
+              const servedProfile = servedModel ? this.profiles.get(servedModel) : undefined
+              const pr = servedProfile?.pricing ?? this.profiles.get(model)?.pricing
+              if (pr) item.usage.costUsd = usageCostUsd(item.usage, pr)
+
+              item.usage.latencyMs = Date.now() - streamStartedAt
+
+              const estimatedSentTokens = convo.reduce((n, m) => n + estimateMessageTokens(m), 0) + estimateToolTokens(tools)
+              const reportedTotalPrompt = (item.usage.inputTokens ?? 0) + (item.usage.cachedTokens ?? 0)
+              let isTruncated = false
+              if (estimatedSentTokens >= 8_000 && reportedTotalPrompt > 0 && reportedTotalPrompt < estimatedSentTokens * 0.70) {
+                isTruncated = true
+                const dropPercent = Math.round((1 - reportedTotalPrompt / estimatedSentTokens) * 100)
+                item.usage.upstreamTruncated = true
+                item.usage.expectedTokens = estimatedSentTokens
+                item.usage.dropPercent = dropPercent
+                logEvent('provider', 'upstream_context_truncation', {
+                  requested: model,
+                  served: servedModel ?? model,
+                  estimatedSent: estimatedSentTokens,
+                  reportedInput: item.usage.inputTokens,
+                  reportedCached: item.usage.cachedTokens,
+                  reportedTotal: reportedTotalPrompt,
+                  dropPercent
+                }, 'warn')
+                out.push({
+                  type: 'notice',
+                  message: `[UPSTREAM WARNING] Context was truncated upstream by provider (${dropPercent}% drop: sent ~${estimatedSentTokens} tokens, provider received only ${reportedTotalPrompt}). Earlier instructions or context may have been dropped.`
+                })
+              }
+
+              const prompt = item.usage.inputTokens
+              if (typeof prompt === 'number' && prompt > 0 && !isTruncated) {
+                adaptiveWindows.observeAccepted(this.windowKey(servedModel ?? model), prompt)
+              }
+            }
+
+            if (item.type === 'error') this.noteOverflow(model, item.message, convo, tools)
+
+            if (
+              bufferForEscalation &&
+              (item.type === 'text' || item.type === 'reasoning' || item.type === 'tool_use' || item.type === 'tool_input')
+            ) {
+              buffered.push(item)
+            } else {
+              out.push(item)
+            }
+            return out
+          }
+
           for await (const ev of source) {
             if (signal.aborted) {
               for (const b of earlyBuffer) yield b
@@ -1229,14 +1295,7 @@ export class ProviderService implements IProviderService {
                 }
                 modelVerified = true
                 for (const b of earlyBuffer) {
-                  if (b.type === 'text' && typeof b.text === 'string') streamedText += b.text.length
-                  if (b.type === 'tool_use') toolUses++
-                  if (b.type === 'error') sawError = true
-                  if (bufferForEscalation && (b.type === 'text' || b.type === 'reasoning' || b.type === 'tool_use' || b.type === 'tool_input')) {
-                    buffered.push(b)
-                  } else {
-                    yield b
-                  }
+                  for (const outEv of processVerifiedEvent(b)) yield outEv
                 }
                 earlyBuffer.length = 0
               } else {
@@ -1244,14 +1303,7 @@ export class ProviderService implements IProviderService {
                 if (eventIndex >= 5) {
                   modelVerified = true
                   for (const b of earlyBuffer) {
-                    if (b.type === 'text' && typeof b.text === 'string') streamedText += b.text.length
-                    if (b.type === 'tool_use') toolUses++
-                    if (b.type === 'error') sawError = true
-                    if (bufferForEscalation && (b.type === 'text' || b.type === 'reasoning' || b.type === 'tool_use' || b.type === 'tool_input')) {
-                      buffered.push(b)
-                    } else {
-                      yield b
-                    }
+                    for (const outEv of processVerifiedEvent(b)) yield outEv
                   }
                   earlyBuffer.length = 0
                 }
@@ -1266,64 +1318,7 @@ export class ProviderService implements IProviderService {
               }
             }
 
-            if (ev.type === 'text' && typeof ev.text === 'string') streamedText += ev.text.length
-            if (ev.type === 'tool_use') toolUses++
-            if (ev.type === 'error') sawError = true
-
-            if (ev.type === 'usage' && ev.usage) {
-              sawUsage = true
-              if (streamModel) servedModel = streamModel
-
-              ev.usage.requestedModel = model
-              ev.usage.servedModel = servedModel
-              ev.usage.model = servedModel ?? model
-
-              const servedProfile = servedModel ? this.profiles.get(servedModel) : undefined
-              const pr = servedProfile?.pricing ?? this.profiles.get(model)?.pricing
-              if (pr) ev.usage.costUsd = usageCostUsd(ev.usage, pr)
-
-              ev.usage.latencyMs = Date.now() - streamStartedAt
-
-              const estimatedSentTokens = convo.reduce((n, m) => n + estimateMessageTokens(m), 0) + estimateToolTokens(tools)
-              const reportedTotalPrompt = (ev.usage.inputTokens ?? 0) + (ev.usage.cachedTokens ?? 0)
-              let isTruncated = false
-              if (estimatedSentTokens >= 8_000 && reportedTotalPrompt > 0 && reportedTotalPrompt < estimatedSentTokens * 0.70) {
-                isTruncated = true
-                const dropPercent = Math.round((1 - reportedTotalPrompt / estimatedSentTokens) * 100)
-                ev.usage.upstreamTruncated = true
-                ev.usage.expectedTokens = estimatedSentTokens
-                ev.usage.dropPercent = dropPercent
-                logEvent('provider', 'upstream_context_truncation', {
-                  requested: model,
-                  served: servedModel ?? model,
-                  estimatedSent: estimatedSentTokens,
-                  reportedInput: ev.usage.inputTokens,
-                  reportedCached: ev.usage.cachedTokens,
-                  reportedTotal: reportedTotalPrompt,
-                  dropPercent
-                }, 'warn')
-                yield {
-                  type: 'notice',
-                  message: `[UPSTREAM WARNING] Context was truncated upstream by provider (${dropPercent}% drop: sent ~${estimatedSentTokens} tokens, provider received only ${reportedTotalPrompt}). Earlier instructions or context may have been dropped.`
-                }
-              }
-
-              const prompt = ev.usage.inputTokens
-              if (typeof prompt === 'number' && prompt > 0 && !isTruncated) {
-                adaptiveWindows.observeAccepted(this.windowKey(servedModel ?? model), prompt)
-              }
-            }
-
-            if (ev.type === 'error') this.noteOverflow(model, ev.message, convo, tools)
-
-            if (
-              bufferForEscalation &&
-              (ev.type === 'text' || ev.type === 'reasoning' || ev.type === 'tool_use' || ev.type === 'tool_input')
-            ) {
-              buffered.push(ev)
-            } else {
-              yield ev
-            }
+            for (const outEv of processVerifiedEvent(ev)) yield outEv
           }
 
           if (modelMismatched && servedModel) {
@@ -1366,6 +1361,17 @@ export class ProviderService implements IProviderService {
               retriesExhausted: true
             }
             return
+          }
+
+          // Short streams (< 5 events without a servedModel frame) still hold their
+          // events in earlyBuffer when `stop`/EOF arrives; flush them before checking
+          // tool-choice escalation so text, tool calls, and usage are never dropped.
+          if (earlyBuffer.length > 0) {
+            modelVerified = true
+            for (const b of earlyBuffer) {
+              for (const outEv of processVerifiedEvent(b)) yield outEv
+            }
+            earlyBuffer.length = 0
           }
 
           const willEscalate =

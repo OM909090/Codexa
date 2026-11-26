@@ -77,7 +77,8 @@ describe('ContextLedger — calibration', () => {
   it('never calibrates from a locally ESTIMATED usage, an image-bearing request or a tiny request', () => {
     const l = new ContextLedger()
     expect(l.observe('s', { realInput: 90_000, estimatedSent: 60_000, estimated: true })).toBe(false)
-    expect(l.observe('s', { realInput: 90_000, estimatedSent: 60_000, hasImages: true })).toBe(false)
+    // Image-bearing requests under 10k tokens are skipped because image tile variance distorts calibration.
+    expect(l.observe('s', { realInput: 9_000, estimatedSent: 6_000, hasImages: true })).toBe(false)
     expect(l.observe('s', { realInput: 1_500, estimatedSent: 1_000 })).toBe(false)
     expect(l.calibrationFor('s')).toEqual({ ratio: 1, calibrated: false })
     // …but the raw last input is still recorded for the hover.

@@ -80,14 +80,20 @@ function mediaToolWithRoot() {
 describe('whatsapp_send_media — workspace-relative source resolution', () => {
   it('resolves a bare relative source against the calling workspace folder', async () => {
     const { tool, calls } = mediaToolWithRoot()
-    await tool.run({ type: 'image', source: 'whiteboard-1.png', __workspace: 'whatsapp', to: '1@s.whatsapp.net' }, SIG)
+    await tool.run({ type: 'image', source: 'whiteboard-1.png', __workspace: 'whatsapp', __ownerRelay: true, to: '1@s.whatsapp.net' }, SIG)
     expect(calls).toHaveLength(1)
     expect(calls[0]!.opts.source).toBe('/data/whatsapp/whiteboard-1.png')
   })
 
   it('leaves an absolute local path unchanged', async () => {
     const { tool, calls } = mediaToolWithRoot()
-    await tool.run({ type: 'image', source: '/tmp/pic.png', __workspace: 'whatsapp', to: '1@s.whatsapp.net' }, SIG)
+    // Non-privileged external WhatsApp turns are jailed to their contact folder and cannot send /tmp/pic.png.
+    const refused = await tool.run({ type: 'image', source: '/tmp/pic.png', __workspace: 'whatsapp', to: '1@s.whatsapp.net' }, SIG)
+    expect(refused.isError).toBe(true)
+    expect(calls).toHaveLength(0)
+    // Owner-privileged turns pass absolute local paths through unchanged.
+    await tool.run({ type: 'image', source: '/tmp/pic.png', __workspace: 'whatsapp', __ownerRelay: true, to: '1@s.whatsapp.net' }, SIG)
+    expect(calls).toHaveLength(1)
     expect(calls[0]!.opts.source).toBe('/tmp/pic.png')
   })
 

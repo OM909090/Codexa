@@ -2,12 +2,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import Module from 'node:module'
 
-const origLoad = (Module as unknown as { _load: (...args: unknown[]) => unknown })._load
-;(Module as unknown as { _load: (...args: unknown[]) => unknown })._load = function (
-  req: string,
-  parent: unknown,
-  isMain: boolean
-) {
+type ModuleLoader = (req: string, parent: unknown, isMain: boolean) => unknown
+const moduleInternals = Module as unknown as { _load: ModuleLoader }
+const origLoad = moduleInternals._load
+moduleInternals._load = function (req: string, parent: unknown, isMain: boolean): unknown {
   if (req === '@shared/types') return { WORKSPACE_IDS: ['assistant', 'code', 'telegram', 'whatsapp'] }
   if (req === '@shared/untrusted') return { frameUntrusted: (_k: string, s: string) => s }
   return origLoad.call(this, req, parent, isMain)

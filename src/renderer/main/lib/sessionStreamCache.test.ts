@@ -3,12 +3,10 @@ import assert from 'node:assert/strict'
 import Module from 'node:module'
 
 // Lightweight test-only shim for missing @shared/* modules in this snapshot.
-const origLoad = (Module as unknown as { _load: (...args: unknown[]) => unknown })._load
-;(Module as unknown as { _load: (...args: unknown[]) => unknown })._load = function (
-  request: string,
-  parent: unknown,
-  isMain: boolean
-) {
+type ModuleLoader = (request: string, parent: unknown, isMain: boolean) => unknown
+const moduleInternals = Module as unknown as { _load: ModuleLoader }
+const origLoad = moduleInternals._load
+moduleInternals._load = function (request: string, parent: unknown, isMain: boolean): unknown {
   if (request === '@shared/types') {
     return { COMPACTION_NOTICE_PREFIX: 'Context compacted' }
   }

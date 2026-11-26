@@ -103,23 +103,25 @@ describe('ApprovalService.request — per-workspace matrix', () => {
   })
 
   it('auto-approves a destructive tool on the whatsapp owner bridge, with no prompt', async () => {
-    // OWNER OPT-IN: whatsapp autonomy is 'owner', so a destructive tool runs
-    // without a prompt (audit-logged). There is no human in the reactive loop to
-    // answer a modal — the contact allowlist is the entry gate instead.
+    // External (non-privileged) WhatsApp contacts are denied destructive tools;
+    // owner-privileged WhatsApp turns (wa-master / owner relay) auto-approve
+    // without a prompt (audit-logged).
     const { bus, calls } = fakeBus()
     const svc = new ApprovalService(bus)
-    await expect(svc.request(req({ workspace: 'whatsapp' }))).resolves.toBe(true)
-    // Never asked — auto-approved on the owner branch.
+    await expect(svc.request(req({ workspace: 'whatsapp' }))).resolves.toBe(false)
+    await expect(svc.request(req({ workspace: 'whatsapp', ownerPrivileged: true }))).resolves.toBe(true)
+    // Never asked — denied for external contacts, auto-approved on the owner branch.
     expect(calls.filter((c) => c.event === 'tool:approval-request')).toHaveLength(0)
   })
 
   it('auto-approves on the whatsapp owner bridge regardless of the Full-Access flag', async () => {
-    // The 'owner' branch resolves before the Full-Access check, so the outcome is
-    // identical whether or not a full-access probe is supplied.
+    // The 'owner' branch resolves before the Full-Access check for owner-privileged
+    // turns, while non-privileged contacts stay denied regardless of Full-Access.
     for (const probe of [undefined, (() => false) as (w: WorkspaceId) => boolean, (() => true) as (w: WorkspaceId) => boolean]) {
       const { bus } = fakeBus()
       const svc = new ApprovalService(bus, probe)
-      await expect(svc.request(req({ workspace: 'whatsapp' }))).resolves.toBe(true)
+      await expect(svc.request(req({ workspace: 'whatsapp' }))).resolves.toBe(false)
+      await expect(svc.request(req({ workspace: 'whatsapp', ownerPrivileged: true }))).resolves.toBe(true)
     }
   })
 

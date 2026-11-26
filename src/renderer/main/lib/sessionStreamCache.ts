@@ -219,7 +219,7 @@ export class SessionStreamCache {
       hidden.add(e.taskId)
       return { key, state: this.entries.get(key) ?? createInitialStreamState(), skipped: true }
     }
-    if (hidden?.has(e.taskId)) {
+    if ('taskId' in e && typeof e.taskId === 'string' && hidden?.has(e.taskId)) {
       if (e.type === 'done' || e.type === 'error') hidden.delete(e.taskId)
       return { key, state: this.entries.get(key) ?? createInitialStreamState(), skipped: true }
     }
