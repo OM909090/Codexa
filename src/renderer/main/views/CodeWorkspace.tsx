@@ -1,7 +1,6 @@
 import { swallow } from '@shared/swallow'
 import { splitWaves, BATCH_READ_CONCURRENCY } from '@shared/batchRead'
 import { languageForPath, mediaKindForPath } from '@shared/fileKind'
-import { joinPath } from '@shared/fileTree'
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import Editor, { type OnMount } from '@monaco-editor/react'
 import { DiffPane } from './code/DiffPane'

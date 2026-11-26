@@ -9,6 +9,7 @@ import {
   X
 } from 'lucide-react'
 import { DiffEditor, type DiffOnMount } from '@monaco-editor/react'
+import { swallow } from '@shared/swallow'
 import { disposeModelAt } from '../../lib/monacoSetup'
 import { diffModelPaths } from './helpers'
 import { Button } from '../../components/Button'
@@ -48,12 +49,17 @@ export function DiffPane({ diffId, path, before, after, language, onClose }: Dif
   const diffLang = language ?? guessLanguage(path)
   const binary = before.includes('\0') || after.includes('\0')
 
-  // Release both models once this widget is gone. The wrapper's own unmount
-  // cleanup runs BEFORE this one (child cleanups run before parent cleanups)
-  // and disposes the DiffEditor itself while KEEPING its models, so disposing
-  // them here — synchronously — cannot race a live diff. A setTimeout(0) here
-  // used to fire AFTER the next DiffPane's mount and dispose the models it
-  // had just adopted, leaving the diff with "no diff result available".
+  // Release both models once this widget is gone. When the next agent write
+  // opens another diff, React unmounts the whole keyed DiffPane subtree and
+  // runs THIS parent cleanup BEFORE the child <DiffEditor>'s own cleanup — the
+  // widget is still alive here. Monaco's DiffEditorWidget reports a
+  // BugIndicatingError from a model's `onWillDispose` listener if the model is
+  // released while still attached; that reaches window.onerror and produces
+  // the "A UI error occurred." toast even though the new diff renders fine.
+  // Detach the models first, then let the wrapper dispose the model-less widget
+  // (keepCurrentOriginalModel/keepCurrentModifiedModel leave disposal to us).
+  // A setTimeout(0) here used to fire AFTER the next DiffPane's mount and
+  // dispose the models it had just adopted, leaving "no diff result available".
   useEffect(() => {
     const paths = diffModelPaths(diffId)
     aliveRef.current = true
@@ -61,6 +67,15 @@ export function DiffPane({ diffId, path, before, after, language, onClose }: Dif
       aliveRef.current = false
       subRef.current?.dispose()
       subRef.current = null
+      // Must run while editorRef still points at the widget that owns these
+      // models — detaching unregisters Monaco's onWillDispose listeners.
+      try {
+        editorRef.current?.setModel(null)
+      } catch (err) {
+        // The wrapper may already have disposed it (keyed <DiffEditor> remount
+        // in the Git/team views); nothing to detach in that case.
+        swallow(err, 'ui.diff_widget_detach_failed')
+      }
       editorRef.current = null
       disposeModelAt(paths.original)
       disposeModelAt(paths.modified)
@@ -110,8 +125,9 @@ export function DiffPane({ diffId, path, before, after, language, onClose }: Dif
         setCursor({ index: 0, total: changes.current })
         try {
           editor.revealFirstDiff()
-        } catch {
+        } catch (err) {
           // Editor may already be disposed between the alive check and reveal.
+          swallow(err, 'ui.diff_reveal_failed')
         }
       }
     })

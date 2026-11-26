@@ -35,6 +35,8 @@ interface RendererEntryTrustModule {
 }
 
 interface PermissionPolicyModule {
+  readonly ALLOWED_PERMISSIONS: ReadonlySet<string>
+  readonly DENIED_PERMISSIONS: ReadonlySet<string>
   decideAppPermission(
     input: {
       permission: string
@@ -213,7 +215,15 @@ describe('top-frame permission decision', () => {
 
     expect(decideAppPermission({ ...base, permission: 'media' }, trusted)).toBe(true)
     expect(decideAppPermission({ ...base, permission: 'clipboard-read' }, trusted)).toBe(true)
+    expect(decideAppPermission({ ...base, permission: 'fullscreen' }, trusted)).toBe(true)
     expect(decideAppPermission({ ...base, permission: 'geolocation' }, trusted)).toBe(false)
+  })
+
+  it('does not list a permission as both allowed and denied', async () => {
+    const { ALLOWED_PERMISSIONS, DENIED_PERMISSIONS } = await loadPermissionPolicy()
+    for (const permission of ALLOWED_PERMISSIONS) {
+      expect(DENIED_PERMISSIONS.has(permission)).toBe(false)
+    }
   })
 
   it('fails closed for subframes, untrusted requesting URLs, and origin mismatches', async () => {
@@ -228,6 +238,13 @@ describe('top-frame permission decision', () => {
 
     expect(decideAppPermission({ ...base, isMainFrame: false }, trusted)).toBe(false)
     expect(decideAppPermission({ ...base, requestingUrl: 'https://attacker.example/index.html' }, trusted)).toBe(false)
+    expect(decideAppPermission({ ...base, permission: 'fullscreen', isMainFrame: false }, trusted)).toBe(false)
+    expect(
+      decideAppPermission(
+        { ...base, permission: 'fullscreen', requestingUrl: 'https://attacker.example/index.html' },
+        trusted
+      )
+    ).toBe(false)
     expect(decideAppPermission({ ...base, webContentsUrl: entries[1] }, trusted)).toBe(false)
     expect(decideAppPermission({ ...base, requestingOrigin: 'https://attacker.example' }, trusted)).toBe(false)
   })

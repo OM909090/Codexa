@@ -164,11 +164,17 @@ describe('Code editor — one model per file, no cross-file text', () => {
     expect(pane).toMatch(/onDidUpdateDiff/)
     expect(pane).toMatch(/subRef\.current\?\.dispose\(\)/)
     expect(pane).toMatch(/aliveRef/)
+    // Detach before disposing: React 19 unmounts this parent effect before the
+    // child widget, and Monaco's onWillDispose handler otherwise reports a
+    // BugIndicatingError → "A UI error occurred." toast on every diff swap.
+    expect(pane).toMatch(/editorRef\.current\?\.setModel\(null\)/)
     expect(pane).toMatch(/includes\('\\0'\)/)
     expect(code).toMatch(/<DiffPane/)
-    // Git path refuses binary HEAD/disk instead of feeding NULs to Monaco.
-    expect(code).toMatch(/looks binary/)
-    expect(code).toMatch(/joinPath\(rootRef\.current, filePath\)/)
+    // Binary files are refused before reaching Monaco — the code-workspace
+    // pane has its own guard, and the Git views reject binary HEAD/disk sides.
+    expect(pane).toMatch(/looks binary/)
+    expect(src('../renderer/main/views/git/GitSideTabs.tsx')).toMatch(/sides\.binary/)
+    expect(src('../renderer/main/views/git/GitGraphTab.tsx')).toMatch(/sides\.binary/)
   })
 
   it('asks before a project switch discards unsaved edits, before the backend switches', () => {

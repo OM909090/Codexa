@@ -25,7 +25,8 @@
  */
 export const ALLOWED_PERMISSIONS: ReadonlySet<string> = new Set([
   'media', // Microphone for voice
-  'clipboard-read' // Paste support
+  'clipboard-read', // Paste support
+  'fullscreen' // Native <video controls> in chat / file viewer
 ])
 
 /**
@@ -39,7 +40,6 @@ export const DENIED_PERMISSIONS: ReadonlySet<string> = new Set([
   'midi',
   'midiSysex',
   'pointerLock',
-  'fullscreen',
   'openExternal',
   'serial',
   'hid',
