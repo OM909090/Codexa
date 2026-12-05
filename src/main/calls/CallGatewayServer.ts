@@ -42,6 +42,7 @@ import {
 import { CallVoiceSession, type TurnPhase } from './CallVoiceSession'
 import { RuntimeAgent, createSettingsVoicePorts, type SettingsTts } from './SettingsVoicePorts'
 import { dataSubdir } from '../core/paths'
+import { RateLimiter } from '../security/RateLimiter'
 import type { IConfigService } from '../contracts'
 import { isCallStatus, isTerminalStatus, type CallRecord } from '@shared/callModel'
 
@@ -218,6 +219,10 @@ export class CallGatewayServer {
   private heartbeat: NodeJS.Timeout | null = null
   /** Pumps queued agent audio out at PLAY_FRAME_MS so a reply is not a burst. */
   private pump: NodeJS.Timeout | null = null
+  /** Unsubscribe handle for orchestrator.onStateChange, released in stop(). */
+  private unsubOrchestrator: (() => void) | null = null
+  /** Per-IP brute-force guard for the unauthenticated /v1/devices/pair endpoint. */
+  private readonly pairLimiter = new RateLimiter()
 
   constructor(
     private readonly opts: GatewayOptions,
@@ -520,7 +525,8 @@ export class CallGatewayServer {
 
     // Bridge orchestrator transitions onto the live stream. Subscribing here
     // rather than polling means the phone sees a status change in the same tick.
-    this.opts.orchestrator.onStateChange((change) => this.onCallStateChange(change))
+    this.unsubOrchestrator?.()
+    this.unsubOrchestrator = this.opts.orchestrator.onStateChange((change) => this.onCallStateChange(change))
 
     // A half-open socket never fires 'close': the phone drove into a tunnel, the
     // NAT dropped the flow, and both ends still believe the TCP connection is up.
@@ -592,6 +598,9 @@ export class CallGatewayServer {
   }
 
   async stop(): Promise<void> {
+    this.unsubOrchestrator?.()
+    this.unsubOrchestrator = null
+    this.pairLimiter.dispose()
     if (this.heartbeat) clearInterval(this.heartbeat)
     this.heartbeat = null
     if (this.pump) clearInterval(this.pump)
@@ -607,12 +616,25 @@ export class CallGatewayServer {
 
   // ── pairing ───────────────────────────────────────────────────────────────
 
+  /** Drop expired/used pairing codes so pending entries stay bounded. */
+  private prunePairings(now: number): void {
+    for (const [key, entry] of this.pairings) {
+      if (entry.used || entry.expiresAt < now) this.pairings.delete(key)
+    }
+    while (this.pairings.size >= 64) {
+      const oldest = this.pairings.keys().next().value
+      if (oldest === undefined) break
+      this.pairings.delete(oldest)
+    }
+  }
+
   /**
    * Mint a single-use pairing code. Called from the DESKTOP UI only — it is the
    * authenticated action that authorises a phone, so it must never be reachable
    * over the network.
    */
   createPairingCode(deviceLabel: string, now = this.now()): { code: string; expiresAt: number } {
+    this.prunePairings(now)
     const code = randomUUID().replace(/-/g, '')
     this.pairings.set(code, { code, deviceLabel, expiresAt: now + PAIRING_TTL_MS, used: false })
     return { code, expiresAt: now + PAIRING_TTL_MS }
@@ -647,6 +669,7 @@ export class CallGatewayServer {
    * grant permanent access.
    */
   private redeemPairing(code: string, now = this.now()): { deviceId: string; token: string } | null {
+    this.prunePairings(now)
     const pending = this.pairings.get(code)
     if (!pending || pending.used || pending.expiresAt < now) return null
     pending.used = true
@@ -782,16 +805,21 @@ export class CallGatewayServer {
     const path = url.pathname
     const method = req.method ?? 'GET'
 
-    // A phone on a LAN has no origin to check, and CORS preflight is cheap to
-    // answer; the real gate is the bearer token below.
+    // Native mobile clients do not require cross-origin browser access. Reject
+    // CORS preflight grants (no wildcard Access-Control-Allow-Origin) so LAN
+    // web pages cannot silently probe or brute-force this gateway.
     if (method === 'OPTIONS') {
-      res.writeHead(204, this.cors())
+      res.writeHead(204, this.responseHeaders())
       res.end()
       return
     }
 
-    // ── unauthenticated: pairing only ──
+    // ── unauthenticated: pairing only (rate-limited per remote IP) ──
     if (method === 'POST' && path === '/v1/devices/pair') {
+      const ip = req.socket.remoteAddress ?? 'unknown'
+      if (!this.pairLimiter.check(`pair:${ip}`, 10, 60_000)) {
+        return this.json(res, 429, { error: 'rate_limited' })
+      }
       const body = await this.body(req)
       if (!body) return this.json(res, 413, { error: 'body_too_large' })
       const result = this.redeemPairing(String(body.code ?? ''))
@@ -819,7 +847,8 @@ export class CallGatewayServer {
     // one — the difference between "call my agent" and "continue where I left
     // off, out loud". Subagent runs are excluded by the session store itself.
     if (method === 'GET' && path === '/v1/me/sessions') {
-      const limit = Math.min(Number(url.searchParams.get('limit') ?? 50) || 50, 200)
+      const rawLimit = Number(url.searchParams.get('limit'))
+      const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 200) : 50
       return this.json(res, 200, { sessions: this.opts.sessions?.list(limit) ?? [] })
     }
 
@@ -1038,8 +1067,13 @@ export class CallGatewayServer {
 
   private onSocket(socket: WebSocket, req: IncomingMessage): void {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`)
-    const deviceId = url.searchParams.get('deviceId') ?? ''
-    const token = (url.searchParams.get('token') ?? '').trim()
+    // Prefer standard request headers over query parameters so credentials stay
+    // out of URL logs; keep query fallback for backward compatibility with older
+    // mobile builds.
+    const headerDevice = this.header(req, 'x-codexa-device').trim()
+    const headerToken = this.header(req, 'authorization').replace(/^Bearer\s+/i, '').trim()
+    const deviceId = headerDevice || (url.searchParams.get('deviceId') ?? '').trim()
+    const token = headerToken || (url.searchParams.get('token') ?? '').trim()
     if (!this.authMatches(deviceId, token)) {
       socket.close(4001, 'unauthorized')
       return
@@ -1216,18 +1250,17 @@ export class CallGatewayServer {
 
   // ── plumbing ──────────────────────────────────────────────────────────────
 
-  private cors(): Record<string, string> {
+  private responseHeaders(): Record<string, string> {
     return {
       ...JSON_HEADERS,
-      'access-control-allow-origin': '*',
-      'access-control-allow-headers': 'content-type, authorization, x-codexa-device',
-      'access-control-allow-methods': 'GET,POST,DELETE,OPTIONS'
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff'
     }
   }
 
   private json(res: ServerResponse, status: number, body: unknown): void {
     const payload = JSON.stringify(body)
-    res.writeHead(status, { ...this.cors(), 'content-length': Buffer.byteLength(payload) })
+    res.writeHead(status, { ...this.responseHeaders(), 'content-length': Buffer.byteLength(payload) })
     res.end(payload)
   }
 

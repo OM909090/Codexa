@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { createLogger } from '@shared/logger'
 import { swallow } from '@shared/swallow'
+import { slugify } from '@shared/utils'
 import type { AddMcpInput, ClawSkillPage, InstalledSkill, MarketplaceItem, SkillRepoCandidate, SkillUpdate } from '@shared/ipc'
 import { MCP_CATALOG } from '@shared/catalog'
 import { isWorkspaceId, WORKSPACE_IDS, type WorkspaceId } from '@shared/types'
@@ -865,9 +866,7 @@ export class MarketplaceService implements IMarketplaceService {
   }
 }
 
-function slugify(s: string): string {
-  return s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '').slice(0, 40) || 'server'
-}
+
 /**
  * A skill's stored workspace scope, restricted to workspaces that still exist.
  *

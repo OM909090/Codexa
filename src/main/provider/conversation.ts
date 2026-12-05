@@ -41,32 +41,17 @@ export function hasImages(messages: ChatMessage[]): boolean {
  * pruning entirely — a WhatsApp turn's triggering + recent media must survive
  * in the LIVE turn, and only compaction (the digest) may shrink it.
  */
-export function normalizeConvo(msgs: ChatMessage[], opts?: { keepAllImages?: boolean }): ChatMessage[] {
-  // 1. Drop empty turns and COPY every survivor (with its own toolUses /
-  //    toolResults arrays), so the repair below never mutates the caller's
-  //    persisted messages.
-  const cleaned: ChatMessage[] = []
-  for (const m of msgs) {
-    const hasContent = Boolean(m.content && m.content.trim())
-    const hasImg = Boolean(m.images && m.images.length > 0)
-    const hasUses = Boolean(m.toolUses && m.toolUses.length > 0)
-    const hasResults = Boolean(m.toolResults && m.toolResults.length > 0)
-    if (!hasContent && !hasImg && !hasUses && !hasResults) continue
-    cleaned.push({
-      ...m,
-      ...(m.toolUses ? { toolUses: [...m.toolUses] } : {}),
-      ...(m.toolResults ? { toolResults: [...m.toolResults] } : {})
-    })
-  }
-  // 2. Repair tool pairing FIRST. Repair can strip a turn's tool blocks or drop
-  //    it entirely — which leaves two same-role plain turns adjacent
-  //    ([user, user] once an assistant turn holding only an orphaned tool_use
-  //    disappears). Merging BEFORE the repair let those reach the wire, and
-  //    strict providers 400 on consecutive same-role messages.
-  const repaired = repairToolPairs(cleaned)
-  // 3. Merge consecutive PLAIN same-role turns on the repaired sequence.
+function isNonEmptyMessage(m: ChatMessage): boolean {
+  const hasContent = typeof m.content === 'string' && m.content.trim().length > 0
+  const hasImg = Boolean(m.images && m.images.length > 0)
+  const hasUses = Boolean(m.toolUses && m.toolUses.length > 0)
+  const hasResults = Boolean(m.toolResults && m.toolResults.length > 0)
+  return hasContent || hasImg || hasUses || hasResults
+}
+
+function mergePlainSameRole(msgs: ChatMessage[]): ChatMessage[] {
   const kept: ChatMessage[] = []
-  for (const m of repaired) {
+  for (const m of msgs) {
     const hasImg = Boolean(m.images && m.images.length > 0)
     const hasUses = Boolean(m.toolUses && m.toolUses.length > 0)
     const hasResults = Boolean(m.toolResults && m.toolResults.length > 0)
@@ -85,8 +70,37 @@ export function normalizeConvo(msgs: ChatMessage[], opts?: { keepAllImages?: boo
       kept.push({ ...m })
     }
   }
-  pruneOldImages(kept, opts?.keepAllImages)
   return kept
+}
+
+export function normalizeConvo(msgs: ChatMessage[], opts?: { keepAllImages?: boolean }): ChatMessage[] {
+  // 1. Drop empty turns and COPY every survivor (with its own toolUses /
+  //    toolResults arrays), so the repair below never mutates the caller's
+  //    persisted messages.
+  const cleaned: ChatMessage[] = []
+  for (const m of msgs) {
+    if (!isNonEmptyMessage(m)) continue
+    cleaned.push({
+      ...m,
+      content: typeof m.content === 'string' ? m.content : '',
+      ...(m.toolUses ? { toolUses: [...m.toolUses] } : {}),
+      ...(m.toolResults ? { toolResults: [...m.toolResults] } : {})
+    })
+  }
+  // 2. Repair tool pairing FIRST. Repair can strip a turn's tool blocks or drop
+  //    it entirely — which leaves two same-role plain turns adjacent
+  //    ([user, user] once an assistant turn holding only an orphaned tool_use
+  //    disappears). Merging BEFORE the repair let those reach the wire, and
+  //    strict providers 400 on consecutive same-role messages.
+  const repaired = repairToolPairs(cleaned)
+  // 3. Merge consecutive PLAIN same-role turns on the repaired sequence.
+  const kept = mergePlainSameRole(repaired)
+  pruneOldImages(kept, opts?.keepAllImages)
+  // 4. Pruning images on an image-only historical turn can leave it completely
+  //    empty (no text, no images, no tools). Drop those husks and re-merge any
+  //    plain same-role neighbors they exposed.
+  const pruned = kept.filter(isNonEmptyMessage)
+  return pruned.length === kept.length ? kept : mergePlainSameRole(pruned)
 }
 
 /**

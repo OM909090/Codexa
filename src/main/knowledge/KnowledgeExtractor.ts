@@ -1,6 +1,7 @@
 import { basename } from 'node:path'
 import { report } from '../core/ErrorReporter'
 import { createLogger } from '@shared/logger'
+import { escapeRegExp } from '@shared/utils'
 import { isHardIsolatedWorkspace, type WorkspaceId } from '@shared/types'
 import { normName } from '../db/repositories/KnowledgeRepository'
 import { sourceTierOf } from './evidence'
@@ -887,9 +888,6 @@ function buildPersonMatchers(
   return out
 }
 
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
 
 /** Compact display for a URL node (host + short path). */
 function shortUrl(url: string): string {

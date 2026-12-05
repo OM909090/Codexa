@@ -31,6 +31,7 @@
  * them together and owns the stateful cooldown/semaphore + the actual `fetch`.
  */
 import type { ChatMessage } from '@shared/types'
+import { isPlainObject } from '@shared/utils'
 import { hasImages } from './conversation'
 import { ProviderCooldown } from './ProviderCooldown'
 import { ProviderHostBreaker, type BreakerAdmission, type BreakerKeyStatus } from './hostBreaker'
@@ -198,9 +199,6 @@ const MAX_SCHEMA_PROPS = 100
 /** Max enum entries kept. */
 const MAX_ENUM_ITEMS = 200
 
-function isPlainObject(v: unknown): v is Record<string, unknown> {
-  return Boolean(v) && typeof v === 'object' && !Array.isArray(v)
-}
 
 function isScalar(v: unknown): boolean {
   return v === null || ['string', 'number', 'boolean'].includes(typeof v)
@@ -391,6 +389,99 @@ export function sanitizeBodyToolSchemas(body: Record<string, unknown>, format: W
   return { ...body, tools: sanitized }
 }
 
+function coerceMessageContent(value: unknown, fallback = ''): string {
+  if (typeof value === 'string') return value
+  if (value === null || value === undefined) return fallback
+  try {
+    return JSON.stringify(value)
+  } catch (err) {
+    void err
+    return String(value)
+  }
+}
+
+/**
+ * Return a shallow-cloned body whose `messages` entries satisfy strict wire
+ * content invariants — critically ensuring OpenAI `role:'tool'` messages always
+ * carry a non-empty string (or non-empty array) `content` so Chat→Responses
+ * translating gateways (e.g. `opencode/subq-*`) never reject
+ * `input/<n>/output` with a schema `anyOf` 400, and assistant `tool_calls`
+ * turns never leak `null` content to translators that reject it.
+ */
+export function sanitizeBodyMessages(body: Record<string, unknown>, format: WireFormat): Record<string, unknown> {
+  const messages = body.messages
+  if (!Array.isArray(messages) || messages.length === 0) return body
+  let changed = false
+  const out = messages.map((raw) => {
+    if (!isPlainObject(raw)) return raw
+    if (format === 'openai') {
+      if (raw.role === 'tool') {
+        const next: Record<string, unknown> = { ...raw }
+        let mod = false
+        if (typeof next.tool_call_id !== 'string' && next.tool_call_id !== undefined && next.tool_call_id !== null) {
+          next.tool_call_id = String(next.tool_call_id)
+          mod = true
+        }
+        if (Array.isArray(next.content)) {
+          if (next.content.length === 0) {
+            next.content = '(no output)'
+            mod = true
+          }
+        } else if (typeof next.content === 'string') {
+          if (next.content.trim() === '') {
+            next.content = '(no output)'
+            mod = true
+          }
+        } else {
+          const coerced = coerceMessageContent(next.content, '')
+          next.content = coerced.trim() ? coerced : '(no output)'
+          mod = true
+        }
+        if (mod) {
+          changed = true
+          return next
+        }
+        return raw
+      }
+      if (raw.role === 'assistant') {
+        if (typeof raw.content !== 'string' && !Array.isArray(raw.content)) {
+          changed = true
+          return { ...raw, content: coerceMessageContent(raw.content, '') }
+        }
+        return raw
+      }
+      if (typeof raw.content !== 'string' && !Array.isArray(raw.content)) {
+        changed = true
+        return { ...raw, content: coerceMessageContent(raw.content, '') }
+      }
+      return raw
+    }
+    // Anthropic format: ensure top-level content is string or array, and every
+    // tool_result block carries string or array content (never null/object).
+    if (Array.isArray(raw.content)) {
+      let blockChanged = false
+      const blocks = raw.content.map((b) => {
+        if (!isPlainObject(b) || b.type !== 'tool_result') return b
+        if (b.content === undefined || typeof b.content === 'string' || Array.isArray(b.content)) return b
+        blockChanged = true
+        const coerced = coerceMessageContent(b.content, '')
+        return { ...b, content: coerced.trim() ? coerced : '(no output)' }
+      })
+      if (blockChanged) {
+        changed = true
+        return { ...raw, content: blocks }
+      }
+      return raw
+    }
+    if (typeof raw.content !== 'string') {
+      changed = true
+      return { ...raw, content: coerceMessageContent(raw.content, '') }
+    }
+    return raw
+  })
+  return changed ? { ...body, messages: out } : body
+}
+
 /** Result of a wire-body validation: ok, or a human-readable rejection reason. */
 export interface WireValidationResult {
   ok: boolean
@@ -411,14 +502,17 @@ function fail(reason: string): WireValidationResult {
  * app actually sends today and guards the edge cases that are a hard 400
  * upstream:
  *   • model present + non-empty;
- *   • at least one message, each an object with a non-empty role;
+ *   • at least one message, each an object with a non-empty role and valid
+ *     content shape (string or array; OpenAI `role:'tool'` requires a non-empty
+ *     `tool_call_id` and string/array `content`);
  *   • `max_tokens` (when present) a finite number > 0 — a NaN/0/negative cap is
  *     a hard 400 (Anthropic REQUIRES a positive value; OpenAI rejects ≤0);
  *   • `stream` (when present) a boolean;
  *   • tools (when present) an array of well-formed function/tool defs with a
  *     legal name and an object input schema.
- * Run AFTER {@link sanitizeBodyToolSchemas}, so a fixable schema is already
- * repaired and only a real structural fault trips this.
+ * Run AFTER {@link sanitizeBodyToolSchemas} and {@link sanitizeBodyMessages},
+ * so a fixable schema or message is already repaired and only a real
+ * structural fault trips this.
  */
 export function validateWireBody(body: unknown, format: WireFormat): WireValidationResult {
   if (!isPlainObject(body)) return fail('request body is not an object')
@@ -432,6 +526,41 @@ export function validateWireBody(body: unknown, format: WireFormat): WireValidat
     const m = messages[i]
     if (!isPlainObject(m)) return fail(`message #${i} is not an object`)
     if (typeof m.role !== 'string' || m.role === '') return fail(`message #${i} has no role`)
+    if (format === 'openai') {
+      if (m.role === 'tool') {
+        if (typeof m.tool_call_id !== 'string' || m.tool_call_id.trim() === '') {
+          return fail(`message #${i} (tool) is missing a non-empty tool_call_id`)
+        }
+        if (typeof m.content !== 'string' && !Array.isArray(m.content)) {
+          return fail(`message #${i} (tool) content must be a string or array`)
+        }
+      } else if (m.role === 'assistant') {
+        const hasToolCalls = Array.isArray(m.tool_calls) && m.tool_calls.length > 0
+        const validContent =
+          typeof m.content === 'string' || Array.isArray(m.content) || (m.content === null && hasToolCalls)
+        if (!validContent) {
+          return fail(`message #${i} (assistant) content must be a string or array`)
+        }
+      } else if (typeof m.content !== 'string' && !Array.isArray(m.content)) {
+        return fail(`message #${i} (${m.role}) content must be a string or array`)
+      }
+    } else {
+      if (typeof m.content !== 'string' && !Array.isArray(m.content)) {
+        return fail(`message #${i} (${m.role}) content must be a string or array`)
+      }
+      if (Array.isArray(m.content)) {
+        for (let bIdx = 0; bIdx < m.content.length; bIdx++) {
+          const block = m.content[bIdx]
+          if (!isPlainObject(block) || block.type !== 'tool_result') continue
+          if (typeof block.tool_use_id !== 'string' || block.tool_use_id.trim() === '') {
+            return fail(`message #${i} block #${bIdx} (tool_result) is missing a non-empty tool_use_id`)
+          }
+          if (block.content !== undefined && typeof block.content !== 'string' && !Array.isArray(block.content)) {
+            return fail(`message #${i} block #${bIdx} (tool_result) content must be a string or array`)
+          }
+        }
+      }
+    }
   }
 
   // A present output cap must be a real positive number in EITHER format — a
@@ -494,7 +623,19 @@ export function validateWireBody(body: unknown, format: WireFormat): WireValidat
 export function summarizeWireBody(body: unknown, format: WireFormat): string {
   if (!isPlainObject(body)) return `format=${format} (body is not an object)`
   const msgs = Array.isArray(body.messages) ? body.messages : []
-  const roles = msgs.map((m) => (isPlainObject(m) && typeof m.role === 'string' ? m.role : '?')).join(',')
+  const roles = msgs
+    .map((m) => {
+      if (!isPlainObject(m) || typeof m.role !== 'string') return '?'
+      const kind =
+        m.content === null
+          ? 'null'
+          : Array.isArray(m.content)
+            ? `arr(${m.content.length})`
+            : typeof m.content
+      const tc = Array.isArray(m.tool_calls) && m.tool_calls.length > 0 ? `+tc(${m.tool_calls.length})` : ''
+      return `${m.role}:${kind}${tc}`
+    })
+    .join(',')
   const tools = Array.isArray(body.tools) ? body.tools : []
   const toolNames = tools
     .map((t) => {
@@ -638,7 +779,7 @@ export class ProviderGateway {
    * the cooldown).
    */
   preflightBody(body: Record<string, unknown>, format: WireFormat): BodyPreflight {
-    const safe = sanitizeBodyToolSchemas(body, format)
+    const safe = sanitizeBodyMessages(sanitizeBodyToolSchemas(body, format), format)
     const v = validateWireBody(safe, format)
     if (!v.ok) return { ok: false, reason: v.reason ?? 'malformed request body' }
     return { ok: true, body: safe }

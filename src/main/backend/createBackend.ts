@@ -260,7 +260,8 @@ export async function createBackend(container = new Container()): Promise<Backen
   // no-op stub — the tamper-resistance the class documents. It had ZERO call
   // sites, so that guarantee did not exist; it also could not be turned on until
   // the audit cursor stopped being a frozen own property (see SecurityGateway).
-  container.register(KEYS.security, new SecurityGateway(pathValidator).seal())
+  const security = container.register(KEYS.security, new SecurityGateway(pathValidator).seal())
+  container.registerDisposable('security', () => security.dispose())
 
   // ── database (optional — missing native binding is non-fatal) ────────────
   let db: DatabaseService | null = null

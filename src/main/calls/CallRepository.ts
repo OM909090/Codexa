@@ -181,6 +181,20 @@ export class CallRepository {
   private readonly listDevicesStmt: Statement
   private readonly revokeDeviceStmt: Statement
   private readonly touchDeviceStmt: Statement
+  private readonly insertCallWithEventTxn: (c: CallRecord, e: CallEvent) => void
+  private readonly recordTransitionTxn: (
+    e: CallEvent,
+    callId: string,
+    next: {
+      status: CallStatus
+      endReason?: CallEndReason | null
+      detail?: string | null
+      ringingAt?: number | null
+      answeredAt?: number | null
+      endedAt?: number | null
+      updatedAt: number
+    }
+  ) => void
 
   constructor(db: DatabaseService) {
     const raw = db.raw
@@ -239,6 +253,47 @@ export class CallRepository {
     )
     this.revokeDeviceStmt = raw.prepare('UPDATE call_devices SET revoked_at = ?, push_token = NULL WHERE device_id = ?')
     this.touchDeviceStmt = raw.prepare('UPDATE call_devices SET last_seen_at = ? WHERE device_id = ?')
+    const runAtomic = <A extends unknown[]>(fn: (...args: A) => void): ((...args: A) => void) => {
+      if (typeof raw.transaction === 'function') {
+        return raw.transaction(fn)
+      }
+      return (...args: A) => {
+        raw.exec('BEGIN IMMEDIATE')
+        try {
+          fn(...args)
+          raw.exec('COMMIT')
+        } catch (err) {
+          try {
+            raw.exec('ROLLBACK')
+          } catch {
+            /* ignore rollback failure */
+          }
+          throw err
+        }
+      }
+    }
+    this.insertCallWithEventTxn = runAtomic((c: CallRecord, e: CallEvent) => {
+      this.insertCall(c)
+      this.appendEvent(e)
+    })
+    this.recordTransitionTxn = runAtomic(
+      (
+        e: CallEvent,
+        callId: string,
+        next: {
+          status: CallStatus
+          endReason?: CallEndReason | null
+          detail?: string | null
+          ringingAt?: number | null
+          answeredAt?: number | null
+          endedAt?: number | null
+          updatedAt: number
+        }
+      ) => {
+        this.appendEvent(e)
+        this.updateStatus(callId, next)
+      }
+    )
   }
 
   // ── calls ──────────────────────────────────────────────────────────────────
@@ -296,6 +351,28 @@ export class CallRepository {
       endedAt: next.endedAt ?? null,
       updatedAt: next.updatedAt
     })
+  }
+
+  /** Atomically insert a new call row together with its initial lifecycle event. */
+  insertCallWithEvent(c: CallRecord, e: CallEvent): void {
+    this.insertCallWithEventTxn(c, e)
+  }
+
+  /** Atomically append a lifecycle event and update the denormalized call status. */
+  recordTransition(
+    e: CallEvent,
+    callId: string,
+    next: {
+      status: CallStatus
+      endReason?: CallEndReason | null
+      detail?: string | null
+      ringingAt?: number | null
+      answeredAt?: number | null
+      endedAt?: number | null
+      updatedAt: number
+    }
+  ): void {
+    this.recordTransitionTxn(e, callId, next)
   }
 
   getCall(callId: string): CallRecord | null {

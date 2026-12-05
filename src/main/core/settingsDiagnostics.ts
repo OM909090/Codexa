@@ -5,6 +5,7 @@ import {
   type SettingsChange,
   type SettingsChangeEntry
 } from '@shared/settings'
+import { isPlainObject } from '@shared/utils'
 
 /**
  * Settings save→consume diagnostic helpers (defect 1.24 / §2.24, Property 20).
@@ -24,10 +25,6 @@ import {
 
 const SECRET_SET = new Set<string>(SECRET_PATHS)
 
-/** A plain object (not array, not null) — the only thing we descend into. */
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
 
 /**
  * Flatten a settings object into dotted-path → leaf-value pairs — one level per

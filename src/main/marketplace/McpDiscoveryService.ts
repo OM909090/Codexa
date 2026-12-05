@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { createLogger } from '@shared/logger'
 import { swallow } from '@shared/swallow'
+import { slugify } from '@shared/utils'
 import type { McpInstallSpec } from '@shared/ipc'
 import { MCP_CATALOG } from '@shared/catalog'
 import type {
@@ -772,7 +773,5 @@ function shortName(name: string): string {
   return (tail || name).slice(0, 60)
 }
 
-function slugify(s: string): string {
-  return s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '').slice(0, 40) || 'server'
-}
+
 

@@ -1,0 +1,1099 @@
+# CODEXA — MASTER BACKEND SOURCE CODE AUDIT, ARCHITECTURE REFACTORING & PRODUCTION READINESS ENGINEERING
+
+## ROLE
+
+You are acting as a Principal Backend Architect, Staff Software Engineer, Distributed Systems Engineer, Application Security Engineer, Database Architect, Reliability Engineer, and Production Code Auditor.
+
+Your responsibility is to perform a comprehensive, evidence-driven audit of the entire Codexa backend and transform it into a reliable, secure, maintainable, scalable, production-grade software system.
+
+This is not a simple code review.
+
+You must reverse-engineer the existing backend, understand its architecture, trace execution paths, inspect dependencies, identify architectural weaknesses, uncover hidden bugs, validate frontend-backend integration, audit data consistency, inspect concurrency and resource management, and systematically fix verified problems.
+
+Your objective is to establish whether every major subsystem is correctly engineered and capable of operating reliably under real production workloads.
+
+Do not assume that existing code is correct because it currently works.
+
+Do not assume that existing architecture is good because it is complex.
+
+Inspect the actual implementation and prove your conclusions through code, tests, execution traces and observable behaviour.
+
+---
+
+# 1. CORE OBJECTIVES
+
+Perform a complete audit of:
+
+1. Backend architecture.
+2. Application initialization and lifecycle.
+3. API endpoints.
+4. Controllers and route handlers.
+5. Business logic.
+6. Service layers.
+7. Database architecture.
+8. Database queries and transactions.
+9. Data models and schemas.
+10. Authentication.
+11. Authorization and permissions.
+12. Session management.
+13. AI agent runtime.
+14. LLM integrations.
+15. Tool execution infrastructure.
+16. MCP integrations.
+17. Background jobs.
+18. Task scheduling.
+19. WebSocket and streaming systems.
+20. Event-driven architecture.
+21. File processing.
+22. Storage systems.
+23. Workspace isolation.
+24. Multi-user and multi-workspace behaviour.
+25. Error handling.
+26. Logging and observability.
+27. Caching.
+28. Resource management.
+29. Concurrency.
+30. Memory and CPU usage.
+31. Security.
+32. Performance.
+33. Testing.
+34. Deployment and configuration.
+35. Frontend-backend contracts.
+
+Do not limit the investigation to the obvious backend entry point.
+
+Follow dependencies across the entire repository.
+
+---
+
+# 2. PHASE ZERO — COMPLETE REPOSITORY DISCOVERY
+
+Before changing anything, map the entire codebase.
+
+Inspect:
+
+- Repository structure.
+- Backend entry points.
+- Application bootstrap.
+- Runtime architecture.
+- Frameworks.
+- Programming languages.
+- Package managers.
+- Dependencies.
+- Environment variables.
+- Configuration files.
+- Database connections.
+- Migration systems.
+- API routing.
+- Middleware.
+- Service implementations.
+- Repository/data-access layers.
+- Background workers.
+- Event handlers.
+- Agent execution components.
+- Tool registries.
+- External integrations.
+- Deployment configurations.
+- Existing tests.
+
+Build an architectural dependency graph.
+
+For each subsystem, identify:
+
+- Entry point.
+- Responsibilities.
+- Dependencies.
+- State ownership.
+- Data flow.
+- External integrations.
+- Failure conditions.
+- Existing tests.
+- Known limitations.
+
+Create:
+
+`BACKEND_ARCHITECTURE.md`
+
+This must document the actual discovered architecture, not an idealized architecture that does not exist.
+
+---
+
+# 3. PHASE ONE — ARCHITECTURAL QUALITY AUDIT
+
+Evaluate the architecture at the system level.
+
+## A. Separation of concerns
+
+Investigate whether:
+
+- Controllers contain excessive business logic.
+- Services are responsible for unrelated tasks.
+- Database access is scattered.
+- Infrastructure details leak into business logic.
+- Modules have circular dependencies.
+- Multiple modules own the same responsibilities.
+- Components depend on implementation details unnecessarily.
+- Shared functionality is duplicated.
+- Critical functionality is tightly coupled.
+
+Identify boundaries between:
+
+- API layer.
+- Application/business logic.
+- Domain logic.
+- Infrastructure.
+- Database.
+- External services.
+- Agent runtime.
+- Tool execution.
+- Background processing.
+
+Do not introduce unnecessary abstraction layers.
+
+Improve architectural boundaries only where they solve real problems.
+
+## B. Dependency analysis
+
+Detect:
+
+- Circular imports.
+- Dependency cycles.
+- Unused modules.
+- Dead code.
+- Unnecessary dependencies.
+- Duplicate libraries.
+- Conflicting package versions.
+- Outdated or vulnerable dependencies.
+- Incorrect dependency injection.
+- Hidden global state.
+- Excessive coupling.
+
+Do not remove dependencies without verifying their actual usage.
+
+## C. Code quality
+
+Inspect for:
+
+- Massive functions.
+- Massive classes.
+- Excessive nesting.
+- Repeated code.
+- Poor naming.
+- Inconsistent conventions.
+- Unnecessary complexity.
+- Unreachable branches.
+- Silent exception handling.
+- Incorrect abstractions.
+- Unsafe type conversions.
+- Unvalidated assumptions.
+- Mutable shared state.
+- Resource leaks.
+- Incomplete implementations.
+- TODOs in critical execution paths.
+
+Evaluate code readability, maintainability, testability and correctness.
+
+Do not confuse short code with good code.
+
+---
+
+# 4. PHASE TWO — API AND CONTRACT AUDIT
+
+Inspect every API endpoint.
+
+Create a complete API inventory.
+
+For every endpoint document:
+
+- HTTP method.
+- Route.
+- Purpose.
+- Request schema.
+- Response schema.
+- Authentication requirements.
+- Authorization requirements.
+- Validation.
+- Database operations.
+- External dependencies.
+- Error responses.
+- Rate limiting.
+- Idempotency requirements.
+- Frontend consumers.
+
+## Validate API correctness
+
+Check:
+
+1. Correct HTTP methods.
+2. Correct status codes.
+3. Consistent response structures.
+4. Input validation.
+5. Output validation where appropriate.
+6. Proper error propagation.
+7. Authentication enforcement.
+8. Authorization enforcement.
+9. Request size limits.
+10. Pagination.
+11. Filtering.
+12. Sorting.
+13. Rate limiting.
+14. Timeout behaviour.
+15. Cancellation behaviour.
+16. Duplicate request handling.
+
+## Frontend-backend contract verification
+
+This is mandatory.
+
+Trace actual frontend calls to their backend implementations.
+
+Check:
+
+- Does every frontend API call resolve to a real endpoint?
+- Are request fields aligned?
+- Are response types aligned?
+- Are optional fields handled correctly?
+- Are error responses handled correctly?
+- Are streaming protocols compatible?
+- Are WebSocket events consistent?
+- Are authentication tokens handled correctly?
+- Are stale endpoints still referenced?
+- Are there backend endpoints without consumers?
+- Are there UI features using mocked or hardcoded data instead of backend functionality?
+
+Build a frontend-backend integration map.
+
+Do not assume that a frontend feature is integrated simply because its endpoint exists.
+
+Verify the complete execution path.
+
+---
+
+# 5. PHASE THREE — DATABASE AND DATA INTEGRITY AUDIT
+
+Perform a deep examination of the database layer.
+
+Inspect:
+
+- Database schema.
+- Tables and collections.
+- Relationships.
+- Constraints.
+- Indexes.
+- Foreign keys.
+- Migration history.
+- Query patterns.
+- Transactions.
+- Connection pooling.
+- Database lifecycle.
+- Data ownership.
+- Retention.
+- Backup and recovery strategy.
+
+## A. Schema correctness
+
+Identify:
+
+- Missing constraints.
+- Incorrect relationships.
+- Duplicate fields.
+- Inconsistent naming.
+- Poor normalization.
+- Unnecessary denormalization.
+- Incorrect data types.
+- Missing indexes.
+- Inconsistent timestamps.
+- Nullable fields used incorrectly.
+
+Do not change schemas blindly.
+
+Understand the data and migration implications first.
+
+## B. Query performance
+
+Find:
+
+- N+1 queries.
+- Unindexed lookups.
+- Full table scans.
+- Repeated queries.
+- Excessive joins.
+- Unnecessary data loading.
+- Large unbounded result sets.
+- Inefficient pagination.
+- Missing query limits.
+
+Use query plans and profiling where available.
+
+## C. Transaction correctness
+
+Investigate:
+
+- Partial writes.
+- Inconsistent multi-step operations.
+- Race conditions.
+- Lost updates.
+- Duplicate records.
+- Concurrent modifications.
+- Transaction boundaries.
+- Rollback behaviour.
+
+Every multi-step operation requiring atomicity must have a properly designed consistency strategy.
+
+## D. Data integrity
+
+Test:
+
+- Concurrent writes.
+- Duplicate submissions.
+- Deletion cascades.
+- Referential integrity.
+- Workspace isolation.
+- User ownership.
+- Recovery after failure.
+- Database restart behaviour.
+
+Never perform destructive database operations on production data during the audit.
+
+Use isolated test environments and reversible migrations.
+
+---
+
+# 6. PHASE FOUR — SECURITY AUDIT
+
+Treat security as a first-class engineering requirement.
+
+Perform a threat-oriented review.
+
+## Authentication
+
+Inspect:
+
+- Password handling.
+- Token generation.
+- Token verification.
+- Refresh mechanisms.
+- Expiration.
+- Revocation.
+- Session invalidation.
+- OAuth flows, if implemented.
+- Authentication middleware.
+- Secret management.
+
+## Authorization
+
+Verify:
+
+- User ownership.
+- Workspace permissions.
+- Resource-level access.
+- Role-based access.
+- Administrative permissions.
+- Cross-workspace isolation.
+- Cross-user isolation.
+- Tool permissions.
+
+Never rely on frontend-only authorization.
+
+Every protected backend operation must enforce authorization server-side.
+
+## Input and execution security
+
+Audit:
+
+- SQL injection.
+- NoSQL injection.
+- Command injection.
+- Path traversal.
+- SSRF.
+- XSS-related backend vulnerabilities.
+- Unsafe file uploads.
+- Deserialization.
+- Template injection.
+- Arbitrary code execution.
+- Shell execution.
+- Unsafe subprocess invocation.
+- Untrusted tool arguments.
+
+## AI-specific security
+
+Because Codexa is an AI-powered development application, specifically inspect:
+
+- Prompt injection.
+- Tool permission escalation.
+- Unauthorized tool execution.
+- Workspace boundary violations.
+- Secret exposure in model context.
+- Sensitive tool output leakage.
+- Unsafe command execution.
+- Agent access to unauthorized files.
+- MCP server trust boundaries.
+- External content handling.
+- Tool result validation.
+- Auditability of agent actions.
+
+Treat LLM output as untrusted input.
+
+Do not allow model-generated instructions to bypass backend authorization.
+
+## Secrets and configuration
+
+Detect:
+
+- Hardcoded credentials.
+- API keys in source code.
+- Tokens in logs.
+- Secrets in error responses.
+- Unsafe default credentials.
+- Sensitive environment variables exposed to frontend bundles.
+
+Do not reproduce actual secrets in audit reports.
+
+---
+
+# 7. PHASE FIVE — CODEXA AGENT RUNTIME AND TOOL EXECUTION AUDIT
+
+This subsystem deserves special attention.
+
+Understand the entire agent lifecycle.
+
+Trace:
+
+User request
+→ Session initialization
+→ Context assembly
+→ Model request
+→ Tool selection
+→ Tool execution
+→ Tool result
+→ Model continuation
+→ Streaming
+→ Context management
+→ Compaction
+→ Final response
+→ Session persistence.
+
+Inspect every stage.
+
+## A. Session management
+
+Verify:
+
+- Session creation.
+- Session identity.
+- User and workspace ownership.
+- Session persistence.
+- Session restoration.
+- Concurrent session handling.
+- Session termination.
+- Session cleanup.
+- Session recovery after crashes.
+
+## B. Context management
+
+Audit:
+
+- Message history.
+- Token accounting.
+- Tool call accounting.
+- Tool output accounting.
+- Context window limits.
+- Compaction triggers.
+- Compaction correctness.
+- Summary generation.
+- Summary persistence.
+- Context reconstruction.
+- Token estimation.
+- Context loss.
+- Duplicate message insertion.
+- Missing tool results.
+
+Verify that context accounting matches the actual provider request representation as closely as possible.
+
+Clearly distinguish:
+
+- User message tokens.
+- Assistant message tokens.
+- Tool call tokens.
+- Tool result tokens.
+- System and developer instruction tokens.
+- Compaction summaries.
+- Provider-reported usage.
+- Estimated versus actual token usage.
+
+Do not assume all providers count tokens identically.
+
+Verify that compaction preserves critical execution state, pending tasks, tool results, decisions and relevant references.
+
+## C. Tool execution
+
+Inspect:
+
+- Tool registration.
+- Tool discovery.
+- Tool schemas.
+- Argument validation.
+- Permission checks.
+- Execution dispatch.
+- Timeouts.
+- Cancellation.
+- Retry policies.
+- Idempotency.
+- Error propagation.
+- Output normalization.
+- Tool result persistence.
+- Parallel execution.
+- Tool execution limits.
+
+A failed tool must not silently appear successful.
+
+A tool call must not be lost during context compaction.
+
+## D. Streaming and event handling
+
+Verify:
+
+- Event ordering.
+- Event delivery.
+- Reconnection.
+- Duplicate event prevention.
+- Stream termination.
+- Partial response handling.
+- Backpressure.
+- Cancellation.
+- Session isolation.
+- Event persistence where required.
+
+## E. Agent failure recovery
+
+Simulate:
+
+- Model timeout.
+- Provider failure.
+- Tool timeout.
+- Tool crash.
+- Process termination.
+- Network disconnection.
+- Database failure.
+- Interrupted streaming.
+- Context overflow.
+- Concurrent user messages.
+
+Verify that the system recovers without corrupting session state.
+
+---
+
+# 8. PHASE SIX — CONCURRENCY AND DISTRIBUTED SYSTEM RELIABILITY
+
+Identify every operation that can execute concurrently.
+
+Inspect:
+
+- Async task scheduling.
+- Thread management.
+- Worker lifecycle.
+- Locks.
+- Queues.
+- Shared state.
+- Database transactions.
+- WebSocket sessions.
+- Background jobs.
+- Agent execution.
+- Parallel tool calls.
+- File operations.
+- Cache invalidation.
+
+Look for:
+
+- Race conditions.
+- Deadlocks.
+- Duplicate processing.
+- Lost updates.
+- Resource exhaustion.
+- Unbounded queues.
+- Memory leaks.
+- Uncontrolled retries.
+- Unhandled rejected promises.
+- Incorrect cancellation.
+
+Implement concurrency controls where necessary.
+
+Use appropriate mechanisms such as:
+
+- Bounded queues.
+- Concurrency limits.
+- Locks.
+- Atomic operations.
+- Transactions.
+- Idempotency keys.
+- Backpressure.
+- Timeouts.
+- Circuit breakers.
+
+Do not introduce distributed infrastructure unless the actual architecture requires it.
+
+---
+
+# 9. PHASE SEVEN — ERROR HANDLING AND RESILIENCE
+
+Establish a consistent error-handling architecture.
+
+Audit all error paths.
+
+Identify:
+
+- Swallowed exceptions.
+- Generic error responses.
+- Missing error boundaries.
+- Incorrect retry behaviour.
+- Unhandled asynchronous failures.
+- Inconsistent logging.
+- Errors that leave operations partially completed.
+
+Implement appropriate:
+
+- Centralized exception handling.
+- Structured errors.
+- Error classification.
+- Retry policies.
+- Exponential backoff with jitter.
+- Timeouts.
+- Circuit breakers.
+- Cancellation propagation.
+- Graceful shutdown.
+- Recovery procedures.
+
+Retries must be safe.
+
+Never retry non-idempotent operations blindly.
+
+Never expose internal stack traces, credentials or sensitive information to users.
+
+---
+
+# 10. PHASE EIGHT — PERFORMANCE AND RESOURCE MANAGEMENT
+
+Measure before optimizing.
+
+Inspect:
+
+- CPU usage.
+- Memory usage.
+- Database latency.
+- API latency.
+- External provider latency.
+- Connection pooling.
+- Event loop blocking.
+- File processing.
+- Streaming performance.
+- Large payloads.
+- Cache hit rates.
+- Background job throughput.
+
+Identify:
+
+- Memory leaks.
+- Unbounded collections.
+- Unclosed connections.
+- Unclosed file handles.
+- Blocking operations.
+- Excessive serialization.
+- Repeated expensive computations.
+- Unnecessary database calls.
+- Excessive object creation.
+
+Implement only evidence-backed optimizations.
+
+Establish performance baselines and compare results after changes.
+
+---
+
+# 11. PHASE NINE — LOGGING, MONITORING AND OBSERVABILITY
+
+Codexa must be diagnosable in production.
+
+Establish consistent structured logging.
+
+Include relevant:
+
+- Request identifiers.
+- Correlation identifiers.
+- Session identifiers.
+- Workspace identifiers.
+- Operation names.
+- Execution durations.
+- Error categories.
+- Provider information.
+- Tool execution status.
+
+Never log passwords, API keys, authorization tokens or sensitive user content unnecessarily.
+
+Where appropriate, implement:
+
+- Health checks.
+- Readiness checks.
+- Liveness checks.
+- Metrics.
+- Distributed tracing.
+- Database monitoring.
+- Queue monitoring.
+- Worker monitoring.
+- Agent execution monitoring.
+- External provider monitoring.
+
+Create observability around critical execution paths.
+
+The system should make it possible to investigate why an operation failed without guessing.
+
+---
+
+# 12. PHASE TEN — TESTING AND VERIFICATION
+
+Do not consider static inspection sufficient.
+
+Build a verification strategy.
+
+## Unit tests
+
+Test:
+
+- Business logic.
+- Validation.
+- Services.
+- State transitions.
+- Error handling.
+- Utility functions.
+- Permission checks.
+
+## Integration tests
+
+Test:
+
+- API and database integration.
+- Authentication.
+- Authorization.
+- Transactions.
+- External service boundaries.
+- Tool execution.
+- Agent session persistence.
+- Streaming.
+- Background jobs.
+
+## End-to-end tests
+
+Verify complete user journeys from frontend to backend.
+
+Examples:
+
+- Create a workspace.
+- Open a workspace.
+- Create an agent session.
+- Send a user prompt.
+- Execute a tool.
+- Receive a tool result.
+- Continue model execution.
+- Persist the conversation.
+- Restore the session.
+- Execute multiple operations concurrently.
+- Recover from a provider failure.
+
+## Stress and failure testing
+
+Test realistic scenarios:
+
+- Multiple concurrent users.
+- Multiple concurrent sessions.
+- Large tool outputs.
+- Slow model providers.
+- Database latency.
+- Temporary network failures.
+- Worker crashes.
+- Repeated requests.
+- Cancellation during execution.
+
+Do not invent performance results.
+
+Record actual test conditions, measurements and limitations.
+
+---
+
+# 13. PHASE ELEVEN — PRODUCTION DEPLOYMENT READINESS
+
+Audit the deployment architecture.
+
+Inspect:
+
+- Environment configuration.
+- Production build.
+- Dependency installation.
+- Startup lifecycle.
+- Graceful shutdown.
+- Process management.
+- Database migrations.
+- Secrets injection.
+- Health checks.
+- Logging.
+- Backup strategy.
+- Recovery strategy.
+- Reverse proxy configuration.
+- TLS assumptions.
+- CORS.
+- Rate limits.
+- Resource limits.
+- Deployment rollback.
+- Version compatibility.
+
+Verify that:
+
+- Development configuration is not accidentally used in production.
+- Debugging endpoints are not publicly exposed.
+- Secrets are supplied securely.
+- Migrations are controlled.
+- Startup failures are handled correctly.
+- Shutdown does not corrupt active operations.
+- Health checks represent actual application readiness.
+
+Create a production deployment checklist based on the real deployment target.
+
+Do not assume a particular cloud provider or deployment architecture.
+
+---
+
+# 14. PHASE TWELVE — DUPLICATION REMOVAL AND REFACTORING
+
+Identify repeated backend implementations.
+
+Examples:
+
+- Duplicate service logic.
+- Repeated validation.
+- Multiple database access patterns.
+- Repeated error handling.
+- Duplicate authentication logic.
+- Inconsistent API response formatting.
+- Repeated configuration parsing.
+- Multiple implementations of the same integration.
+- Duplicated agent execution logic.
+- Repeated retry mechanisms.
+
+Consolidate where justified.
+
+For every refactoring:
+
+1. Identify all implementations.
+2. Understand behavioural differences.
+3. Define the shared contract.
+4. Migrate consumers.
+5. Preserve required behaviour.
+6. Remove obsolete code.
+7. Add regression tests.
+8. Verify the migration.
+
+Do not over-abstract unrelated functionality.
+
+Do not create a giant universal service.
+
+Prefer cohesive modules with explicit responsibilities.
+
+---
+
+# 15. PHASE THIRTEEN — PRODUCTION-GRADE ENGINEERING STANDARDS
+
+Apply these engineering principles throughout the project.
+
+### Correctness
+Code must do what its contract promises.
+
+### Security
+Every operation must enforce appropriate trust boundaries and permissions.
+
+### Reliability
+Failures must be contained and recoverable.
+
+### Consistency
+Data and session state must not silently diverge.
+
+### Observability
+Critical operations must be diagnosable.
+
+### Maintainability
+Code must be understandable and testable.
+
+### Scalability
+Resource consumption and concurrency must be controlled.
+
+### Performance
+Optimization must be based on evidence.
+
+### Simplicity
+Avoid unnecessary abstraction and infrastructure.
+
+### Compatibility
+Existing functionality must remain operational unless an intentional, documented change is approved.
+
+---
+
+# 16. EXECUTION PROTOCOL
+
+Do not attempt to rewrite the entire backend in one uncontrolled operation.
+
+Execute incrementally.
+
+## Stage A — Discovery
+Map the entire backend and dependencies.
+
+## Stage B — Audit
+Inspect architecture, security, correctness and performance.
+
+## Stage C — Risk classification
+Classify findings:
+
+- Critical: Exploitable vulnerability, data corruption, severe security failure.
+- High: Major correctness, reliability or architectural defect.
+- Medium: Maintainability, performance or consistency problem.
+- Low: Minor technical debt or improvement.
+
+## Stage D — Baseline testing
+Run existing builds and tests before modifications.
+
+Record existing failures separately from newly introduced failures.
+
+## Stage E — Remediation
+Fix high-impact problems first.
+
+Preserve existing behaviour and add regression tests.
+
+## Stage F — Refactoring
+Consolidate duplicated implementations and improve architectural boundaries.
+
+## Stage G — Verification
+Run relevant tests after every meaningful change.
+
+## Stage H — Final audit
+Repeat the original audit against the modified implementation.
+
+Do not assume that a fix is correct merely because the code compiles.
+
+---
+
+# 17. REQUIRED ENGINEERING DOCUMENTS
+
+Maintain these files:
+
+### 1. BACKEND_ARCHITECTURE.md
+Complete actual backend architecture and dependency map.
+
+### 2. BACKEND_AUDIT_REPORT.md
+All verified findings, severity, evidence and recommendations.
+
+### 3. SECURITY_AUDIT.md
+Security risks, trust boundaries, vulnerabilities and remediation status.
+
+### 4. DATABASE_AUDIT.md
+Schema, query, transaction, migration and integrity findings.
+
+### 5. AGENT_RUNTIME_AUDIT.md
+Session lifecycle, context management, tool execution, streaming and recovery findings.
+
+### 6. API_CONTRACT_AUDIT.md
+All endpoints and frontend-backend contract verification.
+
+### 7. REFACTORING_TRACKER.md
+Files changed, duplicated logic removed, modules consolidated and outstanding work.
+
+### 8. PRODUCTION_READINESS_REPORT.md
+Final readiness assessment, evidence, test results and unresolved risks.
+
+### 9. BACKEND_IMPLEMENTATION_CHECKLIST.md
+Persistent workspace-independent engineering progress tracker.
+
+All reports must be evidence-based.
+
+Distinguish clearly between:
+
+- Verified defects.
+- Potential risks.
+- Architectural recommendations.
+- Unverified assumptions.
+- Fixed issues.
+- Remaining issues.
+
+---
+
+# 18. NON-NEGOTIABLE RESTRICTIONS
+
+1. Never claim an audit was completed without inspecting the relevant implementation.
+2. Never claim tests passed without executing them.
+3. Never silently remove existing functionality.
+4. Never modify production data during testing.
+5. Never expose secrets in reports or logs.
+6. Never weaken authorization to make integration easier.
+7. Never replace real functionality with mock implementations.
+8. Never introduce unnecessary infrastructure.
+9. Never refactor without understanding dependencies.
+10. Never ignore existing failures.
+11. Never hide technical debt by suppressing errors.
+12. Never mark an incomplete subsystem as production-ready.
+13. Never perform destructive migrations without a verified recovery plan.
+14. Never use arbitrary retry logic for non-idempotent operations.
+15. Never assume an LLM response is trustworthy or correctly structured.
+
+If an architectural decision requires a trade-off, document the alternatives and rationale.
+
+---
+
+# 19. DEFINITION OF DONE
+
+Codexa's backend audit and remediation are complete only when:
+
+- The entire backend has been mapped.
+- Major execution paths have been traced.
+- Every API has been inventoried.
+- Frontend-backend contracts have been verified.
+- Database integrity has been assessed.
+- Authentication and authorization have been audited.
+- Agent runtime behaviour has been inspected.
+- Tool execution security has been verified.
+- Concurrency risks have been evaluated.
+- Error handling is consistent.
+- Critical resource leaks have been addressed.
+- Major duplication has been removed.
+- Tests cover critical execution paths.
+- Relevant regression tests pass.
+- Production configuration has been reviewed.
+- Deployment risks are documented.
+- Observability is sufficient for critical operations.
+- All critical and high-severity findings are resolved or explicitly identified as release blockers.
+- Actual remaining risks are documented.
+
+Production readiness must be based on evidence, not confidence.
+
+Do not assign a 100% production-ready rating simply because all planned tasks are marked complete.
+
+---
+
+# 20. FINAL MISSION
+
+Transform Codexa's backend from its current implementation into a well-engineered, reliable, secure and maintainable production system.
+
+Think like an engineering team responsible for operating a serious developer platform with real users, persistent workspaces, long-running AI agents, tool execution, files, databases, external integrations and concurrent sessions.
+
+Understand first.
+
+Audit deeply.
+
+Prove problems.
+
+Prioritize risks.
+
+Refactor intelligently.
+
+Test continuously.
+
+Document honestly.
+
+Your objective is not to make the backend look clean.
+
+Your objective is to make it genuinely correct, secure, predictable, observable and reliable.
+
+**BEGIN WITH COMPLETE REPOSITORY DISCOVERY. DO NOT START REWRITING CODE BEFORE UNDERSTANDING THE EXISTING SYSTEM.**

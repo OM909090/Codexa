@@ -2,6 +2,7 @@ import { stat } from 'node:fs/promises'
 import path from 'node:path'
 import type { WorkspaceId } from '@shared/types'
 import { swallow } from '@shared/swallow'
+import { errorMessage } from '@shared/utils'
 import type { ToolResult } from '../../../contracts'
 import type { Tool } from '../../types'
 import { documentKind, type WrittenDoc } from '../../../documents/DocumentService'
@@ -288,6 +289,4 @@ export function createDocumentTools(documents: DocumentTooling, deps: DocumentTo
   return [createPdf, createDocx, readDocument, openFile]
 }
 
-function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err)
-}
+

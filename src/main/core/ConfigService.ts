@@ -1,6 +1,7 @@
 import path from 'node:path'
 import fs from 'node:fs'
 import { createLogger } from '@shared/logger'
+import { isPlainObject } from '@shared/utils'
 import { dataDir, chmodIfPosix } from './paths'
 import {
   Settings,
@@ -119,10 +120,6 @@ function warnPerms(target: string, err: unknown): void {
   log.warn(`could not restrict permissions on ${target} — it may be readable by other users`, err)
 }
 
-/** A plain object (not array, not null) — the only thing we deep-merge into. */
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
 
 /**
  * Recursively merge `patch` into `base`, returning a fresh object. Nested

@@ -4,6 +4,7 @@ import { MAX_CHAT_MEDIA_PER_MESSAGE } from '@shared/attachmentLimits'
 import { TEAM_NOTE_SOURCE } from '@shared/team'
 import type { EpisodeOutcome, ToolApprovalRequest } from '@shared/ipc'
 import { createLogger, logEvent } from '@shared/logger'
+import { errorMessage } from '@shared/utils'
 import { redactSecretsInText } from '../security/EnvScrubber'
 import { reportError } from '../core/ErrorReporter'
 import {
@@ -4988,6 +4989,4 @@ function applyToolTier<T>(defs: T[], smallSet: ReadonlySet<string> | null): T[] 
   })
 }
 
-function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err)
-}
+

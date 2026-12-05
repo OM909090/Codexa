@@ -4,6 +4,7 @@ import crypto from 'node:crypto'
 import path from 'node:path'
 import fs from 'node:fs'
 import { createLogger } from '@shared/logger'
+import { sleep } from '@shared/utils'
 import { dataDir } from '../core/paths'
 import type { IConfigService } from '../contracts'
 
@@ -305,6 +306,4 @@ function portOf(endpoint: string): number {
   }
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms))
-}
+

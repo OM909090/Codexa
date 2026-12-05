@@ -6,6 +6,7 @@ import { WORKSPACE_IDS, type WorkspaceId } from '@shared/types'
 import { isOwnerPrivilegedInput } from '@shared/waMaster'
 import { createLogger, logEvent } from '@shared/logger'
 import { swallow } from '@shared/swallow'
+import { errorMessage } from '@shared/utils'
 import type { IToolRegistry, ToolResult } from '../../contracts'
 import type { Tool, ToolDefinition } from '../types'
 import { toolGroupOf, toolVisibleForGroups } from './toolGroups'
@@ -378,6 +379,4 @@ function applyOutputCeiling(
   }
 }
 
-function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err)
-}
+

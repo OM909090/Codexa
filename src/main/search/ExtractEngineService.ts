@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process'
 import { report } from '../core/ErrorReporter'
 import crypto from 'node:crypto'
 import { createLogger } from '@shared/logger'
+import { sleep } from '@shared/utils'
 import type { IConfigService } from '../contracts'
 
 const log = createLogger('extract-engine')
@@ -235,6 +236,4 @@ function portOf(endpoint: string, fallback: number): number {
   }
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms))
-}
+

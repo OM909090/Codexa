@@ -3,7 +3,7 @@ import { swallow } from '@shared/swallow'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import {
   Mic, MicOff, AlertTriangle, Maximize2, Square, Settings2, Volume2, VolumeX,
-  Copy, Trash2, RotateCcw, Check
+  Copy, Trash2, RotateCcw, Check, MessageSquare
 } from 'lucide-react'
 import type { IslandState, IslandStatus, VoiceState, VoiceStatus } from '@shared/types'
 import type { Settings } from '@shared/settings'
@@ -50,6 +50,23 @@ const VOICE_LABEL: Record<VoiceStatus, string> = {
 
 const DEFAULT_STATE: IslandState = { status: 'idle', mode: 'compact', accent: '#ededf0' }
 
+function readIslandStorage(key: string): string | null {
+  try {
+    return localStorage.getItem(key)
+  } catch (err) {
+    swallow(err, 'ui.island_storage_read')
+    return null
+  }
+}
+
+function writeIslandStorage(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value)
+  } catch (err) {
+    swallow(err, 'ui.island_storage_write')
+  }
+}
+
 export function IslandView() {
   const [state, setState] = useState<IslandState>(DEFAULT_STATE)
   const [voice, setVoice] = useState<VoiceState>({ status: 'idle' })
@@ -61,15 +78,24 @@ export function IslandView() {
   const [active, setActive] = useState(false)
   const [micError, setMicError] = useState<string | null>(null)
   const [playbackError, setPlaybackError] = useState<string | null>(null)
-  const [earconsEnabled, setEarconsEnabled] = useState(true)
-  const [bargeInEnabled, setBargeInEnabled] = useState(true)
+  const [earconsEnabled, setEarconsEnabled] = useState(() => {
+    const saved = readIslandStorage('cdx.island.earcons')
+    return saved === null ? true : saved === '1'
+  })
+  const [bargeInEnabled, setBargeInEnabled] = useState(() => {
+    const saved = readIslandStorage('cdx.island.bargeIn')
+    return saved === null ? true : saved === '1'
+  })
   // Seeded to the SETTINGS default, not a 2500 ms placeholder. `getSettings()`
   // resolves asynchronously, so the old value applied to the first utterance of
   // every session — and permanently if that call ever failed.
   const [endpointMs, setEndpointMs] = useState(350)
   const [maxSegmentMs, setMaxSegmentMs] = useState(15000)
   /** VAD sensitivity multiplier (settings `voice.micSensitivity`, default 1). */
-  const [micSensitivity, setMicSensitivity] = useState(1)
+  const [micSensitivity, setMicSensitivity] = useState(() => {
+    const raw = Number(readIslandStorage('cdx.island.micSensitivity'))
+    return Number.isFinite(raw) && raw >= 0.5 && raw <= 2 ? raw : 1
+  })
   /** Live mic level (RMS normalised 0–1) for the meter; 0 when the mic is cold. */
   const [micLevel, setMicLevel] = useState(0)
   /** Bump to rebuild continuous capture (mic-error Retry). */
@@ -100,6 +126,7 @@ export function IslandView() {
     }
   })
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [transcriptOpen, setTranscriptOpen] = useState(false)
   const [copied, setCopied] = useState(false)
   /** Labelled transcript turns. The engine only ever broadcasts the OWNER's
    *  words as `voice.transcript` — the assistant's reply text is never sent
@@ -228,18 +255,22 @@ export function IslandView() {
     return () => mq.removeEventListener('change', onChange)
   }, [themePref])
 
-  // Save a voice toggle/sensitivity from the island popover back to settings.
-  // The settings-change broadcast applies it everywhere (including this
-  // island, via the loader above), so the local set is just for immediacy.
+  // Persist island-local voice toggles (`earcons`, `bargeIn`, `micSensitivity`)
+  // in localStorage rather than invoking `settings:save` — the island window is
+  // deliberately barred from mutating global settings by `IpcWindowPolicy`.
   const saveVoiceSetting = useCallback(
     (patch: { earcons?: boolean; bargeIn?: boolean; micSensitivity?: number }) => {
-      if (patch.earcons !== undefined) setEarconsEnabled(patch.earcons)
-      if (patch.bargeIn !== undefined) setBargeInEnabled(patch.bargeIn)
-      if (patch.micSensitivity !== undefined) setMicSensitivity(patch.micSensitivity)
-      if (hasBridge) {
-        void codexa.saveSettings({ voice: patch }).catch((err) => {
-          logClientError('voice.settings', 'could not save island voice setting', err)
-        })
+      if (patch.earcons !== undefined) {
+        setEarconsEnabled(patch.earcons)
+        writeIslandStorage('cdx.island.earcons', patch.earcons ? '1' : '0')
+      }
+      if (patch.bargeIn !== undefined) {
+        setBargeInEnabled(patch.bargeIn)
+        writeIslandStorage('cdx.island.bargeIn', patch.bargeIn ? '1' : '0')
+      }
+      if (patch.micSensitivity !== undefined) {
+        setMicSensitivity(patch.micSensitivity)
+        writeIslandStorage('cdx.island.micSensitivity', String(patch.micSensitivity))
       }
     },
     []
@@ -276,16 +307,16 @@ export function IslandView() {
   // NOT used in continuous wake-word mode — that path is owned by the VAD
   // segmenter below, so the two never fight over the mic.
   const followUpCapture =
-    voice.status === 'listening' && Boolean(voice.autoCapture) && !voice.continuous
+    voice.status === 'listening' && Boolean(voice.autoCapture) && !voice.continuous && !voice.island
   useEffect(() => {
     if (!hasBridge) return
-    if ((active || followUpCapture) && voice.status === 'listening' && !voice.continuous) {
+    if ((active || followUpCapture) && voice.status === 'listening' && !voice.continuous && !voice.island) {
       startRecording().catch((err) => logClientError('voice.capture', 'island push-to-talk start failed', err))
     } else {
       // Not our turn (or left `listening`, or continuous mode owns it) → stop.
       stopRecording()
     }
-  }, [active, followUpCapture, voice.status, voice.continuous, startRecording, stopRecording])
+  }, [active, followUpCapture, voice.status, voice.continuous, voice.island, startRecording, stopRecording])
 
   // Continuous wake-word capture (island mode). Keyed off the whole-session
   // `voice.island` flag (present on listening AND speaking states) rather than
@@ -346,12 +377,15 @@ export function IslandView() {
   useEffect(() => {
     if (!hasBridge) return
     let alive = true
-    const apply = (s: Settings): void => {
-      setEarconsEnabled(s.voice.earcons)
-      setBargeInEnabled(s.voice.bargeIn)
+    const apply = (s: Settings, respectLocalOverrides = false): void => {
+      const hasLocalEarcons = respectLocalOverrides && readIslandStorage('cdx.island.earcons') !== null
+      const hasLocalBargeIn = respectLocalOverrides && readIslandStorage('cdx.island.bargeIn') !== null
+      const hasLocalSens = respectLocalOverrides && readIslandStorage('cdx.island.micSensitivity') !== null
+      if (!hasLocalEarcons) setEarconsEnabled(s.voice.earcons)
+      if (!hasLocalBargeIn) setBargeInEnabled(s.voice.bargeIn)
       setEndpointMs(s.voice.endpointMs)
       setMaxSegmentMs(s.voice.maxSegmentMs)
-      setMicSensitivity(s.voice.micSensitivity ?? 1)
+      if (!hasLocalSens) setMicSensitivity(s.voice.micSensitivity ?? 1)
       setVoiceInfo({
         engine: s.voice.engine,
         voice: s.voice.voices[s.voice.engine] ?? '',
@@ -367,10 +401,10 @@ export function IslandView() {
     void codexa
       .getSettings()
       .then((s) => {
-        if (alive) apply(s)
+        if (alive) apply(s, true)
       })
       .catch((err) => swallow(err, 'ui.island_settings_load_failed', {}, 'warn'))
-    const unsub = codexa.onSettingsChanged(apply)
+    const unsub = codexa.onSettingsChanged((s) => apply(s, false))
     return () => { alive = false; unsub() }
   }, [])
 
@@ -500,34 +534,47 @@ export function IslandView() {
   const continuousListening = voice.status === 'listening' && Boolean(voice.continuous)
   const tasks = voice.tasks ?? 0
   const color = STATE_COLOR[status]
+  const liveWhisper =
+    !isError &&
+    !transcriptOpen &&
+    voiceEngaged &&
+    voice.transcript &&
+    voice.transcript !== 'Listening…' &&
+    voice.status !== 'speaking'
+      ? voice.transcript
+      : null
   const label = isError
     ? micError ?? playbackError ?? 'Error'
-    : voiceEngaged
-      ? isThinking
-        ? 'Thinking…'
-        : continuousListening
-          ? tasks > 0
-            ? `Listening · ${tasks} task${tasks === 1 ? '' : 's'} working`
-            : 'Listening…'
-          : VOICE_LABEL[voice.status]
-      : state.label || STATE_LABEL[state.status]
-  // The transcript log persists after a turn ends (it is the conversation
-  // record); the live caption is the open turn, already inside `turns`.
-  const showTranscript = turns.length > 0
+    : liveWhisper
+      ? liveWhisper
+      : voiceEngaged
+        ? isThinking
+          ? 'Thinking…'
+          : continuousListening
+            ? tasks > 0
+              ? `Listening · ${tasks}`
+              : 'Listening'
+            : VOICE_LABEL[voice.status]
+        : state.label || STATE_LABEL[state.status]
+  // Keep the island squished/minimized by default: transcript and settings
+  // drawers only open when explicitly toggled (and never simultaneously).
+  const showTranscript = transcriptOpen && turns.length > 0
+  const isExpanded = showTranscript || settingsOpen
   const micHot = active || followUpCapture || continuousActive
   const micLevelPct = Math.round(micLevel * 100)
 
   const toggleMic = () => {
     if (!hasBridge) return
     setMicError(null)
-    const capturing = active || followUpCapture || continuousActive
+    const capturing = active || followUpCapture || continuousActive || voice.status !== 'idle'
     if (capturing) {
       setActive(false)
+      captureRef.current?.abort()
       void codexa.voiceControl('stop')
-      // Don't wait on the round-trip — flush capture immediately too.
-      stopRecording()
     } else {
-      setActive(true)
+      // The island's `voiceControl('start')` enters hands-free continuous live
+      // mode directly; avoid flipping push-to-talk `active` on first so the two
+      // capture paths never race over the microphone.
       void codexa.voiceControl('start')
     }
   }
@@ -537,34 +584,50 @@ export function IslandView() {
   const bargeIn = () => {
     if (!hasBridge) return
     setActive(false)
+    captureRef.current?.abort()
     void codexa.voiceControl('bargein')
-    stopRecording()
+  }
+
+  const toggleSettings = () => {
+    setSettingsOpen((open) => {
+      const next = !open
+      if (next) setTranscriptOpen(false)
+      return next
+    })
+  }
+
+  const toggleTranscript = () => {
+    setTranscriptOpen((open) => {
+      const next = !open
+      if (next) setSettingsOpen(false)
+      return next
+    })
   }
 
   return (
     <div className="island-stage">
       <motion.div
-        className={`island-pill island--${status} ${showTranscript ? 'expanded' : ''}`}
+        className={`island-pill island--${status} ${isExpanded ? 'expanded' : ''}`}
         style={{ ['--state-color' as string]: color, ['--state-soft' as string]: `${color}40` }}
         layout
-        transition={reduceMotion ? { duration: 0 } : { type: 'spring', stiffness: 320, damping: 30 }}
+        transition={reduceMotion ? { duration: 0 } : { type: 'spring', stiffness: 360, damping: 32 }}
       >
         <div className="island-row">
           {isError ? (
             <span className="island-icon" aria-hidden>
-              <AlertTriangle size={15} />
+              <AlertTriangle size={12} />
             </span>
           ) : (
             <span className={`island-dot island-dot--${status}`} aria-hidden />
           )}
 
           <div className="island-wave" aria-hidden>
-            {Array.from({ length: 5 }).map((_, i) => (
+            {Array.from({ length: 4 }).map((_, i) => (
               <span key={i} className="island-bar" style={{ animationDelay: `${i * 0.12}s` }} />
             ))}
           </div>
 
-          <span className="island-label" role="status" aria-live="polite">
+          <span className="island-label" role="status" aria-live="polite" title={label}>
             {label}
           </span>
 
@@ -579,7 +642,7 @@ export function IslandView() {
                   : 'Try the microphone again'
               }
             >
-              <RotateCcw size={12} />
+              <RotateCcw size={10} />
               Retry
             </button>
           )}
@@ -592,29 +655,43 @@ export function IslandView() {
               aria-label="Stop speaking"
               title="Stop"
             >
-              <Square size={13} />
+              <Square size={10} />
             </button>
           )}
 
           <button
             type="button"
-            className={`island-mic ${active || followUpCapture || continuousActive ? 'active' : ''}`}
+            className={`island-mic ${micHot ? 'active' : ''}`}
             onClick={toggleMic}
-            aria-label={active ? 'Stop listening' : 'Start listening'}
-            aria-pressed={active || followUpCapture || continuousActive}
+            aria-label={micHot ? 'Stop listening' : 'Start listening'}
+            aria-pressed={micHot}
+            title={micHot ? 'Stop voice' : 'Start live voice'}
           >
-            {active || followUpCapture || continuousActive ? <Mic size={15} /> : <MicOff size={15} />}
+            {micHot ? <Mic size={12} /> : <MicOff size={12} />}
           </button>
+
+          {turns.length > 0 && (
+            <button
+              type="button"
+              className={`island-mic ${showTranscript ? 'active' : ''}`}
+              onClick={toggleTranscript}
+              aria-label={showTranscript ? 'Hide transcript' : 'Show transcript'}
+              aria-expanded={showTranscript}
+              title={showTranscript ? 'Hide transcript' : 'Transcript'}
+            >
+              <MessageSquare size={11} />
+            </button>
+          )}
 
           <button
             type="button"
-            className="island-mic"
-            onClick={() => setSettingsOpen((o) => !o)}
+            className={`island-mic ${settingsOpen ? 'active' : ''}`}
+            onClick={toggleSettings}
             aria-label="Voice settings"
             aria-expanded={settingsOpen}
             title="Voice settings"
           >
-            <Settings2 size={15} />
+            <Settings2 size={12} />
           </button>
 
           <button
@@ -624,7 +701,7 @@ export function IslandView() {
             aria-label="Open Codexa window"
             title="Open Codexa window"
           >
-            <Maximize2 size={14} />
+            <Maximize2 size={11} />
           </button>
         </div>
 

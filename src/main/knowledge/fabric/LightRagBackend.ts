@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { existsSync, mkdirSync } from 'node:fs'
 import { createLogger } from '@shared/logger'
+import { sleep } from '@shared/utils'
 import type { KnowledgeFabricSettings } from '@shared/settings'
 import type {
   FabricBackendStatus,
@@ -31,7 +32,6 @@ const SPAWN_BACKOFF_MAX_MS = 10 * 60_000
 /** Default wait when LightRAG signals backpressure without a Retry-After. */
 const BUSY_DEFAULT_RETRY_MS = 30_000
 
-const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
 
 /**
  * The `file_source` LightRAG stores a document under.
@@ -406,7 +406,7 @@ export class LightRagBackend implements ILightRagBackend {
       const ctl = new AbortController()
       const t = setTimeout(() => ctl.abort(), 3_000)
       try {
-        const res = await fetch(url, { headers: this.headers(), signal: ctl.signal })
+        const res = await fetch(url, { headers: this.headers(), redirect: 'error', signal: ctl.signal })
         if (res.ok) return true
       } catch {
         /* not up yet */
@@ -503,6 +503,7 @@ export class LightRagBackend implements ILightRagBackend {
         method: 'POST',
         headers: this.headers(),
         body: JSON.stringify(body),
+        redirect: 'error',
         signal: ctl.signal
       })
     } finally {

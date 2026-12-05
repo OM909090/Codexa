@@ -137,7 +137,22 @@ export class MessageRepository {
       if (trail?.imageRefs?.length) msg.imageRefs = trail.imageRefs
       if (trail?.reasoning) msg.reasoning = trail.reasoning
       if (trail?.toolUses?.length) msg.toolUses = trail.toolUses
-      if (trail?.toolResults?.length) msg.toolResults = trail.toolResults
+      if (trail?.toolResults?.length) {
+        msg.toolResults = trail.toolResults
+          .filter((r): r is NonNullable<SessionMessage['toolResults']>[number] => Boolean(r) && typeof r === 'object')
+          .map((r) => ({
+            ...r,
+            toolUseId: typeof r.toolUseId === 'string' ? r.toolUseId : String(r.toolUseId ?? ''),
+            content:
+              typeof r.content === 'string'
+                ? r.content
+                : r.content == null
+                  ? ''
+                  : typeof r.content === 'object'
+                    ? JSON.stringify(r.content)
+                    : String(r.content)
+          }))
+      }
       if (typeof trail?.source === 'string') msg.source = trail.source
       if (typeof trail?.taskId === 'string' && trail.taskId) msg.taskId = trail.taskId
       return msg

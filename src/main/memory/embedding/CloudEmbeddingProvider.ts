@@ -1,4 +1,5 @@
 import { createLogger } from '@shared/logger'
+import { sleep } from '@shared/utils'
 import https from 'node:https'
 import http from 'node:http'
 
@@ -71,9 +72,6 @@ const MAX_RETRIES = 3
 /** Base retry delay in ms (exponential backoff with jitter). */
 const BASE_RETRY_MS = 1_000
 
-async function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms))
-}
 
 function withRetry<T>(fn: () => Promise<T>, maxRetries = MAX_RETRIES): Promise<T> {
   return (async () => {

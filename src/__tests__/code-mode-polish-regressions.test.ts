@@ -167,13 +167,17 @@ describe('single-tool load_tools selector', () => {
 
   it('the load_tools schema description names the single-tool form (enum stays groups + server/domain)', () => {
     const def = loadToolsDefinitionFor(['browser'], ['mcp:github', 'mcp:github:gmail'])
-    const params = (def as unknown as { function: { parameters: { properties: { groups: { description: string; enum: unknown[] } } } } }).function.parameters
+    const params = (
+      def as unknown as {
+        function: { parameters: { properties: { groups: { description: string; items: { enum: unknown[] } } } } }
+      }
+    ).function.parameters
     expect(params.properties.groups.description).toContain('mcp:<server>:<domain>:<tool>')
     expect(params.properties.groups.description).toContain('find_mcp_tools')
     // Enumerating every single-tool selector would blow the 64-selector cap,
     // so the enum still lists only groups + server/domain selectors.
-    expect(params.properties.groups.enum).not.toContain('mcp:github:create:create_issue')
-    expect(params.properties.groups.enum.length).toBeLessThanOrEqual(64)
+    expect(params.properties.groups.items.enum).not.toContain('mcp:github:create:create_issue')
+    expect(params.properties.groups.items.enum.length).toBeLessThanOrEqual(64)
   })
 })
 

@@ -9,14 +9,14 @@ import { applyWindowLockdown } from './lockdown'
  */
 export function createIslandWindow(): BrowserWindow {
   const { width: screenW } = screen.getPrimaryDisplay().workAreaSize
-  const w = 420
+  const w = 360
   const h = 220
 
   const win = new BrowserWindow({
     width: w,
     height: h,
     x: Math.round((screenW - w) / 2),
-    y: 12,
+    y: 8,
     show: false,
     frame: false,
     transparent: true,

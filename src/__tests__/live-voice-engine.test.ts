@@ -406,4 +406,58 @@ describe('LiveVoiceEngine', () => {
     expect(h.chat.calls).toHaveLength(0)
     expect(h.engine.state().status).toBe('idle')
   })
+
+  it('keeps a held reply suppressed when activity(end, kept:true) arrives before voice:audio over IPC', async () => {
+    const h = harness()
+    h.engine.enterIslandMode('assistant')
+    await utter(h, 'c1', 'book a flight')
+    const first = h.chat.last().opts.taskId!
+    h.engine.activity({ phase: 'start' })
+    delta(h, first, 'Sure, booking a flight to Paris. ')
+    expect(h.runtime.spoken).toEqual([])
+    // Simulate the real IPC race: tiny activity(end) arrives BEFORE the large base64 WAV clip.
+    h.engine.activity({ phase: 'end', kept: true })
+    expect(h.runtime.spoken).toEqual([]) // must remain held while waiting for the clip
+    const pending = h.engine.ingestAudio('c2')
+    expect(h.runtime.spoken).toEqual([]) // still held during STT
+    h.stt.resolve('c2', 'actually make it London')
+    await pending
+    await flush()
+    expect(h.chat.calls).toHaveLength(2)
+    expect(h.chat.last().text).toBe('actually make it London')
+    expect(h.runtime.spoken).toEqual([]) // first reply was superseded, never leaked
+  })
+
+  it('stays speaking between multi-sentence clips when playback drains while synthesis is still busy', async () => {
+    const h = harness()
+    h.engine.enterIslandMode('assistant')
+    await utter(h, 'c1', 'give me a two-part answer')
+    const id = h.chat.last().opts.taskId!
+    delta(h, id, 'First part. Second part. ')
+    h.runtime.queued = true
+    h.runtime.hooks.onClipEmitted?.(800)
+    expect(h.engine.state().status).toBe('speaking')
+
+    // Renderer finishes clip 1 while clip 2 is still synthesizing in VoiceRuntime.
+    h.engine.onPlaybackIdle()
+    expect(h.engine.state().status).toBe('speaking')
+
+    // Next clip arrives and finishes; once runtime is no longer busy, playback idle reopens mic.
+    h.runtime.hooks.onClipEmitted?.(700)
+    h.runtime.queued = false
+    done(h, id)
+    h.engine.onPlaybackIdle()
+    expect(h.engine.state().status).toBe('listening')
+
+    // Also verify the fallback case: clip 2 returns null and pump drains after playback already idled.
+    h.runtime.queued = true
+    h.runtime.hooks.onClipEmitted?.(500)
+    expect(h.engine.state().status).toBe('speaking')
+    h.engine.onPlaybackIdle()
+    expect(h.engine.state().status).toBe('speaking')
+    h.runtime.queued = false
+    h.runtime.hooks.onDrained?.()
+    expect(h.engine.state().status).toBe('listening')
+  })
 })
+

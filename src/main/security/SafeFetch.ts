@@ -775,3 +775,114 @@ async function readCappedBinary(res: Response, maxBytes: number, signal?: AbortS
   const buffer = Buffer.concat(chunks.map((c) => Buffer.from(c)))
   return { status: res.status, finalUrl, contentType, headers, buffer, truncated }
 }
+
+/**
+ * True when `ip` is a link-local address (IPv4 169.254.0.0/16 — including cloud
+ * metadata 169.254.169.254 — or IPv6 fe80::/10, or an IPv4-mapped/embedded
+ * IPv6 representation of 169.254.0.0/16).
+ */
+export function isLinkLocalAddress(ip: string): boolean {
+  const host = bareHost(ip.trim().toLowerCase()).split('%')[0] ?? ''
+  const v = net.isIP(host)
+  if (v === 4) {
+    const parts = host.split('.').map(Number)
+    return parts.length === 4 && parts[0] === 169 && parts[1] === 254
+  }
+  if (v === 6) {
+    const g = parseV6Groups(host)
+    if (!g || g.length !== 8) return true
+    const [g0, g1, g2, g3, g4, g5, g6, g7] = g as [number, number, number, number, number, number, number, number]
+    if ((g0 & 0xffc0) === 0xfe80) return true // fe80::/10 link-local
+    const topZero = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0
+    if (topZero && (g5 === 0 || g5 === 0xffff)) {
+      const a = (g6 >> 8) & 0xff
+      const b = g6 & 0xff
+      if (a === 169 && b === 254) return true
+    }
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) {
+      const a = (g6 >> 8) & 0xff
+      const b = g6 & 0xff
+      if (a === 169 && b === 254) return true
+    }
+    void g7
+    return false
+  }
+  return false
+}
+
+/**
+ * Validate a user-configured service base URL (e.g., remote GPU TTS/STT or
+ * local sidecar). Allows loopback and LAN hosts explicitly configured by the
+ * owner, while rejecting non-http(s) schemes, embedded userinfo credentials,
+ * excessive hostnames, and link-local / cloud metadata IPs (`169.254.169.254`,
+ * `fe80::/10`, `::ffff:169.254.169.254`).
+ *
+ * Returns the normalized base URL without trailing slashes, or `null` if
+ * empty, malformed, or blocked.
+ */
+export function validateConfiguredEndpoint(raw: string): string | null {
+  const trimmed = (raw ?? '').trim().replace(/\/+$/, '')
+  if (!trimmed) return null
+  let url: URL
+  try {
+    url = new URL(trimmed)
+  } catch (err) {
+    log.debug('validateConfiguredEndpoint: malformed URL', err)
+    return null
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
+  if (url.username || url.password) return null
+  if (url.hostname.length === 0 || url.hostname.length > 253) return null
+  const host = bareHost(url.hostname.toLowerCase())
+  if (net.isIP(host) && isLinkLocalAddress(host)) return null
+  if (host === 'metadata.google.internal' || host === 'metadata.goog') return null
+  return trimmed
+}
+
+/**
+ * Read a Fetch `Response` body into a Buffer with a strict maximum byte ceiling.
+ * Cancels the stream and throws `SafeFetchError(..., 'size')` as soon as the
+ * cap is exceeded so a hostile or misconfigured endpoint cannot OOM the main
+ * process. Tolerates test mocks that expose `arrayBuffer()` without `body`.
+ */
+export async function readResponseCapped(res: Response, maxBytes: number): Promise<Buffer> {
+  const contentLength = Number(res.headers?.get?.('content-length'))
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    try {
+      await res.body?.cancel()
+    } catch (err) {
+      log.debug('readResponseCapped: body cancel failed', err)
+    }
+    throw new SafeFetchError(`response exceeds ${maxBytes} byte limit`, 'size')
+  }
+  const reader = res.body?.getReader?.()
+  if (!reader) {
+    const buf = Buffer.from(await res.arrayBuffer())
+    if (buf.byteLength > maxBytes) {
+      throw new SafeFetchError(`response exceeds ${maxBytes} byte limit`, 'size')
+    }
+    return buf
+  }
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      total += value.byteLength
+      if (total > maxBytes) {
+        throw new SafeFetchError(`response exceeds ${maxBytes} byte limit`, 'size')
+      }
+      chunks.push(value)
+    }
+  } finally {
+    try {
+      await reader.cancel()
+    } catch (err) {
+      log.debug('readResponseCapped: reader cancel failed', err)
+    }
+  }
+  return Buffer.concat(chunks.map((c) => Buffer.from(c)))
+}
+

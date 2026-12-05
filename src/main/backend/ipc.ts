@@ -23,7 +23,7 @@ import {
 import type { Container } from '../di/Container'
 import type { SecurityGateway } from '../security/SecurityGateway'
 import type { PathValidator } from '../security/PathValidator'
-import { IpcGuard, RateLimiter, assertIpcWindowAuthorized, assertTrustedIpcSender, estimatePayloadBytes } from '../security'
+import { IpcGuard, RateLimiter, assertIpcWindowAuthorized, assertTrustedIpcSender, estimatePayloadBytes, resolveIpcWindowRole } from '../security'
 import { optionalWorkspaceFilter, strictWorkspace } from './workspaceScope'
 
 import { sanitizeVoiceAudioPayload } from '../voice/audioPayload'
@@ -1956,8 +1956,17 @@ export function registerIpc(c: Container): void {
   })
 
   // ── voice / mcp / approval ──────────────────────────────────────────────────
-  handle(IPC.voiceControl, (_e, action: VoiceControl) => {
-    if (action === 'start') return voice.start()
+  handle(IPC.voiceControl, (e, action: VoiceControl) => {
+    if (action === 'start') {
+      // Starting voice from the floating island must enter hands-free live
+      // conversation (`continuous` + `island`) rather than single-shot
+      // push-to-talk, so VAD, barge-in, and background-task narration work.
+      if (resolveIpcWindowRole(e.sender, registeredWindows()) === 'island') {
+        voice.enterIslandMode(workspace.active())
+        return Promise.resolve()
+      }
+      return voice.start()
+    }
     // Barge-in: the user started talking over a spoken reply. Cut the reply +
     // its agent turn and return to listening so their words become the next
     // input — WITHOUT tearing down island mode the way 'stop' does.

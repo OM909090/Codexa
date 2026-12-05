@@ -61,7 +61,7 @@ export function buildOpenAIBody(
 
   let system = messages
     .filter((m) => m.role === 'system')
-    .map((m) => m.content)
+    .map((m) => coerceWireString(m.content))
     .join('\n\n')
     .trim()
   if (stripImages) system = system ? `${system}\n\n${NO_VISION_NOTE}` : NO_VISION_NOTE
@@ -114,21 +114,42 @@ export function buildOpenAIBody(
  * user tool-result turn becomes one `role:'tool'` message per result (plus a
  * trailing user message carrying any result images for vision models).
  */
+/** Coerce any persisted/runtime value to a plain wire string (never null/undefined/object). */
+function coerceWireString(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (value === null || value === undefined) return ''
+  try {
+    return JSON.stringify(value)
+  } catch (err) {
+    void err
+    return String(value)
+  }
+}
+
 export function toOpenAIMessages(m: ChatMessage, stripImages: boolean): unknown[] {
+  const text = coerceWireString(m.content)
+
   if (m.role === 'assistant' && m.toolUses && m.toolUses.length > 0) {
     return [
       {
         role: 'assistant',
-        content: m.content || null,
+        // Use empty string rather than `null` when an assistant turn has no
+        // accompanying prose: both OpenAI Chat Completions and translating
+        // Chat→Responses proxies accept `""`, whereas some translators fail
+        // schema validation on `null`.
+        content: text,
         // Replay the turn's reasoning so an OpenAI→Anthropic proxy can rebuild the
         // thinking block that must precede a tool call (missing block → 400
         // "Invalid tool use format"). Only present on thinking turns; plain
         // OpenAI-compatible servers ignore this unknown field.
         ...(m.reasoning ? { reasoning_content: m.reasoning } : {}),
         tool_calls: m.toolUses.map((t) => ({
-          id: t.id,
+          id: coerceWireString(t.id),
           type: 'function',
-          function: { name: t.name, arguments: JSON.stringify(t.input ?? {}) }
+          function: {
+            name: coerceWireString(t.name),
+            arguments: typeof t.input === 'string' ? t.input : JSON.stringify(t.input ?? {})
+          }
         }))
       }
     ]
@@ -138,7 +159,12 @@ export function toOpenAIMessages(m: ChatMessage, stripImages: boolean): unknown[
     const out: unknown[] = []
     const images: string[] = []
     for (const r of m.toolResults) {
-      out.push({ role: 'tool', tool_call_id: r.toolUseId, content: r.content && r.content.trim() ? r.content : '(no output)' })
+      const raw = coerceWireString(r.content)
+      out.push({
+        role: 'tool',
+        tool_call_id: coerceWireString(r.toolUseId),
+        content: raw.trim() ? raw : '(no output)'
+      })
       if (!stripImages && r.images) {
         for (const u of r.images) {
           const safe = providerImageUrlSync(u)
@@ -170,14 +196,15 @@ export function toOpenAIMessages(m: ChatMessage, stripImages: boolean): unknown[
         {
           role: m.role === 'assistant' ? 'assistant' : 'user',
           content: [
-            ...(m.content ? [{ type: 'text', text: m.content }] : []),
+            ...(text ? [{ type: 'text', text }] : []),
             ...valid.map((url) => ({ type: 'image_url', image_url: { url } }))
           ]
         }
       ]
     }
   }
-  return [{ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content }]
+  const fallback = !text.trim() && m.images && m.images.length > 0 ? '(image omitted)' : text
+  return [{ role: m.role === 'assistant' ? 'assistant' : 'user', content: fallback }]
 }
 
 /** OpenAI function-tool shape passthrough (our tool defs are already this shape). */

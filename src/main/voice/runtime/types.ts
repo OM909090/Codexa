@@ -171,6 +171,12 @@ export interface RuntimeHooks {
    * failure this seam was added to prevent — so it must be surfaced, not silent.
    */
   onFallbackEngine?: (primary: string, fallback: string) => void
+  /**
+   * Fired when the synthesis pump exits with an empty queue. Lets the voice
+   * engine distinguish "renderer finished clip 1 while clip 2 is still
+   * synthesizing" from "all clips of this reply have finished".
+   */
+  onDrained?: () => void
 }
 
 /** Discovery surface reused by Settings (unchanged shape). */

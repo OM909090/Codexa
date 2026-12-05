@@ -16,6 +16,7 @@ import {
   type ContextSnapshot
 } from './messaging/chatCommands'
 import type { PathValidator } from '../security/PathValidator'
+import { readResponseCapped, SafeFetchError } from '../security/SafeFetch'
 import { reportError } from '../core/ErrorReporter'
 import { emitChannelHealth } from '../core/channelHealth'
 import { changedUnder } from '../core/settingsDiagnostics'
@@ -1824,15 +1825,19 @@ export class TelegramBotService implements ITelegramService {
           return null
         }
         const url = `https://api.telegram.org/file/bot${token}/${filePath}`
-        const res = await fetch(url, { signal: AbortSignal.timeout(45_000) })
+        const res = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(45_000) })
         if (!res.ok) throw new Error(`file fetch HTTP ${res.status}`)
-        const buf = Buffer.from(await res.arrayBuffer())
-        if (buf.length === 0) throw new Error('empty file body')
-        // Oversize only discoverable after download → permanent skip, no retry.
-        if (buf.length > MAX_INBOUND_IMAGE_BYTES) {
-          log.warn('inbound telegram media skipped (oversize after download)', { bytes: buf.length })
-          return null
+        let buf: Buffer
+        try {
+          buf = await readResponseCapped(res, MAX_INBOUND_IMAGE_BYTES)
+        } catch (capErr) {
+          if (capErr instanceof SafeFetchError && capErr.code === 'size') {
+            log.warn('inbound telegram media skipped (oversize during stream)', { cap: MAX_INBOUND_IMAGE_BYTES })
+            return null
+          }
+          throw capErr
         }
+        if (buf.length === 0) throw new Error('empty file body')
         const clean = mime.split(';')[0]?.trim() || (kind === 'image' ? 'image/jpeg' : 'application/octet-stream')
         const safeMime = kind === 'image' ? (/^image\//i.test(clean) ? clean : 'image/jpeg') : clean
         return { name, mime: safeMime, kind, dataUrl: `data:${safeMime};base64,${buf.toString('base64')}` }

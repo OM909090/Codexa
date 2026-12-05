@@ -1,4 +1,5 @@
 import type { ArtifactKind, WorkspaceId } from '@shared/types'
+import { errorMessage } from '@shared/utils'
 import type { ToolResult } from '../../../contracts'
 import type { Tool } from '../../types'
 import { ARTIFACT_TOOL, isArtifactKind } from '../../artifactStream'
@@ -123,6 +124,4 @@ export function createRenderDocumentTools(deps: RenderDocumentToolsDeps = {}): T
   return [render]
 }
 
-function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err)
-}
+

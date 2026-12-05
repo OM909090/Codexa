@@ -591,14 +591,11 @@ export class GitService {
       const stdout = typeof e.stdout === 'string' ? e.stdout : ''
       const stderr = typeof e.stderr === 'string' ? e.stderr : ''
       const msg = e.message ?? String(err)
-      // An UNSUPPORTED git (no --write-tree) is not a conflict — it must not
-      // be reported as one, or a legitimate task would be blocked forever.
+      // Git < 2.38 lacks `--write-tree`; fall back to classic 3-way
+      // `git merge-tree <base> <target> <branch>`, which is also 100% read-only
+      // (never touches the working tree or index).
       if (/unknown option|unrecognized option|usage: git merge-tree/i.test(`${msg}\n${stderr}`)) {
-        return {
-          mergeable: false,
-          conflictFiles: [],
-          reason: 'This Git version cannot perform a read-only merge check (git merge-tree --write-tree needs Git 2.38+).'
-        }
+        return await this.checkMergeFeasibilityLegacy(safeRoot, branchName, targetBranch)
       }
       // A REAL conflict is signalled by Git's "CONFLICT (...)" marker. Without
       // this check every other failure — a deleted branch, a typo, a bad ref —
@@ -613,6 +610,61 @@ export class GitService {
         }
       }
       return { mergeable: false, conflictFiles: parseConflictFiles(stdout, stderr) }
+    }
+  }
+
+  /**
+   * Read-only 3-way merge feasibility check for Git < 2.38 (where `merge-tree
+   * --write-tree` does not exist). Runs `git merge-base` followed by classic
+   * `git merge-tree <base> <target> <branch>`, which computes the merge purely
+   * in memory without modifying the working tree or index.
+   */
+  private async checkMergeFeasibilityLegacy(
+    safeRoot: string,
+    branchName: string,
+    targetBranch: string
+  ): Promise<{ mergeable: boolean; conflictFiles: string[]; reason?: string }> {
+    let base: string
+    try {
+      const mb = await execFileAsync('git', ['merge-base', targetBranch, branchName], {
+        cwd: safeRoot,
+        timeout: 30000
+      })
+      base = mb.stdout.trim()
+      if (!base) {
+        return { mergeable: false, conflictFiles: [], reason: 'The merge check could not determine a common merge base.' }
+      }
+    } catch (err: unknown) {
+      const e = err as { stderr?: string; message?: string }
+      const stderr = typeof e.stderr === 'string' ? e.stderr : ''
+      const msg = e.message ?? String(err)
+      return {
+        mergeable: false,
+        conflictFiles: [],
+        reason: `The merge check could not run: ${firstLine(stderr || msg)}`
+      }
+    }
+
+    try {
+      const { stdout } = await execFileAsync('git', ['merge-tree', base, targetBranch, branchName], {
+        cwd: safeRoot,
+        timeout: 30000,
+        maxBuffer: 16 * 1024 * 1024
+      })
+      const conflicts = parseLegacyMergeTreeConflicts(stdout)
+      if (conflicts.length > 0) {
+        return { mergeable: false, conflictFiles: conflicts }
+      }
+      return { mergeable: true, conflictFiles: [] }
+    } catch (err: unknown) {
+      const e = err as { stderr?: string; message?: string }
+      const stderr = typeof e.stderr === 'string' ? e.stderr : ''
+      const msg = e.message ?? String(err)
+      return {
+        mergeable: false,
+        conflictFiles: [],
+        reason: `The merge check could not run: ${firstLine(stderr || msg)}`
+      }
     }
   }
 
@@ -878,6 +930,93 @@ function parseConflictFiles(stdout: string, stderr: string): string[] {
     if (/^[0-9a-f]{40,64}$/i.test(t)) continue
     push(t)
   }
+  return out
+}
+
+/**
+ * Parse conflicting file paths from classic 3-way `git merge-tree <base> <ours> <theirs>`
+ * output (Git < 2.38). Each section starts at column 0 with a status header
+ * (`changed in both`, `added in both`, `removed in local`, `removed in remote`,
+ * `merged`, etc.), followed by indented `base`/`our`/`their`/`result` entry lines
+ * and optional unified diff lines. A section represents a real conflict when:
+ *   - its diff emits conflict markers (`<<<<<<<`), OR
+ *   - it is a tree conflict (`added in both` with conflict markers or differing
+ *     blobs, or modify/delete where one side modified and the other removed).
+ */
+export function parseLegacyMergeTreeConflicts(stdout: string): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  const push = (p: string): void => {
+    const clean = p.replace(/^"|"$/g, '').trim()
+    if (!clean || seen.has(clean)) return
+    seen.add(clean)
+    out.push(clean)
+  }
+
+  let section = ''
+  let currentPath = ''
+  let hasBase = false
+  let hasOur = false
+  let hasTheir = false
+  let hasConflictMarker = false
+  let baseSha = ''
+  let ourSha = ''
+  let theirSha = ''
+
+  const flush = (): void => {
+    if (!section || !currentPath) return
+    const isModifyDelete =
+      (section === 'removed in local' && hasBase && hasTheir && baseSha !== theirSha) ||
+      (section === 'removed in remote' && hasBase && hasOur && baseSha !== ourSha)
+    const isAddAdd = section === 'added in both' && hasOur && hasTheir && ourSha !== theirSha
+    if (hasConflictMarker || isModifyDelete || isAddAdd) {
+      push(currentPath)
+    }
+  }
+
+  for (const rawLine of stdout.split('\n')) {
+    const line = rawLine.replace(/\r$/, '')
+    if (!line) continue
+
+    // Top-level section headers begin at column 0 and are not diff markers.
+    if (!/^\s/.test(line) && !line.startsWith('@@') && !line.startsWith('+') && !line.startsWith('-') && !line.startsWith('<') && !line.startsWith('=') && !line.startsWith('>')) {
+      flush()
+      section = line.trim()
+      currentPath = ''
+      hasBase = false
+      hasOur = false
+      hasTheir = false
+      hasConflictMarker = false
+      baseSha = ''
+      ourSha = ''
+      theirSha = ''
+      continue
+    }
+
+    const entry = /^\s+(base|our|their|result)\s+\d+\s+([0-9a-f]+)\s+(.+)$/.exec(line)
+    if (entry) {
+      const role = entry[1]!
+      const sha = entry[2]!
+      const filePath = entry[3]!
+      if (!currentPath) currentPath = filePath
+      if (role === 'base') {
+        hasBase = true
+        baseSha = sha
+      } else if (role === 'our') {
+        hasOur = true
+        ourSha = sha
+      } else if (role === 'their') {
+        hasTheir = true
+        theirSha = sha
+      }
+      continue
+    }
+
+    if (/^\+?<{7}\s/.test(line) || /^CONFLICT\s*\(/.test(line)) {
+      hasConflictMarker = true
+    }
+  }
+  flush()
   return out
 }
 

@@ -5,6 +5,7 @@
  * body builders and the streaming loop can share one source of truth.
  */
 import type { WireFormat } from '@shared/settings'
+export { errorMessage } from '@shared/utils'
 
 /** Max time to wait for the provider's FIRST response headers before treating
  *  the request as hung (the streaming body afterward is not bounded by this). */
@@ -348,10 +349,6 @@ export function failMessage(res: Response, detail: string): string {
   return `Provider request failed: ${res.status} ${res.statusText}${detail ? ` — ${detail.slice(0, 500)}` : ''}`
 }
 
-export function errorMessage(err: unknown): string {
-  if (err instanceof Error) return err.message
-  return String(err)
-}
 
 /**
  * Describe a network-layer fetch failure USEFULLY instead of "fetch failed".

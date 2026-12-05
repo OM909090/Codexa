@@ -20,6 +20,7 @@ import path from 'node:path'
 import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { createLogger } from '@shared/logger'
+import { sleep } from '@shared/utils'
 import { workspacesRoot } from '../agent/tools/workspaceRoots'
 import type { PathValidator } from '../security/PathValidator'
 import { escapeGitRegex, isSafeGitDate } from '@shared/gitSearch'
@@ -178,9 +179,7 @@ function looksBinary(buf: Buffer): boolean {
   return false
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms))
-}
+
 const execFileAsync = promisify(execFile)
 const log = createLogger('git:workspace')
 export class WorkspaceGitService {

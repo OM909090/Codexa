@@ -287,7 +287,7 @@ describe('Workspace controls report failure instead of pretending', () => {
     // Uninstall confirms through the shared Modal now, not window.confirm
     // (the ui-batches-1-3 suite pins the Modal pattern for destructive
     // actions); the title names the server being removed.
-    expect(mkt).toContain('Uninstall “${item.name}?”')
+    expect(mkt).toContain('Uninstall “${item.name}”?')
     expect(mkt).not.toMatch(/'content creation'/)
   })
 

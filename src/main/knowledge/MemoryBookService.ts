@@ -1,4 +1,5 @@
 import { createLogger } from '@shared/logger'
+import { clamp01, slugify as baseSlugify } from '@shared/utils'
 import type { WorkspaceId } from '@shared/types'
 import type { DatabaseService } from '../core/DatabaseService'
 import { MemoryLibraryRepository, type BookRow, type BookSummary, type BranchRow, type ChapterRow, type EntryRow } from '../db/repositories/MemoryLibraryRepository'
@@ -65,15 +66,7 @@ export interface MemoryLibrary {
  * disambiguator), so this only has to be stable and readable — the id, not the
  * slug, is the primary key.
  */
-function slugify(s: string): string {
-  return (
-    s
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/(^-|-$)/g, '')
-      .slice(0, 60) || 'untitled'
-  )
-}
+const slugify = (s: string): string => baseSlugify(s, 60, 'untitled')
 
 export interface IMemoryBookService {
   // ── agent-facing writes ────────────────────────────────────────────────────
@@ -872,8 +865,4 @@ function bookKindFor(category: string): BookKind {
   if (c.includes('document') || c.includes('book') || c.includes('image') || c.includes('url')) return 'document'
   if (c.includes('episod') || c.includes('experience') || c.includes('summary')) return 'experience'
   return 'topic'
-}
-
-function clamp01(v: number): number {
-  return Math.min(1, Math.max(0, v))
 }

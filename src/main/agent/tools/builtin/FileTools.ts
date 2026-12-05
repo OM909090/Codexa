@@ -2,6 +2,7 @@ import { promises as fs, realpathSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { isHardIsolatedWorkspace, type WorkspaceId } from '@shared/types'
+import { errorMessage } from '@shared/utils'
 import { isMasterConversation } from '@shared/waMaster'
 import type { ToolResult } from '../../../contracts'
 import type { SandboxPolicy } from '../../../core/correlation'
@@ -930,9 +931,6 @@ export function createFileTools(
   return [readFile, writeFile, editFile, editMany, listDir]
 }
 
-function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err)
-}
 
 export function isInsideRoot(root: string, candidate: string): boolean {
   const within = (r: string): boolean => {

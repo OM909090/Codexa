@@ -1,4 +1,5 @@
 import type { ArtifactKind } from '@shared/types'
+import { escapeRegExp } from '@shared/utils'
 
 /** The tool whose streaming input drives the live artifact pane. */
 export const ARTIFACT_TOOL = 'render_document'
@@ -65,9 +66,6 @@ const UNESCAPE: Record<string, string> = {
   f: '\f'
 }
 
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
 
 export interface StreamingArtifact {
   kind: ArtifactKind

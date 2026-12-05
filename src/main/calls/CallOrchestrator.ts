@@ -357,8 +357,7 @@ export class CallOrchestrator {
       updatedAt: now
     }
 
-    this.repo.insertCall(call)
-    this.repo.appendEvent({
+    this.repo.insertCallWithEvent(call, {
       callId: call.callId,
       at: now,
       type: 'requested',
@@ -703,23 +702,26 @@ export class CallOrchestrator {
   ): void {
     assertTransition(call.status, to)
     const now = this.now()
-    this.repo.appendEvent({
-      callId: call.callId,
-      at: now,
-      type: opts.event,
-      fromStatus: call.status,
-      toStatus: to,
-      payload: { priority: call.requestedPriority, effective: call.effectivePriority }
-    })
-    this.repo.updateStatus(call.callId, {
-      status: to,
-      endReason: opts.endReason ?? call.endReason,
-      detail: opts.detail ?? call.detail,
-      ringingAt: opts.ringingAt ?? call.ringingAt,
-      answeredAt: opts.answeredAt ?? call.answeredAt,
-      endedAt: opts.endedAt ?? call.endedAt,
-      updatedAt: now
-    })
+    this.repo.recordTransition(
+      {
+        callId: call.callId,
+        at: now,
+        type: opts.event,
+        fromStatus: call.status,
+        toStatus: to,
+        payload: { priority: call.requestedPriority, effective: call.effectivePriority }
+      },
+      call.callId,
+      {
+        status: to,
+        endReason: opts.endReason ?? call.endReason,
+        detail: opts.detail ?? call.detail,
+        ringingAt: opts.ringingAt ?? call.ringingAt,
+        answeredAt: opts.answeredAt ?? call.answeredAt,
+        endedAt: opts.endedAt ?? call.endedAt,
+        updatedAt: now
+      }
+    )
     const updated = this.repo.getCall(call.callId)
     if (updated) this.emit(updated, opts.event)
   }

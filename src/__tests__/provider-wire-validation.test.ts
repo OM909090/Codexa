@@ -13,8 +13,12 @@ import { describe, it, expect } from 'vitest'
 import {
   sanitizeWireToolSchema,
   sanitizeBodyToolSchemas,
+  sanitizeBodyMessages,
   validateWireBody
 } from '../main/provider/gateway'
+import { toOpenAIMessages } from '../main/provider/openai'
+import { normalizeConvo } from '../main/provider/conversation'
+import type { ChatMessage } from '@shared/types'
 
 describe('sanitizeWireToolSchema', () => {
   it('keeps a simple builtin-style schema intact', () => {
@@ -346,6 +350,114 @@ describe('validateWireBody', () => {
     }
     expect(validateWireBody(body, 'openai').ok).toBe(true)
   })
+
+  it('rejects OpenAI tool messages with null/object content or missing tool_call_id', () => {
+    const nullTool = {
+      model: 'opencode/subq-savant-1.4-free',
+      messages: [
+        { role: 'user', content: 'check' },
+        { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'ls', arguments: '{}' } }] },
+        { role: 'tool', tool_call_id: 'c1', content: null }
+      ]
+    }
+    expect(validateWireBody(nullTool, 'openai').ok).toBe(false)
+
+    const objTool = {
+      ...nullTool,
+      messages: [
+        nullTool.messages[0],
+        nullTool.messages[1],
+        { role: 'tool', tool_call_id: 'c1', content: { ok: true } }
+      ]
+    }
+    expect(validateWireBody(objTool, 'openai').ok).toBe(false)
+
+    const missingId = {
+      ...nullTool,
+      messages: [
+        nullTool.messages[0],
+        nullTool.messages[1],
+        { role: 'tool', tool_call_id: '', content: 'ok' }
+      ]
+    }
+    expect(validateWireBody(missingId, 'openai').ok).toBe(false)
+  })
 })
+
+describe('sanitizeBodyMessages & OpenAI wire serialization', () => {
+  it('coerces null, empty, and non-string OpenAI tool outputs to valid strings', () => {
+    const body = {
+      model: 'opencode/subq-savant-1.4-free',
+      messages: [
+        { role: 'user', content: 'run tools' },
+        {
+          role: 'assistant',
+          content: null,
+          tool_calls: [
+            { id: 't1', type: 'function', function: { name: 'a', arguments: '{}' } },
+            { id: 't2', type: 'function', function: { name: 'b', arguments: '{}' } },
+            { id: 't3', type: 'function', function: { name: 'c', arguments: '{}' } }
+          ]
+        },
+        { role: 'tool', tool_call_id: 't1', content: null },
+        { role: 'tool', tool_call_id: 't2', content: { status: 200 } },
+        { role: 'tool', tool_call_id: 't3', content: '   ' }
+      ]
+    }
+    const clean = sanitizeBodyMessages(body, 'openai')
+    const msgs = clean.messages as Array<Record<string, unknown>>
+    expect(msgs[1]!.content).toBe('')
+    expect(msgs[2]!.content).toBe('(no output)')
+    expect(msgs[3]!.content).toBe('{"status":200}')
+    expect(msgs[4]!.content).toBe('(no output)')
+    expect(validateWireBody(clean, 'openai').ok).toBe(true)
+  })
+
+  it('toOpenAIMessages always emits string content for tool calls, tool results, and stripped images', () => {
+    const callMsg: ChatMessage = {
+      role: 'assistant',
+      content: '',
+      toolUses: [{ id: 'tc1', name: 'read_file', input: { path: 'a.ts' } }]
+    }
+    const callWire = toOpenAIMessages(callMsg, false) as Array<Record<string, unknown>>
+    expect(callWire[0]!.content).toBe('')
+
+    const badResultMsg = {
+      role: 'user',
+      content: '',
+      toolResults: [
+        { toolUseId: 'tc1', content: undefined as unknown as string },
+        { toolUseId: 'tc2', content: { nested: 1 } as unknown as string }
+      ]
+    } satisfies ChatMessage
+    const resWire = toOpenAIMessages(badResultMsg, false) as Array<Record<string, unknown>>
+    expect(resWire[0]).toEqual({ role: 'tool', tool_call_id: 'tc1', content: '(no output)' })
+    expect(resWire[1]).toEqual({ role: 'tool', tool_call_id: 'tc2', content: '{"nested":1}' })
+
+    const imgOnly: ChatMessage = { role: 'user', content: '', images: ['data:image/png;base64,AAAA'] }
+    const strippedWire = toOpenAIMessages(imgOnly, true) as Array<Record<string, unknown>>
+    expect(strippedWire[0]).toEqual({ role: 'user', content: '(image omitted)' })
+  })
+
+  it('normalizeConvo drops turns left empty after pruning old images and re-merges neighbors', () => {
+    const img = 'data:image/png;base64,iVBORw0KGgo='
+    const convo: ChatMessage[] = [
+      { role: 'user', content: '', images: [img] }, // 4th oldest image -> pruned & becomes empty
+      { role: 'assistant', content: 'saw 1' },
+      { role: 'user', content: 'msg 2', images: [img] },
+      { role: 'assistant', content: 'saw 2' },
+      { role: 'user', content: 'msg 3', images: [img] },
+      { role: 'assistant', content: 'saw 3' },
+      { role: 'user', content: 'msg 4', images: [img] }
+    ]
+    const norm = normalizeConvo(convo)
+    // No message should be left completely empty after image pruning.
+    for (const m of norm) {
+      expect(Boolean(m.content?.trim()) || (m.images?.length ?? 0) > 0).toBe(true)
+    }
+    expect(norm[0]!.content).toBe('saw 1')
+  })
+})
+
 
 

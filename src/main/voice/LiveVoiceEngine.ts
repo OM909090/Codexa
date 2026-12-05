@@ -42,7 +42,6 @@ import {
   DEFAULT_STT_MODEL,
   disposeStt,
   sttLanguageMismatch,
-  transcribe,
   transcribeWav,
   transcribeWithSource,
   warmupStt
@@ -75,6 +74,14 @@ const DRAIN_BACKSTOP_MARGIN_MS = 1_500
  * automatically released rather than waiting until the end of the turn.
  */
 const HOLD_WATCHDOG_MS = 1_800
+
+/**
+ * Grace window covering the IPC race between `voice:activity({ phase:'end', kept:true })`
+ * (tiny JSON message) and `voice:audio` (large base64 WAV payload). When the end
+ * signal arrives before the clip enters `onFinalClip`, keeping `ownerBusy()` true
+ * for this brief window prevents a held reply from leaking over the incoming utterance.
+ */
+const PENDING_CLIP_GRACE_MS = 600
 
 /** The TTS side the engine drives (the VoiceRuntime in the app). */
 export interface SpeechRuntimePort {
@@ -179,6 +186,8 @@ export class LiveVoiceEngine implements IVoiceEngine {
   private conversation: { key: string; live: LiveConversation } | null = null
 
   private audible = false
+  /** Renderer reported playback idle while VoiceRuntime still had clips synthesizing. */
+  private playbackDrained = false
   private drainBackstop: ReturnType<typeof setTimeout> | null = null
   private audibleUntil = 0
   private holdWatchdog: ReturnType<typeof setTimeout> | null = null
@@ -186,6 +195,11 @@ export class LiveVoiceEngine implements IVoiceEngine {
   private vadActive = false
   /** Kept clips still being transcribed — the owner said something not yet read. */
   private clipsInFlight = 0
+  /** A kept segment ended before its `voice:audio` IPC arrived (IPC ordering race). */
+  private pendingClip = false
+  private pendingClipTimer: ReturnType<typeof setTimeout> | null = null
+  /** True once `onFinalClip` has run for the current VAD speech segment. */
+  private clipSeenInSegment = false
   private lastTranscript = ''
   /**
    * Liveness proof for the `ChannelHealth.liveness` evidence (probe 3).
@@ -217,7 +231,8 @@ export class LiveVoiceEngine implements IVoiceEngine {
     const hooks: RuntimeHooks = {
       onClipEmitted: (durationMs) => this.onClipEmitted(durationMs),
       onSynthUnavailable: (detail) => this.emitSetupNotice(detail),
-      onFallbackEngine: (primary, fallback) => this.emitFallbackNotice(primary, fallback)
+      onFallbackEngine: (primary, fallback) => this.emitFallbackNotice(primary, fallback),
+      onDrained: () => this.onRuntimeDrained()
     }
     this.runtime = deps.createRuntime ? deps.createRuntime(hooks) : new VoiceRuntime(bus, this.registry, hooks)
     this.stt = deps.stt ?? defaultStt(config)
@@ -265,12 +280,15 @@ export class LiveVoiceEngine implements IVoiceEngine {
     const wasActive = this.projected.status !== 'idle'
     this.sessionEpoch++
     this.clearHoldWatchdog()
+    this.clearPendingClip()
     this.cancelTurn()
     this.speech.interrupt()
     this.releaseConversation()
     this.echo.clear()
     this.vadActive = false
     this.clipsInFlight = 0
+    this.clipSeenInSegment = false
+    this.playbackDrained = false
     // Drop the stale caption: a stopped session must not keep showing the last
     // thing heard as though it were live, and the next session must not open
     // with the previous session's transcript already on screen.
@@ -316,6 +334,8 @@ export class LiveVoiceEngine implements IVoiceEngine {
     if (!this.mode) return
     if (event.phase === 'start') {
       this.vadActive = true
+      this.clipSeenInSegment = false
+      this.clearPendingClip()
       // The owner is talking: our voice stops NOW — what is playing and what is
       // still being synthesized. Whatever the reply says next is kept, not
       // spoken, until we know what the owner said.
@@ -342,6 +362,12 @@ export class LiveVoiceEngine implements IVoiceEngine {
     } else {
       this.vadActive = false
       this.clearHoldWatchdog()
+      // If the renderer kept this segment and its WAV clip hasn't arrived over
+      // IPC yet, bridge the brief ordering gap so a held reply isn't released
+      // milliseconds before `onFinalClip` takes over.
+      if (event.kept && !this.clipSeenInSegment && this.clipsInFlight === 0) {
+        this.armPendingClip()
+      }
     }
     this.ownerChanged()
   }
@@ -350,6 +376,9 @@ export class LiveVoiceEngine implements IVoiceEngine {
     // The explicit Stop: silence everything and drop the turn — but never the
     // background tasks, which are the owner's to cancel by name.
     this.clearHoldWatchdog()
+    this.clearPendingClip()
+    this.clipSeenInSegment = false
+    this.playbackDrained = false
     this.conversation?.live.abortNarration()
     this.cancelTurn()
     this.speech.interrupt()
@@ -370,8 +399,16 @@ export class LiveVoiceEngine implements IVoiceEngine {
   }
 
   onPlaybackIdle(): void {
-    // The renderer is authoritative for when sound actually stopped; the backstop
-    // only covers a report that never arrives.
+    // The renderer finished playing what it had — but if VoiceRuntime is still
+    // synthesizing subsequent sentences of the same reply, stay `audible` until
+    // the next clip arrives or the synthesis queue drains. Dropping to
+    // `listening` mid-reply triggers the listen earcon and lowers VAD
+    // thresholds right as the next sentence begins playing.
+    if (this.runtime.busy()) {
+      this.playbackDrained = true
+      return
+    }
+    this.playbackDrained = false
     this.setAudible(false)
   }
 
@@ -440,6 +477,7 @@ export class LiveVoiceEngine implements IVoiceEngine {
   async dispose(): Promise<void> {
     this.clearDrainBackstop()
     this.clearHoldWatchdog()
+    this.clearPendingClip()
     for (const un of this.unsubs) un()
     this.unsubs.length = 0
     this.releaseConversation()
@@ -454,38 +492,43 @@ export class LiveVoiceEngine implements IVoiceEngine {
   private async onFinalClip(audioBase64: string): Promise<void> {
     if (!audioBase64) return
     const epoch = this.sessionEpoch
+    this.clipSeenInSegment = true
+    this.clearPendingClip()
     this.clipsInFlight++
     this.ownerChanged()
-    let text = ''
     try {
-      text = (await this.stt.final(audioBase64)).trim()
-    } catch (err) {
-      log.error('transcription failed:', err)
-      this.emitVoiceHealth('degraded', 'speech-to-text unavailable')
-      this.deps.bus.emit('voice:notice', {
-        level: 'warn',
-        reason: 'stt-unavailable',
-        message: 'Could not transcribe what you said.',
-        hint: 'Check the speech-to-text model in Settings › Voice, or run: npm run setup:voice'
-      })
+      let text = ''
+      try {
+        text = (await this.stt.final(audioBase64)).trim()
+      } catch (err) {
+        log.error('transcription failed:', err)
+        this.emitVoiceHealth('degraded', 'speech-to-text unavailable')
+        this.deps.bus.emit('voice:notice', {
+          level: 'warn',
+          reason: 'stt-unavailable',
+          message: 'Could not transcribe what you said.',
+          hint: 'Check the speech-to-text model in Settings › Voice, or run: npm run setup:voice'
+        })
+      }
+      if (epoch !== this.sessionEpoch) return
+      // Noise, a Whisper silence-hallucination, or our own voice through the mic:
+      // not the owner. Returning lets `finally` drop `clipsInFlight` and release
+      // whatever reply was held for it.
+      const heard = text && !isNoiseTranscript(text) && !this.echo.matches(text, Date.now()) ? text : ''
+      if (!heard) {
+        if (text) log.debug('dropped a transcript: noise or the assistant’s own speech')
+        return
+      }
+      if (this.mode === null) this.mode = 'push'
+      this.lastTranscript = heard
+      this.deps.bus.emit('voice:transcript', heard)
+      // Dispatch BEFORE releasing `clipsInFlight` so `dispatch()` cancels any
+      // held reply instead of `ownerChanged()` speaking the superseded turn first.
+      this.dispatchUtterance(heard)
     } finally {
       this.clipsInFlight = Math.max(0, this.clipsInFlight - 1)
       this.ownerChanged()
     }
-    if (epoch !== this.sessionEpoch) return
-    // Noise, a Whisper silence-hallucination, or our own voice through the mic:
-    // not the owner. Whatever reply was held for it may play.
-    const heard = text && !isNoiseTranscript(text) && !this.echo.matches(text, Date.now()) ? text : ''
-    if (!heard) {
-      if (text) log.debug('dropped a transcript: noise or the assistant’s own speech')
-      this.ownerChanged()
-      return
-    }
-    if (this.mode === null) this.mode = 'push'
-    this.lastTranscript = heard
-    this.deps.bus.emit('voice:transcript', heard)
-    this.dispatchUtterance(heard)
-    this.ownerChanged()
   }
 
   /** New words from the owner: they supersede whatever turn is in flight. */
@@ -646,7 +689,7 @@ export class LiveVoiceEngine implements IVoiceEngine {
   }
 
   private ownerBusy(): boolean {
-    return this.vadActive || this.clipsInFlight > 0
+    return this.vadActive || this.clipsInFlight > 0 || this.pendingClip
   }
 
   /** Re-evaluate after the owner's speaking state moved. */
@@ -658,6 +701,25 @@ export class LiveVoiceEngine implements IVoiceEngine {
     }
     this.conversation?.live.signal({ ownerSpeaking: busy })
     this.publish()
+  }
+
+  private armPendingClip(): void {
+    this.clearPendingClip()
+    this.pendingClip = true
+    this.pendingClipTimer = setTimeout(() => {
+      this.pendingClipTimer = null
+      if (!this.pendingClip) return
+      this.pendingClip = false
+      this.ownerChanged()
+    }, PENDING_CLIP_GRACE_MS)
+    if (typeof this.pendingClipTimer.unref === 'function') this.pendingClipTimer.unref()
+  }
+
+  private clearPendingClip(): void {
+    this.pendingClip = false
+    if (!this.pendingClipTimer) return
+    clearTimeout(this.pendingClipTimer)
+    this.pendingClipTimer = null
   }
 
   private holdStream(id: string): void {
@@ -672,6 +734,7 @@ export class LiveVoiceEngine implements IVoiceEngine {
       if (this.speech.hasHeld()) {
         log.info('voice: hold watchdog expired — releasing held reply')
         this.vadActive = false
+        this.clearPendingClip()
         this.speech.releaseHeld()
         this.ownerChanged()
       }
@@ -728,6 +791,7 @@ export class LiveVoiceEngine implements IVoiceEngine {
 
   /** Stop every sound now — playing and queued. The speech streams are untouched. */
   private stopAudio(): void {
+    this.playbackDrained = false
     this.runtime.interrupt()
     this.setAudible(false)
   }
@@ -736,14 +800,23 @@ export class LiveVoiceEngine implements IVoiceEngine {
     // MEDIA FLOW proof (probe 3): a synthesized clip actually left for the
     // speaker — the voice channel carries traffic, not just an open mic.
     this.lastVoiceMediaAt = Date.now()
+    this.playbackDrained = false
     this.armDrainBackstop(durationMs)
     this.setAudible(true)
+  }
+
+  private onRuntimeDrained(): void {
+    if (this.playbackDrained && this.audible && !this.runtime.busy()) {
+      this.playbackDrained = false
+      this.setAudible(false)
+    }
   }
 
   private setAudible(value: boolean): void {
     if (!value) {
       this.clearDrainBackstop()
       this.audibleUntil = 0
+      this.playbackDrained = false
     }
     if (this.audible === value) return
     this.audible = value
@@ -944,28 +1017,27 @@ export class LiveVoiceEngine implements IVoiceEngine {
   }
 }
 
-/** The app's STT: the configured source for final clips, the local worker otherwise. */
+/** The app's STT: honours the configured STT source for both final and interim clips. */
 function defaultStt(config: IConfigService): SpeechToTextPort {
   const voice = (): ReturnType<IConfigService['get']>['voice'] => config.get().voice
+  const runSource = (audioBase64: string): Promise<string> => {
+    const v = voice()
+    return transcribeWithSource(v.sttSource, audioBase64, {
+      model: v.sttModel || DEFAULT_STT_MODEL,
+      timeoutMs: v.sttTimeoutMs,
+      cloud: { endpoint: v.cloud?.endpoint ?? '', token: v.cloud?.token ?? '' }
+    })
+  }
   return {
-    final: (audioBase64) => {
-      const v = voice()
-      return transcribeWithSource(v.sttSource, audioBase64, {
-        model: v.sttModel || DEFAULT_STT_MODEL,
-        timeoutMs: v.sttTimeoutMs,
-        cloud: { endpoint: v.cloud?.endpoint ?? '', token: v.cloud?.token ?? '' }
-      })
-    },
-    interim: (audioBase64) => {
-      const v = voice()
-      return transcribe(audioBase64, v.sttModel || DEFAULT_STT_MODEL, v.sttTimeoutMs)
-    },
+    final: runSource,
+    interim: runSource,
     wav: (path) => {
       const v = voice()
       return transcribeWav(path, v.sttModel || DEFAULT_STT_MODEL, v.sttTimeoutMs)
     },
     warm: async () => {
       const v = voice()
+      if (v.sttSource === 'cloud') return
       await warmupStt(v.sttModel, v.sttTimeoutMs)
     },
     dispose: () => disposeStt()

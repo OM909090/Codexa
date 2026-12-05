@@ -3,6 +3,7 @@ import type { VoiceSettings } from '@shared/settings'
 import type { VoiceOption, CloudTtsProbe, CloudTtsModel, CloudServerConfigPatch } from '@shared/types'
 import type { TTSPlugin, SynthParams, SynthAudio } from '../runtime/types'
 import { hasDevanagari } from './scriptRouting'
+import { readResponseCapped, validateConfiguredEndpoint } from '../../security/SafeFetch'
 
 /**
  * ChatterboxCloudPlugin — the one REMOTE TTS engine, wrapped as an ordinary
@@ -71,9 +72,12 @@ const PROBE_TIMEOUT_MS = 10_000
 /** Initialization / cold-start timeout: allow remote GPU containers / tunnels to wake up. */
 const INIT_TIMEOUT_MS = 15_000
 
-/** Trim a trailing slash so `${base}/synth` never doubles up. */
+/** Maximum audio payload accepted from a remote TTS endpoint (32 MiB). */
+const MAX_SYNTH_RESPONSE_BYTES = 32 * 1024 * 1024
+
+/** Normalize + validate a user-configured cloud TTS base URL. */
 function normalizeEndpoint(raw: string): string {
-  return (raw ?? '').trim().replace(/\/+$/, '')
+  return validateConfiguredEndpoint(raw) ?? ''
 }
 
 export interface ParsedAudio {
@@ -208,6 +212,7 @@ export class ChatterboxCloudPlugin implements TTSPlugin {
     try {
       const res = await fetch(`${endpoint}/health`, {
         headers: this.headers(),
+        redirect: 'error',
         signal: AbortSignal.timeout(INIT_TIMEOUT_MS)
       })
       if (res.ok) return true
@@ -222,6 +227,7 @@ export class ChatterboxCloudPlugin implements TTSPlugin {
         try {
           const vres = await fetch(`${endpoint}/voices`, {
             headers: this.headers(),
+            redirect: 'error',
             signal: AbortSignal.timeout(INIT_TIMEOUT_MS)
           })
           if (vres.ok || vres.status === 503) return true
@@ -289,6 +295,7 @@ export class ChatterboxCloudPlugin implements TTSPlugin {
         method: 'POST',
         headers: this.headers({ 'Content-Type': 'application/json' }),
         body,
+        redirect: 'error',
         signal: ctrl.signal
       })
       if (!res.ok) {
@@ -297,7 +304,7 @@ export class ChatterboxCloudPlugin implements TTSPlugin {
         this.log.warn(`synth failed: HTTP ${res.status}${reason ? ` — ${reason.slice(0, 200)}` : ''}`)
         return null
       }
-      const rawBuf = Buffer.from(await res.arrayBuffer())
+      const rawBuf = await readResponseCapped(res, MAX_SYNTH_RESPONSE_BYTES)
       if (rawBuf.length === 0) {
         this.log.warn('synth returned empty audio')
         return null
@@ -386,6 +393,7 @@ export class ChatterboxCloudPlugin implements TTSPlugin {
     try {
       const health = await fetch(`${endpoint}/health`, {
         headers: this.headers(),
+        redirect: 'error',
         signal: AbortSignal.timeout(PROBE_TIMEOUT_MS)
       })
       if (!health.ok && health.status !== 503) {
@@ -412,6 +420,7 @@ export class ChatterboxCloudPlugin implements TTSPlugin {
       try {
         const vres = await fetch(`${endpoint}/voices`, {
           headers: this.headers(),
+          redirect: 'error',
           signal: AbortSignal.timeout(PROBE_TIMEOUT_MS)
         })
         if (vres.ok) {
@@ -462,6 +471,7 @@ export class ChatterboxCloudPlugin implements TTSPlugin {
         method: 'POST',
         headers: this.headers({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(body),
+        redirect: 'error',
         signal: AbortSignal.timeout(SYNTH_TIMEOUT_MS)
       })
       if (!res.ok) {

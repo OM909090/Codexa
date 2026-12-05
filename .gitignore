@@ -47,6 +47,7 @@ Thumbs.db
 .commandcode/
 .claude/
 .wave2tmp/
+.codexa-tool-outputs/
 *.tldr
 
 # ── Cloned reference material (not part of this project) ─────────────────────

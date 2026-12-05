@@ -1,5 +1,6 @@
 import { createLogger } from '@shared/logger'
 import { swallow } from '@shared/swallow'
+import { clamp01 } from '@shared/utils'
 import type { IEventBus } from '../../contracts'
 import type { PluginRegistry } from '../plugins/PluginRegistry'
 import { resolveTtsFallback } from '../ttsFallback'
@@ -263,6 +264,7 @@ export class VoiceRuntime {
       }
     } finally {
       this.pumping = false
+      if (this.queue.length === 0) this.hooks.onDrained?.()
     }
   }
 
@@ -476,7 +478,4 @@ function buildSynthParams(text: string, opts: SpeakOptions): SynthParams {
   }
 }
 
-/** Clamp a 0–1 prosody control (Piper's noise scales live in this range). */
-function clamp01(v: number): number {
-  return Math.min(1, Math.max(0, v))
-}
+

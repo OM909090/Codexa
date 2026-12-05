@@ -1,3 +1,5 @@
+import { escapeRegExp } from '@shared/utils'
+
 /**
  * Pure WhatsApp JID + group-directive helpers.
  *
@@ -126,10 +128,6 @@ export interface AgentDirective {
   cleaned: string
 }
 
-/** Escape a user-supplied string for safe use inside a RegExp. */
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
 
 /**
  * Detect an agent directive in a group message body given the configured tag

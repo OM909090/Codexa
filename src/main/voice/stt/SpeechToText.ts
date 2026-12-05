@@ -7,6 +7,7 @@ import crypto from 'node:crypto'
 import { createLogger } from '@shared/logger'
 import { python, voiceEnv } from '../plugins/pythonRuntime'
 import { PARENT_WATCHDOG } from '../plugins/workerPrelude'
+import { readResponseCapped, validateConfiguredEndpoint } from '../../security/SafeFetch'
 
 const log = createLogger('voice:stt')
 
@@ -324,7 +325,7 @@ export async function transcribeCloud(
   cfg: CloudSttConfig,
   opts?: { timeoutMs?: number; language?: string }
 ): Promise<string | null> {
-  const endpoint = (cfg.endpoint ?? '').trim().replace(/\/+$/, '')
+  const endpoint = validateConfiguredEndpoint(cfg.endpoint ?? '')
   if (!endpoint || !audioBase64) return null
   const token = (cfg.token ?? '').trim()
   const timeoutMs = opts?.timeoutMs && opts.timeoutMs > 0 ? opts.timeoutMs : 30_000
@@ -343,6 +344,7 @@ export async function transcribeCloud(
         ...(token ? { Authorization: `Bearer ${token}` } : {})
       },
       body: JSON.stringify({ audio_base64: audioBase64, ...(language ? { language } : {}) }),
+      redirect: 'error',
       signal: AbortSignal.timeout(timeoutMs)
     })
     if (!res.ok) {
@@ -350,7 +352,16 @@ export async function transcribeCloud(
       log.warn(`cloud STT failed: HTTP ${res.status}${reason ? ` — ${reason.slice(0, 200)}` : ''}`)
       return null
     }
-    const rawText = await res.text().catch(() => null)
+    let rawText: string | null = null
+    if (res.body || typeof res.arrayBuffer === 'function') {
+      try {
+        rawText = (await readResponseCapped(res, 2 * 1024 * 1024)).toString('utf8')
+      } catch {
+        rawText = null
+      }
+    } else {
+      rawText = await res.text().catch(() => null)
+    }
     if (rawText === null) {
       log.warn('cloud STT failed: unable to read response body')
       return null

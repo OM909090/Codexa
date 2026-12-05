@@ -227,17 +227,29 @@ function cacheLastMessage(
  *   • plain turns                      → string, or `[text, image…]` for vision
  * `stripImages` drops all image content (model has no vision endpoint).
  */
+function coerceWireString(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (value === null || value === undefined) return ''
+  try {
+    return JSON.stringify(value)
+  } catch (err) {
+    void err
+    return String(value)
+  }
+}
+
 export function toAnthropicMessage(
   m: ChatMessage,
   stripImages: boolean
 ): { role: string; content: string | AnthropicContentBlock[] } {
   const role = m.role === 'assistant' ? 'assistant' : 'user'
+  const text = coerceWireString(m.content)
 
   // Assistant turn that requested tools.
   if (role === 'assistant' && m.toolUses && m.toolUses.length > 0) {
     const blocks: AnthropicContentBlock[] = []
-    if (m.content && m.content.trim()) blocks.push({ type: 'text', text: m.content })
-    for (const t of m.toolUses) blocks.push({ type: 'tool_use', id: t.id, name: t.name, input: t.input })
+    if (text.trim()) blocks.push({ type: 'text', text })
+    for (const t of m.toolUses) blocks.push({ type: 'tool_use', id: coerceWireString(t.id), name: coerceWireString(t.name), input: t.input })
     return { role, content: blocks }
   }
 
@@ -249,29 +261,32 @@ export function toAnthropicMessage(
         | { type: 'text'; text: string }
         | { type: 'image'; source: { type: 'base64' | 'url'; media_type?: string; data?: string; url?: string } }
       > = []
-      inner.push({ type: 'text', text: r.content && r.content.trim() ? r.content : '(no output)' })
+      const raw = coerceWireString(r.content)
+      inner.push({ type: 'text', text: raw.trim() ? raw : '(no output)' })
       if (!stripImages && r.images) {
         for (const url of r.images) {
           const img = imageBlock(url)
           if (img) inner.push(img)
         }
       }
-      blocks.push({ type: 'tool_result', tool_use_id: r.toolUseId, content: inner, is_error: r.isError })
+      blocks.push({ type: 'tool_result', tool_use_id: coerceWireString(r.toolUseId), content: inner, is_error: r.isError })
     }
-    if (m.content && m.content.trim()) blocks.push({ type: 'text', text: m.content })
+    if (text.trim()) blocks.push({ type: 'text', text })
     return { role, content: blocks }
   }
 
   // Plain message (with optional images for vision models).
   if (stripImages || !m.images || m.images.length === 0) {
-    return { role, content: m.content }
+    const fallback = !text.trim() && m.images && m.images.length > 0 ? '(image omitted)' : text
+    return { role, content: fallback }
   }
   const blocks: AnthropicContentBlock[] = []
-  if (m.content) blocks.push({ type: 'text', text: m.content })
+  if (text) blocks.push({ type: 'text', text })
   for (const url of m.images) {
     const img = imageBlock(url)
     if (img) blocks.push(img)
   }
+  if (blocks.length === 0) return { role, content: text.trim() ? text : '(image omitted)' }
   return { role, content: blocks }
 }
 
