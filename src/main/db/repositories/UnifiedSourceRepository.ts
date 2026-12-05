@@ -72,6 +72,8 @@ export class UnifiedSourceRepository {
   private readonly upsertAssetStmt: Statement
   private readonly getAssetStmt: Statement
   private readonly getAssetByMsgStmt: Statement
+  /** Lookup by stored path — the pre-send hash check's read path (Item 3). */
+  private readonly getAssetByStorageRefStmt: Statement
   private readonly listAssetsByScopeStmt: Statement
   private readonly upsertIndexStmt: Statement
   private readonly listIndexStmt: Statement
@@ -117,6 +119,9 @@ export class UnifiedSourceRepository {
          embedding_status = excluded.embedding_status, updated_at = excluded.updated_at`
     )
     this.getAssetStmt = raw.prepare(`SELECT * FROM ukg_assets WHERE asset_id = ?`)
+    this.getAssetByStorageRefStmt = raw.prepare(
+      `SELECT * FROM ukg_assets WHERE storage_ref = ? AND asset_id LIKE 'asset:wa:%' ORDER BY updated_at DESC LIMIT 1`
+    )
     this.getAssetByMsgStmt = raw.prepare(`SELECT * FROM ukg_assets WHERE asset_id LIKE '%:' || ? ORDER BY updated_at DESC LIMIT 1`)
     this.listAssetsByScopeStmt = raw.prepare(
       `SELECT * FROM ukg_assets WHERE contact_id = ? OR group_id = ? OR asset_id LIKE 'asset:wa:' || ? || ':%' ORDER BY captured_at DESC, updated_at DESC LIMIT ?`
@@ -251,6 +256,23 @@ export class UnifiedSourceRepository {
   assetByMessageId(messageId: string): Record<string, unknown> | undefined {
     if (!messageId) return undefined
     return this.getAssetByMsgStmt.get(messageId) as Record<string, unknown> | undefined
+  }
+
+  /**
+   * The asset row for a Codexa-stored file, by the absolute path it was saved
+   * to (`storage_ref`) — the pre-send hash lookup (`lookupAssetHash`, Item 3).
+   *
+   * Restricted to `asset:wa:%` rows on purpose: only WhatsApp inbound media
+   * (`WhatsAppBridge.fetchMedia`) registers a `storage_ref` that IS the saved
+   * absolute path together with a FULL-file SHA-256 `content_hash`. Other
+   * writers register `inline:<hash>` refs, or head-sample hashes that must
+   * never be compared against a file's full bytes — a match there would
+   * falsely refuse a good send. No row ⇒ undefined: the hash check is
+   * skipped and the other pre-send checks still run.
+   */
+  assetByStorageRef(storageRef: string): Record<string, unknown> | undefined {
+    if (!storageRef) return undefined
+    return this.getAssetByStorageRefStmt.get(storageRef) as Record<string, unknown> | undefined
   }
 
   listAssetsForScope(jid: string, limit = 25): Array<Record<string, unknown>> {

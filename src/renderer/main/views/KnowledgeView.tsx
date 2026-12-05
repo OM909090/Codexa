@@ -224,8 +224,19 @@ export function KnowledgeView({ onRestoreSession }: KnowledgeViewProps = {}) {
 
   const isEmpty = !loading && graph.nodes.length === 0
 
+  // Escape closes the inspector drawer at narrow widths (<=1000px), where it
+  // overlays the canvas. Above that it stays docked and Escape does nothing.
+  useEffect(() => {
+    if (!selectedId) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && window.innerWidth <= 1000) setSelectedId(null)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [selectedId])
+
   return (
-    <div className="cdx-kg">
+    <div className={`cdx-kg${selectedId ? ' cdx-kg--inspector-open' : ''}`}>
       <header className="cdx-kg__toolbar">
         <div className="cdx-kg__search">
           <SearchIcon size={14} className="cdx-kg__search-icon" />
@@ -388,6 +399,10 @@ export function KnowledgeView({ onRestoreSession }: KnowledgeViewProps = {}) {
           onRestoreSession={onRestoreSession}
         />
       </div>
+
+      {selectedId && (
+        <button type="button" className="cdx-kg__inspector-backdrop" aria-label="Close inspector" onClick={() => setSelectedId(null)} />
+      )}
     </div>
   )
 }

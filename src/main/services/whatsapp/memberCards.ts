@@ -17,10 +17,15 @@
  * SCOPE RULES
  *   • Only members present in the current group turn's roster are shown (cap 8,
  *     recency-ranked: admins first, then most-recent-last-seen, alphabetical)
- *   • Cards are built from the SAME scoped memory the proxy reads for that
- *     person — never from KG_OWNER or another contact's scope. A member the
- *     owner relays in is shown what the OWNER notes about them, not what the
- *     proxy has from their DM.
+ *   • Cards are built ONLY from that member's own scoped profile + notes
+ *     (`whatsapp#<memberJid>` — the identity profile and scoped memories filed
+ *     under the member). That scope is where the owner's notes ABOUT that
+ *     member live, so "what the owner notes about them" and "the member's
+ *     scoped memory" are the SAME source — never KG_OWNER (the owner's
+ *     private graph), never another member's scope, and never that member's
+ *     DM history beyond what is filed under their scope. (An earlier draft
+ *     of this comment read as if the two sources differed; the bridge's
+ *     `memberCardsBlock` confirms the per-member scope is the only source.)
  *   • A blank card is DROPPED — a member with no known profile/facts gets no
  *     card at all (the roster alone covers "someone present").
  *   • 120 tokens per card × 8 cards = ~960 tokens max; the renderer clips

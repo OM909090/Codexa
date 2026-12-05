@@ -28,8 +28,8 @@
   min-height: 54px;
   width: 100%;
   max-width: inherit;
-  background: #1e1f22;
-  border: 1px solid rgba(255, 255, 255, 0.10);
+  background: var(--cdx-bg-raised);
+  border: 1px solid var(--cdx-border-default);
   border-radius: 9999px;
   box-shadow: 0 4px 28px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.3);
   /* NOT hidden: the context-gauge hover popover (and the model menu, via its
@@ -55,8 +55,8 @@
   border-radius: 22px;
 }
 .cdx-composer__shaft:focus-within {
-  border-color: rgba(255, 255, 255, 0.20);
-  background: #23252a;
+  border-color: var(--cdx-border-strong);
+  background: var(--cdx-bg-elevated);
   box-shadow: 0 8px 36px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.12);
 }
 
@@ -125,8 +125,8 @@
   transition: all 160ms ease;
 }
 .cdx-composer__add-btn:hover {
-  background: rgba(255, 255, 255, 0.08);
-  color: #ffffff;
+  background: var(--cdx-interactive-hover);
+  color: var(--cdx-text-primary);
 }
 /* Collapsed (single-line): the "+" anchored at the far left of the pill. */
 .cdx-composer__add--collapsed { display: inline-flex; }
@@ -144,7 +144,7 @@
   border: none;
   outline: none;
   resize: none;
-  color: #ffffff;
+  color: var(--cdx-text-primary);
   font-family: var(--cdx-font-sans);
   font-size: 15px;
   line-height: 22px;
@@ -164,11 +164,11 @@
   width: 4px;
 }
 .cdx-composer__textarea::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.18);
+  background: var(--cdx-scrollbar-thumb-hover);
   border-radius: 9999px;
 }
 .cdx-composer__textarea::placeholder {
-  color: rgba(255, 255, 255, 0.42);
+  color: var(--cdx-text-muted);
 }
 
 .cdx-composer__actions {
@@ -188,9 +188,9 @@
   padding: 4px 11px;
   height: 32px;
   border-radius: 9999px;
-  background: rgba(255, 255, 255, 0.05);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  color: #e5e7eb;
+  background: var(--cdx-bg-inset);
+  border: 1px solid var(--cdx-border-default);
+  color: var(--cdx-text-primary);
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
@@ -198,8 +198,8 @@
   transition: all 160ms ease;
 }
 .cdx-composer__model-btn:hover {
-  background: rgba(255, 255, 255, 0.1);
-  border-color: rgba(255, 255, 255, 0.14);
+  background: var(--cdx-interactive-active);
+  border-color: var(--cdx-border-strong);
 }
 .cdx-composer__model-name {
   overflow: hidden;
@@ -207,7 +207,7 @@
   white-space: nowrap;
 }
 .cdx-composer__model-chev {
-  color: rgba(255, 255, 255, 0.5);
+  color: var(--cdx-text-tertiary);
   flex-shrink: 0;
 }
 
@@ -226,13 +226,13 @@
   transition: all 160ms ease;
 }
 .cdx-composer__mic-btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.08);
-  color: #ffffff;
+  background: var(--cdx-interactive-hover);
+  color: var(--cdx-text-primary);
 }
 .cdx-composer__mic-btn.listening,
 .cdx-composer__mic-btn.refining {
-  background: rgba(139, 92, 246, 0.25);
-  color: #c4b5fd;
+  background: var(--cdx-accent-secondary-soft);
+  color: var(--cdx-violet-400);
 }
 
 .cdx-composer__action-btn {
@@ -275,8 +275,8 @@
   overflow-y: auto;
   overflow-x: hidden;
   padding: 8px;
-  background: #1e1f25;
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: var(--cdx-bg-raised);
+  border: 1px solid var(--cdx-border-default);
   border-radius: 18px;
   box-shadow: 0 16px 48px rgba(0, 0, 0, 0.65), 0 0 1px rgba(255, 255, 255, 0.12);
 }
@@ -286,14 +286,14 @@
   padding: 8px 12px;
   margin-bottom: 6px;
   font-size: 12.5px;
-  color: #ffffff;
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: var(--cdx-text-primary);
+  background: var(--cdx-bg-inset);
+  border: 1px solid var(--cdx-border-default);
   border-radius: 10px;
   outline: none;
 }
 .cdx-composer__menu-search:focus {
-  border-color: rgba(255, 255, 255, 0.25);
+  border-color: var(--cdx-border-accent);
 }
 .cdx-composer__menu-list {
   display: flex;
@@ -310,23 +310,23 @@
   border: none;
   border-radius: 10px;
   background: transparent;
-  color: #b1bac4;
+  color: var(--cdx-text-secondary);
   font-size: 13px;
   text-align: left;
   cursor: pointer;
   transition: all 140ms ease;
 }
 .cdx-composer__menu-item:hover {
-  background: rgba(255, 255, 255, 0.07);
-  color: #ffffff;
+  background: var(--cdx-interactive-hover);
+  color: var(--cdx-text-primary);
 }
 .cdx-composer__menu-item.active {
-  background: rgba(255, 255, 255, 0.09);
-  color: #ffffff;
+  background: var(--cdx-interactive-active);
+  color: var(--cdx-text-primary);
 }
 .cdx-composer__menu-check {
   font-size: 14px;
-  color: #ffffff;
+  color: var(--cdx-text-primary);
   font-weight: 700;
 }
 .cdx-composer__menu-item-info {
@@ -726,7 +726,7 @@
   align-items: center;
   justify-content: center;
   padding: 24px;
-  background: rgba(0, 0, 0, 0.5);
+  background: var(--cdx-bg-scrim);
 }
 .cdx-paste-preview__panel {
   display: flex;
@@ -876,7 +876,7 @@
   justify-content: space-between;
   gap: 6px;
   padding: 6px 8px;
-  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  border-top: 1px solid var(--cdx-border-subtle);
   box-sizing: border-box;
 }
 .cdx-composer--compact .cdx-composer__spacer {
@@ -937,8 +937,8 @@
   transition: background 140ms ease, color 140ms ease;
 }
 .cdx-composer__ctx-btn:hover {
-  background: rgba(255, 255, 255, 0.08);
-  color: #ffffff;
+  background: var(--cdx-interactive-hover);
+  color: var(--cdx-text-primary);
 }
 
 .cdx-composer__effort-pill {
@@ -948,8 +948,8 @@
   height: 26px;
   padding: 0 7px;
   border-radius: 9999px;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--cdx-bg-inset);
+  border: 1px solid var(--cdx-border-default);
   color: var(--cdx-text-muted, #9aa4b2);
   font-size: 11.5px;
   font-weight: 500;
@@ -960,13 +960,13 @@
   transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
 }
 .cdx-composer__effort-pill:hover {
-  background: rgba(255, 255, 255, 0.09);
-  color: #ffffff;
+  background: var(--cdx-interactive-active);
+  color: var(--cdx-text-primary);
 }
 .cdx-composer__effort-pill.active {
-  color: #c4b5fd;
+  color: var(--cdx-violet-400);
   border-color: rgba(167, 139, 250, 0.35);
-  background: rgba(139, 92, 246, 0.14);
+  background: var(--cdx-accent-secondary-soft);
 }
 
 .cdx-composer__action-btn--disabled {
@@ -1002,7 +1002,7 @@
 }
 .cdx-composer__menu-item.active .cdx-composer__menu-name,
 .cdx-composer__menu-item:hover .cdx-composer__menu-name {
-  color: #ffffff;
+  color: var(--cdx-text-primary);
 }
 .cdx-composer__menu-caps {
   display: inline-flex;

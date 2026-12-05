@@ -42,6 +42,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 16px;
   padding: 14px 20px;
   background: linear-gradient(180deg, rgba(22, 22, 30, 0.85) 0%, rgba(13, 13, 19, 0.90) 100%);
@@ -66,6 +67,14 @@
   height: 1px;
   background: linear-gradient(90deg, transparent, rgba(167, 139, 250, 0.35), rgba(99, 102, 241, 0.25), transparent);
   pointer-events: none;
+}
+
+/* Title + subtitle block: grows to fill the row, but may shrink to a 320px
+   basis so the Refresh button wraps to the next line instead of squeezing
+   the subtitle (the old fixed 48px subtitle indent did the squeezing). */
+.cdx-cr__head-text {
+  flex: 1 1 320px;
+  min-width: 0;
 }
 
 .cdx-cr__title {
@@ -104,6 +113,7 @@
 .cdx-cr__refresh {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 6px;
   padding: 8px 14px;
   border-radius: 10px; /* Vertex curve */
@@ -392,6 +402,23 @@
   .cdx-cr__usage-cols,
   .cdx-cr__counters {
     grid-template-columns: 1fr;
+  }
+
+  /* Header stacks: title + subtitle full-width on top (the 48px subtitle
+     indent is dropped so the text uses the full width), Refresh below it. */
+  .cdx-cr__head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+  }
+  .cdx-cr__head-text {
+    flex: none;
+  }
+  .cdx-cr__subtitle {
+    margin-left: 0;
+  }
+  .cdx-cr__refresh {
+    align-self: flex-start;
   }
 }
 

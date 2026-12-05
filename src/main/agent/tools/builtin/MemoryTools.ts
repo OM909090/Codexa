@@ -350,7 +350,7 @@ export function createMemoryTools(deps: MemoryToolsDeps): Tool[] {
           chapter: { type: 'string', description: 'Chapter title or slug within the book. Created if missing.' },
           title: { type: 'string', description: 'The fact as a short standalone statement.' },
           detail: { type: 'string', description: 'Optional supporting detail.' },
-          confidence: { type: 'number', description: 'How sure you are, 0–1 (default 1).' },
+          confidence: { type: 'number', description: 'How sure you are, 0–1 (default 0.8; 1 only when provenance/evidence is supplied).' },
           importance: { type: 'number', description: 'How much this matters long-term, 0–1 (default 0.5).' },
           provenance: { type: 'string', description: 'Where this came from, e.g. "user said", "file:src/x.ts".' }
         },
@@ -368,13 +368,17 @@ export function createMemoryTools(deps: MemoryToolsDeps): Tool[] {
           const book = memoryBook.findBook(scope, bookArg)
           const resolvedBook = book ?? memoryBook.ensureBook(scope, bookArg)
           const chapter = memoryBook.ensureChapter(resolvedBook.id, chapterArg)
+          const provenance = typeof input.provenance === 'string' && input.provenance.trim() ? input.provenance.trim() : undefined
           const entry = memoryBook.addEntry({
             scope,
             chapterId: chapter.id,
             title,
             detail: typeof input.detail === 'string' ? input.detail : undefined,
-            provenance: typeof input.provenance === 'string' ? input.provenance : undefined,
-            confidence: typeof input.confidence === 'number' ? input.confidence : 1,
+            provenance,
+            // An unevidenced assertion is not certain: default 0.8, not 1.0.
+            // A caller that supplies provenance (evidence for the fact) may
+            // still claim full confidence; an explicit `confidence` always wins.
+            confidence: typeof input.confidence === 'number' ? input.confidence : (provenance ? 1 : 0.8),
             importance: typeof input.importance === 'number' ? input.importance : 0.5
           })
           return { text: `Remembered in "${book?.title ?? resolvedBook.title}" → "${chapter.title}": ${title} (id=${entry.id})` }
@@ -719,12 +723,29 @@ export function createMemoryTools(deps: MemoryToolsDeps): Tool[] {
         }
       },
       async run(input): Promise<ToolResult> {
-        const rawScope = typeof input.__scope === 'string' && input.__scope ? input.__scope : input.__workspace
-        // Unattributed call from the third-party WhatsApp surface must NOT fall into the
-        // shared `assistant` scope (owner-visible) — pin it to an isolated bucket.
-        const scope = typeof rawScope === 'string' && rawScope
-          ? (rawScope === 'whatsapp' || rawScope === 'telegram' ? `${rawScope}:unattributed` : rawScope)
-          : 'assistant'
+        // A WhatsApp turn WITH a conversation id must never land in the shared
+        // `whatsapp:unattributed` bucket: resolve the per-conversation scope
+        // from `__conversationId` exactly as `resolveScope` does (group when
+        // the id ends `@g.us`, person otherwise). Working memory is keyed by
+        // the memKey form (`whatsapp#<jid>`) — the key ContextAssembler reads
+        // back via `notesBlockFor(memKey)` — NOT the logical
+        // `KG_WHATSAPP_PERSON/...` form the gateway/memory-book use, so the
+        // scope is formatted here from the same `conversationId` rather than
+        // reusing `resolveScope().scope`. Owner surfaces keep the existing
+        // derivation untouched; without a conversation id the isolated
+        // unattributed bucket is still the fail-closed fallback.
+        const resolved = resolveScope(input)
+        let scope: string
+        if (!resolved.isOwner && resolved.workspace === 'whatsapp' && resolved.conversationId) {
+          scope = `whatsapp#${resolved.conversationId}`
+        } else {
+          const rawScope = typeof input.__scope === 'string' && input.__scope ? input.__scope : input.__workspace
+          // Unattributed call from the third-party WhatsApp surface must NOT fall into the
+          // shared `assistant` scope (owner-visible) — pin it to an isolated bucket.
+          scope = typeof rawScope === 'string' && rawScope
+            ? (rawScope === 'whatsapp' || rawScope === 'telegram' ? `${rawScope}:unattributed` : rawScope)
+            : 'assistant'
+        }
         const mode = (input.mode as 'append' | 'replace' | 'clear') ?? 'append'
         const text = typeof input.notes === 'string' ? input.notes.trim() : ''
 

@@ -202,12 +202,18 @@ func emitConnected(client *whatsmeow.Client) {
 
 // Message represents a chat message for our client
 type Message struct {
-	Time      time.Time
-	Sender    string
-	Content   string
-	IsFromMe  bool
-	MediaType string
-	Filename  string
+	ID           string
+	Time         time.Time
+	Sender       string
+	Content      string
+	IsFromMe     bool
+	MediaType    string
+	Filename     string
+	QuotedID     string
+	QuotedText   string
+	QuotedSender string
+	/** This message's current reactions (empty when none). */
+	Reactions []Reaction
 }
 
 // Database handler for storing message history
@@ -237,7 +243,7 @@ func NewMessageStore() (*MessageStore, error) {
 			name TEXT,
 			last_message_time TIMESTAMP
 		);
-		
+
 		CREATE TABLE IF NOT EXISTS messages (
 			id TEXT,
 			chat_jid TEXT,
@@ -252,8 +258,30 @@ func NewMessageStore() (*MessageStore, error) {
 			file_sha256 BLOB,
 			file_enc_sha256 BLOB,
 			file_length INTEGER,
+			-- Codexa (quotes): the message this one replies to (WhatsApp
+			-- "reply"), so a reloaded thread shows the quote above the reply.
+			-- quoted_sender is the quoted message's sender JID (groups need it
+			// to name who was quoted). NULL/'' on old rows and non-replies.
+			quoted_id TEXT,
+			quoted_text TEXT,
+			quoted_sender TEXT,
 			PRIMARY KEY (id, chat_jid),
 			FOREIGN KEY (chat_jid) REFERENCES chats(jid)
+		);
+
+		-- Codexa (reactions): one row per (message, reacting sender) — a
+		-- sender switching emoji overwrites their row, removing it deletes
+		-- the row, so the table always holds the CURRENT chips. The desktop
+		-- aggregates per emoji at read time. PRIMARY KEY (message_id, sender):
+		-- WhatsApp message ids are globally unique, so no chat is needed in
+		-- the key; chat_jid is carried for chat-scoped reads/deletes.
+		CREATE TABLE IF NOT EXISTS reactions (
+			message_id TEXT,
+			chat_jid TEXT,
+			sender TEXT,
+			emoji TEXT,
+			timestamp INTEGER,
+			PRIMARY KEY (message_id, sender)
 		);
 	`)
 	if err != nil {
@@ -271,6 +299,17 @@ func NewMessageStore() (*MessageStore, error) {
 	if _, alterErr := db.Exec(`ALTER TABLE messages ADD COLUMN origin TEXT`); alterErr != nil &&
 		!strings.Contains(strings.ToLower(alterErr.Error()), "duplicate column") {
 		fmt.Printf("warning: could not add origin column: %v\n", alterErr)
+	}
+
+	// Codexa (quotes): same idempotent pattern as `origin` above — an existing
+	// store already has the columns (fresh installs get them from the CREATE
+	// TABLE) and the ALTER simply errors out. Old rows read NULL/'' for the
+	// quote, so a pre-quotes store opens exactly as before.
+	for _, col := range []string{"quoted_id TEXT", "quoted_text TEXT", "quoted_sender TEXT"} {
+		if _, alterErr := db.Exec(fmt.Sprintf(`ALTER TABLE messages ADD COLUMN %s`, col)); alterErr != nil &&
+			!strings.Contains(strings.ToLower(alterErr.Error()), "duplicate column") {
+			fmt.Printf("warning: could not add %s column: %v\n", col, alterErr)
+		}
 	}
 
 	return &MessageStore{db: db}, nil
@@ -294,16 +333,19 @@ func (store *MessageStore) EnsureChat(jid, fallbackName string, ts time.Time) er
 // reply — and the owner's own phone-typed messages would be the only
 // `is_from_me` rows, making the two impossible to tell apart.
 func (store *MessageStore) StoreOwnSend(id, chatJID, sender, content string, ts time.Time,
-	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64, origin string) error {
+	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64, origin string,
+	quotedID, quotedText, quotedSender string) error {
 	if origin == "" {
 		origin = "agent"
 	}
 	_, err := store.db.Exec(
 		`INSERT INTO messages
-		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length, origin)
-		VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(id, chat_jid) DO UPDATE SET content = excluded.content, origin = excluded.origin`,
+		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length, origin, quoted_id, quoted_text, quoted_sender)
+		VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id, chat_jid) DO UPDATE SET content = excluded.content, origin = excluded.origin,
+			quoted_id = excluded.quoted_id, quoted_text = excluded.quoted_text, quoted_sender = excluded.quoted_sender`,
 		id, chatJID, sender, content, ts, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, origin,
+		quotedID, quotedText, quotedSender,
 	)
 	return err
 }
@@ -314,8 +356,59 @@ func (store *MessageStore) UpdateContent(id, chatJID, content string) error {
 	return err
 }
 
+// UpdateQuote replaces the stored quote of a message (an edit that re-quotes or
+// changes the quote). A quote is only written when quotedID is non-empty: the
+// wire does not distinguish "edit removed the quote" from "edit did not carry
+// one", so an empty call must never wipe the quote a live message stored.
+func (store *MessageStore) UpdateQuote(id, chatJID, quotedID, quotedText, quotedSender string) error {
+	if quotedID == "" {
+		return nil
+	}
+	_, err := store.db.Exec(
+		"UPDATE messages SET quoted_id = ?, quoted_text = ?, quoted_sender = ? WHERE id = ? AND chat_jid = ?",
+		quotedID, quotedText, quotedSender, id, chatJID,
+	)
+	return err
+}
+
+// StoreReaction records one sender's CURRENT reaction to a message (upsert by
+// (message_id, sender): switching emoji overwrites the row). Called by the
+// reaction event path and by /api/react for our own reactions.
+func (store *MessageStore) StoreReaction(messageID, chatJID, sender, emoji string, timestamp int64) error {
+	if messageID == "" || sender == "" || emoji == "" {
+		return nil
+	}
+	_, err := store.db.Exec(
+		`INSERT INTO reactions (message_id, chat_jid, sender, emoji, timestamp)
+		 VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT(message_id, sender) DO UPDATE SET
+			emoji = excluded.emoji, timestamp = excluded.timestamp, chat_jid = excluded.chat_jid`,
+		messageID, chatJID, sender, emoji, timestamp,
+	)
+	return err
+}
+
+// DeleteReaction removes one sender's reaction (an empty emoji on the wire is
+// WhatsApp's "reaction removed"). A no-op when no such row exists.
+func (store *MessageStore) DeleteReaction(messageID, chatJID, sender string) error {
+	if messageID == "" || sender == "" {
+		return nil
+	}
+	_, err := store.db.Exec(
+		"DELETE FROM reactions WHERE message_id = ? AND chat_jid = ? AND sender = ?",
+		messageID, chatJID, sender,
+	)
+	return err
+}
+
 // DeleteMessage removes a revoked ("deleted for everyone") message.
 func (store *MessageStore) DeleteMessage(id, chatJID string) error {
+	// A revoked message takes its reactions with it: a chip on a message the
+	// chat no longer shows is stale, and the id must not carry chips forward
+	// if it is ever reused.
+	if _, rerr := store.db.Exec("DELETE FROM reactions WHERE message_id = ? AND chat_jid = ?", id, chatJID); rerr != nil {
+		return rerr
+	}
 	_, err := store.db.Exec("DELETE FROM messages WHERE id = ? AND chat_jid = ?", id, chatJID)
 	return err
 }
@@ -336,7 +429,8 @@ func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time
 
 // Store a message in the database
 func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, timestamp time.Time, isFromMe bool,
-	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64) error {
+	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64,
+	quotedID, quotedText, quotedSender string) error {
 	// Only store if there's actual content or media
 	if content == "" && mediaType == "" {
 		return nil
@@ -350,8 +444,8 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 	// edit applied on top of it.
 	_, err := store.db.Exec(
 		`INSERT INTO messages
-		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length, quoted_id, quoted_text, quoted_sender)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id, chat_jid) DO UPDATE SET
 			sender = excluded.sender,
 			content = CASE WHEN COALESCE(messages.origin, '') != '' AND COALESCE(messages.content, '') != '' THEN messages.content ELSE excluded.content END,
@@ -363,16 +457,53 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 			media_key = excluded.media_key,
 			file_sha256 = excluded.file_sha256,
 			file_enc_sha256 = excluded.file_enc_sha256,
-			file_length = excluded.file_length`,
+			file_length = excluded.file_length,
+			-- A re-delivery that carries no quote must NOT wipe the quote a
+			-- live arrival stored (history sync re-delivers plain rows for
+			-- messages the socket already delivered quoted).
+			quoted_id = CASE WHEN excluded.quoted_id != '' THEN excluded.quoted_id ELSE messages.quoted_id END,
+			quoted_text = CASE WHEN excluded.quoted_id != '' THEN excluded.quoted_text ELSE messages.quoted_text END,
+			quoted_sender = CASE WHEN excluded.quoted_id != '' THEN excluded.quoted_sender ELSE messages.quoted_sender END`,
 		id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
+		quotedID, quotedText, quotedSender,
 	)
 	return err
+}
+
+// Reaction is one sender's current reaction to one message.
+type Reaction struct {
+	MessageID string
+	Sender    string
+	Emoji     string
+	Timestamp int64
+}
+
+// ReactionsForChat returns every stored reaction in one chat, oldest first.
+func (store *MessageStore) ReactionsForChat(chatJID string) ([]Reaction, error) {
+	rows, err := store.db.Query(
+		"SELECT message_id, sender, emoji, timestamp FROM reactions WHERE chat_jid = ? ORDER BY timestamp ASC",
+		chatJID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Reaction
+	for rows.Next() {
+		var r Reaction
+		if err := rows.Scan(&r.MessageID, &r.Sender, &r.Emoji, &r.Timestamp); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, nil
 }
 
 // Get messages from a chat
 func (store *MessageStore) GetMessages(chatJID string, limit int) ([]Message, error) {
 	rows, err := store.db.Query(
-		"SELECT sender, content, timestamp, is_from_me, media_type, filename FROM messages WHERE chat_jid = ? ORDER BY timestamp DESC LIMIT ?",
+		"SELECT id, sender, content, timestamp, is_from_me, media_type, filename, COALESCE(quoted_id, ''), COALESCE(quoted_text, ''), COALESCE(quoted_sender, '') FROM messages WHERE chat_jid = ? ORDER BY timestamp DESC LIMIT ?",
 		chatJID, limit,
 	)
 	if err != nil {
@@ -384,12 +515,29 @@ func (store *MessageStore) GetMessages(chatJID string, limit int) ([]Message, er
 	for rows.Next() {
 		var msg Message
 		var timestamp time.Time
-		err := rows.Scan(&msg.Sender, &msg.Content, &timestamp, &msg.IsFromMe, &msg.MediaType, &msg.Filename)
+		err := rows.Scan(&msg.ID, &msg.Sender, &msg.Content, &timestamp, &msg.IsFromMe, &msg.MediaType, &msg.Filename,
+			&msg.QuotedID, &msg.QuotedText, &msg.QuotedSender)
 		if err != nil {
 			return nil, err
 		}
 		msg.Time = timestamp
 		messages = append(messages, msg)
+	}
+
+	// Attach this chat's stored reactions (a second query, not a join: one
+	// message can carry many reactions and the join would duplicate rows).
+	if len(messages) > 0 {
+		if all, rerr := store.ReactionsForChat(chatJID); rerr == nil {
+			byID := map[string][]Reaction{}
+			for _, r := range all {
+				byID[r.MessageID] = append(byID[r.MessageID], r)
+			}
+			for i := range messages {
+				if rs := byID[messages[i].ID]; len(rs) > 0 {
+					messages[i].Reactions = rs
+				}
+			}
+		}
 	}
 
 	return messages, nil
@@ -484,9 +632,11 @@ func unwrapHistoryMessage(m *waProto.Message) *waProto.Message {
 
 // quotedContext describes the message a reply quotes (WhatsApp "reply to"), so
 // the agent sees WHAT a person is answering instead of a context-free line.
-func quotedContext(msg *waProto.Message) (quotedID string, quotedText string) {
+// The third value is the quoted message's sender JID (ContextInfo.Participant),
+// '' when WhatsApp did not name one — groups need it to say WHO was quoted.
+func quotedContext(msg *waProto.Message) (quotedID string, quotedText string, quotedSender string) {
 	if msg == nil {
-		return "", ""
+		return "", "", ""
 	}
 	var ci *waProto.ContextInfo
 	switch {
@@ -504,7 +654,7 @@ func quotedContext(msg *waProto.Message) (quotedID string, quotedText string) {
 		ci = msg.GetStickerMessage().GetContextInfo()
 	}
 	if ci == nil || ci.GetStanzaID() == "" {
-		return "", ""
+		return "", "", ""
 	}
 	text := extractTextContent(ci.GetQuotedMessage())
 	if text == "" && ci.GetQuotedMessage() != nil {
@@ -512,7 +662,7 @@ func quotedContext(msg *waProto.Message) (quotedID string, quotedText string) {
 			text = "[" + mt + "]"
 		}
 	}
-	return ci.GetStanzaID(), text
+	return ci.GetStanzaID(), text, ci.GetParticipant()
 }
 
 // mentionTokenRe matches an "@<phone number>" token in outgoing text.
@@ -620,6 +770,39 @@ func buildContextInfo(client *whatsmeow.Client, messageStore *MessageStore, chat
 		ci.QuotedMessage = &waProto.Message{Conversation: proto.String(qContent)}
 	}
 	return ci
+}
+
+// quotedForSend reads the quoted message's text + sender for an OWN send, so the
+// stored row carries the quote the bridge actually sent (see StoreOwnSend).
+// The participant resolution mirrors buildContextInfo above; a media-only
+// quoted message reads as "[<kind>]" the same way.
+func quotedForSend(client *whatsmeow.Client, messageStore *MessageStore, chat types.JID, replyTo string) (string, string) {
+	if messageStore == nil || replyTo == "" {
+		return "", ""
+	}
+	var qContent, qSender, qMedia string
+	var qFromMe bool
+	if err := messageStore.db.QueryRow(
+		"SELECT COALESCE(content, ''), COALESCE(sender, ''), is_from_me, COALESCE(media_type, '') FROM messages WHERE id = ? AND chat_jid = ?",
+		replyTo, chat.String(),
+	).Scan(&qContent, &qSender, &qFromMe, &qMedia); err != nil {
+		return "", ""
+	}
+	participant := ""
+	switch {
+	case strings.Contains(qSender, "@"):
+		participant = qSender
+	case qFromMe && client.Store.ID != nil:
+		participant = client.Store.ID.ToNonAD().String()
+	case chat.Server == types.GroupServer && qSender != "":
+		participant = types.JID{User: qSender, Server: types.DefaultUserServer}.String()
+	default:
+		participant = chat.ToNonAD().String()
+	}
+	if qContent == "" && qMedia != "" {
+		qContent = "[" + qMedia + "]"
+	}
+	return qContent, participant
 }
 
 // ffmpegConvert runs ffmpeg to transcode a file, returning the output path.
@@ -927,8 +1110,13 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		if storedMediaType == "sticker" {
 			content = ""
 		}
+		// The quote this send carried (see quotedForSend): an own reply must
+		// store its quote like any other message, or the thread shows it bare
+		// after a restart.
+		quotedText, quotedSender := quotedForSend(client, messageStore, recipientJID, req.ReplyTo)
 		if err := messageStore.StoreOwnSend(sendResp.ID, chatJID, ownUser, content, ts,
-			storedMediaType, storedFilename, storedURL, storedKey, storedSHA, storedEncSHA, storedLen, req.Origin); err != nil {
+			storedMediaType, storedFilename, storedURL, storedKey, storedSHA, storedEncSHA, storedLen, req.Origin,
+			req.ReplyTo, quotedText, quotedSender); err != nil {
 			fmt.Printf("warning: could not record own send %s: %v\n", sendResp.ID, err)
 		}
 	}
@@ -1040,6 +1228,13 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 			case waProto.ProtocolMessage_MESSAGE_EDIT:
 				if edited := extractTextContent(pm.GetEditedMessage()); edited != "" {
 					_ = messageStore.UpdateContent(key.GetID(), chatJID, edited)
+					// An edit can re-quote (or change the quote): keep the stored
+					// quote in step with the text. UpdateQuote is a no-op when
+					// the edit carries no quote, so a quoteless edit never wipes
+					// the quote the live message stored.
+					if qID, qText, qSender := quotedContext(pm.GetEditedMessage()); qID != "" {
+						_ = messageStore.UpdateQuote(key.GetID(), chatJID, qID, qText, qSender)
+					}
 					emitEvent(map[string]interface{}{"type": "message_edit", "id": key.GetID(), "chat_jid": chatJID, "content": edited})
 				}
 			case waProto.ProtocolMessage_REVOKE:
@@ -1052,7 +1247,15 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 
 	// Codexa: reactions are surfaced (not stored as messages) so the workspace can
 	// note "Alice reacted 👍" without mistaking an emoji tap for a new message.
+	// They ARE persisted (StoreReaction / DeleteReaction) before the event goes
+	// out, so the chips survive a restart: an empty emoji is WhatsApp's
+	// "reaction removed". The desktop reads them back with the thread.
 	if rm := msg.Message.GetReactionMessage(); rm != nil {
+		if rm.GetText() == "" {
+			_ = messageStore.DeleteReaction(rm.GetKey().GetID(), chatJID, msg.Info.Sender.String())
+		} else {
+			_ = messageStore.StoreReaction(rm.GetKey().GetID(), chatJID, msg.Info.Sender.String(), rm.GetText(), msg.Info.Timestamp.UnixMilli())
+		}
 		emitEvent(map[string]interface{}{
 			"type":        "reaction",
 			"chat_jid":    chatJID,
@@ -1068,7 +1271,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 
 	// Extract text content
 	content := extractTextContent(msg.Message)
-	quotedID, quotedText := quotedContext(msg.Message)
+	quotedID, quotedText, quotedSender := quotedContext(msg.Message)
 
 	// Extract media info
 	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg.Message)
@@ -1093,6 +1296,9 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		fileSHA256,
 		fileEncSHA256,
 		fileLength,
+		quotedID,
+		quotedText,
+		quotedSender,
 	)
 
 	if err != nil {
@@ -1745,6 +1951,18 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "message": fmt.Sprintf("reaction failed: %v", err)})
 			return
 		}
+		// Persist our own reaction (or its removal) with the store: whatsmeow
+		// does not echo our own reaction back as an event, so without this the
+		// chip would live only in the desktop's live map until a restart.
+		ownSender := ""
+		if client.Store.ID != nil {
+			ownSender = client.Store.ID.ToNonAD().String()
+		}
+		if req.Emoji == "" {
+			_ = messageStore.DeleteReaction(req.MessageID, req.ChatJID, ownSender)
+		} else {
+			_ = messageStore.StoreReaction(req.MessageID, req.ChatJID, ownSender, req.Emoji, time.Now().UnixMilli())
+		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{"success": true, "message": "reacted", "id": resp.ID})
 	})
 
@@ -2226,6 +2444,11 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					continue
 				}
 
+				// A synced reply carries its quote in the inner message's
+				// ContextInfo, like a live one — store it with the row so a
+				// reloaded thread shows the quote above the reply.
+				qID, qText, qSender := quotedContext(msg.Message.Message)
+
 				err = messageStore.StoreMessage(
 					msgID,
 					chatJID,
@@ -2240,6 +2463,9 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					fileSHA256,
 					fileEncSHA256,
 					fileLength,
+					qID,
+					qText,
+					qSender,
 				)
 				if err != nil {
 					logger.Warnf("Failed to store history message: %v", err)

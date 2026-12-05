@@ -545,6 +545,15 @@ export interface ContextState {
   model?: string
   /** When this reading was taken (epoch ms). */
   at: number
+  /**
+   * Session token budget (`limits.sessionTokenBudget`) — the session's
+   * cumulative FRESH-input + output spend vs its ceiling. Present only when a
+   * finite budget applies (absent = unlimited). The meter reads these, and a
+   * restored session hydrates them from the persisted snapshot.
+   */
+  sessionTokensSpent?: number
+  sessionTokenBudget?: number
+  sessionBudgetExhausted?: boolean
 }
 
 /**
@@ -669,6 +678,12 @@ export type AgentEvent = AgentEventOrigin &
       skills: number
       /** ALL tool schemas offered to the model this turn. */
       tools: number
+      /** How many tool schemas this turn offered (the count `tools` is built
+       *  from). Emitted for every run — typed, live-main, live-worker, team
+       *  member — so a run that re-acquired the full catalog is visible here
+       *  in the same place as a typed run's count. Optional so older /
+       *  lightweight emitters stay valid. */
+      toolCount?: number
       /** The MCP-server subset of `tools`. */
       mcp: number
       /** Per-source token cost of the tools offered this turn — lets the owner
@@ -701,6 +716,15 @@ export type AgentEvent = AgentEventOrigin &
        *  gauge means "compaction fires now" (`compactionThreshold` is 85% of this).
        *  Optional so older/lightweight emitters stay valid. */
       usableContext?: number
+      /**
+       * Session token budget (`limits.sessionTokenBudget`) — the session's
+       * cumulative FRESH-input + output spend vs its ceiling, same shape as the
+       * other breakdown figures. Absent when the budget is unlimited. The meter
+       * reads these to show spent vs budget alongside the live-context bar.
+       */
+      sessionTokensSpent?: number
+      sessionTokenBudget?: number
+      sessionBudgetExhausted?: boolean
     }
   // A compaction cycle fired: older turns were folded out of the live window and
   // summarized into the carryover that seeds the ongoing/next session. Emitted
@@ -1446,6 +1470,28 @@ export interface WhatsAppMessage {
   senderJid?: string
   /** Display name captured when the message was written. */
   senderName?: string
+  /**
+   * The message this one quotes (a swipe-right reply), when the bridge
+   * carried a quote reference for it. Persisted: the Go bridge stores the
+   * quote with the message (`messages.quoted_id/quoted_text/quoted_sender`)
+   * and the local `whatsapp_messages` table mirrors it, so a reloaded thread
+   * shows the quote above the reply after a restart. ABSENT on older rows
+   * and on messages that are not replies. The renderer renders the quote
+   * block ONLY when this is present — it never invents a quote (Item 8).
+   * `sender` is the quoted message's sender JID (the durable key — the
+   * bridge re-resolves `senderName` from it at read time, so a renamed
+   * contact does not fossilise the old name into history).
+   */
+  quoted?: { id: string; text?: string; senderName?: string; sender?: string }
+  /**
+   * Reactions on this message (emoji + how many of each), when the bridge
+   * carried them. Persisted: the Go bridge stores one row per (message,
+   * reacting sender) in its `reactions` table and the local
+   * `whatsapp_reactions` table mirrors it, so chips survive a restart.
+   * ABSENT means "no reactions known", not "zero". The renderer renders
+   * chips ONLY for reactions present here (Item 8).
+   */
+  reactions?: Array<{ emoji: string; count: number }>
 }
 
 /** A decrypted, downloaded WhatsApp attachment returned to the renderer for

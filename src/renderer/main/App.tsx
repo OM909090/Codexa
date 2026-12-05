@@ -14,7 +14,8 @@ import {
   Network,
   Blocks,
   MessageCircle,
-  Activity
+  Activity,
+  HelpCircle
 } from 'lucide-react'
 import type { SessionEntry } from '@shared/ipc'
 import { codexa, hasBridge } from './lib/api'
@@ -22,11 +23,16 @@ import { errorText } from './lib/format'
 import { composerSeed } from './lib/composerSeed'
 import { viewFromHash, isViewId, VIEW_TITLE, VIEW_WORKSPACE, WORKSPACE_VIEW, VIEW_EMBEDS_BROWSER, type ViewId } from './lib/routes'
 import { parseSessionWorkspace, type WorkspaceId } from '@shared/types'
-import { useSettings } from './hooks/useSettings'
+import { applyThemePreference, resolveTheme, safeAccent } from './lib/theme'
 import { useVoicePlayback } from './hooks/useVoicePlayback'
 import { useBackgroundActivity } from './hooks/useBackgroundActivity'
 import { useClipWatch } from './hooks/useClipWatch'
 import { useBootGate } from './hooks/useBootGate'
+// Pre-existing gap, fixed while wiring shortcut remapping (which needs live
+// settings here): App used useSettings() but never imported it, so the file
+// did not compile. No build/typecheck has ever been run on this copy, which
+// is how it slipped through.
+import { useSettings } from './hooks/useSettings'
 import { TooltipProvider } from './components/Tooltip'
 import { Titlebar } from './components/Titlebar'
 import { Sidebar } from './components/Sidebar'
@@ -35,6 +41,12 @@ import { CommandPalette, type Command } from './components/CommandPalette'
 import { ApprovalProvider } from './hooks/useApprovals'
 import { ImageViewer } from './components/ImageViewer'
 import { AskModal } from './components/AskModal'
+import { Modal } from './components/Modal'
+import { Button } from './components/Button'
+import { displayTitle, mergeBackendMeta, SESSION_META_CHANGED_EVENT, useSessionMeta } from './lib/sessionMeta'
+import { focusSessionSearch } from './lib/sessionSearch'
+import { effectiveShortcut, formatShortcutById, isEditableTarget } from './lib/shortcuts'
+import { HelpModal } from './components/HelpModal'
 import { Dashboard } from './views/Dashboard'
 import { Settings } from './views/Settings'
 import { CodeWorkspace } from './views/CodeWorkspace'
@@ -59,26 +71,6 @@ import './App.css'
  */
 const PERSISTENT_VIEWS: readonly ViewId[] = ['dashboard', 'code', 'telegram', 'whatsapp']
 
-/** The default accent, used when the stored value is not a plain hex colour. */
-const DEFAULT_ACCENT = '#EDEDF0'
-
-/**
- * The accent colour, or {@link DEFAULT_ACCENT} when the stored value is not a
- * literal hex colour.
- *
- * `appearance.accent` is a free-form `z.string()` in the settings schema, and its
- * value is written into a CSS custom property that every themed rule reads. An
- * allowlist is the only safe shape here: 3-, 4-, 6- or 8-digit hex covers every
- * colour the picker can produce, and rejects `url()`, `image-set()`,
- * `var(--something-else)` and `attr()` — the forms that turn a colour preference
- * into a network request or a value-substitution trick.
- */
-function safeAccent(value: unknown): string {
-  return typeof value === 'string' && /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(value.trim())
-    ? value.trim()
-    : DEFAULT_ACCENT
-}
-
 // The view to boot into. An explicit hash (a deep link, or an in-app reload that
 // preserved the URL) always wins; on a COLD boot the URL carries no hash, so we
 // fall back to the last view we persisted — this is what makes a restart resume
@@ -97,7 +89,13 @@ export function App() {
   const [view, setView] = useState<ViewId>(initialView)
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem('cdx.sidebar.collapsed') === '1')
   const [paletteOpen, setPaletteOpen] = useState(false)
+  const [helpOpen, setHelpOpen] = useState(false)
   const [sessions, setSessions] = useState<SessionEntry[]>([])
+  // Local-only session metadata (pin/archive/rename) — single owner; passed
+  // down to Sidebar and Dashboard so both lists agree (see sessionMeta.ts).
+  const [sessionMeta, updateSessionMeta] = useSessionMeta()
+  // Delete confirmation (shared Modal) — replaces the old window.confirm().
+  const [pendingDelete, setPendingDelete] = useState<SessionEntry | null>(null)
   // Tool-approval state now lives in <ApprovalProvider> and renders INLINE in
   // the agent session (MessageList) instead of a screen-covering modal.
   // Keep each PERSISTENT workspace view mounted once visited (see
@@ -190,15 +188,30 @@ export function App() {
   }, [])
 
   // Auto-collapse the global Codexa sidebar when entering the Code IDE so
-  // 100% of viewport width goes to code and agent; preserve the user's manual
-  // toggle so they can expand the sidebar anytime while in Code.
+  // 100% of viewport width goes to code and agent, and restore it on exit.
+  // This used to be split across App (collapse on entry) and Sidebar
+  // (restore on exit): child effects run before parent effects, so the two
+  // halves were order-dependent and could double-toggle. It now lives here,
+  // in the single owner of `collapsed`. Entering Code remembers whether the
+  // sidebar was expanded; leaving Code re-expands it only if this effect
+  // collapsed it and the user has not since expanded it manually (a manual
+  // expand inside Code sets collapsed=false, so the exit branch no-ops).
+  // The prev-view ref makes each transition fire exactly once, so StrictMode's
+  // double effect invocation cannot double-toggle. It starts null so a cold
+  // boot that resumes on Code still auto-collapses, as before.
   const prevSidebarViewRef = useRef<ViewId | null>(null)
+  const codeAutoCollapsedRef = useRef(false)
   useEffect(() => {
-    if (view === 'code' && prevSidebarViewRef.current !== 'code') {
-      setCollapsed(true)
+    const prev = prevSidebarViewRef.current
+    if (view === 'code' && prev !== 'code') {
+      codeAutoCollapsedRef.current = !collapsed
+      if (!collapsed) setCollapsed(true)
+    } else if (view !== 'code' && prev === 'code') {
+      if (codeAutoCollapsedRef.current && collapsed) setCollapsed(false)
+      codeAutoCollapsedRef.current = false
     }
     prevSidebarViewRef.current = view
-  }, [view])
+  }, [view, collapsed])
 
   // Persist collapse state.
   useEffect(() => {
@@ -229,10 +242,13 @@ export function App() {
     void codexa.logClient('route', 'change', { view }).catch(() => undefined)
   }, [view])
 
-  // Apply accent + reduced motion from settings.
+  // Apply theme + accent + reduced motion from settings. The theme is also
+  // mirrored to localStorage (lib/theme.ts) so main.tsx can apply it before
+  // settings load on the next boot, avoiding a dark flash for Light users.
   useEffect(() => {
     if (!settings) return
     const r = document.documentElement
+    const theme = applyThemePreference(settings.appearance.theme ?? 'dark')
     // VALIDATE the accent before it becomes a CSS value. `setProperty` refuses a
     // value containing `;`, so this is not a stylesheet-injection hole — but the
     // setting is a free-form `z.string()`, and an unvalidated custom property is
@@ -240,27 +256,63 @@ export function App() {
     // `url(https://tracker/x)` or an `image-set(...)` would be honoured by the
     // properties that accept an image, turning a colour preference into an
     // outbound request. An accent is six hex digits; anything else falls back.
-    r.style.setProperty('--cdx-accent', safeAccent(settings.appearance.accent))
+    r.style.setProperty('--cdx-accent', safeAccent(settings.appearance.accent, theme))
     r.classList.toggle('cdx-reduced-motion', settings.appearance.reducedMotion)
+  }, [settings])
+
+  // 'System' theme follows the OS: re-resolve (and re-apply the accent,
+  // which is theme-aware for the default) when prefers-color-scheme flips.
+  useEffect(() => {
+    if (!settings || settings.appearance.theme !== 'system') return
+    const mq = window.matchMedia('(prefers-color-scheme: light)')
+    const onChange = (): void => {
+      const theme = resolveTheme('system')
+      document.documentElement.dataset.theme = theme
+      document.documentElement.style.setProperty(
+        '--cdx-accent',
+        safeAccent(settings.appearance.accent, theme)
+      )
+    }
+    mq.addEventListener('change', onChange)
+    // Apply once in case the OS changed between the settings effect and here.
+    onChange()
+    return () => mq.removeEventListener('change', onChange)
   }, [settings])
 
   // Load sessions for sidebar; refresh on creation.
   useEffect(() => {
     if (!hasBridge) return
     let alive = true
-    const refresh = () => codexa.listSessions(50).then((s) => alive && setSessions(s))
+    // 200, not 50: the sidebar is the main session list, and the Dashboard
+    // can load more from disk on demand — the sidebar should not silently
+    // drop everything past the 50 most recent.
+    const refresh = () => codexa.listSessions(200).then((s) => alive && setSessions(s))
     void refresh()
     const unsubCreated = codexa.onSessionCreated(() => void refresh())
     // Refresh on ANY deletion (this window, another window, or a backend cascade
     // like deleting a master that removes its child sessions), so the sidebar
     // never shows a session that no longer exists.
     const unsubDeleted = codexa.onSessionDeleted(() => void refresh())
+    // Refresh when a session's durable metadata changed (a rename/pin/archive
+    // landed in the backend via useSessionMeta): the merged view below gives
+    // backend fields precedence, so the list must re-fetch to show them.
+    const onMetaChanged = () => void refresh()
+    window.addEventListener(SESSION_META_CHANGED_EVENT, onMetaChanged)
     return () => {
       alive = false
       unsubCreated()
       unsubDeleted()
+      window.removeEventListener(SESSION_META_CHANGED_EVENT, onMetaChanged)
     }
   }, [])
+
+  // Durable backend metadata (schema v42) overlaid onto the local fallback
+  // map, so the sidebar shows renames/pins made anywhere — this is the map
+  // both lists read (see sessionMeta.ts).
+  const effectiveSessionMeta = useMemo(
+    () => mergeBackendMeta(sessions, sessionMeta),
+    [sessions, sessionMeta]
+  )
 
   // (Tool-approval subscription + resolution now live in <ApprovalProvider>.)
 
@@ -328,11 +380,26 @@ export function App() {
     })
   }, [navigate, view])
 
-  // Global keyboard shortcuts.
+  // Global keyboard shortcuts. All definitions live in lib/shortcuts.ts —
+  // the Help view reads the same list, so what is shown is what works.
+  // Shortcuts must NOT fire while typing in an input, textarea, or
+  // contentEditable element, except the palette toggle, which is the way to
+  // get out of a text field into the palette. The palette binding is
+  // REMAPPABLE (settings.shortcuts.palette, default Ctrl/Cmd+K): the toggle
+  // and its typing-guard exemption both follow the remapped key, not 'k'.
+  // Escape is not handled here: each dialog/palette/drawer closes itself on Escape.
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey
-      if (mod && e.key.toLowerCase() === 'k') {
+      const key = e.key.toLowerCase()
+      // The effective palette binding: the stored remap when one exists, else
+      // the built-in Ctrl/Cmd+K. An empty key disables the shortcut (no key
+      // ever equals ''), so the guard below falls back to blocking while typing.
+      const palette = effectiveShortcut('palette', settings?.shortcuts)
+      const palettePressed =
+        palette.key !== '' && (palette.mod ? mod : !mod) && key === palette.key
+      if (isEditableTarget(e.target) && !palettePressed) return
+      if (palettePressed) {
         e.preventDefault()
         setPaletteOpen((v) => !v)
       } else if (mod && e.key === ',') {
@@ -363,8 +430,11 @@ export function App() {
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
+    // The palette binding primitives are deps (not the whole settings object,
+    // whose identity changes on every save): the listener must re-register
+    // when the remap changes, or the closure keeps the first-loaded binding.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [navigate])
+  }, [navigate, settings?.shortcuts?.palette?.key, settings?.shortcuts?.palette?.mod])
   // Views (e.g. the Code workspace's activity rail) can request Settings
   // without importing the router — one global event, handled here.
   useEffect(() => {
@@ -389,17 +459,23 @@ export function App() {
 
   const deleteSession = useCallback((id: string) => {
     if (!hasBridge) return
-    // Confirm — deletion is irreversible for the transcript (the knowledge graph
-    // keeps what was learned; the backend maps it into the KB before removing).
-    const ok = window.confirm(
-      'Delete this session?\n\nIts content is saved to the knowledge graph first, then the transcript is permanently removed.'
-    )
-    if (!ok) return
+    // Confirm in the shared Modal (not window.confirm): the modal says what
+    // will be deleted, and deletion is irreversible for the transcript (the
+    // knowledge graph keeps what was learned; the backend maps it into the
+    // KB before removing). The actual delete runs from the modal's confirm.
+    const entry = sessions.find((s) => s.id === id)
+    setPendingDelete(entry ?? { id, title: id, workspace: 'assistant', createdAt: 0 })
+  }, [sessions])
+
+  const confirmDeleteSession = useCallback(() => {
+    if (!pendingDelete || !hasBridge) return
+    const id = pendingDelete.id
+    setPendingDelete(null)
     void codexa
       .deleteSession(id)
-      .then(() => codexa.listSessions(50).then((s) => setSessions(s)))
+      .then(() => codexa.listSessions(200).then((s) => setSessions(s)))
       .catch(() => pushToast('Failed to delete session', 'error'))
-  }, [])
+  }, [pendingDelete])
 
   // ⌘N held down (key repeat) or a double click used to create one empty
   // session per event; one request at a time.
@@ -475,20 +551,27 @@ export function App() {
 
   const commands = useMemo<Command[]>(
     () => [
-      { id: 'go-dashboard', label: 'Go to Dashboard', category: 'navigation', icon: LayoutDashboard, shortcut: '⌘1', action: () => navigate('dashboard') },
-      { id: 'go-code', label: 'Go to Code', category: 'navigation', icon: Code2, shortcut: '⌘2', action: () => navigate('code') },
-      { id: 'go-browser', label: 'Go to Browser', category: 'navigation', icon: Globe, shortcut: '⌘3', action: () => navigate('browser') },
-      { id: 'go-telegram', label: 'Go to Telegram', category: 'navigation', icon: Send, shortcut: '⌘4', action: () => navigate('telegram') },
-      { id: 'go-whatsapp', label: 'Go to WhatsApp', category: 'navigation', icon: MessageCircle, shortcut: '⌘5', action: () => navigate('whatsapp') },
-      { id: 'go-knowledge', label: 'Go to Knowledge', category: 'navigation', icon: Network, shortcut: '⌘6', action: () => navigate('knowledge') },
+      { id: 'go-dashboard', label: 'Go to Dashboard', category: 'navigation', icon: LayoutDashboard, shortcut: formatShortcutById('dashboard'), action: () => navigate('dashboard') },
+      { id: 'go-code', label: 'Go to Code', category: 'navigation', icon: Code2, shortcut: formatShortcutById('code'), action: () => navigate('code') },
+      { id: 'go-browser', label: 'Go to Browser', category: 'navigation', icon: Globe, shortcut: formatShortcutById('browser'), action: () => navigate('browser') },
+      { id: 'go-telegram', label: 'Go to Telegram', category: 'navigation', icon: Send, shortcut: formatShortcutById('telegram'), action: () => navigate('telegram') },
+      { id: 'go-whatsapp', label: 'Go to WhatsApp', category: 'navigation', icon: MessageCircle, shortcut: formatShortcutById('whatsapp'), action: () => navigate('whatsapp') },
+      { id: 'go-knowledge', label: 'Go to Knowledge', category: 'navigation', icon: Network, shortcut: formatShortcutById('knowledge'), action: () => navigate('knowledge') },
       { id: 'go-controlroom', label: 'Go to Control Room', category: 'navigation', icon: Activity, action: () => navigate('controlroom') },
       { id: 'go-marketplace', label: 'Go to Marketplace', category: 'navigation', icon: Blocks, action: () => navigate('marketplace') },
-      { id: 'go-settings', label: 'Go to Settings', category: 'navigation', icon: SettingsIcon, shortcut: '⌘,', action: () => navigate('settings') },
-      { id: 'new-task', label: 'New Task', category: 'actions', icon: Plus, shortcut: '⌘N', action: () => void newTask() },
+      { id: 'go-settings', label: 'Go to Settings', category: 'navigation', icon: SettingsIcon, shortcut: formatShortcutById('settings'), action: () => navigate('settings') },
+      { id: 'new-task', label: 'New Task', category: 'actions', icon: Plus, shortcut: formatShortcutById('new-task'), action: () => void newTask() },
+      { id: 'help', label: 'View keyboard shortcuts', description: 'Open Help', category: 'settings', icon: HelpCircle, keywords: ['help', 'shortcuts', 'keys', 'keyboard'], action: () => setHelpOpen(true) },
       { id: 'island', label: 'Minimize to Island', category: 'actions', icon: PanelTop, action: () => void codexa.windowControl('to-island') },
       { id: 'screenshot', label: 'Take a screenshot', category: 'tools', icon: Camera, keywords: ['capture', 'screen'], action: () => sendFreeText('Take a screenshot of my desktop') },
       { id: 'websearch', label: 'Search the web', category: 'tools', icon: Globe, keywords: ['browse'], action: startWebSearch },
-      { id: 'find-sessions', label: 'Search sessions', category: 'navigation', icon: SearchIcon, action: () => navigate('dashboard') }
+      { id: 'find-sessions', label: 'Search sessions', category: 'navigation', icon: SearchIcon, keywords: ['sessions', 'history', 'find'], action: () => {
+        navigate('dashboard')
+        // Actually focus the search input (and run the query) — the old
+        // command only navigated to the Dashboard and left the user to find
+        // the search box in the right rail themselves.
+        window.setTimeout(() => focusSessionSearch(), 60)
+      } }
     ],
     [navigate, newTask, sendFreeText, startWebSearch]
   )
@@ -510,10 +593,11 @@ export function App() {
           collapsed={collapsed}
           sessions={sessions}
           activeSessionId={activeSessionId}
+          sessionMeta={effectiveSessionMeta}
           onNavigate={navigate}
           onToggleCollapse={() => setCollapsed((v) => !v)}
           onNewTask={() => void newTask()}
-          onOpenSearch={() => setPaletteOpen(true)}
+          onOpenHelp={() => setHelpOpen(true)}
           onRestoreSession={restoreSession}
           onDeleteSession={deleteSession}
           onOpenIsland={() => void codexa.windowControl('to-island')}
@@ -535,7 +619,7 @@ export function App() {
                 style={{ display: view === v ? 'contents' : 'none' }}
                 aria-hidden={view !== v}
               >
-                {v === 'dashboard' && <Dashboard />}
+                {v === 'dashboard' && <Dashboard sessionMeta={effectiveSessionMeta} onSessionMetaChange={updateSessionMeta} />}
                 {v === 'code' && <CodeWorkspace />}
                 {v === 'telegram' && <TelegramView />}
                 {v === 'whatsapp' && <WhatsAppView />}
@@ -557,6 +641,29 @@ export function App() {
         commands={commands}
         onFreeText={sendFreeText}
       />
+      <HelpModal open={helpOpen} onClose={() => setHelpOpen(false)} paletteBinding={settings?.shortcuts?.palette} />
+      <Modal
+        open={pendingDelete !== null}
+        onClose={() => setPendingDelete(null)}
+        title="Delete session?"
+        description={
+          pendingDelete
+            ? `Delete “${displayTitle(pendingDelete, effectiveSessionMeta)}”? Its content is saved to the knowledge graph first, then the transcript is permanently removed.`
+            : undefined
+        }
+        footer={
+          <>
+            <Button variant="ghost" size="sm" onClick={() => setPendingDelete(null)}>
+              Cancel
+            </Button>
+            <Button variant="danger" size="sm" onClick={confirmDeleteSession}>
+              Delete session
+            </Button>
+          </>
+        }
+      >
+        <p>This cannot be undone.</p>
+      </Modal>
       <ImageViewer />
       <ToastContainer />
       <AskModal />

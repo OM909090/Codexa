@@ -172,6 +172,108 @@ export function createFileTools(
     return seenRevisions.get(`${scopeKeyOf(input)}\u0000${canonicalRel(rel)}`)
   }
 
+  /**
+   * Per-run READ cache (result/file caching, audit R2).
+   *
+   * Key: `${taskId}\0${scope}\0${canonicalRel(path)}` — scoped to ONE run
+   * (the orchestrator injects `__taskId` per run, and `__step` per step), never
+   * shared across runs or sessions. The file tools are constructed once per
+   * process (see `createBuiltinTools`), so the taskId is what makes this
+   * per-run rather than process-global — the same scoping idea as the
+   * orchestrator's per-memKey `toolGroups` map.
+   *
+   * Value: the revision the file had when it was last read in this run, the
+   * step that read it, and the stat (size + mtimeMs) the read observed. The
+   * cache never stores CONTENT — only revision/step/stat — so it cannot serve
+   * stale bytes, only the note that the content the model already holds is
+   * still current.
+   *
+   * A repeat FULL read (no offset/limit) in the same run returns a one-line
+   * "unchanged since step N" note instead of re-reading disk and re-sending
+   * the content — but ONLY when all three agree:
+   *   1. an entry exists for this run/scope/path;
+   *   2. the revision in `seenRevisions` still equals the entry's revision
+   *      (any write/edit in this run bumps it via `recordRevision`, so a
+   *      write invalidates the entry);
+   *   3. the file's current size + mtimeMs still equal the entry's (an
+   *      external writer changing the file invalidates it).
+   *
+   * The revision is a content hash, so it cannot be observed without reading —
+   * the stat is the cheap pre-check that makes "do not re-read" possible, and
+   * the revision is the identity that makes it safe. Any doubt re-reads:
+   * unknown revision, missing taskId/step, ranged read, stat mismatch, or
+   * revision mismatch all fall through to a fresh disk read. Ranged reads
+   * never populate the cache either: a slice is not the full content, so a
+   * later full read must not answer "unchanged" for content the model only
+   * ever saw in part.
+   */
+  interface ReadCacheEntry {
+    revision: string
+    step: number
+    size: number
+    mtimeMs: number
+  }
+  const readCache = new Map<string, ReadCacheEntry>()
+  const MAX_READ_CACHE_ENTRIES = 1000
+
+  function readCacheKey(taskId: string, scope: string, rel: string): string {
+    return `${taskId}\u0000${scope}\u0000${canonicalRel(rel)}`
+  }
+
+  function taskIdOf(input: Record<string, unknown> | undefined): string | undefined {
+    const t = input?.__taskId
+    return typeof t === 'string' && t ? t : undefined
+  }
+
+  function stepOf(input: Record<string, unknown> | undefined): number | undefined {
+    const s = input?.__step
+    return typeof s === 'number' && Number.isFinite(s) && s > 0 ? Math.floor(s) : undefined
+  }
+
+  /** The one-line "unchanged since step N" note, or null to re-read disk. */
+  function unchangedSince(
+    input: Record<string, unknown> | undefined,
+    rel: unknown,
+    stat: { size: number; mtimeMs: number }
+  ): string | null {
+    if (typeof rel !== 'string' || !rel) return null
+    const taskId = taskIdOf(input)
+    if (!taskId) return null
+    const scope = scopeKeyOf(input)
+    const entry = readCache.get(readCacheKey(taskId, scope, rel))
+    if (!entry) return null
+    // The revision the agent last saw for this path (read or write). Unknown
+    // ⇒ re-read: the fail-safe direction is always a fresh read, never a guess.
+    const currentRevision = seenRevisions.get(`${scope}\u0000${canonicalRel(rel)}`)
+    if (!currentRevision || currentRevision !== entry.revision) return null
+    if (stat.size !== entry.size || stat.mtimeMs !== entry.mtimeMs) return null
+    return `[unchanged since step ${entry.step}] "${rel}" (revision ${entry.revision}) — content already in this conversation; use the earlier read, or re-read with offset/limit for a specific range.`
+  }
+
+  /** Record a full read in the run's cache (called after `recordRevision`,
+   *  so the revision stored here is the one just read). */
+  function recordReadCache(
+    input: Record<string, unknown> | undefined,
+    rel: unknown,
+    stat: { size: number; mtimeMs: number }
+  ): void {
+    if (typeof rel !== 'string' || !rel) return
+    const taskId = taskIdOf(input)
+    const step = stepOf(input)
+    if (!taskId || step === undefined) return
+    const scope = scopeKeyOf(input)
+    const revision = seenRevisions.get(`${scope}\u0000${canonicalRel(rel)}`)
+    if (!revision) return
+    const key = readCacheKey(taskId, scope, rel)
+    readCache.delete(key)
+    readCache.set(key, { revision, step, size: stat.size, mtimeMs: stat.mtimeMs })
+    while (readCache.size > MAX_READ_CACHE_ENTRIES) {
+      const oldest = readCache.keys().next()
+      if (oldest.done) break
+      readCache.delete(oldest.value)
+    }
+  }
+
   function canonicalRel(rel: string): string {
     const unified = expandHomePath(rel).replace(/\\/g, '/')
     const segments: string[] = []
@@ -321,9 +423,18 @@ export function createFileTools(
     if (stat.size > MAX_READ_BYTES) {
       throw new Error(`file "${String(rel)}" is too large (${stat.size} bytes, max ${MAX_READ_BYTES}). Read a line range with offset/limit instead of the whole file.`)
     }
+    const hasRange = (typeof offset === 'number' && offset > 0) || (typeof limit === 'number' && limit > 0)
+    // Repeat FULL read in the same run, file provably unchanged since the last
+    // read: answer with the one-line note instead of re-reading disk and
+    // re-sending the content. Ranged reads always re-read — the note cannot
+    // stand in for a slice the model has not seen yet.
+    if (!hasRange) {
+      const unchanged = unchangedSince(input, rel, stat)
+      if (unchanged) return unchanged
+    }
     const content = await fs.readFile(target, 'utf8')
     recordRevision(scopeKeyOf(input), rel, content)
-    const hasRange = (typeof offset === 'number' && offset > 0) || (typeof limit === 'number' && limit > 0)
+    if (!hasRange) recordReadCache(input, rel, stat)
     if (!hasRange) return content
     const lines = content.split('\n')
     const start = Math.max(0, (offset && offset > 0 ? offset : 1) - 1)

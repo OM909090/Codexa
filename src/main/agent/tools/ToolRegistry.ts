@@ -108,6 +108,11 @@ export class ToolRegistry implements IToolRegistry {
    * groups. When `ownerPrivileged` is true on `whatsapp` (e.g. `whatsapp#wa-master`
    * or an owner-driven relay), full owner tools (`write_file`, `edit_file`,
    * `run_command`, `spawn_subagents`, etc.) are exposed alongside WhatsApp tools.
+   *
+   * `activeGroups` omitted ⇒ the FULL catalog. That is for catalog ENUMERATION
+   * only (the live capability manifest, the Code Mode tool index, the
+   * `load_tools` menu) — no production RUN offers tools this way; the
+   * Orchestrator always passes an explicit set (see `activeGroupsFor`).
    */
   listFor(
     workspace: WorkspaceId,

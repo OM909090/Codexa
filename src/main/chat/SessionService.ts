@@ -468,6 +468,52 @@ export class SessionService implements ISessionService {
   }
 
   /**
+   * Durable rename / pin / archive (schema v42). Each writes the store (when
+   * one is wired) AND the in-memory record, so the live status and a re-list
+   * agree. The stored `title` is NEVER rewritten by a rename — only the
+   * display override (`custom_title`) — and an empty title clears the
+   * override so the stored title shows again. A store write that throws is
+   * caught (same fail-loud-but-never-cascade contract as `persistMessage`):
+   * the in-memory record still carries the change for this process, and the
+   * renderer falls back to its local metadata on the next list. Unknown
+   * sessions are a no-op (the store UPDATE matches no row; the record lookup
+   * misses), matching `deleteSession`'s tolerance.
+   */
+  renameSession(sessionId: string, title: string): void {
+    const customTitle = typeof title === 'string' && title.trim() ? title.trim() : null
+    const rec = this.records.get(sessionId)
+    if (rec) {
+      if (customTitle) rec.entry.customTitle = customTitle
+      else delete rec.entry.customTitle
+    }
+    try {
+      this.store?.renameSession?.(sessionId, customTitle)
+    } catch (err) {
+      log.warn('renameSession store write failed', sessionId, err)
+    }
+  }
+
+  setSessionPinned(sessionId: string, pinned: boolean): void {
+    const rec = this.records.get(sessionId)
+    if (rec) rec.entry.pinned = pinned
+    try {
+      this.store?.setSessionPinned?.(sessionId, pinned)
+    } catch (err) {
+      log.warn('setSessionPinned store write failed', sessionId, err)
+    }
+  }
+
+  setSessionArchived(sessionId: string, archived: boolean): void {
+    const rec = this.records.get(sessionId)
+    if (rec) rec.entry.archived = archived
+    try {
+      this.store?.setSessionArchived?.(sessionId, archived)
+    } catch (err) {
+      log.warn('setSessionArchived store write failed', sessionId, err)
+    }
+  }
+
+  /**
    * Clear a session's transcript (all messages) while KEEPING the session row
    * and its conversation binding. This is how a reused single-session channel
    * (Telegram `/new`) rolls to a fresh conversation WITHOUT spawning a new
@@ -524,8 +570,10 @@ export class SessionService implements ISessionService {
     // (the surviving prefix remains safely persisted in the store).
     this.journal?.clear(sessionId)
     // Rebuild every open timeline to the surviving prefix (same event the manual
-    // restore + boot hydrate use).
-    this.bus.emit('session:history', sessionId, [...surviving])
+    // restore + boot hydrate use). The reason matters: a normal restore MERGES
+    // persisted rows with the live cache, while a revert must REPLACE it — else
+    // the reverted turn survives in memory and reappears in the chat.
+    this.bus.emit('session:history', sessionId, [...surviving], 'revert')
     log.info('truncated session transcript', { sessionId, keep, removed: removeCount })
     return surviving
   }

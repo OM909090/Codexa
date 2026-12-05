@@ -127,11 +127,16 @@ export function reduceAgentEvent(
     case 'started':
       task.title = e.title || task.title
       task.status = 'running'
+      // Live turn start time — the only wall-clock time a live turn has
+      // (events carry no timestamp). Guarded so a StrictMode double-invoke
+      // keeps the first stamp instead of minting a second one.
+      if (task.createdAt === undefined) task.createdAt = Date.now()
       if (e.conversationId) task.conversationId = e.conversationId
       break
 
     case 'user_message':
       task.userText = e.text
+      if (task.createdAt === undefined) task.createdAt = Date.now()
       if (e.source) task.source = e.source
       if (e.images && e.images.length > 0) task.userImages = e.images
       break
@@ -257,6 +262,9 @@ export function reduceAgentEvent(
         outputTokens: task.usage.outputTokens + e.outputTokens,
         costUsd: task.usage.costUsd + (e.costUsd ?? 0)
       }
+      // The resolved model id for this turn — the only place the live
+      // timeline learns it. Restored turns have no model to show.
+      if (e.model) task.model = e.model
       break
 
     case 'notice': {

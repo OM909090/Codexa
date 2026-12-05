@@ -37,6 +37,15 @@ export function NotificationBell() {
     }
   }, [])
 
+  const closeMenu = useCallback((returnFocus = false): void => {
+    setOpen(false)
+    if (returnFocus) {
+      // Focus return: the menu unmounts on close, so focus the bell after
+      // this tick instead of stranding focus on <body>.
+      window.setTimeout(() => btnRef.current?.focus(), 0)
+    }
+  }, [])
+
   useEffect(() => {
     if (!open) return
     setMenuPos(calcPos())
@@ -45,11 +54,27 @@ export function NotificationBell() {
         btnRef.current && !btnRef.current.contains(e.target as Node) &&
         menuRef.current && !menuRef.current.contains(e.target as Node)
       ) {
+        // Outside click: the user clicked elsewhere on purpose, so do not
+        // yank focus back to the bell.
         setOpen(false)
       }
     }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false)
+      if (e.key === 'Escape') closeMenu(true)
+      else if (e.key === 'Tab') {
+        // Close on Tab-out: after the tab lands, check whether focus is
+        // still inside the menu (or on the bell). If not, close and return
+        // focus to the bell.
+        window.setTimeout(() => {
+          const active = document.activeElement
+          if (
+            menuRef.current && !menuRef.current.contains(active) &&
+            btnRef.current !== active
+          ) {
+            closeMenu(true)
+          }
+        }, 0)
+      }
     }
     const onResize = () => setMenuPos(calcPos())
     window.addEventListener('mousedown', onDown)
@@ -60,14 +85,15 @@ export function NotificationBell() {
       window.removeEventListener('keydown', onKey)
       window.removeEventListener('resize', onResize)
     }
-  }, [open, calcPos])
+  }, [open, calcPos, closeMenu])
 
   const toggle = () => {
-    setOpen((v) => {
-      const next = !v
-      if (next) markAllRead()
-      return next
-    })
+    if (open) {
+      closeMenu(true)
+      return
+    }
+    markAllRead()
+    setOpen(true)
   }
 
   return (
@@ -80,6 +106,8 @@ export function NotificationBell() {
           onClick={toggle}
           aria-label="Notifications"
           aria-expanded={open}
+          aria-haspopup="menu"
+          aria-controls="cdx-notif-menu"
         >
           <Bell size={14} />
           {unreadCount > 0 && (
@@ -91,7 +119,7 @@ export function NotificationBell() {
       </Tooltip>
 
       {open && createPortal(
-        <div className="cdx-notif__menu" role="dialog" aria-label="Notifications" style={menuPos} ref={menuRef}>
+        <div id="cdx-notif-menu" className="cdx-notif__menu" role="menu" aria-label="Notifications" style={menuPos} ref={menuRef}>
           <div className="cdx-notif__head">
             <span className="cdx-notif__title">Notifications</span>
             {history.length > 0 && (

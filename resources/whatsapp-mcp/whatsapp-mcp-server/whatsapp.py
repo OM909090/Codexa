@@ -16,6 +16,11 @@ MESSAGES_DB_PATH = os.environ.get(
 )
 WHATSAPP_API_BASE_URL = os.environ.get("WHATSAPP_API_BASE_URL", "http://localhost:8080/api")
 
+# Every bridge request carries a timeout (60s, matching the download timeouts
+# elsewhere in the stack): without one, a wedged bridge hangs the MCP call
+# forever instead of failing.
+REQUEST_TIMEOUT_S = 60
+
 @dataclass
 class Message:
     timestamp: datetime
@@ -640,7 +645,7 @@ def send_message(recipient: str, message: str) -> Tuple[bool, str]:
             "message": message,
         }
         
-        response = requests.post(url, json=payload)
+        response = requests.post(url, json=payload, timeout=REQUEST_TIMEOUT_S)
         
         # Check if the request was successful
         if response.status_code == 200:
@@ -674,7 +679,7 @@ def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:
             "media_path": media_path
         }
         
-        response = requests.post(url, json=payload)
+        response = requests.post(url, json=payload, timeout=REQUEST_TIMEOUT_S)
         
         # Check if the request was successful
         if response.status_code == 200:
@@ -714,7 +719,7 @@ def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
             "media_path": media_path
         }
         
-        response = requests.post(url, json=payload)
+        response = requests.post(url, json=payload, timeout=REQUEST_TIMEOUT_S)
         
         # Check if the request was successful
         if response.status_code == 200:
@@ -747,7 +752,7 @@ def download_media(message_id: str, chat_jid: str) -> Optional[str]:
             "chat_jid": chat_jid
         }
         
-        response = requests.post(url, json=payload)
+        response = requests.post(url, json=payload, timeout=REQUEST_TIMEOUT_S)
         
         if response.status_code == 200:
             result = response.json()

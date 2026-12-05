@@ -26,9 +26,15 @@ interface ModalProps {
   children: ReactNode
   footer?: ReactNode
   size?: 'sm' | 'md' | 'lg'
+  /** Accessible name used when no visible title is provided. */
+  ariaLabel?: string
 }
 
-export function Modal({ open, onClose, title, description, children, footer, size = 'md' }: ModalProps) {
+export function Modal({ open, onClose, title, description, children, footer, size = 'md', ariaLabel }: ModalProps) {
+  // A meaningful name for untitled dialogs: an explicit label wins, then a
+  // string title, otherwise a generic-but-honest fallback. Callers that open
+  // a Modal without a title should pass ariaLabel for a specific name.
+  const fallbackName = ariaLabel ?? (typeof title === 'string' ? title : 'Dialog')
   return (
     <Dialog.Root open={open} onOpenChange={(o) => !o && onClose()}>
       <AnimatePresence>
@@ -43,7 +49,11 @@ export function Modal({ open, onClose, title, description, children, footer, siz
                 transition={TRANSITION_FAST}
               />
             </Dialog.Overlay>
-            <Dialog.Content asChild aria-describedby={undefined}>
+            {/* Do not set aria-describedby here: Radix links the dialog to
+                Dialog.Description automatically when one is rendered, and
+                leaves it unset when there is no description. Setting it to
+                undefined unconditionally could suppress that announcement. */}
+            <Dialog.Content asChild>
               <motion.div
                 className={`cdx-modal cdx-modal--${size}`}
                 initial={{ opacity: 0, scale: 0.96, y: 12 }}
@@ -64,21 +74,22 @@ export function Modal({ open, onClose, title, description, children, footer, siz
                     title is provided, render a visually-hidden one so the
                     dialog still has an accessible name. */}
                 {!title && (
-                  <Dialog.Title style={VISUALLY_HIDDEN}>Dialog</Dialog.Title>
+                  <Dialog.Title style={VISUALLY_HIDDEN}>{fallbackName}</Dialog.Title>
                 )}
-                {(title || description) && (
-                  <header className="cdx-modal__header">
-                    <div className="cdx-modal__titles">
-                      {title && <Dialog.Title className="cdx-modal__title">{title}</Dialog.Title>}
-                      {description && (
-                        <Dialog.Description className="cdx-modal__desc">{description}</Dialog.Description>
-                      )}
-                    </div>
-                    <Dialog.Close className="cdx-modal__close" aria-label="Close">
-                      <X size={16} />
-                    </Dialog.Close>
-                  </header>
-                )}
+                {/* Always render the header so there is always a close button,
+                    even for untitled dialogs (previously the close control
+                    only existed when a title or description was given). */}
+                <header className="cdx-modal__header">
+                  <div className="cdx-modal__titles">
+                    {title && <Dialog.Title className="cdx-modal__title">{title}</Dialog.Title>}
+                    {description && (
+                      <Dialog.Description className="cdx-modal__desc">{description}</Dialog.Description>
+                    )}
+                  </div>
+                  <Dialog.Close className="cdx-modal__close" aria-label="Close">
+                    <X size={16} />
+                  </Dialog.Close>
+                </header>
                 <div className="cdx-modal__body">{children}</div>
                 {footer && <footer className="cdx-modal__footer">{footer}</footer>}
               </motion.div>

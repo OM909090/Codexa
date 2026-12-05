@@ -20,7 +20,17 @@ import type { WhatsAppMasterService } from '../../../services/whatsapp/master/Wh
 import { matchChats, type ChatMatch, type ChatNameEntry } from '../../../services/whatsapp/master/chatMatch'
 import { normalizeJid } from '../../../services/waJid'
 
-/** What the master tools may ask of the bridge (kept narrow for tests). */
+/** What the master tools may ask of the bridge (kept narrow for tests).
+ *
+ * CROSS-WORKSPACE FILE-SHARING RULE (Item 5c): a file assigned to a worker
+ * may only reach it as a SCOPED COPY in that chat's folder — never as a raw
+ * path into another scope. `assignWorkerTask` receives instruction TEXT only,
+ * so today a master-assigned file travels as a raw path inside that text and
+ * the worker's jail refuses it (fail-closed, by design). The pending bridge
+ * step: thread the relay's structured `files` through to `assignWorkerTask`,
+ * copy each one with `scopeFileForChat` into the worker chat's folder,
+ * register the copy as a chat-scoped asset, and rewrite the instruction to
+ * the chat-local paths before the turn starts. */
 export interface WaMasterControlPort {
   assignWorkerTask(
     jid: string,

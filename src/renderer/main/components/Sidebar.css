@@ -18,20 +18,20 @@
   padding: 14px 12px;
   
   /* Luxury glassmorphism backdrop with deep charcoal layers */
-  background: linear-gradient(180deg, rgba(22, 22, 30, 0.85) 0%, rgba(13, 13, 19, 0.9) 100%);
+  background: linear-gradient(180deg, var(--cdx-bg-raised) 0%, var(--cdx-bg-base) 100%);
   backdrop-filter: blur(28px) saturate(140%);
   -webkit-backdrop-filter: blur(28px) saturate(140%);
   
   /* Vertex curves — continuous rounded squircle curvature */
   border-radius: 22px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--cdx-border-default);
   
   /* Floating elevation depth & inner bevel highlight */
   box-shadow: 
     0 20px 48px -8px rgba(0, 0, 0, 0.65),
     0 4px 16px rgba(0, 0, 0, 0.35),
-    inset 0 1px 0 rgba(255, 255, 255, 0.12),
-    inset 0 0 0 1px rgba(255, 255, 255, 0.02);
+    inset 0 1px 0 var(--cdx-border-strong),
+    inset 0 0 0 1px var(--cdx-border-subtle);
   
   overflow: hidden;
   position: relative;
@@ -66,7 +66,9 @@
 .cdx-sidebar.collapsed .cdx-sidebar__label,
 .cdx-sidebar.collapsed .cdx-sidebar__kbd,
 .cdx-sidebar.collapsed .cdx-sidebar__brand-text,
-.cdx-sidebar.collapsed .cdx-sidebar__group {
+.cdx-sidebar.collapsed .cdx-sidebar__group,
+.cdx-sidebar.collapsed .cdx-sidebar__sess-search,
+.cdx-sidebar.collapsed .cdx-sidebar__archived-toggle {
   display: none !important;
 }
 
@@ -139,7 +141,7 @@
   overflow: hidden;
   background: linear-gradient(135deg, #a78bfa 0%, #7c3aed 100%);
   color: #fff;
-  box-shadow: 0 4px 14px rgba(124, 58, 237, 0.4), inset 0 1px 1px rgba(255, 255, 255, 0.45);
+  box-shadow: 0 4px 14px rgba(124, 58, 237, 0.4), inset 0 1px 1px var(--cdx-border-interactive);
   flex-shrink: 0;
   cursor: pointer;
 }
@@ -162,7 +164,7 @@
   font-weight: 700;
   font-size: 14.5px;
   letter-spacing: -0.015em;
-  color: #ffffff;
+  color: var(--cdx-text-primary);
 }
 .cdx-sidebar__brand-sub {
   font-size: 10px;
@@ -181,8 +183,8 @@
   justify-content: center;
   width: 26px;
   height: 26px;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.05);
+  background: var(--cdx-interactive-hover);
+  border: 1px solid var(--cdx-border-subtle);
   border-radius: 8px; /* Vertex curve */
   color: var(--cdx-text-tertiary);
   cursor: pointer;
@@ -190,9 +192,9 @@
 }
 
 .cdx-sidebar__collapse:hover {
-  background: rgba(255, 255, 255, 0.1);
-  color: #ffffff;
-  border-color: rgba(255, 255, 255, 0.12);
+  background: var(--cdx-interactive-active);
+  color: var(--cdx-text-primary);
+  border-color: var(--cdx-border-strong);
 }
 
 /* ═══ New Task Button ═════════════════════════════════════════════════════ */
@@ -202,11 +204,11 @@
   gap: 10px;
   width: 100%;
   padding: 8px 12px;
-  background: linear-gradient(135deg, rgba(255, 255, 255, 0.08) 0%, rgba(255, 255, 255, 0.03) 100%);
-  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: linear-gradient(135deg, var(--cdx-interactive-active) 0%, var(--cdx-interactive-hover) 100%);
+  border: 1px solid var(--cdx-border-default);
   color: var(--cdx-text-primary);
   border-radius: 12px; /* Vertex curve */
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25), inset 0 1px 0 var(--cdx-border-strong);
   font-weight: 600;
   font-size: 13.5px;
   cursor: pointer;
@@ -218,8 +220,8 @@
 .cdx-sidebar__new:hover {
   background: linear-gradient(135deg, rgba(139, 92, 246, 0.2) 0%, rgba(255, 255, 255, 0.08) 100%);
   border-color: rgba(167, 139, 250, 0.42);
-  box-shadow: 0 4px 18px rgba(139, 92, 246, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.22);
-  color: #ffffff;
+  box-shadow: 0 4px 18px rgba(139, 92, 246, 0.28), inset 0 1px 0 var(--cdx-border-strong);
+  color: var(--cdx-text-primary);
 }
 
 .cdx-sidebar__new-icon {
@@ -229,7 +231,7 @@
   width: 22px;
   height: 22px;
   border-radius: 7px; /* Vertex curve */
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--cdx-interactive-active);
   flex-shrink: 0;
   transition: all 180ms ease;
 }
@@ -251,8 +253,8 @@
   gap: 10px;
   width: 100%;
   padding: 8px 12px;
-  background: rgba(255, 255, 255, 0.035);
-  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: var(--cdx-interactive-hover);
+  border: 1px solid var(--cdx-border-default);
   border-radius: 10px; /* Vertex curve */
   color: var(--cdx-text-tertiary);
   font-size: 12.5px;
@@ -262,10 +264,10 @@
 }
 
 .cdx-sidebar__search:hover {
-  background: rgba(255, 255, 255, 0.065);
-  border-color: rgba(255, 255, 255, 0.12);
+  background: var(--cdx-interactive-hover);
+  border-color: var(--cdx-border-strong);
   color: var(--cdx-text-secondary);
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.2), inset 0 1px 1px rgba(255, 255, 255, 0.05);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.2), inset 0 1px 1px var(--cdx-border-subtle);
 }
 
 .cdx-sidebar__search-icon {
@@ -285,8 +287,8 @@
   font-size: 10.5px;
   font-weight: 500;
   color: var(--cdx-text-faint);
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: var(--cdx-interactive-hover);
+  border: 1px solid var(--cdx-border-default);
   border-radius: 5px; /* Vertex curve */
   padding: 1.5px 5px;
   line-height: 1.3;
@@ -305,7 +307,7 @@
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.08em;
-  color: rgba(255, 255, 255, 0.35);
+  color: var(--cdx-text-muted);
 }
 
 .cdx-sidebar__switcher {
@@ -313,8 +315,8 @@
   flex-direction: column;
   gap: 3px;
   padding: 4px;
-  background: rgba(255, 255, 255, 0.02);
-  border: 1px solid rgba(255, 255, 255, 0.045);
+  background: var(--cdx-interactive-hover);
+  border: 1px solid var(--cdx-border-subtle);
   border-radius: 14px; /* Vertex curve */
 }
 
@@ -345,17 +347,17 @@
 }
 
 .cdx-ws-tab:hover {
-  color: #ffffff;
-  background: rgba(255, 255, 255, 0.045);
-  border-color: rgba(255, 255, 255, 0.06);
+  color: var(--cdx-text-primary);
+  background: var(--cdx-interactive-hover);
+  border-color: var(--cdx-border-default);
 }
 
 .cdx-ws-tab.active {
-  color: #ffffff;
+  color: var(--cdx-text-primary);
   font-weight: 600;
-  background: rgba(255, 255, 255, 0.08);
-  border-color: rgba(255, 255, 255, 0.1);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 2px 8px rgba(0, 0, 0, 0.25);
+  background: var(--cdx-interactive-active);
+  border-color: var(--cdx-border-default);
+  box-shadow: inset 0 1px 0 var(--cdx-border-default), 0 2px 8px rgba(0, 0, 0, 0.25);
 }
 
 .cdx-ws-tab.active::after {
@@ -410,7 +412,7 @@
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  box-shadow: 0 0 0 1.5px rgba(20, 20, 26, 0.95);
+  box-shadow: 0 0 0 1.5px var(--cdx-bg-surface);
   background: var(--cdx-text-muted);
 }
 .cdx-ws-tab__health--connected { background: #22c55e; box-shadow: 0 0 6px rgba(34, 197, 94, 0.6); }
@@ -446,7 +448,7 @@
   transition: background 0.28s ease;
 }
 .cdx-sidebar__scroll::-webkit-scrollbar-thumb:hover {
-    background: rgba(255, 255, 255, 0.28);
+    background: var(--cdx-border-accent);
 }
 
 .cdx-sidebar__empty {
@@ -454,6 +456,72 @@
   font-size: var(--cdx-text-body-sm);
   color: var(--cdx-text-muted);
   text-align: center;
+}
+
+.cdx-sidebar__sess-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  margin-bottom: 4px;
+}
+.cdx-sidebar__sess-search-icon {
+  position: absolute;
+  left: 10px;
+  color: var(--cdx-text-muted);
+  pointer-events: none;
+}
+.cdx-sidebar__sess-search-input {
+  width: 100%;
+  height: 30px;
+  padding: 0 26px 0 30px;
+  background: var(--cdx-interactive-hover);
+  border: 1px solid var(--cdx-border-default);
+  border-radius: 10px;
+  color: var(--cdx-text-primary);
+  font-size: 12.5px;
+  outline: none;
+}
+.cdx-sidebar__sess-search-input:focus {
+  border-color: var(--cdx-border-strong);
+  box-shadow: var(--cdx-focus-ring);
+}
+.cdx-sidebar__sess-search-input::placeholder {
+  color: var(--cdx-text-muted);
+}
+.cdx-sidebar__sess-search-clear {
+  position: absolute;
+  right: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  border-radius: 50%;
+  color: var(--cdx-text-muted);
+  cursor: pointer;
+}
+.cdx-sidebar__sess-search-clear:hover {
+  background: var(--cdx-interactive-hover);
+  color: var(--cdx-text-primary);
+}
+.cdx-sidebar__archived-toggle {
+  padding: 2px 8px 6px;
+  background: transparent;
+  border: none;
+  color: var(--cdx-text-accent);
+  font-size: 11px;
+  cursor: pointer;
+  text-align: left;
+}
+.cdx-sidebar__archived-toggle:hover {
+  text-decoration: underline;
+}
+.cdx-sess__pin {
+  flex-shrink: 0;
+  color: var(--cdx-text-accent);
 }
 
 .cdx-sess-group {
@@ -469,7 +537,7 @@
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.08em;
-  color: rgba(255, 255, 255, 0.35);
+  color: var(--cdx-text-muted);
 }
 
 .cdx-sess {
@@ -483,14 +551,14 @@
 }
 
 .cdx-sess:hover {
-  background: rgba(255, 255, 255, 0.045);
-  border-color: rgba(255, 255, 255, 0.05);
+  background: var(--cdx-interactive-hover);
+  border-color: var(--cdx-border-subtle);
 }
 
 .cdx-sess.selected {
-  background: rgba(255, 255, 255, 0.075);
-  border-color: rgba(255, 255, 255, 0.09);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  background: var(--cdx-interactive-active);
+  border-color: var(--cdx-border-default);
+  box-shadow: inset 0 1px 0 var(--cdx-border-default);
 }
 
 .cdx-sess__open {
@@ -510,7 +578,7 @@
 }
 
 .cdx-sess.selected .cdx-sess__title {
-  color: #ffffff;
+  color: var(--cdx-text-primary);
   font-weight: 500;
 }
 
@@ -574,8 +642,8 @@
 
 .cdx-sess__del:hover {
   opacity: 1;
-  background: rgba(239, 68, 68, 0.16);
-  color: #f87171;
+  background: var(--cdx-state-error-soft);
+  color: var(--cdx-state-error-text);
 }
 
 /* ═══ Bottom Navigation Utilities ═════════════════════════════════════════ */
@@ -584,7 +652,7 @@
   flex-direction: column;
   gap: 2px;
   padding-top: 10px;
-  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  border-top: 1px solid var(--cdx-border-default);
 }
 
 .cdx-nav-row {
@@ -610,17 +678,17 @@
 }
 
 .cdx-nav-row:hover {
-  background: rgba(255, 255, 255, 0.045);
-  border-color: rgba(255, 255, 255, 0.05);
-  color: #ffffff;
+  background: var(--cdx-interactive-hover);
+  border-color: var(--cdx-border-subtle);
+  color: var(--cdx-text-primary);
 }
 
 .cdx-nav-row.selected {
-  background: rgba(255, 255, 255, 0.08);
-  border-color: rgba(255, 255, 255, 0.1);
-  color: #ffffff;
+  background: var(--cdx-interactive-active);
+  border-color: var(--cdx-border-default);
+  color: var(--cdx-text-primary);
   font-weight: 600;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 1px 0 var(--cdx-border-default);
 }
 
 .cdx-nav-row__icon {
@@ -630,8 +698,8 @@
   width: 24px;
   height: 24px;
   border-radius: 7px; /* Vertex curve */
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.05);
+  background: var(--cdx-interactive-hover);
+  border: 1px solid var(--cdx-border-subtle);
   color: var(--cdx-text-tertiary);
   flex-shrink: 0;
   transition: all 180ms ease;
@@ -639,13 +707,40 @@
 
 .cdx-nav-row:hover .cdx-nav-row__icon,
 .cdx-nav-row.selected .cdx-nav-row__icon {
-  background: rgba(255, 255, 255, 0.08);
-  border-color: rgba(255, 255, 255, 0.12);
-  color: #ffffff;
+  background: var(--cdx-interactive-active);
+  border-color: var(--cdx-border-strong);
+  color: var(--cdx-text-primary);
 }
 
 /* Auto-hide scrollbar for Sidebar.css panels — reveal on hover only */
 
 .cdx-sidebar__scroll:hover::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.22);
+  background: var(--cdx-border-strong);
+}
+
+/* ── Narrow shell (<=1100px): overlay drawer ──────────────────────────────
+ * Below 1100px Sidebar.tsx renders the sidebar with the `collapsed` class
+ * (68px rail) and opens it as a drawer via `cdx-sidebar--drawer`. The rail
+ * stays in the grid (App.css reserves its 86px track); the drawer is fixed
+ * below the 48px titlebar so it floats over the view instead of squeezing it.
+ * The backdrop (rendered only while the drawer is open) closes it on click;
+ * Escape also closes it (Sidebar.tsx). No control is removed. */
+@media (max-width: 1100px) {
+  .cdx-sidebar--drawer {
+    position: fixed;
+    left: 12px;
+    top: 56px;
+    bottom: 12px;
+    z-index: 60;
+    width: 268px;
+    height: auto;
+    margin: 0;
+  }
+
+  .cdx-sidebar__backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 50;
+    background: rgba(0, 0, 0, 0.45);
+  }
 }

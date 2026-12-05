@@ -8,6 +8,7 @@ import type { MaterializedFile } from '../../../transfer/FileTransferService'
 import { mediaKindForMime } from '../../../media/MediaStore'
 import type { PathValidator } from '../../../security/PathValidator'
 import { guardMediaSource, type TelegramMediaSender, type WhatsAppMediaSender } from './MessagingTools'
+import { validateMediaForSend } from '../../../services/whatsapp/mediaPipeline'
 
 /** Source keywords that mean "the newest picture a tool returned in this chat". */
 const LAST_CAPTURE_RE = /^last[_ -]?(capture|screenshot|image|shot)$/i
@@ -72,6 +73,12 @@ export interface MediaToolsDeps {
   /** The path firewall — a LOCAL source on a channel must clear it before the
    *  bytes leave the machine. */
   paths?: PathValidator
+  /** Optional: registered content hash (`ukg_assets.content_hash`) for a local
+   *  file about to be posted, looked up by absolute path. Same hook semantics
+   *  as in `createMessagingTools`: a returned hash is enforced, null/absent
+   *  skips the hash check. Wired in production (`createBackend` passes
+   *  `WhatsAppBridge.lookupAssetHash`, an ingestion lookup by `storage_ref`). */
+  lookupAssetHash?: (absPath: string) => Promise<string | null>
 }
 
 /**
@@ -170,6 +177,8 @@ async function buildDesktopItem(
     if (!dataUrl) {
       throw new Error('No picture has been captured in this conversation yet — take one first (e.g. a browser screenshot).')
     }
+    const captureError = await validatePostSource(deps, dataUrl, mediaKindForMime(mimeOfDataUrl(dataUrl)))
+    if (captureError) throw new Error(captureError)
     return deps.media.save(workspace, bytesOfDataUrl(dataUrl), {
       mime: mimeOfDataUrl(dataUrl),
       name: 'capture.png',
@@ -216,6 +225,8 @@ async function buildDesktopItem(
 
   // 4. A `data:` URL (an image a tool produced in memory).
   if (/^data:/i.test(source)) {
+    const dataError = await validatePostSource(deps, source, mediaKindForMime(mimeOfDataUrl(source)))
+    if (dataError) throw new Error(dataError)
     return deps.media.save(workspace, bytesOfDataUrl(source), {
       mime: mimeOfDataUrl(source),
       name: 'image.png',
@@ -235,6 +246,8 @@ async function buildDesktopItem(
   } catch (err) {
     throw new Error(err instanceof Error ? err.message : String(err))
   }
+  const localError = await validatePostSource(deps, file.path, mediaKindForMime(file.mime))
+  if (localError) throw new Error(localError)
   return {
     id: `m_${Date.now().toString(36)}`,
     kind: mediaKindForMime(file.mime),
@@ -245,6 +258,40 @@ async function buildDesktopItem(
     source: file.captured ? 'capture' : 'local',
     ...(caption ? { caption } : {})
   }
+}
+
+/**
+ * Pre-send validation (Item 5a) for `post_media`: the same checks
+ * `whatsapp_send_media` runs — existence, declared-type-by-magic-bytes, size
+ * cap, registered-hash match when lookable-up. Returns the refusal text, or
+ * null when the source may be posted. Scope is NOT re-checked here:
+ * `materialize` already jails the path to the calling workspace's (or chat's)
+ * folder and the firewall re-checks it, so this adds the checks those do not
+ * (type by bytes, size, hash). Remote http(s) URLs skip validation (the app
+ * fetches + caps them in `fetchRemote`).
+ */
+async function validatePostSource(
+  deps: MediaToolsDeps,
+  source: string,
+  declaredType: string
+): Promise<string | null> {
+  let expectedHash: string | undefined
+  const isLocal = !/^(https?:|data:)/i.test(source)
+  if (isLocal && deps.lookupAssetHash) {
+    try {
+      expectedHash = (await deps.lookupAssetHash(source)) ?? undefined
+    } catch {
+      // Best-effort, as in MessagingTools: a failed lookup skips the hash
+      // check, never the send's other checks.
+      expectedHash = undefined
+    }
+  }
+  const v = await validateMediaForSend({
+    source,
+    declaredType,
+    ...(expectedHash ? { expectedHash } : {})
+  })
+  return v.ok ? null : v.reason
 }
 
 /** Deliver the media to the Telegram chat the agent is answering in. */
@@ -351,9 +398,15 @@ async function resolveChannelSource(
         }
       }
     }
+    const captureError = await validatePostSource(deps, dataUrl, channelType(dataUrl, mimeOfDataUrl(dataUrl)))
+    if (captureError) return { path: dataUrl, error: { text: captureError, isError: true } }
     return { path: dataUrl, mime: mimeOfDataUrl(dataUrl) }
   }
-  if (/^data:/i.test(source)) return { path: source, mime: mimeOfDataUrl(source) }
+  if (/^data:/i.test(source)) {
+    const dataError = await validatePostSource(deps, source, channelType(source, mimeOfDataUrl(source)))
+    if (dataError) return { path: source, error: { text: dataError, isError: true } }
+    return { path: source, mime: mimeOfDataUrl(source) }
+  }
   if (/^https?:/i.test(source)) return { path: source }
   let resolved: string
   let mime: string | undefined
@@ -374,6 +427,11 @@ async function resolveChannelSource(
     if (guard.error) return { path: resolved, error: guard.error }
     if (guard.resolvedPath) resolved = guard.resolvedPath
   }
+  // Pre-send validation (Item 5a): type by magic bytes, size cap, and the
+  // registered-hash match when lookable-up — a mismatch is a refusal here,
+  // before the bridge ever sees the file.
+  const localError = await validatePostSource(deps, resolved, channelType(resolved, mime))
+  if (localError) return { path: resolved, error: { text: localError, isError: true } }
   return { path: resolved, ...(mime ? { mime } : {}) }
 }
 

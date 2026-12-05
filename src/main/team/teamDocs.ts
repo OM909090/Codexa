@@ -41,6 +41,20 @@ function nameOf(team: TeamView, agentId: string | undefined): string {
   return team.members.find((m) => m.agentId === agentId)?.name ?? agentId
 }
 
+function budgetLine(team: TeamView): string | null {
+  const b = team.budget
+  if (!b) return null
+  const tokens = team.members.reduce((s, m) => s + (m.tokens.input || 0) + (m.tokens.output || 0), 0)
+  const steps = team.members.reduce((s, m) => s + (m.toolCalls || 0), 0)
+  const pctT = Math.floor((tokens / Math.max(1, b.maxTokens)) * 100)
+  const pctS = Math.floor((steps / Math.max(1, b.maxSteps)) * 100)
+  const state = b.exhausted ? ` — EXHAUSTED (${b.exhaustedBy ?? 'budget'})` : pctT >= 80 || pctS >= 80 ? ' — ⚠ over 80% used' : ''
+  return (
+    `**Budget (whole team, all attempts):** ${tokens.toLocaleString()} / ${b.maxTokens.toLocaleString()} tokens (${pctT}%), ` +
+    `${steps.toLocaleString()} / ${b.maxSteps.toLocaleString()} steps (${pctS}%)${state}`
+  )
+}
+
 export function renderTasks(team: TeamView): string {
   const isCollab = team.mode === 'collaborative'
   const lines = [
@@ -50,6 +64,7 @@ export function renderTasks(team: TeamView): string {
     '',
     `**Goal:** ${team.goal}`,
     '',
+    ...(budgetLine(team) ? [budgetLine(team) as string, ''] : []),
     `Isolation: ${team.isolation === 'worktree' ? 'one git worktree per agent' : 'shared project tree, ownership-enforced'}`,
     ...(isCollab
       ? [
@@ -67,7 +82,18 @@ export function renderTasks(team: TeamView): string {
     if (m.squadId) lines.push(`- **Squad:** \`${m.squadId}\`${m.plannerId ? ` · **Planner:** ${nameOf(team, m.plannerId)} (\`${m.plannerId}\`)` : ''}`)
     if (m.holdState) lines.push(`- **Hold state:** \`${m.holdState}\``)
     if (m.reviewVote) lines.push(`- **Plan review vote:** **${m.reviewVote}**${m.reviewNote ? ` — ${m.reviewNote}` : ''}`)
+    if (m.acceptance || m.verifyCommand || m.expectedFiles?.length) {
+      lines.push(
+        `- **Done when:** ${m.acceptance ?? 'not specified'}${m.verifyCommand ? ` · **verify:** \`${m.verifyCommand}\`` : ''}${m.expectedFiles?.length ? ` · **expected files:** ${m.expectedFiles.map((p) => `\`${p}\``).join(', ')}` : ''}`
+      )
+    }
     lines.push(`- **Owns:** ${m.owns.length ? m.owns.map((p) => `\`${p}\``).join(', ') : '_no project files_'}`)
+    lines.push(
+      `- **Tokens:** ${((m.tokens.input || 0) + (m.tokens.output || 0)).toLocaleString()} (in ${(m.tokens.input || 0).toLocaleString()} / out ${(m.tokens.output || 0).toLocaleString()}) · **Tool calls:** ${m.toolCalls || 0}`
+    )
+    if (m.watchdogBlockedAt !== undefined) {
+      lines.push(`- **Watchdog:** blocked for idleness (no tool call / team_update) — partial work kept; resume with \`resume_subagents\`.`)
+    }
     if (m.dependsOn.length) lines.push(`- **Depends on:** ${m.dependsOn.map((d) => nameOf(team, d)).join(', ')}`)
     lines.push(`- **Stage:** ${m.stage || '—'}${m.progress ? ` — ${m.progress}` : ''}`)
     if (m.startedAt) lines.push(`- **Started:** ${stamp(m.startedAt)}${m.endedAt ? ` · **ended:** ${stamp(m.endedAt)}` : ''}`)
@@ -105,6 +131,13 @@ export function renderOwnership(team: TeamView): string {
     'Only the owner of a path writes to it. To change another agent\'s file, declare it first with `team_declare`',
     '(path, lines, reason): the owner is notified and the change is recorded under your name below.',
     '',
+    // F13 — say the scope out loud: a team with no ownership is read-only
+    // on the project unless the launch explicitly opted into unscoped writes.
+    ...(team.allowUnscopedWrites
+      ? ['⚠ **Unscoped writes explicitly allowed at launch** — this team declared no ownership, so members may write any project file.', '']
+      : !team.members.some((m) => m.owns.length)
+        ? ['**No member owns project files** — members may not write the project (read-only). They can still write their private/team folders, and gain a single file via `team_declare` (hot files and files owned by a running member need lead approval).', '']
+        : []),
     '| Path | Owner | Role |',
     '|---|---|---|'
   ]
@@ -117,18 +150,39 @@ export function renderOwnership(team: TeamView): string {
     for (const hf of team.hotFiles) lines.push(`- \`${hf}\``)
   }
   lines.push('', 'Paths not listed belong to the orchestrator (the parent session).', '')
+  // F14 — pending declarations are the lead's actionable queue; they also
+  // render in the Territory UI Ownership tab (it renders this document).
+  const pending = team.declarations.filter((d) => d.status === 'pending')
+  if (pending.length > 0) {
+    lines.push('## Declarations awaiting lead approval', '')
+    lines.push('These grant NOTHING yet — the file stays restricted until the lead approves with `team_approve_declaration` (or denies with `team_reject_declaration`).', '')
+    lines.push('| ID | Agent | Path | Lines | Owner | Why it needs approval | Why |', '|---|---|---|---|---|---|---|')
+    for (const d of pending) lines.push(pendingDeclarationRow(team, d))
+    lines.push('')
+  }
   lines.push('## Declared cross-file changes', '')
   if (team.declarations.length === 0) lines.push('_None yet._')
   else {
-    lines.push('| When | Agent | Path | Lines | Owner | Why |', '|---|---|---|---|---|---|')
+    lines.push('| When | Agent | Path | Lines | Owner | Why | Status |', '|---|---|---|---|---|---|---|')
     for (const d of team.declarations) lines.push(declarationRow(team, d))
   }
   return `${lines.join('\n').trimEnd()}\n`
 }
 
+function pendingDeclarationRow(team: TeamView, d: TeamDeclaration): string {
+  const cell = (s: string): string => s.replace(/\|/g, '\\|').replace(/\n/g, ' ')
+  return `| \`${cell(d.id)}\` | ${nameOf(team, d.agentId)} | \`${cell(d.path)}\` | ${cell(d.lines || '—')} | ${nameOf(team, d.owner)} | ${cell(d.pendingReason ?? 'needs approval')} | ${cell(d.reason)} |`
+}
+
 function declarationRow(team: TeamView, d: TeamDeclaration): string {
   const cell = (s: string): string => s.replace(/\|/g, '\\|').replace(/\n/g, ' ')
-  return `| ${stamp(d.at)} | ${nameOf(team, d.agentId)} | \`${cell(d.path)}\` | ${cell(d.lines || '—')} | ${nameOf(team, d.owner)} | ${cell(d.reason)} |`
+  const status =
+    d.status === 'pending'
+      ? `⏳ pending (${d.pendingReason ?? 'needs approval'})`
+      : d.status === 'denied'
+        ? `✗ denied${d.decisionNote ? `: ${d.decisionNote}` : ''}`
+        : 'granted'
+  return `| ${stamp(d.at)} | ${nameOf(team, d.agentId)} | \`${cell(d.path)}\` | ${cell(d.lines || '—')} | ${nameOf(team, d.owner)} | ${cell(d.reason)} | ${cell(status)} |`
 }
 
 export function renderBoard(team: TeamView): string {
@@ -195,6 +249,15 @@ export function renderPlan(team: TeamView): string {
   }
 
   const workers = team.members.filter((m) => m.collabRole && m.collabRole !== 'planner' && m.collabRole !== 'chair' && m.collabRole !== 'verifier')
+  if (team.planFrozenWithObjections) {
+    lines.push('## Plan Freeze Status — FROZEN WITH UNRESOLVED OBJECTIONS', '')
+    lines.push(
+      'This plan was **not** agreed by all workers. It was frozen after the maximum review rounds with the following unresolved objections recorded — the Lead Worker must address them in CONTRACTS.md:',
+      ''
+    )
+    for (const u of team.planFrozenWithObjections.unresolved) lines.push(`- ${u}`)
+    lines.push('')
+  }
   lines.push('## Worker Review Round (Phase 4 Honest Feedback)', '')
   if (!workers.some((w) => w.reviewVote)) {
     lines.push('_No worker review votes recorded yet._', '')
@@ -261,7 +324,7 @@ export function renderDossiers(team: TeamView): string {
   if (planners.length === 0) {
     for (const m of team.members) {
       lines.push(`## ${m.name} (\`${m.agentId}\`) — ${m.owns.join(', ') || 'no paths'}`)
-      lines.push('', m.report?.trim() || '_Dossier pending._', '')
+      lines.push('', m.dossier?.trim() || m.report?.trim() || '_Dossier pending._', '')
     }
   } else {
     for (const p of planners) {
@@ -271,7 +334,7 @@ export function renderDossiers(team: TeamView): string {
         lines.push(`### Worker: ${w.name} (\`${w.agentId}\`) · Owns: ${w.owns.map((x) => `\`${x}\``).join(', ')}`)
         lines.push(`- **Dossier status:** ${w.dossierReady ? 'Ready (Worker in Hold)' : w.stage}`)
         lines.push('')
-        lines.push(w.report?.trim() || '_Auditing area…_')
+        lines.push(w.dossier?.trim() || w.report?.trim() || '_Auditing area…_')
         lines.push('')
       }
     }

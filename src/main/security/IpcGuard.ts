@@ -6,7 +6,11 @@
  *   2. Rate — per-window/per-channel call rates stay within bounds.
  *   3. Channel allow-list — only registered channels may be invoked.
  *   4. Payload size — rejects oversized payloads before processing.
- *   5. Flood detection — triggers lockout after repeated denials.
+ *   5. Flood detection — triggers lockout after repeated ABUSE denials
+ *      (unregistered channel, ownership mismatch, oversized payload).
+ *      Rate-limit rejections are backpressure, not violations: the excess call
+ *      is already refused, so counting each one toward a lockout let a single
+ *      legitimate burst lock the whole window out of every channel.
  *
  * Denials are logged via the shared `security` logger.
  *
@@ -123,6 +127,15 @@ export class IpcGuard {
   /**
    * Throw when the sender exceeds the rate limit for the given channel.
    * Uses per-channel configuration if registered, otherwise falls back to defaults.
+   *
+   * A rejection here is backpressure, not a violation, and is deliberately NOT
+   * recorded as a denial (see recordDenial): the excess call is already
+   * refused, which IS the flood protection, and the RateLimiter records every
+   * over-limit call — so one legitimate burst (hundreds of parallel
+   * `whatsapp:download-media` invokes when a media-heavy group mounts, or a
+   * `log:client` flush of up to 200 lines) used to rack up dozens of denials
+   * in under a second and lock the sender out of EVERY channel for five
+   * minutes. The lockout stays for abuse-class denials, which is what it is for.
    */
   checkRate(senderWindowId: number, channel: string, limit?: number, windowMs?: number): void {
     const config = this.allowedChannels.get(channel)
@@ -132,7 +145,6 @@ export class IpcGuard {
 
     const key = `${senderWindowId}:${channel}`
     if (!this.rateLimiter.check(key, effectiveLimit, effectiveWindow, burstLimit)) {
-      this.recordDenial(senderWindowId)
       log.warn('rate denied', `window=${senderWindowId}`, `channel=${channel}`)
       throw new Error(`IpcGuard: rate limit exceeded for channel "${channel}"`)
     }
@@ -211,8 +223,12 @@ export class IpcGuard {
   }
 
   /**
-   * Track denial events per sender. When a sender accumulates too many
+   * Track ABUSE denial events per sender. When a sender accumulates too many
    * denials in a short window, they are temporarily locked out.
+   *
+   * Only abuse-class denials feed this counter: an unregistered channel, an
+   * ownership mismatch, an oversized payload. Rate-limit rejections must
+   * never call this — see checkRate.
    */
   private recordDenial(senderWindowId: number): void {
     const now = Date.now()

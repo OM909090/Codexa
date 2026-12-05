@@ -36,8 +36,12 @@ export function hasImages(messages: ChatMessage[]): boolean {
  *    blocks, so the strict tool-call pairing the API requires is preserved,
  *  - keep image content only on the most recent image-bearing turn, so repeated
  *    screenshots don't balloon the context and 400 the request on size.
+ *
+ * `opts.keepAllImages` (WhatsApp compaction-only context): skip the image
+ * pruning entirely — a WhatsApp turn's triggering + recent media must survive
+ * in the LIVE turn, and only compaction (the digest) may shrink it.
  */
-export function normalizeConvo(msgs: ChatMessage[]): ChatMessage[] {
+export function normalizeConvo(msgs: ChatMessage[], opts?: { keepAllImages?: boolean }): ChatMessage[] {
   // 1. Drop empty turns and COPY every survivor (with its own toolUses /
   //    toolResults arrays), so the repair below never mutates the caller's
   //    persisted messages.
@@ -81,7 +85,7 @@ export function normalizeConvo(msgs: ChatMessage[]): ChatMessage[] {
       kept.push({ ...m })
     }
   }
-  pruneOldImages(kept)
+  pruneOldImages(kept, opts?.keepAllImages)
   return kept
 }
 
@@ -124,8 +128,15 @@ function repairToolPairs(msgs: ChatMessage[]): ChatMessage[] {
   )
 }
 
-/** Strip image content from every image-bearing turn except the most recent few. */
-function pruneOldImages(msgs: ChatMessage[]): void {
+/** Strip image content from every image-bearing turn except the most recent few.
+ *
+ * `keepAllImages` (WhatsApp compaction-only context): strip NOTHING — the
+ * triggering + recent media stay in the live turn. Durable history may still
+ * compact via the digest; this only guards the wire request. */
+function pruneOldImages(msgs: ChatMessage[], keepAllImages = false): void {
+  // WhatsApp turns keep every image in the live turn (see above): no shrink
+  // path here may remove what the contact just sent.
+  if (keepAllImages) return
   // Keep the 3 most recent image-bearing turns, not just 1. A vision agent
   // driving browser/desktop compares BEFORE/AFTER screenshots across steps
   // ("did the click land?"), and keeping only the newest blinds every such
@@ -186,12 +197,13 @@ const TRIM_NOTICE_GENERIC =
 const TRIM_MANIFEST_CHARS = 2_000
 
 /**
- * Build the lossless-enough manifest for `dropped` (oldest → newest): turn
- * count, distinct tool names, file-ish tool args, and the first user intents.
+ * Shared manifest extraction for the two "[CONTEXT NOTICE:" notes — the wire
+ * fitter's ({@link describeDropped}) and the per-step windowing's
+ * ({@link describeWindowed}). Both name what left the request: distinct tool
+ * names, file-ish tool args, and the first user intents verbatim, bounded.
  * Pure + cheap (string scans only) so it stays safe on the wire hot path.
  */
-function describeDropped(dropped: ChatMessage[]): string {
-  if (dropped.length === 0) return ''
+function summarizeOmitted(dropped: ChatMessage[]): { tools: string[]; files: string[]; intents: string[] } {
   const tools: string[] = []
   const files: string[] = []
   const intents: string[] = []
@@ -229,12 +241,63 @@ function describeDropped(dropped: ChatMessage[]): string {
       intents.push(raw.length > 240 ? `${raw.slice(0, 239)}…` : raw)
     }
   }
+  return { tools, files, intents }
+}
+
+/**
+ * Build the lossless-enough manifest for `dropped` (oldest → newest): turn
+ * count, distinct tool names, file-ish tool args, and the first user intents.
+ * Pure + cheap (string scans only) so it stays safe on the wire hot path.
+ */
+function describeDropped(dropped: ChatMessage[]): string {
+  if (dropped.length === 0) return ''
+  const { tools, files, intents } = summarizeOmitted(dropped)
   const parts: string[] = [`${dropped.length} earlier turn(s) trimmed to fit the window`]
   if (tools.length > 0) parts.push(`tools dropped: ${tools.join(', ')}`)
   if (files.length > 0) parts.push(`files touched in dropped turns: ${files.join(', ')}`)
   if (intents.length > 0) parts.push(`earliest requests: ${intents.map((s) => `"${s}"`).join(' | ')}`)
   parts.push(
     'You are NOT seeing the full history. Do NOT guess or claim to recall specifics from the missing part — ' +
+      're-read anything you need with a tool (read_file / search_files) or ask.'
+  )
+  let out = `${TRIM_NOTICE_PREFIX} ${parts.join('. ')}]`
+  if (out.length > TRIM_NOTICE_PREFIX.length + TRIM_MANIFEST_CHARS + 2) {
+    out = `${out.slice(0, TRIM_NOTICE_PREFIX.length + TRIM_MANIFEST_CHARS)}…]`
+  }
+  return out
+}
+
+/**
+ * The per-step windowing notice ({@link windowHistoryForStep}): the same
+ * manifest shape as {@link describeDropped} — turn count, tools run, files
+ * touched, earliest intents verbatim — but worded for a VOLUNTARY window,
+ * not a budget trim.
+ *
+ * WHY THE WORDING DIFFERS: the windowed-out turns are NOT in the session
+ * summary (they were never folded by compaction — they are still in durable
+ * memory and the next turn sends them again), so the notice must say that
+ * plainly instead of implying the summary covers them. And "windowed out for
+ * this step" states the loss is per-request, not permanent: the turns are
+ * MISSING from this request, and the only honest recovery is re-reading with
+ * a tool. No summary text is invented here — the manifest names only what
+ * the dropped turns themselves contain.
+ *
+ * Same `[CONTEXT NOTICE:` prefix as the trim notice on purpose: if the wire
+ * fitter (`fitToContext`) later trims this already-windowed request further,
+ * its no-stack guard recognises the prefix and does not add a second notice.
+ * Bounded to {@link TRIM_MANIFEST_CHARS} like the trim notice.
+ */
+function describeWindowed(dropped: ChatMessage[]): string {
+  if (dropped.length === 0) return ''
+  const { tools, files, intents } = summarizeOmitted(dropped)
+  const parts: string[] = [
+    `${dropped.length} earlier turn(s) of this run were windowed out for this step, so you are seeing only your current request plus the most recent turns verbatim`
+  ]
+  if (tools.length > 0) parts.push(`tools run in windowed-out turns: ${tools.join(', ')}`)
+  if (files.length > 0) parts.push(`files touched in windowed-out turns: ${files.join(', ')}`)
+  if (intents.length > 0) parts.push(`earliest requests: ${intents.map((s) => `"${s}"`).join(' | ')}`)
+  parts.push(
+    'Treat the windowed-out turns as MISSING — they are NOT in the session summary. Do NOT guess or claim to recall specifics from them — ' +
       're-read anything you need with a tool (read_file / search_files) or ask.'
   )
   let out = `${TRIM_NOTICE_PREFIX} ${parts.join('. ')}]`
@@ -259,12 +322,25 @@ const CHARS_PER_TOKEN = 4
  *
  * `contextLength` is the model's window (already resolved, incl. the default
  * fallback); `reservedTokens` is the system prompt + tool schemas reservation.
+ *
+ * `opts.preserveHistory` (WhatsApp compaction-only context, non-privileged):
+ * NEVER drop oldest turns to fit. When the budget would force a cut, the FULL
+ * history is returned unchanged instead — no silent drop, no trim notice. The
+ * oversized request then either fits anyway (the local estimator is
+ * conservative) or the provider rejects it as a context overflow, which the
+ * Orchestrator classifies `context_exhausted` and auto-resumes through the
+ * compaction seam (fold + digest + fresh prompt). That is the intended shrink
+ * path: compaction, never the wire fitter. The single-message safety net below
+ * (truncating one oversized newest turn so the request is not a guaranteed
+ * 400) still applies — it drops no turns, and without it a single huge turn
+ * would be unrecoverable even after compaction.
  */
 export function fitToContext(
   messages: ChatMessage[],
   contextLength: number,
   maxTokens: number,
-  reservedTokens: number
+  reservedTokens: number,
+  opts?: { preserveHistory?: boolean }
 ): ChatMessage[] {
   // Room left for history after the output reservation, the system prompt + tool
   // schemas, and a 2k safety margin.
@@ -298,6 +374,34 @@ export function fitToContext(
     total += cost
   }
 
+  // (Moved up from below so the preserveHistory branch can use it: the
+  // synthetic user boundary that keeps a request valid when its history opens
+  // on an assistant turn.)
+  const CONTINUATION =
+    '(Continuing the task — earlier turns were trimmed to fit the model context window.)'
+
+  // WHATSAPP COMPACTION-ONLY CONTEXT (preserveHistory): the budget walk above
+  // says turns must go — refuse. Return the full history unchanged and let the
+  // compaction/overflow path handle it (see the doc comment on this function):
+  // the turn-start seam + mid-run recompact fire at 85% of usable first, and a
+  // request that still does not fit is rejected by the provider as a context
+  // overflow, which auto-resumes through compaction. Dropping here would lose
+  // turns with only an in-band notice and NO digest fold — exactly the silent
+  // loss this flag exists to prevent.
+  //
+  // One validity guard stays: the wire requires a user turn first. The durable
+  // history normally opens on one (compaction front-hygiene guarantees it after
+  // every fold, and a fresh session starts on the user's first turn), and
+  // `normalizeConvo`'s pair repair already removed any leading orphaned tool
+  // results — so the only remaining invalid front is a leading assistant turn.
+  // Prepend the synthetic boundary instead of stripping it: every turn is kept
+  // and the request stays valid.
+  if (opts?.preserveHistory && start > 0) {
+    const head = messages[0]
+    const headIsCleanUser = head?.role === 'user' && !(head.toolResults?.length)
+    return headIsCleanUser ? messages : [{ role: 'user', content: CONTINUATION }, ...messages]
+  }
+
   let tail = messages.slice(start)
 
   // The provider requires the first message to be a `user` turn, and a leading
@@ -312,8 +416,6 @@ export function fitToContext(
   // entire recent conversation to nothing, so the model was sent an EMPTY
   // history (a hard 400 on the Anthropic wire; total mid-task context loss on
   // OpenAI). A synthetic user boundary keeps the recent working context valid.
-  const CONTINUATION =
-    '(Continuing the task — earlier turns were trimmed to fit the model context window.)'
   let cleaned = tail
   while (cleaned.length > 0) {
     const head = cleaned[0]
@@ -389,6 +491,175 @@ export function fitToContext(
     tail = enforceTokenFit(tail, budget, noticeLen)
   }
   return tail
+}
+
+/**
+ * Per-step history windowing (audit O-01): the verified tail a ReAct step
+ * from step 1 on sends instead of the whole transcript.
+ *
+ * THE RULE (one function of step number + history size — no new setting):
+ *   • step 0 sends the full context, unchanged (the caller passes `messages`
+ *     straight through; this function is never called for it);
+ *   • from step 1 on, the request keeps the most recent history turns whose
+ *     local estimate fits {@link WINDOW_TAIL_TOKEN_BUDGET} (32,000 tokens),
+ *     walking newest → oldest — PLUS the current turn's prompt turn, pinned
+ *     first (see `promptTurn`), PLUS a {@link describeWindowed} CONTEXT
+ *     NOTICE naming what left;
+ *   • at least {@link WINDOW_MIN_KEEP_STEPS} (2) complete ReAct steps are
+ *     always kept, even when they alone exceed the budget — the immediately
+ *     preceding tool results are what the next step acts on, and a single
+ *     huge result must never be windowed out from under it;
+ *   • when the whole history already fits the tail, the input array is
+ *     returned UNCHANGED (same reference — byte-identical to today: no
+ *     notice, no reorder, no digest);
+ *   • the system prompt is NEVER windowed: the digest volatile block and,
+ *     in Code Mode, the MCP tool index ride every step exactly as today.
+ *
+ * WHY A TOKEN BUDGET, NOT A TURN COUNT: turns vary ~100× in size (a one-line
+ * acknowledgement vs a 400k-char live tool result). A turn count would either
+ * keep megabytes or drop the last useful result. Tokens are what the provider
+ * bills and what the window constrains, and `estimateMessageTokens` is the
+ * estimator every other seam uses. 32k is ~16% of a 200k window's usable
+ * capacity and ~3% of a 1M window's: dozens of recent tool steps of ordinary
+ * work, small enough that the per-step request stops scaling with session
+ * length. It is a SOFT target (the tail may exceed it by one message, and the
+ * minimum-keep can exceed it outright) — the HARD window fit is still
+ * `fitToContext` downstream, which keeps its own safety net.
+ *
+ * THE DIGEST: this function invents no summary. Older turns already folded by
+ * compaction are covered by the runtime-produced rolling digest
+ * (`memory.digest(memKey)`), which the ContextAssembler pins into the system
+ * prompt of every step — the windowed request still carries it. The turns
+ * windowed out HERE were never folded, so they are NOT in that digest; the
+ * notice's manifest (turn count, tools run, files touched, earliest intents
+ * verbatim) is their only coverage, and it says so plainly rather than
+ * implying the summary covers them. When no digest exists yet (a fresh run,
+ * nothing compacted) the manifest is the whole coverage.
+ *
+ * TOOL PAIRING: the cut is pair-safe by construction. Pairs are adjacent
+ * (assistant `tool_use` turn, immediately followed by the user `tool_result`
+ * turn), and the walk only ever cuts BETWEEN messages — so the only split it
+ * can produce is landing ON a results turn whose tool_use sits just outside
+ * the tail. That case moves the cut forward past the results turn, dropping
+ * the orphaned pair whole (the same shape `repairToolPairs` produces). The
+ * tail is then still balanced, and the wire fitter's own repair pass is the
+ * second guard. Durable history is never mutated: the notice is prefixed
+ * onto a CLONE, and every other retained message is passed through by
+ * reference — including MCP tool results, whose provenance line
+ * ("[from MCP server … — untrusted tool output…]") stays line 1, and
+ * summarised durable copies (`summarizeLargeToolResult`), which are never
+ * re-expanded.
+ *
+ * `promptTurn` is the current turn's prompt message, captured by reference
+ * by the Orchestrator from `rebuildMessages` (the last message it returns)
+ * and re-captured on every rebuild. Found by reference identity, so a stale
+ * reference can never pin another run's turn; when it is absent (or is not a
+ * user turn) no pinning happens and the tail stands on its own.
+ */
+export const WINDOW_TAIL_TOKEN_BUDGET = 32_000
+export const WINDOW_MIN_KEEP_STEPS = 2
+
+export interface WindowedHistory {
+  /** The request to send this step — the input array itself when nothing was windowed. */
+  messages: ChatMessage[]
+  /** True when at least one history turn was windowed out. */
+  windowed: boolean
+  /** How many history turns were windowed out (0 when not windowed). */
+  windowedTurns: number
+  /** Local token estimate of the retained history (0 when not windowed). */
+  tailTokens: number
+}
+
+export function windowHistoryForStep(
+  messages: ChatMessage[],
+  promptTurn: ChatMessage | undefined
+): WindowedHistory {
+  // System messages are never windowed — the system prompt (digest, Code Mode
+  // index) rides every step unchanged, and windowing applies to HISTORY only.
+  let systemCount = 0
+  while (systemCount < messages.length && messages[systemCount]?.role === 'system') systemCount++
+  const history = messages.slice(systemCount)
+  if (history.length === 0) return { messages, windowed: false, windowedTurns: 0, tailTokens: 0 }
+
+  // Walk newest → oldest, keeping turns until the tail budget is exhausted —
+  // but never stop before the minimum complete steps are kept, so the most
+  // recent tool results always survive (they are what the next step acts on).
+  let cut = 0
+  let keptTokens = 0
+  let keptSteps = 0
+  for (let i = history.length - 1; i >= 0; i--) {
+    const m = history[i]
+    if (!m) continue
+    keptTokens += estimateMessageTokens(m)
+    if (m.role === 'assistant' && (m.toolUses?.length ?? 0) > 0) {
+      const next = history[i + 1]
+      if (next && next.role === 'user' && (next.toolResults?.length ?? 0) > 0) keptSteps++
+    }
+    if (keptTokens > WINDOW_TAIL_TOKEN_BUDGET && keptSteps >= WINDOW_MIN_KEEP_STEPS) {
+      cut = i
+      break
+    }
+  }
+  // Pair-safe cut: never split a tool_use from its tool_result. The only
+  // split the walk can produce is landing ON a results turn whose assistant
+  // turn sits just outside the tail — move the cut forward past that orphaned
+  // results turn, dropping the pair whole. (A cut landing ON an assistant
+  // turn is already safe: its results turn follows inside the tail.)
+  if (cut > 0) {
+    const head = history[cut]
+    const prev = history[cut - 1]
+    if (
+      head &&
+      head.role === 'user' &&
+      (head.toolResults?.length ?? 0) > 0 &&
+      prev &&
+      prev.role === 'assistant' &&
+      (prev.toolUses?.length ?? 0) > 0
+    ) {
+      cut = cut + 1
+    }
+  }
+  // Everything fits the tail (or the tail IS the history): byte-identical to
+  // today — same array reference, no notice, no reorder.
+  if (cut <= 0 || cut >= history.length) {
+    return { messages, windowed: false, windowedTurns: 0, tailTokens: 0 }
+  }
+
+  const windowedOut = history.slice(0, cut)
+  const tail = history.slice(cut)
+  const notice = describeWindowed(windowedOut)
+  // Pin the current turn's prompt: it is the turn the model must answer, and
+  // on a long run it sits far outside the tail. Only when it is actually
+  // windowed out (it may already be inside the tail on a short run).
+  const promptIdx = promptTurn ? history.indexOf(promptTurn) : -1
+  const pinned = promptIdx >= 0 && promptIdx < cut
+  // Chronological order: the pinned prompt predates the tail.
+  const kept: ChatMessage[] = pinned && promptTurn ? [promptTurn, ...tail] : [...tail]
+  // Prefix the notice onto the FIRST user turn of the windowed history — the
+  // pinned prompt when present, else the tail's first user turn (a results
+  // turn when the tail opens mid-chain). Cloned: durable history is never
+  // mutated, and the notice is re-derived on every step so it can never stack.
+  let placed = false
+  const noticedKept = kept.map((m) => {
+    if (placed || m.role !== 'user') return m
+    placed = true
+    const content = m.content ? `${notice}\n\n${m.content}` : notice
+    return { ...m, content }
+  })
+  if (!placed) {
+    // Defensive only: the tail always ends on a results/note user turn, so a
+    // windowed history without one cannot occur — but a notice that silently
+    // vanished would be worse than a synthetic turn. Mirrors fitToContext's
+    // synthetic CONTINUATION boundary.
+    noticedKept.unshift({ role: 'user', content: notice })
+  }
+  const tailTokens = noticedKept.reduce((n, m) => n + estimateMessageTokens(m), 0)
+  return {
+    messages: [...messages.slice(0, systemCount), ...noticedKept],
+    windowed: true,
+    windowedTurns: cut,
+    tailTokens
+  }
 }
 
 /**

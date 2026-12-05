@@ -202,32 +202,50 @@ export interface WaFailedMediaEntry {
   messageId: string
   reason?: string
   failedAt: number
+  /**
+   * True when the failure was TRANSIENT (transport/timeout/bridge 5xx) rather
+   * than a definitive decline. A transient entry expires after
+   * {@link TRANSIENT_MEDIA_TTL_MS} (about a minute) so the next fetch retries
+   * it; only a definitive decline gets the 14-day tombstone. Absent/false ⇒
+   * definitive (the pre-split shape).
+   */
+  transient?: boolean
 }
 
 /**
  * Detect whether a bridge download decline message represents a definitive
  * CDN expiration, missing media metadata, or hash mismatch (stale/dead media).
+ *
+ * DEFINITIVE ONLY. Transport/timeout failures are NOT definitive and must
+ * never land here: `timed out waiting for media retry` / `media retry also
+ * failed` are what whatsmeow reports when the RETRY path times out (often a
+ * transient socket stall, not an expired file), a bare `hash` substring
+ * matches unrelated text, and `download failed with status code` with no
+ * code matches ANY status including a transient 500/429. Only an explicit
+ * 403/404/410 status, an expiry notice, a hash-MISMATCH phrase, or a
+ * missing/not-media verdict counts — everything else is retryable and gets
+ * the short transient TTL instead (see `markMediaFailed`).
  */
 export function isStaleMediaDecline(message: string): boolean {
   if (!message) return false
   const m = message.toLowerCase()
+  if (/\b(403|404|410)\b/.test(m)) return true
   return (
-    m.includes('403') ||
-    m.includes('410') ||
-    m.includes('404') ||
     m.includes('hash of media') ||
-    m.includes('hash') ||
+    m.includes('hash mismatch') ||
+    m.includes("doesn't match") ||
     m.includes('incomplete media') ||
-    m.includes('timed out waiting for media retry') ||
-    m.includes('media retry also failed') ||
     m.includes('not a media message') ||
     m.includes('unsupported media type') ||
     m.includes('failed to find message') ||
-    m.includes('download failed with status code') ||
     m.includes('expired') ||
     m.includes('directpath')
   )
 }
+
+/** How long a TRANSIENT media failure blocks retries (short — the next fetch
+ *  after this should try the CDN again, not wait out a 14-day tombstone). */
+export const TRANSIENT_MEDIA_TTL_MS = 60_000
 
 /**
  * Supervises the two processes of the lharries/whatsapp-mcp integration:
@@ -721,8 +739,11 @@ export class WhatsAppMcpRuntime {
    * `fetch failed` and `TimeoutError` lines that dominate the logs) are
    * retried with backoff, because a single 60s attempt turns every transient
    * bridge hiccup into a lost download. A bridge `success:false` response is
-   * DEFINITIVE (expired on the sender's phone / not a media message) and is
-   * returned immediately — retrying that is pointless.
+   * DEFINITIVE only when it matches a stale-media signature (expired on the
+   * sender's phone / not a media message / hash mismatch) and is returned
+   * immediately — retrying that is pointless. Any OTHER decline is recorded
+   * as a TRANSIENT failure with a ~60 s TTL, so the next fetch retries it
+   * instead of reading a 14-day tombstone for a hiccup.
    *
    * Single-flight per message: concurrent callers for the same message share
    * one attempt instead of stampeding the bridge. */
@@ -754,7 +775,12 @@ export class WhatsAppMcpRuntime {
       if (altKey) entry = WhatsAppMcpRuntime.failedMediaCache.get(altKey)
     }
     if (!entry) return false
-    if (Date.now() - entry.failedAt > WhatsAppMcpRuntime.FAILED_MEDIA_TTL_MS) {
+    // Split TTL: a transient failure (transport/timeout) blocks retries only
+    // for TRANSIENT_MEDIA_TTL_MS; only a definitive decline gets the 14-day
+    // tombstone. A transient entry that outlived its window is dropped here
+    // so the next fetch retries the CDN instead of reading a stale failure.
+    const ttl = entry.transient ? TRANSIENT_MEDIA_TTL_MS : WhatsAppMcpRuntime.FAILED_MEDIA_TTL_MS
+    if (Date.now() - entry.failedAt > ttl) {
       WhatsAppMcpRuntime.failedMediaCache.delete(key)
       WhatsAppMcpRuntime.failedMessageIds.delete(cleanId)
       return false
@@ -762,7 +788,15 @@ export class WhatsAppMcpRuntime {
     return true
   }
 
-  static markMediaFailed(chatJid: string, messageId: string, reason?: string): void {
+  /**
+   * Record a failed download. `transient = true` marks a transport/timeout/
+   * bridge-5xx failure: retryable after {@link TRANSIENT_MEDIA_TTL_MS}, never
+   * a 14-day tombstone. Callers MUST pass `transient: true` for anything that
+   * is not a definitive decline (see {@link isStaleMediaDecline}) — the old
+   * behaviour of tombstoning every exhausted retry for 14 days is what made a
+   * single bridge hiccup lose media for two weeks.
+   */
+  static markMediaFailed(chatJid: string, messageId: string, reason?: string, transient = false): void {
     const cleanId = (messageId || '').trim()
     if (!cleanId) return
     const key = WhatsAppMcpRuntime.failedMediaKey(chatJid, cleanId)
@@ -782,7 +816,8 @@ export class WhatsAppMcpRuntime {
       chatJid: cleanJid,
       messageId: cleanId,
       reason,
-      failedAt: Date.now()
+      failedAt: Date.now(),
+      ...(transient ? { transient: true } : {})
     })
     WhatsAppMcpRuntime.failedMessageIds.set(cleanId, key)
   }
@@ -811,8 +846,8 @@ export class WhatsAppMcpRuntime {
     return WhatsAppMcpRuntime.isMediaFailed(chatJid, messageId)
   }
 
-  markMediaFailed(chatJid: string, messageId: string, reason?: string): void {
-    WhatsAppMcpRuntime.markMediaFailed(chatJid, messageId, reason)
+  markMediaFailed(chatJid: string, messageId: string, reason?: string, transient = false): void {
+    WhatsAppMcpRuntime.markMediaFailed(chatJid, messageId, reason, transient)
   }
 
   unmarkMediaFailed(chatJid: string, messageId: string): void {
@@ -825,8 +860,10 @@ export class WhatsAppMcpRuntime {
    * `fetch failed` and `TimeoutError` lines that dominate the logs) are
    * retried with backoff, because a single 60s attempt turns every transient
    * bridge hiccup into a lost download. A bridge `success:false` response is
-   * DEFINITIVE (expired on the sender's phone / not a media message) and is
-   * returned immediately — retrying that is pointless.
+   * DEFINITIVE only when it matches a stale-media signature (expired on the
+   * sender's phone / not a media message / hash mismatch) and is returned
+   * immediately — retrying that is pointless. Any other decline is a
+   * TRANSIENT failure with a ~60 s TTL, so the next fetch retries it.
    *
    * Single-flight per message: concurrent callers for the same message share
    * one attempt instead of stampeding the bridge. */
@@ -879,13 +916,15 @@ export class WhatsAppMcpRuntime {
       })
       const data = (await res.json().catch(() => ({}))) as { success?: boolean; path?: string; message?: string }
       if (data?.success && typeof data.path === 'string') return data.path
-      // Bridge said no (expired / not-media / missing info): definitive, don't retry.
+      // Bridge said no. Definitive ONLY when the decline matches a stale-media
+      // signature; otherwise it is a transient failure (short TTL, retryable).
       const msg = data?.message ?? (res.ok ? 'unknown' : `HTTP ${res.status}`)
-      this.markMediaFailed(chatJid, messageId, msg)
-      if (isStaleMediaDecline(msg)) {
+      const definitive = isStaleMediaDecline(msg)
+      this.markMediaFailed(chatJid, messageId, msg, !definitive)
+      if (definitive) {
         log.debug('media download declined by bridge (stale/expired)', { chatJid, messageId, message: msg })
       } else {
-        log.warn('media download declined by bridge', { chatJid, messageId, message: msg })
+        log.warn('media download declined by bridge (transient — retryable)', { chatJid, messageId, message: msg })
       }
       return undefined
     } catch (err) {
@@ -912,7 +951,9 @@ export class WhatsAppMcpRuntime {
       }
     }
     log.warn('media download failed after retries', lastErr)
-    this.markMediaFailed(chatJid, messageId, lastErr instanceof Error ? lastErr.message : String(lastErr))
+    // Transport failures exhausted: TRANSIENT, not a 14-day tombstone — the
+    // next fetch (after TRANSIENT_MEDIA_TTL_MS) must retry the CDN.
+    this.markMediaFailed(chatJid, messageId, lastErr instanceof Error ? lastErr.message : String(lastErr), true)
     return null
   }
 

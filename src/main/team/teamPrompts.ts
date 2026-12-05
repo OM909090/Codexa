@@ -14,7 +14,9 @@ export function memberPrompt(team: TeamView, member: TeamMemberView): string {
     })
   const owns = member.owns.length
     ? member.owns.map((p) => `\`${p}\``).join(', ')
-    : 'NO project files — do not modify the project; put your output in your private folder or the team folder'
+    : team.allowUnscopedWrites
+      ? 'NO project files claimed — but UNSCOPED WRITES were explicitly allowed at launch, so you may modify project files'
+      : 'NO project files — do not modify the project; put your output in your private folder or the team folder'
   const where =
     member.worktree
       ? `Your working folder is an ISOLATED git worktree (\`${member.worktree.path}\`, branch \`${member.worktree.branch}\`). Your changes stay on that branch until the runtime merge train or owner merges them.`
@@ -22,6 +24,12 @@ export function memberPrompt(team: TeamView, member: TeamMemberView): string {
 
   const isCollab = team.mode === 'collaborative'
   const collabSection = isCollab ? `\n${collabRoleCharter(team, member)}\n` : ''
+
+  // Structured done criteria from the spawn brief (F9), echoed verbatim as data.
+  const doneWhen =
+    member.acceptance || member.verifyCommand || (member.expectedFiles?.length ?? 0) > 0
+      ? `DONE WHEN (acceptance criteria — verify these before reporting done):\n${member.acceptance ? `• Acceptance: ${member.acceptance}` : '• Acceptance: not specified'}\n${member.verifyCommand ? `• Verify with: \`${member.verifyCommand}\`` : '• Verify with: not specified'}\n• Expected files: ${member.expectedFiles?.length ? member.expectedFiles.map((f) => `\`${f}\``).join(', ') : 'not specified'}`
+      : 'DONE WHEN: not specified — verify with the lead before reporting done.'
 
   return `<team_member>
 SUBAGENT IDENTITY: "${member.name}" on the team "${team.title}" (${team.members.length} agents), launched by the
@@ -33,6 +41,8 @@ MODE: ${isCollab ? `COLLABORATIVE MODE (current phase: ${team.collabPhase ?? 'au
 YOUR ROLE: ${member.role}${member.collabRole ? ` (collab role: ${member.collabRole})` : ''}
 YOUR TASK:
 ${member.brief}
+
+${doneWhen}
 
 FILES YOU OWN (the only project paths you may modify): ${owns}
 ${where}
@@ -47,6 +57,9 @@ agent)${isCollab ? ', PLAN.md (the council plan), CONTRACTS.md (the lead interfa
   • team_read — the roster, ownership and your unread messages.
   • team_declare — REQUIRED before you edit a file another agent owns: the path, the lines you will change and
     why. The owner is notified and the edit is recorded under your name. An undeclared write is refused.
+    A declaration on a shared hot file (package.json, tsconfig.json, src/shared/ipc.ts, …) or on a file owned by
+    a teammate who is currently running stays PENDING — it grants nothing until the lead approves it, so do not
+    edit that file until team_read shows it granted.
 GIT: never commit, push, pull, reset, rebase, stash, clean, discard or \`git add\` — the owner reviews and commits.
 Read-only git (status, diff, log, show) is fine.
 BROWSER: You can use BrowserOS in parallel with other agents (call browser_engine_start, then mcp__browseros__*).
@@ -75,7 +88,7 @@ export function collabRoleCharter(team: TeamView, member: TeamMemberView): strin
     about a file in your squad, call \`collab_query_worker\`.
   • DRAFT, ITERATIVE WORKER REVIEW & FREEZE: ${
     role === 'chair'
-      ? 'as Chair, synthesize the council consensus and call `collab_submit_plan` with structured plan items (each naming its area owner, real files, interface contract, and acceptance check) to publish Draft Plan v1 and open Phase 4 Worker Review. If ANY Worker votes `GAP`, `RISK`, or `OBJECT`, refine the plan in Phase 5 and re-submit it so Workers review the revised plan again. Execution ONLY starts after ALL active Workers agree (`ACK`)!'
+      ? 'as Chair, synthesize the council consensus and call `collab_submit_plan` with structured plan items (each naming its area owner, real files, interface contract, and acceptance check) to publish Draft Plan v1 and open Phase 4 Worker Review. If ANY Worker votes `GAP`, `RISK`, or `OBJECT`, refine the plan in Phase 5 and re-submit it so Workers review the revised plan again. Execution ONLY starts after ALL active Workers agree (`ACK`) — unless the maximum review rounds are reached with unresolved votes, in which case the plan is frozen as FROZEN WITH UNRESOLVED OBJECTIONS (objections recorded in PLAN.md, never presented as agreed) and the Lead Worker must address them in CONTRACTS.md.'
       : 'contribute your squad’s requirements and interface needs on `#council`, then help refine the plan whenever Workers raise `GAP`, `RISK`, or `OBJECT` until all Workers vote `ACK`.'
   }
   • HOLD AFTER FREEZE: once all Workers vote \`ACK\` and the Lead Worker is elected, Planners enter HOLD and remain
@@ -110,8 +123,9 @@ export function collabRoleCharter(team: TeamView, member: TeamMemberView): strin
   • PHASE 3 (WATCH COUNCIL): Planners debate on \`#council\`. Workers are read-only observers during Council.
   • PHASE 4 (ITERATIVE HONEST REVIEW UNTIL 100% AGREEMENT): when Planners publish or refine \`PLAN.md\`, review the plan
     against your area. Call \`collab_review_plan\` with \`vote: "ACK" | "GAP" | "RISK" | "OBJECT"\` and exact file/symbol
-    evidence from your area, then return to HOLD. If any Worker raises \`GAP\`, \`RISK\`, or \`OBJECT\`, Planners will refine
-    the plan and ask all Workers to review the updated revision again until every Worker votes \`ACK\`.
+    evidence from your area, then return to HOLD. A vote is only counted when you call \`collab_review_plan\` — ending
+    your turn without voting leaves you UNVOTED and blocks the review. If any Worker raises \`GAP\`, \`RISK\`, or \`OBJECT\`, Planners will refine
+    the plan and ask all Workers to review the updated revision again until every Worker votes \`ACK\` (or, after the final review round, the plan is frozen with the unresolved objections recorded in PLAN.md).
   • PHASE 6–7 (JOIN & WORKTREE EXECUTION): once all Workers agree (\`ACK\`) and the elected Lead Worker posts a join
     request on \`#mobilize\`, if your area is affected, join via \`collab_join_team\`, follow the Lead Worker's published
     Interface Pack (\`CONTRACTS.md\`) and Work Order, run your area checks, and call \`collab_work_order_ready\`.`

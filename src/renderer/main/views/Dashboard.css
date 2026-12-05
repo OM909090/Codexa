@@ -11,7 +11,7 @@
   min-height: 0;
   padding: var(--cdx-space-4) var(--cdx-space-6);
   overflow: hidden;
-  background: #0d0e12;
+  background: var(--cdx-bg-base);
   gap: var(--cdx-space-5);
   grid-template-rows: minmax(0, 1fr);
 }
@@ -52,8 +52,8 @@
   margin-inline: auto;
 }
 .cdx-dash--with-right .cdx-dash__primary {
-  max-width: none;    /* Fill the split column when panel is open */
-  margin-inline: 0;
+  max-width: 960px;   /* Capped reading column in both dock states (was uncapped when dock open) */
+  margin-inline: auto;
 }
 .cdx-dash__stream {
   flex: 1 1 auto;
@@ -96,7 +96,10 @@
   right: 24px;
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 8px;
+  max-width: min(480px, calc(100% - 32px));
   z-index: 25;
 }
 .cdx-dash__quick-btn {
@@ -106,9 +109,9 @@
   height: 32px;
   padding: 0 14px;
   border-radius: 9999px;
-  background: rgba(22, 22, 28, 0.7);
-  border: 1px solid rgba(255, 255, 255, 0.09);
-  color: rgba(255, 255, 255, 0.82);
+  background: var(--cdx-glass-l2-bg);
+  border: 1px solid var(--cdx-border-default);
+  color: var(--cdx-text-primary);
   font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
@@ -118,13 +121,13 @@
   transition: all 180ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 .cdx-dash__quick-btn:hover {
-  background: rgba(34, 34, 42, 0.85);
-  border-color: rgba(255, 255, 255, 0.18);
-  color: #ffffff;
+  background: var(--cdx-bg-elevated);
+  border-color: var(--cdx-border-strong);
+  color: var(--cdx-text-primary);
   transform: translateY(-1px);
 }
 .cdx-dash__quick-btn.active {
-  background: rgba(99, 102, 241, 0.22);
+  background: var(--cdx-accent-soft);
   border-color: rgba(99, 102, 241, 0.4);
   color: #c7d2fe;
 }
@@ -177,13 +180,13 @@
   font-size: 30px;
   font-weight: 600;
   letter-spacing: -0.02em;
-  color: #ffffff;
+  color: var(--cdx-text-primary);
   text-shadow: 0 4px 16px rgba(0, 0, 0, 0.6);
 }
 .cdx-welcome__sub {
   margin: 0;
   font-size: 13px;
-  color: rgba(255, 255, 255, 0.52);
+  color: var(--cdx-text-tertiary);
   font-weight: 400;
   display: flex;
   align-items: center;
@@ -210,14 +213,14 @@
   gap: 10px;
   padding: 4px 10px;
   border-radius: var(--cdx-radius-md, 8px);
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  color: rgba(255, 255, 255, 0.88);
+  background: var(--cdx-bg-inset);
+  border: 1px solid var(--cdx-border-subtle);
+  color: var(--cdx-text-primary);
   font-size: 12.5px;
   font-variant-numeric: tabular-nums;
 }
 .cdx-welcome__event-time {
-  color: rgba(255, 255, 255, 0.55);
+  color: var(--cdx-text-tertiary);
   flex-shrink: 0;
   min-width: 54px;
 }
@@ -229,7 +232,7 @@
   white-space: nowrap;
 }
 .cdx-welcome__event--more {
-  color: rgba(255, 255, 255, 0.55);
+  color: var(--cdx-text-tertiary);
   justify-content: center;
   background: transparent;
   border-color: transparent;
@@ -294,9 +297,9 @@
   gap: 8px;
   padding: 6px 14px;
   border-radius: 9999px;
-  background: rgba(255, 255, 255, 0.035);
-  border: 1px solid rgba(255, 255, 255, 0.065);
-  color: rgba(255, 255, 255, 0.78);
+  background: var(--cdx-bg-inset);
+  border: 1px solid var(--cdx-border-subtle);
+  color: var(--cdx-text-primary);
   font-size: 12.5px;
   text-align: left;
   cursor: pointer;
@@ -305,9 +308,9 @@
   max-width: 480px;
 }
 .cdx-dash__suggestion-item:hover {
-  background: rgba(255, 255, 255, 0.075);
-  border-color: rgba(255, 255, 255, 0.13);
-  color: #ffffff;
+  background: var(--cdx-interactive-hover);
+  border-color: var(--cdx-border-strong);
+  color: var(--cdx-text-primary);
   transform: translateY(-1px);
 }
 .cdx-dash__suggestion-text {
@@ -321,7 +324,7 @@
 }
 .cdx-dash__suggestion-ic {
   display: inline-flex;
-  color: rgba(167, 139, 250, 0.7);
+  color: var(--cdx-violet-400);
   flex-shrink: 0;
 }
 .cdx-dash__suggestion-dismiss {
@@ -334,21 +337,21 @@
   border-radius: 50%;
   background: transparent;
   border: none;
-  color: rgba(255, 255, 255, 0.35);
+  color: var(--cdx-text-muted);
   cursor: pointer;
   transition: all 140ms ease;
   margin-left: 2px;
   flex-shrink: 0;
 }
 .cdx-dash__suggestion-dismiss:hover {
-  color: #ffffff;
-  background: rgba(255, 255, 255, 0.12);
+  color: var(--cdx-text-primary);
+  background: var(--cdx-interactive-selected);
 }
 
 .cdx-dash__disclaimer {
   margin: 10px 0 0;
   font-size: 12px;
-  color: rgba(255, 255, 255, 0.38);
+  color: var(--cdx-text-muted);
   text-align: center;
 }
 
@@ -371,7 +374,7 @@
   backdrop-filter: blur(28px) saturate(140%);
   -webkit-backdrop-filter: blur(28px) saturate(140%);
   border-radius: 22px; /* Vertex curves */
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--cdx-border-default);
   box-shadow: 
     0 20px 48px -8px rgba(0, 0, 0, 0.65),
     0 4px 16px rgba(0, 0, 0, 0.35),
@@ -405,7 +408,7 @@
   transition: background 0.28s ease;
 }
 .cdx-dash__secondary::-webkit-scrollbar-thumb:hover {
-    background: rgba(255, 255, 255, 0.28);
+    background: var(--cdx-scrollbar-thumb-hover);
 }
 .cdx-dash__muted {
   margin: 0;
@@ -439,15 +442,15 @@
   width: 26px;
   height: 26px;
   border-radius: 8px; /* Vertex curve */
-  background: rgba(255, 255, 255, 0.05);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--cdx-bg-inset);
+  border: 1px solid var(--cdx-border-default);
   color: var(--cdx-violet-400, #a78bfa);
 }
 .cdx-panel__title {
   margin: 0;
   font-size: 14px;
   font-weight: 700;
-  color: #ffffff;
+  color: var(--cdx-text-primary);
 }
 .cdx-panel__body { display: flex; flex-direction: column; gap: var(--cdx-space-3); }
 
@@ -549,16 +552,87 @@
 .cdx-search__input::placeholder { color: var(--cdx-text-muted); }
 
 /* Session rows */
-/* Compact: show ~the top 3 sessions in order, then scroll for the rest so the
-   panel can't dominate the rail. */
+/* Show ~5 sessions in order, then scroll for the rest so the panel can't
+   dominate the rail; "Load more" below grows the visible page. */
 .cdx-sess-list {
   display: flex;
   flex-direction: column;
   gap: 1px;
-  max-height: 150px;
+  max-height: 220px;
   overflow-y: auto;
   overflow-x: hidden;
   padding-right: 2px;
+}
+.cdx-sess-count {
+  margin: 0;
+  font-size: var(--cdx-text-caption);
+  color: var(--cdx-text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+/* Session export row (batch 7): Export .md + Copy transcript for the SHOWN
+   session. Disabled until a session with turns is shown. */
+.cdx-sess-export-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+.cdx-sess-export-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border: 1px solid var(--cdx-border-subtle);
+  border-radius: var(--cdx-radius-sm);
+  background: transparent;
+  color: var(--cdx-text-secondary);
+  font-size: var(--cdx-text-body-sm);
+  cursor: pointer;
+}
+.cdx-sess-export-btn:hover:not(:disabled) {
+  background: var(--cdx-interactive-hover);
+  color: var(--cdx-text-primary);
+}
+.cdx-sess-export-btn:focus-visible {
+  outline: 2px solid var(--cdx-border-interactive);
+  outline-offset: 1px;
+}
+.cdx-sess-export-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.cdx-sess-archived-toggle,
+.cdx-sess-clear {
+  padding: 0;
+  background: transparent;
+  border: none;
+  color: var(--cdx-text-accent);
+  font-size: var(--cdx-text-caption);
+  cursor: pointer;
+  text-align: left;
+}
+.cdx-sess-archived-toggle:hover,
+.cdx-sess-clear:hover {
+  text-decoration: underline;
+}
+.cdx-search__clear {
+  position: absolute;
+  right: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  border-radius: 50%;
+  color: var(--cdx-text-muted);
+  cursor: pointer;
+}
+.cdx-search__clear:hover {
+  background: var(--cdx-interactive-hover);
+  color: var(--cdx-text-primary);
 }
 .cdx-search {
   position: relative;
@@ -576,8 +650,8 @@
   height: 32px;
   padding: 0 12px 0 32px;
   border-radius: 10px; /* Vertex curve */
-  background: rgba(255, 255, 255, 0.035);
-  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: var(--cdx-bg-inset);
+  border: 1px solid var(--cdx-border-subtle);
   color: var(--cdx-text-primary);
   font-size: 12.5px;
   outline: none;
@@ -586,9 +660,20 @@
 .cdx-search__input:focus {
   border-color: rgba(167, 139, 250, 0.45);
   box-shadow: 0 0 12px rgba(139, 92, 246, 0.2);
-  background: rgba(255, 255, 255, 0.05);
+  background: var(--cdx-bg-inset);
 }
 .cdx-sess-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 2px;
+  border-radius: 10px; /* Vertex curve */
+}
+/* The row is a container now (open button + action buttons), so the hover /
+   active treatment lives on the open button, not the row. */
+.cdx-sess-row__open {
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: var(--cdx-space-2-5);
@@ -600,10 +685,56 @@
   text-align: left;
   transition: all 180ms cubic-bezier(0.16, 1, 0.3, 1);
 }
-.cdx-sess-row:hover {
-  background: rgba(255, 255, 255, 0.045);
-  border-color: rgba(255, 255, 255, 0.05);
+.cdx-sess-row__open:hover {
+  background: var(--cdx-interactive-hover);
+  border-color: var(--cdx-border-subtle);
   transform: translateX(3px);
+}
+.cdx-sess-row--active .cdx-sess-row__open {
+  background: var(--cdx-interactive-active);
+  border-color: var(--cdx-border-default);
+}
+.cdx-sess-row__actions {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  flex-shrink: 0;
+  opacity: 0;
+}
+/* Actions appear on hover OR keyboard focus, so they are not hover-only. */
+.cdx-sess-row:hover .cdx-sess-row__actions,
+.cdx-sess-row:focus-within .cdx-sess-row__actions {
+  opacity: 1;
+}
+.cdx-sess-row__action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  color: var(--cdx-text-tertiary);
+  cursor: pointer;
+}
+.cdx-sess-row__action:hover {
+  background: var(--cdx-interactive-hover);
+  color: var(--cdx-text-primary);
+}
+.cdx-sess-row__action--danger:hover {
+  background: var(--cdx-state-error-soft);
+  color: var(--cdx-state-error-text);
+}
+.cdx-sess-row__action[aria-pressed="true"] {
+  color: var(--cdx-text-accent);
+}
+.cdx-sess-row__pin {
+  flex-shrink: 0;
+  margin-right: 4px;
+  vertical-align: -1px;
+  color: var(--cdx-text-accent);
 }
 .cdx-sess-row__dot {
   width: 7px;
@@ -707,8 +838,8 @@
   flex: 0 0 auto;
   padding: 8px 12px;
   border-radius: 14px;
-  background: rgba(22, 22, 30, 0.85);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--cdx-glass-l2-bg);
+  border: 1px solid var(--cdx-border-default);
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
 }
@@ -734,8 +865,8 @@
   height: 28px;
   padding: 0 10px;
   border-radius: 9999px;
-  background: rgba(255, 255, 255, 0.05);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--cdx-bg-inset);
+  border: 1px solid var(--cdx-border-default);
   color: var(--cdx-text-secondary, #b1bac4);
   font-size: 11.5px;
   font-weight: 500;
@@ -744,11 +875,11 @@
   transition: all 160ms ease;
 }
 .cdx-dash__dock-btn:hover {
-  background: rgba(255, 255, 255, 0.11);
-  color: #ffffff;
+  background: var(--cdx-interactive-active);
+  color: var(--cdx-text-primary);
 }
 .cdx-dash__dock-btn.active {
-  background: rgba(99, 102, 241, 0.22);
+  background: var(--cdx-accent-soft);
   border-color: rgba(99, 102, 241, 0.4);
   color: #c7d2fe;
 }
@@ -780,8 +911,8 @@
   border-color: transparent;
 }
 .cdx-dash__dock-btn--close:hover {
-  background: rgba(239, 68, 68, 0.15);
-  color: #f87171;
+  background: var(--cdx-state-error-muted);
+  color: var(--cdx-state-error-text);
 }
 /* Whichever view is active (Overview rail or RenderDock) fills the right column cleanly. */
 .cdx-dash__right > .cdx-dash__secondary,
@@ -933,32 +1064,32 @@
 .cdx-dash .cdx-activity {
   border-radius: 14px; /* Vertex curve inside the unified panel */
   padding: 12px 14px;
-  background: rgba(255, 255, 255, 0.025);
-  border: 1px solid rgba(255, 255, 255, 0.045);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  background: var(--cdx-bg-inset);
+  border: 1px solid var(--cdx-border-subtle);
+  box-shadow: var(--cdx-inset-highlight);
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
   transition: all 180ms ease;
 }
 .cdx-dash .cdx-panel:hover,
 .cdx-dash .cdx-activity:hover {
-  background: rgba(255, 255, 255, 0.04);
-  border-color: rgba(255, 255, 255, 0.08);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  background: var(--cdx-bg-inset);
+  border-color: var(--cdx-border-default);
+  box-shadow: var(--cdx-inset-highlight-strong);
   transform: none;
 }
 .cdx-dash .cdx-panel__title {
   letter-spacing: -0.015em;
   font-weight: 700;
   font-size: 13px;
-  color: #ffffff;
+  color: var(--cdx-text-primary);
 }
 
 /* Also ensure the RenderDock in the right column has matching vertex curve */
 .cdx-dash__right > .cdx-dock {
   border-radius: 22px;
   overflow: hidden;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--cdx-border-default);
   box-shadow: 0 20px 48px -8px rgba(0, 0, 0, 0.65);
 }
 
@@ -1123,13 +1254,13 @@
   gap: var(--cdx-space-2-5);
   padding: 8px 10px;
   border-radius: 10px; /* Vertex curve */
-  background: rgba(255, 255, 255, 0.03);
-  border: 1px solid rgba(255, 255, 255, 0.045);
+  background: var(--cdx-bg-inset);
+  border: 1px solid var(--cdx-border-subtle);
   transition: all 180ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 .cdx-episode:hover {
-  background: rgba(255, 255, 255, 0.055);
-  border-color: rgba(255, 255, 255, 0.08);
+  background: var(--cdx-interactive-hover);
+  border-color: var(--cdx-border-default);
   transform: translateX(3px);
 }
 .cdx-episode__outcome {
@@ -1139,7 +1270,7 @@
   width: 22px;
   height: 22px;
   border-radius: 6px;
-  background: rgba(255, 255, 255, 0.05);
+  background: var(--cdx-bg-inset);
   flex-shrink: 0;
   margin-top: 1px;
 }
@@ -1185,13 +1316,13 @@
   font-size: var(--cdx-text-body-sm);
   padding: 8px 10px;
   border-radius: 10px; /* Vertex curve */
-  background: rgba(255, 255, 255, 0.03);
-  border: 1px solid rgba(255, 255, 255, 0.045);
+  background: var(--cdx-bg-inset);
+  border: 1px solid var(--cdx-border-subtle);
   transition: all 180ms ease;
 }
 .cdx-comm__row:hover {
-  background: rgba(255, 255, 255, 0.055);
-  border-color: rgba(255, 255, 255, 0.08);
+  background: var(--cdx-interactive-hover);
+  border-color: var(--cdx-border-default);
 }
 .cdx-comm__head {
   display: flex;
@@ -1238,5 +1369,45 @@
 /* Auto-hide scrollbar for Dashboard.css panels — reveal on hover only */
 
 .cdx-dash__secondary:hover::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.22);
+  background: var(--cdx-scrollbar-thumb-hover);
+}
+
+/* ── Responsive: stack the dock below the chat ─────────────────────────────
+   At ~1024px and below the minmax(560px, 1.35fr) dock crushed the chat.
+   Under 1100px the grid becomes a single column: chat on top, dock below
+   (min 260px / up to 42% of the height), both still scrollable in place.
+   Desktop layout above 1100px is unchanged. */
+@media (max-width: 1100px) {
+  .cdx-dash--with-right {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) minmax(260px, 42%);
+  }
+  .cdx-dash__primary {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .cdx-dash__right {
+    grid-column: 1;
+    grid-row: 2;
+    min-height: 0;
+  }
+  .cdx-dash__floating-bar {
+    right: 16px;
+  }
+}
+
+/* Very narrow: the floating Browser/Whiteboard bar goes icon-only so its
+   labels never compete with the chat for width. */
+@media (max-width: 640px) {
+  .cdx-dash__floating-bar {
+    gap: 6px;
+  }
+  .cdx-dash__quick-btn {
+    width: 32px;
+    padding: 0;
+    justify-content: center;
+  }
+  .cdx-dash__quick-btn span {
+    display: none;
+  }
 }

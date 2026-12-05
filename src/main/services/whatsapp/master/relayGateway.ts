@@ -164,7 +164,28 @@ export class WhatsAppRelayGateway {
   }
 }
 
-/** The instruction a worker receives: the request plus the exact file paths to send. */
+/**
+ * The instruction a worker receives: the request plus the exact file paths to send.
+ *
+ * CROSS-WORKSPACE FILE-SHARING RULE (Item 5c): a file may only move between
+ * scopes as a SCOPED COPY into the destination chat's folder — never by
+ * handing a raw path across scopes. These `relay.files[].path` values are the
+ * SOURCE paths (owner workspace, transfers dir, …), NOT paths the worker may
+ * send: the worker is jailed to its own chat folder and its send tools refuse
+ * anything outside it, so a raw owner path here fails closed by design.
+ *
+ * The copy itself happens in the bridge: before the worker turn starts,
+ * `assignWorkerTask` runs each file through `scopeFileForChat` (validate +
+ * copy into the worker chat's folder) and rewrites the paths in this
+ * instruction to the CHAT-LOCAL copies — only then can the worker read the
+ * file (file tools / `whatsapp_send_media` by its chat-local path) and send
+ * it. A file that fails validation fails the whole assignment instead, so a
+ * master-assigned file is refused rather than sent from the wrong place, and
+ * the worker must say so instead of sending a different file. This function
+ * intentionally does NOT rewrite the paths itself: it is pure text, with no
+ * filesystem or chat-dir access, and inventing a chat-local path here would
+ * be a lie.
+ */
 export function workerInstruction(relay: WaRelay): string {
   if (relay.files.length === 0) return relay.instruction
   const files = relay.files.map((f) => `• ${f.name}${f.path ? ` — ${f.path}` : ''}`).join('\n')

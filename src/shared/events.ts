@@ -136,7 +136,17 @@ export interface BusEvents {
    * are announced here and the destructive adopt path never sees them.
    */
   'session:childCreated': (sessionId: string, parentSessionId: string) => void
-  'session:history': (sessionId: string, messages: import('./ipc').SessionMessage[]) => void
+  /**
+   * A session transcript arrived. `reason: 'revert'` marks an explicit
+   * truncation: the renderer must REPLACE its live timeline with this prefix
+   * instead of merging the old live cache back in (which would resurrect the
+   * just-reverted prompt on screen).
+   */
+  'session:history': (
+    sessionId: string,
+    messages: import('./ipc').SessionMessage[],
+    reason?: 'revert'
+  ) => void
   /**
    * A session was permanently deleted (transcript removed). ChatService listens
    * to drop any in-memory conversation→session cache entry that still points at

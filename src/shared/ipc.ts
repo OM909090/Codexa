@@ -80,6 +80,13 @@ export const IPC = {
   sessionRestore: 'session:restore',
   sessionRestoreWorkspace: 'session:restore-workspace',
   sessionDelete: 'session:delete',
+  /** Durable session rename — sets `sessions.custom_title` (display override
+   *  only; the stored `title` is never rewritten). */
+  sessionRename: 'session:rename',
+  /** Durable session pin flag — sets `sessions.pinned` (0/1). */
+  sessionSetPinned: 'session:set-pinned',
+  /** Durable session archive flag — sets `sessions.archived` (0/1). */
+  sessionSetArchived: 'session:set-archived',
   /** Migrate a past session's work into the working session's context. */
   sessionMigrate: 'session:migrate',
   sessionCreated: 'session:created',
@@ -310,6 +317,7 @@ export const IPC = {
   /** Force a full contacts + history + transcript re-sync from the synced store. */
   whatsappSync: 'whatsapp:sync',
   whatsappDownloadMedia: 'whatsapp:download-media',
+  whatsappMediaSaved: 'whatsapp:media-saved',
   whatsappPauseContact: 'whatsapp:pause-contact',
   whatsappSetAutoReply: 'whatsapp:set-auto-reply',
   whatsappState: 'whatsapp:state',
@@ -321,6 +329,8 @@ export const IPC = {
   whatsappRejectStagedWrite: 'whatsapp:reject-staged',
   /** Per-conversation context-window fill for the WhatsApp context bar. */
   whatsappContextUsage: 'whatsapp:context-usage',
+  /** Per-chat knowledge-graph node count for the WhatsApp Memory panel. */
+  whatsappKnowledgeCount: 'whatsapp:knowledge-count',
   /**
    * Owner-only observability: the LAST agent turn for one conversation — tool
    * calls, outcome, LOCAL token accounting and the external gate it ran under.
@@ -487,6 +497,20 @@ export interface SessionEntry {
   agentId?: string
   /** The subagent's role label, e.g. "Auth reader" (child sessions only). */
   agentRole?: string
+  /**
+   * Display-only rename (schema v42, `sessions.custom_title`). The agent's
+   * auto-titling writes `title`, never this — so a rename survives the next
+   * turn. Absent = no override; the renderer falls back to its local metadata,
+   * then `title`.
+   */
+  customTitle?: string
+  /**
+   * Durable pin / archive flags (schema v42, `sessions.pinned/archived`).
+   * Present (true or false) when the row carries a definite value; absent on
+   * pre-v42 rows, where the renderer falls back to its local metadata.
+   */
+  pinned?: boolean
+  archived?: boolean
 }
 
 export interface SessionStateEntry {
@@ -1596,6 +1620,18 @@ export interface WaArchiveQuery {
   limit?: number
 }
 
+/**
+ * Per-chat knowledge-graph node count for one WhatsApp conversation, from
+ * `whatsapp:knowledge-count` (Item 4 (a)). `count` is null when the store
+ * cannot count — the panel keeps its '—' then, rather than showing an
+ * invented number.
+ */
+export interface WhatsAppKnowledgeCountResult {
+  jid: string
+  scope: string
+  count: number | null
+}
+
 export interface CodexaApi {
   // app
   ping(): Promise<PingResult>
@@ -1722,6 +1758,19 @@ export interface CodexaApi {
   /** Delete a session. Its content is mapped into the knowledge graph FIRST so
    *  nothing the agent learned is lost, then the transcript is removed. */
   deleteSession(sessionId: string): Promise<void>
+  /**
+   * Durable rename: sets the session's display override (`custom_title`).
+   * An empty title clears the override so the stored title shows again. The
+   * stored `title` itself is never rewritten — the agent's auto-titling keeps
+   * working on it while the owner's rename survives. The renderer re-lists
+   * after a successful call; when the backend is unavailable it falls back to
+   * its local metadata instead (see `sessionMeta.ts`).
+   */
+  renameSession(sessionId: string, title: string): Promise<void>
+  /** Durable pin flag for a session (`sessions.pinned`). */
+  setSessionPinned(sessionId: string, pinned: boolean): Promise<void>
+  /** Durable archive flag for a session (`sessions.archived`). */
+  setSessionArchived(sessionId: string, archived: boolean): Promise<void>
   /** Get personalized greeting and calendar context for the welcome screen. */
   getWelcomeGreeting(): Promise<WelcomeGreeting>
   /** Get dynamic agent-generated starter prompt suggestions based on context, calendar, and recent work. */
@@ -1780,7 +1829,7 @@ export interface CodexaApi {
   /** Live refresh signal — catalog/installed/status changed. */
   onMarketplaceChanged(cb: () => void): Unsub
   onSessionCreated(cb: (sessionId: string) => void): Unsub
-  onSessionHistory(cb: (sessionId: string, messages: SessionMessage[]) => void): Unsub
+  onSessionHistory(cb: (sessionId: string, messages: SessionMessage[], reason?: 'revert') => void): Unsub
   /** A session was deleted (this window or elsewhere). Update lists + clear the
    *  viewed transcript in real time. */
   onSessionDeleted(cb: (sessionId: string) => void): Unsub
@@ -2095,6 +2144,10 @@ export interface CodexaApi {
   /** Decrypt + download one message's media for inline display (image/video/
    *  audio) or a document download. Null when unavailable or too large. */
   whatsappDownloadMedia(jid: string, waId: string): Promise<WhatsAppMediaBlob | null>
+  /** Is this chat's media message saved in Codexa (`ukg_assets`)? Drives the
+   *  renderer's 'Saved in Codexa' badge. Chat-scoped: a waId from another
+   *  chat never reads as saved here. */
+  whatsappMediaSaved(jid: string, waId: string): Promise<boolean>
   whatsappPauseContact(jid: string, paused: boolean): Promise<void>
   whatsappSetAutoReply(on: boolean): Promise<void>
   /** Per-conversation context-window fill (one entry per engaged JID) — powers
@@ -2102,6 +2155,10 @@ export interface CodexaApi {
    *  session window is used. Pair `inputTokens` with the active model's window
    *  (from {@link useContextWindow}) for the percentage. */
   whatsappContextUsage(): Promise<WhatsAppContextUsage[]>
+  /** Live knowledge-graph node count for ONE chat's exact scope
+   *  (`whatsapp#<jid>`) — the WhatsApp Memory panel's per-chat count. Null
+   *  count when the store cannot count. */
+  whatsappKnowledgeCount(jid: string): Promise<WhatsAppKnowledgeCountResult>
   /**
    * Owner-only observability of the LAST turn in one conversation: the tool
    * calls made, their outcome and cost, the LOCAL token estimate, and the

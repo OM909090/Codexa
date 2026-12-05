@@ -197,14 +197,22 @@ export function checkOwnership(
     if (matchesPattern(pattern, path)) return { allowed: true, path }
   }
 
+  // The NO_PROJECT_WRITES sentinel (`\0no-project-writes`, see TeamService)
+  // is a pattern no real path matches, so it lands here — but never show the
+  // raw sentinel (with its NUL byte) to the agent; it means "no project files".
+  const displayable = ownership.allowedPaths.filter((p) => !p.includes('\u0000'))
   return {
     allowed: false,
     reason: 'outside_allowed_scope',
     path,
     message:
-      `Refused: "${path}" is outside your write scope. You may modify only: ` +
-      `${ownership.allowedPaths.join(', ')}. ` +
-      'Record what needs to change there and let the integration owner apply it.'
+      displayable.length > 0
+        ? `Refused: "${path}" is outside your write scope. You may modify only: ` +
+          `${displayable.join(', ')}. ` +
+          'Record what needs to change there and let the integration owner apply it.'
+        : `Refused: "${path}" is outside your write scope — you own no project files. ` +
+          'Do not modify the project; put your output in your private folder or the team folder, ' +
+          'or declare the file with team_declare if you need to change it.'
   }
 }
 

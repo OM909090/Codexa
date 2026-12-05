@@ -1,7 +1,7 @@
 import { readFile, writeFile, mkdir, copyFile, stat, readdir, unlink } from 'node:fs/promises'
 import { join, basename } from 'node:path'
 import { homedir } from 'node:os'
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import QRCode from 'qrcode'
 import { createLogger, logEvent } from '@shared/logger'
 import {
@@ -72,6 +72,7 @@ import {
   isStaleMediaDecline,
   type WaRuntimeEvent,
   type WaRuntimeMessage,
+  type WaRuntimeReaction,
   type WaSendMediaType
 } from './whatsapp/waRuntime'
 import { archiveOver, authorOf, type WaArchive, type WaAuthor, type WhatsAppStoreReader, type WaStoreMessage } from './whatsapp/waStore'
@@ -94,15 +95,20 @@ import {
   MAX_INBOUND_AUDIO_BYTES,
   MAX_SWEEP_MEDIA_AGE_MS,
   MAX_SWEEP_CONSECUTIVE_FAILURES,
-  ASSET_HASH_SAMPLE_BYTES,
+  hashMediaBytes,
   mapMediaKind,
   mediaArticle,
-  extractStillFrame,
+  getCachedStillFrame,
+  getCachedStillFrames,
   isForwardableWhatsAppDoc,
   guessMediaMime,
   kindFromMime,
-  guessMime
+  guessMime,
+  scopeFileForChat,
+  validateMediaForSend,
+  declaredSendTypeForFile
 } from './whatsapp/mediaPipeline'
+import { recordMediaDescription } from './whatsapp/mediaDescription'
 import { chunkByCodepoints } from './whatsapp/waText'
 import { captureFromTurn } from './whatsapp/capturePass'
 import { alreadyCaptured, nextCaptureCursor } from './whatsapp/captureCursor'
@@ -172,6 +178,16 @@ const DEEP_HISTORY_SPACING_MS = 3_000
 const DEEP_HISTORY_BATCH = 100
 /** Bound on remembered inbound message → sender JID (for reactions / quotes). */
 const MAX_RECENT_SENDERS = 4_000
+/** Bound on live reactions remembered per run: targets (message ids) and
+ *  reacting senders per target. The live map is bounded because it is a
+ *  cache, not the record — reactions persist in the stores (see
+ *  {@link WhatsAppBridge.applyReaction}). */
+const MAX_REACTION_TARGETS = 2_000
+const MAX_REACTORS_PER_MESSAGE = 200
+/** Bound on live quotes remembered per run (message id → quoted reference),
+ *  so a reaction re-emit or a same-run history reload keeps the quote instead
+ *  of dropping it. Same in-memory-only limit as reactions. */
+const MAX_REMEMBERED_QUOTES = 4_000
 /** Workspaces the whatsapp MCP server's tools are offered to: the owner's
  *  `assistant` AND the reactive `whatsapp` agent itself — so, when a contact
  *  messages, the agent can pull proper context (recent messages, last
@@ -262,6 +278,7 @@ export interface WhatsAppBridgeDeps {
     }): { sourceId: string; alreadyArchived: boolean }
     getAsset?(assetId: string): Record<string, unknown> | undefined
     getAssetByMessageId?(messageId: string): Record<string, unknown> | undefined
+    getAssetByStorageRef?(storageRef: string): Record<string, unknown> | undefined
     listAssetsForScope?(jid: string, limit?: number): Array<Record<string, unknown>>
     registerAsset(asset: {
       assetId?: string
@@ -295,6 +312,22 @@ export interface OwnerTaskResult {
 
 /** Upper bound for one owner-authorized lane task before it is cancelled. */
 const OWNER_TASK_TIMEOUT_MS = 15 * 60_000
+
+/**
+ * A relay file that cannot be shared with a worker's chat: missing, failing
+ * validation, or uncopyable. Thrown by `WhatsAppBridge.scopeRelayFiles` so
+ * `assignWorkerTask` fails the task WITHOUT starting a turn — the worker never
+ * sees the file, and nothing is ever sent from the wrong place.
+ */
+class RelayFileRefusal extends Error {}
+
+/** Per-chat durable media state file (see {@link WhatsAppBridge.hydrateMediaState}):
+ * `lastSeen` + already-delivered media ids, kept in the chat's own folder so a
+ * restart does not re-attach media or re-seed history. Written next to the
+ * transcript, not inside `media/` (it is bridge state, not an attachment). */
+const MEDIA_STATE_FILE = 'media-state.json'
+/** Bound on cached preview data URLs (see {@link WhatsAppBridge.buildPreview}). */
+const MAX_PREVIEW_CACHE = 100
 
 /** What the bridge knows about the turn currently running in a chat. Tools read
  *  it to act on "the message I am answering" and "the person who wrote it". */
@@ -347,6 +380,22 @@ export class WhatsAppBridge implements IWhatsAppService {
   private readonly sentMessageIds = new Set<string>()
   /** Media message IDs already delivered per chat (bounded to last 100) so recent media is not re-attached every turn. */
   private readonly deliveredMediaIds = new Map<string, Set<string>>()
+  /** In-flight arrival prefetches, keyed `${jid}|${messageId}`: the turn's
+   * `prepareInboundMedia` JOINS the in-flight prefetch instead of starting a
+   * second download, so the triggering media's save is awaited exactly once
+   * (see {@link prefetchArrivalMedia}). */
+  private readonly mediaPrefetch = new Map<string, Promise<void>>()
+  /** JIDs whose durable media state (`media-state.json`) has been loaded this
+   * run — hydration is once-per-JID, then the in-memory maps are authoritative
+   * until {@link persistMediaState} writes them back. */
+  private readonly mediaStateLoaded = new Set<string>()
+  /** Per-JID write chain for `media-state.json` (serializes overlapping
+   * persists so two turns cannot interleave a torn write). */
+  private readonly mediaStateWrites = new Map<string, Promise<void>>()
+  /** Cached preview data URLs, keyed `${filePath}|${size}|${mtimeMs}` — so a
+   * re-fetch of an unchanged file does not re-read + re-base64 it (see
+   * {@link buildPreview}). Bounded by {@link MAX_PREVIEW_CACHE}. */
+  private readonly previewCache = new Map<string, { preview: string; previewMime?: string }>()
 
   // Per-JID serialization lanes + in-flight task bookkeeping.
   private readonly lanes = new Map<string, Promise<void>>()
@@ -411,6 +460,24 @@ export class WhatsAppBridge implements IWhatsAppService {
   private readonly capturePending = new Map<string, Promise<void>>()
   /** Inbound message id → full sender JID (WhatsApp needs it to react/quote in groups). */
   private readonly recentSenders = new Map<string, string>()
+  /** Live reactions by target message id → reacting sender JID → emoji.
+   *  The LIVE cache: `applyReaction` also persists every reaction to the
+   *  stores (Go `reactions` table + local `whatsapp_reactions`), so a restart
+   *  reloads the chips from the thread read instead of dropping them. The map
+   *  stays because a reaction whose target row cannot be read yet (or a store
+   *  that predates the reactions table) still needs a live chip — see
+   *  {@link withLiveMeta}. Sender-keyed, so it cannot be rebuilt from the
+   *  stored per-emoji aggregates; it does not need to be (the aggregates ride
+   *  the rows themselves). */
+  private readonly reactions = new Map<string, Map<string, string>>()
+  /** Live quotes by message id → the quoted reference the message carried
+   *  when it was emitted this run. The LIVE cache: `emitMessage` persists the
+   *  quote with the message (Go `messages.quoted_*` + local
+   *  `whatsapp_messages.quoted_*`), so a restart reloads it from the thread
+   *  read; the map covers messages emitted before their store write landed
+   *  and is re-hydrated from stored rows on a history load (see
+   *  {@link readThreadFromStore}). */
+  private readonly quotedByMessage = new Map<string, WhatsAppMessage['quoted']>()
   /** Per-chat owner-voice blocks (cached like the style profile). */
   private readonly voiceCache = new Map<string, { at: number; block: string }>()
   private globalVoice: { at: number; samples: string[] } | null = null
@@ -526,6 +593,67 @@ export class WhatsAppBridge implements IWhatsAppService {
    *  who wrote it. Tools use this for reactions, quotes and per-person memory. */
   currentTurn(chatJid: string): WhatsAppTurnInfo | undefined {
     return this.turnInfo.get(normalizeJid(chatJid))
+  }
+
+  /**
+   * Registered full-file SHA-256 (`ukg_assets.content_hash`) for a Codexa-stored
+   * file, looked up by its absolute saved path (`storage_ref`) — the
+   * `lookupAssetHash` hook the media tools call before a send (Item 3).
+   * `fetchMedia` registers inbound media with `storage_ref` = the saved path
+   * and `content_hash` = the full-file hash, so a send of that file can be
+   * checked against what was stored; `validateMediaForSend` refuses on a
+   * mismatch. Returns null when no WhatsApp asset row names this path (an
+   * agent-created file, a relay copy — deliberately never registered — or a
+   * file from another workspace): the hash check is then skipped and the
+   * other pre-send checks (existence / scope / type / size) still run. Never
+   * throws — a lookup failure must not block a send, exactly like the tools'
+   * own best-effort handling.
+   */
+  async lookupAssetHash(absPath: string): Promise<string | null> {
+    try {
+      const row = this.deps.ingestion?.getAssetByStorageRef?.(absPath)
+      const hash = row?.content_hash
+      return typeof hash === 'string' && hash ? hash : null
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Is this chat's media message saved in Codexa (`ukg_assets`)? Backs the
+   * renderer's 'Saved in Codexa' badge (`whatsapp:media-saved`, Item 4 (b)).
+   *
+   * CHAT-SCOPED, and it has to be: `getAssetByMessageId` is keyed on the
+   * message id alone, and two chats can hold the same waId — so a hit there
+   * is only accepted when the row's contact/group id IS this chat. The
+   * chat-scoped asset id (`asset:wa:<jid>:<waId>`, minted by
+   * `registerMediaAsset`) is checked first: a hit there IS this chat's asset
+   * by construction, no column reading needed. Asset rows mix snake and camel
+   * key casing, so the fallback reads both.
+   *
+   * Relay copies are deliberately never registered as assets (Item 2 (h)) —
+   * they have no message id — so they answer false here; the worker reads
+   * them by chat-local path, not by asset. Never throws: a lookup failure
+   * reads as "not saved", never as a failed badge.
+   */
+  async isMediaSaved(jid: string, waId: string): Promise<boolean> {
+    const resolved = normalizeJid(jid)
+    const id = (waId ?? '').trim()
+    if (!resolved || !id) return false
+    try {
+      const scoped = this.deps.ingestion?.getAsset?.(`asset:wa:${resolved}:${id}`)
+      if (scoped) return true
+      const row = this.deps.ingestion?.getAssetByMessageId?.(id)
+      if (!row) return false
+      const owner =
+        (typeof row.contact_id === 'string' ? row.contact_id : undefined) ??
+        (typeof row.group_id === 'string' ? row.group_id : undefined) ??
+        (typeof row.contactId === 'string' ? row.contactId : undefined) ??
+        (typeof row.groupId === 'string' ? row.groupId : undefined)
+      return owner !== undefined && normalizeJid(owner) === resolved
+    } catch {
+      return false
+    }
   }
 
   // ── lifecycle ──────────────────────────────────────────────────────────────
@@ -647,6 +775,9 @@ export class WhatsAppBridge implements IWhatsAppService {
   }
 
   async stop(): Promise<void> {
+    // Flush durable per-chat media state before anything else stops: a
+    // shutdown must not lose the delivered/lastSeen record of this run.
+    await Promise.allSettled([...this.mediaStateWrites.values()])
     if (this.unsubBus) {
       this.unsubBus()
       this.unsubBus = null
@@ -721,8 +852,15 @@ export class WhatsAppBridge implements IWhatsAppService {
     // The store file is being wiped; drop the reader so nothing reads a deleted db.
     this.reader = null
     this.lastSeen.clear()
+    this.mediaStateLoaded.clear()
+    this.deliveredMediaIds.clear()
+    this.mediaPrefetch.clear()
     this.turnInfo.clear()
     this.recentSenders.clear()
+    // The store itself is being wiped, so the live caches go with it — the
+    // next load rebuilds them from the (now empty) store.
+    this.reactions.clear()
+    this.quotedByMessage.clear()
     this.voiceCache.clear()
     this.globalVoice = null
     this.historyRequested.clear()
@@ -919,11 +1057,9 @@ export class WhatsAppBridge implements IWhatsAppService {
         this.transcripts?.schedule(normalizeJid(e.chatJid))
         break
       case 'reaction':
-        // An emoji tap is not a message: never a turn, but it IS signal. Remember
-        // who reacted so a later turn's history reads naturally.
-        if (e.emoji && !e.fromMe) {
-          logEvent('whatsapp', 'inbound.reaction', { jid: redactJid(normalizeJid(e.chatJid)) }, 'debug')
-        }
+        // An emoji tap is not a message: never a turn, but it IS signal. Record
+        // it and re-emit the target message with fresh reaction chips (Item 4).
+        this.applyReaction(e)
         break
       default:
         break
@@ -1083,6 +1219,9 @@ export class WhatsAppBridge implements IWhatsAppService {
         if (chat.lastMessageTime > 0 && now - chat.lastMessageTime > MAX_SWEEP_MEDIA_AGE_MS) {
           continue
         }
+        // Complete any arrival prefetch a crash or transient failure left
+        // pending in this chat (see resumePendingMedia) before sweeping.
+        await this.resumePendingMedia(jid).catch((err) => log.warn('whatsapp pending media resume failed', err))
         const messages = reader.listMessages(chat.jid, 25)
         const mediaMsgs = messages.filter((m) => m.id && m.mediaType)
         let consecutiveFailures = 0
@@ -1212,21 +1351,33 @@ export class WhatsAppBridge implements IWhatsAppService {
           if (group) {
             text = `${this.groupSpeakerLabel(m, jid)}: ${body}`
           }
-          if (
-            this.persistMessage(
-              {
-                jid,
-                direction: m.fromMe ? 'outbound' : 'inbound',
-                text,
-                createdAt: m.timestamp || Date.now(),
-                authorKind: m.fromMe ? (m.origin === 'agent' ? 'agent' : 'owner') : 'contact',
-                senderJid: m.fromMe ? undefined : this.resolveGroupSender(jid, m.sender),
-                senderName: m.fromMe ? undefined : this.storedSenderName(jid, m.sender)
-              },
-              m.id
-            )
-          ) {
+          // The quote rides the row (v43): the synced store's quoted sender
+          // is a JID, which is what the local table persists — the display
+          // name re-resolves at read time.
+          const wrote = this.persistMessage(
+            {
+              jid,
+              direction: m.fromMe ? 'outbound' : 'inbound',
+              text,
+              createdAt: m.timestamp || Date.now(),
+              authorKind: m.fromMe ? (m.origin === 'agent' ? 'agent' : 'owner') : 'contact',
+              senderJid: m.fromMe ? undefined : this.resolveGroupSender(jid, m.sender),
+              senderName: m.fromMe ? undefined : this.storedSenderName(jid, m.sender),
+              ...(m.quoted ? { quoted: m.quoted } : {})
+            },
+            m.id
+          )
+          if (wrote) {
             fresh++
+          } else if (m.quoted) {
+            // The row predates quotes (or was written quoteless): fill its
+            // quote from the synced store without touching anything else.
+            // A live-written quote is never clobbered (see updateMessageQuote).
+            try {
+              this.store?.updateMessageQuote?.(jid, m.id, m.quoted)
+            } catch {
+              /* best-effort backfill */
+            }
           }
         }
         // Yield between chats: this runs on the main process and a large account
@@ -1273,18 +1424,16 @@ export class WhatsAppBridge implements IWhatsAppService {
         return
       }
       if (evt.mediaType && evt.id && this.runtime) {
-        const preJid = jid
-        const preId = evt.id
-        const preKind = evt.mediaType
-        const preName = evt.filename
-        void this.fetchMedia(preJid, preId, { kind: preKind, filename: preName }).catch((err) =>
-          log.warn('arrival media prefetch failed', redactJid(preJid), err)
-        )
+        // Owner-sent media is prefetched the same way: durable + joined by
+        // the turn (see prefetchArrivalMedia), never fire-and-forget.
+        this.prefetchArrivalMedia(jid, evt.id, evt.mediaType, evt.filename)
       }
       if (text && this.tryOwnerCommand(jid, text)) return
       const ownerMedia = mapMediaKind(evt.mediaType)
       if (text || ownerMedia) {
         this.takeoverUntil.set(jid, Date.now() + TAKEOVER_COOLDOWN_MS)
+        // An owner reply sent from the phone carries its quote too (Item 4).
+        const quoted = this.resolveQuoted(jid, evt.quotedId, evt.quotedText)
         this.emitMessage(
           {
             jid,
@@ -1294,7 +1443,8 @@ export class WhatsAppBridge implements IWhatsAppService {
             authorKind: 'owner',
             ...(evt.id ? { waId: evt.id } : {}),
             ...(ownerMedia ? { media: ownerMedia } : {}),
-            ...(evt.filename ? { mediaFilename: evt.filename } : {})
+            ...(evt.filename ? { mediaFilename: evt.filename } : {}),
+            ...(quoted ? { quoted } : {})
           },
           evt.id
         )
@@ -1315,16 +1465,12 @@ export class WhatsAppBridge implements IWhatsAppService {
     // ARRIVAL PREFETCH: WhatsApp CDN media is transient — the ciphertext URL +
     // keys the Go bridge stored can go stale (or need a live sender for the
     // media-retry path), so fetch EVERY kind NOW, while the sender is online
-    // and the keys are fresh. Fire-and-forget: the turn must never wait on it,
-    // and a failure only degrades to the on-demand path below.
+    // and the keys are fresh. The prefetch is TRACKED (see
+    // prefetchArrivalMedia): the turn joins it and awaits the durable save
+    // before replying, and a pending marker in the chat folder survives a
+    // crash so the media is retried by the next sweep instead of lost.
     if (evt.mediaType && evt.id && this.runtime) {
-      const preJid = jid
-      const preId = evt.id
-      const preKind = evt.mediaType
-      const preName = evt.filename
-      void this.fetchMedia(preJid, preId, { kind: preKind, filename: preName }).catch((err) =>
-        log.warn('arrival media prefetch failed', redactJid(preJid), err)
-      )
+      this.prefetchArrivalMedia(jid, evt.id, evt.mediaType, evt.filename)
     }
     const mediaNote = this.inboundMediaNote(evt)
     // A caption keeps the text AND the fetch hint, so the agent can use both.
@@ -1335,6 +1481,9 @@ export class WhatsAppBridge implements IWhatsAppService {
     }
     this.markEngaged(jid, evt.senderName)
     const media = mapMediaKind(evt.mediaType)
+    // The quote the message replies to (Item 4): resolved from the synced store
+    // when it is open, else the live event's quoted text — never invented.
+    const quoted = this.resolveQuoted(jid, evt.quotedId, evt.quotedText)
     const fresh = this.emitMessage(
       {
         jid,
@@ -1349,7 +1498,8 @@ export class WhatsAppBridge implements IWhatsAppService {
         ...(evt.senderName ? { senderName: evt.senderName.trim() } : {}),
         ...(evt.id ? { waId: evt.id } : {}),
         ...(media ? { media } : {}),
-        ...(evt.filename ? { mediaFilename: evt.filename } : {})
+        ...(evt.filename ? { mediaFilename: evt.filename } : {}),
+        ...(quoted ? { quoted } : {})
       },
       evt.id
     )
@@ -1455,13 +1605,7 @@ export class WhatsAppBridge implements IWhatsAppService {
     // Runs for owner-sent media too — the owner's own phone photos deserve the
     // same durability as a contact's.
     if (evt.mediaType && evt.id && this.runtime) {
-      const preJid = gjid
-      const preId = evt.id
-      const preKind = evt.mediaType
-      const preName = evt.filename
-      void this.fetchMedia(preJid, preId, { kind: preKind, filename: preName }).catch((err) =>
-        log.warn('arrival media prefetch failed', redactJid(preJid), err)
-      )
+      this.prefetchArrivalMedia(gjid, evt.id, evt.mediaType, evt.filename)
     }
 
     if (fromMe && evt.id && this.sentMessageIds.has(evt.id)) {
@@ -1478,6 +1622,9 @@ export class WhatsAppBridge implements IWhatsAppService {
     const who = fromMe ? this.ownerName() : this.senderName(evt.sender, evt.senderName)
     logEvent('whatsapp', 'inbound.message', { jid: redactJid(gjid), kind: 'group', fromMe, chars: text.length })
     this.upsertGroupContact(gjid, evt.chatName || undefined, undefined, evt.timestamp || Date.now())
+    // The quote the message replies to (Item 4) — in a group the quoted
+    // sender resolves through the group labels, same as the message itself.
+    const quoted = this.resolveQuoted(gjid, evt.quotedId, evt.quotedText)
     this.emitMessage(
       {
         jid: gjid,
@@ -1489,7 +1636,8 @@ export class WhatsAppBridge implements IWhatsAppService {
         ...(!fromMe && evt.senderName ? { senderName: evt.senderName.trim() } : {}),
         ...(evt.id ? { waId: evt.id } : {}),
         ...(media ? { media } : {}),
-        ...(evt.filename ? { mediaFilename: evt.filename } : {})
+        ...(evt.filename ? { mediaFilename: evt.filename } : {}),
+        ...(quoted ? { quoted } : {})
       },
       evt.id
     )
@@ -1563,6 +1711,188 @@ export class WhatsAppBridge implements IWhatsAppService {
       return local.some((r) => r.waId === id && (r.authorKind === 'agent' || r.byAgent === true))
     } catch {
       return false
+    }
+  }
+
+  // ── quotes + reactions (Item 4) ───────────────────────────────────────────
+  /**
+   * Resolve a quoted message id into the `WhatsAppMessage.quoted` the renderer
+   * shows above a reply. The quoted TEXT comes from the synced store when it
+   * is open (authoritative, survives a turn restart); the live event's
+   * `quotedText` is the fallback when the store is not open yet. The sender
+   * name resolves the same way the group labels do (participant name in a
+   * group, contact / owner name in a DM). The sender JID rides along too: it
+   * is the durable key the stores persist (`quoted_sender`), so a reloaded
+   * quote can re-resolve its name after a restart instead of fossilising the
+   * name the live emit happened to carry. Returns undefined when there is no
+   * quoted id — a plain message carries no quote block. Never throws: the
+   * store read is best-effort.
+   */
+  private resolveQuoted(chatJid: string, quotedId?: string, quotedText?: string): WhatsAppMessage['quoted'] | undefined {
+    const id = (quotedId ?? '').trim()
+    if (!id) return undefined
+    const jid = normalizeJid(chatJid)
+    let text = (quotedText ?? '').trim()
+    let senderName: string | undefined
+    let sender: string | undefined
+    try {
+      const row = this.reader?.getMessage(jid, id)
+      if (row) {
+        if (!text) text = (row.content || '').trim()
+        if (row.fromMe) {
+          senderName = this.ownerName()
+          sender = this.me?.jid
+        } else if (isGroupJid(jid)) {
+          senderName = this.senderName(this.senderJidOf(row, jid))
+          sender = this.senderJidOf(row, jid)
+        } else {
+          senderName = this.contactMap.get(jid)?.name || this.computeDisplay(jid)
+          sender = jid
+        }
+      }
+    } catch {
+      /* the store read is best-effort; the event's quotedText still stands */
+    }
+    return { id, ...(text ? { text } : {}), ...(senderName ? { senderName } : {}), ...(sender ? { sender } : {}) }
+  }
+
+  /**
+   * Resolve a STORED quote's sender JID into the display name the renderer
+   * shows. The stores keep the JID (the durable key); the name is derived at
+   * read time so a renamed contact does not fossilise the old name into
+   * history. A quote without a sender JID (an old row, or a live emit from
+   * before the reader opened) passes through untouched.
+   */
+  private storedQuote(_jid: string, quoted: WhatsAppMessage['quoted']): WhatsAppMessage['quoted'] | undefined {
+    if (!quoted) return undefined
+    const sender = quoted.sender
+    if (!sender) return quoted
+    const senderName = sender === this.me?.jid ? this.ownerName() : this.senderName(sender)
+    return { ...quoted, senderName }
+  }
+
+  /** Remember a live message's quote (see `emitMessage`). Bounded: the oldest
+   *  entries drop once the map passes {@link MAX_REMEMBERED_QUOTES}. */
+  private rememberQuoted(waId: string, quoted: NonNullable<WhatsAppMessage['quoted']>): void {
+    this.quotedByMessage.set(waId, quoted)
+    while (this.quotedByMessage.size > MAX_REMEMBERED_QUOTES) {
+      const oldest = this.quotedByMessage.keys().next().value
+      if (oldest === undefined) break
+      this.quotedByMessage.delete(oldest)
+    }
+  }
+
+  /** This run's reaction chips for one message id, aggregated per emoji
+   *  (sender-keyed, so two 👍 from two people count twice). Undefined when
+   *  nobody reacted — a message without reactions carries no chips. */
+  private reactionsFor(messageId: string): WhatsAppMessage['reactions'] | undefined {
+    const bySender = this.reactions.get(messageId)
+    if (!bySender || bySender.size === 0) return undefined
+    const counts = new Map<string, number>()
+    for (const emoji of bySender.values()) counts.set(emoji, (counts.get(emoji) ?? 0) + 1)
+    return [...counts.entries()].map(([emoji, count]) => ({ emoji, count }))
+  }
+
+  /**
+   * Attach this run's live metadata to a message read back from a store:
+   * reaction chips from {@link reactions} and a quote remembered from the live
+   * emit. A message the stores already carry (a `quoted`/`reactions` field set
+   * by the caller — the durable v43 columns) is never overwritten — the live
+   * map only fills what the store could not (a store predating the migration,
+   * or a row whose write failed). The live maps are the cache; the stores are
+   * the record.
+   */
+  private withLiveMeta(m: WhatsAppMessage): WhatsAppMessage {
+    if (!m.waId) return m
+    const reactions = m.reactions ?? this.reactionsFor(m.waId)
+    const quoted = m.quoted ?? this.quotedByMessage.get(m.waId)
+    if (!reactions && !quoted) return m
+    return { ...m, ...(reactions ? { reactions } : {}), ...(quoted ? { quoted } : {}) }
+  }
+
+  /**
+   * Record one reaction event and re-emit the target message with fresh chips.
+   * `WaRuntimeReaction` carries chatJid / sender / senderName / fromMe /
+   * targetId / emoji / timestamp; an EMPTY emoji means the sender removed
+   * their reaction. Reactions are keyed by SENDER, so two people tapping 👍
+   * count twice and one person switching 👍→❤️ moves their vote. Own reactions
+   * (fromMe — e.g. the agent's `react()` call) are recorded too; the pane
+   * shows them the same way.
+   *
+   * PERSISTED (v43): the in-memory map is the live cache, and the reaction is
+   * ALSO written to the local store (`whatsapp_reactions`) here — the Go bridge
+   * writes the same fact to `messages.db` when it handled the event, so both
+   * stores hold the chips and a restart reloads them from the thread read
+   * instead of dropping them. The write is best-effort and store-optional: a
+   * store that predates the reactions table simply has no method, and the live
+   * map above still carries the chip for this run. The re-emit goes straight
+   * to the bus (not through `emitMessage`: the row already exists, so the
+   * local-table dedup would swallow it) and the renderer merges it by `waId`
+   * (see `useWhatsApp`). A reaction whose target is unknown to the store is
+   * still recorded — a later history load picks it up — but there is nothing
+   * to re-emit yet.
+   */
+  private applyReaction(e: WaRuntimeReaction): void {
+    const chatJid = normalizeJid(e.chatJid)
+    const targetId = (e.targetId ?? '').trim()
+    if (!chatJid || !targetId) return
+    const senderKey = (e.sender ?? '').trim() || (e.fromMe ? (this.me?.jid ?? 'me') : '')
+    if (!senderKey) return
+    let bySender = this.reactions.get(targetId)
+    if (!bySender) {
+      bySender = new Map<string, string>()
+      this.reactions.set(targetId, bySender)
+      // Bound the target set (insertion order): a 24/7 bridge can't grow it forever.
+      while (this.reactions.size > MAX_REACTION_TARGETS) {
+        const oldest = this.reactions.keys().next().value
+        if (oldest === undefined) break
+        this.reactions.delete(oldest)
+      }
+    }
+    const emoji = (e.emoji ?? '').trim()
+    if (emoji) {
+      // Re-insert on a switch: a Map keeps a re-set key in its original
+      // slot, so switching emoji without deleting first leaves the live chip
+      // order (reactionsFor) showing the FIRST vote's position instead of
+      // the switch's — disagreeing with the persisted order. Deleting first
+      // moves the sender to the end, so chip order tracks current vote time.
+      bySender.delete(senderKey)
+      bySender.set(senderKey, emoji)
+      // Bound the reactors per message (insertion order).
+      while (bySender.size > MAX_REACTORS_PER_MESSAGE) {
+        const oldest = bySender.keys().next().value
+        if (oldest === undefined) break
+        bySender.delete(oldest)
+      }
+    } else {
+      bySender.delete(senderKey)
+      if (bySender.size === 0) this.reactions.delete(targetId)
+    }
+    if (e.emoji && !e.fromMe) {
+      logEvent('whatsapp', 'inbound.reaction', { jid: redactJid(chatJid) }, 'debug')
+    }
+    // PERSIST (v43): the chip survives a restart. Best-effort and
+    // store-optional — a store that predates the reactions table simply has
+    // no method, and the live map above still carries the chip for this run.
+    // The Go bridge persists the same fact in `messages.db` when it handled
+    // the event; this is the local mirror the renderer reads when the synced
+    // store is not open yet.
+    try {
+      if (emoji) this.store?.upsertReaction?.(targetId, chatJid, senderKey, emoji, e.timestamp || Date.now())
+      else this.store?.removeReaction?.(targetId, senderKey)
+    } catch (err) {
+      log.warn('whatsapp reaction persist failed', err)
+    }
+    // Re-emit the target message with its updated chips. Built from the
+    // synced store row (same mapping as the thread read) so the pane updates
+    // live; the remembered quote rides along so the re-emit does not clobber
+    // a quote the live message carried (see `withLiveMeta`).
+    const row = this.reader?.getMessage(chatJid, targetId) ?? null
+    if (!row) return
+    try {
+      this.bus.emit('whatsapp:message', this.storeRowToMessage(chatJid, row, this.legacyAgentTexts(chatJid)))
+    } catch (err) {
+      log.warn('whatsapp reaction re-emit failed', err)
     }
   }
 
@@ -1734,6 +2064,10 @@ export class WhatsAppBridge implements IWhatsAppService {
     recent.push(now)
     this.replyTimes.set(jid, recent)
 
+    // Restore this chat's durable media state (lastSeen cut line + delivered
+    // media ids) before the turn reads either — a restart must not re-seed
+    // history the session already holds or re-attach media already delivered.
+    await this.hydrateMediaState(jid)
     const spoken = evt ? await this.transcribeInboundVoice(evt) : null
     const forAgent = spoken ? `[voice message, transcribed] ${spoken}` : text
     const clamped = forAgent.length > MAX_INBOUND_CHARS ? forAgent.slice(0, MAX_INBOUND_CHARS) : forAgent
@@ -1755,7 +2089,7 @@ export class WhatsAppBridge implements IWhatsAppService {
       isOwner: sender.isOwner,
       isGroup: false
     })
-    const media = evt ? await this.prepareInboundMedia(evt, jid) : { attachment: null, note: '' }
+    const media = evt ? await this.prepareInboundMedia(evt, jid) : { attachment: null, attachments: [] as ChatAttachment[], note: '' }
     // Recent on-disk media of THIS chat so the agent SEES what the conversation
     // already holds (not just the triggering attachment): newest images/stills
     // already saved under the chat folder. Binaries ride `attachments`. Offline
@@ -1781,8 +2115,8 @@ export class WhatsAppBridge implements IWhatsAppService {
     const { taskId } = await this.chat.start('whatsapp', prompt, {
       conversationId: jid,
       displayText: text,
-      ...(((media.attachment ? [media.attachment] : []).concat(recentMedia.attachments)).length > 0
-        ? { attachments: (media.attachment ? [media.attachment] : []).concat(recentMedia.attachments) }
+      ...(media.attachments.concat(recentMedia.attachments).length > 0
+        ? { attachments: media.attachments.concat(recentMedia.attachments) }
         : {})
     })
     this.withMaster('begin', (m) =>
@@ -1861,7 +2195,12 @@ export class WhatsAppBridge implements IWhatsAppService {
       maxDelta: MAX_DELTA_LINES
     })
     const newest = Math.max(selection.newestTs, evt?.timestamp ?? 0)
-    if (newest > 0) this.lastSeen.set(jid, newest)
+    if (newest > 0) {
+      this.lastSeen.set(jid, newest)
+      // Durable: the cut line survives a restart (see hydrateMediaState), so
+      // the next turn after a crash does not re-seed history it already saw.
+      void this.persistMediaState(jid)
+    }
     if (this.lastSeen.size > 4000) {
       const oldest = this.lastSeen.keys().next().value
       if (oldest !== undefined) this.lastSeen.delete(oldest)
@@ -1948,6 +2287,8 @@ export class WhatsAppBridge implements IWhatsAppService {
     // learned something about. No additional privacy exposure: every field is
     // already in `this.identity.getProfile`/`listMemories` for this contact.
     const memberCards = info ? this.memberCardsBlock(info.participants) : ''
+    // Same durable media-state restore as DMs (see process()).
+    await this.hydrateMediaState(groupJid)
     const spokenReq = evt ? await this.transcribeInboundVoice(evt) : null
     const effectiveReq = spokenReq ? `[voice message, transcribed] ${spokenReq}` : request
     const clampedReq = effectiveReq.length > MAX_INBOUND_CHARS ? effectiveReq.slice(0, MAX_INBOUND_CHARS) : effectiveReq
@@ -1969,7 +2310,7 @@ export class WhatsAppBridge implements IWhatsAppService {
       isOwner: fromOwner,
       isGroup: true
     })
-    const media = evt ? await this.prepareInboundMedia(evt, groupJid) : { attachment: null, note: '' }
+    const media = evt ? await this.prepareInboundMedia(evt, groupJid) : { attachment: null, attachments: [] as ChatAttachment[], note: '' }
     // Same recent-media grounding as DMs: the agent must SEE the room's photos,
     // videos and documents, not just their labels. Offline (no runtime) the
     // collector returns empty — the turn still runs on text history.
@@ -1997,8 +2338,8 @@ export class WhatsAppBridge implements IWhatsAppService {
     const { taskId } = await this.chat.start('whatsapp', prompt, {
       conversationId: groupJid,
       displayText: request,
-      ...(((media.attachment ? [media.attachment] : []).concat(recentMedia.attachments)).length > 0
-        ? { attachments: (media.attachment ? [media.attachment] : []).concat(recentMedia.attachments) }
+      ...(media.attachments.concat(recentMedia.attachments).length > 0
+        ? { attachments: media.attachments.concat(recentMedia.attachments) }
         : {})
     })
     this.withMaster('begin', (m) =>
@@ -2033,6 +2374,15 @@ export class WhatsAppBridge implements IWhatsAppService {
    * `origin`; rows from before that existed fall back to the local table, where
    * the agent's own sends were recorded WITHOUT a WhatsApp id (the owner's
    * phone-typed messages always carry one).
+   *
+   * The exact-text legacy match below is the LAST RESORT and LOW CONFIDENCE:
+   * it runs ONLY when `origin` is absent (an origin-tagged row never reaches
+   * it — `authorOf` decides those first), and it can misattribute whenever
+   * the owner later types text identical to an old agent reply. It is kept
+   * because pre-origin rows carry no other agent/owner signal; whether
+   * origin-tagged rows dominate in practice cannot be verified from code
+   * alone (it depends on how old the store is), so the fallback stays — but
+   * clearly subordinate to origin.
    */
   private authorOfRow(m: WaStoreMessage, legacyAgent: ReadonlySet<string>): WaAuthor {
     const a = authorOf(m)
@@ -2044,7 +2394,13 @@ export class WhatsAppBridge implements IWhatsAppService {
 
   private legacyAgentCache = new Map<string, { at: number; texts: Set<string> }>()
 
-  /** Texts the agent sent in a chat before sends were origin-tagged. */
+  /**
+   * Texts the agent sent in a chat before sends were origin-tagged.
+   * LOW-CONFIDENCE, last-resort evidence only: consulted solely by
+   * {@link authorOfRow} when a row has NO `origin`, and only as an exact-text
+   * match. Origin-tagged rows always dominate — this set is never consulted
+   * for them.
+   */
   private legacyAgentTexts(jid: string): ReadonlySet<string> {
     const hit = this.legacyAgentCache.get(jid)
     if (hit && Date.now() - hit.at < STYLE_CACHE_TTL_MS) return hit.texts
@@ -2064,8 +2420,10 @@ export class WhatsAppBridge implements IWhatsAppService {
   }
 
   /** Full sender JID of a stored row (the store keeps only the user part for
-   *  live group messages). Resolution order: live sighting → stored contact
-   *  roster (LID vs phone) → a single store probe (cached) → phone assumption. */
+   *  live group messages). Resolution order: per-message live sighting (by
+   *  message id) → contact map (phone, then LID) → boot-time live sightings
+   *  → a single store probe (cached) → phone assumption (LOW-CONFIDENCE,
+   *  never cached — see {@link resolveGroupSender}). */
   private senderJidOf(m: WaStoreMessage, chatJid: string): string {
     if (m.fromMe) return this.me?.jid ?? ''
     const known = this.recentSenders.get(m.id)
@@ -2073,10 +2431,16 @@ export class WhatsAppBridge implements IWhatsAppService {
     return this.resolveGroupSender(chatJid, m.sender)
   }
   /**
-   * Resolve a group message's bare sender user to the full JID, once, and cache
-   * it in `groupSenderAliases` for the life of this process so the turn path and
-   * restart rehydration agree. A liveSightings cache (built at boot) wins; store
-   * probe only runs when both caches miss.
+   * Resolve a group message's bare sender user to the full JID. Authoritative
+   * resolutions are cached in `groupSenderAliases` for the life of this process
+   * so the turn path and restart rehydration agree; the low-confidence phone
+   * guess at the end is NOT cached. Order is evidence-first: the contact map (a
+   * contact EXISTING under that host is evidence, not an assumption) → the
+   * boot-time live sightings → the store probe — and the phone JID is only
+   * assumed when every one of those misses. The store probe is synchronous
+   * and best-effort: it only runs once the store reader exists (it is null
+   * before the first sync), so an early turn may still fall through to the
+   * low-confidence phone guess until the reader opens.
    */
   private readonly groupSenderAliases = new Map<string, string>()
   private liveSightings: Map<string, string> | null = null
@@ -2094,7 +2458,13 @@ export class WhatsAppBridge implements IWhatsAppService {
     if (this.liveSightings?.has(s)) return this.rememberGroupSender(s, this.liveSightings.get(s)!)
     const probed = this.runtime?.messagesDbPath ? this.probeSenderJid(s) : undefined
     if (probed) return this.rememberGroupSender(s, probed)
-    return this.rememberGroupSender(s, phone)
+    // LAST RESORT, LOW CONFIDENCE: no contact-map entry, no live sighting and
+    // no store probe settled LID-vs-phone, so assume a phone JID — but do NOT
+    // cache the guess. A cached guess would keep winning over a sighting or
+    // probe that arrives later (e.g. once the store reader opens); returning
+    // it uncached lets the next resolution re-try the evidence first and
+    // correct the attribution.
+    return phone
   }
   private rememberGroupSender(user: string, jid: string): string {
     this.groupSenderAliases.set(user, jid)
@@ -2368,28 +2738,40 @@ export class WhatsAppBridge implements IWhatsAppService {
    *  provider wire only carries the transcript. A failed copy never fails the
    *  transcription: text is the contract, the file is the backup. */
   private async transcribeInboundVoice(evt: WaRuntimeMessage): Promise<string | null> {
-    if (!this.runtime || evt.mediaType !== 'audio' || !evt.id || this.isMediaFailed(evt.chatJid, evt.id)) return null
+    if (!this.runtime || evt.mediaType !== 'audio' || !evt.id) return null
+    // CAPTION-FIRST: a previous turn already transcribed this voice note (its
+    // transcript is the asset caption) — return the stored text instead of
+    // re-downloading and re-transcribing. Checked BEFORE the tombstone gate:
+    // a stored caption means the media was already captured durably, so a
+    // later CDN decline must not hide it.
+    const stored = this.storedCaptionFor(evt.chatJid, evt.id)
+    if (stored) return stored
+    if (this.isMediaFailed(evt.chatJid, evt.id)) return null
     try {
       const path = await this.runtime.download(evt.id, evt.chatJid)
       if (!path) return null
       const buf = await readFile(path)
       if (!buf.length || buf.length > MAX_INBOUND_AUDIO_BYTES) return null
       // Persist the original audio next to every other inbound file BEFORE
-      // transcribing (fire-and-forget copy — transcription must not wait on it,
-      // and a copy failure must not lose the text).
+      // transcribing — AWAITED, not fire-and-forget: the turn must not proceed
+      // with a transcript whose bytes were never saved, or a crash between
+      // transcription and the copy loses the note. A copy failure still never
+      // loses the text (caught below); it only loses the backup.
+      let savedPath = path
       if (this.deps.chatDir && evt.chatJid) {
-        void (async (): Promise<void> => {
-          try {
-            const jid = normalizeJid(evt.chatJid)
-            const dir = join(this.chatFolder(jid), 'media')
-            await mkdir(dir, { recursive: true })
-            const base = `voice-${(evt.id ?? 'note').replace(/[^\w-]/g, '_')}.ogg`
-            const target = join(dir, `${(evt.id ?? 'note').replace(/[^\w-]/g, '_')}_${base.replace(/^voice-/, '')}`)
-            await copyFile(path, target).catch(() => undefined)
-          } catch {
-            /* best-effort backup only */
-          }
-        })()
+        try {
+          const jid = normalizeJid(evt.chatJid)
+          const dir = join(this.chatFolder(jid), 'media')
+          await mkdir(dir, { recursive: true })
+          const safeId = (evt.id ?? 'note').replace(/[^\w-]/g, '_')
+          // Same `<id>_<id>.ogg` name as before (existing on-disk voice files
+          // already use it; fetchMedia finds it by the `<id>_` prefix).
+          const target = join(dir, `${safeId}_${safeId}.ogg`)
+          await copyFile(path, target)
+          if (await stat(target).then((s) => s.size > 0, () => false)) savedPath = target
+        } catch {
+          /* best-effort backup only */
+        }
       }
       const text = await transcribe(buf.toString('base64'), DEFAULT_STT_MODEL)
       const trimmed = text?.trim() || null
@@ -2398,8 +2780,8 @@ export class WhatsAppBridge implements IWhatsAppService {
           const jid = normalizeJid(evt.chatJid)
           const group = isGroupJid(jid)
           const safeId = (evt.id ?? 'note').replace(/[^\w-]/g, '_')
-          const storageRef = this.deps.chatDir ? join(this.chatFolder(jid), 'media', `${safeId}_${safeId}.ogg`) : path
-          const contentHash = createHash('sha256').update(buf.subarray(0, ASSET_HASH_SAMPLE_BYTES)).digest('hex')
+          const storageRef = savedPath
+          const contentHash = hashMediaBytes(buf)
           this.deps.ingestion.registerAsset({
             assetId: `asset:wa:${jid}:${evt.id}`,
             filename: `voice-${safeId}.ogg`,
@@ -2425,6 +2807,23 @@ export class WhatsAppBridge implements IWhatsAppService {
     }
   }
 
+  /**
+   * A stored caption/transcript for a message, if `ukg_assets` already holds a
+   * real one. Placeholder captions (`[photo preview available: …]`) are NOT
+   * content and never count — returning one as a transcript would invent
+   * speech nobody spoke. Used by the voice path (caption-first transcription)
+   * and `fetchMedia` (caption-first extraction).
+   */
+  private storedCaptionFor(chatJid: string, messageId: string): string | undefined {
+    const jid = normalizeJid(chatJid)
+    const asset =
+      this.deps.ingestion?.getAsset?.(`asset:wa:${jid}:${messageId}`) ??
+      this.deps.ingestion?.getAssetByMessageId?.(messageId)
+    const caption = typeof asset?.caption === 'string' ? asset.caption.trim() : ''
+    if (!caption || caption.startsWith('[')) return undefined
+    return caption
+  }
+
   /** A short label for an inbound attachment (used where no download happens). */
   private inboundMediaNote(evt: WaRuntimeMessage): string {
     const kind = (evt.mediaType || '').toLowerCase()
@@ -2437,22 +2836,32 @@ export class WhatsAppBridge implements IWhatsAppService {
    * download it, keep a copy in the chat's own folder (the bridge's cache lives
    * under the app data dir, which the file tools are not allowed to read — the
    * reason "download_media then read it" never worked), and attach what a vision
-   * model can look at: the photo, a sticker, or a still frame of a GIF/video.
-   * Returns the attachment (if any) plus a note naming the file and next steps.
+   * model can look at: the photo, a sticker, or still frames of a GIF/video (up
+   * to three for a video: start / middle / end). Returns the attachments (if any)
+   * plus a note naming the file and next steps. `attachment` is the first frame,
+   * kept so existing single-image callers keep working.
    */
   private async prepareInboundMedia(
     evt: WaRuntimeMessage,
     chatJid: string
-  ): Promise<{ attachment: ChatAttachment | null; note: string }> {
+  ): Promise<{ attachment: ChatAttachment | null; attachments: ChatAttachment[]; note: string }> {
     const kind = (evt.mediaType || '').toLowerCase()
-    if (!kind || !evt.id) return { attachment: null, note: '' }
+    if (!kind || !evt.id) return { attachment: null, attachments: [], note: '' }
+    // JOIN the arrival prefetch (see prefetchArrivalMedia): if the prefetch is
+    // still downloading, the turn WAITS for its durable save instead of
+    // starting a second download — the triggering media is saved into the chat
+    // folder and registered in ukg_assets before the turn proceeds. Awaiting
+    // here costs nothing when the prefetch already finished (fetchMedia then
+    // serves the stored copy without re-downloading).
+    const prefetch = this.mediaPrefetch.get(this.mediaPrefetchKey(chatJid, evt.id))
+    if (prefetch) await prefetch.catch(() => undefined)
     const who = evt.fromMe ? this.ownerName() : 'they'
     const label = `${who} sent ${mediaArticle(kind)}${evt.filename && kind === 'document' ? ` "${evt.filename}"` : ''}`
     const fetchHint = `fetch it with whatsapp_get_media (message_id "${evt.id}") if you need it`
     // Everything arrives prefetched (see onInbound/onGroupMessage) and is saved
     // into the chat folder by fetchMedia. What can ride the wire depends on what
     // the attachment gateway accepts:
-    //   • images / stickers / GIF+video STILLS  → vision attachment
+    //   • images / stickers / GIF stills / video still frames (up to 3) → vision attachments
     //   • forwardable documents (PDF, text, JSON) → inline file bytes
     //   • audio + raw video + other binaries → NEVER attached. `prepareChatAttachments`
     //     REJECTS audio/* and video/*, so attaching them threw an AttachmentInputError
@@ -2461,17 +2870,42 @@ export class WhatsAppBridge implements IWhatsAppService {
     //     opens them with read_file / read_document / transcribe_audio.
     const eager = kind === 'image' || kind === 'sticker' || kind === 'gif' || kind === 'video' || kind === 'audio' || kind === 'document'
     if (!eager) {
-      return { attachment: null, note: `[${label} · id ${evt.id} — ${fetchHint}]` }
+      return { attachment: null, attachments: [], note: `[${label} · id ${evt.id} — ${fetchHint}]` }
     }
     try {
       const got = await this.fetchMedia(chatJid, evt.id, { kind, filename: evt.filename })
-      if (!got) return { attachment: null, note: `[${label} · id ${evt.id} — download failed; ${fetchHint}]` }
+      if (!got) return { attachment: null, attachments: [], note: `[${label} · id ${evt.id} — download failed; ${fetchHint}]` }
       const saved = got.relPath ? ` — saved in this chat's folder as ${got.relPath}` : ''
       if (got.preview) {
-        const what = kind === 'gif' ? 'a still frame of the GIF is attached' : kind === 'sticker' ? 'the sticker is attached' : kind === 'video' ? 'a still frame of the video is attached (full video saved alongside)' : 'it is attached'
+        // Every frame `fetchMedia` extracted, labelled in order — for a video
+        // that is start / middle / end; a single frame (photo, sticker, GIF,
+        // or a video whose length could not be read) rides as one attachment
+        // exactly as before. `attachment` stays the first frame for callers
+        // that only understand one image.
+        const frames =
+          got.previews && got.previews.length > 0
+            ? got.previews
+            : [{ preview: got.preview, previewMime: got.previewMime ?? 'image/png', label: 'still frame' }]
+        const attachments: ChatAttachment[] = frames.map((f) => ({
+          name: frames.length > 1 ? `${got.name} (${f.label})` : got.name,
+          mime: f.previewMime ?? 'image/png',
+          kind: 'image',
+          dataUrl: f.preview
+        }))
+        const what =
+          kind === 'gif'
+            ? 'a still frame of the GIF is attached'
+            : kind === 'sticker'
+              ? 'the sticker is attached'
+              : kind === 'video'
+                ? attachments.length > 1
+                  ? `${attachments.length} still frames of the video are attached, in order from the start to the end of the video (full video saved alongside)`
+                  : 'a still frame of the video is attached (full video saved alongside)'
+                : 'it is attached'
         return {
-          attachment: { name: got.name, mime: got.previewMime ?? 'image/png', kind: 'image', dataUrl: got.preview },
-          note: `[${label}${saved}; ${what} — LOOK at it before replying, never guess what it shows]`
+          attachment: attachments[0] ?? null,
+          attachments,
+          note: `[${label}${saved}; ${what} — LOOK at ${attachments.length > 1 ? 'them' : 'it'} before replying, never guess what ${attachments.length > 1 ? 'they show' : 'it shows'}]`
         }
       }
       const excerpt = got.extractedText ? `\nExtracted content from "${got.name}":\n${got.extractedText.slice(0, 2000)}` : ''
@@ -2480,8 +2914,15 @@ export class WhatsAppBridge implements IWhatsAppService {
         if (isForwardableWhatsAppDoc(mime, got.name)) {
           const buf = await readFile(got.path).catch(() => null)
           if (buf) {
+            const docAttachment: ChatAttachment = {
+              name: got.name,
+              mime,
+              kind: 'file',
+              dataUrl: `data:${mime};base64,${buf.toString('base64')}`
+            }
             return {
-              attachment: { name: got.name, mime, kind: 'file', dataUrl: `data:${mime};base64,${buf.toString('base64')}` },
+              attachment: docAttachment,
+              attachments: [docAttachment],
               note: `[${label}${saved}; its content is attached — read it before replying]${excerpt}`
             }
           }
@@ -2489,10 +2930,10 @@ export class WhatsAppBridge implements IWhatsAppService {
       }
       const what = kind === 'audio' ? 'its audio was received (listen via transcribe_audio on the saved file if needed)' : kind === 'video' ? 'the full video was received and saved' : 'its content was received and saved'
       const where = got.relPath ?? (got.path ? basename(got.path) : got.name)
-      return { attachment: null, note: `[${label}${saved} as ${where}; ${what} — inspect with read_document/read_file or transcribe_audio]${excerpt}` }
+      return { attachment: null, attachments: [], note: `[${label}${saved} as ${where}; ${what} — inspect with read_document/read_file or transcribe_audio]${excerpt}` }
     } catch (err) {
       log.warn('inbound media preparation failed', err)
-      return { attachment: null, note: `[${label} · id ${evt.id} — ${fetchHint}]` }
+      return { attachment: null, attachments: [], note: `[${label} · id ${evt.id} — ${fetchHint}]` }
     }
   }
 
@@ -2503,11 +2944,11 @@ export class WhatsAppBridge implements IWhatsAppService {
     return WhatsAppMcpRuntime.isMediaFailed(chatJid, messageId)
   }
 
-  markMediaFailed(chatJid: string, messageId: string, reason?: string): void {
+  markMediaFailed(chatJid: string, messageId: string, reason?: string, transient = false): void {
     if (this.runtime) {
-      this.runtime.markMediaFailed(chatJid, messageId, reason)
+      this.runtime.markMediaFailed(chatJid, messageId, reason, transient)
     } else {
-      WhatsAppMcpRuntime.markMediaFailed(chatJid, messageId, reason)
+      WhatsAppMcpRuntime.markMediaFailed(chatJid, messageId, reason, transient)
     }
   }
 
@@ -2517,6 +2958,285 @@ export class WhatsAppBridge implements IWhatsAppService {
     } else {
       WhatsAppMcpRuntime.unmarkMediaFailed(chatJid, messageId)
     }
+  }
+
+  /**
+   * Vision preview for one stored media file, cached in-process per
+   * (file, mtime, size): an unchanged file is never re-read + re-base64'd, and
+   * a video/GIF/sticker still frame is never re-extracted (see
+   * `getCachedStillFrame`, which reuses `<input>.still.png` when the source is
+   * unchanged). The cache key carries the file's mtime + size, so a replaced
+   * file misses the cache instead of serving stale bytes; entries are evicted
+   * oldest-first past {@link MAX_PREVIEW_CACHE}.
+   */
+  private async buildPreview(
+    filePath: string,
+    name: string,
+    kind: string
+  ): Promise<{ preview?: string; previewMime?: string }> {
+    const st = await stat(filePath).catch(() => null)
+    if (!st || st.size <= 0 || st.size > MAX_INBOUND_MEDIA_BYTES) return {}
+    const cacheKey = `${filePath}|${st.size}|${st.mtimeMs}`
+    const hit = this.previewCache.get(cacheKey)
+    if (hit) return { preview: hit.preview, ...(hit.previewMime ? { previewMime: hit.previewMime } : {}) }
+    let out: { preview?: string; previewMime?: string } = {}
+    if (kind === 'image') {
+      const mime = guessMime(name, true)
+      const buf = await readFile(filePath).catch(() => null)
+      if (buf) out = { preview: `data:${mime};base64,${buf.toString('base64')}`, previewMime: mime }
+    } else if (kind === 'sticker' || kind === 'gif' || kind === 'video') {
+      const still = await getCachedStillFrame(filePath)
+      if (still) {
+        out = { preview: `data:image/png;base64,${still.toString('base64')}`, previewMime: 'image/png' }
+      } else if (kind === 'sticker') {
+        const buf = await readFile(filePath).catch(() => null)
+        if (buf) out = { preview: `data:image/webp;base64,${buf.toString('base64')}`, previewMime: 'image/webp' }
+      }
+    }
+    if (out.preview) {
+      this.previewCache.set(cacheKey, { preview: out.preview, ...(out.previewMime ? { previewMime: out.previewMime } : {}) })
+      while (this.previewCache.size > MAX_PREVIEW_CACHE) {
+        const oldest = this.previewCache.keys().next().value
+        if (oldest === undefined) break
+        this.previewCache.delete(oldest)
+      }
+    }
+    return out
+  }
+
+  /**
+   * Vision previews for one stored media file — the PLURAL of {@link buildPreview}:
+   * a video yields up to three still frames (start / middle / end, via
+   * `getCachedStillFrames`), everything else yields the same single preview
+   * `buildPreview` returns. Each frame carries a label (`frame 1 of 3`, …) so the
+   * agent — and the turn note — can tell them apart. Per-frame cache entries
+   * share the {@link MAX_PREVIEW_CACHE} budget with single previews. Callers
+   * that only understand one image keep using `buildPreview` / `preview`.
+   */
+  private async buildPreviews(
+    filePath: string,
+    name: string,
+    kind: string
+  ): Promise<Array<{ preview: string; previewMime: string; label: string }>> {
+    if (kind === 'video') {
+      const st = await stat(filePath).catch(() => null)
+      if (!st || st.size <= 0 || st.size > MAX_INBOUND_MEDIA_BYTES) return []
+      const frames = await getCachedStillFrames(filePath)
+      const out: Array<{ preview: string; previewMime: string; label: string }> = []
+      for (let i = 0; i < frames.length; i++) {
+        const buf = frames[i]!
+        const label = frames.length > 1 ? `frame ${i + 1} of ${frames.length}` : 'still frame'
+        const key = `${filePath}|${st.size}|${st.mtimeMs}|frame-${i + 1}`
+        const hit = this.previewCache.get(key)
+        if (hit?.preview) {
+          out.push({ preview: hit.preview, previewMime: hit.previewMime ?? 'image/png', label })
+          continue
+        }
+        const entry = { preview: `data:image/png;base64,${buf.toString('base64')}`, previewMime: 'image/png', label }
+        this.previewCache.set(key, { preview: entry.preview, previewMime: entry.previewMime })
+        while (this.previewCache.size > MAX_PREVIEW_CACHE) {
+          const oldest = this.previewCache.keys().next().value
+          if (oldest === undefined) break
+          this.previewCache.delete(oldest)
+        }
+        out.push(entry)
+      }
+      return out
+    }
+    const single = await this.buildPreview(filePath, name, kind)
+    if (!single.preview) return []
+    return [
+      {
+        preview: single.preview,
+        previewMime: single.previewMime ?? 'image/png',
+        label: kind === 'gif' ? 'still frame of the GIF' : kind === 'sticker' ? 'sticker' : 'photo'
+      }
+    ]
+  }
+
+  // ── durable per-chat media state (Item 2 (d)) ─────────────────────────────
+  //
+  // `deliveredMediaIds` + `lastSeen` used to live only in memory Maps, so a
+  // restart re-attached recent media and re-seeded history the session already
+  // held. They are now persisted per JID in the chat's own folder as
+  // `media-state.json` — no schema migration: the chat folder is already the
+  // durable per-chat record (transcripts + media live there), and a JSON file
+  // beside them needs no new store, no new table, and no interface change.
+  // Hydration is lazy (once per JID per run, on first use) because the bridge
+  // cannot enumerate chat folders at boot — `chatDir` is a function, not a
+  // directory listing. Gated on `deps.chatDir`: without workspace folders
+  // there is nowhere durable to write (tests without a chatDir keep the old
+  // in-memory behaviour).
+
+  private mediaStatePath(jid: string): string {
+    return join(this.chatFolder(normalizeJid(jid)), MEDIA_STATE_FILE)
+  }
+
+  /** Load a chat's durable media state into the in-memory maps (once per run). */
+  async hydrateMediaState(jid: string): Promise<void> {
+    if (!this.deps.chatDir) return
+    const key = normalizeJid(jid)
+    if (!key || this.mediaStateLoaded.has(key)) return
+    this.mediaStateLoaded.add(key)
+    try {
+      const raw = await readFile(this.mediaStatePath(key), 'utf8')
+      const parsed = JSON.parse(raw) as { lastSeen?: unknown; deliveredMediaIds?: unknown }
+      if (typeof parsed.lastSeen === 'number' && parsed.lastSeen > 0) this.lastSeen.set(key, parsed.lastSeen)
+      const ids = Array.isArray(parsed.deliveredMediaIds)
+        ? parsed.deliveredMediaIds.filter((v): v is string => typeof v === 'string' && v.length > 0).slice(-100)
+        : []
+      if (ids.length > 0) this.deliveredMediaIds.set(key, new Set(ids))
+    } catch {
+      /* No prior state — first run for this chat. */
+    }
+  }
+
+  /** Write a chat's durable media state (serialized per JID; best-effort). */
+  persistMediaState(jid: string): Promise<void> {
+    if (!this.deps.chatDir) return Promise.resolve()
+    const key = normalizeJid(jid)
+    if (!key) return Promise.resolve()
+    const prev = this.mediaStateWrites.get(key) ?? Promise.resolve()
+    const next = prev
+      .then(async () => {
+        const lastSeen = this.lastSeen.get(key)
+        const delivered = [...(this.deliveredMediaIds.get(key) ?? [])].slice(-100)
+        if (lastSeen === undefined && delivered.length === 0) return
+        await mkdir(this.chatFolder(key), { recursive: true })
+        await writeFile(
+          this.mediaStatePath(key),
+          JSON.stringify({ version: 1, ...(lastSeen !== undefined ? { lastSeen } : {}), deliveredMediaIds: delivered }, null, 2),
+          'utf8'
+        )
+      })
+      .catch(() => undefined)
+    this.mediaStateWrites.set(key, next)
+    return next
+  }
+
+  // ── arrival prefetch + durable pending state (Item 2 (a)) ─────────────────
+  //
+  // The arrival prefetch used to be fire-and-forget (`void fetchMedia(…)`):
+  // a crash/restart after arrival — or a turn gated before prepareInboundMedia
+  // (paused / not allowlisted / quarantined) — lost the media even though the
+  // CDN keys were fresh when it arrived. The prefetch is now TRACKED: the
+  // turn's prepareInboundMedia JOINS the in-flight prefetch and awaits its
+  // durable save, and a `media/<id>.pending.json` marker records the intent
+  // durably. A marker is cleared on success or on a DEFINITIVE decline (the
+  // tombstone is then the record); a transient failure LEAVES the marker, and
+  // the next media sweep retries it (see resumePendingMedia).
+
+  private mediaPrefetchKey(jid: string, messageId: string): string {
+    return `${normalizeJid(jid)}|${messageId}`
+  }
+
+  private mediaPendingPath(jid: string, messageId: string): string {
+    const safeId = messageId.replace(/[^\w-]/g, '_')
+    return join(this.chatFolder(normalizeJid(jid)), 'media', `${safeId}.pending.json`)
+  }
+
+  /** Tracked arrival prefetch: download + save durably, with a pending marker
+   *  that survives a crash. At most one prefetch runs per message; later
+   *  arrivals for the same message join the in-flight one. */
+  private prefetchArrivalMedia(jid: string, messageId: string, kind: string, filename: string): void {
+    if (!messageId || !this.runtime) return
+    const key = this.mediaPrefetchKey(jid, messageId)
+    if (this.mediaPrefetch.has(key)) return
+    const run = (async (): Promise<void> => {
+      if (this.deps.chatDir) {
+        try {
+          const dir = join(this.chatFolder(normalizeJid(jid)), 'media')
+          await mkdir(dir, { recursive: true })
+          await writeFile(
+            this.mediaPendingPath(jid, messageId),
+            JSON.stringify({ jid: normalizeJid(jid), messageId, kind, filename, startedAt: Date.now() }, null, 2),
+            'utf8'
+          )
+        } catch {
+          /* marker is best-effort; the fetch below still runs */
+        }
+      }
+      try {
+        const got = await this.fetchMedia(jid, messageId, { kind, filename })
+        if (got) {
+          await unlink(this.mediaPendingPath(jid, messageId)).catch(() => undefined)
+        } else if (this.isMediaFailed(jid, messageId)) {
+          // Definitive decline ⇒ the tombstone is the durable record; a
+          // transient failure leaves the marker so the next sweep retries.
+          const known = WhatsAppMcpRuntime.getFailedMedia(jid, messageId)
+          if (known && !known.transient) {
+            await unlink(this.mediaPendingPath(jid, messageId)).catch(() => undefined)
+          }
+        }
+      } catch (err) {
+        log.warn('arrival media prefetch failed', redactJid(jid), err)
+      }
+    })()
+    this.mediaPrefetch.set(key, run)
+    void run.finally(() => {
+      if (this.mediaPrefetch.get(key) === run) this.mediaPrefetch.delete(key)
+    })
+  }
+
+  /**
+   * Retry every pending arrival marker in one chat (bounded). Called from the
+   * periodic media sweep, which already visits recent chats while connected —
+   * a marker left by a crash or a transient failure is completed there instead
+   * of needing a separate boot scan the bridge cannot enumerate (see
+   * hydrateMediaState). A marker whose media is now tombstoned definitively
+   * is cleared without a download.
+   */
+  private async resumePendingMedia(jid: string): Promise<void> {
+    if (!this.deps.chatDir) return
+    const dir = join(this.chatFolder(normalizeJid(jid)), 'media')
+    let entries: string[]
+    try {
+      entries = (await readdir(dir)).filter((e) => e.endsWith('.pending.json'))
+    } catch {
+      return
+    }
+    for (const entry of entries.slice(0, 10)) {
+      try {
+        const raw = await readFile(join(dir, entry), 'utf8')
+        const pending = JSON.parse(raw) as { messageId?: unknown; kind?: unknown; filename?: unknown }
+        const messageId = typeof pending.messageId === 'string' ? pending.messageId : ''
+        if (!messageId) continue
+        const got = await this.fetchMedia(jid, messageId, {
+          kind: typeof pending.kind === 'string' ? pending.kind : undefined,
+          filename: typeof pending.filename === 'string' ? pending.filename : undefined
+        })
+        if (got) {
+          await unlink(join(dir, entry)).catch(() => undefined)
+        } else {
+          // Definitively tombstoned since the marker was written: the
+          // tombstone is the record now, so clear the marker without
+          // retrying it on every sweep. Transient failures keep it.
+          const known = WhatsAppMcpRuntime.getFailedMedia(jid, messageId)
+          if (known && !known.transient) await unlink(join(dir, entry)).catch(() => undefined)
+        }
+      } catch {
+        /* a corrupt marker never blocks the sweep */
+      }
+    }
+  }
+
+  /**
+   * Record an AGENT-SUPPLIED description of a WhatsApp attachment (Item 2 (g)).
+   * Persists it as the asset caption in `ukg_assets` and as a
+   * `media_description` memory scoped to `whatsapp#<jid>` — see
+   * `mediaDescription.ts` for the contract and the (deliberately unwired)
+   * hook point. Never invents a description: callers pass text the agent
+   * actually produced.
+   */
+  recordMediaDescription(
+    jid: string,
+    messageId: string,
+    description: string
+  ): { ok: boolean; reason?: string; wroteAsset: boolean; wroteNote: boolean } {
+    return recordMediaDescription(
+      { ingestion: this.deps.ingestion ?? null, identity: this.deps.identity ?? null },
+      { jid: normalizeJid(jid), messageId, description, isGroup: isGroupJid(normalizeJid(jid)) }
+    )
   }
 
   /**
@@ -2569,10 +3289,16 @@ export class WhatsAppBridge implements IWhatsAppService {
     size: number
     preview?: string
     previewMime?: string
+    /** Every vision preview, in order — for a video up to three labelled still frames. `preview` is `previews[0]`. */
+    previews?: Array<{ preview: string; previewMime: string; label: string }>
     extractedText?: string
   } | null> {
     if (!messageId) return null
     const jid = normalizeJid(chatJid)
+    // Restore durable per-chat media state first (once per JID per run): the
+    // delivered/lastSeen record must be in memory before any media decision
+    // below consults it.
+    await this.hydrateMediaState(jid)
     const row = this.reader?.getMessage(jid, messageId) ?? null
     const dbAsset =
       this.deps.ingestion?.getAsset?.(`asset:wa:${jid}:${messageId}`) ??
@@ -2602,27 +3328,32 @@ export class WhatsAppBridge implements IWhatsAppService {
               const path = target
               const relPath = `media/${existing}`
               const size = st.size
-              let preview: string | undefined
-              let previewMime: string | undefined
-              if (size > 0 && size <= MAX_INBOUND_MEDIA_BYTES) {
-                if (kind === 'image') {
-                  const mime = guessMime(name, true)
-                  preview = `data:${mime};base64,${(await readFile(path)).toString('base64')}`
-                  previewMime = mime
-                } else if (kind === 'sticker' || kind === 'gif' || kind === 'video') {
-                  const still = await extractStillFrame(path)
-                  if (still) {
-                    preview = `data:image/png;base64,${still.toString('base64')}`
-                    previewMime = 'image/png'
-                  } else if (kind === 'sticker') {
-                    preview = `data:image/webp;base64,${(await readFile(path)).toString('base64')}`
-                    previewMime = 'image/webp'
-                  }
+              const previews = await this.buildPreviews(path, name, kind)
+              const preview = previews[0]?.preview
+              const previewMime = previews[0]?.previewMime
+              const extractedText = this.storedCaptionFor(jid, messageId) || (await this.extractMediaText(path, name, kind))
+              const result = {
+                path,
+                relPath,
+                name,
+                kind,
+                size,
+                ...(preview ? { preview, previewMime } : {}),
+                ...(previews.length > 0 ? { previews } : {}),
+                ...(extractedText ? { extractedText } : {})
+              }
+              // STORED COPY IS THE SOURCE OF TRUTH — but a copy with no asset
+              // row is invisible to the knowledge layer, so register it now
+              // (awaited: the turn must not proceed with an unregistered
+              // triggering file). Re-registering an existing row is an upsert.
+              if (!dbAsset) {
+                try {
+                  await this.registerMediaAsset(jid, messageId, result)
+                } catch {
+                  /* best-effort */
                 }
               }
-              const cachedCaption = typeof dbAsset?.caption === 'string' && !dbAsset.caption.startsWith('[') ? dbAsset.caption : undefined
-              const extractedText = cachedCaption || (await this.extractMediaText(path, name, kind))
-              return { path, relPath, name, kind, size, ...(preview ? { preview, previewMime } : {}), ...(extractedText ? { extractedText } : {}) }
+              return result
             }
           }
         } catch {
@@ -2631,28 +3362,46 @@ export class WhatsAppBridge implements IWhatsAppService {
       }
     }
 
-    // 2. Check durable ukg_assets storage_ref on disk before hitting live transport
+    // 2. Check durable ukg_assets storage_ref on disk before hitting live transport.
+    //    The stored copy is the source of truth afterwards: once it exists, no
+    //    re-download from the CDN ever happens on this path.
     if (dbAsset) {
       const storageRef = typeof dbAsset.storage_ref === 'string' ? dbAsset.storage_ref : ''
       if (storageRef && !storageRef.startsWith('inline:')) {
         const st = await stat(storageRef).catch(() => null)
         if (st && st.size > 0) {
           const name = String(dbAsset.filename || hint.filename || row?.filename || basename(storageRef))
-          let preview: string | undefined
-          let previewMime: string | undefined
-          if (st.size <= MAX_INBOUND_MEDIA_BYTES && kind === 'image') {
-            const mime = guessMime(name, true)
-            preview = `data:${mime};base64,${(await readFile(storageRef)).toString('base64')}`
-            previewMime = mime
+          let path = storageRef
+          let relPath: string | undefined
+          if (this.deps.chatDir) {
+            // Mirror the stored copy into the chat folder so the agent's file
+            // tools can read it; the ukg_assets row stays the source of truth.
+            try {
+              const dir = join(this.chatFolder(jid), 'media')
+              await mkdir(dir, { recursive: true })
+              const target = join(dir, `${safeMsgId}_${name.replace(/[^\w.-]/g, '_')}`)
+              const existing = await stat(target).catch(() => null)
+              if (!existing || existing.size !== st.size) await copyFile(storageRef, target)
+              if (await stat(target).then((s) => s.size > 0, () => false)) {
+                path = target
+                relPath = `media/${basename(target)}`
+              }
+            } catch {
+              /* the stored copy still serves */
+            }
           }
-          const cachedCaption = typeof dbAsset.caption === 'string' && !dbAsset.caption.startsWith('[') ? dbAsset.caption : undefined
-          const extractedText = cachedCaption || (await this.extractMediaText(storageRef, name, kind))
+          const previews = await this.buildPreviews(path, name, kind)
+          const preview = previews[0]?.preview
+          const previewMime = previews[0]?.previewMime
+          const extractedText = this.storedCaptionFor(jid, messageId) || (await this.extractMediaText(path, name, kind))
           return {
-            path: storageRef,
+            path,
+            ...(relPath ? { relPath } : {}),
             name,
             kind: kind || 'document',
             size: st.size,
             ...(preview ? { preview, previewMime } : {}),
+            ...(previews.length > 0 ? { previews } : {}),
             ...(extractedText ? { extractedText } : {})
           }
         }
@@ -2667,7 +3416,7 @@ export class WhatsAppBridge implements IWhatsAppService {
     const src = this.runtime ? await this.runtime.download(messageId, jid, forceFetch) : null
     if (!src) {
       // 3. Fallback to extracted text/caption stored in ukg_assets even if CDN expired or offline
-      const fallbackCaption = typeof dbAsset?.caption === 'string' && dbAsset.caption.trim() ? dbAsset.caption.trim() : undefined
+      const fallbackCaption = this.storedCaptionFor(jid, messageId)
       if (dbAsset && fallbackCaption) {
         return {
           path: typeof dbAsset.storage_ref === 'string' ? dbAsset.storage_ref : '',
@@ -2693,24 +3442,9 @@ export class WhatsAppBridge implements IWhatsAppService {
       }
     }
     const size = await stat(path).then((s) => s.size, () => 0)
-    let preview: string | undefined
-    let previewMime: string | undefined
-    if (size > 0 && size <= MAX_INBOUND_MEDIA_BYTES) {
-      if (kind === 'image') {
-        const mime = guessMime(name, true)
-        preview = `data:${mime};base64,${(await readFile(path)).toString('base64')}`
-        previewMime = mime
-      } else if (kind === 'sticker' || kind === 'gif' || kind === 'video') {
-        const still = await extractStillFrame(path)
-        if (still) {
-          preview = `data:image/png;base64,${still.toString('base64')}`
-          previewMime = 'image/png'
-        } else if (kind === 'sticker') {
-          preview = `data:image/webp;base64,${(await readFile(path)).toString('base64')}`
-          previewMime = 'image/webp'
-        }
-      }
-    }
+    const previews = await this.buildPreviews(path, name, kind)
+    const preview = previews[0]?.preview
+    const previewMime = previews[0]?.previewMime
     const extractedText = await this.extractMediaText(path, name, kind)
     const result = {
       path,
@@ -2719,6 +3453,7 @@ export class WhatsAppBridge implements IWhatsAppService {
       kind,
       size,
       ...(preview ? { preview, previewMime } : {}),
+      ...(previews.length > 0 ? { previews } : {}),
       ...(extractedText ? { extractedText } : {})
     }
     try {
@@ -2752,8 +3487,10 @@ export class WhatsAppBridge implements IWhatsAppService {
     let contentHash = ''
     try {
       const buf = await readFile(got.path)
-      const sample = buf.length > ASSET_HASH_SAMPLE_BYTES ? buf.subarray(0, ASSET_HASH_SAMPLE_BYTES) : buf
-      contentHash = createHash('sha256').update(sample).digest('hex')
+      // FULL-file hash (see hashMediaBytes): inbound files are capped at
+      // 16 MiB, so hashing whole is cheap — and unlike the old 1 MiB head
+      // sample it cannot alias two files that share a prefix.
+      contentHash = hashMediaBytes(buf)
     } catch (err) {
       log.warn('media asset hash failed; skipping asset registration', redactJid(jid), err)
       return
@@ -2906,6 +3643,8 @@ export class WhatsAppBridge implements IWhatsAppService {
       if (oldest === undefined) break
       set.delete(oldest)
     }
+    // Durable: a restart must not re-attach media already delivered.
+    void this.persistMediaState(chatKey)
   }
 
   // ── agent reply → outbound ─────────────────────────────────────────────────
@@ -3048,6 +3787,15 @@ export class WhatsAppBridge implements IWhatsAppService {
               })
           }
         }
+        // MEDIA DESCRIPTION HOOK POINT (Item 2 (g), wiring deliberately
+        // undone): this is where the turn's final text exists, but the reply
+        // text is NOT a media description — filing it as one would store
+        // invented content against the asset. When a structured description
+        // exists (a future `remember_media_description` tool call, or a
+        // capture-pass media extension), call
+        // `this.recordMediaDescription(jid, turn.messageId, description)` here
+        // with the agent-supplied text; until then the capture pass above is
+        // the only turn-text extraction, and it files facts, not captions.
         this.finishTask(taskId)
       })
     } else if (ev.type === 'error') {
@@ -3055,6 +3803,7 @@ export class WhatsAppBridge implements IWhatsAppService {
         const prev = this.prevSeenByJid.get(jid)
         if (prev === undefined) this.lastSeen.delete(jid)
         else this.lastSeen.set(jid, prev)
+        void this.persistMediaState(jid)
       }
       this.recordTurnFailure(jid, ev.message)
       if (probe) {
@@ -3167,6 +3916,7 @@ export class WhatsAppBridge implements IWhatsAppService {
         const prev = this.prevSeenByJid.get(jid)
         if (prev === undefined) this.lastSeen.delete(jid)
         else this.lastSeen.set(jid, prev)
+        void this.persistMediaState(jid)
       }
       this.recordTurnFailure(jid, 'turn stalled (no progress)')
       this.withMaster('watchdog', (m) => m.endTurn(jid, { decision: 'error', error: 'turn stalled (no progress) — cancelled by the watchdog' }))
@@ -3225,6 +3975,31 @@ export class WhatsAppBridge implements IWhatsAppService {
       return
     }
     const body = this.withSignature(text.trim())
+    // QUOTE THE TRIGGERING MESSAGE (Item 6 (e)): the final reply answers one
+    // specific message, so it goes out as a WhatsApp "reply" to it (swipe-right
+    // quote) — this turn's `turnInfo` holds that message's id and, in a group,
+    // its sender JID. Every layer below already carries it: `send()` →
+    // `WaRuntime.send()` → the Go bridge's `/api/send` `reply_to` (see
+    // `buildContextInfo` in main.go). The thinking-placeholder EDIT path below
+    // is deliberately NOT used here: the Go edit branch builds a plain
+    // `Conversation` edit and drops any quote, so quoting through it would
+    // silently send unquoted. The placeholder is revoked instead (same
+    // best-effort path as the NO_REPLY branch above) and the reply is sent
+    // fresh, quoted. When no triggering message is known, behaviour is
+    // unchanged (edit the placeholder in place, else plain send).
+    const turn = this.turnInfo.get(normalizeJid(jid))
+    const replyTo = turn?.messageId?.trim() || undefined
+    if (replyTo && body) {
+      if (ph && this.isConnected() && this.runtime && typeof this.runtime.revoke === 'function') {
+        const res = await this.runtime.revoke(ph.jid, ph.id).catch(() => ({ ok: false, message: 'revoke failed' }))
+        if (!res.ok) log.warn('whatsapp placeholder revoke failed', redactJid(jid), res.message)
+      }
+      await this.send(jid, body, {
+        replyTo,
+        ...(turn?.isGroup && turn.senderJid ? { replyToSender: turn.senderJid } : {})
+      })
+      return
+    }
     if (!ph || !this.isConnected() || !this.runtime) {
       await this.send(jid, body)
       return
@@ -3404,6 +4179,9 @@ export class WhatsAppBridge implements IWhatsAppService {
       if (res.id) this.trackSent(res.id)
       // The Go bridge turns "@<number>" tokens into real, notifying mentions.
       if (mentions.length > 0) logEvent('whatsapp', 'outbound.mentions', { jid: redactJid(jid), count: mentions.length }, 'debug')
+      // Only the first chunk quotes (Item 4): it is the chunk the bridge sent
+      // with `reply_to` — the follow-ups are plain continuations of it.
+      const quoted = i === 0 ? this.resolveQuoted(jid, opts.replyTo) : undefined
       this.emitMessage(
         {
           jid,
@@ -3412,7 +4190,8 @@ export class WhatsAppBridge implements IWhatsAppService {
           createdAt: Date.now(),
           byAgent: origin === 'agent',
           authorKind: origin,
-          ...(res.id ? { waId: res.id } : {})
+          ...(res.id ? { waId: res.id } : {}),
+          ...(quoted ? { quoted } : {})
         },
         res.id
       )
@@ -3858,16 +4637,123 @@ export class WhatsAppBridge implements IWhatsAppService {
   }
 
   /**
-   * The master hands a chat's worker a task ("ask Amit whether he reviewed the
-   * doc"). Persisted first, then run on that chat's lane as an owner-authorized
-   * turn; the returned promise settles with the task's final state.
+   * Scope a relay's files into a worker chat's folder (Item 2 (h)) and rewrite
+   * the task instruction to name the CHAT-LOCAL copies.
+   *
+   * This is the ONE layer that has both halves: the relay row (via
+   * `master.getRelay(relayId)` — the structured `files`, which the pure-text
+   * relay gateway deliberately does NOT rewrite) and the destination chat
+   * folder (`chatFolder(target)`). The gateway, the transport adapter and the
+   * facade need no change: `relayId` already flows through them, and there is
+   * no `WaMasterControlPort` in this tree — the chain is relayGateway →
+   * `createWaRelayTransport` → this bridge.
+   *
+   * Per file, fail closed — any refusal aborts the WHOLE assignment, so a
+   * task never runs with half its files:
+   *   • no path → refuse (a name alone is nothing to copy);
+   *   • http(s) URL → left as-is (nothing local to copy; the send tools fetch + cap it);
+   *   • data: URL → validated by magic bytes, left as-is (self-contained);
+   *   • local path → validated as a file (exists, type by magic bytes, size
+   *     cap), copied with `scopeFileForChat` into `<chatDir>/media/`, then the
+   *     COPY is re-validated inside the chat folder and against the source's
+   *     full-file hash (byte-identical, in-scope). The source path is never
+   *     handed to the worker: the worker's send tools jail it to its own chat
+   *     folder and would refuse an owner path anyway.
+   *
+   * No relay (or a relay with no files, or a relay row that is gone) → the
+   * instruction is returned unchanged; the worker's jail stays the backstop
+   * for any raw path that might still be named in it.
+   *
+   * Deliberately NOT registered as an asset: a relay copy has no WhatsApp
+   * message id, and `whatsapp_get_media` / `fetchMedia` are message-id
+   * addressed — inventing one would fabricate provenance. The worker reads
+   * and sends the copy by its chat-local PATH (file tools +
+   * `whatsapp_send_media`, which is what `workerInstruction` tells it to use).
    */
+  private async scopeRelayFiles(target: string, relayId: string | undefined, instruction: string): Promise<string> {
+    if (!relayId) return instruction
+    let files: Array<{ name: string; path?: string }>
+    try {
+      files = this.deps.master?.getRelay(relayId)?.files ?? []
+    } catch (err) {
+      throw new RelayFileRefusal(
+        `Refused: could not read relay ${relayId} to scope its files (${err instanceof Error ? err.message : String(err)}) — nothing was sent.`
+      )
+    }
+    if (files.length === 0) return instruction
+    const chatDir = this.chatFolder(target)
+    const mediaDir = join(chatDir, 'media')
+    const replacements: Array<{ from: string; to: string }> = []
+    for (const f of files) {
+      const name = (f.name ?? '').trim() || 'file'
+      const source = (f.path ?? '').trim()
+      if (!source) {
+        throw new RelayFileRefusal(
+          `Refused: relay file "${name}" has no file attached, so there is nothing to copy into this chat — send the file again with its path.`
+        )
+      }
+      if (/^https?:/i.test(source)) continue // Remote — nothing local to copy or validate.
+      const declaredType = declaredSendTypeForFile(name)
+      if (/^data:/i.test(source)) {
+        const checked = await validateMediaForSend({ source, declaredType })
+        if (!checked.ok) throw new RelayFileRefusal(checked.reason)
+        continue // Self-contained — no copy to make.
+      }
+      const localPath = source.startsWith('file://')
+        ? (() => {
+            try {
+              return new URL(source).pathname
+            } catch {
+              return source.replace(/^file:\/\//i, '')
+            }
+          })()
+        : source
+      // Local file: validate the SOURCE first (no allowedRoot — the source
+      // lives in owner scope, where the firewall, not the chat folder, is the
+      // boundary; the relay itself was admitted by the owner/master).
+      const srcCheck = await validateMediaForSend({ source: localPath, declaredType })
+      if (!srcCheck.ok) throw new RelayFileRefusal(srcCheck.reason)
+      let copy: { path: string }
+      try {
+        copy = await scopeFileForChat(localPath, chatDir)
+      } catch (err) {
+        throw new RelayFileRefusal(
+          `Refused: could not copy "${name}" into this chat's folder (${err instanceof Error ? err.message : String(err)}) — nothing was sent.`
+        )
+      }
+      // Re-validate the COPY: inside this chat's media folder and
+      // byte-identical to the validated source (relay files carry no
+      // registered asset hash, so the source hash is the identity check).
+      const copyCheck = await validateMediaForSend({
+        source: copy.path,
+        declaredType,
+        allowedRoot: mediaDir,
+        ...('hash' in srcCheck ? { expectedHash: srcCheck.hash } : {})
+      })
+      if (!copyCheck.ok) {
+        // Never leave a copy that failed validation where the worker could find it.
+        await unlink(copy.path).catch(() => undefined)
+        throw new RelayFileRefusal(copyCheck.reason)
+      }
+      if (copy.path !== source) replacements.push({ from: source, to: copy.path })
+    }
+    // Longest source first, so one file's path can never rewrite inside
+    // another's (e.g. `/tmp/a.png` inside `/tmp/a.png.bak`).
+    replacements.sort((a, b) => b.from.length - a.from.length)
+    let scoped = instruction
+    for (const r of replacements) scoped = scoped.split(r.from).join(r.to)
+    return scoped
+  }
+
   /**
    * The master hands a chat's worker a task ("ask Amit whether he reviewed the
    * doc"). The task is persisted first, then runs on that chat's lane as an
    * owner-authorized turn that KEEPS the worker's own scope: owner authority is
    * off, so a task can never reach owner-wide memory or another chat. `started`
-   * resolves with the agent task id; `done` settles with the task row.
+   * resolves with the agent task id; `done` settles with the task row. When
+   * the task carries a relay, its files are scoped into the chat's folder
+   * first (validate + copy + rewrite the instruction — see `scopeRelayFiles`);
+   * a refusal fails the task before any turn starts.
    */
   assignWorkerTask(
     jid: string,
@@ -3894,34 +4780,65 @@ export class WhatsAppBridge implements IWhatsAppService {
       ...(opts.relayId ? { relayId: opts.relayId } : {}),
       ...(opts.priority ? { priority: opts.priority } : {})
     })
-    const prompt = buildWorkerTaskPrompt({
-      ownerName: this.ownerName(),
-      contactName: contact?.name || this.computeDisplay(target),
-      chatJid: target,
-      kind: group ? 'group' : 'dm',
-      taskId: task.id,
-      instruction: body,
-      directives,
-      ...(opts.relayId ? { relayId: opts.relayId } : {})
-    })
-    const run = this.runOwnerTask(target, prompt, { displayText: `[master task] ${body}` })
-    const started = run.taskId
-    void started
-      .then((agentTaskId) => {
-        master.updateTask(task.id, { status: 'running', agentTaskId })
-        master.beginTurn(target, { agentTaskId, inbound: body, source: opts.relayId ? 'relay' : 'master' })
+    // MASTER → WORKER SCOPED COPY (Item 2 (h)): when this task carries a
+    // relay, its files arrive here as SOURCE paths (owner workspace, transfers
+    // dir, …) in the instruction text. The worker is jailed to its own chat
+    // folder, so those paths are replaced with chat-local scoped copies
+    // BEFORE the turn starts (see `scopeRelayFiles`). Scoping is async
+    // (validate + copy), so the prompt is built and the lane started only
+    // once it resolves; a refusal rejects the pipeline below, fails the task,
+    // and NO turn ever starts. Non-relay tasks (no relayId) skip this
+    // entirely and behave as before.
+    const outcome = (async () => {
+      const scoped = await this.scopeRelayFiles(target, opts.relayId, body)
+      if (scoped !== body) {
+        // The stored instruction is what later turns see in workerDirectives —
+        // it must name the chat-local copies, never a raw owner path.
+        master.updateTask(task.id, { instruction: scoped })
+      }
+      const prompt = buildWorkerTaskPrompt({
+        ownerName: this.ownerName(),
+        contactName: contact?.name || this.computeDisplay(target),
+        chatJid: target,
+        kind: group ? 'group' : 'dm',
+        taskId: task.id,
+        instruction: scoped,
+        directives,
+        ...(opts.relayId ? { relayId: opts.relayId } : {})
       })
-      .catch((err) => swallow(err, 'whatsapp.worker_task_start_failed', {}, 'warn'))
-    const done = run.done.then((r) => {
-      const ok = r.status === 'done'
-      master.finishOwnerTask(target, ok ? undefined : r.error ?? r.status)
-      return master.updateTask(
-        task.id,
-        ok
-          ? { status: 'completed', result: r.text || '(the worker finished without a report)' }
-          : { status: 'failed', error: r.error ?? r.status, ...(r.text ? { result: r.text } : {}) }
-      )
-    })
+      const run = this.runOwnerTask(target, prompt, { displayText: `[master task] ${body}` })
+      const agentTaskId = await run.taskId
+      master.updateTask(task.id, { status: 'running', agentTaskId })
+      master.beginTurn(target, { agentTaskId, inbound: scoped, source: opts.relayId ? 'relay' : 'master' })
+      return { run, agentTaskId }
+    })()
+    const started = outcome.then((o) => o.agentTaskId)
+    void started.catch((err) => swallow(err, 'whatsapp.worker_task_start_failed', {}, 'warn'))
+    const done = outcome.then(
+      ({ run }) =>
+        run.done.then((r) => {
+          const ok = r.status === 'done'
+          master.finishOwnerTask(target, ok ? undefined : r.error ?? r.status)
+          return master.updateTask(
+            task.id,
+            ok
+              ? { status: 'completed', result: r.text || '(the worker finished without a report)' }
+              : { status: 'failed', error: r.error ?? r.status, ...(r.text ? { result: r.text } : {}) }
+          )
+        }),
+      (err) => {
+        const reason = err instanceof Error ? err.message : String(err)
+        if (err instanceof RelayFileRefusal) {
+          // Fail closed: no turn ran, so there is no owner-task turn to finish
+          // and nothing to degrade — the task just fails with the refusal.
+          return master.updateTask(task.id, { status: 'failed', error: reason })
+        }
+        // The turn failed to start after scoping: mirror the old done-path
+        // bookkeeping (a failed turn leaves the worker degraded).
+        master.finishOwnerTask(target, reason)
+        return master.updateTask(task.id, { status: 'failed', error: reason })
+      }
+    )
     return { task, started, done }
   }
 
@@ -4001,6 +4918,7 @@ export class WhatsAppBridge implements IWhatsAppService {
     this.lastReplyHash.delete(target)
     // Next turn must re-seed the bounded history (the session no longer holds it).
     this.lastSeen.delete(target)
+    void this.persistMediaState(target)
     return master.finishRestart(target, this.archiveCount(target))
   }
 
@@ -4063,7 +4981,12 @@ export class WhatsAppBridge implements IWhatsAppService {
       void this.runtime.requestHistory(resolved, 100).catch(() => undefined)
     }
     try {
-      return this.store?.listMessages(resolved) ?? []
+      // The local table now carries quotes + reactions itself (v43); the
+      // stored sender JID still needs its display name resolved here, and
+      // withLiveMeta fills anything the local row could not hold.
+      return (this.store?.listMessages(resolved) ?? []).map((m) =>
+        this.withLiveMeta({ ...m, ...(m.quoted ? { quoted: this.storedQuote(resolved, m.quoted) } : {}) })
+      )
     } catch (err) {
       this.reportPersistenceError('read_messages', 'WhatsApp history could not be read from local storage.', err)
       return []
@@ -4076,36 +4999,60 @@ export class WhatsAppBridge implements IWhatsAppService {
   private readThreadFromStore(jid: string, limit: number): WhatsAppMessage[] | null {
     const rows = this.readStoreMessages(jid, limit)
     if (rows === null) return null
-    const group = isGroupJid(jid)
     const legacy = this.legacyAgentTexts(jid)
-    return rows.filter((m) => (m.content ?? '').trim() !== THINKING_TEXT).map((m) => {
-      const media = mapMediaKind(m.mediaType)
-      const caption = m.content || ''
-      const author = this.authorOfRow(m, legacy)
-      const byAgent = author === 'agent'
-      let text = caption
-      if (group) {
-        const who = this.groupSpeakerLabel(m, jid)
-        // Prefix the speaker even for a media-only line so the group transcript
-        // stays attributable; a bare media message shows "Name:" + the chip.
-        text = caption ? `${who}: ${caption}` : media ? `${who}:` : ''
-      }
-      // Sender attribution persisted at write time (v39): contact rows carry the
-      // sender JID/name so a restart needs no re-resolution. Owner/agent rows
-      // carry their authored kind for the UI badge without inference.
-      const senderJid = m.fromMe ? undefined : m.sender
-      return {
-        jid,
-        direction: m.fromMe ? ('outbound' as const) : ('inbound' as const),
-        text,
-        createdAt: m.timestamp || Date.now(),
-        authorKind: author,
-        ...(senderJid ? { senderJid: senderJid.includes('@') ? senderJid : this.resolveGroupSender(jid, senderJid) } : {}),
-        ...(byAgent ? { byAgent: true } : {}),
-        ...(m.id ? { waId: m.id } : {}),
-        ...(media ? { media } : {}),
-        ...(m.filename ? { mediaFilename: m.filename } : {})
-      }
+    const mapped = rows.filter((m) => (m.content ?? '').trim() !== THINKING_TEXT).map((m) => this.storeRowToMessage(jid, m, legacy))
+    // HYDRATE (v43): a history load rebuilds the live quote cache from the
+    // stored rows, so a re-emit (or a same-run reload through a path that
+    // builds a message without its quote) keeps it. Reactions need no such
+    // step: the stored per-emoji aggregates ride the rows themselves, and the
+    // sender-keyed live map cannot be rebuilt from aggregates — it is only
+    // the cache for reactions whose store write has not landed yet.
+    for (const m of mapped) {
+      if (m.waId && m.quoted) this.rememberQuoted(m.waId, m.quoted)
+    }
+    return mapped
+  }
+
+  /**
+   * One synced-store row → the UI message (media handles + group speaker
+   * prefix + this run's live reactions / remembered quote). Shared by the
+   * thread read and the reaction re-emit so the two never drift.
+   */
+  private storeRowToMessage(jid: string, m: WaStoreMessage, legacy: ReadonlySet<string>): WhatsAppMessage {
+    const group = isGroupJid(jid)
+    const media = mapMediaKind(m.mediaType)
+    const caption = m.content || ''
+    const author = this.authorOfRow(m, legacy)
+    const byAgent = author === 'agent'
+    let text = caption
+    if (group) {
+      const who = this.groupSpeakerLabel(m, jid)
+      // Prefix the speaker even for a media-only line so the group transcript
+      // stays attributable; a bare media message shows "Name:" + the chip.
+      text = caption ? `${who}: ${caption}` : media ? `${who}:` : ''
+    }
+    // Sender attribution persisted at write time (v39): contact rows carry the
+    // sender JID/name so a restart needs no re-resolution. Owner/agent rows
+    // carry their authored kind for the UI badge without inference.
+    const senderJid = m.fromMe ? undefined : m.sender
+    const quoted = m.quoted ? this.storedQuote(jid, m.quoted) : undefined
+    return this.withLiveMeta({
+      jid,
+      direction: m.fromMe ? ('outbound' as const) : ('inbound' as const),
+      text,
+      createdAt: m.timestamp || Date.now(),
+      authorKind: author,
+      ...(senderJid ? { senderJid: senderJid.includes('@') ? senderJid : this.resolveGroupSender(jid, senderJid) } : {}),
+      ...(byAgent ? { byAgent: true } : {}),
+      ...(m.id ? { waId: m.id } : {}),
+      ...(media ? { media } : {}),
+      ...(m.filename ? { mediaFilename: m.filename } : {}),
+      // The stored quote + reactions (v43): the sender JID re-resolves to a
+      // display name here, so the renderer shows who was quoted even after a
+      // restart. withLiveMeta keeps these — the live maps only fill what the
+      // store could not hold.
+      ...(quoted ? { quoted } : {}),
+      ...(m.reactions ? { reactions: m.reactions } : {})
     })
   }
 
@@ -4150,11 +5097,24 @@ export class WhatsAppBridge implements IWhatsAppService {
         force: !released
       })
       if (!got) return null
-      const buf = await readFile(got.path)
-      if (!buf.length || buf.length > MAX_VIEW_MEDIA_BYTES) return null
+      // Reuse fetchMedia's cached preview for an in-cap IMAGE instead of
+      // re-reading + re-base64'ing the whole file a second time (the view cap
+      // is 48 MiB, the preview cap 16 MiB — only reuse when the preview IS the
+      // whole file at the same mime). Images only: a video/sticker preview is
+      // a STILL FRAME, not the file, and must never stand in for it.
       const name = got.name || row?.filename?.trim() || basename(got.path)
       const mediaType = got.kind || (row?.mediaType ?? '')
       const mime = got.previewMime || guessMediaMime(name, mapMediaKind(mediaType))
+      if (got.preview && got.kind === 'image' && got.previewMime === mime) {
+        return {
+          kind: mapMediaKind(mediaType) ?? kindFromMime(mime),
+          mime,
+          dataUrl: got.preview,
+          ...(name ? { name } : {})
+        }
+      }
+      const buf = await readFile(got.path)
+      if (!buf.length || buf.length > MAX_VIEW_MEDIA_BYTES) return null
       const kind = mapMediaKind(mediaType) ?? kindFromMime(mime)
       return {
         kind,
@@ -4206,6 +5166,22 @@ export class WhatsAppBridge implements IWhatsAppService {
     const senderJid = this.recentSenders.get(target) ?? (target === turn?.messageId && !fromMe ? turn.senderJid : undefined)
     const res = await this.runtime.react({ chatJid: chat, messageId: target, emoji, ...(senderJid ? { senderJid } : {}), fromMe })
     if (res.ok && res.id) this.trackSent(res.id)
+    if (res.ok) {
+      // whatsmeow does not echo our own reaction back as an event, so record
+      // it here: the chip shows live, persists via applyReaction, and the
+      // target re-emits with fresh chips. Idempotent per sender — a later
+      // bridge event for the same reaction is a no-op overwrite.
+      this.applyReaction({
+        type: 'reaction',
+        chatJid: chat,
+        sender: this.me?.jid ?? '',
+        senderName: this.ownerName(),
+        fromMe: true,
+        targetId: target,
+        emoji,
+        timestamp: Date.now()
+      })
+    }
     return { ok: res.ok, message: res.message, messageId: target }
   }
 
@@ -4271,6 +5247,8 @@ export class WhatsAppBridge implements IWhatsAppService {
     if (!res.ok) throw new Error(`WhatsApp media send failed: ${res.message}`)
     if (res.id) this.trackSent(res.id)
     const media = mapMediaKind(opts.type === 'voice' ? 'audio' : opts.type)
+    // A media reply quotes the triggering message (Item 4), like send() does.
+    const quoted = this.resolveQuoted(resolved, opts.replyTo)
     this.emitMessage(
       {
         jid: resolved,
@@ -4280,7 +5258,8 @@ export class WhatsAppBridge implements IWhatsAppService {
         byAgent: true,
         ...(res.id ? { waId: res.id } : {}),
         ...(media ? { media } : {}),
-        ...(opts.fileName ? { mediaFilename: opts.fileName } : {})
+        ...(opts.fileName ? { mediaFilename: opts.fileName } : {}),
+        ...(quoted ? { quoted } : {})
       },
       res.id
     )
@@ -4615,6 +5594,11 @@ export class WhatsAppBridge implements IWhatsAppService {
   }
 
   private emitMessage(m: WhatsAppMessage, waId?: string): boolean {
+    // Remember a live message's quote in the live cache AND persist it with
+    // the row (see `persistMessage` → the v43 quoted columns), so a reaction
+    // re-emit or a same-run history reload keeps the quote instead of
+    // dropping it (see `withLiveMeta`).
+    if (waId && m.quoted) this.rememberQuoted(waId, m.quoted)
     const isNew = this.persistMessage(m, waId)
     if (isNew) this.bus.emit('whatsapp:message', m)
     // UNIFIED INGESTION (E1, §4 + §8): archive the message (complete,

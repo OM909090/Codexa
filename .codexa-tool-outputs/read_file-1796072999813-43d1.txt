@@ -1,0 +1,922 @@
+=== /home/om/.codexa/workspaces/code/sessions/ws-code-eaa0c286-b707-4b81-8cad-f135a3023b61/shared/teams/collab-antigravity-full-dom-dc5707/BOARD.md ===
+# BOARD — Antigravity full-domain bug audit
+
+Collaborative shared board · Active phase: **council** · Current board authority: **planners**.
+
+- **2026-11-30 20:56:19** · [#system] · SYSTEM · system → everyone
+  Collaborative Mode launched: 1 Planner(s) (in Hold) and 5 Squad Worker(s) (auditing 1151 files in parallel) + 1 Independent Verifier.
+- **2026-11-30 20:58:35** · [#council] · DOSSIER · renderer-frontend → planner-chair
+  [Area Dossier · renderer-frontend · owns src/renderer/**]
+  ### L0 Summary
+  
+  Renderer audit area is a React 19 + TypeScript Electron renderer under src/renderer (~44k LOC TS/TSX/JS). Entry points: main/main.tsx (StrictMode + ErrorBoundary + client log backstop) and island/island.tsx; global shell in main/App.tsx owns hash routing, persistent view mounting, session metadata, shortcuts, TTS ownership and toast/command surfaces. Feature views (Dashboard, CodeWorkspace 2.7k lines, Settings 2.8k, WhatsAppView, KnowledgeView, MarketplaceView, git/*, code/*, team/*) and shared UI primitives (Composer, MessageList, SafeMarkdown, Explorer, Modal, Tooltip) consume a single typed preload bridge via main/lib/api.ts. Streaming/state logic lives in main/hooks (useAgentStream, useContextWindow, useContinuousListen, useExplorer, session/dictation/voice hooks) and pure helpers in main/lib (agentStreamReducer, sessionStreamCache, fileLinkParser, transcriptExport, theme, routes). The only renderer raw-HTML sink found so far is ArtifactPane's DOMPurify-sanitized Mermaid SVG; markdown goes through SafeMarkdown with URL allowlists and React escaping. Global DOM listeners, intervals and floating IPC promises are widespread, with explicit cleanup in many hooks.
+  
+  ### Key Files
+  - `src/renderer/main/App.tsx`
+  - `src/renderer/main/main.tsx`
+  - `src/renderer/main/lib/api.ts`
+  - `src/renderer/main/components/SafeMarkdown.tsx`
+  - `src/renderer/main/components/Composer.tsx`
+  - `src/renderer/main/components/MessageList.tsx`
+  - `src/renderer/main/hooks/useAgentStream.ts`
+  - `src/renderer/main/hooks/useContextWindow.ts`
+  - `src/renderer/main/hooks/useContinuousListen.ts`
+  - `src/renderer/main/hooks/useExplorer.ts`
+  - `src/renderer/main/views/CodeWorkspace.tsx`
+  - `src/renderer/main/views/Settings.tsx`
+  - `src/renderer/main/views/ArtifactPane.tsx`
+  - `src/renderer/main/views/Dashboard.tsx`
+  - `src/renderer/island/IslandView.tsx`
+  - `src/renderer/clientLog.ts`
+  
+  ### Exported Symbols & Signatures
+  - `App`
+  - `initialView`
+  - `navigate`
+  - `useSettings`
+  - `useSessionMeta`
+  - `useVoicePlayback`
+  - `SafeMarkdown`
+  - `createComponents`
+  - `linkifyNode`
+  - `ArtifactPane`
+  - `MermaidView`
+  - `sanitizeSvg`
+  - `useAgentStream`
+  - `useContextWindow`
+  - `useContinuousListen`
+  - `useExplorer`
+  - `useClipWatch`
+  - `installClientLogging`
+  - `codexa`
+  - `hasBridge`
+  
+  ### Cross-Area Dependencies
+  - src/preload/index.ts (window.codexa typed bridge via @shared/ipc)
+  - src/shared/ipc.ts (CodexaApi contracts)
+  - src/shared/href.ts (sanitizeHref/sanitizeImageSrc used by SafeMarkdown)
+  - src/shared/swallow.ts (lo
+- **2026-11-30 21:01:05** · SYSTEM · system → orchestrator
+  webserver-python-services failed — Stopped: model error..
+- **2026-11-30 21:01:06** · SYSTEM · system → orchestrator
+  shared-tests-evals failed — Stopped: model error..
+- **2026-11-30 21:01:06** · SYSTEM · system → orchestrator
+  main-ipc-security failed — Stopped: model error..
+- **2026-11-30 21:04:25** · [#system] · ISSUE · system → everyone
+  ⚠ Team budget 80% used: Budget: 32,31,553 / 40,00,000 tokens (80%), 213 / 900 steps (23%) — ⚠ over 80% used. No member has been stopped yet — new members will not start once the budget is spent.
+- **2026-11-30 21:04:55** · [#system] · ISSUE · system → everyone
+  ⛔ Team token budget exhausted: 40,05,628 / 40,00,000 tokens spent (context_exhausted) — no further member runs will start.
+- **2026-11-30 21:04:55** · SYSTEM · system → orchestrator
+  build-config-ci cancelled — Team token budget exhausted: 40,05,628 / 40,00,000 tokens spent (context_exhausted) — no further member runs will start..
+- **2026-11-30 21:04:55** · SYSTEM · system → orchestrator
+  main-ipc-security cancelled — Team token budget exhausted: 40,05,628 / 40,00,000 tokens spent (context_exhausted) — no further member runs will start..
+- **2026-11-30 21:04:55** · SYSTEM · system → orchestrator
+  renderer-frontend cancelled — Team token budget exhausted: 40,05,628 / 40,00,000 tokens spent (context_exhausted) — no further member runs will start..
+- **2026-11-30 21:04:55** · SYSTEM · system → orchestrator
+  shared-tests-evals cancelled — Team token budget exhausted: 40,05,628 / 40,00,000 tokens spent (context_exhausted) — no further member runs will start..
+- **2026-11-30 21:04:55** · SYSTEM · system → orchestrator
+  webserver-python-services cancelled — Team token budget exhausted: 40,05,628 / 40,00,000 tokens spent (context_exhausted) — no further member runs will start..
+- **2026-11-30 21:04:55** · [#council] · SYSTEM · system → everyone
+  Phase 1–2 Audit complete (1/5 dossiers ready). Workers are now in HOLD watching the board. Phase 3 Planner Council is open (only Planners may post).
+
+
+=== /home/om/.codexa/workspaces/code/sessions/ws-code-eaa0c286-b707-4b81-8cad-f135a3023b61/shared/teams/collab-antigravity-full-dom-dc5707/DOSSIERS.md ===
+# AREA DOSSIERS — Antigravity full-domain bug audit
+
+Durable L1 area dossiers produced by Squad Workers in Phase 1–2 before entering Cold Hold.
+
+## SQUAD-1 — Supervised by planner-chair (`planner-chair`)
+
+### Worker: main-ipc-security (`worker-main-ipc-security`) · Owns: `src/main/**`, `src/preload/**`
+- **Dossier status:** cancelled
+
+_Auditing area…_
+
+### Worker: renderer-frontend (`worker-renderer-frontend`) · Owns: `src/renderer/**`
+- **Dossier status:** Ready (Worker in Hold)
+
+### L0 Summary
+
+Renderer audit area is a React 19 + TypeScript Electron renderer under src/renderer (~44k LOC TS/TSX/JS). Entry points: main/main.tsx (StrictMode + ErrorBoundary + client log backstop) and island/island.tsx; global shell in main/App.tsx owns hash routing, persistent view mounting, session metadata, shortcuts, TTS ownership and toast/command surfaces. Feature views (Dashboard, CodeWorkspace 2.7k lines, Settings 2.8k, WhatsAppView, KnowledgeView, MarketplaceView, git/*, code/*, team/*) and shared UI primitives (Composer, MessageList, SafeMarkdown, Explorer, Modal, Tooltip) consume a single typed preload bridge via main/lib/api.ts. Streaming/state logic lives in main/hooks (useAgentStream, useContextWindow, useContinuousListen, useExplorer, session/dictation/voice hooks) and pure helpers in main/lib (agentStreamReducer, sessionStreamCache, fileLinkParser, transcriptExport, theme, routes). The only renderer raw-HTML sink found so far is ArtifactPane's DOMPurify-sanitized Mermaid SVG; markdown goes through SafeMarkdown with URL allowlists and React escaping. Global DOM listeners, intervals and floating IPC promises are widespread, with explicit cleanup in many hooks.
+
+### Key Files
+- `src/renderer/main/App.tsx`
+- `src/renderer/main/main.tsx`
+- `src/renderer/main/lib/api.ts`
+- `src/renderer/main/components/SafeMarkdown.tsx`
+- `src/renderer/main/components/Composer.tsx`
+- `src/renderer/main/components/MessageList.tsx`
+- `src/renderer/main/hooks/useAgentStream.ts`
+- `src/renderer/main/hooks/useContextWindow.ts`
+- `src/renderer/main/hooks/useContinuousListen.ts`
+- `src/renderer/main/hooks/useExplorer.ts`
+- `src/renderer/main/views/CodeWorkspace.tsx`
+- `src/renderer/main/views/Settings.tsx`
+- `src/renderer/main/views/ArtifactPane.tsx`
+- `src/renderer/main/views/Dashboard.tsx`
+- `src/renderer/island/IslandView.tsx`
+- `src/renderer/clientLog.ts`
+
+### Exported Symbols & Signatures
+- `App`
+- `initialView`
+- `navigate`
+- `useSettings`
+- `useSessionMeta`
+- `useVoicePlayback`
+- `SafeMarkdown`
+- `createComponents`
+- `linkifyNode`
+- `ArtifactPane`
+- `MermaidView`
+- `sanitizeSvg`
+- `useAgentStream`
+- `useContextWindow`
+- `useContinuousListen`
+- `useExplorer`
+- `useClipWatch`
+- `installClientLogging`
+- `codexa`
+- `hasBridge`
+
+### Cross-Area Dependencies
+- src/preload/index.ts (window.codexa typed bridge via @shared/ipc)
+- src/shared/ipc.ts (CodexaApi contracts)
+- src/shared/href.ts (sanitizeHref/sanitizeImageSrc used by SafeMarkdown)
+- src/shared/swallow.ts (log failures in App)
+- DOMPurify + react-markdown + remark-gfm + mermaid + framer-motion + monaco-editor + tldraw
+- package.json scripts: typecheck/lint/test
+
+### Invariants & Risks
+- 44k LOC with many event listeners: verify addEventListener/removeEventListener symmetry and interval cleanup under StrictMode and view remount
+- Persistent views are hidden via display:none and aria-hidden instead of unmounted; check focus traps
+- background polling and stale captured view state
+- IPC promises are frequently fire-and-forget; distinguish intentional swallow from unhandled rejections and user-visible failures
+- Model-authored Markdown/artifacts flow through SafeMarkdown and DOMPurify; validate every raw HTML/URL/iframe sink
+- Listen/shortcut/composer hooks hold refs to settings/view; check stale closures when deps are narrowed
+- Bare-browser behavior when hasBridge=false must not crash the renderer
+
+### Verification Command
+`npm run typecheck && npm run lint && npm test -- --run src/renderer`
+
+### Worker: shared-tests-evals (`worker-shared-tests-eval`) · Owns: `src/shared/**`, `src/evals/**`, `src/__tests__/**`
+- **Dossier status:** cancelled
+
+_Auditing area…_
+
+### Worker: webserver-python-services (`worker-webserver-python`) · Owns: `webserver/**`, `kaggle/**`
+- **Dossier status:** cancelled
+
+_Auditing area…_
+
+### Worker: build-config-ci (`worker-build-config-ci`) · Owns: `package.json`, `package-lock.json`, `electron.vite.config.ts`, `tsconfig.json`, `eslint.config.js`, `vitest.config.ts`, `electron-builder.yml`, `.github/**`, `scripts/**`, `resources/**`, `public/**`, `.env.example`, `.gitignore`, `.kiro/**`, `.kombai/**`
+- **Dossier status:** cancelled
+
+I’ll inspect the build/config files and scripts I own, then post proof-backed findings to the team board.
+
+
+=== /home/om/.codexa/workspaces/code/sessions/ws-code-eaa0c286-b707-4b81-8cad-f135a3023b61/shared/teams/collab-antigravity-full-dom-dc5707/PLAN.md ===
+# COLLABORATIVE PLAN — Antigravity full-domain bug audit
+
+Phase: **council** · Chair: **planner-chair** · Lead Worker: **pending election**
+
+**Goal:** Read-only collaborative audit of /home/om/Desktop/antigravity across security/auth/secrets, backend/API/IPC/main process, renderer/frontend, shared code/tests/evals, webserver/Python services, and build/config/dependencies/CI. Workers must cross-consult on the shared board, challenge duplicate or unproven findings, and deliver a final proof-backed bug report with file:line evidence, reproduction, impact, severity, confidence, and cross-check status. No project code edits.
+
+## Planned Work Items
+
+_Planner Council has not published the plan items yet._
+
+## Worker Review Round (Phase 4 Honest Feedback)
+
+_No worker review votes recorded yet._
+
+
+=== /home/om/.codexa/workspaces/code/sessions/ws-code-eaa0c286-b707-4b81-8cad-f135a3023b61/shared/teams/collab-antigravity-full-dom-dc5707/TASKS.md ===
+# TASKS — Antigravity full-domain bug audit
+
+Team `collab-antigravity-full-dom-dc5707` · running · collaborative mode (phase: **council**) · started 2026-11-30 20:56:19
+
+**Goal:** Read-only collaborative audit of /home/om/Desktop/antigravity across security/auth/secrets, backend/API/IPC/main process, renderer/frontend, shared code/tests/evals, webserver/Python services, and build/config/dependencies/CI. Workers must cross-consult on the shared board, challenge duplicate or unproven findings, and deliver a final proof-backed bug report with file:line evidence, reproduction, impact, severity, confidence, and cross-check status. No project code edits.
+
+**Budget (whole team, all attempts):** 40,05,628 / 40,00,000 tokens (100%), 256 / 900 steps (28%) — EXHAUSTED (tokens)
+
+Isolation: shared project tree, ownership-enforced
+Board control: **planners** · Council Chair: **planner-chair**
+
+## 1. planner-chair [CHAIR] — [ ] pending
+
+- **Role:** Chair Planner (Squad 1: main-ipc-security, renderer-frontend, shared-tests-evals, webserver-python-services, build-config-ci)
+- **Agent id:** `planner-chair` · session `ws:code-13090162-4265-438d-a6ef-27c2363061b1`
+- **Squad:** `squad-1`
+- **Hold state:** `active`
+- **Owns:** _no project files_
+- **Tokens:** 0 (in 0 / out 0) · **Tool calls:** 0
+- **Stage:** blocked · team budget exhausted
+- **Private folder:** `/home/om/.codexa/workspaces/code/sessions/ws-code-eaa0c286-b707-4b81-8cad-f135a3023b61/agents/planner-chair`
+
+### Task
+
+Supervise squad-1 workers (main-ipc-security, renderer-frontend, shared-tests-evals, webserver-python-services, build-config-ci). Hold while your workers complete their Phase 1–2 Area Dossiers, then debate and synthesize the cross-area plan on #council.
+
+## 2. main-ipc-security [WORKER] — [-] cancelled
+
+- **Role:** Main process, preload IPC boundary, auth/secrets and filesystem safety
+- **Agent id:** `worker-main-ipc-security` · session `ws:code-5f3fd8bd-3f75-41a4-9f8b-f3a873f1e42c`
+- **Squad:** `squad-1` · **Planner:** planner-chair (`planner-chair`)
+- **Hold state:** `active`
+- **Owns:** `src/main/**`, `src/preload/**`
+- **Tokens:** 7,67,275 (in 7,62,562 / out 4,713) · **Tool calls:** 60
+- **Stage:** cancelled — Inventorying 126k lines in src/main; focusing on IPC boundary, guards, exec/path/secret handling.
+- **Started:** 2026-11-30 20:56:19 · **ended:** 2026-11-30 21:04:55
+- **Private folder:** `/home/om/.codexa/workspaces/code/sessions/ws-code-eaa0c286-b707-4b81-8cad-f135a3023b61/agents/worker-main-ipc-security`
+
+### Task
+
+Audit src/main/** and src/preload/** ONLY (read-only). Find real bugs and security issues: IPC handler validation, shell/exec injection, path traversal, secret handling, permission checks, auth/session flaws, unsafe deserialization, error handling, race conditions, and reliability/performance defects in main-process code. For EVERY finding provide: unique ID, severity (Critical/High/Medium/Low), domain, exact file:line(s), verbatim code/config evidence, concrete reproduction or trigger path, impact, confidence, and a one-line suggested fix. Do NOT report style nits or speculation without evidence. Post structured findings to your squad planner, review other workers' findings on the shared board, and openly mark overlaps, disagreements, or corroboration (ACK/GAP/RISK/OBJECT). Do not edit project files.
+
+> **Error:** Team token budget exhausted: 40,05,628 / 40,00,000 tokens spent (context_exhausted) — no further member runs will start.
+
+## 3. renderer-frontend [WORKER] — [-] cancelled
+
+- **Role:** Renderer UI, state, event handling and frontend correctness
+- **Agent id:** `worker-renderer-frontend` · session `ws:code-c14517c2-d243-4217-9f05-eaad96139cbd`
+- **Squad:** `squad-1` · **Planner:** planner-chair (`planner-chair`)
+- **Hold state:** `active`
+- **Owns:** `src/renderer/**`
+- **Tokens:** 10,62,543 (in 10,56,869 / out 5,674) · **Tool calls:** 46
+- **Stage:** cancelled — Starting renderer-only read-only audit; enumerating src/renderer files and shared board.
+- **Started:** 2026-11-30 20:56:19 · **ended:** 2026-11-30 21:04:55
+- **Private folder:** `/home/om/.codexa/workspaces/code/sessions/ws-code-eaa0c286-b707-4b81-8cad-f135a3023b61/agents/worker-renderer-frontend`
+
+### Task
+
+Audit src/renderer/** ONLY (read-only). Find real frontend bugs: broken state transitions, unhandled promise rejections, stale closures, memory leaks/listener cleanup, incorrect conditional rendering, accessibility-critical mistakes, unsafe HTML/XSS sinks, input validation gaps, and UI performance regressions. For EVERY finding provide: unique ID, severity, domain, exact file:line(s), verbatim evidence, concrete reproduction (steps or trigger state), impact, confidence, and one-line suggested fix. Cross-check other workers' findings on the shared board; flag anything that actually belongs to another area rather than duplicating it. Do not edit project files.
+
+### Output
+
+### L0 Summary
+
+Renderer audit area is a React 19 + TypeScript Electron renderer under src/renderer (~44k LOC TS/TSX/JS). Entry points: main/main.tsx (StrictMode + ErrorBoundary + client log backstop) and island/island.tsx; global shell in main/App.tsx owns hash routing, persistent view mounting, session metadata, shortcuts, TTS ownership and toast/command surfaces. Feature views (Dashboard, CodeWorkspace 2.7k lines, Settings 2.8k, WhatsAppView, KnowledgeView, MarketplaceView, git/*, code/*, team/*) and shared UI primitives (Composer, MessageList, SafeMarkdown, Explorer, Modal, Tooltip) consume a single typed preload bridge via main/lib/api.ts. Streaming/state logic lives in main/hooks (useAgentStream, useContextWindow, useContinuousListen, useExplorer, session/dictation/voice hooks) and pure helpers in main/lib (agentStreamReducer, sessionStreamCache, fileLinkParser, transcriptExport, theme, routes). The only renderer raw-HTML sink found so far is ArtifactPane's DOMPurify-sanitized Mermaid SVG; markdown goes through SafeMarkdown with URL allowlists and React escaping. Global DOM listeners, intervals and floating IPC promises are widespread, with explicit cleanup in many hooks.
+
+### Key Files
+- `src/renderer/main/App.tsx`
+- `src/renderer/main/main.tsx`
+- `src/renderer/main/lib/api.ts`
+- `src/renderer/main/components/SafeMarkdown.tsx`
+- `src/renderer/main/components/Composer.tsx`
+- `src/renderer/main/components/MessageList.tsx`
+- `src/renderer/main/hooks/useAgentStream.ts`
+- `src/renderer/main/hooks/useContextWindow.ts`
+- `src/renderer/main/hooks/useContinuousListen.ts`
+- `src/renderer/main/hooks/useExplorer.ts`
+- `src/renderer/main/views/CodeWorkspace.tsx`
+- `src/renderer/main/views/Settings.tsx`
+- `src/renderer/main/views/ArtifactPane.tsx`
+- `src/renderer/main/views/Dashboard.tsx`
+- `src/renderer/island/IslandView.tsx`
+- `src/renderer/clientLog.ts`
+
+### Exported Symbols & Signatures
+- `App`
+- `initialView`
+- `navigate`
+- `useSettings`
+- `useSessionMeta`
+- `useVoicePlayback`
+- `SafeMarkdown`
+- `createComponents`
+- `linkifyNode`
+- `ArtifactPane`
+- `MermaidView`
+- `sanitizeSvg`
+- `useAgentStream`
+- `useContextWindow`
+- `useContinuousListen`
+- `useExplorer`
+- `useClipWatch`
+- `installClientLogging`
+- `codexa`
+- `hasBridge`
+
+### Cross-Area Dependencies
+- src/preload/index.ts (window.codexa typed bridge via @shared/ipc)
+- src/shared/ipc.ts (CodexaApi contracts)
+- src/shared/href.ts (sanitizeHref/sanitizeImageSrc used by SafeMarkdown)
+- src/shared/swallow.ts (log failures in App)
+- DOMPurify + react-markdown + remark-gfm + mermaid + framer-motion + monaco-editor + tldraw
+- package.json scripts: typecheck/lint/test
+
+### Invariants & Risks
+- 44k LOC with many event listeners: verify addEventListener/removeEventListener symmetry and interval cleanup under StrictMode and view remount
+- Persistent views are hidden via display:none and aria-hidden instead of unmounted; check focus traps
+- background polling and stale captured view state
+- IPC promises are frequently fire-and-forget; distinguish intentional swallow from unhandled rejections and user-visible failures
+- Model-authored Markdown/artifacts flow through SafeMarkdown and DOMPurify; validate every raw HTML/URL/iframe sink
+- Listen/shortcut/composer hooks hold refs to settings/view; check stale closures when deps are narrowed
+- Bare-browser behavior when hasBridge=false must not crash the renderer
+
+### Verification Command
+`npm run typecheck && npm run lint && npm test -- --run src/renderer`
+
+> **Error:** Team token budget exhausted: 40,05,628 / 40,00,000 tokens spent (context_exhausted) — no further member runs will start.
+
+## 4. shared-tests-evals [WORKER] — [-] cancelled
+
+- **Role:** Shared contracts, type boundaries, eval harness and test-suite gaps
+- **Agent id:** `worker-shared-tests-eval` · session `ws:code-d83f1e86-36c2-48a4-a56f-b89675b24a85`
+- **Squad:** `squad-1` · **Planner:** planner-chair (`planner-chair`)
+- **Hold state:** `active`
+- **Owns:** `src/shared/**`, `src/evals/**`, `src/__tests__/**`
+- **Tokens:** 7,65,895 (in 7,59,572 / out 6,323) · **Tool calls:** 49
+- **Stage:** cancelled
+- **Started:** 2026-11-30 20:56:19 · **ended:** 2026-11-30 21:04:55
+- **Private folder:** `/home/om/.codexa/workspaces/code/sessions/ws-code-eaa0c286-b707-4b81-8cad-f135a3023b61/agents/worker-shared-tests-eval`
+
+### Task
+
+Audit src/shared/**, src/evals/** and src/__tests__/** ONLY (read-only). Find real defects in shared types/contracts, validation schemas, serialization boundaries, eval harness correctness, flaky or vacuous tests, missing negative tests for security-sensitive paths, and test/reliability anti-patterns that hide production bugs. For EVERY finding provide: unique ID, severity, domain, exact file:line(s), verbatim evidence, how to reproduce or demonstrate the gap, impact on production correctness, confidence, and one-line fix. Cross-consult with other workers on the shared board: where a test gap exposes a bug found by another area, corroborate it with the test file:line. Do not edit project files.
+
+> **Error:** Team token budget exhausted: 40,05,628 / 40,00,000 tokens spent (context_exhausted) — no further member runs will start.
+
+## 5. webserver-python-services [WORKER] — [-] cancelled
+
+- **Role:** Webserver, Kaggle notebook/server and Python service correctness
+- **Agent id:** `worker-webserver-python` · session `ws:code-5b2cd56b-55dc-48b8-b509-0d9a1d5a9d43`
+- **Squad:** `squad-1` · **Planner:** planner-chair (`planner-chair`)
+- **Hold state:** `active`
+- **Owns:** `webserver/**`, `kaggle/**`
+- **Tokens:** 7,76,841 (in 7,72,436 / out 4,405) · **Tool calls:** 37
+- **Stage:** cancelled — Inventorying webserver/** and kaggle/** before detailed audit.
+- **Started:** 2026-11-30 20:56:19 · **ended:** 2026-11-30 21:04:55
+- **Private folder:** `/home/om/.codexa/workspaces/code/sessions/ws-code-eaa0c286-b707-4b81-8cad-f135a3023b61/agents/worker-webserver-python`
+
+### Task
+
+Audit webserver/** and kaggle/** ONLY (read-only). Find real bugs in HTTP/API handlers, request validation, authentication, CORS, file serving, subprocess usage, async/concurrency, model/audio pipeline errors, resource leaks, exception handling, and configuration drift between notebook and server. For EVERY finding provide: unique ID, severity, domain, exact file:line(s) (for notebooks, cell + line), verbatim evidence, reproduction request/command or trigger condition, impact, confidence, and one-line fix. Cross-check with the main-process and build/config workers for overlapping API/security assumptions; record agreement or disagreement on the shared board. Do not edit project files.
+
+> **Error:** Team token budget exhausted: 40,05,628 / 40,00,000 tokens spent (context_exhausted) — no further member runs will start.
+
+## 6. build-config-ci [WORKER] — [-] cancelled
+
+- **Role:** Build, dependencies, config, CI, scripts and packaging reliability
+- **Agent id:** `worker-build-config-ci` · session `ws:code-67923bac-ff17-4ff2-a64a-7aa167cedda1`
+- **Squad:** `squad-1` · **Planner:** planner-chair (`planner-chair`)
+- **Hold state:** `active`
+- **Owns:** `package.json`, `package-lock.json`, `electron.vite.config.ts`, `tsconfig.json`, `eslint.config.js`, `vitest.config.ts`, `electron-builder.yml`, `.github/**`, `scripts/**`, `resources/**`, `public/**`, `.env.example`, `.gitignore`, `.kiro/**`, `.kombai/**`
+- **Tokens:** 6,33,074 (in 6,20,652 / out 12,422) · **Tool calls:** 64
+- **Stage:** cancelled
+- **Started:** 2026-11-30 20:56:19 · **ended:** 2026-11-30 21:04:55
+- **Private folder:** `/home/om/.codexa/workspaces/code/sessions/ws-code-eaa0c286-b707-4b81-8cad-f135a3023b61/agents/worker-build-config-ci`
+
+### Task
+
+Audit the listed build/config/CI/script/resource paths ONLY (read-only). Find real defects: wrong or missing npm scripts, dependency version conflicts, insecure or deprecated packages, CI that cannot catch failures, packaging exclusions/inclusions, env/secret handling, postinstall hazards, shell-script injection/quoting bugs, cross-platform breakage, and config drift that causes runtime failures. For EVERY finding provide: unique ID, severity, domain, exact file:line(s), verbatim config/code evidence, concrete reproduction command or failure mode, impact, confidence, and one-line fix. Cross-check with other areas when a config bug explains a runtime bug they found; mark corroboration on the shared board. Do not edit project files.
+
+### Output
+
+I’ll inspect the build/config files and scripts I own, then post proof-backed findings to the team board.
+
+> **Error:** Team token budget exhausted: 40,05,628 / 40,00,000 tokens spent (context_exhausted) — no further member runs will start.
+
+## 7. verifier [VERIFIER] — [-] cancelled
+
+- **Role:** Independent Verifier (Phase 9 Completeness Audit)
+- **Agent id:** `verifier` · session `ws:code-91b90547-70e9-485a-8915-b68daac9c907`
+- **Hold state:** `holding_silent`
+- **Owns:** _no project files_
+- **Tokens:** 0 (in 0 / out 0) · **Tool calls:** 0
+- **Stage:** cancelled · team budget exhausted
+- **Private folder:** `/home/om/.codexa/workspaces/code/sessions/ws-code-eaa0c286-b707-4b81-8cad-f135a3023b61/agents/verifier`
+
+### Task
+
+Hold until the Lead Worker and mobilized Workers complete execution and the Merge Train integrates their worktrees. Then independently verify all acceptance checks and file coverage against PLAN.md and CONTRACTS.md.
+
+> **Error:** Team token budget exhausted: 40,05,628 / 40,00,000 tokens spent (context_exhausted) — no further member runs will start.
+
+
+=== /home/om/.codexa/workspaces/code/sessions/ws-code-eaa0c286-b707-4b81-8cad-f135a3023b61/shared/teams/collab-antigravity-full-dom-dc5707/team.json ===
+{
+  "version": 2,
+  "team": {
+    "teamId": "collab-antigravity-full-dom-dc5707",
+    "title": "Antigravity full-domain bug audit",
+    "goal": "Read-only collaborative audit of /home/om/Desktop/antigravity across security/auth/secrets, backend/API/IPC/main process, renderer/frontend, shared code/tests/evals, webserver/Python services, and build/config/dependencies/CI. Workers must cross-consult on the shared board, challenge duplicate or unproven findings, and deliver a final proof-backed bug report with file:line evidence, reproduction, impact, severity, confidence, and cross-check status. No project code edits.",
+    "workspace": "code",
+    "parentSessionId": "ws:code-eaa0c286-b707-4b81-8cad-f135a3023b61",
+    "parentRunId": "d68169a8-a150-47a1-85cd-ee9a3794b4be",
+    "parentMemKey": "code#ws:code-eaa0c286-b707-4b81-8cad-f135a3023b61",
+    "background": false,
+    "parentToolId": "chatcmpl-tool-829db1bdb7dc9453",
+    "createdAt": 1796072179908,
+    "status": "running",
+    "isolation": "shared",
+    "mode": "collaborative",
+    "collabPhase": "council",
+    "reviewRound": 1,
+    "boardOwner": "planners",
+    "budget": {
+      "maxTokens": 4000000,
+      "maxSteps": 900,
+      "warnedAt80": true,
+      "exhausted": true,
+      "exhaustedBy": "tokens",
+      "exhaustedAt": 1796072695756
+    },
+    "memberIdleTimeoutMinutes": 20,
+    "chairAgentId": "planner-chair",
+    "verifierAgentId": "verifier",
+    "integrationBranch": "collab/collab-antigravity-full-dom-dc5707-integration",
+    "hotFiles": [
+      "electron.vite.config.ts",
+      "package-lock.json",
+      "package.json",
+      "release/linux-unpacked/resources/app.asar/package.json",
+      "release/linux-unpacked/resources/remotion-mcp/package-lock.json",
+      "release/linux-unpacked/resources/remotion-mcp/package.json",
+      "release/linux-unpacked/resources/remotion-mcp/tsconfig.json",
+      "release/linux-unpacked/resources/whatsapp-mcp/whatsapp-bridge/go.mod",
+      "release/linux-unpacked/resources/whatsapp-mcp/whatsapp-mcp-server/pyproject.toml",
+      "resources/remotion-mcp/package-lock.json",
+      "resources/remotion-mcp/package.json",
+      "resources/remotion-mcp/tsconfig.json",
+      "resources/whatsapp-mcp/whatsapp-bridge/go.mod",
+      "resources/whatsapp-mcp/whatsapp-mcp-server/pyproject.toml",
+      "src/main/contracts.ts",
+      "src/preload/index.ts",
+      "src/shared/ipc.ts",
+      "tsconfig.json"
+    ],
+    "planItems": [],
+    "projectRoot": "/home/om/Desktop/antigravity",
+    "dir": "/home/om/.codexa/workspaces/code/sessions/ws-code-eaa0c286-b707-4b81-8cad-f135a3023b61/shared/teams/collab-antigravity-full-dom-dc5707",
+    "docs": {
+      "tasks": "/home/om/.codexa/workspaces/code/sessions/ws-code-eaa0c286-b707-4b81-8cad-f135a3023b61/shared/teams/collab-antigravity-full-dom-dc5707/TASKS.md",
+      "ownership": "/home/om/.codexa/workspaces/code/sessions/ws-code-eaa0c286-b707-4b81-8cad-f135a3023b61/shared/teams/collab-antigravity-full-dom-dc5707/FILE_OWNERSHIP.md",
+      "board": "/home/om/.codexa/workspaces/code/sessions/ws-code-eaa0c286-b707-4b81-8cad-f135a3023b61/shared/teams/collab-antigravity-full-dom-dc5707/BOARD.md",
+      "changes": "/home/om/.codexa/workspaces/code/sessions/ws-code-eaa0c286-b707-4b81-8cad-f135a3023b61/shared/teams/collab-antigravity-full-dom-dc5707/CHANGES.md",
+      "plan": "/home/om/.codexa/workspaces/code/sessions/ws-code-eaa0c286-b707-4b81-8cad-f135a3023b61/shared/teams/collab-antigravity-full-dom-dc5707/PLAN.md",
+      "contracts": "/home/om/.codexa/workspaces/code/sessions/ws-code-eaa0c286-b707-4b81-8cad-f135a3023b61/shared/teams/collab-antigravity-full-dom-dc5707/CONTRACTS.md",
+      "dossiers": "/home/om/.codexa/workspaces/code/sessions/ws-code-eaa0c286-b707-4b81-8cad-f135a3023b61/shared/teams/collab-antigravity-full-dom-dc5707/DOSSIERS.md"
+    },
+    "members": [
+      {
+        "agentId": "planner-chair",
+        "name": "planner-chair",
+        "role": "Chair Planner (Squad 1: main-ipc-security, renderer-frontend, shared-tests-evals, webserver-python-services, build-config-ci)",
+        "brief": "Supervise squad-1 workers (main-ipc-security, renderer-frontend, shared-tests-evals, webserver-python-services, build-config-ci). Hold while your workers complete their Phase 1–2 Area Dossiers, then debate and synthesize the cross-area plan on #council.",
+        "owns": [],
+        "dependsOn": [],
+        "sessionId": "ws:code-13090162-4265-438d-a6ef-27c2363061b1",
+        "status": "pending",
+        "stage": "blocked · team budget exhausted",
+        "holdState": "active",
+        "collabRole": "chair",
+        "squadId": "squad-1",
+        "toolCalls": 0,
+        "privateDir": "/home/om/.codexa/workspaces/code/sessions/ws-code-eaa0c286-b707-4b81-8cad-f135a3023b61/agents/planner-chair",
+        "files": [],
+        "tokens": {
+          "input": 0,
+          "output": 0
+        },
+        "runs": 0,
+        "resumable": false
+      },
+      {
+        "agentId": "worker-main-ipc-security",
+        "name": "main-ipc-security",
+        "role": "Main process, preload IPC boundary, auth/secrets and filesystem safety",
+        "brief": "Audit src/main/** and src/preload/** ONLY (read-only). Find real bugs and security issues: IPC handler validation, shell/exec injection, path traversal, secret handling, permission checks, auth/session flaws, unsafe deserialization, error handling, race conditions, and reliability/performance defects in main-process code. For EVERY finding provide: unique ID, severity (Critical/High/Medium/Low), domain, exact file:line(s), verbatim code/config evidence, concrete reproduction or trigger path, impact, confidence, and a one-line suggested fix. Do NOT report style nits or speculation without evidence. Post structured findings to your squad planner, review other workers' findings on the shared board, and openly mark overlaps, disagreements, or corroboration (ACK/GAP/RISK/OBJECT). Do not edit project files.",
+        "owns": [
+          "src/main/**",
+          "src/preload/**"
+        ],
+        "dependsOn": [],
+        "sessionId": "ws:code-5f3fd8bd-3f75-41a4-9f8b-f3a873f1e42c",
+        "status": "cancelled",
+        "stage": "cancelled",
+        "holdState": "active",
+        "collabRole": "worker",
+        "squadId": "squad-1",
+        "plannerId": "planner-chair",
+        "toolCalls": 60,
+        "privateDir": "/home/om/.codexa/workspaces/code/sessions/ws-code-eaa0c286-b707-4b81-8cad-f135a3023b61/agents/worker-main-ipc-security",
+        "files": [],
+        "tokens": {
+          "input": 762562,
+          "output": 4713
+        },
+        "runs": 2,
+        "startedAt": 1796072179913,
+        "error": "Team token budget exhausted: 40,05,628 / 40,00,000 tokens spent (context_exhausted) — no further member runs will start.",
+        "stopping": false,
+        "lastActivityAt": 1796072694577,
+        "progress": "Inventorying 126k lines in src/main; focusing on IPC boundary, guards, exec/path/secret handling.",
+        "endedAt": 1796072695765,
+        "resumable": true
+      },
+      {
+        "agentId": "worker-renderer-frontend",
+        "name": "renderer-frontend",
+        "role": "Renderer UI, state, event handling and frontend correctness",
+        "brief": "Audit src/renderer/** ONLY (read-only). Find real frontend bugs: broken state transitions, unhandled promise rejections, stale closures, memory leaks/listener cleanup, incorrect conditional rendering, accessibility-critical mistakes, unsafe HTML/XSS sinks, input validation gaps, and UI performance regressions. For EVERY finding provide: unique ID, severity, domain, exact file:line(s), verbatim evidence, concrete reproduction (steps or trigger state), impact, confidence, and one-line suggested fix. Cross-check other workers' findings on the shared board; flag anything that actually belongs to another area rather than duplicating it. Do not edit project files.",
+        "owns": [
+          "src/renderer/**"
+        ],
+        "dependsOn": [],
+        "sessionId": "ws:code-c14517c2-d243-4217-9f05-eaad96139cbd",
+        "status": "cancelled",
+        "stage": "cancelled",
+        "holdState": "active",
+        "collabRole": "worker",
+        "squadId": "squad-1",
+        "plannerId": "planner-chair",
+        "toolCalls": 46,
+        "privateDir": "/home/om/.codexa/workspaces/code/sessions/ws-code-eaa0c286-b707-4b81-8cad-f135a3023b61/agents/worker-renderer-frontend",
+        "files": [],
+        "tokens": {
+          "input": 1056869,
+          "output": 5674
+        },
+        "runs": 1,
+        "startedAt": 1796072179915,
+        "error": "Team token budget exhausted: 40,05,628 / 40,00,000 tokens spent (context_exhausted) — no further member runs will start.",
+        "stopping": false,
+        "lastActivityAt": 1796072687322,
+        "progress": "Starting renderer-only read-only audit; enumerating src/renderer files and shared board.",
+        "report": "### L0 Summary\n\nRenderer audit area is a React 19 + TypeScript Electron renderer under src/renderer (~44k LOC TS/TSX/JS). Entry points: main/main.tsx (StrictMode + ErrorBoundary + client log backstop) and island/island.tsx; global shell in main/App.tsx owns hash routing, persistent view mounting, session metadata, shortcuts, TTS ownership and toast/command surfaces. Feature views (Dashboard, CodeWorkspace 2.7k lines, Settings 2.8k, WhatsAppView, KnowledgeView, MarketplaceView, git/*, code/*, team/*) and shared UI primitives (Composer, MessageList, SafeMarkdown, Explorer, Modal, Tooltip) consume a single typed preload bridge via main/lib/api.ts. Streaming/state logic lives in main/hooks (useAgentStream, useContextWindow, useContinuousListen, useExplorer, session/dictation/voice hooks) and pure helpers in main/lib (agentStreamReducer, sessionStreamCache, fileLinkParser, transcriptExport, theme, routes). The only renderer raw-HTML sink found so far is ArtifactPane's DOMPurify-sanitized Mermaid SVG; markdown goes through SafeMarkdown with URL allowlists and React escaping. Global DOM listeners, intervals and floating IPC promises are widespread, with explicit cleanup in many hooks.\n\n### Key Files\n- `src/renderer/main/App.tsx`\n- `src/renderer/main/main.tsx`\n- `src/renderer/main/lib/api.ts`\n- `src/renderer/main/components/SafeMarkdown.tsx`\n- `src/renderer/main/components/Composer.tsx`\n- `src/renderer/main/components/MessageList.tsx`\n- `src/renderer/main/hooks/useAgentStream.ts`\n- `src/renderer/main/hooks/useContextWindow.ts`\n- `src/renderer/main/hooks/useContinuousListen.ts`\n- `src/renderer/main/hooks/useExplorer.ts`\n- `src/renderer/main/views/CodeWorkspace.tsx`\n- `src/renderer/main/views/Settings.tsx`\n- `src/renderer/main/views/ArtifactPane.tsx`\n- `src/renderer/main/views/Dashboard.tsx`\n- `src/renderer/island/IslandView.tsx`\n- `src/renderer/clientLog.ts`\n\n### Exported Symbols & Signatures\n- `App`\n- `initialView`\n- `navigate`\n- `useSettings`\n- `useSessionMeta`\n- `useVoicePlayback`\n- `SafeMarkdown`\n- `createComponents`\n- `linkifyNode`\n- `ArtifactPane`\n- `MermaidView`\n- `sanitizeSvg`\n- `useAgentStream`\n- `useContextWindow`\n- `useContinuousListen`\n- `useExplorer`\n- `useClipWatch`\n- `installClientLogging`\n- `codexa`\n- `hasBridge`\n\n### Cross-Area Dependencies\n- src/preload/index.ts (window.codexa typed bridge via @shared/ipc)\n- src/shared/ipc.ts (CodexaApi contracts)\n- src/shared/href.ts (sanitizeHref/sanitizeImageSrc used by SafeMarkdown)\n- src/shared/swallow.ts (log failures in App)\n- DOMPurify + react-markdown + remark-gfm + mermaid + framer-motion + monaco-editor + tldraw\n- package.json scripts: typecheck/lint/test\n\n### Invariants & Risks\n- 44k LOC with many event listeners: verify addEventListener/removeEventListener symmetry and interval cleanup under StrictMode and view remount\n- Persistent views are hidden via display:none and aria-hidden instead of unmounted; check focus traps\n- background polling and stale captured view state\n- IPC promises are frequently fire-and-forget; distinguish intentional swallow from unhandled rejections and user-visible failures\n- Model-authored Markdown/artifacts flow through SafeMarkdown and DOMPurify; validate every raw HTML/URL/iframe sink\n- Listen/shortcut/composer hooks hold refs to settings/view; check stale closures when deps are narrowed\n- Bare-browser behavior when hasBridge=false must not crash the renderer\n\n### Verification Command\n`npm run typecheck && npm run lint && npm test -- --run src/renderer`",
+        "dossier": "### L0 Summary\n\nRenderer audit area is a React 19 + TypeScript Electron renderer under src/renderer (~44k LOC TS/TSX/JS). Entry points: main/main.tsx (StrictMode + ErrorBoundary + client log backstop) and island/island.tsx; global shell in main/App.tsx owns hash routing, persistent view mounting, session metadata, shortcuts, TTS ownership and toast/command surfaces. Feature views (Dashboard, CodeWorkspace 2.7k lines, Settings 2.8k, WhatsAppView, KnowledgeView, MarketplaceView, git/*, code/*, team/*) and shared UI primitives (Composer, MessageList, SafeMarkdown, Explorer, Modal, Tooltip) consume a single typed preload bridge via main/lib/api.ts. Streaming/state logic lives in main/hooks (useAgentStream, useContextWindow, useContinuousListen, useExplorer, session/dictation/voice hooks) and pure helpers in main/lib (agentStreamReducer, sessionStreamCache, fileLinkParser, transcriptExport, theme, routes). The only renderer raw-HTML sink found so far is ArtifactPane's DOMPurify-sanitized Mermaid SVG; markdown goes through SafeMarkdown with URL allowlists and React escaping. Global DOM listeners, intervals and floating IPC promises are widespread, with explicit cleanup in many hooks.\n\n### Key Files\n- `src/renderer/main/App.tsx`\n- `src/renderer/main/main.tsx`\n- `src/renderer/main/lib/api.ts`\n- `src/renderer/main/components/SafeMarkdown.tsx`\n- `src/renderer/main/components/Composer.tsx`\n- `src/renderer/main/components/MessageList.tsx`\n- `src/renderer/main/hooks/useAgentStream.ts`\n- `src/renderer/main/hooks/useContextWindow.ts`\n- `src/renderer/main/hooks/useContinuousListen.ts`\n- `src/renderer/main/hooks/useExplorer.ts`\n- `src/renderer/main/views/CodeWorkspace.tsx`\n- `src/renderer/main/views/Settings.tsx`\n- `src/renderer/main/views/ArtifactPane.tsx`\n- `src/renderer/main/views/Dashboard.tsx`\n- `src/renderer/island/IslandView.tsx`\n- `src/renderer/clientLog.ts`\n\n### Exported Symbols & Signatures\n- `App`\n- `initialView`\n- `navigate`\n- `useSettings`\n- `useSessionMeta`\n- `useVoicePlayback`\n- `SafeMarkdown`\n- `createComponents`\n- `linkifyNode`\n- `ArtifactPane`\n- `MermaidView`\n- `sanitizeSvg`\n- `useAgentStream`\n- `useContextWindow`\n- `useContinuousListen`\n- `useExplorer`\n- `useClipWatch`\n- `installClientLogging`\n- `codexa`\n- `hasBridge`\n\n### Cross-Area Dependencies\n- src/preload/index.ts (window.codexa typed bridge via @shared/ipc)\n- src/shared/ipc.ts (CodexaApi contracts)\n- src/shared/href.ts (sanitizeHref/sanitizeImageSrc used by SafeMarkdown)\n- src/shared/swallow.ts (log failures in App)\n- DOMPurify + react-markdown + remark-gfm + mermaid + framer-motion + monaco-editor + tldraw\n- package.json scripts: typecheck/lint/test\n\n### Invariants & Risks\n- 44k LOC with many event listeners: verify addEventListener/removeEventListener symmetry and interval cleanup under StrictMode and view remount\n- Persistent views are hidden via display:none and aria-hidden instead of unmounted; check focus traps\n- background polling and stale captured view state\n- IPC promises are frequently fire-and-forget; distinguish intentional swallow from unhandled rejections and user-visible failures\n- Model-authored Markdown/artifacts flow through SafeMarkdown and DOMPurify; validate every raw HTML/URL/iframe sink\n- Listen/shortcut/composer hooks hold refs to settings/view; check stale closures when deps are narrowed\n- Bare-browser behavior when hasBridge=false must not crash the renderer\n\n### Verification Command\n`npm run typecheck && npm run lint && npm test -- --run src/renderer`",
+        "dossierReady": true,
+        "endedAt": 1796072695768,
+        "resumable": true
+      },
+      {
+        "agentId": "worker-shared-tests-eval",
+        "name": "shared-tests-evals",
+        "role": "Shared contracts, type boundaries, eval harness and test-suite gaps",
+        "brief": "Audit src/shared/**, src/evals/** and src/__tests__/** ONLY (read-only). Find real defects in shared types/contracts, validation schemas, serialization boundaries, eval harness correctness, flaky or vacuous tests, missing negative tests for security-sensitive paths, and test/reliability anti-patterns that hide production bugs. For EVERY finding provide: unique ID, severity, domain, exact file:line(s), verbatim evidence, how to reproduce or demonstrate the gap, impact on production correctness, confidence, and one-line fix. Cross-consult with other workers on the shared board: where a test gap exposes a bug found by another area, corroborate it with the test file:line. Do not edit project files.",
+        "owns": [
+          "src/shared/**",
+          "src/evals/**",
+          "src/__tests__/**"
+        ],
+        "dependsOn": [],
+        "sessionId": "ws:code-d83f1e86-36c2-48a4-a56f-b89675b24a85",
+        "status": "cancelled",
+        "stage": "cancelled",
+        "holdState": "active",
+        "collabRole": "worker",
+        "squadId": "squad-1",
+        "plannerId": "planner-chair",
+        "toolCalls": 49,
+        "privateDir": "/home/om/.codexa/workspaces/code/sessions/ws-code-eaa0c286-b707-4b81-8cad-f135a3023b61/agents/worker-shared-tests-eval",
+        "files": [],
+        "tokens": {
+          "input": 759572,
+          "output": 6323
+        },
+        "runs": 2,
+        "startedAt": 1796072179916,
+        "error": "Team token budget exhausted: 40,05,628 / 40,00,000 tokens spent (context_exhausted) — no further member runs will start.",
+        "stopping": false,
+        "lastActivityAt": 1796072695770,
+        "endedAt": 1796072695773,
+        "resumable": true
+      },
+      {
+        "agentId": "worker-webserver-python",
+        "name": "webserver-python-services",
+        "role": "Webserver, Kaggle notebook/server and Python service correctness",
+        "brief": "Audit webserver/** and kaggle/** ONLY (read-only). Find real bugs in HTTP/API handlers, request validation, authentication, CORS, file serving, subprocess usage, async/concurrency, model/audio pipeline errors, resource leaks, exception handling, and configuration drift between notebook and server. For EVERY finding provide: unique ID, severity, domain, exact file:line(s) (for notebooks, cell + line), verbatim evidence, reproduction request/command or trigger condition, impact, confidence, and one-line fix. Cross-check with the main-process and build/config workers for overlapping API/security assumptions; record agreement or disagreement on the shared board. Do not edit project files.",
+        "owns": [
+          "webserver/**",
+          "kaggle/**"
+        ],
+        "dependsOn": [],
+        "sessionId": "ws:code-5b2cd56b-55dc-48b8-b509-0d9a1d5a9d43",
+        "status": "cancelled",
+        "stage": "cancelled",
+        "holdState": "active",
+        "collabRole": "worker",
+        "squadId": "squad-1",
+        "plannerId": "planner-chair",
+        "toolCalls": 37,
+        "privateDir": "/home/om/.codexa/workspaces/code/sessions/ws-code-eaa0c286-b707-4b81-8cad-f135a3023b61/agents/worker-webserver-python",
+        "files": [],
+        "tokens": {
+          "input": 772436,
+          "output": 4405
+        },
+        "runs": 2,
+        "startedAt": 1796072179917,
+        "error": "Team token budget exhausted: 40,05,628 / 40,00,000 tokens spent (context_exhausted) — no further member runs will start.",
+        "stopping": false,
+        "lastActivityAt": 1796072695773,
+        "progress": "Inventorying webserver/** and kaggle/** before detailed audit.",
+        "endedAt": 1796072695776,
+        "resumable": true
+      },
+      {
+        "agentId": "worker-build-config-ci",
+        "name": "build-config-ci",
+        "role": "Build, dependencies, config, CI, scripts and packaging reliability",
+        "brief": "Audit the listed build/config/CI/script/resource paths ONLY (read-only). Find real defects: wrong or missing npm scripts, dependency version conflicts, insecure or deprecated packages, CI that cannot catch failures, packaging exclusions/inclusions, env/secret handling, postinstall hazards, shell-script injection/quoting bugs, cross-platform breakage, and config drift that causes runtime failures. For EVERY finding provide: unique ID, severity, domain, exact file:line(s), verbatim config/code evidence, concrete reproduction command or failure mode, impact, confidence, and one-line fix. Cross-check with other areas when a config bug explains a runtime bug they found; mark corroboration on the shared board. Do not edit project files.",
+        "owns": [
+          "package.json",
+          "package-lock.json",
+          "electron.vite.config.ts",
+          "tsconfig.json",
+          "eslint.config.js",
+          "vitest.config.ts",
+          "electron-builder.yml",
+          ".github/**",
+          "scripts/**",
+          "resources/**",
+          "public/**",
+          ".env.example",
+          ".gitignore",
+          ".kiro/**",
+          ".kombai/**"
+        ],
+        "dependsOn": [],
+        "sessionId": "ws:code-67923bac-ff17-4ff2-a64a-7aa167cedda1",
+        "status": "cancelled",
+        "stage": "cancelled",
+        "holdState": "active",
+        "collabRole": "worker",
+        "squadId": "squad-1",
+        "plannerId": "planner-chair",
+        "toolCalls": 64,
+        "privateDir": "/home/om/.codexa/workspaces/code/sessions/ws-code-eaa0c286-b707-4b81-8cad-f135a3023b61/agents/worker-build-config-ci",
+        "files": [],
+        "tokens": {
+          "input": 620652,
+          "output": 12422
+        },
+        "runs": 1,
+        "startedAt": 1796072179917,
+        "error": "Team token budget exhausted: 40,05,628 / 40,00,000 tokens spent (context_exhausted) — no further member runs will start.",
+        "stopping": false,
+        "lastActivityAt": 1796072695755,
+        "endedAt": 1796072695762,
+        "report": "I’ll inspect the build/config files and scripts I own, then post proof-backed findings to the team board.",
+        "resumable": true
+      },
+      {
+        "agentId": "verifier",
+        "name": "verifier",
+        "role": "Independent Verifier (Phase 9 Completeness Audit)",
+        "brief": "Hold until the Lead Worker and mobilized Workers complete execution and the Merge Train integrates their worktrees. Then independently verify all acceptance checks and file coverage against PLAN.md and CONTRACTS.md.",
+        "owns": [],
+        "dependsOn": [],
+        "sessionId": "ws:code-91b90547-70e9-485a-8915-b68daac9c907",
+        "status": "cancelled",
+        "stage": "cancelled · team budget exhausted",
+        "holdState": "holding_silent",
+        "collabRole": "verifier",
+        "toolCalls": 0,
+        "privateDir": "/home/om/.codexa/workspaces/code/sessions/ws-code-eaa0c286-b707-4b81-8cad-f135a3023b61/agents/verifier",
+        "files": [],
+        "tokens": {
+          "input": 0,
+          "output": 0
+        },
+        "runs": 0,
+        "error": "Team token budget exhausted: 40,05,628 / 40,00,000 tokens spent (context_exhausted) — no further member runs will start.",
+        "endedAt": 1796072695757,
+        "resumable": true
+      }
+    ],
+    "board": [
+      {
+        "id": "c4fc429b",
+        "at": 1796072179908,
+        "from": "system",
+        "kind": "system",
+        "channel": "system",
+        "text": "Collaborative Mode launched: 1 Planner(s) (in Hold) and 5 Squad Worker(s) (auditing 1151 files in parallel) + 1 Independent Verifier."
+      },
+      {
+        "id": "115684af",
+        "at": 1796072315654,
+        "from": "worker-renderer-frontend",
+        "to": "planner-chair",
+        "kind": "dossier",
+        "channel": "council",
+        "text": "[Area Dossier · renderer-frontend · owns src/renderer/**]\n### L0 Summary\n\nRenderer audit area is a React 19 + TypeScript Electron renderer under src/renderer (~44k LOC TS/TSX/JS). Entry points: main/main.tsx (StrictMode + ErrorBoundary + client log backstop) and island/island.tsx; global shell in main/App.tsx owns hash routing, persistent view mounting, session metadata, shortcuts, TTS ownership and toast/command surfaces. Feature views (Dashboard, CodeWorkspace 2.7k lines, Settings 2.8k, WhatsAppView, KnowledgeView, MarketplaceView, git/*, code/*, team/*) and shared UI primitives (Composer, MessageList, SafeMarkdown, Explorer, Modal, Tooltip) consume a single typed preload bridge via main/lib/api.ts. Streaming/state logic lives in main/hooks (useAgentStream, useContextWindow, useContinuousListen, useExplorer, session/dictation/voice hooks) and pure helpers in main/lib (agentStreamReducer, sessionStreamCache, fileLinkParser, transcriptExport, theme, routes). The only renderer raw-HTML sink found so far is ArtifactPane's DOMPurify-sanitized Mermaid SVG; markdown goes through SafeMarkdown with URL allowlists and React escaping. Global DOM listeners, intervals and floating IPC promises are widespread, with explicit cleanup in many hooks.\n\n### Key Files\n- `src/renderer/main/App.tsx`\n- `src/renderer/main/main.tsx`\n- `src/renderer/main/lib/api.ts`\n- `src/renderer/main/components/SafeMarkdown.tsx`\n- `src/renderer/main/components/Composer.tsx`\n- `src/renderer/main/components/MessageList.tsx`\n- `src/renderer/main/hooks/useAgentStream.ts`\n- `src/renderer/main/hooks/useContextWindow.ts`\n- `src/renderer/main/hooks/useContinuousListen.ts`\n- `src/renderer/main/hooks/useExplorer.ts`\n- `src/renderer/main/views/CodeWorkspace.tsx`\n- `src/renderer/main/views/Settings.tsx`\n- `src/renderer/main/views/ArtifactPane.tsx`\n- `src/renderer/main/views/Dashboard.tsx`\n- `src/renderer/island/IslandView.tsx`\n- `src/renderer/clientLog.ts`\n\n### Exported Symbols & Signatures\n- `App`\n- `initialView`\n- `navigate`\n- `useSettings`\n- `useSessionMeta`\n- `useVoicePlayback`\n- `SafeMarkdown`\n- `createComponents`\n- `linkifyNode`\n- `ArtifactPane`\n- `MermaidView`\n- `sanitizeSvg`\n- `useAgentStream`\n- `useContextWindow`\n- `useContinuousListen`\n- `useExplorer`\n- `useClipWatch`\n- `installClientLogging`\n- `codexa`\n- `hasBridge`\n\n### Cross-Area Dependencies\n- src/preload/index.ts (window.codexa typed bridge via @shared/ipc)\n- src/shared/ipc.ts (CodexaApi contracts)\n- src/shared/href.ts (sanitizeHref/sanitizeImageSrc used by SafeMarkdown)\n- src/shared/swallow.ts (lo"
+      },
+      {
+        "id": "fe8b0dba",
+        "at": 1796072465244,
+        "from": "system",
+        "kind": "system",
+        "text": "webserver-python-services failed — Stopped: model error..",
+        "to": "orchestrator"
+      },
+      {
+        "id": "c54a6c0c",
+        "at": 1796072466752,
+        "from": "system",
+        "kind": "system",
+        "text": "shared-tests-evals failed — Stopped: model error..",
+        "to": "orchestrator"
+      },
+      {
+        "id": "4eab109c",
+        "at": 1796072466754,
+        "from": "system",
+        "kind": "system",
+        "text": "main-ipc-security failed — Stopped: model error..",
+        "to": "orchestrator"
+      },
+      {
+        "id": "314210b6",
+        "at": 1796072665180,
+        "from": "system",
+        "kind": "issue",
+        "channel": "system",
+        "text": "⚠ Team budget 80% used: Budget: 32,31,553 / 40,00,000 tokens (80%), 213 / 900 steps (23%) — ⚠ over 80% used. No member has been stopped yet — new members will not start once the budget is spent."
+      },
+      {
+        "id": "78e47b2a",
+        "at": 1796072695756,
+        "from": "system",
+        "kind": "issue",
+        "channel": "system",
+        "text": "⛔ Team token budget exhausted: 40,05,628 / 40,00,000 tokens spent (context_exhausted) — no further member runs will start."
+      },
+      {
+        "id": "192944c9",
+        "at": 1796072695762,
+        "from": "system",
+        "kind": "system",
+        "text": "build-config-ci cancelled — Team token budget exhausted: 40,05,628 / 40,00,000 tokens spent (context_exhausted) — no further member runs will start..",
+        "to": "orchestrator"
+      },
+      {
+        "id": "4177b27a",
+        "at": 1796072695765,
+        "from": "system",
+        "kind": "system",
+        "text": "main-ipc-security cancelled — Team token budget exhausted: 40,05,628 / 40,00,000 tokens spent (context_exhausted) — no further member runs will start..",
+        "to": "orchestrator"
+      },
+      {
+        "id": "b70b1320",
+        "at": 1796072695768,
+        "from": "system",
+        "kind": "system",
+        "text": "renderer-frontend cancelled — Team token budget exhausted: 40,05,628 / 40,00,000 tokens spent (context_exhausted) — no further member runs will start..",
+        "to": "orchestrator"
+      },
+      {
+        "id": "7f241505",
+        "at": 1796072695773,
+        "from": "system",
+        "kind": "system",
+        "text": "shared-tests-evals cancelled — Team token budget exhausted: 40,05,628 / 40,00,000 tokens spent (context_exhausted) — no further member runs will start..",
+        "to": "orchestrator"
+      },
+      {
+        "id": "409d405a",
+        "at": 1796072695776,
+        "from": "system",
+        "kind": "system",
+        "text": "webserver-python-services cancelled — Team token budget exhausted: 40,05,628 / 40,00,000 tokens spent (context_exhausted) — no further member runs will start..",
+        "to": "orchestrator"
+      },
+      {
+        "id": "4fb7a872",
+        "at": 1796072695776,
+        "from": "system",
+        "kind": "system",
+        "channel": "council",
+        "text": "Phase 1–2 Audit complete (1/5 dossiers ready). Workers are now in HOLD watching the board. Phase 3 Planner Council is open (only Planners may post)."
+      }
+    ],
+    "declarations": [],
+    "pendingUpdates": 11
+  },
+  "changes": [],
+  "members": [
+    {
+      "agentId": "planner-chair",
+      "runIds": [],
+      "granted": [],
+      "runs": 0
+    },
+    {
+      "agentId": "worker-main-ipc-security",
+      "runIds": [
+        "327be1b9-5796-4143-850e-44da76fe56ea",
+        "fdbe02b0-50a3-4d00-8b58-57388fa4e1df"
+      ],
+      "granted": [],
+      "runs": 2
+    },
+    {
+      "agentId": "worker-renderer-frontend",
+      "runIds": [
+        "973b1754-4928-4a62-969f-6c3a21d29dbc"
+      ],
+      "granted": [],
+      "runs": 1
+    },
+    {
+      "agentId": "worker-shared-tests-eval",
+      "runIds": [
+        "ed121236-1407-45d1-a2fe-b7adbc05a2e2",
+        "4e69343a-b035-45ec-a88a-853754b9e843"
+      ],
+      "granted": [],
+      "runs": 2
+    },
+    {
+      "agentId": "worker-webserver-python",
+      "runIds": [
+        "66d95648-9aa7-45f5-9001-261aadef4b7e",
+        "e3364657-c03c-4da0-a07b-6a3e3bf36d11"
+      ],
+      "granted": [],
+      "runs": 2
+    },
+    {
+      "agentId": "worker-build-config-ci",
+      "runIds": [
+        "f84473b7-a76b-49a2-bb54-d5cc85043fa4"
+      ],
+      "granted": [],
+      "runs": 1
+    },
+    {
+      "agentId": "verifier",
+      "runIds": [],
+      "granted": [],
+      "runs": 0
+    }
+  ],
+  "runtime": {
+    "verifyRetries": 0,
+    "leadInbox": [
+      {
+        "teamId": "collab-antigravity-full-dom-dc5707",
+        "title": "Antigravity full-domain bug audit",
+        "content": "[Collab status · Phase: audit] Agent \"webserver-python-services\" (worker) stopped with status: failed (Stopped: model error.)."
+      },
+      {
+        "teamId": "collab-antigravity-full-dom-dc5707",
+        "title": "Antigravity full-domain bug audit",
+        "content": "[Collab status · Phase: audit] Agent \"shared-tests-evals\" (worker) stopped with status: failed (Stopped: model error.)."
+      },
+      {
+        "teamId": "collab-antigravity-full-dom-dc5707",
+        "title": "Antigravity full-domain bug audit",
+        "content": "[Collab status · Phase: audit] Agent \"main-ipc-security\" (worker) stopped with status: failed (Stopped: model error.)."
+      },
+      {
+        "teamId": "collab-antigravity-full-dom-dc5707",
+        "title": "Antigravity full-domain bug audit",
+        "content": "[Team budget warning · \"Antigravity full-domain bug audit\"] ⚠ Team budget 80% used: Budget: 32,31,553 / 40,00,000 tokens (80%), 213 / 900 steps (23%) — ⚠ over 80% used. No member has been stopped yet — new members will not start once the budget is spent."
+      },
+      {
+        "teamId": "collab-antigravity-full-dom-dc5707",
+        "title": "Antigravity full-domain bug audit",
+        "content": "[Team budget exhausted · \"Antigravity full-domain bug audit\"] Team token budget exhausted: 40,05,628 / 40,00,000 tokens spent (context_exhausted) — no further member runs will start."
+      },
+      {
+        "teamId": "collab-antigravity-full-dom-dc5707",
+        "title": "Antigravity full-domain bug audit",
+        "content": "[Collab status · Phase: audit] Agent \"build-config-ci\" (worker) stopped with status: cancelled (Team token budget exhausted: 40,05,628 / 40,00,000 tokens spent (context_exhausted) — no further member runs will start.)."
+      },
+      {
+        "teamId": "collab-antigravity-full-dom-dc5707",
+        "title": "Antigravity full-domain bug audit",
+        "content": "[Collab status · Phase: audit] Agent \"main-ipc-security\" (worker) stopped with status: cancelled (Team token budget exhausted: 40,05,628 / 40,00,000 tokens spent (context_exhausted) — no further member runs will start.)."
+      },
+      {
+        "teamId": "collab-antigravity-full-dom-dc5707",
+        "title": "Antigravity full-domain bug audit",
+        "content": "[Collab status · Phase: audit] Agent \"renderer-frontend\" (worker) stopped with status: cancelled (Team token budget exhausted: 40,05,628 / 40,00,000 tokens spent (context_exhausted) — no further member runs will start.)."
+      },
+      {
+        "teamId": "collab-antigravity-full-dom-dc5707",
+        "title": "Antigravity full-domain bug audit",
+        "content": "[Collab status · Phase: audit] Agent \"shared-tests-evals\" (worker) stopped with status: cancelled (Team token budget exhausted: 40,05,628 / 40,00,000 tokens spent (context_exhausted) — no further member runs will start.)."
+      },
+      {
+        "teamId": "collab-antigravity-full-dom-dc5707",
+        "title": "Antigravity full-domain bug audit",
+        "content": "[Collab status · Phase: audit] Agent \"webserver-python-services\" (worker) stopped with status: cancelled (Team token budget exhausted: 40,05,628 / 40,00,000 tokens spent (context_exhausted) — no further member runs will start.)."
+      },
+      {
+        "teamId": "collab-antigravity-full-dom-dc5707",
+        "title": "Antigravity full-domain bug audit",
+        "content": "[Collab status · \"Antigravity full-domain bug audit\"] Phase 1–2 Audit complete (5 area dossiers saved). Workers are holding; Planners are now debating the plan on #council."
+      }
+    ],
+    "collabEpoch": 0,
+    "councilStage": "chair",
+    "integrationPromoted": false
+  }
+}

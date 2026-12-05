@@ -116,6 +116,17 @@ export interface ContextWindowInfo {
   /** Fixed per-turn prompt overhead (local token estimates) for the hover breakdown. */
   breakdown: ContextBreakdown
   /**
+   * Session token budget (`limits.sessionTokenBudget`) — the session's
+   * cumulative FRESH-input + output spend vs its ceiling. From the ledger
+   * reading when present (hydrated on restore), else the latest
+   * `context_breakdown`. Undefined when the budget is unlimited. The meter
+   * renders these as spent vs budget; the 80% warning / exhaustion refusal
+   * arrive as `notice` events.
+   */
+  sessionTokensSpent?: number
+  sessionTokenBudget?: number
+  sessionBudgetExhausted?: boolean
+  /**
    * True when the headline comes from the backend's live-context LEDGER (see
    * ContextState) — the calibrated number the compaction trigger fires on —
    * rather than the pre-ledger fallback (last raw input over the window).
@@ -144,6 +155,15 @@ export interface ContextBreakdown {
   toolSources?: Record<string, number>
   /** The lazy groups / MCP selectors active for this conversation right now. */
   activeGroups?: string[]
+  /**
+   * Session token budget (`limits.sessionTokenBudget`) — the session's
+   * cumulative FRESH-input + output spend vs its ceiling, straight off
+   * `context_breakdown`. Absent when the budget is unlimited. The meter reads
+   * these to show spent vs budget next to the live-context bar.
+   */
+  sessionTokensSpent?: number
+  sessionTokenBudget?: number
+  sessionBudgetExhausted?: boolean
 }
 
 const ZERO_BREAKDOWN: ContextBreakdown = { systemPrompt: 0, memory: 0, skills: 0, tools: 0, mcp: 0 }
@@ -377,7 +397,10 @@ export function useContextWindow(workspace: WorkspaceId): ContextWindowInfo {
           tools: e.tools,
           mcp: e.mcp,
           ...(e.toolSources ? { toolSources: e.toolSources } : {}),
-          ...(e.activeGroups ? { activeGroups: e.activeGroups } : {})
+          ...(e.activeGroups ? { activeGroups: e.activeGroups } : {}),
+          ...(typeof e.sessionTokensSpent === 'number' ? { sessionTokensSpent: e.sessionTokensSpent } : {}),
+          ...(typeof e.sessionTokenBudget === 'number' ? { sessionTokenBudget: e.sessionTokenBudget } : {}),
+          ...(typeof e.sessionBudgetExhausted === 'boolean' ? { sessionBudgetExhausted: e.sessionBudgetExhausted } : {})
         })
         if (e.contextWindow > 0) setReportedWindow(e.contextWindow)
         if (e.compactionThreshold > 0) setReportedThreshold(e.compactionThreshold)
@@ -741,6 +764,12 @@ export function useContextWindow(workspace: WorkspaceId): ContextWindowInfo {
     // Persisted per scope, so it survives a restore (the live tally does not).
     compactionCount: L ? Math.max(L.compactions, compactionCount) : compactionCount,
     breakdown,
+    // Session token budget: the ledger reading wins (hydrated on restore, so
+    // a reopened session shows the spend it ended on); the per-turn breakdown
+    // is the live fallback before the first `context_state` of a turn.
+    sessionTokensSpent: L?.sessionTokensSpent ?? breakdown.sessionTokensSpent,
+    sessionTokenBudget: L?.sessionTokenBudget ?? breakdown.sessionTokenBudget,
+    sessionBudgetExhausted: L?.sessionBudgetExhausted ?? breakdown.sessionBudgetExhausted,
     fromLedger: !!L,
     calibrated: L ? L.calibrated : false,
     calibration: L ? L.calibration : 1,

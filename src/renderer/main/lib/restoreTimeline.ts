@@ -142,6 +142,20 @@ export interface TimelineTask {
    *  hands-free island (from the persisted user message's `source`). Lets the
    *  transcript badge the stretch of a conversation that was done by voice. */
   source?: string
+  /**
+   * Wall-clock time the turn started (epoch ms). Restored: the persisted user
+   * message's `createdAt`. Live: stamped when the run starts. Absent on turns
+   * that have no user message (team updates, migrations) and on old restores
+   * whose rows carry no timestamp — the UI shows no time rather than a
+   * fabricated one.
+   */
+  createdAt?: number
+  /**
+   * Model id that produced this turn's reply, when reported. Live: the
+   * `usage` event's `model`. Restored turns carry no model anywhere on the
+   * persisted message, so they show no model — never a guessed one.
+   */
+  model?: string
   /** The opening user message's exact text, rendered as a real user-message
    *  block (not just the derived task title). Live: from the `user_message`
    *  event; restore: the persisted user turn's content. */
@@ -306,6 +320,7 @@ export function buildRestored(
       }
       cur = fresh(m.content)
       if (m.source) cur.source = m.source
+      if (m.createdAt !== undefined) cur.createdAt = m.createdAt
       cur.userText = m.content
       if (m.images && m.images.length > 0) cur.userImages = m.images
       tasks.push(cur)

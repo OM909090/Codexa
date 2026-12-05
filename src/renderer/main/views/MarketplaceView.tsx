@@ -2,7 +2,7 @@ import { swallow } from '@shared/swallow'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Blocks, Package, Sparkles, Search, Plus, Loader2, Check, Power, Trash2,
-  Star, Download, Server, Globe, AlertTriangle, X, FolderTree, ChevronRight,
+  Star, Download, Server, Globe, AlertTriangle, FolderTree, ChevronRight,
   Pencil, Save, RefreshCw, HardDrive, GitBranch, Cloud
 } from 'lucide-react'
 import type { MarketplaceItem, ClawSkill, AddMcpInput, InstalledSkill, SkillSourceKind, SkillRepoCandidate } from '@shared/ipc'
@@ -11,6 +11,7 @@ import { codexa, hasBridge } from '../lib/api'
 import { errorText } from '../lib/format'
 import { pushToast } from '../components/Toast'
 import { Button } from '../components/Button'
+import { Modal } from '../components/Modal'
 import './MarketplaceView.css'
 
 type Tab = 'mcp' | 'skills' | 'library'
@@ -138,10 +139,11 @@ function McpCard({
   onAct: (fn: () => Promise<MarketplaceItem[]>) => void
 }) {
   const remote = Boolean(item.mcp?.url)
+  const [confirmUninstall, setConfirmUninstall] = useState(false)
   const uninstall = (): void => {
     // Uninstalling drops the server's config (and any keys typed into it), so
     // a stray click on the trash icon must not do it on its own.
-    if (!window.confirm(`Uninstall “${item.name}”? Its tools are removed from every workspace.`)) return
+    setConfirmUninstall(false)
     onAct(() => codexa.uninstallMarketplaceItem(item.id))
   }
   return (
@@ -175,13 +177,29 @@ function McpCard({
                 onClick={() => onAct(() => codexa.setMarketplaceItemEnabled(item.id, !item.enabled))}>
                 <Power size={13} className={item.enabled ? 'cdx-on' : ''} />
               </Button>
-              <Button size="xs" variant="ghost" iconOnly disabled={busy} aria-label="Uninstall" title="Uninstall" onClick={uninstall}>
+              <Button size="xs" variant="ghost" iconOnly disabled={busy} aria-label="Uninstall" title="Uninstall" onClick={() => setConfirmUninstall(true)}>
                 <Trash2 size={13} />
               </Button>
             </>
           )}
         </span>
       </div>
+      {confirmUninstall && (
+        <Modal
+          open
+          onClose={() => setConfirmUninstall(false)}
+          title={`Uninstall “${item.name}”?`}
+          description="Its tools are removed from every workspace."
+          footer={
+            <>
+              <Button variant="ghost" size="sm" onClick={() => setConfirmUninstall(false)}>Cancel</Button>
+              <Button variant="solid" size="sm" onClick={uninstall}>Uninstall</Button>
+            </>
+          }
+        >
+          <p style={{ margin: 0, fontSize: 13 }}>Uninstalling drops the server&apos;s config (and any keys typed into it).</p>
+        </Modal>
+      )}
     </div>
   )
 }
@@ -211,6 +229,22 @@ function AddMcpModal({ onClose, onAdded }: { onClose: () => void; onAdded: (c: M
   // catalog lean.
   const [workspaces, setWorkspaces] = useState<WorkspaceId[]>([])
   const [busy, setBusy] = useState(false)
+  const [confirmDiscard, setConfirmDiscard] = useState(false)
+
+  // Dirty when anything differs from the blank form, so Escape / backdrop /
+  // Cancel can ask before throwing a half-filled form away.
+  const isDirty =
+    name.trim() !== '' ||
+    (command.trim() !== '' && command.trim() !== 'npx') ||
+    args.trim() !== '' ||
+    url.trim() !== '' ||
+    workspaces.length > 0 ||
+    mode !== 'stdio'
+
+  const requestClose = (): void => {
+    if (isDirty) setConfirmDiscard(true)
+    else onClose()
+  }
 
   const toggleWorkspace = (id: WorkspaceId): void => {
     setWorkspaces((prev) => (prev.includes(id) ? prev.filter((w) => w !== id) : [...prev, id]))
@@ -235,19 +269,37 @@ function AddMcpModal({ onClose, onAdded }: { onClose: () => void; onAdded: (c: M
   }
 
   return (
-    <div className="cdx-mkt__overlay" onClick={onClose}>
-      <div className="cdx-mkt__modal" onClick={(e) => e.stopPropagation()}>
-        <div className="cdx-mkt__modal-head">
-          <h2>Add MCP server</h2>
-          <button className="cdx-mkt__modal-x" onClick={onClose} aria-label="Close"><X size={16} /></button>
-        </div>
+    <Modal
+      open
+      onClose={requestClose}
+      title="Add MCP server"
+      description="Connect a local or remote MCP server."
+      footer={
+        <>
+          <Button variant="ghost" onClick={requestClose}>Cancel</Button>
+          <Button variant="solid" disabled={busy || !name.trim()} leading={busy ? <Loader2 size={14} className="cdx-spin" /> : <Plus size={14} />} onClick={submit}>
+            Add & connect
+          </Button>
+        </>
+      }
+    >
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+        {confirmDiscard && (
+          <div role="alertdialog" aria-label="Discard this server?" style={{ padding: '10px 12px', borderRadius: 10, background: 'rgba(239, 68, 68, 0.14)', border: '1px solid rgba(239, 68, 68, 0.4)', fontSize: 13 }}>
+            <p style={{ margin: '0 0 8px' }}>Discard this half-filled server? Nothing has been added yet.</p>
+            <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+              <Button variant="ghost" size="sm" onClick={() => setConfirmDiscard(false)}>Keep editing</Button>
+              <Button variant="solid" size="sm" onClick={onClose}>Discard</Button>
+            </div>
+          </div>
+        )}
         <div className="cdx-mkt__seg">
-          <button className={mode === 'stdio' ? 'active' : ''} onClick={() => setMode('stdio')}>Local (stdio)</button>
-          <button className={mode === 'remote' ? 'active' : ''} onClick={() => setMode('remote')}>Remote (URL)</button>
+          <button type="button" className={mode === 'stdio' ? 'active' : ''} onClick={() => setMode('stdio')}>Local (stdio)</button>
+          <button type="button" className={mode === 'remote' ? 'active' : ''} onClick={() => setMode('remote')}>Remote (URL)</button>
         </div>
         <label className="cdx-mkt__field">
           <span>Name</span>
-          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="My server" />
+          <input autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="My server" />
         </label>
         {mode === 'stdio' ? (
           <>
@@ -271,21 +323,15 @@ function AddMcpModal({ onClose, onAdded }: { onClose: () => void; onAdded: (c: M
           <span>Workspaces</span>
           <div className="cdx-mkt__seg">
             {MCP_WORKSPACES.map((w) => (
-              <button type="button" key={w.id} className={workspaces.includes(w.id) ? 'active' : ''} onClick={() => toggleWorkspace(w.id)}>
+              <button type="button" key={w.id} className={workspaces.includes(w.id) ? 'active' : ''} onClick={() => toggleWorkspace(w.id)} aria-pressed={workspaces.includes(w.id)}>
                 {w.label}
               </button>
             ))}
           </div>
         </div>
         <p className="cdx-mkt__hint">Leave all off to offer this server everywhere. Select some to limit it — keeps other workspaces’ tool list lean.</p>
-        <div className="cdx-mkt__modal-foot">
-          <Button variant="ghost" onClick={onClose}>Cancel</Button>
-          <Button variant="solid" disabled={busy || !name.trim()} leading={busy ? <Loader2 size={14} className="cdx-spin" /> : <Plus size={14} />} onClick={submit}>
-            Add & connect
-          </Button>
-        </div>
       </div>
-    </div>
+    </Modal>
   )
 }
 
@@ -609,10 +655,12 @@ function SkillLibraryTab() {
     }
   }
 
+  const [confirmDelete, setConfirmDelete] = useState<InstalledSkill | null>(null)
+
   const remove = async (s: InstalledSkill): Promise<void> => {
     // Deleting a skill is irreversible for a ClawHub/repo install (it must be
     // re-fetched), so confirm rather than deleting on a single click.
-    if (!window.confirm(`Delete the skill “${s.name}”? This removes it from your library.`)) return
+    setConfirmDelete(null)
     setBusy(s.id)
     try {
       await codexa.deleteSkill(s.id)
@@ -717,7 +765,7 @@ function SkillLibraryTab() {
                             </Button>
                             <Button size="xs" variant="ghost" leading={<Pencil size={13} />} onClick={() => setEditing(s)}>Edit</Button>
                             <Button size="xs" variant="ghost" disabled={busy === s.id}
-                              leading={<Trash2 size={13} />} onClick={() => void remove(s)}>Delete</Button>
+                              leading={<Trash2 size={13} />} onClick={() => setConfirmDelete(s)}>Delete</Button>
                           </div>
                         </li>
                       ))}
@@ -740,6 +788,23 @@ function SkillLibraryTab() {
             pushToast(`Saved ${updated.name}`, 'success')
           }}
         />
+      )}
+
+      {confirmDelete && (
+        <Modal
+          open
+          onClose={() => setConfirmDelete(null)}
+          title={`Delete the skill “${confirmDelete.name}”?`}
+          description="This removes it from your library."
+          footer={
+            <>
+              <Button variant="ghost" size="sm" onClick={() => setConfirmDelete(null)}>Cancel</Button>
+              <Button variant="solid" size="sm" onClick={() => void remove(confirmDelete)}>Delete</Button>
+            </>
+          }
+        >
+          <p style={{ margin: 0, fontSize: 13 }}>Deleting a ClawHub/repo skill is irreversible — it must be re-fetched to get it back.</p>
+        </Modal>
       )}
     </div>
   )
@@ -764,6 +829,24 @@ function SkillEditor({
   // ones, this keeps a stale payload from ever round-tripping one.
   const [workspaces, setWorkspaces] = useState<WorkspaceId[]>(() => skill.workspaces.filter(isWorkspaceId))
   const [saving, setSaving] = useState(false)
+  const [confirmDiscard, setConfirmDiscard] = useState(false)
+
+  // Dirty when anything differs from the loaded skill, so Escape / backdrop /
+  // Cancel can ask before throwing unsaved edits away (same pattern as
+  // AddMcpModal's "Discard this server?").
+  const isDirty =
+    name !== skill.name ||
+    summary !== skill.summary ||
+    category !== skill.category ||
+    topics !== skill.topics.join(', ') ||
+    body !== skill.body ||
+    workspaces.length !== skill.workspaces.filter(isWorkspaceId).length ||
+    workspaces.some((w) => !skill.workspaces.includes(w))
+
+  const requestClose = (): void => {
+    if (isDirty) setConfirmDiscard(true)
+    else onClose()
+  }
 
   const ALL_WS: readonly WorkspaceId[] = WORKSPACE_IDS
 
@@ -787,62 +870,73 @@ function SkillEditor({
   }
 
   return (
-    <div className="cdx-skilledit__scrim" role="dialog" aria-modal="true" aria-label={`Edit ${skill.name}`}>
-      <div className="cdx-skilledit">
-        <header className="cdx-skilledit__head">
-          <span><Pencil size={15} /> Edit skill</span>
-          <button className="cdx-skilledit__x" onClick={onClose} aria-label="Close"><X size={15} /></button>
-        </header>
-        <div className="cdx-skilledit__body">
-          <label>Name<input value={name} onChange={(e) => setName(e.target.value)} /></label>
-          <label>
-            Category
-            <input value={category} onChange={(e) => setCategory(e.target.value)} />
-            <small>Groups this skill in your library and in the agent&rsquo;s skill index.</small>
-          </label>
-          <label>
-            Summary
-            <textarea rows={2} value={summary} onChange={(e) => setSummary(e.target.value)} />
-            <small>The one line the agent always sees. Keep it about what the skill is FOR.</small>
-          </label>
-          <label>
-            Topics
-            <input value={topics} onChange={(e) => setTopics(e.target.value)} placeholder="comma, separated, keywords" />
-            <small>Extra keywords used to match this skill to a request.</small>
-          </label>
-          <fieldset className="cdx-skilledit__ws">
-            <legend>Workspaces</legend>
-            {ALL_WS.map((w) => (
-              <label key={w} className="cdx-skilledit__wsopt">
-                <input
-                  type="checkbox"
-                  checked={workspaces.includes(w)}
-                  onChange={(e) =>
-                    setWorkspaces((prev) => (e.target.checked ? [...prev, w] : prev.filter((x) => x !== w)))
-                  }
-                />
-                {w}
-              </label>
-            ))}
-            <small>
-              Third-party skill text reaches the system prompt. Enabling <code>code</code> exposes it to a
-              workspace with shell and file tools — only do that for skills you trust.
-            </small>
-          </fieldset>
-          <label className="cdx-skilledit__bodyfield">
-            SKILL.md body
-            <textarea rows={16} value={body} onChange={(e) => setBody(e.target.value)} spellCheck={false} />
-            <small>{body.length.toLocaleString()} characters · loaded on demand by <code>load_skill</code>, never inlined into every turn.</small>
-          </label>
-        </div>
-        <footer className="cdx-skilledit__foot">
-          {skill.dir && <span className="cdx-skilledit__path" title={skill.dir}>{skill.dir}</span>}
-          <Button size="sm" variant="ghost" onClick={onClose}>Cancel</Button>
+    <Modal
+      open
+      onClose={requestClose}
+      title="Edit skill"
+      description={`Editing ${skill.name}.`}
+      size="lg"
+      footer={
+        <>
+          {skill.dir && <span className="cdx-skilledit__path" title={skill.dir} style={{ marginRight: 'auto' }}>{skill.dir}</span>}
+          <Button size="sm" variant="ghost" onClick={requestClose}>Cancel</Button>
           <Button size="sm" variant="solid" disabled={saving || !name.trim() || !body.trim()}
             leading={saving ? <Loader2 size={13} className="cdx-spin" /> : <Save size={13} />}
             onClick={() => void save()}>Save</Button>
-        </footer>
+        </>
+      }
+    >
+      <div className="cdx-skilledit__body" style={{ padding: 0 }}>
+        {confirmDiscard && (
+          <div role="alertdialog" aria-label="Discard changes?" style={{ padding: '10px 12px', borderRadius: 10, background: 'rgba(239, 68, 68, 0.14)', border: '1px solid rgba(239, 68, 68, 0.4)', fontSize: 13, marginBottom: 12 }}>
+            <p style={{ margin: '0 0 8px' }}>Discard your unsaved changes to this skill? Nothing has been saved yet.</p>
+            <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+              <Button variant="ghost" size="sm" onClick={() => setConfirmDiscard(false)}>Keep editing</Button>
+              <Button variant="solid" size="sm" onClick={onClose}>Discard</Button>
+            </div>
+          </div>
+        )}
+        <label>Name<input autoFocus value={name} onChange={(e) => setName(e.target.value)} /></label>
+        <label>
+          Category
+          <input value={category} onChange={(e) => setCategory(e.target.value)} />
+          <small>Groups this skill in your library and in the agent&rsquo;s skill index.</small>
+        </label>
+        <label>
+          Summary
+          <textarea rows={2} value={summary} onChange={(e) => setSummary(e.target.value)} />
+          <small>The one line the agent always sees. Keep it about what the skill is FOR.</small>
+        </label>
+        <label>
+          Topics
+          <input value={topics} onChange={(e) => setTopics(e.target.value)} placeholder="comma, separated, keywords" />
+          <small>Extra keywords used to match this skill to a request.</small>
+        </label>
+        <fieldset className="cdx-skilledit__ws">
+          <legend>Workspaces</legend>
+          {ALL_WS.map((w) => (
+            <label key={w} className="cdx-skilledit__wsopt">
+              <input
+                type="checkbox"
+                checked={workspaces.includes(w)}
+                onChange={(e) =>
+                  setWorkspaces((prev) => (e.target.checked ? [...prev, w] : prev.filter((x) => x !== w)))
+                }
+              />
+              {w}
+            </label>
+          ))}
+          <small>
+            Third-party skill text reaches the system prompt. Enabling <code>code</code> exposes it to a
+            workspace with shell and file tools — only do that for skills you trust.
+          </small>
+        </fieldset>
+        <label className="cdx-skilledit__bodyfield">
+          SKILL.md body
+          <textarea rows={16} value={body} onChange={(e) => setBody(e.target.value)} spellCheck={false} />
+          <small>{body.length.toLocaleString()} characters · loaded on demand by <code>load_skill</code>, never inlined into every turn.</small>
+        </label>
       </div>
-    </div>
+    </Modal>
   )
 }

@@ -162,8 +162,152 @@
   cursor: default;
 }
 
-/* Agent desktop-control mode — bright neutral border + glow. */
-.island-pill.island--agent {
-  border-color: rgba(255, 255, 255, 0.55) !important;
-  box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.55), 0 0 26px rgba(255, 255, 255, 0.28) !important;
+/* Agent desktop-control mode was removed with the vestigial agent pill
+   (batch 8): desktop control runs via the external Cua Driver MCP server and
+   no agent surface ever minimises to the island, so this rule had no live
+   trigger. Deleted, not restyled. */
+
+/* Minimal restore pill for hidden mode: the island used to render nothing
+   while hidden+idle, leaving an invisible window with no way back except the
+   main window (there is no tray). */
+.island-mini {
+  -webkit-app-region: no-drag;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--cdx-border-subtle);
+  background: var(--cdx-glass-l2-bg);
+  backdrop-filter: blur(24px) saturate(140%);
+  -webkit-backdrop-filter: blur(24px) saturate(140%);
+  color: var(--cdx-text-primary);
+  font-size: var(--cdx-text-body-sm);
+  font-weight: 500;
+  cursor: pointer;
 }
+
+/* Error Retry — text button next to the label, not another icon-only control. */
+.island-retry {
+  -webkit-app-region: no-drag;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.12);
+  color: var(--cdx-state-error, #ef4444);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.island-retry:hover { background: rgba(239, 68, 68, 0.2); }
+
+/* Mic-level meter: thin bar under the pill row, only while the mic is hot. */
+.island-meter {
+  height: 3px;
+  margin: 0 14px 6px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+.island-meter__fill {
+  height: 100%;
+  border-radius: 2px;
+  background: var(--state-color);
+  transition: width 100ms linear;
+}
+
+/* Voice settings popover inside the pill. */
+.island-popover {
+  -webkit-app-region: no-drag;
+  border-top: 1px solid var(--cdx-border-subtle);
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow: hidden;
+}
+.island-popover__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.island-popover__label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--cdx-text-primary);
+  white-space: nowrap;
+}
+.island-popover__slider {
+  flex: 1;
+  min-width: 0;
+  accent-color: var(--state-color);
+}
+.island-popover__value {
+  font-size: 12px;
+  color: var(--cdx-text-secondary);
+  min-width: 34px;
+  text-align: right;
+}
+.island-popover__hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--cdx-text-tertiary);
+}
+.island-popover__readout {
+  justify-content: space-between;
+  font-size: 13px;
+  color: var(--cdx-text-secondary);
+}
+.island-popover__readout strong { color: var(--cdx-text-primary); font-weight: 600; }
+.island-popover__toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--cdx-text-primary);
+  cursor: pointer;
+}
+.island-popover__toggle input { accent-color: var(--state-color); }
+
+/* Transcript panel actions + labelled turns. */
+.island-panel__actions {
+  display: flex;
+  gap: 6px;
+  padding: 8px 16px 0;
+}
+.island-panel__btn {
+  -webkit-app-region: no-drag;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--cdx-border-subtle);
+  background: transparent;
+  color: var(--cdx-text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.island-panel__btn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.06); color: var(--cdx-text-primary); }
+.island-panel__btn:disabled { opacity: 0.45; cursor: default; }
+.island-turn {
+  display: flex;
+  gap: 8px;
+  padding: 2px 0;
+  align-items: baseline;
+}
+.island-turn__who {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--state-color);
+}
+.island-turn--codexa .island-turn__who { color: #34d399; }
+.island-turn__live { font-style: italic; opacity: 0.8; }

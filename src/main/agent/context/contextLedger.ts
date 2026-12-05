@@ -81,6 +81,16 @@ interface LedgerEntry extends PersistedContextLedger {
   lastInputTokens: number
   latest?: ContextState
   sessionId?: string
+  /**
+   * Cumulative FRESH-input + output tokens charged to this scope's session
+   * budget (see `limits.sessionTokenBudget`). Lives on the same entry as the
+   * calibration so it rides the existing `context_state` JSON persistence
+   * with no schema change — and so a scope rebound to a different session
+   * resets it (see {@link ContextLedger.measure}).
+   */
+  sessionSpent?: number
+  /** The budget value the 80% session-budget warning was issued against. */
+  sessionWarned80Budget?: number
   /** Monotonic tick of the last touch — used by the bounded in-memory cache to
    *  evict least-recently-used scopes when the working set exceeds
    *  {@link ContextLedger.ENTRY_CAP}. */
@@ -175,9 +185,20 @@ export class ContextLedger {
   }
 
   /** Build (and remember) a reading from this turn's local measurement. */
-  measure(scope: string, parts: LedgerParts, sessionId?: string): ContextState {
+  measure(scope: string, parts: LedgerParts, sessionId?: string, sessionBudget?: { spent: number; budget: number }): ContextState {
     const e = this.entry(scope)
-    if (sessionId) e.sessionId = sessionId
+    if (sessionId) {
+      // A scope rebound to a DIFFERENT session starts its budget at zero: the
+      // spent total belongs to the old session, and a new session (different
+      // session id) must never inherit it. The binding point is here — every
+      // turn measures with its own session — so a flip is caught before any
+      // charge for the new session lands.
+      if (e.sessionId && e.sessionId !== sessionId) {
+        e.sessionSpent = undefined
+        e.sessionWarned80Budget = undefined
+      }
+      e.sessionId = sessionId
+    }
     const overhead = nonNeg(parts.overheadTokens)
     const history = nonNeg(parts.historyTokens)
     const estimatedTokens = overhead + history
@@ -201,6 +222,18 @@ export class ContextLedger {
       compactions: e.compactions,
       ...(e.lastCompaction ? { lastCompaction: { ...e.lastCompaction } } : {}),
       ...(e.model ? { model: e.model } : {}),
+      // The session's cumulative token spend vs its budget (see
+      // `limits.sessionTokenBudget`) — attached only when the caller passes a
+      // finite budget, so an unlimited session carries no budget fields and
+      // the gauge shows nothing to fill. Spent is the persisted total, so a
+      // restored session hydrates the reading it ended on.
+      ...(sessionBudget
+        ? {
+            sessionTokensSpent: sessionBudget.spent,
+            sessionTokenBudget: sessionBudget.budget,
+            sessionBudgetExhausted: sessionBudget.spent >= sessionBudget.budget
+          }
+        : {}),
       at: Date.now()
     }
     e.latest = state
@@ -213,6 +246,77 @@ export class ContextLedger {
     e.compactions += 1
     e.lastCompaction = { at: Date.now(), beforeTokens: nonNeg(beforeTokens), afterTokens: nonNeg(afterTokens), reason }
     e.peakContextTokens = Math.max(e.peakContextTokens, nonNeg(beforeTokens))
+  }
+
+  // ── Session token budget (limits.sessionTokenBudget) ─────────────────────
+  //
+  // Cumulative FRESH-input + output spend for ONE session, across every run in
+  // it. The caller charges with ALREADY-fresh input (input − cached, floored
+  // at 0) — the same accounting as the per-run TokenBudget, so cache reads
+  // (the re-sent prefix) never count. The total lives on the scope's ledger
+  // entry and rides its existing JSON persistence, so a restart never resets
+  // it; only a scope rebound to a different session (see measure()) does.
+  //
+  // The LIMIT itself is config, read live by the Orchestrator — only the spent
+  // total and the warning marker are persisted. Exhaustion is DERIVED
+  // (spent >= budget), never latched, so raising the limit un-blocks a spent
+  // session; the 80% warning re-arms when the budget value changes.
+
+  /**
+   * Charge `freshInput + output` tokens to a session's cumulative budget.
+   * `sessionId` is the budget's owner: when the entry is already bound to a
+   * DIFFERENT session the total resets first (a new session starts at zero).
+   * Returns the session's new spent total. Pure arithmetic + the in-memory
+   * entry — persistence is the caller's job (`persist`, on run end and on
+   * warning/exhaustion transitions).
+   */
+  chargeSessionBudget(scope: string, sessionId: string, freshInput: number, output: number): number {
+    const e = this.entry(scope)
+    if (e.sessionId && e.sessionId !== sessionId) {
+      e.sessionSpent = undefined
+      e.sessionWarned80Budget = undefined
+    }
+    e.sessionId = sessionId
+    // Non-finite / negative charges count as zero — a NaN here would poison
+    // the persisted total (and every later comparison against it).
+    const fresh = Number.isFinite(freshInput) ? Math.max(0, Math.floor(freshInput)) : 0
+    const out = Number.isFinite(output) ? Math.max(0, Math.floor(output)) : 0
+    e.sessionSpent = (e.sessionSpent ?? 0) + fresh + out
+    return e.sessionSpent
+  }
+
+  /** Spent total for a session on a scope (0 when the scope belongs to another session, or never spent). */
+  sessionSpent(scope: string, sessionId: string): number {
+    const e = this.entry(scope)
+    if (e.sessionId && e.sessionId !== sessionId) return 0
+    return e.sessionSpent ?? 0
+  }
+
+  /** True when the 80% warning was already issued for THIS budget value. */
+  sessionWarnedFor(scope: string, budget: number): boolean {
+    return this.entry(scope).sessionWarned80Budget === budget
+  }
+
+  /** Record that the 80% warning was issued against `budget`. */
+  markSessionWarned(scope: string, budget: number): void {
+    this.entry(scope).sessionWarned80Budget = budget
+  }
+
+  /**
+   * The ledger scope that owns a session's budget record: the in-memory entry
+   * already bound to that session, else the multi-session scope-key shape
+   * `<workspace>#<sessionId>` (exact for assistant/code, whose memKey IS that
+   * shape). Single-session surfaces (telegram/whatsapp/voice) bind their scope
+   * to the session on first measure, so the scan finds them while the process
+   * lives; a cold start there falls back to the derived key, which mints a
+   * fresh row — bounded by the team budget for member runs, and corrected on
+   * the parent scope's next turn.
+   */
+  scopeForSession(sessionId: string, workspace: WorkspaceId): string {
+    for (const [scope, e] of this.entries) {
+      if (e.sessionId === sessionId) return scope
+    }
+    return `${workspace}#${sessionId}`
   }
 
   /** Write a scope's ledger + latest reading through to the store. Best-effort. */
@@ -240,7 +344,14 @@ export class ContextLedger {
           ...(e.model ? { model: e.model } : {}),
           peakContextTokens: e.peakContextTokens,
           compactions: e.compactions,
-          ...(e.lastCompaction ? { lastCompaction: e.lastCompaction } : {})
+          ...(e.lastCompaction ? { lastCompaction: e.lastCompaction } : {}),
+          // The session this record belongs to (mirrors the session_id column)
+          // + the session-budget state — same JSON blob, no schema change —
+          // so a restart never resets the spent total or re-arms the warning,
+          // and a cold load can still tell a rebound scope from a resume.
+          ...(e.sessionId ? { sessionId: e.sessionId } : {}),
+          ...(e.sessionSpent !== undefined ? { sessionSpent: e.sessionSpent } : {}),
+          ...(e.sessionWarned80Budget !== undefined ? { sessionWarned80Budget: e.sessionWarned80Budget } : {})
         },
         e.latest ?? null
       )
@@ -314,6 +425,16 @@ export class ContextLedger {
           peakContextTokens: nonNeg(persisted.peakContextTokens),
           compactions: nonNeg(persisted.compactions),
           ...(persisted.lastCompaction ? { lastCompaction: persisted.lastCompaction } : {}),
+          // Session-budget state survives a restart through the same blob —
+          // including WHICH session it belongs to, so a scope rebound to a
+          // different session still resets instead of inheriting the total.
+          ...(persisted.sessionId ? { sessionId: persisted.sessionId } : {}),
+          ...(typeof persisted.sessionSpent === 'number' && Number.isFinite(persisted.sessionSpent) && persisted.sessionSpent > 0
+            ? { sessionSpent: Math.floor(persisted.sessionSpent) }
+            : {}),
+          ...(typeof persisted.sessionWarned80Budget === 'number' && Number.isFinite(persisted.sessionWarned80Budget)
+            ? { sessionWarned80Budget: persisted.sessionWarned80Budget }
+            : {}),
           lastInputTokens: nonNeg(snapshot?.lastInputTokens ?? 0),
           ...(snapshot ? { latest: snapshot } : {})
         }

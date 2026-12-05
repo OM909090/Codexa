@@ -692,3 +692,30 @@
 .cdx-mkt__list:hover::-webkit-scrollbar-thumb {
   background: rgba(255, 255, 255, 0.22);
 }
+
+/* ── Narrow layouts ───────────────────────────────────────────────────────
+   Header tabs and the Skills-tab search bars scroll/wrap instead of clipping
+   under the view's overflow:hidden; the card grid drops its minimum width. */
+@media (max-width: 900px) {
+  .cdx-mkt__head { padding: 12px 16px 0; }
+  .cdx-mkt__title > div { min-width: 0; }
+  .cdx-mkt__tabs {
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .cdx-mkt__tabs::-webkit-scrollbar { display: none; }
+  .cdx-mkt__tab { flex-shrink: 0; white-space: nowrap; padding: 8px 12px; }
+  .cdx-mkt__body { padding: 16px; }
+  .cdx-mkt__bar { flex-wrap: wrap; gap: 8px; }
+  .cdx-mkt__searchbar { flex-wrap: wrap; }
+  .cdx-mkt__searchbar input { flex: 1 1 200px; min-width: 0; }
+  .cdx-mkt__grid { grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); }
+  .cdx-skillrow { flex-wrap: wrap; }
+  .cdx-skillrow__actions { flex-wrap: wrap; }
+  .cdx-skilledit__foot { flex-wrap: wrap; }
+}
+
+@media (max-width: 560px) {
+  .cdx-mkt__grid { grid-template-columns: 1fr; }
+  .cdx-mkt__body { padding: 12px; }
+}

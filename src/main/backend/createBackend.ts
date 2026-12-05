@@ -7,6 +7,7 @@ import { execFile, spawn } from 'node:child_process'
 import { createLogger, logEvent } from '@shared/logger'
 import { IPC } from '@shared/ipc'
 import { isHardIsolatedWorkspace, type ChatMessage, type WorkspaceId } from '@shared/types'
+import { MAX_CHAT_MEDIA_PER_MESSAGE } from '@shared/attachmentLimits'
 import { Container } from '../di/Container'
 import {
   KEYS,
@@ -28,7 +29,8 @@ import {
   type ISessionService,
   type IApprovalService,
   type IChatService,
-  type IOrchestrator
+  type IOrchestrator,
+  type IMcpService
 } from '../contracts'
 
 import { ConfigService } from '../core/ConfigService'
@@ -91,6 +93,7 @@ import { CallGatewayServer } from '../calls/CallGatewayServer'
 import { CallRepository } from '../calls/CallRepository'
 import { Orchestrator } from '../agent/Orchestrator'
 import { McpService } from '../agent/mcp/McpService'
+import { createMcpIndexTools, mcpToolEntriesFromDefs } from '../agent/mcp/mcpToolIndex'
 import { AgentControlCoordinator } from '../agent/AgentControlCoordinator'
 import { SearchEngineService } from '../search/SearchEngineService'
 import { ExtractEngineService } from '../search/ExtractEngineService'
@@ -1177,7 +1180,18 @@ export async function createBackend(container = new Container()): Promise<Backen
       // (owner-driven, unrestricted). Same source the tools/approval use.
       isFullAccess,
       // The live-context ledger's durable home (calibration, last reading).
-      contextStore
+      contextStore,
+      // Max media items one turn may carry (runaway guard — the shared
+      // default; the constructor falls back to this same value when absent).
+      MAX_CHAT_MEDIA_PER_MESSAGE,
+      // Code Mode toggle (settings.code.codeMode), read live per run so
+      // flipping it takes effect on the NEXT run without a restart.
+      () => config.get().code.codeMode,
+      // Pre-cap MCP offered counts for Code Mode's index (see
+      // McpService.offeredToolCounts). Resolved lazily: McpService is
+      // registered below this Orchestrator, so resolving here would fail —
+      // the closure only runs per Code Mode render, long after boot.
+      () => container.resolveOptional<IMcpService>(KEYS.mcp)?.offeredToolCounts?.() ?? {}
     )
   )
   // Crash-safe append-only history journal: every persisted message is written
@@ -1448,6 +1462,15 @@ export async function createBackend(container = new Container()): Promise<Backen
   // plus this turn's best matches, and these two tools let the agent search and
   // then read one in full on demand.
   tools.registerAll(createSkillTools(marketplace))
+  // Code Mode's MCP search (Tier 1): `find_mcp_tools` searches the CONNECTED MCP
+  // tools for the workspace and returns exact single-tool load selectors — never
+  // schemas. A CORE tool, never gated behind a lazy group: it is the escape hatch
+  // out of the index. Built from the live registry projection, so it can only
+  // name tools the workspace can actually call (scope + allow/deny already
+  // enforced at registration).
+  tools.registerAll(
+    createMcpIndexTools((w) => mcpToolEntriesFromDefs(tools.listFor(w, undefined, undefined, false)))
+  )
   // Skill GROWTH (assistant + code only): discover the most-starred public skill
   // repos on GitHub and install the good ones on demand, so the agent can expand
   // its own library. Installing is destructive (network clone) + approval-gated.
@@ -1749,7 +1772,14 @@ export async function createBackend(container = new Container()): Promise<Backen
       // Resolve a relative media `source` against the calling workspace's data
       // folder, so the agent can send a file it just created (e.g. an exported
       // whiteboard PNG) to the current WhatsApp/Telegram chat by bare name.
-      (ws) => workspaceRoot(ws)
+      (ws) => workspaceRoot(ws),
+      // Registered-asset hash lookup (Item 3): the bridge resolves a local
+      // file's absolute path to its `ukg_assets` full-file SHA-256 via
+      // `storage_ref`, so `validateMediaForSend` refuses a send whose bytes no
+      // longer match the stored file. Null (not a stored asset — an
+      // agent-created file, a relay copy) skips the hash check; the other
+      // pre-send checks still run.
+      (absPath) => whatsapp.lookupAssetHash(absPath)
     )
   )
 
@@ -1823,6 +1853,10 @@ export async function createBackend(container = new Container()): Promise<Backen
       tg: telegram,
       captureScreen,
       paths: pathValidator,
+      // Registered-asset hash lookup (Item 3) — same `ukg_assets` lookup by
+      // `storage_ref` as the messaging tools above, so `post_media` refuses a
+      // stored file whose bytes no longer match. Null skips the hash check.
+      lookupAssetHash: (absPath) => whatsapp.lookupAssetHash(absPath),
       // The newest picture a tool returned in this conversation — the model
       // cannot copy a data URL it was never shown, so this is the only handle it
       // has on a capture it just took.
@@ -2302,6 +2336,12 @@ function buildSessionStore(db: DatabaseService | null): SessionPersistence | nul
     deleteSession: (id) => {
       deleteSessionTxn(id)
     },
+    // Session metadata (schema v42): durable rename (display override only) +
+    // pin / archive flags. The repository owns the SQL; this adapter only
+    // forwards, like every other seam method above.
+    renameSession: (id, customTitle) => sessions.rename(id, customTitle),
+    setSessionPinned: (id, pinned) => sessions.setPinned(id, pinned),
+    setSessionArchived: (id, archived) => sessions.setArchived(id, archived),
     clearMessages: (id) => messages.deleteBySession(id),
     deleteMessagesFromEnd: (id, count) => messages.deleteFromEnd(id, count),
     upsertUsage: (d) => usage.upsert(d),

@@ -792,3 +792,67 @@
   color: var(--cdx-text-primary);
   line-height: 1.5;
 }
+
+/* ── Per-turn metadata + agent reply actions (batch 7) ─────────────────────
+   Time / model appear in the turn header only when the turn actually carries
+   them — restored turns without a timestamp show no time, never a guess. */
+.cdx-task__meta {
+  flex-shrink: 0;
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+.cdx-task__meta--model {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Expanded user prompt: drop the 3-line clamp entirely. */
+.cdx-usermsg__text--expanded {
+  display: block;
+  -webkit-line-clamp: unset;
+  overflow: visible;
+}
+/* Agent reply action row: copy / copy-as-Markdown / thumbs. Text-labelled
+   buttons (not icon-only) so the row reads as actions, not decoration. */
+.cdx-task__actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+.cdx-task__action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--cdx-radius-sm);
+  background: transparent;
+  color: var(--cdx-text-muted);
+  font-size: var(--cdx-text-body-sm);
+  cursor: pointer;
+  transition:
+    background var(--cdx-duration-fast) var(--cdx-ease-out),
+    color var(--cdx-duration-fast) var(--cdx-ease-out);
+}
+.cdx-task__action:hover {
+  background: var(--cdx-interactive-hover);
+  color: var(--cdx-text-primary);
+}
+.cdx-task__action:focus-visible {
+  outline: 2px solid var(--cdx-border-interactive);
+  outline-offset: 1px;
+}
+.cdx-task__action--active {
+  color: var(--cdx-text-accent);
+  background: var(--cdx-interactive-hover);
+}
+.cdx-task__actions-sep {
+  width: 1px;
+  height: 14px;
+  margin: 0 4px;
+  background: var(--cdx-border-subtle);
+}

@@ -9,11 +9,13 @@ import { Button } from './Button'
  * modal with the questions (radios for single-select, checkboxes for multi, an
  * optional free-text box), and returns the owner's picks via `respondAsk`.
  *
- * Recommended options are pre-selected, and DISMISSING the form (X / backdrop /
- * "Use recommended") submits those recommended defaults — so the agent never
- * hangs. If the backend auto-resolves first (its own timeout, or the task was
- * cancelled) it emits `ask:resolved` and the form simply disappears without a
- * second submit. Requests queue, so several batches are answered one at a time.
+ * Dismissing the form (Escape / backdrop / X / "Answer later") does NOT
+ * answer — it defers, leaving the request unanswered for the backend's own
+ * timeout/auto-resolve to handle. Only the explicit "Use recommended" and
+ * "Submit" buttons send answers. If the backend auto-resolves first (its own
+ * timeout, or the task was cancelled) it emits `ask:resolved` and the form
+ * simply disappears without a second submit. Requests queue, so several
+ * batches are answered one at a time.
  */
 type Draft = Record<string, { values: string[]; text: string }>
 
@@ -90,16 +92,20 @@ export function AskModal() {
 
   const submit = (): void => finish(req, toAnswers(req, draft))
   const useRecommended = (): void => finish(req, toAnswers(req, recommendedDraft(req)))
+  // Defer: close without answering. finish(req, null) marks the request done
+  // locally and drops it from the queue, but sends nothing to the backend.
+  const defer = (): void => finish(req, null)
 
   return (
     <Modal
       open
-      onClose={useRecommended}
+      onClose={defer}
       size="md"
       title={req.title || 'A few questions'}
       description="Pick your answers, or use the recommended defaults."
       footer={
         <>
+          <Button variant="ghost" size="sm" onClick={defer}>Answer later</Button>
           <Button variant="ghost" size="sm" onClick={useRecommended}>Use recommended</Button>
           <Button variant="solid" size="sm" onClick={submit}>Submit</Button>
         </>

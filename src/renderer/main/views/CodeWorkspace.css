@@ -6,7 +6,7 @@
   height: 100%;
   width: 100%;
   overflow: hidden;
-  background: #0c0c11;
+  background: var(--cdx-bg-base);
   padding: 0;
   gap: 0;
   border-radius: 0;
@@ -56,7 +56,9 @@
     grid-template-columns: 48px 1fr 1px var(--code-agent-w, 320px);
     grid-template-areas: 'actbar editor aresize agent';
   }
-  .cdx-code__sidebar,
+  /* The sidebar is NOT hidden here any more: when the user toggles it on it
+     becomes an overlay drawer (see the drawer section at the end of this
+     file). The tree resizer is hidden because the drawer is not resizable. */
   .cdx-code__rz--tree {
     display: none;
   }
@@ -66,7 +68,8 @@
     grid-template-columns: 48px 1fr;
     grid-template-areas: 'actbar editor';
   }
-  .cdx-code__agent,
+  /* Likewise the agent column is NOT hidden here: when toggled on it becomes
+     an overlay drawer (see the drawer section at the end of this file). */
   .cdx-code__rz {
     display: none;
   }
@@ -81,8 +84,8 @@
   align-items: center;
   padding: 8px 0;
   gap: 4px;
-  background: #0e0e14;
-  border-right: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--cdx-bg-surface);
+  border-right: 1px solid var(--cdx-border-default);
   user-select: none;
   flex-shrink: 0;
 }
@@ -96,17 +99,17 @@
   border: none;
   border-radius: 6px;
   background: transparent;
-  color: rgba(255, 255, 255, 0.48);
+  color: var(--cdx-text-tertiary);
   cursor: pointer;
   transition: color 130ms ease, background 130ms ease;
 }
 .cdx-code__actbtn:hover {
-  color: #ffffff;
-  background: rgba(255, 255, 255, 0.06);
+  color: var(--cdx-text-primary);
+  background: var(--cdx-interactive-hover);
 }
 .cdx-code__actbtn.active {
-  color: #ffffff;
-  background: rgba(167, 139, 250, 0.14);
+  color: var(--cdx-text-primary);
+  background: var(--cdx-accent-secondary-soft);
 }
 .cdx-code__actbtn.active::before {
   content: '';
@@ -132,7 +135,7 @@
   font-weight: 700;
   line-height: 15px;
   text-align: center;
-  box-shadow: 0 0 0 1.5px #0e0e14;
+  box-shadow: 0 0 0 1.5px var(--cdx-bg-surface);
   pointer-events: none;
 }
 
@@ -140,7 +143,7 @@
 .cdx-code__rz {
   position: relative;
   width: 1px;
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--cdx-border-default);
   cursor: col-resize;
   z-index: var(--cdx-z-raised, 12);
   transition: background 140ms ease;
@@ -164,7 +167,7 @@
   grid-area: tree;
   display: flex;
   flex-direction: column;
-  background: #111118;
+  background: var(--cdx-bg-surface);
   border-radius: 0;
   border: none;
   box-shadow: none;
@@ -179,8 +182,8 @@
   gap: 8px;
   height: 36px;
   padding: 0 10px 0 12px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(255, 255, 255, 0.015);
+  border-bottom: 1px solid var(--cdx-border-default);
+  background: var(--cdx-bg-inset);
   flex-shrink: 0;
 }
 .cdx-code__sidebar-title {
@@ -188,7 +191,7 @@
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.08em;
-  color: rgba(255, 255, 255, 0.55);
+  color: var(--cdx-text-tertiary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -213,7 +216,7 @@
   transition: all 130ms ease;
 }
 .cdx-code__icon-btn:hover {
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--cdx-interactive-hover);
   color: var(--cdx-text-primary);
 }
 
@@ -251,9 +254,9 @@
   gap: 8px;
   width: 100%;
   padding: 8px 10px;
-  border: 1px solid rgba(255, 255, 255, 0.07);
+  border: 1px solid var(--cdx-border-default);
   border-radius: 6px;
-  background: rgba(255, 255, 255, 0.025);
+  background: var(--cdx-bg-inset);
   color: var(--cdx-text-secondary);
   font-size: 12px;
   text-align: left;
@@ -262,9 +265,9 @@
 }
 .cdx-code__territory-item:hover,
 .cdx-code__territory-item.active {
-  background: rgba(167, 139, 250, 0.12);
+  background: var(--cdx-accent-secondary-soft);
   border-color: rgba(167, 139, 250, 0.35);
-  color: #ffffff;
+  color: var(--cdx-text-primary);
 }
 .cdx-code__territory-name {
   overflow: hidden;
@@ -285,7 +288,7 @@
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  background: #0d0d13;
+  background: var(--cdx-bg-base);
   border-radius: 0;
   border: none;
   box-shadow: none;
@@ -302,8 +305,8 @@
   flex-shrink: 0;
   overflow-x: auto;
   scrollbar-width: none;
-  background: #101017;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--cdx-bg-surface);
+  border-bottom: 1px solid var(--cdx-border-default);
 }
 .cdx-code__tabs::-webkit-scrollbar { display: none; }
 .cdx-code__tab {
@@ -314,7 +317,7 @@
   padding: 0 12px;
   max-width: 200px;
   border: none;
-  border-right: 1px solid rgba(255, 255, 255, 0.06);
+  border-right: 1px solid var(--cdx-border-subtle);
   border-radius: 0;
   background: transparent;
   color: var(--cdx-text-tertiary);
@@ -326,13 +329,13 @@
   transition: background 120ms ease, color 120ms ease;
 }
 .cdx-code__tab:hover {
-  color: #ffffff;
-  background: rgba(255, 255, 255, 0.04);
+  color: var(--cdx-text-primary);
+  background: var(--cdx-interactive-hover);
 }
 .cdx-code__tab.active {
-  color: #ffffff;
+  color: var(--cdx-text-primary);
   font-weight: 600;
-  background: #0d0d13;
+  background: var(--cdx-bg-base);
   box-shadow: inset 0 2px 0 var(--cdx-violet-400, #a78bfa);
 }
 .cdx-code__tab--browser.active {
@@ -363,7 +366,7 @@
 }
 .cdx-code__tab-close:hover {
   opacity: 1;
-  background: rgba(255, 255, 255, 0.1);
+  background: var(--cdx-interactive-active);
 }
 .cdx-code__tab-dirty {
   width: 6px;
@@ -392,7 +395,7 @@
 }
 .cdx-code__tabs-action:hover {
   color: var(--cdx-text-primary, #e6edf3);
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--cdx-interactive-hover);
 }
 
 /* ── Editor Sub-Toolbar & Interactive Breadcrumbs ─────────────────────────── */
@@ -403,8 +406,8 @@
   gap: 8px;
   height: 30px;
   padding: 0 10px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
-  background: #0d0d13;
+  border-bottom: 1px solid var(--cdx-border-default);
+  background: var(--cdx-bg-base);
   flex-shrink: 0;
 }
 .cdx-code__breadcrumbs {
@@ -435,8 +438,8 @@
   transition: background 110ms ease, color 110ms ease;
 }
 .cdx-code__crumb:hover {
-  background: rgba(255, 255, 255, 0.06);
-  color: #ffffff;
+  background: var(--cdx-interactive-hover);
+  color: var(--cdx-text-primary);
 }
 .cdx-code__crumb--current {
   color: var(--cdx-text-primary, #e6edf3);
@@ -444,7 +447,7 @@
 }
 .cdx-code__crumb-sep {
   flex-shrink: 0;
-  color: rgba(255, 255, 255, 0.25);
+  color: var(--cdx-text-faint);
 }
 .cdx-code__filename {
   display: inline-flex;
@@ -477,6 +480,13 @@
   min-height: 0;
   min-width: 0;
   position: relative;
+  /* Container for the Git workspace's width queries (git.css): the Git tab
+     lives in this column, so its split panes stack when THIS column narrows
+     below 900px — not when the viewport does (the viewport can be wide while
+     the agent panel + sidebar leave the editor column cramped). inline-size
+     containment only; overflow stays visible for the LayoutMenu popover. */
+  container-type: inline-size;
+  container-name: cdx-code-editor;
 }
 .cdx-code__editor-empty {
   display: flex;
@@ -495,8 +505,8 @@
 /* ── Unified Bottom Workbench Dock ────────────────────────────────────────── */
 .cdx-code__terminal {
   height: 230px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
-  background: #0c0c11;
+  border-top: 1px solid var(--cdx-border-default);
+  background: var(--cdx-bg-base);
   overflow: hidden;
   flex-shrink: 0;
   display: flex;
@@ -513,11 +523,11 @@
   gap: 4px;
   height: 24px;
   padding: 0 8px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
-  background: #0e0e14;
+  border-top: 1px solid var(--cdx-border-default);
+  background: var(--cdx-bg-surface);
   font-family: var(--cdx-font-mono);
   font-size: 11px;
-  color: rgba(255, 255, 255, 0.62);
+  color: var(--cdx-text-secondary);
   flex-shrink: 0;
   user-select: none;
   overflow: hidden;
@@ -545,39 +555,39 @@
   transition: background 110ms ease, color 110ms ease;
 }
 .cdx-code__status-btn:hover {
-  background: rgba(255, 255, 255, 0.08);
-  color: #ffffff;
+  background: var(--cdx-interactive-hover);
+  color: var(--cdx-text-primary);
 }
 .cdx-code__status-btn.active {
   color: var(--cdx-violet-300, #c4b5fd);
-  background: rgba(167, 139, 250, 0.14);
+  background: var(--cdx-accent-secondary-soft);
 }
 .cdx-code__status-dirty {
-  color: #fbbf24;
+  color: var(--cdx-state-warning-text);
   font-weight: 700;
 }
 .cdx-code__status-err {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  color: #f87171;
+  color: var(--cdx-state-error-text);
 }
 .cdx-code__status-warn {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  color: #fbbf24;
+  color: var(--cdx-state-warning-text);
 }
 .cdx-code__status-muted {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  color: rgba(255, 255, 255, 0.45);
+  color: var(--cdx-text-muted);
 }
 .cdx-code__status-sep {
   width: 1px;
   height: 11px;
-  background: rgba(255, 255, 255, 0.1);
+  background: var(--cdx-border-default);
   flex-shrink: 0;
 }
 .cdx-code__status-spacer {
@@ -590,7 +600,7 @@
   grid-area: agent;
   display: flex;
   flex-direction: column;
-  background: #111118;
+  background: var(--cdx-bg-surface);
   border-radius: 0;
   border: none;
   box-shadow: none;
@@ -605,9 +615,9 @@
   gap: 6px;
   height: 36px;
   padding: 0 8px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-  background: #101017;
-  color: #ffffff;
+  border-bottom: 1px solid var(--cdx-border-default);
+  background: var(--cdx-bg-surface);
+  color: var(--cdx-text-primary);
   flex-shrink: 0;
 }
 .cdx-code__agent-head > svg {
@@ -637,7 +647,7 @@
   border: 1px solid transparent;
   border-radius: 5px;
   background: transparent;
-  color: rgba(255, 255, 255, 0.55);
+  color: var(--cdx-text-tertiary);
   font-size: 11.5px;
   font-weight: 500;
   cursor: pointer;
@@ -647,13 +657,13 @@
   transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
 }
 .cdx-code__session-tab:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.06);
-  color: #ffffff;
+  background: var(--cdx-interactive-hover);
+  color: var(--cdx-text-primary);
 }
 .cdx-code__session-tab.active {
-  background: rgba(167, 139, 250, 0.16);
+  background: var(--cdx-accent-secondary-soft);
   border-color: rgba(167, 139, 250, 0.35);
-  color: #ffffff;
+  color: var(--cdx-text-primary);
   font-weight: 600;
 }
 .cdx-code__session-tab:disabled {
@@ -677,23 +687,23 @@
   justify-content: center;
   width: 24px;
   height: 24px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--cdx-border-default);
   border-radius: 6px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--cdx-bg-inset);
   color: var(--cdx-text-secondary);
   cursor: pointer;
   transition: all 140ms ease;
 }
 .cdx-code__agent-newchat:hover,
 .cdx-code__agent-sessions-btn:hover {
-  background: rgba(255, 255, 255, 0.1);
-  color: #ffffff;
-  border-color: rgba(255, 255, 255, 0.16);
+  background: var(--cdx-interactive-active);
+  color: var(--cdx-text-primary);
+  border-color: var(--cdx-border-strong);
 }
 .cdx-code__agent-sessions-btn.active {
-  background: rgba(167, 139, 250, 0.18);
+  background: var(--cdx-accent-secondary-soft);
   border-color: rgba(167, 139, 250, 0.35);
-  color: #ffffff;
+  color: var(--cdx-text-primary);
 }
 .cdx-code__agent-newchat svg,
 .cdx-code__agent-sessions-btn svg {
@@ -710,10 +720,10 @@
   max-height: 320px;
   overflow-y: auto;
   padding: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  border: 1px solid var(--cdx-border-default);
   border-radius: 8px;
-  background: #181820;
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+  background: var(--cdx-bg-raised);
+  box-shadow: var(--cdx-shadow-xl);
 }
 .cdx-code__sessions-head {
   padding: 4px 8px 6px;
@@ -735,7 +745,7 @@
   padding: 4px 6px;
   border-radius: 6px;
 }
-.cdx-code__sessions-row:hover { background: rgba(255, 255, 255, 0.06); }
+.cdx-code__sessions-row:hover { background: var(--cdx-interactive-hover); }
 .cdx-code__sessions-title {
   flex: 1;
   min-width: 0;
@@ -768,7 +778,7 @@
 .cdx-code__sessions-migrate {
   flex-shrink: 0;
   padding: 3px 8px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  border: 1px solid var(--cdx-border-default);
   border-radius: 6px;
   background: transparent;
   color: var(--cdx-text-secondary);
@@ -776,14 +786,14 @@
   cursor: pointer;
 }
 .cdx-code__sessions-migrate:hover:not(:disabled) {
-  background: rgba(167, 139, 250, 0.18);
-  color: #fff;
+  background: var(--cdx-accent-secondary-soft);
+  color: var(--cdx-text-primary);
 }
 .cdx-code__sessions-migrate:disabled { opacity: 0.5; cursor: default; }
 .cdx-code__sessions-note {
   margin-top: 4px;
   padding: 6px 8px 2px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  border-top: 1px solid var(--cdx-border-default);
   color: var(--cdx-text-faint);
   font-size: var(--cdx-text-micro);
   line-height: 1.4;
@@ -805,10 +815,10 @@
   align-items: center;
   gap: 8px;
   padding: 6px 10px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  border-top: 1px solid var(--cdx-border-default);
   background: rgba(167, 139, 250, 0.08);
   font-size: 11.5px;
-  color: rgba(255, 255, 255, 0.88);
+  color: var(--cdx-text-primary);
   flex-shrink: 0;
 }
 .cdx-code__review-strip-info {
@@ -838,34 +848,34 @@
   gap: 4px;
   height: 22px;
   padding: 0 8px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  border: 1px solid var(--cdx-border-strong);
   border-radius: 5px;
-  background: rgba(255, 255, 255, 0.06);
-  color: #ffffff;
+  background: var(--cdx-interactive-hover);
+  color: var(--cdx-text-primary);
   font-size: 11px;
   font-weight: 500;
   cursor: pointer;
   transition: background 120ms ease, border-color 120ms ease;
 }
 .cdx-code__review-btn:hover {
-  background: rgba(255, 255, 255, 0.14);
-  border-color: rgba(255, 255, 255, 0.24);
+  background: var(--cdx-interactive-selected);
+  border-color: var(--cdx-border-accent);
 }
 .cdx-code__review-btn--danger {
-  color: #fca5a5;
+  color: var(--cdx-state-error-text);
   border-color: rgba(248, 113, 113, 0.28);
   background: rgba(248, 113, 113, 0.08);
 }
 .cdx-code__review-btn--danger:hover {
   background: rgba(248, 113, 113, 0.18);
   border-color: rgba(248, 113, 113, 0.45);
-  color: #ffffff;
+  color: var(--cdx-text-primary);
 }
 
 .cdx-code__agent-composer {
   padding: 10px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(255, 255, 255, 0.015);
+  border-top: 1px solid var(--cdx-border-default);
+  background: var(--cdx-bg-inset);
 }
 
 /* ── Recents: directory history / click-to-reimport ──────────────────────── */
@@ -949,8 +959,8 @@
 .cdx-code__editor,
 .cdx-code__agent {
   border-radius: 20px !important;
-  border: 1px solid rgba(255, 255, 255, 0.08) !important;
-  background: linear-gradient(180deg, rgba(20, 20, 28, 0.85) 0%, rgba(12, 12, 17, 0.90) 100%) !important;
+  border: 1px solid var(--cdx-border-default) !important;
+  background: var(--cdx-gradient-card) !important;
   backdrop-filter: blur(28px) saturate(140%);
   -webkit-backdrop-filter: blur(28px) saturate(140%);
   box-shadow:
@@ -1001,5 +1011,105 @@
 @media (max-width: 1360px) {
   .cdx-code__status-item--hide-sm {
     display: none;
+  }
+}
+
+/* ── Responsive: hidden panels become overlay drawers ──────────────────────
+   This section is LAST in the file on purpose: the floating-card block above
+   sets grid-template-columns with !important, so these rules need to come
+   after it (same specificity, later wins) to take effect at narrow widths.
+   A media query must never override an explicit user toggle: the drawers
+   below are scoped to :not(.cdx-code--no-sidebar) / :not(.cdx-code--no-agent),
+   so toggling a panel OFF still hides it, and toggling it ON at a narrow
+   width opens it as a floating panel over the editor instead of nothing
+   happening. The grid drops the panel's track in both cases, so the editor
+   always gets the freed width. Desktop layout above 1200px is unchanged. */
+.cdx-code {
+  position: relative;
+}
+/* Backdrop + drawer close buttons: hidden by default (desktop), shown only
+   in the drawer breakpoints below. The TSX renders the backdrops only while
+   their panel is toggled on, so they can never dim the desktop layout. */
+.cdx-code__drawer-backdrop {
+  display: none;
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  background: rgba(0, 0, 0, 0.4);
+  cursor: default;
+}
+.cdx-code__drawer-close {
+  display: none;
+}
+
+@media (max-width: 1200px) {
+  /* Editor + agent only; the sidebar track is gone whether the sidebar is
+     open (drawer) or closed (hidden). */
+  .cdx-code {
+    grid-template-columns: 44px minmax(0, 1fr) 4px var(--code-agent-w, 320px) !important;
+    grid-template-areas: 'actbar editor aresize agent' !important;
+  }
+  .cdx-code.cdx-code--no-agent {
+    grid-template-columns: 44px minmax(0, 1fr) !important;
+    grid-template-areas: 'actbar editor' !important;
+  }
+  .cdx-code__rz--tree {
+    display: none !important;
+  }
+  /* Sidebar drawer: overlays the editor, anchored inside .cdx-code (which is
+     position: relative above), to the right of the 44px activity bar. */
+  .cdx-code:not(.cdx-code--no-sidebar) .cdx-code__sidebar {
+    position: absolute;
+    left: 58px;
+    top: 8px;
+    bottom: 12px;
+    width: min(320px, calc(100% - 72px));
+    height: auto;
+    z-index: 50;
+    display: flex !important;
+    box-shadow:
+      0 20px 48px -8px rgba(0, 0, 0, 0.65),
+      0 4px 16px rgba(0, 0, 0, 0.35);
+  }
+  .cdx-code__drawer-backdrop--sidebar {
+    display: block;
+  }
+  /* Sidebar close only: the agent is still a normal column at this width,
+     so its close button stays hidden until the 860px drawer breakpoint. */
+  .cdx-code__sidebar .cdx-code__drawer-close {
+    display: inline-flex !important;
+  }
+}
+
+@media (max-width: 860px) {
+  /* Editor only; the agent track is gone whether the agent is open (drawer)
+     or closed (hidden). The sidebar drawer from the 1200px block still
+     applies at this width. */
+  .cdx-code {
+    grid-template-columns: 44px minmax(0, 1fr) !important;
+    grid-template-areas: 'actbar editor' !important;
+  }
+  .cdx-code__rz--agent {
+    display: none !important;
+  }
+  /* Agent drawer: overlays the editor from the right edge. */
+  .cdx-code:not(.cdx-code--no-agent) .cdx-code__agent {
+    position: absolute;
+    right: 10px;
+    top: 8px;
+    bottom: 12px;
+    width: min(380px, calc(100% - 72px));
+    height: auto;
+    z-index: 50;
+    display: flex !important;
+    box-shadow:
+      0 20px 48px -8px rgba(0, 0, 0, 0.65),
+      0 4px 16px rgba(0, 0, 0, 0.35);
+  }
+  .cdx-code__drawer-backdrop--agent {
+    display: block;
+  }
+  .cdx-code__agent .cdx-code__drawer-close {
+    display: inline-flex !important;
   }
 }

@@ -13,6 +13,12 @@ interface SessionRow {
   parent_session_id: string | null
   agent_id: string | null
   agent_role: string | null
+  /** Display-only rename (schema v42). NULL = no override; the agent's
+   *  auto-titling writes `title`, never this column. */
+  custom_title: string | null
+  /** 0/1 pin + archive flags (schema v42). NULL on pre-v42 rows reads as 0. */
+  pinned: number | null
+  archived: number | null
 }
 
 export interface NewSession {
@@ -28,7 +34,7 @@ export interface NewSession {
 }
 
 /** Columns every read returns, so `toEntry` always has what it needs. */
-const COLUMNS = 'id, title, workspace, platform, created_at, parent_session_id, agent_id, agent_role'
+const COLUMNS = 'id, title, workspace, platform, created_at, parent_session_id, agent_id, agent_role, custom_title, pinned, archived'
 
 /**
  * Thin prepared-statement wrapper over the `sessions` table. All statements are
@@ -44,6 +50,9 @@ export class SessionRepository {
   private readonly deleteStmt: Statement
   private readonly listChildrenStmt: Statement
   private readonly childIdsStmt: Statement
+  private readonly renameStmt: Statement
+  private readonly setPinnedStmt: Statement
+  private readonly setArchivedStmt: Statement
 
   constructor(db: DatabaseService) {
     this.insertStmt = db.raw.prepare(
@@ -117,6 +126,13 @@ export class SessionRepository {
          updated_at = excluded.updated_at`
     )
     this.deleteStmt = db.raw.prepare(`DELETE FROM sessions WHERE id = ?`)
+    // Session metadata (schema v42). Plain UPDATEs: they touch ONLY their own
+    // column, so a rename never disturbs pin/archive state and vice versa —
+    // and the `insert` upsert above deliberately does NOT mention these
+    // columns, so a title-only re-insert (auto-titling) can never clobber them.
+    this.renameStmt = db.raw.prepare(`UPDATE sessions SET custom_title = ? WHERE id = ?`)
+    this.setPinnedStmt = db.raw.prepare(`UPDATE sessions SET pinned = ? WHERE id = ?`)
+    this.setArchivedStmt = db.raw.prepare(`UPDATE sessions SET archived = ? WHERE id = ?`)
   }
 
   insert(session: NewSession): void {
@@ -173,6 +189,27 @@ export class SessionRepository {
   delete(id: string): void {
     this.deleteStmt.run(id)
   }
+
+  /**
+   * Set the display-only rename for a session. `null` (or an empty title)
+   * clears the override so the session shows its stored `title` again.
+   * Never touches `title` itself — the agent's auto-titling keeps working on
+   * the underlying title while the owner's rename survives it.
+   */
+  rename(id: string, customTitle: string | null): void {
+    const title = typeof customTitle === 'string' && customTitle.trim() ? customTitle.trim() : null
+    this.renameStmt.run(title, id)
+  }
+
+  /** Set the pin flag for a session (1 = pinned, 0 = not pinned). */
+  setPinned(id: string, pinned: boolean): void {
+    this.setPinnedStmt.run(pinned ? 1 : 0, id)
+  }
+
+  /** Set the archive flag for a session (1 = archived, 0 = not archived). */
+  setArchived(id: string, archived: boolean): void {
+    this.setArchivedStmt.run(archived ? 1 : 0, id)
+  }
 }
 
 function toEntry(row: SessionRow): SessionEntry {
@@ -184,6 +221,16 @@ function toEntry(row: SessionRow): SessionEntry {
     createdAt: row.created_at ?? 0,
     ...(row.parent_session_id ? { parentSessionId: row.parent_session_id } : {}),
     ...(row.agent_id ? { agentId: row.agent_id } : {}),
-    ...(row.agent_role ? { agentRole: row.agent_role } : {})
+    ...(row.agent_role ? { agentRole: row.agent_role } : {}),
+    // Session metadata (schema v42). `pinned` / `archived` are emitted
+    // whenever the row carries a definite value (true AND false): the
+    // renderer merges backend fields over its local fallback, so an explicit
+    // backend `false` must be able to clear a stale local `true` — emitting
+    // only `true` would make an unpin/unarchive never stick in the UI.
+    // NULL (a row read before the v42 migration ran) is omitted, so the
+    // local fallback still applies for it.
+    ...(row.custom_title ? { customTitle: row.custom_title } : {}),
+    ...(row.pinned === null ? {} : { pinned: row.pinned === 1 }),
+    ...(row.archived === null ? {} : { archived: row.archived === 1 })
   }
 }

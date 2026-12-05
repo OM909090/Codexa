@@ -284,7 +284,10 @@ describe('Workspace controls report failure instead of pretending', () => {
   it('MCP cards wait per card and confirm an uninstall', () => {
     const mkt = src('../renderer/main/views/MarketplaceView.tsx')
     expect(mkt).toMatch(/busy=\{busyIds\.has\(it\.id\)\}/)
-    expect(mkt).toMatch(/window\.confirm\(`Uninstall/)
+    // Uninstall confirms through the shared Modal now, not window.confirm
+    // (the ui-batches-1-3 suite pins the Modal pattern for destructive
+    // actions); the title names the server being removed.
+    expect(mkt).toContain('Uninstall “${item.name}?”')
     expect(mkt).not.toMatch(/'content creation'/)
   })
 

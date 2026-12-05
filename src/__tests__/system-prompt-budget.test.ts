@@ -46,8 +46,16 @@ import { WORKSPACE_IDS, type WorkspaceId } from '@shared/types'
  * The headroom left is deliberately small (~600 bytes on the largest surface):
  * the point of the ceiling is to make the NEXT growth visible, not to be
  * comfortable.
+ *
+ * 40_000 → 41_000 (Item 7, WhatsApp prompt + safety consistency): the
+ * knowledge-evidence paragraph in WHATSAPP_MEMORY (~430 bytes), the corrected
+ * approval line, and the media-limits block (~560 bytes) are load-bearing
+ * honesty fixes — the prompt previously taught WhatsApp a shell it does not
+ * have and claimed every call runs immediately. WhatsApp stays the largest
+ * surface; the wa-master appendix does NOT count here (it is appended only
+ * for owner-privileged turns, which this guard does not compose).
  */
-const PROMPT_SIZE_CEILING_BYTES = 40_000
+const PROMPT_SIZE_CEILING_BYTES = 41_000
 
 function stableFor(workspace: WorkspaceId, compact: boolean): string {
   return composeSystemPrompt({

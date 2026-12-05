@@ -1,6 +1,6 @@
-import { memo, useCallback, useMemo, useState } from 'react'
-import { Loader2, CheckCircle2, AlertTriangle, Clock, ListChecks, Circle, ShieldAlert, Check, X, Mic, Undo2, RotateCcw, Copy, Pencil, Image as ImageIcon, History, Users, ArrowUpRight } from 'lucide-react'
-import type { ToolApprovalRequest } from '@shared/ipc'
+import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Loader2, CheckCircle2, AlertTriangle, Clock, ListChecks, Circle, ShieldAlert, Check, X, Mic, Undo2, Copy, Pencil, Image as ImageIcon, History, Users, ArrowUpRight, ThumbsUp, ThumbsDown, ChevronDown, ChevronUp } from 'lucide-react'
+import type { RevertResult, ToolApprovalRequest } from '@shared/ipc'
 import type { TodoItem, WorkspaceId } from '@shared/types'
 import type { TimelineItem, TimelineTask } from '../hooks/useAgentStream'
 import { userTurnIndices as computeUserTurnIndices } from '../lib/restoreTimeline'
@@ -8,6 +8,8 @@ import type { RevertEntry } from '../hooks/useRevert'
 import { useApprovals, approvalKey } from '../hooks/useApprovals'
 import { openImage } from '../lib/imageViewer'
 import { composerSeed } from '../lib/composerSeed'
+import { feedbackKey, useMessageFeedback } from '../lib/messageFeedback'
+import { formatTurnTime, markdownToPlainText } from '../lib/transcriptExport'
 import { pushToast } from './Toast'
 import { codexa, hasBridge } from '../lib/api'
 import { SafeMarkdown } from './SafeMarkdown'
@@ -193,73 +195,6 @@ export const TeamUpdateRow = memo(function TeamUpdateRow({
 })
 
 /**
- * The per-generation revert affordance in a task's footer. Rendered only for a
- * generation that actually touched files (its taskId is present in
- * `revertState`). Toggles Revert ⇄ Restore-again; conflicts (a file changed
- * after the generation) surface as a toast from the useRevert hook — nothing is
- * written in that case, so this control simply stays in its pre-revert state.
- */
-function RevertControl({
-  state,
-  taskId,
-  onRevert
-}: {
-  state: RevertEntry
-  taskId: string
-  onRevert: (taskId: string) => void
-}) {
-  if (state.busy) {
-    return (
-      <div className="cdx-task__revert" role="status">
-        <Loader2 size={12} className="cdx-spin" />
-        <span>{state.reverted ? 'Restoring\u2026' : 'Reverting\u2026'}</span>
-      </div>
-    )
-  }
-  if (state.reverted) {
-    return (
-      <div className="cdx-task__revert cdx-task__revert--done">
-        <span className="cdx-task__revert-note">
-          <Undo2 size={12} /> Generation reverted
-        </span>
-        <button
-          type="button"
-          className="cdx-task__revert-btn"
-          onClick={() => onRevert(taskId)}
-          aria-label="Re-apply this generation's file changes"
-        >
-          <RotateCcw size={12} /> Restore again
-        </button>
-      </div>
-    )
-  }
-  return (
-    <div className="cdx-task__revert">
-      <button
-        type="button"
-        className="cdx-task__revert-btn"
-        onClick={() => onRevert(taskId)}
-        aria-label={
-          state.incomplete
-            ? "Revert this generation's file changes — warning: the snapshot is incomplete, so some changes cannot be undone"
-            : "Revert this generation's file changes to their previous state"
-        }
-      >
-        <Undo2 size={12} /> Revert
-      </button>
-      {/* Told BEFORE the user commits. The backend knows at capture time that a
-          file was too large / unreadable to snapshot; surfacing it only in the
-          after-the-fact result message meant the partial undo had already run. */}
-      {state.incomplete && (
-        <span className="cdx-task__revert-note cdx-task__revert-note--warn" role="note">
-          <ShieldAlert size={12} /> Partial undo — some files in this run weren&rsquo;t snapshotted
-        </span>
-      )}
-    </div>
-  )
-}
-
-/**
  * Minimal inline tool-approval prompt, rendered directly under the tool row it
  * gates — the replacement for the old screen-covering modal (which the embedded
  * browser could cover). Allow / Cancel only; a cancel tells the agent the user
@@ -310,7 +245,7 @@ async function copyImageToClipboard(dataUrl: string): Promise<boolean> {
  * works from a click handler regardless of focus/permission. Returns whether the
  * text actually reached the clipboard so the caller can surface an honest error.
  */
-async function copyTextToClipboard(text: string): Promise<boolean> {
+export async function copyTextToClipboard(text: string): Promise<boolean> {
   try {
     if (navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(text)
@@ -357,6 +292,7 @@ function UserMessage({
   canRevert,
   taskId,
   hasFileChanges,
+  filesIncomplete,
   onRevertFiles
 }: {
   text: string
@@ -369,17 +305,32 @@ function UserMessage({
    *  only — channels resolve their session per-conversation, not offered here). */
   canRevert?: boolean
   taskId?: string
+  /** This turn has a reusable file snapshot that the single revert must apply. */
   hasFileChanges?: boolean
+  /** The snapshot missed some files; warn before the combined revert commits. */
+  filesIncomplete?: boolean
   /** Revert this generation's files. Async — the caller awaits it before it
-   *  truncates the conversation, so the two never race. */
-  onRevertFiles?: (taskId: string) => void | Promise<unknown>
+   *  truncates the conversation, so the two never race. A conflict/failure stops
+   *  the conversation revert so the agent does not forget still-changed files. */
+  onRevertFiles?: (taskId: string) => void | Promise<RevertResult | null>
 }) {
   const [failed, setFailed] = useState<Set<number>>(() => new Set())
   const [copied, setCopied] = useState<'text' | 'image' | null>(null)
   const [reverting, setReverting] = useState(false)
-  const [showConfirm, setShowConfirm] = useState(false)
+  const [expanded, setExpanded] = useState(false)
+  const [clamped, setClamped] = useState(false)
+  const textRef = useRef<HTMLDivElement>(null)
   const cleanText = useMemo(() => sanitizePromptDisplay(text), [text])
   const hasText = cleanText.trim().length > 0
+  // Measure whether the 3-line clamp is actually hiding anything — the toggle
+  // only appears when it is, so short prompts never get a useless "Show more".
+  // Measured while collapsed only: once expanded, clientHeight equals the full
+  // height by definition.
+  useLayoutEffect(() => {
+    if (expanded) return
+    const el = textRef.current
+    if (el) setClamped(el.scrollHeight > el.clientHeight + 2)
+  }, [cleanText, expanded])
   const hasImages = Boolean(images && images.length > 0)
   const revertable = Boolean(canRevert && typeof userTurnIndex === 'number' && userTurnIndex >= 0)
 
@@ -405,22 +356,28 @@ function UserMessage({
   const edit = (): void => {
     composerSeed.emit({ workspace, text: cleanText, ...(hasImages ? { images } : {}) })
   }
-  // REVERT: return the prompt to the composer AND remove this turn + everything
-  // after it from the transcript and the live LLM window (the model forgets it).
-  // The backend truncation emits `session:history`, which rebuilds the timeline
-  // without this turn; we seed the composer from the card's own text (like Edit).
-  const executeRevert = (withFiles: boolean): void => {
+  // REVERT is ONE action now: restore the turn's file changes (when it has a
+  // snapshot), then remove this prompt + everything after it from the transcript
+  // and the live LLM window, and drop the prompt back into the composer.
+  // A file conflict stops the whole revert — truncating the conversation while
+  // the agent's file changes are still on disk would hide work from the model.
+  const executeRevert = (): void => {
     if (reverting || !revertable || !hasBridge) return
     setReverting(true)
-    setShowConfirm(false)
     const run = async () => {
       try {
-        if (withFiles && taskId && onRevertFiles) {
-          await onRevertFiles(taskId)
+        let restoredFiles = false
+        if (hasFileChanges && taskId && onRevertFiles) {
+          const res = await onRevertFiles(taskId)
+          if (!res?.ok) {
+            pushToast('Files could not be restored — conversation left unchanged.', 'warning', 7000)
+            return
+          }
+          restoredFiles = res.restored.length > 0 || res.deleted.length > 0
         }
         await codexa.revertConversationTo(workspace ?? 'assistant', undefined, userTurnIndex as number)
         composerSeed.emit({ workspace, text: cleanText, ...(hasImages ? { images } : {}) })
-        pushToast(withFiles ? 'Reverted conversation and restored files' : 'Reverted conversation', 'info')
+        pushToast(restoredFiles ? 'Reverted conversation and restored files' : 'Reverted conversation', 'info')
       } catch (err) {
         pushToast('Revert failed', 'error')
         swallow(err, 'ui.revert_conversation_failed', { workspace }, 'warn')
@@ -431,13 +388,7 @@ function UserMessage({
     void run()
   }
 
-  const handleRevertClick = (): void => {
-    if (hasFileChanges) {
-      setShowConfirm((v) => !v)
-    } else {
-      executeRevert(false)
-    }
-  }
+  const handleRevertClick = executeRevert
 
   // Tint the card's accent (avatar + rail) with the OWNING workspace's identity
   // colour, so a prompt reads as belonging to Code / Telegram / WhatsApp at a
@@ -478,8 +429,24 @@ function UserMessage({
             )}
           </div>
         )}
-        {hasText && <div className="cdx-usermsg__text">{cleanText}</div>}
+        {hasText && (
+          <div ref={textRef} className={`cdx-usermsg__text${expanded ? ' cdx-usermsg__text--expanded' : ''}`}>
+            {cleanText}
+          </div>
+        )}
         <div className="cdx-usermsg__actions">
+          {(clamped || expanded) && (
+            <button
+              type="button"
+              className="cdx-usermsg__action"
+              onClick={() => setExpanded((v) => !v)}
+              aria-expanded={expanded}
+              aria-label={expanded ? 'Show less of this prompt' : 'Show full prompt'}
+              title={expanded ? 'Show less' : 'Show full prompt'}
+            >
+              {expanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+            </button>
+          )}
           {hasText && (
             <button type="button" className="cdx-usermsg__action" onClick={copyText} title="Copy prompt" aria-label="Copy user prompt">
               {copied === 'text' ? <Check size={13} /> : <Copy size={13} />}
@@ -499,7 +466,7 @@ function UserMessage({
               className="cdx-usermsg__action cdx-usermsg__action--revert"
               onClick={handleRevertClick}
               disabled={reverting}
-              title="Revert: return this prompt to the composer and remove it and everything after it — the assistant forgets those turns"
+              title={`Revert: restore this turn's file changes, return the prompt to the composer, and remove it and everything after it${filesIncomplete ? ' — warning: some files were not snapshotted' : ''}`}
               aria-label="Revert to this prompt"
             >
               {reverting ? <Loader2 size={13} className="cdx-spin" /> : <Undo2 size={13} />}
@@ -507,53 +474,6 @@ function UserMessage({
           )}
         </div>
       </div>
-      {showConfirm && (
-        <div
-          className="cdx-usermsg__revert-confirm"
-          style={{
-            margin: '8px 0 0 32px',
-            padding: '10px 14px',
-            borderRadius: 8,
-            background: 'var(--cdx-surface-raised, rgba(30, 30, 40, 0.95))',
-            border: '1px solid rgba(255, 255, 255, 0.12)',
-            boxShadow: '0 8px 24px rgba(0, 0, 0, 0.4)',
-            fontSize: 12
-          }}
-        >
-          <div style={{ fontWeight: 600, marginBottom: 4, color: 'var(--cdx-text-primary)' }}>
-            Revert this turn?
-          </div>
-          <div style={{ opacity: 0.8, marginBottom: 10, lineHeight: 1.4 }}>
-            This turn modified files on disk. How would you like to revert?
-          </div>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <button
-              type="button"
-              className="cdx-btn"
-              style={{ fontSize: 11, padding: '4px 10px', background: 'var(--cdx-danger, #ef4444)', color: '#fff' }}
-              onClick={() => executeRevert(true)}
-            >
-              Revert with file changes
-            </button>
-            <button
-              type="button"
-              className="cdx-btn"
-              style={{ fontSize: 11, padding: '4px 10px' }}
-              onClick={() => executeRevert(false)}
-            >
-              Revert conversation only
-            </button>
-            <button
-              type="button"
-              className="cdx-btn"
-              style={{ fontSize: 11, padding: '4px 10px', opacity: 0.7 }}
-              onClick={() => setShowConfirm(false)}
-            >
-              Cancel
-            </button>
-          </div>
-        </div>
-      )}
     </div>
   )
 }
@@ -594,6 +514,77 @@ const Item = memo(function Item({
 })
 
 /**
+ * Per-agent-turn actions, rendered under a turn's items: copy the reply as
+ * plain text or as Markdown, and rate the turn. Only renders when the turn
+ * actually has reply text — tool-only turns get no row. Feedback is local
+ * (see `lib/messageFeedback.ts`): tapping the same thumb again clears it.
+ */
+function AgentTurnActions({ task, sessionId }: { task: TimelineTask; sessionId?: string | null }) {
+  const replyText = useMemo(
+    () =>
+      task.items
+        .filter((i): i is Extract<TimelineItem, { kind: 'text' }> => i.kind === 'text')
+        .map((i) => i.text)
+        .join('\n\n'),
+    [task.items]
+  )
+  const [feedback, toggleFeedback] = useMessageFeedback(sessionId)
+  const [copied, setCopied] = useState<'text' | 'markdown' | null>(null)
+  const value = feedback[feedbackKey(sessionId, task.taskId)]
+
+  if (!replyText.trim()) return null
+
+  const flash = (which: 'text' | 'markdown'): void => {
+    setCopied(which)
+    window.setTimeout(() => setCopied((c) => (c === which ? null : c)), 1500)
+  }
+  const copyReply = (): void => {
+    void copyTextToClipboard(markdownToPlainText(replyText)).then((ok) =>
+      ok ? flash('text') : pushToast('Copy failed', 'error')
+    )
+  }
+  const copyMarkdown = (): void => {
+    void copyTextToClipboard(replyText).then((ok) =>
+      ok ? flash('markdown') : pushToast('Copy failed', 'error')
+    )
+  }
+
+  return (
+    <div className="cdx-task__actions" aria-label="Reply actions">
+      <button type="button" className="cdx-task__action" onClick={copyReply} aria-label="Copy reply as plain text">
+        {copied === 'text' ? <Check size={13} /> : <Copy size={13} />}
+        <span>{copied === 'text' ? 'Copied' : 'Copy'}</span>
+      </button>
+      <button type="button" className="cdx-task__action" onClick={copyMarkdown} aria-label="Copy reply as Markdown">
+        {copied === 'markdown' ? <Check size={13} /> : <Copy size={13} />}
+        <span>{copied === 'markdown' ? 'Copied' : 'Copy Markdown'}</span>
+      </button>
+      <span className="cdx-task__actions-sep" aria-hidden />
+      <button
+        type="button"
+        className={`cdx-task__action cdx-task__action--feedback${value === 'up' ? ' cdx-task__action--active' : ''}`}
+        onClick={() => toggleFeedback(task.taskId, 'up')}
+        aria-pressed={value === 'up'}
+        aria-label="This reply was helpful"
+      >
+        <ThumbsUp size={13} />
+        <span>Helpful</span>
+      </button>
+      <button
+        type="button"
+        className={`cdx-task__action cdx-task__action--feedback${value === 'down' ? ' cdx-task__action--active' : ''}`}
+        onClick={() => toggleFeedback(task.taskId, 'down')}
+        aria-pressed={value === 'down'}
+        aria-label="This reply was not helpful"
+      >
+        <ThumbsDown size={13} />
+        <span>Not helpful</span>
+      </button>
+    </div>
+  )
+}
+
+/**
  * Memoized single-task turn block.
  *
  * Isolating each turn in `React.memo` means streaming a token into the active
@@ -609,17 +600,21 @@ const TaskSection = memo(function TaskSection({
   onOpenFile,
   onShowDiff,
   approvals,
-  respond
+  respond,
+  sessionId
 }: {
   task: TimelineTask
   userTurnIndex: number
   hideTodos: boolean
   revertEntry: RevertEntry | undefined
-  onRevert?: (taskId: string) => void | Promise<unknown>
+  onRevert?: (taskId: string) => void | Promise<RevertResult | null>
   onOpenFile?: (path: string, line?: number, taskId?: string) => void
   onShowDiff?: (path: string, toolId?: string, taskId?: string) => void
   approvals: Map<string, ToolApprovalRequest>
   respond: (taskId: string, toolId: string, approved: boolean) => void
+  /** Shown session, for per-turn feedback keys — absent in drill-ins and other
+   *  transcript surfaces that render tasks without a session context. */
+  sessionId?: string | null
 }) {
   // Stable per-task callback forwarding `task.taskId` so CodeWorkspace resolves
   // relative paths against the exact project root that ran this turn.
@@ -649,6 +644,16 @@ const TaskSection = memo(function TaskSection({
             <Users size={11} /> Subagent Report
           </span>
         )}
+        {task.createdAt !== undefined && (
+          <time className="cdx-task__meta" dateTime={new Date(task.createdAt).toISOString()}>
+            {formatTurnTime(task.createdAt)}
+          </time>
+        )}
+        {task.model && (
+          <span className="cdx-task__meta cdx-task__meta--model" title={`Model: ${task.model}`}>
+            {task.model}
+          </span>
+        )}
       </header>
       {task.source === 'team-update' ? (
         <div className="cdx-team-update-banner">
@@ -668,7 +673,8 @@ const TaskSection = memo(function TaskSection({
           userTurnIndex={userTurnIndex}
           canRevert={task.workspace !== 'telegram' && task.workspace !== 'whatsapp'}
           taskId={task.taskId}
-          hasFileChanges={(revertEntry?.fileCount ?? 0) > 0}
+          hasFileChanges={(revertEntry?.fileCount ?? 0) > 0 && !revertEntry?.reverted}
+          filesIncomplete={revertEntry?.incomplete}
           onRevertFiles={onRevert}
         />
       ) : null}
@@ -693,14 +699,12 @@ const TaskSection = memo(function TaskSection({
           )
         })}
       </div>
+      <AgentTurnActions task={task} sessionId={sessionId} />
       {task.doneReason && task.doneReason !== 'end_turn' && (
         <div className={`cdx-task__stop cdx-task__stop--${task.doneReason}`}>
           <AlertTriangle size={12} />
           <span>{STOP_LABEL[task.doneReason] ?? 'Stopped'}</span>
         </div>
-      )}
-      {onRevert && revertEntry && (
-        <RevertControl state={revertEntry} taskId={task.taskId} onRevert={onRevert} />
       )}
     </section>
   )
@@ -713,7 +717,8 @@ export const MessageList = memo(function MessageList({
   hideTodos = false,
   revertState,
   onRevert,
-  turnOffset = 0
+  turnOffset = 0,
+  sessionId
 }: {
   tasks: TimelineTask[]
   /** When set, clicking a file-tool row or file link opens that file in the viewer/editor. */
@@ -723,13 +728,16 @@ export const MessageList = memo(function MessageList({
   /** Suppress the inline per-task to-do card — used where a workspace pins the
    *  live plan elsewhere (e.g. pinned above the chat). */
   hideTodos?: boolean
-  /** Per-generation revert state keyed by taskId. A task present here is
-   *  revertable (it changed files) and gets a footer Revert/Restore control. */
+  /** Per-generation revert state keyed by taskId — used by the prompt-level
+   *  button to know whether this turn also needs its files restored. */
   revertState?: Record<string, RevertEntry>
-  /** Revert (or re-apply) a generation's file changes. Absent ⇒ no control. */
-  onRevert?: (taskId: string) => void | Promise<unknown>
+  /** Restore this generation's file changes. Absent ⇒ conversation-only revert. */
+  onRevert?: (taskId: string) => void | Promise<RevertResult | null>
   /** How many user prompts were dropped off the top of the timeline. */
   turnOffset?: number
+  /** Shown session id, for per-turn feedback keys. Optional — transcript
+   *  surfaces without a session context render feedback keyed by task id. */
+  sessionId?: string | null
 }) {
   const { approvals, respond } = useApprovals()
   const userTurnIndices = useMemo(() => computeUserTurnIndices(tasks, turnOffset), [tasks, turnOffset])
@@ -748,6 +756,7 @@ export const MessageList = memo(function MessageList({
           onShowDiff={onShowDiff}
           approvals={approvals}
           respond={respond}
+          sessionId={sessionId}
         />
       ))}
     </div>

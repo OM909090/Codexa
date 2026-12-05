@@ -1,9 +1,22 @@
-import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react'
+import * as Dialog from '@radix-ui/react-dialog'
 import { swallow } from '@shared/swallow'
-import { createPortal } from 'react-dom'
 import { Pencil, Eraser, Undo2, Trash2, X, Check } from 'lucide-react'
 import { MARKER_COLORS, STROKE_DEFAULT, STROKE_MIN, STROKE_MAX, clampStroke, mapToCanvas } from '../lib/imageMarker'
 import './ImageMarkerModal.css'
+
+/** Screen-reader-only styling for the dialog title. */
+const VISUALLY_HIDDEN: CSSProperties = {
+  position: 'absolute',
+  width: 1,
+  height: 1,
+  padding: 0,
+  margin: -1,
+  overflow: 'hidden',
+  clip: 'rect(0 0 0 0)',
+  whiteSpace: 'nowrap',
+  border: 0
+}
 
 /**
  * Fullscreen image annotator for a composer attachment. The user marks up the
@@ -15,6 +28,12 @@ import './ImageMarkerModal.css'
  * a base canvas holding the image and an overlay canvas holding strokes. The
  * eraser uses destination-out on the overlay only, so it removes marks without
  * touching the underlying image. Save composites base + overlay.
+ *
+ * Uses Radix Dialog directly (rather than the shared Modal wrapper, whose
+ * 680px max width would shrink the canvas) so the annotator gets a real focus
+ * trap, Escape handling, and focus return to the element that opened it.
+ * Escape / Cancel with unsaved annotations asks first instead of discarding
+ * them silently.
  */
 export function ImageMarkerModal({
   src,
@@ -30,6 +49,7 @@ export function ImageMarkerModal({
   const baseRef = useRef<HTMLCanvasElement>(null)
   const overlayRef = useRef<HTMLCanvasElement>(null)
   const stageRef = useRef<HTMLDivElement>(null)
+  const firstToolRef = useRef<HTMLButtonElement>(null)
   const drawing = useRef(false)
   const last = useRef<{ x: number; y: number } | null>(null)
   const undoStack = useRef<ImageData[]>([])
@@ -39,6 +59,8 @@ export function ImageMarkerModal({
   const [ready, setReady] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [dims, setDims] = useState<{ w: number; h: number }>({ w: 0, h: 0 })
+  const [dirty, setDirty] = useState(false)
+  const [confirmDiscard, setConfirmDiscard] = useState(false)
   // The DISPLAY size of the image (the canvases keep their intrinsic size and
   // are scaled by CSS). It is computed here so the overlay and the base canvas
   // are guaranteed to occupy the SAME box — with CSS alone the canvas was
@@ -112,6 +134,7 @@ export function ImageMarkerModal({
       swallow(err, 'ui.canvas_snapshot_failed')
     }
     drawing.current = true
+    setDirty(true)
     const p = mapToCanvas(overlay.getBoundingClientRect(), overlay.width, overlay.height, e.clientX, e.clientY)
     last.current = p
     // A single tap should leave a dot.
@@ -157,6 +180,7 @@ export function ImageMarkerModal({
     const ctx = overlayCtx()
     const prev = undoStack.current.pop()
     if (ctx && prev) ctx.putImageData(prev, 0, 0)
+    if (undoStack.current.length === 0) setDirty(false)
   }, [])
 
   const clearAll = useCallback((): void => {
@@ -165,6 +189,7 @@ export function ImageMarkerModal({
     if (overlay && ctx) {
       undoStack.current.push(ctx.getImageData(0, 0, overlay.width, overlay.height))
       ctx.clearRect(0, 0, overlay.width, overlay.height)
+      setDirty(true)
     }
   }, [])
 
@@ -180,6 +205,7 @@ export function ImageMarkerModal({
     ctx.drawImage(base, 0, 0)
     ctx.drawImage(overlay, 0, 0)
     try {
+      setDirty(false)
       onSave(out.toDataURL('image/png'))
     } catch (err) {
       // A canvas tainted by a cross-origin image cannot be exported. Say so —
@@ -189,100 +215,133 @@ export function ImageMarkerModal({
     }
   }
 
-  // Esc closes; Ctrl/Cmd+Z undoes.
+  // Ask before discarding unsaved annotations; otherwise close.
+  const requestClose = useCallback((): void => {
+    if (dirty) setConfirmDiscard(true)
+    else onClose()
+  }, [dirty, onClose])
+
+  // Ctrl/Cmd+Z undoes. Escape is handled by Radix (see onEscapeKeyDown below).
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') onClose()
-      else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault()
         undo()
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [onClose, undo])
+  }, [undo])
 
-  return createPortal(
-    <div className="cdx-marker" role="dialog" aria-modal="true" aria-label={`Annotate ${name}`}>
-      <div className="cdx-marker__bar">
-        <span className="cdx-marker__title" title={name}>{name}</span>
-        <div className="cdx-marker__colors">
-          {MARKER_COLORS.map((c) => (
+  return (
+    <Dialog.Root open onOpenChange={(open) => { if (!open) requestClose() }}>
+      <Dialog.Portal>
+        <Dialog.Content
+          className="cdx-marker"
+          aria-label={`Annotate ${name}`}
+          onEscapeKeyDown={(e) => {
+            if (dirty) {
+              e.preventDefault()
+              setConfirmDiscard(true)
+            }
+          }}
+          onOpenAutoFocus={(e) => {
+            // Initial focus to the canvas toolbar (the Marker tool), not the
+            // canvas itself, so keyboard users land on a control.
+            e.preventDefault()
+            firstToolRef.current?.focus()
+          }}
+        >
+          <Dialog.Title style={VISUALLY_HIDDEN}>Annotate {name}</Dialog.Title>
+          <div className="cdx-marker__bar">
+            <span className="cdx-marker__title" title={name}>{name}</span>
+            <div className="cdx-marker__colors">
+              {MARKER_COLORS.map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  className={`cdx-marker__swatch ${!eraser && color === c ? 'active' : ''}`}
+                  style={{ background: c }}
+                  onClick={() => { setColor(c); setEraser(false) }}
+                  aria-label={`Color ${c}`}
+                  aria-pressed={!eraser && color === c}
+                />
+              ))}
+            </div>
+            <label className="cdx-marker__size" title="Brush size">
+              <input
+                type="range"
+                min={STROKE_MIN}
+                max={STROKE_MAX}
+                value={stroke}
+                aria-label="Brush size"
+                onChange={(e) => setStroke(clampStroke(Number(e.target.value)))}
+              />
+              <span className="cdx-marker__size-value">{stroke}px</span>
+            </label>
             <button
-              key={c}
+              ref={firstToolRef}
               type="button"
-              className={`cdx-marker__swatch ${!eraser && color === c ? 'active' : ''}`}
-              style={{ background: c }}
-              onClick={() => { setColor(c); setEraser(false) }}
-              aria-label={`Color ${c}`}
-              aria-pressed={!eraser && color === c}
-            />
-          ))}
-        </div>
-        <label className="cdx-marker__size" title="Brush size">
-          <input
-            type="range"
-            min={STROKE_MIN}
-            max={STROKE_MAX}
-            value={stroke}
-            onChange={(e) => setStroke(clampStroke(Number(e.target.value)))}
-          />
-          <span className="cdx-marker__size-value">{stroke}px</span>
-        </label>
-        <button
-          type="button"
-          className={`cdx-marker__btn ${!eraser ? 'active' : ''}`}
-          onClick={() => setEraser(false)}
-          aria-label="Marker"
-          title="Marker"
-        >
-          <Pencil size={15} />
-        </button>
-        <button
-          type="button"
-          className={`cdx-marker__btn ${eraser ? 'active' : ''}`}
-          onClick={() => setEraser(true)}
-          aria-label="Eraser"
-          title="Eraser"
-        >
-          <Eraser size={15} />
-        </button>
-        <button type="button" className="cdx-marker__btn" onClick={undo} aria-label="Undo" title="Undo (Ctrl+Z)">
-          <Undo2 size={15} />
-        </button>
-        <button type="button" className="cdx-marker__btn" onClick={clearAll} aria-label="Clear all" title="Clear all marks">
-          <Trash2 size={15} />
-        </button>
-        <div className="cdx-marker__spacer" />
-        <button type="button" className="cdx-marker__btn cdx-marker__cancel" onClick={onClose} aria-label="Cancel" title="Cancel">
-          <X size={16} />
-        </button>
-        <button type="button" className="cdx-marker__btn cdx-marker__save" onClick={save} aria-label="Save annotations" title="Save">
-          <Check size={16} /> Save
-        </button>
-      </div>
-      <div className="cdx-marker__stage" ref={stageRef}>
-        {loadError ? (
-          <p className="cdx-marker__error">{loadError}</p>
-        ) : (
-          <div
-            className="cdx-marker__canvaswrap"
-            style={display ? { width: `${display.w}px`, height: `${display.h}px` } : undefined}
-          >
-            <canvas ref={baseRef} className="cdx-marker__base" />
-            <canvas
-              ref={overlayRef}
-              className={`cdx-marker__overlay ${eraser ? 'is-eraser' : 'is-marker'}`}
-              onPointerDown={beginStroke}
-              onPointerMove={moveStroke}
-              onPointerUp={endStroke}
-              onPointerLeave={endStroke}
-              onPointerCancel={endStroke}
-            />
+              className={`cdx-marker__btn ${!eraser ? 'active' : ''}`}
+              onClick={() => setEraser(false)}
+              aria-label="Marker"
+              title="Marker"
+            >
+              <Pencil size={15} />
+            </button>
+            <button
+              type="button"
+              className={`cdx-marker__btn ${eraser ? 'active' : ''}`}
+              onClick={() => setEraser(true)}
+              aria-label="Eraser"
+              title="Eraser"
+            >
+              <Eraser size={15} />
+            </button>
+            <button type="button" className="cdx-marker__btn" onClick={undo} aria-label="Undo" title="Undo (Ctrl+Z)">
+              <Undo2 size={15} />
+            </button>
+            <button type="button" className="cdx-marker__btn" onClick={clearAll} aria-label="Clear all" title="Clear all marks">
+              <Trash2 size={15} />
+            </button>
+            <div className="cdx-marker__spacer" />
+            <button type="button" className="cdx-marker__btn cdx-marker__cancel" onClick={requestClose} aria-label="Cancel" title="Cancel">
+              <X size={16} />
+            </button>
+            <button type="button" className="cdx-marker__btn cdx-marker__save" onClick={save} aria-label="Save annotations" title="Save">
+              <Check size={16} /> Save
+            </button>
           </div>
-        )}
-      </div>
-    </div>,
-    document.body
+          {confirmDiscard && (
+            <div role="alertdialog" aria-label="Discard annotations?" style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '10px 14px', background: 'rgba(239, 68, 68, 0.16)', borderBottom: '1px solid rgba(239, 68, 68, 0.4)', color: '#fecaca', fontSize: 13 }}>
+              <span style={{ flex: 1 }}>Discard your unsaved annotations on {name}?</span>
+              <button type="button" className="cdx-marker__btn" onClick={() => setConfirmDiscard(false)} autoFocus>Keep editing</button>
+              <button type="button" className="cdx-marker__btn cdx-marker__cancel" onClick={onClose}>Discard</button>
+            </div>
+          )}
+          <div className="cdx-marker__stage" ref={stageRef}>
+            {loadError ? (
+              <p className="cdx-marker__error">{loadError}</p>
+            ) : (
+              <div
+                className="cdx-marker__canvaswrap"
+                style={display ? { width: `${display.w}px`, height: `${display.h}px` } : undefined}
+              >
+                <canvas ref={baseRef} className="cdx-marker__base" />
+                <canvas
+                  ref={overlayRef}
+                  className={`cdx-marker__overlay ${eraser ? 'is-eraser' : 'is-marker'}`}
+                  onPointerDown={beginStroke}
+                  onPointerMove={moveStroke}
+                  onPointerUp={endStroke}
+                  onPointerLeave={endStroke}
+                  onPointerCancel={endStroke}
+                />
+              </div>
+            )}
+          </div>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   )
 }

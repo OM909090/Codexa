@@ -118,7 +118,7 @@ describe('Collaborative Mode (Code Workspace Only)', () => {
     const svc: TeamService = new TeamService({
       bus: bus as unknown as IEventBus,
       orchestrator: fakeOrchestrator(bus, async (opts, emit) => {
-        if (opts.prompt.includes('Audit your owned area')) {
+        if (/^Task for [^\n]+:\n\nAudit (?:API|UI)$/m.test(opts.prompt)) {
           const veto = svc.vetCall(opts.taskId, 'write_file', { path: 'src/api/routes.ts' })
           expect(veto).toMatch(/read-only/i)
           svc.collabSubmitDossier(opts.taskId, {
@@ -284,7 +284,7 @@ describe('Collaborative Mode (Code Workspace Only)', () => {
     const svc: TeamService = new TeamService({
       bus: bus as unknown as IEventBus,
       orchestrator: fakeOrchestrator(bus, async (opts) => {
-        if (opts.prompt.includes('Audit your owned area')) {
+        if (/^Task for [^\n]+:\n\nAudit (?:API|UI)$/m.test(opts.prompt)) {
           svc.collabSubmitDossier(opts.taskId, { summary: 'Audit done', keyFiles: ['src/api/routes.ts'] })
           return 'end_turn'
         }
@@ -404,7 +404,7 @@ describe('Collaborative Mode (Code Workspace Only)', () => {
     const svc = new TeamService({
       bus: bus as unknown as IEventBus,
       orchestrator: fakeOrchestrator(bus, async (opts) => {
-        if (opts.prompt.includes('Audit your owned area')) {
+        if (/^Task for [^\n]+:\n\nAudit (?:API|UI)$/m.test(opts.prompt)) {
           expect(svc.vetCall(opts.taskId, 'run_command', { command: 'rm -rf src/api/routes.ts' })).toMatch(/read-only/i)
           expect(svc.vetCall(opts.taskId, 'apply_patch', { path: 'src/api/routes.ts' })).toMatch(/read-only/i)
           svc.collabSubmitDossier(opts.taskId, { summary: 'Audit done', keyFiles: ['src/api/routes.ts'] })
@@ -503,7 +503,7 @@ describe('Collaborative Mode (Code Workspace Only)', () => {
     const svc = new TeamService({
       bus: bus as unknown as IEventBus,
       orchestrator: fakeOrchestrator(bus, async (opts) => {
-        if (opts.prompt.includes('Audit your owned area')) {
+        if (/^Task for [^\n]+:\n\nAudit (?:API|UI)$/m.test(opts.prompt)) {
           svc.collabSubmitDossier(opts.taskId, { summary: 'Audit done', keyFiles: ['src/api/routes.ts'] })
           return 'end_turn'
         }
@@ -581,7 +581,7 @@ describe('Collaborative Mode (Code Workspace Only)', () => {
     const svc = new TeamService({
       bus: bus as unknown as IEventBus,
       orchestrator: fakeOrchestrator(bus, async (opts) => {
-        if (opts.prompt.includes('Audit your owned area')) {
+        if (/^Task for [^\n]+:\n\nAudit (?:API|UI)$/m.test(opts.prompt)) {
           svc.collabSubmitDossier(opts.taskId, { summary: 'Audit done', keyFiles: ['src/api/routes.ts'] })
           return 'end_turn'
         }

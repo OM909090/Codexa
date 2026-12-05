@@ -207,6 +207,25 @@ export function registerIpc(c: Container): void {
   const DEFAULT_RATE_WINDOW_MS = 10_000
 
   /**
+   * Channels whose handlers declare a HIGHER explicit limit than the default
+   * ceiling. The wrapper's check runs BEFORE the handler's own `rl()`, so
+   * without this the default silently overruled the handler's stated intent:
+   * `log:client` is documented as 600/10s in both its handler and the
+   * renderer's batching log sink, `file:list-dir` and `whiteboard:pull-draw`
+   * as 600/10s, and `terminal:input` as 2000/10s for pastes — but the wrapper
+   * rejected everything past 300/10s first, so those limits were dead and the
+   * rejected calls were the denials that fed the guard lockout. The override
+   * makes the wrapper agree with the handler; the tighter explicit `rl()`
+   * still applies on top where one exists.
+   */
+  const DEFAULT_RATE_OVERRIDES: Readonly<Record<string, number>> = {
+    [IPC.logClient]: 600,
+    [IPC.fileListDir]: 600,
+    [IPC.whiteboardPullDraw]: 600,
+    [IPC.terminalInput]: 2000
+  }
+
+  /**
    * Channels exempt from the default ceiling because they are legitimately
    * high-frequency streams driven by input events rather than user intent.
    * Each still has its own explicit `rl()` where a tighter bound is wanted.
@@ -258,7 +277,12 @@ export function registerIpc(c: Container): void {
       // here rather than per handler so a new or privileged channel cannot ship
       // without one — which is how `permissions:set` came to have no limit at all.
       if (!RATE_EXEMPT.has(channel)) {
-        guard.checkRate(e.sender.id, `${channel}#default`, DEFAULT_RATE_LIMIT, DEFAULT_RATE_WINDOW_MS)
+        guard.checkRate(
+          e.sender.id,
+          `${channel}#default`,
+          DEFAULT_RATE_OVERRIDES[channel] ?? DEFAULT_RATE_LIMIT,
+          DEFAULT_RATE_WINDOW_MS
+        )
       }
       // Establish the correlation scope for the whole handler: every structured
       // log line and every `swallow()` reached from this invoke — however many
@@ -386,8 +410,11 @@ export function registerIpc(c: Container): void {
   // Per-window rate limiting on abuse-prone channels (a runaway or compromised
   // renderer frame can't flood the agent, filesystem, or connectors). Throws →
   // the invoke rejects and the renderer surfaces it. Limits are generous so
-  // normal interactive use is never affected. Denials accumulate in `guard`
-  // and trip the lockout enforced by the wrapper above.
+  // normal interactive use is never affected. A rate denial is backpressure
+  // only — the invoke rejects and the renderer surfaces it — and is NOT
+  // counted toward the guard lockout (see IpcGuard.checkRate): only
+  // abuse-class denials (unregistered channel, ownership mismatch, oversized
+  // payload) trip the lockout enforced by the wrapper above.
   const rl = (e: Electron.IpcMainInvokeEvent, channel: string, limit: number, windowMs = 10_000): void =>
     guard.checkRate(e.sender.id, channel, limit, windowMs)
 
@@ -2350,6 +2377,13 @@ export function registerIpc(c: Container): void {
     rl(e, 'whatsapp:download-media', 120)
     return whatsapp.downloadMedia(security.clamp(str(jid), 128), security.clamp(str(waId), 256))
   })
+  // 'Saved in Codexa' badge (Item 4 (b)): is THIS chat's media message durably
+  // stored (`ukg_assets`)? Chat-scoped — a waId from another chat never reads
+  // as saved — and read-only. False when the bridge has no such seam yet.
+  handle(IPC.whatsappMediaSaved, (e, jid: unknown, waId: unknown) => {
+    rl(e, 'whatsapp:media-saved', 120)
+    return whatsapp.isMediaSaved?.(security.clamp(str(jid), 128), security.clamp(str(waId), 256)) ?? false
+  })
   // Per-conversation context-window fill for the WhatsApp context bar: each JID
   // owns a durable session (`whatsapp#<jid>`), so its last turn's input tokens
   // are that conversation's window fill. Read-only, in-memory — no socket work.
@@ -2377,6 +2411,20 @@ export function registerIpc(c: Container): void {
       const last = sid ? session.lastTurnUsage(sid) : null
       return { jid: cn.jid, inputTokens: last?.inputTokens ?? 0 }
     })
+  })
+  // Per-chat knowledge-graph node count for the WhatsApp Memory panel (Item 4
+  // (a)): live nodes in this chat's EXACT scope (`whatsapp#<jid>`) — never a
+  // prefix, so one chat's count can never include another chat's nodes.
+  // Read-only, one COUNT(*) over the existing kg_nodes table. Resolves the
+  // service inline (like whatsappForgetContact) because the `knowledge` const
+  // lives in the section below. A null count means the store cannot count —
+  // the panel keeps its '—' rather than showing an invented number.
+  handle(IPC.whatsappKnowledgeCount, (e, jid: unknown) => {
+    rl(e, 'whatsapp:knowledge-count', 120)
+    const j = security.clamp(str(jid), 128)
+    const scope = `whatsapp#${j}`
+    const count = c.resolveOptional<import('../contracts').IKnowledgeService>(KEYS.knowledge)?.countForScope?.(scope) ?? null
+    return { jid: j, scope, count }
   })
   handle(IPC.whatsappPauseContact, (_e, jid: string, paused: boolean) => whatsapp.setPaused(str(jid), Boolean(paused)))
   handle(IPC.whatsappSetAutoReply, (_e, on: boolean) => whatsapp.setAutoReply(Boolean(on)))
@@ -2469,6 +2517,32 @@ export function registerIpc(c: Container): void {
       })
     }
     session.deleteSession(sid)
+  })
+
+  // Durable session rename / pin / archive (schema v42). Thin controllers —
+  // validate + coerce here, the service owns the write (store + in-memory
+  // record). No knowledge-graph mapping is needed first: unlike a delete,
+  // these change no content, only how a session is displayed and ordered.
+  // Rate-limited like the other session mutations; the title is clamped like
+  // every other renderer-supplied label. An empty title clears the rename
+  // override (the service treats blank as null).
+  handle(IPC.sessionRename, (e, id: unknown, title: unknown) => {
+    rl(e, 'session:rename', 60)
+    const sid = str(id)
+    if (!sid) return
+    session.renameSession?.(sid, security.clamp(str(title), 200))
+  })
+  handle(IPC.sessionSetPinned, (e, id: unknown, pinned: unknown) => {
+    rl(e, 'session:set-pinned', 60)
+    const sid = str(id)
+    if (!sid) return
+    session.setSessionPinned?.(sid, pinned === true)
+  })
+  handle(IPC.sessionSetArchived, (e, id: unknown, archived: unknown) => {
+    rl(e, 'session:set-archived', 60)
+    const sid = str(id)
+    if (!sid) return
+    session.setSessionArchived?.(sid, archived === true)
   })
 
   // ── agent workspaces (parallel-task isolation + the integration pipeline) ──

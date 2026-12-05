@@ -267,11 +267,24 @@ export function useAgentStream(scope?: WorkspaceId, opts?: AgentStreamOptions) {
   // in-flight streaming tokens.
   useEffect(() => {
     if (!hasBridge) return
-    return codexa.onSessionHistory((sessionId, messages) => {
+    return codexa.onSessionHistory((sessionId, messages, reason) => {
       if (pinnedRef.current) return
       const ws = parseSessionWorkspace(sessionId)
       if (scope && ws !== scope) return
       if (!ws) return
+
+      if (reason === 'revert') {
+        // An explicit revert makes the emitted transcript authoritative. The
+        // normal restore path MERGES SQLite rows with the live cache to keep
+        // in-flight tokens — here that merge would re-append the very turns the
+        // user just reverted, so the timeline must be replaced outright.
+        globalRunningSessions.delete(sessionId)
+        globalWorkspaceSession[ws] = sessionId
+        setShownSession(sessionId)
+        const restored = buildRestored(messages as SessionMessage[], ws, () => `r${++restoreSeq.current}`)
+        commitImmediate(globalCache.replaceWithRestored(sessionId, restored))
+        return
+      }
 
       if (ws === 'whatsapp') {
         const isMaster = sessionId === WA_MASTER_CONVERSATION_ID || sessionId.startsWith('ws:wa-master-')

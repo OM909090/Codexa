@@ -33,6 +33,7 @@ export type UntrustedSource =
   | 'web-page'
   | 'web-search'
   | 'mcp-tool'
+  | 'mcp-tool-index'
   | 'skill-metadata'
   | 'skill-body'
   | 'knowledge'

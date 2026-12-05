@@ -18,9 +18,15 @@ import {
   X,
   Sparkles,
   LayoutDashboard,
-  Users
+  Users,
+  Pin,
+  Archive,
+  Pencil,
+  Trash2,
+  Download,
+  Copy
 } from 'lucide-react'
-import type { Episode, EpisodeOutcome, SessionEntry, WelcomeGreeting } from '@shared/ipc'
+import type { Episode, EpisodeOutcome, SessionEntry, SessionMessage, WelcomeGreeting } from '@shared/ipc'
 import { parseSessionWorkspace, type AgentCommRecord } from '@shared/types'
 import { codexa, hasBridge } from '../lib/api'
 import { useAgentStream } from '../hooks/useAgentStream'
@@ -39,7 +45,7 @@ import { SubagentFocusSwitch } from './team/SubagentDrillIn'
 import { useTerritoryDock } from './team/territoryDock'
 import { WorkspaceFilesPane } from './WorkspaceFilesPane'
 import { BackgroundCommandsStrip } from '../components/BackgroundCommands'
-import { MessageList } from '../components/MessageList'
+import { MessageList, copyTextToClipboard } from '../components/MessageList'
 import { useRevert } from '../hooks/useRevert'
 import { ArtifactsBar } from '../components/ArtifactsBar'
 import { ActivityPanel } from '../components/ActivityPanel'
@@ -47,10 +53,40 @@ import { formatRelativeTime, errorText, basename } from '../lib/format'
 import { WORKSPACE_ACCENT } from '../lib/routes'
 import { pushToast } from '../components/Toast'
 import { Tooltip } from '../components/Tooltip'
+import { Modal } from '../components/Modal'
+import { Button } from '../components/Button'
+import {
+  displayTitle,
+  isArchived,
+  isPinned,
+  mergeBackendMeta,
+  SESSION_META_CHANGED_EVENT,
+  sortSessions,
+  type SessionMeta,
+  type SessionMetaPatch
+} from '../lib/sessionMeta'
+import {
+  SESSION_FETCH_LIMITS,
+  SESSION_PAGE_SIZE,
+  SESSION_SEARCH_EVENT,
+  indexSessionMessages,
+  matchesSessionQuery,
+  type SessionSearchEventDetail
+} from '../lib/sessionSearch'
+import {
+  buildSessionMarkdown,
+  downloadTextFile,
+  exportFileName,
+  transcriptText
+} from '../lib/transcriptExport'
 import './Dashboard.css'
 
 interface DashboardProps {
   onSessionActivity?: () => void
+  /** Session pin/archive/rename metadata, owned by App (single source) —
+   *  durable in the backend (schema v42), localStorage as fallback. */
+  sessionMeta?: SessionMeta
+  onSessionMetaChange?: (id: string, patch: SessionMetaPatch) => void
 }
 
 /** Codexa 4-point diamond star mark with brand violet-indigo-sky gradient */
@@ -72,7 +108,7 @@ function CodexaSparkle({ size = 36 }: { size?: number }) {
   )
 }
 
-export function Dashboard({ onSessionActivity }: DashboardProps) {
+export function Dashboard({ onSessionActivity, sessionMeta: sessionMetaProp = {}, onSessionMetaChange }: DashboardProps) {
   const { tasks, clear, turnOffset, shownSessionId } = useAgentStream('assistant')
   const { entries: revertState, revert: onRevert } = useRevert('assistant')
   const provider = useProviderControls()
@@ -85,7 +121,31 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
   const whiteboardCtrl = useAgentControl('assistant', 'whiteboard')
   const [sessions, setSessions] = useState<SessionEntry[]>([])
   const [sessionQuery, setSessionQuery] = useState('')
+  // Debounced query (200ms) so every keystroke does not re-filter + re-index.
+  const [debouncedQuery, setDebouncedQuery] = useState('')
+  // The backend has no offset pagination: `listSessions` only takes a LIMIT,
+  // so "load more sessions" re-fetches with a larger limit (50 → 100 → 200 → 500).
+  const [fetchLimit, setFetchLimit] = useState<number>(SESSION_FETCH_LIMITS[0])
+  // How many filtered rows are shown; "Load more" grows this by a page.
+  const [displayLimit, setDisplayLimit] = useState(SESSION_PAGE_SIZE)
+  // Lazily-indexed message text per session id (title matches need no index).
+  const [messageIndex, setMessageIndex] = useState<Map<string, string>>(new Map())
+  const [indexingMessages, setIndexingMessages] = useState(false)
+  const [showArchived, setShowArchived] = useState(false)
+  const [renameTarget, setRenameTarget] = useState<SessionEntry | null>(null)
+  const [renameDraft, setRenameDraft] = useState('')
+  const [deleteTarget, setDeleteTarget] = useState<SessionEntry | null>(null)
+  const sessionSearchRef = useRef<HTMLInputElement>(null)
   const streamRef = useStickToBottom(tasks, shownSessionId)
+
+  // Durable backend metadata (schema v42) overlaid onto the local fallback
+  // map, so this list shows renames/pins made anywhere — including rows
+  // beyond App's 200-row sidebar fetch, which this view loads itself (see
+  // sessionMeta.ts). Every `sessionMeta` read below is this merged map.
+  const sessionMeta = useMemo(
+    () => mergeBackendMeta(sessions, sessionMetaProp),
+    [sessions, sessionMetaProp]
+  )
 
   // Welcome greeting & Google Calendar context — see backend `welcome:greeting`.
   // The renderer awaits the IPC on every mount; no localStorage cache (it stored
@@ -198,7 +258,7 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
     let alive = true
     const refreshSessions = (): void => {
       void codexa
-        .listSessions(50)
+        .listSessions(fetchLimit)
         .then((s) => alive && setSessions(s))
         .catch((err) => swallow(err, 'ui.list_sessions_failed', { workspace: 'assistant' }, 'warn'))
     }
@@ -225,13 +285,89 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
     const unsubDeleted = codexa.onSessionDeleted(() => {
       refreshSessions()
     })
+    // Re-list when a rename/pin/archive landed in the backend (via
+    // useSessionMeta): the merged view gives backend fields precedence, so
+    // the list must re-fetch to show the fresh values.
+    const onMetaChanged = () => refreshSessions()
+    window.addEventListener(SESSION_META_CHANGED_EVENT, onMetaChanged)
     return () => {
       alive = false
       unsubCreated()
       unsubHistory()
       unsubDeleted()
+      window.removeEventListener(SESSION_META_CHANGED_EVENT, onMetaChanged)
     }
+  }, [fetchLimit])
+
+  // Debounce the search query so filtering + message indexing run once per pause.
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedQuery(sessionQuery), 200)
+    return () => window.clearTimeout(t)
+  }, [sessionQuery])
+
+  // The command palette / sidebar dispatch this to actually focus the search
+  // input (and optionally set a query) — not just navigate to the Dashboard.
+  useEffect(() => {
+    const onFocusSearch = (e: Event): void => {
+      const detail = (e as CustomEvent<SessionSearchEventDetail>).detail
+      setRightPanelOpen(true)
+      setUserOpenedDock(true)
+      setDockView('overview')
+      if (detail?.query !== undefined) setSessionQuery(detail.query)
+      window.setTimeout(() => sessionSearchRef.current?.focus(), 60)
+    }
+    window.addEventListener(SESSION_SEARCH_EVENT, onFocusSearch)
+    return () => window.removeEventListener(SESSION_SEARCH_EVENT, onFocusSearch)
   }, [])
+
+  // Lazily index message text for full-text search. Title/workspace/date
+  // matches need no index and show immediately; when the query is 3+ chars,
+  // fetch each not-yet-indexed assistant session's messages (sequentially,
+  // so one search does not fire dozens of IPC calls at once) and re-render
+  // as matches arrive. A failed fetch for one session is skipped silently —
+  // that session simply keeps matching on title only.
+  const assistantSessions = useMemo(
+    () => sessions.filter((s) => s.workspace === 'assistant'),
+    [sessions]
+  )
+  useEffect(() => {
+    const q = debouncedQuery.trim()
+    if (q.length < 3 || !hasBridge) return
+    let alive = true
+    const missing = assistantSessions.filter((s) => !messageIndex.has(s.id)).slice(0, 40)
+    if (missing.length === 0) return
+    setIndexingMessages(true)
+    void (async () => {
+      for (const s of missing) {
+        if (!alive) return
+        try {
+          const messages: SessionMessage[] = await codexa.getSessionMessages(s.id)
+          if (!alive) return
+          const text = indexSessionMessages(messages)
+          setMessageIndex((prev) => {
+            if (prev.get(s.id) === text) return prev
+            const next = new Map(prev)
+            next.set(s.id, text)
+            return next
+          })
+        } catch {
+          // Keep the session title-searchable; do not block the rest.
+          setMessageIndex((prev) => {
+            if (prev.has(s.id)) return prev
+            const next = new Map(prev)
+            next.set(s.id, '')
+            return next
+          })
+        }
+      }
+      if (alive) setIndexingMessages(false)
+    })()
+    return () => {
+      alive = false
+      setIndexingMessages(false)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [debouncedQuery, assistantSessions])
 
   useEffect(() => {
     if (!hasBridge) return
@@ -269,15 +405,74 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
     })
   }, [])
 
+  // Full-text search over title (incl. local rename) + workspace + date +
+  // message content/tool text (once indexed — see the indexing effect above).
+  // Pinned sessions sort first; archived sessions are hidden unless the user
+  // opts in. Nothing here is silently capped: the counts + Load more controls
+  // below show exactly how many matched, how many are shown, and how many
+  // were loaded from the backend.
   const filteredSessions = useMemo(() => {
-    const q = sessionQuery.trim().toLowerCase()
-    const scoped = sessions.filter((s) => s.workspace === 'assistant')
-    const list = q ? scoped.filter((s) => s.title.toLowerCase().includes(q)) : scoped
-    // Take the 20 MOST RECENT sessions. `slice(20)` would skip the first 20
-    // and return nothing — which made the dashboard read "No sessions" whenever
-    // the owner had 20 or fewer, i.e. exactly when the list was most useful.
-    return [...list].sort((a, b) => b.createdAt - a.createdAt).slice(0, 20)
-  }, [sessions, sessionQuery])
+    const q = debouncedQuery.trim()
+    const scoped = assistantSessions.filter((s) => showArchived || !isArchived(s.id, sessionMeta))
+    const list = q
+      ? scoped.filter((s) => matchesSessionQuery(s, q, sessionMeta, messageIndex.get(s.id) ?? ''))
+      : scoped
+    return sortSessions(list, sessionMeta)
+  }, [assistantSessions, debouncedQuery, messageIndex, sessionMeta, showArchived])
+  const visibleSessions = filteredSessions.slice(0, displayLimit)
+  const archivedCount = assistantSessions.filter((s) => isArchived(s.id, sessionMeta)).length
+  // `listSessions` has no total-count API: when a fetch returns a full limit
+  // there may be older sessions still on disk, so offer a larger fetch.
+  const mayHaveMoreOnDisk = sessions.length >= fetchLimit
+  const nextFetchLimit = SESSION_FETCH_LIMITS.find((l) => l > fetchLimit)
+
+  const openRename = (s: SessionEntry): void => {
+    setRenameDraft(displayTitle(s, sessionMeta))
+    setRenameTarget(s)
+  }
+  const saveRename = (): void => {
+    if (!renameTarget) return
+    // Empty draft clears the rename (backend stores NULL for a blank title,
+    // so the stored title shows again); a non-empty draft sets the override.
+    onSessionMetaChange?.(renameTarget.id, { title: renameDraft.trim() })
+    setRenameTarget(null)
+  }
+  const confirmDeleteSession = (): void => {
+    if (!deleteTarget) return
+    const id = deleteTarget.id
+    setDeleteTarget(null)
+    void codexa
+      .deleteSession(id)
+      .then(() => codexa.listSessions(fetchLimit).then((s) => setSessions(s)))
+      .catch(() => pushToast('Failed to delete session', 'error'))
+  }
+
+  // Session export: the SHOWN transcript as a Markdown file (Blob + anchor
+  // download — the same mechanism WhatsApp uses for document downloads; the
+  // app has no save-dialog export to reuse). Exported from the Sessions
+  // panel, where the session list lives. Disabled when there is no shown
+  // session or no turns yet.
+  const shownSession = sessions.find((s) => s.id === shownSessionId)
+  const exportTitle = shownSession ? displayTitle(shownSession, sessionMeta) : 'Codexa session'
+  const canExport = shownSessionId !== null && tasks.length > 0
+  const exportSession = (): void => {
+    if (!canExport) return
+    try {
+      downloadTextFile(
+        exportFileName(exportTitle, shownSession?.createdAt),
+        buildSessionMarkdown(tasks, { title: exportTitle, sessionCreatedAt: shownSession?.createdAt })
+      )
+      pushToast('Session exported as Markdown', 'success')
+    } catch {
+      pushToast('Export failed', 'error')
+    }
+  }
+  const copyTranscript = (): void => {
+    if (!canExport) return
+    void copyTextToClipboard(transcriptText(tasks)).then((ok) =>
+      pushToast(ok ? 'Transcript copied' : 'Copy failed', ok ? 'success' : 'error')
+    )
+  }
 
   const isEmpty = tasks.length === 0
   const runningTask = tasks.find((t) => t.status === 'running')
@@ -450,6 +645,7 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
                 onRevert={onRevert}
                 onOpenFile={handleOpenFile}
                 turnOffset={turnOffset}
+                sessionId={shownSessionId}
               />
             </div>
             <>
@@ -592,33 +788,183 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
               <div className="cdx-search">
                 <Search size={13} className="cdx-search__icon" />
                 <input
+                  ref={sessionSearchRef}
+                  id="cdx-dash-session-search"
                   className="cdx-search__input"
                   placeholder="Search sessions…"
                   value={sessionQuery}
-                  onChange={(e) => setSessionQuery(e.target.value)}
+                  onChange={(e) => {
+                    setSessionQuery(e.target.value)
+                    setDisplayLimit(SESSION_PAGE_SIZE)
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape' && sessionQuery) {
+                      e.stopPropagation()
+                      setSessionQuery('')
+                    }
+                  }}
                   aria-label="Search sessions"
                 />
-              </div>
-              <div className="cdx-sess-list">
-                {filteredSessions.length === 0 ? (
-                  <p className="cdx-dash__muted">No sessions</p>
-                ) : (
-                  filteredSessions.map((s) => (
-                    <button
-                      key={s.id}
-                      className="cdx-sess-row"
-                      style={{ ['--ws-color' as string]: WORKSPACE_ACCENT[s.workspace] }}
-                      onClick={() => void codexa.restoreSession(s.id).catch(() => pushToast('Failed to open session', 'error'))}
-                    >
-                      <span className="cdx-sess-row__dot" />
-                      <span className="cdx-sess-row__body">
-                        <span className="cdx-sess-row__title">{s.title}</span>
-                      </span>
-                      <span className="cdx-sess-row__time">{formatRelativeTime(s.createdAt)}</span>
-                    </button>
-                  ))
+                {sessionQuery && (
+                  <button
+                    type="button"
+                    className="cdx-search__clear"
+                    onClick={() => setSessionQuery('')}
+                    aria-label="Clear session search"
+                  >
+                    <X size={12} />
+                  </button>
                 )}
               </div>
+              <p className="cdx-sess-count" aria-live="polite">
+                {debouncedQuery.trim()
+                  ? `Showing ${visibleSessions.length} of ${filteredSessions.length} matching`
+                  : `Showing ${visibleSessions.length} of ${filteredSessions.length} sessions`}
+                {` · ${sessions.length} loaded`}
+                {indexingMessages ? ' · searching messages…' : ''}
+              </p>
+              <div className="cdx-sess-export-row">
+                <button
+                  type="button"
+                  className="cdx-sess-export-btn"
+                  onClick={exportSession}
+                  disabled={!canExport}
+                  aria-label="Export shown session as Markdown"
+                  title={canExport ? 'Download the shown session as a Markdown file' : 'Open a session to export it'}
+                >
+                  <Download size={12} />
+                  <span>Export session (.md)</span>
+                </button>
+                <button
+                  type="button"
+                  className="cdx-sess-export-btn"
+                  onClick={copyTranscript}
+                  disabled={!canExport}
+                  aria-label="Copy shown session transcript as plain text"
+                  title={canExport ? 'Copy the shown session transcript' : 'Open a session to copy it'}
+                >
+                  <Copy size={12} />
+                  <span>Copy transcript</span>
+                </button>
+              </div>
+              {archivedCount > 0 && (
+                <button
+                  type="button"
+                  className="cdx-sess-archived-toggle"
+                  onClick={() => setShowArchived((v) => !v)}
+                  aria-expanded={showArchived}
+                >
+                  {showArchived ? 'Hide archived' : `Show archived (${archivedCount})`}
+                </button>
+              )}
+              <div className="cdx-sess-list" role="list" aria-label="Sessions">
+                {filteredSessions.length === 0 ? (
+                  debouncedQuery.trim() ? (
+                    <p className="cdx-dash__muted">
+                      No sessions match “{debouncedQuery.trim()}”.{' '}
+                      <button
+                        type="button"
+                        className="cdx-sess-clear"
+                        onClick={() => setSessionQuery('')}
+                      >
+                        Clear search
+                      </button>
+                    </p>
+                  ) : (
+                    <p className="cdx-dash__muted">No sessions</p>
+                  )
+                ) : (
+                  visibleSessions.map((s) => {
+                    const active = s.id === shownSessionId
+                    const title = displayTitle(s, sessionMeta)
+                    const pinned = isPinned(s.id, sessionMeta)
+                    const archived = isArchived(s.id, sessionMeta)
+                    return (
+                      <div
+                        key={s.id}
+                        role="listitem"
+                        className={`cdx-sess-row${active ? ' cdx-sess-row--active' : ''}`}
+                        style={{ ['--ws-color' as string]: WORKSPACE_ACCENT[s.workspace] }}
+                      >
+                        <button
+                          type="button"
+                          className="cdx-sess-row__open"
+                          aria-current={active ? 'true' : undefined}
+                          title={title}
+                          onClick={() => void codexa.restoreSession(s.id).catch(() => pushToast('Failed to open session', 'error'))}
+                        >
+                          <span className="cdx-sess-row__dot" />
+                          <span className="cdx-sess-row__body">
+                            <span className="cdx-sess-row__title">
+                              {pinned && <Pin size={11} className="cdx-sess-row__pin" aria-label="Pinned" />}
+                              {title}
+                            </span>
+                          </span>
+                          <span className="cdx-sess-row__time">{formatRelativeTime(s.createdAt)}</span>
+                        </button>
+                        <span className="cdx-sess-row__actions">
+                          <button
+                            type="button"
+                            className="cdx-sess-row__action"
+                            onClick={() => onSessionMetaChange?.(s.id, { pinned: !pinned })}
+                            aria-label={pinned ? `Unpin session: ${title}` : `Pin session: ${title}`}
+                            aria-pressed={pinned}
+                            title={pinned ? 'Unpin' : 'Pin'}
+                          >
+                            <Pin size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            className="cdx-sess-row__action"
+                            onClick={() => onSessionMetaChange?.(s.id, { archived: !archived })}
+                            aria-label={archived ? `Unarchive session: ${title}` : `Archive session: ${title}`}
+                            aria-pressed={archived}
+                            title={archived ? 'Unarchive' : 'Archive'}
+                          >
+                            <Archive size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            className="cdx-sess-row__action"
+                            onClick={() => openRename(s)}
+                            aria-label={`Rename session: ${title}`}
+                            title="Rename"
+                          >
+                            <Pencil size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            className="cdx-sess-row__action cdx-sess-row__action--danger"
+                            onClick={() => setDeleteTarget(s)}
+                            aria-label={`Delete session: ${title}`}
+                            title="Delete"
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </span>
+                      </div>
+                    )
+                  })
+                )}
+              </div>
+              {visibleSessions.length < filteredSessions.length && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setDisplayLimit((v) => v + SESSION_PAGE_SIZE)}
+                >
+                  Load more ({filteredSessions.length - visibleSessions.length} remaining)
+                </Button>
+              )}
+              {visibleSessions.length >= filteredSessions.length && mayHaveMoreOnDisk && nextFetchLimit && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setFetchLimit(nextFetchLimit)}
+                >
+                  Load more sessions from disk
+                </Button>
+              )}
             </Panel>
 
             <Panel title="Agent Communications" icon={<Network size={14} />}>
@@ -636,6 +982,60 @@ export function Dashboard({ onSessionActivity }: DashboardProps) {
           )}
         </div>
       )}
+
+      {/* Rename is a display-only override (see sessionMeta.ts): it sets the
+          durable `custom_title`, never the stored title — so the agent's
+          auto-titling keeps working on the underlying title. */}
+      <Modal
+        open={renameTarget !== null}
+        onClose={() => setRenameTarget(null)}
+        title="Rename session"
+        description={renameTarget ? `Rename “${displayTitle(renameTarget, sessionMeta)}”. This only changes how it appears in your lists. Leave empty to clear the rename and show the original title again.` : undefined}
+        footer={
+          <>
+            <Button variant="ghost" size="sm" onClick={() => setRenameTarget(null)}>
+              Cancel
+            </Button>
+            <Button variant="solid" size="sm" onClick={saveRename}>
+              Save
+            </Button>
+          </>
+        }
+      >
+        <input
+          className="cdx-search__input"
+          value={renameDraft}
+          onChange={(e) => setRenameDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') saveRename()
+          }}
+          aria-label="Session name"
+          autoFocus
+        />
+      </Modal>
+
+      <Modal
+        open={deleteTarget !== null}
+        onClose={() => setDeleteTarget(null)}
+        title="Delete session?"
+        description={
+          deleteTarget
+            ? `Delete “${displayTitle(deleteTarget, sessionMeta)}”? Its content is saved to the knowledge graph first, then the transcript is permanently removed.`
+            : undefined
+        }
+        footer={
+          <>
+            <Button variant="ghost" size="sm" onClick={() => setDeleteTarget(null)}>
+              Cancel
+            </Button>
+            <Button variant="danger" size="sm" onClick={confirmDeleteSession}>
+              Delete session
+            </Button>
+          </>
+        }
+      >
+        <p className="cdx-dash__muted">This cannot be undone.</p>
+      </Modal>
     </div>
   )
 }

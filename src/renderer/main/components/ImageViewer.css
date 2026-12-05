@@ -1,17 +1,23 @@
-.cdx-imgview {
+.cdx-imgview__overlay {
   position: fixed;
   inset: 0;
   z-index: var(--cdx-z-max, 9999);
+  background: rgba(6, 6, 10, 0.86);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+.cdx-imgview {
+  position: fixed;
+  inset: 0;
+  z-index: calc(var(--cdx-z-max, 9999) + 1);
   display: flex;
   align-items: center;
   justify-content: center;
   padding: var(--cdx-space-8, 32px);
-  background: rgba(6, 6, 10, 0.86);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
   cursor: zoom-out;
   animation: cdx-fade-in var(--cdx-duration-fast, 120ms) var(--cdx-ease-out, ease);
 }
+.cdx-imgview:focus-visible { outline: none; }
 .cdx-imgview__img {
   max-width: 92vw;
   max-height: 88vh;

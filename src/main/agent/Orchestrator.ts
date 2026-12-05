@@ -5,7 +5,6 @@ import { TEAM_NOTE_SOURCE } from '@shared/team'
 import type { EpisodeOutcome, ToolApprovalRequest } from '@shared/ipc'
 import { createLogger, logEvent } from '@shared/logger'
 import { redactSecretsInText } from '../security/EnvScrubber'
-import { revisionOf } from '@shared/fileRevision'
 import { reportError } from '../core/ErrorReporter'
 import {
   ARTIFACT_TOOL,
@@ -48,29 +47,82 @@ import { digestBudgetFor, needsCompactPrompt, needsMinimalTools } from './contex
 import { isTrivialTurn, CORE_TOOL_NAMES } from './context/triviality'
 import { summarizeForCompaction } from './context/compactionSummarizer'
 import { isImageContentRejection, isPermanentProviderError } from '../provider/wire'
+import { windowHistoryForStep } from '../provider/conversation'
 import { captureWireBody } from '../provider/capture'
 import { estimateMessageTokens, estimateToolTokens } from '../provider/TokenService'
 import { warmModelWithin } from '../provider/warmWithin'
 import { sameModelId } from '../provider/modelRegistry'
 import { LoopDetector, loopRefusalText, type LoopVerdict } from './loopDetector'
+import { TOOL_OUTPUT_CEILING_CHARS } from './tools/ToolRegistry'
+import {
+  dedupKeyFor,
+  dedupMarker,
+  isDedupCacheable,
+  isDedupEligible,
+  stableFingerprint,
+  stripDedupMarker,
+  ToolResultDedupCache
+} from './toolResultCache'
 import { dispatchDecision } from './capabilities/whatsappDispatch'
 import {
   LOAD_TOOLS_NAME,
   LAZY_GROUPS,
   MINIMAL_TOOL_NAMES,
+  ENGINE_MCP_SERVERS,
   groupsPresent,
   loadToolsDefinitionFor,
   collectMcpSelectors,
   mcpSelectorOf,
+  mcpSingleToolOf,
+  mcpToolLocalName,
+  isWorkspaceCoreTool,
   normalizeGroups,
-  toolGroupOf
+  toolGroupOf,
+  type LazyGroupId
 } from './tools/toolGroups'
-import { MCP_DOMAIN_PARTITION_THRESHOLD } from './mcp/McpService'
+import { MCP_DOMAIN_PARTITION_THRESHOLD, toolSurfaceHash } from './mcp/McpService'
+import { mcpToolEntriesFromDefs, renderMcpToolIndex } from './mcp/mcpToolIndex'
 
-/** Shared empty group set = CORE-tools-only baseline for a typed conversation
- *  that has not activated any lazy group yet. (A distinct value from `undefined`,
- *  which means "no gating / full catalog" — used only by subagents and tests.) */
+/** Shared empty group set = CORE-tools-only baseline for a conversation
+ *  that has not activated any lazy group yet. Typed turns AND team members
+ *  both start here; a member widens only through `load_tools`, exactly like
+ *  a typed turn. (Distinct from `undefined`, which means "no gating / full
+ *  catalog" and is now reserved for catalog enumeration and tests — no
+ *  production run ever receives it. See {@link Orchestrator.activeGroupsFor}.) */
 const NO_TOOL_GROUPS: ReadonlySet<string> = new Set<string>()
+
+/**
+ * Lazy groups the live MAIN assistant starts with.
+ *
+ * The main is a fixed-allowlist role (`MAIN_DIRECT_TOOLS` in
+ * `live/policy.ts`, enforced by the tool gate at offer AND execution time):
+ * quick lookups, the task controls, launching an app, and setting a reminder.
+ * Every one of those tools is CORE — `toolGroupOf` returns null for it —
+ * EXCEPT `schedule_wake`, which lives in the `extras` group. Without
+ * `extras` in this set, `listFor` would silently drop the main's only
+ * reminder tool from its catalog.
+ *
+ * Deliberately NOT the voice defaults (`browser` + `computer`): the main
+ * never drives the browser or desktop itself — policy forbids it, and the
+ * gate refuses those tools even if a group were activated — it delegates
+ * that work to background tasks. Seeding those groups would only advertise
+ * tools the gate then hides. `load_tools` is likewise NOT offered to the
+ * main (the gate refuses it; see `toolGateFor`): every tool outside its
+ * allowlist is refused at execution, so a load could only ever re-add
+ * `schedule_wake` while telling the model it had gained tools it cannot
+ * call. Its expansion path is `delegate_task`, not `load_tools`.
+ */
+const LIVE_MAIN_GROUPS: ReadonlySet<string> = new Set<string>(['extras'])
+
+/**
+ * Lazy groups a team member starts with: none — CORE-only, the same
+ * baseline as a typed turn. A member widens only through `load_tools`
+ * (per-member state, keyed by its own memKey), exactly like a typed turn.
+ * Named separately from {@link NO_TOOL_GROUPS} so the member start state is
+ * an explicit decision at the launch site, not an accident of a missing map
+ * entry — and so a test can pin it without depending on map internals.
+ */
+const MEMBER_INITIAL_GROUPS: ReadonlySet<string> = NO_TOOL_GROUPS
 
 /** Maximum retries per step if a provider gateway substitutes a different model than requested. */
 const MAX_MODEL_SWAP_RETRIES = 2
@@ -171,6 +223,15 @@ const DEFAULT_MAX_STEPS = 500
 
 /** Maximum cumulative token spend before the run is force-stopped. */
 const DEFAULT_MAX_TOKENS = 2_000_000
+
+/**
+ * Default ceiling for the SESSION token budget (`limits.sessionTokenBudget`):
+ * 10× the per-run fallback ceiling above. A long session of many normal turns
+ * fits (a normal turn spends far less than the per-run ceiling, which is a
+ * runaway guard, not a work budget) while a session that keeps burning still
+ * stops. 0 in settings = unlimited.
+ */
+const DEFAULT_SESSION_TOKEN_BUDGET = 20_000_000
 
 /** Maximum size of a single tool input JSON (bytes) before rejection. */
 const MAX_TOOL_INPUT_BYTES = 524_288 // 512 KiB
@@ -561,43 +622,10 @@ function loopTargetOf(toolName: string, input: Record<string, unknown>): string 
   return toolName
 }
 
-/**
- * A stable fingerprint of a tool call's arguments.
- *
- * The arguments are CANONICALISED before hashing:
- *   * object keys are sorted at EVERY level, so two semantically identical
- *     calls whose nested objects have different key order are the SAME
- *     attempt. `edit_many` is where this bites — its `edits` array is an array
- *     of objects, and `JSON.stringify` preserves insertion order, so two
- *     identical edits were counted as two DIFFERENT attempts and the loop was
- *     never detected;
- *   * the value is HASHED, not truncated. The old 64-char prefix made two
- *     different large file contents that shared a prefix collide — a false
- *     POSITIVE that counted legitimate work as a repeat.
- */
-function stableFingerprint(input: Record<string, unknown>): string {
-  const entries = Object.keys(input)
-    .filter((k) => !k.startsWith('__'))
-    .sort()
-    .map((k) => `${k}=${revisionOf(canonicalize(input[k]))}`)
-  return entries.join('|')
-}
-
-/**
- * A canonical, order-independent form of a value: object keys sorted at every
- * level, arrays left in order (their order is meaningful).
- */
-function canonicalize(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalize).join(',')}]`
-  if (value !== null && typeof value === 'object') {
-    const entries = Object.entries(value as Record<string, unknown>)
-      .filter(([k]) => !k.startsWith('__'))
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([k, v]) => `${JSON.stringify(k)}:${canonicalize(v)}`)
-    return `{${entries.join(',')}}`
-  }
-  return JSON.stringify(value) ?? 'null'
-}
+// `stableFingerprint` (the canonical fingerprint of a tool call's arguments)
+// lives in `./toolResultCache` now: the loop detector's `noteLoopAttempt`
+// and the per-run dedup cache both key off it, so a dedup key and a loop
+// fingerprint are the same string for the same call. Imported above.
 
 export class Orchestrator implements IOrchestrator {
   /** Context engine: system-prompt assembly + volatile-block budgeting + the
@@ -611,6 +639,15 @@ export class Orchestrator implements IOrchestrator {
    * after a conversation rebuild. See {@link RetainedFrame}.
    */
   private readonly retainedFrames = new Map<string, RetainedFrame>()
+  /**
+   * Per-run dedup cache for identical pure reads (audit R2): taskId →
+   * fingerprint → the first execution's result. Cleared when the run finishes
+   * (see {@link finish}) and invalidated after a successful mutation in the
+   * run (see `handleToolCall`). The key is the loop detector's
+   * `stableFingerprint`, so a dedup key and a loop fingerprint agree about
+   * whether two calls are "the same call".
+   */
+  private readonly toolResultCache = new ToolResultDedupCache()
   /**
    * How many media items each running task has posted into the conversation —
    * the per-message cap (see {@link acceptPostedMedia}). Cleared when the task
@@ -733,6 +770,9 @@ export class Orchestrator implements IOrchestrator {
       /** Runaway ceiling (tokens) for one task turn, counting FRESH
        *  (non-cache-read) input + output. 0/absent ⇒ built-in default. */
       taskTokenBudget?: number
+      /** Cumulative ceiling (tokens) for ONE SESSION across all its runs,
+       *  same fresh-input + output accounting. 0/absent ⇒ built-in default. */
+      sessionTokenBudget?: number
       /** Write the post-compaction carryover with the LLM instead of the
        *  deterministic digest. Absent ⇒ enabled (the default). */
       llmCompaction?: boolean
@@ -763,7 +803,24 @@ export class Orchestrator implements IOrchestrator {
      * the agent is free to show as many pictures as the answer needs. Optional —
      * absent ⇒ the shared default.
      */
-    private readonly maxMediaPerMessage?: number
+    private readonly maxMediaPerMessage?: number,
+    /**
+     * Code Mode toggle (persisted `settings.code.codeMode`), read live per
+     * run so flipping it takes effect on the NEXT run without a restart.
+     * Optional — absent ⇒ Code Mode is off unless a run passes
+     * `RunOptions.codeMode` explicitly. The run still gates it to the `code`
+     * workspace, typed (non-live, non-team) runs only.
+     */
+    private readonly getCodeMode?: () => boolean,
+    /**
+     * Pre-cap MCP offered counts for Code Mode's index (see
+     * `McpService.offeredToolCounts`), read live per render so a capped
+     * server's header can say "first 100 of 207 offered". Optional —
+     * absent ⇒ the index lists registered counts only (the pre-fix
+     * behaviour). Resolved lazily through the backend container because
+     * McpService is registered after this Orchestrator is constructed.
+     */
+    private readonly getMcpOfferedCounts?: () => Record<string, number>
   ) {
     this.ledger = new ContextLedger(contextStore ?? null)
     this.context = new ContextAssembler(this.provider, {
@@ -800,7 +857,11 @@ export class Orchestrator implements IOrchestrator {
       getDigestTokenBudget: () => {
         const window = typeof this.provider.contextWindowFor === 'function' ? this.provider.contextWindowFor() : 0
         return digestBudgetFor(window, this.getLimits?.().memoryDigestTokenBudget ?? 0)
-      }
+      },
+      // Code Mode's compact MCP tool index (one line per tool), rendered from
+      // this run's registry projection with a surface-hash cache. Absent in
+      // the assembler when Code Mode is off — the closure is only called then.
+      getMcpToolIndex: (workspace) => this.mcpToolIndexFor(workspace)
     })
   }
 
@@ -980,9 +1041,80 @@ export class Orchestrator implements IOrchestrator {
   }
 
   /**
+   * Code Mode's compact MCP tool index for a workspace, cached by surface
+   * hash. Entries come from the registry's UNGATED projection for the
+   * workspace (`listFor(workspace, undefined, …)`), so workspace scope and
+   * per-tool allow/deny are already enforced — the index can never name a
+   * tool the workspace cannot call.
+   *
+   * CACHE KEY: `${workspace}:${toolSurfaceHash(names)}`, recomputed from the
+   * live registry on every call. A connect/disconnect (which emits
+   * `mcp:tools-changed` and re-registers tools) changes the name set, so the
+   * key changes and the stale rendering is never reused — no separate
+   * invalidation subscription needed. Bounded to 8 entries (oldest evicted)
+   * so a fleet that churns cannot grow the map without bound. Best-effort:
+   * a failure renders '' (prior behaviour — no index block) rather than
+   * breaking the turn.
+   */
+  private mcpIndexCache = new Map<string, string>()
+
+  private mcpToolIndexFor(workspace: WorkspaceId): string {
+    try {
+      const defs = this.tools.listFor(workspace, undefined, undefined, false) as Array<{ function?: { name?: string; description?: string } }>
+      const entries = mcpToolEntriesFromDefs(defs)
+      if (entries.length === 0) return ''
+      const hash = toolSurfaceHash(entries.map((e) => ({ name: e.name, destructive: false })))
+      const offeredCounts = this.getMcpOfferedCounts?.() ?? {}
+      // Per-server schema-token estimate (the creative extra): what each
+      // server's FULL schemas would cost if blanket-loaded, from the defs
+      // already in hand — the index header prints it so the saving Code Mode
+      // makes is visible per server. Engine servers are excluded (never
+      // index-gated, so their estimate would be misleading here).
+      const defsByServer = new Map<string, unknown[]>()
+      for (const d of defs) {
+        const name = d?.function?.name
+        if (typeof name !== 'string' || !name.startsWith('mcp__')) continue
+        const single = mcpSingleToolOf(name)
+        if (!single || ENGINE_MCP_SERVERS.has(single.server)) continue
+        const bucket = defsByServer.get(single.server) ?? []
+        bucket.push(d)
+        defsByServer.set(single.server, bucket)
+      }
+      const schemaTokens: Record<string, number> = {}
+      for (const [server, serverDefs] of defsByServer) {
+        const tokens = estimateToolTokens(serverDefs)
+        if (tokens > 0) schemaTokens[server] = tokens
+      }
+      // The offered counts are part of the key: a reconnect that changes the
+      // offered total without changing the registered names must still
+      // re-render the header (same name-hash staleness rule as descriptions
+      // already had — the key only grows by the small counts map).
+      const key = `${workspace}:${hash}:${JSON.stringify(offeredCounts)}`
+      const cached = this.mcpIndexCache.get(key)
+      if (cached !== undefined) return cached
+      const rendered = renderMcpToolIndex(entries, workspace, { offeredCounts, schemaTokens })
+      this.mcpIndexCache.set(key, rendered)
+      while (this.mcpIndexCache.size > 8) {
+        const oldest = this.mcpIndexCache.keys().next().value
+        if (oldest === undefined) break
+        this.mcpIndexCache.delete(oldest)
+      }
+      return rendered
+    } catch {
+      return ''
+    }
+  }
+
+  /**
    * The tool gate for one run. Ordinary runs never see the live-only tools (task
    * controls, report_progress, ask_parent); a live run sees exactly what its role
    * allows. Applied to the offered catalog AND to execution.
+   *
+   * `load_tools` is offered ONLY to workers, never to the main — by design, not
+   * by omission. The main's allowlist (`MAIN_DIRECT_TOOLS`) is fixed: every tool
+   * outside it is refused at execution, so a load could only ever re-add
+   * `schedule_wake` (already in its base set) while telling the model it had
+   * gained tools it cannot call. Its expansion path is `delegate_task`.
    */
   private toolGateFor(live: LiveRunRef | undefined): (name: string) => boolean {
     const hooks = this.liveHooks
@@ -1048,6 +1180,94 @@ export class Orchestrator implements IOrchestrator {
     const runSessionId = sessionIdForScopeKey(memKey)
     if (runSessionId) this.sessionByTask.set(taskId, runSessionId)
 
+    // ── SESSION TOKEN BUDGET (limits.sessionTokenBudget) ───────────────────
+    // Cumulative fresh-input + output spend for the whole SESSION, across
+    // every run in it — typed turns, live turns, subagent runs charged to
+    // their parent session, resumed runs. SAME accounting as the per-run
+    // TokenBudget (cache reads excluded — only cache writes count as fresh
+    // input); the spent total lives in the ContextLedger entry of the budget
+    // scope and is persisted, so a new run, a resume, or a restart never
+    // resets it — only a new session (different session id) does.
+    //
+    // Identity: a team member charges its PARENT session (parentSessionId /
+    // parentMemKey, set by TeamService); every other run charges its own
+    // session; a run with no session id (bare/channel keys) charges its
+    // scope, which IS its one continuing conversation. The limit is read live
+    // per run, 0 = unlimited (Infinity), exactly like taskTokenBudget.
+    const budgetSessionId = opts.parentSessionId ?? opts.sessionId ?? runSessionId ?? memKey
+    const budgetScope =
+      opts.parentMemKey ??
+      (opts.parentSessionId ? this.ledger.scopeForSession(opts.parentSessionId, workspace) : memKey)
+    const configuredSessionBudget = this.getLimits?.().sessionTokenBudget ?? DEFAULT_SESSION_TOKEN_BUDGET
+    const sessionBudgetLimit = configuredSessionBudget === 0 ? Number.POSITIVE_INFINITY : configuredSessionBudget
+    /** Spent vs budget for this session right now (null when unlimited). Read
+     *  fresh from the ledger on every call so a concurrent run in the same
+     *  session (a member charging its parent) is visible immediately. */
+    const sessionBudgetView = (): { spent: number; budget: number; exhausted: boolean } | null => {
+      if (!Number.isFinite(sessionBudgetLimit)) return null
+      const spent = this.ledger.sessionSpent(budgetScope, budgetSessionId)
+      return { spent, budget: sessionBudgetLimit, exhausted: spent >= sessionBudgetLimit }
+    }
+    const sessionBudgetSummary = (): string => {
+      const v = sessionBudgetView()
+      return v ? `${v.spent.toLocaleString()} / ${v.budget.toLocaleString()} tokens` : 'unlimited'
+    }
+    const sessionBudgetExceeded = (): boolean => sessionBudgetView()?.exhausted === true
+    /** The session-budget fields for the `context_breakdown` event ({} when unlimited). */
+    const sessionBudgetBreakdownFields = (): {
+      sessionTokensSpent?: number
+      sessionTokenBudget?: number
+      sessionBudgetExhausted?: boolean
+    } => {
+      const v = sessionBudgetView()
+      return v ? { sessionTokensSpent: v.spent, sessionTokenBudget: v.budget, sessionBudgetExhausted: v.exhausted } : {}
+    }
+    /**
+     * Warn once at 80% of the CURRENT budget (re-arms if the owner raises it).
+     * Called after every charge and once at run start, so a session that
+     * crossed the line while idle (a member spent it, the budget was lowered)
+     * still warns exactly once instead of on every turn.
+     *
+     * NOT from a member run: its notice would land on the child session's
+     * stream (which the owner is not watching) AND set the warned flag, so
+     * the parent session's next own run would never warn. A member charges
+     * but stays silent — the parent warns once on its next run, and the team
+     * budget's own 80% board/lead warning covers member spend meanwhile.
+     */
+    const maybeWarnSessionBudget80 = (): void => {
+      if (opts.parentSessionId) return
+      const v = sessionBudgetView()
+      if (!v || v.exhausted || v.spent < v.budget * 0.8) return
+      if (this.ledger.sessionWarnedFor(budgetScope, v.budget)) return
+      this.ledger.markSessionWarned(budgetScope, v.budget)
+      this.ledger.persist(budgetScope, budgetSessionId)
+      this.emit({
+        type: 'notice',
+        taskId,
+        workspace,
+        text:
+          `Session token budget 80% used: ${v.spent.toLocaleString()} / ${v.budget.toLocaleString()} tokens spent in this session. ` +
+          'New runs will be refused once it is spent — start a new session to continue, or raise limits.sessionTokenBudget in settings.json.',
+        level: 'warn'
+      })
+    }
+    /**
+     * Charge one turn's usage to the session budget — fresh input only +
+     * output, at the SAME call site and with the SAME formula as the per-run
+     * TokenBudget. Persists on the exhaustion transition (the loop-top /
+     * pre-tool checks stop the run from the persisted total); the 80% path
+     * persists inside the warning itself. The compaction summarizer's spend
+     * is NOT charged here — same as the per-run budget, which never sees it
+     * (it is emitted as a detached `usage` event); it still lands in
+     * SessionService's raw per-session usage totals.
+     */
+    const chargeSessionBudget = (freshInput: number, output: number): void => {
+      this.ledger.chargeSessionBudget(budgetScope, budgetSessionId, freshInput, output)
+      if (!Number.isFinite(sessionBudgetLimit)) return
+      if (sessionBudgetExceeded()) this.ledger.persist(budgetScope, budgetSessionId)
+      else maybeWarnSessionBudget80()
+    }
+
     // Advance this conversation's run counter and unload tool groups it has
     // stopped using. Must run BEFORE the context assembly below, because the
     // context breakdown reports the tool cost of the very set this decides.
@@ -1061,6 +1281,14 @@ export class Orchestrator implements IOrchestrator {
       }
       set.set('team', this.toolRuns.get(memKey) ?? 1)
     }
+
+    // CODE MODE: code workspace, typed run, owner-enabled — either per-run
+    // (`opts.codeMode`) or the persisted `settings.code.codeMode` toggle.
+    // Never auto-enabled by keyword, never for live runs (their prompt comes
+    // from the live runtime) or team members (lean subagent stack). Off ⇒
+    // every path below behaves exactly as before.
+    const codeMode =
+      workspace === 'code' && !live && !teamBlock && (opts.codeMode ?? this.getCodeMode?.() ?? false)
 
     // Voice/island turns fit a tighter per-turn history budget (inside the
     // context engine) to lower time-to-first-token, and log first-token latency.
@@ -1104,6 +1332,32 @@ export class Orchestrator implements IOrchestrator {
       ...(opts.ephemeralPrompt ? { hidden: true } : {})
     })
 
+    // SESSION BUDGET — refuse to START a run in a spent session, before any
+    // assembly or compaction work (a compaction cycle could otherwise spend
+    // an LLM summary on a session that cannot run). The `started` event above
+    // already went out, so the turn appears in the timeline and ends at once
+    // with `context_exhausted` — the same classification as the per-run
+    // exhaustion, so existing handling applies. The refusal is derived from
+    // the persisted spent total, so it survives resume and restart until the
+    // owner starts a new session or raises the limit.
+    if (sessionBudgetExceeded()) {
+      this.emit({
+        type: 'notice',
+        taskId,
+        workspace,
+        text:
+          `Session token budget exhausted (${sessionBudgetSummary()}). This session cannot run any more turns — ` +
+          'start a new session to continue, or raise limits.sessionTokenBudget in settings.json.',
+        level: 'warn'
+      })
+      this.ledger.persist(budgetScope, budgetSessionId)
+      this.finish(taskId, workspace, 'context_exhausted')
+      return
+    }
+    // Already past 80% when this run starts — warn once now (the mid-run
+    // crossing is caught by chargeSessionBudget instead).
+    maybeWarnSessionBudget80()
+
     // Assemble the system prompt + volatile memory blocks and run the per-turn
     // compaction seam. The context engine owns context budgeting (the shared
     // volatile-block cap + the history-fit); the Orchestrator keeps the bus +
@@ -1138,11 +1392,16 @@ export class Orchestrator implements IOrchestrator {
       !opts.ephemeralPrompt &&
       isTrivialTurn(cleanPrompt) &&
       (this.memory?.recall(memKey)?.length ?? 0) <= 1
-    let turnTools = this.measureTurnTools(workspace, memKey, voiceTurn, live, toolAllowed, trivialFreshForReserve, ownerPrivileged)
+    let turnTools = this.measureTurnTools(workspace, memKey, voiceTurn, live, toolAllowed, trivialFreshForReserve, ownerPrivileged, codeMode, Boolean(teamBlock))
     const refreshTurnTools = () => {
-      turnTools = this.measureTurnTools(workspace, memKey, voiceTurn, live, toolAllowed, trivialFreshForReserve, ownerPrivileged)
+      turnTools = this.measureTurnTools(workspace, memKey, voiceTurn, live, toolAllowed, trivialFreshForReserve, ownerPrivileged, codeMode, Boolean(teamBlock))
       return turnTools
     }
+    // Lazy groups this workspace can actually load — the same set the
+    // `load_tools` menu is built from (see loadableGroupsFor). The system
+    // prompt's group list is filtered to exactly these, so the prompt and the
+    // menu agree.
+    const lazyGroups = this.loadableGroupsFor(workspace, ownerPrivileged, toolAllowed)
     // One assembly input for the turn start AND for any forced re-assembly later
     // in the run (mid-run compaction, provider overflow) — always measures fresh
     // active tool schemas so mid-run `load_tools` and compaction releases stay exact.
@@ -1176,6 +1435,8 @@ export class Orchestrator implements IOrchestrator {
         ...(teamBlock ? { teamBlock } : {}),
         ...(teamDirs ? { agentDirs: teamDirs } : {}),
         ...(isCollabMode ? { collabMode: true } : {}),
+        ...(codeMode ? { codeMode: true } : {}),
+        ...(lazyGroups ? { lazyGroups } : {}),
         signal
       })
     }
@@ -1274,7 +1535,7 @@ export class Orchestrator implements IOrchestrator {
           const src = sourceOf(d)
           toolSources[src] = (toolSources[src] ?? 0) + estimateToolTokens([d])
         }
-        const activeGroups = this.activeGroupsFor(memKey, voiceTurn, live)
+        const activeGroups = this.activeGroupsFor(memKey, voiceTurn, live, Boolean(teamBlock))
         this.emit({
           type: 'context_breakdown',
           taskId,
@@ -1283,9 +1544,15 @@ export class Orchestrator implements IOrchestrator {
           memory: ctx.breakdown.memory,
           skills: ctx.breakdown.skills,
           tools: turnTools.reserve,
+          // How many tool schemas this turn actually offered — the count the
+          // meter's `tools` token figure is built from. Emitted for EVERY run
+          // (typed, live-main, live-worker, team member) on the same event, so
+          // a live-main or member run that somehow re-acquired the full
+          // catalog shows up here exactly where a typed run's would.
+          toolCount: turnTools.defs.length,
           mcp: estimateToolTokens(turnTools.defs.filter(isMcpDef)),
           toolSources,
-          activeGroups: activeGroups ? [...activeGroups] : [],
+          activeGroups: [...activeGroups],
           contextWindow: ctx.contextWindow,
           compactionThreshold: ctx.compactionThreshold,
           // The LIVE history (what the request carries), not the durable
@@ -1296,7 +1563,12 @@ export class Orchestrator implements IOrchestrator {
           // The effective capacity the live-context bar fills toward (window −
           // reserved output − safety margin). Emitted so the renderer divides by
           // the same number the 85% trigger is a fraction of.
-          usableContext: ctx.usableContext
+          usableContext: ctx.usableContext,
+          // The session's cumulative token spend vs its budget
+          // (limits.sessionTokenBudget) — same shape as the other breakdown
+          // figures, so the meter can show spent vs budget next to the
+          // live-context bar. Absent when the budget is unlimited.
+          ...sessionBudgetBreakdownFields()
         })
       } catch (err) {
         log.warn('context breakdown failed', err)
@@ -1310,6 +1582,10 @@ export class Orchestrator implements IOrchestrator {
     // last step actually sent (a `load_tools` mid-run widens it).
     let stepToolTokens = turnTools.reserve
     const measureContext = (): ContextState => {
+      // The session's cumulative spend vs its budget, read from the BUDGET
+      // scope (a member run's own scope never holds it — the parent's does),
+      // so the meter's hydrate carries spent vs budget for this session.
+      const budgetView = sessionBudgetView()
       const state = this.ledger.measure(
         memKey,
         {
@@ -1324,7 +1600,8 @@ export class Orchestrator implements IOrchestrator {
           contextWindow: ctx.contextWindow,
           compactionThreshold: ctx.compactionThreshold
         },
-        opts.sessionId
+        opts.sessionId,
+        budgetView ? { spent: budgetView.spent, budget: budgetView.budget } : undefined
       )
       this.emit({ type: 'context_state', taskId, ...state })
       return state
@@ -1352,6 +1629,15 @@ export class Orchestrator implements IOrchestrator {
     // memory window + the system prefix. Rebuilding after a context-exhaustion
     // compaction lets a resumed attempt run with a smaller, still-coherent
     // context rather than the oversized one that stopped.
+    // The CURRENT turn's prompt turn — the last message of the rebuilt request
+    // (the withTurnPrompt-substituted turn, or the appended prompt turn). The
+    // per-step history windowing pins it, so a long run never windows out the
+    // request it is answering. Re-captured on every rebuild: a rebuild returns
+    // new message objects, so a reference captured once would go stale. Only a
+    // real user turn is pinned — when the display text matched nothing (a
+    // relayed/internal run whose prompt never entered history) the last message
+    // may be an assistant turn, and pinning that would pin the wrong turn.
+    let currentPromptTurn: ChatMessage | undefined
     const rebuildMessages = (): ChatMessage[] => {
       // Durable memory holds the COMPACT results (images stripped, by design), so
       // restore the newest retained frame before handing the history back — a
@@ -1367,9 +1653,22 @@ export class Orchestrator implements IOrchestrator {
       // the counter has to follow it down (that is what makes the meter step
       // back after a fold instead of keeping the pre-compaction peak).
       liveHistoryTokens = [...tail, ...promptTurn].reduce((n, m) => n + estimateMessageTokens(m), 0)
-      return [...systemMessages, ...tail, ...promptTurn]
+      const built = [...systemMessages, ...tail, ...promptTurn]
+      const last = built[built.length - 1]
+      currentPromptTurn = last?.role === 'user' ? last : undefined
+      return built
     }
     let messages: ChatMessage[] = rebuildMessages()
+
+    // Probe 2 — INTENT PRESERVED ACROSS RETRY. An auto-resume rebuilds the request
+    // from durable memory (compacted on context exhaustion). Freeze the owner's
+    // original intent BEFORE any tool can mutate state, then verify every rebuilt
+    // request still carries it: a retry must replay the original intent, not the
+    // mutated partial state a failed/aborted tool left behind.
+    const originalIntent = prompt.trim()
+    const intentPreservedAcrossRetry = (candidate: ChatMessage[]): boolean =>
+      !originalIntent ||
+      candidate.some((m) => m.role === 'user' && typeof m.content === 'string' && m.content.includes(originalIntent))
 
     // Debug capture: full turn-start context (system prompt, tool schemas,
     // per-block memory + token breakdown) — the orchestrator half of the
@@ -1487,6 +1786,10 @@ export class Orchestrator implements IOrchestrator {
       // Write the ledger through ONCE per run (not per step): the reading a
       // restored session's gauge hydrates from is the one it ended the run on.
       this.ledger.persist(memKey, opts.sessionId)
+      // The session budget may live on ANOTHER scope's entry — a member run
+      // charges its parent session's record — so persist that entry too, or
+      // the spend this run charged would be lost on restart.
+      if (budgetScope !== memKey) this.ledger.persist(budgetScope, budgetSessionId)
       return this.finish(taskId, workspace, reason)
     }
 
@@ -1645,6 +1948,24 @@ export class Orchestrator implements IOrchestrator {
           return 'context_exhausted'
         }
 
+        // Session budget enforcement: same classification as the per-run
+        // ceiling (`context_exhausted`), checked at the same loop-top point —
+        // so a session that went over budget while this run was between steps
+        // (a member charging its parent, a concurrent run) stops here, and a
+        // run that STARTS spent never reaches this point at all (the early
+        // gate in run() refuses it before assembly).
+        if (sessionBudgetExceeded()) {
+          this.emit({
+            type: 'notice',
+            taskId,
+            workspace,
+            text: `Session token budget exhausted (${sessionBudgetSummary()}). Stopping run.`,
+            level: 'warn'
+          })
+          errors.push({ tool: '', message: `session token budget exhausted: ${sessionBudgetSummary()}` })
+          return 'context_exhausted'
+        }
+
         steps++
 
         // LIVE: instructions that arrived while this run was working (a background
@@ -1714,10 +2035,48 @@ export class Orchestrator implements IOrchestrator {
           }
         }
 
+        // PER-STEP HISTORY WINDOWING (audit O-01). Step 0 sends the full
+        // context exactly as today. From step 1 on, the request carries a
+        // VERIFIED TAIL — the current prompt plus the most recent turns,
+        // verbatim — instead of the whole transcript, with the windowed-out
+        // turns named in a CONTEXT NOTICE on the first history turn (see
+        // windowHistoryForStep). Only THIS step's request is trimmed: the live
+        // `messages` array and durable memory keep the full history, so the
+        // next turn — and any rebuild after a compaction or resume — still
+        // sees it all. The system prompt (digest, Code Mode index) and the
+        // tool catalog are never windowed. `streamTurn` measures what it is
+        // handed, so the ledger calibration and the fresh-input budget charge
+        // follow the windowed request, not the full history.
+        //
+        // WHATSAPP COMPACTION-ONLY CONTEXT: a NON-PRIVILEGED WhatsApp run
+        // never windows. Nothing except compaction may shrink its context, so
+        // step 1+ keeps the full durable history. This is the safer variant of
+        // the guard, not a pure bypass: a run that grows past the threshold is
+        // shrunk by COMPACTION, not by dropping — the turn-start seam fires at
+        // 85% of usable, the mid-run check below re-compacts between steps,
+        // and a request that still does not fit is rejected by the provider as
+        // a context overflow, which auto-resumes through compaction (plus the
+        // wire fitter's `preserveHistory` refusal — see `streamTurn`). An
+        // unbounded context cannot silently overflow the provider window: the
+        // overflow is a loud, recoverable stop, never a quiet trim. The
+        // owner-privileged wa-master is an owner turn and keeps normal
+        // windowing behaviour.
+        const whatsappKeepsFullHistory = workspace === 'whatsapp' && !ownerPrivileged
+        const windowed =
+          step === 0 || whatsappKeepsFullHistory ? null : windowHistoryForStep(messages, currentPromptTurn)
+        if (windowed?.windowed) {
+          log.debug('per-step history windowed', {
+            taskId,
+            workspace,
+            step,
+            windowedTurns: windowed.windowedTurns,
+            tailTokens: windowed.tailTokens
+          })
+        }
         const turn = await this.streamTurn(
           taskId,
           workspace,
-          messages,
+          windowed ? windowed.messages : messages,
           signal,
           noVision,
           voiceTurn ? markFirstToken : undefined,
@@ -1742,13 +2101,15 @@ export class Orchestrator implements IOrchestrator {
           !live && ctx.minimalTools,
           // Lazy tool groups active for this conversation. Read FRESH each step so
           // a `load_tools` call mid-task widens the very next step's catalog.
-          // Typed turns start CORE-only; voice/island start from browser+desktop.
-          this.activeGroupsFor(memKey, voiceTurn, live),
+          // Typed turns start CORE-only; voice/island start from browser+desktop;
+          // the live main from LIVE_MAIN_GROUPS; team members CORE-only.
+          this.activeGroupsFor(memKey, voiceTurn, live, Boolean(teamBlock)),
           toolAllowed,
           // A background task can wait on a slow model; nobody is waiting on this
           // one request, and giving up throws the task's progress away.
           live?.role === 'worker' ? WORKER_CALL_OPTIONS : undefined,
-          ownerPrivileged
+          ownerPrivileged,
+          codeMode
         )
 
         // --- Hardening: accumulate token usage for budget enforcement ---
@@ -1756,7 +2117,12 @@ export class Orchestrator implements IOrchestrator {
         // same prefix is re-sent every step and reported as input, but it costs a
         // fraction of fresh tokens — counting it full-weight tripped the ceiling
         // long before real consumption warranted it.
-        tokenBudget.add(Math.max(0, turn.tokenUsage.input - turn.tokenUsage.cached), turn.tokenUsage.output)
+        const freshInput = Math.max(0, turn.tokenUsage.input - turn.tokenUsage.cached)
+        tokenBudget.add(freshInput, turn.tokenUsage.output)
+        // Session budget: the SAME fresh-input + output charge (same value, same
+        // call site), accumulated across every run of the session — the per-run
+        // budget above resets with each run; this one does not.
+        chargeSessionBudget(freshInput, turn.tokenUsage.output)
         // Record the wire's REAL input of the LAST request this step made (not the
         // per-step sum: a provider-side retry can report twice) — the overflow
         // backstop's reading — and feed the ledger's calibration with it against
@@ -1997,6 +2363,21 @@ export class Orchestrator implements IOrchestrator {
           return 'context_exhausted'
         }
 
+        // Session budget, pre-tool check: the turn just charged may have spent
+        // the session — stop BEFORE executing its tools, same as above.
+        if (sessionBudgetExceeded()) {
+          this.emit({
+            type: 'notice',
+            taskId,
+            workspace,
+            text: `Session token budget exhausted (${sessionBudgetSummary()}). Stopping before tool execution.`,
+            level: 'warn'
+          })
+          errors.push({ tool: '', message: `session token budget exhausted: ${sessionBudgetSummary()}` })
+          if (unsealed) unsealed.note = `the session token budget was exhausted (${sessionBudgetSummary()})`
+          return 'context_exhausted'
+        }
+
         // Execute each requested tool, pairing every result back to its call by
         // tool_use id. Consecutive PARALLEL-SAFE reads (read_file, grep, web,
         // artifact reads) run CONCURRENTLY; mutations, approval-gated tools, and
@@ -2033,11 +2414,19 @@ export class Orchestrator implements IOrchestrator {
           }
           let result: ToolResult
           try {
-            result = await this.handleToolCall(taskId, workspace, call, signal, memKey, live, toolAllowed, opts.ownerRelay, voiceTurn)
+            result = await this.handleToolCall(taskId, workspace, call, signal, memKey, live, toolAllowed, opts.ownerRelay, voiceTurn, steps)
           } catch (err) {
             result = { text: `Tool ${call.name} threw: ${errorMessage(err)}`, isError: true }
           }
-          loopVerdicts[idx]?.settle(result.text, result.isError === true)
+          // Settle with the dedup marker STRIPPED: a dedup hit's text carries
+          // the "[cached result from step N]" line, which would fingerprint
+          // differently from the original execution's result and read to the
+          // detector as progress — delaying the loop guard by one repetition.
+          // Stripped, the hit fingerprints byte-identically to the original,
+          // so the detector judges it exactly like a re-execution returning
+          // the same result (no progress), and a real loop is caught at the
+          // same threshold as without dedup.
+          loopVerdicts[idx]?.settle(stripDedupMarker(result.text), result.isError === true)
           // OBSERVE-BEFORE-ASSERT at the loop seam (probe 2 — effectObserved).
           // The registry already enforced each tool's `readBack`; this is the
           // second half: success is only RECORDED when the run is still alive
@@ -2331,6 +2720,21 @@ export class Orchestrator implements IOrchestrator {
         })
         break
       }
+      // Same for the SESSION budget: a resume re-enters the same session, whose
+      // spent total did not shrink — it would hit the loop-top session check
+      // on its first step and return immediately. A new run in this session is
+      // refused outright (the early gate in run()); only a new session, or a
+      // raised limits.sessionTokenBudget, un-blocks it.
+      if (sessionBudgetExceeded()) {
+        this.emit({
+          type: 'notice',
+          taskId,
+          workspace,
+          text: `Not auto-resuming: the session's token budget is spent (${sessionBudgetSummary()}).`,
+          level: 'warn'
+        })
+        break
+      }
       resumeAttempt++
       // Re-derive the request from durable memory before every recoverable
       // resume — not just context-exhaustion. Two distinct reasons:
@@ -2355,6 +2759,20 @@ export class Orchestrator implements IOrchestrator {
         // folded ended up in neither the request nor the model's view of the digest.
         if (reason === 'context_exhausted') await recompact('context_exhausted')
         else messages = rebuildMessages()
+      }
+      // Guard the rebuilt request before handing it to the retry. If folding or
+      // an unbalanced history dropped the original turn, restore it as the tail
+      // user message instead of letting the retry act on partial state.
+      if (!intentPreservedAcrossRetry(messages)) {
+        log.warn('rebuilt request lost the original turn intent; restoring before retry', { taskId, workspace })
+        messages = [...messages, { role: 'user', content: originalIntent }]
+        this.emit({
+          type: 'notice',
+          taskId,
+          workspace,
+          text: 'Restored the original request before retry — the rebuilt context had lost it.',
+          level: 'warn'
+        })
       }
       this.emit({
         type: 'notice',
@@ -2398,13 +2816,17 @@ export class Orchestrator implements IOrchestrator {
      *  to {@link MINIMAL_TOOL_NAMES} — files, shell, search, and `load_tools`. */
     minimalTools = false,
     /** Lazy tool groups activated for this conversation. Undefined ⇒ full catalog
-     *  (subagents/tests); a set ⇒ CORE tools plus only the activated groups. */
+     *  (tests / direct callers enumerating the catalog only — no production run
+     *  passes undefined; see activeGroupsFor). A set ⇒ CORE tools plus only the
+     *  activated groups. */
     activeGroups?: ReadonlySet<string>,
     /** The run's tool gate (live role policy; hides live-only tools elsewhere). */
     toolAllowed?: (name: string) => boolean,
     /** Per-call provider options (a background task's `patience`). Omitted ⇒ defaults. */
     callOpts?: ProviderCallOptions,
-    ownerPrivileged = false
+    ownerPrivileged = false,
+    /** Code Mode: blanket `mcp` never floods this step's catalog (see offeredToolDefs). */
+    codeMode = false
   ): Promise<{
     text: string
     reasoning: string
@@ -2437,7 +2859,7 @@ export class Orchestrator implements IOrchestrator {
     // trivial fresh greeting does, so it is checked first and wins when both
     // apply; either way any explicitly-activated group survives (applyToolTier).
     const tier = minimalTools ? MINIMAL_TOOL_NAMES : coreToolsOnly ? CORE_TOOL_NAMES : null
-    const toolDefs = this.offeredToolDefs(workspace, activeGroups, { noVision, tier, allow: toolAllowed, ownerPrivileged })
+    const toolDefs = this.offeredToolDefs(workspace, activeGroups, { noVision, tier, allow: toolAllowed, ownerPrivileged, codeMode })
     if (tier) {
       log.debug(minimalTools ? 'small model window — minimal tools (+ any active group)' : 'trivial/compact turn — core tools (+ any active group)', {
         taskId,
@@ -2493,7 +2915,20 @@ export class Orchestrator implements IOrchestrator {
     let usageModel: string | undefined
     let upstreamTruncated = false
 
-    const labeledOpts: ProviderCallOptions = { ...callOpts, workspace, taskId }
+    // WHATSAPP COMPACTION-ONLY CONTEXT: a non-privileged WhatsApp run tells
+    // the provider layer (via the call options) never to shrink its context
+    // at the wire — `preserveHistory` refuses the fitter's oldest-turn drop
+    // (the overflow/compaction path handles an oversized request instead) and
+    // `keepAllImages` keeps the live turn's media. The owner-privileged
+    // wa-master is an owner turn and keeps the historical wire behaviour.
+    const labeledOpts: ProviderCallOptions = {
+      ...callOpts,
+      workspace,
+      taskId,
+      ...(workspace === 'whatsapp' && !ownerPrivileged
+        ? { preserveHistory: true, keepAllImages: true }
+        : {})
+    }
     let requestedModel: string | undefined = labeledOpts.model
     let servedModel: string | undefined
     let dropPercent: number | undefined
@@ -2829,16 +3264,25 @@ export class Orchestrator implements IOrchestrator {
   }
 
   /**
-   * The lazy tool groups to offer this turn.
+   * The lazy tool groups to offer this turn ({@link activeGroupsFor}).
    *
    * Typed turns start CORE-only and widen through `load_tools`. Voice/island
    * start from {@link VOICE_DEFAULT_GROUPS} (browser + desktop) UNIONED with
    * whatever the conversation has since activated — so a spoken turn keeps its
    * device-control tools without a load round-trip, but no longer pays for the
-   * video/document/MCP catalogs it can never use.
+   * video/document/MCP catalogs it can never use. The live MAIN assistant
+   * starts from {@link LIVE_MAIN_GROUPS} (its allowlist's only lazy group,
+   * `extras`, for `schedule_wake`) and team members from
+   * {@link MEMBER_INITIAL_GROUPS} (CORE-only) — both unioned with whatever
+   * the conversation has since activated.
    *
-   * Never returns `undefined`: that value disables gating entirely and is now
-   * reserved for subagents (which hold their own allowlist) and tests.
+   * Never returns `undefined`: that value disables gating entirely (full
+   * catalog) and is now reserved for catalog enumeration and tests only.
+   * The live main used to be the one production caller that received it;
+   * its catalog was already narrowed by the role gate (`mainMayUse`), so
+   * the bypass bought nothing and hid the real rule. Members never
+   * received it — a member run always went through the per-memKey map and
+   * started CORE-only; the old comments claiming otherwise were stale.
    */
   /**
    * The tool schemas this turn will send, plus their token cost.
@@ -2868,11 +3312,13 @@ export class Orchestrator implements IOrchestrator {
     live?: LiveRunRef,
     toolAllowed?: (name: string) => boolean,
     trivialFresh = false,
-    ownerPrivileged = false
+    ownerPrivileged = false,
+    codeMode = false,
+    isTeamMember = false
   ): { defs: unknown[]; reserve: number } {
     try {
       const window = typeof this.provider.contextWindowFor === 'function' ? this.provider.contextWindowFor() : 0
-      const groups = this.activeGroupsFor(memKey, voiceTurn, live)
+      const groups = this.activeGroupsFor(memKey, voiceTurn, live, isTeamMember)
       const tier = live
         ? null
         : needsMinimalTools(window)
@@ -2881,7 +3327,7 @@ export class Orchestrator implements IOrchestrator {
             ? CORE_TOOL_NAMES
             : null
       const noVision = typeof this.provider.modelVision === 'function' && this.provider.modelVision() === 'no'
-      const defs = this.offeredToolDefs(workspace, groups, { noVision, tier, allow: toolAllowed, ownerPrivileged })
+      const defs = this.offeredToolDefs(workspace, groups, { noVision, tier, allow: toolAllowed, ownerPrivileged, codeMode })
       return { defs, reserve: estimateToolTokens(defs) }
     } catch (err) {
       log.warn('tool reserve measurement failed', err)
@@ -2889,16 +3335,76 @@ export class Orchestrator implements IOrchestrator {
     }
   }
 
+  /**
+   * The lazy tool groups this workspace can actually LOAD, for the system
+   * prompt's group list — the same projection `offeredToolDefs` builds the
+   * `load_tools` menu from: the registry enumeration for the workspace
+   * (`listFor` with `undefined`), filtered by the run's tool gate, reduced
+   * with `groupsPresent`. So the prompt and the menu can never disagree about
+   * which groups exist here (e.g. WhatsApp: no browser/computer/team).
+   * Best-effort: a failure returns undefined and the prompt falls back to the
+   * full list rather than failing the turn.
+   */
+  private loadableGroupsFor(
+    workspace: WorkspaceId,
+    ownerPrivileged: boolean,
+    allow: (name: string) => boolean
+  ): LazyGroupId[] | undefined {
+    try {
+      const catalog = (this.tools.listFor(workspace, undefined, this.partitionedServers(), ownerPrivileged) as Array<{ function?: { name?: string } }>)
+        .filter((d) => allow(toolName(d)))
+      return groupsPresent(catalog.map(toolName))
+    } catch (err) {
+      log.warn('loadable groups lookup failed, prompt will list all groups', err)
+      return undefined
+    }
+  }
+
   private offeredToolDefs(
     workspace: WorkspaceId,
     activeGroups: ReadonlySet<string> | undefined,
-    opts: { noVision: boolean; tier: ReadonlySet<string> | null; allow?: (name: string) => boolean; ownerPrivileged?: boolean }
+    opts: { noVision: boolean; tier: ReadonlySet<string> | null; allow?: (name: string) => boolean; ownerPrivileged?: boolean; codeMode?: boolean }
   ): unknown[] {
     const allow = opts.allow ?? ((name: string) => !isLiveOnlyTool(name))
     const partitioned = this.partitionedServers()
     const gated = (this.tools.listFor(workspace, activeGroups, partitioned, opts.ownerPrivileged) as Array<{ function?: { name?: string } }>).filter((d) => allow(toolName(d)))
     let defs = gated.filter((d) => !(opts.noVision && toolName(d).endsWith('_screenshot')))
+    // CODE MODE: a blanket `mcp` load never floods the catalog. An MCP tool
+    // is offered only when it is exempt (an engine server's tool, which loads
+    // through its own browser/computer/video group as today, or a
+    // workspace-core tool such as `mcp__whatsapp__*` on whatsapp) or when the
+    // conversation holds an EXPLICIT selector for it — a whole server, one
+    // domain, or one single tool. The compact index + `find_mcp_tools` are
+    // what name those selectors; without one, the tool stays unloaded rather
+    // than silently present. Non-MCP tools are unaffected, and when Code Mode
+    // is off this block runs not at all.
+    if (opts.codeMode) {
+      defs = defs.filter((d) => {
+        const name = toolName(d)
+        if (!name.startsWith('mcp__')) return true
+        if (isWorkspaceCoreTool(name, workspace)) return true
+        const sel = mcpSelectorOf(name)
+        if (sel && ENGINE_MCP_SERVERS.has(sel.server)) return true
+        // Unreachable from run(): activeGroupsFor never returns undefined, so
+        // a Code Mode run always has an explicit set here. Kept so a direct
+        // or test caller enumerating the full catalog keeps prior behaviour
+        // instead of silently dropping every MCP tool.
+        if (activeGroups === undefined) return true
+        const local = mcpToolLocalName(name)
+        for (const g of activeGroups) {
+          if (sel && (g === `mcp:${sel.server}` || g === `mcp:${sel.server}:${sel.domain}`)) return true
+          if (sel && local !== undefined && g.toLowerCase() === `mcp:${sel.server}:${sel.domain}:${local}`.toLowerCase()) return true
+        }
+        return false
+      })
+    }
     if (defs.some((d) => toolName(d) === LOAD_TOOLS_NAME)) {
+      // The menu is built from the FULL catalog enumeration — this listFor
+      // with `undefined` names every group/selector the workspace CAN load;
+      // it is not an offered set (only the `defs` above are offered, and
+      // those went through the run's explicit activeGroups). `activeGroups`
+      // itself is never undefined from run() anymore; the ternary only
+      // matters for direct/test callers.
       const catalog = activeGroups === undefined ? gated : (this.tools.listFor(workspace, undefined, partitioned, opts.ownerPrivileged) as Array<{ function?: { name?: string } }>).filter((d) => allow(toolName(d)))
       const catalogNames = catalog.map(toolName)
       const present = groupsPresent(catalogNames)
@@ -2943,16 +3449,45 @@ export class Orchestrator implements IOrchestrator {
     }
   }
 
-  private activeGroupsFor(memKey: string, voiceTurn: boolean, liveRun?: LiveRunRef): ReadonlySet<string> | undefined {
-    // The live MAIN assistant has a fixed allowlist (its memory tools live in the
-    // `extras` group, and it must never load a device group), so its catalog is
-    // ungated here and narrowed entirely by the tool gate.
-    if (liveRun?.role === 'main') return undefined
+  /**
+   * The lazy tool groups to offer this turn. ALWAYS returns an explicit set —
+   * never `undefined`, which disables gating entirely (full catalog) and is
+   * now reserved for catalog enumeration and tests only. Every production
+   * run — typed, voice, live-main, live-worker, team member — gets a named
+   * base set unioned with whatever this conversation has since activated
+   * through `load_tools`.
+   */
+  private activeGroupsFor(
+    memKey: string,
+    voiceTurn: boolean,
+    liveRun?: LiveRunRef,
+    isTeamMember = false
+  ): ReadonlySet<string> {
     const activated = this.toolGroups.get(memKey)
-    const live: ReadonlySet<string> = activated && activated.size > 0 ? new Set(activated.keys()) : NO_TOOL_GROUPS
-    if (!voiceTurn || liveRun) return live
-    if (live.size === 0) return VOICE_DEFAULT_GROUPS
-    return new Set<string>([...VOICE_DEFAULT_GROUPS, ...live])
+    const activatedSet: ReadonlySet<string> =
+      activated && activated.size > 0 ? new Set(activated.keys()) : NO_TOOL_GROUPS
+    // Live MAIN: base set is LIVE_MAIN_GROUPS — the only lazy group its
+    // fixed allowlist (`MAIN_DIRECT_TOOLS`) needs (`extras`, for
+    // `schedule_wake`); every other direct tool is CORE. Unioned with
+    // anything this conversation activated, so a `load_tools` activation is
+    // honoured rather than silently dropped. The role gate (`mainMayUse`)
+    // still refuses every tool outside the allowlist at offer AND execution,
+    // so the union can never widen what the main may actually call.
+    if (liveRun?.role === 'main') {
+      return activatedSet.size === 0
+        ? LIVE_MAIN_GROUPS
+        : new Set<string>([...LIVE_MAIN_GROUPS, ...activatedSet])
+    }
+    // Team member: CORE-only at start (MEMBER_INITIAL_GROUPS), widened only
+    // through `load_tools` on its own memKey — the same path as a typed turn.
+    if (isTeamMember) {
+      return activatedSet.size === 0
+        ? MEMBER_INITIAL_GROUPS
+        : new Set<string>([...MEMBER_INITIAL_GROUPS, ...activatedSet])
+    }
+    if (!voiceTurn || liveRun) return activatedSet
+    if (activatedSet.size === 0) return VOICE_DEFAULT_GROUPS
+    return new Set<string>([...VOICE_DEFAULT_GROUPS, ...activatedSet])
   }
 
   /**
@@ -3037,6 +3572,13 @@ export class Orchestrator implements IOrchestrator {
         if (key === `mcp:${sel.server}` || key === `mcp:${sel.server}:${sel.domain}`) {
           groups.set(key, run)
         }
+        // A single-tool selector (`mcp:<server>:<domain>:<tool>`) stays warm
+        // while its one tool is used, exactly like a domain selector — without
+        // this it would expire after idle runs even mid-task.
+        const local = mcpToolLocalName(toolName)
+        if (local !== undefined && key.toLowerCase() === `mcp:${sel.server}:${sel.domain}:${local}`.toLowerCase()) {
+          groups.set(key, run)
+        }
       }
     }
   }
@@ -3083,7 +3625,19 @@ export class Orchestrator implements IOrchestrator {
           return nowVisible.filter((d) => toolGroupOf(d.function?.name ?? '') === g).length
         }
         if (g.startsWith('mcp:')) {
-          const [, server, domain] = g.split(':')
+          const parts = g.split(':')
+          const [, server, domain, tool] = parts
+          // Single-tool selector (`mcp:<server>:<domain>:<tool>`, Code Mode):
+          // counts EXACTLY that one tool, never the whole domain. Compared
+          // case-insensitively — `normalizeGroups` lowercases selectors while
+          // registered tool names keep their server-supplied case.
+          if (parts.length === 4 && tool !== undefined) {
+            return nowVisible.filter((d) => {
+              const name = d.function?.name ?? ''
+              const sel = mcpSelectorOf(name)
+              return !!sel && sel.server === server && sel.domain === domain && (mcpToolLocalName(name) ?? '').toLowerCase() === tool.toLowerCase()
+            }).length
+          }
           return nowVisible.filter((d) => {
             const sel = mcpSelectorOf(d.function?.name ?? '')
             return !!sel && sel.server === server && (!domain || sel.domain === domain)
@@ -3135,10 +3689,14 @@ export class Orchestrator implements IOrchestrator {
       parts.push('No MCP server is connected for this workspace at all.')
     }
     const missing = selectors.filter((selector) => {
-      const [, server, domain] = selector.split(':')
+      const parts = selector.split(':')
+      const [, server, domain, tool] = parts
       return !catalogNames.some((name) => {
         const sel = mcpSelectorOf(name)
-        return sel !== undefined && sel.server === server && (!domain || sel.domain === domain)
+        if (sel === undefined || sel.server !== server || (domain && sel.domain !== domain)) return false
+        // Single-tool selector: the server/domain must also hold THAT tool.
+        if (parts.length === 4 && tool !== undefined) return (mcpToolLocalName(name) ?? '').toLowerCase() === tool.toLowerCase()
+        return true
       })
     })
     if (missing.length > 0) {
@@ -3206,7 +3764,13 @@ export class Orchestrator implements IOrchestrator {
     live?: LiveRunRef,
     toolAllowed: (name: string) => boolean = (name) => !isLiveOnlyTool(name),
     ownerRelay = false,
-    voiceTurn = false
+    voiceTurn = false,
+    /** The run's current step (1-based `steps` in the ReAct loop). Injected as
+     *  `__step` so the file tools' per-run read cache can name the step that
+     *  read a file, and so a dedup hit can name the step that ran the call.
+     *  Absent for direct callers — both caches treat it as "unknown step" and
+     *  fail safe (the read cache does not record without it). */
+    step?: number
   ): Promise<ToolResult> {
     // Lazy tool-group loader: intercepted HERE rather than dispatched to the
     // registry, because activation is per-conversation state the Orchestrator
@@ -3267,6 +3831,11 @@ export class Orchestrator implements IOrchestrator {
       // transcript row that created it (a launched team ↔ its launch card).
       __toolId: call.id,
       __seeMcpTools: seesMcpTools,
+      // The run's current step (1-based). `__`-prefixed, so it is stripped
+      // from the approval prompt, the tool schema and the call fingerprint
+      // exactly like `__scope`/`__taskId` — the model never sees it, and two
+      // calls on different steps still fingerprint as the same call.
+      ...(step !== undefined ? { __step: step } : {}),
       ...(ownerRelay ? { __ownerRelay: true } : {})
     }
 
@@ -3439,7 +4008,49 @@ export class Orchestrator implements IOrchestrator {
       })
       return { text, isError: true }
     }
-    const rawResult = await this.tools.execute(call.name, input, signal)
+    // ── PER-RUN RESULT DEDUP (audit R2) ───────────────────────────────────
+    // An identical pure read already ran in this run: answer from the cache
+    // instead of re-executing. Placed AFTER the approval / veto / gate /
+    // parse checks on purpose: a repeat still asks the user exactly as a
+    // fresh call would, and still passes every ownership and veto check —
+    // only the EXECUTION is skipped. `read_file` is deliberately NOT deduped
+    // here: its revision-aware read cache (FileTools) is the mechanism for
+    // it, and dedup would re-send the full cached content and bypass revision
+    // invalidation (see toolResultCache.ts).
+    //
+    // The cached text is returned with the one-line "cached result from
+    // step N" marker prepended. The loop verdict for this call is settled
+    // with the marker STRIPPED (see execCall), so the detector fingerprints
+    // the hit exactly like the original execution — a dedup hit cannot hide
+    // a real loop.
+    const dedupEligible = isDedupEligible(
+      call.name,
+      destructive,
+      isParallelSafeAware(this.tools) && this.tools.isParallelSafe(call.name)
+    )
+    const dedupKey = dedupEligible ? dedupKeyFor(call.name, modelInput) : undefined
+    const dedupHit = dedupKey !== undefined ? this.toolResultCache.get(taskId, dedupKey) : undefined
+    let rawResult: ToolResult
+    if (dedupHit) {
+      logEvent('tool', 'dedup_hit', { name: call.name, fromStep: dedupHit.step }, 'debug')
+      rawResult = {
+        ...dedupHit.result,
+        text: `${dedupMarker(dedupHit.step)}\n${dedupHit.result.text}`
+      }
+    } else {
+      rawResult = await this.tools.execute(call.name, input, signal)
+      if (dedupEligible && dedupKey && step !== undefined && isDedupCacheable(rawResult)) {
+        this.toolResultCache.set(taskId, dedupKey, rawResult, step)
+      }
+      // A successful mutation may have changed what a cached search/list
+      // would return — drop the run's dedup entries so the next identical
+      // call re-executes against current state. An MCP success counts too: a
+      // server may have mutated state its `destructive` flag does not
+      // describe. A failed call changed nothing, so it invalidates nothing.
+      if (!rawResult.isError && (destructive || call.name.startsWith('mcp__'))) {
+        this.toolResultCache.clearTask(taskId)
+      }
+    }
     // If the agent opened the browser, automatically activate the 'browser' tool group
     // for this conversation so all mcp__browseros__* driving tools are offered on the next step.
     if (call.name === 'browser_engine_start' && !rawResult.isError) {
@@ -3590,6 +4201,10 @@ export class Orchestrator implements IOrchestrator {
     this.sessionByTask.delete(taskId)
     // The per-message media counter dies with the run.
     this.mediaPostedByTask.delete(taskId)
+    // The per-run dedup cache dies with the run — a cached result must never
+    // leak into a later run (its step numbers would be meaningless there, and
+    // the filesystem may have changed since).
+    this.toolResultCache.clearTask(taskId)
     // The loop detector's per-task counters die with it too — they were never
     // released, so a long-lived process accumulated one entry set per run.
     this.loopDetector?.forget?.(taskId)
@@ -4032,6 +4647,16 @@ function publicInput(input: Record<string, unknown>): Record<string, unknown> {
  * result (multi-hundred-KB dumps) is still cut — and its truncation marker
  * tells the model exactly how to re-read the missing slice instead of guessing.
  *
+ * RESULT CACHING (audit R2) changed the shape of that cut, not the cap: a
+ * result over the registry spill threshold (16k) no longer enters durable
+ * history as its capped head re-sent verbatim on every later turn — it enters
+ * as a SUMMARY (head lines + tail lines + total counts + the spill path; see
+ * {@link summarizeLargeToolResult}), with the spill file as ground truth.
+ * This cap now bounds how much of a large result the summariser may EXAMINE
+ * (its first 192k chars), so a multi-megabyte result is summarised from a
+ * bounded prefix and never held verbatim. Small results (≤ 16k) still survive
+ * verbatim, exactly as before.
+ *
  * Under the send-everything strategy the token budget is enforced in ONE place —
  * the compaction seam at 85% of usable, which folds evicted turns into the durable summary
  * — so this cap exists only to stop a single pathological result (a multi-megabyte
@@ -4067,15 +4692,158 @@ const DURABLE_DIFF_TEXT_CAP = 64 * 1024
  */
 const DURABLE_DIFF_TOTAL_CAP = 48 * 1024
 
+/** Head lines kept in the durable summary of a large tool result. */
+const DURABLE_SUMMARY_HEAD_LINES = 30
+/** Tail lines kept in the durable summary of a large tool result. */
+const DURABLE_SUMMARY_TAIL_LINES = 10
+/** Character budget for the summary's head lines — a single pathological line
+ *  (a minified file, a 100k-char JSON blob) must not make the summary as
+ *  large as the result it replaces. */
+const DURABLE_SUMMARY_HEAD_CHARS = 4_000
+/** Character budget for the summary's tail lines. */
+const DURABLE_SUMMARY_TAIL_CHARS = 2_000
+
 /**
- * A memory-friendly copy of a tool-results turn: each result's text is capped
- * (see {@link DURABLE_TOOL_RESULT_CAP}) and images are dropped (stale + huge).
+ * The registry's spill footer, as written by ToolRegistry.applyOutputCeiling:
+ * `--- [TOOL OUTPUT CEILING: <total> chars / <lines> lines total; <omitted>
+ * chars / <lines> lines omitted] ---\nFull output was saved to `<path>` …`
+ * (or `TRUNCATED` when the spill itself failed, with no path). Parsed — never
+ * re-derived — so the durable summary reports the FULL result's counts and the
+ * spill path as ground truth.
+ */
+const SPILL_COUNTS_RE =
+  /--- \[TOOL OUTPUT (?:CEILING|TRUNCATED): (\d+) chars \/ (\d+) lines total; (\d+) chars \/ (\d+) lines omitted\] ---/
+const SPILL_PATH_RE = /Full output was saved to `([^`]+)`/
+const SPILL_FOOTER_START_RE = /--- \[TOOL OUTPUT (?:CEILING|TRUNCATED): /
+
+/** Take up to `maxLines` / `maxChars` from the START of `lines`. A first line
+ *  longer than the char budget is cut to it (marked) rather than dropping the
+ *  head entirely. */
+function takeHeadLines(lines: string[], maxLines: number, maxChars: number): string[] {
+  const out: string[] = []
+  let chars = 0
+  for (const line of lines) {
+    if (out.length >= maxLines) break
+    if (out.length === 0 && line.length > maxChars) {
+      out.push(`${line.slice(0, maxChars)}…`)
+      break
+    }
+    if (chars + line.length + 1 > maxChars) break
+    out.push(line)
+    chars += line.length + 1
+  }
+  return out
+}
+
+/** Take up to `maxLines` / `maxChars` from the END of `lines`, in order. */
+function takeTailLines(lines: string[], maxLines: number, maxChars: number): string[] {
+  const out: string[] = []
+  let chars = 0
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!
+    if (out.length >= maxLines) break
+    if (out.length === 0 && line.length > maxChars) {
+      out.unshift(`${line.slice(0, maxChars)}…`)
+      break
+    }
+    if (chars + line.length + 1 > maxChars) break
+    out.unshift(line)
+    chars += line.length + 1
+  }
+  return out
+}
+
+/**
+ * Summarise a LARGE tool result for the DURABLE history copy (audit R2).
+ *
+ * Returns null when the result is at or below the registry spill threshold
+ * (`TOOL_OUTPUT_CEILING_CHARS`): small results keep going into history
+ * verbatim, exactly as today. Above it, the durable copy becomes a summary —
+ * head lines + tail lines + total line/byte counts + the spill path — instead
+ * of the capped head re-sent verbatim on every later turn until compaction.
+ * The spill file is ground truth: the summary always names it, or says
+ * plainly that there is none (the ceiling was overridden and nothing spilled).
+ *
+ * The LIVE turn still carries the full capped content (see `capLiveResult`);
+ * only what is PERSISTED / re-sent on later turns is summarised. The
+ * `DURABLE_TOOL_RESULT_CAP` bounds how much of the result the summary may
+ * examine: a pathological multi-MB result is summarised from its first 192k
+ * chars, never held verbatim. A registry-spilled result is already ≤ ~16k +
+ * footer, so that slice is a no-op for the common case.
+ *
+ * The summary shape (exact):
+ * ```
+ * [tool result summarised for history: <totalChars> chars / <totalLines> lines total]
+ * --- first <H> lines ---
+ * <head lines>
+ * … [<omittedLines> lines / <omittedChars> chars omitted]
+ * --- last <T> lines (lines <a>–<b> of <totalLines>) ---
+ * <tail lines>
+ * [full output saved to `<spillPath>` — use read_file (startLine/endLine) or search_files on that path for any other part; never guess omitted lines]
+ * ```
+ * The tail lines are the last lines of the KEPT head (the registry's ~16k
+ * prefix for a spilled result), labelled with their line range so the model
+ * never mistakes them for the end of the file. When there is no spill file
+ * the last line reads `[no spill file for this result — re-run the tool or
+ * read the source file for any other part; never guess omitted lines]`.
+ */
+export function summarizeLargeToolResult(content: string): string | null {
+  if (content.length <= TOOL_OUTPUT_CEILING_CHARS) return null
+  const examinable =
+    content.length > DURABLE_TOOL_RESULT_CAP ? content.slice(0, DURABLE_TOOL_RESULT_CAP) : content
+  const counts = SPILL_COUNTS_RE.exec(content)
+  const spillPath = SPILL_PATH_RE.exec(content)?.[1]
+  const totalChars = counts ? Number(counts[1]) : content.length
+  const totalLines = counts ? Number(counts[2]) : content.split('\n').length
+  // Strip the registry footer from the text the head/tail are taken from, so
+  // the summary's own lines are content, not the marker — and so the marker
+  // is not quoted twice (the summary carries its own counts + spill line).
+  const footerAt = examinable.search(SPILL_FOOTER_START_RE)
+  const kept = (footerAt >= 0 ? examinable.slice(0, footerAt) : examinable).replace(/\n+$/, '')
+  const lines = kept.split('\n')
+  const head = takeHeadLines(lines, DURABLE_SUMMARY_HEAD_LINES, DURABLE_SUMMARY_HEAD_CHARS)
+  const tail =
+    lines.length > DURABLE_SUMMARY_HEAD_LINES + DURABLE_SUMMARY_TAIL_LINES
+      ? takeTailLines(lines, DURABLE_SUMMARY_TAIL_LINES, DURABLE_SUMMARY_TAIL_CHARS)
+      : []
+  const shown = [...head, ...tail].join('\n')
+  const omittedLines = Math.max(0, totalLines - head.length - tail.length)
+  const omittedChars = Math.max(0, totalChars - shown.length)
+  const tailStart = lines.length - tail.length + 1
+  const parts: string[] = [
+    `[tool result summarised for history: ${totalChars} chars / ${totalLines} lines total]`,
+    `--- first ${head.length} line${head.length === 1 ? '' : 's'} ---`,
+    head.join('\n')
+  ]
+  if (tail.length > 0) {
+    parts.push(
+      `… [${omittedLines} line${omittedLines === 1 ? '' : 's'} / ${omittedChars} chars omitted]`,
+      `--- last ${tail.length} lines (lines ${tailStart}–${lines.length} of ${totalLines}) ---`,
+      tail.join('\n')
+    )
+  } else if (omittedLines > 0 || omittedChars > 0) {
+    // Short kept text (few long lines) but a much larger total: the lines
+    // above are not the whole result — say so, even with no tail to show.
+    parts.push(`… [${omittedLines} line${omittedLines === 1 ? '' : 's'} / ${omittedChars} chars omitted after the lines above]`)
+  }
+  parts.push(
+    spillPath
+      ? `[full output saved to \`${spillPath}\` — use read_file (startLine/endLine) or search_files on that path for any other part; never guess omitted lines]`
+      : `[no spill file for this result — re-run the tool or read the source file for any other part; never guess omitted lines]`
+  )
+  return parts.join('\n')
+}
+
+/**
+ * A memory-friendly copy of a tool-results turn: results over the spill
+ * threshold are SUMMARISED (head + tail + counts + spill path — see
+ * {@link summarizeLargeToolResult}) instead of carried verbatim, smaller
+ * results are kept verbatim, and images are dropped (stale + huge).
  * Preserves tool_use_id pairing + error flags so the recalled trail stays a valid
  * tool_use/tool_result sequence.
  */
 export function compactToolResults(m: ChatMessage): ChatMessage {
   if (!m.toolResults || m.toolResults.length === 0) return m
-  const MAX = DURABLE_TOOL_RESULT_CAP
   // The diff-text budget for THIS message, shared by every result in it.
   let diffTextBudget = DURABLE_DIFF_TOTAL_CAP
   return {
@@ -4083,10 +4851,7 @@ export function compactToolResults(m: ChatMessage): ChatMessage {
     content: m.content ?? '',
     toolResults: m.toolResults.map((r) => ({
       toolUseId: r.toolUseId,
-      content:
-        r.content && r.content.length > MAX
-          ? `${r.content.slice(0, MAX)}\n… [truncated ${r.content.length - MAX} chars — re-read if needed]`
-          : r.content,
+      content: r.content ? (summarizeLargeToolResult(r.content) ?? r.content) : r.content,
       isError: r.isError,
       // The IMAGES are dropped here (base64, megabytes, stale the moment they
       // are taken) but the MEDIA the agent POSTED is kept: it is a path, it is

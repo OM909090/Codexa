@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
-import { ApprovalService } from '../main/chat/ApprovalService'
+import { ApprovalService, type ApprovalContext } from '../main/chat/ApprovalService'
 import type { ToolApprovalRequest } from '@shared/ipc'
 import {
   UI_APPROVAL_WORKSPACE_IDS,
@@ -51,7 +51,9 @@ function fakeBus(): { bus: IEventBus; calls: BusCall[] } {
   return { bus, calls }
 }
 
-function req(over: Partial<ToolApprovalRequest> = {}): ToolApprovalRequest {
+// Owner-privileges live in ApprovalContext, not on the IPC request — the
+// per-workspace matrix below probes both, so the fixture must accept both.
+function req(over: Partial<ToolApprovalRequest & ApprovalContext> = {}): ToolApprovalRequest & ApprovalContext {
   return {
     taskId: 't1',
     toolId: 'call_1',

@@ -696,6 +696,28 @@
   .cdx-wam__console { grid-column: 1 / -1; }
 }
 
+/* ── Narrow layouts ───────────────────────────────────────────────────────
+   The 3-column Master grid needs ~980px (260 + 1fr + 360–400). Below that the
+   columns stack instead of clipping: workers + detail side by side, then a
+   single column with the console given a usable minimum height. */
+@media (max-width: 980px) {
+  .cdx-wam__body { grid-template-columns: 200px minmax(0, 1fr); }
+  .cdx-wam__grid-form { grid-template-columns: 1fr 1fr; }
+  .cdx-wam__grid-form .cdx-wam__input:first-child { grid-column: 1 / -1; }
+  .cdx-wam__events li { grid-template-columns: 80px 110px 1fr; }
+}
+
+@media (max-width: 760px) {
+  .cdx-wam__body { grid-template-columns: minmax(0, 1fr); }
+  .cdx-wam__workers { max-height: 260px; }
+  .cdx-wam__console { min-height: 420px; }
+  .cdx-wam__grid-form { grid-template-columns: 1fr; }
+  .cdx-wam__grid-form .cdx-wam__input:first-child { grid-column: auto; }
+  .cdx-wam__events li { grid-template-columns: 1fr; gap: 2px; }
+  .cdx-wam__facts { grid-template-columns: 90px 1fr; }
+  .cdx-wam__overview { gap: 10px 16px; }
+}
+
 /* Chats / Master switch in the WhatsApp header. */
 .cdx-wa__mode {
   display: inline-flex;

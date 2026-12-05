@@ -1,4 +1,8 @@
 <!doctype html>
+<!-- data-theme="dark" is the default only. The stored preference is applied
+     before React renders by main.tsx (lib/theme.ts, localStorage mirror).
+     No inline script here: the CSP below is script-src 'self' with no
+     'unsafe-inline', so an inline bootstrap script would be blocked. -->
 <html lang="en" data-theme="dark">
   <head>
     <meta charset="UTF-8" />

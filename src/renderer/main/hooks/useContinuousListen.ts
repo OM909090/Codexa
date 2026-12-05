@@ -149,13 +149,33 @@ export interface ContinuousListenOptions {
    * so instead of lying.
    */
   onError?: (message: string | null) => void
+  /**
+   * Live mic level (time-domain RMS, ~0–0.3) for a level meter. Throttled to
+   * ~10 Hz inside the hook so the UI isn't re-rendered on every 20 ms tick.
+   * Only fires while capture is running.
+   */
+  onLevel?: (rms: number) => void
+  /**
+   * VAD sensitivity multiplier (0.5–2, default 1). The speech-on/off RMS
+   * thresholds are divided by it, so a higher value trips on quieter speech.
+   * Read live from the ref each tick, so the island slider takes effect
+   * without restarting capture.
+   */
+  sensitivity?: number
+  /**
+   * Bump to tear down and rebuild capture (mic-error Retry). The effect is
+   * otherwise keyed only on `enabled`, so a failed capture would never retry
+   * on its own.
+   */
+  restartKey?: number
 }
 
 export function useContinuousListen(opts: ContinuousListenOptions): void {
-  const { enabled } = opts
+  const { enabled, restartKey } = opts
   // Keep the latest mutable options without re-running the capture effect —
-  // only `enabled` should tear down / rebuild the mic. Rebuilding on every
-  // `speaking` flip would drop the barge-in window.
+  // only `enabled` (and an explicit `restartKey` bump) should tear down /
+  // rebuild the mic. Rebuilding on every `speaking` flip would drop the
+  // barge-in window.
   const ref = useRef(opts)
   ref.current = opts
 
@@ -179,6 +199,8 @@ export function useContinuousListen(opts: ContinuousListenOptions): void {
     let lastInterimAt = 0
     /** The early, final-shaped clip has already been submitted for this segment. */
     let offsetSubmitted = false
+    /** Last time the mic level was reported upward (~10 Hz throttle). */
+    let lastLevelAt = 0
 
     /**
      * Report capture health upward (message = broken, null = healthy).
@@ -261,11 +283,24 @@ export function useContinuousListen(opts: ContinuousListenOptions): void {
     }
 
     const tick = (): void => {
-      const { speaking, bargeIn, endpointMs, maxSegmentMs, interimIntervalMs } = ref.current
+      const { speaking, bargeIn, endpointMs, maxSegmentMs, interimIntervalMs, sensitivity } = ref.current
       // Read the adaptive cadence once per tick so a caller raising (or lowering)
       // it mid-sentence takes effect immediately, not only after a re-render.
       const adaptiveGap = typeof interimIntervalMs === 'function' ? interimIntervalMs() : interimIntervalMs
       const level = rms()
+      // Mic-level meter, throttled: the tick runs every 20 ms, the UI only
+      // needs ~10 updates a second.
+      const now = Date.now()
+      if (now - lastLevelAt >= 100) {
+        lastLevelAt = now
+        ref.current.onLevel?.(level)
+      }
+      // Sensitivity scales the VAD thresholds: higher = quieter speech trips
+      // it. Clamped to the settings range so a bad value can't deafen the VAD
+      // or make it fire on room tone.
+      const sens = Math.min(2, Math.max(0.5, sensitivity ?? 1))
+      const onThreshold = (base: number): number => base / sens
+      const offThreshold = SPEECH_OFF_RMS / sens
 
       if (!recording) {
         // Idle: hold the buffer to a short rolling pre-roll. Without this an open
@@ -283,7 +318,7 @@ export function useContinuousListen(opts: ContinuousListenOptions): void {
           preSpeechMs = 0
           return
         }
-        const onRms = speaking ? SPEECH_ON_RMS_SPEAKING : SPEECH_ON_RMS
+        const onRms = onThreshold(speaking ? SPEECH_ON_RMS_SPEAKING : SPEECH_ON_RMS)
         if (level >= onRms) {
           preSpeechMs += POLL_MS
           // During playback require sustained speech (barge-in gate); otherwise
@@ -309,7 +344,7 @@ export function useContinuousListen(opts: ContinuousListenOptions): void {
         return
       }
       segMs += POLL_MS
-      if (level >= SPEECH_OFF_RMS) {
+      if (level >= offThreshold) {
         speechMs += POLL_MS
         silenceMs = 0
         // Speech resumed → the early clip no longer represents the utterance, so
@@ -439,5 +474,5 @@ export function useContinuousListen(opts: ContinuousListenOptions): void {
       if (stream) stream.getTracks().forEach((t) => t.stop())
       stream = null
     }
-  }, [enabled])
+  }, [enabled, restartKey])
 }

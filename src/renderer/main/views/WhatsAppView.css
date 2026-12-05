@@ -258,7 +258,6 @@
   border-color: rgba(255, 255, 255, 0.1);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
-}
 .cdx-wa__contact:hover { background: var(--cdx-interactive-hover); }
 .cdx-wa__contact.active { background: var(--cdx-interactive-selected); }
 .cdx-wa__avatar {
@@ -646,3 +645,151 @@
 .cdx-wa__learning-accept:hover { background: rgba(74, 222, 128, 0.18); border-color: rgba(74, 222, 128, 0.45); }
 .cdx-wa__learning-reject { color: #f87171; background: rgba(248, 113, 113, 0.10); border-color: rgba(248, 113, 113, 0.3); }
 .cdx-wa__learning-reject:hover { background: rgba(248, 113, 113, 0.18); border-color: rgba(248, 113, 113, 0.45); }
+
+/* ── Narrow layouts ─────────────────────────────────────────────────────── */
+@media (max-width: 980px) {
+  /* Contacts column shrinks instead of squeezing the conversation out. */
+  .cdx-wa__main { grid-template-columns: 260px minmax(0, 1fr); }
+  .cdx-wa__pair-card { gap: var(--cdx-space-5); padding: var(--cdx-space-6); }
+  .cdx-wa__qr-frame { width: 200px; height: 200px; }
+}
+
+/* The browser dock needs 360px + 440px side by side: stack it below the
+   conversation instead of clipping both columns. */
+@media (max-width: 860px) {
+  .cdx-wa--browser {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto auto minmax(0, 1fr) minmax(280px, 42%);
+  }
+  .cdx-wa--browser > .cdx-wa__main,
+  .cdx-wa--browser > .cdx-wa__pair {
+    grid-column: 1;
+    grid-row: 3;
+  }
+  .cdx-wa--browser > .cdx-agent-browser,
+  .cdx-wa--browser > .cdx-dock {
+    grid-column: 1;
+    grid-row: 4;
+    min-height: 0;
+  }
+}
+
+@media (max-width: 760px) {
+  .cdx-wa { padding: 6px 6px 8px; }
+  .cdx-wa__head { flex-wrap: wrap; padding: 10px 12px; }
+  .cdx-wa__actions { flex-wrap: wrap; }
+  /* Contacts stack above the conversation (capped strip) instead of clipping. */
+  .cdx-wa__main {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(160px, 30%) minmax(0, 1fr);
+  }
+  .cdx-wa__convo-head { flex-wrap: wrap; }
+  .cdx-wa__pair { padding: var(--cdx-space-3); }
+  .cdx-wa__pair-card {
+    flex-direction: column;
+    gap: var(--cdx-space-5);
+    padding: var(--cdx-space-5);
+    max-width: 100%;
+  }
+  .cdx-wa__qr-frame { width: min(220px, 64vw); height: auto; aspect-ratio: 1; }
+  .cdx-wa__msg { max-width: 92%; }
+  .cdx-wa-steps__popover { min-width: min(340px, calc(100vw - 32px)); max-width: calc(100vw - 32px); }
+}
+
+/* ── Item 8: creative UI (memory panel, media library, quotes, reactions) ──
+   Token-only: every colour comes from --cdx-* tokens (theme.css), so light
+   mode re-themes this section with no hardcoded dark values. */
+.cdx-wa__memory-chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  height: 26px; padding: 0 10px; border-radius: var(--cdx-radius-full);
+  font-size: var(--cdx-text-micro); font-weight: 600; letter-spacing: 0.01em;
+  color: var(--cdx-text-secondary); cursor: pointer;
+  border: 1px solid var(--cdx-border-default); background: var(--cdx-interactive-hover);
+  transition: border-color 120ms, color 120ms, background 120ms;
+}
+.cdx-wa__memory-chip:hover { color: var(--cdx-text-primary); border-color: var(--cdx-border-strong); background: var(--cdx-interactive-selected); }
+.cdx-wa__memory-chip[aria-expanded='true'] { border-color: var(--cdx-ws-whatsapp); color: var(--cdx-text-primary); }
+
+.cdx-wa__memory-drawer {
+  position: absolute; top: 56px; right: 12px; z-index: 70;
+  width: 360px; max-width: calc(100% - 24px); max-height: 70vh;
+  display: flex; flex-direction: column; overflow: hidden;
+  border-radius: var(--cdx-radius-lg); border: 1px solid var(--cdx-border-default);
+  background: var(--cdx-gradient-card);
+  box-shadow: var(--cdx-shadow-lg);
+}
+.cdx-wa__memory-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--cdx-border-subtle); background: var(--cdx-bg-inset); }
+.cdx-wa__memory-title { font-size: var(--cdx-text-micro); font-weight: 700; color: var(--cdx-text-tertiary); letter-spacing: 0.06em; text-transform: uppercase; }
+.cdx-wa__memory-close { display: inline-flex; border: 0; background: transparent; color: var(--cdx-text-tertiary); cursor: pointer; border-radius: 6px; padding: 4px; }
+.cdx-wa__memory-close:hover { color: var(--cdx-text-primary); background: var(--cdx-interactive-hover); }
+.cdx-wa__memory-body { padding: 10px 12px; overflow: auto; }
+.cdx-wa__memory-body section { margin-bottom: 10px; }
+.cdx-wa__memory-body h4 { margin: 0 0 6px; font-size: var(--cdx-text-micro); font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; color: var(--cdx-text-tertiary); }
+.cdx-wa__memory-scope { margin: 0 0 10px; font-size: var(--cdx-text-caption); color: var(--cdx-text-secondary); padding: 6px 8px; border-radius: var(--cdx-radius-md); background: var(--cdx-ws-whatsapp-soft); }
+.cdx-wa__memory-scope strong { color: var(--cdx-ws-whatsapp); }
+.cdx-wa__memory-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.cdx-wa__memory-list li { font-size: var(--cdx-text-micro); line-height: 1.45; color: var(--cdx-text-secondary); padding: 6px 8px; border-radius: var(--cdx-radius-md); background: var(--cdx-bg-inset); }
+.cdx-wa__memory-list li span { display: inline-block; min-width: 48px; font-size: 9.5px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--cdx-text-tertiary); margin-right: 6px; }
+.cdx-wa__memory-sublist { list-style: none; margin: 4px 0 0 10px; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.cdx-wa__memory-sublist li { font-size: var(--cdx-text-micro); color: var(--cdx-text-tertiary); background: transparent; padding: 2px 4px; }
+.cdx-wa__memory-sublist li em { font-style: normal; color: var(--cdx-text-secondary); }
+.cdx-wa__memory-empty { font-size: var(--cdx-text-micro); color: var(--cdx-text-tertiary); padding: 8px; border-radius: var(--cdx-radius-md); background: var(--cdx-bg-inset); }
+.cdx-wa__memory-meta { margin: 6px 0 0; font-size: 10.5px; color: var(--cdx-text-tertiary); font-variant-numeric: tabular-nums; }
+
+/* Media Library strip: one row of the chat's attachments, horizontal scroll. */
+.cdx-wa__media-lib { border-bottom: 1px solid var(--cdx-border-subtle); padding: var(--cdx-space-2) var(--cdx-space-4); background: var(--cdx-bg-inset); }
+.cdx-wa__media-lib-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.cdx-wa__media-lib-title { display: inline-flex; align-items: center; gap: 6px; font-size: var(--cdx-text-micro); font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--cdx-text-tertiary); }
+.cdx-wa__media-lib-count { font-size: var(--cdx-text-micro); color: var(--cdx-text-tertiary); font-variant-numeric: tabular-nums; }
+.cdx-wa__media-lib-empty { margin: 0; font-size: var(--cdx-text-caption); color: var(--cdx-text-tertiary); }
+.cdx-wa__media-lib-strip { display: flex; gap: var(--cdx-space-2); overflow-x: auto; padding-bottom: 2px; }
+.cdx-wa__media-lib-item { flex-shrink: 0; display: flex; flex-direction: column; gap: 4px; max-width: 140px; }
+.cdx-wa__media-thumb-img { width: 96px; height: 96px; border-radius: var(--cdx-radius-md); object-fit: cover; display: block; cursor: zoom-in; border: 1px solid var(--cdx-border-subtle); }
+.cdx-wa__media-thumb-video { width: 140px; max-height: 96px; border-radius: var(--cdx-radius-md); display: block; }
+.cdx-wa__media-thumb-audio { width: 140px; }
+.cdx-wa__media-btn--thumb { max-width: 140px; }
+.cdx-wa__media-btn--thumb .cdx-wa__media-label { max-width: 90px; }
+
+/* "Saved in Codexa" badge: shown ONLY on media the renderer has observed
+   being downloaded through the bridge (Item 2 durably stores on download). */
+.cdx-wa__media-saved {
+  display: inline-flex; align-items: center; gap: 4px; align-self: flex-start;
+  padding: 2px 7px; border-radius: var(--cdx-radius-full);
+  font-size: var(--cdx-text-micro); font-weight: 600;
+  color: var(--cdx-state-success-text); background: var(--cdx-state-success-muted);
+}
+
+/* Quoted reply above a message body — rendered only when the message carries
+   a quote reference (WhatsAppMessage.quoted). */
+.cdx-wa__msg-quote {
+  display: flex; flex-direction: column; gap: 1px;
+  padding: 4px 8px; border-radius: var(--cdx-radius-sm);
+  border-left: 2px solid var(--cdx-ws-whatsapp); background: var(--cdx-bg-inset);
+  max-width: 100%;
+}
+.cdx-wa__msg-quote-author { font-size: var(--cdx-text-micro); font-weight: 600; color: var(--cdx-ws-whatsapp); }
+.cdx-wa__msg-quote-text { font-size: var(--cdx-text-caption); color: var(--cdx-text-secondary); white-space: pre-wrap; word-break: break-word; }
+
+/* Reaction chips — rendered only for reactions present on the message. */
+.cdx-wa__msg-reactions { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.cdx-wa__msg-reaction {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 1px 7px; border-radius: var(--cdx-radius-full);
+  font-size: var(--cdx-text-caption); color: var(--cdx-text-primary);
+  background: var(--cdx-bg-inset); border: 1px solid var(--cdx-border-subtle);
+}
+
+/* Inspector drawer below 1000px (responsive batch): full-width memory panel. */
+@media (max-width: 1000px) {
+  .cdx-wa__memory-drawer { width: calc(100% - 24px); }
+}
+
+/* Stack below 860px (responsive batch): the strip header wraps and thumbs
+   shrink instead of squeezing the conversation out. */
+@media (max-width: 860px) {
+  .cdx-wa__media-lib-head { flex-wrap: wrap; }
+  .cdx-wa__media-thumb-img { width: 72px; height: 72px; }
+  .cdx-wa__media-thumb-video { width: 110px; }
+  .cdx-wa__media-thumb-audio { width: 110px; }
+  .cdx-wa__msg-quote { max-width: 100%; }
+}

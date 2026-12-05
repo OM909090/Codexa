@@ -48,6 +48,17 @@ function isSyntheticRestoreId(taskId: string): boolean {
 }
 
 /**
+ * Rebuild a session's stream state from a transcript that is now AUTHORITATIVE —
+ * the revert path. Unlike `mergeRestoredWithLive`, this deliberately drops every
+ * live task not present in the restored prefix: those are the turns the user just
+ * reverted, and keeping them would put the prompt straight back on screen.
+ * `nextSeq` is preserved so live ids allocated after the revert stay monotonic.
+ */
+export function restoredOnlyState(restored: TimelineTask[], nextSeq = 0): AgentStreamState {
+  return { tasks: restored.map((t) => ({ ...t })), nextSeq, droppedTurns: 0 }
+}
+
+/**
  * Pure merge of persisted SQLite tasks with in-memory live cached tasks.
  *
  * Guarantees:
@@ -240,6 +251,16 @@ export class SessionStreamCache {
     const merged = mergeRestoredWithLive(restored, live, opts)
     this.set(sessionId, merged)
     return merged
+  }
+
+  /** Replace a session's cache with a reverted transcript (no live-task merge). */
+  replaceWithRestored(sessionId: string, restored: TimelineTask[]): AgentStreamState {
+    const nextSeq = this.entries.get(sessionId)?.nextSeq ?? 0
+    const next = restoredOnlyState(restored, nextSeq)
+    this.entries.delete(sessionId)
+    this.hiddenTasks.delete(sessionId)
+    this.set(sessionId, next)
+    return next
   }
 
   private evictIfNeeded(): void {

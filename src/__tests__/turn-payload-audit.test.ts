@@ -228,11 +228,19 @@ describe('LAYER B — what the wire body actually contains', () => {
  * then silently reverted to 2,000 by a later edit, reintroducing both symptoms.
  * This test exists so that revert cannot happen quietly again: it asserts the
  * BEHAVIOUR (a large result survives the turn boundary), not the constant.
+ *
+ * RESULT CACHING (audit R2) changed what "survives" means: a result over the
+ * 16k spill threshold enters durable history as a SUMMARY (head lines + total
+ * counts + a re-read pointer), not verbatim. The assertions below pin that
+ * summary contract — the marker in the head, the full size in the header, a
+ * way back to the rest — and the length bound still guards the original
+ * regression (a ~2k stub).
  */
 describe('LAYER C — what the next turn inherits (durable tool results)', () => {
   const MARKER = 'RESEARCH_FINDINGS_MARKER'
-  /** Comfortably past the old 2k cap and past the current one, so the assertion
-   *  discriminates between them instead of passing on either. */
+  /** Past the old 2k cap and past the 16k spill threshold, so the durable copy
+   *  is a summary (audit R2) and the assertions pin the summary contract
+   *  instead of a verbatim carry. */
   const BIG = `${MARKER} ${'x'.repeat(40_000)}`
 
   /** Yields one tool call, then (after the tool runs) a plain reply. */
@@ -290,13 +298,19 @@ describe('LAYER C — what the next turn inherits (durable tool results)', () =>
     const stored = memory.recall(SCOPE).flatMap((m) => m.toolResults ?? [])
     const content = String(stored.find((r) => r.toolUseId === 'call_big')?.content ?? '')
 
-    // The identifying content must survive at all…
+    // The identifying content must survive at all — it is the summary's head,
+    // so the marker is the first thing kept…
     expect(content, 'the result lost its content entirely').toContain(MARKER)
-    // …and the bulk of it must too. At the old 2,000-char cap this is ~2k, so
-    // this bound is what actually pins the regression.
+    // …the summary must state the FULL size of the result it stands in for…
+    expect(content).toContain('[tool result summarised for history: 40025 chars / 1 lines total]')
+    // …and how to get the rest back, instead of silently standing in for it.
+    expect(content).toContain('re-run the tool')
+    // …and the summary must be substantially more than the old 2,000-char
+    // stub: head (4,000 chars) + header + omitted note is ~4.2k, so this
+    // bound is what actually pins the regression.
     expect(
       content.length,
       'the durable tool result was truncated to a stub — the next turn will have lost this research'
-    ).toBeGreaterThan(30_000)
+    ).toBeGreaterThan(4_000)
   })
 })

@@ -43,6 +43,24 @@ const HOT_FILE_NAMES = new Set([
   'go.mod'
 ])
 
+/** Extra hot paths that are files, not basenames (shared interfaces / entry points). */
+const HOT_FILE_PATHS = new Set(['src/shared/ipc.ts', 'src/main/contracts.ts', 'src/preload/index.ts'])
+
+/**
+ * Whether a project-relative path is a shared hot file (F14): a file whose
+ * concurrent edits produce merge conflicts, so a cross-file declaration on it
+ * needs lead approval instead of an instant grant. Same rule `scanRepoTree`
+ * uses to build a team's `hotFiles` list, exported so default-mode teams
+ * (which have no partitioner run) can apply it too.
+ */
+export function isHotFilePath(projectRelativePath: string): boolean {
+  const norm = normalizeOwnershipPath(projectRelativePath)
+  if (!norm) return false
+  if (HOT_FILE_PATHS.has(norm)) return true
+  const base = norm.split('/').pop() ?? ''
+  return HOT_FILE_NAMES.has(base)
+}
+
 export interface CollabAreaSpec {
   areaId: string
   name: string

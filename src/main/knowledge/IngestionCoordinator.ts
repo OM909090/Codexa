@@ -95,6 +95,8 @@ export interface IIngestionCoordinator {
   getAsset(assetId: string): Record<string, unknown> | undefined
   /** Retrieve asset by WhatsApp message id. */
   getAssetByMessageId?(messageId: string): Record<string, unknown> | undefined
+  /** Retrieve asset by the absolute path it was stored to (`storage_ref`). */
+  getAssetByStorageRef?(storageRef: string): Record<string, unknown> | undefined
   /** List recent assets for a contact or group JID. */
   listAssetsForScope?(jid: string, limit?: number): Array<Record<string, unknown>>
   dispose(): void
@@ -222,6 +224,21 @@ export class IngestionCoordinator implements IIngestionCoordinator {
   getAssetByMessageId(messageId: string): Record<string, unknown> | undefined {
     try {
       return this.repo.assetByMessageId(messageId)
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * Retrieve one asset row by the absolute path it was stored to. The
+   * pre-send hash lookup's read path (`WhatsAppBridge.lookupAssetHash`):
+   * the tools know only the file's path, never its message id, so the
+   * `storage_ref` — which `fetchMedia` sets to the saved path — is the join.
+   * Never throws: a failed read is "no registered hash", never a broken send.
+   */
+  getAssetByStorageRef(storageRef: string): Record<string, unknown> | undefined {
+    try {
+      return this.repo.assetByStorageRef(storageRef)
     } catch {
       return undefined
     }

@@ -37,6 +37,32 @@ const MAX_AUDIO_BYTES = 25 * 1024 * 1024
 const MAX_TTS_CHARS = 4000
 
 /**
+ * Stored `ukg_assets` caption for a WhatsApp media file, looked up by the
+ * message id embedded in the stored filename (`<msgId>_<name>`, the name the
+ * bridge saves inbound media under). A real caption is a previous turn's
+ * transcript of this exact voice note — returning it instead of re-running
+ * Whisper is the caption-first path. Placeholder captions (`[…]`) are not
+ * transcripts and never count. Returns undefined when there is no ingestion
+ * service, no message id in the name, or no stored caption.
+ */
+function storedWhatsAppCaption(
+  ingestion: IIngestionCoordinator | undefined,
+  fileName: string
+): string | undefined {
+  if (!ingestion || typeof ingestion.getAssetByMessageId !== 'function') return undefined
+  const first = fileName.split('_')[0] ?? ''
+  if (first.length < 4 || first === 'voice') return undefined
+  try {
+    const asset = ingestion.getAssetByMessageId(first)
+    const caption = typeof asset?.caption === 'string' ? asset.caption.trim() : ''
+    if (!caption || caption.startsWith('[')) return undefined
+    return caption
+  } catch {
+    return undefined
+  }
+}
+
+/**
  * Codexa's built-in LOCAL speech tools, offered to EVERY workspace + sub-agents.
  *
  * The runtime already runs a local Whisper STT worker and a local Kokoro TTS
@@ -125,6 +151,15 @@ export function createSpeechTools(deps: {
         sizeBytes = info.size
       } catch {
         return { text: `File not found: ${raw}`, isError: true }
+      }
+      // CAPTION-FIRST (WhatsApp voice notes only): the bridge already
+      // transcribed this note on arrival and stored the transcript as the
+      // asset caption — return the stored text instead of re-running Whisper
+      // on the same bytes. Other workspaces have no `asset:wa:` rows, so
+      // they transcribe as today.
+      if (input.__workspace === 'whatsapp') {
+        const stored = storedWhatsAppCaption(getIngestion(), path.basename(abs))
+        if (stored) return { text: stored }
       }
       try {
         const v = voice()

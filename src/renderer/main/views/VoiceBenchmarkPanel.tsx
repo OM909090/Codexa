@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { BenchResult, VoiceEngineInfo } from '@shared/types'
 
 /**
@@ -67,8 +67,23 @@ export function VoiceBenchmarkPanel({
 }) {
   const [budget, setBudget] = useState(20)
   const [results, setResults] = useState<BenchResult[]>([])
-  const [running, setRunning] = useState<string | null>(null)
+  const [running, setRunning] = useState<{ kind: 'stt' | 'tts'; target: string; voice?: string } | null>(null)
+  const [runningSince, setRunningSince] = useState<number | null>(null)
+  const [nowMs, setNowMs] = useState(0)
   const [err, setErr] = useState<string | null>(null)
+  /** Set by Cancel: stops the runAll queue. The benchmark already in flight
+   *  cannot be killed — there is no cancel IPC for `benchmarkVoice`, and the
+   *  python child is only killed on its own timeout — so Cancel means "no
+   *  further candidates", and the in-flight result is discarded. */
+  const cancelledRef = useRef(false)
+
+  // Elapsed clock for the row in progress (ticks while a measurement runs).
+  useEffect(() => {
+    if (!running) return
+    setNowMs(Date.now())
+    const timer = window.setInterval(() => setNowMs(Date.now()), 500)
+    return () => window.clearInterval(timer)
+  }, [running])
 
   const installedTts = useMemo(
     () => new Set(engines.filter((e) => e.available).map((e) => e.id)),
@@ -87,16 +102,20 @@ export function VoiceBenchmarkPanel({
 
   const runOne = useCallback(
     async (kind: 'stt' | 'tts', target: string, voice?: string) => {
-      const key = kind === 'stt' ? target : `${target}:${voice ?? ''}`
-      setRunning(key)
+      setRunning({ kind, target, voice })
+      setRunningSince(Date.now())
       setErr(null)
       try {
         const r = await window.codexa.benchmarkVoice({ kind, target, voice, budgetPct: budget })
+        // Cancelled while this one was in flight: discard the result rather
+        // than appending a row the user asked to stop.
+        if (cancelledRef.current) return
         setResults((prev) => [...prev.filter((x) => `${x.kind}:${x.target}` !== `${kind}:${target}`), r])
       } catch (e) {
-        setErr(e instanceof Error ? e.message : String(e))
+        if (!cancelledRef.current) setErr(e instanceof Error ? e.message : String(e))
       } finally {
         setRunning(null)
+        setRunningSince(null)
       }
     },
     [budget]
@@ -109,15 +128,28 @@ export function VoiceBenchmarkPanel({
    */
   const runAll = useCallback(
     async (kind: 'stt' | 'tts') => {
+      cancelledRef.current = false
       setErr(null)
       const list = kind === 'stt' ? STT_CANDIDATES : TTS_CANDIDATES.filter((c) => installedTts.has(c.id))
       for (const c of list) {
+        if (cancelledRef.current) break
         if (kind === 'tts' && !voiceFor(c.id)) continue
         await runOne(kind, c.id, kind === 'tts' ? voiceFor(c.id) : undefined)
       }
     },
     [installedTts, runOne, voiceFor]
   )
+
+  /** Stop the queue: no further candidates start. The measurement already
+   *  running finishes in the background and its result is discarded. */
+  const cancelAll = useCallback(() => {
+    cancelledRef.current = true
+    setRunning(null)
+    setRunningSince(null)
+  }, [])
+
+  const runningElapsedS =
+    running && runningSince !== null ? Math.max(0, Math.floor((nowMs - runningSince) / 1000)) : 0
 
   const ttsRows = results.filter((r) => r.kind === 'tts')
   const sttRows = results.filter((r) => r.kind === 'stt')
@@ -144,6 +176,15 @@ export function VoiceBenchmarkPanel({
           <button className="cdx-btn" disabled={!!running} onClick={() => void runAll('stt')}>
             Measure all ears
           </button>
+          {running && (
+            <button
+              className="cdx-btn cdx-btn--ghost"
+              onClick={cancelAll}
+              title="Stop the queue — no further candidates run. The measurement already in progress finishes in the background and its result is discarded."
+            >
+              Cancel
+            </button>
+          )}
           {results.length > 0 && (
             <button className="cdx-btn cdx-btn--ghost" onClick={() => setResults([])}>
               Clear
@@ -154,26 +195,31 @@ export function VoiceBenchmarkPanel({
 
       {err && <p className="cdx-bench__err">{err}</p>}
 
-      {results.length === 0 && (
+      {results.length === 0 && !running && (
         <p className="cdx-bench__hint">
           Not measured yet. Each row spawns its own process and takes seconds — larger Whisper
           models take much longer. Run it on an otherwise idle machine, since the measurement
-          competes for the same CPU it is trying to measure.
+          competes for the same CPU it is trying to measure. Whisper models download on first
+          use, so a model&apos;s first measurement includes its download and reads slower than
+          later runs — a failed first run means the model could not be fetched or loaded, not
+          that it is slow.
         </p>
       )}
 
       {(['tts', 'stt'] as const).map((kind) => {
         const rows = kind === 'tts' ? ttsRows : sttRows
-        if (rows.length === 0) return null
+        // Render the table while a measurement is in progress even with no
+        // results yet, so the "Measuring… Ns" row has somewhere to live.
+        if (rows.length === 0 && running?.kind !== kind) return null
         return (
           <table className="cdx-bench__table" key={kind}>
             <thead>
               <tr>
-                <th>{kind === 'tts' ? 'Voice engine' : 'Speech-to-text'}</th>
-                <th title="Real-time factor: seconds of compute per second of audio. Under 1 is faster than realtime.">RTF</th>
-                <th title="CPU-seconds burned per second of audio, as a percentage of the whole machine. This decides fit.">Load</th>
-                <th />
-                <th />
+                <th scope="col">{kind === 'tts' ? 'Voice engine' : 'Speech-to-text'}</th>
+                <th scope="col" title="Real-time factor: seconds of compute per second of audio. Under 1 is faster than realtime.">RTF</th>
+                <th scope="col" title="CPU-seconds burned per second of audio, as a percentage of the whole machine. This decides fit.">Load</th>
+                <th scope="col">Transcript</th>
+                <th scope="col">Action</th>
               </tr>
             </thead>
             <tbody>
@@ -220,6 +266,21 @@ export function VoiceBenchmarkPanel({
                   </tr>
                 )
               })}
+              {running && running.kind === kind && (
+                <tr key={`measuring-${running.target}`} data-testid={`bench-row-${running.target}-measuring`}>
+                  <td>
+                    <strong>{running.target}</strong>
+                    {running.voice && <span className="cdx-bench__sub">{running.voice}</span>}
+                  </td>
+                  <td colSpan={2}>
+                    <span className="cdx-bench__verdict cdx-bench__verdict--idle">
+                      Measuring… {runningElapsedS}s
+                    </span>
+                  </td>
+                  <td className="cdx-bench__text" />
+                  <td />
+                </tr>
+              )}
             </tbody>
           </table>
         )

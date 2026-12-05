@@ -85,9 +85,11 @@ describe('subagent team runtime', () => {
     return new TeamService(deps)
   }
 
+  // Code workspace members must state acceptance criteria and a verification
+  // command (F9 structured briefs — launch refuses members without them).
   const agents = [
-    { name: 'API', role: 'Backend', task: 'Implement the routes', owns: ['src/api/**'] },
-    { name: 'UI', role: 'Frontend', task: 'Use the routes', owns: ['src/ui/**'], dependsOn: ['API'] }
+    { name: 'API', role: 'Backend', task: 'Implement the routes', owns: ['src/api/**'], acceptance: 'Routes implemented and reachable', verifyCommand: 'true' },
+    { name: 'UI', role: 'Frontend', task: 'Use the routes', owns: ['src/ui/**'], dependsOn: ['API'], acceptance: 'UI uses the routes', verifyCommand: 'true' }
   ]
 
   it('runs members in dependency order and writes the shared documents', async () => {
@@ -286,8 +288,9 @@ describe('subagent team runtime', () => {
     const checkOther = checkOwnership(leadScope, 'README.md')
     expect(checkOther.allowed).toBe(true)
 
-    // Wait for subagents to complete
-    await new Promise((r) => setTimeout(r, 140))
+    // Wait for subagents to complete (60ms each, sequential) plus the
+    // default verification step that runs before the team finishes.
+    await new Promise((r) => setTimeout(r, 300))
     const leadScopeAfter = svc.ownershipFor({ __scope: 'code#ws:code-parent' })
     expect(leadScopeAfter).toBeNull()
   })
@@ -360,8 +363,8 @@ describe('subagent team runtime', () => {
       goal: 'g',
       wait: true,
       agents: [
-        { name: 'UI', task: 'Ask', owns: ['src/ui/**'] },
-        { name: 'API', task: 'Answer', owns: ['src/api/**'], dependsOn: ['UI'] }
+        { name: 'UI', task: 'Ask', owns: ['src/ui/**'], acceptance: 'Question posted to API', verifyCommand: 'true' },
+        { name: 'API', task: 'Answer', owns: ['src/api/**'], dependsOn: ['UI'], acceptance: 'Route type answered', verifyCommand: 'true' }
       ]
     })
     expect(received).toHaveLength(1)
@@ -405,7 +408,9 @@ describe('subagent team runtime', () => {
           task: 'Read research file and verify companies.',
           owns: {
             item: 'src/api/**'
-          }
+          },
+          acceptance: 'MNC gap verified for Bhubaneswar',
+          verifyCommand: 'true'
         }
       ]
     }

@@ -14,6 +14,14 @@ installClientLogging('main', (message) => pushToast(message, 'error', 8000))
 const container = document.getElementById('root')
 if (!container) throw new Error('Root container #root not found')
 
+import { applyThemePreference, readStoredThemePreference } from './lib/theme'
+
+// Apply the theme BEFORE React renders, from the localStorage mirror written
+// by App whenever the setting changes. Without this, Light/System-light users
+// would flash the hardcoded dark theme on every boot until settings load.
+// Default (no mirror yet) stays dark, matching index.html's data-theme="dark".
+applyThemePreference(readStoredThemePreference() ?? 'dark')
+
 createRoot(container).render(
   <StrictMode>
     <ErrorBoundary>

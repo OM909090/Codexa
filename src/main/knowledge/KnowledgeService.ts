@@ -13,7 +13,7 @@ import type {
   KnowledgeSearchOptions
 } from '../contracts'
 import { KnowledgeExtractor } from './KnowledgeExtractor'
-import { confidenceFor } from './evidence'
+import { confidenceFor, evidenceParts } from './evidence'
 import { lexicalScore, rankFused } from './fuse'
 import { kgQueryTokens } from './rank'
 import { tokenService } from '../provider/TokenService'
@@ -268,6 +268,18 @@ export class KnowledgeService implements IKnowledgeService {
     return { graph: this.store.graph(filter), stats: this.store.stats() }
   }
 
+  /**
+   * Live knowledge-graph node count for ONE exact scope (`whatsapp#<jid>`) —
+   * the WhatsApp Memory panel's per-chat count (Item 4 (a)). Null when there
+   * is no database, or when the store predates the count query — the panel
+   * keeps its '—' in that case rather than showing an invented number.
+   */
+  countForScope(scope: string): number | null {
+    if (!this.store) return null
+    const n = this.store.countForScope?.(scope)
+    return typeof n === 'number' ? n : null
+  }
+
   node(id: string, opts?: KnowledgeReadOptions): KgNodeDetail | null {
     if (!this.store) return null
     const node = this.store.getNode(id)
@@ -289,7 +301,22 @@ export class KnowledgeService implements IKnowledgeService {
     // (scopeVisibilityFor('') matches nothing), never silently widen to the whole
     // graph. Same direction `allowsPrivate` already takes in the tool layer.
     if (opts && !isOwnerWorkspace(opts.workspace ?? '')) {
-      const visible = scopeVisibilityFor(opts.workspace ?? '')
+      // EXACT conversation scope when the caller carries one: the permitted
+      // set is exactly {workspace, conversationScope} — a `whatsapp#` PREFIX
+      // would admit every contact's nodes to any thread that knows an id,
+      // which is the leak this gate exists to close. The permitted set
+      // mirrors `searchSemantic`'s exact-scope rule, so the direct-id read
+      // and search agree about what an external surface may see.
+      //
+      // Callers that carry NO conversation scope keep the legacy prefix gate
+      // (scopeVisibilityFor); every production agent-tool caller threads its
+      // scope (see KnowledgeTools), so a scope-less external read is a
+      // misconfiguration, not a supported path — and the existing tests pin
+      // that fallback rather than silently widening it further.
+      const conversationScope = (opts.scope ?? '').trim()
+      const visible = conversationScope
+        ? (s: string) => s === (opts.workspace ?? '') || s === conversationScope
+        : scopeVisibilityFor(opts.workspace ?? '')
       if (!visible(node.scope)) return null
       return {
         node,
@@ -659,11 +686,35 @@ export class KnowledgeService implements IKnowledgeService {
       }
     }
 
-    return this.render([...chosen.values()])
+    // EXTERNAL surfaces only: split the chosen set into query-RELEVANT hits
+    // and salient BACKGROUND, so the model can tell a filler from an answer.
+    // The injected block deliberately keeps NO relevance floor (it wants
+    // salient fillers), so without the split a high-mention but unrelated node
+    // read exactly like a query-matched one. Owner surfaces keep the old
+    // single-list render — the floor/split is an external-surface guard, not
+    // an owner recall change. With no query there is nothing to match against,
+    // so everything stays one list.
+    let background: KgNode[] | undefined
+    let relevant = [...chosen.values()]
+    if (!allowPrivate && query.trim()) {
+      const tokens = kgQueryTokens(query)
+      const rel: KgNode[] = []
+      const bg: KgNode[] = []
+      for (const n of chosen.values()) {
+        if (isRelevantHit(n, tokens, queryVector, vecByKey, query)) rel.push(n)
+        else bg.push(n)
+      }
+      if (bg.length > 0) {
+        relevant = rel
+        background = bg
+      }
+    }
+
+    return this.render(relevant, background)
   }
 
   /** Deterministic, budget-capped markdown grouped by type. */
-  private render(nodes: KgNode[]): string {
+  private render(nodes: KgNode[], background?: KgNode[]): string {
     // Split learned user preferences/strategies out of generic facts so the
     // agent clearly sees HOW THE USER LIKES TO WORK and can adapt (JARVIS-like).
     const isUserPattern = (n: KgNode): boolean => n.type === 'fact' && n.props?.userPattern === true
@@ -684,6 +735,49 @@ export class KnowledgeService implements IKnowledgeService {
     const lines: string[] = [header]
     let used = tokenService.countText(header)
 
+    // With a background set (external surfaces only — see contextFor), label
+    // the two halves explicitly: the first list answered THIS turn's query,
+    // the second is salient context that did not match it. Without a
+    // background set the output is byte-identical to the old single list.
+    const hasBackground = !!background && background.length > 0
+    if (hasBackground && nodes.length > 0) {
+      const label = 'Relevant to this turn:'
+      lines.push(label)
+      used += tokenService.countText(label)
+    }
+    const first = this.appendGroups(nodes, groups, lines, used)
+    used = first.used
+    if (hasBackground && !first.exhausted) {
+      const label = 'Salient background (not query-matched):'
+      const labelCost = tokenService.countText(label)
+      if (used + labelCost <= CONTEXT_TOKEN_BUDGET) {
+        lines.push(label)
+        used += labelCost
+        used = this.appendGroups(background as KgNode[], groups, lines, used).used
+      }
+    }
+
+    return lines.length > 1 ? lines.join('\n') : ''
+  }
+
+  /**
+   * Append the type-grouped lines for one node set, honouring the shared
+   * {@link CONTEXT_TOKEN_BUDGET}. `exhausted` is true when the budget ran out
+   * mid-list (the caller then skips any further section). Each entry carries
+   * its evidence fragments (`conf 0.65`, `stale 18d`, `×4` — see
+   * {@link evidenceParts}) so the agent can weigh and cite what it recalls;
+   * the fragments carry no quoted text, so they are safe on external surfaces
+   * where provenance sources stay suppressed. Summaries are shortened to 60
+   * chars when evidence fragments are appended, keeping the block inside its
+   * 800-token budget; entries with no evidence signal render exactly as
+   * before.
+   */
+  private appendGroups(
+    nodes: KgNode[],
+    groups: Array<{ label: string; match: (n: KgNode) => boolean }>,
+    lines: string[],
+    used: number
+  ): { used: number; exhausted: boolean } {
     for (const g of groups) {
       const items = nodes
         .filter((n) => g.match(n))
@@ -691,7 +785,14 @@ export class KnowledgeService implements IKnowledgeService {
       if (items.length === 0) continue
       const rendered: string[] = []
       for (const n of items) {
-        const entry = n.summary && n.summary.length <= 90 ? `${n.name} (${n.summary})` : n.name
+        const parts = evidenceParts(n)
+        let entry = n.name
+        if (n.summary && n.summary.length <= 90) {
+          const summary =
+            parts.length > 0 && n.summary.length > 60 ? `${n.summary.slice(0, 59)}…` : n.summary
+          entry = `${n.name} (${summary})`
+        }
+        if (parts.length > 0) entry += ` (${parts.join(' · ')})`
         rendered.push(entry)
       }
       const line = `${g.label}: ${rendered.join('; ')}.`
@@ -700,13 +801,12 @@ export class KnowledgeService implements IKnowledgeService {
         // Truncate this group to fit the remaining token budget, then stop.
         const remaining = CONTEXT_TOKEN_BUDGET - used - tokenService.countText(`${g.label}: .`)
         if (remaining > 8) lines.push(`${g.label}: ${truncateList(rendered, remaining)}.`)
-        break
+        return { used, exhausted: true }
       }
       lines.push(line)
       used += cost
     }
-
-    return lines.length > 1 ? lines.join('\n') : ''
+    return { used, exhausted: false }
   }
   /**
    * Tear down everything the proxy learned about a scope (`whatsapp#<jid>`) and

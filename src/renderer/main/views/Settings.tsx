@@ -22,7 +22,8 @@ import {
   Video,
   Brain,
   Sparkles,
-  Code2
+  Code2,
+  Keyboard
 } from 'lucide-react'
 import type { ModelInfo, DeepPartial } from '@shared/ipc'
 import type { VoiceOption, VoiceEngineInfo, CloudTtsProbe } from '@shared/types'
@@ -31,6 +32,7 @@ import { isSecretSet, type Settings as SettingsType } from '@shared/settings'
 import { codexa, hasBridge } from '../lib/api'
 import { errorText } from '../lib/format'
 import { useSettings } from '../hooks/useSettings'
+import { effectiveShortcut, formatShortcut } from '../lib/shortcuts'
 import { pushToast } from '../components/Toast'
 import { Toggle } from '../components/Toggle'
 import './Settings.css'
@@ -52,6 +54,7 @@ type TabId =
   | 'memory'
   | 'computer'
   | 'code'
+  | 'shortcuts'
   | 'about'
 
 const TABS: { id: TabId; label: string; icon: typeof Key }[] = [
@@ -64,6 +67,7 @@ const TABS: { id: TabId; label: string; icon: typeof Key }[] = [
   { id: 'memory', label: 'Memory', icon: Info },
   { id: 'computer', label: 'Computer', icon: Cpu },
   { id: 'code', label: 'Code', icon: Code2 },
+  { id: 'shortcuts', label: 'Shortcuts', icon: Keyboard },
   { id: 'about', label: 'About', icon: Info }
 ]
 
@@ -242,6 +246,7 @@ export function Settings() {
   // hook order is stable. The `?? ` fallbacks cover the pre-load render.
   const maxTokensSlider = useSliderDraft(settings?.provider.maxTokens ?? 0)
   const temperatureSlider = useSliderDraft(settings?.provider.temperature ?? 0)
+  const micSensitivitySlider = useSliderDraft(settings?.voice.micSensitivity ?? 1)
 
   const connSig = useRef<string | null>(null)
   useEffect(() => {
@@ -737,6 +742,32 @@ export function Settings() {
               onChange={(v) => commit({ voice: { earcons: v } })}
             />
             <Field
+              label={`Mic sensitivity — ${micSensitivitySlider.draft.toFixed(2)}×`}
+              hint="Microphone gain for the island's voice detection. 1× is normal; raise it if a quiet mic never trips listening, lower it if loud sounds clip or self-trigger. Takes effect on the next capture start. 0.5–2×."
+            >
+              <input
+                className="cdx-range"
+                type="range"
+                min={0.5}
+                max={2}
+                step={0.05}
+                value={micSensitivitySlider.draft}
+                onChange={(e) => micSensitivitySlider.onChange(Number(e.target.value))}
+                onPointerUp={() => {
+                  const v = micSensitivitySlider.commitNow()
+                  if (v !== null) void commit({ voice: { micSensitivity: v } })
+                }}
+                onKeyUp={() => {
+                  const v = micSensitivitySlider.commitNow()
+                  if (v !== null) void commit({ voice: { micSensitivity: v } })
+                }}
+                onBlur={() => {
+                  const v = micSensitivitySlider.commitNow()
+                  if (v !== null) void commit({ voice: { micSensitivity: v } })
+                }}
+              />
+            </Field>
+            <Field
               label="Speech-to-text source"
               hint="Where your speech is transcribed — chosen INDEPENDENTLY of the TTS engine above. Local runs offline on your CPU. Cloud uses your Chatterbox GPU server (set the endpoint in the engine panel above) for faster, higher-quality transcription, and falls back to local automatically if the server is unreachable."
             >
@@ -921,7 +952,21 @@ export function Settings() {
         )}
 
         {tab === 'appearance' && (
-          <Section title="Appearance" subtitle="Accent color and motion preferences.">
+          <Section title="Appearance" subtitle="Theme, accent color and motion preferences.">
+            <Field label="Theme" hint="Dark is the default. System follows your operating system's light/dark preference.">
+              <select
+                className="cdx-input"
+                value={settings.appearance.theme}
+                onChange={(e) =>
+                  void commit({ appearance: { theme: e.target.value as typeof settings.appearance.theme } })
+                }
+                aria-label="Theme"
+              >
+                <option value="dark">Dark</option>
+                <option value="light">Light</option>
+                <option value="system">System</option>
+              </select>
+            </Field>
             <AccentField value={settings.appearance.accent} onCommit={(v) => commit({ appearance: { accent: v } })} />
             <ToggleField
               label="Reduced motion"
@@ -1341,6 +1386,46 @@ export function Settings() {
                 <option value="auto-approved">Auto-approve (review UI remains available)</option>
               </select>
             </Field>
+            <ToggleField
+              label="Code Mode"
+              hint="Load MCP tools on demand in the Code workspace: the agent sees a short index of MCP tools and loads only the one it needs, instead of loading every MCP tool at once. Off = previous behaviour. Takes effect on the next run — no restart needed."
+              checked={settings.code.codeMode}
+              onChange={(v) => commit({ code: { codeMode: v } })}
+            />
+          </Section>
+        )}
+        {tab === 'shortcuts' && (
+          <Section title="Keyboard shortcuts" subtitle="Remap the command palette shortcut. The other shortcuts are fixed for now — they are listed in Help.">
+            <TextField
+              label={`Command palette key — ${settings.shortcuts.palette.key ? formatShortcut(effectiveShortcut('palette', settings.shortcuts)) : 'Disabled'}`}
+              hint="One character (the key itself, without Ctrl/Cmd). Leave empty to disable the shortcut entirely. Takes effect immediately — no restart needed."
+              value={settings.shortcuts.palette.key}
+              placeholder="k"
+              onCommit={(v) => {
+                const key = v.trim().toLowerCase()
+                // Empty disables the shortcut. Anything longer than one
+                // character is not a key the handler can match — reject it so
+                // the box reverts instead of silently binding its first char.
+                if (key === '') return commit({ shortcuts: { palette: { ...settings.shortcuts.palette, key: '' } } })
+                if (key.length !== 1) return Promise.resolve(false)
+                return commit({ shortcuts: { palette: { ...settings.shortcuts.palette, key } } })
+              }}
+            />
+            <ToggleField
+              label="Require Ctrl / Cmd"
+              hint="On — the shortcut needs Ctrl (Linux/Windows) or Cmd (macOS) plus the key. Off — the key alone opens the palette (it will not fire while you are typing)."
+              checked={settings.shortcuts.palette.mod}
+              onChange={(mod) => commit({ shortcuts: { palette: { ...settings.shortcuts.palette, mod } } })}
+            />
+            {(settings.shortcuts.palette.key !== 'k' || settings.shortcuts.palette.mod !== true) && (
+              <button
+                type="button"
+                className="cdx-btn"
+                onClick={() => commit({ shortcuts: { palette: { key: 'k', mod: true } } })}
+              >
+                Reset to Ctrl/Cmd+K
+              </button>
+            )}
           </Section>
         )}
         {tab === 'about' && (

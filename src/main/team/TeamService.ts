@@ -22,6 +22,9 @@ import {
   type CollabPhase,
   type CollabPlanItem,
   type CollabReviewVote,
+  type DefaultBranchCheck,
+  type DefaultMemberVerification,
+  type DefaultTeamVerification,
   type TeamBoardChannel,
   type TeamBoardEntry,
   type TeamBoardKind,
@@ -48,7 +51,7 @@ import {
   renderTasks,
   type TeamChangeLogEntry
 } from './teamDocs'
-import { partitionRepositoryForCollab, scanRepoTree } from './collabPartitioner'
+import { isHotFilePath, partitionRepositoryForCollab, scanRepoTree } from './collabPartitioner'
 
 const log = createLogger('team')
 
@@ -61,6 +64,39 @@ const MAX_CHANGE_LOG = 2_000
 const MAX_PRIVATE_READ = 256 * 1024
 const MAX_DIFF_SIDE = 1_500_000
 const MAX_REVIEW_ROUNDS = 4
+/**
+ * Default-mode verification (F3/F10): how long a member's verify_command
+ * may run before it is killed and recorded as timed out. 120 s covers a
+ * normal build/test/lint run; a longer suite belongs in the member's own
+ * run, not in the completion gate.
+ */
+const DEFAULT_VERIFY_TIMEOUT_MS = 120_000
+/** Tail of a verify command's combined output kept in the verification record (and shown to the lead). */
+const MAX_VERIFY_OUTPUT_CHARS = 4_000
+/** Scratch worktree (under the team folder) used ONLY to test whether a
+ * default-mode member branch merges cleanly into HEAD. Nothing is ever
+ * committed there and no branch is moved — see checkDefaultBranches. */
+const DEFAULT_MERGE_CHECK_DIR = 'merge-check-worktree'
+/**
+ * Team budget defaults (F2/K2). A single member attempt is capped by the
+ * Orchestrator at 2,000,000 fresh tokens / 500 steps — but that budget is
+ * PER ATTEMPT, so a resumed member (or a team of 8) could burn many times
+ * that. The team budget is therefore the per-attempt ceiling scaled by team
+ * size, capped at 8 members' worth: a 4-member team gets 8M tokens / 2,000
+ * steps, a 24-member collab team gets the 16M / 4,000 cap, never 48M. A
+ * launch may override either number; a spent budget is never reset by resume.
+ */
+const TEAM_TOKEN_BUDGET_PER_MEMBER = 2_000_000
+const TEAM_STEP_BUDGET_PER_MEMBER = 500
+const TEAM_BUDGET_MEMBER_CAP = 8
+const DEFAULT_MEMBER_IDLE_TIMEOUT_MINUTES = 15
+/** Idle minutes a member may sit with no tool call and no team_update /
+ *  board activity before the watchdog marks it blocked. 15 minutes is far
+ *  beyond a healthy member's tool-call cadence (seconds to a few minutes,
+ *  even for a slow build/test) yet well inside a 500-step runaway, so a
+ *  genuinely stuck member is caught hours before it could burn its budget. */
+const MIN_MEMBER_IDLE_TIMEOUT_MINUTES = 1
+const MAX_MEMBER_IDLE_TIMEOUT_MINUTES = 240
 /** A pattern no real path matches — a member that owns nothing may not write the project. */
 const NO_PROJECT_WRITES = '\u0000no-project-writes'
 
@@ -113,6 +149,12 @@ export interface TeamAgentSpec {
   task: string
   owns?: string[]
   dependsOn?: string[]
+  /** Structured "done" criteria: what "done" looks like (required for code-workspace teams). */
+  acceptance?: string
+  /** Command to run to verify the work (e.g. build/test/lint; required for code-workspace teams). */
+  verifyCommand?: string
+  /** Files this member is expected to touch (project-relative). */
+  files?: string[]
 }
 
 export interface LaunchTeamInput {
@@ -126,6 +168,26 @@ export interface LaunchTeamInput {
   isolation?: TeamIsolation
   mode?: CodeExecMode
   agents?: TeamAgentSpec[]
+  /**
+   * Explicit opt-in (F13): when true, members may write any project file
+   * even though the team declared no ownership. Default false — a team with
+   * no ownership is read-only on the project. Only the parent/owner sets this.
+   */
+  allowUnscopedWrites?: boolean
+  /**
+   * Team-level budget overrides (F2/K2), summed across ALL member attempts.
+   * Absent ⇒ the launch default: per-attempt ceiling (2M tokens / 500 steps)
+   * scaled by team size, capped at 8 members' worth (16M tokens / 4,000
+   * steps). Must be a positive integer when given.
+   */
+  teamTokenBudget?: number
+  teamStepBudget?: number
+  /**
+   * Per-member idle timeout in minutes for the watchdog (F8). Absent ⇒ 15.
+   * A running member with no tool call and no team_update / board activity
+   * for this long is marked blocked and the lead is notified.
+   */
+  memberIdleTimeoutMinutes?: number
   /**
    * When true, block until every member finishes and return the full report.
    * When false (default for parallel work), launch in the background and return
@@ -213,6 +275,11 @@ interface TeamRec {
   leadInbox: LeadNotice[]
   /** Verification retry count in Collaborative Mode (capped at 1 retry loop). */
   verifyRetries?: number
+  /** Default-mode verification (F3/F10) is running: checkFinished must not
+   *  re-enter it or mark the team done until it finishes. Runtime-only —
+   *  a reload mid-verification follows the existing restart rules (the
+   *  team is marked failed as interrupted). */
+  verifying?: boolean
   /** Monotonic epoch bumped whenever parent interrupts or re-opens refine; prevents stale async Merge Train from clobbering state. */
   collabEpoch?: number
   /** Two-stage Council synchronization barrier when multiple squads exist ('squads' -> 'chair'). */
@@ -287,6 +354,40 @@ function runGit(cwd: string, args: string[]): Promise<{ ok: boolean; stdout: str
         ok: !err,
         stdout: String(stdout ?? ''),
         stderr: String(stderr ?? '') || (err ? err.message : '')
+      })
+    })
+  })
+}
+
+/**
+ * Run a shell command in `cwd` and wait for it (or kill it after
+ * `timeoutMs`). Same `node:child_process` module `runGit` uses; the command
+ * runs through the platform shell (`/bin/sh -c` / `cmd.exe /c`) because a
+ * verify_command is a shell string, not a single binary. Output is capped
+ * at 4 MB so a chatty test run cannot blow up team.json. There is no
+ * callable `run_command` seam to reuse here — that tool runs inside a
+ * member turn through the Orchestrator, and TeamService cannot invoke
+ * member tools — so the runtime runs the owner-supplied verify command
+ * directly, with the same FORBIDDEN_GIT refusal members already have.
+ */
+function runShellCommand(
+  cwd: string,
+  command: string,
+  timeoutMs: number
+): Promise<{ ok: boolean; exitCode: number | null; stdout: string; stderr: string; timedOut: boolean }> {
+  return new Promise((resolve) => {
+    const shell = process.platform === 'win32' ? 'cmd.exe' : '/bin/sh'
+    const args = process.platform === 'win32' ? ['/d', '/s', '/c', command] : ['-c', command]
+    execFile(shell, args, { cwd, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+      const e = err as (NodeJS.ErrnoException & { killed?: boolean }) | null
+      const timedOut = Boolean(e && (e.code === 'ETIMEDOUT' || e.killed))
+      const code = e && typeof e.code === 'number' ? e.code : null
+      resolve({
+        ok: !err,
+        exitCode: code,
+        stdout: String(stdout ?? ''),
+        stderr: String(stderr ?? ''),
+        timedOut
       })
     })
   })
@@ -369,11 +470,24 @@ export class TeamService implements ITeamRunHooks {
     const taken = new Set<string>()
     const members: MemberRec[] = []
     const errors: string[] = []
+    const warnings: string[] = []
     for (const [i, s] of rawSpecs.entries()) {
       const name = String(s?.name ?? '').trim().slice(0, 48)
       const task = String(s?.task ?? '').trim()
       if (!name) errors.push(`agent ${i + 1} has no name`)
       if (!task) errors.push(`agent "${name || i + 1}" has no task`)
+      const acceptance = String(s?.acceptance ?? '').trim()
+      const verifyCommand = String(s?.verify_command ?? s?.verifyCommand ?? '').trim()
+      const doneFiles = parseStringArray(s?.files).map((f) => String(f).trim()).filter(Boolean)
+      // Structured briefs (F9): code-workspace teams must state what "done" looks
+      // like and how to verify it — a vague brief is rejected, not silently accepted.
+      if (input.workspace === 'code') {
+        if (!acceptance) errors.push(`agent "${name || i + 1}" is missing acceptance criteria (acceptance) — say what "done" looks like`)
+        if (!verifyCommand) errors.push(`agent "${name || i + 1}" is missing a verification command (verify_command) — e.g. the build/test/lint command to run`)
+      } else if (!acceptance || !verifyCommand) {
+        if (!acceptance) warnings.push(`agent "${name || i + 1}" has no acceptance criteria (acceptance) — "done" is undefined for this member`)
+        if (!verifyCommand) warnings.push(`agent "${name || i + 1}" has no verification command (verify_command)`)
+      }
       const base = slug(name || `agent-${i + 1}`, 24)
       let agentId = base
       for (let k = 2; taken.has(agentId) || existsSync(path.join(sessionDir, 'agents', agentId)); k++) agentId = `${base}-${k}`
@@ -389,6 +503,9 @@ export class TeamService implements ITeamRunHooks {
         name: name || agentId,
         role: String(s?.role ?? '').trim().slice(0, 80) || 'Subagent',
         brief: task,
+        ...(acceptance ? { acceptance } : {}),
+        ...(verifyCommand ? { verifyCommand } : {}),
+        ...(doneFiles.length > 0 ? { expectedFiles: doneFiles } : {}),
         owns,
         dependsOn: parseStringArray(s?.dependsOn ?? s?.depends_on).map((d) => String(d).trim()).filter(Boolean),
         sessionId: '',
@@ -432,6 +549,24 @@ export class TeamService implements ITeamRunHooks {
     }
     const cyc = findCycle(members)
     if (cyc) errors.push(`dependency cycle: ${cyc.join(' → ')}`)
+    // F2/F8 — launch-configurable budget + idle timeout. Invalid values are
+    // refused with the rest of the plan errors, never silently clamped.
+    if (input.teamTokenBudget !== undefined && (!Number.isInteger(input.teamTokenBudget) || input.teamTokenBudget <= 0)) {
+      errors.push('team_token_budget must be a positive integer (tokens for the whole team, across all member attempts)')
+    }
+    if (input.teamStepBudget !== undefined && (!Number.isInteger(input.teamStepBudget) || input.teamStepBudget <= 0)) {
+      errors.push('team_step_budget must be a positive integer (tool-call steps for the whole team, across all member attempts)')
+    }
+    if (
+      input.memberIdleTimeoutMinutes !== undefined &&
+      (!Number.isInteger(input.memberIdleTimeoutMinutes) ||
+        input.memberIdleTimeoutMinutes < MIN_MEMBER_IDLE_TIMEOUT_MINUTES ||
+        input.memberIdleTimeoutMinutes > MAX_MEMBER_IDLE_TIMEOUT_MINUTES)
+    ) {
+      errors.push(
+        `member_idle_timeout_minutes must be an integer between ${MIN_MEMBER_IDLE_TIMEOUT_MINUTES} and ${MAX_MEMBER_IDLE_TIMEOUT_MINUTES} (minutes a running member may sit idle before the watchdog marks it blocked)`
+      )
+    }
     if (errors.length) return { ok: false, error: `The team plan has problems — fix them and call ${SPAWN_SUBAGENTS_TOOL} again:\n- ${errors.join('\n- ')}` }
 
     try {
@@ -456,6 +591,7 @@ export class TeamService implements ITeamRunHooks {
     }
 
     const isWait = input.wait === true
+    const defaultBudget = this.defaultTeamBudget(members.length)
     const t: TeamState = {
       teamId,
       title,
@@ -470,6 +606,14 @@ export class TeamService implements ITeamRunHooks {
       createdAt: this.now(),
       status: 'running',
       isolation,
+      ...(input.allowUnscopedWrites ? { allowUnscopedWrites: true } : {}),
+      // F2 — the team budget lives on the record from launch, so it is
+      // persisted (team.json) and summed across attempts; resume never resets it.
+      budget: {
+        maxTokens: input.teamTokenBudget ?? defaultBudget.maxTokens,
+        maxSteps: input.teamStepBudget ?? defaultBudget.maxSteps
+      },
+      ...(input.memberIdleTimeoutMinutes !== undefined ? { memberIdleTimeoutMinutes: input.memberIdleTimeoutMinutes } : {}),
       ...(project ? { projectRoot: project } : {}),
       dir: teamDir,
       docs: {
@@ -510,7 +654,18 @@ export class TeamService implements ITeamRunHooks {
       }
       await waitPromise
       signal?.removeEventListener('abort', onAbortWait)
-      return { ok: true, team: this.view(rec), report: this.reportFor(rec) }
+      const report = this.reportFor(rec)
+      const unscopedNote = input.allowUnscopedWrites
+        ? '\n\nUnscoped writes explicitly allowed by launch: this team declared no ownership, so members may write any project file.'
+        : ''
+      return {
+        ok: true,
+        team: this.view(rec),
+        report:
+          warnings.length > 0
+            ? `${report}${unscopedNote}\n\nBrief warnings (done criteria missing — not enforced outside the code workspace):\n${warnings.map((w) => `- ${w}`).join('\n')}`
+            : `${report}${unscopedNote}`
+      }
     }
 
     const quickReport = [
@@ -518,7 +673,14 @@ export class TeamService implements ITeamRunHooks {
       `Team folder: ${t.dir}`,
       'The agents are running in parallel now. You and the agents can work simultaneously.',
       'You will receive progress reports as each agent finishes (or when they need your help).',
-      'Use check_subagents to inspect their status, message_subagents to guide them, or resume_subagents if any stop.'
+      `Budget (whole team, across all attempts): ${this.budgetLine(rec)} — members stop and no new member starts once it is spent; warned at 80%.`,
+      'Use check_subagents to inspect their status, message_subagents to guide them, or resume_subagents if any stop.',
+      ...(input.allowUnscopedWrites
+        ? ['Unscoped writes explicitly allowed by launch: this team declared no ownership, so members may write any project file.']
+        : []),
+      ...(warnings.length > 0
+        ? ['', 'Brief warnings (done criteria missing — not enforced outside the code workspace):', ...warnings.map((w) => `- ${w}`)]
+        : [])
     ].join('\n')
 
     return { ok: true, team: this.view(rec), report: quickReport }
@@ -545,6 +707,24 @@ export class TeamService implements ITeamRunHooks {
     const title = (input.title ?? '').trim().slice(0, 80) || 'Collaborative Team'
     const goal = (input.goal ?? '').trim()
     if (!goal) return { ok: false, error: 'Give the collaborative team a clear goal.' }
+    // F2/F8 — same launch-configurable budget + idle timeout as default teams.
+    if (input.teamTokenBudget !== undefined && (!Number.isInteger(input.teamTokenBudget) || input.teamTokenBudget <= 0)) {
+      return { ok: false, error: 'team_token_budget must be a positive integer (tokens for the whole team, across all member attempts).' }
+    }
+    if (input.teamStepBudget !== undefined && (!Number.isInteger(input.teamStepBudget) || input.teamStepBudget <= 0)) {
+      return { ok: false, error: 'team_step_budget must be a positive integer (tool-call steps for the whole team, across all member attempts).' }
+    }
+    if (
+      input.memberIdleTimeoutMinutes !== undefined &&
+      (!Number.isInteger(input.memberIdleTimeoutMinutes) ||
+        input.memberIdleTimeoutMinutes < MIN_MEMBER_IDLE_TIMEOUT_MINUTES ||
+        input.memberIdleTimeoutMinutes > MAX_MEMBER_IDLE_TIMEOUT_MINUTES)
+    ) {
+      return {
+        ok: false,
+        error: `member_idle_timeout_minutes must be an integer between ${MIN_MEMBER_IDLE_TIMEOUT_MINUTES} and ${MAX_MEMBER_IDLE_TIMEOUT_MINUTES} (minutes a running member may sit idle before the watchdog marks it blocked).`
+      }
+    }
 
     const project = this.projectRoot()
     const rawAreas = parseObjectArray(input.agents).map((a) => ({
@@ -700,6 +880,7 @@ export class TeamService implements ITeamRunHooks {
     const isolation: TeamIsolation = canWorktree && input.isolation !== 'shared' ? 'worktree' : 'shared'
     const chairId = members.find((m) => m.collabRole === 'chair')?.agentId ?? members[0]!.agentId
     const isWait = input.wait === true
+    const defaultBudget = this.defaultTeamBudget(members.length)
 
     const t: TeamState = {
       teamId,
@@ -718,6 +899,14 @@ export class TeamService implements ITeamRunHooks {
       collabPhase: 'audit',
       reviewRound: 1,
       boardOwner: 'runtime',
+      ...(input.allowUnscopedWrites ? { allowUnscopedWrites: true } : {}),
+      // F2 — same team budget as default teams, sized by total membership
+      // (planners + workers + verifier), capped at 8 members' worth.
+      budget: {
+        maxTokens: input.teamTokenBudget ?? defaultBudget.maxTokens,
+        maxSteps: input.teamStepBudget ?? defaultBudget.maxSteps
+      },
+      ...(input.memberIdleTimeoutMinutes !== undefined ? { memberIdleTimeoutMinutes: input.memberIdleTimeoutMinutes } : {}),
       chairAgentId: chairId,
       verifierAgentId: verifierId,
       integrationBranch: `collab/${teamId}-integration`,
@@ -794,6 +983,7 @@ export class TeamService implements ITeamRunHooks {
       `[Collaborative Mode · Team "${t.title}" (${t.teamId}) launched]`,
       `• Topology: ${partition.squads.length} Squad Planner(s) (<= 5 workers/planner, Chair: ${chairId}) + ${partition.areas.length} Area Worker(s) + 1 Verifier.`,
       `• Phase 1–2 (Audit & Hold): Workers are auditing their disjoint areas in parallel while Planners hold.`,
+      `• Budget (whole team, across all attempts): ${this.budgetLine(rec)} — warned at 80%, spent means no new member starts.`,
       `• Context Economy: You will receive ONLY brief phase status transitions and the final verified completion summary.`
     ].join('\n')
 
@@ -807,6 +997,70 @@ export class TeamService implements ITeamRunHooks {
     return Math.max(1, Math.min(16, Math.floor(n) || 4))
   }
 
+  /**
+   * Parallelism for this pump (E1). The collab audit phase is read-only —
+   * workers only read files and write a dossier, no edits, no merge
+   * conflicts — so it may run twice the normal parallelism, capped at 8
+   * (min(members, 8) in practice): the default 4 becomes 8, a configured 2
+   * becomes 4, a configured 16 stays capped at 8 for audit. Every other
+   * phase keeps the launch/configured value, so execute never exceeds it.
+   */
+  private maxParallelFor(rec?: TeamRec): number {
+    const base = this.maxParallel()
+    if (rec?.t.mode === 'collaborative' && (rec.t.collabPhase === 'audit' || rec.t.collabPhase === 'report')) {
+      return Math.min(8, Math.max(base, base * 2))
+    }
+    return base
+  }
+
+  /**
+   * The watchdog (F8). Runs from `pump()` — the existing driver, called on
+   * every member start/finish, resume, lead message and phase transition —
+   * so there is no new timer daemon and no setInterval. A running member
+   * with no tool call and no team_update / board activity for
+   * `memberIdleTimeoutMinutes` (default 15) is marked blocked: the flag is
+   * set BEFORE the abort so `endRun` preserves `blocked` instead of
+   * overwriting it with `cancelled`, the lead is notified via the existing
+   * leadInbox + wake seam, and the member stays resumable (`resume_subagents`
+   * targets blocked members). A member with a tool call still in flight
+   * (`m.tools` non-empty) is NOT idle — a long build/test is work, not a stall.
+   */
+  private checkWatchdog(rec: TeamRec): void {
+    if (rec.t.status !== 'running') return
+    const timeoutMs = (rec.t.memberIdleTimeoutMinutes ?? DEFAULT_MEMBER_IDLE_TIMEOUT_MINUTES) * 60_000
+    const now = this.now()
+    for (const m of rec.t.members) {
+      if (m.status !== 'running' || !this.isMemberBusy(m) || !m.runId) continue
+      if (m.tools.size > 0) continue
+      const last = m.lastActivityAt ?? m.startedAt ?? now
+      if (now - last < timeoutMs) continue
+      const idleMin = Math.floor((now - last) / 60_000)
+      m.watchdogBlockedAt = now
+      m.error =
+        `Watchdog: no tool call and no team_update / board activity for ${idleMin} min ` +
+        `(idle timeout ${rec.t.memberIdleTimeoutMinutes ?? DEFAULT_MEMBER_IDLE_TIMEOUT_MINUTES} min). ` +
+        `Marked blocked — resume with resume_subagents to continue from where it left off.`
+      m.stage = `blocked · idle ${idleMin} min (watchdog)`
+      this.post(rec, {
+        from: 'system',
+        kind: 'issue',
+        channel: 'system',
+        text:
+          `⚠ Watchdog blocked "${m.name}": no tool call and no team_update / board activity for ${idleMin} min ` +
+          `(idle timeout ${rec.t.memberIdleTimeoutMinutes ?? DEFAULT_MEMBER_IDLE_TIMEOUT_MINUTES} min). ` +
+          `Its partial work (dossier / report / files changed so far) is kept. Resume it with resume_subagents, or stop it with stop_subagents.`
+      })
+      this.enqueueLeadNotice(
+        rec,
+        `[Watchdog · "${rec.t.title}"] "${m.name}" was idle for ${idleMin} min (no tool call, no team_update) and has been marked blocked. ` +
+          `Its partial work is kept. Resume it with resume_subagents to continue, or stop it with stop_subagents.`,
+        true
+      )
+      this.controllers.get(m.runId)?.abort()
+    }
+    this.touch(rec)
+  }
+
   private isMemberRunActive(m: MemberRec): boolean {
     return Boolean(m.runId && this.runs.has(m.runId))
   }
@@ -815,16 +1069,172 @@ export class TeamService implements ITeamRunHooks {
     return m.status === 'running' || this.isMemberRunActive(m)
   }
 
+  // ── team budget (F2/K2) + watchdog (F8) ─────────────────────────────────
+
+  /** Default team budget for a team of `memberCount` members (see constants). */
+  private defaultTeamBudget(memberCount: number): { maxTokens: number; maxSteps: number } {
+    const n = Math.max(1, Math.min(TEAM_BUDGET_MEMBER_CAP, memberCount))
+    return { maxTokens: TEAM_TOKEN_BUDGET_PER_MEMBER * n, maxSteps: TEAM_STEP_BUDGET_PER_MEMBER * n }
+  }
+
+  /** Spend so far, summed across ALL member attempts. `m.tokens` and
+   *  `m.toolCalls` are cumulative — `startMember` never resets them, so a
+   *  resumed member's earlier attempts still count. That is the whole point:
+   *  resume cannot reset the spend. */
+  private teamSpent(rec: TeamRec): { tokens: number; steps: number } {
+    let tokens = 0
+    let steps = 0
+    for (const m of rec.t.members) {
+      tokens += (m.tokens.input || 0) + (m.tokens.output || 0)
+      steps += m.toolCalls || 0
+    }
+    return { tokens, steps }
+  }
+
+  private budgetLine(rec: TeamRec): string {
+    const b = rec.t.budget
+    if (!b) return 'Budget: not set.'
+    const spent = this.teamSpent(rec)
+    const pctT = Math.floor((spent.tokens / Math.max(1, b.maxTokens)) * 100)
+    const pctS = Math.floor((spent.steps / Math.max(1, b.maxSteps)) * 100)
+    const state = b.exhausted ? ` — EXHAUSTED (${b.exhaustedBy ?? 'budget'})` : pctT >= 80 || pctS >= 80 ? ' — ⚠ over 80% used' : ''
+    return (
+      `Budget: ${spent.tokens.toLocaleString()} / ${b.maxTokens.toLocaleString()} tokens (${pctT}%), ` +
+      `${spent.steps.toLocaleString()} / ${b.maxSteps.toLocaleString()} steps (${pctS}%)${state}`
+    )
+  }
+
+  /** True once the team budget is spent. Never reset by resume or restart —
+   *  the flag is persisted on the team record (team.json) with the spend. */
+  private isBudgetExhausted(rec: TeamRec): boolean {
+    return rec.t.budget?.exhausted === true
+  }
+
+  /** 80% warning, once per team: post on the board and wake the lead. */
+  private maybeWarnBudget80(rec: TeamRec): void {
+    const b = rec.t.budget
+    if (!b || b.exhausted || b.warnedAt80) return
+    const spent = this.teamSpent(rec)
+    if (spent.tokens < b.maxTokens * 0.8 && spent.steps < b.maxSteps * 0.8) return
+    b.warnedAt80 = true
+    const line = `⚠ Team budget 80% used: ${this.budgetLine(rec)}. No member has been stopped yet — new members will not start once the budget is spent.`
+    this.post(rec, { from: 'system', kind: 'issue', channel: 'system', text: line })
+    this.enqueueLeadNotice(rec, `[Team budget warning · "${rec.t.title}"] ${line}`, true)
+    this.touch(rec)
+  }
+
+  /**
+   * Spend the budget: mark it exhausted, stop the whole team from doing more
+   * work, and tell the lead. Running members are aborted (their `endRun`
+   * keeps the budget reason); pending/holding members are cancelled with the
+   * same reason so the team can actually finish instead of hanging forever
+   * with members `pump()` will never start. Called once — the flag guards
+   * re-entry from the usage/tool-call events the aborts themselves emit.
+   */
+  private exhaustBudget(rec: TeamRec, by: 'tokens' | 'steps'): void {
+    const b = rec.t.budget
+    if (!b || b.exhausted) return
+    b.exhausted = true
+    b.exhaustedBy = by
+    b.exhaustedAt = this.now()
+    const spent = this.teamSpent(rec)
+    const reason =
+      by === 'tokens'
+        ? `Team token budget exhausted: ${spent.tokens.toLocaleString()} / ${b.maxTokens.toLocaleString()} tokens spent (context_exhausted) — no further member runs will start.`
+        : `Team step budget exhausted: ${spent.steps.toLocaleString()} / ${b.maxSteps.toLocaleString()} steps spent (context_exhausted) — no further member runs will start.`
+    this.post(rec, { from: 'system', kind: 'issue', channel: 'system', text: `⛔ ${reason}` })
+    this.enqueueLeadNotice(rec, `[Team budget exhausted · "${rec.t.title}"] ${reason}`, true)
+    for (const m of rec.t.members) {
+      if (isTerminalMemberStatus(m.status)) continue
+      if (this.isMemberBusy(m) && m.runId) {
+        m.error = reason
+        this.controllers.get(m.runId)?.abort()
+      } else {
+        m.status = 'cancelled'
+        m.stage = 'cancelled · team budget exhausted'
+        m.error = reason
+        m.endedAt = this.now()
+        m.queuedPrompt = undefined
+      }
+    }
+    this.touch(rec)
+    this.checkFinished(rec)
+  }
+
+  /** After any spend event: warn at 80%, exhaust (and stop) at 100%. */
+  private checkBudgetAfterSpend(rec: TeamRec): void {
+    const b = rec.t.budget
+    if (!b || b.exhausted) return
+    const spent = this.teamSpent(rec)
+    if (spent.tokens >= b.maxTokens) {
+      this.exhaustBudget(rec, 'tokens')
+      return
+    }
+    if (spent.steps >= b.maxSteps) {
+      this.exhaustBudget(rec, 'steps')
+      return
+    }
+    this.maybeWarnBudget80(rec)
+  }
+
+  /** A member is watchdog-blocked when the watchdog (not the member itself)
+   *  marked it blocked for idleness. Such a member is excludable from collab
+   *  phase gates — it must not stall the phase forever — but its partial
+   *  work (dossier / report / files) stays recorded. */
+  private isWatchdogBlocked(m: MemberRec): boolean {
+    return m.status === 'blocked' && m.watchdogBlockedAt !== undefined
+  }
+
+  /** Watchdog-blocked members not yet named in a phase-advance post. */
+  private unnotedWatchdogBlocked(rec: TeamRec): MemberRec[] {
+    return rec.t.members.filter((m) => this.isWatchdogBlocked(m) && !m.watchdogAdvanceNoted)
+  }
+
+  /**
+   * Post once that a phase is advancing past watchdog-blocked member(s).
+   * Rule: a phase may advance past a member ONLY once it is marked blocked
+   * AND the lead has been notified (both happened in checkWatchdog). The
+   * post names the skipped members and keeps their partial work on record —
+   * nothing is silently dropped. Each member is named once per block.
+   */
+  private noteSkippedWatchdog(rec: TeamRec, phaseLabel: string): void {
+    const skipped = this.unnotedWatchdogBlocked(rec)
+    if (skipped.length === 0) return
+    for (const m of skipped) m.watchdogAdvanceNoted = true
+    this.post(rec, {
+      from: 'system',
+      kind: 'system',
+      channel: 'system',
+      text:
+        `Phase ${phaseLabel} is advancing past watchdog-blocked member(s) — their partial work (dossier / report / files changed so far) is kept: ` +
+        `${skipped.map((m) => `${m.name} (${m.error ?? 'idle'})`).join('; ')}. Resume them with resume_subagents to bring them back.`
+    })
+    this.touch(rec)
+  }
+
+  private noteActivity(rec: TeamRec, m: MemberRec): void {
+    m.lastActivityAt = this.now()
+    this.touch(rec)
+  }
+
   private pump(rec: TeamRec): void {
     if (rec.t.status !== 'running') return
+    // F8 — the watchdog runs here, from the existing driver: pump() is
+    // called on every member start/finish, resume, lead message and phase
+    // transition, so no new timer daemon is needed.
+    this.checkWatchdog(rec)
+    if (rec.t.status !== 'running') return
     const members = rec.t.members
+    const limit = this.maxParallelFor(rec)
 
     // Watchdog: in Collaborative Mode, if no member is currently running or pending,
     // check whether the active phase is ready to advance so the team never deadlocks in holding.
+    // Watchdog-blocked members do NOT count as "blocked" here — a phase must
+    // be able to advance past them (see advanceCollabIfReady), not wait on them.
     if (
       rec.t.mode === 'collaborative' &&
       !rec.advancing &&
-      !members.some((m) => m.status === 'pending' || this.isMemberBusy(m) || m.status === 'blocked') &&
+      !members.some((m) => m.status === 'pending' || this.isMemberBusy(m) || (m.status === 'blocked' && !this.isWatchdogBlocked(m))) &&
       members.some((m) => m.status === 'holding')
     ) {
       rec.advancing = true
@@ -838,8 +1248,15 @@ export class TeamService implements ITeamRunHooks {
     let running = members.filter((m) => this.isMemberBusy(m)).length
     for (const m of members) {
       if (m.status !== 'pending') continue
+      // F2 — a spent team budget starts nothing new. (exhaustBudget already
+      // cancels pending members, so this is a defence for a team reloaded
+      // with the exhausted flag set.)
+      if (this.isBudgetExhausted(rec)) {
+        m.stage = 'blocked · team budget exhausted'
+        continue
+      }
       if (m.queuedPrompt !== undefined) {
-        if (running >= this.maxParallel()) {
+        if (running >= limit) {
           m.stage = 'queued'
           continue
         }
@@ -861,7 +1278,7 @@ export class TeamService implements ITeamRunHooks {
         m.stage = `waiting for ${deps.filter((d) => d.status !== 'done').map((d) => d.name).join(', ')}`
         continue
       }
-      if (running >= this.maxParallel()) {
+      if (running >= limit) {
         m.stage = 'queued'
         continue
       }
@@ -875,6 +1292,9 @@ export class TeamService implements ITeamRunHooks {
   /** Queue a holding/pending member to run with a phase-specific wakeup prompt. */
   private enqueueMemberWake(_rec: TeamRec, m: MemberRec, stage: string, prompt: string): void {
     if (this.isMemberBusy(m)) return
+    // F8 — never silently revive a watchdog-blocked member: only an explicit
+    // resume (resume_subagents / resume()) clears the block and restarts it.
+    if (this.isWatchdogBlocked(m)) return
     m.status = 'pending'
     m.stage = stage
     m.holdState = 'active'
@@ -895,8 +1315,15 @@ export class TeamService implements ITeamRunHooks {
     m.stage = m.stage && m.stage !== 'queued' ? m.stage : 'starting'
     m.startedAt = m.startedAt ?? this.now()
     m.error = undefined
+    // A new run invalidates any previous default-mode verification of this
+    // member (F3/F10): the next completion re-verifies from scratch.
+    m.verification = undefined
     m.runs = (m.runs ?? 0) + 1
     m.stopping = false
+    // F8 — a (re)start clears the watchdog state and (re)starts the idle clock.
+    m.watchdogBlockedAt = undefined
+    m.watchdogAdvanceNoted = undefined
+    m.lastActivityAt = this.now()
 
     // In Collaborative Mode, allocate a git worktree only when a Worker enters execution (Phase 6/7)
     // so read-only Audit/Review phases and Planners/Verifiers don't pay unnecessary worktree overhead.
@@ -974,12 +1401,24 @@ export class TeamService implements ITeamRunHooks {
           signal: controller.signal,
           memoryKey: memKey,
           sessionId: m.sessionId,
-          displayPrompt: prompt
+          displayPrompt: prompt,
+          // Session token budget: a member's spend counts toward its PARENT
+          // session's cumulative total (same fresh-input + output accounting),
+          // so subagent work cannot outspend the session that launched it.
+          // The member keeps its own child session for its transcript; only
+          // the budget attribution points at the parent.
+          parentSessionId: rec.t.parentSessionId,
+          parentMemKey: rec.t.parentMemKey
         })
     )
     void settled
       .catch((err: unknown) => {
-        m.error = err instanceof Error ? err.message : String(err)
+        // Do not overwrite a stop reason the runtime already set: a
+        // watchdog abort or a team-budget abort carries its own reason on
+        // the member, and the raw AbortError would hide it.
+        if (m.watchdogBlockedAt === undefined && !this.isBudgetExhausted(rec)) {
+          m.error = err instanceof Error ? err.message : String(err)
+        }
         log.warn(`team ${t.teamId}: ${m.agentId} run threw`, m.error)
       })
       .finally(() => {
@@ -1000,6 +1439,29 @@ export class TeamService implements ITeamRunHooks {
     m.tools.clear()
     const text = m.lastText.trim()
     if (text) m.report = text.length > MAX_REPORT_CHARS ? `${text.slice(0, MAX_REPORT_CHARS)}\n…(truncated)` : text
+
+    // F8 — the watchdog aborted this run for idleness: keep `blocked`
+    // (with the watchdog reason) instead of overwriting it with
+    // `cancelled`. The member stays resumable; in collab mode the phase
+    // may now advance past it (advanceCollabIfReady excludes
+    // watchdog-blocked members from its gates). The lead was already
+    // notified when the watchdog marked it — no second notice here.
+    if (m.watchdogBlockedAt !== undefined) {
+      m.status = 'blocked'
+      m.stage = m.stage && m.stage.startsWith('blocked ·') ? m.stage : 'blocked · idle (watchdog)'
+      m.holdOnAbort = false
+      this.postSystem(rec, `${m.name} is blocked (watchdog: idle — see the board post). Its partial work is kept; resume it with resume_subagents.`, m.agentId)
+      if (rec.t.mode === 'collaborative') {
+        this.enqueueLeadNotice(
+          rec,
+          `[Collab status · Phase: ${rec.t.collabPhase ?? 'audit'}] Agent "${m.name}" was blocked by the watchdog (idle). The phase may advance past it; its dossier / report / files so far are kept.`,
+          false
+        )
+        this.advanceCollabIfReady(rec)
+      }
+      this.pump(rec)
+      return
+    }
 
     // If a worker was paused into Hold because the parent Orchestrator sent an update to Planners
     if (m.holdOnAbort) {
@@ -1171,15 +1633,28 @@ export class TeamService implements ITeamRunHooks {
 
     if (phase === 'review' && this.isCollabWorker(m)) {
       if (!m.reviewVote) {
-        const inferredVote: CollabReviewVote =
-          /\bOBJECT\b/i.test(finalOutput)
-            ? 'OBJECT'
-            : /\bGAP\b/i.test(finalOutput)
-              ? 'GAP'
-              : /\bRISK\b/i.test(finalOutput)
-                ? 'RISK'
-                : 'ACK'
-        this.recordWorkerReview(rec, m, inferredVote, finalOutput || `Reviewed Plan v${t.reviewRound ?? 1} — ACK.`)
+        // Explicit votes only (F4): a worker that ends its review turn without
+        // calling collab_review_plan is UNVOTED — its free-text output is never
+        // regex-inferred into ACK/GAP/RISK/OBJECT, and it never defaults to ACK.
+        m.reviewVote = 'UNVOTED'
+        m.reviewNote = 'No explicit collab_review_plan vote submitted this turn.'
+        m.status = 'holding'
+        m.holdState = 'waiting_for_lead'
+        m.stage = 'holding · UNVOTED — review not submitted'
+        this.post(rec, {
+          from: 'system',
+          kind: 'system',
+          channel: 'review',
+          text: `Worker ${m.name} ended its review turn without calling collab_review_plan — recorded as UNVOTED. The review phase cannot advance until every active worker votes ACK / GAP / RISK / OBJECT.`
+        })
+        this.enqueueLeadNotice(
+          rec,
+          `[Collab status · "${t.title}"] Worker "${m.name}" did not vote in Review Round ${t.reviewRound ?? 1} (UNVOTED). The review phase is blocked until they vote — resume them with resume_subagents if needed.`,
+          false
+        )
+        this.touch(rec)
+        this.advanceCollabIfReady(rec)
+        return
       }
       m.status = 'holding'
       m.holdState = 'waiting_for_lead'
@@ -1266,12 +1741,26 @@ export class TeamService implements ITeamRunHooks {
 
     if (phase === 'verify' && m.collabRole === 'verifier') {
       if (!t.verifierVerdict) {
-        const failed = /\b(GAPS_FOUND|FAILED|MISSING)\b/i.test(finalOutput) && !/\bVERIFIED\b/i.test(finalOutput)
-        t.verifierVerdict = {
-          passed: !failed,
-          summary: finalOutput.slice(0, 3000) || 'All planned items and acceptance checks verified.',
-          checkedAt: this.now()
-        }
+        // Explicit verdicts only (F5): a verifier that ends its turn without
+        // calling collab_submit_verdict leaves NO verdict — its free-text output
+        // is never regex-inferred into VERIFIED/GAPS_FOUND, and a missing verdict
+        // never defaults to pass. Completion stays blocked in verify phase.
+        m.status = 'holding'
+        m.holdState = 'holding_silent'
+        m.stage = 'holding · awaiting explicit verdict — call collab_submit_verdict'
+        this.post(rec, {
+          from: 'system',
+          kind: 'system',
+          channel: 'system',
+          text: `Verifier ${m.name} ended its turn without calling collab_submit_verdict — no verdict recorded. Completion is blocked until the verifier submits an explicit verdict (VERIFIED or GAPS_FOUND).`
+        })
+        this.enqueueLeadNotice(
+          rec,
+          `[Collab status · "${t.title}"] Verifier "${m.name}" finished without submitting a verdict. The run is blocked in Phase 9 (verify) awaiting an explicit collab_submit_verdict — resume the verifier if needed.`,
+          true
+        )
+        this.touch(rec)
+        return
       }
       this.finishCollabVerification(rec)
       return
@@ -1286,6 +1775,10 @@ export class TeamService implements ITeamRunHooks {
   private recordWorkerDossier(rec: TeamRec, m: MemberRec, dossierText: string): void {
     const clean = dossierText.trim().slice(0, MAX_REPORT_CHARS)
     m.report = clean
+    // Keep the audit text in its own field: collabWorkOrderReady (Phase 7) reuses
+    // `report` for the work-order summary, and DOSSIERS.md must remain the durable
+    // L1 area dossier from Phase 1–2, not the last execution status.
+    m.dossier = clean
     m.dossierReady = true
     try {
       mkdirSync(m.privateDir, { recursive: true })
@@ -1302,11 +1795,11 @@ export class TeamService implements ITeamRunHooks {
     })
   }
 
-  private recordWorkerReview(rec: TeamRec, m: MemberRec, vote: CollabReviewVote, note: string): void {
+  private recordWorkerReview(rec: TeamRec, m: MemberRec, vote: Exclude<CollabReviewVote, 'UNVOTED'>, note: string): void {
     const cleanNote = note.trim().slice(0, 2000)
     m.reviewVote = vote
     m.reviewNote = cleanNote.slice(0, 400)
-    const kindMap: Record<CollabReviewVote, TeamBoardKind> = {
+    const kindMap: Record<Exclude<CollabReviewVote, 'UNVOTED'>, TeamBoardKind> = {
       ACK: 'review_ack',
       GAP: 'review_gap',
       RISK: 'review_risk',
@@ -1418,10 +1911,24 @@ export class TeamService implements ITeamRunHooks {
     if (phase === 'audit' || phase === 'report') {
       const anyWorkerActive = workers.some((w) => w.status === 'pending' || this.isMemberBusy(w))
       if (anyWorkerActive) return
-      if (activeWorkers.length === 0) {
+      // F8 — watchdog-blocked workers do not stall the phase: advance past
+      // them once at least one dossier exists. With no dossier at all and
+      // only blocked workers left, stay put — the lead was already notified
+      // and can resume one; advancing to council with nothing to debate
+      // would be worse than waiting.
+      const gateWorkers = activeWorkers.filter((w) => !this.isWatchdogBlocked(w))
+      const readyWorkers = workers.filter((w) => w.dossierReady)
+      if (gateWorkers.length === 0) {
+        if (readyWorkers.length === 0) {
+          if (workers.some((w) => this.isWatchdogBlocked(w))) return
+          this.failCollabTeam(rec, 'All Area Workers failed or were cancelled during Phase 1–2 Audit.')
+          return
+        }
+      } else if (activeWorkers.length === 0) {
         this.failCollabTeam(rec, 'All Area Workers failed or were cancelled during Phase 1–2 Audit.')
         return
       }
+      this.noteSkippedWatchdog(rec, 'audit')
       t.collabPhase = 'council'
       t.boardOwner = 'planners'
       for (const w of workers) {
@@ -1462,7 +1969,13 @@ export class TeamService implements ITeamRunHooks {
     if (phase === 'council') {
       const anyPlannerActive = planners.some((p) => p.status === 'pending' || this.isMemberBusy(p))
       if (anyPlannerActive) return
-      const chair = planners.find((p) => p.collabRole === 'chair') ?? planners[0]
+      // F8 — watchdog-blocked planners are skipped, never woken: waking one
+      // via enqueueMemberWake would silently revive a blocked member. If
+      // every planner is blocked, stay in council — the lead was notified.
+      const livePlanners = planners.filter((p) => !this.isWatchdogBlocked(p))
+      if (livePlanners.length === 0) return
+      this.noteSkippedWatchdog(rec, 'council')
+      const chair = livePlanners.find((p) => p.collabRole === 'chair') ?? livePlanners[0]
       if (rec.councilStage === 'squads' && chair) {
         rec.councilStage = 'chair'
         const squadIds = new Set(planners.filter((p) => p.agentId !== chair.agentId).map((p) => p.agentId))
@@ -1494,38 +2007,56 @@ export class TeamService implements ITeamRunHooks {
     // 3. Worker Review → Check 100% Worker Agreement (`ACK`):
     //    - If ANY active worker voted GAP / RISK / OBJECT (and reviewRound < MAX_REVIEW_ROUNDS),
     //      transition to `refine` so Planners refine the plan, then re-open `review`!
-    //    - Work ONLY starts when ALL active workers agree (`ACK`) (or with explicit risk record at MAX_REVIEW_ROUNDS).
+    //    - If ANY active worker is UNVOTED, the phase is BLOCKED here: an unvoted
+    //      worker counts toward neither the ACK gate nor the disagreeing set.
+    //    - At MAX_REVIEW_ROUNDS with unresolved GAP/RISK/OBJECT votes, the plan is
+    //      frozen as FROZEN WITH UNRESOLVED OBJECTIONS (see freezePlanAndMobilizeLead)
+    //      — never presented as agreed.
     if (phase === 'review') {
       const anyWorkerActive = workers.some((w) => w.status === 'pending' || this.isMemberBusy(w))
       if (anyWorkerActive) return
-      if (activeWorkers.length === 0) {
+      // F8 — watchdog-blocked workers are excluded from the vote gate: an
+      // unvoted blocked worker must not hold the review hostage, and a
+      // blocked worker's missing vote is not an ACK. With no voting worker
+      // left at all, stay in review — the lead was notified and can resume one.
+      const votingWorkers = activeWorkers.filter((w) => !this.isWatchdogBlocked(w))
+      if (votingWorkers.length === 0) {
+        if (activeWorkers.some((w) => this.isWatchdogBlocked(w))) return
         this.failCollabTeam(rec, 'All Area Workers failed or were cancelled during Phase 4 Worker Review.')
         return
       }
+      const unvoted = votingWorkers.filter((w) => !w.reviewVote || w.reviewVote === 'UNVOTED')
+      if (unvoted.length > 0) {
+        // Explicit votes only (F4): stay in review until every active worker has
+        // voted. The UNVOTED workers are already named on #review and in the lead
+        // notice from onCollabTurnEnd; resume_subagents wakes them to vote.
+        return
+      }
       const round = t.reviewRound ?? 1
-      const disagreeing = activeWorkers.filter(
-        (w) => !w.reviewVote || w.reviewVote === 'GAP' || w.reviewVote === 'RISK' || w.reviewVote === 'OBJECT'
+      const disagreeing = votingWorkers.filter(
+        (w) => w.reviewVote === 'GAP' || w.reviewVote === 'RISK' || w.reviewVote === 'OBJECT'
       )
       const allWorkersAgreed = disagreeing.length === 0
+      this.noteSkippedWatchdog(rec, 'review')
 
       // Lock workers while Planners either refine or freeze
       t.boardOwner = 'planners'
       for (const w of workers) {
         if (w.status === 'holding') {
           w.holdState = 'waiting_for_lead'
-          w.stage = `holding · review round ${round} (${w.reviewVote ?? 'ACK'})`
+          w.stage = `holding · review round ${round} (${w.reviewVote ?? 'UNVOTED'})`
         }
       }
 
-      const feedbackSummary = activeWorkers
-        .map((w) => `- **${w.name}** (\`${w.agentId}\`, owns ${w.owns.join(', ')}): **${w.reviewVote ?? 'ACK'}** — ${w.reviewNote ?? 'No issues raised.'}`)
+      const feedbackSummary = votingWorkers
+        .map((w) => `- **${w.name}** (\`${w.agentId}\`, owns ${w.owns.join(', ')}): **${w.reviewVote ?? 'UNVOTED'}** — ${w.reviewNote ?? 'No issues raised.'}`)
         .join('\n')
 
       this.post(rec, {
         from: 'system',
         kind: 'system',
         channel: 'council',
-        text: `Phase 4 Worker Review (Round ${round}) complete: ${activeWorkers.filter((w) => w.reviewVote === 'ACK').length}/${activeWorkers.length} Workers voted ACK${disagreeing.length > 0 ? ` (${disagreeing.length} raised GAP/RISK/OBJECT: ${disagreeing.map((w) => `${w.name}:${w.reviewVote}`).join(', ')})` : ' — 100% Worker Agreement reached!'}.`
+        text: `Phase 4 Worker Review (Round ${round}) complete: ${votingWorkers.filter((w) => w.reviewVote === 'ACK').length}/${votingWorkers.length} Workers voted ACK${disagreeing.length > 0 ? ` (${disagreeing.length} raised GAP/RISK/OBJECT: ${disagreeing.map((w) => `${w.name}:${w.reviewVote}`).join(', ')})` : ' — 100% Worker Agreement reached!'}.`
       })
 
       if (!allWorkersAgreed && round < MAX_REVIEW_ROUNDS) {
@@ -1616,7 +2147,9 @@ export class TeamService implements ITeamRunHooks {
       }
       if (lead && (lead.status === 'pending' || this.isMemberBusy(lead))) return
       if (lead && (lead.status === 'failed' || lead.status === 'cancelled')) {
-        const fallbackLead = activeWorkers.find((w) => w.agentId === t.deputyAgentId) ?? activeWorkers[0]
+        // F8 — a watchdog-blocked member is never elected as fallback Lead.
+        const liveWorkers = activeWorkers.filter((w) => !this.isWatchdogBlocked(w))
+        const fallbackLead = liveWorkers.find((w) => w.agentId === t.deputyAgentId) ?? liveWorkers[0]
         if (fallbackLead) {
           t.leadAgentId = fallbackLead.agentId
           fallbackLead.collabRole = 'lead'
@@ -1626,6 +2159,9 @@ export class TeamService implements ITeamRunHooks {
           return
         }
       }
+      // F8 — a watchdog-blocked lead (or worker) does not stall mobilize:
+      // the phase advances past it, named in the board post.
+      this.noteSkippedWatchdog(rec, 'mobilize')
       this.transitionToExecute(rec)
       return
     }
@@ -1640,23 +2176,21 @@ export class TeamService implements ITeamRunHooks {
         this.failCollabTeam(rec, 'All mobilized Workers failed or were cancelled during Phase 7 Execution.')
         return
       }
+      // F8 — a watchdog-blocked mobilized worker does not stall the merge
+      // train: its worktree so far is what it is, and it is named as skipped.
+      this.noteSkippedWatchdog(rec, 'execute')
       void this.runMergeTrainAndStartVerifier(rec)
       return
     }
 
-    // 6. Verify → Complete/Retry: if Verifier finished or failed without triggering completion, advance cleanly
+    // 6. Verify → Complete/Retry: only an explicit collab_submit_verdict advances
+    //    the run. A missing verdict blocks completion in verify phase (F5) — it
+    //    is never synthesized from the verifier's status or prose.
     if (phase === 'verify') {
       const verifier = t.members.find((m) => m.collabRole === 'verifier')
       if (verifier && (verifier.status === 'pending' || this.isMemberBusy(verifier))) return
       if (!t.verifierVerdict) {
-        t.verifierVerdict = {
-          passed: verifier?.status !== 'failed' && verifier?.status !== 'cancelled',
-          summary:
-            verifier?.status === 'failed'
-              ? `Verifier failed: ${verifier.error ?? 'unknown error'}`
-              : verifier?.report?.trim() || 'Verifier completed without an explicit verdict.',
-          checkedAt: this.now()
-        }
+        return
       }
       this.finishCollabVerification(rec)
     }
@@ -1717,7 +2251,9 @@ export class TeamService implements ITeamRunHooks {
   private freezePlanAndMobilizeLead(rec: TeamRec, unresolvedNotes: string[] = []): void {
     const t = rec.t
     const allWorkers = t.members.filter((m) => this.isCollabWorker(m))
-    const workers = allWorkers.filter((m) => m.status !== 'failed' && m.status !== 'cancelled')
+    // F8 — a watchdog-blocked worker is never elected Lead/Deputy: it is
+    // idle by definition, so electing it would stall mobilize at once.
+    const workers = allWorkers.filter((m) => m.status !== 'failed' && m.status !== 'cancelled' && !this.isWatchdogBlocked(m))
     const planners = t.members.filter((m) => this.isCollabPlanner(m))
     if (!t.planItems || t.planItems.length === 0) {
       t.planItems = this.deriveGroundedPlanItems(rec)
@@ -1736,8 +2272,7 @@ export class TeamService implements ITeamRunHooks {
       w.joinedExecution = false
       w.invitedToMobilize = false
       w.workOrderReady = false
-    }
-    t.leadAgentId = undefined
+    }    t.leadAgentId = undefined
     t.deputyAgentId = undefined
     t.interfacePack = undefined
     rec.mobilizeStage = 'lead_invite'
@@ -1777,18 +2312,22 @@ export class TeamService implements ITeamRunHooks {
     t.boardOwner = 'workers'
 
     const hasUnresolved = unresolvedNotes.length > 0
+    // F5: a plan frozen with unresolved objections is recorded as such — never
+    // presented as agreed. The objections are named in PLAN.md (renderPlan) and
+    // in the completion report, and the Lead Worker must address them.
+    t.planFrozenWithObjections = hasUnresolved ? { unresolved: [...unresolvedNotes], at: this.now() } : undefined
     this.post(rec, {
       from: 'system',
       kind: hasUnresolved ? 'issue' : 'system',
       channel: 'mobilize',
       text: hasUnresolved
-        ? `Max review rounds (${MAX_REVIEW_ROUNDS}) reached with ${unresolvedNotes.length} unresolved worker objection(s) — Plan FROZEN WITH RECORDED RISKS (${unresolvedNotes.join(' | ')}). Planners are in silent HOLD. Lead Worker elected: ${lead.name} (\`${lead.agentId}\`)${deputy ? `, Deputy: ${deputy.name} (\`${deputy.agentId}\`)` : ''}. Lead must address these recorded risks in CONTRACTS.md.`
+        ? `Max review rounds (${MAX_REVIEW_ROUNDS}) reached with ${unresolvedNotes.length} unresolved worker objection(s) — Plan FROZEN WITH UNRESOLVED OBJECTIONS (not agreed by all workers) (${unresolvedNotes.join(' | ')}). Planners are in silent HOLD. Lead Worker elected: ${lead.name} (\`${lead.agentId}\`)${deputy ? `, Deputy: ${deputy.name} (\`${deputy.agentId}\`)` : ''}. Lead must address these unresolved objections in CONTRACTS.md.`
         : `All Workers agreed (ACK) — Plan FROZEN. Planners are now in silent HOLD. Lead Worker elected: ${lead.name} (\`${lead.agentId}\`)${deputy ? `, Deputy: ${deputy.name} (\`${deputy.agentId}\`)` : ''}. The shared board is now controlled by Workers.`
     })
     this.enqueueLeadNotice(
       rec,
       hasUnresolved
-        ? `[Collab status · "${t.title}"] Max review rounds reached; Plan frozen with ${unresolvedNotes.length} recorded risk(s). Lead Worker "${lead.name}" is mobilizing execution.`
+        ? `[Collab status · "${t.title}"] Max review rounds reached; Plan FROZEN WITH UNRESOLVED OBJECTIONS (${unresolvedNotes.length} unresolved: ${unresolvedNotes.join(' | ')}). Lead Worker "${lead.name}" is mobilizing execution and must address them.`
         : `[Collab status · "${t.title}"] 100% Worker agreement reached and Plan frozen. Planners entered hold; Lead Worker "${lead.name}" is now mobilizing dependent workers and publishing interface contracts.`,
       false
     )
@@ -2034,12 +2573,22 @@ export class TeamService implements ITeamRunHooks {
     t.collabPhase = 'verify'
     const verifier = t.members.find((m) => m.collabRole === 'verifier')
     if (!verifier) {
-      t.verifierVerdict = {
-        passed: true,
-        summary: 'All mobilized work orders completed and integrated cleanly.',
-        checkedAt: this.now()
-      }
-      this.finishCollabVerification(rec)
+      // Explicit verdicts only (F5): with no Verifier member there is nobody who
+      // can submit a verdict, so the run blocks in verify phase rather than
+      // completing with a default pass. (Unreachable in normal launches — a
+      // verifier is always created — but never silently pass.)
+      this.post(rec, {
+        from: 'system',
+        kind: 'system',
+        channel: 'workroom',
+        text: 'Phase 9 blocked: no Independent Verifier member exists, so no explicit verdict can be recorded. The run cannot complete without a collab_submit_verdict.'
+      })
+      this.enqueueLeadNotice(
+        rec,
+        `[Collab status · "${t.title}"] Blocked in Phase 9 (verify): no Independent Verifier member exists to submit a verdict.`,
+        true
+      )
+      this.touch(rec)
       return
     }
     if (integrationDir && t.integrationBranch) {
@@ -2075,12 +2624,28 @@ export class TeamService implements ITeamRunHooks {
   /** Complete Phase 9–10 or loop back once to Execute (waking affected owning workers + Lead) if the Verifier found gaps. */
   private finishCollabVerification(rec: TeamRec): void {
     const t = rec.t
-    const verdict = t.verifierVerdict ?? {
-      passed: true,
-      summary: 'Verified all planned work orders.',
-      checkedAt: this.now()
+    // Explicit verdicts only (F5): a missing verdict blocks completion — never
+    // default to pass and never infer one. This is a safety net; the verify
+    // gate in advanceCollabIfReady and onCollabTurnEnd already refuse to call
+    // this without an explicit collab_submit_verdict.
+    const verdict = t.verifierVerdict
+    if (!verdict) {
+      t.collabPhase = 'verify'
+      t.boardOwner = 'runtime'
+      this.post(rec, {
+        from: 'system',
+        kind: 'verdict',
+        channel: 'system',
+        text: 'Phase 9 blocked: no explicit verifier verdict was submitted. Completion requires collab_submit_verdict (VERIFIED or GAPS_FOUND) from the Independent Verifier — resume the verifier if needed.'
+      })
+      this.enqueueLeadNotice(
+        rec,
+        `[Collab status · "${t.title}"] Blocked in Phase 9 (verify): no explicit verifier verdict. Completion requires collab_submit_verdict from the Independent Verifier.`,
+        true
+      )
+      this.touch(rec)
+      return
     }
-    t.verifierVerdict = verdict
 
     if (!verdict.passed && (rec.verifyRetries ?? 0) < 1) {
       const verdictSummary = verdict.summary
@@ -2146,7 +2711,7 @@ export class TeamService implements ITeamRunHooks {
       from: 'system',
       kind: 'verdict',
       channel: 'system',
-      text: `Phase 10 Complete — Verifier verdict: ${verdict.passed ? 'VERIFIED' : 'COMPLETED WITH NOTES'}. ${verdict.summary}`
+      text: `Phase 10 Complete — Verifier verdict: ${verdict.passed ? 'VERIFIED' : 'COMPLETED WITH GAPS NOTED'}. ${verdict.summary}`
     })
 
     // Deliver the single concise, evidence-backed summary to the thin Orchestrator (and wake parent now that the run is complete)
@@ -2228,10 +2793,12 @@ export class TeamService implements ITeamRunHooks {
     return [
       `[Collaborative Run Complete · "${t.title}" (${t.teamId})]`,
       `• Goal: ${t.goal}`,
-      `• Lifecycle: Triage → Audit (${workers.length} dossiers) → Council → Worker Review (${t.reviewRound ?? 1} round(s) to 100% ACK) → Freeze → Mobilize (Lead: ${lead?.name ?? 'n/a'}) → Execution (${mobilized.length} joined) → Merge Train (\`${t.integrationBranch}\`) → Independent Verifier.`,
+      `• ${this.budgetLine(rec)}`,
+      `• Lifecycle: Triage → Audit (${workers.length} dossiers) → Council → Worker Review (${t.reviewRound ?? 1} round(s)${t.planFrozenWithObjections ? ', frozen WITH UNRESOLVED OBJECTIONS' : ' to 100% ACK'}) → Freeze → Mobilize (Lead: ${lead?.name ?? 'n/a'}) → Execution (${mobilized.length} joined) → Merge Train (\`${t.integrationBranch}\`) → Independent Verifier.`,
       `• Files Modified (${allFiles.length}): ${allFiles.length > 0 ? allFiles.join(', ') : 'none'}`,
       `• Lead Worker Summary: ${(lead?.report ?? 'All assigned work orders completed.').slice(0, 1200)}`,
-      `• Independent Verifier Verdict: ${t.verifierVerdict?.passed !== false ? 'VERIFIED' : 'GAPS NOTED'} — ${t.verifierVerdict?.summary ?? 'All checks passed.'}`
+      ...(t.planFrozenWithObjections ? [`• Unresolved objections at freeze: ${t.planFrozenWithObjections.unresolved.join(' | ')}`] : []),
+      `• Independent Verifier Verdict: ${t.verifierVerdict?.passed === true ? 'VERIFIED' : 'GAPS NOTED'} — ${t.verifierVerdict?.summary ?? 'No explicit verdict recorded.'}`
     ].join('\n')
   }
 
@@ -2239,15 +2806,451 @@ export class TeamService implements ITeamRunHooks {
     const t = rec.t
     if (t.status !== 'running') return
     if (!t.members.every((m) => isTerminalMemberStatus(m.status))) return
+    // Default-mode verification (F3/F10): before the team is marked done,
+    // verify every member that reported done — re-read its changed files,
+    // run its verify_command, and compare the diff against its brief/owns.
+    // The team stays `running` (with `rec.verifying` guarding re-entry)
+    // until verification finishes; `finishTeam` then marks it done.
+    // Collaborative Mode keeps its own Phase 9 verifier and skips this.
+    // A team with no member that reported done has nothing to verify.
+    if (
+      t.mode !== 'collaborative' &&
+      !t.defaultVerification &&
+      !rec.verifying &&
+      t.members.some((m) => m.status === 'done')
+    ) {
+      rec.verifying = true
+      void this.runDefaultVerification(rec)
+      return
+    }
+    this.finishTeam(rec)
+  }
+
+  /** Mark the team done/failed/cancelled once every member is terminal (and, in default mode, verified). */
+  private finishTeam(rec: TeamRec): void {
+    const t = rec.t
+    if (t.status !== 'running') return
     const failed = t.members.filter((m) => m.status === 'failed').length
     const cancelled = t.members.filter((m) => m.status === 'cancelled').length
     t.status = failed > 0 ? 'failed' : cancelled === t.members.length ? 'cancelled' : 'done'
     t.endedAt = this.now()
-    this.postSystem(rec, `Team ${t.status}: ${t.members.filter((m) => m.status === 'done').length}/${t.members.length} agents done.`)
+    const v = t.defaultVerification
+    this.postSystem(
+      rec,
+      `Team ${t.status}: ${t.members.filter((m) => m.status === 'done').length}/${t.members.length} agents done.` +
+        (v ? ` Default-mode verification: ${this.verificationOutcomeLabel(v.outcome)}.` : '')
+    )
     this.flush(rec)
     this.emitNow(rec)
     for (const w of rec.waiters.splice(0)) w()
     log.info(`team ${t.teamId} ${t.status}`)
+  }
+
+  private verificationOutcomeLabel(outcome: DefaultTeamVerification['outcome']): string {
+    switch (outcome) {
+      case 'passed':
+        return 'PASSED'
+      case 'failed':
+        return 'FAILED'
+      case 'warnings':
+        return 'PASSED WITH WARNINGS'
+      case 'not_run':
+        return 'NOT RUN'
+    }
+  }
+
+  /**
+   * Default-mode verification (F3/F10). Runs once, after the last member
+   * goes terminal and before the team is marked done (see checkFinished).
+   * Order: per done member (file re-read → verify_command → diff-vs-brief),
+   * then — in worktree isolation — the unmerged-branch mergeability check.
+   * The result is stored on the team + each member (persisted via team.json
+   * through the normal view()/flush() path), posted on the board, and sent
+   * to the lead as a lead notice; a failed verification is never presented
+   * as a clean pass. Never leaves the team stuck `running`: any error is
+   * recorded as a failed verification and the team still finishes.
+   */
+  private async runDefaultVerification(rec: TeamRec): Promise<void> {
+    const t = rec.t
+    const results: DefaultMemberVerification[] = []
+    let branches: DefaultBranchCheck[] = []
+    let errorNote: string | undefined
+    try {
+      for (const m of t.members) {
+        if (m.status !== 'done') continue
+        results.push(await this.verifyDefaultMember(rec, m))
+      }
+      if (t.isolation === 'worktree') branches = await this.checkDefaultBranches(rec)
+    } catch (err) {
+      errorNote = err instanceof Error ? err.message : String(err)
+      log.warn(`team ${t.teamId}: default-mode verification errored`, errorNote)
+    }
+    const outcome: DefaultTeamVerification['outcome'] = errorNote
+      ? 'failed'
+      : results.some((r) => r.outcome === 'failed')
+        ? 'failed'
+        : results.some((r) => r.outcome === 'warnings') || branches.some((b) => b.mergeable !== true)
+          ? 'warnings'
+          : 'passed'
+    const summary = [
+      `${results.length} member(s) verified: ${results.filter((r) => r.outcome === 'passed').length} passed, ` +
+        `${results.filter((r) => r.outcome === 'warnings').length} with warnings, ` +
+        `${results.filter((r) => r.outcome === 'failed').length} failed.`,
+      ...(t.isolation === 'worktree'
+        ? [
+            `${branches.length} unmerged branch(es): ${branches.filter((b) => b.mergeable === true).length} merge cleanly, ` +
+              `${branches.filter((b) => b.mergeable === false).length} conflict, ` +
+              `${branches.filter((b) => b.mergeable === null).length} not checked.`
+          ]
+        : ['Shared isolation: no branches to merge — edits are already in the project tree.']),
+      ...(errorNote ? [`Verification itself errored and stopped early: ${errorNote}`] : [])
+    ]
+    const verification: DefaultTeamVerification = {
+      outcome,
+      checkedAt: this.now(),
+      isolation: t.isolation,
+      members: results,
+      branches,
+      summary
+    }
+    t.defaultVerification = verification
+    for (const r of results) {
+      const m = t.members.find((x) => x.agentId === r.agentId)
+      if (m) m.verification = r
+    }
+    const report = this.defaultVerificationReport(rec)
+    this.post(rec, { from: 'system', kind: 'system', channel: 'system', text: report })
+    this.enqueueLeadNotice(rec, report, true)
+    rec.verifying = false
+    this.touch(rec)
+    this.finishTeam(rec)
+  }
+
+  /**
+   * Verify one member that reported done. Checks, in order:
+   * 1. Re-read every file in its recordChange list — same node:fs re-read
+   *    `fileDiff` uses (stat + size-capped read, resolved against the
+   *    member's root: its worktree, else the project root). There is no
+   *    programmatic file-read seam in the runtime — the collab verifier is
+   *    an agent that reads files with its own tools — so this reuses the
+   *    service's own read path instead of inventing one.
+   * 2. Run its verify_command (owner-supplied at launch, so
+   *    owner-authorized like the member running it itself) via
+   *    `runShellCommand` with a 120 s timeout in the member's root, refused
+   *    when it matches FORBIDDEN_GIT. No verify_command given ⇒ recorded
+   *    as "no verify command given", never invented.
+   * 3. Compare the diff against the brief/owns: expected files never
+   *    touched, files changed outside owns/granted, undeclared cross-file
+   *    changes (reusing recordChange's cross/declared flags), zero files.
+   * Outcome: `failed` when the verify command ran and failed (or was
+   * refused as unsafe); `warnings` when any mismatch warning fired; else
+   * `passed`. Acceptance prose is recorded for the lead — it is not
+   * machine-checked.
+   */
+  private async verifyDefaultMember(rec: TeamRec, m: MemberRec): Promise<DefaultMemberVerification> {
+    const t = rec.t
+    const root = this.memberRoot(t, m)
+    const warnings: string[] = []
+    const unfinished: string[] = []
+    const filesChecked: DefaultMemberVerification['filesChecked'] = []
+    for (const f of m.files) {
+      const abs = path.resolve(root, f.path)
+      const entry: DefaultMemberVerification['filesChecked'][number] = {
+        path: f.path,
+        exists: false,
+        bytes: 0,
+        empty: false,
+        cross: f.cross,
+        declared: f.declared
+      }
+      if (!isWithin(root, abs)) {
+        // recordChange already confines paths to the member root; this is a defence only.
+        entry.note = 'outside the member root — not re-read'
+        warnings.push(`"${f.path}" is outside the member's working root and was not re-read.`)
+        unfinished.push(`"${f.path}" could not be re-read (outside the working root)`)
+        filesChecked.push(entry)
+        continue
+      }
+      try {
+        const s = statSync(abs)
+        if (!s.isFile()) {
+          entry.note = 'not a regular file'
+          warnings.push(`"${f.path}" is not a regular file on disk.`)
+        } else {
+          entry.exists = true
+          entry.bytes = s.size
+          if (s.size === 0) {
+            entry.empty = true
+            if (f.added > 0) warnings.push(`"${f.path}" is empty on disk though ${f.added} line(s) were recorded as added.`)
+          } else if (s.size <= MAX_DIFF_SIDE) {
+            const content = readFileSync(abs, 'utf8')
+            if (content.trim().length === 0) {
+              entry.empty = true
+              if (f.added > 0) warnings.push(`"${f.path}" contains only whitespace though ${f.added} line(s) were recorded as added.`)
+            }
+          } else {
+            entry.note = `too large to re-read fully (${s.size.toLocaleString()} bytes) — existence and size checked only`
+          }
+        }
+      } catch {
+        entry.note = 'no longer exists on disk'
+        warnings.push(`"${f.path}" was recorded as changed but no longer exists on disk (deleted or moved?).`)
+        unfinished.push(`"${f.path}" is gone — re-check what happened to it`)
+      }
+      filesChecked.push(entry)
+    }
+
+    // Diff vs brief/owns.
+    const changed = m.files.map((f) => f.path)
+    if (changed.length === 0) {
+      warnings.push('Reported done but changed no project files.')
+      unfinished.push('No project files were changed — nothing to verify against the brief')
+    }
+    const expected = (m.expectedFiles ?? []).map((f) => normalizeOwnershipPath(f)).filter(Boolean)
+    const missingExpected = expected.filter(
+      (e) => !changed.some((c) => normalizeOwnershipPath(c) === e || matchesPattern(e, normalizeOwnershipPath(c)))
+    )
+    if (missingExpected.length > 0) {
+      warnings.push(`Expected file(s) never touched: ${missingExpected.join(', ')}.`)
+      unfinished.push(`Expected file(s) never touched: ${missingExpected.join(', ')}`)
+    }
+    const unscoped = t.allowUnscopedWrites === true
+    const unexpected = m.files.filter((f) => {
+      if (unscoped) return false
+      const n = normalizeOwnershipPath(f.path)
+      if (m.owns.some((p) => matchesPattern(p, n))) return false
+      if (m.granted.some((g) => matchesPattern(g, n) || normalizeOwnershipPath(g) === n)) return false
+      return true
+    })
+    for (const f of unexpected) {
+      warnings.push(
+        f.cross
+          ? `Changed "${f.path}" without declaring it — owned by ${t.members.find((x) => x.agentId === f.owner)?.name ?? f.owner ?? 'another member'}.`
+          : `Changed "${f.path}", which is outside its owns (${m.owns.length ? m.owns.join(', ') : 'owns nothing'}) and was never declared.`
+      )
+      unfinished.push(`"${f.path}" changed outside its brief/owns — confirm the change belongs here`)
+    }
+
+    // Acceptance / verify_command from the structured brief.
+    const verifyCommand = m.verifyCommand?.trim() || undefined
+    let verifyResult: DefaultMemberVerification['verifyResult']
+    if (!verifyCommand) {
+      verifyResult = { ran: false, ok: false, output: '', reason: 'no verify command given' }
+      warnings.push('No verify command was given in the brief — no acceptance check was run.')
+      unfinished.push('No verify command given — acceptance checks were not run')
+    } else if (FORBIDDEN_GIT.test(verifyCommand)) {
+      verifyResult = {
+        ran: false,
+        ok: false,
+        output: '',
+        reason: 'verify command refused: subagents never change git state (commit, push, pull, reset, …) — the owner reviews and commits'
+      }
+      unfinished.push('Verify command refused (git mutation) — acceptance checks were not run')
+    } else {
+      const res = await runShellCommand(root, verifyCommand, DEFAULT_VERIFY_TIMEOUT_MS)
+      const output = `${res.stdout}\n${res.stderr}`.trim().slice(-MAX_VERIFY_OUTPUT_CHARS)
+      verifyResult = {
+        ran: true,
+        ok: res.ok,
+        ...(res.exitCode !== null ? { exitCode: res.exitCode } : {}),
+        ...(res.timedOut ? { timedOut: true } : {}),
+        output,
+        ...(res.ok
+          ? {}
+          : {
+              reason: res.timedOut
+                ? `verify command timed out after ${DEFAULT_VERIFY_TIMEOUT_MS / 1000}s`
+                : `verify command exited with code ${res.exitCode ?? 'unknown'}`
+            })
+      }
+      if (!res.ok) {
+        unfinished.push(`Verify command failed (${verifyResult.reason}) — fix the failure or re-run it before trusting this member's work`)
+      }
+    }
+    const outcome: DefaultMemberVerification['outcome'] =
+      (verifyResult.ran && !verifyResult.ok) || (verifyCommand !== undefined && FORBIDDEN_GIT.test(verifyCommand))
+        ? 'failed'
+        : warnings.length > 0
+          ? 'warnings'
+          : 'passed'
+    return {
+      agentId: m.agentId,
+      name: m.name,
+      outcome,
+      checkedAt: this.now(),
+      filesChecked,
+      unexpectedFiles: unexpected.map((f) => f.path),
+      missingExpectedFiles: missingExpected,
+      warnings,
+      unfinished,
+      ...(m.acceptance ? { acceptance: m.acceptance } : {}),
+      ...(verifyCommand ? { verifyCommand } : {}),
+      ...(verifyResult ? { verifyResult } : {})
+    }
+  }
+
+  /**
+   * Worktree isolation only: list every member's unmerged branch and check
+   * whether it merges cleanly into the current HEAD — using the same `git
+   * merge --no-ff` the collab Merge Train uses, but `--no-commit` inside a
+   * throwaway worktree under the team folder, so nothing is committed, no
+   * branch is moved, and the project tree is untouched. The scratch
+   * worktree is removed afterwards. Uncommitted edits in the member's
+   * worktree are NOT on the branch, so they are listed separately and are
+   * not covered by the merge check. Default mode never auto-merges: the
+   * branches are reported and promotion stays the owner's job.
+   */
+  private async checkDefaultBranches(rec: TeamRec): Promise<DefaultBranchCheck[]> {
+    const t = rec.t
+    const out: DefaultBranchCheck[] = []
+    const repoOk = Boolean(t.projectRoot && existsSync(path.join(t.projectRoot, '.git')))
+    for (const m of t.members) {
+      if (!m.worktree) continue
+      const entry: DefaultBranchCheck = {
+        agentId: m.agentId,
+        name: m.name,
+        branch: m.worktree.branch,
+        mergeable: null,
+        mergeCheck: '',
+        uncommittedFiles: []
+      }
+      if (!repoOk || !t.projectRoot) {
+        entry.mergeCheck = 'merge check not run — no git repository at the project root'
+        out.push(entry)
+        continue
+      }
+      const projectRoot = t.projectRoot
+      const st = await runGit(m.worktree.path, ['status', '--porcelain'])
+      if (st.ok) {
+        entry.uncommittedFiles = st.stdout
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .slice(0, 50)
+      }
+      const rev = await runGit(projectRoot, ['rev-parse', '--verify', m.worktree.branch])
+      if (!rev.ok) {
+        entry.mergeCheck = `merge check not run — branch "${m.worktree.branch}" does not exist in the repository`
+        out.push(entry)
+        continue
+      }
+      const scratch = path.join(t.dir, DEFAULT_MERGE_CHECK_DIR)
+      if (existsSync(scratch)) {
+        await runGit(projectRoot, ['worktree', 'remove', '--force', scratch])
+        if (existsSync(scratch)) {
+          try {
+            rmSync(scratch, { recursive: true, force: true })
+          } catch {
+            // best effort — a leftover scratch dir is removed with the team folder
+          }
+        }
+      }
+      const add = await runGit(projectRoot, ['worktree', 'add', '--detach', scratch, 'HEAD'])
+      if (!add.ok) {
+        entry.mergeCheck = `merge check not run — could not create a scratch worktree: ${(add.stderr || add.stdout).trim().slice(0, 300)}`
+        out.push(entry)
+        continue
+      }
+      try {
+        const merge = await runGit(scratch, [
+          '-c',
+          'user.name=Codexa',
+          '-c',
+          'user.email=codexa@local',
+          'merge',
+          '--no-commit',
+          '--no-ff',
+          m.worktree.branch
+        ])
+        if (merge.ok) {
+          await runGit(scratch, ['merge', '--abort'])
+          entry.mergeable = true
+          entry.mergeCheck = 'merges cleanly into the current HEAD (checked in a throwaway worktree; nothing was committed or merged)'
+        } else {
+          await runGit(scratch, ['merge', '--abort'])
+          entry.mergeable = false
+          entry.mergeCheck = `CONFLICTS with the current HEAD — merge it by hand and resolve: ${(merge.stderr || merge.stdout).trim().slice(0, 600)}`
+        }
+      } finally {
+        await runGit(projectRoot, ['worktree', 'remove', '--force', scratch])
+        await runGit(projectRoot, ['worktree', 'prune'])
+      }
+      out.push(entry)
+    }
+    return out
+  }
+
+  /** One member's verification, as report lines (shared by reportFor, check_subagents and the lead notice). */
+  private verificationLinesForMember(v: DefaultMemberVerification): string[] {
+    const lines = [
+      `Verification: ${v.outcome === 'passed' ? 'PASSED' : v.outcome === 'failed' ? 'FAILED' : 'PASSED WITH WARNINGS'}`,
+      `  Files re-read (${v.filesChecked.length}): ${
+        v.filesChecked.length
+          ? v.filesChecked.map((f) => `${f.path}${f.exists ? (f.empty ? ' (empty!)' : '') : ' (MISSING)'}`).join(', ')
+          : 'none — member changed no files'
+      }`
+    ]
+    if (v.verifyCommand) {
+      const r = v.verifyResult
+      lines.push(
+        r?.ran
+          ? `  Verify command \`${v.verifyCommand}\`: ${r.ok ? `passed (exit ${r.exitCode ?? 0})` : `FAILED (${r.reason ?? `exit ${r.exitCode ?? '?'}`})`}${
+              r.output ? `\n${r.output.slice(0, 1500)}` : ''
+            }`
+          : `  Verify command \`${v.verifyCommand}\`: not run — ${r?.reason ?? 'unknown reason'}`
+      )
+    } else {
+      lines.push('  Verify command: no verify command given — no acceptance check was run (none was invented).')
+    }
+    if (v.acceptance) lines.push(`  Acceptance (from the brief — prose, not machine-checked): ${v.acceptance.slice(0, 500)}`)
+    for (const w of v.warnings) lines.push(`  ⚠ MISMATCH WARNING: ${w}`)
+    if (v.unfinished.length > 0) lines.push(`  Unfinished: ${v.unfinished.join('; ')}`)
+    return lines
+  }
+
+  /** Unmerged-branch lines (shared by reportFor, check_subagents and the lead notice). */
+  private verificationBranchLines(v: DefaultTeamVerification): string[] {
+    return v.branches.map((b) => {
+      const state = b.mergeable === true ? 'merges cleanly into HEAD' : b.mergeable === false ? 'CONFLICTS with HEAD' : 'merge check not run'
+      const uncommitted =
+        b.uncommittedFiles.length > 0
+          ? ` — ${b.uncommittedFiles.length} uncommitted file(s) in the worktree (not on the branch, not covered by the merge check): ${b.uncommittedFiles
+              .slice(0, 10)
+              .join(', ')}`
+          : ''
+      return `- ${b.name}: branch \`${b.branch}\` — ${state}. ${b.mergeCheck}${uncommitted} (NOT auto-merged in default mode — the owner merges it.)`
+    })
+  }
+
+  /** The full default-mode verification report sent to the lead (board + leadInbox) at team completion. */
+  private defaultVerificationReport(rec: TeamRec): string {
+    const t = rec.t
+    const v = t.defaultVerification
+    if (!v) return ''
+    const lines = [
+      `[Default-mode verification · "${t.title}" (${t.teamId}) — ${this.verificationOutcomeLabel(v.outcome)}]`,
+      t.isolation === 'shared'
+        ? 'Shared isolation: edits are already in the project tree, so there is no merge step — verification re-read the changed files, ran each member\'s verify command, and flagged mismatches against the brief/owns.'
+        : 'Worktree isolation: each member worked on its own branch. Branches are NOT auto-merged in default mode — the owner merges them (promoteIntegration is collab-only); mergeability was checked in a throwaway worktree and is reported below.',
+      ''
+    ]
+    for (const mv of v.members) {
+      lines.push(`## ${mv.name} — ${this.verificationOutcomeLabel(mv.outcome)}`)
+      lines.push(...this.verificationLinesForMember(mv))
+      lines.push('')
+    }
+    for (const m of t.members) {
+      if (m.status === 'done') continue
+      lines.push(`## ${m.name} — not verified (did not report done; status: ${m.status}${m.error ? ` — ${m.error}` : ''})`)
+      lines.push('')
+    }
+    if (v.branches.length > 0) {
+      lines.push('Unmerged worktree branches:')
+      lines.push(...this.verificationBranchLines(v))
+      lines.push('')
+    }
+    lines.push(...v.summary)
+    return lines.join('\n')
   }
 
   // ── lead notifications & wake ────────────────────────────────────────────
@@ -2322,7 +3325,7 @@ export class TeamService implements ITeamRunHooks {
     const workers = t.members.filter((m) => this.isCollabWorker(m))
     const planners = t.members.filter((m) => this.isCollabPlanner(m))
 
-    const failedOrCancelled = t.members.filter((m) => isResumableMemberStatus(m.status))
+    const failedOrCancelled = t.members.filter((m) => isResumableMemberStatus(m.status) || m.status === 'blocked')
     if (failedOrCancelled.length > 0) {
       return failedOrCancelled
     }
@@ -2334,7 +3337,7 @@ export class TeamService implements ITeamRunHooks {
       return planners
     }
     if (phase === 'review') {
-      return workers.filter((w) => !w.reviewVote)
+      return workers.filter((w) => !w.reviewVote || w.reviewVote === 'UNVOTED')
     }
     if (phase === 'mobilize') {
       const lead = t.members.find((m) => m.agentId === t.leadAgentId) ?? workers[0]
@@ -2355,6 +3358,12 @@ export class TeamService implements ITeamRunHooks {
     const rec = this.teams.get(input.teamId)
     if (!rec) return { ok: false, message: 'No such team.', resumedCount: 0 }
     const t = rec.t
+
+    // F2 — a spent budget is never reset by resume. The team was already
+    // wound down when the budget exhausted; resuming it would re-spend it.
+    if (this.isBudgetExhausted(rec)) {
+      return { ok: false, message: `Team budget exhausted (${this.budgetLine(rec)}). Resume cannot restart this team — launch a new team if the work still needs doing.`, resumedCount: 0 }
+    }
 
     let targetAgents: MemberRec[]
     if (input.agentId && input.agentId !== 'all') {
@@ -2384,7 +3393,10 @@ export class TeamService implements ITeamRunHooks {
         }
       }
     } else {
-      targetAgents = t.members.filter((m) => isResumableMemberStatus(m.status) || m.status === 'holding')
+      // F8 — watchdog-blocked members are resumable, like failed/cancelled
+      // ones: resume continues them in their own session from where they
+      // left off ("don't redo, re-check state first").
+      targetAgents = t.members.filter((m) => isResumableMemberStatus(m.status) || m.status === 'holding' || m.status === 'blocked')
     }
 
     if (targetAgents.length === 0) {
@@ -2401,9 +3413,18 @@ export class TeamService implements ITeamRunHooks {
       m.error = undefined
       m.stopping = false
       m.resumable = false
+      // Resuming invalidates this member's default-mode verification (F3/F10).
+      m.verification = undefined
+      // F8 — resuming clears the watchdog state; startMember clears it too,
+      // but a member queued for a free slot must not look blocked meanwhile.
+      m.watchdogBlockedAt = undefined
+      m.watchdogAdvanceNoted = undefined
       if (t.status !== 'running') {
         t.status = 'running'
         t.endedAt = undefined
+        // Reopening a finished team invalidates its default-mode
+        // verification (F3/F10): the next completion re-verifies.
+        t.defaultVerification = undefined
       }
 
       const memKey = `${t.workspace}#${m.sessionId}`
@@ -2434,7 +3455,7 @@ export class TeamService implements ITeamRunHooks {
             })
 
       resumedCount++
-      if (busy >= this.maxParallel()) {
+      if (busy >= this.maxParallelFor(rec)) {
         m.status = 'pending'
         m.stage = 'queued'
         m.queuedPrompt = resumePrompt
@@ -2459,7 +3480,9 @@ export class TeamService implements ITeamRunHooks {
     let n = 0
     for (const m of rec.t.members) {
       if (agentId && m.agentId !== agentId && m.name.toLowerCase() !== agentId.toLowerCase()) continue
-      if (m.status === 'pending' || m.status === 'holding') {
+      // F8 — a watchdog-blocked member can be stopped too: it is not running,
+      // but it is not finished either, and the owner must be able to end it.
+      if (m.status === 'pending' || m.status === 'holding' || m.status === 'blocked') {
         m.status = 'cancelled'
         m.stage = 'cancelled'
         m.holdState = 'active'
@@ -2495,6 +3518,10 @@ export class TeamService implements ITeamRunHooks {
     if (t.dir) {
       const integDir = path.join(t.dir, 'integration-worktree')
       if (existsSync(integDir)) wtPaths.add(integDir)
+      // F3/F10 — a stale default-mode merge-check scratch worktree, if a
+      // verification was interrupted before its finally-block removed it.
+      const mergeCheckDir = path.join(t.dir, DEFAULT_MERGE_CHECK_DIR)
+      if (existsSync(mergeCheckDir)) wtPaths.add(mergeCheckDir)
     }
     for (const wt of wtPaths) {
       await runGit(repoRoot, ['worktree', 'remove', '--force', wt])
@@ -2625,20 +3652,29 @@ export class TeamService implements ITeamRunHooks {
         m.toolCalls++
         m.tools.set(ev.toolId, describeCall(ev.name, ev.input))
         m.activity = describeCall(ev.name, ev.input)
-        this.touch(rec)
+        this.noteActivity(rec, m)
+        // F2 — steps are spend: a tool call can be the event that spends
+        // the last step of the team budget, so check (and stop) here.
+        this.checkBudgetAfterSpend(rec)
         return
       case 'tool_result':
         m.tools.delete(ev.toolId)
         m.activity = [...m.tools.values()].pop()
-        this.touch(rec)
+        this.noteActivity(rec, m)
         return
       case 'diff':
+        this.noteActivity(rec, m)
         this.recordChange(rec, m, ev.path, ev.added, ev.removed)
         return
       case 'usage':
         if (ev.purpose) return
         m.tokens = { input: m.tokens.input + (ev.inputTokens || 0), output: m.tokens.output + (ev.outputTokens || 0) }
-        this.touch(rec)
+        this.noteActivity(rec, m)
+        // F2 — tokens are spend: a usage event can be the event that spends
+        // the last token of the team budget, so check (and stop) here. The
+        // Orchestrator's per-run budget surfaces the same condition as
+        // `context_exhausted`; the team stop reason reuses that wording.
+        this.checkBudgetAfterSpend(rec)
         return
       case 'done':
         this.endRun(rec, m, ev.taskId, ev.reason)
@@ -2866,18 +3902,36 @@ export class TeamService implements ITeamRunHooks {
                 return !ownedByPeer
               })
           : []
-      // If NO member in the team declared file ownership globs (e.g. research/audit subagents),
-      // only restrict peers' explicit owns if any exist; always exempt privateDir, team dir, and session sharedDir.
+      // F13 — empty ownership defaults to NO-WRITE. When NO member in the team
+      // declared file ownership globs (e.g. research/audit subagents), the old
+      // code returned an empty allowed list — and `checkOwnership` treats an
+      // empty allowed list as UNRESTRICTED, so the member could write anywhere
+      // while its prompt said "do not modify the project". Now the member gets
+      // the NO_PROJECT_WRITES sentinel (a pattern no real path matches), so
+      // project writes are refused and only its private/team folders (the
+      // exemptRoots below) stay writable. The ONLY escape is the explicit
+      // launch-time opt-in `allowUnscopedWrites`, which restores the old
+      // unrestricted behaviour and is recorded on the team + in the docs.
       const anyTeamOwns = rec.t.members.some((mem) => mem.owns.length > 0) || (rec.t.planItems?.length ?? 0) > 0
-      const allowed = anyTeamOwns
-        ? [...(m.owns.length ? m.owns : [NO_PROJECT_WRITES]), ...plannedForMember, ...m.granted]
-        : []
+      const unscoped = rec.t.allowUnscopedWrites === true
+      const allowed = unscoped
+        ? []
+        : [...(m.owns.length ? m.owns : [NO_PROJECT_WRITES]), ...plannedForMember, ...m.granted]
+      // F15 — only the Lead may change shared interfaces without declaring.
+      // Every other member gets `false`, so an interface/shared-file change
+      // must go through `team_declare` (which, for a hot file or a file owned
+      // by a running member, needs lead approval — see `memberDeclare`).
+      // NOTE: this flag is currently record-only — `checkOwnership` and the
+      // file tools do not read it — so it documents the policy in the
+      // ownership record; the hot-file / running-owner approval gate above is
+      // what enforces the declare path today.
+      const isLead = m.agentId === rec.t.leadAgentId || m.collabRole === 'lead'
       return {
         taskId,
         agentId: m.agentId,
         allowedPaths: allowed,
         restrictedPaths: anyTeamOwns ? [] : peerRestricted,
-        allowSharedInterfaceChanges: true,
+        allowSharedInterfaceChanges: isLead,
         exemptRoots: [m.privateDir, rec.t.dir, sessionSharedDir]
       }
     }
@@ -2913,6 +3967,9 @@ export class TeamService implements ITeamRunHooks {
     const hit = this.memberOfRun(runId)
     if (!hit) return 'team_update is only available to a subagent.'
     const { rec, m } = hit
+    // F8 — a team_update is board activity: it resets the idle clock, so a
+    // member that keeps reporting progress is never watchdog-blocked.
+    this.noteActivity(rec, m)
     if (patch.stage?.trim()) m.stage = patch.stage.trim().slice(0, 60)
     if (patch.note?.trim()) m.progress = patch.note.trim().slice(0, 500)
     if (patch.status === 'blocked') {
@@ -2956,6 +4013,8 @@ export class TeamService implements ITeamRunHooks {
     const kind = (kinds as string[]).includes(String(msg.kind)) ? (msg.kind as TeamBoardKind) : 'note'
     const to = this.resolveRecipient(rec, msg.to)
     if (to === null) return `No teammate called "${msg.to}". team_read lists the roster.`
+    // F8 — posting on the board is activity: it resets the idle clock.
+    this.noteActivity(rec, m)
     const defaultChannel: TeamBoardChannel | undefined =
       rec.t.mode === 'collaborative'
         ? isChairHandlingEscalation
@@ -2993,7 +4052,15 @@ export class TeamService implements ITeamRunHooks {
         `- ${x.name} (\`${x.agentId}\`) — ${x.collabRole ? `[${x.collabRole}] ` : ''}${x.role} — ${x.status}${x.stage ? `/${x.stage}` : ''}; owns ${x.owns.length ? x.owns.join(', ') : 'nothing'}`
     )
     const unread = this.takeInbox(runId)
-    const decl = t.declarations.slice(-20).map((d) => `- ${t.members.find((x) => x.agentId === d.agentId)?.name ?? d.agentId}: ${d.path} (${d.lines}) — ${d.reason}`)
+    const decl = t.declarations.slice(-20).map((d) => {
+      const status =
+        d.status === 'pending'
+          ? ` — ⏳ PENDING APPROVAL (${d.pendingReason ?? 'needs lead decision'}; do not edit yet)`
+          : d.status === 'denied'
+            ? ` — ✗ DENIED${d.decisionNote ? `: ${d.decisionNote}` : ''}`
+            : ''
+      return `- ${t.members.find((x) => x.agentId === d.agentId)?.name ?? d.agentId}: ${d.path} (${d.lines}) — ${d.reason}${status}`
+    })
     return [
       `TEAM "${t.title}" — goal: ${t.goal}`,
       ...(t.mode === 'collaborative'
@@ -3024,6 +4091,27 @@ export class TeamService implements ITeamRunHooks {
     const reason = String(d.reason ?? '').trim()
     if (!reason) return 'Say why you need to change it.'
     const owner = t.members.find((o) => o.agentId !== m.agentId && o.owns.some((pat) => matchesPattern(pat, p)))
+    // F14 — declarations that need approval do NOT grant immediately.
+    // Instant-grant stays for the low-risk case (a file nobody owns that is
+    // not hot). Approval is required when (a) the target is a shared hot
+    // file (package.json, tsconfig.json, src/shared/ipc.ts, … — the same
+    // rule that builds the team's hotFiles list), or (b) the target is owned
+    // by a member that is currently running: granting while the owner is
+    // mid-edit is exactly how two agents write conflicting content to one
+    // file. A pending declaration grants NOTHING — the file stays restricted
+    // (vetCall / the ownership guard refuse it) until the lead decides.
+    const isHot = isHotFilePath(p) || (t.hotFiles ?? []).includes(p)
+    const ownerRunning = Boolean(owner && this.isMemberBusy(owner))
+    // A member declaring a file it already owns needs no approval: the
+    // hot-file gate already exempts explicit ownership (see `vetCall`).
+    const alreadyOwned = m.owns.some((pat) => matchesPattern(pat, p))
+    const pendingReason = alreadyOwned
+      ? undefined
+      : isHot
+        ? 'hot file'
+        : ownerRunning
+          ? `owned by ${owner!.name}, who is currently running`
+          : undefined
     const decl: TeamDeclaration = {
       id: randomUUID().slice(0, 8),
       at: this.now(),
@@ -3031,9 +4119,40 @@ export class TeamService implements ITeamRunHooks {
       path: p,
       lines: String(d.lines ?? '').trim().slice(0, 120) || 'unspecified',
       reason: reason.slice(0, 1000),
-      ...(owner ? { owner: owner.agentId } : {})
+      ...(owner ? { owner: owner.agentId } : {}),
+      ...(pendingReason
+        ? { status: 'pending' as const, pendingReason }
+        : { status: 'granted' as const })
     }
     t.declarations.push(decl)
+    if (pendingReason) {
+      // No grant. Tell the owner (or the lead, when the file is unowned-but-
+      // hot) on the board AND wake the lead, so the decision is actionable
+      // from check_subagents / FILE_OWNERSHIP.md / the Territory UI.
+      this.post(rec, {
+        from: m.agentId,
+        ...(owner ? { to: owner.agentId } : { to: t.leadAgentId ?? 'orchestrator' }),
+        kind: 'declare',
+        ...(t.mode === 'collaborative' ? { channel: 'workroom' as const } : {}),
+        text:
+          `Declaration AWAITING APPROVAL (${decl.id}): I want to change ${p} (${decl.lines}): ${decl.reason} ` +
+          `— this is a ${pendingReason}, so I cannot edit it yet. Lead: approve with team_approve_declaration (declaration_id: "${decl.id}") or deny with team_reject_declaration.`,
+        path: p,
+        lines: decl.lines
+      })
+      this.enqueueLeadNotice(
+        rec,
+        `Declaration awaiting your decision (${decl.id}): "${m.name}" wants to change ${p} (${decl.lines}) — ${decl.reason}. ` +
+          `It is a ${pendingReason}. Approve with team_approve_declaration or deny with team_reject_declaration (declaration_id: "${decl.id}").`,
+        true
+      )
+      this.touch(rec)
+      return (
+        `Declaration recorded as PENDING (${decl.id}) — not granted yet. ${p} is a ${pendingReason}. ` +
+        `The ${owner ? `owner (${owner.name}) and the lead` : 'lead'} have been asked to decide; ` +
+        `do NOT edit ${p} until team_approve_declaration grants it (check team_read for the decision).`
+      )
+    }
     if (!m.granted.includes(p)) m.granted.push(p)
     this.post(rec, {
       from: m.agentId,
@@ -3044,7 +4163,79 @@ export class TeamService implements ITeamRunHooks {
       path: p,
       lines: decl.lines
     })
+    this.touch(rec)
     return `Declared. You may now edit ${p}; ${owner ? `${owner.name} has been told` : 'recorded'} in FILE_OWNERSHIP.md.`
+  }
+
+  /**
+   * Lead-only decision on a PENDING declaration (F14), via the
+   * `team_approve_declaration` / `team_reject_declaration` lead tools.
+   * Members cannot call these (they are lead tools — see `allows()`).
+   *
+   * Approve: grants exactly that one file (pushed to the member's `granted`,
+   * as an instant declaration does) and tells the member on the board.
+   * Deny: leaves the file restricted and tells the member why. Either way
+   * the decision is recorded on the declaration (FILE_OWNERSHIP.md /
+   * team.json) so it is auditable.
+   */
+  decideDeclaration(
+    memKey: string,
+    declarationId: string,
+    approve: boolean,
+    note?: string,
+    teamIdFilter?: string
+  ): string {
+    const sessionId = sessionIdForScopeKey(memKey)
+    const teams = [...this.teams.values()].filter(
+      (r) => (!sessionId || r.t.parentSessionId === sessionId) && (!teamIdFilter || r.t.teamId === teamIdFilter)
+    )
+    if (teams.length === 0) return 'No subagent teams found for this conversation.'
+    const id = String(declarationId ?? '').trim()
+    if (!id) return 'Give the declaration_id from check_subagents (pending declarations list their id).'
+    for (const rec of teams) {
+      const t = rec.t
+      const decl = t.declarations.find((x) => x.id === id)
+      if (!decl) continue
+      const member = t.members.find((x) => x.agentId === decl.agentId)
+      const memberName = member?.name ?? decl.agentId
+      if (decl.status === 'granted' || decl.status === undefined) {
+        // `undefined` = recorded before declaration statuses existed (F14):
+        // every declaration granted immediately then, so it is already granted.
+        return `Declaration "${id}" (${decl.path}) was already granted — ${memberName} may already edit it.`
+      }
+      if (decl.status === 'denied') {
+        return `Declaration "${id}" (${decl.path}) was already denied${decl.decisionNote ? ` (${decl.decisionNote})` : ''} — ${memberName} still may not edit it.`
+      }
+      const cleanNote = String(note ?? '').trim().slice(0, 500)
+      decl.status = approve ? 'granted' : 'denied'
+      decl.decidedAt = this.now()
+      decl.decidedBy = 'orchestrator'
+      if (cleanNote) decl.decisionNote = cleanNote
+      if (approve) {
+        if (member && !member.granted.includes(decl.path)) member.granted.push(decl.path)
+        this.post(rec, {
+          from: 'orchestrator',
+          to: decl.agentId,
+          kind: 'declare',
+          text: `Approved: your declaration "${id}" for ${decl.path} (${decl.lines}) is granted — you may edit it now.${cleanNote ? ` Note from the lead: ${cleanNote}` : ''}`,
+          path: decl.path,
+          lines: decl.lines
+        })
+        this.touch(rec)
+        return `Approved declaration "${id}": ${memberName} may now edit ${decl.path}.`
+      }
+      this.post(rec, {
+        from: 'orchestrator',
+        to: decl.agentId,
+        kind: 'declare',
+        text: `Denied: your declaration "${id}" for ${decl.path} (${decl.lines}) was refused${cleanNote ? ` — ${cleanNote}` : ''}. Do not edit ${decl.path}; record what needs to change there and let the owner apply it.`,
+        path: decl.path,
+        lines: decl.lines
+      })
+      this.touch(rec)
+      return `Denied declaration "${id}": ${memberName} still may not edit ${decl.path}${cleanNote ? ` (${cleanNote})` : ''}.`
+    }
+    return `No declaration with id "${id}" in this conversation's teams. Use check_subagents to list pending declarations and their ids.`
   }
 
   // ── Collaborative Mode Specialized Tools ─────────────────────────────────
@@ -3209,7 +4400,15 @@ export class TeamService implements ITeamRunHooks {
       return `Refused: collab_review_plan is only valid during Phase 4 Worker Review (current phase: "${rec.t.collabPhase ?? 'audit'}").`
     }
     const validVotes: CollabReviewVote[] = ['ACK', 'GAP', 'RISK', 'OBJECT']
-    const vote: CollabReviewVote = validVotes.includes(input.vote) ? input.vote : 'ACK'
+    if (input.vote === 'UNVOTED' || !validVotes.includes(input.vote)) {
+      // Explicit votes only (F4): an invalid or missing vote is refused, never
+      // defaulted to ACK. The worker stays UNVOTED until it votes explicitly.
+      // The `=== 'UNVOTED'` check also narrows `input.vote` below, so the
+      // narrowed vote is assignable to recordWorkerReview's
+      // `Exclude<CollabReviewVote, 'UNVOTED'>` parameter.
+      return 'Refused: collab_review_plan requires an explicit vote (ACK, GAP, RISK, or OBJECT). No vote was recorded.'
+    }
+    const vote: Exclude<CollabReviewVote, 'UNVOTED'> = input.vote
     const filesNote = input.filesChecked?.length ? ` (checked: ${input.filesChecked.join(', ')})` : ''
     this.recordWorkerReview(rec, m, vote, `${input.summary}${filesNote}`)
     this.touch(rec)
@@ -3451,14 +4650,42 @@ export class TeamService implements ITeamRunHooks {
     const sessionId = sessionIdForScopeKey(memKey)
     const teams = [...this.teams.values()].filter((r) => (!sessionId || r.t.parentSessionId === sessionId) && (!teamIdFilter || r.t.teamId === teamIdFilter))
     if (teams.length === 0) return 'No subagent teams found for this conversation.'
+    // F8 — checking the team also drives the watchdog: pump() only runs on
+    // member events, so a member that went fully silent produces no pump
+    // call at all. The lead inspecting the team (check_subagents) is the
+    // other existing drive point — a stuck member is caught here at the
+    // latest, instead of only when another member happens to finish.
+    for (const rec of teams) if (rec.t.status === 'running') this.checkWatchdog(rec)
     const out: string[] = []
     for (const rec of teams) {
       const t = rec.t
       out.push(`=== Team "${t.title}" (${t.teamId}) — Status: ${t.status}${t.mode === 'collaborative' ? ` · Collaborative Phase: ${t.collabPhase ?? 'audit'} (Review Round ${t.reviewRound ?? 1})` : ''} ===`)
       out.push(`Goal: ${t.goal}`)
       out.push(`Folder: ${t.dir}`)
+      // F2/F8 — budget spent vs ceiling (with the 80% / exhausted state)
+      // and watchdog-blocked members, so check_subagents alone shows them.
+      out.push(this.budgetLine(rec))
+      // F3/F10 — default-mode verification outcome (per-member detail is
+      // in the member loop below; branches follow it).
+      if (t.defaultVerification) {
+        const dv = t.defaultVerification
+        out.push(`Verification (default mode): ${this.verificationOutcomeLabel(dv.outcome)} — ${dv.summary.join(' ')}`)
+      }
+      const watchdogBlocked = t.members.filter((m) => this.isWatchdogBlocked(m))
+      for (const m of watchdogBlocked) {
+        const idleMin = Math.max(
+          0,
+          Math.floor(((m.watchdogBlockedAt ?? this.now()) - (m.lastActivityAt ?? m.startedAt ?? this.now())) / 60_000)
+        )
+        out.push(
+          `    Watchdog: ${m.name} blocked after ${idleMin} min idle — no tool call / team_update. Resume with resume_subagents, or stop with stop_subagents.`
+        )
+      }
       if (t.mode === 'collaborative') {
         out.push(`Board Authority: ${t.boardOwner ?? 'runtime'} · Chair: ${t.chairAgentId ?? '—'} · Lead Worker: ${t.leadAgentId ?? 'pending'}`)
+        if (t.planFrozenWithObjections) {
+          out.push(`Plan frozen WITH UNRESOLVED OBJECTIONS: ${t.planFrozenWithObjections.unresolved.join(' | ')}`)
+        }
       }
       out.push(`Members (${t.members.length}):`)
       for (const m of t.members) {
@@ -3466,15 +4693,52 @@ export class TeamService implements ITeamRunHooks {
         const resumable = isResumableMemberStatus(m.status) ? ' [resumable]' : ''
         out.push(`  • ${m.name} (${m.collabRole ? `${m.collabRole} · ` : ''}${m.role}): ${m.status}${resumable} — stage: ${m.stage}`)
         if (m.owns.length > 0) out.push(`    Owns: ${m.owns.join(', ')}`)
+        if (m.reviewVote) out.push(`    Review vote: ${m.reviewVote}${m.reviewNote ? ` — ${m.reviewNote}` : ''}`)
         if (m.files.length > 0) out.push(`    Files changed (${m.files.length}): ${m.files.map((f) => f.path).join(', ')}`)
+        // F3/F10 — default-mode verification for this member (files re-read,
+        // verify command result, mismatch warnings, unfinished work).
+        if (m.verification) {
+          const mv = m.verification
+          out.push(
+            `    Verification: ${mv.outcome}${
+              mv.verifyResult?.ran
+                ? ` — verify command ${mv.verifyResult.ok ? 'passed' : `FAILED (${mv.verifyResult.reason ?? `exit ${mv.verifyResult.exitCode ?? '?'}`})`}`
+                : mv.verifyCommand
+                  ? ' — verify command not run'
+                  : ' — no verify command given'
+            }`
+          )
+          for (const w of mv.warnings) out.push(`      ⚠ ${w}`)
+          if (mv.unfinished.length > 0) out.push(`      Unfinished: ${mv.unfinished.join('; ')}`)
+        } else if (t.defaultVerification && m.status !== 'done') {
+          out.push(`    Verification: not run — member did not report done (status: ${m.status}).`)
+        }
+        out.push(`    Tokens: ${((m.tokens.input || 0) + (m.tokens.output || 0)).toLocaleString()} (in ${(m.tokens.input || 0).toLocaleString()} / out ${(m.tokens.output || 0).toLocaleString()}) · tool calls: ${m.toolCalls}`)
         if (m.error) out.push(`    Error: ${m.error}`)
         if (m.report && (t.mode !== 'collaborative' || m.collabRole === 'lead' || m.collabRole === 'verifier')) {
           out.push(`    Report: ${m.report.slice(0, 1200)}`)
         }
       }
+      if (t.defaultVerification && t.defaultVerification.branches.length > 0) {
+        out.push('Unmerged worktree branches (default mode does NOT auto-merge — the owner merges them):')
+        for (const b of this.verificationBranchLines(t.defaultVerification)) out.push(`  ${b}`)
+      }
       if (rec.leadInbox.length > 0) {
         out.push(`Pending unread notices for you (${rec.leadInbox.length}):`)
         for (const n of rec.leadInbox) out.push(`  - ${n.content}`)
+      }
+      // F14 — pending declarations are the lead's actionable queue: each one
+      // names the id the approve/reject tools need, so the lead can decide
+      // from check_subagents alone.
+      const pendingDecls = t.declarations.filter((d) => d.status === 'pending')
+      if (pendingDecls.length > 0) {
+        out.push(`Pending declarations awaiting YOUR decision (${pendingDecls.length}):`)
+        for (const d of pendingDecls) {
+          out.push(
+            `  - "${d.id}": ${t.members.find((x) => x.agentId === d.agentId)?.name ?? d.agentId} wants ${d.path} (${d.lines}) — ${d.reason} [${d.pendingReason ?? 'needs approval'}]. ` +
+              `Approve: team_approve_declaration (declaration_id: "${d.id}"); deny: team_reject_declaration (declaration_id: "${d.id}").`
+          )
+        }
       }
       out.push('')
     }
@@ -3668,7 +4932,8 @@ export class TeamService implements ITeamRunHooks {
         void _h
         return {
           ...view,
-          resumable: isResumableMemberStatus(m.status),
+          // F8 — a watchdog-blocked member is resumable, like a failed one.
+          resumable: isResumableMemberStatus(m.status) || m.status === 'blocked',
           files: [...view.files].sort((a, b) => b.lastAt - a.lastAt)
         }
       })
@@ -4084,8 +5349,10 @@ export class TeamService implements ITeamRunHooks {
     const t = rec.t
     if (t.mode === 'collaborative') return this.collabCompletionReport(rec)
     const done = t.members.filter((m) => m.status === 'done').length
+    const v = t.defaultVerification
     const lines = [
-      `Team "${t.title}" ${t.status}: ${done}/${t.members.length} agents done.`,
+      `Team "${t.title}" ${t.status}: ${done}/${t.members.length} agents done.${v ? ` Default-mode verification: ${this.verificationOutcomeLabel(v.outcome)}.` : ''}`,
+      this.budgetLine(rec),
       `Team folder: ${t.dir}`,
       `Docs: TASKS.md, FILE_OWNERSHIP.md, BOARD.md, CHANGES.md (in that folder).`,
       ''
@@ -4097,12 +5364,28 @@ export class TeamService implements ITeamRunHooks {
       lines.push(files.length ? `Changed: ${files.join(', ')}` : 'Changed no project files.')
       if (m.error && m.status !== 'done') lines.push(`Error: ${m.error}`)
       lines.push(m.report ? `Report:\n${m.report.slice(0, 4000)}` : 'No report.')
+      if (m.verification) lines.push(...this.verificationLinesForMember(m.verification))
+      else if (v && m.status !== 'done') lines.push('Verification: not run — member did not report done.')
+      lines.push('')
+    }
+    if (v && v.branches.length > 0) {
+      lines.push('Unmerged worktree branches (default mode does NOT auto-merge — the owner merges them):')
+      lines.push(...this.verificationBranchLines(v))
       lines.push('')
     }
     const issues = t.board.filter((e) => (e.kind === 'issue' || e.kind === 'question') && !e.resolved).slice(-10)
     if (issues.length) {
       lines.push('Open issues / questions on the board:')
       for (const e of issues) lines.push(`- ${t.members.find((x) => x.agentId === e.from)?.name ?? e.from}: ${e.text}`)
+    }
+    const pendingDecls = t.declarations.filter((d) => d.status === 'pending')
+    if (pendingDecls.length) {
+      lines.push('Pending declarations awaiting the lead decision:')
+      for (const d of pendingDecls) {
+        lines.push(
+          `- "${d.id}": ${t.members.find((x) => x.agentId === d.agentId)?.name ?? d.agentId} wants ${d.path} (${d.lines}) — ${d.reason} [${d.pendingReason ?? 'needs approval'}]`
+        )
+      }
     }
     return lines.join('\n')
   }

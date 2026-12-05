@@ -11,6 +11,9 @@
  *   • on the channel workspaces it delivers to the current conversation instead.
  */
 import { describe, it, expect } from 'vitest'
+import { mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { createMediaTools } from '../main/agent/tools/builtin/MediaTools'
 import type { ChatMediaItem } from '../shared/types'
 
@@ -39,9 +42,16 @@ function deps(over: Record<string, unknown> = {}) {
       truncated: false
     })
   }
+  // validatePostSource stats the file before posting (Item 5a), so the
+  // materialized path must be a REAL file — write the PNG fixture to a temp
+  // dir and materialize into it, keeping the source's basename like the
+  // real transfer does.
+  const dir = mkdtempSync(join(tmpdir(), 'codexa-post-media-'))
+  const localPath = join(dir, 'chart.png')
+  writeFileSync(localPath, PNG)
   const transfer = {
     materialize: async (source: string) => ({
-      path: `/abs/${source}`,
+      path: join(dir, source),
       name: 'chart.png',
       mime: 'image/png',
       size: 10,
@@ -49,7 +59,7 @@ function deps(over: Record<string, unknown> = {}) {
       captured: false
     })
   }
-  return { saved, media, transfer, deps: { transfer, media, ...over } }
+  return { saved, media, transfer, localPath, deps: { transfer, media, ...over } }
 }
 
 const sig = new AbortController().signal
@@ -65,11 +75,12 @@ describe('post_media', () => {
   })
 
   it('turns a local file into a media item on the result', async () => {
-    const tool = createMediaTools(deps().deps)[0]!
+    const d = deps()
+    const tool = createMediaTools(d.deps)[0]!
     const res = await tool.run({ source: 'chart.png', __workspace: 'assistant' }, sig)
     expect(res.isError).toBeFalsy()
     expect(res.media).toHaveLength(1)
-    expect(res.media![0]!.path).toBe('/abs/chart.png')
+    expect(res.media![0]!.path).toBe(d.localPath)
     expect(res.media![0]!.kind).toBe('image')
     expect(res.text).toContain('chart.png')
   })

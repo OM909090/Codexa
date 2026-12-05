@@ -318,6 +318,15 @@ export const VoiceSettings = z.object({
   endpointMs: z.number().int().min(250).max(5000).default(350),
   /** Hard cap for one renderer VAD utterance clip. Prevents runaway recordings. */
   maxSegmentMs: z.number().int().min(5_000).max(60_000).default(15_000),
+  /**
+   * Mic sensitivity multiplier for the island's energy VAD (0.5–2, default 1).
+   * Higher = more sensitive: the speech-on/off RMS thresholds are divided by
+   * this, so a quiet mic trips sooner. 1 is the historical behaviour; the
+   * island exposes it as a slider because a too-quiet mic otherwise just
+   * looks like "Listening…" forever. Changing it takes effect on the next
+   * capture start (the island passes it live to the VAD hook).
+   */
+  micSensitivity: z.number().min(0.5).max(2).default(1),
   /** Per-utterance STT worker timeout. Larger Whisper models need more time. */
   sttTimeoutMs: z.number().int().min(15_000).max(180_000).default(60_000),
   /**
@@ -341,6 +350,8 @@ export type VoiceSettings = z.infer<typeof VoiceSettings>
 
 export const AppearanceSettings = z.object({
   accent: z.string().default('#EDEDF0'),
+  /** Dark is the default (and the historical behaviour); 'system' follows the OS. */
+  theme: z.enum(['dark', 'light', 'system']).default('dark'),
   reducedMotion: z.boolean().default(false)
 })
 export type AppearanceSettings = z.infer<typeof AppearanceSettings>
@@ -684,6 +695,27 @@ export const OperationalLimits = z.object({
    *  such re-creations (e.g. after the cache TTL lapses mid-task) aborted a
    *  perfectly healthy long task. 20M still catches a true runaway loop. */
   taskTokenBudget: z.number().int().min(0).default(20_000_000),
+  /**
+   * Runaway ceiling (tokens) for ONE SESSION, counting FRESH (non-cache-read)
+   * input + output across EVERY run in the session — typed turns, live turns,
+   * subagent runs charged to their parent session, and resumed runs — with the
+   * SAME accounting as {@link taskTokenBudget} (cache reads excluded: only
+   * cache WRITES count as fresh input). 0 = UNLIMITED (no session ceiling; the
+   * per-run budget + maxSteps remain the only bounds).
+   *
+   * Default 20M = 10× the per-run fallback ceiling (2M): a long session of
+   * many normal turns fits comfortably (a normal turn spends far less than the
+   * per-run ceiling, which is a runaway guard, not a work budget), while a
+   * session that keeps burning — runaway loops, endless subagent waves —
+   * still stops. Warns once at 80%; at 100% new runs in the session are
+   * refused and a running one stops at the next loop-top / pre-tool check,
+   * classified `context_exhausted` like the per-run exhaustion. The spent
+   * total is persisted per session (ContextLedger), so a new run, a resume,
+   * or a restart never resets it — only a NEW session (different session id)
+   * starts at zero. Raising the limit un-blocks a spent session (exhaustion
+   * is derived from the persisted total, never latched).
+   */
+  sessionTokenBudget: z.number().int().min(0).default(20_000_000),
   /** Token budget for the rolling conversation digest pinned into the prompt
    *  every turn — the compressed record of everything older than the live window,
    *  and the part of the post-compaction CARRYOVER that carries continuity.
@@ -923,9 +955,44 @@ export const CodeWorkspaceSettings = z.object({
    * save/revert paths (NOT implemented for agent edits — the review pane always
    * shows pending files; kept as a schema marker for a future auto-accept mode).
    */
-  reviewDefault: z.enum(['review', 'auto-approved']).default('review')
+  reviewDefault: z.enum(['review', 'auto-approved']).default('review'),
+  /**
+   * CODE MODE — MCP tools are never blanket-loaded on code-workspace runs.
+   * When ON, the agent gets a compact one-line-per-tool MCP index instead of
+   * every MCP schema, and loads exactly the tool it needs via
+   * `find_mcp_tools` + a single-tool `load_tools` selector
+   * (`mcp:<server>:<domain>:<tool>`). Engine servers (browseros, cua-driver,
+   * remotion-studio) and WhatsApp tools keep their usual group loading and
+   * are never put behind the index.
+   *
+   * Explicit owner toggle only — never auto-enabled by keyword or by the
+   * agent. OFF by default: existing installs behave exactly as before.
+   */
+  codeMode: z.boolean().default(false)
 })
 export type CodeWorkspaceSettings = z.infer<typeof CodeWorkspaceSettings>
+
+/**
+ * Keyboard-shortcut remapping. Only the command palette is remappable so
+ * far — the proof of the remap path (schema → Settings UI → the App keydown
+ * handler → Help). The other shortcuts stay fixed in
+ * `src/renderer/main/lib/shortcuts.ts` until each is migrated here one at a
+ * time; the schema deliberately holds no field for them yet, so nothing
+ * promises a remap the handler does not honour.
+ *
+ * `key` is the non-modifier key as KeyboardEvent.key (lowercase, one
+ * character); `mod` requires Cmd (macOS) / Ctrl (Linux/Windows). An empty
+ * `key` disables the shortcut entirely.
+ */
+export const ShortcutsSettings = z.object({
+  palette: z
+    .object({
+      key: z.string().max(20).default('k'),
+      mod: z.boolean().default(true)
+    })
+    .default(() => ({ key: 'k', mod: true }))
+})
+export type ShortcutsSettings = z.infer<typeof ShortcutsSettings>
 
 /**
  * KNOWLEDGE FABRIC (LightRAG + Qdrant) — the graph-RAG + hybrid-vector retrieval
@@ -1083,6 +1150,7 @@ export const Settings = z.object({
   provider: ProviderSettings.default(() => ProviderSettings.parse({})),
   voice: VoiceSettings.default(() => VoiceSettings.parse({})),
   appearance: AppearanceSettings.default(() => AppearanceSettings.parse({})),
+  shortcuts: ShortcutsSettings.default(() => ShortcutsSettings.parse({})),
   island: IslandSettings.default(() => IslandSettings.parse({})),
   telegram: TelegramSettings.default(() => TelegramSettings.parse({})),
   whatsapp: WhatsAppSettings.default(() => WhatsAppSettings.parse({})),

@@ -29,6 +29,15 @@ interface MessageRow {
   sender_jid?: string | null
   sender_name?: string | null
   author_kind?: string | null
+  quoted_id?: string | null
+  quoted_text?: string | null
+  quoted_sender?: string | null
+}
+
+interface ReactionRow {
+  message_id: string
+  emoji: string
+  count: number
 }
 
 interface OutboundRow {
@@ -107,6 +116,11 @@ export class WhatsAppRepository {
   private readonly getCaptureCursorStmt: Statement
   private readonly upsertCaptureCursorStmt: Statement
   private readonly clearCaptureCursorStmt: Statement
+  private readonly upsertReactionStmt: Statement
+  private readonly deleteReactionStmt: Statement
+  private readonly listReactionsStmt: Statement
+  private readonly clearReactionsStmt: Statement
+  private readonly updateMessageQuoteStmt: Statement
   private readonly insertMessageTxn: Transaction
   private readonly insertDeadLetterTxn: Transaction
   private readonly replaceOutboundTxn: Transaction
@@ -149,8 +163,8 @@ export class WhatsAppRepository {
        ORDER BY last_active_at DESC`
     )
     this.insertMessageStmt = db.raw.prepare(
-      `INSERT INTO whatsapp_messages (jid, direction, text, created_at, wa_id, sender_jid, sender_name, author_kind)
-       VALUES (@jid, @direction, @text, @createdAt, @waId, @senderJid, @senderName, @authorKind)
+      `INSERT INTO whatsapp_messages (jid, direction, text, created_at, wa_id, sender_jid, sender_name, author_kind, quoted_id, quoted_text, quoted_sender)
+       VALUES (@jid, @direction, @text, @createdAt, @waId, @senderJid, @senderName, @authorKind, @quotedId, @quotedText, @quotedSender)
        ON CONFLICT(jid, wa_id) DO NOTHING`
     )
     // NEWEST rows, re-ordered ascending — so the result is the RECENT tail in
@@ -162,8 +176,8 @@ export class WhatsAppRepository {
     // the model messages from the start of the conversation as if they were the
     // latest, and the UI's thread view showed the oldest page.
     this.listMessagesStmt = db.raw.prepare(
-      `SELECT jid, direction, text, created_at, wa_id, sender_jid, sender_name, author_kind FROM (
-         SELECT jid, direction, text, created_at, wa_id, sender_jid, sender_name, author_kind, id
+      `SELECT jid, direction, text, created_at, wa_id, sender_jid, sender_name, author_kind, quoted_id, quoted_text, quoted_sender FROM (
+         SELECT jid, direction, text, created_at, wa_id, sender_jid, sender_name, author_kind, quoted_id, quoted_text, quoted_sender, id
          FROM whatsapp_messages
          WHERE jid = ?
          ORDER BY id DESC
@@ -193,6 +207,36 @@ export class WhatsAppRepository {
     )
     this.clearContactsStmt = db.raw.prepare(`DELETE FROM whatsapp_contacts`)
     this.clearMessagesStmt = db.raw.prepare(`DELETE FROM whatsapp_messages`)
+    // Reactions (v43): one row per (message, reacting sender). The upsert is
+    // the sender-switching-emoji path; the delete is the removal path. The
+    // list query aggregates per emoji (first-reacted order) for one chat.
+    this.upsertReactionStmt = db.raw.prepare(
+      `INSERT INTO whatsapp_reactions (message_id, chat_jid, sender, emoji, timestamp)
+       VALUES (@messageId, @chatJid, @sender, @emoji, @timestamp)
+       ON CONFLICT(message_id, sender) DO UPDATE SET
+         emoji = excluded.emoji, timestamp = excluded.timestamp, chat_jid = excluded.chat_jid`
+    )
+    this.deleteReactionStmt = db.raw.prepare(
+      `DELETE FROM whatsapp_reactions WHERE message_id = ? AND sender = ?`
+    )
+    this.listReactionsStmt = db.raw.prepare(
+      `SELECT message_id, emoji, COUNT(*) AS count
+       FROM whatsapp_reactions
+       WHERE chat_jid = ?
+       GROUP BY message_id, emoji
+       ORDER BY MIN(timestamp) ASC`
+    )
+    this.clearReactionsStmt = db.raw.prepare(`DELETE FROM whatsapp_reactions`)
+    // Quote backfill (v43): fill a row's quote ONLY when it has none. The
+    // insert above is ON CONFLICT DO NOTHING, so a row first written before
+    // quotes (or by a path that did not carry one) keeps its empty quote
+    // forever unless this fills it — but a live-written quote is never
+    // clobbered by a later re-delivery.
+    this.updateMessageQuoteStmt = db.raw.prepare(
+      `UPDATE whatsapp_messages
+       SET quoted_id = @quotedId, quoted_text = @quotedText, quoted_sender = @quotedSender
+       WHERE jid = @jid AND wa_id = @waId AND quoted_id IS NULL`
+    )
     this.listOutboundStmt = db.raw.prepare(
       `SELECT jid, text, position
        FROM whatsapp_outbox
@@ -256,7 +300,13 @@ export class WhatsAppRepository {
         waId,
         senderJid: m.senderJid ?? null,
         senderName: m.senderName ?? null,
-        authorKind: m.authorKind ?? (m.direction === 'inbound' ? 'contact' : m.byAgent ? 'agent' : 'owner')
+        authorKind: m.authorKind ?? (m.direction === 'inbound' ? 'contact' : m.byAgent ? 'agent' : 'owner'),
+        // The quote's sender is stored as its JID (the durable key), never the
+        // display name — the bridge re-resolves the name at read time, so a
+        // renamed contact does not fossilise the old name into history.
+        quotedId: m.quoted?.id ?? null,
+        quotedText: m.quoted?.text ?? null,
+        quotedSender: m.quoted?.sender ?? null
       })
       if (info.changes > 0) this.pruneMessagesStmt.run({ jid: m.jid, keep: MAX_PER_JID })
       return info.changes > 0
@@ -283,8 +333,10 @@ export class WhatsAppRepository {
     // Wipe messages + contacts atomically so unlink can't leave contacts
     // without messages (or vice-versa) if it's interrupted mid-way. Dead
     // letters carry inbound message text (PII), so they are wiped on unlink too.
+    // Reactions go with the messages they annotate.
     this.clearAllTxn = db.raw.transaction(() => {
       this.clearMessagesStmt.run()
+      this.clearReactionsStmt.run()
       this.clearOutboundStmt.run()
       this.clearDeadLettersStmt.run()
       this.clearContactsStmt.run()
@@ -370,6 +422,13 @@ export class WhatsAppRepository {
 
   listMessages(jid: string, limit = MAX_PER_JID): WhatsAppMessage[] {
     const rows = this.listMessagesStmt.all(jid, limit) as MessageRow[]
+    const reactions = this.listReactions(jid)
+    const byMessage = new Map<string, Array<{ emoji: string; count: number }>>()
+    for (const r of reactions) {
+      const chips = byMessage.get(r.messageId) ?? []
+      chips.push({ emoji: r.emoji, count: r.count })
+      byMessage.set(r.messageId, chips)
+    }
     return rows.map((r) => ({
       jid: r.jid,
       direction: r.direction === 'outbound' ? 'outbound' : 'inbound',
@@ -378,8 +437,62 @@ export class WhatsAppRepository {
       ...(r.wa_id ? { waId: r.wa_id } : {}),
       ...(r.sender_jid ? { senderJid: r.sender_jid } : {}),
       ...(r.sender_name ? { senderName: r.sender_name } : {}),
-      ...(r.author_kind ? { authorKind: r.author_kind as WhatsAppMessage['authorKind'] } : {})
+      ...(r.author_kind ? { authorKind: r.author_kind as WhatsAppMessage['authorKind'] } : {}),
+      // The stored quote (v43): the sender rides as its JID — the bridge
+      // re-resolves the display name at read time. A row without a quote
+      // carries no `quoted` field at all (never an invented one).
+      ...(r.quoted_id
+        ? { quoted: { id: r.quoted_id, ...(r.quoted_text ? { text: r.quoted_text } : {}), ...(r.quoted_sender ? { sender: r.quoted_sender } : {}) } }
+        : {}),
+      ...(r.wa_id && byMessage.get(r.wa_id) ? { reactions: byMessage.get(r.wa_id)! } : {})
     }))
+  }
+
+  /**
+   * Record one sender's CURRENT reaction to a message in this chat (upsert by
+   * (message_id, sender): switching emoji overwrites the row). The Go bridge
+   * stores the same fact in `messages.db`; this is the local mirror the
+   * renderer reads when the synced store is not open yet.
+   */
+  upsertReaction(messageId: string, chatJid: string, sender: string, emoji: string, timestamp: number): void {
+    if (!messageId || !sender || !emoji) return
+    this.upsertReactionStmt.run({ messageId, chatJid, sender, emoji, timestamp })
+  }
+
+  /** Remove one sender's reaction (an empty emoji on the wire). */
+  removeReaction(messageId: string, sender: string): void {
+    if (!messageId || !sender) return
+    this.deleteReactionStmt.run(messageId, sender)
+  }
+
+  /**
+   * Stored reactions for one chat, aggregated per (message, emoji) in
+   * first-reacted order — the chips the renderer renders. Empty when the chat
+   * has none (or the table predates v43 — the migration creates it, so an
+   * empty result is a genuine "no reactions", never a missing table).
+   */
+  listReactions(jid: string): Array<{ messageId: string; emoji: string; count: number }> {
+    const rows = this.listReactionsStmt.all(jid) as ReactionRow[]
+    return rows.map((r) => ({ messageId: r.message_id, emoji: r.emoji, count: r.count }))
+  }
+
+  /**
+   * Fill a row's quote ONLY when it has none (see `updateMessageQuoteStmt`).
+   * The backfill path: a row first written before quotes (or by a path that
+   * did not carry one) gains the quote the synced store holds, without ever
+   * clobbering a quote the live path already wrote. Returns true when a row
+   * was actually updated.
+   */
+  updateMessageQuote(jid: string, waId: string, quoted: NonNullable<WhatsAppMessage['quoted']>): boolean {
+    if (!waId || !quoted.id) return false
+    const info = this.updateMessageQuoteStmt.run({
+      jid,
+      waId,
+      quotedId: quoted.id,
+      quotedText: quoted.text ?? null,
+      quotedSender: quoted.sender ?? null
+    })
+    return info.changes > 0
   }
 
   listOutbound(): Array<{ jid: string; texts: string[] }> {

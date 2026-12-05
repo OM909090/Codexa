@@ -368,18 +368,35 @@ describe('CallVoiceSession — silence is silence', () => {
 
 // ── 4. UI REACHABILITY ───────────────────────────────────────────────────────
 
-describe('the per-turn "Revert with file changes" modal is reachable', () => {
+describe('the per-turn revert is one combined action', () => {
   // The renderer runs under a node test environment (no jsdom), so — like
   // `ui-controls-audit.test.ts` — the React wiring is pinned against the SOURCE.
   const src = (rel: string): string =>
     readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
 
-  it('reads "did this turn touch files" from fileCount, not a map nobody fills', () => {
+  it('restores files before truncating the conversation', () => {
     const list = src('../renderer/main/components/MessageList.tsx')
-    // The old expression read `revertState[...].files`, a field the hook never
-    // populated — so it was always false and the modal could never open.
-    expect(list).not.toMatch(/\.files\?\s*Object\.keys/)
+    const fileRevert = list.indexOf('await onRevertFiles(taskId)')
+    const conversationRevert = list.indexOf('await codexa.revertConversationTo')
+    expect(fileRevert).toBeGreaterThan(-1)
+    expect(conversationRevert).toBeGreaterThan(fileRevert)
+    // The prompt action must know from fileCount whether a snapshot exists —
+    // the old `files` map was never populated, so file revert never ran here.
     expect(list).toMatch(/fileCount\s*\?\?\s*0\)\s*>\s*0/)
+    // A file conflict must stop the whole action, not silently leave changed
+    // files behind a conversation the agent has already forgotten.
+    expect(list).toMatch(/if\s*\(!res\?\.ok\)/)
+  })
+
+  it('no longer asks the owner to choose between two revert buttons', () => {
+    const list = src('../renderer/main/components/MessageList.tsx')
+    expect(list).not.toMatch(/showConfirm/)
+    expect(list).not.toMatch(/Revert conversation only/)
+    expect(list).not.toMatch(/Revert with file changes/)
+    // The bottom file-only Revert / Restore-again strip is gone: its job now
+    // belongs to the single prompt-level action.
+    expect(list).not.toMatch(/function RevertControl/)
+    expect(list).not.toMatch(/cdx-task__revert-btn/)
   })
 
   it('the hook no longer declares a `files` field it never sets', () => {

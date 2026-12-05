@@ -264,7 +264,54 @@
 }
 @media (max-width: 1000px) {
   .cdx-kg__body { grid-template-columns: 1fr; }
-  .cdx-kg__inspector { display: none; }
+  /* The inspector becomes a right-hand overlay drawer instead of vanishing:
+     selecting a node opens it (root gets .cdx-kg--inspector-open); the close
+     button, backdrop or Escape closes it, and selecting a node again reopens
+     it. The empty-state inspector stays off-canvas — it only says "select a
+     node", which the canvas itself already invites. */
+  .cdx-kg__inspector {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(380px, 92vw);
+    z-index: 70;
+    border-radius: 0;
+    transform: translateX(105%);
+    visibility: hidden;
+    transition: transform 200ms ease, visibility 200ms;
+  }
+  .cdx-kg--inspector-open .cdx-kg__inspector {
+    transform: none;
+    visibility: visible;
+  }
+  .cdx-kg--inspector-open .cdx-kg__inspector-backdrop { display: block; }
+}
+
+/* Backdrop for the inspector drawer (narrow widths only, via the rule above). */
+.cdx-kg__inspector-backdrop {
+  display: none;
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(0, 0, 0, 0.5);
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+
+/* Toolbar wraps instead of clipping: search takes a full flexible row, the
+   segmented controls and Reindex drop below it. */
+@media (max-width: 900px) {
+  .cdx-kg__toolbar { flex-wrap: wrap; gap: 8px 12px; padding: 10px 14px; }
+  .cdx-kg__toolbar-spacer { display: none; }
+  .cdx-kg__search { flex: 1 1 240px; width: auto; min-width: 200px; }
+  .cdx-kg__filters { gap: 6px 8px; }
+  .cdx-kg__chipset--types { padding-left: 0; border-left: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cdx-kg__inspector { transition: none; }
 }
 
 /* Canvas panel — floating vertex-curved glass card */

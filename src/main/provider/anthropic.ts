@@ -29,6 +29,18 @@ export interface AnthropicBuildContext {
   contextWindow: number
   /** The registry-reported context length (undefined when unknown). */
   rawContextLength: number | undefined
+  /**
+   * WhatsApp compaction-only context (non-privileged): the wire fitter must
+   * never drop oldest turns to fit — see {@link fitToContext}. Absent ⇒ the
+   * historical drop-to-fit behaviour (every other workspace).
+   */
+  preserveHistory?: boolean
+  /**
+   * WhatsApp compaction-only context (non-privileged): keep every image in
+   * the live turn — see {@link normalizeConvo}. Absent ⇒ prune to the most
+   * recent image-bearing turns (every other workspace).
+   */
+  keepAllImages?: boolean
 }
 
 /** Steering note added when the active model can't accept image input. */
@@ -60,7 +72,9 @@ export function buildAnthropicBody(
   }
   const fullSystem = [stableSystem, volatileSystem].filter(Boolean).join('\n\n')
 
-  const normalized = normalizeConvo(messages.filter((m) => m.role !== 'system'))
+  const normalized = normalizeConvo(messages.filter((m) => m.role !== 'system'), {
+    keepAllImages: ctx.keepAllImages
+  })
   const reasoningOn = Boolean(reasoningEffort && reasoningEffort !== 'off')
   const nativeAnthropic = isNativeAnthropic(p.baseURL)
 
@@ -79,7 +93,9 @@ export function buildAnthropicBody(
 
   const systemTokens = tokenService.countText(fullSystem)
   const toolTokens = estimateToolTokens(tools)
-  const fitted = fitToContext(normalized, ctx.contextWindow, fitReserve, systemTokens + toolTokens)
+  const fitted = fitToContext(normalized, ctx.contextWindow, fitReserve, systemTokens + toolTokens, {
+    preserveHistory: ctx.preserveHistory
+  })
   const convo = fitted.map((m) => toAnthropicMessage(m, stripImages))
 
   // Wire `max_tokens`. Anthropic REQUIRES a positive value — it can NOT be

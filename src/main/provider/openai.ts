@@ -25,6 +25,18 @@ export interface OpenAIBuildContext {
   rawContextLength: number | undefined
   /** Whether the model supports reasoning/thinking (default: true). */
   supportsReasoning?: boolean
+  /**
+   * WhatsApp compaction-only context (non-privileged): the wire fitter must
+   * never drop oldest turns to fit — see {@link fitToContext}. Absent ⇒ the
+   * historical drop-to-fit behaviour (every other workspace).
+   */
+  preserveHistory?: boolean
+  /**
+   * WhatsApp compaction-only context (non-privileged): keep every image in
+   * the live turn — see {@link normalizeConvo}. Absent ⇒ prune to the most
+   * recent image-bearing turns (every other workspace).
+   */
+  keepAllImages?: boolean
 }
 
 /** Steering note added when the active model can't accept image input. */
@@ -54,11 +66,15 @@ export function buildOpenAIBody(
     .trim()
   if (stripImages) system = system ? `${system}\n\n${NO_VISION_NOTE}` : NO_VISION_NOTE
 
-  const normalized = normalizeConvo(messages.filter((m) => m.role !== 'system'))
+  const normalized = normalizeConvo(messages.filter((m) => m.role !== 'system'), {
+    keepAllImages: ctx.keepAllImages
+  })
   const maxOut = effectiveMaxTokens('openai', maxTokens, ctx.rawContextLength)
   const systemTokens = tokenService.countText(system)
   const toolTokens = estimateToolTokens(tools)
-  const fitted = fitToContext(normalized, ctx.contextWindow, maxOut || 8192, systemTokens + toolTokens)
+  const fitted = fitToContext(normalized, ctx.contextWindow, maxOut || 8192, systemTokens + toolTokens, {
+    preserveHistory: ctx.preserveHistory
+  })
 
   const oaMessages: unknown[] = []
   if (system) oaMessages.push({ role: 'system', content: system })

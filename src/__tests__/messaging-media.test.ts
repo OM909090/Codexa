@@ -5,10 +5,16 @@
  * approval prompt. This locks that behavior in.
  */
 import { describe, it, expect } from 'vitest'
+import { mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { createMessagingTools, type WhatsAppMediaSender, type TelegramMediaSender } from '../main/agent/tools/builtin/MessagingTools'
 import type { PathValidator } from '../main/security/PathValidator'
 
 const SIG = new AbortController().signal
+// A minimal real PNG (signature + 4 zero bytes): enough for the magic-byte
+// check in pre-send validation to recognise it as an image.
+const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0])
 const tg = { isConnected: () => false } as unknown as TelegramMediaSender
 // Fake firewall: echoes the path back (so local-path handling is exercised
 // without a real granted-root filesystem).
@@ -71,30 +77,37 @@ function mediaToolWithRoot() {
     async sendMessage() { return true },
     async sendMedia(jid: string, opts: { type: string; source: string }) { calls.push({ jid, opts }) }
   } as unknown as WhatsAppMediaSender
-  // resolveMediaRoot maps a workspace → /data/<workspace>; fakePaths echoes.
-  const tools = createMessagingTools(wa, tg, fakePaths, undefined, (ws) => `/data/${ws ?? 'assistant'}`)
+  // Pre-send validation (Item 5a) stats the file before sending, so the
+  // workspace folder must hold a REAL file — a temp dir stands in for it,
+  // with the whiteboard export the first test sends already in place.
+  const dir = mkdtempSync(join(tmpdir(), 'codexa-media-'))
+  writeFileSync(join(dir, 'whiteboard-1.png'), PNG)
+  const tools = createMessagingTools(wa, tg, fakePaths, undefined, () => dir)
   const tool = tools.find((t) => t.name === 'whatsapp_send_media')!
-  return { tool, calls }
+  return { tool, calls, dir }
 }
 
 describe('whatsapp_send_media — workspace-relative source resolution', () => {
   it('resolves a bare relative source against the calling workspace folder', async () => {
-    const { tool, calls } = mediaToolWithRoot()
+    const { tool, calls, dir } = mediaToolWithRoot()
     await tool.run({ type: 'image', source: 'whiteboard-1.png', __workspace: 'whatsapp', __ownerRelay: true, to: '1@s.whatsapp.net' }, SIG)
     expect(calls).toHaveLength(1)
-    expect(calls[0]!.opts.source).toBe('/data/whatsapp/whiteboard-1.png')
+    expect(calls[0]!.opts.source).toBe(join(dir, 'whiteboard-1.png'))
   })
 
   it('leaves an absolute local path unchanged', async () => {
-    const { tool, calls } = mediaToolWithRoot()
-    // Non-privileged external WhatsApp turns are jailed to their contact folder and cannot send /tmp/pic.png.
-    const refused = await tool.run({ type: 'image', source: '/tmp/pic.png', __workspace: 'whatsapp', to: '1@s.whatsapp.net' }, SIG)
+    const { tool, calls, dir } = mediaToolWithRoot()
+    // Pre-send validation stats the file, so the absolute path must exist too.
+    const absPic = join(dir, 'pic.png')
+    writeFileSync(absPic, PNG)
+    // Non-privileged external WhatsApp turns are jailed to their contact folder and cannot send it.
+    const refused = await tool.run({ type: 'image', source: absPic, __workspace: 'whatsapp', to: '1@s.whatsapp.net' }, SIG)
     expect(refused.isError).toBe(true)
     expect(calls).toHaveLength(0)
     // Owner-privileged turns pass absolute local paths through unchanged.
-    await tool.run({ type: 'image', source: '/tmp/pic.png', __workspace: 'whatsapp', __ownerRelay: true, to: '1@s.whatsapp.net' }, SIG)
+    await tool.run({ type: 'image', source: absPic, __workspace: 'whatsapp', __ownerRelay: true, to: '1@s.whatsapp.net' }, SIG)
     expect(calls).toHaveLength(1)
-    expect(calls[0]!.opts.source).toBe('/tmp/pic.png')
+    expect(calls[0]!.opts.source).toBe(absPic)
   })
 
   it('leaves a remote data: URL unchanged (no workspace join)', async () => {

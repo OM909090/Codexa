@@ -62,6 +62,7 @@ import {
   type SlashSuggestionItem
 } from '@shared/skillSlash'
 import { ImageMarkerModal } from './ImageMarkerModal'
+import { Modal } from './Modal'
 import { Spokes } from './Spokes'
 import { ComposerGitPicker, type ComposerGitPickerProps } from './ComposerGitPicker'
 import { SkillSlashMenu } from './SkillSlashMenu'
@@ -1466,52 +1467,45 @@ export function Composer({
         />
       )}
 
-      {previewPaste !== null &&
-        createPortal(
-          <div
-            className="cdx-paste-preview"
-            role="dialog"
-            aria-modal="true"
-            aria-label="Pasted text preview"
-            onClick={() => setPreviewPaste(null)}
-          >
-            <div className="cdx-paste-preview__panel" onClick={(e) => e.stopPropagation()}>
-              <div className="cdx-paste-preview__head">
-                <span className="cdx-paste-preview__title">
-                  Pasted text · {formatBytes(new Blob([previewPaste]).size)} · {countLines(previewPaste)} lines
-                </span>
-                <div className="cdx-paste-preview__actions">
-                  <button
-                    type="button"
-                    className="cdx-paste-preview__btn"
-                    onClick={() => {
-                      void navigator.clipboard
-                        .writeText(previewPaste)
-                        .then(() => {
-                          setPasteCopied(true)
-                          window.setTimeout(() => setPasteCopied(false), 1500)
-                        })
-                        .catch(() => pushToast('Copy failed', 'error'))
-                    }}
-                    aria-label="Copy pasted text"
-                  >
-                    {pasteCopied ? 'Copied \u2713' : 'Copy'}
-                  </button>
-                  <button
-                    type="button"
-                    className="cdx-paste-preview__btn"
-                    onClick={() => setPreviewPaste(null)}
-                    aria-label="Close preview"
-                  >
-                    Close
-                  </button>
-                </div>
-              </div>
-              <pre className="cdx-paste-preview__body">{previewPaste}</pre>
-            </div>
-          </div>,
-          document.body
-        )}
+      {previewPaste !== null && (
+        <Modal
+          open
+          onClose={() => setPreviewPaste(null)}
+          title="Pasted text"
+          description={`${formatBytes(new Blob([previewPaste]).size)} · ${countLines(previewPaste)} lines`}
+          size="lg"
+          footer={
+            <>
+              <button
+                type="button"
+                className="cdx-paste-preview__btn"
+                onClick={() => {
+                  void navigator.clipboard
+                    .writeText(previewPaste)
+                    .then(() => {
+                      setPasteCopied(true)
+                      window.setTimeout(() => setPasteCopied(false), 1500)
+                    })
+                    .catch(() => pushToast('Copy failed', 'error'))
+                }}
+                aria-label="Copy pasted text"
+              >
+                {pasteCopied ? 'Copied ✓' : 'Copy'}
+              </button>
+              <button
+                type="button"
+                className="cdx-paste-preview__btn"
+                onClick={() => setPreviewPaste(null)}
+                aria-label="Close preview"
+              >
+                Close
+              </button>
+            </>
+          }
+        >
+          <pre className="cdx-paste-preview__body">{previewPaste}</pre>
+        </Modal>
+      )}
       <SkillSlashMenu
         open={slashOpen}
         query={slashMatch?.fragment ?? ''}

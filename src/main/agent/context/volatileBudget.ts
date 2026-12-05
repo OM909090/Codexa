@@ -29,6 +29,12 @@ export type VolatileBlockKind =
   | 'experience'
   | 'recipe'
   | 'skill'
+  /** Code Mode's compact MCP tool index (one line per tool). Admitted with
+   *  `guaranteed: true` at the call site when Code Mode is on — it REPLACES
+   *  the blanket MCP schemas, so dropping it would leave the run with
+   *  neither the index nor the tools. Rendered from the registry, so it is
+   *  bounded by {@link MCP_INDEX_MAX_CHARS}. */
+  | 'mcpindex'
 
 /**
  * Priority ranking (1 = kept first when the budget is tight). Rationale:
@@ -77,7 +83,11 @@ const PRIORITY: Record<VolatileBlockKind, number> = {
   profile: 10,
   experience: 11,
   recipe: 12,
-  skill: 13
+  skill: 13,
+  // Code Mode index — lowest priority, but admitted with `guaranteed: true`
+  // when Code Mode is on (see the kind comment), so the priority only orders
+  // it against the other blocks, never drops it.
+  mcpindex: 14
 }
 
 /** A candidate volatile block plus the rendered text used for token accounting. */

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { AlertTriangle, ExternalLink, Eye, FolderOpen, Loader2, Music } from 'lucide-react'
+import { AlertTriangle, Download, ExternalLink, Eye, FolderOpen, Loader2, Music } from 'lucide-react'
 import { FileTypeIcon } from './FileTypeIcon'
 import type { ChatMediaItem, WorkspaceId } from '@shared/types'
 import { sanitizeHref } from '@shared/href'
@@ -171,6 +171,23 @@ function MediaBubble({ media, workspace }: { media: ChatMediaItem; workspace?: W
           </div>
         )}
       </div>
+      {(media.size > 0 || url) && (
+        <div className="cdx-mediabubble__meta-row">
+          {media.size > 0 && <span className="cdx-mediabubble__size">{formatBytes(media.size)}</span>}
+          {url && (
+            <a
+              className="cdx-mediabubble__download"
+              href={url}
+              download={media.name || 'media'}
+              aria-label={`Download ${media.name}`}
+              title="Download a copy"
+            >
+              <Download size={12} />
+              <span>Download</span>
+            </a>
+          )}
+        </div>
+      )}
       {(media.caption || source) && (
         <figcaption className="cdx-mediabubble__caption">
           {media.caption ? (

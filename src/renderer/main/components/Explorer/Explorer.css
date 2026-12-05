@@ -23,7 +23,7 @@
   gap: var(--cdx-space-2, 8px);
   padding: 8px var(--cdx-space-3, 12px);
   border-bottom: 1px solid var(--cdx-border-subtle, rgba(255, 255, 255, 0.06));
-  background: rgba(255, 255, 255, 0.02);
+  background: var(--cdx-bg-inset);
   flex-shrink: 0;
 }
 .cdx-explorer__title {
@@ -88,7 +88,7 @@
   padding: 0 26px 0 26px;
   border: 1px solid var(--cdx-border-default);
   border-radius: var(--cdx-radius-sm, 8px);
-  background: rgba(0, 0, 0, 0.25);
+  background: var(--cdx-bg-inset);
   color: var(--cdx-text-primary);
   font-size: var(--cdx-text-body-sm);
   outline: none;
@@ -162,7 +162,7 @@
   padding: var(--cdx-space-1);
   border: 1px solid var(--cdx-border-strong);
   border-radius: var(--cdx-radius-sm, 8px);
-  background: #1c1c22;
+  background: var(--cdx-bg-elevated);
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
 }
 .cdx-explorer__actions-group + .cdx-explorer__actions-group {
@@ -259,7 +259,7 @@
 }
 /* A folder that would receive the dragged rows. */
 .cdx-explorer__row.drop-target {
-  background: rgba(167, 139, 250, 0.16);
+  background: var(--cdx-accent-secondary-soft);
   box-shadow: inset 0 0 0 1px rgba(167, 139, 250, 0.55);
 }
 /* Dimmed ignored / build directories (node_modules, dist, build, etc.). */
@@ -288,10 +288,10 @@
   white-space: nowrap;
   min-width: 0;
 }
-.cdx-explorer__name--git-modified { color: #fbbf24; }
-.cdx-explorer__name--git-added { color: #4ade80; }
+.cdx-explorer__name--git-modified { color: var(--cdx-state-warning-text); }
+.cdx-explorer__name--git-added { color: var(--cdx-state-success-text); }
 .cdx-explorer__name--git-deleted {
-  color: #f87171;
+  color: var(--cdx-state-error-text);
   text-decoration: line-through;
 }
 
@@ -312,16 +312,16 @@
   letter-spacing: 0.02em;
 }
 .cdx-explorer__git-badge--modified {
-  color: #fbbf24;
-  background: rgba(245, 158, 11, 0.14);
+  color: var(--cdx-state-warning-text);
+  background: var(--cdx-state-warning-soft);
 }
 .cdx-explorer__git-badge--added {
-  color: #4ade80;
-  background: rgba(34, 197, 94, 0.14);
+  color: var(--cdx-state-success-text);
+  background: var(--cdx-state-success-soft);
 }
 .cdx-explorer__git-badge--deleted {
-  color: #f87171;
-  background: rgba(239, 68, 68, 0.14);
+  color: var(--cdx-state-error-text);
+  background: var(--cdx-state-error-soft);
 }
 
 .cdx-explorer__git-dot {
@@ -333,16 +333,16 @@
   margin-right: 4px;
 }
 .cdx-explorer__git-dot--modified {
-  background: #f59e0b;
-  box-shadow: 0 0 4px rgba(245, 158, 11, 0.45);
+  background: var(--cdx-state-warning);
+  box-shadow: 0 0 4px var(--cdx-state-warning-soft);
 }
 .cdx-explorer__git-dot--added {
-  background: #22c55e;
-  box-shadow: 0 0 4px rgba(34, 197, 94, 0.45);
+  background: var(--cdx-state-success);
+  box-shadow: 0 0 4px var(--cdx-state-success-soft);
 }
 .cdx-explorer__git-dot--deleted {
-  background: #ef4444;
-  box-shadow: 0 0 4px rgba(239, 68, 68, 0.45);
+  background: var(--cdx-state-error);
+  box-shadow: 0 0 4px var(--cdx-state-error-soft);
 }
 
 .cdx-explorer__meta {
@@ -367,8 +367,8 @@
   line-height: 1;
 }
 .cdx-explorer__badge--error {
-  background: rgba(239, 68, 68, 0.18);
-  color: #f87171;
+  background: var(--cdx-state-error-soft);
+  color: var(--cdx-state-error-text);
 }
 
 .cdx-explorer__error {
@@ -376,7 +376,7 @@
   align-items: center;
   gap: var(--cdx-space-1);
   padding: 2px 8px;
-  color: #f87171;
+  color: var(--cdx-state-error-text);
   font-size: var(--cdx-text-micro);
   font-style: italic;
   white-space: nowrap;
@@ -391,7 +391,7 @@
   padding: 0 4px;
   border: 1px solid rgba(167, 139, 250, 0.5);
   border-radius: var(--cdx-radius-xs, 4px);
-  background: rgba(0, 0, 0, 0.35);
+  background: var(--cdx-bg-inset);
   color: var(--cdx-text-primary);
   font-size: var(--cdx-text-body-sm);
   font-family: inherit;
@@ -445,7 +445,7 @@
   padding: var(--cdx-space-1);
   border: 1px solid var(--cdx-border-strong);
   border-radius: var(--cdx-radius-sm, 8px);
-  background: #1c1c22;
+  background: var(--cdx-bg-elevated);
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
 }
 .cdx-explorer__menu button {
@@ -471,8 +471,8 @@
   cursor: default;
   background: transparent;
 }
-.cdx-explorer__menu button.danger { color: #f87171; }
-.cdx-explorer__menu button.danger:hover { background: rgba(239, 68, 68, 0.14); }
+.cdx-explorer__menu button.danger { color: var(--cdx-state-error-text); }
+.cdx-explorer__menu button.danger:hover { background: var(--cdx-state-error-soft); }
 .cdx-explorer__menu button svg { flex-shrink: 0; opacity: 0.8; }
 .cdx-explorer__menu-sep {
   display: block;

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { WhatsAppMaster } from './WhatsAppMaster'
 import { WaOwnerComposer } from '../components/WaOwnerComposer'
 import { WA_MASTER_CONVERSATION_ID } from '@shared/waMaster'
@@ -17,10 +17,12 @@ import {
   ShieldOff,
   WifiOff,
   AlertTriangle,
+  BookOpen,
   Users,
   X,
   Info,
   Image as ImageIcon,
+  Images,
   Film,
   Mic,
   FileText,
@@ -39,6 +41,8 @@ import { useRenderArtifacts } from '../hooks/useRenderArtifacts'
 import { useAgentStream, type TimelineTask } from '../hooks/useAgentStream'
 import { deriveAgentActivity } from '../lib/agentActivity'
 import { getWaMedia, putWaMedia, waMediaKey } from '../lib/waMediaCache'
+import { openImage } from '../lib/imageViewer'
+import { waScopeLabel } from '../lib/waChatScope'
 import { useStickToBottom } from '../hooks/useStickToBottom'
 import { useSettings } from '../hooks/useSettings'
 import { Button } from '../components/Button'
@@ -133,7 +137,7 @@ const BUCKET_LABEL: Record<WhatsAppContact['status'], string> = {
 }
 
 export function WhatsAppView() {
-  const { state, contacts, messages, connect, disconnect, setPaused, setAutoReply, refresh, loadHistory, getContactLearning, forgetContact, acceptStagedWrite, rejectStagedWrite } = useWhatsApp()
+  const { state, contacts, messages, connect, disconnect, setPaused, setAutoReply, refresh, loadHistory, getContactLearning, getKnowledgeCount, forgetContact, acceptStagedWrite, rejectStagedWrite } = useWhatsApp()
   const { settings, save } = useSettings()
   const channelHealth = useChannelHealth()
   // Agent activity for this workspace — surfaced as a persistent in-view strip
@@ -153,6 +157,13 @@ export function WhatsAppView() {
   // Learning drawer — owner-only read of what the proxy knows about the
   // selected contact (profile + scoped notes) with an owner-facing Forget.
   const [learningOpen, setLearningOpen] = useState(false)
+  // Memory panel (Item 8) — the per-chat dossier (facts, knowledge count,
+  // memory books) with its scope label. Dossier facts + books read the SAME
+  // `learning` fetch as the Learning drawer above; the knowledge count comes
+  // from its own `whatsapp:knowledge-count` IPC (Item 4 (a)) — see the fetch
+  // effect below, which runs when either panel is open.
+  const [memoryOpen, setMemoryOpen] = useState(false)
+  const memoryBtnRef = useRef<HTMLButtonElement | null>(null)
   // Chats (per-contact conversations) or Master (the control surface over every worker).
   const [mode, setMode] = useState<'chats' | 'master'>('chats')
   const masterTasks = useMemo(
@@ -167,6 +178,9 @@ export function WhatsAppView() {
   )
   const [learning, setLearning] = useState<WhatsAppContactLearning | null>(null)
   const [learningLoading, setLearningLoading] = useState(false)
+  // Per-chat knowledge-graph node count for the Memory panel (Item 4 (a)).
+  // Null = unknown yet, or the store cannot count — the panel shows '—'.
+  const [knowledgeCount, setKnowledgeCount] = useState<number | null>(null)
   const [forgetting, setForgetting] = useState(false)
   // Per-conversation context-window fill (jid → last-turn input tokens). Every
   // WhatsApp user/group has its OWN durable session, so this shows how much of
@@ -209,17 +223,19 @@ export function WhatsAppView() {
   }, [])
 
   const connected = state.status === 'connected'
-  // Learning drawer effect — when the drawer is open for the selected contact,
-  // pull the profile + scoped notes. Changes on select or when the drawer is
-  // toggled; we do not poll on every message (it's the owner peeking, not the
-  // agent — the information it shows was learned at *some* point and is fine
-  // to sit while open; the owner can re-click to refresh, since the drawer is
-  // a one-shot peek, not a live feed).
+  // Learning drawer effect — when the Learning drawer OR the Memory panel
+  // (Item 8) is open for the selected contact, pull the profile + scoped
+  // notes. Both panels render from this one fetch; changes on select or
+  // when either panel is toggled; we do not poll on every message (it's the
+  // owner peeking, not the agent — the information it shows was learned at
+  // *some* point and is fine to sit while open; the owner can re-click to
+  // refresh, since the drawer is a one-shot peek, not a live feed).
   useEffect(() => {
-    if (!hasBridge || !learningOpen || !selected) return
+    if (!hasBridge || (!learningOpen && !memoryOpen) || !selected) return
     let alive = true
     setLearningLoading(true)
     setLearning(null)
+    setKnowledgeCount(null)
     getContactLearning(selected)
       .then((res) => {
         if (!alive) return
@@ -231,10 +247,25 @@ export function WhatsAppView() {
         swallow(err, 'ui.wa_learning_pull_failed', {}, 'warn')
         setLearningLoading(false)
       })
+    // Per-chat knowledge count (Item 4 (a)): the Memory panel's count, from
+    // the `whatsapp:knowledge-count` IPC — live nodes in this chat's exact KG
+    // scope. Fetched only when the Memory panel is open; a null count (the
+    // store cannot count) keeps the panel's '—'.
+    if (memoryOpen) {
+      getKnowledgeCount(selected)
+        .then((res) => {
+          if (!alive || !res || res.jid !== selected) return
+          setKnowledgeCount(res.count)
+        })
+        .catch((err) => {
+          if (!alive) return
+          swallow(err, 'ui.wa_knowledge_count_failed', {}, 'warn')
+        })
+    }
     return () => {
       alive = false
     }
-  }, [learningOpen, selected, getContactLearning])
+  }, [learningOpen, memoryOpen, selected, getContactLearning, getKnowledgeCount])
   // Esc / outside-dismiss for the learning drawer.
   useEffect(() => {
     if (!learningOpen) return
@@ -253,6 +284,30 @@ export function WhatsAppView() {
       window.removeEventListener('pointerdown', onPointerDown, true)
     }
   }, [learningOpen])
+  // Esc / outside-dismiss for the Memory panel (Item 8). Unlike the Learning
+  // drawer above (which predates focus return), closing here returns focus
+  // to the Memory button — the NotificationBell pattern.
+  useEffect(() => {
+    if (!memoryOpen) return
+    const closeAndReturnFocus = (): void => {
+      setMemoryOpen(false)
+      memoryBtnRef.current?.focus()
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closeAndReturnFocus()
+    }
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null
+      if (target?.closest('.cdx-wa__memory-drawer, .cdx-wa__memory-chip')) return
+      setMemoryOpen(false)
+    }
+    window.addEventListener('keydown', onKey)
+    window.addEventListener('pointerdown', onPointerDown, true)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('pointerdown', onPointerDown, true)
+    }
+  }, [memoryOpen])
   const meta = STATUS_META[state.status]
   // Live TRANSPORT health from the bus. This is a genuinely independent signal
   // from `state.status`: the pairing status only says whether a linked session
@@ -299,6 +354,14 @@ export function WhatsAppView() {
   // Stable identity: the empty case must not hand a fresh array to every
   // consumer on every render.
   const selectedMsgs = useMemo(() => (selected ? messages[selected] ?? [] : []), [selected, messages])
+  // Media Library strip (Item 8): every attachment in the open chat, in
+  // message order. Built ONLY from messages the view already renders — no
+  // invented paths, no new IPC; the strip's thumbnails reuse WaMedia's
+  // existing download path (tap to load, never auto-downloaded).
+  const chatMedia = useMemo(
+    () => selectedMsgs.filter((m) => m.media && m.waId),
+    [selectedMsgs]
+  )
   const selectedContact = selected ? contacts.find((c) => c.jid === selected) : undefined
   const msgsRef = useStickToBottom(selectedMsgs, selected)
   const openWaFile = useCallback((filePath: string) => {
@@ -576,6 +639,17 @@ export function WhatsAppView() {
                     <Info size={13} aria-hidden="true" />
                     <span>Learning</span>
                   </button>
+                  <button
+                    type="button"
+                    ref={memoryBtnRef}
+                    className="cdx-wa__memory-chip"
+                    aria-label="Memory for this chat — opens the per-chat memory panel"
+                    aria-expanded={memoryOpen}
+                    onClick={() => setMemoryOpen((v) => !v)}
+                  >
+                    <BookOpen size={13} aria-hidden="true" />
+                    <span>Memory</span>
+                  </button>
                   <Button
                     size="xs"
                     variant={selectedContact.paused ? 'solid' : 'ghost'}
@@ -725,6 +799,88 @@ export function WhatsAppView() {
                     </div>
                   </div>
                 )}
+                {memoryOpen && selectedContact && (
+                  <div className="cdx-wa__memory-drawer" role="dialog" aria-label={`Memory for ${selectedContact.name}`}>
+                    <div className="cdx-wa__memory-head">
+                      <span className="cdx-wa__memory-title">Memory · {selectedContact.name}</span>
+                      <button
+                        type="button"
+                        className="cdx-wa__memory-close"
+                        aria-label="Close memory panel"
+                        onClick={() => {
+                          setMemoryOpen(false)
+                          memoryBtnRef.current?.focus()
+                        }}
+                      >
+                        <X size={13} />
+                      </button>
+                    </div>
+                    <div className="cdx-wa__memory-body">
+                      <p className="cdx-wa__memory-scope">
+                        Scope: <strong>{waScopeLabel(selectedContact.jid)}</strong>
+                        <span> — memory is kept separate for this {waScopeLabel(selectedContact.jid) === 'per group' ? 'group' : 'person'}.</span>
+                      </p>
+                      {learningLoading && <p className="cdx-wa__memory-empty">Loading memory…</p>}
+                      {!learningLoading && learning && (
+                        <>
+                          <section>
+                            <h4>Dossier facts</h4>
+                            {learning.profile || learning.notes.length > 0 ? (
+                              <ul className="cdx-wa__memory-list">
+                                {learning.profile?.name && <li><span>Name:</span>{learning.profile.name}</li>}
+                                {learning.profile?.callThem && <li><span>Called:</span>{learning.profile.callThem}</li>}
+                                {learning.profile?.relation && <li><span>Relation:</span>{learning.profile.relation}</li>}
+                                {learning.profile?.notes && <li><span>Notes:</span>{learning.profile.notes}</li>}
+                                {learning.notes.map((n) => (
+                                  <li key={n.id}>
+                                    <span>{n.label ?? 'note'}:</span>
+                                    {n.text}
+                                  </li>
+                                ))}
+                              </ul>
+                            ) : (
+                              <p className="cdx-wa__memory-empty">No dossier facts saved yet.</p>
+                            )}
+                          </section>
+                          <section>
+                            <h4>Per-chat knowledge</h4>
+                            <p className="cdx-wa__memory-empty">
+                              Knowledge nodes in this chat: {knowledgeCount === null ? '—' : knowledgeCount.toLocaleString()}.
+                            </p>
+                          </section>
+                          <section>
+                            <h4>Memory-book entries</h4>
+                            {learning.books.length === 0 ? (
+                              <p className="cdx-wa__memory-empty">No memory books for this chat yet.</p>
+                            ) : (
+                              <ul className="cdx-wa__memory-list">
+                                {learning.books.map((b) => (
+                                  <li key={b.title}>
+                                    <span>{b.kind}:</span>
+                                    {b.title} ({b.entryCount})
+                                    {b.chapters.length > 0 && (
+                                      <ul className="cdx-wa__memory-sublist">
+                                        {b.chapters.map((ch) => (
+                                          <li key={ch.title}><em>{ch.title}</em> · {ch.entryCount}</li>
+                                        ))}
+                                      </ul>
+                                    )}
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </section>
+                          {learning.lastLearned ? (
+                            <p className="cdx-wa__memory-meta">Last learned {new Date(learning.lastLearned).toLocaleString()}</p>
+                          ) : null}
+                        </>
+                      )}
+                      {!learningLoading && !learning && (
+                        <p className="cdx-wa__memory-empty">Nothing saved for this chat yet.</p>
+                      )}
+                    </div>
+                  </div>
+                )}
                 {selectedContact.quarantined && (
                   <div className="cdx-wa__quarantine-banner">
                     <ShieldOff size={14} />
@@ -734,6 +890,34 @@ export function WhatsAppView() {
                     </span>
                   </div>
                 )}
+                <section className="cdx-wa__media-lib" aria-label={`Media library for ${selectedContact.name}`}>
+                  <div className="cdx-wa__media-lib-head">
+                    <span className="cdx-wa__media-lib-title">
+                      <Images size={13} aria-hidden="true" /> Media library
+                    </span>
+                    <span className="cdx-wa__media-lib-count">
+                      {chatMedia.length} {chatMedia.length === 1 ? 'item' : 'items'}
+                    </span>
+                  </div>
+                  {chatMedia.length === 0 ? (
+                    <p className="cdx-wa__media-lib-empty">No media in this chat yet — files Codexa saves from here will appear in this strip.</p>
+                  ) : (
+                    <div className="cdx-wa__media-lib-strip" role="list" aria-label="Media in this chat">
+                      {chatMedia.map((m, i) => (
+                        <div role="listitem" key={`${m.jid}-${m.waId}-${i}`} className="cdx-wa__media-lib-item">
+                          <WaMedia
+                            jid={m.jid}
+                            waId={m.waId!}
+                            kind={m.media!}
+                            filename={m.mediaFilename}
+                            autoDownload={false}
+                            thumb
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
                 <div className="cdx-wa__msgs" ref={msgsRef}>
                   {selectedMsgs.length === 0 ? (
                     <p className="cdx-wa__empty">No messages yet in this session.</p>
@@ -758,6 +942,12 @@ export function WhatsAppView() {
                           data-author={authorKind}
                         >
                           <span className="cdx-wa__msg-author">{authorLabel}</span>
+                          {m.quoted ? (
+                            <span className="cdx-wa__msg-quote" aria-label={`Replying to ${m.quoted.senderName ?? 'an earlier message'}`}>
+                              <span className="cdx-wa__msg-quote-author">{m.quoted.senderName ?? 'Quoted message'}</span>
+                              <span className="cdx-wa__msg-quote-text">{m.quoted.text ?? `Message ${m.quoted.id}`}</span>
+                            </span>
+                          ) : null}
                           {m.media && m.waId ? (
                             <WaMedia
                               jid={m.jid}
@@ -770,6 +960,19 @@ export function WhatsAppView() {
                           {caption ? (
                             <span className="cdx-wa__msg-text">
                               <LinkedWaText text={caption} onOpenFile={openWaFile} />
+                            </span>
+                          ) : null}
+                          {m.reactions && m.reactions.length > 0 ? (
+                            <span
+                              className="cdx-wa__msg-reactions"
+                              aria-label={`Reactions: ${m.reactions.map((r) => `${r.emoji} ${r.count}`).join(', ')}`}
+                            >
+                              {m.reactions.map((r, ri) => (
+                                <span key={`${r.emoji}-${ri}`} className="cdx-wa__msg-reaction" title={`${r.count} × ${r.emoji}`}>
+                                  <span aria-hidden="true">{r.emoji}</span>
+                                  <span>{r.count}</span>
+                                </span>
+                              ))}
                             </span>
                           ) : null}
                           <span className="cdx-wa__msg-time">{new Date(m.createdAt).toLocaleTimeString()}</span>
@@ -924,17 +1127,25 @@ function WaMedia({
   waId,
   kind,
   filename,
-  autoDownload
+  autoDownload,
+  thumb = false
 }: {
   jid: string
   waId: string
   kind: WhatsAppMediaKind
   filename?: string
   autoDownload: boolean
+  /** Compact thumbnail rendering for the Media Library strip (Item 8). */
+  thumb?: boolean
 }) {
   const [status, setStatus] = useState<'idle' | 'loading' | 'loaded' | 'error'>('idle')
   const [blob, setBlob] = useState<WhatsAppMediaBlob | null>(null)
   const key = waMediaKey(jid, waId)
+  // Whether THIS message's media is durably saved, from the bridge (Item 4
+  // (b)): `whatsapp:media-saved` asks ukg_assets — true/false when the IPC
+  // answers, null when it is unavailable (an older preload, or a failed
+  // call). Null keeps the loaded-branch proxy below as fallback.
+  const [saved, setSaved] = useState<boolean | null>(null)
 
   const load = useCallback(() => {
     if (!hasBridge || status === 'loading') return
@@ -956,6 +1167,28 @@ function WaMedia({
       })
   }, [jid, waId, key, status])
 
+  // Ask the bridge once per mount whether this message's media is saved.
+  // Guarded like the context-usage fetch: an older preload has no such
+  // method, and a missing/failing IPC must never blank the workspace — a
+  // failed call leaves `saved` null, so the loaded-branch proxy below stays
+  // the fallback.
+  useEffect(() => {
+    if (!hasBridge || typeof codexa.whatsappMediaSaved !== 'function') return
+    let alive = true
+    void codexa
+      .whatsappMediaSaved(jid, waId)
+      .then((ok) => {
+        if (alive) setSaved(ok)
+      })
+      .catch((err) => {
+        if (!alive) return
+        swallow(err, 'ui.wa_media_saved_failed', {}, 'warn')
+      })
+    return () => {
+      alive = false
+    }
+  }, [jid, waId])
+
   // An attachment decoded earlier in this session is shown straight away: a
   // re-render (or a re-mount after the message list re-keys) must not pay for
   // the same download twice.
@@ -976,46 +1209,79 @@ function WaMedia({
   }, [autoDownload, key, load, status])
 
   if (status === 'loaded' && blob) {
+    // "Saved in Codexa" (Item 4 (b)): the badge is driven by the
+    // `whatsapp:media-saved` IPC — true means the ukg_assets row exists for
+    // this message, false means it does not. The loaded branch is kept as
+    // FALLBACK only when the IPC is unavailable (`saved === null`): a
+    // download through the bridge durably stores the file (Item 2's fetchMedia),
+    // so `loaded` remains the renderer's observable proof in that case — but it
+    // no longer decides the badge on its own. Media that was prefetched on
+    // arrival (Item 2) shows the badge from the IPC without being (re-)loaded
+    // in this session. Images open full-size in the app-wide lightbox (the
+    // existing image-viewer path).
+    let mediaEl: ReactNode
     if (blob.kind === 'image' || blob.kind === 'sticker') {
-      return <img className="cdx-wa__media-img" src={blob.dataUrl} alt={filename || MEDIA_LABEL[kind]} loading="lazy" />
-    }
-    if (blob.kind === 'video') {
-      return <video className="cdx-wa__media-video" src={blob.dataUrl} controls preload="metadata" />
-    }
-    if (blob.kind === 'audio') {
-      return <audio className="cdx-wa__media-audio" src={blob.dataUrl} controls preload="metadata" />
+      mediaEl = (
+        <img
+          className={thumb ? 'cdx-wa__media-thumb-img' : 'cdx-wa__media-img'}
+          src={blob.dataUrl}
+          alt={filename || MEDIA_LABEL[kind]}
+          loading="lazy"
+          onClick={() => openImage(blob.dataUrl)}
+          title="Click to view full size"
+        />
+      )
+    } else if (blob.kind === 'video') {
+      mediaEl = <video className={thumb ? 'cdx-wa__media-thumb-video' : 'cdx-wa__media-video'} src={blob.dataUrl} controls preload="metadata" />
+    } else if (blob.kind === 'audio') {
+      mediaEl = <audio className={thumb ? 'cdx-wa__media-thumb-audio' : 'cdx-wa__media-audio'} src={blob.dataUrl} controls preload="metadata" />
+    } else {
+      mediaEl = (
+        <div className="cdx-wa__media-doc-wrap" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          <button
+            type="button"
+            className="cdx-wa__media-doc"
+            onClick={() => {
+              if (hasBridge) {
+                void codexa.openWorkspaceFile('whatsapp', blob.name || filename || 'Document')
+              }
+            }}
+            title="Open in right preview panel"
+          >
+            <FileText size={15} />
+            <span className="cdx-wa__media-doc-name">{blob.name || filename || 'Document'}</span>
+          </button>
+          <a
+            className="cdx-wa__media-doc-dl"
+            href={blob.dataUrl}
+            download={blob.name || filename || 'document'}
+            title="Download copy"
+            style={{ display: 'inline-flex', alignItems: 'center', color: 'inherit', opacity: 0.72, padding: '4px' }}
+          >
+            <Download size={13} />
+          </a>
+        </div>
+      )
     }
     return (
-      <div className="cdx-wa__media-doc-wrap" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-        <button
-          type="button"
-          className="cdx-wa__media-doc"
-          onClick={() => {
-            if (hasBridge) {
-              void codexa.openWorkspaceFile('whatsapp', blob.name || filename || 'Document')
-            }
-          }}
-          title="Open in right preview panel"
-        >
-          <FileText size={15} />
-          <span className="cdx-wa__media-doc-name">{blob.name || filename || 'Document'}</span>
-        </button>
-        <a
-          className="cdx-wa__media-doc-dl"
-          href={blob.dataUrl}
-          download={blob.name || filename || 'document'}
-          title="Download copy"
-          style={{ display: 'inline-flex', alignItems: 'center', color: 'inherit', opacity: 0.72, padding: '4px' }}
-        >
-          <Download size={13} />
-        </a>
-      </div>
+      <>
+        {mediaEl}
+        {saved !== false ? (
+          <span
+            className="cdx-wa__media-saved"
+            title="Codexa saved this file to the chat folder when it was downloaded, so it stays available even if WhatsApp no longer has it"
+          >
+            <CheckCircle2 size={11} aria-hidden="true" />
+            Saved in Codexa
+          </span>
+        ) : null}
+      </>
     )
   }
 
   return (
     <button
-      className={`cdx-wa__media-btn ${status === 'error' ? 'cdx-wa__media-btn--error' : ''}`}
+      className={`cdx-wa__media-btn${thumb ? ' cdx-wa__media-btn--thumb' : ''} ${status === 'error' ? 'cdx-wa__media-btn--error' : ''}`}
       onClick={load}
       disabled={status === 'loading'}
       title={filename || MEDIA_LABEL[kind]}
@@ -1023,6 +1289,15 @@ function WaMedia({
       {status === 'loading' ? <Loader2 size={15} className="cdx-spin" /> : <MediaIcon kind={kind} />}
       <span className="cdx-wa__media-label">{status === 'error' ? 'Couldn’t load — retry' : filename || MEDIA_LABEL[kind]}</span>
       {status !== 'loading' && status !== 'error' ? <span className="cdx-wa__media-cta">Tap to view</span> : null}
+      {saved === true ? (
+        <span
+          className="cdx-wa__media-saved"
+          title="Codexa saved this file to the chat folder when it arrived, so it stays available even if WhatsApp no longer has it"
+        >
+          <CheckCircle2 size={11} aria-hidden="true" />
+          Saved in Codexa
+        </span>
+      ) : null}
     </button>
   )
 }

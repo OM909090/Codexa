@@ -59,8 +59,10 @@ export type CollabHoldState =
   | 'holding_silent'
   | 'mobilized'
 
-/** Structured worker review vote during Phase 4 (Worker Review). */
-export type CollabReviewVote = 'ACK' | 'GAP' | 'RISK' | 'OBJECT'
+/** Structured worker review vote during Phase 4 (Worker Review). `UNVOTED` is an
+ * explicit recorded state — a worker that ends its review turn without calling
+ * `collab_review_plan` — never an inferred vote, and never counted as ACK. */
+export type CollabReviewVote = 'ACK' | 'GAP' | 'RISK' | 'OBJECT' | 'UNVOTED'
 
 /** Typed shared-board channels in Collaborative Mode. */
 export type TeamBoardChannel =
@@ -99,6 +101,85 @@ export interface TeamFileChange {
   declared: boolean
 }
 
+/** One file re-read during default-mode verification (F3/F10). */
+export interface DefaultVerifiedFile {
+  /** Project-relative path (as recorded by recordChange). */
+  path: string
+  /** The file still exists on disk under the member's root. */
+  exists: boolean
+  /** Bytes on disk (0 when missing). */
+  bytes: number
+  /** True when the file exists but is empty / whitespace-only. */
+  empty: boolean
+  /** The change landed in another member's files (from recordChange). */
+  cross: boolean
+  /** That cross-file change was declared before it was made. */
+  declared: boolean
+  /** Why this file needs a second look (missing, empty despite additions, too large to re-read, …). */
+  note?: string
+}
+
+/** An unmerged worktree branch left behind by a default-mode member (F3/F10). */
+export interface DefaultBranchCheck {
+  agentId: string
+  name: string
+  branch: string
+  /** Null when the merge check could not run (see mergeCheck). */
+  mergeable: boolean | null
+  /** Human-readable merge-check result. */
+  mergeCheck: string
+  /** Uncommitted files in the member's worktree — not on the branch, so not covered by the merge check. */
+  uncommittedFiles: string[]
+}
+
+export type DefaultVerificationOutcome = 'passed' | 'failed' | 'warnings' | 'not_run'
+
+/** Default-mode verification result for one member that reported done (F3/F10). */
+export interface DefaultMemberVerification {
+  agentId: string
+  name: string
+  outcome: Exclude<DefaultVerificationOutcome, 'not_run'>
+  checkedAt: number
+  /** Every file in the member's recordChange list, re-read from disk. */
+  filesChecked: DefaultVerifiedFile[]
+  /** Changed files outside the member's owns / granted paths (includes undeclared cross-file changes). */
+  unexpectedFiles: string[]
+  /** Brief files (expectedFiles) the member never touched. */
+  missingExpectedFiles: string[]
+  /** Mismatch warnings: zero files changed, undeclared cross-file edits, files outside owns/brief, missing expected files, no verify command. */
+  warnings: string[]
+  /** What is unfinished or was not checkable. */
+  unfinished: string[]
+  /** Acceptance criteria from the brief, recorded for the lead (prose is not machine-checked). */
+  acceptance?: string
+  /** The verify_command from the brief, when one was given. */
+  verifyCommand?: string
+  verifyResult?: {
+    /** False when the check did not run (see reason). */
+    ran: boolean
+    ok: boolean
+    exitCode?: number
+    timedOut?: boolean
+    /** Tail of combined stdout/stderr (truncated). */
+    output: string
+    /** Why the check did not run, or why it failed. */
+    reason?: string
+  }
+}
+
+/** Default-mode verification result for a whole team (F3/F10). */
+export interface DefaultTeamVerification {
+  outcome: DefaultVerificationOutcome
+  checkedAt: number
+  isolation: TeamIsolation
+  /** One entry per member that reported done, in member order. */
+  members: DefaultMemberVerification[]
+  /** One entry per member worktree branch (worktree isolation only). */
+  branches: DefaultBranchCheck[]
+  /** Short summary lines (also shown in check_subagents). */
+  summary: string[]
+}
+
 export interface TeamMemberView {
   agentId: string
   name: string
@@ -120,8 +201,11 @@ export interface TeamMemberView {
   toolCalls: number
   startedAt?: number
   endedAt?: number
-  /** The member's final answer or area dossier L1 report. */
+  /** The member's final answer / work-order report (may be written after its audit). */
   report?: string
+  /** Durable L1 area dossier from Phase 1–2 — kept separate from the later work-order
+   *  report so DOSSIERS.md still shows the audit after execution overwrites `report`. */
+  dossier?: string
   error?: string
   /** Absolute path of the member's private folder. */
   privateDir: string
@@ -146,10 +230,31 @@ export interface TeamMemberView {
   plannerId?: string
   /** Hold state in Collaborative Mode (`holding_dossier`, `watching_council`, `holding_silent`, `mobilized`). */
   holdState?: CollabHoldState
-  /** Worker's structured opinion from Phase 4 Review (`ACK` | `GAP` | `RISK` | `OBJECT`). */
+  /** Worker's structured opinion from Phase 4 Review (`ACK` | `GAP` | `RISK` | `OBJECT`, or `UNVOTED` when no explicit vote was submitted). */
   reviewVote?: CollabReviewVote
   /** Short summary of the worker's review opinion. */
   reviewNote?: string
+  /** Structured "done" criteria from the spawn brief (F9): what "done" looks like. */
+  acceptance?: string
+  /** Command to run to verify this member's work (e.g. build/test/lint). */
+  verifyCommand?: string
+  /** Files this member is expected to touch (project-relative, from the spawn brief). */
+  expectedFiles?: string[]
+  /** Default-mode verification result for this member (F3/F10) — set when
+   *  the team completes, after the runtime re-reads its changed files and
+   *  runs its verify_command. Absent until then (or when the member never
+   *  reported done). */
+  verification?: DefaultMemberVerification
+  /** Wall-clock ms of the member's last tool call / result / team_update /
+   *  board post — the watchdog's idle clock. Not updated by streamed text. */
+  lastActivityAt?: number
+  /** Wall-clock ms when the watchdog marked this member blocked for idleness.
+   *  Present only for watchdog-blocked members (not for a member that called
+   *  team_update with status "blocked"). Cleared on resume/start. */
+  watchdogBlockedAt?: number
+  /** True once a phase-advance post has named this watchdog-blocked member
+   *  as skipped, so the advance does not re-announce it every pump. */
+  watchdogAdvanceNoted?: boolean
   /** True once the worker has saved its durable area dossier (`DOSSIER.md`). */
   dossierReady?: boolean
   /** True once the worker has joined the Lead Worker's execution team in Phase 6. */
@@ -207,6 +312,23 @@ export interface TeamDeclaration {
   reason: string
   /** The member that owns the path (absent = unowned). */
   owner?: string
+  /**
+   * Approval state (F14). `granted` = the member may edit the path (the
+   * pre-F14 behaviour for every declaration, and the state of declarations
+   * recorded before this field existed). `pending` = a hot file, or a file
+   * owned by a currently-running member — no grant yet, the lead must decide
+   * with `team_approve_declaration` / `team_reject_declaration`. `denied` =
+   * the lead refused it; the file stays restricted.
+   */
+  status?: 'granted' | 'pending' | 'denied'
+  /** Why a declaration is pending (e.g. "hot file", "owned by X, who is running"). */
+  pendingReason?: string
+  /** When the lead decided a pending declaration (approve or deny). */
+  decidedAt?: number
+  /** Agent id / name of the decider (the lead orchestrator run). */
+  decidedBy?: string
+  /** Note recorded with the decision (the denial reason, when denied). */
+  decisionNote?: string
 }
 
 /** Structured plan item frozen by the Planner Council in Phase 5. */
@@ -276,12 +398,53 @@ export interface TeamView {
   integrationBranch?: string
   /** Shared "hot files" (package.json, route registries, barrel files) gated during integration. */
   hotFiles?: string[]
+  /**
+   * Explicit launch-time opt-in (F13): when true, members may write any
+   * project file even though the team declared no ownership. Default (absent
+   * / false) is the safe default — a team with no ownership is read-only on
+   * the project. Only the parent/owner can set this at launch.
+   */
+  allowUnscopedWrites?: boolean
   /** Structured plan items produced by the Planner Council and refined after Worker Review. */
   planItems?: CollabPlanItem[]
   /** Published interface contracts from the Lead Worker before parallel worktree edits. */
   interfacePack?: string
-  /** Independent verifier's final verdict (`VERIFIED` or `GAPS_FOUND`) and evidence summary. */
+  /** Independent verifier's final verdict (`VERIFIED` or `GAPS_FOUND`) and evidence summary. Only ever set by an explicit `collab_submit_verdict` call — never inferred or defaulted. */
   verifierVerdict?: { passed: boolean; summary: string; checkedAt: number }
+  /**
+   * Default-mode verification result (F3/F10): the runtime's re-read of
+   * every done member's changed files, its verify_command results, the
+   * diff-vs-brief mismatch warnings, and (worktree isolation) the unmerged
+   * branches with their mergeability. Set once, just before the team is
+   * marked done — a team whose verification failed keeps status `done`
+   * (its members did finish) and says so here, in the completion report
+   * and in check_subagents, instead of being presented as a clean pass.
+   * There is no new TeamStatus value for this: `failed` would misstate
+   * the outcome (the members finished; the checks did not all pass) and
+   * would wrongly mark the members resumable.
+   */
+  defaultVerification?: DefaultTeamVerification
+  /** Set when a plan was frozen after the maximum review rounds with unresolved GAP/RISK/OBJECT votes. The plan is NOT agreed in that case — the objections are named here and in PLAN.md. */
+  planFrozenWithObjections?: { unresolved: string[]; at: number }
+  /**
+   * Team-level budget (F2/K2), summed across ALL member attempts — never
+   * reset by resume. Defaults are set at launch from the per-run ceilings
+   * (2,000,000 tokens / 500 steps per member attempt, scaled by team size
+   * and capped at 8 members' worth); the launch may override either number.
+   * `warnedAt80` / `exhausted` are runtime state, persisted in team.json
+   * so a restart does not reset the spend or the warning.
+   */
+  budget?: {
+    maxTokens: number
+    maxSteps: number
+    warnedAt80?: boolean
+    exhausted?: boolean
+    exhaustedAt?: number
+    /** 'tokens' | 'steps' — which ceiling the team hit. */
+    exhaustedBy?: 'tokens' | 'steps'
+  }
+  /** Per-member idle timeout in minutes for the watchdog (F8). Default 15. */
+  memberIdleTimeoutMinutes?: number
 }
 
 /** What `team:changed` carries — the whole (bounded) view. */
@@ -327,7 +490,14 @@ export type TeamToolName = (typeof TEAM_TOOL_NAMES)[number]
  * The orchestrator's controls over a team it launched. Offered only to a run
  * whose conversation HAS a team (and never to a member).
  */
-export const TEAM_LEAD_TOOL_NAMES = ['check_subagents', 'message_subagents', 'resume_subagents', 'stop_subagents'] as const
+export const TEAM_LEAD_TOOL_NAMES = [
+  'check_subagents',
+  'message_subagents',
+  'resume_subagents',
+  'stop_subagents',
+  'team_approve_declaration',
+  'team_reject_declaration'
+] as const
 export type TeamLeadToolName = (typeof TEAM_LEAD_TOOL_NAMES)[number]
 
 export function isTeamMemberTool(name: string): boolean {

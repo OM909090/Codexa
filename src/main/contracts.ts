@@ -470,6 +470,23 @@ export interface ProviderCallOptions {
   workspace?: string
   /** For capture/debug labeling only — the run's task id. */
   taskId?: string
+  /**
+   * WhatsApp compaction-only context (non-privileged runs only — set by the
+   * Orchestrator, never by a direct caller): the wire fitter must NEVER drop
+   * oldest turns to fit the window. When the budget would force a cut, the
+   * full history is sent instead and the provider's context-overflow rejection
+   * (or the 85% compaction seam) handles the shrink through compaction. Absent
+   * ⇒ the historical drop-to-fit behaviour (every other workspace, and the
+   * owner-privileged wa-master).
+   */
+  preserveHistory?: boolean
+  /**
+   * WhatsApp compaction-only context (non-privileged runs only — set by the
+   * Orchestrator, never by a direct caller): keep EVERY image in the live turn
+   * instead of pruning to the most recent image-bearing turns. Absent ⇒ the
+   * historical prune (every other workspace, and wa-master).
+   */
+  keepAllImages?: boolean
 }
 
 export interface IProviderService {
@@ -586,7 +603,9 @@ export interface ToolResult {
 
 export interface IToolRegistry {
   /** Project visible tools for a workspace. `activeGroups` (optional) gates the
-   *  heavy lazy tool groups: omitted ⇒ full catalog; provided ⇒ CORE tools plus
+   *  heavy lazy tool groups: omitted ⇒ full catalog (catalog ENUMERATION only —
+   *  manifests, indexes, menus; no production run offers tools this way, the
+   *  Orchestrator always passes an explicit set); provided ⇒ CORE tools plus
    *  only the tools whose lazy group is in the set. `partitioned` names the MCP
    *  servers whose tools load BY DOMAIN (explicit `mcp:<server>` selectors only);
    *  omitted ⇒ legacy blanket `mcp` behavior. */
@@ -614,6 +633,22 @@ export interface RunOptions {
    * id — including the bare-key channels whose events carry no session stamp.
    */
   sessionId?: string
+  /**
+   * The PARENT session a subagent (team member) run's token spend is charged
+   * to for the SESSION token budget (`limits.sessionTokenBudget`). TeamService
+   * sets this from the team's `parentSessionId`; the member's own `sessionId`
+   * above is its child session. Absent ⇒ the run charges its own session
+   * (every ordinary typed / live / channel turn).
+   */
+  parentSessionId?: string
+  /**
+   * The parent session's conversation scope (its ledger entry owns the session
+   * budget record). TeamService sets this from the team's `parentMemKey`
+   * alongside {@link parentSessionId}; absent ⇒ the budget scope is resolved
+   * from the session id (the multi-session `<workspace>#<sessionId>` shape, or
+   * the in-memory ledger entry already bound to that session).
+   */
+  parentMemKey?: string
   /** A spoken turn: a tighter per-turn history budget (time-to-first-token) and
    *  first-token latency logging. The spoken PROMPT comes from `live`. */
   voice?: boolean
@@ -652,6 +687,14 @@ export interface RunOptions {
   ownerRelay?: boolean
   /** Execution mode for the Code workspace ('default' | 'collaborative'). */
   mode?: import('@shared/team').CodeExecMode
+  /**
+   * Per-run Code Mode override. When true (and the workspace is `code`), MCP
+   * tools are never blanket-loaded: the run gets the compact MCP tool index
+   * plus `find_mcp_tools` and loads single tools on demand. Absent ⇒ the
+   * Orchestrator falls back to the persisted `settings.code.codeMode` toggle.
+   * Never auto-enabled by the agent or by keyword matching.
+   */
+  codeMode?: boolean
 }
 
 /** Which live-runtime role a run plays. */
@@ -909,6 +952,14 @@ export interface IMcpService {
    * absent ⇒ legacy blanket `mcp` behavior everywhere.
    */
   domainInventory?(): Record<string, Record<string, number>>
+  /**
+   * Pre-cap offered tool counts (see McpService.offeredToolCounts): sanitized
+   * server segment → tools the server offered at `listTools` time, for
+   * connected servers where the 100-tool cap bit. Optional so pre-existing
+   * doubles still satisfy the contract. Absent ⇒ the index lists registered
+   * counts only (the pre-fix behaviour).
+   */
+  offeredToolCounts?(): Record<string, number>
 }
 
 // ── MCP capability discovery ─────────────────────────────────────────────────
@@ -1192,6 +1243,30 @@ export interface PersistedContextLedger {
   peakContextTokens: number
   compactions: number
   lastCompaction?: ContextState['lastCompaction']
+  /**
+   * The session this scope's budget record belongs to. Duplicates the
+   * `context_state.session_id` column inside the JSON so a cold load can tell
+   * a scope rebound to a different session (reset the spent total) from the
+   * same session resuming (keep it) — `getLedger` reads only this blob.
+   */
+  sessionId?: string
+  /**
+   * Cumulative FRESH-input + output tokens charged to this scope's SESSION
+   * token budget (see `limits.sessionTokenBudget`): the same accounting as
+   * the per-run TokenBudget — fresh (non-cache-read) input + output, across
+   * every run of the session. Persisted in the same JSON blob as the rest of
+   * the ledger, so a restart never resets it; a scope rebound to a different
+   * session resets it to zero (a new session starts at zero).
+   */
+  sessionSpent?: number
+  /**
+   * The session-budget value the 80% warning was issued against. The warning
+   * re-arms when the configured budget changes (raising the limit lets the
+   * session warn again at the new 80% line); exhaustion is NOT latched — it
+   * is derived live from `sessionSpent` vs the configured budget, so raising
+   * the limit un-blocks a spent session.
+   */
+  sessionWarned80Budget?: number
 }
 
 /** Persistence for the live-context ledger (backed by the `context_state` table). */
@@ -1943,6 +2018,21 @@ export interface ISessionService {
    *  caller is responsible for ensuring the session is mapped into the knowledge
    *  graph BEFORE calling this, so its knowledge survives the deletion. */
   deleteSession(sessionId: string): void
+  /**
+   * Durable rename: sets the session's display override (`custom_title`) in
+   * the store (when one is wired) and on the in-memory record, so a re-list
+   * and the live status both show it. An empty title clears the override so
+   * the stored title shows again. The stored `title` is NEVER rewritten — the
+   * agent's auto-titling keeps working on it while the owner's rename
+   * survives. Optional so lightweight session doubles remain valid.
+   */
+  renameSession?(sessionId: string, title: string): void
+  /** Durable pin flag (`sessions.pinned`, store + in-memory record).
+   *  Optional — see {@link renameSession}. */
+  setSessionPinned?(sessionId: string, pinned: boolean): void
+  /** Durable archive flag (`sessions.archived`, store + in-memory record).
+   *  Optional — see {@link renameSession}. */
+  setSessionArchived?(sessionId: string, archived: boolean): void
   /** Clear a session's transcript (all messages) while KEEPING the session row
    *  and its conversation binding. Used to roll a reused single-session channel
    *  (Telegram) to a fresh conversation without spawning a new session id. */
@@ -2016,6 +2106,16 @@ export interface SessionPersistence {
   listMessages(sessionId: string): SessionMessage[]
   /** Delete a session and all its messages. */
   deleteSession(id: string): void
+  /**
+   * Set the display-only rename (`sessions.custom_title`). `null` clears the
+   * override. Never touches `title` itself. Optional so simpler store doubles
+   * remain valid (see `deleteMessagesFromEnd?`).
+   */
+  renameSession?(id: string, customTitle: string | null): void
+  /** Set the pin flag (`sessions.pinned`, 1/0). Optional — see above. */
+  setSessionPinned?(id: string, pinned: boolean): void
+  /** Set the archive flag (`sessions.archived`, 1/0). Optional — see above. */
+  setSessionArchived?(id: string, archived: boolean): void
   /** Delete all messages for a session but KEEP the session row (fresh
    *  transcript for a reused single-session channel). */
   clearMessages(sessionId: string): void
@@ -2156,6 +2256,14 @@ export interface IWhatsAppService {
    * result text. Empty probe when no turn has run yet.
    */
   getProbe(jid: string): import('@shared/ipc').WhatsAppTurnProbe
+  /**
+   * Is this chat's media message saved in Codexa (`ukg_assets`)? Backs the
+   * renderer's 'Saved in Codexa' badge (`whatsapp:media-saved`, Item 4 (b)).
+   * Chat-scoped: a waId from another chat never reads as saved here. Optional
+   * so existing doubles keep compiling; the IPC handler answers false when
+   * absent.
+   */
+  isMediaSaved?(jid: string, waId: string): Promise<boolean>
 }
 
 /**
@@ -2183,6 +2291,23 @@ export interface WhatsAppPersistence {
    *  WhatsApp message id) dedups inbound + offline/history-synced messages so a
    *  re-sync never duplicates the log or re-triggers a reply. */
   insertMessage(m: import('@shared/types').WhatsAppMessage, waId?: string | null): boolean
+  /**
+   * Record one sender's CURRENT reaction to a message in this chat (upsert by
+   * (message_id, sender)). Optional; absent ⇒ reactions live in memory only
+   * for this store (the bridge still records them live, they just do not
+   * survive a restart).
+   */
+  upsertReaction?(messageId: string, chatJid: string, sender: string, emoji: string, timestamp: number): void
+  /** Remove one sender's reaction (an empty emoji on the wire). Optional — see above. */
+  removeReaction?(messageId: string, sender: string): void
+  /** Stored reactions for one chat, aggregated per (message, emoji). Optional — see above. */
+  listReactions?(jid: string): Array<{ messageId: string; emoji: string; count: number }>
+  /**
+   * Fill a row's quote ONLY when it has none (the backfill path: a row first
+   * written before quotes gains the quote the synced store holds). Returns
+   * true when a row was actually updated. Optional — see above.
+   */
+  updateMessageQuote?(jid: string, waId: string, quoted: NonNullable<import('@shared/types').WhatsAppMessage['quoted']>): boolean
   listMessages(jid: string): import('@shared/types').WhatsAppMessage[]
   /**
    * Per-thread anchors (oldest stored message id + thread depth), newest-active
@@ -2359,6 +2484,13 @@ export interface KnowledgePersistence {
   neighborhood(nodeId: string, hops: number, allowPrivate: boolean): KgGraph
   search(query: string, filter: KgFilter): KgNode[]
   stats(): KgStats
+  /**
+   * Exact count of live (non-invalidated) nodes in ONE exact scope — the
+   * per-chat knowledge count (`whatsapp#<jid>`) the WhatsApp Memory panel
+   * shows (Item 4 (a)). Optional so lighter persistence doubles keep
+   * compiling (absent ⇒ the service reports null and the panel keeps '—').
+   */
+  countForScope?(scope: string): number
   // retrieval for the agent context block
   retrieve(scopes: string[], allowPrivate: boolean, limit: number, types?: string[], scopePrefixes?: string[]): KgNode[]
   // person names already known (seeds the message-corpus linker)
@@ -2431,11 +2563,28 @@ export interface KnowledgeReadOptions {
    * inspector over IPC), which read the graph unrestricted.
    */
   workspace?: WorkspaceId
+  /**
+   * The calling CONVERSATION scope (`whatsapp#<jid>`, …) for an EXTERNAL
+   * caller. When supplied, the direct-id read admits ONLY nodes whose scope is
+   * exactly this or the bare workspace — never a `whatsapp#` prefix match over
+   * every other contact's nodes. Omit only when the caller genuinely has no
+   * conversation identity; every production agent-tool caller threads its
+   * scope (see KnowledgeTools), so a scope-less external read is a
+   * misconfiguration, not a supported path.
+   */
+  scope?: string
 }
 
 export interface IKnowledgeService {
   /** Filtered slice of the graph + aggregate stats (for the Knowledge page). */
   graph(filter: KgFilter): { graph: KgGraph; stats: KgStats }
+  /**
+   * Live node count for ONE exact scope (`whatsapp#<jid>`) — the WhatsApp
+   * Memory panel's per-chat count (Item 4 (a)). Null when the store cannot
+   * count. Optional so a service/double that predates it still satisfies the
+   * contract.
+   */
+  countForScope?(scope: string): number | null
   /**
    * One node with edges, provenance and neighbors (inspector panel).
    *

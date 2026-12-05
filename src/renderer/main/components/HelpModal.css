@@ -1,0 +1,44 @@
+.cdx-help__section { margin-bottom: var(--cdx-space-5, 20px); }
+.cdx-help__section:last-child { margin-bottom: 0; }
+.cdx-help__section h3 {
+  margin: 0 0 var(--cdx-space-2, 8px);
+  font-size: var(--cdx-text-body, 14px);
+  font-weight: 600;
+  color: var(--cdx-text-primary);
+}
+.cdx-help__section p {
+  margin: 0;
+  font-size: var(--cdx-text-body-sm, 13px);
+  line-height: 1.6;
+  color: var(--cdx-text-secondary);
+}
+.cdx-help__kbd {
+  display: inline-block;
+  padding: 1px 6px;
+  border: 1px solid var(--cdx-border-strong);
+  border-radius: var(--cdx-radius-sm, 4px);
+  background: var(--cdx-interactive-hover);
+  color: var(--cdx-text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.cdx-help__table {
+  width: 100%;
+  margin-top: var(--cdx-space-3, 12px);
+  border-collapse: collapse;
+  font-size: var(--cdx-text-body-sm, 13px);
+}
+.cdx-help__table th,
+.cdx-help__table td {
+  padding: 6px 8px;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--cdx-border-subtle);
+  color: var(--cdx-text-secondary);
+}
+.cdx-help__table th { color: var(--cdx-text-primary); font-weight: 600; }
+.cdx-help__table tr:last-child th,
+.cdx-help__table tr:last-child td { border-bottom: none; }
+.cdx-help__table td:first-child { white-space: nowrap; width: 130px; }

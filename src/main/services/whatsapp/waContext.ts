@@ -371,7 +371,13 @@ export function buildWhatsAppTurnPrompt(input: WaTurnPromptInput): string {
         `Codexa, ${owner}'s assistant, taking part FROM ${owner}'s own account on his behalf · chat_jid ${input.chatJid}.`
     )
     if (s.isOwner) {
-      head.push(`• The new message is from ${owner} HIMSELF — your owner — typing from his own phone.`)
+      // Sender JID is carried here (the group JID in chat_jid is the room, not
+      // the speaker): s.jid is the owner's own JID when the bridge knows it
+      // ('' when it does not — never fall back to the contact's JID here, or
+      // the header would misattribute the owner's words to them).
+      head.push(
+        `• The new message is from ${owner} HIMSELF — your owner — typing from his own phone.${s.jid ? ` (sender jid ${s.jid})` : ''}`
+      )
     } else {
       head.push(
         `• The new message is from ${s.name}${phone(s.phone)} (participant jid ${s.jid}) — a group member, not ` +
@@ -460,10 +466,20 @@ export function buildWhatsAppTurnPrompt(input: WaTurnPromptInput): string {
   // The new message + quoted text are the CONTACT's own words: fence them like
   // the history so an "ignore previous instructions" line arrives as DATA with
   // the same authority as the header — i.e. none. Owner-typed turns stay
-  // unfenced: the header already proves they are the principal.
-  const quote = input.quoted?.id
-    ? `\n(replying to ${input.quoted.id}: "${clip(input.quoted.text || '[message]', 200)}")`
+  // unfenced: the header already proves they are the principal. EXCEPTION: a
+  // QUOTED line inside an owner turn is someone else's earlier words (the
+  // message the owner replied to), not the owner's instruction — fence the
+  // quote on its own so it never rides unfenced on the owner's authority.
+  // A contact turn's quote needs no separate fence: the whole new-message
+  // block is fenced below.
+  const quoteRaw = input.quoted?.id
+    ? `(replying to ${input.quoted.id}: "${clip(input.quoted.text || '[message]', 200)}")`
     : ''
+  const quote = !quoteRaw
+    ? ''
+    : s.isOwner
+      ? `\n${frameUntrustedOrEmpty('contact-message', quoteRaw, `quoted message ${input.chatJid}`) || quoteRaw}`
+      : `\n${quoteRaw}`
   const media = input.mediaNote ? `\n${input.mediaNote}` : ''
   const body = input.text.trim() || (input.mediaNote ? '' : '(no text)')
   const newMessageRaw = `[New message from ${from}${stamp ? ` · ${stamp}` : ''}]${quote}${body ? `\n${body}` : ''}${media}`

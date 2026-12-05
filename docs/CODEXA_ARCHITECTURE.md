@@ -165,7 +165,7 @@ The heart of the app: a ReAct-style loop with lazily-disclosed tools and a cache
 Each layer is stated **exactly once**, and a workspace receives only the layers whose tools it actually holds — the invariant is *never document a tool the workspace cannot call*.
 
 ```
-1 ROLE            per-workspace persona (assistant/code/studio/telegram/whatsapp)
+1 ROLE            per-workspace persona (assistant/code/telegram/whatsapp)
 2 SAFETY_FLOOR    non-negotiable; present in EVERY mode incl. voice
 3 CONDUCT         behaviour with a person; refusals; advice; disagreement
 4 ENVIRONMENT     what Codexa is; "you are Codexa, not a model"; workspace map
@@ -175,17 +175,17 @@ Each layer is stated **exactly once**, and a workspace receives only the layers 
 7 CAPABILITY      device (browser/computer) · network relay · schedule · swarm
 ```
 
-Output is a `{ stable, volatile }` split: `stable` depends only on `(workspace, voice, island, cwd, compact)` so it is byte-identical across turns and carries the **prompt-cache breakpoint**; `volatile` holds per-turn memory blocks. Two standalone spoken brains exist (`VOICE_SYSTEM_PROMPT`, `ISLAND_VOICE_PROMPT`). A **compact tier** replaces heavy guidance with one pointer line for small-context models so they never conclude they lack a capability they hold.
+Output is a `{ stable, volatile }` split: `stable` depends only on `(workspace, voice, island, cwd, compact)` so it is byte-identical across turns and carries the **prompt-cache breakpoint**; `volatile` holds per-turn memory blocks. Spoken turns use the live runtime's prompts (`mainAssistantPrompt` / `workerPrompt` in `src/main/live/prompts.ts`, composed via `composeLivePrompt`) — there are no standalone `VOICE_SYSTEM_PROMPT` / `ISLAND_VOICE_PROMPT` constants, and the island reuses the live main prompt. A **compact tier** replaces heavy guidance with one pointer line for small-context models so they never conclude they lack a capability they hold.
 
 ### 4.3 Tool system
 
 `tools/ToolRegistry.ts` (225 LOC) holds every tool; `tools/toolGroups.ts` (203 LOC) implements **lazy disclosure** — the single biggest token lever (the full catalog is 20k+ tokens of JSON schema, re-sent every step).
 
 - **CORE** (always offered): files, shell, search, web, memory recall, planning, skills, messaging, `load_tools`.
-- **LAZY GROUPS** activated on demand via `load_tools`, and auto-unloaded after idle runs: `browser`, `computer`, `video`, `swarm`, `documents`, `publishing`, `extras`, `mcp`.
+- **LAZY GROUPS** activated on demand via `load_tools`, and auto-unloaded after idle runs: `browser`, `computer`, `video`, `documents`, `team`, `memory`, `extras`, `skills`, `mcp`.
 - **MINIMAL set** for tiny context windows: `read_file`, `write_file`, `edit_file`, `list_dir`, `search_files`, `run_command`, `load_tools`.
 - Routing is **safe by default**: `toolGroupOf()` returns a lazy group only for known heavy patterns; anything unrecognised is treated as CORE, so a mis-tag can never make a tool vanish.
-- MCP tools are namespaced and routed: `mcp__browseros__*` → `browser`, `mcp__computer-use__*` → `computer`, other `mcp__*` → `mcp`.
+- MCP tools are namespaced and routed: `mcp__browseros__*` → `browser`, `mcp__cua-driver__*` → `computer`, other `mcp__*` → `mcp`.
 
 | Builtin tool file | LOC | Provides |
 |---|---:|---|
@@ -272,17 +272,18 @@ The curated registry is **enrichment only** — it never fabricates a model's ex
 
 ## 6. Workspaces & Surfaces
 
-Five typed workspaces plus two spoken modes. Each has its own conversation, memory, files, and tool grant; an agent is exactly one per turn.
+Four typed workspaces plus two spoken modes. Each has its own conversation, memory, files, and tool grant; an agent is exactly one per turn.
 
 | Workspace | Principal | Tools | Tone |
 |---|---|---|---|
 | `assistant` | Owner | Full owner set + browser + computer | Workstation prose |
 | `code` | Owner | Full + **swarm** (project-scoped) | Workstation prose |
-| `studio` | Owner | Full + **video** suite | Workstation prose |
 | `telegram` | Owner (phone) | Full owner set | Phone-shaped, plain text |
-| `whatsapp` | **A contact** (third party) | Files/shell/search/web/memory **+ browser**; **no desktop control**, no swarm, no relay initiation | Phone-shaped, WA markup |
+| `whatsapp` | **A contact** (third party) | Files/shell/search/web/memory; **no browser, no desktop control**, no swarm, no relay initiation | Phone-shaped, WA markup |
 | voice (PTT) | Owner | Browser + computer preloaded | Spoken, 1–2 sentences |
-| island (HUD) | Owner | Browser + computer preloaded | Spoken, standalone brain |
+| island (HUD) | Owner | Browser + computer preloaded | Spoken, reuses the live main prompt (no separate island prompt) |
+
+The `studio` workspace is retired (video editing moved to MCP servers from assistant/code); persisted rows that still carry `studio` are migrated to `assistant` at database open.
 
 WhatsApp is the only surface reachable by another person, so it is hard-isolated: `FileTools` refuses full-access there regardless of flags, and the shell credential deny-scan is never disabled for it.
 

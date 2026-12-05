@@ -28,6 +28,16 @@ export interface WaStoreMessage {
    * phone — so `fromMe && origin !== 'agent'` is "the owner's own words".
    */
   origin: string
+  /**
+   * The message this one quotes (WhatsApp "reply"), as stored by the Go
+   * bridge (`messages.quoted_id/quoted_text/quoted_sender`). `sender` is the
+   * quoted message's sender JID — the bridge re-resolves the display name
+   * at read time. Absent on old rows and non-replies.
+   */
+  quoted?: { id: string; text?: string; sender?: string }
+  /** This message's current reactions, aggregated per emoji (first-reacted
+   *  order), from the bridge's `reactions` table. Absent = none known. */
+  reactions?: Array<{ emoji: string; count: number }>
 }
 
 /**
@@ -103,6 +113,9 @@ type MessageRow = {
   media_type: string | null
   filename: string | null
   origin?: string | null
+  quoted_id?: string | null
+  quoted_text?: string | null
+  quoted_sender?: string | null
 }
 
 function mapRow(r: MessageRow): WaStoreMessage {
@@ -114,7 +127,17 @@ function mapRow(r: MessageRow): WaStoreMessage {
     timestamp: parseGoTime(r.timestamp),
     mediaType: r.media_type ?? '',
     filename: r.filename ?? '',
-    origin: r.origin ?? ''
+    origin: r.origin ?? '',
+    // The stored quote (absent on old rows and non-replies — never invented).
+    ...(r.quoted_id
+      ? {
+          quoted: {
+            id: r.quoted_id,
+            ...(r.quoted_text ? { text: r.quoted_text } : {}),
+            ...(r.quoted_sender ? { sender: r.quoted_sender } : {})
+          }
+        }
+      : {})
   }
 }
 
@@ -198,15 +221,82 @@ export class WhatsAppStoreReader {
   }
 
   /** The select list, with `origin` only when this store has the column (a store
-   *  written by a pre-origin bridge build does not). */
+   *  written by a pre-origin bridge build does not). The quoted columns are
+   *  detected the same way (a pre-quotes store has none); reactions ride a
+   *  separate query (see {@link reactionsByChat}) because one message can
+   *  carry many reactions and a join would duplicate its row. */
   private columns(db: Database.Database): string {
     let hasOrigin = false
+    let hasQuoted = false
     try {
-      hasOrigin = (db.prepare('PRAGMA table_info(messages)').all() as Array<{ name: string }>).some((c) => c.name === 'origin')
+      const names = (db.prepare('PRAGMA table_info(messages)').all() as Array<{ name: string }>).map((c) => c.name)
+      hasOrigin = names.includes('origin')
+      hasQuoted = names.includes('quoted_id')
     } catch {
       hasOrigin = false
+      hasQuoted = false
     }
-    return `id, sender, content, is_from_me, timestamp, media_type, filename${hasOrigin ? ', origin' : ''}`
+    return `id, sender, content, is_from_me, timestamp, media_type, filename${hasOrigin ? ', origin' : ''}${hasQuoted ? ', quoted_id, quoted_text, quoted_sender' : ''}`
+  }
+
+  /** Stored reactions for one chat, aggregated per (message, emoji) in
+   *  first-reacted order. Empty when the store predates the `reactions` table
+   *  (a pre-quotes bridge build) — an absent table reads as "no reactions",
+   *  never as an error. */
+  private reactionsByChat(db: Database.Database, chatJid: string): Map<string, Array<{ emoji: string; count: number }>> {
+    const out = new Map<string, Array<{ emoji: string; count: number }>>()
+    try {
+      const hasTable = (db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'reactions'").get() as { n?: number } | undefined)?.n === 1
+      if (!hasTable) return out
+      const rows = db
+        .prepare(
+          `SELECT message_id, emoji, COUNT(*) AS n FROM reactions WHERE chat_jid = ? GROUP BY message_id, emoji ORDER BY MIN(timestamp) ASC`
+        )
+        .all(chatJid) as Array<{ message_id: string; emoji: string; n: number }>
+      for (const r of rows) {
+        const chips = out.get(r.message_id) ?? []
+        chips.push({ emoji: r.emoji, count: r.n })
+        out.set(r.message_id, chips)
+      }
+    } catch (err) {
+      log.warn('reactionsByChat failed', err)
+    }
+    return out
+  }
+
+  /** Stored reactions for a few message ids (the single-message reads). */
+  private reactionsByIds(db: Database.Database, ids: string[]): Map<string, Array<{ emoji: string; count: number }>> {
+    const out = new Map<string, Array<{ emoji: string; count: number }>>()
+    const wanted = [...new Set(ids.filter(Boolean))]
+    if (wanted.length === 0) return out
+    try {
+      const hasTable = (db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'reactions'").get() as { n?: number } | undefined)?.n === 1
+      if (!hasTable) return out
+      const placeholders = wanted.map(() => '?').join(', ')
+      const rows = db
+        .prepare(
+          `SELECT message_id, emoji, COUNT(*) AS n FROM reactions WHERE message_id IN (${placeholders}) GROUP BY message_id, emoji ORDER BY MIN(timestamp) ASC`
+        )
+        .all(...wanted) as Array<{ message_id: string; emoji: string; n: number }>
+      for (const r of rows) {
+        const chips = out.get(r.message_id) ?? []
+        chips.push({ emoji: r.emoji, count: r.n })
+        out.set(r.message_id, chips)
+      }
+    } catch (err) {
+      log.warn('reactionsByIds failed', err)
+    }
+    return out
+  }
+
+  /** Attach stored reaction chips to already-mapped rows (no-op when none). */
+  private attachReactions(rows: WaStoreMessage[], byId: Map<string, Array<{ emoji: string; count: number }>>): WaStoreMessage[] {
+    if (byId.size === 0) return rows
+    for (const m of rows) {
+      const chips = byId.get(m.id)
+      if (chips) m.reactions = chips
+    }
+    return rows
   }
 
   private withDb<T>(fallback: T, label: string, fn: (db: Database.Database) => T): T {
@@ -232,7 +322,7 @@ export class WhatsAppStoreReader {
       const rows = db
         .prepare(`SELECT ${this.columns(db)} FROM messages WHERE chat_jid = ? ORDER BY timestamp DESC LIMIT ?`)
         .all(chatJid, limit) as MessageRow[]
-      return rows.map(mapRow).reverse()
+      return this.attachReactions(rows.map(mapRow).reverse(), this.reactionsByChat(db, chatJid))
     })
   }
 
@@ -252,7 +342,7 @@ export class WhatsAppStoreReader {
         for (const r of rows) out.push(mapRow(r))
         if (rows.length < pageSize) break
       }
-      return out
+      return this.attachReactions(out, this.reactionsByChat(db, chatJid))
     })
   }
 
@@ -380,7 +470,7 @@ export class WhatsAppStoreReader {
       const newer = db
         .prepare(`SELECT ${cols} FROM messages WHERE chat_jid = ? AND timestamp > ? ORDER BY timestamp ASC LIMIT ?`)
         .all(chatJid, anchor.timestamp, a) as MessageRow[]
-      return [...older.reverse(), ...self, ...newer].map(mapRow)
+      return this.attachReactions([...older.reverse(), ...self, ...newer].map(mapRow), this.reactionsByChat(db, chatJid))
     })
   }
 
@@ -433,7 +523,9 @@ export class WhatsAppStoreReader {
       const row = db.prepare(`SELECT ${this.columns(db)} FROM messages WHERE chat_jid = ? AND id = ?`).get(chatJid, id) as
         | MessageRow
         | undefined
-      return row ? mapRow(row) : null
+      if (!row) return null
+      const [m] = this.attachReactions([mapRow(row)], this.reactionsByIds(db, [id]))
+      return m ?? null
     })
   }
 
@@ -448,7 +540,9 @@ export class WhatsAppStoreReader {
             WHERE m.id = ? LIMIT 1`
         )
         .get(id) as (MessageRow & { chat_jid: string; chat_name: string | null }) | undefined
-      return row ? { ...mapRow(row), chatJid: row.chat_jid, ...(row.chat_name ? { chatName: row.chat_name } : {}) } : null
+      if (!row) return null
+      const [m] = this.attachReactions([mapRow(row)], this.reactionsByIds(db, [id]))
+      return m ? { ...m, chatJid: row.chat_jid, ...(row.chat_name ? { chatName: row.chat_name } : {}) } : null
     })
   }
 }

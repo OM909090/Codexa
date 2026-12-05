@@ -16,8 +16,9 @@ describe('workspace state v1 — pure schema', () => {
     expect(parsed.projectRoot).toBe('/tmp/project')
     expect(parsed.editor.openFiles).toEqual([])
     expect(parsed.layout.agentWidth).toBe(340)
-    expect(parsed.layout.sidebarWidth).toBe(220)
-    expect(parsed.layout.panels.rail).toBe(true)
+    expect(parsed.layout.sidebarWidth).toBe(236)
+    // The 68px activity rail is intentionally deprecated (DEFAULT_PANELS.rail = false).
+    expect(parsed.layout.panels.rail).toBe(false)
     expect(parsed.layout.panels.sidebarView).toBe('explorer')
   })
   it('an unrecognised document falls back to a clean slate with the same root', () => {
@@ -88,9 +89,9 @@ describe('workspace state v1 — pure schema', () => {
     expect(agent.panels.terminal).toBe(false)
     expect(agent.agentWidth).toBe(460)
   })
-  it('layoutForPreset(default) keeps everything visible', () => {
+  it('layoutForPreset(default) keeps sidebar, agent and terminal visible (rail deprecated)', () => {
     const def = layoutForPreset('default')
-    expect(def.panels.rail).toBe(true)
+    expect(def.panels.rail).toBe(false)
     expect(def.panels.sidebar).toBe(true)
     expect(def.panels.agent).toBe(true)
     expect(def.panels.terminal).toBe(true)

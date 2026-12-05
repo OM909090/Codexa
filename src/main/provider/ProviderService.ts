@@ -936,10 +936,21 @@ export class ProviderService implements IProviderService {
       //   2. VALIDATE the result and, if a structural invariant is still broken,
       //      REJECT it here with a clear reason — so a malformed body never
       //      reaches the provider, burns a request, or trips the cooldown.
+      // WhatsApp compaction-only context (non-privileged runs set
+      // `preserveHistory` / `keepAllImages` on the call options — see
+      // Orchestrator.streamTurn): the wire fitter never drops turns and the
+      // image pruner never strips the live turn's media. Every other caller
+      // leaves both unset and keeps the historical behaviour.
       const builtBody =
         format === 'anthropic'
-          ? this.buildBody(convo, tools, p, stripImages)
-          : this.buildOpenAIBody(convo, tools, p, stripImages)
+          ? this.buildBody(convo, tools, p, stripImages, {
+              preserveHistory: opts?.preserveHistory,
+              keepAllImages: opts?.keepAllImages
+            })
+          : this.buildOpenAIBody(convo, tools, p, stripImages, {
+              preserveHistory: opts?.preserveHistory,
+              keepAllImages: opts?.keepAllImages
+            })
       const pf = this.gateway.preflightBody(builtBody, format)
       if (!pf.ok) {
         // Terminal + local: do NOT hit the provider. Retrying an invalid body
@@ -1649,11 +1660,14 @@ export class ProviderService implements IProviderService {
     messages: ChatMessage[],
     tools: unknown[],
     p: ProviderSettings,
-    stripImages: boolean
+    stripImages: boolean,
+    opts?: { preserveHistory?: boolean; keepAllImages?: boolean }
   ): Record<string, unknown> {
     return buildAnthropicBody(messages, tools, p, stripImages, {
       contextWindow: this.contextWindowFor(p.model),
-      rawContextLength: this.rawContextLength(p.model)
+      rawContextLength: this.rawContextLength(p.model),
+      ...(opts?.preserveHistory ? { preserveHistory: true } : {}),
+      ...(opts?.keepAllImages ? { keepAllImages: true } : {})
     })
   }
 
@@ -1665,7 +1679,8 @@ export class ProviderService implements IProviderService {
     messages: ChatMessage[],
     tools: unknown[],
     p: ProviderSettings,
-    stripImages: boolean
+    stripImages: boolean,
+    opts?: { preserveHistory?: boolean; keepAllImages?: boolean }
   ): Record<string, unknown> {
     const m = this.resolveModel(p.model)
     const prof = this.resolvedProfile(m)
@@ -1674,7 +1689,9 @@ export class ProviderService implements IProviderService {
     return buildOpenAIWireBody(messages, tools, p, stripImages, {
       contextWindow: this.contextWindowFor(p.model),
       rawContextLength: this.rawContextLength(p.model),
-      supportsReasoning
+      supportsReasoning,
+      ...(opts?.preserveHistory ? { preserveHistory: true } : {}),
+      ...(opts?.keepAllImages ? { keepAllImages: true } : {})
     })
   }
 

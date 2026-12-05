@@ -23,6 +23,17 @@
   overflow: hidden;
 }
 
+/* Narrow shell (<=1100px): the sidebar drops to its 68px collapsed rail
+   (see Sidebar.tsx, which applies the collapsed styling and opens the full
+   sidebar as an overlay drawer). Reserve the rail's exact footprint
+   (68px + 12px left + 6px right margin = 86px) so the view does not jump
+   wider while the drawer is open (the drawer is position:fixed, out of flow). */
+@media (max-width: 1100px) {
+  .cdx-app {
+    grid-template-columns: 86px 1fr;
+  }
+}
+
 /* Honor an explicit reduced-motion preference from settings. */
 .cdx-reduced-motion *,
 .cdx-reduced-motion *::before,

@@ -260,3 +260,37 @@
 .cdx-mediabubble__err {
   color: var(--cdx-danger, #f7768e);
 }
+
+/* ── Media meta row: size + download (batch 7) ─────────────────────────────
+   Size comes from the media item itself (`size` bytes). Duration is NOT
+   shown: `ChatMediaItem` carries no duration field, and inventing one from
+   the element metadata is a follow-up, not this batch. The download link
+   points at the blob URL the bubble already loaded, so it saves a copy to
+   Downloads. File-kind bubbles are excluded — those bytes are already a
+   local file, and Reveal covers them. */
+.cdx-mediabubble__meta-row {
+  display: flex;
+  align-items: center;
+  gap: var(--cdx-space-2);
+  margin-top: 4px;
+  font-size: var(--cdx-text-micro);
+  color: var(--cdx-text-tertiary);
+}
+.cdx-mediabubble__size { font-variant-numeric: tabular-nums; }
+.cdx-mediabubble__download {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--cdx-text-secondary);
+  text-decoration: none;
+  padding: 2px 6px;
+  border-radius: var(--cdx-radius-sm);
+}
+.cdx-mediabubble__download:hover {
+  background: var(--cdx-interactive-hover);
+  color: var(--cdx-text-primary);
+}
+.cdx-mediabubble__download:focus-visible {
+  outline: 2px solid var(--cdx-border-interactive);
+  outline-offset: 1px;
+}

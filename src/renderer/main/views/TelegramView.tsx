@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { motion } from 'framer-motion'
-import { Send, Power, MessageSquare, Bot, Activity, Wifi, WifiOff, Loader2, Users, ShieldAlert, FolderOpen } from 'lucide-react'
+import { Send, Power, MessageSquare, Bot, Activity, Wifi, WifiOff, Loader2, Users, ShieldAlert, FolderOpen, PanelRight } from 'lucide-react'
 import type { SessionEntry } from '@shared/ipc'
 import type { ChannelHealth } from '@shared/types'
 import { isSecretSet } from '@shared/settings'
@@ -47,6 +47,8 @@ export function TelegramView() {
   // Agent Territory: the subagent teams of this workspace. The dock shows its tab only
   // while the page is open, and an open page switches the layout to the dock's columns.
   const [territoryOpen, setTerritoryOpen] = useState(false)
+  // Side-rail drawer state (narrow widths only — see TelegramView.css).
+  const [sideOpen, setSideOpen] = useState(false)
   const territory = useTerritoryDock('telegram', () => setTerritoryOpen(true))
   const provider = useProviderControls()
   const [sessions, setSessions] = useState<SessionEntry[]>([])
@@ -72,6 +74,16 @@ export function TelegramView() {
       offDeleted()
     }
   }, [])
+
+  // Escape closes the side-rail drawer when it is open.
+  useEffect(() => {
+    if (!sideOpen) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSideOpen(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [sideOpen])
 
   const tgSessions = useMemo(
     () => sessions.filter((s) => s.workspace === 'telegram' || s.platform === 'telegram'),
@@ -136,7 +148,7 @@ export function TelegramView() {
   }
 
   return (
-    <div className={`cdx-tg ${browserCtrl.active || fileTabs.files.length > 0 || artifacts.artifacts.length > 0 || whiteboardCtrl.active || territoryOpen ? 'cdx-tg--browser' : ''}`}>
+    <div className={`cdx-tg ${browserCtrl.active || fileTabs.files.length > 0 || artifacts.artifacts.length > 0 || whiteboardCtrl.active || territoryOpen ? 'cdx-tg--browser' : ''}${sideOpen ? ' cdx-tg--side-open' : ''}`}>
       <section className="cdx-tg__main">
         <SubagentFocusSwitch workspace="telegram" onOpenFile={openFileInDock}>
         <motion.header className="cdx-tg__header" variants={fadeUp} initial="hidden" animate="visible">
@@ -147,6 +159,17 @@ export function TelegramView() {
             <h1 className="cdx-tg__title">Telegram</h1>
             <p className="cdx-tg__subtitle">Control the Telegram bot bridge and monitor conversations.</p>
           </div>
+          <button
+            type="button"
+            className="cdx-tg__side-toggle"
+            aria-expanded={sideOpen}
+            aria-controls="cdx-tg-side"
+            aria-label={sideOpen ? 'Hide bot panel' : 'Show bot panel'}
+            title={sideOpen ? 'Hide bot panel' : 'Show bot panel'}
+            onClick={() => setSideOpen((v) => !v)}
+          >
+            <PanelRight size={16} />
+          </button>
           <div className="cdx-tg__health-group">
             <ConnectionChip health={health} inactive={inactive} enabled={enabled} hasToken={hasToken} />
             {(status === 'running' || status === 'error') && (
@@ -192,7 +215,7 @@ export function TelegramView() {
         </SubagentFocusSwitch>
       </section>
 
-      <aside className="cdx-tg__side">
+      <aside className="cdx-tg__side" id="cdx-tg-side">
         <section className="cdx-panel">
           <header className="cdx-panel__head">
             <span className="cdx-panel__icon">
@@ -256,7 +279,7 @@ export function TelegramView() {
             ) : (
               <div className="cdx-tg__sessions">
                 {tgSessions.map((s) => (
-                  <button key={s.id} className="cdx-tg__session" onClick={() => void codexa.restoreSession(s.id).catch(() => pushToast('Failed to open session', 'error'))}>
+                  <button key={s.id} className="cdx-tg__session" onClick={() => { void codexa.restoreSession(s.id).catch(() => pushToast('Failed to open session', 'error')); setSideOpen(false) }}>
                     <span className="cdx-tg__session-title">{s.title}</span>
                     <span className="cdx-tg__session-time">{formatRelativeTime(s.createdAt)}</span>
                   </button>
@@ -278,6 +301,10 @@ export function TelegramView() {
           </div>
         </section>
       </aside>
+
+      {sideOpen && (
+        <button type="button" className="cdx-tg__side-backdrop" aria-label="Close bot panel" onClick={() => setSideOpen(false)} />
+      )}
 
       <RenderDock
         workspace="telegram"

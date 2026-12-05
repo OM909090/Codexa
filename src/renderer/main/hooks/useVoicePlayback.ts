@@ -1,6 +1,25 @@
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
 import { logClientError } from '../../clientLog'
 import { codexa, hasBridge } from '../lib/api'
+
+export interface VoicePlaybackOptions {
+  /** Reply volume, 0–1 (default 1). Applied to the master gain node. */
+  volume?: number
+  /** Mute: gain forced to 0 while true (clips still decode/schedule, so the
+   *  drain notice and turn flow are unaffected). */
+  muted?: boolean
+  /**
+   * Called when a clip cannot be played (undecodable payload). The clip's
+   * audio is gone — a retry would decode the same bytes and fail again — so
+   * the surface should offer to restart listening, not to replay the clip.
+   * Reported at most once per speech epoch.
+   */
+  onPlaybackError?: (message: string) => void
+}
+
+function clampVolume(v: number | undefined): number {
+  return typeof v === 'number' && Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 1
+}
 
 /**
  * Speaker Controller — the renderer end of the Voice Runtime.
@@ -74,7 +93,21 @@ function dataUrlToArrayBuffer(url: string): ArrayBuffer | null {
   }
 }
 
-export function useVoicePlayback(enabled: boolean = true): void {
+export function useVoicePlayback(enabled: boolean = true, opts: VoicePlaybackOptions = {}): void {
+  // Latest options without rebuilding the audio graph: volume/mute must be
+  // adjustable live (island slider) without tearing down the AudioContext.
+  const optsRef = useRef(opts)
+  optsRef.current = opts
+  const { volume, muted } = opts
+  /** The master gain node, so a separate effect can apply volume live. */
+  const masterRef = useRef<GainNode | null>(null)
+
+  // Apply volume/mute to the live master gain (no-op until the graph exists).
+  useEffect(() => {
+    const master = masterRef.current
+    if (master) master.gain.value = muted ? 0 : clampVolume(volume)
+  }, [volume, muted])
+
   useEffect(() => {
     if (!hasBridge) return
     if (!enabled) return
@@ -99,7 +132,8 @@ export function useVoicePlayback(enabled: boolean = true): void {
     limiter.attack.value = 0.003
     limiter.release.value = 0.12
     const master = ctx.createGain()
-    master.gain.value = 1
+    master.gain.value = optsRef.current.muted ? 0 : clampVolume(optsRef.current.volume)
+    masterRef.current = master
     master.connect(limiter)
     limiter.connect(ctx.destination)
 
@@ -123,6 +157,14 @@ export function useVoicePlayback(enabled: boolean = true): void {
      */
     let drainOwed = false
     let speechEpoch = 0
+    /** Epoch of the last reported playback failure — one error per epoch, so a
+     *  reply made of several bad clips surfaces once, not once per sentence. */
+    let errorReportedEpoch = -1
+    const reportPlaybackError = (epoch: number): void => {
+      if (errorReportedEpoch === epoch) return
+      errorReportedEpoch = epoch
+      optsRef.current.onPlaybackError?.('Reply could not be played')
+    }
 
     const decodeUrl = async (dataUrl: string): Promise<AudioBuffer | null> => {
       try {
@@ -215,7 +257,14 @@ export function useVoicePlayback(enabled: boolean = true): void {
           try {
             const buf = await decodeUrl(clip.url)
             if (disposed || epoch !== speechEpoch) return
-            if (buf) schedule(buf, clip.gapS)
+            if (buf) {
+              schedule(buf, clip.gapS)
+            } else {
+              // Undecodable clip: the sentence is silent. Report it (once per
+              // epoch) instead of leaving the island showing "Speaking" while
+              // nothing is heard; the drain notice below still releases main.
+              reportPlaybackError(epoch)
+            }
           } finally {
             decoding--
           }
@@ -269,6 +318,7 @@ export function useVoicePlayback(enabled: boolean = true): void {
 
     return () => {
       disposed = true
+      masterRef.current = null
       unsub()
       unsubFlush()
       stopAll()

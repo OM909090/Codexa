@@ -1,0 +1,337 @@
+[lines 341–677 of 677]
+    })
+  }, [])
+
+  // Inter-agent network notifications: surface when a relayed exchange resolves,
+  // so cross-agent traffic (e.g. "assistant → whatsapp: Sent to John") is never
+  // silent. The dedicated network panel shows the full trail; this is the toast.
+  useEffect(() => {
+    if (!hasBridge) return
+    return codexa.onAgentComm((r) => {
+      const clip = (s: string): string => (s.length > 90 ? `${s.slice(0, 89)}…` : s)
+      if (r.status === 'responded') {
+        pushToast(`${r.fromWorkspace} → ${r.toWorkspace}: ${clip(r.response ?? 'done')}`, 'info', 6_000)
+      } else if (r.status === 'failed' || r.status === 'timeout' || r.status === 'declined') {
+        pushToast(`${r.fromWorkspace} → ${r.toWorkspace} ${r.status}: ${clip(r.error ?? '')}`.trim(), 'error', 8_000)
+      }
+    })
+  }, [])
+
+  // When the agent opens the embedded browser, surface it. Only the Dashboard
+  // (assistant) embeds its OWN browser pane (see Dashboard's cdx-dash__browser
+  // section), so don't yank the user to the standalone Browser view for it. All
+  // other views — INCLUDING Code, which has no embedded pane — must navigate to
+  // the standalone Browser view, otherwise the native WebContentsView is shown
+  // with no host component to position it or draw its toolbar (a chrome-less box
+  // floating over the app). Navigate back where we came from when the agent is done.
+  useEffect(() => {
+    if (!hasBridge) return
+    return codexa.onAgentControl((c) => {
+      if (c.surface !== 'browser') return
+      const embedsBrowser = VIEW_EMBEDS_BROWSER.has(view)
+      if (c.active) {
+        if (!embedsBrowser && view !== 'browser') {
+          prevViewRef.current = view
+          navigate('browser')
+        }
+      } else if (prevViewRef.current) {
+        navigate(prevViewRef.current)
+        prevViewRef.current = null
+      }
+    })
+  }, [navigate, view])
+
+  // Global keyboard shortcuts. All definitions live in lib/shortcuts.ts —
+  // the Help view reads the same list, so what is shown is what works.
+  // Shortcuts must NOT fire while typing in an input, textarea, or
+  // contentEditable element, except the palette toggle, which is the way to
+  // get out of a text field into the palette. The palette binding is
+  // REMAPPABLE (settings.shortcuts.palette, default Ctrl/Cmd+K): the toggle
+  // and its typing-guard exemption both follow the remapped key, not 'k'.
+  // Escape is not handled here: each dialog/palette/drawer closes itself on Escape.
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      const mod = e.metaKey || e.ctrlKey
+      const key = e.key.toLowerCase()
+      // The effective palette binding: the stored remap when one exists, else
+      // the built-in Ctrl/Cmd+K. An empty key disables the shortcut (no key
+      // ever equals ''), so the guard below falls back to blocking while typing.
+      const palette = effectiveShortcut('palette', settings?.shortcuts)
+      const palettePressed =
+        palette.key !== '' && (palette.mod ? mod : !mod) && key === palette.key
+      if (isEditableTarget(e.target) && !palettePressed) return
+      if (palettePressed) {
+        e.preventDefault()
+        setPaletteOpen((v) => !v)
+      } else if (mod && e.key === ',') {
+        e.preventDefault()
+        navigate('settings')
+      } else if (mod && e.key === '1') {
+        e.preventDefault()
+        navigate('dashboard')
+      } else if (mod && e.key === '2') {
+        e.preventDefault()
+        navigate('code')
+      } else if (mod && e.key === '3') {
+        e.preventDefault()
+        navigate('browser')
+      } else if (mod && e.key === '4') {
+        e.preventDefault()
+        navigate('telegram')
+      } else if (mod && e.key === '5') {
+        e.preventDefault()
+        navigate('whatsapp')
+      } else if (mod && e.key === '6') {
+        e.preventDefault()
+        navigate('knowledge')
+      } else if (mod && e.key.toLowerCase() === 'n') {
+        e.preventDefault()
+        void newTask()
+      }
+    }
+    window.addEventListener('keydown', handler)
+    return () => window.removeEventListener('keydown', handler)
+    // The palette binding primitives are deps (not the whole settings object,
+    // whose identity changes on every save): the listener must re-register
+    // when the remap changes, or the closure keeps the first-loaded binding.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [navigate, settings?.shortcuts?.palette?.key, settings?.shortcuts?.palette?.mod])
+  // Views (e.g. the Code workspace's activity rail) can request Settings
+  // without importing the router — one global event, handled here.
+  useEffect(() => {
+    const onGotoSettings = (): void => navigate('settings')
+    window.addEventListener('codexa:goto-settings', onGotoSettings)
+    return () => window.removeEventListener('codexa:goto-settings', onGotoSettings)
+  }, [navigate])
+
+  const restoreSession = useCallback((id: string) => {
+    if (!hasBridge) return
+    // Route to the session's workspace view so its history renders there. An id
+    // whose workspace cannot be parsed is NOT assumed to be the owner's
+    // dashboard — we stay on the current view and let the restore surface its
+    // own error, rather than navigating somewhere the session does not belong.
+    const ws = parseSessionWorkspace(id)
+    const target: Record<WorkspaceId, ViewId> = { assistant: 'dashboard', code: 'code', telegram: 'telegram', whatsapp: 'whatsapp' }
+    if (ws) navigate(target[ws])
+    codexa
+      .restoreSession(id)
+      .catch((err) => pushToast(`Couldn't open that session: ${errorText(err, 'restore failed')}`, 'error'))
+  }, [navigate])
+
+  const deleteSession = useCallback((id: string) => {
+    if (!hasBridge) return
+    // Confirm in the shared Modal (not window.confirm): the modal says what
+    // will be deleted, and deletion is irreversible for the transcript (the
+    // knowledge graph keeps what was learned; the backend maps it into the
+    // KB before removing). The actual delete runs from the modal's confirm.
+    const entry = sessions.find((s) => s.id === id)
+    setPendingDelete(entry ?? { id, title: id, workspace: 'assistant', createdAt: 0 })
+  }, [sessions])
+
+  const confirmDeleteSession = useCallback(() => {
+    if (!pendingDelete || !hasBridge) return
+    const id = pendingDelete.id
+    setPendingDelete(null)
+    void codexa
+      .deleteSession(id)
+      .then(() => codexa.listSessions(200).then((s) => setSessions(s)))
+      .catch(() => pushToast('Failed to delete session', 'error'))
+  }, [pendingDelete])
+
+  // ⌘N held down (key repeat) or a double click used to create one empty
+  // session per event; one request at a time.
+  const newTaskInFlight = useRef(false)
+  const newTask = useCallback(async () => {
+    navigate('dashboard')
+    if (!hasBridge || newTaskInFlight.current) return
+    newTaskInFlight.current = true
+    const ws = VIEW_WORKSPACE.dashboard ?? 'assistant'
+    try {
+      await codexa.startNewSession(ws)
+    } catch (err) {
+      pushToast(`Failed to start a new session: ${errorText(err, 'unknown error')}`, 'error')
+    } finally {
+      newTaskInFlight.current = false
+    }
+  }, [navigate])
+
+  const sendFreeText = useCallback(
+    (text: string) => {
+      if (!hasBridge) return
+      const ws = VIEW_WORKSPACE[view]
+      // A view with no agent of its own (Settings, Knowledge, …) sends to the
+      // assistant — so go where the answer will appear instead of leaving the
+      // user on a page that never shows it.
+      if (!ws) navigate('dashboard')
+      const p = ws ? codexa.sendTaskToWorkspace(ws, text) : codexa.sendTask(text)
+      void p.catch((err) => pushToast(`Failed to send: ${errorText(err, 'unknown error')}`, 'error'))
+    },
+    [view, navigate]
+  )
+
+  // "Search the web": open a composer with the request STARTED rather than
+  // sending the half-sentence "Search the web for " to the agent as a task.
+  const startWebSearch = useCallback(() => {
+    const ws = VIEW_WORKSPACE[view]
+    // Views whose workspace has a composer; everything else goes to the dashboard.
+    const target: WorkspaceId = ws === 'code' || ws === 'telegram' ? ws : 'assistant'
+    if (target === 'assistant') navigate('dashboard')
+    // After the navigation has rendered, so a freshly mounted composer is
+    // already subscribed when the seed arrives.
+    window.setTimeout(() => composerSeed.emit({ workspace: target, text: 'Search the web for ' }), 0)
+  }, [view, navigate])
+
+  // The session each workspace's view is showing (created there, or restored
+  // into it), so the sidebar can mark the one belonging to the current view.
+  const [shownSessions, setShownSessions] = useState<Partial<Record<WorkspaceId, string>>>({})
+  useEffect(() => {
+    if (!hasBridge) return
+    const show = (id: string): void => {
+      const ws = parseSessionWorkspace(id)
+      if (ws) setShownSessions((prev) => (prev[ws] === id ? prev : { ...prev, [ws]: id }))
+    }
+    const subs = [
+      codexa.onSessionCreated(show),
+      codexa.onSessionHistory((id) => show(id)),
+      codexa.onSessionDeleted((id) =>
+        setShownSessions((prev) => {
+          const ws = (Object.keys(prev) as WorkspaceId[]).find((k) => prev[k] === id)
+          if (!ws) return prev
+          const next = { ...prev }
+          delete next[ws]
+          return next
+        })
+      )
+    ]
+    return () => {
+      for (const u of subs) u()
+    }
+  }, [])
+  const viewWorkspace = VIEW_WORKSPACE[view]
+  const activeSessionId = viewWorkspace ? (shownSessions[viewWorkspace] ?? null) : null
+
+  const commands = useMemo<Command[]>(
+    () => [
+      { id: 'go-dashboard', label: 'Go to Dashboard', category: 'navigation', icon: LayoutDashboard, shortcut: formatShortcutById('dashboard'), action: () => navigate('dashboard') },
+      { id: 'go-code', label: 'Go to Code', category: 'navigation', icon: Code2, shortcut: formatShortcutById('code'), action: () => navigate('code') },
+      { id: 'go-browser', label: 'Go to Browser', category: 'navigation', icon: Globe, shortcut: formatShortcutById('browser'), action: () => navigate('browser') },
+      { id: 'go-telegram', label: 'Go to Telegram', category: 'navigation', icon: Send, shortcut: formatShortcutById('telegram'), action: () => navigate('telegram') },
+      { id: 'go-whatsapp', label: 'Go to WhatsApp', category: 'navigation', icon: MessageCircle, shortcut: formatShortcutById('whatsapp'), action: () => navigate('whatsapp') },
+      { id: 'go-knowledge', label: 'Go to Knowledge', category: 'navigation', icon: Network, shortcut: formatShortcutById('knowledge'), action: () => navigate('knowledge') },
+      { id: 'go-controlroom', label: 'Go to Control Room', category: 'navigation', icon: Activity, action: () => navigate('controlroom') },
+      { id: 'go-marketplace', label: 'Go to Marketplace', category: 'navigation', icon: Blocks, action: () => navigate('marketplace') },
+      { id: 'go-settings', label: 'Go to Settings', category: 'navigation', icon: SettingsIcon, shortcut: formatShortcutById('settings'), action: () => navigate('settings') },
+      { id: 'new-task', label: 'New Task', category: 'actions', icon: Plus, shortcut: formatShortcutById('new-task'), action: () => void newTask() },
+      { id: 'help', label: 'View keyboard shortcuts', description: 'Open Help', category: 'settings', icon: HelpCircle, keywords: ['help', 'shortcuts', 'keys', 'keyboard'], action: () => setHelpOpen(true) },
+      { id: 'island', label: 'Minimize to Island', category: 'actions', icon: PanelTop, action: () => void codexa.windowControl('to-island') },
+      { id: 'screenshot', label: 'Take a screenshot', category: 'tools', icon: Camera, keywords: ['capture', 'screen'], action: () => sendFreeText('Take a screenshot of my desktop') },
+      { id: 'websearch', label: 'Search the web', category: 'tools', icon: Globe, keywords: ['browse'], action: startWebSearch },
+      { id: 'find-sessions', label: 'Search sessions', category: 'navigation', icon: SearchIcon, keywords: ['sessions', 'history', 'find'], action: () => {
+        navigate('dashboard')
+        // Actually focus the search input (and run the query) — the old
+        // command only navigated to the Dashboard and left the user to find
+        // the search box in the right rail themselves.
+        window.setTimeout(() => focusSessionSearch(), 60)
+      } }
+    ],
+    [navigate, newTask, sendFreeText, startWebSearch]
+  )
+
+  return (
+    <TooltipProvider>
+      <ApprovalProvider>
+      {/* The in-app "Reduced motion" setting forces it for framer-motion too —
+          'user' alone only followed the OS preference, so the toggle stopped
+          CSS animations but every motion.* entrance/transition kept playing. */}
+      <MotionConfig reducedMotion={settings?.appearance.reducedMotion ? 'always' : 'user'}>
+      <a className="cdx-skip-link" href="#main">
+        Skip to content
+      </a>
+      <div className="cdx-app">
+        <Titlebar title={VIEW_TITLE[view]} onOpenPalette={() => setPaletteOpen(true)} />
+        <Sidebar
+          view={view}
+          collapsed={collapsed}
+          sessions={sessions}
+          activeSessionId={activeSessionId}
+          sessionMeta={effectiveSessionMeta}
+          onNavigate={navigate}
+          onToggleCollapse={() => setCollapsed((v) => !v)}
+          onNewTask={() => void newTask()}
+          onOpenHelp={() => setHelpOpen(true)}
+          onRestoreSession={restoreSession}
+          onDeleteSession={deleteSession}
+          onOpenIsland={() => void codexa.windowControl('to-island')}
+        />
+        <main id="main" className="cdx-app__view">
+          {/* Persistent workspace views: mounted once visited, visibility
+              toggled (display:contents when active, none when hidden) so the live
+              agent stream + running/thinking indicator and the embedded
+              browser all survive a workspace switch instead of being
+              torn down (which reset the indicator to idle and wiped state).
+              Their embedded native browsers collapse to 0×0 bounds while hidden
+              via the BrowserView ResizeObserver, exactly as the code view already
+              did. */}
+          {PERSISTENT_VIEWS.map((v) =>
+            mountedViews.has(v) ? (
+              <div
+                key={v}
+                className="cdx-view-holder"
+                style={{ display: view === v ? 'contents' : 'none' }}
+                aria-hidden={view !== v}
+              >
+                {v === 'dashboard' && <Dashboard sessionMeta={effectiveSessionMeta} onSessionMetaChange={updateSessionMeta} />}
+                {v === 'code' && <CodeWorkspace />}
+                {v === 'telegram' && <TelegramView />}
+                {v === 'whatsapp' && <WhatsAppView />}
+              </div>
+            ) : null
+          )}
+          {/* Transient views: no live agent stream to preserve, mounted on demand. */}
+          {view === 'browser' && <BrowserView />}
+          {view === 'knowledge' && <KnowledgeView onRestoreSession={restoreSession} />}
+          {view === 'marketplace' && <MarketplaceView />}
+          {view === 'controlroom' && <ControlRoomView />}
+          {view === 'settings' && <Settings />}
+        </main>
+      </div>
+
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        commands={commands}
+        onFreeText={sendFreeText}
+      />
+      <HelpModal open={helpOpen} onClose={() => setHelpOpen(false)} paletteBinding={settings?.shortcuts?.palette} />
+      <Modal
+        open={pendingDelete !== null}
+        onClose={() => setPendingDelete(null)}
+        title="Delete session?"
+        description={
+          pendingDelete
+            ? `Delete “${displayTitle(pendingDelete, effectiveSessionMeta)}”? Its content is saved to the knowledge graph first, then the transcript is permanently removed.`
+            : undefined
+        }
+        footer={
+          <>
+            <Button variant="ghost" size="sm" onClick={() => setPendingDelete(null)}>
+              Cancel
+            </Button>
+            <Button variant="danger" size="sm" onClick={confirmDeleteSession}>
+              Delete session
+            </Button>
+          </>
+        }
+      >
+        <p>This cannot be undone.</p>
+      </Modal>
+      <ImageViewer />
+      <ToastContainer />
+      <AskModal />
+      <UpdateBanner />
+      <BootOverlay show={booting} />
+      </MotionConfig>
+      </ApprovalProvider>
+    </TooltipProvider>
+  )
+}

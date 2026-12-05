@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { WhatsAppContact, WhatsAppMessage, WhatsAppState } from '@shared/types'
-import type { WhatsAppContactLearning } from '@shared/ipc'
+import type { WhatsAppContactLearning, WhatsAppKnowledgeCountResult } from '@shared/ipc'
 import { swallow } from '@shared/swallow'
 import { codexa, hasBridge } from '../lib/api'
 
@@ -43,6 +43,16 @@ export function useWhatsApp() {
       codexa.onWhatsAppMessage((m) =>
         setMessages((prev) => {
           const list = prev[m.jid] ?? []
+          // A reaction re-emit (Item 4) carries the SAME waId as the message
+          // already shown: replace that row in place instead of appending a
+          // second copy. A message without a waId (or a genuinely new one)
+          // still appends.
+          const idx = m.waId ? list.findIndex((x) => x.waId === m.waId) : -1
+          if (idx >= 0) {
+            const next = [...list]
+            next[idx] = m
+            return { ...prev, [m.jid]: next }
+          }
           const next = [...list, m].slice(-MAX_PER_JID)
           return { ...prev, [m.jid]: next }
         })
@@ -92,6 +102,15 @@ export function useWhatsApp() {
     if (!hasBridge) return null
     return codexa.getWhatsAppContactLearning(jid)
   }, [])
+
+  /** Owner-only read of the live knowledge-graph node count for ONE chat's
+   *  exact scope (`whatsapp#<jid>`) — the Memory panel's per-chat count.
+   *  Null when the bridge has no such IPC (an older preload) or the store
+   *  cannot count; the panel keeps its '—' then. */
+  const getKnowledgeCount = useCallback(async (jid: string): Promise<WhatsAppKnowledgeCountResult | null> => {
+    if (!hasBridge) return null
+    return codexa.whatsappKnowledgeCount(jid)
+  }, [])
   /** Owner-only action: hard-forget the proxy's knowledge of ONE contact —
    *  scoped notes + per-contact profile wiped. No undos. */
   const forgetContact = useCallback(async (jid: string): Promise<void> => {
@@ -122,5 +141,5 @@ export function useWhatsApp() {
     setMessages((prev) => ({ ...prev, [jid]: history.slice(-MAX_PER_JID) }))
   }, [])
 
-  return { state, contacts, messages, connect, disconnect, setPaused, setAutoReply, refresh, loadHistory, getContactLearning, forgetContact, acceptStagedWrite, rejectStagedWrite }
+  return { state, contacts, messages, connect, disconnect, setPaused, setAutoReply, refresh, loadHistory, getContactLearning, getKnowledgeCount, forgetContact, acceptStagedWrite, rejectStagedWrite }
 }

@@ -289,7 +289,21 @@ export class DatabaseService implements IDatabaseService {
     // were excluded from every list path, so they were already unreachable;
     // dropping removes the dead rows cleanly. Nothing else is touched — chat
     // history, KG, episodes and usage are preserved.
-    const SCHEMA_VERSION = 41
+    // 42: SESSION METADATA — durable pin / archive / rename for sessions
+    // (`sessions.custom_title/pinned/archived`). `custom_title` is a display
+    // override only: the agent's auto-titling writes `title`, never this
+    // column, so a rename can never be clobbered by the next turn. `pinned` /
+    // `archived` are 0/1 flags (default 0); old rows read as unpinned and
+    // unarchived (back-compat). (v41 was the WhatsApp master–worker system.)
+    // 43: WHATSAPP QUOTES + REACTIONS — quoted replies and reaction chips
+    // survive a restart. `whatsapp_messages` gains `quoted_id/quoted_text/
+    // quoted_sender` (the message a reply quotes + who wrote it) and the new
+    // `whatsapp_reactions` table holds one row per (message, reacting sender),
+    // so a sender switching emoji overwrites their row and removing it deletes
+    // the row. Old rows read NULL/empty for the quote and no reactions —
+    // back-compat; the Go bridge's `messages.db` gets the same columns/table
+    // from its own migration (see `NewMessageStore` in main.go).
+    const SCHEMA_VERSION = 43
     /**
      * Schema version the one-off post-migration VACUUM belongs to.
      *
@@ -667,8 +681,29 @@ export class DatabaseService implements IDatabaseService {
         -- the chat log nor re-triggers a reply. NULL for outbound/agent sends
         -- (SQLite treats NULLs as distinct in a UNIQUE index, so they never
         -- collide). See idx_wa_messages_waid.
-        wa_id TEXT
+        wa_id TEXT,
+        -- v43: the message this one quotes (WhatsApp "reply") + who wrote it.
+        -- NULL/'' on old rows and non-replies (back-compat).
+        quoted_id TEXT,
+        quoted_text TEXT,
+        quoted_sender TEXT
       );
+
+      -- WhatsApp reactions (v43, additive): one row per (message, reacting
+      -- sender) — a sender switching emoji overwrites their row, removing it
+      -- deletes the row, so the table always holds the CURRENT chips. The
+      -- desktop aggregates per emoji at read time. PRIMARY KEY (message_id,
+      -- sender): WhatsApp message ids are globally unique, so no chat is
+      -- needed in the key; chat_jid is carried for chat-scoped reads/deletes.
+      CREATE TABLE IF NOT EXISTS whatsapp_reactions (
+        message_id TEXT NOT NULL,
+        chat_jid TEXT NOT NULL,
+        sender TEXT NOT NULL,
+        emoji TEXT NOT NULL,
+        timestamp INTEGER NOT NULL,
+        PRIMARY KEY (message_id, sender)
+      );
+      CREATE INDEX IF NOT EXISTS idx_wa_reactions_chat ON whatsapp_reactions (chat_jid, message_id);
 
       -- Durable unsent replies for the unattended WhatsApp bridge (v10).
       -- A process restart or machine reboot must not erase messages produced
@@ -1647,6 +1682,21 @@ export class DatabaseService implements IDatabaseService {
         );
         CREATE INDEX IF NOT EXISTS idx_wa_master_events_worker ON wa_master_events (worker_jid, id);
       `)
+      // 41 → 42: SESSION METADATA. Durable pin / archive / rename for sessions
+      // (see the v42 history note above). Additive + guarded, so existing rows
+      // load as unpinned/unarchived with no display override — full back-compat.
+      // Runs inside migrateTxn but outside the version guard, like the other
+      // addColumnIfMissing calls, so fresh installs get the columns too.
+      this.addColumnIfMissing('sessions', 'custom_title', 'TEXT')
+      this.addColumnIfMissing('sessions', 'pinned', 'INTEGER NOT NULL DEFAULT 0')
+      this.addColumnIfMissing('sessions', 'archived', 'INTEGER NOT NULL DEFAULT 0')
+      // 42 → 43: WHATSAPP QUOTES. Same additive + guarded pattern: existing
+      // rows load with NULL/empty quote (back-compat), new rows carry the
+      // quoted reference. The `whatsapp_reactions` table above is created by
+      // the IF NOT EXISTS DDL, so no ALTER is needed for it.
+      this.addColumnIfMissing('whatsapp_messages', 'quoted_id', 'TEXT')
+      this.addColumnIfMissing('whatsapp_messages', 'quoted_text', 'TEXT')
+      this.addColumnIfMissing('whatsapp_messages', 'quoted_sender', 'TEXT')
       this.db.pragma(`user_version = ${SCHEMA_VERSION}`)
     }
     })

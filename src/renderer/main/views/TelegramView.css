@@ -9,7 +9,80 @@
 }
 @media (max-width: 1200px) {
   .cdx-tg { grid-template-columns: 1fr; }
-  .cdx-tg__side { display: none; }
+  /* The side rail becomes a right-hand overlay drawer instead of vanishing:
+     Bot enable/token, allowlist, Conversations and Files stay reachable via
+     the header toggle. In browser mode the rail is display:none by default,
+     so re-enable it here — fixed positioning keeps it out of the grid flow. */
+  .cdx-tg__side {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(340px, 92vw);
+    z-index: 70;
+    border-radius: 0;
+    transform: translateX(105%);
+    visibility: hidden;
+    transition: transform 200ms ease, visibility 200ms;
+  }
+  .cdx-tg--browser .cdx-tg__side { display: flex; }
+  .cdx-tg--side-open .cdx-tg__side {
+    transform: none;
+    visibility: visible;
+  }
+  .cdx-tg--side-open .cdx-tg__side-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    background: rgba(0, 0, 0, 0.5);
+    border: 0;
+    padding: 0;
+    cursor: pointer;
+  }
+  .cdx-tg__side-toggle { display: inline-flex; }
+}
+
+/* Header toggle for the side-rail drawer (narrow widths only). */
+.cdx-tg__side-toggle {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--cdx-text-secondary);
+  cursor: pointer;
+  transition: all 180ms ease;
+}
+.cdx-tg__side-toggle:hover {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+}
+.cdx-tg__side-backdrop { display: none; }
+
+/* The browser dock needs 360px + 440px side by side: stack it below the chat
+   instead of squeezing both columns. */
+@media (max-width: 860px) {
+  .cdx-tg--browser {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(0, 1fr) minmax(280px, 42%);
+  }
+  .cdx-tg--browser > .cdx-dock {
+    grid-column: 1;
+    grid-row: 2;
+    min-height: 0;
+  }
+  .cdx-tg__main { padding: 12px; }
+  .cdx-tg__header { flex-wrap: wrap; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cdx-tg__side { transition: none; }
 }
 
 /* Agent browser split: replace the side aside with a right-docked browser pane

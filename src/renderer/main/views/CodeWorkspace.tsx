@@ -251,6 +251,20 @@ export function CodeWorkspace() {
     return () => ro.disconnect()
   }, [])
 
+  // Narrow widths: the sidebar / agent are overlay drawers over the editor
+  // (see CodeWorkspace.css). Escape closes the topmost open drawer — agent
+  // first at <=860px, sidebar at <=1200px. Above those widths this does
+  // nothing, so desktop behaviour is unchanged.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key !== 'Escape') return
+      if (window.innerWidth <= 860 && agentVisible) setAgentVisible(false)
+      else if (window.innerWidth <= 1200 && sidebarVisible) setSidebarVisible(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [sidebarVisible, agentVisible])
+
   const gitStatusMap = useMemo<Record<string, string>>(() => {
     if (!gitStatus?.isRepo || !gitStatus.files.length) return {}
     const map: Record<string, string> = {}
@@ -1844,6 +1858,23 @@ export function CodeWorkspace() {
         .join(' ')}
       style={{ ['--code-agent-w' as string]: `${agentW}px`, ['--code-tree-w' as string]: `${treeW}px` }}
     >
+      {/* Drawer backdrops (narrow widths only — CSS hides them above the
+          drawer breakpoints). Clicking one closes its panel; the toggles in
+          the activity bar / LayoutMenu close them too. */}
+      {sidebarVisible && (
+        <div
+          className="cdx-code__drawer-backdrop cdx-code__drawer-backdrop--sidebar"
+          aria-hidden="true"
+          onClick={() => setSidebarVisible(false)}
+        />
+      )}
+      {agentVisible && (
+        <div
+          className="cdx-code__drawer-backdrop cdx-code__drawer-backdrop--agent"
+          aria-hidden="true"
+          onClick={() => setAgentVisible(false)}
+        />
+      )}
 
       <nav className="cdx-code__actbar" aria-label="Workspace activity bar">
         <button
@@ -1952,6 +1983,17 @@ export function CodeWorkspace() {
                 Open
               </Button>
             )}
+            {/* Drawer-only close (CSS hides it on desktop): at <=1200px the
+                sidebar is a floating panel, so it needs its own close. */}
+            <button
+              type="button"
+              className="cdx-code__icon-btn cdx-code__drawer-close"
+              onClick={() => setSidebarVisible(false)}
+              title="Close sidebar panel"
+              aria-label="Close sidebar panel"
+            >
+              <X size={13} />
+            </button>
           </div>
         </div>
         {sidebarView === 'explorer' ? (
@@ -2561,6 +2603,17 @@ export function CodeWorkspace() {
             )}
           </div>
           <div className="cdx-code__agent-head-actions">
+            {/* Drawer-only close (CSS hides it on desktop): at <=860px the
+                agent column is a floating panel, so it needs its own close. */}
+            <button
+              type="button"
+              className="cdx-code__agent-newchat cdx-code__drawer-close"
+              onClick={() => setAgentVisible(false)}
+              title="Close agent panel"
+              aria-label="Close agent panel"
+            >
+              <X size={14} />
+            </button>
             <button
               type="button"
               className="cdx-code__agent-newchat"

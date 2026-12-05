@@ -14,6 +14,7 @@ import type {
 import { createLogger } from '@shared/logger'
 import { evidenceParts } from './evidence'
 import { lexicalScore, rankFused, type FusableItem, type FusionWeights } from './fuse'
+import { sqlScopesFor } from './scopeResolver'
 
 const log = createLogger('knowledge:gateway')
 
@@ -166,6 +167,20 @@ function wrap(parts: string[]): string {
   return parts.length > 0 ? `(${parts.join(' · ')})` : ''
 }
 
+/**
+ * Translate a gateway scope into the SQL scope the KG service expects
+ * (`whatsapp#<jid>`). A scope already in SQL form passes through unchanged;
+ * a LOGICAL scope (`KG_WHATSAPP_PERSON/<jid>`, as MemoryTools.resolveScope
+ * produces) is mapped via {@link sqlScopesFor}. An unmappable value passes
+ * through untouched — it matches nothing, which fails CLOSED rather than
+ * silently rewriting the query to a scope the caller never asked for.
+ */
+function toKgScope(scope: string): string {
+  if (scope.startsWith('whatsapp#')) return scope
+  const mapped = sqlScopesFor(scope)
+  return mapped.scopes[0] ?? scope
+}
+
 export class KnowledgeGateway implements IKnowledgeGateway {
   constructor(
     private readonly knowledge: IKnowledgeService | null,
@@ -242,11 +257,18 @@ export class KnowledgeGateway implements IKnowledgeGateway {
     const svc = this.knowledge
     if (!svc) return []
     const scope = (opts.scope ?? '').trim()
+    // The scope arriving here is the LOGICAL scope MemoryTools.resolveScope
+    // produced (`KG_WHATSAPP_PERSON/<jid>`), but the KG service keys nodes by
+    // the SQL scope (`whatsapp#<jid>`) — a logical scope matches NO node, so
+    // per-contact graph recall silently returned nothing for WhatsApp. An
+    // already-SQL scope passes through unchanged; owner callers are untouched
+    // (their search is cross-workspace and ignores `scope`).
+    const kgScope = !owner && scope ? toKgScope(scope) : scope
     const searchOpts = {
       limit: CANDIDATES_PER_STORE,
       allowPrivate: owner,
       ...(opts.workspace ? { workspace: opts.workspace } : {}),
-      ...(scope ? { scope } : {}),
+      ...(kgScope ? { scope: kgScope } : {}),
       ...(opts.types && opts.types.length > 0 ? { types: opts.types } : {})
     }
     // Prefer the SCORED search so each node carries its query-relevance for the

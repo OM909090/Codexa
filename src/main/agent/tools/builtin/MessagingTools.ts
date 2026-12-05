@@ -11,6 +11,7 @@ import type { PathValidator } from '../../../security/PathValidator'
 import { perUserSubdir } from '../workspaceRoots'
 import { isChatConversation } from '../../capabilities/whatsappDispatch'
 import { normalizeJid } from '../../../services/waJid'
+import { validateMediaForSend } from '../../../services/whatsapp/mediaPipeline'
 
 type MediaType = 'image' | 'video' | 'document' | 'audio' | 'sticker'
 const MEDIA_TYPES: MediaType[] = ['image', 'video', 'document', 'audio', 'sticker']
@@ -100,6 +101,17 @@ export interface WhatsAppMediaSender {
     messageId: string,
     hint?: { chatScoped?: boolean }
   ): Promise<{ path: string; relPath?: string; name: string; kind: string; size: number; preview?: string } | null>
+  /** Record an agent-supplied description of a media message (Item 2 (g)):
+   *  persists it as the asset caption in `ukg_assets` plus a
+   *  `media_description` memory scoped to `whatsapp#<jid>` — see
+   *  `WhatsAppBridge.recordMediaDescription`, which delegates to the
+   *  `recordMediaDescription` helper. Optional so other senders / tests may
+   *  omit it; the tool reports it as unavailable when absent. */
+  recordMediaDescription?(
+    jid: string,
+    messageId: string,
+    description: string
+  ): { ok: boolean; reason?: string; wroteAsset: boolean; wroteNote: boolean }
   /** Newest image a tool returned during this chat's turns, saved to disk. */
   lastCapturedImage?(jid: string): Promise<string | null>
   findContacts(query: string): Array<{ jid: string; name: string }>
@@ -250,7 +262,17 @@ export function createMessagingTools(
    *  the agent just created — an exported whiteboard PNG, a generated chart) is
    *  looked up in that workspace's folder, matching where the file tools write.
    *  Optional so tests/other callers keep the cwd-relative behavior. */
-  resolveMediaRoot?: (ws?: WorkspaceId) => string
+  resolveMediaRoot?: (ws?: WorkspaceId) => string,
+  /** Optional: registered content hash (`ukg_assets.content_hash`, full-file
+   *  SHA-256 from Item 2) for a local file about to be sent, looked up by its
+   *  absolute path. When the lookup returns a hash, the pre-send validation
+   *  refuses a file whose bytes no longer match it; when it returns null (not
+   *  a Codexa-stored asset) or is absent, the hash check is skipped and the
+   *  other checks (existence / scope / type / size) still run. Wired in
+   *  production (`createBackend` passes
+   *  `WhatsAppBridge.lookupAssetHash`, an ingestion lookup by `storage_ref`
+   *  — see `UnifiedSourceRepository.assetByStorageRef`). */
+  lookupAssetHash?: (absPath: string) => Promise<string | null>
 ): Tool[] {
   const whatsappFindContact: Tool = {
     name: 'whatsapp_find_contact',
@@ -408,12 +430,15 @@ export function createMessagingTools(
       if (guard.error) return guard.error
       // For non-privileged WhatsApp calls, enforce that resolved local file paths stay inside
       // this contact's own perUserSubdir to prevent $HOME or cross-contact exfiltration.
+      // The same folder doubles as the pre-send validation's scope root below.
+      let allowedRoot: string | undefined
       if (wsOf(input) === 'whatsapp' && !privileged && guard.resolvedPath && resolveMediaRoot) {
         const sub = perUserSubdir('whatsapp', convOf(input))
         if (!sub) {
           return { text: 'Refused: no contact folder is bound to this WhatsApp turn.', isError: true }
         }
         const contactDir = path.join(resolveMediaRoot('whatsapp'), sub)
+        allowedRoot = contactDir
         if (!isInsideRoot(contactDir, guard.resolvedPath)) {
           return {
             text: `Refused: local file "${rawSource}" is outside this chat\u2019s folder and cannot be sent.`,
@@ -426,6 +451,39 @@ export function createMessagingTools(
       // the approved/validated one (TOCTOU / classification mismatch). Remote/data
       // sources (incl. captured screenshots) pass through unchanged.
       const sentSource = guard.resolvedPath ?? finalSource
+      // Pre-send validation (Item 5a): a local file or data: URL is checked
+      // BEFORE it leaves the device — exists, in scope, type matches the
+      // declared type by magic bytes (never the extension or label), within
+      // the size cap, and — when the caller can look it up — its full-file
+      // hash matches the registered asset. A failure is a refusal, never a
+      // silent send of the wrong file. Remote http(s) sources skip this (the
+      // bridge fetches + caps them); the firewall + scope checks above still
+      // apply. Owner-privileged turns pass no scope root here on purpose: an
+      // owner's file may legitimately live outside the WhatsApp root (e.g. the
+      // shared transfers dir) — the firewall is their boundary, not the chat
+      // folder — while a worker's scope root is its own chat folder.
+      if (guard.resolvedPath || /^data:/i.test(sentSource)) {
+        let expectedHash: string | null | undefined
+        if (guard.resolvedPath && lookupAssetHash) {
+          try {
+            expectedHash = await lookupAssetHash(sentSource)
+          } catch {
+            // A lookup failure must not block every send: the hash check is
+            // skipped and the other checks (existence / scope / type / size)
+            // still run. Best-effort by design — the lookup is wired to the
+            // ingestion store by storage_ref (see the parameter docs above),
+            // but a transient store failure degrades to "no registered hash".
+            expectedHash = undefined
+          }
+        }
+        const validation = await validateMediaForSend({
+          source: sentSource,
+          declaredType: type,
+          ...(allowedRoot ? { allowedRoot } : {}),
+          ...(expectedHash ? { expectedHash } : {})
+        })
+        if (!validation.ok) return { text: validation.reason, isError: true }
+      }
       const mediaTask = typeof input.__taskId === 'string' ? input.__taskId : ''
       const mediaKey = `media:${type}:${sentSource}:${opt(input.caption) ?? ''}`
       if (mediaTask && wa.relaySendDuplicate?.(mediaTask, jid, mediaKey)) {
@@ -621,6 +679,22 @@ export function createMessagingTools(
       } catch (err) {
         return { text: `WhatsApp send failed: ${msg(err)}`, isError: true }
       }
+    },
+    /**
+     * Observe-before-assert for `whatsapp_send_message`, mirroring
+     * `telegram_send_message`'s readBack exactly. "Sent" must be true in the
+     * system of record — WhatsApp's own delivery path. A message whose send
+     * returned false is waiting in the durable outbox, NOT delivered; the
+     * tool's success text says so ("queued and will send on reconnect"), and
+     * this gate converts that into a visible non-observed result so the agent
+     * cannot advance as if the message landed. Enqueued-but-not-delivered
+     * therefore fails the gate — which is the honest answer.
+     */
+    async readBack(_input, result) {
+      if (typeof result.text === 'string' && result.text.startsWith('WhatsApp is offline —')) {
+        return { observed: false, detail: 'message is queued in the durable outbox, not delivered to WhatsApp' }
+      }
+      return { observed: true }
     }
   }
 
@@ -861,6 +935,66 @@ export function createMessagingTools(
     }
   }
 
+  const whatsappRememberMediaDescription: Tool = {
+    name: 'remember_media_description',
+    description:
+      'Record what a WhatsApp photo, video, GIF, voice note or document in THIS chat actually shows or says, ' +
+      'in your own words, AFTER you have looked at it (the preview whatsapp_get_media attached, or an image ' +
+      'attached to this turn). It is saved as that media\u2019s caption plus a media_description memory for this ' +
+      'chat, so you (and the owner) can recall it later without re-fetching the file. Use the message id from ' +
+      'the history line ("[photo id=\u2026]"). Describe ONLY what you actually saw or heard \u2014 never guess, ' +
+      'never invent detail, never copy the reply text: if you did not look at the media, do not call this.',
+    workspaces: ['whatsapp'],
+    destructive: false,
+    parallelSafe: false,
+    timeoutMs: 5_000,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        message_id: { type: 'string', description: 'The WhatsApp message id of the media (from the history line).' },
+        description: {
+          type: 'string',
+          description: 'What the media shows or says, in your own words (what you saw or heard when you looked at it).'
+        },
+        media_kind: {
+          type: 'string',
+          enum: WA_MEDIA_TYPES,
+          description: 'Optional: what kind of media it is (image, video, gif, document, audio, voice, sticker). A label only; it does not change what is stored.'
+        }
+      },
+      required: ['message_id', 'description']
+    },
+    async run(input): Promise<ToolResult> {
+      if (!wa.recordMediaDescription) {
+        return { text: 'Recording media descriptions is not available on this connection.', isError: true }
+      }
+      // Chat-scoped by construction: the JID always comes from the calling
+      // conversation (`__conversationId`), never from an argument, so a worker
+      // can only describe media in its own chat — there is no `to` to aim at
+      // another chat, and a wrong message_id can at worst file a note against
+      // an asset id in this chat (the helper's note-only path), never leak
+      // into another chat's scope.
+      const chat = convOf(input)
+      if (!chat) return { text: 'Record a media description from inside a WhatsApp chat.', isError: true }
+      const messageId = opt(input.message_id)
+      if (!messageId) return { text: 'Pass the `message_id` of the media message.', isError: true }
+      const description = String(input.description ?? '').trim()
+      if (!description) return { text: 'Provide a `description` of what the media shows or says.', isError: true }
+      const res = wa.recordMediaDescription(chat, messageId, description)
+      if (!res.ok) return { text: `Could not record the description: ${res.reason ?? 'unknown reason'}`, isError: true }
+      const kind =
+        typeof input.media_kind === 'string' && WA_MEDIA_TYPES.includes(input.media_kind as WaMediaType)
+          ? ` ${input.media_kind}`
+          : ''
+      return {
+        text:
+          `Recorded a description of${kind} message ${messageId} in this chat.` +
+          (res.wroteAsset ? ' Saved as the media\u2019s caption.' : ' No media file is stored for it yet \u2014 kept as a memory note only.') +
+          (res.wroteNote ? ' Filed as a media_description memory for this chat.' : '')
+      }
+    }
+  }
+
   return [
     whatsappFindContact,
     whatsappGroupInfo,
@@ -869,6 +1003,7 @@ export function createMessagingTools(
     whatsappSendStatus,
     whatsappReact,
     whatsappGetMedia,
+    whatsappRememberMediaDescription,
     telegramSendMessage,
     telegramSendMedia
   ]

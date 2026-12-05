@@ -867,6 +867,20 @@ export class KnowledgeRepository {
     return { nodes: total, edges: edgeRow?.n ?? 0, byType }
   }
 
+  /**
+   * Exact count of live nodes in ONE scope — the per-chat knowledge count the
+   * WhatsApp Memory panel shows (`whatsapp#<jid>`). A plain COUNT(*) on the
+   * existing table, no new store: `graph()` cannot answer this (it ignores
+   * `scopes` and caps at 500) and `retrieve()` caps at 60 and excludes
+   * structural nodes. Invalidated (superseded) nodes do not count.
+   */
+  countForScope(scope: string): number {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS n FROM kg_nodes WHERE invalidated_at IS NULL AND scope = ?`)
+      .get(scope) as { n?: number } | undefined
+    return Number(row?.n ?? 0)
+  }
+
   /** Scope- + privacy-filtered live nodes for the agent context block. When
    *  `types` is given, filter to those node types IN SQL — otherwise high-churn
    *  structural nodes (file/tool/session, reinforced on every tool call) crowd

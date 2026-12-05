@@ -12,6 +12,8 @@ import { TEAM_WORKSPACES, type TeamService } from './TeamService'
 
 const str = (v: unknown): string => (typeof v === 'string' ? v : '')
 const strList = (v: unknown): string[] => parseStringArray(v)
+/** Positive-integer launch number, or undefined when absent / not a number (launch validation refuses bad values it receives as numbers). */
+const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? Math.floor(v) : undefined)
 
 /**
  * The orchestrator's `spawn_subagents` + `launch_collaborative_team` + lead coordination tools
@@ -33,7 +35,10 @@ export function createTeamTools(teams: TeamService): Tool[] {
         'You will receive progress reports as agents finish (or when they need your help). ' +
         'Give each agent a complete task, a role, and the project paths it OWNS (e.g. "src/api/**", "src/ui/Login.tsx"). ' +
         'No two agents may own the same path; unowned paths stay yours. The tool writes TASKS.md and FILE_OWNERSHIP.md, ' +
-        'gives each agent a private folder and shared board, enforces ownership on every write, and records changes by agent.',
+        'gives each agent a private folder and shared board, enforces ownership on every write, and records changes by agent. ' +
+        'For each agent, also state the structured done criteria: acceptance (what "done" looks like), verify_command ' +
+        '(the build/test/lint command that proves it), and files (the files it is expected to touch). ' +
+        'acceptance and verify_command are REQUIRED for code-workspace teams (the launch is refused without them) and recommended everywhere — a brief without them has no definition of done.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -57,6 +62,34 @@ export function createTeamTools(teams: TeamService): Tool[] {
               'When true, block until all subagents finish and return their full report. ' +
               'When false (default), launch in the background and continue working simultaneously.'
           },
+          allow_unscoped_writes: {
+            type: 'boolean',
+            description:
+              'Explicit opt-in (default false): when true, members may write ANY project file even though the team ' +
+              'declared no ownership. Leave false unless the team genuinely needs unscoped writes — with it off, a team ' +
+              'whose members own no files is read-only on the project (members can still write their private/team folders, ' +
+              'and gain single files via team_declare).'
+          },
+          team_token_budget: {
+            type: 'number',
+            description:
+              'Team token budget (whole team, summed across ALL member attempts — never reset by resume). ' +
+              'Default: 2,000,000 tokens per member attempt, scaled by team size, capped at 16,000,000. ' +
+              'At 80% the lead is warned; at 100% the running member is stopped and no new member starts.'
+          },
+          team_step_budget: {
+            type: 'number',
+            description:
+              'Team step budget (whole team, tool-call steps summed across ALL member attempts — never reset by resume). ' +
+              'Default: 500 steps per member attempt, scaled by team size, capped at 4,000. Same 80% warning / 100% stop as the token budget.'
+          },
+          member_idle_timeout_minutes: {
+            type: 'number',
+            description:
+              'Watchdog idle timeout in minutes (default 15, 1–240). A running member with no tool call and no ' +
+              'team_update / board activity for this long is marked blocked and the lead is notified; in Collaborative ' +
+              'Mode the phase may then advance past it. Its partial work is kept and it can be resumed.'
+          },
           agents: {
             type: 'array',
             minItems: 1,
@@ -67,6 +100,9 @@ export function createTeamTools(teams: TeamService): Tool[] {
                 name: { type: 'string', description: 'Short unique name, e.g. "api-builder".' },
                 role: { type: 'string', description: 'One line, e.g. "Backend: REST endpoints".' },
                 task: { type: 'string', description: 'The complete brief: what to do, constraints, what done looks like.' },
+                acceptance: { type: 'string', description: 'Structured done criteria: what "done" looks like for this agent, as checkable statements. Required for code-workspace teams.' },
+                verify_command: { type: 'string', description: 'Command to run to verify the work, e.g. "npm run build && npm test" or "pytest tests/test_auth.py". Required for code-workspace teams.' },
+                files: { type: 'array', items: { type: 'string' }, description: 'Project-relative files this agent is expected to touch.' },
                 owns: { type: 'array', items: { type: 'string' }, description: 'Project-relative paths/folders this agent may modify.' },
                 depends_on: { type: 'array', items: { type: 'string' }, description: 'Names of agents that must finish first.' }
               },
@@ -101,10 +137,17 @@ export function createTeamTools(teams: TeamService): Tool[] {
                   ? 'worktree'
                   : 'shared',
             wait: input.wait === true,
+            allowUnscopedWrites: input.allow_unscoped_writes === true,
+            teamTokenBudget: num(input.team_token_budget),
+            teamStepBudget: num(input.team_step_budget),
+            memberIdleTimeoutMinutes: num(input.member_idle_timeout_minutes),
             agents: agents.map((a) => ({
               name: str(a.name),
               role: str(a.role),
               task: str(a.task),
+              acceptance: str(a.acceptance),
+              verifyCommand: str(a.verify_command ?? a.verifyCommand),
+              files: strList(a.files),
               owns: strList(a.owns),
               dependsOn: strList(a.depends_on ?? a.dependsOn)
             }))
@@ -137,6 +180,33 @@ export function createTeamTools(teams: TeamService): Tool[] {
           wait: {
             type: 'boolean',
             description: 'When true, wait until all 10 collaborative phases complete and return the verified summary.'
+          },
+          allow_unscoped_writes: {
+            type: 'boolean',
+            description:
+              'Explicit opt-in (default false): when true, members may write ANY project file even though the team ' +
+              'declared no ownership. Collaborative teams always partition the repo into owned areas, so this is ' +
+              'normally inert here — it only matters if a team ends up with no ownership at all.'
+          },
+          team_token_budget: {
+            type: 'number',
+            description:
+              'Team token budget (whole team, summed across ALL member attempts — never reset by resume). ' +
+              'Default: 2,000,000 tokens per member attempt, scaled by team size, capped at 16,000,000. ' +
+              'At 80% the lead is warned; at 100% the running member is stopped and no new member starts.'
+          },
+          team_step_budget: {
+            type: 'number',
+            description:
+              'Team step budget (whole team, tool-call steps summed across ALL member attempts — never reset by resume). ' +
+              'Default: 500 steps per member attempt, scaled by team size, capped at 4,000. Same 80% warning / 100% stop as the token budget.'
+          },
+          member_idle_timeout_minutes: {
+            type: 'number',
+            description:
+              'Watchdog idle timeout in minutes (default 15, 1–240). A running member with no tool call and no ' +
+              'team_update / board activity for this long is marked blocked and the lead is notified; the phase ' +
+              'may then advance past it. Its partial work is kept and it can be resumed.'
           },
           areas: {
             type: 'array',
@@ -171,6 +241,10 @@ export function createTeamTools(teams: TeamService): Tool[] {
             mode: 'collaborative',
             isolation: input.isolation === 'shared' ? 'shared' : 'worktree',
             wait: input.wait === true,
+            allowUnscopedWrites: input.allow_unscoped_writes === true,
+            teamTokenBudget: num(input.team_token_budget),
+            teamStepBudget: num(input.team_step_budget),
+            memberIdleTimeoutMinutes: num(input.member_idle_timeout_minutes),
             agents: areas.map((a) => ({
               name: str(a.name),
               role: str(a.role),
@@ -258,6 +332,52 @@ export function createTeamTools(teams: TeamService): Tool[] {
       }
     },
     {
+      name: 'team_approve_declaration',
+      description:
+        'Lead orchestrator only. Approve a PENDING cross-file declaration (listed by check_subagents with its id): ' +
+        'grants that ONE file to the declaring subagent, who is told on the board and may then edit it. ' +
+        'Use for declarations that went pending because the file is a shared hot file or is owned by a member who is currently running.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          declaration_id: { type: 'string', description: 'The pending declaration id from check_subagents.' },
+          team_id: { type: 'string', description: 'Specific team id (optional; omit when only one team is active).' },
+          note: { type: 'string', description: 'Optional note for the declaring agent.' }
+        },
+        required: ['declaration_id']
+      },
+      workspaces,
+      destructive: false,
+      async run(input) {
+        return {
+          text: teams.decideDeclaration(str(input.__scope), str(input.declaration_id), true, str(input.note) || undefined, str(input.team_id) || undefined)
+        }
+      }
+    },
+    {
+      name: 'team_reject_declaration',
+      description:
+        'Lead orchestrator only. Deny a PENDING cross-file declaration (listed by check_subagents with its id): ' +
+        'the file stays restricted and the declaring subagent is told on the board why, so it records what needs to ' +
+        'change instead of editing it.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          declaration_id: { type: 'string', description: 'The pending declaration id from check_subagents.' },
+          team_id: { type: 'string', description: 'Specific team id (optional; omit when only one team is active).' },
+          note: { type: 'string', description: 'Why the declaration is denied (shown to the declaring agent).' }
+        },
+        required: ['declaration_id']
+      },
+      workspaces,
+      destructive: false,
+      async run(input) {
+        return {
+          text: teams.decideDeclaration(str(input.__scope), str(input.declaration_id), false, str(input.note) || undefined, str(input.team_id) || undefined)
+        }
+      }
+    },
+    {
       name: 'team_update',
       description:
         'Subagent only. Report your stage and progress to the team (shown live in TASKS.md and the Agent Territory). ' +
@@ -314,7 +434,10 @@ export function createTeamTools(teams: TeamService): Tool[] {
       description:
         'Subagent only. REQUIRED before editing a file another agent owns: declare the path, the lines you will ' +
         'change and why. The owner is notified, the edit is recorded under your name in FILE_OWNERSHIP.md, and the ' +
-        'file becomes writable for you.',
+        'file becomes writable for you — UNLESS the file is a shared hot file (package.json, tsconfig.json, ' +
+        'src/shared/ipc.ts, …) or is owned by a teammate who is currently running: then the declaration stays ' +
+        'PENDING and you must wait for the lead to approve it with team_approve_declaration (you will be told on ' +
+        'the board). Do not edit a pending file.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -444,7 +567,9 @@ export function createTeamTools(teams: TeamService): Tool[] {
       async run(input) {
         return {
           text: teams.collabReviewPlan(str(input.__taskId), {
-            vote: (str(input.vote).toUpperCase() || 'ACK') as CollabReviewVote,
+            // No default: TeamService refuses an invalid/missing vote rather
+            // than recording an ACK the worker never gave (F4).
+            vote: str(input.vote).toUpperCase() as CollabReviewVote,
             summary: str(input.summary),
             filesChecked: strList(input.files_checked ?? input.filesChecked)
           })

@@ -120,7 +120,9 @@ const TEAM_TOOLS: ReadonlySet<string> = new Set([
   'check_subagents',
   'message_subagents',
   'resume_subagents',
-  'stop_subagents'
+  'stop_subagents',
+  'team_approve_declaration',
+  'team_reject_declaration'
 ])
 
 /**
@@ -232,10 +234,26 @@ const ENGINE_GROUP_SERVERS: ReadonlyMap<string, LazyGroupId> = new Map([
 ])
 
 /**
+ * Engine MCP servers, by their sanitized id segment (see {@link mcpServerSegment}).
+ * Code Mode never puts these behind the tool index: they load through their own
+ * lazy groups (`browser` / `computer` / `video`) exactly as today, so the agent
+ * can start the driver/browser/studio and drive it without a `find_mcp_tools`
+ * round-trip. Shared with the Code Mode index renderer, which omits them.
+ */
+export const ENGINE_MCP_SERVERS: ReadonlySet<string> = new Set(ENGINE_GROUP_SERVERS.keys())
+
+/**
  * Whether a tool definition should be offered this turn, given the set of lazy
- * groups activated for the conversation. `activeGroups === undefined` means "no
- * gating" (the full catalog) — used by subagents/tests and any caller that has
- * not opted into lazy loading.
+ * groups activated for the conversation.
+ *
+ * `activeGroups === undefined` means "no gating" (the full catalog). It is
+ * kept ONLY for catalog ENUMERATION — callers that need the whole registered
+ * catalog to derive something else from it (the live capability manifest in
+ * `TaskSupervisor.promptFor`, the Code Mode tool index) — and for tests.
+ * NO production run offers tools with `undefined` anymore: the Orchestrator's
+ * `activeGroupsFor` always returns an explicit set (CORE-only baseline, the
+ * live-main set, or the voice defaults, unioned with whatever the conversation
+ * activated), so `undefined` can never again silently flood a run's catalog.
  *
  * `partitioned` names the MCP servers whose tools load BY DOMAIN (see
  * `MCP_DOMAIN_PARTITION_THRESHOLD`): for those servers a blanket `mcp` does NOT
@@ -252,6 +270,23 @@ export function toolVisibleForGroups(
   if (activeGroups === undefined) return true
   if (isWorkspaceCoreTool(name, workspace)) return true
   const mcpSel = mcpSelectorOf(name)
+  // SINGLE-TOOL selector (`mcp:<server>:<domain>:<tool>`, Code Mode): loads
+  // EXACTLY this one tool's schema — never the whole domain or server. Checked
+  // BEFORE the partitioned/engine rules below, so it also admits an engine
+  // tool (e.g. one cua-driver action) without its whole group, and a tool on a
+  // partitioned server without its whole domain. Comparison is case-insensitive:
+  // `normalizeGroups` lowercases selectors while registered tool names keep
+  // their server-supplied case. A blanket `mcp` never satisfies this check —
+  // that is the whole point of the single-tool form.
+  if (mcpSel) {
+    const single = mcpSingleToolOf(name)
+    if (single) {
+      const want = `mcp:${single.server}:${single.domain}:${single.tool}`.toLowerCase()
+      for (const g of activeGroups) {
+        if (g.toLowerCase() === want) return true
+      }
+    }
+  }
   const group = toolGroupOf(name)
   // A PARTITIONED server's tools are admitted ONLY by an explicit server or
   // domain selector — blanket `mcp` never floods them. Without a partition set
@@ -366,6 +401,26 @@ export function mcpSelectorOf(name: string): { server: string; domain: string } 
   return { server: m[1] as string, domain }
 }
 
+/**
+ * Parse a namespaced MCP tool name into server + domain + server-local tool
+ * name. Returns undefined for non-MCP names. The `tool` is the name the
+ * single-tool `load_tools` selector (`mcp:<server>:<domain>:<tool>`) addresses —
+ * the same segment `mcpSelectorOf` parses the server/domain from, so the
+ * selector and the gate can never disagree about which tool it names.
+ */
+export function mcpSingleToolOf(name: string): { server: string; domain: string; tool: string } | undefined {
+  const sel = mcpSelectorOf(name)
+  if (!sel) return undefined
+  const prefix = `mcp__${sel.server}__`
+  if (!name.startsWith(prefix)) return undefined
+  return { ...sel, tool: name.slice(prefix.length) }
+}
+
+/** Server-local tool name of a namespaced MCP tool (`mcp__<server>__<tool>`), or undefined. */
+export function mcpToolLocalName(name: string): string | undefined {
+  return mcpSingleToolOf(name)?.tool
+}
+
 /** Legacy rule: the prefix before the first underscore, lowercased. */
 function prefixDomainOf(tool: string): string {
   const us = tool.indexOf('_')
@@ -415,7 +470,10 @@ export function collectMcpSelectors(toolNames: Iterable<string>): string[] {
 
 /**
  * Normalize a caller-supplied list into the set of KNOWN lazy group ids PLUS
- * MCP domain selectors (`mcp:<server>` / `mcp:<server>:<domain>`).
+ * MCP selectors (`mcp:<server>` / `mcp:<server>:<domain>` /
+ * `mcp:<server>:<domain>:<tool>` — the last is Code Mode's single-tool load,
+ * which admits exactly one tool's schema). Unknown strings are dropped, so a
+ * typo'd group can never widen the catalog.
  */
 export function normalizeGroups(input: unknown): Array<LazyGroupId | string> {
   const raw = Array.isArray(input) ? input : typeof input === 'string' ? [input] : []
@@ -423,7 +481,7 @@ export function normalizeGroups(input: unknown): Array<LazyGroupId | string> {
   for (const g of raw) {
     const s = String(g).trim().toLowerCase()
     if (LAZY_GROUP_IDS.has(s)) seen.add(s)
-    else if (/^mcp:[a-z0-9_-]+(?::[a-z0-9-]+)?$/.test(s)) seen.add(s)
+    else if (/^mcp:[a-z0-9_-]+(?::[a-z0-9-]+(?::[a-z0-9_-]+)?)?$/.test(s)) seen.add(s)
   }
   return [...seen]
 }
@@ -448,7 +506,9 @@ function loadToolsDescription(groups: readonly LazyGroupId[]): string {
   return (
     'Activate tool groups for this conversation. Core tools (files, shell, search, web, memory, planning, ' +
     'skills, messaging) are always present; these load on demand and appear on your next step:\n' +
-    menu
+    menu +
+    '\nA single MCP tool can also be loaded on its own with "mcp:<server>:<domain>:<tool>" ' +
+    '(see find_mcp_tools for the exact selector) — it loads ONLY that tool, never the whole server.'
   )
 }
 
@@ -488,7 +548,7 @@ function loadToolsSchema(groups: readonly LazyGroupId[], mcpSelectors: readonly 
       groups: {
         type: 'array',
         items: { type: 'string', enum: [...groups, ...mcpSelectors] },
-        description: 'Group ids to activate, e.g. ["browser"]; "mcp:<server>" or "mcp:<server>:<domain>" for one MCP server.'
+        description: 'Group ids to activate, e.g. ["browser"]; "mcp:<server>" or "mcp:<server>:<domain>" for one MCP server; "mcp:<server>:<domain>:<tool>" loads exactly ONE tool (find its selector with find_mcp_tools).'
       }
     },
     required: ['groups']
@@ -520,8 +580,11 @@ export const MINIMAL_TOOL_NAMES: ReadonlySet<string> = new Set<string>([
 /**
  * The `load_tools` meta-tool. In the main agent the Orchestrator INTERCEPTS this
  * call (it owns the per-conversation active-group state), so this `run` is only
- * a fallback for contexts without interception — subagents, which already hold
- * the full catalog, so activating a group there is a no-op.
+ * a fallback for contexts without interception — it reports the groups as
+ * already available there rather than activating anything. Team members are
+ * ordinary gated runs (CORE-only at start, widened via `load_tools` through
+ * the Orchestrator like a typed turn), NOT full-catalog runs: activating a
+ * group for a member is real, never a no-op.
  */
 export function createToolLoaderTools(): Tool[] {
   const all = LAZY_GROUPS.map((g) => g.id)

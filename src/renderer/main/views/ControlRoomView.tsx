@@ -83,7 +83,7 @@ export function ControlRoomView() {
   return (
     <div className="cdx-cr">
       <header className="cdx-cr__head">
-        <div>
+        <div className="cdx-cr__head-text">
           <h1 className="cdx-cr__title">
             <Activity size={18} /> Control Room
           </h1>

@@ -33,6 +33,19 @@ const log = createLogger('transfer')
  * apply unchanged. A refusal surfaces as a thrown {@link TransferError} with the
  * firewall's reason, never a silent fallback.
  *
+ * CROSS-WORKSPACE FILE-SHARING RULE (Item 5c): a file may only move between
+ * scopes as a SCOPED COPY into the destination's own folder — never by handing
+ * a raw path across scopes. A raw path names a file the destination has no
+ * right to read (another chat's folder, the owner's private dir), and the
+ * receiving side's jail refuses it. Captures already follow this rule (they
+ * land in the shared transfers dir, a granted root, not a private folder);
+ * relay files are scoped by `WhatsAppBridge.assignWorkerTask`
+ * (`scopeRelayFiles` in `services/WhatsAppBridge.ts`): the bridge validates
+ * each relay file, copies it into the destination chat's folder with
+ * `scopeFileForChat`, and rewrites the instruction paths before the worker
+ * turn starts. A file that fails validation fails the whole assignment; the
+ * worker's jail remains the backstop for any raw path that still reaches it.
+ *
  * WHERE CAPTURES LIVE: `~/.codexa/transfers`, deliberately NOT under
  * `~/.config/codexa` — the PathValidator blocks its own data directory as a
  * credential store (and `isProtected` is checked BEFORE granted roots, so even a

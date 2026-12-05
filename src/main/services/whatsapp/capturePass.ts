@@ -20,6 +20,23 @@
  *   4. writing is idempotent across restarts (we hash {kind, text, evidence}
  *      to suppress duplicates).
  *   5. capture failure NEVER blocks or delays reply delivery.
+ *   6. a contact NAME is never staged from fact text — a "my name is …" fact
+ *      is still just a fact, and staging it as `name` would let a paraphrase
+ *      or a joke become the contact's recorded identity. A name is staged
+ *      only from an actually observed name; capture has no such source, so
+ *      there is no name branch here at all (`remember_contact`, owner-
+ *      reviewed, remains the path for a learned name).
+ *
+ * CANONICAL STORE RULE — memory book vs identity notes (dual write, deliberate)
+ *   The MEMORY BOOK is the canonical durable record for captured facts: it
+ *   carries chapters, confidence and provenance, and it is what the Learning
+ *   tab shows. The IDENTITY notes lane (`addMemory`, same scope + dedup key)
+ *   is a MIRROR kept because it is what the turn prompt re-injects
+ *   (IdentityService.contextFor / the contact dossier). Unifying to a single
+ *   write would drop either prompt re-injection or the book surface, so the
+ *   dual write stays — both writes share one dedup key so they cannot diverge
+ *   silently, and the staged "learned …" summary below is ONE row per scope
+ *   (replaced each turn), not one row per turn.
  */
 import { createHash } from 'node:crypto'
 import { createLogger, logEvent } from '@shared/logger'
@@ -221,6 +238,46 @@ function rememberDedup(
   const note = identity.addMemory(text, { scope, label: fullLabel })
   return { note, duplicate: false }
 }
+
+/**
+ * Best-effort collapse of the per-turn "learned …" staged summary into ONE
+ * row per scope: drop any earlier capture summary for this scope before the
+ * caller stages the new one. Only rows staged BY CAPTURE are touched —
+ * provenance `agent:capture:learned`, or the legacy `agent:turn:*` rows whose
+ * patch is a notes-only `learned …` summary — never owner- or tool-staged
+ * rows, and never the fact rows themselves (those live in the identity notes
+ * + memory book and are untouched here). A dropped summary loses nothing: it
+ * is a low-signal pointer ("learned fact, preference"), superseded by the new
+ * one. Duck-typed: the staged-write list/reject methods are optional on the
+ * identity service, so their absence degrades to the old one-row-per-turn
+ * behaviour instead of failing capture.
+ */
+function dropPriorLearnedSummary(identity: IIdentityService, scope: string): void {
+  const svc = identity as unknown as {
+    listStagedWrites?: (scope: string) => Array<{ id: string; patch: Record<string, unknown>; provenance: string }>
+    rejectStagedWrite?: (scope: string, id: string) => boolean
+  }
+  if (typeof svc.listStagedWrites !== 'function' || typeof svc.rejectStagedWrite !== 'function') return
+  let staged: Array<{ id: string; patch: Record<string, unknown>; provenance: string }> = []
+  try {
+    staged = svc.listStagedWrites(scope) ?? []
+  } catch {
+    return
+  }
+  for (const row of staged) {
+    const notes = row.patch?.notes
+    const isLearnedSummary = typeof notes === 'string' && notes.startsWith('learned ')
+    const fromCapture =
+      row.provenance === 'agent:capture:learned' ||
+      (typeof row.provenance === 'string' && row.provenance.startsWith('agent:turn:'))
+    if (!isLearnedSummary || !fromCapture) continue
+    try {
+      svc.rejectStagedWrite(scope, row.id)
+    } catch {
+      // Best-effort: a leftover summary row is noise, not a failure.
+    }
+  }
+}
 /** The caller can check this cheaply before doing any work. */
 export function shouldCapture(userLine: string, delivered: boolean): boolean {
   if (!delivered) return false
@@ -323,12 +380,19 @@ export async function captureFromTurn(input: CaptureInput): Promise<CaptureResul
   // deterministic capture pipeline.
   if (result.wrote > 0 && typeof (input.identity as unknown as { stageProfileWrite?: (scope: string, patch: Record<string, unknown>, provenance: string) => string }).stageProfileWrite === 'function') {
     try {
-      const observed = (input.existingProfile?.name?.trim()) ?? ''
       const stage = (input.identity as unknown as { stageProfileWrite: (scope: string, patch: Record<string, unknown>, provenance: string) => string }).stageProfileWrite.bind(input.identity)
       const summary = `learned ${result.factKinds.slice(0, 4).join(', ')}`
-      if (summary.length <= 200) stage(scope, { notes: summary }, `agent:turn:${input.waId ?? 'unknown'}`)
-      const head = (extracted.raw.facts ?? []).map((f) => (f.text ?? '').trim()).filter(Boolean).slice(0, 3).join(' / ')
-      if (head && !observed) stage(scope, { name: head.slice(0, 120) }, `agent:turn:${input.waId ?? 'unknown'}`)
+      if (summary.length <= 200) {
+        // ONE summary row per scope: drop the previous turn's before staging
+        // this one (see dropPriorLearnedSummary). Stable provenance so the
+        // row is recognisable as capture's own.
+        dropPriorLearnedSummary(input.identity, scope)
+        stage(scope, { notes: summary }, 'agent:capture:learned')
+      }
+      // No name branch: a contact NAME is never staged from fact text (hard
+      // rule 6 above). Capture has no actually-observed name source, so
+      // nothing here stages `name`; `remember_contact` (owner-reviewed)
+      // remains the path for a learned name.
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       log.warn('whatsapp capture staged-profile patch failed', msg)

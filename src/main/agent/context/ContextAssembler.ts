@@ -30,6 +30,7 @@ import {
 import { isTrivialTurn } from './triviality'
 import { clampCalibration } from './contextLedger'
 import { isExplicitSkillBlock } from '../../marketplace/skillIndex'
+import type { LazyGroupId } from '../tools/toolGroups'
 import { embedQueryWithin, QUERY_EMBED_DEADLINE_MS } from '../../memory/embedding/embedWithin'
 import {
   MAIN_AGENT_ID,
@@ -455,6 +456,21 @@ export interface ContextAssemblyInput {
   teamBlock?: string
   /** True when the Code workspace is running in Collaborative Mode. */
   collabMode?: boolean
+  /**
+   * True when this run is in Code Mode (code workspace, owner-enabled). The
+   * assembler renders the compact MCP tool index (via `getMcpToolIndex`) as a
+   * guaranteed volatile block and passes the flag to `composeSystemPrompt`
+   * for the CODE_MODE prompt line. Absent ⇒ off (prior behaviour).
+   */
+  codeMode?: boolean
+  /**
+   * Lazy tool groups this workspace can actually load (Orchestrator:
+   * `groupsPresent` over the workspace's catalog enumeration — the same set
+   * the `load_tools` menu is built from). Passed to `composeSystemPrompt`
+   * so the prompt's group list is filtered to exactly these. Absent ⇒ the
+   * prompt lists all groups (prior behaviour).
+   */
+  lazyGroups?: LazyGroupId[]
   /** A team member's own private folder + its team's shared folder (overrides the session defaults). */
   agentDirs?: { privateDir: string; sharedDir: string }
   signal: AbortSignal
@@ -492,6 +508,13 @@ export interface ContextAssemblerDeps {
    * concatenate skills in install order.
    */
   getSkillContext?: (workspace: WorkspaceId, prompt: string) => string
+  /**
+   * Code Mode's compact MCP tool index for a workspace (one line per tool,
+   * rendered from the registry — see `mcpToolIndex.ts`). Called only on Code
+   * Mode runs; the Orchestrator supplies it from the tool registry with a
+   * surface-hash cache. Absent ⇒ no index block (prior behaviour).
+   */
+  getMcpToolIndex?: (workspace: WorkspaceId, prompt: string) => string
   /** Tier-4 procedural memory: supplies the "saved procedures you can run"
    *  discovery block (owner workspaces only). */
   getRecipeContext?: (workspace: WorkspaceId) => string
@@ -719,7 +742,9 @@ export class ContextAssembler {
         agentSharedDir,
         ...(input.live ? { live: input.live } : {}),
         ...(input.teamBlock ? { teamBlock: input.teamBlock } : {}),
-        ...(input.collabMode ? { collabMode: true } : {})
+        ...(input.collabMode ? { collabMode: true } : {}),
+        ...(input.codeMode ? { codeMode: true } : {}),
+        ...(input.lazyGroups ? { lazyGroups: input.lazyGroups } : {})
       }).stable
     )
     const blockBudgetSum = this.deps.getVolatileBlockBudgetSum?.() ?? 0
@@ -782,6 +807,13 @@ export class ContextAssembler {
     const experienceBlock = skipHeavyOwnerRecall ? '' : (this.deps.episodes?.experienceFor(memKey, effectiveWs, prompt, queryVector) ?? '')
     const recipeBlock =
       skipHeavyOwnerRecall || externalSurface ? '' : (this.deps.getRecipeContext?.(effectiveWs) ?? '')
+    // Code Mode index: the blanket MCP catalog's replacement. Skipped on
+    // trivial turns (core-only tools, like the skill block) and for team
+    // subagents (lean stack, no MCP index) — exactly the turns that do not
+    // need it. `getMcpToolIndex` is registry-derived, so it can never name a
+    // tool this workspace cannot call.
+    const mcpIndexBlock =
+      input.codeMode && !skipHeavyOwnerRecall ? (this.deps.getMcpToolIndex?.(effectiveWs, prompt) ?? '') : ''
 
     // Out-of-jail remembered paths: identity/knowledge memory often names an
     // ABSOLUTE path outside this workspace's relative base (e.g. a notebook the
@@ -816,7 +848,12 @@ export class ContextAssembler {
         { kind: 'profile', text: profileBlock },
         { kind: 'skill', text: skillBlock, guaranteed: isExplicitSkillBlock(skillBlock) },
         { kind: 'experience', text: experienceBlock },
-        { kind: 'recipe', text: recipeBlock }
+        { kind: 'recipe', text: recipeBlock },
+        // Code Mode index: GUARANTEED when present — it replaces the blanket
+        // MCP schemas, so dropping it for budget would leave the run with
+        // neither the index nor the tools. Bounded at the source
+        // (MCP_INDEX_MAX_CHARS), so guaranteeing it cannot bloat the prompt.
+        { kind: 'mcpindex', text: mcpIndexBlock, guaranteed: mcpIndexBlock.trim().length > 0 }
       ]
       const candidates: VolatileBlock[] = reserveDigest
         ? others
@@ -869,7 +906,10 @@ export class ContextAssembler {
         compact: compactPrompt,
         ...(input.live ? { live: input.live } : {}),
         ...(input.teamBlock ? { teamBlock: input.teamBlock } : {}),
-        ...(input.collabMode ? { collabMode: true } : {})
+        ...(input.collabMode ? { collabMode: true } : {}),
+        ...(input.codeMode ? { codeMode: true } : {}),
+        ...(input.lazyGroups ? { lazyGroups: input.lazyGroups } : {}),
+        mcpIndexBlock: admitted.has('mcpindex') ? mcpIndexBlock : ''
       })
       // Stable + volatile as separate system messages so only the stable prefix
       // carries the provider's prompt-cache breakpoint.
@@ -888,6 +928,7 @@ export class ContextAssembler {
         skill: skillBlock,
         experience: experienceBlock,
         recipe: recipeBlock,
+        mcpindex: mcpIndexBlock,
         digest
       }
       const memoryBlocks = [...admitted]
@@ -905,7 +946,8 @@ export class ContextAssembler {
         (admitted.has('knowledge') ? tk(knowledgeBlock) : 0) +
         (admitted.has('profile') ? tk(profileBlock) : 0) +
         (admitted.has('experience') ? tk(experienceBlock) : 0) +
-        (admitted.has('recipe') ? tk(recipeBlock) : 0)
+        (admitted.has('recipe') ? tk(recipeBlock) : 0) +
+        (admitted.has('mcpindex') ? tk(mcpIndexBlock) : 0)
       return {
         systemMessages,
         // The SAME estimator the wire estimate and the calibration use.
@@ -981,7 +1023,10 @@ export class ContextAssembler {
     // mechanical digest while the real one landed a turn later). Bounded by
     // COMPACTION_SUMMARY_TIMEOUT_MS; any failure is lossless — the deterministic
     // digest is already folded in and simply stays. Voice defers the summary to
-    // the Orchestrator (detached): a spoken reply is judged on latency.
+    // the Orchestrator (detached): a spoken reply is judged on latency. A
+    // non-privileged WhatsApp turn defers for the same reason — a compacting
+    // WhatsApp turn must never stall up to 90s awaiting the in-seam summary
+    // while the contact waits (see the `whatsappDeferred` branch below).
     let compaction: AssembledContext['compaction']
     // History size after the seam when a cycle RAN — even one that could not shed
     // anything (every remaining turn is recent and large). That case is exactly
@@ -995,7 +1040,16 @@ export class ContextAssembler {
         compaction = { ...result, reason }
         const evictedTurns = result.evicted ?? []
         const llmOn = input.llmCompaction !== false && evictedTurns.length > 0
-        if (llmOn && voiceTurn) {
+        // DEFERRED SUMMARY — voice AND non-privileged WhatsApp. A spoken reply
+        // is judged on latency; a WhatsApp turn is judged the same way by the
+        // contact waiting on it. Either way the deterministic digest is applied
+        // immediately and the LLM summary runs detached in the Orchestrator,
+        // picked up by the next turn via the generation guard (see
+        // `reportCompaction`); the turn itself never stalls awaiting it. The
+        // owner-privileged wa-master is an owner turn and keeps the awaited
+        // in-seam summary.
+        const whatsappDeferred = workspace === 'whatsapp' && !ownerPrivileged
+        if (llmOn && (voiceTurn || whatsappDeferred)) {
           compaction.summaryDeferred = true
         } else if (llmOn) {
           const outcome = await this.summarizeBounded(
@@ -1037,6 +1091,19 @@ export class ContextAssembler {
     // calibrated whole-context axis as everything else (it used to compare the
     // history alone against 90% of the RAW window). Only when the window is
     // registry-derived AND a cycle actually ran.
+    // WHATSAPP IS DELIBERATELY EXCLUDED FROM THIS PROMPT — it is NOT an
+    // oversight. WhatsApp has no manual session management by design (the
+    // owner asked for none): a contact cannot be asked to "start a fresh
+    // session", and the surface must never stall on one. AUTO-COMPACTION IS
+    // WHATSAPP'S SESSION MANAGEMENT — the 85%/10% seam folds the thread
+    // whenever it fills, and since the deferred-summary change above the
+    // compaction itself no longer stalls the turn, so there is no user-visible
+    // moment a fresh-session nudge could even attach to. A WhatsApp thread
+    // that still sits over the hard line after compacting keeps working on the
+    // compacted context (the digest carries it) instead of prompting a reset
+    // nobody on that surface can perform. The owner-privileged wa-master is
+    // not a single-session channel either — it is an owner turn on the master
+    // console, and the owner manages its sessions from there.
     const singleSessionChannel = voiceTurn || workspace === 'telegram'
     const shouldPromptNewSession =
       singleSessionChannel &&

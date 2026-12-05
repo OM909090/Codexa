@@ -3,8 +3,8 @@
   flex-direction: column;
   justify-content: space-between;
   padding: 10px 0 10px;
-  border-right: 1px solid rgba(255, 255, 255, 0.06);
-  background: rgba(13, 13, 19, 0.92);
+  border-right: 1px solid var(--cdx-border-subtle);
+  background: var(--cdx-glass-bg-strong);
   z-index: var(--cdx-z-raised);
 }
 .cdx-rail__list { display: flex; flex-direction: column; gap: 2px; }
@@ -24,8 +24,8 @@
   border-radius: 10px;
   transition: color 160ms ease, background 160ms ease;
 }
-.cdx-rail__item:hover { color: var(--cdx-text-primary); background: rgba(255, 255, 255, 0.05); }
-.cdx-rail__item--active { color: var(--cdx-accent-300, #c4b5fd); background: rgba(167, 139, 250, 0.14); }
+.cdx-rail__item:hover { color: var(--cdx-text-primary); background: var(--cdx-interactive-hover); }
+.cdx-rail__item--active { color: var(--cdx-accent-300, #c4b5fd); background: var(--cdx-accent-secondary-soft); }
 .cdx-rail__item--active::before {
   content: '';
   position: absolute;

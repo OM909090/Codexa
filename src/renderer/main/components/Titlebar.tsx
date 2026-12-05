@@ -3,6 +3,7 @@ import { codexa } from '../lib/api'
 import { Tooltip } from './Tooltip'
 import { NotificationBell } from './NotificationBell'
 import { CodexaMark } from './WorkspaceIcons'
+import { formatShortcutById } from '../lib/shortcuts'
 import './Titlebar.css'
 
 interface TitlebarProps {
@@ -29,15 +30,15 @@ export function Titlebar({ title, onOpenPalette }: TitlebarProps) {
       <div className="cdx-titlebar__spacer" />
 
       <div className="cdx-titlebar__controls">
-        <Tooltip label="Command palette" shortcut="⌘K">
+        <Tooltip label="Command palette" shortcut={formatShortcutById('palette')}>
           <button
             type="button"
             className="cdx-titlebar__cmd"
             onClick={onOpenPalette}
-            aria-label="Open command palette (⌘K)"
+            aria-label={`Open command palette (${formatShortcutById('palette')})`}
           >
             <Command size={13} />
-            <kbd>⌘K</kbd>
+            <kbd>{formatShortcutById('palette')}</kbd>
           </button>
         </Tooltip>
         <NotificationBell />
