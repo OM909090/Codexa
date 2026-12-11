@@ -33,6 +33,7 @@ export type SidebarView =
 export type WorkspaceTab =
   | { kind: 'file'; path: string }
   | { kind: 'diff'; path: string }
+  | { kind: 'render' }
   | { kind: 'browser' }
   | { kind: 'whiteboard' }
   | { kind: 'git' }
@@ -146,7 +147,7 @@ function parseCursor(v: unknown): { line: number; column: number } | undefined {
   if (line <= 0) return undefined
   return { line, column }
 }
-const TAB_KINDS = new Set<WorkspaceTab['kind']>(['file', 'diff', 'browser', 'whiteboard', 'git', 'files'])
+const TAB_KINDS = new Set<WorkspaceTab['kind']>(['file', 'diff', 'render', 'browser', 'whiteboard', 'git', 'files'])
 function parseTab(v: unknown): WorkspaceTab['kind'] {
   return typeof v === 'string' && TAB_KINDS.has(v as WorkspaceTab['kind']) ? (v as WorkspaceTab['kind']) : 'file'
 }

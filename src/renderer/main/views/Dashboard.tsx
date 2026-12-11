@@ -33,9 +33,7 @@ import { useAgentStream } from '../hooks/useAgentStream'
 import { useStickToBottom } from '../hooks/useStickToBottom'
 import { deriveAgentActivity } from '../lib/agentActivity'
 import { useProviderControls } from '../hooks/useProviderControls'
-import { useAgentControl } from '../hooks/useAgentControl'
-import { useFileTabs } from '../hooks/useFileTabs'
-import { useRenderArtifacts } from '../hooks/useRenderArtifacts'
+import { useWorkspaceRenderDock } from '../hooks/useWorkspaceRenderDock'
 import { useEpisodes } from '../hooks/useEpisodes'
 import { useAgentComm } from '../hooks/useAgentComm'
 import { useWorkspaceFiles } from '../hooks/useWorkspaceFiles'
@@ -115,10 +113,8 @@ export function Dashboard({ onSessionActivity, sessionMeta: sessionMetaProp = {}
   const episodes = useEpisodes(undefined, 8)
   const network = useAgentComm(20)
   const wsFiles = useWorkspaceFiles('assistant')
-  const browserCtrl = useAgentControl('assistant', 'browser')
-  const fileTabs = useFileTabs('assistant')
-  const artifacts = useRenderArtifacts('assistant')
-  const whiteboardCtrl = useAgentControl('assistant', 'whiteboard')
+  const renderDock = useWorkspaceRenderDock('assistant')
+  const { browser: browserCtrl, whiteboard: whiteboardCtrl, fileTabs, artifacts } = renderDock
   const [sessions, setSessions] = useState<SessionEntry[]>([])
   const [sessionQuery, setSessionQuery] = useState('')
   // Debounced query (200ms) so every keystroke does not re-filter + re-index.
@@ -170,36 +166,19 @@ export function Dashboard({ onSessionActivity, sessionMeta: sessionMetaProp = {}
   }, [])
   const territory = useTerritoryDock('assistant', revealDock)
 
-  // Auto-reveal the right dock when the AGENT opens a surface for the owner to see
-  // (a file, a live artifact/document, the browser, the whiteboard).
-  //
-  // Disclosure, not mere presence. The dock re-opens only when a NEW surface appears
-  // (count goes up, or a browser/whiteboard transitions false→true). A list that
-  // MERELY remains non-empty — the user just closed the dock while files are staged —
-  // does NOT re-open it on every render. That is the difference between
-  // "the agent is showing you something" (reveal it) and
-  // "there happens to be something in the dock" (leave it closed).
-  const prevSurfaces = useRef({ files: 0, artifacts: 0, browser: false, whiteboard: false })
+  // Auto-reveal the dedicated render dock whenever ANY surface activates or is
+  // re-triggered (live render_document artifact, opened/re-previewed file,
+  // browser, whiteboard) — identical behavior across all workspaces.
+  const lastRenderNonceRef = useRef<number>(renderDock.focusTarget?.nonce ?? 0)
   useEffect(() => {
-    const cur = {
-      files: fileTabs.files.length,
-      artifacts: artifacts.artifacts.length,
-      browser: browserCtrl.active,
-      whiteboard: whiteboardCtrl.active
-    }
-    const prev = prevSurfaces.current
-    const appeared =
-      cur.files > prev.files ||
-      cur.artifacts > prev.artifacts ||
-      (cur.browser && !prev.browser) ||
-      (cur.whiteboard && !prev.whiteboard)
-    prevSurfaces.current = cur
-    if (appeared) {
+    const target = renderDock.focusTarget
+    if (target && target.nonce > lastRenderNonceRef.current) {
+      lastRenderNonceRef.current = target.nonce
       setRightPanelOpen(true)
       setUserOpenedDock(true)
       setDockView('dock')
     }
-  }, [fileTabs.files.length, artifacts.artifacts.length, browserCtrl.active, whiteboardCtrl.active])
+  }, [renderDock.focusTarget])
 
   // Fetch / refresh welcome greeting from the assistant + Google Calendar.
   // The backend hits the real Calendar REST API via refresh-token; first call
@@ -479,14 +458,9 @@ export function Dashboard({ onSessionActivity, sessionMeta: sessionMetaProp = {}
   const busy = runningTask !== undefined
   const activity = deriveAgentActivity(runningTask)
 
-  // Only open right side when user explicitly asks for it or activates browser/whiteboard
+  // Only open right side when user explicitly asks for it or activates a render surface
   const isRightVisible = rightPanelOpen || browserCtrl.active || whiteboardCtrl.active || userOpenedDock
-  const hasDockSurface =
-    territory.isOpen ||
-    browserCtrl.active ||
-    whiteboardCtrl.active ||
-    fileTabs.files.length > 0 ||
-    artifacts.artifacts.length > 0
+  const hasDockSurface = territory.isOpen || renderDock.hasSurface
   const showDock = dockView === 'dock' && hasDockSurface
 
   return (
@@ -779,6 +753,7 @@ export function Dashboard({ onSessionActivity, sessionMeta: sessionMetaProp = {}
               leadingTabs={territory.leadingTabs}
               focusLeading={territory.focusLeading}
               onCloseLeading={() => territory.closeTerritory()}
+              focusTarget={renderDock.focusTarget}
             />
           ) : (
           <aside className="cdx-dash__secondary">

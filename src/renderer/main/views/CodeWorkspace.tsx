@@ -31,7 +31,8 @@ import {
   ChevronRight,
   XCircle,
   AlertTriangle,
-  ArrowLeft
+  ArrowLeft,
+  Sparkles
 } from 'lucide-react'
 import type { ChatAttachment, RevertResult, SessionEntry } from '@shared/ipc'
 import type { GitAheadBehind, GitBranches, GitWorktreeInfo } from '@shared/gitTypes'
@@ -43,20 +44,17 @@ import { useAgentStream } from '../hooks/useAgentStream'
 import { deriveAgentActivity } from '../lib/agentActivity'
 import { useStickToBottom } from '../hooks/useStickToBottom'
 import { useProviderControls } from '../hooks/useProviderControls'
-import { useAgentControl } from '../hooks/useAgentControl'
-import { useFileView } from '../hooks/useFileView'
-import { FileViewerPane } from './FileViewerPane'
+import { useWorkspaceRenderDock } from '../hooks/useWorkspaceRenderDock'
+import { RenderDock } from './RenderDock'
 import { Explorer, type ExplorerHandle } from '../components/Explorer/Explorer'
 import { MediaPreview } from '../components/MediaPreview'
 import { BackgroundCommandsStrip } from '../components/BackgroundCommands'
-import { WhiteboardPane } from './WhiteboardPane'
 import { Composer } from '../components/Composer'
 import { MessageList } from '../components/MessageList'
 import { useRevert } from '../hooks/useRevert'
 import { ArtifactsBar } from '../components/ArtifactsBar'
 import { Button } from '../components/Button'
 import { pushToast } from '../components/Toast'
-import { BrowserView } from './BrowserView'
 import { GitWorkspace } from './git/GitWorkspace'
 import { AgentTerritory } from './team/AgentTerritory'
 import { SubagentFocusSwitch } from './team/SubagentDrillIn'
@@ -96,12 +94,9 @@ import './CodeWorkspace.css'
 export function CodeWorkspace() {
   const { tasks, clear, turnOffset, shownSessionId } = useAgentStream('code')
   const provider = useProviderControls()
-  const browserCtrl = useAgentControl('code', 'browser')
-  const fileCtrl = useFileView('code')
-  // The agent's whiteboard (tldraw) surface — reuses the generic agent-control
-  // hook (its browser-only special-casing is guarded, so 'whiteboard' just
-  // toggles active/close like the file pane).
-  const whiteboardCtrl = useAgentControl('code', 'whiteboard')
+  const renderDock = useWorkspaceRenderDock('code')
+  const { browser: browserCtrl, whiteboard: whiteboardCtrl, fileTabs, artifacts } = renderDock
+  const [activeRenderTab, setActiveRenderTab] = useState<{ id: string; label: string } | null>(null)
   const [root, setRoot] = useState<string | null>(null)
   // Mirror of `root`, set in the same place, for callbacks that must see the
   // current project without being re-created (and re-subscribed) on a switch.
@@ -171,7 +166,7 @@ export function CodeWorkspace() {
   const explorerRef = useRef<ExplorerHandle>(null)
   const [activePath, setActivePath] = useState<string | null>(null)
   const [openFiles, setOpenFiles] = useState<string[]>([])
-  const [activeTab, setActiveTab] = useState<'browser' | 'file' | 'diff' | 'files' | 'whiteboard' | 'git' | 'territory'>('file')
+  const [activeTab, setActiveTab] = useState<'file' | 'diff' | 'render' | 'git' | 'territory'>('file')
   const [gitStatus, setGitStatus] = useState<{ isRepo: boolean; branch: string; clean: boolean; files: Array<{ path: string; status: 'modified' | 'added' | 'deleted' | 'untracked' | 'renamed'; staged: boolean }> } | null>(null)
   // Agent Territory: the subagent teams of this project. The tab appears once a team
   // exists here, and a launch card's "open territory" event selects the team.
@@ -960,8 +955,12 @@ export function CodeWorkspace() {
         pendingReveal.current = { path: firstPath, line: Math.max(1, cursor?.line ?? 1) }
       }
     }
-    if (doc.editor.activeTab && doc.editor.activeTab !== 'file') {
-      setActiveTab(doc.editor.activeTab)
+    if (doc.editor.activeTab === 'git') {
+      setActiveTab('git')
+    } else if (doc.editor.activeTab === 'diff') {
+      setActiveTab('diff')
+    } else {
+      setActiveTab('file')
     }
   }, [restoredDoc, openFile])
 
@@ -1045,26 +1044,26 @@ export function CodeWorkspace() {
     [openFile, syncDirty, updateOpenFiles, clearDoc]
   )
 
-  // The agent revealing the browser opens (and focuses) the Agent Browser tab;
-  // when it finishes, fall back to the active file.
+  // Auto-open and focus the shared dedicated Render Area whenever ANY render
+  // surface activates or updates (a live `render_document` stream, an opened or
+  // previewed file, the embedded agent browser, or the whiteboard) — matching
+  // Dashboard, Telegram, and WhatsApp identically.
+  const lastRenderNonceRef = useRef<number>(renderDock.focusTarget?.nonce ?? 0)
   useEffect(() => {
-    if (browserCtrl.active) setActiveTab('browser')
-    else setActiveTab((t) => (t === 'browser' ? 'file' : t))
-  }, [browserCtrl.active])
+    const target = renderDock.focusTarget
+    if (target && target.nonce > lastRenderNonceRef.current) {
+      lastRenderNonceRef.current = target.nonce
+      setActiveTab('render')
+    }
+  }, [renderDock.focusTarget])
 
-  // When the agent opens a file in the viewer, surface it as (and switch to) the
-  // Files tab; when it closes, fall back to the file editor.
+  // If every surface inside the dedicated Render Area is closed, return cleanly
+  // to the code editor tab.
   useEffect(() => {
-    if (fileCtrl.active) setActiveTab('files')
-    else setActiveTab((t) => (t === 'files' ? 'file' : t))
-  }, [fileCtrl.active])
-
-  // The agent drawing on the whiteboard (tldraw) opens + focuses the Whiteboard
-  // tab; when it closes, fall back to the file editor.
-  useEffect(() => {
-    if (whiteboardCtrl.active) setActiveTab('whiteboard')
-    else setActiveTab((t) => (t === 'whiteboard' ? 'file' : t))
-  }, [whiteboardCtrl.active])
+    if (!renderDock.hasSurface) {
+      setActiveTab((t) => (t === 'render' ? 'file' : t))
+    }
+  }, [renderDock.hasSurface])
 
   // (`activePathRef` is written by showDoc/clearDoc together with the state —
   // syncing it from an effect afterwards could briefly put an older path back.)
@@ -1756,8 +1755,8 @@ export function CodeWorkspace() {
     persistWorkspaceState((doc) => {
       doc.editor.openFiles = openFiles.slice(0, 60)
       doc.editor.activePath = activePath
-      // The territory tab shows live teams, so it is not persisted; it restores as the editor.
-      doc.editor.activeTab = activeTab === 'territory' ? 'file' : activeTab
+      // Live surfaces (territory, render dock) are runtime-driven, so restore as the editor.
+      doc.editor.activeTab = activeTab === 'territory' || activeTab === 'render' ? 'file' : activeTab
     })
   }, [openFiles, activePath, activeTab, persistWorkspaceState])
   useEffect(() => {
@@ -2166,64 +2165,35 @@ export function CodeWorkspace() {
               </button>
             </div>
           ))}
-          {browserCtrl.active && (
+          {renderDock.hasSurface && (
             <div
               role="tab"
               tabIndex={0}
-              aria-selected={activeTab === 'browser'}
-              className={`cdx-code__tab cdx-code__tab--browser ${activeTab === 'browser' ? 'active' : ''}`}
-              onClick={() => setActiveTab('browser')}
-              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setActiveTab('browser') } }}
+              aria-selected={activeTab === 'render'}
+              className={`cdx-code__tab cdx-code__tab--browser ${activeTab === 'render' ? 'active' : ''}`}
+              onClick={() => setActiveTab('render')}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault()
+                  setActiveTab('render')
+                }
+              }}
+              title={`Dedicated Render Area: ${activeRenderTab?.label || renderDock.summaryLabel}`}
             >
-              <Globe size={12} />
-              <span className="cdx-code__tab-name">Agent Browser</span>
-              <button
-                className="cdx-code__tab-close"
-                onClick={(e) => { e.stopPropagation(); browserCtrl.close() }}
-                aria-label="Close Agent Browser"
-              >
-                <X size={11} />
-              </button>
-            </div>
-          )}
-          {fileCtrl.active && fileCtrl.file && (
-            <div
-              role="tab"
-              tabIndex={0}
-              aria-selected={activeTab === 'files'}
-              className={`cdx-code__tab cdx-code__tab--browser ${activeTab === 'files' ? 'active' : ''}`}
-              onClick={() => setActiveTab('files')}
-              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setActiveTab('files') } }}
-            >
-              <FileIcon size={12} />
-              <span className="cdx-code__tab-name">{fileCtrl.file.name}</span>
-              <button
-                className="cdx-code__tab-close"
-                onClick={(e) => { e.stopPropagation(); fileCtrl.close() }}
-                aria-label="Close file viewer"
-              >
-                <X size={11} />
-              </button>
-            </div>
-          )}
-          {whiteboardCtrl.active && (
-            <div
-              role="tab"
-              tabIndex={0}
-              aria-selected={activeTab === 'whiteboard'}
-              className={`cdx-code__tab cdx-code__tab--browser ${activeTab === 'whiteboard' ? 'active' : ''}`}
-              onClick={() => setActiveTab('whiteboard')}
-              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setActiveTab('whiteboard') } }}
-            >
-              <PenTool size={12} />
-              <span className="cdx-code__tab-name">Whiteboard</span>
-              <button
-                className="cdx-code__tab-close"
-                onClick={(e) => { e.stopPropagation(); whiteboardCtrl.close() }}
-                aria-label="Close whiteboard"
-              >
-                <X size={11} />
-              </button>
+              {activeRenderTab?.id === 'browser' ? (
+                <Globe size={12} />
+              ) : activeRenderTab?.id === 'whiteboard' ? (
+                <PenTool size={12} />
+              ) : activeRenderTab?.id.startsWith('file:') ? (
+                <FileIcon size={12} />
+              ) : (
+                <Sparkles size={12} />
+              )}
+              <span className="cdx-code__tab-name">
+                {activeRenderTab?.label || renderDock.summaryLabel}
+                {renderDock.surfaceCount > 1 ? ` (${renderDock.surfaceCount})` : ''}
+              </span>
+              {renderDock.hasLiveArtifact && <span className="cdx-code__tab-live" aria-label="Streaming live" />}
             </div>
           )}
           {diff && (
@@ -2332,7 +2302,7 @@ export function CodeWorkspace() {
             </nav>
           ) : (
             <span className="cdx-code__filename">
-              {(activeTab === 'git' || activeTab === 'territory') && activePath && (
+              {(activeTab === 'git' || activeTab === 'territory' || activeTab === 'render') && activePath && (
                 <button
                   type="button"
                   className="cdx-code__crumb"
@@ -2343,8 +2313,8 @@ export function CodeWorkspace() {
                   <span>Editor</span>
                 </button>
               )}
-              {activeTab === 'browser'
-                ? 'Agent Browser'
+              {activeTab === 'render'
+                ? `Render Area · ${activeRenderTab?.label || renderDock.summaryLabel}`
                 : activeTab === 'git'
                   ? `Source Control · ${gitStatus?.branch || 'HEAD'}`
                   : activeTab === 'territory'
@@ -2358,28 +2328,29 @@ export function CodeWorkspace() {
             {activePath && (
               <Button
                 size="xs"
-                variant={activeTab === 'files' ? 'solid' : 'ghost'}
+                variant={activeTab === 'render' ? 'solid' : 'ghost'}
                 leading={<Eye size={13} />}
                 onClick={() => {
                   if (hasBridge) {
                     void codexa
                       .openWorkspaceFile('code', activePath)
+                      .then(() => setActiveTab('render'))
                       .catch((err) => pushToast(`Couldn't preview ${basename(activePath)}: ${errorText(err, 'failed')}`, 'error'))
                   }
                 }}
-                title="Open active file in rich viewer"
+                title="Open active file in shared render area"
               >
                 Preview
               </Button>
             )}
             <Button
               size="xs"
-              variant={activeTab === 'browser' ? 'solid' : 'ghost'}
+              variant={activeTab === 'render' && activeRenderTab?.id === 'browser' ? 'solid' : 'ghost'}
               iconOnly
               aria-label="Agent browser"
-              title={browserCtrl.active ? 'Show agent browser' : 'The agent browser opens here when it browses'}
+              title={browserCtrl.active ? 'Show agent browser in render area' : 'The agent browser opens here when it browses'}
               disabled={!browserCtrl.active}
-              onClick={() => setActiveTab('browser')}
+              onClick={() => setActiveTab('render')}
             >
               <Globe size={13} />
             </Button>
@@ -2402,7 +2373,7 @@ export function CodeWorkspace() {
               size="xs"
               variant="ghost"
               leading={<Save size={13} />}
-              disabled={activeTab === 'browser' || !activePath || !dirty}
+              disabled={activeTab === 'render' || !activePath || !dirty}
               onClick={() => void saveFile().catch((err) => pushToast(`Save failed: ${errorText(err, 'write failed')}`, 'error'))}
             >
               Save
@@ -2421,8 +2392,19 @@ export function CodeWorkspace() {
         </div>
 
         <div className="cdx-code__editor" ref={editorWrapRef}>
-          {activeTab === 'browser' ? (
-            <BrowserView workspace="code" />
+          {activeTab === 'render' && renderDock.hasSurface ? (
+            <RenderDock
+              workspace="code"
+              embedded
+              browser={browserCtrl}
+              whiteboard={whiteboardCtrl}
+              files={fileTabs.files}
+              onCloseFile={fileTabs.close}
+              artifacts={artifacts.artifacts}
+              onCloseArtifact={artifacts.close}
+              focusTarget={renderDock.focusTarget}
+              onActiveTabChange={setActiveRenderTab}
+            />
           ) : activeTab === 'git' ? (
             <GitWorkspace
               root={root}
@@ -2432,10 +2414,6 @@ export function CodeWorkspace() {
             />
           ) : activeTab === 'territory' ? (
             <AgentTerritory key={territoryTeamId ?? 'auto'} workspace="code" initialTeamId={territoryTeamId} />
-          ) : activeTab === 'files' && fileCtrl.file ? (
-            <FileViewerPane file={fileCtrl.file} onClose={fileCtrl.close} workspace="code" />
-          ) : activeTab === 'whiteboard' ? (
-            <WhiteboardPane workspace="code" prompt={whiteboardCtrl.prompt} onClose={whiteboardCtrl.close} />
           ) : activeTab === 'diff' && diff ? (
             <DiffPane
               key={diff.id}

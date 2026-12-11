@@ -112,6 +112,10 @@ export function readStreamingArtifact(json: string): StreamingArtifact {
 export interface ArtifactStreamState {
   opened: boolean
   emitted: number
+  /** Metadata last emitted via `open`, so reordered JSON keys (`content` before
+   *  `kind`/`title`) can emit an authoritative metadata refresh once they arrive. */
+  openedKind?: ArtifactKind
+  openedTitle?: string
   /** Byte/char offset inside the cumulative JSON buffer where the next unread
    *  `content` character begins, avoiding O(N²) full-buffer rescans per chunk. */
   scanOffset?: number
@@ -132,9 +136,10 @@ export type ArtifactStreamStep =
 /**
  * Advance the artifact stream given the latest cumulative tool-input JSON.
  * Mutates `state` and returns the events to emit (at most an `open` followed by
- * a `delta`). Emits `open` lazily on the first content byte (by which point the
- * schema-ordered `title`/`kind` have arrived), then a `delta` for each new run
- * of decoded content. Content length is monotonic, so deltas never overlap.
+ * a `delta`). Emits `open` lazily on the first content byte, then a `delta` for
+ * each new run of decoded content. If `kind` or `title` arrive AFTER `content`
+ * (reordered JSON keys), emits a follow-up `open` step with the updated metadata
+ * so the live pane switches to the real renderer (e.g. html/svg/mermaid) and title.
  */
 export function artifactStreamAdvance(state: ArtifactStreamState, json: string): ArtifactStreamStep[] {
   // If a caller resets/replaces `json` with a shorter buffer, drop the incremental cursor.
@@ -144,30 +149,95 @@ export function artifactStreamAdvance(state: ArtifactStreamState, json: string):
   }
   state.lastJsonLength = json.length
 
-  if (state.contentClosed) return []
-
-  if (state.scanOffset === undefined) {
-    const open = keyOpenRegExp('content').exec(json)
-    if (!open) return []
-    state.scanOffset = open.index + open[0].length
-  }
-
-  const chunk = decodeJsonStringChunk(json, state.scanOffset)
-  state.scanOffset = chunk.nextOffset
-  if (chunk.closed) state.contentClosed = true
-
   const steps: ArtifactStreamStep[] = []
-  if (!state.opened) {
-    if (chunk.decoded.length === 0) return steps // nothing to show yet
-    const rawKind = decodeStreamingJsonString(json, 'kind')
-    const artifactKind: ArtifactKind = isArtifactKind(rawKind) ? rawKind : 'markdown'
-    const title = decodeStreamingJsonString(json, 'title') ?? ''
-    state.opened = true
-    steps.push({ kind: 'open', artifactKind, title })
+  let decoded = ''
+
+  if (!state.contentClosed) {
+    if (state.scanOffset === undefined) {
+      const open = keyOpenRegExp('content').exec(json)
+      if (open) {
+        state.scanOffset = open.index + open[0].length
+      }
+    }
+
+    if (state.scanOffset !== undefined) {
+      const chunk = decodeJsonStringChunk(json, state.scanOffset)
+      state.scanOffset = chunk.nextOffset
+      if (chunk.closed) state.contentClosed = true
+      decoded = chunk.decoded
+    }
   }
-  if (chunk.decoded.length > 0) {
-    steps.push({ kind: 'delta', text: chunk.decoded })
-    state.emitted += chunk.decoded.length
+
+  const rawKind = decodeStreamingJsonString(json, 'kind')
+  const parsedKind: ArtifactKind | undefined = isArtifactKind(rawKind) ? rawKind : undefined
+  const parsedTitle = decodeStreamingJsonString(json, 'title')
+
+  if (!state.opened) {
+    if (decoded.length === 0) return steps // nothing to show yet
+    const artifactKind: ArtifactKind = parsedKind ?? 'markdown'
+    const title = parsedTitle ?? ''
+    state.opened = true
+    state.openedKind = artifactKind
+    state.openedTitle = title
+    steps.push({ kind: 'open', artifactKind, title })
+  } else {
+    // Reordered JSON keys: `kind` or `title` streamed after `content` started.
+    const nextKind = parsedKind ?? state.openedKind ?? 'markdown'
+    const nextTitle = parsedTitle !== undefined ? parsedTitle : (state.openedTitle ?? '')
+    if (nextKind !== state.openedKind || (nextTitle && nextTitle !== state.openedTitle)) {
+      state.openedKind = nextKind
+      state.openedTitle = nextTitle
+      steps.push({ kind: 'open', artifactKind: nextKind, title: nextTitle })
+    }
+  }
+
+  if (decoded.length > 0) {
+    steps.push({ kind: 'delta', text: decoded })
+    state.emitted += decoded.length
   }
   return steps
+}
+
+/**
+ * End-of-turn reconciliation for a completed `render_document` tool call.
+ * Handles providers that deliver complete tool arguments without incremental
+ * streaming chunks (or emit `kind`/`title` after `content`), guaranteeing the
+ * renderer always receives `artifact_open` + `artifact_delta` + `artifact_close`.
+ */
+export function reconcileArtifactStream(
+  state: ArtifactStreamState,
+  inputJson: string
+): { steps: ArtifactStreamStep[]; shouldClose: boolean } {
+  const steps = inputJson ? artifactStreamAdvance(state, inputJson) : []
+  if (inputJson) {
+    try {
+      const parsed = JSON.parse(inputJson) as Record<string, unknown>
+      if (parsed && typeof parsed === 'object') {
+        const artifactKind: ArtifactKind = isArtifactKind(parsed.kind) ? parsed.kind : (state.openedKind ?? 'markdown')
+        const title = typeof parsed.title === 'string' ? parsed.title : (state.openedTitle ?? '')
+        const content = typeof parsed.content === 'string' ? parsed.content : ''
+        if (!state.opened && content.length > 0) {
+          state.opened = true
+          state.openedKind = artifactKind
+          state.openedTitle = title
+          steps.push({ kind: 'open', artifactKind, title })
+          steps.push({ kind: 'delta', text: content })
+          state.emitted += content.length
+        } else if (state.opened) {
+          if (artifactKind !== state.openedKind || (title && title !== state.openedTitle)) {
+            state.openedKind = artifactKind
+            state.openedTitle = title
+            steps.push({ kind: 'open', artifactKind, title })
+          }
+          if (content.length > state.emitted) {
+            steps.push({ kind: 'delta', text: content.slice(state.emitted) })
+            state.emitted = content.length
+          }
+        }
+      }
+    } catch {
+      // Partial / invalid JSON already handled best-effort by artifactStreamAdvance.
+    }
+  }
+  return { steps, shouldClose: state.opened }
 }

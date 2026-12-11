@@ -2,80 +2,81 @@ import { useCallback, useEffect, useState } from 'react'
 import type { OpenFile, WorkspaceId } from '@shared/types'
 import { codexa, hasBridge } from '../lib/api'
 import { swallow } from '@shared/swallow'
+import {
+  createFileTabsStore,
+  type DockFocusRequest,
+  type WorkspaceFileTabsSlice
+} from '../lib/renderDockStore'
 
-/** Upper bound on simultaneously-open file tabs per workspace — a runaway agent
- *  that opens file after file can't grow the dock unbounded; the oldest tab is
- *  evicted past this. Generous enough for real multi-file work. */
-const MAX_OPEN_FILES = 12
+export type { WorkspaceFileTabsSlice } from '../lib/renderDockStore'
+export { createFileTabsStore, MAX_OPEN_FILES, upsertOpenFile } from '../lib/renderDockStore'
+
+const sharedFileTabsStore = createFileTabsStore()
+const seededWorkspaces = new Set<WorkspaceId>()
+let bridgeAttached = false
+
+function ensureFileBridgeAttached(): void {
+  if (bridgeAttached || !hasBridge) return
+  bridgeAttached = true
+  codexa.onFileOpen((f) => {
+    sharedFileTabsStore.openFile(f, true)
+  })
+  // active=false is an explicit "close the files surface" for this workspace
+  // (opening is driven by file:open, so active=true needs no handling here).
+  codexa.onAgentControl((c) => {
+    if (c.surface !== 'files') return
+    if (!c.active) sharedFileTabsStore.closeAll(c.workspace)
+  })
+}
 
 /**
- * Multi-file sibling of {@link useFileView}: tracks ALL files the agent (or
- * user) has opened for a workspace as a list of tabs — like a code editor —
- * instead of a single slot. This is what lets the render dock hold several
- * documents at once (a `.tldr`, a PDF, a DOCX, …) and switch/close them
- * individually.
- *
- * Behaviour:
- *   • dedupes by `path` — re-opening the same path REPLACES its payload (this is
- *     what makes a re-created/updated file refresh in place) and keeps its tab;
- *   • newest file is appended last (the dock focuses it);
- *   • the agent-control `files` surface going inactive clears the list (an
- *     explicit "close the files surface"); opening is implicit via `file:open`;
- *   • STRICTLY scoped to `workspace` — every subscription is filtered by it, so
- *     one workspace's open files never bleed into another workspace's dock.
+ * Multi-file tab store for a workspace's shared RenderDock: tracks ALL files the
+ * agent (or user) has opened for a workspace as tabs — like a code editor —
+ * persisted across workspace switches and STRICTLY scoped to `workspace`.
  */
 export function useFileTabs(workspace: WorkspaceId): {
   files: OpenFile[]
+  focusRequest: DockFocusRequest | null
   close: (path: string) => void
   closeAll: () => void
 } {
-  const [files, setFiles] = useState<OpenFile[]>([])
+  ensureFileBridgeAttached()
+  const [slice, setSlice] = useState<WorkspaceFileTabsSlice>(() => sharedFileTabsStore.getSnapshot(workspace))
 
   useEffect(() => {
-    if (!hasBridge) return
-    let alive = true
-    // Seed with the last file opened for this workspace (in-memory in main, so
-    // empty after a restart — never stale across launches).
-    void codexa
-      .getOpenFile(workspace)
-      .then((f) => {
-        if (alive && f && f.workspace === workspace) setFiles((prev) => upsert(prev, f))
-      })
-      .catch((err) => swallow(err, 'ui.open_file_seed_failed', { workspace, via: 'tabs' }))
+    ensureFileBridgeAttached()
+    setSlice(sharedFileTabsStore.getSnapshot(workspace))
+    const unsub = sharedFileTabsStore.subscribe(workspace, () => {
+      setSlice(sharedFileTabsStore.getSnapshot(workspace))
+    })
 
-    const offOpen = codexa.onFileOpen((f) => {
-      if (f.workspace !== workspace) return
-      setFiles((prev) => upsert(prev, f))
-    })
-    // active=false is an explicit "close the files surface" for this workspace
-    // (opening is driven by file:open, so active=true needs no handling here).
-    const offControl = codexa.onAgentControl((c) => {
-      if (c.workspace !== workspace || c.surface !== 'files') return
-      if (!c.active) setFiles([])
-    })
-    return () => {
-      alive = false
-      offOpen()
-      offControl()
+    if (hasBridge && !seededWorkspaces.has(workspace)) {
+      seededWorkspaces.add(workspace)
+      // Seed with the last file opened for this workspace (in-memory in main, so
+      // empty after a restart — never stale across launches). Seed without
+      // bumping focus so cold-mounting a workspace doesn't yank focus.
+      void codexa
+        .getOpenFile(workspace)
+        .then((f) => {
+          if (f && f.workspace === workspace) {
+            sharedFileTabsStore.openFile(f, false)
+          }
+        })
+        .catch((err) => swallow(err, 'ui.open_file_seed_failed', { workspace, via: 'tabs' }))
     }
+
+    return unsub
   }, [workspace])
 
-  const close = useCallback((path: string) => {
-    setFiles((prev) => prev.filter((f) => f.path !== path))
-  }, [])
-  const closeAll = useCallback(() => setFiles([]), [])
-  return { files, close, closeAll }
-}
+  const close = useCallback(
+    (path: string) => {
+      sharedFileTabsStore.closeFile(workspace, path)
+    },
+    [workspace]
+  )
+  const closeAll = useCallback(() => {
+    sharedFileTabsStore.closeAll(workspace)
+  }, [workspace])
 
-/** Add or replace a file by path (last-opened wins → in-place live refresh),
- *  newest last, evicting the oldest past {@link MAX_OPEN_FILES}. */
-function upsert(list: OpenFile[], f: OpenFile): OpenFile[] {
-  const idx = list.findIndex((x) => x.path === f.path)
-  if (idx !== -1) {
-    const next = list.slice()
-    next[idx] = f
-    return next
-  }
-  const next = [...list, f]
-  return next.length > MAX_OPEN_FILES ? next.slice(next.length - MAX_OPEN_FILES) : next
+  return { files: slice.files, focusRequest: slice.focusRequest, close, closeAll }
 }

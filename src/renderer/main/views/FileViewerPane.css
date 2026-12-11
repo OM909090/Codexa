@@ -3,14 +3,22 @@
 .cdx-fileview {
   display: flex;
   flex-direction: column;
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
   min-width: 0;
   min-height: 0;
   border-left: 1px solid var(--cdx-border-default, rgba(255, 255, 255, 0.08));
   background: var(--cdx-bg-base, #0f1117);
+  overflow: hidden;
+}
+.cdx-dock .cdx-fileview {
+  border-left: none;
 }
 .cdx-fileview__banner {
   display: flex;
   align-items: center;
+  flex: 0 0 auto;
   gap: 6px;
   padding: 8px 12px;
   font-size: var(--cdx-text-body-sm);
@@ -54,24 +62,34 @@
 }
 .cdx-fileview__pane {
   position: relative;
-  flex: 1;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
   min-height: 0;
   overflow: auto;
   background: #fff;
 }
 .cdx-fileview__frame {
+  flex: 1 1 auto;
   width: 100%;
   height: 100%;
+  min-height: 0;
   border: 0;
   display: block;
+  background: #fff;
 }
 .cdx-fileview__imgwrap {
   position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
+  flex: 1 1 auto;
+  width: 100%;
   min-height: 100%;
   padding: 16px;
+  box-sizing: border-box;
   background: #14161d;
 }
 .cdx-fileview__mark {
@@ -101,6 +119,9 @@
   border-radius: 4px;
 }
 .cdx-fileview__doc {
+  flex: 1 0 auto;
+  width: 100%;
+  box-sizing: border-box;
   padding: 24px 28px;
   color: #1a1a1a;
   background: #fff;
@@ -108,6 +129,9 @@
   line-height: 1.6;
 }
 .cdx-fileview__text {
+  flex: 1 0 auto;
+  width: 100%;
+  box-sizing: border-box;
   margin: 0;
   padding: 20px;
   white-space: pre-wrap;
@@ -141,6 +165,7 @@
    iframe) so it always paints. Light background so the default-theme diagram is
    legible; scrolls when the diagram is larger than the pane. */
 .cdx-artifact__mermaid {
+  flex: 1 1 auto;
   width: 100%;
   height: 100%;
   min-height: 240px;
@@ -149,6 +174,7 @@
   align-items: center;
   justify-content: center;
   padding: 16px;
+  box-sizing: border-box;
   background: #fff;
 }
 .cdx-artifact__mermaid svg {
@@ -161,6 +187,7 @@
   display: flex;
   align-items: center;
   justify-content: center;
+  flex: 1 1 auto;
   width: 100%;
   height: 100%;
   padding: 16px;
@@ -179,7 +206,10 @@
 .cdx-fileview__code-container {
   display: flex;
   flex-direction: column;
+  flex: 1 1 auto;
+  width: 100%;
   height: 100%;
+  min-height: 0;
   background: #0f1117;
   color: #e6edf3;
   font-family: var(--cdx-font-mono, monospace);

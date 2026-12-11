@@ -13,6 +13,7 @@ import {
   ARTIFACT_TOOL,
   artifactStreamAdvance,
   newArtifactStreamState,
+  reconcileArtifactStream,
   type ArtifactStreamState
 } from './artifactStream'
 import type {
@@ -2998,14 +2999,34 @@ export class Orchestrator implements IOrchestrator {
           // sharing a tool_use_id, which the API forbids. Restart the accumulator
           // instead: the newest start wins and the arguments stay on one call.
           const existing = pending.find((p) => p.id === id)
+          const initialJson = event.inputJson ?? ''
           if (existing) {
             existing.name = event.toolName ?? existing.name
-            existing.inputJson = ''
+            existing.inputJson = initialJson
             logEvent('orchestrator', 'tool_use_restarted', { taskId, workspace, toolId: id }, 'warn')
           } else {
-            pending.push({ id, name: event.toolName ?? '', inputJson: '' })
+            pending.push({ id, name: event.toolName ?? '', inputJson: initialJson })
           }
-          if ((event.toolName ?? '') === ARTIFACT_TOOL) artifactStates.set(id, newArtifactStreamState())
+          if ((event.toolName ?? '') === ARTIFACT_TOOL) {
+            const st = newArtifactStreamState()
+            artifactStates.set(id, st)
+            if (initialJson) {
+              for (const step of artifactStreamAdvance(st, initialJson)) {
+                if (step.kind === 'open') {
+                  this.emit({
+                    type: 'artifact_open',
+                    taskId,
+                    workspace,
+                    artifactId: id,
+                    kind: step.artifactKind,
+                    title: step.title
+                  })
+                } else {
+                  this.emit({ type: 'artifact_delta', taskId, workspace, artifactId: id, text: step.text })
+                }
+              }
+            }
+          }
           break
         }
         case 'tool_input': {
@@ -3154,10 +3175,26 @@ export class Orchestrator implements IOrchestrator {
     flushThought()
     flushText()
     // The assistant message (with every tool_use input) is fully streamed by
-    // now, so any live artifact is complete — close its pane. The tool then
-    // runs to persist the durable file.
+    // now, so reconcile any live artifact (covering non-streamed tool inputs
+    // and reordered JSON keys) and close its pane before the tool persists it.
     for (const [artifactId, st] of artifactStates) {
-      if (st.opened) this.emit({ type: 'artifact_close', taskId, workspace, artifactId })
+      const call = pending.find((p) => p.id === artifactId)
+      const { steps, shouldClose } = reconcileArtifactStream(st, call?.inputJson ?? '')
+      for (const step of steps) {
+        if (step.kind === 'open') {
+          this.emit({
+            type: 'artifact_open',
+            taskId,
+            workspace,
+            artifactId,
+            kind: step.artifactKind,
+            title: step.title
+          })
+        } else {
+          this.emit({ type: 'artifact_delta', taskId, workspace, artifactId, text: step.text })
+        }
+      }
+      if (shouldClose) this.emit({ type: 'artifact_close', taskId, workspace, artifactId })
     }
 
     // An unattributable `tool_input` delta means at least one of this turn's

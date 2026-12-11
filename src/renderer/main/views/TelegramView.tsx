@@ -8,9 +8,7 @@ import { codexa, hasBridge } from '../lib/api'
 import { useSettings } from '../hooks/useSettings'
 import { useAgentStream } from '../hooks/useAgentStream'
 import { deriveAgentActivity } from '../lib/agentActivity'
-import { useAgentControl } from '../hooks/useAgentControl'
-import { useFileTabs } from '../hooks/useFileTabs'
-import { useRenderArtifacts } from '../hooks/useRenderArtifacts'
+import { useWorkspaceRenderDock } from '../hooks/useWorkspaceRenderDock'
 import { useChannelHealth } from '../hooks/useChannelHealth'
 import { useStickToBottom } from '../hooks/useStickToBottom'
 import { useWorkspaceFiles } from '../hooks/useWorkspaceFiles'
@@ -33,17 +31,13 @@ export function TelegramView() {
   const { settings, save } = useSettings()
   const { tasks, statuses, shownSessionId } = useAgentStream('telegram')
   const channelHealth = useChannelHealth()
-  // Agent-driven browser, scoped to this workspace. When active it right-docks
-  // the shared AgentBrowserPane in-place instead of yanking the user to the
-  // standalone Browser view (see App's agent-control effect + VIEW_EMBEDS_BROWSER).
-  const browserCtrl = useAgentControl('telegram', 'browser')
-  const fileTabs = useFileTabs('telegram')
-  const artifacts = useRenderArtifacts('telegram')
+  // Shared dedicated render dock (browser, whiteboard, live render_document
+  // artifacts, and open file viewers), scoped to this workspace.
+  const renderDock = useWorkspaceRenderDock('telegram')
+  const { browser: browserCtrl, whiteboard: whiteboardCtrl, fileTabs, artifacts } = renderDock
   // The workspace's central file store — a compact rail panel (not a dock tab),
   // so browsing the list never forces the render area open; clicking a file does.
   const wsFiles = useWorkspaceFiles('telegram')
-  // Agent whiteboard (tldraw), right-docked in-place like the browser/file panes.
-  const whiteboardCtrl = useAgentControl('telegram', 'whiteboard')
   // Agent Territory: the subagent teams of this workspace. The dock shows its tab only
   // while the page is open, and an open page switches the layout to the dock's columns.
   const [territoryOpen, setTerritoryOpen] = useState(false)
@@ -148,7 +142,7 @@ export function TelegramView() {
   }
 
   return (
-    <div className={`cdx-tg ${browserCtrl.active || fileTabs.files.length > 0 || artifacts.artifacts.length > 0 || whiteboardCtrl.active || territoryOpen ? 'cdx-tg--browser' : ''}${sideOpen ? ' cdx-tg--side-open' : ''}`}>
+    <div className={`cdx-tg ${renderDock.hasSurface || territoryOpen ? 'cdx-tg--browser' : ''}${sideOpen ? ' cdx-tg--side-open' : ''}`}>
       <section className="cdx-tg__main">
         <SubagentFocusSwitch workspace="telegram" onOpenFile={openFileInDock}>
         <motion.header className="cdx-tg__header" variants={fadeUp} initial="hidden" animate="visible">
@@ -319,6 +313,7 @@ export function TelegramView() {
         onCloseLeading={(id) => {
           if (id === TERRITORY_TAB) setTerritoryOpen(false)
         }}
+        focusTarget={renderDock.focusTarget}
       />
     </div>
   )

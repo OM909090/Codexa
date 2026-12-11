@@ -35,9 +35,7 @@ import { useContextWindow } from '../hooks/useContextWindow'
 import { codexa, hasBridge } from '../lib/api'
 import { swallow } from '@shared/swallow'
 import { useChannelHealth } from '../hooks/useChannelHealth'
-import { useAgentControl } from '../hooks/useAgentControl'
-import { useFileTabs } from '../hooks/useFileTabs'
-import { useRenderArtifacts } from '../hooks/useRenderArtifacts'
+import { useWorkspaceRenderDock } from '../hooks/useWorkspaceRenderDock'
 import { useAgentStream, type TimelineTask } from '../hooks/useAgentStream'
 import { deriveAgentActivity } from '../lib/agentActivity'
 import { getWaMedia, putWaMedia, waMediaKey } from '../lib/waMediaCache'
@@ -146,14 +144,10 @@ export function WhatsAppView() {
   // (errors / abnormal stops / live work), so a failure isn't only an 8s toast.
   const { tasks, statuses } = useAgentStream('whatsapp')
   const [dismissedTask, setDismissedTask] = useState<string | null>(null)
-  // Agent-driven browser, scoped to this workspace. When active it right-docks
-  // the shared AgentBrowserPane in-place instead of yanking the user to the
-  // standalone Browser view (see App's agent-control effect + VIEW_EMBEDS_BROWSER).
-  const browserCtrl = useAgentControl('whatsapp', 'browser')
-  const fileTabs = useFileTabs('whatsapp')
-  const artifacts = useRenderArtifacts('whatsapp')
-  // Agent whiteboard (tldraw), right-docked in-place like the browser/file panes.
-  const whiteboardCtrl = useAgentControl('whatsapp', 'whiteboard')
+  // Shared dedicated render dock (browser, whiteboard, live render_document
+  // artifacts, and open file viewers), scoped to this workspace.
+  const renderDock = useWorkspaceRenderDock('whatsapp')
+  const { browser: browserCtrl, whiteboard: whiteboardCtrl, fileTabs, artifacts } = renderDock
   const [query, setQuery] = useState('')
   const [selected, setSelected] = useState<string | null>(null)
   // Learning drawer — owner-only read of what the proxy knows about the
@@ -449,7 +443,7 @@ export function WhatsAppView() {
   }
 
   return (
-    <div className={`cdx-wa ${browserCtrl.active || fileTabs.files.length > 0 || artifacts.artifacts.length > 0 || whiteboardCtrl.active ? 'cdx-wa--browser' : ''}`}>
+    <div className={`cdx-wa ${renderDock.hasSurface ? 'cdx-wa--browser' : ''}`}>
       <motion.header className="cdx-wa__head" variants={fadeUp} initial="hidden" animate="visible">
         <div className="cdx-wa__title">
           <span className="cdx-wa__logo"><MessageCircle size={16} /></span>
@@ -1040,6 +1034,7 @@ export function WhatsAppView() {
         onCloseFile={fileTabs.close}
         artifacts={artifacts.artifacts}
         onCloseArtifact={artifacts.close}
+        focusTarget={renderDock.focusTarget}
       />
     </div>
   )

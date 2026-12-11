@@ -476,6 +476,8 @@
 }
 
 .cdx-code__editor {
+  display: flex;
+  flex-direction: column;
   flex: 1;
   min-height: 0;
   min-width: 0;
@@ -487,6 +489,19 @@
      containment only; overflow stays visible for the LayoutMenu popover. */
   container-type: inline-size;
   container-name: cdx-code-editor;
+}
+.cdx-code__editor > * {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+}
+.cdx-code__tab-live {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--cdx-accent-400, #818cf8);
+  flex-shrink: 0;
+  animation: cdx-dock-pulse 1.4s ease-in-out infinite;
 }
 .cdx-code__editor-empty {
   display: flex;
